@@ -37,6 +37,7 @@ import type {
   InstallEligibility,
   RecoveryActions,
 } from './update/UpdateDialogs';
+import { StoragePanel } from './storage/StoragePanel';
 import { VersionModal, type VersionDetails } from './update/VersionModal';
 import css from './StatusBar.module.css';
 
@@ -50,6 +51,8 @@ export interface StatusBarHandlers {
   onOpen: (section?: ModalSection) => void;
   /** Open the version modal (and nothing else). */
   onVersions: () => void;
+  /** Open the storage panel (the disk-free item). */
+  onStorage: () => void;
   /** Show what waits for a person: the Waiting list on the Sessions screen. */
   onWaiting: () => void;
   onSession: (id: string) => void;
@@ -356,7 +359,7 @@ export function StatusBarView({
             data-sev={right.free.sev}
             aria-haspopup="dialog"
             aria-label={s.label(right.free.text, s.show.storage)}
-            onClick={() => h.onOpen('storage')}
+            onClick={h.onStorage}
             data-testid="status-free"
           >
             <span className={css.freeText}>{right.free.text}</span>
@@ -459,6 +462,7 @@ export function StatusBar({
   // null while closed; otherwise the section the click asked for (none: the top).
   const [modal, setModal] = useState<{ section?: ModalSection } | null>(null);
   const [versionOpen, setVersionOpen] = useState(false);
+  const [storageOpen, setStorageOpen] = useState(false);
   const [updateDialog, setUpdateDialog] = useState<UpdateDialog | null>(null);
   const [skipped, setSkipped] = useState(skippedUpdate);
   const appVersion = useAppVersion();
@@ -518,6 +522,7 @@ export function StatusBar({
         onUpdate={busy ? undefined : () => setVersionOpen(true)}
         onOpen={(section) => setModal({ section })}
         onVersions={() => setVersionOpen(true)}
+        onStorage={() => setStorageOpen(true)}
         onWaiting={onWaiting}
         onSession={onSession}
       >
@@ -533,6 +538,14 @@ export function StatusBar({
           now={at}
           restarting={restarting}
           setup={restarting ? undefined : setupActions}
+        />
+        <StoragePanel
+          open={storageOpen}
+          onClose={() => setStorageOpen(false)}
+          status={status}
+          du={du}
+          now={at}
+          restarting={restarting}
         />
         <VersionModal
           {...versionDetails}
