@@ -1076,6 +1076,21 @@ impl Du {
         self.kick(pass);
     }
 
+    /// Start the scan again when a drain stopped it and left keys queued.
+    /// The reconcile loop calls this every tick; it does nothing while a
+    /// scan runs, while a drain is requested, or when nothing is queued.
+    pub fn resume_if_queued(self: &Arc<Self>) {
+        {
+            let st = self.scan_state();
+            if st.running || (st.queue.is_empty() && st.full_started.is_none()) {
+                return;
+            }
+        }
+        if let Some(pass) = self.drain.background("du_scan") {
+            self.kick(pass);
+        }
+    }
+
     /// Start the pass thread unless one runs.
     fn kick(self: &Arc<Self>, pass: crate::drain::Background) {
         {
@@ -1127,12 +1142,23 @@ impl Du {
                 self.save();
                 return;
             }
+            // A drain asked the pass to stop: the rest stays queued (and a
+            // full pass stays open, so `last_full` is not set) until
+            // `resume_if_queued` starts it again.
+            if self.drain.drain_requested() {
+                st.running = false;
+                drop(st);
+                self.save();
+                return;
+            }
         }
     }
 
     fn work(&self) {
         loop {
-            if self.stop.load(Ordering::SeqCst) {
+            // A pending drain stops the pass between units; the keys left in
+            // the queue are picked up again by `resume_if_queued`.
+            if self.stop.load(Ordering::SeqCst) || self.drain.drain_requested() {
                 return;
             }
             // Dequeue and register as active in one `scan` critical
@@ -1152,12 +1178,18 @@ impl Du {
                 st.active.insert(key.clone(), token.clone());
                 (key, token)
             };
-            self.scan_unit_with(&key, &token);
+            let finished = self.scan_unit_inner(&key, &token, true, &|p, stop| usage_with(p, stop));
             let save = {
                 let mut st = self.scan_state();
                 st.active.remove(&key);
-                st.queued.remove(&key);
-                st.done += 1;
+                if finished {
+                    st.queued.remove(&key);
+                    st.done += 1;
+                } else {
+                    // Given up for a drain: nothing was written. The unit
+                    // goes back to the front, still marked queued.
+                    st.queue.push_front(key.clone());
+                }
                 self.scan_done.notify_all();
                 let due = st.last_save.is_none_or(|t| t.elapsed() >= SAVE_EVERY);
                 if due {
@@ -1185,20 +1217,43 @@ impl Du {
     /// [`Du::scan_unit_with`] with the sizing function given (tests reach
     /// the walk's `NoSuchPath` branch without racing a rename).
     fn scan_unit_using(&self, key: &str, cancel: &AtomicBool, size: &SizeFn) {
+        self.scan_unit_inner(key, cancel, false, size);
+    }
+
+    /// [`Du::scan_unit_using`]. With `yield_to_drain` the walk also stops
+    /// when a drain is requested; that scan writes and records nothing and
+    /// this returns false, so the caller can queue the unit again.
+    fn scan_unit_inner(
+        &self,
+        key: &str,
+        cancel: &AtomicBool,
+        yield_to_drain: bool,
+        size: &SizeFn,
+    ) -> bool {
         let path = self.root.join(key);
-        let stopped = || self.stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst);
+        let yielded = AtomicBool::new(false);
+        let stopped = || {
+            if self.stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                return true;
+            }
+            if yield_to_drain && self.drain.drain_requested() {
+                yielded.store(true, Ordering::SeqCst);
+                return true;
+            }
+            false
+        };
         let (ino, mtime) = match stat(&path) {
             Ok(s) => s,
             // Only a confirmed disappearance forgets the unit (status-bar
             // §11.4); any other error leaves it failed, figures kept.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.forget_unless_cancelled(key, cancel);
-                return;
+                return true;
             }
             Err(e) => {
                 let e = strata_apfs::classify_io_error(&e, strata_apfs::IoSide::Read, &path);
                 self.fail_unless_stopped(key, e.message, &stopped);
-                return;
+                return !yielded.load(Ordering::SeqCst);
             }
         };
         let started = now_ms();
@@ -1216,24 +1271,25 @@ impl Du {
                 // critical section, serialised with a hold's registration.
                 let mut st = self.scan_state();
                 if cancel.load(Ordering::SeqCst) {
-                    return;
+                    return true;
                 }
                 st.unresolved.remove(key);
                 lock(&self.cache).units.insert(key.to_owned(), e);
             }
             Err(e) if e.code == strata_types::Code::NoSuchPath => {
                 if !self.forget_unless_cancelled(key, cancel) {
-                    return;
+                    return true;
                 }
             }
             Err(e) => {
                 self.fail_unless_stopped(key, e.message, &stopped);
-                return;
+                return !yielded.load(Ordering::SeqCst);
             }
         }
         if let Some(sid) = session_of(key) {
             self.maybe_record(sid);
         }
+        true
     }
 
     /// Record a failed measurement of `key`: one more `failed` entry and its
@@ -2013,6 +2069,90 @@ mod tests {
         assert!(lock(&du.cache).last_full.is_some());
         let r = du.report(false);
         assert!(r["scan"]["last_full"]["ended"].is_string());
+    }
+
+    fn lease_on(drain: &crate::drain::Drain) -> serde_json::Value {
+        let on: crate::rpc::DrainParams = serde_json::from_value(json!({ "on": true })).unwrap();
+        drain.command(&on, Vec::new, |_| true).unwrap().0["lease_id"].clone()
+    }
+
+    fn lease_off(drain: &crate::drain::Drain, id: &serde_json::Value) {
+        let off: crate::rpc::DrainParams =
+            serde_json::from_value(json!({ "on": false, "lease_id": id })).unwrap();
+        drain.command(&off, Vec::new, |_| true).unwrap();
+    }
+
+    /// A lease stops the pass between units, leaves the keys queued and the
+    /// full pass open; after the lease ends `resume_if_queued` finishes it.
+    #[test]
+    fn a_drain_stops_the_scan_between_units_and_resume_finishes_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let keys = ["sessions/s-aaaaaaaa", "sessions/.repos/s-aaaaaaaa", "bases/app/t1"];
+        {
+            let mut st = du.scan_state();
+            for k in keys {
+                st.queued.insert(k.to_owned());
+                st.queue.push_back(k.to_owned());
+            }
+            st.full_started = Some(now_ms());
+            st.running = true;
+        }
+        let id = lease_on(&drain);
+        du.pass();
+        {
+            let st = du.scan_state();
+            assert!(!st.running);
+            assert_eq!(st.queue.len(), 3, "nothing was scanned");
+            assert_eq!(st.queued.len(), 3);
+            assert!(st.full_started.is_some(), "the full pass stays open");
+        }
+        assert!(lock(&du.cache).last_full.is_none());
+        assert!(lock(&du.cache).units.is_empty());
+        // No lease, no resume until something is queued; a lease blocks it.
+        du.resume_if_queued();
+        assert!(!du.scan_state().running, "a lease keeps the scan down");
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(du.scan_state().queue.is_empty());
+        assert!(lock(&du.cache).last_full.is_some());
+        assert!(keys.iter().all(|k| lock(&du.cache).units.contains_key(*k)));
+    }
+
+    /// A lease also stops the walk of one big unit: nothing is written or
+    /// recorded as failed, and the caller is told to queue the unit again.
+    #[test]
+    fn a_drain_stops_a_walk_in_progress_and_records_nothing() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let slow = |_: &Path, stop: &dyn Fn() -> bool| -> crate::Result<Usage> {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !stop() {
+                assert!(Instant::now() < end, "the walk was never asked to stop");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(strata_types::StrataError::new(
+                strata_types::Code::Busy,
+                "cancelled",
+            ))
+        };
+        let key = "sessions/s-aaaaaaaa";
+        let cancel = AtomicBool::new(false);
+        let finished = std::thread::scope(|s| {
+            let walk = s.spawn(|| du.scan_unit_inner(key, &cancel, true, &slow));
+            std::thread::sleep(Duration::from_millis(60));
+            lease_on(&drain);
+            walk.join().unwrap()
+        });
+        assert!(!finished, "a yielded unit is not finished");
+        assert!(lock(&du.cache).units.is_empty());
+        let st = du.scan_state();
+        assert!(st.failed.is_empty() && st.unresolved.is_empty());
     }
 
     #[test]

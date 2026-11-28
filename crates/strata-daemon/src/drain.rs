@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -103,6 +104,9 @@ struct State {
     // between lock acquisitions or while a child process runs. Each pass
     // is named so a blocked drain can say what it waits on.
     background: BTreeMap<u64, Pass>,
+    // One flag per live background pass that asked for one
+    // (`Background::yield_flag`), true while a drain is requested.
+    yield_flags: Vec<Weak<AtomicBool>>,
     closing: bool,
     terminal_upgrade: Option<StrataError>,
     shutdown: Option<ShutdownMode>,
@@ -191,6 +195,26 @@ impl State {
         if self.lease.as_ref().is_some_and(Lease::expired) {
             self.lease = None;
         }
+        self.sync_yield();
+    }
+
+    /// A lease (unsealed or sealed) exists, or handover parking holds.
+    fn drain_requested(&self) -> bool {
+        self.lease.is_some() || self.parking.as_ref().is_some_and(|p| p.holding())
+    }
+
+    /// Brings every live yield flag in line with [`State::drain_requested`]
+    /// and forgets the flags of finished passes. Called wherever a lease or
+    /// the parking state changes.
+    fn sync_yield(&mut self) {
+        let requested = self.drain_requested();
+        self.yield_flags.retain(|flag| match flag.upgrade() {
+            Some(flag) => {
+                flag.store(requested, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        });
     }
 }
 
@@ -357,6 +381,15 @@ impl Drain {
         }
     }
 
+    /// True while a drain lease (unsealed or sealed) exists or handover
+    /// parking holds: background work should stop at its next safe boundary
+    /// and leave what remains queued.
+    pub(crate) fn drain_requested(&self) -> bool {
+        let mut state = self.state();
+        state.expire();
+        state.drain_requested()
+    }
+
     /// What `daemon_status.seal_check` reports.
     pub(crate) fn seal_check(
         &self,
@@ -408,6 +441,7 @@ impl Drain {
                 }
                 if !on {
                     state.lease = None;
+                    state.sync_yield();
                     return Ok((json!({}), false));
                 }
                 let lease = state.lease.get_or_insert_with(|| Lease {
@@ -419,7 +453,10 @@ impl Drain {
                 lease.renew(Duration::from_secs(u64::from(
                     ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
                 )));
-                Ok((json!({ "lease_id": lease.id }), false))
+                let reply = json!({ "lease_id": lease.id });
+                // Every running pass is asked to stop at its next safe boundary.
+                state.sync_yield();
+                Ok((reply, false))
             }
             DrainParams::Seal { lease_id, then, .. } => {
                 let lease = state
@@ -539,6 +576,28 @@ impl Drop for Write {
 }
 
 pub(crate) struct Background(Drain, u64);
+
+impl Background {
+    /// A pass polls this between units of work. It never kills a child or
+    /// stops mid-write: it ends at a boundary and leaves the rest queued.
+    // Used by the loops that yield next (old-tree, catch-up, reconcile, main-sync).
+    #[allow(dead_code)]
+    pub(crate) fn should_yield(&self) -> bool {
+        self.0.drain_requested()
+    }
+
+    /// A flag for `locks::with_yield` / `strata_apfs::with_walk_stop`, so
+    /// the cooperative lock yield also fires when a drain is requested. It
+    /// is true while a drain is requested and false again after it ends.
+    #[allow(dead_code)]
+    pub(crate) fn yield_flag(&self) -> Arc<AtomicBool> {
+        let mut state = self.0.state();
+        state.expire();
+        let flag = Arc::new(AtomicBool::new(state.drain_requested()));
+        state.yield_flags.push(Arc::downgrade(&flag));
+        flag
+    }
+}
 
 impl Drop for Background {
     fn drop(&mut self) {

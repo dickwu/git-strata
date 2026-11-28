@@ -767,6 +767,8 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
                 .unwrap_or_else(|_| json!({ "at": json_of(&SystemTime::now()), "panicked": true }));
             d.reconciled(last);
         }
+        // A drain may have stopped the size scan with keys left queued.
+        d.du.resume_if_queued();
     }
 }
 

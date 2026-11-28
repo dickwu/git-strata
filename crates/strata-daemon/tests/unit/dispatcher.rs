@@ -3,6 +3,7 @@
 
 use super::*;
 use std::io::{BufRead, Cursor, Write as _};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, Scope};
 
@@ -746,4 +747,70 @@ fn seal_refusal_detail_carries_the_seal_check_blockers() {
     let seal: DrainParams =
         serde_json::from_value(json!({ "seal": true, "lease_id": id, "then": "hold" })).unwrap();
     assert!(drain.command(&seal, Vec::new, |_| true).is_ok());
+}
+
+fn lease_params(json: Value) -> DrainParams {
+    serde_json::from_value(json).unwrap()
+}
+
+#[test]
+fn lease_sets_yield_flags_and_release_clears_them() {
+    let drain = Drain::default();
+    let none = |_: &strata_types::RepoName| true;
+    let pass = drain.background("du_scan").unwrap();
+    let flag = pass.yield_flag();
+    assert!(!drain.drain_requested() && !pass.should_yield());
+    assert!(!flag.load(Ordering::SeqCst));
+    let id = drain
+        .command(&lease_params(json!({ "on": true })), Vec::new, none)
+        .unwrap()
+        .0["lease_id"]
+        .clone();
+    assert!(drain.drain_requested() && pass.should_yield());
+    assert!(flag.load(Ordering::SeqCst), "a lease asks a running pass to yield");
+    // A pass that registers its flag while a lease exists starts asked.
+    assert!(pass.yield_flag().load(Ordering::SeqCst));
+    drain
+        .command(
+            &lease_params(json!({ "on": false, "lease_id": id })),
+            Vec::new,
+            none,
+        )
+        .unwrap();
+    assert!(!drain.drain_requested() && !pass.should_yield());
+    assert!(!flag.load(Ordering::SeqCst), "the flag follows the lease back down");
+}
+
+#[test]
+fn expired_lease_clears_yield_flags_and_dead_flags_are_forgotten() {
+    let drain = Drain::default();
+    let pass = drain.background("du_scan").unwrap();
+    let flag = pass.yield_flag();
+    drain
+        .command(
+            &lease_params(json!({ "on": true, "ttl_s": 1 })),
+            Vec::new,
+            |_| true,
+        )
+        .unwrap();
+    assert!(flag.load(Ordering::SeqCst));
+    thread::sleep(Duration::from_millis(1100));
+    assert!(!drain.drain_requested());
+    assert!(!flag.load(Ordering::SeqCst));
+    drop(flag);
+    assert!(!drain.drain_requested());
+    assert!(drain.state().yield_flags.is_empty());
+}
+
+#[test]
+fn handover_parking_asks_passes_to_yield() {
+    let drain = Drain::default();
+    let pass = drain.background("catch_up").unwrap();
+    let flag = pass.yield_flag();
+    assert!(drain.begin_parking(ID, TARGET));
+    assert!(drain.drain_requested() && pass.should_yield());
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(drain.abort_parking(ID));
+    assert!(!drain.drain_requested());
+    assert!(!flag.load(Ordering::SeqCst));
 }

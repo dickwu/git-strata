@@ -101,6 +101,7 @@ impl Drop for ReplayTurn<'_> {
         if parking.active == 0 && parking.entries.is_empty() {
             state.parking = None;
         }
+        state.sync_yield();
         self.0.inner.replay.notify_all();
     }
 }
@@ -256,6 +257,8 @@ impl Drain {
             disposition: Disposition::Park,
             active: 0,
         });
+        // Handover parking asks running background work to yield too.
+        state.sync_yield();
         true
     }
 
@@ -266,6 +269,7 @@ impl Drain {
                 state.parking = None;
             }
         }
+        state.sync_yield();
         self.inner.replay.notify_all();
     }
 
