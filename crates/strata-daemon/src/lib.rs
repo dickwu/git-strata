@@ -20,6 +20,7 @@ mod drain;
 pub mod du;
 pub mod fetch_after;
 pub mod handlers;
+pub mod launchd_socket;
 pub mod locks;
 pub mod plist;
 pub mod reload;
@@ -169,6 +170,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.handover",
     "daemon.seal_check",
     "du.checkouts",
+    "daemon.socket_activation",
 ];
 
 /// The launchd label of the agent.

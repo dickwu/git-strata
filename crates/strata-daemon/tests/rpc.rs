@@ -684,6 +684,11 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"du.checkouts"),
         "{features:?}"
     );
+    assert_eq!(
+        features.get(handover + 3),
+        Some(&"daemon.socket_activation"),
+        "{features:?}"
+    );
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

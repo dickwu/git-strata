@@ -643,7 +643,7 @@ impl Core {
         let r = Arc::try_unwrap(store)
             .map_err(|_| StrataError::new(Code::Busy, "store is still borrowed"))
             .and_then(Store::close);
-        let _ = fs::remove_file(&opts.socket);
+        crate::launchd_socket::unlink(&opts.socket);
         if let Some(mode) = mode {
             let error = r.as_ref().err();
             if let Some(e) = error {
@@ -1229,6 +1229,11 @@ fn shed(stream: UnixStream) {
 /// Step 12: bind the socket (directory 0700, socket 0600). The caller
 /// holds the instance lock, so a socket file left by a crash is stale.
 pub fn bind(socket: &Path) -> Result<UnixListener> {
+    // A socket launchd listens on (plist `Sockets`) is used as it is: it is
+    // neither removed nor re-created, and its mode is the plist's.
+    if let Some(listener) = crate::launchd_socket::activated(socket) {
+        return Ok(listener);
+    }
     if let Some(dir) = socket.parent() {
         make_private_dir(dir)?;
     }
