@@ -5,9 +5,13 @@ silicon) runner and installed with Homebrew from the existing tap
 [dickwu/homebrew-tap](https://github.com/dickwu/homebrew-tap):
 
 ```sh
-brew install dickwu/tap/git-strata                 # CLI + daemon (prebuilt tarball)
-brew install --cask dickwu/tap/git-strata-desktop  # GIT STRATA.app (DMG)
+brew install --cask dickwu/tap/git-strata-desktop  # GIT STRATA.app (DMG) with git-strata and git-stratad linked onto PATH
 ```
+
+The release is app-only. `GIT STRATA.app` carries `git-strata` and `git-stratad`,
+and the cask's `binary` stanzas link them into `$(brew --prefix)/bin`. There is no
+standalone CLI tarball and CI no longer touches `Formula/git-strata.rb`: see
+[Frozen formula](#frozen-formula).
 
 Only arm64 (Apple silicon), macOS 13+.
 
@@ -15,15 +19,15 @@ Only arm64 (Apple silicon), macOS 13+.
 
 | File | Contents | Used by |
 |------|----------|---------|
-| `git-strata-<v>-aarch64-apple-darwin.tar.gz` | `bin/git-strata`, `bin/git-stratad`, `share/git-strata/config.toml`, licenses, README | `Formula/git-strata.rb` |
 | `Git-Strata_<v>_arm64.dmg` | `GIT STRATA.app` (with its own copies of both binaries) | `Casks/git-strata-desktop.rb` |
 | `Git-Strata_<v>_arm64.app.tar.gz` | Signed app bundle with both binaries and `Contents/Resources/config.toml` | In-app updater |
 | `Git-Strata_<v>_arm64.app.tar.gz.sig` | Tauri signature over the updater archive, bound to the release version | In-app updater |
 | `latest.json` | Arm64 update feed with the release URL, signature, notes and advisory store schema | In-app updater |
-| `*.sha256`, `SHA256SUMS.txt` | Individual Homebrew checksums and an aggregate covering all release payloads | Checking downloads |
+| `*.sha256`, `SHA256SUMS.txt` | The DMG checksum and an aggregate covering the DMG and the updater files | Checking downloads |
 
 Binaries are signed with the identifiers `io.github.dickwu.git-strata.cli` and
-`io.github.dickwu.git-strata.daemon` in both the tarball and the app.
+`io.github.dickwu.git-strata.daemon` inside the app. `scripts/release/check-release-artifacts.sh`
+fails the build if a standalone CLI artifact appears in `dist/`.
 The assembly script reads the compiled release metadata from
 `cargo run --locked -p strata-types --example print-release-meta` and writes
 `GitStrataStoreSchema` and `GitStrataDowngradeFloor` into the app's signed
@@ -52,9 +56,10 @@ list back after signing (including when a later step fails).
 
 What this means:
 
-- **Formula (CLI + daemon).** Homebrew downloads with curl and does not set the
-  quarantine attribute, so Gatekeeper does not check the formula binaries in
-  any mode. Notarization matters for the app only.
+- **Formula (history, 0.3.3 and earlier).** Homebrew downloaded the CLI tarball
+  with curl and did not set the quarantine attribute, so Gatekeeper did not check
+  those binaries. The CLI now ships only inside the app, so notarization of the
+  DMG covers it.
 - **Cask (app).** Homebrew quarantines cask downloads. Without a notarized
   Developer ID build, macOS refuses the first open; allow it once in System
   Settings > Privacy & Security > Open Anyway, or, if it is not listed, run
@@ -146,28 +151,31 @@ with the test bundle outside `/Applications`.
    ```
 
    The workflow builds, signs (and notarizes when configured), publishes a
-   GitHub Release (not a draft) with the CLI tarball, DMG, updater archive,
-   signature, manifest and checksums, and then updates the Homebrew tap.
+   GitHub Release (not a draft) with the DMG, updater archive, signature,
+   manifest and checksums (no CLI tarball), and then updates the cask in the
+   Homebrew tap.
    Publishing moves `releases/latest` and makes the in-app update live
    immediately, so finish the [first updater release gates](#first-updater-release-030)
    on a `workflow_dispatch` build before tagging 0.3.0.
 
    A release published with `GITHUB_TOKEN` does not trigger other workflows, so
    the `update-tap` job in `.github/workflows/release.yml` downloads the public
-   tarball and DMG, computes their sha256, renders `Formula/git-strata.rb` and
-   `Casks/git-strata-desktop.rb` from `packaging/homebrew/*.rb.in`
-   (`scripts/release/render-tap.sh`) and PUTs them to dickwu/homebrew-tap with
-   `gh api` (updating with the existing blob sha, or creating the file). It
+   DMG, computes its sha256, renders `Casks/git-strata-desktop.rb` from
+   `packaging/homebrew/git-strata-desktop.rb.in` (`scripts/release/render-tap.sh`,
+   which writes the cask only) and PUTs it to dickwu/homebrew-tap with
+   `gh api` (updating with the existing blob sha, or creating the file). The job
+   refuses to write any other tap path. It
    needs the repository secret **`HOMEBREW_TAP_TOKEN`**: a token with contents
    write access to dickwu/homebrew-tap. Tags with a pre-release suffix (for example `v0.3.0-rc.1`)
    do not update the tap. `.github/workflows/homebrew.yml`
    remains to rerun the same update: Actions > Update Homebrew tap > Run
    workflow with `tag` = `v0.1.0`, or `gh workflow run homebrew.yml -f tag=v0.1.0`.
+   It updates the cask only, and only for tags released app-only.
 
 4. Check that the published release contains `latest.json`, its matching archive
    and signature, and the checksums for all three. Confirm the manifest version
-   and URLs point to this tag, and that the `update-tap` job on the Release
-   workflow run committed the formula and cask. The updater feed takes its notes
+   and URLs point to this tag, that the release has no CLI tarball, and that the
+   `update-tap` job on the Release workflow run committed the cask only. The updater feed takes its notes
    from the opening paragraph of `docs/release-notes/v<version>.md`. Official
    tag builds warn if that paragraph is missing. To put the notes file above the
    generated notes:
@@ -177,6 +185,28 @@ with the test bundle outside `/Applications`.
    Do not update the tap by hand. If `update-tap` fails after the GitHub
    Release is public, rerun it with the dispatch command above.
 
-5. Check: `brew update && brew info dickwu/tap/git-strata`.
+5. Check: `brew update && brew info --cask dickwu/tap/git-strata-desktop` shows
+   the new version and the two `binary` links. `brew info dickwu/tap/git-strata`
+   must still show the frozen 0.3.3 and the deprecation notice until the formula
+   is disabled.
 
-The release must be public: Homebrew downloads the artifacts anonymously.
+The release must be public: Homebrew downloads the DMG anonymously.
+
+## Frozen formula
+
+The last release with a standalone CLI tarball is 0.3.3. Its `Formula/git-strata.rb`
+in dickwu/homebrew-tap stays at that url and sha256 for good, with `deprecate!` and
+`replacement_cask: "dickwu/tap/git-strata-desktop"`. The reviewed file is
+`packaging/homebrew/git-strata.rb.frozen` (placeholders for the 0.3.3 sha256 and the
+deprecation date). Do not update the formula by hand on later releases either, and
+do not add a `tap_migrations.json`: a migration would unlink the formula under a
+running LaunchAgent. Rules:
+
+1. Commit the frozen formula and the updated tap README in the tap on the day of the
+   first app-only release, before or with that release's cask commit.
+2. About six months after the deprecation date, change `deprecate!` to `disable!` (same
+   arguments) in a commit of its own. Remove the file only later, after checking that
+   no workflow writes the path.
+3. CI never writes `Formula/git-strata.rb`: `render-tap.sh` renders the cask only, and
+   the tap job refuses any other path. A rerun of `homebrew.yml` on an older tag fails,
+   by design, instead of overwriting the frozen formula.

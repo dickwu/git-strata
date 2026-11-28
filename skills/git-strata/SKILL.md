@@ -53,6 +53,9 @@ When this skill and the binary disagree, the binary wins:
   run `git-strata config reload`, check the name is in `data.repos`, and read
   `pending_relax` before using a new repo. Rejected restart-only changes and old
   daemons need an owner restart; installing/upgrading remains the human's job.
+  The human installs and upgrades through the desktop cask or the app; both put
+  `git-strata` on PATH. Never run `brew install` or `brew uninstall`, and never
+  change the command symlinks yourself.
 - The session records which agent created it. Claude Code, Codex and Cursor
   are detected; any other agent runs `export STRATA_AGENT=<name>` (1-64 of
   `[A-Za-z0-9._-]`, starting with a letter or digit) or passes `--agent NAME`

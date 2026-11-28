@@ -59,6 +59,14 @@ described in the [wire compatibility notes](docs/upgrade-wire.md).
 
 ### Homebrew
 
+GIT STRATA ships as one app, `GIT STRATA.app`, and it carries `git-strata` and
+`git-stratad`. Install it with `brew install --cask dickwu/tap/git-strata-desktop`.
+The cask links both commands onto your PATH (`$(brew --prefix)/bin`), and the
+in-app updater keeps the links valid because it swaps the bundle at the same
+path. There is no standalone CLI download. The `dickwu/tap/git-strata` formula is
+deprecated and frozen at 0.3.3; do not install it. If you have it, see
+[Replace the Homebrew formula](#replace-the-homebrew-formula).
+
 #### Updating the app
 
 These desktop instructions apply to GIT STRATA 0.3.0 and later in
@@ -92,10 +100,9 @@ versions before restarting the formula's daemon. Follow the
 [0.3.0 transition steps](docs/release-notes/v0.3.0.md#move-an-existing-desktop-installation).
 
 In the **Daemon** panel, choose **Move the daemon into the app**. Once the app
-confirms the bundled daemon is running, remove the unused formula with
-`brew uninstall dickwu/tap/git-strata`. Leave the daemon running and keep
-`~/Library/LaunchAgents/com.gwd.git-stratad.plist`. Immediately choose
-**Install command-line tool** so hooks and agents can find `git-strata` again.
+confirms the bundled daemon is running, [replace the Homebrew
+formula](#replace-the-homebrew-formula) so hooks and agents keep finding
+`git-strata` on PATH, and so the command line stays at the app's version.
 
 #### Set up daemon
 
@@ -129,13 +136,38 @@ interruption so it can reconcile its update or move records.
 
 #### Command-line tool
 
-Choose **Install command-line tool** in the app to put `git-strata` and
-`git-stratad` on PATH. It links both names to the bundle in `/opt/homebrew/bin`.
-On a Mac without `/opt/homebrew`, it uses `/usr/local/bin` and asks for
-administrator permission. The app uses vacant paths or dangling symlinks and
-leaves existing formula links alone. A subsequent formula install can fail to
-link while the app's links are present. In-app updates keep the bundle at the
-same path, so the links follow the new version.
+`brew install --cask dickwu/tap/git-strata-desktop` links `git-strata` and
+`git-stratad` onto PATH on its own, and `brew uninstall --cask` removes those
+links. For a DMG or drag-and-drop install, or to repair the links, choose
+**Install command-line tool** in the app. It links both names to the bundle in
+`/opt/homebrew/bin`, and after **Set up daemon** or a move it does this on its
+own when that directory is writable and both names are free. On a Mac without
+`/opt/homebrew`, it uses `/usr/local/bin` and asks for administrator
+permission only when you choose the button. The app uses vacant paths or
+dangling symlinks and never overwrites other entries. In-app updates keep the
+bundle at the same path, so the links follow the new version.
+
+#### Replace the Homebrew formula
+
+The formula `dickwu/tap/git-strata` is frozen at 0.3.3. If it stays installed, the
+`git-strata` on your PATH stays at 0.3.3 while the app and daemon move on, which
+breaks the rule that the CLI and the daemon upgrade together. Replace it once
+the **Daemon** panel shows that the LaunchAgent runs the bundled daemon (if it
+still runs the formula's, [move it](#move-the-daemon-into-the-app) first). Keep
+agents idle, then either choose **Replace Homebrew command links** in the
+**Daemon** panel, or run:
+
+```sh
+brew uninstall dickwu/tap/git-strata   # keep the LaunchAgent plist; do not stop the daemon
+brew reinstall --cask dickwu/tap/git-strata-desktop   # or: Install command-line tool in the app
+git-strata --version                   # matches the app
+npx skills update git-strata -g
+```
+
+The order matters: `brew uninstall` deletes `git-strata` and `git-stratad` from
+`bin` by receipt even when they point at the app, so link after it, never
+before. The app's button does exactly this and refuses unless the daemon is
+already the bundled one.
 
 #### Uninstall the desktop app
 
@@ -148,9 +180,9 @@ finish. Resolve any other stop error before continuing. Check the job with
 after a timeout, retry the stop and check again. Continue only if `print`
 explicitly reports that the service could not be found in this domain (exit 113).
 
-Remove `~/Library/LaunchAgents/com.gwd.git-stratad.plist` and the `git-strata`
+Remove `~/Library/LaunchAgents/com.gwd.git-stratad.plist` and any `git-strata`
 and `git-stratad` symlinks in `/opt/homebrew/bin` or `/usr/local/bin` that point
-into this app. Then run `brew uninstall --cask dickwu/tap/git-strata-desktop`
+into this app and that the cask did not make (the cask removes its own). Then run `brew uninstall --cask dickwu/tap/git-strata-desktop`
 or move the app to the Trash. Keep the config, store and sessions.
 
 With the 0.3.0 desktop cask, `brew uninstall --zap` keeps the app's Application
@@ -158,16 +190,51 @@ Support folder and its [recovery records](#macos-troubleshooting-for-030-and-lat
 
 #### CLI-only or headless installation
 
-Install the formula with `brew install dickwu/tap/git-strata`. Run
-`brew info dickwu/tap/git-strata` and follow its caveats to set up, upgrade
-or uninstall the daemon. The setup commands create only missing files, so
-you can keep your existing LaunchAgent plist and configuration on reinstall.
+There is no CLI-only package. Install the app with
+`brew install --cask dickwu/tap/git-strata-desktop` (the cask links
+`git-strata` and `git-stratad`), then set up the daemon without opening the
+window. The commands create only missing files, so you can keep an existing
+LaunchAgent plist and configuration.
+
+```sh
+APP="/Applications/GIT STRATA.app/Contents/MacOS"
+agent_dir="$HOME/Library/LaunchAgents"
+config_dir="$HOME/Library/Application Support/git-strata"
+mkdir -p "$agent_dir" "$config_dir"
+[ -e "$config_dir/config.toml" ] || cp -n "/Applications/GIT STRATA.app/Contents/Resources/config.toml" "$config_dir/config.toml"
+# edit config.toml: set [paths] root and add repos, all on one APFS volume
+plist="$agent_dir/com.gwd.git-stratad.plist"
+if [ ! -e "$plist" ] && [ ! -L "$plist" ]; then
+  t=$(mktemp "$agent_dir/.git-stratad.XXXXXX") &&
+    "$APP/git-stratad" --print-plist "$APP/git-stratad" > "$t" &&
+    mv -n "$t" "$plist"
+fi
+git-strata daemon start
+```
+
+To move an existing formula-backed headless install, wait until daemon work is
+idle, rewrite the plist from the app's binary and restart the agent, then
+[replace the formula](#replace-the-homebrew-formula):
+
+```sh
+APP="/Applications/GIT STRATA.app/Contents/MacOS"
+t=$(mktemp ~/Library/LaunchAgents/.git-stratad.XXXXXX) &&
+  "$APP/git-stratad" --print-plist "$APP/git-stratad" > "$t" &&
+  mv "$t" ~/Library/LaunchAgents/com.gwd.git-stratad.plist
+launchctl kickstart -k "gui/$(id -u)/com.gwd.git-stratad"
+"$APP/git-strata" daemon status   # the program must be the bundle path
+```
+
+Use the single agent `com.gwd.git-stratad`, not `brew services`: a second
+(`homebrew.mxcl.*`) agent would run a second daemon on the same socket and
+lock. Run `npx skills update git-strata -g` after each upgrade.
 
 #### Formula-backed desktop releases through 0.2.x
 
-The legacy setup below is for a fresh 0.2.x installation with no existing
-LaunchAgent plist or config. For current installations and reinstalls, use
-the [formula caveats](#cli-only-or-headless-installation).
+The legacy setup below is history for a fresh 0.2.x installation with no
+existing LaunchAgent plist or config. The formula is deprecated and frozen at
+0.3.3. For current installations and reinstalls, use
+[the headless steps](#cli-only-or-headless-installation).
 
 ```sh
 brew install dickwu/tap/git-strata         # CLI + daemon (prebuilt, Apple silicon)
@@ -208,8 +275,8 @@ renders the LaunchAgent for this `HOME`, using the running binary when BIN is
 omitted. `git-stratad --check-config PATH` validates the config, its canonical
 paths and volume compatibility without opening a store or socket.
 
-A sample config is [examples/config.toml](examples/config.toml) (the formula
-installs it as `$(brew --prefix)/share/git-strata/config.toml`);
+A sample config is [examples/config.toml](examples/config.toml) (the app carries
+it as `Contents/Resources/config.toml`);
 the reference is [docs/config.md](docs/config.md).
 
 ### The daemon
@@ -392,8 +459,9 @@ If the app is not listed there, remove the quarantine attribute:
 sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"
 ```
 
-The formula's `git-strata` and `git-stratad` need no such step: Homebrew does
-not quarantine formula downloads (only cask downloads).
+The 0.3.3 formula's `git-strata` and `git-stratad` needed no such step: Homebrew
+did not quarantine formula downloads (only cask downloads). The app's copies fall
+under the app's own first-open check above.
 
 If the app still will not start and this Mac has stayed on 0.2.x or earlier,
 reset the legacy app's state (bundle id `io.github.dickwu.git-strata`) and
@@ -979,7 +1047,7 @@ config are kept. Format:
 (`sync_deps` is always written; `regenerable` only when non-empty).
 
 **Main-sync upgrade and rollback.** Stop the daemon, install matching CLI and
-daemon binaries (Homebrew formula and desktop cask), configure
+daemon binaries (the desktop cask or the in-app updater), configure
 `[repo.<name>.sync]`, then start. Set `deps = "confirm"` before that start to
 keep human approval; also set `follow_main = false` to keep source following
 off. An existing pin without `sync_deps` adopts the default `apply`, so existing
