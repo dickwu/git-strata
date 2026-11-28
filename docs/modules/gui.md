@@ -1333,7 +1333,11 @@ and the setting is on; otherwise it runs the cold path unchanged. The setting is
 **off by default** (`GIT_STRATA_HOT_SWAP=1` turns it on in a developer's
 environment) until the swap has been verified under real launchd.
 
-The cold update path adds the launchd `Sockets` entry to an existing plist
+The app asks the bundled daemon for a plist **without** `Sockets` unless
+`exec::socket_activation_enabled()` (off by default; `GIT_STRATA_SOCKET_ACTIVATION=1`
+adds `--sockets`), so with the default no plist is migrated and
+`allows_hot_swap` is always true. When it is on, the cold update path adds the
+launchd `Sockets` entry to an existing plist
 (`plist_migrate.rs`): right before `bootstrap`, with the job unloaded, a plist
 that is exactly the bundled template minus `Sockets` is replaced by the
 template (atomic write, 0644). A plist that differs in any other way is left
