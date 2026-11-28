@@ -313,7 +313,7 @@ impl LinkPaths {
             let path = bin.join(name);
             match self.inspect(&path, &source)? {
                 Entry::App => {}
-                Entry::Formula(_) => return Err(occupied(&path, "Homebrew formula")),
+                Entry::Formula(_) => return Err(formula_occupied(&path)),
                 Entry::Other => return Err(occupied(&path, "another installation")),
                 expected => changes.push(LinkChange {
                     source,
@@ -560,6 +560,23 @@ fn occupied(path: &Path, owner: &str) -> GuiError {
     )
 }
 
+/// A formula link is never overwritten: `brew uninstall` deletes the links it
+/// made by receipt, so linking first and uninstalling second would remove the
+/// app's links again. The safe order is uninstall, then link
+/// (`LinkPaths::replace_formula`).
+fn formula_occupied(path: &Path) -> GuiError {
+    GuiError::new(
+        Code::Exists,
+        format!(
+            "{} belongs to the deprecated Homebrew formula git-strata. Both command links are left as they are. \
+             Once the Daemon panel shows that the daemon runs from this app, replace the formula: \
+             the app first runs `brew uninstall dickwu/tap/git-strata` (keeping the LaunchAgent), then links its own commands.",
+            path.display()
+        ),
+        json!({ "reason": "cli_link_formula", "path": path }),
+    )
+}
+
 pub(crate) async fn install(window: &tauri::WebviewWindow) -> Result<(), GuiError> {
     use tauri::Manager;
 
@@ -653,7 +670,7 @@ mod tests {
                     .install(|| panic!("unexpected admin prompt"))
                     .unwrap_err()
                     .reason(),
-                Some("cli_link_occupied")
+                Some("cli_link_formula")
             );
             assert_eq!(fs::read_link(&link).unwrap(), target);
             assert!(!bin.join("git-stratad").exists());
@@ -688,7 +705,7 @@ mod tests {
                         .install(|| panic!("an occupied path does not need an admin prompt"))
                         .unwrap_err()
                         .reason(),
-                    Some("cli_link_occupied")
+                    Some("cli_link_formula")
                 );
                 assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
                 assert!(fs::symlink_metadata(bin.join("git-stratad")).is_err());
