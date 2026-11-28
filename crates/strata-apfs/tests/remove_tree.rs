@@ -536,3 +536,53 @@ fn remove_tree_low_descriptor_limit_child() {
     assert!(max.get() <= base + 101 + 4, "max {} base {}", max.get(), base);
     println!("\n{MARKER}");
 }
+
+/// next-gc: a budgeted remove stops without marking anything stuck, leaves a
+/// valid tree, and repeated calls finish the job; `stop` ends it too.
+#[test]
+fn remove_tree_rooted_limited_halts_and_resumes() {
+    let t = Tmp::new();
+    let root = t.join("root");
+    let tree = root.join("tree");
+    for d in 0..5 {
+        fs::create_dir_all(tree.join(format!("d{d}/sub"))).unwrap();
+        for f in 0..40 {
+            fs::write(tree.join(format!("d{d}/f{f}")), b"x").unwrap();
+            fs::write(tree.join(format!("d{d}/sub/g{f}")), b"y").unwrap();
+        }
+    }
+    let total = count(&tree);
+    let rel = rp("tree");
+    let (mut removed, mut calls) = (0u64, 0u32);
+    loop {
+        let r = remove_tree_rooted_limited(&root, &rel, RemoveLimit { max_removed: Some(50), stop: None }).unwrap();
+        assert_eq!(r.stuck_total, 0, "a halt is not a stuck entry: {r:?}");
+        removed += r.removed;
+        calls += 1;
+        assert!(calls < 100);
+        if r.is_complete() {
+            break;
+        }
+        assert!(r.halted);
+        assert!(!gone(&tree), "an unfinished tree stays");
+        assert_eq!(count(&tree) + removed, total);
+    }
+    assert_eq!(removed, total);
+    assert!(calls > 4, "{calls}");
+    assert!(gone(&tree));
+    // `stop` is consulted and ends the walk
+    fs::create_dir_all(tree.join("a")).unwrap();
+    for f in 0..500 {
+        fs::write(tree.join(format!("a/f{f}")), b"x").unwrap();
+    }
+    let polls = Cell::new(0u32);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 2
+    };
+    let r = remove_tree_rooted_limited(&root, &rel, RemoveLimit { max_removed: None, stop: Some(&stop) }).unwrap();
+    assert!(r.halted && !r.is_complete() && r.stuck_total == 0, "{r:?}");
+    assert!(r.removed > 0 && r.removed < 500, "{r:?}");
+    let r = remove_tree_rooted(&root, &rel).unwrap();
+    assert!(r.is_complete() && gone(&tree));
+}

@@ -95,12 +95,16 @@ pub struct RemoveReport {
     pub stuck: Vec<Stuck>,
     /// The exact number of entries not removed.
     pub stuck_total: u64,
+    /// `remove_tree_rooted_limited` stopped at its budget or on request: the
+    /// rest of the tree is untouched and a later call carries on. Not a stuck
+    /// entry.
+    pub halted: bool,
 }
 
 impl RemoveReport {
     /// The whole tree, including the target, is gone.
     pub fn is_complete(&self) -> bool {
-        self.stuck_total == 0
+        self.stuck_total == 0 && !self.halted
     }
 
     pub(crate) fn record(&mut self, s: Stuck) {
@@ -140,14 +144,45 @@ pub(crate) fn chmod_by_name_helps(st_mode: u32, st_flags: u32) -> bool {
     st_mode & (libc::S_IXUSR as u32) == 0 && blocking_flags(st_flags).is_empty()
 }
 
-struct Ctx {
+struct Ctx<'a> {
     report: RemoveReport,
     tdev: i32,
     step: usize,
     uid: u32,
+    /// Stop after this many entries removed (`u64::MAX`: no limit).
+    limit: u64,
+    /// Asked every `STOP_EVERY` entries visited.
+    stop: Option<&'a dyn Fn() -> bool>,
+    visited: u64,
 }
 
-impl Ctx {
+/// How often `stop` is consulted (entries visited): cheap next to an unlink.
+const STOP_EVERY: u64 = 64;
+
+/// A bound on one `remove_tree_rooted_limited` call.
+#[derive(Clone, Copy, Default)]
+pub struct RemoveLimit<'a> {
+    /// Stop once this many entries are removed in the call (`None`: no limit).
+    pub max_removed: Option<u64>,
+    /// Polled during the walk; `true` stops it at the next entry.
+    pub stop: Option<&'a dyn Fn() -> bool>,
+}
+
+impl Ctx<'_> {
+    /// The walk must end now (budget spent or stop asked); sticky.
+    fn halt(&mut self) -> bool {
+        if self.report.halted {
+            return true;
+        }
+        self.visited += 1;
+        let over = self.report.removed >= self.limit
+            || (self.visited.is_multiple_of(STOP_EVERY) && self.stop.is_some_and(|f| f()));
+        self.report.halted = over;
+        over
+    }
+}
+
+impl Ctx<'_> {
     fn stuck(&mut self, path: &RepoPath, reason: StuckReason, errno: i32, detail: Option<String>) -> bool {
         self.report.record(Stuck { path: path.clone(), reason, errno, detail });
         false
@@ -214,6 +249,14 @@ fn read_names(fd: i32) -> std::result::Result<Vec<(OsString, u8)>, i32> {
 /// and never crossing a device. `Err` only for refusals before anything is
 /// touched; once traversal starts the result is always `Ok(report)`.
 pub fn remove_tree_rooted(root: &Path, path: &RepoPath) -> Result<RemoveReport> {
+    remove_tree_rooted_limited(root, path, RemoveLimit::default())
+}
+
+/// [`remove_tree_rooted`] that ends early at `limit`: the report has
+/// `halted = true`, nothing is marked stuck, and what is left stays a valid
+/// tree (a directory is only removed once everything in it is gone), so
+/// calling again resumes where this one stopped.
+pub fn remove_tree_rooted_limited(root: &Path, path: &RepoPath, limit: RemoveLimit<'_>) -> Result<RemoveReport> {
     // 1. Pin the parent.
     let r = resolve(root, path, IoSide::Write, 0)?;
     // 2. The target exists (any kind).
@@ -240,13 +283,21 @@ pub fn remove_tree_rooted(root: &Path, path: &RepoPath) -> Result<RemoveReport> 
         return Err(errno_error(Code::ReadOnly, e, &r.shown, Some("no_permission")));
     }
     // 5. Traverse.
-    let mut ctx = Ctx { report: RemoveReport::default(), tdev: st.st_dev, step: r.step, uid: unsafe { libc::geteuid() } };
+    let mut ctx = Ctx {
+        report: RemoveReport::default(),
+        tdev: st.st_dev,
+        step: r.step,
+        uid: unsafe { libc::geteuid() },
+        limit: limit.max_removed.unwrap_or(u64::MAX),
+        stop: limit.stop,
+        visited: 0,
+    };
     visit(&mut ctx, r.dir.0, &r.name, path, 0);
     Ok(ctx.report)
 }
 
 /// Returns true when `name` (and everything under it) is gone.
-fn visit(ctx: &mut Ctx, parent: i32, name: &OsStr, rel: &RepoPath, depth: u32) -> bool {
+fn visit(ctx: &mut Ctx<'_>, parent: i32, name: &OsStr, rel: &RepoPath, depth: u32) -> bool {
     // 1.
     let st = match sys::fstatat_nofollow(parent, name) {
         Ok(st) => st,
@@ -311,6 +362,10 @@ fn visit(ctx: &mut Ctx, parent: i32, name: &OsStr, rel: &RepoPath, depth: u32) -
     // 6.
     let mut clean = true;
     for (child, dtype) in names {
+        if ctx.halt() {
+            clean = false;
+            break;
+        }
         let crel = child_path(rel, &child);
         let ok = if dtype == libc::DT_DIR || dtype == libc::DT_UNKNOWN {
             visit(ctx, fd.0, &child, &crel, depth + 1)
@@ -339,7 +394,7 @@ fn visit(ctx: &mut Ctx, parent: i32, name: &OsStr, rel: &RepoPath, depth: u32) -
 }
 
 /// Step 2's EACCES branch: a directory the owner cannot read.
-fn open_unreadable(ctx: &mut Ctx, parent: i32, name: &OsStr, rel: &RepoPath, st: &libc::stat) -> Option<Fd> {
+fn open_unreadable(ctx: &mut Ctx<'_>, parent: i32, name: &OsStr, rel: &RepoPath, st: &libc::stat) -> Option<Fd> {
     if st.st_uid != ctx.uid {
         ctx.stuck(rel, StuckReason::NoPermission, libc::EACCES, None);
         return None;
@@ -424,7 +479,7 @@ fn open_unreadable(ctx: &mut Ctx, parent: i32, name: &OsStr, rel: &RepoPath, st:
 }
 
 /// Step 8: unlink one non-directory, clearing UF flags on an unshared inode.
-fn unlink_leaf(ctx: &mut Ctx, dir: i32, name: &OsStr, rel: &RepoPath) -> bool {
+fn unlink_leaf(ctx: &mut Ctx<'_>, dir: i32, name: &OsStr, rel: &RepoPath) -> bool {
     let e = match unlinkat(dir, name, 0) {
         Ok(()) => {
             ctx.report.removed += 1;
