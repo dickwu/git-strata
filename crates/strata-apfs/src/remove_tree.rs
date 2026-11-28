@@ -366,8 +366,23 @@ fn visit(ctx: &mut Ctx<'_>, parent: i32, name: &OsStr, rel: &RepoPath, depth: u3
             clean = false;
             break;
         }
+        let is_dir = dtype == libc::DT_DIR || dtype == libc::DT_UNKNOWN;
+        // The common case, a plain file that unlinks: no path is built for
+        // it (the NFC pass and `RepoPath` validation cost more than the
+        // unlink); `unlink_leaf` below handles every failure and builds the
+        // path only then.
+        if !is_dir {
+            match unlinkat(fd.0, &child, 0) {
+                Ok(()) => {
+                    ctx.report.removed += 1;
+                    continue;
+                }
+                Err(libc::ENOENT) => continue,
+                Err(_) => {}
+            }
+        }
         let crel = child_path(rel, &child);
-        let ok = if dtype == libc::DT_DIR || dtype == libc::DT_UNKNOWN {
+        let ok = if is_dir {
             visit(ctx, fd.0, &child, &crel, depth + 1)
         } else {
             unlink_leaf(ctx, fd.0, &child, &crel)

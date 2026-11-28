@@ -586,3 +586,56 @@ fn remove_tree_rooted_limited_halts_and_resumes() {
     let r = remove_tree_rooted(&root, &rel).unwrap();
     assert!(r.is_complete() && gone(&tree));
 }
+
+/// next-gc measurement (not run by default):
+/// `STRATA_BENCH_FILES=200000 cargo test --release -p strata-apfs --test remove_tree bench_remove -- --ignored --nocapture`
+/// Creates N small files in directories of 1000 and times the removal.
+#[test]
+#[ignore = "benchmark"]
+fn bench_remove_tree_files_per_second() {
+    let n: usize = std::env::var("STRATA_BENCH_FILES").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let t = Tmp::new();
+    let root = t.join("root");
+    let tree = root.join("tree");
+    let t0 = std::time::Instant::now();
+    for i in 0..n {
+        let d = tree.join(format!("d{}", i / 1000));
+        if i % 1000 == 0 {
+            fs::create_dir_all(&d).unwrap();
+        }
+        fs::write(d.join(format!("file-{i}.txt")), b"x").unwrap();
+    }
+    let created = t0.elapsed();
+    let threads: usize = std::env::var("STRATA_BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let t1 = std::time::Instant::now();
+    // THREADS > 1: the first-level directories are split between threads (the
+    // measurement behind "is a multi-threaded purger worth it").
+    let mut removed = 0;
+    if threads > 1 {
+        let dirs = n.div_ceil(1000);
+        removed = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads)
+                .map(|k| {
+                    let root = &root;
+                    s.spawn(move || {
+                        let mut got = 0;
+                        for d in (k..dirs).step_by(threads) {
+                            got += remove_tree_rooted(root, &rp(&format!("tree/d{d}"))).unwrap().removed;
+                        }
+                        got
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
+        });
+    }
+    let r = remove_tree_rooted(&root, &rp("tree")).unwrap();
+    let el = t1.elapsed();
+    let r = RemoveReport { removed: r.removed + removed, ..r };
+    assert!(r.is_complete());
+    eprintln!(
+        "BENCH threads={threads} files={n} created_in={created:?} removed={} in {el:?} = {:.0} entries/s",
+        r.removed,
+        r.removed as f64 / el.as_secs_f64()
+    );
+}
