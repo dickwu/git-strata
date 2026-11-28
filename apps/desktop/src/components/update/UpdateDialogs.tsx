@@ -20,7 +20,7 @@ import { DAEMON_LOG, operationErrorCopy, SKILL_COMMAND, updateCopy } from '@/lib
 import { CopyCommand } from '../CopyCommand';
 import css from './UpdateDialog.module.css';
 
-function ReleaseLink({ url, children }: { url: string; children: ReactNode }) {
+export function ReleaseLink({ url, children }: { url: string; children: ReactNode }) {
   const { message } = App.useApp();
   return (
     <Button

@@ -20,6 +20,7 @@ import {
   type SpaceLevel,
 } from '@/lib/statusBar';
 import { asGuiError, reason } from '@/lib/tauri';
+import { versionUpdateView } from '@/lib/versionView';
 import type { DaemonStatus, DepsList, StatusReply, UpdateTarget } from '@/lib/types';
 import {
   isActive,
@@ -462,7 +463,9 @@ export function StatusBar({
   const [skipped, setSkipped] = useState(skippedUpdate);
   const appVersion = useAppVersion();
   const snapshot = useUpdates((state) => state.snapshot);
-  const checking = useUpdates((state) => state.lastCheck?.phase === 'checking');
+  const lastCheck = useUpdates((state) => state.lastCheck);
+  const check = useUpdates((state) => state.check);
+  const checking = lastCheck?.phase === 'checking';
   const hasOperation = useUpdates((state) => state.operation !== null);
   const busy = hasOperation || checking || isActive(snapshot);
   const restarting = useUpdates(restartingDaemon);
@@ -512,7 +515,7 @@ export function StatusBar({
         versions={versions}
         offer={offer}
         updateDisabled={busy}
-        onUpdate={busy ? undefined : () => setUpdateDialog('confirm')}
+        onUpdate={busy ? undefined : () => setVersionOpen(true)}
         onOpen={(section) => setModal({ section })}
         onVersions={() => setVersionOpen(true)}
         onWaiting={onWaiting}
@@ -551,6 +554,12 @@ export function StatusBar({
             setVersionOpen(false);
             setUpdateDialog('settings');
           }}
+          update={versionUpdateView({ snapshot, lastCheck, hasOperation, offer })}
+          onUpdate={() => {
+            setVersionOpen(false);
+            setUpdateDialog('confirm');
+          }}
+          onCheck={() => void check()}
         />
       </StatusBarView>
       <UpdateControls
