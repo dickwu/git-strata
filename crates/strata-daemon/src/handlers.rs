@@ -153,7 +153,7 @@ fn deps_list(core: &Core, repo: Option<&RepoName>) -> Result<Value> {
             let Some(to) = &p.head else {
                 return Ok(None);
             };
-            let Some(pass) = core.drain.background() else {
+            let Some(pass) = core.drain.background("deps_summary") else {
                 return Ok(None);
             };
             let Some((from, legacy)) = changes_base(core, &p, &mut legacy_budget)? else {
@@ -747,12 +747,12 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
                 return;
             }
             let now = std::time::Instant::now();
-            if watch_pending && let Some(_pass) = d.core.drain.background() {
+            if watch_pending && let Some(_pass) = d.core.drain.background("watch_tracked") {
                 trackers.watch_tracked();
                 watch_pending = false;
             }
             if now >= seeds_at
-                && let Some(_pass) = d.core.drain.background()
+                && let Some(_pass) = d.core.drain.background("refresh_seeds")
             {
                 let _ = catch_unwind(AssertUnwindSafe(|| refresh_seeds_pass(d)));
                 seeds_at = std::time::Instant::now() + crate::SEED_REFRESH_EVERY;
@@ -762,7 +762,7 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
             }
             std::thread::sleep((next - now).min(std::time::Duration::from_millis(20)));
         }
-        if let Some(_pass) = d.core.drain.background() {
+        if let Some(_pass) = d.core.drain.background("reconcile") {
             let last = catch_unwind(AssertUnwindSafe(|| trackers.reconcile_once()))
                 .unwrap_or_else(|_| json!({ "at": json_of(&SystemTime::now()), "panicked": true }));
             d.reconciled(last);
@@ -807,7 +807,7 @@ pub type RepoCatchUp = Result<Vec<(SessionId, Result<strata_publish::pending::Ca
 /// pass. Returns what happened to each row, per repo.
 pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatchUp)> {
     let core = d.core;
-    let Some(_pass) = core.drain.background() else {
+    let Some(_pass) = core.drain.background("catch_up") else {
         return Vec::new();
     };
     let _catalog = core.admit();
@@ -921,7 +921,7 @@ fn old_tree_loop_with_retry(
         let mut sweep_at = std::time::Instant::now();
         while !flag.load(Ordering::SeqCst) {
             if std::time::Instant::now() >= sweep_at
-                && let Some(_pass) = d.core.drain.background()
+                && let Some(_pass) = d.core.drain.background("old_tree_sweep")
             {
                 let _ = catch_unwind(AssertUnwindSafe(|| old_tree_startup(d, &flag)));
                 sweep_at = std::time::Instant::now() + crate::RECONCILE_EVERY;
@@ -933,7 +933,7 @@ fn old_tree_loop_with_retry(
                 continue;
             };
             // new-lock §3.1: the background pass is held across all phases.
-            let Some(_pass) = d.core.drain.background() else {
+            let Some(_pass) = d.core.drain.background("old_tree_check") else {
                 d.sessions.release_old_tree_claim(claim, true);
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;

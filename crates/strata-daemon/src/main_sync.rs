@@ -265,7 +265,11 @@ pub(crate) fn run_loop(core: &Core, repo: &RepoName, install: bool, stop: &dyn F
     };
     while !stop() {
         let started = Instant::now();
-        if let Some(_pass) = core.drain.background() {
+        if let Some(_pass) = core.drain.background(if install {
+            "deps_auto_install"
+        } else {
+            "periodic_fetch"
+        }) {
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if install {
                     deps_auto_pass(core, repo)

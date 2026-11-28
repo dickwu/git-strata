@@ -77,7 +77,7 @@ impl Parking {
             "id": self.id, "phase": if self.disposition == Disposition::Replay { "resuming" } else { "park" },
             "to": self.to, "parked": self.entries.len(),
             "waiting_on": { "inflight": state.inflight.values().collect::<Vec<_>>(),
-                            "background": state.background }
+                            "background": state.background_count() }
         })
     }
 }
@@ -297,7 +297,7 @@ impl Drain {
                     || s.parking.is_some()
                     || (s.terminal_upgrade.is_some()
                         && !poisoned
-                        && (!s.inflight.is_empty() || s.background != 0))
+                        && (!s.inflight.is_empty() || s.background_count() != 0))
             })
             .unwrap_or_else(|p| p.into_inner())
     }

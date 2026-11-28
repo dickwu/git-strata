@@ -918,7 +918,7 @@ impl Du {
     pub fn on_new_timed(self: &Arc<Self>, sid: &str, took: Option<Duration>) {
         let ms = took.map(|d| d.as_millis().min(u64::MAX as u128) as u64);
         lock(&self.scan).new_due.insert(sid.to_owned(), ms);
-        let pass = self.drain.background();
+        let pass = self.drain.background("du_scan");
         let keys = Self::session_keys(sid);
         {
             let mut st = self.scan_state();
@@ -1056,7 +1056,7 @@ impl Du {
     fn enqueue(self: &Arc<Self>, keys: Vec<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
-        let Some(pass) = self.drain.background() else {
+        let Some(pass) = self.drain.background("du_scan") else {
             return;
         };
         {

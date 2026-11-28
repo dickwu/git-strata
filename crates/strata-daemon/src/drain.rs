@@ -99,8 +99,9 @@ struct State {
     inflight: BTreeMap<u64, Inflight>,
     next: u64,
     // A pass counts from admission through completion, including periods
-    // between lock acquisitions or while a child process runs.
-    background: usize,
+    // between lock acquisitions or while a child process runs. Each pass
+    // is named so a blocked drain can say what it waits on.
+    background: BTreeMap<u64, Pass>,
     closing: bool,
     terminal_upgrade: Option<StrataError>,
     shutdown: Option<ShutdownMode>,
@@ -109,7 +110,20 @@ struct State {
     refusing: usize,
 }
 
+/// One admitted background pass: what it is and since when.
+// The fields are read by the seal check (next slice) and by tests.
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub(crate) struct Pass {
+    pub(crate) name: &'static str,
+    pub(crate) started_at: SystemTime,
+}
+
 impl State {
+    pub(crate) fn background_count(&self) -> usize {
+        self.background.len()
+    }
+
     fn expire(&mut self) {
         if self.lease.as_ref().is_some_and(Lease::expired) {
             self.lease = None;
@@ -220,7 +234,8 @@ impl Drain {
         self.admit_request_locked(&mut self.state(), req)
     }
 
-    pub(crate) fn background(&self) -> Option<Background> {
+    /// Admits one background pass named `name` (a stable snake_case label).
+    pub(crate) fn background(&self, name: &'static str) -> Option<Background> {
         let mut state = self.state();
         state.expire();
         if state.closing
@@ -229,8 +244,16 @@ impl Drain {
         {
             return None;
         }
-        state.background += 1;
-        Some(Background(self.clone()))
+        state.next += 1;
+        let id = state.next;
+        state.background.insert(
+            id,
+            Pass {
+                name,
+                started_at: SystemTime::now(),
+            },
+        );
+        Some(Background(self.clone(), id))
     }
 
     pub(crate) fn command(
@@ -298,7 +321,7 @@ impl Drain {
                     return Err(shutting_down());
                 }
                 if state.inflight.values().any(|row| row.blocks_lease)
-                    || state.background != 0
+                    || state.background_count() != 0
                     || background_locked()
                 {
                     return Err(refusal(
@@ -408,13 +431,13 @@ impl Drop for Write {
     }
 }
 
-pub(crate) struct Background(Drain);
+pub(crate) struct Background(Drain, u64);
 
 impl Drop for Background {
     fn drop(&mut self) {
         let mut state = self.0.state();
-        state.background -= 1;
-        if state.terminal_upgrade.is_some() && state.background == 0 {
+        state.background.remove(&self.1);
+        if state.terminal_upgrade.is_some() && state.background_count() == 0 {
             self.0.inner.replay.notify_all();
         }
     }

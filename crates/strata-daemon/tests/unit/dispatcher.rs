@@ -253,7 +253,7 @@ fn u2_preview_has_one_dispatch_guard_and_parking_fences_new_background_work() {
     let (entered, ready) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = Mutex::new(released);
-    let pass = drain.background().unwrap();
+    let pass = drain.background("test_pass").unwrap();
     let handle = |req: Request, write: Option<Write>| {
         assert!(write.is_some(), "preview entered handler without admission");
         if req.id == "first" {
@@ -277,7 +277,7 @@ fn u2_preview_has_one_dispatch_guard_and_parking_fences_new_background_work() {
             status["waiting_on"],
             json!({"inflight":inflight,"background":1})
         );
-        assert!(drain.background().is_none());
+        assert!(drain.background("test_pass").is_none());
         drop(pass);
         release.send(()).unwrap();
         assert_eq!(reply(&mut first)["id"], "first");
@@ -287,7 +287,7 @@ fn u2_preview_has_one_dispatch_guard_and_parking_fences_new_background_work() {
         );
         assert!(drain.abort_parking(ID));
         assert_eq!(reply(&mut second)["id"], "second");
-        assert!(drain.background().is_some());
+        assert!(drain.background("test_pass").is_some());
     });
 }
 
@@ -597,4 +597,51 @@ fn u2_annotated_frame_logs_once_on_receipt_and_replays_despite_log_failure() {
         );
     });
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn background_pass_names_and_drop() {
+    let drain = Drain::default();
+    let names = |d: &Drain| -> Vec<&'static str> {
+        d.state().background.values().map(|p| p.name).collect()
+    };
+    let before = std::time::SystemTime::now();
+    let a = drain.background("du_scan").unwrap();
+    let b = drain.background("catch_up").unwrap();
+    assert_eq!(names(&drain), ["du_scan", "catch_up"]);
+    assert_eq!(drain.state().background_count(), 2);
+    assert!(
+        drain
+            .state()
+            .background
+            .values()
+            .all(|p| p.started_at >= before)
+    );
+    drop(a);
+    assert_eq!(names(&drain), ["catch_up"]);
+    assert_eq!(drain.state().background_count(), 1);
+    drop(b);
+    assert!(names(&drain).is_empty());
+    assert_eq!(drain.state().background_count(), 0);
+}
+
+#[test]
+fn background_pass_drop_wakes_terminal_stop_at_zero() {
+    let drain = Drain::default();
+    let pass = drain.background("volume_sample").unwrap();
+    drain.state().terminal_upgrade = Some(StrataError::upgrading("t", "park", 0));
+    thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let state = drain.state();
+            let _state = drain
+                .inner
+                .replay
+                .wait_while(state, |s| s.background_count() != 0)
+                .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        drop(pass);
+        waiter.join().unwrap();
+    });
 }
