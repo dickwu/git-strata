@@ -1111,3 +1111,34 @@ fn gc_deletes_sync_move_history_before_intents() {
     assert_eq!(count(&env, "SELECT count(*) FROM sync_move_history"), 0);
     assert!(s.session(&id).unwrap().is_none());
 }
+
+/// next-gc lock order: a gc that finds another one running does not wait
+/// for it (the reconcile loop calls `gc_repo` under the repo lock and would
+/// hold that lock for as long as a manual gc runs). It returns `Busy` with
+/// `reason: gc_running`, and the running gc is not disturbed.
+#[test]
+fn second_gc_is_busy_not_blocked() {
+    let (env, s) = setup();
+    floor0(&s);
+    s.arm(Seam::GcPauseBeforeRows);
+    let r = repo("app");
+    thread::scope(|sc| {
+        let h = sc.spawn(|| s.gc_repo(&r, K0));
+        s.wait_paused();
+        let t0 = Instant::now();
+        for e in [
+            s.gc_repo(&repo("app"), K0).unwrap_err(),
+            s.gc_trash(&[]).unwrap_err(),
+            s.gc(K0).unwrap_err(),
+        ] {
+            assert_eq!(e.code, Code::Busy, "{e:?}");
+            assert_eq!(e.detail.as_ref().unwrap()["reason"], "gc_running");
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "must not wait for the running gc");
+        s.release();
+        assert!(h.join().unwrap().unwrap().error.is_none());
+    });
+    // the lock is free again
+    s.gc_repo(&r, K0).unwrap();
+    assert!(!outcomes(&env, Some("app")).is_empty());
+}

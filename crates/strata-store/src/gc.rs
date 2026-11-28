@@ -995,7 +995,7 @@ impl Store {
     /// or `extra` names are listed in the report's `trash_refused`.
     pub fn gc_with(&self, keep: Duration, extra: &[PathBuf]) -> Result<GcReport> {
         self.writable()?;
-        let _one = self.gc_running.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = self.begin_gc(OP_GC)?;
         let mut run = Run::new(self, OP_GC, None, keep)?;
         run.refs = self.trash_refs(extra)?;
         let mut cursor: Option<String> = None;
@@ -1079,7 +1079,7 @@ impl Store {
     /// nothing pins, through `store/trash/` (§5.11).
     pub fn gc_repo(&self, repo: &RepoName, keep: Duration) -> Result<GcReport> {
         self.writable()?;
-        let _one = self.gc_running.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = self.begin_gc(OP_REPO)?;
         let mut run = Run::new(self, OP_REPO, Some(repo.clone()), keep)?;
         let res = run.repo_body(repo);
         run.finish(res, None)
@@ -1095,7 +1095,7 @@ impl Store {
     /// the global `gc`'s scrub cursor stays where it was.
     pub fn gc_trash(&self, extra: &[PathBuf]) -> Result<TrashReport> {
         self.writable()?;
-        let _one = self.gc_running.lock().unwrap_or_else(|p| p.into_inner());
+        let _one = self.begin_gc("gc_trash")?;
         let run = Run::new(self, "gc_trash", None, Duration::ZERO)?;
         let refs = self.trash_refs(extra)?;
         let mut report = TrashReport::default();
@@ -1131,6 +1131,22 @@ impl Store {
             }
         }
         Ok(report)
+    }
+
+    /// Take the one-gc-at-a-time lock without waiting. A caller that holds a
+    /// repo lock (the reconcile loop's `gc_repo`) must never block here behind
+    /// a long manual gc (it would hold the repo lock the whole time): it gets
+    /// `Busy` with `reason: gc_running` and skips this round.
+    fn begin_gc(&self, op: &'static str) -> Result<std::sync::MutexGuard<'_, ()>> {
+        match self.gc_running.try_lock() {
+            Ok(g) => Ok(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(err(
+                Code::Busy,
+                format!("{op}: another gc is already running; try again later"),
+                json!({ "op": op, "reason": "gc_running", "outcome": NOT_WRITTEN }),
+            )),
+        }
     }
 
     /// The trash reference set (§5.11a): every `sessions.root`,
