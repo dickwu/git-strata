@@ -2109,9 +2109,9 @@ async fn move_precheck_busy_saves_no_hold() {
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("move_restored"));
-    assert_eq!(error.detail["cause"]["reason"], "move_daemon_busy");
+    assert_eq!(error.detail["drain"]["reason"], "move_daemon_busy");
     assert_eq!(
-        error.detail["cause"]["blockers"].as_array().unwrap().len(),
+        error.detail["drain"]["blockers"].as_array().unwrap().len(),
         2
     );
     // No lease, no seal, no journal left behind, and the legacy daemon serves.
@@ -2143,9 +2143,9 @@ async fn move_drain_timeout_releases_hold_and_restores_legacy() {
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("move_restored"), "{error:?}");
-    assert_eq!(error.detail["cause"]["reason"], "move_drain_timeout");
+    assert_eq!(error.detail["drain"]["reason"], "move_drain_timeout");
     assert_eq!(
-        error.detail["cause"]["blockers"].as_array().unwrap().len(),
+        error.detail["drain"]["blockers"].as_array().unwrap().len(),
         2
     );
     assert!(test.events().iter().any(|e| e == "drain:old"));

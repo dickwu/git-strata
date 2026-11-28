@@ -1,3 +1,4 @@
+import { drainErrorCopy, drainingText } from './drainBlockers';
 import { reason } from './tauri';
 import type { UpdateState } from './types';
 import { SCHEMA_ACKNOWLEDGEMENT_REQUIRED, type UpdateOperation } from './update';
@@ -29,7 +30,7 @@ export function updateCopy(
     case 'verifying_bundle':
       return 'Verifying the downloaded app…';
     case 'draining':
-      return 'Waiting for the daemon to finish its work…';
+      return drainingText(state) ?? 'Waiting for the daemon to finish its work…';
     case 'stopping':
     case 'stop_detail':
       return 'Waiting for the daemon to stop…';
@@ -76,6 +77,8 @@ export function operationErrorCopy(operation: UpdateOperation): string | undefin
   if (!error) return undefined;
   const why = reason(error);
   if (why === 'below_min_updatable_from') return 'Update by hand';
+  const drained = drainErrorCopy(error);
+  if (drained !== null) return drained;
   if (
     why !== SCHEMA_ACKNOWLEDGEMENT_REQUIRED &&
     (operation.state.phase === 'downloading' || operation.state.phase === 'verifying_bundle')

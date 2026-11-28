@@ -100,6 +100,20 @@ export interface DaemonScan {
   unresolved_n: number;
 }
 
+/** What blocks a drain seal (daemon `Blocker`, `daemon_status.seal_check.blockers`). A newer daemon may add kinds. */
+export type Blocker =
+  | { kind: 'request'; method: string; session?: string; repo?: string; phase: Inflight['phase']; started_at: string }
+  | { kind: 'background_pass'; name: string; started_at: string }
+  | { kind: 'repo_lock'; repo: string; method: string; session?: string; since: string; configured: boolean }
+  | { kind: 'session_queue'; session: string; method: string; since: string };
+
+/** `daemon_status.seal_check` (feature `daemon.seal_check`): the daemon's own seal test. `more` counts unlisted blockers. */
+export interface SealCheck {
+  idle: boolean;
+  blockers: Blocker[];
+  more: number;
+}
+
 /** `queues[]` (locks.rs `queue_snapshot`): a session FIFO and who holds it. */
 export interface QueueJson {
   session: string;
@@ -147,6 +161,8 @@ export interface DaemonStatus {
   holds: unknown[];
   /** Session FIFOs. Present on every daemon the app talks to, typed late (status bar §2.2 #11). */
   queues?: QueueJson[];
+  /** Present with the `daemon.seal_check` feature. */
+  seal_check?: SealCheck;
   reconcile: { runs: number; last: unknown };
   repo_waiting: Record<string, number>;
   verify: unknown;
@@ -569,7 +585,17 @@ export type UpdateState = UpdatePresentation & (
   | { phase: 'confirming' }
   | { phase: 'downloading'; pct: number | null }
   | { phase: 'verifying_bundle' }
-  | { phase: 'draining'; inflight: Inflight[]; background: LockHoldJson[] }
+  | {
+      phase: 'draining';
+      inflight: Inflight[];
+      background: LockHoldJson[];
+      /** The daemon's `seal_check.blockers` (or the legacy view). Absent from an app older than 0.3.4. */
+      blockers?: Blocker[];
+      /** Seconds since the lease, in 5 s steps. */
+      waited_s?: number;
+      /** A legacy daemon's seal said `not_idle` while its status showed nothing. */
+      hidden?: boolean;
+    }
   | { phase: 'stopping' }
   | { phase: 'stop_detail'; slow: boolean; close_error?: unknown }
   | { phase: 'installing' }

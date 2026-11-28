@@ -1386,12 +1386,12 @@ impl MoveDaemon {
             Some("move_daemon_busy" | "move_drain_timeout")
         );
         let mut result = self.finish_legacy(record, progress).await;
-        // The dialog lists what blocked the drain from `detail.cause`.
+        // The dialog lists what blocked the drain from `detail.drain`.
         if drain_refusal
             && let Err(error) = &mut result
             && error.reason() == Some("move_restored")
         {
-            error.detail["cause"] = cause.detail;
+            error.detail["drain"] = cause.detail;
         }
         result
     }
