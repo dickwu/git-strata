@@ -21,7 +21,7 @@ use crate::errors::{NOT_WRITTEN, PARTIAL, annotate, err, errno, sql, sql_read};
 use crate::open::hex32;
 use crate::seams::Seam;
 use crate::txn::Tx;
-use crate::{GcPreview, GcReport, Result, Store, TrashReport};
+use crate::{GcPreview, GcReport, Result, StageReport, Store, TrashReport};
 
 const OP_GC: &str = "gc";
 const OP_REPO: &str = "gc_repo";
@@ -502,39 +502,15 @@ impl<'a> Run<'a> {
     }
 
     fn sweep_trash(&mut self) -> Result<()> {
-        let trash = rp("store/trash");
-        if !self.real_dir(&trash)? {
-            return Ok(());
-        }
-        for (p, a) in self.list(&trash)? {
-            let named = last_name(&p).split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok());
-            let old = match named {
-                Some(ms) => now_ms().saturating_sub(ms) >= self.floor.as_millis(),
-                None => self.old(&a),
-            };
-            if !old {
-                continue;
-            }
-            // The same protection as `gc_trash` (review GS-09): an entry
-            // a row or a git link still names stays.
-            if self.st.trash_named(&self.refs, &p) {
-                let s = self.shown(&p);
-                self.report.trash_refused.push(s);
-                continue;
-            }
-            let fails = self.st.seams.take(|s| match s {
-                Seam::GcUnlinkFails { errno } => Some(*errno),
-                _ => None,
-            });
-            let complete = fails.is_none()
-                && matches!(strata_apfs::remove_tree_rooted(&self.st.real_root, &p), Ok(r) if r.is_complete());
-            if complete {
-                self.report.trash_removed += 1;
-            } else {
-                let s = self.shown(&p);
-                self.report.stuck.push(s);
-            }
-        }
+        // The same protection as `gc_trash` (review GS-09): an entry a row or
+        // a git link still names stays. Eligible entries are staged, then
+        // purged in bounded steps (resumable: the queue is a directory).
+        let stage = self.st.stage_locked(self, &self.refs)?;
+        self.report.trash_refused.extend(stage.refused);
+        let (mut removed, mut stuck) = (0, Vec::new());
+        self.st.purge_all(&mut removed, &mut stuck)?;
+        self.report.trash_removed += removed;
+        self.report.stuck.extend(stuck);
         Ok(())
     }
 
@@ -1094,15 +1070,36 @@ impl Store {
     /// (alternates and gitdir links of live shadow repos). No gc_runs row:
     /// the global `gc`'s scrub cursor stays where it was.
     pub fn gc_trash(&self, extra: &[PathBuf]) -> Result<TrashReport> {
+        let stage = self.trash_stage(extra, false)?;
+        let mut report = TrashReport { removed: 0, young: stage.young, refused: stage.refused, stuck: Vec::new() };
+        self.purge_all(&mut report.removed, &mut report.stuck)?;
+        Ok(report)
+    }
+
+    /// Move every eligible `store/trash/` entry (older than the age floor, or
+    /// any age with `purge_now`; none that a row or `extra` names) into
+    /// `store/trash-purge/` with one rename each, and nothing else. Holds the
+    /// gc lock for the renames only; [`Store::purge_step`] deletes.
+    pub fn trash_stage(&self, extra: &[PathBuf], purge_now: bool) -> Result<StageReport> {
         self.writable()?;
-        let _one = self.begin_gc("gc_trash")?;
-        let run = Run::new(self, "gc_trash", None, Duration::ZERO)?;
+        let _one = self.begin_gc("trash_stage")?;
+        let mut run = Run::new(self, "trash_stage", None, Duration::ZERO)?;
+        if purge_now {
+            run.floor = Duration::ZERO;
+        }
         let refs = self.trash_refs(extra)?;
-        let mut report = TrashReport::default();
+        self.stage_locked(&run, &refs)
+    }
+
+    /// [`Store::trash_stage`] under a gc lock the caller holds.
+    fn stage_locked(&self, run: &Run<'_>, refs: &[PathBuf]) -> Result<StageReport> {
+        let mut out = StageReport::default();
         let trash = rp("store/trash");
         if !run.real_dir(&trash)? {
-            return Ok(report);
+            return Ok(out);
         }
+        let queue = rp(crate::purge::PURGE_DIR);
+        let mut made = false;
         for (p, a) in run.list(&trash)? {
             let named = last_name(&p).split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok());
             let old = match named {
@@ -1110,27 +1107,57 @@ impl Store {
                 None => run.old(&a),
             };
             if !old {
-                report.young += 1;
+                out.young += 1;
                 continue;
             }
-            let shown = self.root.join(p.as_str());
-            if self.trash_named(&refs, &p) {
-                report.refused.push(shown);
+            if self.trash_named(refs, &p) {
+                out.refused.push(self.root.join(p.as_str()));
                 continue;
             }
-            let fails = self.seams.take(|s| match s {
-                Seam::GcUnlinkFails { errno } => Some(*errno),
-                _ => None,
-            });
-            let complete =
-                fails.is_none() && matches!(strata_apfs::remove_tree_rooted(&self.real_root, &p), Ok(r) if r.is_complete());
-            if complete {
-                report.removed += 1;
-            } else {
-                report.stuck.push(shown);
+            if !made {
+                match std::fs::create_dir(self.real_root.join(crate::purge::PURGE_DIR)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(errno(e.raw_os_error().unwrap_or(libc::EIO), IoSide::Write, &self.root.join(queue.as_str()), run.op, NOT_WRITTEN)),
+                }
+                made = true;
+            }
+            let to = rp(format!("{}/{}", crate::purge::PURGE_DIR, last_name(&p)));
+            match strata_apfs::rename_rooted(&self.real_root, &p, &to, RenameMode::Excl) {
+                Ok(()) => out.staged += 1,
+                Err(e) if e.code == Code::NoSuchPath => {}
+                Err(e) => return Err(annotate(e, run.op, PARTIAL)),
             }
         }
-        Ok(report)
+        if out.staged > 0 {
+            for d in [&trash, &queue] {
+                let f = strata_apfs::open_rooted(&self.real_root, d).map_err(|e| annotate(e, run.op, PARTIAL))?;
+                strata_apfs::full_fsync(&f).map_err(|e| annotate(e, run.op, PARTIAL))?;
+            }
+            self.seams.dir_barriers.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(out)
+    }
+
+    /// Run purge steps until the queue is empty or only stuck entries are
+    /// left; each step is bounded and holds no gc or repo lock. Waits out a
+    /// concurrent purger (the daemon's) rather than failing.
+    fn purge_all(&self, removed: &mut u64, stuck: &mut Vec<PathBuf>) -> Result<()> {
+        let mut retry = true;
+        loop {
+            match self.purge_step(crate::PurgeLimit { retry_stuck: retry, ..Default::default() }) {
+                Ok(step) => {
+                    retry = false;
+                    *removed += step.entries_removed;
+                    if !step.halted {
+                        *stuck = step.stuck;
+                        return Ok(());
+                    }
+                }
+                Err(e) if e.code == Code::Busy => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Take the one-gc-at-a-time lock without waiting. A caller that holds a
