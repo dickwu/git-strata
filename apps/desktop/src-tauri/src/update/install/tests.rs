@@ -161,6 +161,8 @@ struct Fake {
     program: PathBuf,
     update_lock: PathBuf,
     state: Mutex<FakeState>,
+    /// `refresh_plist` calls: once per cold start, before its bootstrap.
+    refreshes: AtomicU64,
 }
 
 impl Fake {
@@ -328,6 +330,7 @@ impl Harness {
             program: paths.bundle.join("Contents/MacOS/git-stratad"),
             update_lock: paths.app_support.join("update.lock"),
             state: Mutex::new(FakeState::default()),
+            refreshes: AtomicU64::new(0),
         });
         let adapters = InstallAdapters {
             service: fake.clone(),
@@ -738,6 +741,13 @@ impl InstallDaemon for Fake {
 }
 
 impl InstallHost for Fake {
+    fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
+        assert_eq!(plist, self.plist);
+        assert!(!self.data().loaded, "the plist is only rewritten while unloaded");
+        self.refreshes.fetch_add(1, AtomicOrdering::SeqCst);
+        Ok(false)
+    }
+
     fn validate(&self, _: &Path, plist: &Path, program: &Path) -> Result<(), GuiError> {
         assert_eq!(plist, self.plist);
         assert_eq!(program, self.program);
@@ -1226,7 +1236,8 @@ async fn retries_a_transient_stop_read_without_abandoning_the_sealed_daemon() {
         h.fake
             .trace()
             .ends_with(&["bootout", "install", "enable", "bootstrap"])
-    );
+    );    // The cold start refreshed the plist once, while the job was unloaded.
+    assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 1);
 }
 
 #[tokio::test]

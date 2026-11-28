@@ -1313,6 +1313,27 @@ in `detail.drain`. A rollback has already swapped, so it never releases: it
 keeps waiting and keeps showing `Draining` with `waited_s` and the blockers. A
 resumed move starts its 3 minutes again (the timer is not journaled).
 
+The no-bootout swap (`hot_swap.rs`) is the ordering and the failure policy for
+a daemon that advertises `daemon.hold_exit`: hold the drained daemon (`seal`
+with `then: hold`), replace the bundle with one atomic rename (the held process
+keeps its old inode), then seal the same lease with `then: restart`. The daemon
+exits 75 and launchd's `KeepAlive` starts the new binary at the same path; the
+job is never booted out. A refused swap releases the hold; a refused restart
+after the swap puts the old bundle back and releases, or, if it cannot,
+releases and reports `bundle_newer_than_daemon` (the drained restart flow takes
+it from there). It is tested against fakes only and is **not yet called by the
+install coordinator**: that needs a journal phase for the held state and a
+reconcile step that releases a hold left by a crashed app.
+
+The cold update path adds the launchd `Sockets` entry to an existing plist
+(`plist_migrate.rs`): right before `bootstrap`, with the job unloaded, a plist
+that is exactly the bundled template minus `Sockets` is replaced by the
+template (atomic write, 0644). A plist that differs in any other way is left
+alone and the daemon keeps binding its own socket. A plist that still needs the
+entry must take the cold path once, so `plist_migrate::allows_hot_swap` is
+false for it. A rollback bootstraps whatever plist is on disk; an older daemon
+does not know launchd's socket and binds its own over it.
+
 A worker advertising `daemon.handover` supplies the optional `handover`
 field on the desktop's status reply. If its identity-checked drain stream
 receives `Busy upgrading` with `generation_changed: true`, the caller needs

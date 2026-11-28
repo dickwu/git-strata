@@ -6,9 +6,11 @@ pub mod check;
 pub mod cli_link;
 pub mod drain_wait;
 pub mod exec;
+pub mod hot_swap;
 pub mod install;
 pub mod manifest;
 pub mod move_daemon;
+pub mod plist_migrate;
 pub mod restart;
 pub mod rollback;
 pub mod setup;
@@ -470,6 +472,26 @@ impl install::InstallHost for Installed {
     }
     fn rollback_scope(&self) -> Result<(PathBuf, PathBuf), GuiError> {
         Ok((self.config_dir().to_path_buf(), self.data_root()?))
+    }
+    fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
+        // The bundle is already the new one: its daemon renders the template
+        // for its own program path. The socket directory must exist before
+        // launchd creates the socket at bootstrap.
+        let program = self.bundle.join("Contents/MacOS/git-stratad");
+        let rendered = exec::checked(
+            &self.home,
+            exec::Operation::PrintDaemonPlist { program: &program },
+        )?;
+        let existing = read_regular(plist, 1 << 20)
+            .map_err(|e| GuiError::internal(format!("Cannot read the LaunchAgent: {e}")))?;
+        let existing = bundle::decode_move_plist(&existing)?;
+        let template = bundle::decode_move_plist(&rendered)?;
+        if plist_migrate::plan(&existing, &template) == plist_migrate::Migration::Upgrade {
+            std::fs::create_dir_all(self.config_dir()).map_err(|e| {
+                GuiError::internal(format!("Cannot create the config directory: {e}"))
+            })?;
+        }
+        plist_migrate::refresh(plist, &existing, &template, &rendered)
     }
     fn verify_loaded_policy(&self, dump: &str) -> Result<(), GuiError> {
         if restart::has_restart_policy(dump) {

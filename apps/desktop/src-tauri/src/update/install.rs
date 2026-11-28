@@ -198,6 +198,12 @@ pub trait InstallHost: Send + Sync {
     fn verify_loaded_policy(&self, _dump: &str) -> Result<(), GuiError> {
         Ok(())
     }
+    /// Cold path only, with the job unloaded and right before `bootstrap`:
+    /// add the launchd `Sockets` entry to a plist that is exactly the bundled
+    /// template without it (`plist_migrate`). Returns whether it was rewritten.
+    fn refresh_plist(&self, _plist: &Path) -> Result<bool, GuiError> {
+        Ok(false)
+    }
     fn check_preconditions(&self, _running: Option<&str>, _bundled: &str) -> Result<(), GuiError> {
         Ok(())
     }
@@ -2728,6 +2734,9 @@ impl InstallCoordinator {
             })?;
         }
         if bootstrap {
+            let host = self.adapters.host.clone();
+            let plist = self.paths.plist.clone();
+            blocking(move || host.refresh_plist(&plist)).await?;
             self.bootstrap().await?;
         }
         if relaunch {
