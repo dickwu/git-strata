@@ -233,6 +233,13 @@
   border-collapse: collapse;
   margin: 0 0 8px;
 }
+/* A project's folder under its name in the Storage panel. */
+.path {
+  display: block;
+  max-width: 420px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 .lockTable {
   width: 100%;
   color: var(--text-muted);

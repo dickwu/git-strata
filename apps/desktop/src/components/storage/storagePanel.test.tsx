@@ -75,6 +75,60 @@ describe('StoragePanelContent', () => {
     expect(render()).toContain('does not report project-folder sizes');
   });
 
+  describe('a daemon with du.checkouts', () => {
+    const features = ['daemon_status.activity', 'daemon_status.volume_name', 'du.checkouts'];
+    const agg = (o: object = {}) => ({
+      allocated: 0,
+      logical: 0,
+      private: 0,
+      shared: 0,
+      as_of: '2026-11-27T20:00:00Z',
+      complete: true,
+      pending: 0,
+      stale: 0,
+      exact: true,
+      units: 1,
+      ...o,
+    });
+    const du = (): DuReply =>
+      ({
+        ...fixture<DuReply>('du'),
+        projects: {
+          all: agg(),
+          repos: {
+            web: { path: '/Volumes/GWD/code/web', ...agg({ private: 5 * 1024 ** 3 }) },
+            tool: { path: '/Volumes/GWD/code/tool', ...agg({ private: 9 * 1024 ** 3 }) },
+            fresh: {
+              path: '/Volumes/GWD/code/fresh',
+              ...agg({ pending: 1, complete: false, as_of: null }),
+            },
+          },
+        },
+      }) as DuReply;
+    const html = () => render({ status: answered({ ...status(), features }), du: answered(du()) });
+
+    test('lists the checkout folders biggest first, with their paths', () => {
+      const out = html();
+      expect(out).not.toContain('does not report project-folder sizes');
+      expect(out).toContain('/Volumes/GWD/code/tool');
+      const order = ['>tool<', '>web<', '>fresh<'].map((m) => out.indexOf(m));
+      expect(order.every((i) => i >= 0)).toBe(true);
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      expect(out).toContain('9.0 GB');
+      expect(out).toContain('Measuring…');
+      expect(out).toContain('Bases and dependencies by project');
+    });
+
+    test('the feature without a projects field shows an empty-state note, not the old-daemon note', () => {
+      const out = render({
+        status: answered({ ...status(), features }),
+        du: answered(fixture<DuReply>('du')),
+      });
+      expect(out).toContain('No project folder sizes reported yet.');
+      expect(out).not.toContain('does not report project-folder sizes');
+    });
+  });
+
   test('an unreachable daemon shows no cached sizes', () => {
     const html = render({ status: failed() });
     expect(html).not.toContain('data-testid="storage-projects"');

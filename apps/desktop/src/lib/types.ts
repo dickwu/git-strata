@@ -471,6 +471,11 @@ export interface DuReply {
   deps: { all: Usage; repos: Record<string, Usage> };
   /** Optional: daemons before the du savings report (2026-10-27) send neither. */
   sessions?: { all: Usage & { files?: number }; list: DuSession[] };
+  /**
+   * Feature `du.checkouts`: the configured repos' checkout directories, measured like the rest
+   * (CoW-aware `private` first). Not part of `total`. Detect by the feature, not by this field.
+   */
+  projects?: { all: Usage; repos: Record<string, Usage & { path?: string }> };
   savings?: {
     live: {
       logical: number;

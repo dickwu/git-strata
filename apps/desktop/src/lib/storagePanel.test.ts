@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import type { DuReply } from './types';
-import { projectsView, sortProjects, type ProjectRow } from './storagePanel';
+import { DU_CHECKOUTS, projectsView, sortProjects, type ProjectRow } from './storagePanel';
 
 const agg = (o: object = {}) => ({
   allocated: 0,
@@ -30,7 +30,8 @@ describe('projectsView fallback (daemon without du.checkouts)', () => {
       du(
         { tool: agg({ private: 100 }), web: agg({ private: 5000 }), solo: agg({ private: 1 }) },
         { tool: agg({ private: 900 }), web: agg({ private: 1 }) }
-      )
+      ),
+      ['du']
     )!;
     expect(v.kind).toBe('fallback');
     expect(v.rows.map((r) => [r.name, r.fig.bytes])).toEqual([
@@ -49,7 +50,8 @@ describe('projectsView fallback (daemon without du.checkouts)', () => {
           c: agg({ private: 7 }),
         },
         {}
-      )
+      ),
+      undefined
     )!;
     const by = Object.fromEntries(v.rows.map((r) => [r.name, r.fig]));
     expect(by.a).toMatchObject({ bytes: 9, state: 'measuring' });
@@ -60,8 +62,74 @@ describe('projectsView fallback (daemon without du.checkouts)', () => {
   });
 
   test('nothing to list: no reply, or no repos', () => {
-    expect(projectsView(undefined)).toBeNull();
-    expect(projectsView(du({}, {}))).toBeNull();
+    expect(projectsView(undefined, [DU_CHECKOUTS])).toBeNull();
+    expect(projectsView(du({}, {}), undefined)).toBeNull();
+  });
+});
+
+const withProjects = (repos: unknown, base: DuReply = du({}, {})): DuReply =>
+  ({ ...base, projects: { all: agg(), repos } }) as unknown as DuReply;
+
+describe('projectsView with du.checkouts', () => {
+  const FEATURES = ['daemon.drain', DU_CHECKOUTS];
+
+  test('one row per checkout, biggest first, with its path; bases + deps ride along as data', () => {
+    const base = du({ big: agg({ private: 50 }), small: agg({ private: 2 }) }, {});
+    const v = projectsView(
+      withProjects(
+        {
+          small: { path: '/p/small', ...agg({ private: 10 }) },
+          big: { path: '/p/big', ...agg({ private: 9000 }) },
+        },
+        base
+      ),
+      FEATURES
+    )!;
+    if (v.kind !== 'checkouts') throw new Error(v.kind);
+    expect(v.rows.map((r) => [r.name, r.path, r.fig.bytes])).toEqual([
+      ['big', '/p/big', 9000],
+      ['small', '/p/small', 10],
+    ]);
+    expect(v.data.map((r) => [r.name, r.fig.bytes])).toEqual([
+      ['big', 50],
+      ['small', 2],
+    ]);
+  });
+
+  test('never measured (pending, no as_of) shows no number; exact false is unavailable', () => {
+    const v = projectsView(
+      withProjects({
+        fresh: {
+          path: '/p/fresh',
+          ...agg({ private: 0, pending: 1, complete: false, as_of: null }),
+        },
+        odd: { path: '/p/odd', ...agg({ private: 5, exact: false }) },
+        done: { path: '/p/done', ...agg({ private: 3 }) },
+      }),
+      FEATURES
+    )!;
+    const by = Object.fromEntries(v.rows.map((r) => [r.name, r.fig]));
+    expect(by.fresh).toEqual({ bytes: null, state: 'measuring', asOf: null });
+    expect(by.odd).toMatchObject({ bytes: null, state: 'unavailable' });
+    expect(by.done).toMatchObject({ bytes: 3, state: 'ok' });
+    expect(v.rows.map((r) => r.name)).toEqual(['done', 'fresh', 'odd']);
+  });
+
+  test('the feature, not the field, decides: a daemon with the feature but no field has no rows yet', () => {
+    const v = projectsView(du({ a: agg({ private: 1 }) }, {}), FEATURES)!;
+    expect(v.kind).toBe('checkouts');
+    expect(v.rows).toEqual([]);
+    // The field without the feature (an unexpected build) is not trusted.
+    const stray = projectsView(withProjects({ x: agg({ private: 9 }) }, du({}, {})), undefined);
+    expect(stray).toBeNull();
+  });
+
+  test('a malformed entry is a row with no number, not a crash', () => {
+    const v = projectsView(withProjects({ broken: null, odd: 'x' }), FEATURES)!;
+    expect(v.rows.map((r) => [r.name, r.fig.bytes, r.path])).toEqual([
+      ['broken', null, undefined],
+      ['odd', null, undefined],
+    ]);
   });
 });
 

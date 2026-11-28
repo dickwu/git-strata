@@ -23,11 +23,18 @@ export function ProjectsTable({ v }: { v: ProjectsView }) {
           <tr key={name}>
             <th scope="row" title={path}>
               {name}
+              {path && <span className={`muted mono ${css.path}`}>{path}</span>}
             </th>
             <td className={css.num}>
-              {fig.bytes === null ? t.storage.unavailable : bytes(fig.bytes)}
+              {fig.bytes !== null
+                ? bytes(fig.bytes)
+                : fig.state === 'measuring'
+                  ? s.measuringNow
+                  : t.storage.unavailable}
             </td>
-            <td className="muted">{fig.state === 'measuring' ? t.storage.measuring : ''}</td>
+            <td className="muted">
+              {fig.bytes !== null && fig.state === 'measuring' ? t.storage.measuring : ''}
+            </td>
           </tr>
         ))}
       </tbody>
@@ -57,7 +64,7 @@ export function StoragePanelContent({
   const data = live ? status.data : undefined;
   const volume = volumeView(data, now);
   const storage = live ? storageView(du.data) : null;
-  const projects = live ? projectsView(du.data) : null;
+  const projects = live ? projectsView(du.data, data?.features) : null;
   const scan = live ? scanView(du.data?.scan, data) : null;
   const duError =
     live && du.isError && !(restarting && isExpectedDaemonRestartError(du.error)) ? du.error : null;
@@ -75,6 +82,12 @@ export function StoragePanelContent({
           </h2>
           <ProjectsTable v={projects} />
           {projects.kind === 'fallback' && <p className={css.note}>{s.fallbackNote}</p>}
+          {projects.kind === 'checkouts' && projects.rows.length === 0 && (
+            <p className={css.note}>{s.noProjects}</p>
+          )}
+          {projects.kind === 'checkouts' && projects.rows.length > 0 && (
+            <p className={css.formula}>{s.projectsNote}</p>
+          )}
         </section>
       )}
       {storage && (
@@ -83,6 +96,12 @@ export function StoragePanelContent({
             {s.data}
           </h2>
           <StorageBlock v={storage} />
+          {projects?.kind === 'checkouts' && projects.data.length > 0 && (
+            <details className={css.details}>
+              <summary>{s.byProject}</summary>
+              <ProjectsTable v={{ kind: 'fallback', rows: projects.data }} />
+            </details>
+          )}
           <p className={css.formula}>{s.overlap}</p>
         </section>
       )}
