@@ -238,6 +238,16 @@ impl Holder {
     }
 }
 
+/// A repo lock or session queue place held by background work (`repo` is
+/// `None` for a queue place; then `session` is the queue's).
+#[derive(Clone, Debug)]
+pub struct BackgroundHolder {
+    pub repo: Option<RepoName>,
+    pub session: Option<SessionId>,
+    pub method: String,
+    pub since: SystemTime,
+}
+
 #[derive(Default)]
 struct State {
     holder: Option<Holder>,
@@ -991,14 +1001,40 @@ impl Locks {
             .collect()
     }
 
-    /// A background queue place counts as well as a repo lock. Reads may
-    /// use a session queue without being part of the drain.
+    /// Every background holder of a repo lock or a session queue place, the
+    /// one source the drain's seal and its status read. Repo locks are scanned
+    /// unfiltered, so a lock on a repo a reload removed still counts. Reads
+    /// may use a session queue without being part of the drain.
+    pub fn background_holders(&self) -> Vec<BackgroundHolder> {
+        let repos = self.repo_entries();
+        let repos = repos.iter().filter_map(|(repo, fifo)| {
+            let h = fifo.holder().filter(|h| h.origin == Origin::Background)?;
+            Some(BackgroundHolder {
+                repo: Some(repo.clone()),
+                session: h.shown_session(),
+                method: h.method,
+                since: h.since,
+            })
+        });
+        let queues: Vec<_> = lock(&self.queues)
+            .iter()
+            .map(|(session, fifo)| (session.clone(), fifo.clone()))
+            .collect();
+        let queues = queues.into_iter().filter_map(|(session, fifo)| {
+            let h = fifo.holder().filter(|h| h.origin == Origin::Background)?;
+            Some(BackgroundHolder {
+                repo: None,
+                session: Some(session),
+                method: h.method,
+                since: h.since,
+            })
+        });
+        repos.chain(queues).collect()
+    }
+
+    /// A background queue place counts as well as a repo lock.
     pub(crate) fn has_background_holder(&self) -> bool {
-        let background = |fifo: &Arc<Fifo>| {
-            fifo.holder()
-                .is_some_and(|h| h.origin == Origin::Background)
-        };
-        self.repo_entries().values().any(background) || lock(&self.queues).values().any(background)
+        !self.background_holders().is_empty()
     }
 
     /// [`Locks::long_holds_with`] with no exempt work in flight.
@@ -1055,6 +1091,7 @@ impl Locks {
                 Some(
                     json!({ "session": session, "holder": state.holder.as_ref().map(|h| &h.method),
                 "since": state.holder.as_ref().map(|h| h.since),
+                "origin": state.holder.as_ref().map(|h| h.origin),
                 "queued": state.queue.iter().map(|(_, w)| &w.method).collect::<Vec<_>>() }),
                 )
             })

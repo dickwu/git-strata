@@ -1007,3 +1007,73 @@ fn long_hold_rule_by_origin_and_exempt_work() {
     background.join().unwrap().unwrap();
     assert!(l.long_holds().is_empty());
 }
+
+/// Drain slice 2: the seal's one source for "background work holds a lock".
+/// A repo lock and a session queue place held without a request scope are
+/// named; a request's hold is not; a released hold disappears.
+#[test]
+fn background_holders_name_repo_and_queue_holders_but_not_requests() {
+    let l = locks();
+    assert!(l.background_holders().is_empty());
+    let tool = rn("tool");
+    let s = sid("aaaaaaaa");
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let spawn_hold = |take: Box<dyn FnOnce() + Send>| thread::spawn(take);
+    let (l1, t1, r1) = (l.clone(), tool.clone(), release.clone());
+    let repo_hold = spawn_hold(Box::new(move || {
+        l1.with_repo(&t1, || {
+            while !r1.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }));
+    let (l2, s2, r2) = (l.clone(), s.clone(), release.clone());
+    let queue_hold = spawn_hold(Box::new(move || {
+        l2.with_sessions(&[s2], || {
+            while !r2.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        })
+        .unwrap();
+    }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while l.background_holders().len() < 2 {
+        assert!(Instant::now() < deadline, "holders never appeared");
+        thread::sleep(Duration::from_millis(5));
+    }
+    let held = l.background_holders();
+    let repo = held.iter().find(|h| h.repo.is_some()).unwrap();
+    assert_eq!(repo.repo.as_ref(), Some(&tool));
+    let queue = held.iter().find(|h| h.repo.is_none()).unwrap();
+    assert_eq!(queue.session.as_ref(), Some(&s));
+    let snapshot = l.queue_snapshot();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(snapshot[0]["origin"], "background");
+    release.store(true, Ordering::SeqCst);
+    repo_hold.join().unwrap();
+    queue_hold.join().unwrap();
+    assert!(l.background_holders().is_empty());
+
+    // A request's own hold is Origin::Request: not a background holder, and
+    // the queue snapshot says so.
+    let (l3, s3) = (l.clone(), s.clone());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let request = thread::spawn(move || {
+        let _scope = RequestScope::begin("sync", Some(s3.clone()));
+        l3.with_sessions(&[s3], || {
+            held_tx.send(()).unwrap();
+            go_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(l.background_holders().is_empty());
+    assert_eq!(l.queue_snapshot()[0]["origin"], "request");
+    go_tx.send(()).unwrap();
+    request.join().unwrap();
+}

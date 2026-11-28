@@ -105,6 +105,8 @@ export interface QueueJson {
   session: string;
   holder: string | null;
   since: SystemTimeJson | null;
+  /** Who the holder works for; absent from daemons up to 0.3.3, null when nobody holds. */
+  origin?: 'request' | 'background' | null;
   /** Methods waiting in this session's FIFO. */
   queued: string[];
 }
