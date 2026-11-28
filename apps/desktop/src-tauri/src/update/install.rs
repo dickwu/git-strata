@@ -3549,6 +3549,11 @@ fn retain_target(attempt: &mut RollbackAttempt, reason: TargetRecovery) {
 }
 
 fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
+    // The daemon's own seal check, or the legacy view for an older daemon.
+    if let Ok(view) = strata_client::drain_idle(status) {
+        progress(super::drain_wait::draining(&view, Duration::ZERO, false));
+        return view.idle;
+    }
     let inflight = list(status, "inflight");
     let background: Vec<_> = list(status, "holds")
         .into_iter()
@@ -3558,6 +3563,9 @@ fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
     progress(UpdateState::Draining {
         inflight,
         background,
+        blockers: Vec::new(),
+        waited_s: 0,
+        hidden: false,
     });
     idle
 }

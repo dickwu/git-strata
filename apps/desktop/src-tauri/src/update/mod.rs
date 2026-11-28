@@ -4,6 +4,7 @@ pub mod bundle;
 pub mod cache;
 pub mod check;
 pub mod cli_link;
+pub mod drain_wait;
 pub mod exec;
 pub mod install;
 pub mod manifest;

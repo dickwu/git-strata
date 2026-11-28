@@ -1119,10 +1119,11 @@ async fn renews_drain_and_cancel_releases_the_lease_without_a_seal() {
             if let UpdateState::Draining {
                 inflight,
                 background,
+                ..
             } = state
             {
                 saw_holders |=
-                    inflight == [json!({"phase": "confirming"})] && background.len() == 1;
+                    inflight == [json!({"phase": "confirming", "kind": "request"})] && background.len() == 1;
                 if h.fake.seconds() >= 35 && !requested {
                     h.coordinator.cancel().unwrap();
                     requested = true;

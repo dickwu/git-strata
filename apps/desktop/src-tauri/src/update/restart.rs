@@ -13,6 +13,7 @@ use crate::error::GuiError;
 use crate::service::{AGENT_LABEL, ServiceManager, launchctl::Launchctl, plist_for_home, scope};
 use crate::state::AppState;
 
+use super::drain_wait::{self, DRAIN_WAIT, Precheck};
 use super::exec::Operation;
 use super::state::UpdateState;
 use super::txn::DaemonIdentity;
@@ -172,10 +173,7 @@ impl RestartController {
                     DrainLease::AcquisitionUncertain => {
                         // A lost acquisition reply leaves no lease ID to release.
                         if !matches!(last_progress, Some(UpdateState::Draining { .. })) {
-                            progress(UpdateState::Draining {
-                                inflight: Vec::new(),
-                                background: Vec::new(),
-                            });
+                            progress(UpdateState::draining_empty());
                         }
                         return Err(GuiError::new(
                             Code::Unknown,
@@ -205,10 +203,7 @@ impl RestartController {
                     // Keep the operation in Draining so the UI shows the
                     // cleanup error and ends any expected restart window.
                     if !matches!(last_progress, Some(UpdateState::Draining { .. })) {
-                        progress(UpdateState::Draining {
-                            inflight: Vec::new(),
-                            background: Vec::new(),
-                        });
+                        progress(UpdateState::draining_empty());
                     }
                     let message = "Could not confirm that the drain lease was released. The daemon may still refuse writes.";
                     let message = match &refusal {
@@ -265,10 +260,20 @@ impl RestartController {
         target.verify_job(previous.pid, true).await?;
         self.check_bundle(target, &status, &previous.version, acknowledgement)
             .await?;
+        // A long-running blocker refuses here, before any lease, so writes are
+        // never fenced for a wait that cannot end soon.
+        if let Precheck::Busy(blockers) = drain_wait::precheck(&status, clock.now())? {
+            return Err(drain_wait::busy_error("restart", blockers));
+        }
 
         let mut first_status = Some(status);
         let mut renew_at = clock.monotonic();
         let mut last_progress = None;
+        // The ceiling counts from the first lease. A re-acquire after
+        // `lease_lost` keeps it.
+        let mut drain_started: Option<Instant> = None;
+        let mut not_idle_seen = 0u32;
+        let mut seal_blockers: Vec<Value> = Vec::new();
         loop {
             if flight.cancelled() {
                 return Ok(None);
@@ -358,21 +363,23 @@ impl RestartController {
                         return Err(error);
                     }
                 };
+                if drain_started.is_none() && lease.id().is_some() {
+                    drain_started = Some(now);
+                }
                 renew_at = now + RENEW_INTERVAL;
                 continue;
             }
 
-            let inflight = status_array(&status, "inflight")?.to_vec();
-            let background: Vec<Value> = status_array(&status, "holds")?
-                .iter()
-                .filter(|hold| hold["origin"] == "background")
-                .cloned()
-                .collect();
-            let idle = inflight.is_empty() && background.is_empty();
-            let next = UpdateState::Draining {
-                inflight,
-                background,
-            };
+            let mut view = strata_client::drain_idle(&status)?;
+            let idle = view.idle;
+            // The seal said not_idle while the status showed nothing: show what
+            // the seal named.
+            if view.blockers.is_empty() && !seal_blockers.is_empty() {
+                view.blockers = seal_blockers.clone();
+            }
+            let waited = drain_started.map_or(Duration::ZERO, |at| clock.monotonic() - at);
+            let hidden = drain_wait::hidden_work(&view, not_idle_seen);
+            let next = drain_wait::draining(&view, waited, hidden);
             if last_progress.as_ref() != Some(&next) {
                 progress(next.clone());
                 last_progress = Some(next.clone());
@@ -404,6 +411,10 @@ impl RestartController {
                             *lease = DrainLease::Absent;
                         }
                         flight.retry_drain();
+                        if busy(&error, "not_idle") {
+                            not_idle_seen += 1;
+                            seal_blockers = drain_wait::detail_blockers(&error);
+                        }
                         progress(next);
                     }
                     Err(error) if error.code != Code::Unknown.as_str() => {
@@ -427,6 +438,12 @@ impl RestartController {
                 }
             }
 
+            if let Some(at) = drain_started {
+                let waited = clock.monotonic() - at;
+                if waited >= DRAIN_WAIT && !flight.cancelled() {
+                    return Err(drain_wait::timeout_error("restart", view.blockers, waited));
+                }
+            }
             if !flight.cancelled() {
                 clock.sleep(POLL_INTERVAL).await;
             }
@@ -727,16 +744,6 @@ fn identity(status: &Value) -> Result<DaemonIdentity, GuiError> {
                 "The daemon did not report its PID, start time and version",
             )
         })
-}
-
-fn status_array<'a>(status: &'a Value, field: &str) -> Result<&'a [Value], GuiError> {
-    status[field].as_array().map(Vec::as_slice).ok_or_else(|| {
-        failure(
-            Code::InvalidInput,
-            "invalid_drain_status",
-            format!("The daemon did not report {field} for the drain"),
-        )
-    })
 }
 
 fn busy(error: &GuiError, reason: &str) -> bool {
@@ -1154,9 +1161,12 @@ mod tests {
     async fn busy_drain_shows_work_renews_at_thirty_seconds_and_cancels() {
         let mut busy = status(OLD_PID, OLD_VERSION, Some("first"));
         let confirm = json!({"method":"publish", "phase":"confirming", "repo":"tool", "started_at":"2026-11-17T17:00:00Z"});
-        let background = json!({"op":"catch_up", "origin":"background"});
+        let hold = json!({"repo":"tool", "method":"fetch", "session":null, "since":"2026-11-17T17:00:00Z", "origin":"background"});
+        let background = json!({"kind":"repo_lock", "repo":"tool", "method":"fetch", "session":null, "since":"2026-11-17T17:00:00Z", "configured":true});
+        let mut request = confirm.clone();
+        request["kind"] = json!("request");
         busy["inflight"] = json!([confirm]);
-        busy["holds"] = json!([background, {"origin":"request"}]);
+        busy["holds"] = json!([hold, {"origin":"request"}]);
         let mut background_only = busy.clone();
         background_only["inflight"] = json!([]);
         let socket = FakeSocket::new(vec![
@@ -1196,17 +1206,183 @@ mod tests {
             events,
             [
                 UpdateState::Draining {
-                    inflight: vec![confirm],
-                    background: vec![background.clone()]
+                    inflight: vec![request.clone()],
+                    background: vec![background.clone()],
+                    blockers: vec![request, background.clone()],
+                    waited_s: 0,
+                    hidden: false,
                 },
                 UpdateState::Draining {
                     inflight: vec![],
-                    background: vec![background]
+                    background: vec![background.clone()],
+                    blockers: vec![background],
+                    waited_s: 30,
+                    hidden: false,
                 },
                 UpdateState::Cancelled,
             ]
         );
         assert!(!controller.request_cancel());
+    }
+
+    /// A status whose daemon computes its own seal check.
+    fn with_seal_check(mut status: Value, blockers: Value) -> Value {
+        status["features"] = json!([DRAIN_FEATURE, "daemon.seal_check"]);
+        status["seal_check"] = json!({
+            "idle": blockers.as_array().unwrap().is_empty(),
+            "blockers": blockers,
+            "more": 0,
+        });
+        status
+    }
+
+    fn du_scan_since(started_at: &str) -> Value {
+        json!({"kind": "background_pass", "name": "du_scan", "started_at": started_at})
+    }
+
+    fn renew(id: &str) -> Exchange {
+        Exchange::drain(
+            json!({"on":true,"ttl_s":120,"lease_id":id}),
+            Some(ok(json!({"lease_id":id}))),
+        )
+    }
+
+    /// The exchanges of a drain that never idles, one status per fake second,
+    /// until the ceiling at 180 s: a lease at 0 s, renewed every 30 s, and
+    /// optionally lost and re-acquired at `reacquire_at`.
+    fn never_idle_script(reacquire_at: Option<u64>) -> (Vec<Exchange>, &'static str) {
+        let poll = |lease: &str| {
+            Exchange::status(with_seal_check(
+                status(OLD_PID, OLD_VERSION, Some(lease)),
+                json!([du_scan_since("2026-11-17T17:00:00Z")]),
+            ))
+        };
+        let mut script = vec![old(None), acquire("first")];
+        let (mut lease, mut renew_at, mut e, mut reacquired) = ("first", 30, 0, false);
+        loop {
+            if reacquire_at == Some(e) && !reacquired {
+                script.push(old(None));
+                script.push(acquire("second"));
+                (lease, renew_at, reacquired) = ("second", e + 30, true);
+                continue;
+            }
+            script.push(poll(lease));
+            if e >= renew_at {
+                script.push(renew(lease));
+                renew_at = e + 30;
+                continue;
+            }
+            if e >= 180 {
+                break;
+            }
+            e += 1;
+        }
+        script.push(cancel(lease));
+        (script, lease)
+    }
+
+    #[tokio::test]
+    async fn precheck_refuses_long_blocker_without_acquiring_lease() {
+        let long = with_seal_check(
+            status(OLD_PID, OLD_VERSION, None),
+            json!([du_scan_since("1970-01-01T00:00:00Z")]),
+        );
+        // The script has no acquire and no drain exchange: any lease would fail it.
+        let socket = FakeSocket::new(vec![Exchange::status(long)]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let clock = FakeClock::new();
+        clock.elapsed.store(1_000, Ordering::Relaxed);
+        let mut events = Vec::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.code, Code::Busy.as_str());
+        assert_eq!(error.reason(), Some("daemon_busy"));
+        assert_eq!(error.detail["blockers"][0]["name"], "du_scan");
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn draining_progress_carries_daemon_blockers() {
+        let pass = du_scan_since("2026-11-17T17:00:00Z");
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("first"),
+            Exchange::status(with_seal_check(
+                status(OLD_PID, OLD_VERSION, Some("first")),
+                json!([pass.clone()]),
+            )),
+            cancel("first"),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let controller = bundle(BUNDLE_VERSION, 7);
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                if matches!(state, UpdateState::Draining { .. }) {
+                    assert!(controller.request_cancel());
+                }
+                events.push(state);
+            })
+            .await
+            .unwrap();
+        socket.finish(&service);
+        assert_eq!(
+            events,
+            [
+                UpdateState::Draining {
+                    inflight: vec![],
+                    background: vec![],
+                    blockers: vec![pass],
+                    waited_s: 0,
+                    hidden: false,
+                },
+                UpdateState::Cancelled,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_times_out_after_three_minutes_and_releases_lease() {
+        let (script, lease) = never_idle_script(None);
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let mut events = Vec::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |state| events.push(state))
+            .await
+            .unwrap_err();
+        // The last exchange is the lease's cancel.
+        socket.finish(&service);
+        assert_eq!(lease, "first");
+        assert_eq!(error.code, Code::Busy.as_str());
+        assert_eq!(error.reason(), Some("drain_timeout"));
+        assert_eq!(error.detail["blockers"][0]["name"], "du_scan");
+        assert_eq!(error.detail["waited_s"], 180);
+        assert!(matches!(
+            events.iter().rev().nth(1),
+            Some(UpdateState::Draining { waited_s: 180, .. })
+        ));
+        assert_eq!(events.last(), Some(&UpdateState::Idle));
+    }
+
+    #[tokio::test]
+    async fn lease_reacquire_does_not_reset_drain_ceiling() {
+        // The lease is gone at 100 s and taken again. The ceiling still counts
+        // from the first lease, so it ends at 180 s and cancels the second.
+        let (script, lease) = never_idle_script(Some(100));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(lease, "second");
+        assert_eq!(error.reason(), Some("drain_timeout"));
+        assert_eq!(error.detail["waited_s"], 180);
     }
 
     #[tokio::test]
@@ -1260,11 +1436,13 @@ mod tests {
         assert!(matches!(
             events.as_slice(),
             [
-                UpdateState::Draining { .. },
+                UpdateState::Draining { hidden: false, .. },
                 UpdateState::Stopping,
-                UpdateState::Draining { .. },
+                UpdateState::Draining { hidden: false, .. },
                 UpdateState::Stopping,
-                UpdateState::Draining { .. },
+                UpdateState::Draining { hidden: false, .. },
+                // A legacy status showed nothing and the seal said not_idle.
+                UpdateState::Draining { hidden: true, .. },
                 UpdateState::Stopping,
                 UpdateState::WaitingDaemon { .. },
                 UpdateState::Done

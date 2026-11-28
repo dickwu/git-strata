@@ -1289,6 +1289,17 @@ it `authoritative: false`; the seal reply stays the final answer.
 `strata_client::not_idle_blockers(&error)` reads `detail.blockers` from a
 `not_idle` refusal and is empty for a daemon without the feature.
 
+The app's drain wait (`update/drain_wait.rs`, used by the restart flow):
+before it takes any lease it checks one status, and a blocker that has run for
+30 s or more (`PRECHECK_LONG`), or a request waiting on a confirmation prompt,
+refuses with `Busy daemon_busy` and the blockers in `detail.blockers`. No lease
+was taken, so writes were never fenced. After the first lease it waits at most
+3 min (`DRAIN_WAIT`, monotonic, not reset by a lease re-acquire); on timeout it
+releases the lease and returns `Busy drain_timeout` with `blockers` and
+`waited_s`. `UpdateState::Draining` carries `blockers`, `waited_s` (in 5 s
+steps) and `hidden`: true when an older daemon's status showed nothing but its
+seal said `not_idle`, i.e. work this version cannot list.
+
 A worker advertising `daemon.handover` supplies the optional `handover`
 field on the desktop's status reply. If its identity-checked drain stream
 receives `Busy upgrading` with `generation_changed: true`, the caller needs

@@ -27,8 +27,19 @@ pub enum UpdateState {
     Draining {
         /// The daemon's `inflight` entries.
         inflight: Vec<Value>,
-        /// Background entries from the daemon's `holds` list.
+        /// Repo-lock holders among the blockers (the dialog's older list).
         background: Vec<Value>,
+        /// Everything that blocks a seal, as the daemon's `seal_check` lists
+        /// it (or the legacy view for an older daemon).
+        #[serde(default)]
+        blockers: Vec<Value>,
+        /// Seconds since the lease was taken.
+        #[serde(default)]
+        waited_s: u64,
+        /// The seal said `not_idle` while an older daemon's status showed
+        /// nothing: there is work this version cannot list.
+        #[serde(default)]
+        hidden: bool,
     },
     Stopping,
     StopDetail {
@@ -59,6 +70,19 @@ pub enum UpdateState {
     CancelBlocked,
     BootoutFailed,
     FenceUncertain,
+}
+
+impl UpdateState {
+    /// `Draining` with nothing listed yet.
+    pub(super) fn draining_empty() -> Self {
+        Self::Draining {
+            inflight: Vec::new(),
+            background: Vec::new(),
+            blockers: Vec::new(),
+            waited_s: 0,
+            hidden: false,
+        }
+    }
 }
 
 /// Durable intents are written before the service or bundle operation they

@@ -692,7 +692,7 @@ async fn moves_formula_in_order_with_renewal_and_a_hold_longer_than_any_ttl() {
         ]
     );
     assert!(test.events().contains(&"renew".into()));
-    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { inflight, background } if inflight.len() == 1 && background.len() == 1)));
+    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { inflight, background, .. } if inflight.len() == 1 && background.len() == 1)));
     assert_eq!(progress.last(), Some(&UpdateState::Done));
     assert_eq!(test.fake.plist_program(), test.mover.program());
     assert_eq!(fs::read(test.mover.backup()).unwrap(), test.legacy);

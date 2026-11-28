@@ -1073,6 +1073,9 @@ impl MoveDaemon {
                 let update = UpdateState::Draining {
                     inflight,
                     background,
+                    blockers: Vec::new(),
+                    waited_s: 0,
+                    hidden: false,
                 };
                 if last_progress.as_ref() != Some(&update) {
                     progress(update.clone());
