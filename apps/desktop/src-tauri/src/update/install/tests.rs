@@ -708,6 +708,9 @@ impl InstallDaemon for Fake {
                     assert_eq!(lease_id, "lease");
                     assert!(state.lease && state.hold, "restart seals a held lease");
                     self.record(&mut state, "seal_restart");
+                    if let Some(reason) = state.seal_race.take() {
+                        return Err(problem(Code::Busy, reason, "try again"));
+                    }
                     // Exit 75, KeepAlive: a new process from the bundle on disk.
                     state.lease = false;
                     state.hold = false;
@@ -956,13 +959,16 @@ impl BundleOps for Fake {
 
     fn install(&self, update: VerifiedUpdate) -> tauri_plugin_updater::Result<()> {
         let mut state = self.data();
-        assert!(state.disabled && !state.loaded && state.pid.is_none());
+        // A hot swap replaces the bundle under a hold: loaded, serving, not disabled.
+        assert!(state.hold || (state.disabled && !state.loaded && state.pid.is_none()));
         assert_eq!(update.bytes, b"fake app archive");
         self.record(&mut state, "install");
         match state.swap {
             Swap::Replace => {
                 state.bundle = Some(TO);
-                state.daemon_version = TO;
+                if !state.hold {
+                    state.daemon_version = TO;
+                }
                 Ok(())
             }
             Swap::Unchanged => Err(tauri_plugin_updater::Error::Io(std::io::Error::other(
@@ -3661,4 +3667,83 @@ async fn a_refused_hold_seal_returns_to_draining_without_the_hot_flag() {
         .unwrap();
     assert_eq!(txn.phase, Phase::Stopping.name());
     assert!(!h.coordinator.store.install_details(&txn).unwrap().hot);
+}
+
+impl Harness {
+    /// A hot install from the start: drain, hold, then everything after.
+    async fn hot_install(&self) -> Result<InstallOutcome, GuiError> {
+        let coordinator = &self.coordinator;
+        let zip = coordinator.rollback_zip(FROM);
+        let prepared = coordinator
+            .adapters
+            .host
+            .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+            .await?;
+        let mut txn = self.record(Phase::Draining, true, None);
+        assert!(
+            coordinator.drain_and_seal(&mut txn, true, &mut |_| {}).await? == Seal::Held
+        );
+        coordinator
+            .hot_swap(&mut txn, prepared.update, &mut |_| {})
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_hot_swap_replaces_the_bundle_under_a_hold_and_restarts_without_bootout() {
+    let h = Harness::new();
+    assert_eq!(h.hot_install().await.unwrap(), InstallOutcome::Relaunch);
+    let trace = h.fake.trace();
+    assert!(
+        trace.ends_with(&["acquire", "seal_hold", "install", "seal_restart"]),
+        "{trace:?}"
+    );
+    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "disable", "enable"].contains(op)));
+    {
+        let f = h.fake.data();
+        assert!(f.loaded && !f.disabled && !f.hold && !f.lease);
+        assert_eq!((f.bundle, f.daemon_version, f.pid), (Some(TO), TO, Some(PID + 1)));
+    }
+    assert_eq!(
+        h.txn().map(|t| t.phase),
+        Some(Phase::Relaunching.name().into())
+    );
+    // The relaunched app finishes: the respawned daemon answers as the new version.
+    assert_eq!(
+        h.app(TO).reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Updated)
+    );
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn a_restart_seal_refused_as_not_idle_is_retried() {
+    let h = Harness::new();
+    let zip = h.coordinator.rollback_zip(FROM);
+    let prepared = h
+        .coordinator
+        .adapters
+        .host
+        .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+        .await
+        .unwrap();
+    let mut txn = h.record(Phase::Draining, true, None);
+    h.coordinator
+        .drain_and_seal(&mut txn, true, &mut |_| {})
+        .await
+        .unwrap();
+    h.fake.data().seal_race = Some("not_idle");
+    assert_eq!(
+        h.coordinator
+            .hot_swap(&mut txn, prepared.update, &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    let trace = h.fake.trace();
+    assert_eq!(
+        trace.iter().filter(|op| **op == "seal_restart").count(),
+        2,
+        "{trace:?}"
+    );
 }

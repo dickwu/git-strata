@@ -34,6 +34,8 @@ const STOP_BUDGET: Duration = Duration::from_secs(120);
 const START_BUDGET: Duration = Duration::from_secs(150);
 const LEASE_TTL_S: u32 = 120;
 const RENEW_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a hot swap retries a `not_idle` restart seal after the swap.
+const RESTART_SEAL_BUDGET: Duration = Duration::from_secs(60);
 
 pub type Progress<'a> = dyn FnMut(UpdateState) + Send + 'a;
 
@@ -299,6 +301,15 @@ enum Seal {
     Held,
     Uncertain,
     Cancelled,
+}
+
+/// The outcome of the hot bundle replacement.
+#[allow(dead_code)] // returned by `hot_swap_bundle`, wired in step 6
+enum HotSwapped {
+    /// The new bundle is in place and the old daemon is still held under this lease.
+    Target(String),
+    /// Recovery or a refused swap already ended the install.
+    Done(InstallOutcome),
 }
 
 enum Stopped {
@@ -3024,6 +3035,125 @@ impl InstallCoordinator {
             .flatten())
     }
 
+    /// Hot swap, step 4: end the hold with a restart (exit 75). The start is
+    /// journaled first. A `not_idle` refusal (a pass started since the hold)
+    /// is retried for `RESTART_SEAL_BUDGET`; a lost reply or a hold that
+    /// already ended is fine, because `start_new` waits for the new process.
+    async fn seal_restart(&self, txn: &mut Txn, lease_id: &str) -> Result<(), GuiError> {
+        let clock = &self.adapters.clock;
+        let now = unix_millis(clock.now());
+        self.install_phase(txn, Phase::StartingDaemon, |details| {
+            details.start_requested_ms = Some(now);
+        })?;
+        let started = clock.monotonic();
+        loop {
+            match self
+                .adapters
+                .daemon
+                .drain(DrainAction::SealRestart { lease_id })
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if error.code == Code::Unknown.as_str()
+                        || error.reason() == Some("lease_lost") =>
+                {
+                    return Ok(());
+                }
+                Err(error)
+                    if error.reason() == Some("not_idle")
+                        && clock.monotonic().duration_since(started) < RESTART_SEAL_BUDGET =>
+                {
+                    clock.sleep(POLL).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Hot swap: the whole hold-to-relaunch sequence after the hold seal.
+    #[allow(dead_code)] // called by `install` once the gate exists (step 6)
+    async fn hot_swap(
+        &self,
+        txn: &mut Txn,
+        update: VerifiedUpdate,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        match self.hot_swap_bundle(txn, update, progress).await? {
+            HotSwapped::Done(outcome) => Ok(outcome),
+            HotSwapped::Target(lease_id) => {
+                self.seal_restart(txn, &lease_id).await?;
+                // The app is replaced too: it relaunches, and its reconcile
+                // waits for the new daemon (`StartingDaemon`).
+                self.start_new(txn, true, progress).await
+            }
+        }
+    }
+
+    /// Hot swap, step 3: replace the bundle while the daemon stays held and
+    /// the job stays loaded (no fence, no bootout). The daemon must still be
+    /// the held predecessor; otherwise recovery decides. A refused swap
+    /// releases the hold and ends `Unchanged`; an unverifiable bundle is left
+    /// to the restore flow (`recover_hold`).
+    #[allow(dead_code)] // reached through `hot_swap`
+    async fn hot_swap_bundle(
+        &self,
+        txn: &mut Txn,
+        update: VerifiedUpdate,
+        progress: &mut Progress<'_>,
+    ) -> Result<HotSwapped, GuiError> {
+        if self.inspect_for_recovery(txn, progress).await? != Installed::Previous {
+            progress(UpdateState::RestoreFailed);
+            return Err(unexpected());
+        }
+        let held = match txn.from_daemon.clone() {
+            Some(predecessor) => self.held_lease(&predecessor).await?,
+            None => None,
+        };
+        let Some(lease_id) = held else {
+            return Ok(HotSwapped::Done(self.recover_hold(txn, progress).await?));
+        };
+        let vacant = self
+            .named_kept_paths()
+            .into_iter()
+            .filter(|path| {
+                fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+            .collect();
+        self.install_phase(txn, Phase::Installing, |details| {
+            details.kept_candidates = vacant;
+        })?;
+        progress(UpdateState::Installing);
+        let bundles = self.adapters.bundles.clone();
+        let bundle = self.paths.bundle.clone();
+        let saved = txn.clone();
+        let kept = blocking(move || {
+            let result =
+                super::bundle::install_verified(bundles.as_ref(), update, &bundle, &saved)?;
+            Ok(match result {
+                Err(tauri_plugin_updater::Error::PreviousAppNotRestored(path)) => Some(path),
+                _ => None,
+            })
+        })
+        .await?;
+        if let Some(path) = kept {
+            self.store
+                .edit_install(txn, None, |details| details.kept_bundle = Some(path))?;
+        }
+        match self.inspect_for_recovery(txn, progress).await? {
+            Installed::Target => Ok(HotSwapped::Target(lease_id)),
+            Installed::Previous => {
+                self.release_hold(&lease_id).await?;
+                self.phase(txn, Phase::Unchanged)?;
+                Ok(HotSwapped::Done(
+                    self.resume_old(txn, InstallOutcome::Unchanged, progress)
+                        .await?,
+                ))
+            }
+            Installed::Invalid => Ok(HotSwapped::Done(self.recover_hold(txn, progress).await?)),
+        }
+    }
+
     /// A `lease_lost` reply means the hold is already gone.
     async fn release_hold(&self, lease_id: &str) -> Result<(), GuiError> {
         match self
@@ -3069,27 +3199,9 @@ impl InstallCoordinator {
             Installed::Target => {
                 if let Some(id) = &held {
                     // The new bundle is in place but the held daemon is still
-                    // the old process: journal the start, then end the hold
-                    // with a restart so launchd starts the new binary.
-                    let now = unix_millis(self.adapters.clock.now());
-                    self.install_phase(txn, Phase::StartingDaemon, |details| {
-                        details.start_requested_ms = Some(now);
-                    })?;
-                    match self
-                        .adapters
-                        .daemon
-                        .drain(DrainAction::SealRestart { lease_id: id })
-                        .await
-                    {
-                        Ok(_) => {}
-                        // The reply may have been lost after the daemon
-                        // accepted it, or the hold ended on its own: either
-                        // way `start_new` waits for the new process.
-                        Err(error)
-                            if error.code == Code::Unknown.as_str()
-                                || error.reason() == Some("lease_lost") => {}
-                        Err(error) => return Err(error),
-                    }
+                    // the old process: end the hold with a restart so launchd
+                    // starts the new binary.
+                    self.seal_restart(txn, id).await?;
                 }
                 self.start_new(txn, false, progress).await
             }
