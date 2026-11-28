@@ -171,6 +171,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.seal_check",
     "du.checkouts",
     "daemon.socket_activation",
+    "daemon.hold_exit",
 ];
 
 /// The launchd label of the agent.

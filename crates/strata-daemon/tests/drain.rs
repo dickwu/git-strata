@@ -1051,7 +1051,9 @@ fn hold_is_permanent_until_matching_cancel_or_signal() {
             "Busy",
             "lease_lost",
         );
-        refused(seal(socket, &id, "restart"), "InvalidInput", "sealed");
+        // Only a restart may follow a hold (`daemon.hold_exit`, below).
+        refused(seal(socket, &id, "stop"), "InvalidInput", "sealed");
+        refused(seal(socket, &id, "hold"), "InvalidInput", "sealed");
         data(rpc(socket, "drain", json!({ "on": false, "lease_id": id })));
         assert_eq!(
             data(rpc(socket, "daemon_status", json!({})))["draining"],
@@ -1095,6 +1097,38 @@ fn terminal_seal_replies_and_exits_with_a_stalled_reader() {
         seal_when_idle(socket, &id, "restart");
         ended.recv_timeout(WAIT).unwrap().unwrap();
         drop(stalled);
+    });
+    drop(daemon);
+    assert_eq!(core.close_with_exit_code().unwrap(), 75);
+    assert_eq!(shutdown_record(&fx)["mode"], "restart");
+}
+
+/// `daemon.hold_exit`: a held daemon keeps serving reads while the updater
+/// replaces the bundle, then a second seal turns the hold into a restart.
+#[test]
+fn a_held_daemon_can_be_sealed_again_to_restart() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, ended| {
+        let id = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        seal_when_idle(socket, &id, "hold");
+        assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
+        // A hold is not sealed twice with another hold.
+        refused(
+            rpc(
+                socket,
+                "drain",
+                json!({ "seal": true, "lease_id": id, "then": "hold" }),
+            ),
+            "InvalidInput",
+            "sealed",
+        );
+        refused(seal(socket, &id, "stop"), "InvalidInput", "sealed");
+        let status = data(rpc(socket, "daemon_status", json!({})));
+        assert_eq!(status["draining"]["then"], "hold");
+        seal_when_idle(socket, &id, "restart");
+        ended.recv_timeout(WAIT).unwrap().unwrap();
     });
     drop(daemon);
     assert_eq!(core.close_with_exit_code().unwrap(), 75);

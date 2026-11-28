@@ -464,7 +464,12 @@ impl Drain {
                     .as_ref()
                     .filter(|l| l.id == *lease_id)
                     .ok_or_else(lease_lost)?;
-                if lease.then.is_some() {
+                // A hold may be turned into a restart once, so the updater can
+                // replace the bundle while this process keeps running from the
+                // old inode and then end it with exit 75 (`daemon.hold_exit`).
+                // Any other second seal is refused as before.
+                let upgrade = lease.then == Some(DrainThen::Hold) && *then == DrainThen::Restart;
+                if lease.then.is_some() && !upgrade {
                     return Err(sealed());
                 }
                 if state.closing {
