@@ -3747,3 +3747,31 @@ async fn a_restart_seal_refused_as_not_idle_is_retried() {
         "{trace:?}"
     );
 }
+
+#[tokio::test]
+async fn a_refused_hot_swap_releases_the_hold_and_ends_unchanged() {
+    let h = Harness::new();
+    h.fake.data().swap = Swap::Unchanged;
+    assert_eq!(h.hot_install().await.unwrap(), InstallOutcome::Unchanged);
+    let trace = h.fake.trace();
+    assert!(trace.ends_with(&["seal_hold", "install", "release"]), "{trace:?}");
+    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "seal_restart"].contains(op)));
+    let f = h.fake.data();
+    assert!(!f.hold && !f.lease && f.loaded && f.pid == Some(PID));
+    drop(f);
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn a_hot_swap_that_loses_the_bundle_never_leaves_the_daemon_held() {
+    let h = Harness::new();
+    h.fake.data().swap = Swap::Missing;
+    let error = h.hot_install().await.unwrap_err();
+    assert!(error.reason().is_some());
+    let f = h.fake.data();
+    assert!(!f.hold && !f.lease, "the hold was released");
+    assert!(f.loaded && !f.disabled && f.pid == Some(PID));
+    drop(f);
+    // The journal remains for the restore flow.
+    assert!(h.txn().is_some());
+}

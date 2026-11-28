@@ -3072,8 +3072,33 @@ impl InstallCoordinator {
     }
 
     /// Hot swap: the whole hold-to-relaunch sequence after the hold seal.
+    /// Step 5: an error while the daemon is still held (before the restart
+    /// seal) never leaves it held if recovery can help: the hold is released,
+    /// or the restart is finished. The original error is reported when
+    /// recovery cannot finish either; the journal then still names the hold
+    /// for the next reconcile.
     #[allow(dead_code)] // called by `install` once the gate exists (step 6)
     async fn hot_swap(
+        &self,
+        txn: &mut Txn,
+        update: VerifiedUpdate,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        match self.hot_swap_inner(txn, update, progress).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error)
+                if txn.phase == Phase::Holding.name() || txn.phase == Phase::Installing.name() =>
+            {
+                match self.recover_hold(txn, progress).await {
+                    Ok(outcome) => Ok(outcome),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn hot_swap_inner(
         &self,
         txn: &mut Txn,
         update: VerifiedUpdate,
