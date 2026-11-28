@@ -20,7 +20,13 @@ cask "git-strata-desktop" do
   depends_on arch: :arm64
   depends_on macos: :ventura
 
+  # The app bundle carries the CLI and the daemon. Link both onto the Homebrew
+  # prefix; the links point at the stable /Applications path, so the in-app
+  # updater (which swaps the bundle) never breaks them. `brew uninstall --cask`
+  # removes the links it made.
   app "GIT STRATA.app"
+  binary "#{appdir}/GIT STRATA.app/Contents/MacOS/git-strata", target: "git-strata"
+  binary "#{appdir}/GIT STRATA.app/Contents/MacOS/git-stratad", target: "git-stratad"
 
   uninstall quit: "io.github.dickwu.git-strata"
 
@@ -39,22 +45,31 @@ cask "git-strata-desktop" do
     If the app is not listed there, run:
       sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"
 
-    This app includes the daemon and command-line tools. On a fresh install,
-    open GIT STRATA and choose Set up daemon in the Daemon panel.
+    This app includes the daemon and command-line tools, and this cask links
+    git-strata and git-stratad onto your PATH. On a fresh install, open
+    GIT STRATA and choose Set up daemon in the Daemon panel.
 
-    Run this before upgrading an existing desktop install whose daemon uses
-    the formula. It keeps Homebrew from autoremoving the formula when the cask
-    drops the dependency.
+    The standalone dickwu/tap/git-strata formula is deprecated and frozen at
+    0.3.3. If it is still installed, it keeps the command-line tools at 0.3.3
+    while this app moves on, and Homebrew cannot link the app's tools over its
+    links. Once the Daemon panel shows that the LaunchAgent runs the bundled
+    daemon, keep agents idle and run:
 
-      brew tab --installed-on-request dickwu/tap/git-strata
+      brew uninstall dickwu/tap/git-strata
+      brew reinstall --cask dickwu/tap/git-strata-desktop
 
-    The 0.3.0 release notes show the order for upgrading the formula and app.
-      https://github.com/dickwu/git-strata/blob/main/docs/release-notes/v0.3.0.md
+    Keep the daemon running and leave ~/Library/LaunchAgents/com.gwd.git-stratad.plist
+    in place. If the LaunchAgent still runs the formula's daemon, choose
+    Move the daemon into the app first. For a headless install without the app
+    window, see the README (CLI-only or headless).
+      https://github.com/dickwu/git-strata#readme
 
-    After moving the daemon into the app, use the in-app updater. Homebrew can
-    still replace the app, for example with a greedy upgrade. If it does, follow
-    the app's Restart daemon prompt. A daemon crash before that restart can
-    cause launchd to start the new bundled binary before you confirm the change.
+    Then check `git-strata --version` and run `npx skills update git-strata -g`.
+
+    Use the in-app updater for later releases. Homebrew can still replace the
+    app, for example with a greedy upgrade. If it does, follow the app's
+    Restart daemon prompt. A daemon crash before that restart can cause launchd
+    to start the new bundled binary before you confirm the change.
 
     Once the LaunchAgent runs the bundled daemon, quit GIT STRATA and stop
     the daemon before uninstalling the app.
@@ -74,9 +89,9 @@ cask "git-strata-desktop" do
     If the job is still loaded after a timeout, retry the stop and check again.
     Continue only when print explicitly reports that the service could not be
     found in this domain (exit 113). Remove the plist at
-    ~/Library/LaunchAgents/com.gwd.git-stratad.plist and the git-strata and
-    git-stratad symlinks in /opt/homebrew/bin (or /usr/local/bin) that point
-    into this app. Then run `brew uninstall --cask dickwu/tap/git-strata-desktop`
+    ~/Library/LaunchAgents/com.gwd.git-stratad.plist and any git-strata and
+    git-stratad symlinks in /opt/homebrew/bin or /usr/local/bin that the app's
+    Install command-line tool made (the cask removes its own). Then run `brew uninstall --cask dickwu/tap/git-strata-desktop`
     or move the app to the Trash. Keep the config, store and sessions.
   EOS
 end
