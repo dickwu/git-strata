@@ -686,3 +686,35 @@ fn print_plist_and_version_only_print() {
         "nothing created under HOME"
     );
 }
+
+#[test]
+fn plist_gives_launchd_the_daemon_socket() {
+    use strata_daemon::plist::{plist_text, sockets_entry};
+    let bin = Path::new("/Applications/GIT STRATA.app/Contents/MacOS/git-stratad");
+    // A space and an `&` in the path stay one literal string, XML-escaped.
+    let home = Path::new("/Users/a b&c");
+    let text = plist_text(bin, home);
+    let socket = strata_daemon::socket_path(&strata_daemon::config_dir_for_home(home));
+    assert_eq!(
+        socket.to_str().unwrap(),
+        "/Users/a b&c/Library/Application Support/git-strata/daemon.sock"
+    );
+    for want in [
+        "<key>Sockets</key>",
+        "<key>Listener</key>",
+        "<key>SockPathName</key>\n      <string>/Users/a b&amp;c/Library/Application Support/git-strata/daemon.sock</string>",
+        "<key>SockPathMode</key>\n      <integer>384</integer>",
+        "<key>SockType</key>\n      <string>stream</string>",
+        "<key>SuccessfulExit</key>",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    assert!(text.ends_with("</dict>\n</plist>\n"));
+    assert_eq!(text.matches("<dict>").count(), text.matches("</dict>").count());
+    // A path that cannot fit sockaddr_un leaves launchd out of it.
+    let long = std::path::PathBuf::from(format!("/Users/{}", "x".repeat(60)));
+    assert_eq!(sockets_entry(&long), "");
+    assert!(!plist_text(bin, &long).contains("Sockets"));
+    // The socket name is the one the daemon asks launchd for.
+    assert_eq!(strata_daemon::launchd_socket::SOCKET_NAME, "Listener");
+}

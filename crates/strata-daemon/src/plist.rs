@@ -126,7 +126,7 @@ pub fn plist_text(bin: &Path, home: &Path) -> String {
     <string>{path}</string>
   </dict>
   <key>StandardErrorPath</key>
-  <string>{err}</string>
+  <string>{err}</string>{sockets}
 </dict>
 </plist>
 "#,
@@ -136,6 +136,49 @@ pub fn plist_text(bin: &Path, home: &Path) -> String {
         bin = xml(&bin.to_string_lossy()),
         path = xml(&crate::install_path_for_home(home)),
         err = xml(&err.to_string_lossy()),
+        sockets = sockets_entry(home),
+    )
+}
+
+/// `sockaddr_un.sun_path` is 104 bytes on macOS, with the final NUL.
+const SUN_PATH_MAX: usize = 104;
+
+/// The launchd `Sockets` entry that makes launchd own the daemon socket
+/// (feature `daemon.socket_activation`, `launchd_socket.rs`): clients that
+/// connect while the daemon restarts wait in the backlog. The path is the
+/// daemon's own socket path, written literally (a space needs no quoting in a
+/// plist string; only XML escaping). Mode 0600 matches `startup::bind`.
+/// Nothing is written when the path cannot be a unix socket address (too long
+/// or not UTF-8): the daemon then binds the socket itself as before.
+///
+/// launchd creates the socket before it starts the job, and does not create
+/// the directory: the config directory must exist when the job is loaded
+/// (`install_agent_with` and the app's setup create it).
+pub fn sockets_entry(home: &Path) -> String {
+    let socket = crate::socket_path(&crate::config_dir_for_home(home));
+    let Some(text) = socket.to_str() else {
+        return String::new();
+    };
+    if text.len() >= SUN_PATH_MAX {
+        return String::new();
+    }
+    format!(
+        r#"
+  <key>Sockets</key>
+  <dict>
+    <key>{name}</key>
+    <dict>
+      <key>SockPathName</key>
+      <string>{path}</string>
+      <key>SockPathMode</key>
+      <integer>{mode}</integer>
+      <key>SockType</key>
+      <string>stream</string>
+    </dict>
+  </dict>"#,
+        name = crate::launchd_socket::SOCKET_NAME,
+        path = xml(text),
+        mode = 0o600,
     )
 }
 
