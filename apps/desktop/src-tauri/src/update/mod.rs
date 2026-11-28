@@ -495,6 +495,25 @@ impl install::InstallHost for Installed {
         }
         plist_migrate::refresh(plist, &existing, &template, &rendered)
     }
+    fn hot_swap_ready(&self, plist: &Path) -> Result<bool, GuiError> {
+        // Off until the swap has been verified under real launchd. The loaded
+        // restart policy was already verified by the coordinator.
+        if !hot_swap_enabled() {
+            return Ok(false);
+        }
+        let program = self.bundle.join("Contents/MacOS/git-stratad");
+        let rendered = exec::checked(
+            &self.home,
+            exec::Operation::PrintDaemonPlist { program: &program },
+        )?;
+        let existing = read_regular(plist, 1 << 20)
+            .map_err(|e| GuiError::internal(format!("Cannot read the LaunchAgent: {e}")))?;
+        let existing = bundle::decode_move_plist(&existing)?;
+        let template = bundle::decode_move_plist(&rendered)?;
+        Ok(plist_migrate::allows_hot_swap(&plist_migrate::plan(
+            &existing, &template,
+        )))
+    }
     fn verify_loaded_policy(&self, dump: &str) -> Result<(), GuiError> {
         if restart::has_restart_policy(dump) {
             return Ok(());
@@ -505,6 +524,18 @@ impl install::InstallHost for Installed {
             json!({"reason":"agent_keepalive_mismatch"}),
         ))
     }
+}
+
+/// The no-bootout swap is off until it has been verified under real launchd.
+/// A developer can turn it on with `GIT_STRATA_HOT_SWAP=1` in the app's
+/// environment; the coordinator still needs the daemon's `daemon.hold_exit`
+/// and a plist that needs no migration.
+#[cfg(target_os = "macos")]
+const HOT_SWAP_DEFAULT: bool = false;
+
+#[cfg(target_os = "macos")]
+fn hot_swap_enabled() -> bool {
+    std::env::var("GIT_STRATA_HOT_SWAP").map_or(HOT_SWAP_DEFAULT, |v| v == "1")
 }
 
 #[cfg(target_os = "macos")]

@@ -1321,9 +1321,17 @@ exits 75 and launchd's `KeepAlive` starts the new binary at the same path; the
 job is never booted out. A refused swap releases the hold; a refused restart
 after the swap puts the old bundle back and releases, or, if it cannot,
 releases and reports `bundle_newer_than_daemon` (the drained restart flow takes
-it from there). It is tested against fakes only and is **not yet called by the
-install coordinator**: that needs a journal phase for the held state and a
-reconcile step that releases a hold left by a crashed app.
+it from there). `hot_swap.rs` is the
+standalone ordering, tested against fakes; the install coordinator
+(`install.rs`) runs the same sequence as journaled steps. The hold is its own
+phase (`holding`, with `details.hot`); a held lease has no TTL, so a crash
+leaves writes refused until the next launch, and `reconcile` reads the daemon
+and releases an orphaned hold (or finishes the restart if the swap had already
+happened). The coordinator takes this path only when the daemon advertises
+`daemon.hold_exit`, the host says `hot_swap_ready` (plist needs no migration)
+and the setting is on; otherwise it runs the cold path unchanged. The setting is
+**off by default** (`GIT_STRATA_HOT_SWAP=1` turns it on in a developer's
+environment) until the swap has been verified under real launchd.
 
 The cold update path adds the launchd `Sockets` entry to an existing plist
 (`plist_migrate.rs`): right before `bootstrap`, with the job unloaded, a plist

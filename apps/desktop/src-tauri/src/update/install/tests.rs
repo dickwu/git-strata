@@ -71,6 +71,9 @@ struct FakeState {
     lease: bool,
     /// The lease is sealed `hold` (a hot swap holds the daemon).
     hold: bool,
+    /// The daemon advertises `daemon.hold_exit` and the host allows the hot swap.
+    hot_feature: bool,
+    hot_ready: bool,
     lease_expires: Option<u64>,
     drain_status_override: Option<Option<Value>>,
     drain_status_override_until: Option<u64>,
@@ -125,6 +128,8 @@ impl Default for FakeState {
             started: 0,
             lease: false,
             hold: false,
+            hot_feature: false,
+            hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
             drain_status_override_until: None,
@@ -641,7 +646,11 @@ impl InstallDaemon for Fake {
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
                 "version": state.answering_version.unwrap_or(state.daemon_version),
                 "store_schema": 7,
-                "features": if state.feature {vec!["daemon.drain"]} else {vec![]},
+                "features": match (state.feature, state.hot_feature) {
+                    (true, true) => vec!["daemon.drain", "daemon.hold_exit"],
+                    (true, false) => vec!["daemon.drain"],
+                    _ => vec![],
+                },
                 "inflight": if busy {vec![json!({"phase": "confirming"})]} else {vec![]},
                 "holds": if busy {vec![json!({"origin": "background"})]} else {vec![]},
                 "draining": if state.lease {
@@ -771,6 +780,10 @@ impl InstallDaemon for Fake {
 }
 
 impl InstallHost for Fake {
+    fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
+        Ok(self.data().hot_ready)
+    }
+
     fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
         assert_eq!(plist, self.plist);
         assert!(!self.data().loaded, "the plist is only rewritten while unloaded");
@@ -3774,4 +3787,28 @@ async fn a_hot_swap_that_loses_the_bundle_never_leaves_the_daemon_held() {
     drop(f);
     // The journal remains for the restore flow.
     assert!(h.txn().is_some());
+}
+
+#[tokio::test]
+async fn install_takes_the_hot_path_only_when_daemon_and_host_both_allow_it() {
+    for (feature, ready, hot) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let h = Harness::new();
+        {
+            let mut f = h.fake.data();
+            f.hot_feature = feature;
+            f.hot_ready = ready;
+        }
+        assert_eq!(h.install().await, InstallOutcome::Relaunch);
+        let trace = h.fake.trace();
+        assert_eq!(trace.contains(&"seal_hold"), hot, "{trace:?}");
+        assert_eq!(trace.contains(&"bootout"), !hot, "{trace:?}");
+        assert_eq!(trace.contains(&"seal_restart"), hot, "{trace:?}");
+        assert_eq!(trace.contains(&"seal"), !hot, "{trace:?}");
+        // Either way the relaunched app finishes on the new daemon.
+        assert_eq!(
+            h.app(TO).reconcile(&mut |_| {}).await.unwrap(),
+            Some(InstallOutcome::Updated)
+        );
+        assert!(h.txn().is_none());
+    }
 }

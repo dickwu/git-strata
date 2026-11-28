@@ -214,6 +214,12 @@ pub trait InstallHost: Send + Sync {
     fn refresh_plist(&self, _plist: &Path) -> Result<bool, GuiError> {
         Ok(false)
     }
+    /// Whether the no-bootout swap may be used: it is enabled, and the plist
+    /// needs no migration (`plist_migrate::allows_hot_swap`). Any doubt is
+    /// false, which keeps the cold path.
+    fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
+        Ok(false)
+    }
     fn check_preconditions(&self, _running: Option<&str>, _bundled: &str) -> Result<(), GuiError> {
         Ok(())
     }
@@ -304,7 +310,6 @@ enum Seal {
 }
 
 /// The outcome of the hot bundle replacement.
-#[allow(dead_code)] // returned by `hot_swap_bundle`, wired in step 6
 enum HotSwapped {
     /// The new bundle is in place and the old daemon is still held under this lease.
     Target(String),
@@ -556,6 +561,23 @@ impl InstallCoordinator {
             let (job, sealed) = match eligible {
                 Eligible::Serving(identity, _) => {
                     txn.from_daemon = Some(identity);
+                    if self.hot_allowed().await {
+                        // Hold, swap under the hold, restart; the job is never
+                        // booted out. Everything after the hold seal is
+                        // journaled (`holding`, `details.hot`).
+                        match self.drain_and_seal(&mut txn, true, progress).await? {
+                            Seal::Cancelled => {
+                                return self.finish(&txn, InstallOutcome::Cancelled, progress);
+                            }
+                            Seal::Held => {
+                                return self.hot_swap(&mut txn, prepared.update, progress).await;
+                            }
+                            // The reply to the hold seal was lost: recovery
+                            // reads the daemon and releases or finishes it.
+                            Seal::Uncertain => return self.recover_hold(&mut txn, progress).await,
+                            Seal::Accepted => return Err(unexpected()),
+                        }
+                    }
                     let seal = self.drain_and_seal(&mut txn, false, progress).await?;
                     if seal == Seal::Cancelled {
                         return self.finish(&txn, InstallOutcome::Cancelled, progress);
@@ -609,6 +631,28 @@ impl InstallCoordinator {
             }
         }
         self.swap(&mut txn, prepared.update, progress).await
+    }
+
+    /// The hot path needs the daemon to say it can end a hold with a restart
+    /// and the host to say the plist and settings allow it. Any failure to
+    /// find out is "no": the cold path is the default.
+    async fn hot_allowed(&self) -> bool {
+        let Ok(status) = self.adapters.daemon.status().await else {
+            return false;
+        };
+        let has = |name: &str| {
+            status["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|f| f == name))
+        };
+        if !(has("daemon.drain") && has("daemon.hold_exit")) {
+            return false;
+        }
+        let host = self.adapters.host.clone();
+        let plist = self.paths.plist.clone();
+        blocking(move || host.hot_swap_ready(&plist))
+            .await
+            .unwrap_or(false)
     }
 
     /// Recovery controls use fresh identity and schema evidence. A stale
@@ -3077,7 +3121,6 @@ impl InstallCoordinator {
     /// or the restart is finished. The original error is reported when
     /// recovery cannot finish either; the journal then still names the hold
     /// for the next reconcile.
-    #[allow(dead_code)] // called by `install` once the gate exists (step 6)
     async fn hot_swap(
         &self,
         txn: &mut Txn,
@@ -3120,7 +3163,6 @@ impl InstallCoordinator {
     /// the held predecessor; otherwise recovery decides. A refused swap
     /// releases the hold and ends `Unchanged`; an unverifiable bundle is left
     /// to the restore flow (`recover_hold`).
-    #[allow(dead_code)] // reached through `hot_swap`
     async fn hot_swap_bundle(
         &self,
         txn: &mut Txn,
