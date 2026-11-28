@@ -271,7 +271,8 @@ Everything else: [errors.md](errors.md).
    Never bypass a human gate. There is no `--yes`, `--force` or env var, and
    faking a TTY (`script`, `expect`, a pty) is bypassing. These are the
    human's; print the exact command and stop:
-   - `git-strata rm --session S --discard`
+   - `git-strata rm --session S --discard [--no-trash]` (`--no-trash` deletes the
+     directories at once, not recoverable)
    - `git-strata deps approve <ID> [--sessions S,S]`
    - `git-strata push <REPO>`, and a `publish` that pushes, when the repo
      needs confirmation (`publish.confirm` true in pins.json or config.toml;

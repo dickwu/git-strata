@@ -3203,3 +3203,41 @@ fn purger_resumes_a_queue_left_by_the_last_daemon() {
     drop(d);
     core.close().unwrap();
 }
+
+/// next-gc: `gc` with `purge_now` skips the age floor (a young entry goes
+/// to the purger) and keeps the reference checks; it is the plain global gc
+/// only; `rm --no-trash` goes with `--discard`.
+#[test]
+fn gc_purge_now_and_no_trash_shapes() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    let root = fx.config.paths.root.clone();
+    let trash = root.join("store/trash");
+    fs::create_dir_all(&trash).unwrap();
+    let young = trash.join(format!("{}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(), "7".repeat(32)));
+    fs::create_dir_all(young.join("x")).unwrap();
+    fs::write(young.join("x/f"), b"y").unwrap();
+    serving(&d, || {
+        let g = ok(call(&sock, "gc", json!({ "repo": null })));
+        assert_eq!((g["trash"]["staged"].clone(), g["trash"]["young"].clone()), (json!(0), json!(1)), "{g:#}");
+        assert!(young.exists(), "the floor still holds without purge_now");
+        for p in [
+            json!({ "repo": null, "store": true, "purge_now": true }),
+            json!({ "repo": "tool", "purge_now": true }),
+            json!({ "repo": null, "store": true, "dry_run": true, "purge_now": true }),
+        ] {
+            let r = call(&sock, "gc", p.clone());
+            assert_eq!(r["error"]["detail"]["reason"], json!("purge_now_scope"), "{p}: {r:#}");
+        }
+        let g = ok(call(&sock, "gc", json!({ "repo": null, "purge_now": true })));
+        assert_eq!(g["trash"]["staged"], json!(1), "{g:#}");
+        assert!(!young.exists());
+        wait_for("purged", || fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true));
+        let r = call(&sock, "rm", json!({ "session": "s-aaaaaaaa", "discard": false, "no_trash": true }));
+        assert_eq!(r["error"]["detail"]["reason"], json!("no_trash_without_discard"), "{r:#}");
+    });
+    drop(d);
+    core.close().unwrap();
+}

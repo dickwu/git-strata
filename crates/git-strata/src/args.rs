@@ -219,6 +219,10 @@ pub enum Cmd {
         /// Discard unpublished changes (needs a TTY and confirmation)
         #[arg(long)]
         discard: bool,
+        /// With --discard: delete the session's directories right away instead
+        /// of keeping them in the trash for 1 h (needs a TTY; not recoverable)
+        #[arg(long, requires = "discard")]
+        no_trash: bool,
     },
     /// Collect garbage (old bases, removed sessions, old store/trash)
     #[command(after_long_help = crate::help::GC_AFTER)]
@@ -230,6 +234,11 @@ pub enum Cmd {
         /// With --store: report what it would reclaim, change nothing
         #[arg(long, requires = "store")]
         dry_run: bool,
+        /// Empty the trash now: skip the 1 h age floor (entries a session,
+        /// workspace or git link still names stay). The daemon deletes in the
+        /// background; see `daemon status` (purge)
+        #[arg(long, conflicts_with_all = ["store", "dry_run"])]
+        purge_now: bool,
     },
     /// Disk usage of the data root (cached; CoW-aware)
     #[command(after_long_help = crate::help::DU_AFTER)]

@@ -509,7 +509,7 @@ impl<'a> Run<'a> {
         // The same protection as `gc_trash` (review GS-09): an entry a row or
         // a git link still names stays. Eligible entries are staged, then
         // purged in bounded steps (resumable: the queue is a directory).
-        let stage = self.st.stage_locked(self, &self.refs)?;
+        let stage = self.st.stage_locked(self, &self.refs, None)?;
         self.report.trash_refused.extend(stage.refused);
         self.report.trash_staged += stage.staged;
         if self.inline_purge {
@@ -1103,11 +1103,40 @@ impl Store {
             run.floor = Duration::ZERO;
         }
         let refs = self.trash_refs(extra)?;
-        self.stage_locked(&run, &refs)
+        self.stage_locked(&run, &refs, None)
     }
 
-    /// [`Store::trash_stage`] under a gc lock the caller holds.
-    fn stage_locked(&self, run: &Run<'_>, refs: &[PathBuf]) -> Result<StageReport> {
+    /// Stage exactly `entries` (paths of direct children of `store/trash/`,
+    /// as `retire_dir` returned them) at any age: the human-only
+    /// `rm --discard --no-trash`. The reference checks apply as for any
+    /// entry; one a row or `extra` names stays in trash and is listed in
+    /// `refused`. A path that is not a trash entry is an error.
+    pub fn trash_stage_entries(&self, entries: &[PathBuf], extra: &[PathBuf]) -> Result<StageReport> {
+        self.writable()?;
+        let mut names = Vec::new();
+        for e in entries {
+            let rel = e.strip_prefix(&self.root).ok().and_then(|r| r.strip_prefix("store/trash").ok());
+            match rel.and_then(|r| r.to_str()) {
+                Some(n) if !n.is_empty() && !n.contains('/') => names.push(n.to_string()),
+                _ => {
+                    return Err(err(
+                        Code::InvalidInput,
+                        format!("{} is not an entry of store/trash", e.display()),
+                        json!({ "reason": "not_trash_entry", "path": e.to_string_lossy() }),
+                    ));
+                }
+            }
+        }
+        let _one = self.begin_gc("trash_stage")?;
+        let mut run = Run::new(self, "trash_stage", None, Duration::ZERO)?;
+        run.floor = Duration::ZERO;
+        let refs = self.trash_refs(extra)?;
+        self.stage_locked(&run, &refs, Some(&names))
+    }
+
+    /// [`Store::trash_stage`] under a gc lock the caller holds; `only`
+    /// limits it to those entry names.
+    fn stage_locked(&self, run: &Run<'_>, refs: &[PathBuf], only: Option<&[String]>) -> Result<StageReport> {
         let mut out = StageReport::default();
         let trash = rp("store/trash");
         if !run.real_dir(&trash)? {
@@ -1116,6 +1145,9 @@ impl Store {
         let queue = rp(crate::purge::PURGE_DIR);
         let mut made = false;
         for (p, a) in run.list(&trash)? {
+            if only.is_some_and(|o| !o.iter().any(|n| n == last_name(&p))) {
+                continue;
+            }
             let named = last_name(&p).split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok());
             let old = match named {
                 Some(ms) => now_ms().saturating_sub(ms) >= run.floor.as_millis(),

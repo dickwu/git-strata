@@ -1498,6 +1498,10 @@ impl<'d, 'a> Server<'d, 'a> {
                 })
             }
             Params::Rm(p) => {
+                if p.no_trash && !p.discard {
+                    return Err(StrataError::new(Code::InvalidInput, "--no-trash goes with --discard")
+                        .with_detail(json!({ "reason": "no_trash_without_discard" })));
+                }
                 // new-lock §3.4: the old-tree worker's descriptors are closed
                 // before the discard preflight scans; held to the request's
                 // end, so without an admission deadline.
@@ -1524,6 +1528,20 @@ impl<'d, 'a> Server<'d, 'a> {
                         e
                     })?;
                     let mut data = json_of(&r);
+                    if p.no_trash {
+                        // next-gc: the remove is done; its trash entries go to
+                        // the purge queue now (reference checks still apply). A
+                        // busy gc leaves them in trash for the normal gc.
+                        let mut all = r.trash.clone();
+                        all.extend(r.orphans.iter().map(|o| o.trash.clone()));
+                        data["no_trash"] = match core.store.trash_stage_entries(&all, &trash_refs(core)) {
+                            Ok(st) => {
+                                core.purger.kick();
+                                json!({ "staged": st.staged, "refused": st.refused })
+                            }
+                            Err(e) => json!({ "staged": 0, "error": json_of(&e) }),
+                        };
+                    }
                     if let Some(upstream) = &mut upstream {
                         upstream.as_of_rm = Some("before".into());
                         if !p.discard { for repo in upstream.repos.values_mut() { repo.unpublished = Some(false); } }
@@ -1549,6 +1567,10 @@ impl<'d, 'a> Server<'d, 'a> {
                 if p.store && p.repo.is_some() {
                     return Err(StrataError::new(Code::InvalidInput, "--store is the whole store; it takes no repo")
                         .with_detail(json!({ "reason": "store_with_repo" })));
+                }
+                if p.purge_now && (p.store || p.repo.is_some() || p.dry_run) {
+                    return Err(StrataError::new(Code::InvalidInput, "--purge-now is the trash step of the plain global gc; it takes no --store, --dry-run or repo")
+                        .with_detail(json!({ "reason": "purge_now_scope" })));
                 }
                 if p.dry_run && !p.store {
                     return Err(StrataError::new(Code::InvalidInput, "--dry-run previews the store-wide gc; add --store")
@@ -1629,7 +1651,7 @@ impl<'d, 'a> Server<'d, 'a> {
                     writing();
                     // next-gc: O(1) renames into store/trash-purge/, then the
                     // purger thread deletes without a repo or gc lock.
-                    let st = core.store.trash_stage(&trash_refs(core), false)?;
+                    let st = core.store.trash_stage(&trash_refs(core), p.purge_now)?;
                     core.purger.kick();
                     Some(json!({
                         "removed": 0,

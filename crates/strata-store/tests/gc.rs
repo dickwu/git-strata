@@ -1294,3 +1294,27 @@ fn count_files(p: &Path) -> usize {
     }
     n
 }
+
+/// `rm --discard --no-trash`: exactly the named trash entries are queued at
+/// any age; one a row names stays; a path that is no trash entry is refused.
+#[test]
+fn stage_entries_ignores_age_and_keeps_refs() {
+    let (env, s) = setup();
+    let mine = trash_entry(&env, 0, '1', 3);
+    let other = trash_entry(&env, 0, '2', 3);
+    let named = trash_entry(&env, 0, '3', 3);
+    let id = session(&env, &s, "livelive", &g('1', 'a'));
+    let ws = env.root.join("sessions").join(id.as_str());
+    fs::create_dir_all(&ws).unwrap();
+    symlink(&named, ws.join("app")).unwrap();
+    let st = s.trash_stage_entries(&[mine.clone(), named.clone()], &[]).unwrap();
+    assert_eq!((st.staged, st.young, st.refused.len()), (1, 0, 1), "{st:?}");
+    assert!(!exists(&mine) && other.exists() && named.exists(), "only the named, unreferenced entry moved");
+    assert_eq!(queued(&env), 1);
+    for bad in [env.root.join("sessions"), env.store_dir().join("trash").join("x/y"), env.store_dir().join("trash")] {
+        let e = s.trash_stage_entries(&[bad], &[]).unwrap_err();
+        assert_eq!(e.code, Code::InvalidInput);
+        assert_eq!(e.detail.as_ref().unwrap()["reason"], "not_trash_entry");
+    }
+    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap().entries_removed, 1);
+}

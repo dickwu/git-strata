@@ -314,6 +314,11 @@ pub struct GcParams {
     pub store: bool,
     #[serde(default)]
     pub dry_run: bool,
+    /// next-gc (FEATURES `gc.purge`): the trash step skips the 1 h age floor.
+    /// The reference checks still apply. Not with `store` (the floor also
+    /// guards in-flight blobs there) and not with a repo.
+    #[serde(default)]
+    pub purge_now: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -408,6 +413,11 @@ pub struct AssignParams {
 pub struct RmParams {
     pub session: SessionId,
     pub discard: bool,
+    /// next-gc (FEATURES `gc.purge`): after a `discard` remove, queue the
+    /// directories it retired for deletion at once instead of keeping them in
+    /// the trash for the age floor. Human-only: the CLI wants a TTY.
+    #[serde(default)]
+    pub no_trash: bool,
 }
 
 /// No credential field of any kind: `deny_unknown_fields` turns one into
