@@ -1,45 +1,50 @@
 'use client';
 
-import type { ReactNode } from 'react';
-import { Button, Descriptions, Space } from 'antd';
+import { Button, Descriptions, Modal } from 'antd';
 import { duration, statusFacts } from '@/lib/daemonPanel';
 import type { DaemonStatus } from '@/lib/types';
+import css from './UpdateDialog.module.css';
 
 interface CliLink {
   path: string;
   label: 'this app' | `Homebrew formula ${string}` | 'other';
 }
 
-/** Verified program and link data plus actions eligible for the current installation. */
+/** Verified program and link data from the native update state. */
 export interface VersionDetails {
   program?: string;
   cli?: readonly CliLink[];
-  actions?: ReactNode;
 }
 
-export function VersionsBlock({
+export interface VersionContentProps extends VersionDetails {
+  appVersion?: string;
+  status?: DaemonStatus;
+  now: number;
+  restarting: boolean;
+  /** Present only when the app and the daemon differ and a restart is allowed. */
+  onRestart?: () => void;
+  onSettings: () => void;
+}
+
+/**
+ * The version modal's body: App, Daemon, PID, uptime, daemon program and the CLI on PATH. Nothing
+ * else of the daemon status (no warnings, storage or setup actions); those stay in the daemon modal.
+ */
+export function VersionContent({
   appVersion,
   status,
   now,
   restarting,
   program,
   cli,
-  actions,
   onRestart,
   onSettings,
-}: VersionDetails & {
-  appVersion?: string;
-  status?: DaemonStatus;
-  now: number;
-  restarting: boolean;
-  onRestart?: () => void;
-  onSettings: () => void;
-}) {
+}: VersionContentProps) {
   const facts = status ? statusFacts(status, now) : null;
   const daemon = restarting ? 'Restarting…' : (facts?.version ?? '?');
   const uptime = facts?.uptimeMs;
   return (
-    <>
+    <div className={css.stack}>
       <Descriptions
         size="small"
         column={1}
@@ -85,11 +90,29 @@ export function VersionsBlock({
           },
         ]}
       />
-      <Space wrap>
-        {onRestart && !restarting && <Button onClick={onRestart}>Restart daemon</Button>}
-        {!restarting && actions}
-        <Button onClick={onSettings}>Update settings</Button>
-      </Space>
-    </>
+      {onRestart && !restarting && (
+        <div className={css.actions}>
+          <Button onClick={onRestart}>Restart daemon</Button>
+        </div>
+      )}
+      <div>
+        <Button type="link" size="small" onClick={onSettings} data-testid="version-settings">
+          Update settings
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** The window the status bar's version area opens. */
+export function VersionModal({
+  open,
+  onClose,
+  ...content
+}: VersionContentProps & { open: boolean; onClose: () => void }) {
+  return (
+    <Modal title="Versions" open={open} onCancel={onClose} footer={null} destroyOnHidden>
+      <VersionContent {...content} />
+    </Modal>
   );
 }

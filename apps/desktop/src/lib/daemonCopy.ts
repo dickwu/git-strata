@@ -23,6 +23,10 @@ export const daemonCopy = {
   now: {
     heading: 'Now',
   },
+  /** Move / Set up / Install CLI, shown only when one applies to this installation. */
+  setup: {
+    heading: 'Setup',
+  },
   warnings: {
     heading: 'Warnings',
     none: 'No warnings.',

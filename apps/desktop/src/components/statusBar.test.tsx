@@ -21,12 +21,13 @@ import {
 import { refreshAll, showWaiting } from './Shell';
 import css from './StatusBar.module.css';
 
-type Call = ['open', ModalSection | undefined] | ['waiting'] | ['session', string];
+type Call = ['open', ModalSection | undefined] | ['versions'] | ['waiting'] | ['session', string];
 
 function recorder() {
   const calls: Call[] = [];
   const h: StatusBarHandlers = {
     onOpen: (section) => calls.push(['open', section]),
+    onVersions: () => calls.push(['versions']),
     onWaiting: () => calls.push(['waiting']),
     onSession: (id) => calls.push(['session', id]),
   };
@@ -282,7 +283,7 @@ describe('StatusBarView', () => {
       expect(typeof click).toBe('function');
       if (typeof click === 'function') click();
     }
-    expect(calls).toEqual([['open', 'versions']]);
+    expect(calls).toEqual([['versions']]);
     expect(openedUpdate).toBe(true);
   });
 
@@ -322,7 +323,7 @@ describe('StatusBarView', () => {
     const click = buttons(tree).find((b) => b.props['data-chip'] === 'version')?.props.onClick;
     expect(typeof click).toBe('function');
     if (typeof click === 'function') click();
-    expect(calls).toEqual([['open', 'versions']]);
+    expect(calls).toEqual([['versions']]);
 
     const absent = StatusBarView({
       model: calm,
