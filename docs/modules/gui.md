@@ -1280,6 +1280,15 @@ send the original envelope, including the identity check on a drain stream.
 The reply parser preserves the exact legacy unknown-`client` rejection so a
 CLI can distinguish it from a handler error before considering a resend.
 
+`strata_client::drain_idle(&status)` is the one idle test for a drain, shared by
+the app's restart and move flows. With `daemon.seal_check` it returns the
+daemon's own `seal_check` (`authoritative: true`: idle means a seal would pass).
+For an older daemon it builds the legacy view from `inflight`, `holds` with
+`origin == "background"` and every `queues[]` entry that has a holder, and marks
+it `authoritative: false`; the seal reply stays the final answer.
+`strata_client::not_idle_blockers(&error)` reads `detail.blockers` from a
+`not_idle` refusal and is empty for a daemon without the feature.
+
 A worker advertising `daemon.handover` supplies the optional `handover`
 field on the desktop's status reply. If its identity-checked drain stream
 receives `Busy upgrading` with `generation_changed: true`, the caller needs

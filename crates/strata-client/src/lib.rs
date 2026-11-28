@@ -12,6 +12,8 @@ use strata_types::{Code, StrataError};
 
 mod deadline;
 pub mod deps;
+mod drain_idle;
+pub use drain_idle::{DrainIdle, drain_idle, not_idle_blockers};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
