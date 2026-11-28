@@ -1135,6 +1135,14 @@ lengths), `allocated` (blocks per file; a shared clone extent counts once per
 file that has it), `private` (APFS private size: blocks only that file owns)
 and `shared` = allocated - private.
 
+Workers advertising `du.checkouts` also return `projects`: `projects.repos.<repo>`
+is the repo's project checkout (the configured `path`, outside the data root),
+measured with the same figures plus `path`, one entry per configured repo (a
+repo not measured yet has `complete: false`, `pending: 1`, `as_of: null`);
+`projects.all` sums them. Checkouts are not part of `total` or of any data-root
+group. They are re-measured like a mutable unit (10 min) and stop for a drain
+like every other unit.
+
 Accuracy: a unit's real cost is between `private` and `allocated`. Two clones
 of the same data both show the shared extent in `allocated` and neither in
 `private`, so summing `private` undercounts data shared only between units

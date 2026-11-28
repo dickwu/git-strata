@@ -1681,7 +1681,13 @@ impl<'d, 'a> Server<'d, 'a> {
                 }
                 Ok(data)
             }
-            Params::Du(p) => Ok(self.d.du.report(p.refresh)),
+            Params::Du(p) => {
+                // The checkouts come from the config this call is pinned to.
+                if let Some(paths) = core.checkout_paths() {
+                    self.d.du.set_checkouts(paths);
+                }
+                Ok(self.d.du.report(p.refresh))
+            }
             // design dev-ports §3.1: under the session queue, so serialized
             // with rm's Active→Removing→Removed; the store re-reads the
             // lifecycle inside its write txn.

@@ -568,6 +568,16 @@ impl Core {
             .ok()
             .map(|c| c.config.repos.keys().cloned().collect())
     }
+    /// Repo name -> checkout path of the pinned config; `None` outside an operation.
+    pub(crate) fn checkout_paths(&self) -> Option<std::collections::BTreeMap<String, PathBuf>> {
+        self.snapshot().ok().map(|c| {
+            c.config
+                .repos
+                .iter()
+                .map(|(name, repo)| (name.to_string(), repo.path.clone()))
+                .collect()
+        })
+    }
     /// The current pinned dependency policy, including a later `config relax`.
     pub fn effective_sync_deps(&self, repo: &RepoName) -> strata_types::SyncDeps {
         self.snapshot()

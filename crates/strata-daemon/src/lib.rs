@@ -168,6 +168,7 @@ pub const FEATURES: &[&str] = &[
     "envelope.client",
     "daemon.handover",
     "daemon.seal_check",
+    "du.checkouts",
 ];
 
 /// The launchd label of the agent.

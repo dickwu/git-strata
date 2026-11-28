@@ -166,6 +166,8 @@ pub enum Group {
     Base(String),
     Deps(String),
     Session(String),
+    /// A configured repo's project checkout (`du.checkouts`), outside the data root.
+    Checkout(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,6 +486,13 @@ impl ScanState {
     }
 }
 
+const CHECKOUT_PREFIX: &str = "checkout/";
+
+/// The unit key of a repo's project checkout.
+pub fn checkout_key(repo: &str) -> String {
+    format!("{CHECKOUT_PREFIX}{repo}")
+}
+
 /// The session a unit key belongs to: the first path component after
 /// `sessions/.repos/` or `sessions/` (`.repos` itself is no session).
 /// The one decoder for keys → sessions (recording, removal, holds).
@@ -530,6 +539,9 @@ pub struct Du {
     /// Signalled (with `scan`) when a scan ends.
     scan_done: Condvar,
     recorded: Mutex<Option<HashSet<String>>>,
+    /// Repo name -> checkout path, from the current config (`set_checkouts`).
+    /// Units `checkout/<repo>` resolve through it, not through `root`.
+    checkouts: Mutex<BTreeMap<String, PathBuf>>,
     stop: AtomicBool,
 }
 
@@ -588,12 +600,45 @@ impl Du {
             counts: Counts::default(),
             scan_done: Condvar::new(),
             recorded: Mutex::new(None),
+            checkouts: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
         }))
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The configured checkouts (`repo -> path`). A repo that left the
+    /// config, or whose path changed, loses its cached figures: the next
+    /// `du` shows the new one as not measured yet.
+    pub fn set_checkouts(&self, repos: BTreeMap<String, PathBuf>) {
+        let mut now = lock(&self.checkouts);
+        if *now == repos {
+            return;
+        }
+        let stale: Vec<String> = now
+            .iter()
+            .filter(|(r, p)| repos.get(*r) != Some(*p))
+            .map(|(r, _)| checkout_key(r))
+            .collect();
+        *now = repos;
+        drop(now);
+        if !stale.is_empty() {
+            let mut cache = lock(&self.cache);
+            for k in &stale {
+                cache.units.remove(k);
+            }
+        }
+    }
+
+    /// Where a unit lives: a checkout through the config, any other unit
+    /// under the data root. `None` for a checkout no longer configured.
+    fn path_of(&self, key: &str) -> Option<PathBuf> {
+        match key.strip_prefix(CHECKOUT_PREFIX) {
+            Some(repo) => lock(&self.checkouts).get(repo).cloned(),
+            None => Some(self.root.join(key)),
+        }
     }
 
     /// Lock the scan state; the counters are copied when the guard drops.
@@ -633,7 +678,16 @@ impl Du {
         let t0 = Instant::now();
         let now = now_ms();
         let listing = list_units(&self.root);
-        let units = &listing.units;
+        let checkouts = lock(&self.checkouts).clone();
+        let mut units = listing.units.clone();
+        for repo in checkouts.keys() {
+            units.push(Unit {
+                key: checkout_key(repo),
+                kind: Kind::Mutable,
+                group: Group::Checkout(repo.clone()),
+            });
+        }
+        let units = &units;
         let mut due = Vec::new();
         let mut groups: BTreeMap<Group, Agg> = BTreeMap::new();
         let (mut eligible, mut young) = (Agg::default(), Agg::default());
@@ -659,8 +713,17 @@ impl Du {
             let mut cache = lock(&self.cache);
             cache.units.retain(|k, _| keep(k, &queued));
             for u in units {
-                let path = self.root.join(&u.key);
+                let Some(path) = self.path_of(&u.key) else {
+                    continue;
+                };
                 let Ok((ino, mtime)) = stat(&path) else {
+                    // A checkout that cannot be read stays listed as not measured.
+                    if matches!(u.group, Group::Checkout(_)) {
+                        groups
+                            .entry(u.group.clone())
+                            .or_default()
+                            .add(cache.units.get(&u.key), Status::Pending);
+                    }
                     continue;
                 };
                 let (entry, st) = if u.kind == Kind::Always {
@@ -743,6 +806,20 @@ impl Du {
                 _ => {}
             }
         }
+        let mut projects = serde_json::Map::new();
+        let mut projects_all = Agg::default();
+        for repo in checkouts.keys() {
+            // A configured repo always has an entry, measured or not.
+            let a = groups.get(&Group::Checkout(repo.clone())).cloned().unwrap_or_else(|| {
+                let mut a = Agg::default();
+                a.add(None, Status::Pending);
+                a
+            });
+            let mut j = a.json();
+            j["path"] = json!(checkouts[repo].to_string_lossy());
+            projects.insert(repo.clone(), j);
+            projects_all.merge(&a);
+        }
         total.merge(&bases_all);
         total.merge(&deps_all);
         total.merge(&live);
@@ -774,6 +851,9 @@ impl Du {
             "bases": { "all": bases_all.json(), "repos": bases },
             "deps": { "all": deps_all.json(), "repos": deps },
             "sessions": { "all": live.json(), "list": sessions },
+            // `du.checkouts`: project checkouts, outside the data root and
+            // not part of `total`.
+            "projects": { "all": projects_all.json(), "repos": projects },
             "savings": {
                 "live": {
                     "logical": live.fig.logical,
@@ -1230,7 +1310,11 @@ impl Du {
         yield_to_drain: bool,
         size: &SizeFn,
     ) -> bool {
-        let path = self.root.join(key);
+        let Some(path) = self.path_of(key) else {
+            // A checkout whose repo left the config.
+            self.forget_unless_cancelled(key, cancel);
+            return true;
+        };
         let yielded = AtomicBool::new(false);
         let stopped = || {
             if self.stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
@@ -2170,5 +2254,94 @@ mod tests {
         let du = Du::open(&root);
         let r = du.report(false);
         assert_eq!(r["total"]["pending"], 0, "{r}");
+    }
+    /// `du.checkouts`: a configured repo gets a `projects.repos` entry even
+    /// before it is measured, the figures arrive after a pass, and none of it
+    /// enters `total`.
+    #[test]
+    fn checkouts_are_listed_unmeasured_then_measured_and_stay_out_of_total() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/src/main.rs"), 12_000);
+        file(&outside.join("app/.git/HEAD"), 30);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([
+            ("app".to_owned(), outside.join("app")),
+            ("gone".to_owned(), outside.join("gone")),
+        ]));
+        let first = du.report(false);
+        let app = &first["projects"]["repos"]["app"];
+        assert_eq!(app["path"], outside.join("app").to_string_lossy().as_ref());
+        assert_eq!((app["complete"].clone(), app["pending"].clone()), (json!(false), json!(1)));
+        assert!(app["as_of"].is_null(), "{first}");
+        assert_eq!(app["allocated"], 0);
+        assert_eq!(first["projects"]["repos"]["gone"]["pending"], 1, "an unreadable path is listed too");
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let second = du.report(false);
+        let app = &second["projects"]["repos"]["app"];
+        assert_eq!(app["complete"], true, "{second}");
+        assert!(app["logical"].as_u64().unwrap() >= 12_030, "{app}");
+        assert!(!app["as_of"].is_null());
+        assert_eq!(second["projects"]["all"]["units"], 2);
+        // Not in the data root's total, nor in its groups.
+        assert_eq!(second["total"]["logical"], {
+            let plain = Du::open(&root);
+            plain.report(true);
+            assert!(plain.wait_idle(Duration::from_secs(30)));
+            plain.report(false)["total"]["logical"].clone()
+        });
+    }
+
+    /// A repo that leaves the config or moves loses its cached figures; the
+    /// reply keeps one entry per configured repo only.
+    #[test]
+    fn a_removed_or_moved_checkout_forgets_its_figures() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("a/f"), 9_000);
+        file(&outside.join("b/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("a"))]));
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("checkout/app"));
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("b"))]));
+        assert!(!lock(&du.cache).units.contains_key("checkout/app"), "a moved path starts over");
+        let r = du.report(false);
+        assert_eq!(r["projects"]["repos"]["app"]["pending"], 1);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        du.set_checkouts(BTreeMap::new());
+        let r = du.report(false);
+        assert!(r["projects"]["repos"].as_object().unwrap().is_empty(), "{r}");
+        assert!(!lock(&du.cache).units.contains_key("checkout/app"));
+    }
+
+    /// A drain stops a checkout walk like any other unit's and leaves the
+    /// unit queued for the resume.
+    #[test]
+    fn a_drain_stops_a_checkout_walk_and_resume_measures_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/f"), 9_000);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("app"))]));
+        {
+            let mut st = du.scan_state();
+            st.queued.insert("checkout/app".to_owned());
+            st.queue.push_back("checkout/app".to_owned());
+            st.running = true;
+        }
+        let id = lease_on(&drain);
+        du.pass();
+        assert!(!lock(&du.cache).units.contains_key("checkout/app"));
+        assert_eq!(du.scan_state().queue.len(), 1);
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("checkout/app"));
     }
 }
