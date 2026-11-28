@@ -115,7 +115,7 @@ jq -n --arg version "$version" --arg notes "$notes" --arg date "$(date -u +%Y-%m
   }
 ' > "$stage/latest.json"
 
-# Preserve the CLI and DMG checksums and replace the updater rows on a repeat run.
+# Preserve the existing non-updater rows (the DMG checksum) and replace the updater rows on a repeat run.
 {
   if [[ -f "$dist/SHA256SUMS.txt" ]]; then
     awk -v archive="$archive" '$2 != archive && $2 != archive ".sig" && $2 != "latest.json"' "$dist/SHA256SUMS.txt"

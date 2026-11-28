@@ -67,9 +67,12 @@ jobs:
         #   load on 3 vCPUs (baseline: build_lock_wait / publish_hold;
         #   branch run 46052865059: rm_queued_behind_in_flight_checkpoint).
         #   `main_sync` serving_schedules_worker_and_t2_until_applied missed
-        #   its 30 s settle once under parallel load (run 46062654751) after
-        #   passing on the baseline and two earlier 0.3.3 runs; assertions
-        #   are unchanged.
+        #   its 30 s settle once on a hosted runner (run 46062654751) after
+        #   passing on the baseline and two earlier 0.3.3 runs. The settle is
+        #   now 120 s (a8a88ea) and the assertions are unchanged. That miss
+        #   was not shown to come from parallel load, so main_sync stays
+        #   single-threaded only until a parallel run is measured on a hosted
+        #   runner (DEFERRED.md).
         # The default GitHub bash is `set -e`; a failing binary is captured
         # so later packages still run and the job reports every failure.
         shell: bash
@@ -159,7 +162,7 @@ jobs:
         run: |
           set -u
           failed=0
-          for s in apps/desktop/scripts/tests/test-*.sh; do
+          for s in apps/desktop/scripts/tests/test-*.sh scripts/release/tests/test-*.sh; do
             # make-signing-identity.sh is an operator tool for a local login
             # session (throwaway keychain plus interactive prompts); its test
             # runs in the local done bar, not on hosted runners.
