@@ -26,6 +26,10 @@ use crate::startup::Core;
 
 /// Filesystem entries removed per step (one drain-bounded, lock-free slice).
 pub const STEP_ENTRIES: u64 = 2_000;
+/// Purger threads. One until peilin decides: removal scaled 1.6x with 2 and
+/// 2.0x with 4 threads (release, 200k small files), at the cost of more
+/// disk contention for foreground work. A one-line change.
+pub const PURGE_THREADS: usize = 1;
 /// The queue is looked at least this often even when nobody kicked.
 const RESCAN: Duration = Duration::from_secs(60);
 /// Pause between steps of one backlog: other disk users get a turn.
@@ -68,9 +72,45 @@ pub fn status(core: &Core) -> Value {
     }
 }
 
+/// One worker: steps until the queue is empty (or only claimed or stuck
+/// entries are left) or `stop`. Each step is its own background pass.
+fn work(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
+    crate::du::utility_io();
+    loop {
+        if stop() {
+            return;
+        }
+        let Some(pass) = core.drain.background() else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        // A refused `background()` means a drain wants the daemon quiet (the
+        // probe pass is dropped at once); the step ends at the next entry.
+        let yielding = || stop() || core.drain.background().is_none();
+        let step = catch_unwind(AssertUnwindSafe(|| {
+            core.store.purge_step(PurgeLimit { max_removed: STEP_ENTRIES, stop: Some(&yielding), retry_stuck: false })
+        }));
+        drop(pass);
+        core.purger.steps.fetch_add(1, Ordering::Relaxed);
+        match step {
+            Ok(Ok(s)) if s.halted => std::thread::sleep(BETWEEN_STEPS),
+            Ok(Ok(_)) => break,
+            Ok(Err(e)) if e.code == Code::Busy => std::thread::sleep(Duration::from_millis(100)),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e.message, "the trash purger stopped this round");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!("the trash purger panicked");
+                break;
+            }
+        }
+    }
+}
+
 /// The thread body; returns when `stop` says so. Never panics out: a
 /// panicking step is logged and the thread carries on.
-pub fn run(core: &Core, stop: &dyn Fn() -> bool) {
+pub fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
     crate::du::utility_io();
     // The first pass is the resume of whatever the last daemon left.
     let mut due = true;
@@ -85,37 +125,12 @@ pub fn run(core: &Core, stop: &dyn Fn() -> bool) {
                 continue;
             }
         }
-        // Drain the queue; each step is its own background pass.
-        loop {
-            if stop() {
-                return;
+        std::thread::scope(|s| {
+            for _ in 1..PURGE_THREADS {
+                s.spawn(|| work(core, stop));
             }
-            let Some(pass) = core.drain.background() else {
-                std::thread::sleep(Duration::from_millis(100));
-                continue;
-            };
-            // A refused `background()` means a drain wants the daemon quiet (the
-            // probe pass is dropped at once); the step ends at the next entry.
-            let yielding = || stop() || core.drain.background().is_none();
-            let step = catch_unwind(AssertUnwindSafe(|| {
-                core.store.purge_step(PurgeLimit { max_removed: STEP_ENTRIES, stop: Some(&yielding), retry_stuck: false })
-            }));
-            drop(pass);
-            core.purger.steps.fetch_add(1, Ordering::Relaxed);
-            match step {
-                Ok(Ok(s)) if s.halted => std::thread::sleep(BETWEEN_STEPS),
-                Ok(Ok(_)) => break,
-                Ok(Err(e)) if e.code == Code::Busy => std::thread::sleep(Duration::from_millis(100)),
-                Ok(Err(e)) => {
-                    tracing::warn!(error = %e.message, "the trash purger stopped this round");
-                    break;
-                }
-                Err(_) => {
-                    tracing::warn!("the trash purger panicked");
-                    break;
-                }
-            }
-        }
+            work(core, stop);
+        });
         due = false;
         last = Instant::now();
     }

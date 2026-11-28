@@ -12,13 +12,11 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde_json::json;
 use strata_apfs::{FileKind, RemoveLimit};
 use strata_types::{Code, RepoPath};
 
-use crate::errors::{NOT_WRITTEN, err};
 use crate::seams::Seam;
 use crate::{PurgeProgress, PurgeStep, Result, Store};
 
@@ -29,10 +27,22 @@ pub const DEFAULT_PURGE_STEP: u64 = 5_000;
 
 #[derive(Default)]
 pub(crate) struct Purge {
-    /// One purge step at a time; never held while waiting for anything else.
-    run: Mutex<()>,
-    running: AtomicBool,
+    /// Queue entries (by name) some step is deleting right now. Steps on
+    /// different threads take different entries; a step never waits for
+    /// another one, it counts the entry as still queued and moves on.
+    claimed: Mutex<BTreeSet<String>>,
+    /// Steps running now.
+    active: AtomicUsize,
     stats: Mutex<Stats>,
+}
+
+/// Holds one entry's claim until dropped.
+struct Claim<'a>(&'a Purge, String);
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.claimed.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.1);
+    }
 }
 
 #[derive(Default)]
@@ -62,20 +72,12 @@ impl Default for PurgeLimit<'_> {
     }
 }
 
-fn busy() -> strata_types::StrataError {
-    err(
-        Code::Busy,
-        "another purge step is running".to_string(),
-        json!({ "op": "purge_step", "reason": "purge_running", "outcome": NOT_WRITTEN }),
-    )
-}
-
 fn lock(m: &Mutex<Stats>) -> std::sync::MutexGuard<'_, Stats> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl Store {
-    fn purge_dir(&self) -> Result<Vec<RepoPath>> {
+    pub(crate) fn purge_dir(&self) -> Result<Vec<RepoPath>> {
         let dir = RepoPath::try_from(PURGE_DIR.to_string()).expect("purge dir");
         match strata_apfs::attrs_of(&self.real_root, &dir) {
             Ok(a) if matches!(a.kind, FileKind::Dir) => {}
@@ -90,23 +92,18 @@ impl Store {
     }
 
     /// Delete part of what is queued in `store/trash-purge/`. Takes neither
-    /// the gc lock nor a repo lock. `Busy` (`purge_running`) when another
-    /// step is running.
+    /// the gc lock nor a repo lock. Several steps may run at once (one per
+    /// purger thread); each works on entries no other step has claimed.
     pub fn purge_step(&self, limit: PurgeLimit<'_>) -> Result<PurgeStep> {
         self.writable()?;
-        let _run = match self.purge.run.try_lock() {
-            Ok(g) => g,
-            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Err(busy()),
-        };
-        struct Running<'a>(&'a AtomicBool);
-        impl Drop for Running<'_> {
+        struct Active<'a>(&'a AtomicUsize);
+        impl Drop for Active<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        self.purge.running.store(true, Ordering::SeqCst);
-        let _flag = Running(&self.purge.running);
+        self.purge.active.fetch_add(1, Ordering::SeqCst);
+        let _active = Active(&self.purge.active);
         if limit.retry_stuck {
             lock(&self.purge.stats).stuck.clear();
         }
@@ -126,6 +123,12 @@ impl Store {
                 left += 1;
                 continue;
             }
+            // Another thread's entry: still queued as far as this step knows.
+            if !self.purge.claimed.lock().unwrap_or_else(|p| p.into_inner()).insert(name.clone()) {
+                left += 1;
+                continue;
+            }
+            let _claim = Claim(&self.purge, name.clone());
             let fails = self.seams.take(|s| match s {
                 Seam::GcUnlinkFails { errno } => Some(*errno),
                 _ => None,
@@ -185,7 +188,7 @@ impl Store {
             .collect();
         Ok(PurgeProgress {
             pending_entries: (queued.len() - stuck.len()) as u64,
-            running: self.purge.running.load(Ordering::SeqCst),
+            running: self.purge.active.load(Ordering::SeqCst) > 0,
             entries_removed: st.entries_removed,
             files_removed: st.files_removed,
             stuck,

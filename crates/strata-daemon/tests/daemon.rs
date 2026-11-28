@@ -2326,6 +2326,8 @@ fn store_gc_is_opt_in_and_previews_first() {
         );
         assert_eq!(p["preview"]["keep_secs"], json!(30 * 24 * 3600), "{p:#}");
         assert!(old.exists(), "a dry run deletes nothing");
+        assert!(p["preview"]["trash_purge"]["entries"].is_u64(), "queue size in the preview: {p:#}");
+        assert!(p["preview"]["trash_purge_queued"].is_u64(), "{p:#}");
         assert_eq!(
             core.store.last_gc_report(None).unwrap(),
             runs,

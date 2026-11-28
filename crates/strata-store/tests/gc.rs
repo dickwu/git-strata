@@ -1318,3 +1318,49 @@ fn stage_entries_ignores_age_and_keeps_refs() {
     }
     assert_eq!(s.purge_step(PurgeLimit::default()).unwrap().entries_removed, 1);
 }
+
+/// Purge steps on several threads share the queue: every entry is removed
+/// exactly once and no step waits for another.
+#[test]
+fn concurrent_purge_steps_split_the_queue() {
+    let (env, s) = setup();
+    for c in ['1', '2', '3', '4', '5', '6'] {
+        trash_entry(&env, 2 * HOUR, c, 50);
+    }
+    assert_eq!(s.trash_stage(&[], false).unwrap().staged, 6);
+    let total: u64 = thread::scope(|sc| {
+        let hs: Vec<_> = (0..3)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut n = 0;
+                    loop {
+                        let r = s.purge_step(PurgeLimit { max_removed: 20, ..Default::default() }).unwrap();
+                        n += r.entries_removed;
+                        if !r.halted && r.remaining == 0 {
+                            return n;
+                        }
+                        if !r.halted {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    assert_eq!(total, 6, "each entry counted once");
+    assert_eq!(queued(&env), 0);
+    assert!(!s.purge_progress().unwrap().running);
+}
+
+/// The preview says how much is already queued for the purger.
+#[test]
+fn preview_reports_the_purge_queue() {
+    let (env, s) = setup();
+    trash_entry(&env, 2 * HOUR, '1', 3);
+    trash_entry(&env, 2 * HOUR, '2', 3);
+    assert_eq!(s.gc_preview(FOREVER, &[]).unwrap().trash_purge_queued, 0);
+    s.trash_stage(&[], false).unwrap();
+    let pv = s.gc_preview(FOREVER, &[]).unwrap();
+    assert_eq!((pv.trash_purge_queued, pv.trash_eligible), (2, 0), "{pv:?}");
+}

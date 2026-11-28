@@ -1063,6 +1063,7 @@ impl Store {
                 }
             }
         }
+        out.trash_purge_queued = self.purge_dir()?.len() as u64;
         Ok(out)
     }
 

@@ -1591,6 +1591,13 @@ impl<'d, 'a> Server<'d, 'a> {
                         .collect();
                     if let Value::Object(m) = &mut pv {
                         m.insert("orphans".into(), json!(orphans));
+                        // next-gc: the queue gc already staged, with sizes from
+                        // du's cache (a scan may still be pending: `pending`).
+                        let q = self.d.du.report(false)["store"]["trash_purge"].clone();
+                        m.insert("trash_purge".into(), json!({
+                            "entries": q["entries"], "logical": q["logical"],
+                            "allocated": q["allocated"], "pending": q["pending"],
+                        }));
                     }
                     return Ok(json!({ "dry_run": true, "preview": pv }));
                 }

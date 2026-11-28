@@ -435,6 +435,10 @@ pub struct GcPreview {
     pub trash_eligible: u64,
     pub trash_young: u64,
     pub trash_refused: Vec<PathBuf>,
+    /// Entries already queued in `store/trash-purge/` (gc staged them; the
+    /// purger is deleting). Not part of `trash_eligible`.
+    #[serde(default)]
+    pub trash_purge_queued: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
