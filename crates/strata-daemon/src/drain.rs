@@ -580,8 +580,6 @@ pub(crate) struct Background(Drain, u64);
 impl Background {
     /// A pass polls this between units of work. It never kills a child or
     /// stops mid-write: it ends at a boundary and leaves the rest queued.
-    // Used by the loops that yield next (old-tree, catch-up, reconcile, main-sync).
-    #[allow(dead_code)]
     pub(crate) fn should_yield(&self) -> bool {
         self.0.drain_requested()
     }
@@ -589,6 +587,7 @@ impl Background {
     /// A flag for `locks::with_yield` / `strata_apfs::with_walk_stop`, so
     /// the cooperative lock yield also fires when a drain is requested. It
     /// is true while a drain is requested and false again after it ends.
+    // Not read in this crate yet: the trash purger (wt-gc) passes it as its walk stop.
     #[allow(dead_code)]
     pub(crate) fn yield_flag(&self) -> Arc<AtomicBool> {
         let mut state = self.0.state();

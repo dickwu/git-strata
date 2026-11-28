@@ -558,3 +558,32 @@ fn held_old_tree_keeps_its_verdict_without_short_retry_polling() {
     });
     assert!(old.is_dir());
 }
+
+/// Drain: a lease asks a claim's walk to stop at a safe boundary. The
+/// stopped claim writes no verdict and retires nothing; it is requeued and
+/// finishes after the lease ends.
+#[test]
+fn lease_asks_a_claim_walk_to_yield_and_the_claim_finishes_after_release() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let (_id, old) = old_tree(&d, &fx);
+    pause(&d, "old_tree.after_scan");
+    serving_with(&d, Duration::from_millis(100), || {
+        d.sessions.wait_paused();
+        let lease = ok(call(&server, "drain", json!({ "on": true })))["lease_id"].clone();
+        // The worker's poller copies the request onto the claim's flag.
+        std::thread::sleep(Duration::from_millis(150));
+        d.sessions.release();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(old.is_dir(), "a yielded claim retires nothing");
+        ok(call(
+            &server,
+            "drain",
+            json!({ "on": false, "lease_id": lease }),
+        ));
+        until(|| !old.exists());
+    });
+}

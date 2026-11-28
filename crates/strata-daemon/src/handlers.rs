@@ -287,6 +287,12 @@ impl<'a> Trackers<'a> {
         }
     }
 
+    /// The loops stop between workspaces on shutdown, or when a drain asks
+    /// background work to yield; what is left waits for the next pass.
+    fn halted(&self) -> bool {
+        self.core.locks.is_shut_down() || self.core.drain.drain_requested()
+    }
+
     /// The caller holds `s`'s queue.
     fn take(&self, s: &SessionId, repo: &RepoName, ws: &WorkspaceState) -> Tracked {
         let generation = self
@@ -468,7 +474,7 @@ impl<'a> Trackers<'a> {
     pub fn watch_tracked(&self) {
         let _catalog = self.core.admit();
         for (s, repo) in self.tracked() {
-            if self.core.locks.is_shut_down() {
+            if self.halted() {
                 return;
             }
             let _ = self.core.locks.try_session(&s, "reconcile", || {
@@ -491,7 +497,7 @@ impl<'a> Trackers<'a> {
         let (mut scanned, mut skipped, mut failed, mut gc) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (s, repo) in self.tracked() {
-            if core.locks.is_shut_down() {
+            if self.halted() {
                 break;
             }
             let r = core.locks.try_session(&s, "reconcile", || {
@@ -809,7 +815,7 @@ pub type RepoCatchUp = Result<Vec<(SessionId, Result<strata_publish::pending::Ca
 /// pass. Returns what happened to each row, per repo.
 pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatchUp)> {
     let core = d.core;
-    let Some(_pass) = core.drain.background("catch_up") else {
+    let Some(pass) = core.drain.background("catch_up") else {
         return Vec::new();
     };
     let _catalog = core.admit();
@@ -823,6 +829,10 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
         .repos
         .keys()
     {
+        // A drain asked for a stop: the repos left are retried by the next pass.
+        if pass.should_yield() {
+            break;
+        }
         let r = (|| {
             let rc = effective_cfg(core, repo)?;
             let git = git_of(core, repo)?;
@@ -871,7 +881,9 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
         }
         out.push((repo.clone(), r));
     }
-    core.upstream.warm(core);
+    if !pass.should_yield() {
+        core.upstream.warm(core);
+    }
     out
 }
 
@@ -909,14 +921,21 @@ fn old_tree_loop_with_retry(
     // Background work: this thread's disk I/O at utility priority, like du.
     crate::du::utility_io();
     let flag = Arc::new(AtomicBool::new(false));
+    // What the claims and the sweep stop on: shutdown (`flag`, sticky) or a
+    // requested drain (follows it back down). Their walks and lock yields end
+    // at a safe boundary and the claim is requeued.
+    let halt = Arc::new(AtomicBool::new(false));
     let finished = AtomicBool::new(false);
+    let drain = &d.core.drain;
     std::thread::scope(|s| {
         s.spawn(|| {
             while !finished.load(Ordering::SeqCst) {
                 if stop() {
                     flag.store(true, Ordering::SeqCst);
+                    halt.store(true, Ordering::SeqCst);
                     return;
                 }
+                halt.store(drain.drain_requested(), Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         });
@@ -925,7 +944,7 @@ fn old_tree_loop_with_retry(
             if std::time::Instant::now() >= sweep_at
                 && let Some(_pass) = d.core.drain.background("old_tree_sweep")
             {
-                let _ = catch_unwind(AssertUnwindSafe(|| old_tree_startup(d, &flag)));
+                let _ = catch_unwind(AssertUnwindSafe(|| old_tree_startup(d, &halt)));
                 sweep_at = std::time::Instant::now() + crate::RECONCILE_EVERY;
             }
             let Some(claim) = d
@@ -945,12 +964,21 @@ fn old_tree_loop_with_retry(
             // §3.5: the claim shows as an `old_tree_check` activity.
             let _observe = crate::activity::enter_background(d.core);
             let key = claim.key.clone();
+            let (claim_path, claim_ino) = (claim.path.clone(), claim.ino);
             let locks = WorkerLocks { core: d.core };
             // A panic ends the claim through its drop guard.
             let r = catch_unwind(AssertUnwindSafe(|| {
                 d.sessions
-                    .run_old_tree_claim(claim, &locks, &flag, retry_delay)
+                    .run_old_tree_claim(claim, &locks, &halt, retry_delay)
             }));
+            // A drain stopped the walk (not a shutdown): it wrote no verdict,
+            // so the claim goes back in the queue for after the drain.
+            if matches!(r, Ok(Ok(strata_session::OldTreeOutcome::Skipped("stopped"))))
+                && !flag.load(Ordering::SeqCst)
+            {
+                d.sessions
+                    .requeue_old_tree(key.clone(), claim_path, claim_ino);
+            }
             match r {
                 Ok(Err(e)) if e.code != Code::Busy => {
                     tracing::warn!(session = %key.session, repo = %key.repo, n = key.n, error = %e.message, "old tree check failed")
@@ -1065,7 +1093,7 @@ fn refresh_seeds_pass(d: &Daemon<'_>) {
     let _catalog = d.core.admit();
     let Ok(ids) = d.sessions.list() else { return };
     for id in ids {
-        if d.stopping() {
+        if d.stopping() || d.core.drain.drain_requested() {
             return;
         }
         if d.sessions.seeds_due(&id).is_ok_and(|v| !v.is_empty()) {
