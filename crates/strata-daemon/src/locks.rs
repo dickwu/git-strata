@@ -1032,11 +1032,6 @@ impl Locks {
         repos.chain(queues).collect()
     }
 
-    /// A background queue place counts as well as a repo lock.
-    pub(crate) fn has_background_holder(&self) -> bool {
-        !self.background_holders().is_empty()
-    }
-
     /// [`Locks::long_holds_with`] with no exempt work in flight.
     pub fn long_holds(&self) -> Vec<DaemonWarning> {
         self.long_holds_with(&|_, _| None)

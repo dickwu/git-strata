@@ -103,6 +103,11 @@ fn added() -> Vec<(&'static str, &'static str, Value)> {
         ("daemon_status", "handover", Value::Null),
         (
             "daemon_status",
+            "seal_check",
+            json!({ "idle": true, "blockers": [], "more": 0 }),
+        ),
+        (
+            "daemon_status",
             "store_schema",
             json!(strata_types::STORE_SCHEMA),
         ),

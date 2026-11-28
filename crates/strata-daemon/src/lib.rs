@@ -167,6 +167,7 @@ pub const FEATURES: &[&str] = &[
     "new.fetch_skip",
     "envelope.client",
     "daemon.handover",
+    "daemon.seal_check",
 ];
 
 /// The launchd label of the agent.

@@ -1636,7 +1636,16 @@ impl<'d, 'a> Server<'d, 'a> {
             Params::ConfigReload(_) => Ok(json_of(&core.request_reload(crate::reload::RELOAD_WAIT)?)),
             Params::DaemonStatus(p) => self.d.daemon_status(p.verify),
             Params::Drain(p) => {
-                let (data, exit) = core.drain.command(p, || core.locks.has_background_holder())?;
+                // Read before the drain mutex is taken, never under it.
+                let configured = {
+                    let _catalog = core.admit();
+                    core.configured_repos()
+                };
+                let (data, exit) = core.drain.command(
+                    p,
+                    || core.locks.background_holders(),
+                    |repo| configured.as_ref().is_none_or(|c| c.contains(repo)),
+                )?;
                 if exit {
                     self.d.request_stop();
                 }

@@ -562,6 +562,12 @@ impl Core {
     pub fn snapshot(&self) -> Result<&crate::catalog::Catalog> {
         self.catalog.pinned()
     }
+    /// The repos of the pinned config; `None` outside an operation.
+    pub(crate) fn configured_repos(&self) -> Option<std::collections::BTreeSet<RepoName>> {
+        self.snapshot()
+            .ok()
+            .map(|c| c.config.repos.keys().cloned().collect())
+    }
     /// The current pinned dependency policy, including a later `config relax`.
     pub fn effective_sync_deps(&self, repo: &RepoName) -> strata_types::SyncDeps {
         self.snapshot()
@@ -1020,6 +1026,13 @@ impl<'a> Daemon<'a> {
     pub fn daemon_status(&self, verify: bool) -> Result<Value> {
         let _catalog = self.core.admit();
         let (draining, inflight, handover) = self.core.drain.status();
+        // Feature `daemon.seal_check`: the seal's own idle test, so
+        // `idle: true` here means a seal would pass at this instant.
+        let configured = self.core.configured_repos();
+        let seal_check = self.core.drain.seal_check(
+            || self.core.locks.background_holders(),
+            |repo| configured.as_ref().is_none_or(|c| c.contains(repo)),
+        );
         // Status-bar §12.3: the activity registry is copied (and released)
         // before any lock FIFO or store read.
         let activity = self.core.activity.snapshot();
@@ -1115,6 +1128,7 @@ impl<'a> Daemon<'a> {
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "features": crate::FEATURES,
             "draining": draining,
+            "seal_check": seal_check,
             "handover": handover,
             "inflight": inflight,
             "store_schema": strata_types::STORE_SCHEMA,

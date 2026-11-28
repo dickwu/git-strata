@@ -673,6 +673,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"new.fetch_skip"),
         "{features:?}"
     );
+    let handover = features.iter().position(|f| *f == "daemon.handover").unwrap();
+    assert_eq!(
+        features.get(handover + 1),
+        Some(&"daemon.seal_check"),
+        "{features:?}"
+    );
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

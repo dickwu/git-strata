@@ -807,17 +807,25 @@ fn background_holder_blocks_seal_and_lease_pauses_new_passes() {
         inside.recv_timeout(WAIT).unwrap();
         let id = lease(&server, json!({ "on": true }));
         assert_eq!(status(&server)["inflight"], json!([]));
-        refused(
-            call(
-                &server,
-                "drain",
-                json!({ "seal": true, "lease_id": id, "then": "hold" }),
-            ),
-            "Busy",
-            "not_idle",
+        let refusal = call(
+            &server,
+            "drain",
+            json!({ "seal": true, "lease_id": id, "then": "hold" }),
         );
+        refused(refusal.clone(), "Busy", "not_idle");
+        let blockers = refusal["error"]["detail"]["blockers"].as_array().unwrap();
+        assert_eq!(blockers.len(), 1, "{refusal}");
+        assert_eq!(blockers[0]["kind"], "repo_lock");
+        assert_eq!(blockers[0]["repo"], "tool");
+        assert_eq!(blockers[0]["configured"], true);
+        assert_eq!(refusal["error"]["detail"]["more"], 0);
+        // The status shows the same blocker, and idle agrees with the seal.
+        let check = status(&server)["seal_check"].clone();
+        assert_eq!(check["idle"], false);
+        assert_eq!(check["blockers"], refusal["error"]["detail"]["blockers"]);
         release.send(()).unwrap();
         holder.join().unwrap();
+        assert_eq!(status(&server)["seal_check"]["idle"], true);
 
         let config = core.opts.config_file.clone();
         let changed = fs::read_to_string(&config).unwrap() + "\n# A new config revision\n";
@@ -942,14 +950,22 @@ fn admitted_background_pass_blocks_seal_before_taking_locks() {
             assert_eq!(visible["holds"], json!([]));
             assert_eq!(visible["queues"], json!([]));
             assert_eq!(visible["inflight"], json!([]));
-            refused(
-                call(
-                    &server,
-                    "drain",
-                    json!({ "seal": true, "lease_id": id, "then": "hold" }),
-                ),
-                "Busy",
-                "not_idle",
+            // The old blind spot: nothing above names the blocker, but the
+            // seal check does.
+            let blockers = visible["seal_check"]["blockers"].as_array().unwrap();
+            assert_eq!(visible["seal_check"]["idle"], false);
+            assert_eq!(blockers.len(), 1, "{visible}");
+            assert_eq!(blockers[0]["kind"], "background_pass");
+            assert_eq!(blockers[0]["name"], "old_tree_check");
+            let refusal = call(
+                &server,
+                "drain",
+                json!({ "seal": true, "lease_id": id, "then": "hold" }),
+            );
+            refused(refusal.clone(), "Busy", "not_idle");
+            assert_eq!(
+                refusal["error"]["detail"]["blockers"],
+                visible["seal_check"]["blockers"]
             );
         }));
         stop.store(true, Ordering::SeqCst);
@@ -1337,4 +1353,83 @@ fn u2_terminal_stop_finishes_an_admitted_lock_waiter_and_refuses_the_parked_writ
             assert_eq!(data(admitted.join().unwrap())["mark"]["state"], "done");
         })
     });
+}
+
+/// A session queue place held with no request scope is background work: the
+/// status names it (`queues[].origin`, `seal_check`) and the seal refuses
+/// with the same blocker, then passes once it is released.
+#[test]
+fn session_queue_background_holder_is_named() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let session: SessionId = "s-abcdefgh".to_string().try_into().unwrap();
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let core = daemon.core;
+        let held = session.clone();
+        let holder = scope.spawn(move || {
+            core.locks
+                .with_sessions(std::slice::from_ref(&held), || {
+                    entered.send(()).unwrap();
+                    let _ = released.recv_timeout(WAIT);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        inside.recv_timeout(WAIT).unwrap();
+        let visible = status(&server);
+        assert_eq!(visible["queues"][0]["session"], session.as_str());
+        assert_eq!(visible["queues"][0]["origin"], "background");
+        assert_eq!(visible["seal_check"]["idle"], false);
+        assert_eq!(visible["seal_check"]["blockers"][0]["kind"], "session_queue");
+        assert_eq!(
+            visible["seal_check"]["blockers"][0]["session"],
+            session.as_str()
+        );
+        let id = lease(&server, json!({ "on": true }));
+        let refusal = call(
+            &server,
+            "drain",
+            json!({ "seal": true, "lease_id": id, "then": "hold" }),
+        );
+        refused(refusal.clone(), "Busy", "not_idle");
+        assert_eq!(
+            refusal["error"]["detail"]["blockers"],
+            status(&server)["seal_check"]["blockers"]
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        // With the lease held, nothing new can start: idle agrees with the seal.
+        assert_eq!(status(&server)["seal_check"]["idle"], true);
+        data(call(
+            &server,
+            "drain",
+            json!({ "seal": true, "lease_id": id, "then": "hold" }),
+        ));
+    });
+}
+
+/// `daemon.seal_check` is advertised, and an idle daemon says so.
+#[test]
+fn idle_daemon_reports_an_idle_seal_check() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let visible = status(&server);
+    assert!(
+        visible["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("daemon.seal_check"))
+    );
+    assert_eq!(
+        visible["seal_check"],
+        json!({ "idle": true, "blockers": [], "more": 0 })
+    );
 }

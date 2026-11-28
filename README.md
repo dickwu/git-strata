@@ -237,6 +237,10 @@ plist; installing it is a human step. Its content (from
 daemons with `daemon.drain`. If the status reports a sealed Move, open GIT STRATA
 to finish or cancel it. The App manages the drain lease.
 
+Workers advertising `daemon.seal_check` also report `seal_check`: `{idle, blockers, more}`, the same
+test a seal runs, naming each request, background pass or lock that would make it refuse (`not_idle`
+carries the same `blockers`).
+
 Workers advertising `daemon.handover` also report `handover`. It is null when
 idle. During parking it shows the target worker PID, how many requests are
 held, and which requests and background passes the worker is waiting for.

@@ -77,7 +77,8 @@ impl Parking {
             "id": self.id, "phase": if self.disposition == Disposition::Replay { "resuming" } else { "park" },
             "to": self.to, "parked": self.entries.len(),
             "waiting_on": { "inflight": state.inflight.values().collect::<Vec<_>>(),
-                            "background": state.background_count() }
+                            "background": state.background_count(),
+                            "blockers": state.state_blockers(true) }
         })
     }
 }

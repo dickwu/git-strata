@@ -19,6 +19,15 @@ The 0.3.2 CLI already retries certified refusals for `new` and `add`.
 A shipped 0.3.x hook that meets upgrade overflow or hold expiry misses that
 checkpoint. A later tool call has a different ID and cannot recreate it.
 
+## Seal check
+
+Workers with `daemon.seal_check` add `seal_check` to `daemon_status` and
+`blockers` to the `not_idle` refusal of `drain`. Both are new reply fields only:
+the `drain` request is unchanged, so an older daemon or client needs no
+fallback to talk to a newer one. A client that finds no `seal_check` in the
+status keeps its own view of what is busy, and the seal reply stays the
+authority.
+
 ## Contract checks
 
 The local `upgrade_wire` Cargo integration tests exercise the candidate CLI and

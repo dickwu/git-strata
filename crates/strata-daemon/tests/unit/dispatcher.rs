@@ -139,7 +139,7 @@ fn u2_count_cap_detaches_and_replays_in_sequence_with_the_exact_suffix() {
         assert_eq!(
             drain.status().2,
             json!({"id":ID,"phase":"park","to":TARGET,"parked":64,
-            "waiting_on":{"inflight":[],"background":0}})
+            "waiting_on":{"inflight":[],"background":0,"blockers":[]}})
         );
         assert!(drain.abort_parking(ID));
         for (id, client) in clients.iter_mut().enumerate() {
@@ -273,17 +273,22 @@ fn u2_preview_has_one_dispatch_guard_and_parking_fences_new_background_work() {
         let (_, inflight, status) = drain.status();
         assert_eq!(inflight.as_array().unwrap().len(), 1);
         assert_eq!(inflight[0]["method"], "publish_plan");
-        assert_eq!(
-            status["waiting_on"],
-            json!({"inflight":inflight,"background":1})
-        );
+        let waiting = &status["waiting_on"];
+        assert_eq!(waiting["inflight"], inflight);
+        assert_eq!(waiting["background"], 1);
+        let blockers = waiting["blockers"].as_array().unwrap();
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[0]["kind"], "request");
+        assert_eq!(blockers[0]["method"], "publish_plan");
+        assert_eq!(blockers[1]["kind"], "background_pass");
+        assert_eq!(blockers[1]["name"], "test_pass");
         assert!(drain.background("test_pass").is_none());
         drop(pass);
         release.send(()).unwrap();
         assert_eq!(reply(&mut first)["id"], "first");
         assert_eq!(
             drain.status().2["waiting_on"],
-            json!({"inflight":[],"background":0})
+            json!({"inflight":[],"background":0,"blockers":[]})
         );
         assert!(drain.abort_parking(ID));
         assert_eq!(reply(&mut second)["id"], "second");
@@ -298,7 +303,7 @@ fn u2_generation_bound_streams_refuse_every_id_through_abort_until_client_close_
     let handle = |req: Request, _: Option<Write>| {
         methods.lock().unwrap().push(req.method);
         let data = match &req.params {
-            Params::Drain(p) => drain.command(p, || false).unwrap().0,
+            Params::Drain(p) => drain.command(p, Vec::new, |_| true).unwrap().0,
             _ => json!({"pid": 17, "started":"fixture"}),
         };
         Reply::ok(&req.id, data)
@@ -644,4 +649,101 @@ fn background_pass_drop_wakes_terminal_stop_at_zero() {
         drop(pass);
         waiter.join().unwrap();
     });
+}
+
+#[test]
+fn seal_check_lists_every_seal_input() {
+    use crate::locks::BackgroundHolder;
+    let drain = Drain::default();
+    let tool = strata_types::RepoName::try_from("tool".to_string()).unwrap();
+    let session = strata_types::SessionId::try_from("s-abcdefgh".to_string()).unwrap();
+    let holders = |repo: bool, queue: bool| {
+        move || {
+            let now = std::time::SystemTime::now();
+            let mut out = Vec::new();
+            if repo {
+                out.push(BackgroundHolder {
+                    repo: Some(strata_types::RepoName::try_from("gone".to_string()).unwrap()),
+                    session: None,
+                    method: "catch_up".into(),
+                    since: now,
+                });
+            }
+            if queue {
+                out.push(BackgroundHolder {
+                    repo: None,
+                    session: Some(
+                        strata_types::SessionId::try_from("s-abcdefgh".to_string()).unwrap(),
+                    ),
+                    method: "daemon".into(),
+                    since: now,
+                });
+            }
+            out
+        }
+    };
+    let configured = |r: &strata_types::RepoName| r == &tool;
+    let idle = drain.seal_check(holders(false, false), configured);
+    assert!(idle.idle && idle.blockers.is_empty() && idle.more == 0);
+
+    let pass = drain.background("du_scan").unwrap();
+    let check = drain.seal_check(holders(true, true), configured);
+    assert!(!check.idle);
+    let json = serde_json::to_value(&check).unwrap();
+    let kinds: Vec<_> = json["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["background_pass", "repo_lock", "session_queue"]);
+    assert_eq!(json["blockers"][0]["name"], "du_scan");
+    // A lock on a repo the config no longer has is named, not hidden.
+    assert_eq!(json["blockers"][1]["repo"], "gone");
+    assert_eq!(json["blockers"][1]["configured"], false);
+    assert_eq!(json["blockers"][2]["session"], session.as_str());
+    assert_eq!(json["more"], 0);
+    // Remove each input in turn: idle only when all are gone.
+    assert!(!drain.seal_check(holders(true, false), configured).idle);
+    assert!(!drain.seal_check(holders(false, true), configured).idle);
+    assert!(!drain.seal_check(holders(false, false), configured).idle);
+    drop(pass);
+    assert!(drain.seal_check(holders(false, false), configured).idle);
+}
+
+#[test]
+fn seal_check_caps_the_blocker_list_and_counts_the_rest() {
+    let drain = Drain::default();
+    let passes: Vec<_> = (0..25)
+        .map(|_| drain.background("du_scan").unwrap())
+        .collect();
+    let check = drain.seal_check(Vec::new, |_| true);
+    assert!(!check.idle);
+    assert_eq!(check.blockers.len(), 20);
+    assert_eq!(check.more, 5);
+    drop(passes);
+}
+
+#[test]
+fn seal_refusal_detail_carries_the_seal_check_blockers() {
+    let drain = Drain::default();
+    let lease: DrainParams = serde_json::from_value(json!({ "on": true })).unwrap();
+    let id = drain.command(&lease, Vec::new, |_| true).unwrap().0["lease_id"].clone();
+    // A lease refuses new passes, so the pass has to exist first.
+    let drain2 = Drain::default();
+    let _pass = drain2.background("catch_up").unwrap();
+    let id2 = drain2.command(&lease, Vec::new, |_| true).unwrap().0["lease_id"].clone();
+    let seal: DrainParams =
+        serde_json::from_value(json!({ "seal": true, "lease_id": id2, "then": "hold" })).unwrap();
+    let error = drain2.command(&seal, Vec::new, |_| true).unwrap_err();
+    assert_eq!(error.detail.as_ref().unwrap()["reason"], "not_idle");
+    assert_eq!(
+        error.detail.as_ref().unwrap()["blockers"],
+        serde_json::to_value(drain2.seal_check(Vec::new, |_| true).blockers).unwrap()
+    );
+    assert_eq!(error.detail.as_ref().unwrap()["blockers"][0]["name"], "catch_up");
+    // The idle drain seals.
+    let seal: DrainParams =
+        serde_json::from_value(json!({ "seal": true, "lease_id": id, "then": "hold" })).unwrap();
+    assert!(drain.command(&seal, Vec::new, |_| true).is_ok());
 }

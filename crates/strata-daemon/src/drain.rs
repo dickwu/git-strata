@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use strata_types::{Code, RepoName, SessionId, StrataError, serde_rfc3339};
 
 use crate::Result;
+use crate::locks::BackgroundHolder;
 use crate::rpc::{DrainParams, DrainThen, Params, Request};
 
 #[path = "dispatcher.rs"]
@@ -28,7 +29,7 @@ pub(crate) enum Phase {
 }
 
 #[derive(Clone, Serialize)]
-struct Inflight {
+pub(crate) struct Inflight {
     method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<SessionId>,
@@ -111,15 +112,77 @@ struct State {
 }
 
 /// One admitted background pass: what it is and since when.
-// The fields are read by the seal check (next slice) and by tests.
 #[derive(Clone, Copy)]
-#[allow(dead_code)]
 pub(crate) struct Pass {
     pub(crate) name: &'static str,
     pub(crate) started_at: SystemTime,
 }
 
+/// How many blockers a seal refusal or `daemon_status.seal_check` lists.
+const BLOCKERS_MAX: usize = 20;
+
+/// One thing the seal waits on. The seal and `daemon_status.seal_check`
+/// build this list from the same inputs, so `idle` in the status means the
+/// seal would pass at that instant.
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Blocker {
+    /// A write request that blocks the lease.
+    Request(Inflight),
+    /// A named background pass (`Drain::background`).
+    BackgroundPass {
+        name: &'static str,
+        #[serde(with = "serde_rfc3339")]
+        started_at: SystemTime,
+    },
+    /// A repo lock held by background work. `configured` is false for a
+    /// repo a config reload removed, which `holds` leaves out.
+    RepoLock {
+        repo: RepoName,
+        method: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+        #[serde(with = "serde_rfc3339")]
+        since: SystemTime,
+        configured: bool,
+    },
+    /// A session queue place held by background work.
+    SessionQueue {
+        session: SessionId,
+        method: String,
+        #[serde(with = "serde_rfc3339")]
+        since: SystemTime,
+    },
+}
+
+/// The seal's answer: idle, or the (capped) list of what is not.
+#[derive(Clone, Serialize)]
+pub(crate) struct SealCheck {
+    pub(crate) idle: bool,
+    pub(crate) blockers: Vec<Blocker>,
+    /// Blockers beyond [`BLOCKERS_MAX`] that are not listed.
+    pub(crate) more: usize,
+}
+
 impl State {
+    /// The blockers that live in the drain's own state: lease-blocking
+    /// requests and named background passes. Lock holders come from `Locks`.
+    /// `all_requests` also lists the rows a lease permits (handover
+    /// parking waits for every request, the seal only for these).
+    fn state_blockers(&self, all_requests: bool) -> Vec<Blocker> {
+        let requests = self
+            .inflight
+            .values()
+            .filter(|row| all_requests || row.blocks_lease)
+            .cloned()
+            .map(Blocker::Request);
+        let passes = self.background.values().map(|p| Blocker::BackgroundPass {
+            name: p.name,
+            started_at: p.started_at,
+        });
+        requests.chain(passes).collect()
+    }
+
     pub(crate) fn background_count(&self) -> usize {
         self.background.len()
     }
@@ -256,10 +319,60 @@ impl Drain {
         Some(Background(self.clone(), id))
     }
 
+    /// The one idle test. `holders` lists the background lock holders and
+    /// `configured` says whether a repo is still in the config; both run
+    /// under the drain mutex, like the seal always did.
+    fn seal_check_locked(
+        state: &State,
+        holders: impl FnOnce() -> Vec<BackgroundHolder>,
+        configured: impl Fn(&RepoName) -> bool,
+    ) -> SealCheck {
+        let mut blockers = state.state_blockers(false);
+        for h in holders() {
+            blockers.push(match h.repo {
+                Some(repo) => Blocker::RepoLock {
+                    configured: configured(&repo),
+                    repo,
+                    method: h.method,
+                    session: h.session,
+                    since: h.since,
+                },
+                None => match h.session {
+                    Some(session) => Blocker::SessionQueue {
+                        session,
+                        method: h.method,
+                        since: h.since,
+                    },
+                    None => continue,
+                },
+            });
+        }
+        let idle = blockers.is_empty();
+        let more = blockers.len().saturating_sub(BLOCKERS_MAX);
+        blockers.truncate(BLOCKERS_MAX);
+        SealCheck {
+            idle,
+            blockers,
+            more,
+        }
+    }
+
+    /// What `daemon_status.seal_check` reports.
+    pub(crate) fn seal_check(
+        &self,
+        holders: impl FnOnce() -> Vec<BackgroundHolder>,
+        configured: impl Fn(&RepoName) -> bool,
+    ) -> SealCheck {
+        let mut state = self.state();
+        state.expire();
+        Self::seal_check_locked(&state, holders, configured)
+    }
+
     pub(crate) fn command(
         &self,
         params: &DrainParams,
-        background_locked: impl FnOnce() -> bool,
+        holders: impl FnOnce() -> Vec<BackgroundHolder>,
+        configured: impl Fn(&RepoName) -> bool,
     ) -> Result<(Value, bool)> {
         let mut state = self.state();
         state.expire();
@@ -320,15 +433,9 @@ impl Drain {
                 if state.closing {
                     return Err(shutting_down());
                 }
-                if state.inflight.values().any(|row| row.blocks_lease)
-                    || state.background_count() != 0
-                    || background_locked()
-                {
-                    return Err(refusal(
-                        Code::Busy,
-                        "not_idle",
-                        "the daemon still has work in progress",
-                    ));
+                let check = Self::seal_check_locked(&state, holders, configured);
+                if !check.idle {
+                    return Err(not_idle(&check));
                 }
                 state
                     .lease
@@ -445,6 +552,16 @@ impl Drop for Background {
 
 fn refusal(code: Code, reason: &str, message: &str) -> StrataError {
     StrataError::new(code, message).with_detail(json!({ "reason": reason }))
+}
+
+/// `not_idle` with the blockers, so a client can say what it waits on.
+/// Older clients read only `reason`.
+fn not_idle(check: &SealCheck) -> StrataError {
+    StrataError::new(Code::Busy, "the daemon still has work in progress").with_detail(json!({
+        "reason": "not_idle",
+        "blockers": check.blockers,
+        "more": check.more,
+    }))
 }
 
 fn draining() -> StrataError {

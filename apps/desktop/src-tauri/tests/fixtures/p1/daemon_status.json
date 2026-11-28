@@ -26,6 +26,11 @@
     "running": false,
     "unresolved_n": 0
   },
+  "seal_check": {
+    "blockers": [],
+    "idle": true,
+    "more": 0
+  },
   "started": "2026-01-01T00:00:00Z",
   "store_schema": 7,
   "verify": null,
