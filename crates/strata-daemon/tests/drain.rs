@@ -123,10 +123,10 @@ fn lease_expiry_renewal_and_read_only_calls() {
 
     let initial = status(&server);
     assert_eq!(initial.get("handover"), Some(&Value::Null));
-    assert_eq!(
-        initial["features"].as_array().unwrap().last(),
-        Some(&json!("daemon.handover"))
-    );
+    // FEATURES only grows: later features (gc.purge, ...) come after it.
+    let features = initial["features"].as_array().unwrap();
+    assert!(features.contains(&json!("daemon.handover")));
+    assert!(features.iter().position(|f| f == "daemon.handover") < features.iter().position(|f| f == "gc.purge"));
     assert!(daemon.begin_handover_parking("status-test", 42));
     let handover = status(&server)["handover"].clone();
     assert_eq!(handover["id"], "status-test");
