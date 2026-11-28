@@ -1,6 +1,6 @@
 //! git-stratad: the per-user daemon. Started by launchd (`RunAtLoad`,
 //! `KeepAlive.SuccessfulExit = false`); never exits on idle. With
-//! `--version`, `--print-plist [BIN]` or `--check-config PATH` it
+//! `--version`, `--print-plist [--sockets] [BIN]` or `--check-config PATH` it
 //! only prints (plist::Invocation).
 
 strata_types::mark_release_binary!();
@@ -40,7 +40,7 @@ fn print(inv: Invocation) -> Result<(), StrataError> {
         Invocation::Serve => unreachable!("serve is not a print"),
         Invocation::Help => print!("{}", plist::USAGE),
         Invocation::Version => println!("git-stratad {}", env!("CARGO_PKG_VERSION")),
-        Invocation::PrintPlist(bin) => {
+        Invocation::PrintPlist { bin, sockets } => {
             let home = std::env::var_os("HOME")
                 .map(std::path::PathBuf::from)
                 .filter(|h| h.is_absolute())
@@ -59,7 +59,7 @@ fn print(inv: Invocation) -> Result<(), StrataError> {
                     )
                 })?,
             };
-            print!("{}", plist::plist_text(&bin, &home));
+            print!("{}", plist::plist_text_with(&bin, &home, sockets));
         }
         Invocation::CheckConfig(path) => {
             plist::check_config(&path)?;

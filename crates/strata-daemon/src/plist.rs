@@ -88,8 +88,17 @@ fn xml(s: &str) -> String {
 /// instead of killing a ref transaction (launchd's default is about 20 s).
 pub const EXIT_TIMEOUT_SECS: u64 = 900;
 
-/// The plist text for `bin` (absolute) and `home` (absolute).
+/// The plist text for `bin` (absolute) and `home` (absolute), without the
+/// launchd `Sockets` entry: the daemon binds its own socket. The entry is
+/// opt-in ([`plist_text_with`]) until launchd socket activation has been
+/// verified under a real launchd.
 pub fn plist_text(bin: &Path, home: &Path) -> String {
+    plist_text_with(bin, home, false)
+}
+
+/// [`plist_text`], with the `Sockets` entry when `sockets` is true (and the
+/// socket path can be a unix socket address, see [`sockets_entry`]).
+pub fn plist_text_with(bin: &Path, home: &Path, sockets: bool) -> String {
     let err = crate::err_log_path(&crate::config_dir_for_home(home));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -136,7 +145,11 @@ pub fn plist_text(bin: &Path, home: &Path) -> String {
         bin = xml(&bin.to_string_lossy()),
         path = xml(&crate::install_path_for_home(home)),
         err = xml(&err.to_string_lossy()),
-        sockets = sockets_entry(home),
+        sockets = if sockets {
+            sockets_entry(home)
+        } else {
+            String::new()
+        },
     )
 }
 
@@ -192,11 +205,15 @@ pub enum Invocation {
     Help,
     /// `--version` / `-V`.
     Version,
-    /// `--print-plist [BIN]`: the agent plist for `BIN` (absolute; default
-    /// this executable) and `$HOME`, for the human to save as
+    /// `--print-plist [--sockets] [BIN]`: the agent plist for `BIN` (absolute;
+    /// default this executable) and `$HOME`, for the human to save as
     /// `~/Library/LaunchAgents/com.gwd.git-stratad.plist`. A Homebrew
     /// install passes the stable `opt` path so upgrades keep it valid.
-    PrintPlist(Option<PathBuf>),
+    /// `--sockets` adds the launchd `Sockets` entry (off by default).
+    PrintPlist {
+        bin: Option<PathBuf>,
+        sockets: bool,
+    },
     /// `--check-config PATH`: validate an explicit file without starting.
     CheckConfig(PathBuf),
 }
@@ -204,7 +221,8 @@ pub enum Invocation {
 pub const USAGE: &str =
     "usage: git-stratad                          serve (launchd starts it this way)
        git-stratad --version | -V
-       git-stratad --print-plist [ABSOLUTE_BIN]  print the LaunchAgent plist for $HOME
+       git-stratad --print-plist [--sockets] [ABSOLUTE_BIN]
+                                                 print the LaunchAgent plist for $HOME
        git-stratad --check-config PATH         validate a config and print JSON
        git-stratad --help | -h
 ";
@@ -217,16 +235,25 @@ pub fn parse_invocation(args: &[std::ffi::OsString]) -> Result<Invocation> {
         [] => Ok(Invocation::Serve),
         [a] if a == "--help" || a == "-h" => Ok(Invocation::Help),
         [a] if a == "--version" || a == "-V" => Ok(Invocation::Version),
-        [a] if a == "--print-plist" => Ok(Invocation::PrintPlist(None)),
-        [a, bin] if a == "--print-plist" => {
-            let bin = PathBuf::from(bin);
-            if !bin.is_absolute() {
+        [a, rest @ ..] if a == "--print-plist" => {
+            let sockets = rest.iter().any(|r| r == "--sockets");
+            let mut paths = rest.iter().filter(|r| *r != "--sockets");
+            let bin = paths.next().map(PathBuf::from);
+            if paths.next().is_some() || rest.iter().filter(|r| *r == "--sockets").count() > 1 {
+                return Err(bad(format!(
+                    "unexpected arguments {:?}; see git-stratad --help",
+                    args
+                )));
+            }
+            if let Some(bin) = &bin
+                && !bin.is_absolute()
+            {
                 return Err(bad(format!(
                     "--print-plist needs an absolute path, got {}",
                     bin.display()
                 )));
             }
-            Ok(Invocation::PrintPlist(Some(bin)))
+            Ok(Invocation::PrintPlist { bin, sockets })
         }
         [a, path] if a == "--check-config" => Ok(Invocation::CheckConfig(PathBuf::from(path))),
         _ => Err(bad(format!(
