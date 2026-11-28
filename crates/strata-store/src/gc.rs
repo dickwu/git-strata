@@ -98,6 +98,9 @@ struct Run<'a> {
     report: GcReport,
     /// What names a trash entry (store.md §5.11a); empty for `gc_repo`.
     refs: Vec<PathBuf>,
+    /// The trash step deletes what it staged before returning; `false`: the
+    /// caller's purger does (`trash_staged` counts them).
+    inline_purge: bool,
 }
 
 impl<'a> Run<'a> {
@@ -124,6 +127,7 @@ impl<'a> Run<'a> {
             blob_bytes: 0,
             dirs_retired: 0,
             trash_removed: 0,
+            trash_staged: 0,
             tmp_removed: 0,
             stuck: Vec::new(),
             verified: 0,
@@ -131,7 +135,7 @@ impl<'a> Run<'a> {
             trash_refused: Vec::new(),
             error: None,
         };
-        Ok(Run { st, op, cutoff, floor, batch, batches: 0, report, refs: Vec::new() })
+        Ok(Run { st, op, cutoff, floor, batch, batches: 0, report, refs: Vec::new(), inline_purge: true })
     }
 
     /// Guard (b): old enough to touch.
@@ -507,10 +511,13 @@ impl<'a> Run<'a> {
         // purged in bounded steps (resumable: the queue is a directory).
         let stage = self.st.stage_locked(self, &self.refs)?;
         self.report.trash_refused.extend(stage.refused);
-        let (mut removed, mut stuck) = (0, Vec::new());
-        self.st.purge_all(&mut removed, &mut stuck)?;
-        self.report.trash_removed += removed;
-        self.report.stuck.extend(stuck);
+        self.report.trash_staged += stage.staged;
+        if self.inline_purge {
+            let (mut removed, mut stuck) = (0, Vec::new());
+            self.st.purge_all(&mut removed, &mut stuck)?;
+            self.report.trash_removed += removed;
+            self.report.stuck.extend(stuck);
+        }
         Ok(())
     }
 
@@ -970,9 +977,17 @@ impl Store {
     /// git links the daemon knows; store.md §5.11a). Trash entries a row
     /// or `extra` names are listed in the report's `trash_refused`.
     pub fn gc_with(&self, keep: Duration, extra: &[PathBuf]) -> Result<GcReport> {
+        self.gc_with_purge(keep, extra, true)
+    }
+
+    /// [`Store::gc_with`]; with `inline_purge = false` its trash step only
+    /// stages (`trash_staged`) and the caller's purger deletes, so the gc
+    /// lock is not held for the deletion.
+    pub fn gc_with_purge(&self, keep: Duration, extra: &[PathBuf], inline_purge: bool) -> Result<GcReport> {
         self.writable()?;
         let _one = self.begin_gc(OP_GC)?;
         let mut run = Run::new(self, OP_GC, None, keep)?;
+        run.inline_purge = inline_purge;
         run.refs = self.trash_refs(extra)?;
         let mut cursor: Option<String> = None;
         let res = self

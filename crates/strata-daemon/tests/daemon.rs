@@ -2268,8 +2268,16 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
         assert_eq!(r["savings"]["cumulative"]["removed"], json!(1), "{r:#}");
 
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
-        assert!(g["trash"]["removed"].as_u64().unwrap() >= 1, "{g:#}");
+        // next-gc: gc only stages (O(1) renames); the purger thread deletes
+        assert!(g["trash"]["staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(!old.exists());
+        wait_for("trash purged", || {
+            fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true)
+        });
+        let s = ok(call(&sock, "daemon_status", json!({})));
+        assert!(s["features"].as_array().unwrap().contains(&json!("gc.purge")), "{s:#}");
+        assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
+        assert!(s["purge"]["files_removed"].as_u64().unwrap() >= 1, "{}", s["purge"]);
         let g = ok(call(&sock, "gc", json!({ "repo": "tool" })));
         assert_eq!(g["trash"], Value::Null, "a repo gc leaves trash alone");
     });
@@ -2325,9 +2333,12 @@ fn store_gc_is_opt_in_and_previews_first() {
         );
 
         let g = ok(call(&sock, "gc", json!({ "repo": null, "store": true })));
-        assert!(g["store"]["trash_removed"].as_u64().unwrap() >= 1, "{g:#}");
+        assert!(g["store"]["trash_staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(g["store"]["error"].is_null(), "{g:#}");
         assert!(!old.exists());
+        wait_for("trash purged", || {
+            fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true)
+        });
         assert!(
             core.store.last_gc_report(None).unwrap().is_some(),
             "the store-wide run is recorded"
@@ -3169,4 +3180,26 @@ fn push_closed_ignores_disabled_sessions() {
             .count();
         assert_eq!(audits_after, audits_before, "no audit line for disabled");
     });
+}
+
+/// next-gc: a daemon that starts with entries already queued in
+/// `store/trash-purge/` (a restart mid-purge) carries on without any gc call.
+#[test]
+fn purger_resumes_a_queue_left_by_the_last_daemon() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    let root = fx.config.paths.root.clone();
+    let queue = root.join("store/trash-purge");
+    fs::create_dir_all(queue.join(format!("1000-{}/x", "1".repeat(32)))).unwrap();
+    fs::write(queue.join(format!("1000-{}/x/f", "1".repeat(32))), b"half deleted").unwrap();
+    serving(&d, || {
+        wait_for("the queue is purged", || fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true));
+        let s = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
+        assert!(s["purge"]["entries_removed"].as_u64().unwrap() >= 1, "{}", s["purge"]);
+    });
+    drop(d);
+    core.close().unwrap();
 }

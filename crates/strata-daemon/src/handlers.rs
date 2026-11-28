@@ -719,6 +719,11 @@ pub fn serve(
             })
         });
         s.spawn(|| {
+            crate::purge::run(d.core, &|| {
+                done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
+            })
+        });
+        s.spawn(|| {
             crate::reload::run(d.core, &|| {
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
@@ -1607,7 +1612,10 @@ impl<'d, 'a> Server<'d, 'a> {
                 // step has the same protection (store.md §5.11 step 5).
                 if p.store {
                     writing();
-                    let rep = core.store.gc_with(STORE_GC_KEEP, &trash_refs(core))?;
+                    // next-gc: the trash step only stages; the purger thread
+                    // deletes (no gc lock held for the deletion).
+                    let rep = core.store.gc_with_purge(STORE_GC_KEEP, &trash_refs(core), false)?;
+                    core.purger.kick();
                     return Ok(json!({
                         "done": done,
                         "skipped": skipped,
@@ -1619,7 +1627,18 @@ impl<'d, 'a> Server<'d, 'a> {
                 }
                 let trash = if p.repo.is_none() {
                     writing();
-                    Some(json_of(&core.store.gc_trash(&trash_refs(core))?))
+                    // next-gc: O(1) renames into store/trash-purge/, then the
+                    // purger thread deletes without a repo or gc lock.
+                    let st = core.store.trash_stage(&trash_refs(core), false)?;
+                    core.purger.kick();
+                    Some(json!({
+                        "removed": 0,
+                        "staged": st.staged,
+                        "young": st.young,
+                        "refused": st.refused,
+                        "stuck": [],
+                        "purge": crate::purge::status(core),
+                    }))
                 } else {
                     None
                 };

@@ -458,6 +458,10 @@ pub struct GcReport {
     pub blob_bytes: u64,
     pub dirs_retired: u64,
     pub trash_removed: u64,
+    /// Trash entries moved to the purge queue (not yet deleted) by a gc that
+    /// leaves the deleting to the caller's purger.
+    #[serde(default)]
+    pub trash_staged: u64,
     pub tmp_removed: u64,
     pub stuck: Vec<PathBuf>,
     pub verified: u64,

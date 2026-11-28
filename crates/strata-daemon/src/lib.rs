@@ -22,6 +22,7 @@ pub mod fetch_after;
 pub mod handlers;
 pub mod locks;
 pub mod plist;
+pub mod purge;
 pub mod reload;
 pub mod resolve;
 pub mod rpc;
@@ -167,6 +168,7 @@ pub const FEATURES: &[&str] = &[
     "new.fetch_skip",
     "envelope.client",
     "daemon.handover",
+    "gc.purge",
 ];
 
 /// The launchd label of the agent.
