@@ -625,6 +625,8 @@ export interface UpdateCommandArgs {
    */
   daemon_setup: UpdateSchemaArgs & { setupReviewId?: string };
   cli_link_install: undefined;
+  /** Uninstalls the deprecated Homebrew formula, then links the app's commands. */
+  cli_link_replace_formula: undefined;
   update_rollback: UpdateProgressArgs & { startOnly?: boolean };
 }
 
@@ -637,5 +639,6 @@ export interface UpdateCommandResults {
   daemon_move_into_app: void;
   daemon_setup: void;
   cli_link_install: void;
+  cli_link_replace_formula: void;
   update_rollback: void;
 }

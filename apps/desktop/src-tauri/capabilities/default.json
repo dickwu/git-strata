@@ -28,6 +28,7 @@
     "allow-daemon-move-into-app",
     "allow-daemon-setup",
     "allow-cli-link-install",
+    "allow-cli-link-replace-formula",
     "allow-update-rollback"
   ]
 }

@@ -20,6 +20,7 @@ const APP_COMMANDS: &[&str] = &[
     "daemon_move_into_app",
     "daemon_setup",
     "cli_link_install",
+    "cli_link_replace_formula",
     "update_rollback",
 ];
 

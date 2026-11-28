@@ -36,6 +36,7 @@ pub enum Operation<'a> {
     PrintDaemonPlist { program: &'a Path },
     CheckDaemonConfig { config: &'a Path },
     UpdateSkills,
+    BrewUninstallFormula,
     AdminCliLink(AdminCliLinkOperation),
 }
 
@@ -87,6 +88,16 @@ impl<'a> Operation<'a> {
                     flag("update"),
                     flag("git-strata"),
                     flag("-g"),
+                ],
+            ),
+            // Only the deprecated tap formula, by its full name. The cask has a
+            // different name and is never touched here.
+            Self::BrewUninstallFormula => (
+                "/opt/homebrew/bin/brew",
+                vec![
+                    flag("uninstall"),
+                    flag("--formula"),
+                    flag("dickwu/tap/git-strata"),
                 ],
             ),
             Self::AdminCliLink(operation) => {
@@ -199,6 +210,7 @@ mod tests {
             Operation::PrintDaemonPlist { program },
             Operation::CheckDaemonConfig { config },
             Operation::UpdateSkills,
+            Operation::BrewUninstallFormula,
             Operation::AdminCliLink(AdminCliLinkOperation::fixture()),
         ];
         for operation in operations {
@@ -232,6 +244,10 @@ mod tests {
                 Operation::UpdateSkills => (
                     "/opt/homebrew/bin/npx",
                     &["skills", "update", "git-strata", "-g"],
+                ),
+                Operation::BrewUninstallFormula => (
+                    "/opt/homebrew/bin/brew",
+                    &["uninstall", "--formula", "dickwu/tap/git-strata"],
                 ),
                 Operation::AdminCliLink(operation) => {
                     let (_, expected) = operation.argv();

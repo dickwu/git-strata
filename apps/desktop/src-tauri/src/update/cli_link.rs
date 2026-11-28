@@ -305,6 +305,81 @@ impl LinkPaths {
         Ok(())
     }
 
+    /// Replace the deprecated Homebrew formula's command links with the app's.
+    ///
+    /// The order is fixed: check, `brew uninstall`, check again, then link.
+    /// `brew uninstall` removes the links it made by receipt, even when they
+    /// were retargeted at the app, so linking first would lose them. Nothing
+    /// is uninstalled unless the LaunchAgent already runs the bundled daemon
+    /// and every other entry in the target `bin` is one this app may replace.
+    fn replace_formula(
+        &self,
+        daemon_is_bundled: impl Fn() -> Result<bool, GuiError>,
+        remover: &dyn FormulaRemover,
+        administrator: impl FnOnce() -> Result<AdminResult, GuiError>,
+    ) -> Result<(), GuiError> {
+        if !daemon_is_bundled()? {
+            return Err(formula_refusal(
+                "cli_link_formula_daemon",
+                "The LaunchAgent does not run the daemon from this app yet, so the Homebrew formula stays. \
+                 Choose Move the daemon into the app first.",
+            ));
+        }
+        let formula_links = self.formula_links()?;
+        if formula_links.is_empty() {
+            return self.install(administrator);
+        }
+        // Everything that is not a formula link must be linkable, or the
+        // uninstall would leave neither set of links.
+        let bin = self.homebrew.join("bin");
+        for name in BINARIES {
+            let path = bin.join(name);
+            if matches!(self.inspect(&path, &self.source(name))?, Entry::Other) {
+                return Err(occupied(&path, "another installation"));
+            }
+        }
+        remover.uninstall()?;
+        if !daemon_is_bundled()? {
+            return Err(formula_refusal(
+                "cli_link_formula_daemon",
+                "The formula was removed, but the LaunchAgent no longer runs the daemon from this app. \
+                 No command links were written. Check the Daemon panel before linking the app's commands.",
+            ));
+        }
+        if !self.formula_links()?.is_empty() {
+            return Err(formula_refusal(
+                "cli_link_formula_remains",
+                "Homebrew did not remove the formula's command links. They are left as they are.",
+            ));
+        }
+        self.install(administrator).map_err(|error| {
+            let cause = error.detail["reason"].clone();
+            GuiError::new(
+                Code::Unknown,
+                format!(
+                    "The Homebrew formula was removed, but the app's command links were not written: {} \
+                     Choose Install command-line tool to retry.",
+                    error.message
+                ),
+                json!({ "reason": "cli_link_after_uninstall", "cause": cause }),
+            )
+        })
+    }
+
+    /// Formula-owned entries for the two command names in either prefix.
+    fn formula_links(&self) -> Result<Vec<PathBuf>, GuiError> {
+        let mut found = Vec::new();
+        for prefix in [&self.homebrew, &self.local] {
+            for name in BINARIES {
+                let path = prefix.join("bin").join(name);
+                if matches!(self.inspect(&path, &self.source(name))?, Entry::Formula(_)) {
+                    found.push(path);
+                }
+            }
+        }
+        Ok(found)
+    }
+
     fn plan(&self, bin: &Path) -> Result<Vec<LinkChange>, GuiError> {
         let mut changes = Vec::new();
         for name in BINARIES {
@@ -560,6 +635,15 @@ fn occupied(path: &Path, owner: &str) -> GuiError {
     )
 }
 
+/// Removes the Homebrew formula. A trait so tests never run brew.
+pub trait FormulaRemover {
+    fn uninstall(&self) -> Result<(), GuiError>;
+}
+
+fn formula_refusal(reason: &str, message: &str) -> GuiError {
+    GuiError::new(Code::Exists, message, json!({ "reason": reason }))
+}
+
 /// A formula link is never overwritten: `brew uninstall` deletes the links it
 /// made by receipt, so linking first and uninstalling second would remove the
 /// app's links again. The safe order is uninstall, then link
@@ -604,6 +688,73 @@ pub(crate) async fn install(window: &tauri::WebviewWindow) -> Result<(), GuiErro
                 .run(&paths.home, AdminCliLinkOperation(()))?;
             AdminResult::from_output(&output)
         })
+    })
+    .await
+    .map_err(|e| GuiError::internal(e.to_string()))?
+}
+
+/// Runs `brew uninstall` through the fixed-argv updater runner.
+struct BrewRemover {
+    home: PathBuf,
+}
+
+impl FormulaRemover for BrewRemover {
+    fn uninstall(&self) -> Result<(), GuiError> {
+        super::exec::checked(&self.home, super::exec::Operation::BrewUninstallFormula).map(|_| ())
+    }
+}
+
+/// The confirmed takeover of a Homebrew formula's links. `daemon_is_bundled`
+/// reads the LaunchAgent's program (the Daemon panel's `can_link_cli`).
+pub(crate) async fn replace_formula(window: &tauri::WebviewWindow) -> Result<(), GuiError> {
+    use tauri::Manager;
+
+    let _install = INSTALL.try_lock().map_err(|_| {
+        GuiError::new(
+            Code::Busy,
+            "Link installation is already in progress.",
+            json!({ "reason": "cli_link_in_progress" }),
+        )
+    })?;
+    let paths = SetupPaths::installed()?;
+    let installed = window
+        .try_state::<std::sync::Arc<super::Installed>>()
+        .ok_or_else(|| {
+            GuiError::new(
+                Code::Unsupported,
+                "Updates are disabled in this build.",
+                json!({ "reason": "update_disabled" }),
+            )
+        })?
+        .inner()
+        .clone();
+    let admin = window
+        .try_state::<AdminCliLinks>()
+        .map(|state| state.inner().0.clone());
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let bundled = || {
+            let versions = handle.block_on(installed.versions(false))?;
+            Ok(versions["can_link_cli"] == true)
+        };
+        LinkPaths::installed(paths.bundle).replace_formula(
+            bundled,
+            &BrewRemover {
+                home: paths.home.clone(),
+            },
+            || {
+                let output = admin
+                    .ok_or_else(|| {
+                        GuiError::new(
+                            Code::Unsupported,
+                            "This build cannot request administrator approval for the command links.",
+                            json!({ "reason": "cli_link_admin_unavailable" }),
+                        )
+                    })?
+                    .run(&paths.home, AdminCliLinkOperation(()))?;
+                AdminResult::from_output(&output)
+            },
+        )
     })
     .await
     .map_err(|e| GuiError::internal(e.to_string()))?
@@ -865,5 +1016,211 @@ mod tests {
             assert!(script.contains(&format!("['{source}', '{dest}']")));
         }
         assert!(AdminResult::from_output(b"").is_err());
+    }
+
+    /// What `brew uninstall` does: it deletes the two links it made by receipt,
+    /// whatever they point at now, and leaves other entries alone.
+    struct FakeBrew<'a> {
+        bin: PathBuf,
+        calls: std::cell::Cell<u32>,
+        fail: bool,
+        leave_links: bool,
+        _paths: &'a LinkPaths,
+    }
+
+    impl FormulaRemover for FakeBrew<'_> {
+        fn uninstall(&self) -> Result<(), GuiError> {
+            self.calls.set(self.calls.get() + 1);
+            if self.fail {
+                return Err(GuiError::internal("brew failed"));
+            }
+            if !self.leave_links {
+                for name in BINARIES {
+                    let _ = fs::remove_file(self.bin.join(name));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn formula_fixture(root: &Path) -> LinkPaths {
+        let paths = fixture(root);
+        let bin = paths.homebrew.join("bin");
+        let keg = paths.homebrew.join("Cellar/git-strata/0.3.3/bin");
+        fs::create_dir_all(&keg).unwrap();
+        for name in BINARIES {
+            fs::write(keg.join(name), "formula command").unwrap();
+            symlink(
+                format!("../Cellar/git-strata/0.3.3/bin/{name}"),
+                bin.join(name),
+            )
+            .unwrap();
+        }
+        paths
+    }
+
+    fn brew<'a>(paths: &'a LinkPaths) -> FakeBrew<'a> {
+        FakeBrew {
+            bin: paths.homebrew.join("bin"),
+            calls: Default::default(),
+            fail: false,
+            leave_links: false,
+            _paths: paths,
+        }
+    }
+
+    #[test]
+    fn replacing_the_formula_uninstalls_first_and_then_links_the_app() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let remover = brew(&paths);
+        paths
+            .replace_formula(|| Ok(true), &remover, || panic!("unexpected admin prompt"))
+            .unwrap();
+        assert_eq!(remover.calls.get(), 1);
+        let bin = paths.homebrew.join("bin");
+        for name in BINARIES {
+            assert_eq!(fs::read_link(bin.join(name)).unwrap(), paths.source(name));
+        }
+        assert_eq!(paths.labels().unwrap()[0].label, "this app");
+    }
+
+    #[test]
+    fn linking_before_the_uninstall_would_lose_the_app_links() {
+        // Documents why the order is locked: the receipt-based uninstall deletes
+        // the names, so links written first are gone afterwards.
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let bin = paths.homebrew.join("bin");
+        for name in BINARIES {
+            fs::remove_file(bin.join(name)).unwrap();
+            symlink(paths.source(name), bin.join(name)).unwrap();
+        }
+        brew(&paths).uninstall().unwrap();
+        assert!(fs::symlink_metadata(bin.join("git-strata")).is_err());
+        assert!(fs::symlink_metadata(bin.join("git-stratad")).is_err());
+    }
+
+    #[test]
+    fn a_formula_daemon_blocks_the_replacement_before_anything_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let remover = brew(&paths);
+        let error = paths
+            .replace_formula(|| Ok(false), &remover, || panic!("no admin prompt"))
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_link_formula_daemon"));
+        assert_eq!(remover.calls.get(), 0);
+        let bin = paths.homebrew.join("bin");
+        assert!(
+            fs::read_link(bin.join("git-strata"))
+                .unwrap()
+                .starts_with("../Cellar")
+        );
+        assert!(
+            fs::read_link(bin.join("git-stratad"))
+                .unwrap()
+                .starts_with("../Cellar")
+        );
+    }
+
+    #[test]
+    fn a_foreign_entry_blocks_the_replacement_before_the_uninstall() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let bin = paths.homebrew.join("bin");
+        fs::remove_file(bin.join("git-stratad")).unwrap();
+        fs::write(bin.join("git-stratad"), "another installation").unwrap();
+        let remover = brew(&paths);
+        let error = paths
+            .replace_formula(|| Ok(true), &remover, || panic!("no admin prompt"))
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_link_occupied"));
+        assert_eq!(remover.calls.get(), 0);
+        assert!(
+            fs::symlink_metadata(bin.join("git-strata"))
+                .unwrap()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn a_failed_uninstall_leaves_the_formula_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let mut remover = brew(&paths);
+        remover.fail = true;
+        assert!(
+            paths
+                .replace_formula(|| Ok(true), &remover, || panic!("no admin prompt"))
+                .is_err()
+        );
+        let bin = paths.homebrew.join("bin");
+        for name in BINARIES {
+            assert!(
+                fs::read_link(bin.join(name))
+                    .unwrap()
+                    .starts_with("../Cellar")
+            );
+        }
+    }
+
+    #[test]
+    fn a_daemon_that_leaves_the_app_during_the_uninstall_writes_no_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let remover = brew(&paths);
+        let checks = std::cell::Cell::new(0);
+        let error = paths
+            .replace_formula(
+                || {
+                    checks.set(checks.get() + 1);
+                    Ok(checks.get() == 1)
+                },
+                &remover,
+                || panic!("no admin prompt"),
+            )
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_link_formula_daemon"));
+        let bin = paths.homebrew.join("bin");
+        assert!(fs::symlink_metadata(bin.join("git-strata")).is_err());
+    }
+
+    #[test]
+    fn links_left_behind_by_brew_stop_the_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        let mut remover = brew(&paths);
+        remover.leave_links = true;
+        let error = paths
+            .replace_formula(|| Ok(true), &remover, || panic!("no admin prompt"))
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_link_formula_remains"));
+    }
+
+    #[test]
+    fn a_link_failure_after_the_uninstall_names_the_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = formula_fixture(temp.path());
+        fs::remove_file(paths.source("git-stratad")).unwrap();
+        let remover = brew(&paths);
+        let error = paths
+            .replace_formula(|| Ok(true), &remover, || panic!("no admin prompt"))
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_link_after_uninstall"));
+        assert!(error.message.contains("Install command-line tool"));
+        assert_eq!(remover.calls.get(), 1);
+    }
+
+    #[test]
+    fn without_formula_links_the_replacement_only_installs() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = fixture(temp.path());
+        let remover = brew(&paths);
+        paths
+            .replace_formula(|| Ok(true), &remover, || panic!("no admin prompt"))
+            .unwrap();
+        assert_eq!(remover.calls.get(), 0);
+        assert_eq!(paths.labels().unwrap()[0].label, "this app");
     }
 }
