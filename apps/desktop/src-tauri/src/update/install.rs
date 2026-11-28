@@ -52,6 +52,10 @@ pub enum DrainAction<'a> {
     SealStop {
         lease_id: &'a str,
     },
+    /// Seal `then: hold`: keep serving reads, refuse writes, no exit.
+    SealHold {
+        lease_id: &'a str,
+    },
     /// Turn a held lease into a restart (`daemon.hold_exit`): exit 75.
     SealRestart {
         lease_id: &'a str,
@@ -291,6 +295,8 @@ enum Eligible {
 #[derive(PartialEq, Eq)]
 enum Seal {
     Accepted,
+    /// Hot swap: the daemon is sealed `hold`; the job stays loaded.
+    Held,
     Uncertain,
     Cancelled,
 }
@@ -539,7 +545,7 @@ impl InstallCoordinator {
             let (job, sealed) = match eligible {
                 Eligible::Serving(identity, _) => {
                     txn.from_daemon = Some(identity);
-                    let seal = self.drain_and_seal(&mut txn, progress).await?;
+                    let seal = self.drain_and_seal(&mut txn, false, progress).await?;
                     if seal == Seal::Cancelled {
                         return self.finish(&txn, InstallOutcome::Cancelled, progress);
                     }
@@ -1028,7 +1034,9 @@ impl InstallCoordinator {
             DrainAction::Acquire { .. } => (RollbackAction::Acquire, None),
             DrainAction::Renew { lease_id, .. } => (RollbackAction::Renew, Some(lease_id)),
             DrainAction::Release { .. } => (RollbackAction::Release, None),
-            DrainAction::SealStop { .. } | DrainAction::SealRestart { .. } => {
+            DrainAction::SealStop { .. }
+            | DrainAction::SealHold { .. }
+            | DrainAction::SealRestart { .. } => {
                 (RollbackAction::Seal, None)
             }
         };
@@ -1990,9 +1998,12 @@ impl InstallCoordinator {
 
     /// A lost seal reply is handled by inspecting the job and lease before
     /// draining again, since a second seal could otherwise target a respawn.
+    /// `hot` seals `hold` and journals `holding` (with `details.hot`) before
+    /// the seal is sent; otherwise it seals `stop` as before.
     async fn drain_and_seal(
         &self,
         txn: &mut Txn,
+        hot: bool,
         progress: &mut Progress<'_>,
     ) -> Result<Seal, GuiError> {
         let daemon = &self.adapters.daemon;
@@ -2033,17 +2044,29 @@ impl InstallCoordinator {
             };
 
             if matches!(step, DrainStep::Seal) {
+                let action = match (hot, action) {
+                    (true, DrainAction::SealStop { lease_id }) => DrainAction::SealHold { lease_id },
+                    (_, action) => action,
+                };
                 {
                     let mut cancel = self.cancel_state();
                     if cancel.requested {
                         continue;
                     }
-                    self.install_phase(txn, Phase::Stopping, |details| {
-                        details.stop_requested_ms = Some(unix_millis(clock.now()));
-                    })?;
+                    if hot {
+                        // Written before the seal: a crash finds the hold.
+                        self.install_phase(txn, Phase::Holding, |details| {
+                            details.hot = true;
+                        })?;
+                    } else {
+                        self.install_phase(txn, Phase::Stopping, |details| {
+                            details.stop_requested_ms = Some(unix_millis(clock.now()));
+                        })?;
+                    }
                     cancel.mode = CancelMode::SealedStop;
                 }
                 match daemon.drain(action).await {
+                    Ok(_) if hot => return Ok(Seal::Held),
                     Ok(_) => return Ok(Seal::Accepted),
                     Err(error) if matches!(error.reason(), Some("not_idle" | "lease_lost")) => {
                         let mut cancel = self.cancel_state();
@@ -2053,7 +2076,10 @@ impl InstallCoordinator {
                             live.renew_at = clock.monotonic();
                         }
                         if !cancel.requested {
-                            self.phase(txn, Phase::Draining)?;
+                            // Back to draining: the hold flag must not outlive a refused seal.
+                            self.install_phase(txn, Phase::Draining, |details| {
+                                details.hot = false;
+                            })?;
                             cancel.mode = CancelMode::Drain;
                         }
                     }

@@ -280,6 +280,7 @@ async fn drain_at(
         DrainAction::Renew { lease_id, .. } => (lease_id, true, None),
         DrainAction::Release { lease_id } => (lease_id, false, None),
         DrainAction::SealStop { lease_id } => (lease_id, false, Some("stop")),
+        DrainAction::SealHold { lease_id } => (lease_id, false, Some("hold")),
         DrainAction::SealRestart { lease_id } => (lease_id, false, Some("restart")),
     };
     let id = lease_id.to_owned();

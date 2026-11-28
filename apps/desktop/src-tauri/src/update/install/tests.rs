@@ -694,6 +694,16 @@ impl InstallDaemon for Fake {
                     state.hold = false;
                     Ok(None)
                 }
+                DrainAction::SealHold { lease_id } => {
+                    assert_eq!(lease_id, "lease");
+                    assert!(state.lease);
+                    self.record(&mut state, "seal_hold");
+                    if let Some(reason) = state.seal_race.take() {
+                        return Err(problem(Code::Busy, reason, "try again"));
+                    }
+                    state.hold = true;
+                    Ok(None)
+                }
                 DrainAction::SealRestart { lease_id } => {
                     assert_eq!(lease_id, "lease");
                     assert!(state.lease && state.hold, "restart seals a held lease");
@@ -3599,4 +3609,56 @@ async fn holding_without_the_hot_flag_is_not_a_phase_this_app_wrote() {
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("update_txn_unexpected"));
+}
+
+#[tokio::test]
+async fn a_hot_drain_journals_holding_before_it_seals_hold() {
+    let h = Harness::new();
+    let mut txn = h.record(Phase::Draining, true, Some(true));
+    let seal = h
+        .coordinator
+        .drain_and_seal(&mut txn, true, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(seal == Seal::Held);
+    assert_eq!(h.fake.trace(), ["acquire", "seal_hold"]);
+    assert_eq!(txn.phase, Phase::Holding.name());
+    assert!(h.coordinator.store.install_details(&txn).unwrap().hot);
+    assert_eq!(h.txn().map(|t| t.phase), Some(Phase::Holding.name().into()));
+    {
+        let f = h.fake.data();
+        assert!(f.hold && f.lease && f.pid == Some(PID));
+    }
+    // Recovery from exactly here releases the hold.
+    assert_eq!(
+        h.reconcile().await,
+        InstallOutcome::Interrupted { from: FROM.into() }
+    );
+    assert!(!h.fake.data().hold);
+}
+
+#[tokio::test]
+async fn a_refused_hold_seal_returns_to_draining_without_the_hot_flag() {
+    let h = Harness::new();
+    let mut txn = h.record(Phase::Draining, true, Some(true));
+    h.fake.data().seal_race = Some("not_idle");
+    let seal = h
+        .coordinator
+        .drain_and_seal(&mut txn, true, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(seal == Seal::Held);
+    // The refusal went back to draining (not hot) and the lease was renewed;
+    // the retry journaled `holding` with the hot flag again.
+    assert_eq!(h.fake.trace(), ["acquire", "seal_hold", "renew", "seal_hold"]);
+    assert!(h.coordinator.store.install_details(&txn).unwrap().hot);
+    // A cold seal never sets the flag.
+    let h = Harness::new();
+    let mut txn = h.record(Phase::Draining, true, Some(true));
+    h.coordinator
+        .drain_and_seal(&mut txn, false, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(txn.phase, Phase::Stopping.name());
+    assert!(!h.coordinator.store.install_details(&txn).unwrap().hot);
 }
