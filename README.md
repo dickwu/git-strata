@@ -226,6 +226,7 @@ plist; installing it is a human step. Its content (from
 - `RunAtLoad` true, `KeepAlive` with `SuccessfulExit` false, `LimitLoadToSessionType` `Aqua`, `ProcessType` `Interactive`, `ExitTimeOut` 900 (a stop waits for in-flight writes)
 - `EnvironmentVariables.PATH` `~/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`
 - `StandardErrorPath` `~/Library/Application Support/git-strata/daemon.err.log`
+- `Sockets.Listener` (`SockPathName` the daemon socket, `SockPathMode` 384, `SockType` stream): launchd owns the socket, so a client that connects while the daemon restarts waits instead of failing. Left out when the socket path is 104 bytes or longer; the daemon then binds its own socket. See `docs/modules/daemon.md`, "Socket activation"
 
 | Command | What it does | Result |
 | --- | --- | --- |
