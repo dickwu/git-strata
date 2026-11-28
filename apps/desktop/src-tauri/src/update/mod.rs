@@ -277,9 +277,10 @@ async fn drain_at(
         DrainAction::Acquire { expected, .. } => {
             return acquire_at(socket, expected.clone()).await.map(Some);
         }
-        DrainAction::Renew { lease_id, .. } => (lease_id, true, false),
-        DrainAction::Release { lease_id } => (lease_id, false, false),
-        DrainAction::SealStop { lease_id } => (lease_id, false, true),
+        DrainAction::Renew { lease_id, .. } => (lease_id, true, None),
+        DrainAction::Release { lease_id } => (lease_id, false, None),
+        DrainAction::SealStop { lease_id } => (lease_id, false, Some("stop")),
+        DrainAction::SealRestart { lease_id } => (lease_id, false, Some("restart")),
     };
     let id = lease_id.to_owned();
     rpc_at(socket, move |socket| {
@@ -288,8 +289,8 @@ async fn drain_at(
                 .map(Some)
                 .map_err(Into::into);
         }
-        if seal {
-            strata_client::drain_seal(socket, &id, "stop", RPC_BUDGET)
+        if let Some(then) = seal {
+            strata_client::drain_seal(socket, &id, then, RPC_BUDGET)
         } else {
             strata_client::drain_cancel(socket, &id, RPC_BUDGET)
         }

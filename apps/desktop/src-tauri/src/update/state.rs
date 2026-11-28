@@ -90,6 +90,8 @@ impl UpdateState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TxnPhase {
     Draining,
+    /// Hot swap: the daemon is (about to be) held and the job stays loaded.
+    Holding,
     Stopping,
     CancelAfterStop,
     Fencing,
@@ -108,8 +110,9 @@ pub(super) enum TxnPhase {
 }
 
 impl TxnPhase {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Draining,
+        Self::Holding,
         Self::Stopping,
         Self::CancelAfterStop,
         Self::Fencing,
@@ -134,6 +137,7 @@ impl TxnPhase {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Draining => "draining",
+            Self::Holding => "holding",
             Self::Stopping => "stopping",
             Self::CancelAfterStop => "cancel_after_stop",
             Self::Fencing => "fencing",

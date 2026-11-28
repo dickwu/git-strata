@@ -52,6 +52,10 @@ pub enum DrainAction<'a> {
     SealStop {
         lease_id: &'a str,
     },
+    /// Turn a held lease into a restart (`daemon.hold_exit`): exit 75.
+    SealRestart {
+        lease_id: &'a str,
+    },
 }
 
 /// Fresh, bounded RPCs to the daemon at this login home's socket. The drain
@@ -1024,7 +1028,9 @@ impl InstallCoordinator {
             DrainAction::Acquire { .. } => (RollbackAction::Acquire, None),
             DrainAction::Renew { lease_id, .. } => (RollbackAction::Renew, Some(lease_id)),
             DrainAction::Release { .. } => (RollbackAction::Release, None),
-            DrainAction::SealStop { .. } => (RollbackAction::Seal, None),
+            DrainAction::SealStop { .. } | DrainAction::SealRestart { .. } => {
+                (RollbackAction::Seal, None)
+            }
         };
         let Some(admitted) = self.store.advance_rollback(txn, attempt, |next| {
             if kind == RollbackAction::Seal {
@@ -1691,6 +1697,11 @@ impl InstallCoordinator {
         progress(UpdateState::Reconciling);
 
         let outcome = match phase {
+            Phase::Holding | Phase::Installing if self.store.install_details(&txn)?.hot => {
+                self.recover_hold(&mut txn, progress).await?
+            }
+            // Only a hot swap writes `holding`.
+            Phase::Holding => return Err(unexpected()),
             Phase::Draining => {
                 self.resume_old(
                     &txn,
@@ -2966,6 +2977,109 @@ impl InstallCoordinator {
                 Ok(true)
             }
             None => Err(not_quiescent()),
+        }
+    }
+
+    /// The lease of the predecessor daemon if it is still held (sealed
+    /// `hold`). A held lease has no TTL, so an updater that died holding it
+    /// leaves the daemon refusing writes until someone releases it.
+    async fn held_lease(&self, predecessor: &DaemonIdentity) -> Result<Option<String>, GuiError> {
+        let status = match self.adapters.daemon.status().await {
+            Ok(status) => status,
+            Err(error) if error.reason() == Some("daemon_down") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if identity(&status).ok().as_ref() != Some(predecessor) {
+            return Ok(None);
+        }
+        let draining = &status["draining"];
+        Ok((draining["sealed"] == true && draining["then"] == "hold")
+            .then(|| draining["lease_id"].as_str().map(str::to_owned))
+            .flatten())
+    }
+
+    /// A `lease_lost` reply means the hold is already gone.
+    async fn release_hold(&self, lease_id: &str) -> Result<(), GuiError> {
+        match self
+            .adapters
+            .daemon
+            .drain(DrainAction::Release { lease_id })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.reason() == Some("lease_lost") => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Crash recovery of a hot swap (phase `Holding`, or `Installing` with
+    /// `hot`). The bundle on disk says how far it got; the daemon's status
+    /// says whether it is still held.
+    async fn recover_hold(
+        &self,
+        txn: &mut Txn,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        let held = match txn.from_daemon.clone() {
+            Some(predecessor) => self.held_lease(&predecessor).await?,
+            None => None,
+        };
+        match self.inspect_for_recovery(txn, progress).await? {
+            Installed::Previous => {
+                // The swap never happened: let the old daemon serve again.
+                if let Some(id) = &held {
+                    self.release_hold(id).await?;
+                }
+                self.phase(txn, Phase::Interrupted)?;
+                self.resume_old(
+                    txn,
+                    InstallOutcome::Interrupted {
+                        from: txn.from.clone(),
+                    },
+                    progress,
+                )
+                .await
+            }
+            Installed::Target => {
+                if let Some(id) = &held {
+                    // The new bundle is in place but the held daemon is still
+                    // the old process: journal the start, then end the hold
+                    // with a restart so launchd starts the new binary.
+                    let now = unix_millis(self.adapters.clock.now());
+                    self.install_phase(txn, Phase::StartingDaemon, |details| {
+                        details.start_requested_ms = Some(now);
+                    })?;
+                    match self
+                        .adapters
+                        .daemon
+                        .drain(DrainAction::SealRestart { lease_id: id })
+                        .await
+                    {
+                        Ok(_) => {}
+                        // The reply may have been lost after the daemon
+                        // accepted it, or the hold ended on its own: either
+                        // way `start_new` waits for the new process.
+                        Err(error)
+                            if error.code == Code::Unknown.as_str()
+                                || error.reason() == Some("lease_lost") => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                self.start_new(txn, false, progress).await
+            }
+            Installed::Invalid => {
+                // The old daemon keeps serving; the bundle needs the restore
+                // flow, which this recovery does not start by itself.
+                if let Some(id) = &held {
+                    self.release_hold(id).await?;
+                }
+                progress(UpdateState::RestoreFailed);
+                Err(problem(
+                    Code::InvalidInput,
+                    "hold_bundle_invalid",
+                    "The update stopped with an unverifiable app bundle. The daemon is serving again; restore the app from the recovery archive.",
+                ))
+            }
         }
     }
 
