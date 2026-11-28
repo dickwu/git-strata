@@ -1300,6 +1300,14 @@ releases the lease and returns `Busy drain_timeout` with `blockers` and
 steps) and `hidden`: true when an older daemon's status showed nothing but its
 seal said `not_idle`, i.e. work this version cannot list.
 
+The move flow (`move_daemon.rs`) uses the same module. The pre-check runs
+before `acquire` and before any journal hold, and only for the forward move; a
+refusal restores the formula daemon with `move_restored` and puts the cause
+(`move_daemon_busy`, or `move_drain_timeout` after 3 min) with its `blockers`
+in `detail.cause`. A rollback has already swapped, so it never releases: it
+keeps waiting and keeps showing `Draining` with `waited_s` and the blockers. A
+resumed move starts its 3 minutes again (the timer is not journaled).
+
 A worker advertising `daemon.handover` supplies the optional `handover`
 field on the desktop's status reply. If its identity-checked drain stream
 receives `Busy upgrading` with `generation_changed: true`, the caller needs

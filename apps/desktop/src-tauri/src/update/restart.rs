@@ -1351,7 +1351,9 @@ mod tests {
         let (target, service) = socket.target(&[OLD_PID], &[false]);
         let mut events = Vec::new();
         let error = bundle(BUNDLE_VERSION, 7)
-            .run(&target, None, &FakeClock::new(), &mut |state| events.push(state))
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                events.push(state)
+            })
             .await
             .unwrap_err();
         // The last exchange is the lease's cancel.
