@@ -194,10 +194,16 @@ from a fork that edits a workflow to use the `self-hosted` label is refused
 there, before its code is checked out. Keep the repository setting
 **Require approval for all external contributors** as a second guard.
 
+launchd sets `TMPDIR` to the per-user temp dir on the system disk, and a
+`TMPDIR` in the runner's `.env` does not replace it. The LaunchAgent therefore
+sets `TMPDIR=/Volumes/GWD/actions-runner/cache/tmp/` in its own
+`EnvironmentVariables`, so `mktemp` in release steps writes to `/Volumes/GWD`.
+
 Service commands (run in `/Volumes/GWD/actions-runner/git-strata`):
 `./svc.sh status`, `./svc.sh stop`, `./svc.sh start`. `./svc.sh install`
-rewrites the LaunchAgent to `runsvc.sh`; after a reinstall, point
-`ProgramArguments` at `externals/node24/bin/node bin/RunnerService.js` again.
+rewrites the LaunchAgent to `runsvc.sh`. After a reinstall, point
+`ProgramArguments` at `externals/node24/bin/node bin/RunnerService.js` again
+and add `PATH` (from `.path`) and `TMPDIR` to `EnvironmentVariables`.
 
 ## Release steps
 
