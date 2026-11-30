@@ -66,28 +66,60 @@ fn adopt(fds: Vec<RawFd>) -> Option<UnixListener> {
     Some(UnixListener::from(first))
 }
 
-/// Whether `listener` is bound to `socket`: the same directory (after
-/// resolving links) and file name.
-fn is_at(listener: &UnixListener, socket: &Path) -> bool {
-    let Some(bound) = listener
+/// The path `listener` reports as its own address, if it has one.
+fn bound_path(listener: &UnixListener) -> Option<std::path::PathBuf> {
+    listener
         .local_addr()
         .ok()
         .and_then(|a| a.as_pathname().map(Path::to_path_buf))
-    else {
-        return false;
-    };
+}
+
+/// Whether `listener` is bound to `socket`: the same directory (after
+/// resolving links) and file name.
+#[cfg(test)]
+fn is_at(listener: &UnixListener, socket: &Path) -> bool {
+    bound_path(listener).is_some_and(|bound| same_path(&bound, socket))
+}
+
+fn same_path(bound: &Path, socket: &Path) -> bool {
     let split = |p: &Path| {
         let dir = std::fs::canonicalize(p.parent()?).ok()?;
         Some(dir.join(p.file_name()?))
     };
-    matches!((split(&bound), split(socket)), (Some(a), Some(b)) if a == b)
+    matches!((split(bound), split(socket)), (Some(a), Some(b)) if a == b)
+}
+
+/// launchd binds a `Sockets` entry in its own private directory,
+/// `/var/run/com.apple.launchd.<random>/<name>`, and only then puts the file
+/// at `SockPathName`. The listener it hands over reports that private path
+/// (seen on macOS 27 with a real per-user launchd), so a path match alone
+/// would reject launchd's own socket.
+fn in_launchd_private_dir(bound: &Path) -> bool {
+    let Some(dir) = bound.parent().and_then(Path::file_name).and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let run = bound.parent().and_then(Path::parent);
+    dir.starts_with("com.apple.launchd.")
+        && matches!(run, Some(r) if r == Path::new("/var/run") || r == Path::new("/private/var/run"))
+}
+
+/// Whether a listener launchd handed over under [`SOCKET_NAME`] is the
+/// daemon socket: bound at `socket` itself, or at launchd's private path.
+/// A listener bound at any other path is not adopted.
+fn accepts(bound: Option<&Path>, socket: &Path) -> bool {
+    bound.is_some_and(|b| in_launchd_private_dir(b) || same_path(b, socket))
 }
 
 /// A listener on `socket` that launchd owns, when it handed one over for
-/// exactly this path. Remembers that the socket is launchd's.
+/// this path (or from its private directory). Remembers that the socket is
+/// launchd's, so the daemon never removes or re-creates the file.
 pub fn activated(socket: &Path) -> Option<UnixListener> {
     let slot = ACTIVATED.get_or_init(|| adopt(fetch()));
-    let listener = slot.as_ref().filter(|l| is_at(l, socket))?.try_clone().ok()?;
+    let listener = slot
+        .as_ref()
+        .filter(|l| accepts(bound_path(l).as_deref(), socket))?
+        .try_clone()
+        .ok()?;
     ADOPTED.store(true, Ordering::SeqCst);
     Some(listener)
 }
@@ -97,8 +129,9 @@ pub fn owns_socket() -> bool {
     ADOPTED.load(Ordering::SeqCst)
 }
 
-/// Remove the socket file when the daemon made it. launchd's stays, so the
-/// next daemon (and every client waiting in the backlog) finds it.
+/// Remove the socket file when the daemon made it. launchd's stays (on stop
+/// and on every other exit), so the next daemon, and every client waiting in
+/// the backlog or connecting to have launchd start one, finds it.
 pub fn unlink(socket: &Path) {
     if !owns_socket() {
         let _ = std::fs::remove_file(socket);
@@ -138,6 +171,38 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert!(is_at(&l, &link.join("d.sock")), "a linked parent is the same directory");
+    }
+
+    #[test]
+    fn launchds_private_path_is_accepted_for_the_daemon_socket() {
+        let dir = tmp();
+        let socket = dir.path().join("daemon.sock");
+        for private in [
+            "/var/run/com.apple.launchd.yT4PCkYF2v/Listener",
+            "/private/var/run/com.apple.launchd.AbC123/Listener",
+        ] {
+            assert!(accepts(Some(Path::new(private)), &socket), "{private}");
+        }
+        for other in [
+            "/var/run/other.dir/Listener",
+            "/tmp/com.apple.launchd.x/Listener",
+            "/var/run/com.apple.launchd.x/sub/Listener",
+            "/var/run/com.apple.launchdX/Listener",
+        ] {
+            assert!(!accepts(Some(Path::new(other)), &socket), "{other}");
+        }
+        assert!(!accepts(None, &socket), "an unnamed socket is not adopted");
+    }
+
+    #[test]
+    fn a_listener_bound_at_a_different_path_is_not_adopted() {
+        let dir = tmp();
+        let real = dir.path().canonicalize().unwrap();
+        let elsewhere = UnixListener::bind(real.join("elsewhere.sock")).unwrap();
+        let socket = real.join("daemon.sock");
+        assert!(!accepts(bound_path(&elsewhere).as_deref(), &socket));
+        let here = UnixListener::bind(&socket).unwrap();
+        assert!(accepts(bound_path(&here).as_deref(), &socket));
     }
 
     #[test]

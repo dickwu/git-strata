@@ -740,6 +740,7 @@ fn plist_gives_launchd_the_daemon_socket() {
         "<key>SockPathName</key>\n      <string>/Users/a b&amp;c/Library/Application Support/git-strata/daemon.sock</string>",
         "<key>SockPathMode</key>\n      <integer>384</integer>",
         "<key>SockType</key>\n      <string>stream</string>",
+        "<key>SockListenBacklog</key>\n      <integer>1024</integer>",
         "<key>SuccessfulExit</key>",
     ] {
         assert!(text.contains(want), "missing {want:?} in {text}");
@@ -755,4 +756,7 @@ fn plist_gives_launchd_the_daemon_socket() {
     assert!(!plist_text_with(bin, &long, true).contains("Sockets"));
     // The socket name is the one the daemon asks launchd for.
     assert_eq!(strata_daemon::launchd_socket::SOCKET_NAME, "Listener");
+    assert_eq!(strata_daemon::plist::SOCK_LISTEN_BACKLOG, 1024);
+    // The plain plist has no backlog key either.
+    assert!(!plist_text(bin, home).contains("SockListenBacklog"));
 }

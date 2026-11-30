@@ -156,6 +156,11 @@ pub fn plist_text_with(bin: &Path, home: &Path, sockets: bool) -> String {
 /// `sockaddr_un.sun_path` is 104 bytes on macOS, with the final NUL.
 const SUN_PATH_MAX: usize = 104;
 
+/// `SockListenBacklog` for the launchd socket. The kernel caps any listen
+/// backlog at `kern.ipc.somaxconn` (128 by default on macOS), so this only
+/// helps where that is raised; launchd's own default is smaller still.
+pub const SOCK_LISTEN_BACKLOG: u32 = 1024;
+
 /// The launchd `Sockets` entry that makes launchd own the daemon socket
 /// (feature `daemon.socket_activation`, `launchd_socket.rs`): clients that
 /// connect while the daemon restarts wait in the backlog. The path is the
@@ -187,11 +192,14 @@ pub fn sockets_entry(home: &Path) -> String {
       <integer>{mode}</integer>
       <key>SockType</key>
       <string>stream</string>
+      <key>SockListenBacklog</key>
+      <integer>{backlog}</integer>
     </dict>
   </dict>"#,
         name = crate::launchd_socket::SOCKET_NAME,
         path = xml(text),
         mode = 0o600,
+        backlog = SOCK_LISTEN_BACKLOG,
     )
 }
 
