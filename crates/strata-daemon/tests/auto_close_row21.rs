@@ -17,7 +17,13 @@ use support::close::{self, call, ok};
 use support::*;
 
 const CONFLICT: &str = "src/a.ts";
-const WAIT: Duration = Duration::from_secs(10);
+const WAIT: Duration = Duration::from_secs(60);
+// The publish reaches its PauseAt seam only after a real land: 4-6s on an
+// idle Mac, 9-17s with three copies of this binary running. The old 10s wait
+// then gave up, `release()` ran before the hit, and the late hit paused for
+// good (the seam clears `released` on entry), hanging the binary (CI run
+// 46108632396). Wait long, but stop as soon as the publisher has returned.
+const PAUSE_WAIT: Duration = Duration::from_secs(180);
 
 // A failed assertion/receive must not leave a scoped publisher at the seam.
 struct ReleasePause<'a, 'core>(&'a strata_session::Sessions<'core>);
@@ -26,6 +32,22 @@ impl Drop for ReleasePause<'_, '_> {
     fn drop(&mut self) {
         self.0.release();
     }
+}
+
+fn paused_or_done<T>(
+    sessions: &strata_session::Sessions<'_>,
+    publisher: &thread::ScopedJoinHandle<'_, T>,
+) -> bool {
+    let deadline = Instant::now() + PAUSE_WAIT;
+    while Instant::now() < deadline {
+        if sessions.wait_paused_timeout(Duration::from_millis(50)) {
+            return true;
+        }
+        if publisher.is_finished() {
+            return sessions.wait_paused_timeout(Duration::ZERO);
+        }
+    }
+    false
 }
 
 fn fixture(names: &[&str]) -> Dfx {
@@ -160,7 +182,7 @@ fn assign_before_the_judge_holds_the_close() {
     let (paused, assignment, out) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         let assignment = if paused {
             Some(assign(&server, p, &s))
         } else {
@@ -169,7 +191,7 @@ fn assign_before_the_judge_holds_the_close() {
         d.sessions.release();
         (paused, assignment, publisher.join().unwrap())
     });
-    assert!(paused);
+    assert!(paused, "{out}");
     assert_eq!(ok(assignment.unwrap()), json!({}));
     assigned_hold(&core, &ok(out), &s, "tool");
     let retry = call(&server, "publish", gb);
@@ -205,7 +227,7 @@ fn during_close(short_wait: bool) {
     let (paused, queued, pending, unchanged, published, assignment) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         let (tx, rx) = mpsc::channel();
         let server_ref = &server;
         let session_ref = &s;
@@ -232,7 +254,7 @@ fn during_close(short_wait: bool) {
     });
     assert!(
         paused && queued && pending && unchanged,
-        "pause={paused}, queued={queued}, pending={pending}, unchanged={unchanged}"
+        "pause={paused}, queued={queued}, pending={pending}, unchanged={unchanged}: {published}"
     );
     let out = ok(published);
     assert_eq!(entry(&out, &s)["closed"], true, "{out}");
@@ -288,7 +310,7 @@ fn during_close_agent_rm(short_wait: bool) {
     let (paused, queued, pending, still_active, published, removed) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         let (tx, rx) = mpsc::channel();
         let server_ref = &server;
         let session_ref = &s;
@@ -320,7 +342,7 @@ fn during_close_agent_rm(short_wait: bool) {
     });
     assert!(
         paused && queued && pending && still_active,
-        "pause={paused}, queued={queued}, pending={pending}, still_active={still_active}"
+        "pause={paused}, queued={queued}, pending={pending}, still_active={still_active}: {published}"
     );
     let out = ok(published);
     assert_eq!(entry(&out, &s)["closed"], true, "{out}");
@@ -378,7 +400,7 @@ fn assign_waits_then_lands_when_the_close_refuses() {
     let (paused, queued, pending, unchanged, out, assignment) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         let (tx, rx) = mpsc::channel();
         let server_ref = &server;
         let session_ref = &s;
@@ -394,7 +416,7 @@ fn assign_waits_then_lands_when_the_close_refuses() {
         assignee.join().unwrap();
         (paused, queued, pending, unchanged, out, assignment)
     });
-    assert!(paused && queued && pending && unchanged);
+    assert!(paused && queued && pending && unchanged, "{out}");
     let out = ok(out);
     assert_eq!(entry(&out, &s)["reasons"], json!(["unpublished"]), "{out}");
     assert_eq!(
@@ -642,7 +664,7 @@ fn disable_during_publish(per_repo: bool) {
     let (paused, reload, out) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         if per_repo {
             fx.config
                 .repos
@@ -660,7 +682,7 @@ fn disable_during_publish(per_repo: bool) {
         d.sessions.release();
         (paused, reload, publisher.join().unwrap())
     });
-    assert!(paused);
+    assert!(paused, "{out}");
     assert_eq!(reload.outcome, "applied");
     let out = ok(out);
     assert_eq!(entry(&out, &s)["closed"], false, "{out}");
@@ -700,14 +722,14 @@ fn true_set_during_the_publish_waits_for_the_next_request() {
     let (paused, reload, out) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         fx.config.publish.auto_close = true;
         fx.write_config();
         let reload = core.reload_for_test();
         d.sessions.release();
         (paused, reload, publisher.join().unwrap())
     });
-    assert!(paused);
+    assert!(paused, "{out}");
     assert_eq!(reload.outcome, "applied");
     let out = ok(out);
     assert_eq!(entry(&out, &s)["reasons"], json!(["disabled"]), "{out}");
@@ -744,12 +766,12 @@ fn add_of_an_opted_in_repo_during_the_hook_is_extended() {
     let (paused, added, out) = thread::scope(|scope| {
         let publisher = scope.spawn(|| call(&server, "publish", g));
         let _release_on_unwind = ReleasePause(&d.sessions);
-        let paused = d.sessions.wait_paused_timeout(WAIT);
+        let paused = paused_or_done(&d.sessions, &publisher);
         let added = call(&server, "add", json!({"session": s, "repos": ["front"]}));
         d.sessions.release();
         (paused, added, publisher.join().unwrap())
     });
-    assert!(paused);
+    assert!(paused, "{out}");
     ok(added);
     let out = ok(out);
     let e = entry(&out, &s);
