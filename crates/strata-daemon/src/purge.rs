@@ -52,7 +52,11 @@ impl Purger {
     fn wait(&self, dur: Duration) -> bool {
         let mut k = self.kicked.lock().unwrap_or_else(|p| p.into_inner());
         if !*k {
-            k = self.cv.wait_timeout(k, dur).unwrap_or_else(|p| p.into_inner()).0;
+            k = self
+                .cv
+                .wait_timeout(k, dur)
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
         }
         std::mem::take(&mut *k)
     }
@@ -87,7 +91,11 @@ fn work(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
         let drain_yield = pass.yield_flag();
         let yielding = || stop() || drain_yield.load(Ordering::SeqCst);
         let step = catch_unwind(AssertUnwindSafe(|| {
-            core.store.purge_step(PurgeLimit { max_removed: STEP_ENTRIES, stop: Some(&yielding), retry_stuck: false })
+            core.store.purge_step(PurgeLimit {
+                max_removed: STEP_ENTRIES,
+                stop: Some(&yielding),
+                retry_stuck: false,
+            })
         }));
         drop(pass);
         core.purger.steps.fetch_add(1, Ordering::Relaxed);
@@ -125,6 +133,8 @@ pub fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
             }
         }
         std::thread::scope(|s| {
+            // Empty while PURGE_THREADS is 1; raising the constant is the whole change.
+            #[allow(clippy::reversed_empty_ranges)]
             for _ in 1..PURGE_THREADS {
                 s.spawn(|| work(core, stop));
             }
