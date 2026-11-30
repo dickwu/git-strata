@@ -51,6 +51,9 @@ struct Sim {
     busy_started: Option<u64>,
     /// Answer with the daemon's own `seal_check` (a background size scan).
     seal_check: bool,
+    /// Advertise `daemon.drain_prepare` (slice 10d soft phase).
+    prepare_feature: bool,
+    prepared: bool,
     seal_pause: u64,
     missing: bool,
     stopped: bool,
@@ -89,6 +92,8 @@ impl Default for Sim {
             busy_until: 0,
             busy_started: None,
             seal_check: false,
+            prepare_feature: false,
+            prepared: false,
             seal_pause: 0,
             missing: false,
             stopped: true,
@@ -444,6 +449,11 @@ impl MoveDrain for Fake {
                     "more": 0,
                 });
             }
+            if sim.prepare_feature
+                && let Some(features) = status["features"].as_array_mut()
+            {
+                features.push(json!(strata_client::DRAIN_PREPARE_FEATURE));
+            }
             Ok(status)
         })
     }
@@ -455,6 +465,15 @@ impl MoveDrain for Fake {
             let from_bundle = sim.loaded == Loaded::Bundle;
             let now = self.time.load(Ordering::Relaxed);
             assert!(sim.pid.is_some());
+            if let Some(on) = params.get("prepare").and_then(Value::as_bool) {
+                assert!(sim.prepare_feature && !from_bundle);
+                assert_eq!(params, strata_client::drain_prepare_params(on));
+                // The soft phase never runs with a lease.
+                assert!(sim.lease.is_none());
+                sim.prepared = on;
+                sim.events.push(if on { "soft_on" } else { "soft_off" }.into());
+                return Ok(json!({ "preparing": on }));
+            }
             if from_bundle && params["on"] != false {
                 assert_eq!(self.saved().unwrap().phase, Phase::RollbackHold);
             }
@@ -2092,6 +2111,48 @@ async fn move_draining_progress_uses_seal_check() {
         assert_eq!(blockers[0]["name"], "du_scan");
     }
     assert_eq!(progress.last(), Some(&UpdateState::Done));
+}
+
+#[tokio::test]
+async fn move_soft_phase_waits_without_a_lease_then_holds() {
+    let test = Test::new(Sim {
+        busy_until: 5,
+        seal_check: true,
+        prepare_feature: true,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::Done));
+    let events = test.fake.sim.lock().unwrap().events.clone();
+    let at = |e: &str| events.iter().position(|x| x == e);
+    let soft = at("soft_on").expect("soft phase");
+    let drain = at("drain:old").expect("lease taken");
+    assert!(soft < drain, "{events:?}");
+    assert!(at("soft_off").is_none(), "the hold ends it: {events:?}");
+    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { .. })));
+}
+
+#[tokio::test]
+async fn move_soft_phase_timeout_restores_without_a_lease() {
+    let test = Test::new(Sim {
+        busy_until: 10_000,
+        busy_started: None,
+        seal_check: true,
+        prepare_feature: true,
+        ..Sim::default()
+    });
+    let error = test.mover.run(None, None, &mut |_| {}).await.unwrap_err();
+    let events = test.fake.sim.lock().unwrap().events.clone();
+    assert!(events.iter().any(|e| e == "soft_on"), "{events:?}");
+    assert!(events.iter().any(|e| e == "soft_off"), "{events:?}");
+    assert!(!events.iter().any(|e| e == "drain:old"), "no lease: {events:?}");
+    assert!(!test.fake.sim.lock().unwrap().prepared);
+    let text = format!("{:?}", error);
+    assert!(text.contains("move_drain_timeout"), "{text}");
 }
 
 #[tokio::test]

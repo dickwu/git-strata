@@ -1326,7 +1326,7 @@ the soft phase and then continues with the lease loop as before (it has no
 ceiling; Cancel ends it). On cancel or error the app sends
 `drain{prepare:false}`; after an accepted seal it does not (the daemon ends
 it). A crashed app leaves only the 120 s TTL. Older daemons: unchanged lease
-flow. The move flow does not use the soft phase yet.
+flow. The forward move (`move_daemon.rs`) does the same before its lease and journal hold, under its one 3-minute ceiling (`move_drain_timeout` restores the formula daemon without any lease); a rollback keeps the lease flow.
 
 The no-bootout swap (`hot_swap.rs`) is the ordering and the failure policy for
 a daemon that advertises `daemon.hold_exit`: hold the drained daemon (`seal`

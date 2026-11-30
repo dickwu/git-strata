@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -979,6 +979,10 @@ impl MoveDaemon {
         }
     }
 
+    /// The forward move drains softly first when the daemon has
+    /// `daemon.drain_prepare` (slice 10d). The soft phase is ended here on
+    /// any error; after the hold seal the daemon is fenced and booted out,
+    /// which ends it. Its 120 s TTL covers a crashed app.
     async fn drain_to_hold(
         &self,
         record: &mut MoveRecord,
@@ -987,7 +991,84 @@ impl MoveDaemon {
         cancel_requested: &(dyn Fn() -> bool + Sync),
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
+        let mut prepared = false;
+        let result = self
+            .drain_to_hold_inner(record, program, rollback, cancel_requested, progress, &mut prepared)
+            .await;
+        if prepared && result.is_err() {
+            let _ = self
+                .adapters
+                .daemon
+                .drain(strata_client::drain_prepare_params(false))
+                .await;
+        }
+        result
+    }
+
+    /// Soft phase: background passes yield while writes still run, no lease
+    /// and no journal hold, until the seal check is idle. The 3-minute
+    /// ceiling starts here and also covers the lease phase after it.
+    #[allow(clippy::too_many_arguments)]
+    async fn soft_phase(
+        &self,
+        program: &Path,
+        daemon: &DaemonIdentity,
+        started: Instant,
+        cancel_requested: &(dyn Fn() -> bool + Sync),
+        progress: &mut Progress<'_>,
+        prepared: &mut bool,
+    ) -> Result<(), GuiError> {
+        let clock = &self.adapters.clock;
+        let mut renew_at = started;
+        let mut last_progress = None;
+        loop {
+            check_cancel(cancel_requested)?;
+            let now = clock.monotonic();
+            if now >= renew_at {
+                self.adapters
+                    .daemon
+                    .drain(strata_client::drain_prepare_params(true))
+                    .await?;
+                *prepared = true;
+                renew_at = now + RENEW;
+            }
+            let job = self.job_for(program).await?;
+            let (identity, status) = self.serving(&job).await?;
+            if identity != *daemon {
+                return Err(identity_changed());
+            }
+            if !status["draining"].is_null() {
+                return Err(drain_busy());
+            }
+            let view = strata_client::drain_idle(&status)
+                .map_err(|e| refuse("move_drain_status", e.message))?;
+            if view.idle {
+                return Ok(());
+            }
+            let waited = clock.monotonic().saturating_duration_since(started);
+            let update = drain_wait::draining(&view, waited, false);
+            if last_progress.as_ref() != Some(&update) {
+                progress(update.clone());
+                last_progress = Some(update);
+            }
+            if waited >= DRAIN_WAIT {
+                return Err(drain_wait::timeout_error("move", view.blockers, waited));
+            }
+            clock.sleep(POLL).await;
+        }
+    }
+
+    async fn drain_to_hold_inner(
+        &self,
+        record: &mut MoveRecord,
+        program: &Path,
+        rollback: bool,
+        cancel_requested: &(dyn Fn() -> bool + Sync),
+        progress: &mut Progress<'_>,
+        prepared: &mut bool,
+    ) -> Result<(), GuiError> {
         check_cancel(cancel_requested)?;
+        let mut soft_started = None;
         let job = self.job_for(program).await?;
         let (daemon, status) = self.serving(&job).await?;
         if !rollback {
@@ -1019,6 +1100,15 @@ impl MoveDaemon {
             {
                 return Err(drain_wait::busy_error("move", blockers));
             }
+            // A rollback has swapped already and keeps the lease flow.
+            if !rollback
+                && strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
+            {
+                let started = self.adapters.clock.monotonic();
+                soft_started = Some(started);
+                self.soft_phase(program, &daemon, started, cancel_requested, progress, prepared)
+                    .await?;
+            }
             record.hold = None;
             let reply = self.adapters.daemon.acquire(&daemon).await?;
             let lease_id = lease_id(&reply)?.to_string();
@@ -1032,8 +1122,9 @@ impl MoveDaemon {
         let clock = &self.adapters.clock;
         let mut renewed = clock.monotonic();
         let mut last_progress = None;
-        // Not journaled: a resumed move starts the wait again.
-        let drain_started = renewed;
+        // Not journaled: a resumed move starts the wait again. With a soft
+        // phase the ceiling counts from its start.
+        let drain_started = soft_started.unwrap_or(renewed);
         let mut not_idle_seen = 0u32;
         let mut seal_blockers: Vec<Value> = Vec::new();
         loop {
