@@ -1147,6 +1147,8 @@ fn publish_calls_publish_not_stage() {
         h.contains("strata_publish::publish_with_messages("),
         "the publish handler calls the complete publish pipeline with the shown plan and messages"
     );
+    // `trash_stage(` is gc's trash staging (gc.purge), not publish staging.
+    let h = h.replace("trash_stage(", "");
     for s in ["strata_publish::stage", "stage(", "Staged"] {
         assert!(!h.contains(s), "handlers.rs mentions {s}");
     }

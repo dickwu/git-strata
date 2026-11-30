@@ -536,3 +536,106 @@ fn remove_tree_low_descriptor_limit_child() {
     assert!(max.get() <= base + 101 + 4, "max {} base {}", max.get(), base);
     println!("\n{MARKER}");
 }
+
+/// next-gc: a budgeted remove stops without marking anything stuck, leaves a
+/// valid tree, and repeated calls finish the job; `stop` ends it too.
+#[test]
+fn remove_tree_rooted_limited_halts_and_resumes() {
+    let t = Tmp::new();
+    let root = t.join("root");
+    let tree = root.join("tree");
+    for d in 0..5 {
+        fs::create_dir_all(tree.join(format!("d{d}/sub"))).unwrap();
+        for f in 0..40 {
+            fs::write(tree.join(format!("d{d}/f{f}")), b"x").unwrap();
+            fs::write(tree.join(format!("d{d}/sub/g{f}")), b"y").unwrap();
+        }
+    }
+    let total = count(&tree);
+    let rel = rp("tree");
+    let (mut removed, mut calls) = (0u64, 0u32);
+    loop {
+        let r = remove_tree_rooted_limited(&root, &rel, RemoveLimit { max_removed: Some(50), stop: None }).unwrap();
+        assert_eq!(r.stuck_total, 0, "a halt is not a stuck entry: {r:?}");
+        removed += r.removed;
+        calls += 1;
+        assert!(calls < 100);
+        if r.is_complete() {
+            break;
+        }
+        assert!(r.halted);
+        assert!(!gone(&tree), "an unfinished tree stays");
+        assert_eq!(count(&tree) + removed, total);
+    }
+    assert_eq!(removed, total);
+    assert!(calls > 4, "{calls}");
+    assert!(gone(&tree));
+    // `stop` is consulted and ends the walk
+    fs::create_dir_all(tree.join("a")).unwrap();
+    for f in 0..500 {
+        fs::write(tree.join(format!("a/f{f}")), b"x").unwrap();
+    }
+    let polls = Cell::new(0u32);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 2
+    };
+    let r = remove_tree_rooted_limited(&root, &rel, RemoveLimit { max_removed: None, stop: Some(&stop) }).unwrap();
+    assert!(r.halted && !r.is_complete() && r.stuck_total == 0, "{r:?}");
+    assert!(r.removed > 0 && r.removed < 500, "{r:?}");
+    let r = remove_tree_rooted(&root, &rel).unwrap();
+    assert!(r.is_complete() && gone(&tree));
+}
+
+/// next-gc measurement (not run by default):
+/// `STRATA_BENCH_FILES=200000 cargo test --release -p strata-apfs --test remove_tree bench_remove -- --ignored --nocapture`
+/// Creates N small files in directories of 1000 and times the removal.
+#[test]
+#[ignore = "benchmark"]
+fn bench_remove_tree_files_per_second() {
+    let n: usize = std::env::var("STRATA_BENCH_FILES").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let t = Tmp::new();
+    let root = t.join("root");
+    let tree = root.join("tree");
+    let t0 = std::time::Instant::now();
+    for i in 0..n {
+        let d = tree.join(format!("d{}", i / 1000));
+        if i % 1000 == 0 {
+            fs::create_dir_all(&d).unwrap();
+        }
+        fs::write(d.join(format!("file-{i}.txt")), b"x").unwrap();
+    }
+    let created = t0.elapsed();
+    let threads: usize = std::env::var("STRATA_BENCH_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let t1 = std::time::Instant::now();
+    // THREADS > 1: the first-level directories are split between threads (the
+    // measurement behind "is a multi-threaded purger worth it").
+    let mut removed = 0;
+    if threads > 1 {
+        let dirs = n.div_ceil(1000);
+        removed = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..threads)
+                .map(|k| {
+                    let root = &root;
+                    s.spawn(move || {
+                        let mut got = 0;
+                        for d in (k..dirs).step_by(threads) {
+                            got += remove_tree_rooted(root, &rp(&format!("tree/d{d}"))).unwrap().removed;
+                        }
+                        got
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
+        });
+    }
+    let r = remove_tree_rooted(&root, &rp("tree")).unwrap();
+    let el = t1.elapsed();
+    let r = RemoveReport { removed: r.removed + removed, ..r };
+    assert!(r.is_complete());
+    eprintln!(
+        "BENCH threads={threads} files={n} created_in={created:?} removed={} in {el:?} = {:.0} entries/s",
+        r.removed,
+        r.removed as f64 / el.as_secs_f64()
+    );
+}

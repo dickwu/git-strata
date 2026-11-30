@@ -69,6 +69,14 @@ struct FakeState {
     exit_unreadable: bool,
     started: u64,
     lease: bool,
+    /// The lease is sealed `hold` (a hot swap holds the daemon).
+    hold: bool,
+    /// The daemon advertises `daemon.hold_exit` and the host allows the hot swap.
+    hot_feature: bool,
+    /// Advertise `daemon.drain_prepare` (slice 10d soft phase).
+    prepare_feature: bool,
+    prepared: bool,
+    hot_ready: bool,
     lease_expires: Option<u64>,
     drain_status_override: Option<Option<Value>>,
     drain_status_override_until: Option<u64>,
@@ -122,6 +130,11 @@ impl Default for FakeState {
             exit_unreadable: false,
             started: 0,
             lease: false,
+            hold: false,
+            hot_feature: false,
+            prepare_feature: false,
+            prepared: false,
+            hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
             drain_status_override_until: None,
@@ -161,6 +174,8 @@ struct Fake {
     program: PathBuf,
     update_lock: PathBuf,
     state: Mutex<FakeState>,
+    /// `refresh_plist` calls: once per cold start, before its bootstrap.
+    refreshes: AtomicU64,
 }
 
 impl Fake {
@@ -328,6 +343,7 @@ impl Harness {
             program: paths.bundle.join("Contents/MacOS/git-stratad"),
             update_lock: paths.app_support.join("update.lock"),
             state: Mutex::new(FakeState::default()),
+            refreshes: AtomicU64::new(0),
         });
         let adapters = InstallAdapters {
             service: fake.clone(),
@@ -630,18 +646,27 @@ impl InstallDaemon for Fake {
             let started =
                 SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + state.started);
             let busy = self.seconds() < state.drain_busy_until;
+            let mut features = match (state.feature, state.hot_feature) {
+                (true, true) => vec!["daemon.drain", "daemon.hold_exit"],
+                (true, false) => vec!["daemon.drain"],
+                _ => vec![],
+            };
+            if state.prepare_feature {
+                features.push(strata_client::DRAIN_PREPARE_FEATURE);
+            }
             let mut status = json!({
                 "pid": state.answering_pid.unwrap_or(pid),
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
                 "version": state.answering_version.unwrap_or(state.daemon_version),
                 "store_schema": 7,
-                "features": if state.feature {vec!["daemon.drain"]} else {vec![]},
+                "features": features,
                 "inflight": if busy {vec![json!({"phase": "confirming"})]} else {vec![]},
                 "holds": if busy {vec![json!({"origin": "background"})]} else {vec![]},
                 "draining": if state.lease {
                     let sealed = state.seal_at.is_some();
+                    let sealed = sealed || state.hold;
                     json!({"sealed": sealed, "lease_id": "lease",
-                        "then": sealed.then_some("stop"),
+                        "then": if state.hold { Some("hold") } else { sealed.then_some("stop") },
                         "expires_at": (!sealed).then_some("2030-01-01T00:00:00Z")})
                 } else {Value::Null}
             });
@@ -664,6 +689,12 @@ impl InstallDaemon for Fake {
             let mut state = self.data();
             assert!(state.loaded && state.pid.is_some());
             match action {
+                DrainAction::Prepare { on } => {
+                    assert!(state.prepare_feature, "soft phase only with the feature");
+                    self.record(&mut state, if on { "soft_on" } else { "soft_off" });
+                    state.prepared = on;
+                    Ok(None)
+                }
                 DrainAction::Acquire { ttl_s, .. } => {
                     assert_eq!(ttl_s, 120);
                     self.record(&mut state, "acquire");
@@ -684,6 +715,32 @@ impl InstallDaemon for Fake {
                         return Err(problem(Code::Busy, "lease_lost", "lease expired"));
                     }
                     state.lease = false;
+                    state.hold = false;
+                    Ok(None)
+                }
+                DrainAction::SealHold { lease_id } => {
+                    assert_eq!(lease_id, "lease");
+                    assert!(state.lease);
+                    self.record(&mut state, "seal_hold");
+                    if let Some(reason) = state.seal_race.take() {
+                        return Err(problem(Code::Busy, reason, "try again"));
+                    }
+                    state.hold = true;
+                    Ok(None)
+                }
+                DrainAction::SealRestart { lease_id } => {
+                    assert_eq!(lease_id, "lease");
+                    assert!(state.lease && state.hold, "restart seals a held lease");
+                    self.record(&mut state, "seal_restart");
+                    if let Some(reason) = state.seal_race.take() {
+                        return Err(problem(Code::Busy, reason, "try again"));
+                    }
+                    // Exit 75, KeepAlive: a new process from the bundle on disk.
+                    state.lease = false;
+                    state.hold = false;
+                    state.started += 1;
+                    state.pid = Some(PID + 1);
+                    state.daemon_version = state.bundle.unwrap_or(TO);
                     Ok(None)
                 }
                 DrainAction::SealStop { lease_id } => {
@@ -738,6 +795,17 @@ impl InstallDaemon for Fake {
 }
 
 impl InstallHost for Fake {
+    fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
+        Ok(self.data().hot_ready)
+    }
+
+    fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
+        assert_eq!(plist, self.plist);
+        assert!(!self.data().loaded, "the plist is only rewritten while unloaded");
+        self.refreshes.fetch_add(1, AtomicOrdering::SeqCst);
+        Ok(false)
+    }
+
     fn validate(&self, _: &Path, plist: &Path, program: &Path) -> Result<(), GuiError> {
         assert_eq!(plist, self.plist);
         assert_eq!(program, self.program);
@@ -919,13 +987,16 @@ impl BundleOps for Fake {
 
     fn install(&self, update: VerifiedUpdate) -> tauri_plugin_updater::Result<()> {
         let mut state = self.data();
-        assert!(state.disabled && !state.loaded && state.pid.is_none());
+        // A hot swap replaces the bundle under a hold: loaded, serving, not disabled.
+        assert!(state.hold || (state.disabled && !state.loaded && state.pid.is_none()));
         assert_eq!(update.bytes, b"fake app archive");
         self.record(&mut state, "install");
         match state.swap {
             Swap::Replace => {
                 state.bundle = Some(TO);
-                state.daemon_version = TO;
+                if !state.hold {
+                    state.daemon_version = TO;
+                }
                 Ok(())
             }
             Swap::Unchanged => Err(tauri_plugin_updater::Error::Io(std::io::Error::other(
@@ -1119,10 +1190,11 @@ async fn renews_drain_and_cancel_releases_the_lease_without_a_seal() {
             if let UpdateState::Draining {
                 inflight,
                 background,
+                ..
             } = state
             {
-                saw_holders |=
-                    inflight == [json!({"phase": "confirming"})] && background.len() == 1;
+                saw_holders |= inflight == [json!({"phase": "confirming", "kind": "request"})]
+                    && background.len() == 1;
                 if h.fake.seconds() >= 35 && !requested {
                     h.coordinator.cancel().unwrap();
                     requested = true;
@@ -1144,6 +1216,49 @@ async fn renews_drain_and_cancel_releases_the_lease_without_a_seal() {
             .1,
         30
     );
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn soft_phase_waits_without_a_lease_until_quiet_then_seals() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 5;
+    assert_eq!(h.install().await, InstallOutcome::Relaunch);
+    let calls = h.fake.data().calls.clone();
+    let at = |op: &str| calls.iter().find(|(o, _)| *o == op).map(|(_, t)| *t);
+    let soft = at("soft_on").expect("soft phase started");
+    let acquire = at("acquire").expect("lease taken");
+    assert!(soft < acquire && acquire >= 5, "{calls:?}");
+    // The seal ends the daemon; no soft_off is sent.
+    assert!(at("soft_off").is_none(), "{calls:?}");
+    assert!(!h.fake.trace().contains(&"release"));
+}
+
+#[tokio::test]
+async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 90;
+    let mut requested = false;
+    let outcome = h
+        .coordinator
+        .install(TO, Some(8), &mut |state| {
+            if matches!(state, UpdateState::Draining { .. })
+                && h.fake.seconds() >= 3
+                && !requested
+            {
+                h.coordinator.cancel().unwrap();
+                requested = true;
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, InstallOutcome::Cancelled);
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"soft_on") && trace.contains(&"soft_off"), "{trace:?}");
+    assert!(!trace.contains(&"acquire"), "{trace:?}");
+    assert!(!h.fake.data().prepared);
     assert!(h.txn().is_none());
 }
 
@@ -1225,7 +1340,8 @@ async fn retries_a_transient_stop_read_without_abandoning_the_sealed_daemon() {
         h.fake
             .trace()
             .ends_with(&["bootout", "install", "enable", "bootstrap"])
-    );
+    );    // The cold start refreshed the plist once, while the job was unloaded.
+    assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -3476,5 +3592,281 @@ async fn rollback_fence_and_exchange_relaunch_respect_saved_results() {
             assert!(h.fake.seconds() >= 6);
             assert!(h.fake.trace().is_empty());
         }
+    }
+}
+
+// Hot swap (hold, swap, restart): crash recovery of a held daemon. A held
+// lease has no TTL, so recovery must release or restart it.
+
+impl Harness {
+    fn record_hot(&self, phase: Phase, held: bool) -> Txn {
+        let txn = self.record(phase, true, Some(true));
+        self.coordinator
+            .store
+            .edit_install(&txn, None, |details| details.hot = true)
+            .unwrap();
+        if held {
+            let mut f = self.fake.data();
+            f.lease = true;
+            f.hold = true;
+        }
+        txn
+    }
+}
+
+#[tokio::test]
+async fn an_orphaned_hold_is_released_when_the_swap_never_happened() {
+    for phase in [Phase::Holding, Phase::Installing] {
+        let h = Harness::new();
+        h.record_hot(phase, true);
+        assert_eq!(
+            h.reconcile().await,
+            InstallOutcome::Interrupted { from: FROM.into() }
+        );
+        assert_eq!(h.fake.trace(), ["release"]);
+        let f = h.fake.data();
+        assert!(!f.hold && !f.lease);
+        drop(f);
+        assert!(h.txn().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_hold_that_already_ended_needs_no_release() {
+    let h = Harness::new();
+    h.record_hot(Phase::Holding, false);
+    assert_eq!(
+        h.reconcile().await,
+        InstallOutcome::Interrupted { from: FROM.into() }
+    );
+    assert!(h.fake.trace().is_empty());
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn a_swapped_bundle_with_a_held_old_daemon_is_restarted_and_verified() {
+    let h = Harness::new();
+    h.record_hot(Phase::Installing, true);
+    h.fake.data().bundle = Some(TO);
+    assert_eq!(h.reconcile().await, InstallOutcome::Updated);
+    assert_eq!(h.fake.trace(), ["seal_restart"]);
+    let f = h.fake.data();
+    assert_eq!((f.daemon_version, f.pid), (TO, Some(PID + 1)));
+    assert!(!f.hold && !f.lease && f.loaded && !f.disabled);
+    drop(f);
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn a_missing_bundle_releases_the_hold_and_reports_it() {
+    let h = Harness::new();
+    let txn = h.record_hot(Phase::Installing, true);
+    h.fake.data().bundle = None;
+    let mut states = Vec::new();
+    let error = h
+        .app(FROM)
+        .reconcile(&mut |state| states.push(state))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("hold_bundle_invalid"));
+    assert_eq!(states.last(), Some(&UpdateState::RestoreFailed));
+    assert_eq!(h.fake.trace(), ["release"]);
+    assert!(!h.fake.data().hold);
+    // The journal stays: the restore flow still has what it needs.
+    assert_eq!(h.txn().map(|t| t.phase), Some(txn.phase));
+}
+
+#[tokio::test]
+async fn holding_without_the_hot_flag_is_not_a_phase_this_app_wrote() {
+    let h = Harness::new();
+    h.record(Phase::Holding, true, Some(true));
+    let error = h
+        .app(FROM)
+        .reconcile(&mut |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("update_txn_unexpected"));
+}
+
+#[tokio::test]
+async fn a_hot_drain_journals_holding_before_it_seals_hold() {
+    let h = Harness::new();
+    let mut txn = h.record(Phase::Draining, true, Some(true));
+    let seal = h
+        .coordinator
+        .drain_and_seal(&mut txn, true, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(seal == Seal::Held);
+    assert_eq!(h.fake.trace(), ["acquire", "seal_hold"]);
+    assert_eq!(txn.phase, Phase::Holding.name());
+    assert!(h.coordinator.store.install_details(&txn).unwrap().hot);
+    assert_eq!(h.txn().map(|t| t.phase), Some(Phase::Holding.name().into()));
+    {
+        let f = h.fake.data();
+        assert!(f.hold && f.lease && f.pid == Some(PID));
+    }
+    // Recovery from exactly here releases the hold.
+    assert_eq!(
+        h.reconcile().await,
+        InstallOutcome::Interrupted { from: FROM.into() }
+    );
+    assert!(!h.fake.data().hold);
+}
+
+#[tokio::test]
+async fn a_refused_hold_seal_returns_to_draining_without_the_hot_flag() {
+    let h = Harness::new();
+    let mut txn = h.record(Phase::Draining, true, Some(true));
+    h.fake.data().seal_race = Some("not_idle");
+    let seal = h
+        .coordinator
+        .drain_and_seal(&mut txn, true, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(seal == Seal::Held);
+    // The refusal went back to draining (not hot) and the lease was renewed;
+    // the retry journaled `holding` with the hot flag again.
+    assert_eq!(h.fake.trace(), ["acquire", "seal_hold", "renew", "seal_hold"]);
+    assert!(h.coordinator.store.install_details(&txn).unwrap().hot);
+    // A cold seal never sets the flag.
+    let h = Harness::new();
+    let mut txn = h.record(Phase::Draining, true, Some(true));
+    h.coordinator
+        .drain_and_seal(&mut txn, false, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(txn.phase, Phase::Stopping.name());
+    assert!(!h.coordinator.store.install_details(&txn).unwrap().hot);
+}
+
+impl Harness {
+    /// A hot install from the start: drain, hold, then everything after.
+    async fn hot_install(&self) -> Result<InstallOutcome, GuiError> {
+        let coordinator = &self.coordinator;
+        let zip = coordinator.rollback_zip(FROM);
+        let prepared = coordinator
+            .adapters
+            .host
+            .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+            .await?;
+        let mut txn = self.record(Phase::Draining, true, None);
+        assert!(
+            coordinator.drain_and_seal(&mut txn, true, &mut |_| {}).await? == Seal::Held
+        );
+        coordinator
+            .hot_swap(&mut txn, prepared.update, &mut |_| {})
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_hot_swap_replaces_the_bundle_under_a_hold_and_restarts_without_bootout() {
+    let h = Harness::new();
+    assert_eq!(h.hot_install().await.unwrap(), InstallOutcome::Relaunch);
+    let trace = h.fake.trace();
+    assert!(
+        trace.ends_with(&["acquire", "seal_hold", "install", "seal_restart"]),
+        "{trace:?}"
+    );
+    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "disable", "enable"].contains(op)));
+    {
+        let f = h.fake.data();
+        assert!(f.loaded && !f.disabled && !f.hold && !f.lease);
+        assert_eq!((f.bundle, f.daemon_version, f.pid), (Some(TO), TO, Some(PID + 1)));
+    }
+    assert_eq!(
+        h.txn().map(|t| t.phase),
+        Some(Phase::Relaunching.name().into())
+    );
+    // The relaunched app finishes: the respawned daemon answers as the new version.
+    assert_eq!(
+        h.app(TO).reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Updated)
+    );
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn a_restart_seal_refused_as_not_idle_is_retried() {
+    let h = Harness::new();
+    let zip = h.coordinator.rollback_zip(FROM);
+    let prepared = h
+        .coordinator
+        .adapters
+        .host
+        .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+        .await
+        .unwrap();
+    let mut txn = h.record(Phase::Draining, true, None);
+    h.coordinator
+        .drain_and_seal(&mut txn, true, &mut |_| {})
+        .await
+        .unwrap();
+    h.fake.data().seal_race = Some("not_idle");
+    assert_eq!(
+        h.coordinator
+            .hot_swap(&mut txn, prepared.update, &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    let trace = h.fake.trace();
+    assert_eq!(
+        trace.iter().filter(|op| **op == "seal_restart").count(),
+        2,
+        "{trace:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_hot_swap_releases_the_hold_and_ends_unchanged() {
+    let h = Harness::new();
+    h.fake.data().swap = Swap::Unchanged;
+    assert_eq!(h.hot_install().await.unwrap(), InstallOutcome::Unchanged);
+    let trace = h.fake.trace();
+    assert!(trace.ends_with(&["seal_hold", "install", "release"]), "{trace:?}");
+    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "seal_restart"].contains(op)));
+    let f = h.fake.data();
+    assert!(!f.hold && !f.lease && f.loaded && f.pid == Some(PID));
+    drop(f);
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn a_hot_swap_that_loses_the_bundle_never_leaves_the_daemon_held() {
+    let h = Harness::new();
+    h.fake.data().swap = Swap::Missing;
+    let error = h.hot_install().await.unwrap_err();
+    assert!(error.reason().is_some());
+    let f = h.fake.data();
+    assert!(!f.hold && !f.lease, "the hold was released");
+    assert!(f.loaded && !f.disabled && f.pid == Some(PID));
+    drop(f);
+    // The journal remains for the restore flow.
+    assert!(h.txn().is_some());
+}
+
+#[tokio::test]
+async fn install_takes_the_hot_path_only_when_daemon_and_host_both_allow_it() {
+    for (feature, ready, hot) in [(true, true, true), (true, false, false), (false, true, false)] {
+        let h = Harness::new();
+        {
+            let mut f = h.fake.data();
+            f.hot_feature = feature;
+            f.hot_ready = ready;
+        }
+        assert_eq!(h.install().await, InstallOutcome::Relaunch);
+        let trace = h.fake.trace();
+        assert_eq!(trace.contains(&"seal_hold"), hot, "{trace:?}");
+        assert_eq!(trace.contains(&"bootout"), !hot, "{trace:?}");
+        assert_eq!(trace.contains(&"seal_restart"), hot, "{trace:?}");
+        assert_eq!(trace.contains(&"seal"), !hot, "{trace:?}");
+        // Either way the relaunched app finishes on the new daemon.
+        assert_eq!(
+            h.app(TO).reconcile(&mut |_| {}).await.unwrap(),
+            Some(InstallOutcome::Updated)
+        );
+        assert!(h.txn().is_none());
     }
 }

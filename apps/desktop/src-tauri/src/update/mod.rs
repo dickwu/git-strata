@@ -4,10 +4,13 @@ pub mod bundle;
 pub mod cache;
 pub mod check;
 pub mod cli_link;
+pub mod drain_wait;
 pub mod exec;
+pub mod hot_swap;
 pub mod install;
 pub mod manifest;
 pub mod move_daemon;
+pub mod plist_migrate;
 pub mod restart;
 pub mod rollback;
 pub mod setup;
@@ -271,12 +274,22 @@ async fn drain_at(
 ) -> Result<Option<String>, GuiError> {
     use install::DrainAction;
     let (lease_id, renew, seal) = match action {
+        DrainAction::Prepare { on } => {
+            return rpc_at(socket, move |socket| {
+                strata_client::drain_prepare(socket, on, RPC_BUDGET)
+                    .map(|_| None)
+                    .map_err(Into::into)
+            })
+            .await;
+        }
         DrainAction::Acquire { expected, .. } => {
             return acquire_at(socket, expected.clone()).await.map(Some);
         }
-        DrainAction::Renew { lease_id, .. } => (lease_id, true, false),
-        DrainAction::Release { lease_id } => (lease_id, false, false),
-        DrainAction::SealStop { lease_id } => (lease_id, false, true),
+        DrainAction::Renew { lease_id, .. } => (lease_id, true, None),
+        DrainAction::Release { lease_id } => (lease_id, false, None),
+        DrainAction::SealStop { lease_id } => (lease_id, false, Some("stop")),
+        DrainAction::SealHold { lease_id } => (lease_id, false, Some("hold")),
+        DrainAction::SealRestart { lease_id } => (lease_id, false, Some("restart")),
     };
     let id = lease_id.to_owned();
     rpc_at(socket, move |socket| {
@@ -285,8 +298,8 @@ async fn drain_at(
                 .map(Some)
                 .map_err(Into::into);
         }
-        if seal {
-            strata_client::drain_seal(socket, &id, "stop", RPC_BUDGET)
+        if let Some(then) = seal {
+            strata_client::drain_seal(socket, &id, then, RPC_BUDGET)
         } else {
             strata_client::drain_cancel(socket, &id, RPC_BUDGET)
         }
@@ -470,6 +483,45 @@ impl install::InstallHost for Installed {
     fn rollback_scope(&self) -> Result<(PathBuf, PathBuf), GuiError> {
         Ok((self.config_dir().to_path_buf(), self.data_root()?))
     }
+    fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
+        // The bundle is already the new one: its daemon renders the template
+        // for its own program path. The socket directory must exist before
+        // launchd creates the socket at bootstrap.
+        let program = self.bundle.join("Contents/MacOS/git-stratad");
+        let rendered = exec::checked(
+            &self.home,
+            exec::Operation::PrintDaemonPlist { program: &program },
+        )?;
+        let existing = read_regular(plist, 1 << 20)
+            .map_err(|e| GuiError::internal(format!("Cannot read the LaunchAgent: {e}")))?;
+        let existing = bundle::decode_move_plist(&existing)?;
+        let template = bundle::decode_move_plist(&rendered)?;
+        if plist_migrate::plan(&existing, &template) == plist_migrate::Migration::Upgrade {
+            std::fs::create_dir_all(self.config_dir()).map_err(|e| {
+                GuiError::internal(format!("Cannot create the config directory: {e}"))
+            })?;
+        }
+        plist_migrate::refresh(plist, &existing, &template, &rendered)
+    }
+    fn hot_swap_ready(&self, plist: &Path) -> Result<bool, GuiError> {
+        // Off until the swap has been verified under real launchd. The loaded
+        // restart policy was already verified by the coordinator.
+        if !hot_swap_enabled() {
+            return Ok(false);
+        }
+        let program = self.bundle.join("Contents/MacOS/git-stratad");
+        let rendered = exec::checked(
+            &self.home,
+            exec::Operation::PrintDaemonPlist { program: &program },
+        )?;
+        let existing = read_regular(plist, 1 << 20)
+            .map_err(|e| GuiError::internal(format!("Cannot read the LaunchAgent: {e}")))?;
+        let existing = bundle::decode_move_plist(&existing)?;
+        let template = bundle::decode_move_plist(&rendered)?;
+        Ok(plist_migrate::allows_hot_swap(&plist_migrate::plan(
+            &existing, &template,
+        )))
+    }
     fn verify_loaded_policy(&self, dump: &str) -> Result<(), GuiError> {
         if restart::has_restart_policy(dump) {
             return Ok(());
@@ -480,6 +532,18 @@ impl install::InstallHost for Installed {
             json!({"reason":"agent_keepalive_mismatch"}),
         ))
     }
+}
+
+/// The no-bootout swap is off until it has been verified under real launchd.
+/// A developer can turn it on with `GIT_STRATA_HOT_SWAP=1` in the app's
+/// environment; the coordinator still needs the daemon's `daemon.hold_exit`
+/// and a plist that needs no migration.
+#[cfg(target_os = "macos")]
+const HOT_SWAP_DEFAULT: bool = false;
+
+#[cfg(target_os = "macos")]
+fn hot_swap_enabled() -> bool {
+    std::env::var("GIT_STRATA_HOT_SWAP").map_or(HOT_SWAP_DEFAULT, |v| v == "1")
 }
 
 #[cfg(target_os = "macos")]

@@ -68,6 +68,11 @@ fn fetch_due_inner(
         Err(e) if e.code == Code::Busy => return Ok(FetchStep::Skipped),
         Err(e) => return Err(e),
     };
+    // A drain asked background work to yield: no new fetch. The next pass
+    // after the drain ends tries again.
+    if core.drain.drain_requested() {
+        return Ok(FetchStep::Skipped);
+    }
     core.store
         .record_fetch(repo, false, Some("fetching"), now)?;
     let result = (|| {

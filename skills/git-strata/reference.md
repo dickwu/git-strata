@@ -82,6 +82,9 @@ data root (`[paths] root`, default `~/.strata`) as
 | `session ports` | `--session <S>`, `--repo <R>` (defaults: cwd's session; cwd's repo, else every repo), or `--all` (read-only, every live workspace; unleased ones show `ports: null`, `reason: "unleased"`); `--check` (who listens on each port); `--reassign` (move exactly one workspace's lease to another block) | no | yes when the lease exists | `{leases:[{session,repo,path,tauri_app_root,ports:{web,connector,connector_mcp,aux},env:{...},check?}]}` |
 | `session exec -- <CMD>...` | `--session <S>`, `--repo <R>` (exactly one workspace), `--tauri` (add `--config $STRATA_TAURI_DEV_CONFIG` to `tauri dev`), `--no-check` | no | yes when the lease exists | none: the process becomes `<CMD>` (its output and exit code) with the lease env set |
 
+Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
+a seal refuse).
+
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
 requests, and `waiting_on` lists inflight work and counts background passes.
@@ -189,7 +192,9 @@ session shares its blocks, and Time Machine snapshots can hold freed blocks.
 `savings.live` = logical - private of live sessions; `savings.cumulative`
 counts only sessions recorded since `since` (earlier: unknown).
 `store.trash.eligible` is what `git-strata gc` would try to delete; agents do
-not run `gc` unless asked.
+not run `gc` unless asked. `gc` only renames eligible trash into
+`store/trash-purge`; the daemon deletes in the background (`daemon status`
+`purge`). `gc --purge-now` skips the 1 h floor, never the reference checks.
 
 R2 additions: `new T --repo R --base LOCAL_REV` parks at a local commit at or
 ahead of main. For several repos, repeat `--base R=REV`; repos without it use
@@ -209,6 +214,11 @@ A non-conflict auto-deferral older than 24 hours appears as one Deferred item pe
 excluding sessions already covered by stuck apply proposals. Config relax items open Daemon.
 Error-class warnings may persist until the cause is dealt with and the human restarts the
 daemon. The tray never acknowledges, snoozes, approves or performs daemon writes.
+**Open at login** is off by default in the app's Settings (from the Versions modal).
+When on, the installed app starts in the menu bar after login without opening the
+window. Do not write or delete `~/Library/LaunchAgents/io.github.dickwu.git-strata.login.plist`
+yourself, and do not use `launchctl` on that label.
+
 
 ### Config reload
 

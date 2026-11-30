@@ -490,6 +490,10 @@ impl Setup<'_> {
         }
         staged_plist.publish(&plist_path)?;
         drop(instance);
+        // launchd creates the daemon socket at bootstrap (the plist's `Sockets`
+        // entry) but not the directory it lives in.
+        let config_dir = self.paths.config_dir();
+        fs::create_dir_all(&config_dir).map_err(|e| file_error(&config_dir, e))?;
         starting();
         self.service.bootstrap(&plist_path)
     }
@@ -905,6 +909,9 @@ mod tests {
 
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
             assert_eq!(fs::read(plist).unwrap(), b"fake plist");
+            // The socket directory exists before launchd is asked to create the socket.
+            let home = plist.ancestors().nth(3).unwrap();
+            assert!(home.join("Library/Application Support/git-strata").is_dir());
             self.calls.lock().unwrap().push("bootstrap");
             Ok(())
         }

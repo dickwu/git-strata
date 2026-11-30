@@ -100,11 +100,27 @@ export interface DaemonScan {
   unresolved_n: number;
 }
 
+/** What blocks a drain seal (daemon `Blocker`, `daemon_status.seal_check.blockers`). A newer daemon may add kinds. */
+export type Blocker =
+  | { kind: 'request'; method: string; session?: string; repo?: string; phase: Inflight['phase']; started_at: string }
+  | { kind: 'background_pass'; name: string; started_at: string }
+  | { kind: 'repo_lock'; repo: string; method: string; session?: string; since: string; configured: boolean }
+  | { kind: 'session_queue'; session: string; method: string; since: string };
+
+/** `daemon_status.seal_check` (feature `daemon.seal_check`): the daemon's own seal test. `more` counts unlisted blockers. */
+export interface SealCheck {
+  idle: boolean;
+  blockers: Blocker[];
+  more: number;
+}
+
 /** `queues[]` (locks.rs `queue_snapshot`): a session FIFO and who holds it. */
 export interface QueueJson {
   session: string;
   holder: string | null;
   since: SystemTimeJson | null;
+  /** Who the holder works for; absent from daemons up to 0.3.3, null when nobody holds. */
+  origin?: 'request' | 'background' | null;
   /** Methods waiting in this session's FIFO. */
   queued: string[];
 }
@@ -145,6 +161,8 @@ export interface DaemonStatus {
   holds: unknown[];
   /** Session FIFOs. Present on every daemon the app talks to, typed late (status bar §2.2 #11). */
   queues?: QueueJson[];
+  /** Present with the `daemon.seal_check` feature. */
+  seal_check?: SealCheck;
   reconcile: { runs: number; last: unknown };
   repo_waiting: Record<string, number>;
   verify: unknown;
@@ -471,6 +489,11 @@ export interface DuReply {
   deps: { all: Usage; repos: Record<string, Usage> };
   /** Optional: daemons before the du savings report (2026-10-27) send neither. */
   sessions?: { all: Usage & { files?: number }; list: DuSession[] };
+  /**
+   * Feature `du.checkouts`: the configured repos' checkout directories, measured like the rest
+   * (CoW-aware `private` first). Not part of `total`. Detect by the feature, not by this field.
+   */
+  projects?: { all: Usage; repos: Record<string, Usage & { path?: string }> };
   savings?: {
     live: {
       logical: number;
@@ -567,7 +590,17 @@ export type UpdateState = UpdatePresentation & (
   | { phase: 'confirming' }
   | { phase: 'downloading'; pct: number | null }
   | { phase: 'verifying_bundle' }
-  | { phase: 'draining'; inflight: Inflight[]; background: LockHoldJson[] }
+  | {
+      phase: 'draining';
+      inflight: Inflight[];
+      background: LockHoldJson[];
+      /** The daemon's `seal_check.blockers` (or the legacy view). Absent from an app older than 0.3.4. */
+      blockers?: Blocker[];
+      /** Seconds since the lease, in 5 s steps. */
+      waited_s?: number;
+      /** A legacy daemon's seal said `not_idle` while its status showed nothing. */
+      hidden?: boolean;
+    }
   | { phase: 'stopping' }
   | { phase: 'stop_detail'; slow: boolean; close_error?: unknown }
   | { phase: 'installing' }
@@ -625,6 +658,8 @@ export interface UpdateCommandArgs {
    */
   daemon_setup: UpdateSchemaArgs & { setupReviewId?: string };
   cli_link_install: undefined;
+  /** Uninstalls the deprecated Homebrew formula, then links the app's commands. */
+  cli_link_replace_formula: undefined;
   update_rollback: UpdateProgressArgs & { startOnly?: boolean };
 }
 
@@ -637,5 +672,6 @@ export interface UpdateCommandResults {
   daemon_move_into_app: void;
   daemon_setup: void;
   cli_link_install: void;
+  cli_link_replace_formula: void;
   update_rollback: void;
 }

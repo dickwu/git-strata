@@ -62,30 +62,6 @@ jobs:
           /usr/bin/git --version
           v=$(/usr/bin/git --version | awk '{print $3}')
           test "$(printf '%s\n2.44\n' "$v" | sort -V | head -1)" = 2.44
-      - name: Check out the unpublished floor tag
-        if: matrix.source == 'tag'
-        uses: actions/checkout@v5
-        with:
-          repository: dickwu/git-strata
-          ref: refs/tags/v0.3.0
-          path: c1-floor-src
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify the tag and build its CLI and daemon
-        if: matrix.source == 'tag'
-        working-directory: c1-floor-src
-        shell: bash
-        run: |
-          set -euo pipefail
-          test "$C1_RELEASE" = 0.3.0
-          test "$(uname -m)" = arm64
-          test "$(git rev-parse HEAD)" = "$(git rev-parse --verify 'refs/tags/v0.3.0^{commit}')"
-          test "$(git rev-parse HEAD)" = "$(git rev-parse --verify 'fbc6a76^{commit}')"
-          target="$RUNNER_TEMP/c1-floor-build"
-          cargo build --locked --release --target-dir "$target" -p git-strata -p strata-daemon --bin git-strata --bin git-stratad
-          bin="$RUNNER_TEMP/c1-release/git-strata-$C1_RELEASE-aarch64-apple-darwin/bin"
-          mkdir -p "$bin"
-          cp "$target/release/git-strata" "$target/release/git-stratad" "$bin/"
       - name: Fetch and verify the released CLI and daemon
         if: matrix.source == 'tarball'
         env:

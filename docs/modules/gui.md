@@ -439,7 +439,7 @@ README 第一节改成「下载 app → 首次打开 → 引导」，cli 用法�
 6. **注册 daemon**：写入指向 bundle 的用户 LaunchAgent（§5.7），按需启用后 bootstrap。核对版本、程序路径与应答 pid 后提供 CLI 链接安装。
 7. **权限（TCC）**：数据根在外置卷时，需要「可移除宗卷」授权。授权对象（git-stratad 还是 GIT STRATA）以 P-pack 实测为准，文案照实写。检测 `store_unavailable`，`open_privacy_pane`。
 8. **确认能力**：先发 `daemon_status{}` 取 `api`；`api ≥ 1` 才发 `daemon_status{probe: true}`（`DaemonStatusParams` 是 `deny_unknown_fields`，rpc.rs:246-251，旧 daemon 收到 `probe` 会回 `rpc_failed`）；不可用时说明要设登录密码 / Touch ID。
-9. **命令行工具**：`~/.local/bin/git-strata` → bundle 内 cli 的符号链接（免 sudo）。目标已存在且不是我们的链接 → 不覆盖，提示。之后用第 5 步拿到的 PATH 检查 `git-strata` 解析到哪里；若 `~/.cargo/bin` 的旧版排在前面，提示改名或调整顺序（删文件由用户自己做）。
+9. **命令行工具**：cask 的 `binary` 把 bundle 内的 `git-strata`、`git-stratad` 链到 `$(brew --prefix)/bin`；DMG 安装或修复时用按钮 `cli_link_install`，两个名字都链到 `/opt/homebrew/bin`（没有该前缀时用 `/usr/local/bin`，仅在用户点按钮时经 osascript 提权）。空路径和悬空链接可占用；指向 `Cellar/` 或 `opt/` 的 formula 链接和其他条目一律不覆盖（`cli_link_formula` / `cli_link_occupied`）。formula 已冻结在 0.3.3：LaunchAgent 已指向 bundle（`can_link_cli`）后，`cli_link_replace_formula` 先预检（daemon 在 bundle、无外来条目），再执行固定 argv 的 `brew uninstall --formula dickwu/tap/git-strata`，复核 daemon 与 formula 链接已消失，最后才写 app 的链接；顺序不可颠倒，因为 `brew uninstall` 按 receipt 删除 bin 里的两个名字，哪怕它们已指向 app。命令不接受任何跳过确认的参数，确认在 UI。失败时的状态：卸载前失败什么都没变；卸载后写链接失败返回 `cli_link_after_uninstall`，提示重试 Install command-line tool。之后用第 5 步拿到的 PATH 检查 `git-strata` 解析到哪里。
 10. **Claude Code 钩子**：给出 `SessionStart` / `PostToolUse` 片段，命令写**绝对路径**（复制时展开为 `/Users/<you>/.local/bin/git-strata`），因为钩子不一定继承交互 shell 的 PATH；只提供 `Copy`，不改 `~/.claude`。
 
 ### 5.7 LaunchAgent、升级与迁移（D4、D9、D13）
@@ -498,7 +498,7 @@ README 第一节改成「下载 app → 首次打开 → 引导」，cli 用法�
 - **单实例**：`tauri-plugin-single-instance`；第二次启动只把已有实例的窗口带到前台。
 - 关窗（⌘W、红点）→ 隐藏窗口并切 `ActivationPolicy::Accessory`；点 Dock / Finder 里的 app（`RunEvent::Reopen`）或托盘 `Open GIT STRATA` → 显示窗口并切回 `Regular`。⌘Q / 托盘 `Quit GIT STRATA` 才退出 GUI；退出 GUI 不影响 daemon。
 - 图标（peilin 14:1x 选定 concept b「workspace fork」）：app 图标是青色渐变圆角方块上，一个白色 Y 形分叉连起三块等距视角的工作区平板。源文件在 `apps/desktop/src-tauri/icons/src/`（`app-icon.svg`），`render.sh` 用 rsvg-convert 与 `tauri icon` 生成全部尺寸与 icns。
-- "Open at login"（`SMAppService.mainApp`，默认关）。登录启动时不弹窗口（识别方式由 P-pack 验证；识别不了就提供 "Start hidden" 偏好）。
+- "Open at login"（默认关）。机制是用户 LaunchAgent `io.github.dickwu.git-strata.login`（`~/Library/LaunchAgents/io.github.dickwu.git-strata.login.plist`），不是 `SMAppService.mainApp`：本 app 使用本地自签名证书、没有 Apple Developer ID，该 API 不可靠。plist 含 `RunAtLoad` 与 `--launched-at-login`，不含 `KeepAlive`；写入后不在当前会话加载（以免立刻拉起第二个实例），关闭时只删 plist、不卸载正在运行的 app。登录启动据此参数隐藏窗口并切 Accessory；普通启动（以及第二次启动，除非参数仍是登录启动）把窗口带到前台。开关打开时读取真实 OS 状态：plist 是我们的，且 label 未被 `launchctl print-disabled` 禁用。未安装的 `.app`（例如 `tauri dev`）不能登记。该 label 与 `com.gwd.git-stratad`、bundle 内 `io.github.dickwu.git-strata.daemon` 均不同，也不与默认关闭的 socket activation / hot swap 共用路径。
 - Owner-approved r9 replaces the earlier template-only, three-shape tray decision.
   The tray uses the same neutral workspace-fork glyph plus a colored state
   shape, 18×18 pt. Active session count never colors or widens the icon. No animation,
@@ -645,6 +645,8 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
 | watch 断开 / 45 s 无心跳 | 状态栏从 "Live" 变 "Reconnecting…"，切到轮询 | 自动重连；重连后按握手补发或快照 |
 | `store_unavailable`（daemon 在退避重试） | Daemon 屏说明正在重试与原因，附 TCC 引导 | 授权后自动恢复 |
 | `Busy draining` | "The daemon is finishing work before a restart." | drain 结束或到期后再试 |
+| `Busy daemon_busy` / `move_daemon_busy` (pre-check) | The refusal text plus "Blocked by: size scan (3 min), …" from `detail.blockers` (for a move, `detail.drain.blockers` under `move_restored`). No lease was taken. | Try again when the work finishes |
+| `Busy drain_timeout` / `move_drain_timeout` (3 min) | The same list. The lease was released and writes are open again. | Try again when the work finishes |
 | `Busy too_many_watchers` | 降级为轮询，状态栏写明 | 无需操作 |
 | 写调用 `Unknown` | 不重试，标记结果未知 | 照 README "Error codes and what to do" |
 | Touch ID 取消 / 超时 / `prompt_in_progress` | §5.4 第 6 条 | 可再点一次 |
@@ -1123,6 +1125,23 @@ the live lower/upper bounds (and that session's own), rather than treating alloc
 bytes as private measurements. An inexact total, base, dependency or store figure is not part
 of that sum and hides no savings.
 
+The volume free-space item opens its own Storage panel, not the daemon modal: the volume
+facts first, then Projects, then `git-strata data` (the private bounds above, with the trash
+note) and the scan line. The savings chip and size-scan chip still open the daemon modal,
+where the `Compared with git worktree` text lives; there is no refresh button, so opening the
+panel reads the cached `du` reply the bar already polls. Projects lists one row per
+configured repo, biggest first, each with its checkout path under the name; rows with no
+final figure (never measured, still measuring, `exact:false`) sit at the bottom by name and
+say `Measuring…` or `unavailable` instead of a zero. The rows come from `du.projects.repos`
+when `daemon_status.features` contains `du.checkouts` (the app tests the feature string, not
+the field, so a partial reply is "nothing reported yet", not "old daemon"); `projects` is
+never added into `total` or the `git-strata alone holds` headline. A daemon without the
+feature gets the same list built from each repo's bases + dependencies in the existing reply,
+with a note that project-folder sizes are not reported. With the feature, bases +
+dependencies by project move into a disclosure. The panel carries a note that project and
+git-strata sizes can share blocks, so they are not added together. The GUI never measures a
+checkout itself (G5).
+
 A scan chip appears only while running and either `full` or older than 60 s. With 0.2.2 it
 reads `Measuring storage · 412 done, 140 queued`, using `du.scan` counts. No percentage, ETA
 or invented active count is shown. `failed[]` is historical attempt data (duplicates and
@@ -1253,9 +1272,17 @@ shows unresolved unit/error/time rows. `Recent measuring errors` remains an old-
 history view and is hidden on P-b, whose failed history may contain resolved attempts.
 
 The footer shows `App X · daemon Y` and keeps the App version visible at the
-narrowest width. An available update appears beside the version pair. The
-Versions panel shows the verified launchd program, process facts and CLI link
-labels. Version drift offers a safe daemon restart. The expected restart
+narrowest width. An available update appears beside the version pair. Clicking the
+version pair, the `Restart daemon` chip or `Update to X` opens the Versions modal and
+nothing else (it is not a section of the daemon modal). It shows App, Daemon (with api),
+PID, uptime, the verified launchd program, the CLI link labels and the store schema, and
+one update status: checking, up to date, update available (release notes link, the store
+schema upgrade it would run, and an `Update to X` button that starts the existing confirm
+dialog), skipped, check failed with `Check again`, or an update already in progress.
+`Restart daemon` appears only when App and daemon versions differ. `Settings` is a
+link at the bottom; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
+present only when one applies; the confirm dialog's `Open Daemon panel` opens it there.
+Version drift offers a safe daemon restart. The expected restart
 window suppresses disconnect notices while independent errors stay visible.
 Muted `Daemon restarted 2 min ago` appears only for a restart the App saw: a reply whose pid
 or `started` differs from an earlier reply's, while that start is less than ten minutes old.
@@ -1279,6 +1306,85 @@ The CLI negotiates that field per RPC. The existing desktop transport calls
 send the original envelope, including the identity check on a drain stream.
 The reply parser preserves the exact legacy unknown-`client` rejection so a
 CLI can distinguish it from a handler error before considering a resend.
+
+`strata_client::drain_idle(&status)` is the one idle test for a drain, shared by
+the app's restart and move flows. With `daemon.seal_check` it returns the
+daemon's own `seal_check` (`authoritative: true`: idle means a seal would pass).
+For an older daemon it builds the legacy view from `inflight`, `holds` with
+`origin == "background"` and every `queues[]` entry that has a holder, and marks
+it `authoritative: false`; the seal reply stays the final answer.
+`strata_client::not_idle_blockers(&error)` reads `detail.blockers` from a
+`not_idle` refusal and is empty for a daemon without the feature.
+
+The app's drain wait (`update/drain_wait.rs`, used by the restart flow):
+before it takes any lease it checks one status, and a blocker that has run for
+30 s or more (`PRECHECK_LONG`), or a request waiting on a confirmation prompt,
+refuses with `Busy daemon_busy` and the blockers in `detail.blockers`. No lease
+was taken, so writes were never fenced. After the first lease it waits at most
+3 min (`DRAIN_WAIT`, monotonic, not reset by a lease re-acquire); on timeout it
+releases the lease and returns `Busy drain_timeout` with `blockers` and
+`waited_s`. `UpdateState::Draining` carries `blockers`, `waited_s` (in 5 s
+steps) and `hidden`: true when an older daemon's status showed nothing but its
+seal said `not_idle`, i.e. work this version cannot list.
+The dialogs name each blocker through one map in `src/lib/drainBlockers.ts`
+(`du_scan` is "size scan"; an unknown pass shows its raw name) and show its age
+in minutes.
+
+The move flow (`move_daemon.rs`) uses the same module. The pre-check runs
+before `acquire` and before any journal hold, and only for the forward move; a
+refusal restores the formula daemon with `move_restored` and puts the cause
+(`move_daemon_busy`, or `move_drain_timeout` after 3 min) with its `blockers`
+in `detail.drain`. A rollback has already swapped, so it never releases: it
+keeps waiting and keeps showing `Draining` with `waited_s` and the blockers. A
+resumed move starts its 3 minutes again (the timer is not journaled).
+
+**Soft phase first** (slice 10d). When the daemon advertises
+`daemon.drain_prepare`, the drained restart (`restart.rs`) and the update
+install (`install.rs`) first send `drain{prepare:true, ttl_s:120}`, renew it
+every 30 s and poll `daemon_status` once a second, showing the same `Draining`
+blockers, until the daemon's seal check is idle. No lease exists yet, so
+writes still run; background passes yield. Then the lease and seal run as
+before and normally seal at once. The restart counts its 3-minute ceiling from
+the soft phase (one ceiling for both phases, `drain_timeout` with no lease ever
+taken if the soft phase never goes quiet). The install waits up to 3 minutes in
+the soft phase and then continues with the lease loop as before (it has no
+ceiling; Cancel ends it). On cancel or error the app sends
+`drain{prepare:false}`; after an accepted seal it does not (the daemon ends
+it). A crashed app leaves only the 120 s TTL. Older daemons: unchanged lease
+flow. The forward move (`move_daemon.rs`) does the same before its lease and journal hold, under its one 3-minute ceiling (`move_drain_timeout` restores the formula daemon without any lease); a rollback keeps the lease flow.
+
+The no-bootout swap (`hot_swap.rs`) is the ordering and the failure policy for
+a daemon that advertises `daemon.hold_exit`: hold the drained daemon (`seal`
+with `then: hold`), replace the bundle with one atomic rename (the held process
+keeps its old inode), then seal the same lease with `then: restart`. The daemon
+exits 75 and launchd's `KeepAlive` starts the new binary at the same path; the
+job is never booted out. A refused swap releases the hold; a refused restart
+after the swap puts the old bundle back and releases, or, if it cannot,
+releases and reports `bundle_newer_than_daemon` (the drained restart flow takes
+it from there). `hot_swap.rs` is the
+standalone ordering, tested against fakes; the install coordinator
+(`install.rs`) runs the same sequence as journaled steps. The hold is its own
+phase (`holding`, with `details.hot`); a held lease has no TTL, so a crash
+leaves writes refused until the next launch, and `reconcile` reads the daemon
+and releases an orphaned hold (or finishes the restart if the swap had already
+happened). The coordinator takes this path only when the daemon advertises
+`daemon.hold_exit`, the host says `hot_swap_ready` (plist needs no migration)
+and the setting is on; otherwise it runs the cold path unchanged. The setting is
+**off by default** (`GIT_STRATA_HOT_SWAP=1` turns it on in a developer's
+environment) until the swap has been verified under real launchd.
+
+The app asks the bundled daemon for a plist **without** `Sockets` unless
+`exec::socket_activation_enabled()` (off by default; `GIT_STRATA_SOCKET_ACTIVATION=1`
+adds `--sockets`), so with the default no plist is migrated and
+`allows_hot_swap` is always true. When it is on, the cold update path adds the
+launchd `Sockets` entry to an existing plist
+(`plist_migrate.rs`): right before `bootstrap`, with the job unloaded, a plist
+that is exactly the bundled template minus `Sockets` is replaced by the
+template (atomic write, 0644). A plist that differs in any other way is left
+alone and the daemon keeps binding its own socket. A plist that still needs the
+entry must take the cold path once, so `plist_migrate::allows_hot_swap` is
+false for it. A rollback bootstraps whatever plist is on disk; an older daemon
+does not know launchd's socket and binds its own over it.
 
 A worker advertising `daemon.handover` supplies the optional `handover`
 field on the desktop's status reply. If its identity-checked drain stream

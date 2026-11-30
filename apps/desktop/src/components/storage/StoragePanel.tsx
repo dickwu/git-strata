@@ -1,0 +1,127 @@
+'use client';
+
+import { Modal } from 'antd';
+import type { UseQueryResult } from '@tanstack/react-query';
+import { bytes } from '@/lib/copy';
+import { daemonCopy as t } from '@/lib/daemonCopy';
+import { isLive, scanText, scanView, storageView, volumeView, when } from '@/lib/daemonPanel';
+import { projectsView, type ProjectsView } from '@/lib/storagePanel';
+import type { DaemonStatus, DuReply } from '@/lib/types';
+import { isExpectedDaemonRestartError } from '@/lib/update';
+import { ErrorNote } from '../ErrorNote';
+import { StorageBlock, VolumeBlock } from '../DaemonStatusModal';
+import css from '../DaemonStatusModal.module.css';
+
+const s = t.storagePanel;
+
+/** One row per configured project, biggest first. The path is the tooltip of the name. */
+export function ProjectsTable({ v }: { v: ProjectsView }) {
+  return (
+    <table className={css.groupTable} data-testid="storage-projects">
+      <tbody>
+        {v.rows.map(({ name, path, fig }) => (
+          <tr key={name}>
+            <th scope="row" title={path}>
+              {name}
+              {path && <span className={`muted mono ${css.path}`}>{path}</span>}
+            </th>
+            <td className={css.num}>
+              {fig.bytes !== null
+                ? bytes(fig.bytes)
+                : fig.state === 'measuring'
+                  ? s.measuringNow
+                  : t.storage.unavailable}
+            </td>
+            <td className="muted">
+              {fig.bytes !== null && fig.state === 'measuring' ? t.storage.measuring : ''}
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+export interface StoragePanelContentProps {
+  status: UseQueryResult<DaemonStatus>;
+  du: UseQueryResult<DuReply>;
+  now: number;
+  restarting?: boolean;
+}
+
+/**
+ * What the disk-free item opens: the volume, then each project, then what git-strata holds
+ * itself. No data hooks, so tests render it directly. The CoW savings essay stays in the daemon
+ * modal.
+ */
+export function StoragePanelContent({
+  status,
+  du,
+  now,
+  restarting = false,
+}: StoragePanelContentProps) {
+  const live = isLive(status);
+  const data = live ? status.data : undefined;
+  const volume = volumeView(data, now);
+  const storage = live ? storageView(du.data) : null;
+  const projects = live ? projectsView(du.data, data?.features) : null;
+  const scan = live ? scanView(du.data?.scan, data) : null;
+  const duError =
+    live && du.isError && !(restarting && isExpectedDaemonRestartError(du.error)) ? du.error : null;
+  return (
+    <div className={css.body} data-testid="storage-panel">
+      {status.isError && !(restarting && isExpectedDaemonRestartError(status.error)) && (
+        <ErrorNote error={status.error} />
+      )}
+      {duError !== null && <ErrorNote error={duError} />}
+      {volume && <VolumeBlock v={volume} />}
+      {projects && (
+        <section aria-labelledby="storage-projects-h">
+          <h2 id="storage-projects-h" className={css.h}>
+            {s.projects}
+          </h2>
+          <ProjectsTable v={projects} />
+          {projects.kind === 'fallback' && <p className={css.note}>{s.fallbackNote}</p>}
+          {projects.kind === 'checkouts' && projects.rows.length === 0 && (
+            <p className={css.note}>{s.noProjects}</p>
+          )}
+          {projects.kind === 'checkouts' && projects.rows.length > 0 && (
+            <p className={css.formula}>{s.projectsNote}</p>
+          )}
+        </section>
+      )}
+      {storage && (
+        <section aria-labelledby="storage-data-h">
+          <h2 id="storage-data-h" className={css.h}>
+            {s.data}
+          </h2>
+          <StorageBlock v={storage} />
+          {projects?.kind === 'checkouts' && projects.data.length > 0 && (
+            <details className={css.details}>
+              <summary>{s.byProject}</summary>
+              <ProjectsTable v={{ kind: 'fallback', rows: projects.data }} />
+            </details>
+          )}
+          <p className={css.formula}>{s.overlap}</p>
+        </section>
+      )}
+      {scan && <p className={css.note}>{scanText(scan, when)}</p>}
+      {!volume && !storage && !projects && (
+        <p className={css.note}>{live ? s.waiting : s.unreachable}</p>
+      )}
+    </div>
+  );
+}
+
+/** The window the disk-free item opens. */
+export function StoragePanel({
+  open,
+  onClose,
+  ...content
+}: StoragePanelContentProps & { open: boolean; onClose: () => void }) {
+  return (
+    <Modal title={s.title} open={open} onCancel={onClose} footer={null} width={640} destroyOnHidden>
+      <StoragePanelContent {...content} />
+    </Modal>
+  );
+}

@@ -59,8 +59,9 @@ pub const STORE_SCHEMA: u32 = 7;
 pub const DOWNGRADE_FLOOR: &str = "0.3.0";
 
 /// Wire compatibility floors while both the store schema and config format match.
-pub const MIN_CLIENT: &str = "0.3.0";
-pub const MIN_DAEMON: &str = "0.3.0";
+/// Raised to 0.3.3 in 0.3.4: earlier releases are not supported on the wire.
+pub const MIN_CLIENT: &str = "0.3.3";
+pub const MIN_DAEMON: &str = "0.3.3";
 
 /// A SemVer comparison key for a **stable** compatibility floor. Build
 /// metadata does not affect the floor; prereleases of X.Y.Z precede X.Y.Z.

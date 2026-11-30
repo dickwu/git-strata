@@ -2,6 +2,7 @@
 
 import { Alert, Button, Checkbox, Modal } from 'antd';
 import { useRef, useState } from 'react';
+import { describeBlockers, drainErrorCopy, drainingText, errorBlockers } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
 
@@ -20,6 +21,8 @@ function progressText(state: UpdateState | null): string {
     case 'reconciling':
       return 'Checking the saved move…';
     case 'draining': {
+      const listed = drainingText(state);
+      if (listed) return listed;
       const pending = state.inflight.length;
       const background = state.background.length;
       const confirmation = state.inflight.some((entry) => entry.phase === 'confirming');
@@ -239,7 +242,14 @@ export function MoveDaemon({
             showIcon
             title={error.message}
             description={
-              review ? (
+              drainErrorCopy(error) !== null ? (
+                <>
+                  {errorBlockers(error).length > 0 && (
+                    <p>Blocked by: {describeBlockers(errorBlockers(error))}.</p>
+                  )}
+                  <p>No changes were made and writes are open again. Try again when it finishes.</p>
+                </>
+              ) : review ? (
                 <>
                   {names(detail.carry_over).length > 0 && <p>Settings that can be kept include {names(detail.carry_over).join(', ')}.</p>}
                   {names(detail.requires_review).length > 0 && (

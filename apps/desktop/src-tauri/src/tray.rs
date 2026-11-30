@@ -191,8 +191,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     check::start(app);
     let m = model(&Snapshot::default(), SystemTime::now());
     TrayIconBuilder::with_id(TRAY_ID)
-        .icon(icon(m.icon)?)
-        .icon_as_template(true)
+        .icon_templated(icon(m.icon)?)
         .tooltip(&m.tooltip)
         .menu(&menu(app, &m)?)
         .show_menu_on_left_click(true)

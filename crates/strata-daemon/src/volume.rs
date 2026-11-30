@@ -113,7 +113,7 @@ impl Volume {
 
     fn run(&self, path: &Path, every: Duration, sample: &SampleFn, drain: &crate::drain::Drain) {
         loop {
-            if let Some(_pass) = drain.background() {
+            if let Some(_pass) = drain.background("volume_sample") {
                 let got = sample(path);
                 if let Err(e) = &got {
                     tracing::debug!(path = %path.display(), error = %e, "volume sample failed");

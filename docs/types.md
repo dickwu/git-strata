@@ -676,8 +676,8 @@ signing it.
 
 ## CLI and daemon wire compatibility
 
-`MIN_CLIENT` and `MIN_DAEMON` are the previous minor's first release,
-currently 0.3.0. They apply while the store schema and config format match.
+`MIN_CLIENT` and `MIN_DAEMON` are 0.3.3 (raised from 0.3.0 in 0.3.4;
+earlier releases are not supported). They apply while the store schema and config format match.
 An optional envelope `client` carries a semantic version. A valid release
 below `MIN_CLIENT` receives `InvalidInput client_too_old` with `client` and
 `min_client`. An absent field is accepted.

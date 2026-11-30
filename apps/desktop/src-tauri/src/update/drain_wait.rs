@@ -1,0 +1,239 @@
+//! What the restart and the move flow share while they wait for a drain: the
+//! pre-check that refuses before a lease, the overall ceiling, and the
+//! progress state built from the daemon's own idle test
+//! (`strata_client::drain_idle`).
+
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Value, json};
+use strata_client::DrainIdle;
+use strata_types::{Code, serde_rfc3339};
+
+use super::state::UpdateState;
+use crate::error::GuiError;
+
+/// Overall wait for a drain, monotonic, from the first lease. A re-acquire
+/// after `lease_lost` does not reset it.
+pub(super) const DRAIN_WAIT: Duration = Duration::from_secs(180);
+/// A blocker at least this old makes the pre-check refuse before any lease,
+/// so a long job never fences writes for a wait that cannot end soon.
+pub(super) const PRECHECK_LONG: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Precheck {
+    /// Nothing old blocks: take the lease and wait.
+    Ready,
+    /// Something long-running (or a confirmation prompt) blocks. No lease.
+    Busy(Vec<Value>),
+}
+
+/// When a blocker began: `started_at` for requests and passes, `since` for
+/// lock and queue holders.
+fn began(blocker: &Value) -> Option<SystemTime> {
+    let text = blocker["started_at"]
+        .as_str()
+        .or(blocker["since"].as_str())?;
+    serde_rfc3339::parse(text).ok()
+}
+
+fn is_long(blocker: &Value, now: SystemTime) -> bool {
+    // A request waiting on a person has no deadline of its own.
+    if blocker["kind"] == "request" && blocker["phase"] == "confirming" {
+        return true;
+    }
+    began(blocker).is_some_and(|at| now.duration_since(at).is_ok_and(|age| age >= PRECHECK_LONG))
+}
+
+/// Decide from one status whether to take a lease at all. The refusal lists
+/// every blocker, not only the long ones.
+pub(super) fn precheck(status: &Value, now: SystemTime) -> Result<Precheck, GuiError> {
+    let idle = strata_client::drain_idle(status)?;
+    if idle.blockers.iter().any(|b| is_long(b, now)) {
+        Ok(Precheck::Busy(idle.blockers))
+    } else {
+        Ok(Precheck::Ready)
+    }
+}
+
+fn blockers_detail(reason: &str, blockers: Vec<Value>, extra: Value) -> Value {
+    let mut detail = json!({"reason": reason, "blockers": blockers});
+    if let (Some(into), Some(from)) = (detail.as_object_mut(), extra.as_object()) {
+        into.extend(from.clone());
+    }
+    detail
+}
+
+/// The pre-check refusal. `kind` is `restart` or `move`.
+pub(super) fn busy_error(kind: &str, blockers: Vec<Value>) -> GuiError {
+    let reason = if kind == "move" {
+        "move_daemon_busy"
+    } else {
+        "daemon_busy"
+    };
+    GuiError::new(
+        Code::Busy,
+        "The daemon is busy with work that may take a while. Nothing was changed and writes stay open. Try again when it finishes.",
+        blockers_detail(reason, blockers, json!({})),
+    )
+}
+
+/// The ceiling ran out. The caller releases its lease.
+pub(super) fn timeout_error(kind: &str, blockers: Vec<Value>, waited: Duration) -> GuiError {
+    let reason = if kind == "move" {
+        "move_drain_timeout"
+    } else {
+        "drain_timeout"
+    };
+    GuiError::new(
+        Code::Busy,
+        "The daemon did not become idle in time. No changes were made and writes are open again. Try again when it finishes.",
+        blockers_detail(reason, blockers, json!({"waited_s": waited.as_secs()})),
+    )
+}
+
+/// A legacy daemon sealed `not_idle` while its status looked idle: it is busy
+/// with work this version cannot list.
+pub(super) fn hidden_work(idle: &DrainIdle, not_idle_seen: u32) -> bool {
+    !idle.authoritative && idle.blockers.is_empty() && not_idle_seen > 0
+}
+
+/// The blockers a `not_idle` refusal names (`detail.blockers`).
+pub(super) fn detail_blockers(error: &GuiError) -> Vec<Value> {
+    error.detail["blockers"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The `Draining` progress for one poll. `inflight` and `background` keep the
+/// shape the dialog already renders; `blockers` is the full list.
+pub(super) fn draining(idle: &DrainIdle, waited: Duration, hidden: bool) -> UpdateState {
+    let of = |kinds: &[&str]| {
+        idle.blockers
+            .iter()
+            .filter(|b| kinds.iter().any(|k| b["kind"] == *k))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    UpdateState::Draining {
+        inflight: of(&["request"]),
+        background: of(&["repo_lock"]),
+        blockers: idle.blockers.clone(),
+        // Five-second steps: a poll every second must not be a new event each time.
+        waited_s: waited.as_secs() / 5 * 5,
+        hidden,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::UNIX_EPOCH;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn status(blockers: Value) -> Value {
+        json!({
+            "features": ["daemon.seal_check"],
+            "seal_check": {"idle": blockers.as_array().unwrap().is_empty(),
+                           "blockers": blockers, "more": 0},
+        })
+    }
+
+    fn pass(name: &str, start: SystemTime) -> Value {
+        json!({"kind": "background_pass", "name": name,
+               "started_at": serde_rfc3339::format(&start).unwrap()})
+    }
+
+    #[test]
+    fn a_young_blocker_is_ready_and_an_old_one_is_busy() {
+        let now = at(1_000);
+        let young = status(json!([pass("du_scan", at(1_000 - 29))]));
+        assert_eq!(precheck(&young, now).unwrap(), Precheck::Ready);
+        let old = status(json!([
+            pass("du_scan", at(1_000 - 30)),
+            pass("catch_up", at(999))
+        ]));
+        let Precheck::Busy(all) = precheck(&old, now).unwrap() else {
+            panic!("an old blocker refuses");
+        };
+        assert_eq!(all.len(), 2, "the refusal lists every blocker");
+        assert_eq!(precheck(&status(json!([])), now).unwrap(), Precheck::Ready);
+    }
+
+    #[test]
+    fn a_confirming_request_is_long_whatever_its_age() {
+        let now = at(1_000);
+        let status = status(
+            json!([{"kind": "request", "method": "rm", "phase": "confirming",
+            "started_at": serde_rfc3339::format(&at(999)).unwrap()}]),
+        );
+        assert!(matches!(precheck(&status, now).unwrap(), Precheck::Busy(_)));
+    }
+
+    #[test]
+    fn a_legacy_status_is_checked_with_its_holds_and_queues() {
+        let now = at(1_000);
+        let since = serde_rfc3339::format(&at(100)).unwrap();
+        let status = json!({"inflight": [], "holds": [], "queues": [
+            {"session": "s-a", "holder": "gc_trash", "since": since}]});
+        assert!(matches!(precheck(&status, now).unwrap(), Precheck::Busy(_)));
+        assert!(precheck(&json!({"holds": []}), now).is_err());
+    }
+
+    #[test]
+    fn errors_carry_blockers_and_the_waited_time() {
+        let blockers = vec![pass("du_scan", at(1))];
+        let busy = busy_error("move", blockers.clone());
+        assert_eq!(busy.reason(), Some("move_daemon_busy"));
+        assert_eq!(busy.detail["blockers"].as_array().unwrap().len(), 1);
+        assert_eq!(busy_error("restart", vec![]).reason(), Some("daemon_busy"));
+        let timeout = timeout_error("restart", blockers, Duration::from_secs(181));
+        assert_eq!(timeout.reason(), Some("drain_timeout"));
+        assert_eq!(timeout.detail["waited_s"], 181);
+        assert_eq!(
+            timeout_error("move", vec![], DRAIN_WAIT).reason(),
+            Some("move_drain_timeout")
+        );
+        assert_eq!(timeout.code, Code::Busy.as_str());
+    }
+
+    #[test]
+    fn hidden_work_needs_a_legacy_daemon_a_clean_status_and_a_not_idle_seal() {
+        let legacy = strata_client::drain_idle(&json!({"inflight": [], "holds": []})).unwrap();
+        assert!(hidden_work(&legacy, 1));
+        assert!(!hidden_work(&legacy, 0));
+        let sealed = strata_client::drain_idle(&status(json!([]))).unwrap();
+        assert!(
+            !hidden_work(&sealed, 3),
+            "an authoritative idle is not hidden work"
+        );
+    }
+
+    #[test]
+    fn draining_progress_splits_requests_and_lock_holds_and_keeps_every_blocker() {
+        let idle = strata_client::drain_idle(&status(json!([
+            {"kind": "request", "method": "gc", "phase": "running"},
+            {"kind": "repo_lock", "repo": "r", "method": "fetch", "since": "x", "configured": true},
+            pass("du_scan", at(1)),
+        ])))
+        .unwrap();
+        let UpdateState::Draining {
+            inflight,
+            background,
+            blockers,
+            waited_s,
+            hidden,
+        } = draining(&idle, Duration::from_secs(7), false)
+        else {
+            panic!("draining");
+        };
+        assert_eq!(
+            (inflight.len(), background.len(), blockers.len()),
+            (1, 1, 3)
+        );
+        assert_eq!((waited_s, hidden), (5, false));
+    }
+}

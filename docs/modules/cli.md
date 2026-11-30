@@ -235,9 +235,9 @@ pub enum DiffPreview {
 - `running`：daemon 是否在听 socket。没在跑时 cli 本地造这份对象，`running` 为 false，`holders` 与 `unknown_publishes` 为空数组，不假装知道锁。
 - `session`：cwd 能解析出会话才有，否则省略。daemon 回答了时，这个查找（读 config、开 store）放在另一个线程里，最多等 2 秒（`STATUS_LOOKUP_WAIT`）；超时就省略 `session`，加 `"session_lookup": "timed_out"`，信封照常 `ok`。SessionStart 钩子不会因为 store 一时读不动而卡住。daemon 没在跑时直接查。
 - `holders`：谁持着哪把 repo 写锁、从什么时候起。daemon 在跑时由 `daemon_status` 填。
-- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
+- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
-- `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
+- `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon.handover` 时，CLI 会原样透传 `handover`。空闲时该字段为 null。暂停写请求时可看到交接 ID、阶段、目标 PID、排队数，以及尚在执行的请求和后台任务数。
 - `config`：daemon 返回时原样透传；daemon 没在跑或旧 daemon 没有这个键时省略。`generation`、`hash`、`loaded_at` 描述当前已应用的 catalog；`last_attempt` 在尚无重载尝试时为 null，之后是 ReloadReport 加 `at`，拒绝时另带 `reason`；`restart_required` 是该次尝试要求重启的字段列表。
 - `fds`：daemon 的文件描述符计数（`open`、`limit` 等），daemon 在跑时原样透传 `daemon_status` 的 `fds`（D35）。
@@ -719,6 +719,18 @@ private five-second process deadline even when the regular timeout flag or
 `GIT_STRATA_TIMEOUT` is set. When a write deadline expires after its
 newline was sent, `Unknown client_timeout` reports `outcome: in_progress`.
 
+**Request ids** (slice 10c). When the probed `features` include
+`envelope.request_id`, every write sends a fresh `request_id` (32 hex digits)
+per parameter set, and all retries of that set reuse it. Two more refusals are
+then retried with the same budget and backoff: `Unknown socket_closed` (the
+connection closed after the request was sent; the CLI adds `retry_safe: true`
+and `request_id` to the detail) and the daemon's `Busy request_in_flight`
+(`retry_safe`, the first send is still running). The daemon replays the
+recorded reply, so a resent write runs once. Once the budget is spent the last
+`socket_closed` carries a `fix` saying it may have run. Without the feature,
+and for reads, nothing changes: no `request_id`, and `socket_closed` returns at
+once.
+
 A newer local store is reported as `Unsupported cli_too_old` before the
 checkpoint command sends an RPC. The repair identifies the release from
 `store_state.json` when its root and schema agree with the failed open.
@@ -731,3 +743,9 @@ before-publish checkpoints, asks the daemon for `publish_plan` and returns
 its `repos`, `subjects` and `already_published` in the success envelope.
 The command ends before confirmation, commit or push. Planning errors reach
 the caller directly.
+
+
+### next-gc：`gc --purge-now` 与 `rm --discard --no-trash`
+
+- `gc --purge-now`：只用于普通全局 `gc`（与 `--store`、`--dry-run` 互斥，clap 在解析时拒绝；daemon 对 `store`、repo、`dry_run` 同时给出时回 `InvalidInput`，`reason = purge_now_scope`）。守卫只去掉 1 小时年龄下限；`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging` 与 git 链接（alternates、worktree 的 gitdir 与 commondir）点名的条目照旧留下。参数只在给出时才发送：旧 daemon 的 `deny_unknown_fields` 会拒绝它，不会悄悄退回成不带 `--purge-now` 的 gc。`gc` 现在只把够老的条目改名进 `store/trash-purge/`，立刻返回 `trash = { removed: 0, staged, young, refused, stuck, purge }`；删除由 daemon 的清理线程在后台做（store.md §5.11c），进度看 `daemon status` 的 `purge`。
+- `rm --session S --discard --no-trash`：`--no-trash` 要求 `--discard`（clap `requires`），同样要 TTY（`require_tty_for("rm --discard --no-trash")`，非 TTY 回 `NotTty`，不连接 daemon）与 `--discard` 原有的确认。daemon 在 remove 成功之后，把这次 retire 的目录（`trash` 与 `orphans[].trash`）用 `trash_stage_entries` 改名进清理队列，不看年龄，引用检查照旧；某个条目仍被点名则留在 trash 并列在 `no_trash.refused`，gc 正在跑（`Busy`）则 `no_trash.error` 说明，条目留在 trash 由之后的 gc 处理，remove 本身已完成。

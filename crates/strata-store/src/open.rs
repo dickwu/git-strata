@@ -634,6 +634,7 @@ fn new_store(
         writer_lock: lock,
         blob_gate: RwLock::new(()),
         gc_running: Mutex::new(()),
+        purge: Default::default(),
         poisoned: AtomicBool::new(false),
         seams: Seams::default(),
         dev_ports: Mutex::new(None),

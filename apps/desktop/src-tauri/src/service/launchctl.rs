@@ -137,7 +137,7 @@ impl Outcome {
 
     pub(super) fn disabled(self, label: &str) -> Result<bool, GuiError> {
         let outcome = self.checked(Verb::PrintDisabled)?;
-        disabled_override(&outcome.out, label).ok_or_else(|| {
+        disabled_in_domain(&outcome.out, label).ok_or_else(|| {
             GuiError::launchctl_failed(
                 Verb::PrintDisabled.as_str(),
                 outcome.status,
@@ -147,7 +147,7 @@ impl Outcome {
     }
 }
 
-fn disabled_override(text: &str, label: &str) -> Option<bool> {
+pub(crate) fn disabled_in_domain(text: &str, label: &str) -> Option<bool> {
     let text = text.trim();
     if text == "disabled services = (no disabled services)" {
         return Some(false);

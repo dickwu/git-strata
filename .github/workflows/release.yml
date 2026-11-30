@@ -1,6 +1,9 @@
 # Release: build git-strata + git-stratad and GIT STRATA.app on an Apple
-# silicon runner, sign them, and attach them to a GitHub Release that the
-# dickwu/homebrew-tap formula (tarball), cask (DMG) and in-app updater download.
+# silicon runner, sign them, and attach the app to a GitHub Release that the
+# dickwu/homebrew-tap cask (DMG) and the in-app updater download. The release is
+# app-only: the CLI and the daemon ship inside GIT STRATA.app (the cask links them
+# onto PATH). There is no standalone CLI tarball and no Formula/git-strata.rb update;
+# the tap's formula is frozen at 0.3.3 (docs/release.md).
 #
 # Triggers: pushing a v* tag (builds, publishes the GitHub Release, and updates
 # the Homebrew tap), or by hand (builds and uploads workflow artifacts only;
@@ -21,7 +24,7 @@
 # makes the artifacts public for Homebrew and moves releases/latest, so the
 # in-app update is live when the workflow finishes. Publishing with
 # GITHUB_TOKEN does not trigger other workflows, so the update-tap job in this
-# workflow updates dickwu/homebrew-tap (version, URLs, sha256) with
+# workflow updates the cask in dickwu/homebrew-tap (version, URL, sha256) with
 # HOMEBREW_TAP_TOKEN (contents:write on that repo). homebrew.yml remains for
 # workflow_dispatch reruns and for a release published by hand.
 #
@@ -260,15 +263,9 @@ jobs:
           STRATA_CODESIGN_P12_PASSWORD: ${{ secrets.STRATA_CODESIGN_P12_PASSWORD }}
           STRATA_CODESIGN_CERT_SHA1: ${{ vars.STRATA_CODESIGN_CERT_SHA1 }}
 
-      - name: Sign and pack the CLI tarball
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          id="${STRATA_SIGN_ID:--}"
-          scripts/release/package-cli.sh "target/$TARGET/release" "$id" "$VERSION" dist
-
       - name: Assemble, sign, check DRs, make the DMG
         run: |
+          mkdir -p dist
           id="${STRATA_SIGN_ID:--}"
           apps/desktop/pack/assemble.sh \
             "apps/desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/GIT STRATA.app" \
@@ -301,12 +298,7 @@ jobs:
           notarize "$dmg"
           xcrun stapler staple "$dmg"
           xcrun stapler staple "pack-out/GIT STRATA.app"
-          # The CLI binaries: bare Mach-O cannot be stapled; notarize a zip so Gatekeeper
-          # finds the ticket online. (Homebrew's download does not quarantine them anyway.)
-          tmp="$(mktemp -d)"
-          tar -C "$tmp" -xzf "dist/git-strata-$VERSION-$TARGET.tar.gz"
-          ditto -c -k "$tmp/git-strata-$VERSION-$TARGET/bin" "$tmp/cli.zip"
-          notarize "$tmp/cli.zip"
+          # The CLI binaries live inside the app, so the DMG's notarization covers them.
 
       - name: Restore the keychain search list and remove the signing keychain
         if: always() && env.STRATA_SIGN_KEYCHAIN != ''
@@ -315,8 +307,8 @@ jobs:
       - name: Homebrew artifact checksums
         working-directory: dist
         run: |
-          shasum -a 256 -- *.tar.gz *.dmg > SHA256SUMS.txt
-          for f in *.tar.gz *.dmg; do shasum -a 256 -- "$f" > "$f.sha256"; done
+          shasum -a 256 -- *.dmg > SHA256SUMS.txt
+          for f in *.dmg; do shasum -a 256 -- "$f" > "$f.sha256"; done
 
       - name: Package and verify the updater artifacts
         if: steps.updater.outputs.ready == 'true'
@@ -332,18 +324,29 @@ jobs:
           cat SHA256SUMS.txt
           { echo; echo "## SHA256SUMS"; echo; echo '```'; cat SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Smoke the tarball (version and print-plist only; never starts a daemon)
+      - name: Release is app-only (no standalone CLI artifact)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          UPDATER_READY: ${{ steps.updater.outputs.ready }}
+        run: |
+          if [[ "$UPDATER_READY" == true ]]; then
+            bash scripts/release/check-release-artifacts.sh dist "$VERSION"
+          else
+            # No updater secrets (fork or dry run): only the DMG and its checksums exist.
+            ! compgen -G 'dist/git-strata-*' > /dev/null && ! compgen -G 'dist/*apple-darwin*' > /dev/null
+          fi
+
+      - name: Smoke the bundled CLI (version and print-plist only; never starts a daemon)
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          tmp="$(mktemp -d)"
-          tar -C "$tmp" -xzf "dist/git-strata-$VERSION-$TARGET.tar.gz"
-          d="$tmp/git-strata-$VERSION-$TARGET"
-          bash apps/desktop/scripts/check-release-workers.sh "$d/bin" "pack-out/GIT STRATA.app"
-          "$d/bin/git-strata" --version
-          "$d/bin/git-stratad" --version
-          "$d/bin/git-stratad" --print-plist /opt/homebrew/opt/git-strata/bin/git-stratad | plutil -lint -
-          test -f "$d/share/git-strata/config.toml"
+          macos="pack-out/GIT STRATA.app/Contents/MacOS"
+          bash apps/desktop/scripts/check-release-workers.sh "$macos" "pack-out/GIT STRATA.app"
+          "$macos/git-strata" --version
+          "$macos/git-stratad" --version
+          "$macos/git-stratad" --print-plist "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad" | plutil -lint -
+          [[ "$("$macos/git-strata" --version)" == *"$VERSION"* ]]
+          test -f "pack-out/GIT STRATA.app/Contents/Resources/config.toml"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -399,9 +402,12 @@ jobs:
           Apple silicon (arm64), macOS 13+. Signing: **$KIND** (see docs/release.md).
 
           \`\`\`sh
-          brew install dickwu/tap/git-strata                 # CLI + daemon
-          brew install --cask dickwu/tap/git-strata-desktop  # desktop app
+          brew install --cask dickwu/tap/git-strata-desktop  # app + git-strata and git-stratad on PATH
           \`\`\`
+
+          This release has no standalone CLI tarball, and the \`dickwu/tap/git-strata\` formula
+          is frozen at 0.3.3: do not install it. If you have it, see the release notes
+          for how to replace it with the app's command-line tools.
 
           If macOS blocks the app: System Settings > Privacy & Security > Open Anyway, or
           \`sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"\`.
@@ -423,15 +429,14 @@ jobs:
 
   # GITHUB_TOKEN cannot fire homebrew.yml (release published event), so the tap
   # is updated here after the GitHub Release is public. Homebrew fetches the
-  # tarball and DMG anonymously; a draft would 404.
+  # DMG anonymously; a draft would 404.
   update-tap:
     needs: publish
     # Official stable tags only. A fork tag would hash the fork's assets while
     # render-tap.sh still points URLs at dickwu/git-strata. Pre-release tags
     # (v0.3.0-rc.1 and similar) do not move Homebrew users.
     if: github.repository == 'dickwu/git-strata' && github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    # Share the group with homebrew.yml so two PUTs cannot interleave and leave
-    # the formula and cask on different versions.
+    # Share the group with homebrew.yml so two cask PUTs cannot interleave.
     concurrency:
       group: homebrew-tap
       cancel-in-progress: false
@@ -465,19 +470,19 @@ jobs:
             exit 1
           fi
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "git-strata-${VERSION}-aarch64-apple-darwin.tar.gz" \
             --pattern "Git-Strata_${VERSION}_arm64.dmg"
-          echo "tarball=$(sha256sum "git-strata-${VERSION}-aarch64-apple-darwin.tar.gz" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "dmg=$(sha256sum "Git-Strata_${VERSION}_arm64.dmg" | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Render formula and cask
+      - name: Render the cask
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          SHA_TARBALL: ${{ steps.sha.outputs.tarball }}
           SHA_DMG: ${{ steps.sha.outputs.dmg }}
         run: |
-          scripts/release/render-tap.sh "$VERSION" "$SHA_TARBALL" "$SHA_DMG" out
-          cat out/Formula/git-strata.rb out/Casks/git-strata-desktop.rb
+          bash scripts/release/tests/test-render-tap.sh
+          scripts/release/render-tap.sh "$VERSION" "$SHA_DMG" out
+          # The tap's Formula/git-strata.rb is frozen; this job must never write it.
+          [[ "$(find out -type f)" == "out/Casks/git-strata-desktop.rb" ]]
+          cat out/Casks/git-strata-desktop.rb
 
       - name: Update dickwu/homebrew-tap
         env:
@@ -485,8 +490,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           [[ -n "$GH_TOKEN" ]] || { echo "::error::secret HOMEBREW_TAP_TOKEN is not set"; exit 1; }
-          put() { # local file, path in the tap
+          put() { # local file, path in the tap (the cask only: Formula/git-strata.rb is frozen)
             local encoded existing
+            [[ "$2" == Casks/git-strata-desktop.rb ]] || { echo "::error::refusing to write $2 to the tap"; exit 1; }
             encoded="$(base64 -w 0 "$1")"
             # Public contents SHA; do not send the write token on the GET.
             existing="$(curl -fsSL -H "Accept: application/vnd.github+json" \
@@ -504,5 +510,4 @@ jobs:
             fi
             echo "updated $2"
           }
-          put out/Formula/git-strata.rb Formula/git-strata.rb
           put out/Casks/git-strata-desktop.rb Casks/git-strata-desktop.rb

@@ -45,7 +45,7 @@ import css from './DaemonStatusModal.module.css';
 
 /** Where a status-bar chip opens the modal (statusBar.ts `ChipTarget`). */
 export type DaemonModalSection = Extract<ChipTarget, { kind: 'modal' }>['section'];
-export type DaemonModalLanding = DaemonModalSection | 'versions';
+export type DaemonModalLanding = DaemonModalSection | 'setup';
 
 /** Session id → ticket (agent text: plain text only). */
 type Tickets = ReadonlyMap<string, string>;
@@ -630,7 +630,8 @@ export interface DaemonStatusContentProps {
   /** The status bar's daemon trigger, repeated in the State row. */
   daemon?: Trigger;
   restarting?: boolean;
-  versions?: ReactNode;
+  /** Move / Set up / Install CLI actions that apply to this installation, when there are any. */
+  setup?: ReactNode;
 }
 
 /** The modal's body. No data hooks, so it renders on its own (tests render it directly). */
@@ -644,7 +645,7 @@ export function DaemonStatusContent({
   chips = [],
   daemon,
   restarting = false,
-  versions,
+  setup,
 }: DaemonStatusContentProps) {
   const live = isLive(status);
   const expectedRestart =
@@ -694,9 +695,9 @@ export function DaemonStatusContent({
   return (
     <div ref={body} className={css.body}>
       {status.isError && !expectedRestart && <ErrorNote error={status.error} />}
-      {versions && (
-        <Target name="versions">
-          <Section title="Versions">{versions}</Section>
+      {setup && (
+        <Target name="setup">
+          <Section title={t.setup.heading}>{setup}</Section>
         </Target>
       )}
       {chips.length > 0 && (
@@ -764,26 +765,22 @@ export function DaemonStatusContent({
                 )}
               </span>
             </Descriptions.Item>
-            {!versions && (
-              <>
-                <Descriptions.Item label={st.version}>
-                  {f?.version ? (
-                    <span className="mono muted">
-                      {pb ? `daemon ${f.version}` : f.version}
-                      {f.api !== null && ` (api ${f.api})`}
-                    </span>
-                  ) : (
-                    <Missing live={live} />
-                  )}
-                </Descriptions.Item>
-                <Descriptions.Item label={st.pid}>
-                  {f?.pid != null ? <span className="mono">{f.pid}</span> : <Missing live={live} />}
-                </Descriptions.Item>
-                <Descriptions.Item label={st.uptime}>
-                  {f?.uptimeMs != null ? duration(f.uptimeMs) : <Missing live={live} />}
-                </Descriptions.Item>
-              </>
-            )}
+            <Descriptions.Item label={st.version}>
+              {f?.version ? (
+                <span className="mono muted">
+                  {pb ? `daemon ${f.version}` : f.version}
+                  {f.api !== null && ` (api ${f.api})`}
+                </span>
+              ) : (
+                <Missing live={live} />
+              )}
+            </Descriptions.Item>
+            <Descriptions.Item label={st.pid}>
+              {f?.pid != null ? <span className="mono">{f.pid}</span> : <Missing live={live} />}
+            </Descriptions.Item>
+            <Descriptions.Item label={st.uptime}>
+              {f?.uptimeMs != null ? duration(f.uptimeMs) : <Missing live={live} />}
+            </Descriptions.Item>
             {pb && (
               <Descriptions.Item label={st.started}>
                 {data?.started ? when(data.started) : <Missing live={live} />}
@@ -853,7 +850,7 @@ export function DaemonStatusModal({
   chips,
   daemon,
   restarting,
-  versions,
+  setup,
 }: {
   open: boolean;
   onClose: () => void;
@@ -868,7 +865,7 @@ export function DaemonStatusModal({
   /** The status bar's daemon trigger, so the title and State row say what the bar says. */
   daemon?: Trigger;
   restarting?: boolean;
-  versions?: ReactNode;
+  setup?: ReactNode;
 }) {
   const socket = useSocket();
   const live = isLive(status);
@@ -898,7 +895,7 @@ export function DaemonStatusModal({
         chips={chips}
         daemon={daemon}
         restarting={restarting}
-        versions={versions}
+        setup={setup}
       />
     </Modal>
   );

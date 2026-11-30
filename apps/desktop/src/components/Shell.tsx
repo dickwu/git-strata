@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect } from 'react';
+import { Space } from 'antd';
 import { answerSchema, updateSkillFromApp, useUpdates } from '@/lib/update';
 import { useNow } from '@/hooks/useNow';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
@@ -58,17 +59,14 @@ export function Shell() {
     void refreshAfter(qc, [['daemonStatus'], ['sessions'], ['deps']]);
     void refreshUpdate();
   };
-  const versionDetails = versions && {
-    program: versions.program,
-    cli: versions.cli,
-    actions: (
-      <>
-        {versions.move_mode && <MoveDaemon mode={versions.move_mode} onMoved={refreshDaemon} />}
-        {versions.can_setup && <SetupDaemon onReady={refreshDaemon} />}
-        {versions.can_link_cli && <CliLink onInstalled={() => void refreshUpdate()} />}
-      </>
-    ),
-  };
+  const versionDetails = versions && { program: versions.program, cli: versions.cli };
+  const setupActions = versions && (versions.move_mode || versions.can_setup || versions.can_link_cli) && (
+    <Space wrap>
+      {versions.move_mode && <MoveDaemon mode={versions.move_mode} onMoved={refreshDaemon} />}
+      {versions.can_setup && <SetupDaemon onReady={refreshDaemon} />}
+      {versions.can_link_cli && <CliLink labels={versions.cli} onInstalled={() => void refreshUpdate()} />}
+    </Space>
+  );
 
   // ⌘K / Ctrl+K opens the palette.
   useEffect(() => {
@@ -163,6 +161,7 @@ export function Shell() {
         onSession={openSession}
         installEligibility={update.install_eligibility}
         versionDetails={versionDetails}
+        setupActions={setupActions || undefined}
         recovery={update.recovery && {
           start: update.recovery.start ? () => void recovery(true) : undefined,
           rollback: update.recovery.rollback_version ? {

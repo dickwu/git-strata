@@ -4,8 +4,11 @@
 # remains for workflow_dispatch reruns, and for a release published by hand
 # (which does fire `release: published`).
 # Needs the repository secret HOMEBREW_TAP_TOKEN: a token with contents:write on
-# dickwu/homebrew-tap. Writes Formula/git-strata.rb and Casks/git-strata-desktop.rb
-# from packaging/homebrew/*.rb.in.
+# dickwu/homebrew-tap. Writes only Casks/git-strata-desktop.rb, from
+# packaging/homebrew/git-strata-desktop.rb.in. Formula/git-strata.rb is frozen at
+# 0.3.3 and is never written here. Rerun only for tags released app-only: an older
+# tag checks out its own render-tap.sh, which still takes a tarball argument, and
+# fails here.
 name: Update Homebrew tap
 
 on:
@@ -27,7 +30,7 @@ concurrency:
 
 jobs:
   update-tap:
-    # Official repo only (render-tap.sh URLs always point at dickwu/git-strata).
+    # Official repo only (the cask URL always points at dickwu/git-strata).
     # Stable vX.Y.Z tags only: a hand-published prerelease tag can have
     # prerelease=false, and dispatch must not push one either.
     if: github.repository == 'dickwu/git-strata' && (github.event_name == 'workflow_dispatch' || !github.event.release.prerelease)
@@ -54,19 +57,18 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           base="https://github.com/dickwu/git-strata/releases/download/${TAG}"
-          curl -fsSL "$base/git-strata-${VERSION}-aarch64-apple-darwin.tar.gz" -o cli.tar.gz
           curl -fsSL "$base/Git-Strata_${VERSION}_arm64.dmg" -o app.dmg
-          echo "tarball=$(sha256sum cli.tar.gz | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "dmg=$(sha256sum app.dmg | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
-      - name: Render formula and cask
+      - name: Render the cask
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          SHA_TARBALL: ${{ steps.sha.outputs.tarball }}
           SHA_DMG: ${{ steps.sha.outputs.dmg }}
         run: |
-          scripts/release/render-tap.sh "$VERSION" "$SHA_TARBALL" "$SHA_DMG" out
-          cat out/Formula/git-strata.rb out/Casks/git-strata-desktop.rb
+          scripts/release/render-tap.sh "$VERSION" "$SHA_DMG" out
+          # The tap's Formula/git-strata.rb is frozen; this job must never write it.
+          [[ "$(find out -type f)" == "out/Casks/git-strata-desktop.rb" ]]
+          cat out/Casks/git-strata-desktop.rb
 
       - name: Update dickwu/homebrew-tap
         env:
@@ -74,8 +76,9 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           [[ -n "$GH_TOKEN" ]] || { echo "::error::secret HOMEBREW_TAP_TOKEN is not set"; exit 1; }
-          put() { # local file, path in the tap
+          put() { # local file, path in the tap (the cask only: Formula/git-strata.rb is frozen)
             local encoded existing
+            [[ "$2" == Casks/git-strata-desktop.rb ]] || { echo "::error::refusing to write $2 to the tap"; exit 1; }
             encoded="$(base64 -w 0 "$1")"
             # Public contents SHA; do not send the write token on the GET.
             existing="$(curl -fsSL -H "Accept: application/vnd.github+json" \
@@ -93,6 +96,4 @@ jobs:
             fi
             echo "updated $2"
           }
-          # Publish the formula and independent desktop cask to the same tap.
-          put out/Formula/git-strata.rb Formula/git-strata.rb
           put out/Casks/git-strata-desktop.rb Casks/git-strata-desktop.rb

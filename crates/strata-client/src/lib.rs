@@ -12,6 +12,8 @@ use strata_types::{Code, StrataError};
 
 mod deadline;
 pub mod deps;
+mod drain_idle;
+pub use drain_idle::{DrainIdle, drain_idle, not_idle_blockers};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -180,6 +182,30 @@ fn drain_lease_id(reply: Value) -> Result<String, StrataError> {
             StrataError::new(Code::Unknown, "the daemon did not return a drain lease id")
                 .with_detail(json!({"reason": "invalid_drain_reply"}))
         })
+}
+
+/// The daemon feature for the soft drain phase (`drain {prepare}`).
+pub const DRAIN_PREPARE_FEATURE: &str = "daemon.drain_prepare";
+
+/// Whether the status lists `feature`.
+pub fn has_feature(status: &Value, feature: &str) -> bool {
+    require_feature(status, feature).is_ok()
+}
+
+/// Build the parameters for starting or renewing (120 s) or ending the soft phase.
+pub fn drain_prepare_params(on: bool) -> Value {
+    if on {
+        json!({"prepare": true, "ttl_s": 120})
+    } else {
+        json!({"prepare": false})
+    }
+}
+
+/// Start or renew (`on`) or end the soft drain phase: background passes
+/// yield while writes still run. Only for a daemon with
+/// [`DRAIN_PREPARE_FEATURE`]; older daemons refuse the parameters.
+pub fn drain_prepare(socket: &Path, on: bool, budget: Duration) -> Result<Value, StrataError> {
+    call_drain(socket, drain_prepare_params(on), budget, None)
 }
 
 /// Build the parameters for releasing a drain lease by its id.
@@ -364,6 +390,9 @@ pub struct Request<'a> {
     pub method: &'a str,
     pub params: &'a Value,
     pub client: Option<&'a str>,
+    /// The envelope `request_id` (daemon feature `envelope.request_id`):
+    /// the same id on every retry of one write, so it runs once.
+    pub request_id: Option<&'a str>,
 }
 
 impl<'a> Request<'a> {
@@ -372,6 +401,7 @@ impl<'a> Request<'a> {
             method,
             params,
             client: None,
+            request_id: None,
         }
     }
 
@@ -379,6 +409,9 @@ impl<'a> Request<'a> {
         let mut envelope = json!({"id": id, "method": self.method, "params": self.params});
         if let Some(version) = self.client {
             envelope["client"] = json!(version);
+        }
+        if let Some(rid) = self.request_id {
+            envelope["request_id"] = json!(rid);
         }
         envelope.to_string()
     }

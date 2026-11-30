@@ -1323,7 +1323,7 @@ fn updater_spawn_guard_checks_the_builder_and_refuses_later_changes() {
     )));
 }
 
-/// Process constructors are confined to the launchctl and updater runners.
+/// Process constructors are confined to the launchctl, autostart, and updater runners.
 #[test]
 fn nothing_else_spawns_a_process() {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -1339,6 +1339,7 @@ fn nothing_else_spawns_a_process() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let launchctl = src.join("service/launchctl.rs");
     let update_exec = src.join("update/exec.rs");
+    let autostart = src.join("autostart.rs");
     let mut files = Vec::new();
     walk(&src, &mut files);
     for f in files {
@@ -1347,6 +1348,15 @@ fn nothing_else_spawns_a_process() {
         let n = c.matches("Command::new(").count();
         if f == launchctl {
             assert_eq!(n, 1);
+        } else if f == autostart {
+            // Open at login may only run /bin/launchctl for print-disabled
+            // and enable of io.github.dickwu.git-strata.login.
+            assert_eq!(n, 1, "{} spawns a process", f.display());
+            assert!(
+                c.contains("Command::new(launchctl::LAUNCHCTL)"),
+                "autostart.rs must spawn only {LAUNCHCTL}",
+                LAUNCHCTL = crate::service::launchctl::LAUNCHCTL
+            );
         } else if f == update_exec {
             // T00 has only the operation list and environment. Once the
             // runner lands, its sole constructor must apply both to the

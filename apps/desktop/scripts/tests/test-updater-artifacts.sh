@@ -149,9 +149,8 @@ expect_failure 'does not verify against plugins.updater.pubkey' run_updater "$wo
   fail "an invalid updater key produced release artifacts"
 
 mkdir -p "$dist"
-printf 'CLI fixture\n' > "$dist/cli.tar.gz"
 printf 'DMG fixture\n' > "$dist/app.dmg"
-(cd "$dist" && shasum -a 256 -- cli.tar.gz app.dmg > SHA256SUMS.txt)
+(cd "$dist" && shasum -a 256 -- app.dmg > SHA256SUMS.txt)
 run_updater "$work/updater.key"
 [[ -f "$UPDATER_TEST_TAR_LOG" ]] || fail "archive creation did not call tar"
 
@@ -187,9 +186,9 @@ grep -Fq "No opening release-note paragraph for v$version" "$work/missing-notes.
 jq -e '.notes == ""' "$dist/latest.json" >/dev/null || fail "missing release notes must yield an empty notes string"
 mv "$work/notes.md" "$notes_file"
 
-# A repeat replaces the updater rows and preserves the two Homebrew rows.
+# A repeat replaces the updater rows and preserves the DMG row (the release has no CLI tarball).
 run_updater "$work/updater.key"
-[[ "$(wc -l < "$dist/SHA256SUMS.txt" | tr -d ' ')" == 5 ]] || fail "unexpected checksum rows"
+[[ "$(wc -l < "$dist/SHA256SUMS.txt" | tr -d ' ')" == 4 ]] || fail "unexpected checksum rows"
 (cd "$dist" && shasum -a 256 -c SHA256SUMS.txt)
 cp "$dist/SHA256SUMS.txt" "$work/verified-checksums.txt"
 

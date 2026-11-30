@@ -323,27 +323,19 @@ def published_window(floor, published, reachable):
 
     releases = {tag[1:] for tag in set(published) & set(reachable)
                 if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) and version(tag[1:]) >= version(floor)}
-    oldest = "0.3.1" if floor == "0.3.0" else floor
-    assert oldest in releases, f"missing published floor release v{oldest}"
+    # The floor (MIN_CLIENT, 0.3.3) is a published release with a CLI tarball;
+    # releases before it are not supported and are not exercised.
+    assert floor in releases, f"missing published floor release v{floor}"
     previous = max(releases, key=version)
-    return [{"version": v, "source": "tag" if v == "0.3.0" else "tarball"}
-            for v in sorted({floor, oldest, previous}, key=version)]
+    return [{"version": v, "source": "tarball"} for v in sorted({floor, previous}, key=version)]
 
 
 def publish_preview(binary, front, proxy, source, current, version):
     start, plan_start = len(proxy.requests), len(proxy.plans)
     preview = cli(binary, front, ["publish", "--dry-run", "--from", source])
-    if preview["ok"]:
-        assert data(preview)["repos"] == ["tool"] and "plan_error" not in data(preview), preview
-    else:
-        # These three historical CLIs predate the flag. Their non-TTY gate
-        # follows the real plan and stops before any publish request.
-        assert not current and version in {(0, 3, 0), (0, 3, 1), (0, 3, 2)}, preview
-        error(preview, "InvalidInput", "args")
-        assert "--dry-run" in preview["error"]["message"] and not proxy.requests[start:], preview
-        refusal = cli(binary, front, ["publish", "--from", source])
-        error(refusal, "NotTty")
-        assert "plan_error" not in refusal["error"].get("detail", {}), refusal
+    # Every supported CLI (0.3.3 and later) has publish --dry-run.
+    assert preview["ok"], preview
+    assert data(preview)["repos"] == ["tool"] and "plan_error" not in data(preview), preview
     ops = [q["method"] for q in proxy.requests[start:] if q["method"] != "daemon_status"]
     assert ops == ["checkpoint", "publish_plan"], ops
     plans = proxy.plans[plan_start:]
@@ -358,8 +350,9 @@ def commands(binary, front, proxy, current_client, release):
         return cli(binary, front, ["new", ticket, "--repo", "tool"])
 
     release_number = tuple(map(int, release.split(".")))
-    gs2 = current_client or release_number >= (0, 3, 2)
-    upgrade_retry = current_client or release_number > (0, 3, 2)
+    # Every supported CLI (0.3.3 and later) resends a retry-safe refusal.
+    assert current_client or release_number >= (0, 3, 3), release
+    gs2 = upgrade_retry = True
 
     def check_gs2(method, invoke):
         for safe in [False, True]:
@@ -421,10 +414,7 @@ def migrate_and_check(store, home, sid, old, new, schema, release):
         "root": str(store), "user_version": next_schema, "daemon_version": "1.2.3"}))
     args = ["checkpoint", "--session", sid, "-m", "post-migration"]
     if old is not None:
-        if tuple(map(int, release.split("."))) <= (0, 3, 2):
-            error(cli(old, home, args), "Corrupt", "user_version")
-        else:
-            error(cli(old, home, args), "Unsupported", "cli_too_old")
+        error(cli(old, home, args), "Unsupported", "cli_too_old")
     reply = cli(new, home, args)
     error(reply, "Unsupported", "cli_too_old")
     assert reply["error"]["detail"]["required_version"] == "1.2.3", reply

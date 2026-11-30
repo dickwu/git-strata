@@ -104,6 +104,7 @@ const OUTPUT: &str = "OUTPUT
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
   Busy upgrading + retry_safe  retry budget spent; rerun the same command
+  Unknown socket_closed + request_id  resends spent; check status first
   Unsupported cli_too_old / InvalidInput client_too_old  use the updated CLI on PATH
   Busy pins_tightened rerun with the newly applied config
   Busy reload_pending rerun config reload; its current attempt continues
@@ -639,14 +640,22 @@ daemon finishes the rm on its own (it may still be refused); check
 `git-strata status <sid>`.
 
 ",
-    gate_brief!("rm --discard always needs a TTY + Touch ID.")
+    gate_brief!("rm --discard always needs a TTY + Touch ID."),
+    "\nrm --discard --no-trash (human only, TTY) also queues the session's directories\nfor deletion at once instead of keeping them in the trash for 1 h; not recoverable.\n"
 );
 
 pub const GC_AFTER: &str = "Removes old bases and leftovers of removed sessions, and empties
 <root>/store/trash of entries older than 1 h that no session, workspace,
 deps staging, move intent, alternates file or worktree link names (refused
-entries stay). Skipped / refused / stuck items are printed on stderr; data is
-{}. Do not run it after an Unknown outcome.
+entries stay). The daemon only renames eligible entries into
+store/trash-purge (so the command returns at once) and deletes them in the
+background without holding any lock; `daemon status` shows `purge`
+{pending_entries, files_removed, stuck[]}, and a restart carries on. A gc
+that finds another one running answers Busy. Skipped / refused / stuck items
+are printed on stderr; data is {}. Do not run it after an Unknown outcome.
+
+--purge-now (plain gc only) skips the 1 h floor; entries still named by a
+session, workspace, move intent or git link stay.
 
 --store also runs the store-wide gc (opt-in; never automatic): rows of
 sessions removed more than 30 days ago (their checkpoints can no longer be

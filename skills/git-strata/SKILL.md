@@ -2,7 +2,7 @@
 name: git-strata
 description: Use when working in a repo managed by git-strata (macOS), when the cwd is inside a git-strata session workspace (`<root>/sessions/<id>/<repo>`, default root ~/.strata), or when the user asks to start, checkpoint, diff, restore, sync with main, publish, push or remove a git-strata session, or to run a dev server on per-session ports. Gives each agent session its own isolated APFS-cloned workspace over a shared base snapshot. Covers the CLI loop (new, checkpoint, sync --check, publish, which closes a fully landed session), the JSON envelope and error codes, main-sync conflict resolution, and the commands an agent must hand to a human. For any agent that runs shell commands (Claude Code, Codex, Cursor and others).
 license: MIT OR Apache-2.0
-compatibility: macOS 13+ on APFS. Upgrade the CLI and daemon together until hosted C1 passes. Candidate wire floors are 0.3.0 while store and config formats match; R2 features require R2 or later. The 0.1.2 CLI cannot read a v6 or v7 store. Only a human starts the daemon.
+compatibility: macOS 13+ on APFS. Upgrade the CLI and daemon together until hosted C1 passes. Wire floors are 0.3.3 (earlier CLIs and daemons are refused) while store and config formats match; R2 features require R2 or later. The 0.1.2 CLI cannot read a v6 or v7 store. Only a human starts the daemon.
 ---
 
 # git-strata
@@ -53,6 +53,9 @@ When this skill and the binary disagree, the binary wins:
   run `git-strata config reload`, check the name is in `data.repos`, and read
   `pending_relax` before using a new repo. Rejected restart-only changes and old
   daemons need an owner restart; installing/upgrading remains the human's job.
+  The human installs and upgrades through the desktop cask or the app; both put
+  `git-strata` on PATH. Never run `brew install` or `brew uninstall`, and never
+  change the command symlinks yourself.
 - The session records which agent created it. Claude Code, Codex and Cursor
   are detected; any other agent runs `export STRATA_AGENT=<name>` (1-64 of
   `[A-Za-z0-9._-]`, starting with a letter or digit) or passes `--agent NAME`
@@ -271,7 +274,8 @@ Everything else: [errors.md](errors.md).
    Never bypass a human gate. There is no `--yes`, `--force` or env var, and
    faking a TTY (`script`, `expect`, a pty) is bypassing. These are the
    human's; print the exact command and stop:
-   - `git-strata rm --session S --discard`
+   - `git-strata rm --session S --discard [--no-trash]` (`--no-trash` deletes the
+     directories at once, not recoverable)
    - `git-strata deps approve <ID> [--sessions S,S]`
    - `git-strata push <REPO>`, and a `publish` that pushes, when the repo
      needs confirmation (`publish.confirm` true in pins.json or config.toml;

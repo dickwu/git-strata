@@ -57,6 +57,8 @@ fn confirm_commands_refuse_non_tty() {
         ],
         &["config", "relax", "app"],
         &["rm", "--session", "s-aaaaaaaa", "--discard"],
+        // next-gc: skipping the trash is as human-only as the discard itself
+        &["rm", "--session", "s-aaaaaaaa", "--discard", "--no-trash"],
     ];
     for args in cases {
         let r = h.run(args);
@@ -1009,4 +1011,22 @@ fn closed_session_on_a_non_tty_is_no_such_session() {
             log.shown()
         );
     });
+}
+
+/// next-gc: `--no-trash` needs `--discard`; `gc --purge-now` is the plain
+/// global gc only. Refused at parse time, nothing is sent.
+#[test]
+fn no_trash_and_purge_now_flag_shapes() {
+    let h = guarded_home();
+    let d = FakeDaemon::start(&h.socket(), refuse_all);
+    for args in [
+        &["rm", "--session", "s-aaaaaaaa", "--no-trash"][..],
+        &["gc", "--purge-now", "--store"][..],
+        &["gc", "--purge-now", "--store", "--dry-run"][..],
+    ] {
+        let r = h.run(args);
+        assert_ne!(r.code, 0, "{args:?}: {r:?}");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(d.connections(), 0, "a refused command connected: {:?}", d.requests());
 }

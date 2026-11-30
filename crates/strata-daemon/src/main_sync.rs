@@ -172,6 +172,11 @@ fn deps_auto_pass_inner(
             }) {
                 continue;
             }
+            // A drain asked background work to yield: do not start another
+            // install. One already running is left to finish.
+            if core.drain.drain_requested() {
+                break;
+            }
             let admitted = core.locks.with_repo(repo, || {
                 if deps::get_proposal(&core.store, p.id)?.state != ProposalState::Pending {
                     delete_unapplied(core, p.id)?;
@@ -265,7 +270,11 @@ pub(crate) fn run_loop(core: &Core, repo: &RepoName, install: bool, stop: &dyn F
     };
     while !stop() {
         let started = Instant::now();
-        if let Some(_pass) = core.drain.background() {
+        if let Some(_pass) = core.drain.background(if install {
+            "deps_auto_install"
+        } else {
+            "periodic_fetch"
+        }) {
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if install {
                     deps_auto_pass(core, repo)

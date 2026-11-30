@@ -162,10 +162,14 @@ pub enum Group {
     Blobs,
     Tmp,
     Trash,
+    /// `store/trash-purge/<entry>`: trash gc staged, the purger is deleting.
+    Purge,
     StoreOther,
     Base(String),
     Deps(String),
     Session(String),
+    /// A configured repo's project checkout (`du.checkouts`), outside the data root.
+    Checkout(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,6 +259,13 @@ pub fn list_units(root: &Path) -> Listing {
             "trash" => {
                 for s in names(root, "store/trash", &mut unlisted) {
                     push(format!("store/trash/{s}"), Kind::Immutable, Group::Trash);
+                }
+            }
+            // next-gc: entries gc queued for the background purger. Shrinking,
+            // so a cached size is an upper bound until the entry changes.
+            "trash-purge" => {
+                for s in names(root, "store/trash-purge", &mut unlisted) {
+                    push(format!("store/trash-purge/{s}"), Kind::Immutable, Group::Purge);
                 }
             }
             "tmp" => push("store/tmp".into(), Kind::Mutable, Group::Tmp),
@@ -484,6 +495,13 @@ impl ScanState {
     }
 }
 
+const CHECKOUT_PREFIX: &str = "checkout/";
+
+/// The unit key of a repo's project checkout.
+pub fn checkout_key(repo: &str) -> String {
+    format!("{CHECKOUT_PREFIX}{repo}")
+}
+
 /// The session a unit key belongs to: the first path component after
 /// `sessions/.repos/` or `sessions/` (`.repos` itself is no session).
 /// The one decoder for keys → sessions (recording, removal, holds).
@@ -530,6 +548,9 @@ pub struct Du {
     /// Signalled (with `scan`) when a scan ends.
     scan_done: Condvar,
     recorded: Mutex<Option<HashSet<String>>>,
+    /// Repo name -> checkout path, from the current config (`set_checkouts`).
+    /// Units `checkout/<repo>` resolve through it, not through `root`.
+    checkouts: Mutex<BTreeMap<String, PathBuf>>,
     stop: AtomicBool,
 }
 
@@ -588,12 +609,45 @@ impl Du {
             counts: Counts::default(),
             scan_done: Condvar::new(),
             recorded: Mutex::new(None),
+            checkouts: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
         }))
     }
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// The configured checkouts (`repo -> path`). A repo that left the
+    /// config, or whose path changed, loses its cached figures: the next
+    /// `du` shows the new one as not measured yet.
+    pub fn set_checkouts(&self, repos: BTreeMap<String, PathBuf>) {
+        let mut now = lock(&self.checkouts);
+        if *now == repos {
+            return;
+        }
+        let stale: Vec<String> = now
+            .iter()
+            .filter(|(r, p)| repos.get(*r) != Some(*p))
+            .map(|(r, _)| checkout_key(r))
+            .collect();
+        *now = repos;
+        drop(now);
+        if !stale.is_empty() {
+            let mut cache = lock(&self.cache);
+            for k in &stale {
+                cache.units.remove(k);
+            }
+        }
+    }
+
+    /// Where a unit lives: a checkout through the config, any other unit
+    /// under the data root. `None` for a checkout no longer configured.
+    fn path_of(&self, key: &str) -> Option<PathBuf> {
+        match key.strip_prefix(CHECKOUT_PREFIX) {
+            Some(repo) => lock(&self.checkouts).get(repo).cloned(),
+            None => Some(self.root.join(key)),
+        }
     }
 
     /// Lock the scan state; the counters are copied when the guard drops.
@@ -633,11 +687,20 @@ impl Du {
         let t0 = Instant::now();
         let now = now_ms();
         let listing = list_units(&self.root);
-        let units = &listing.units;
+        let checkouts = lock(&self.checkouts).clone();
+        let mut units = listing.units.clone();
+        for repo in checkouts.keys() {
+            units.push(Unit {
+                key: checkout_key(repo),
+                kind: Kind::Mutable,
+                group: Group::Checkout(repo.clone()),
+            });
+        }
+        let units = &units;
         let mut due = Vec::new();
         let mut groups: BTreeMap<Group, Agg> = BTreeMap::new();
         let (mut eligible, mut young) = (Agg::default(), Agg::default());
-        let (mut eligible_n, mut young_n) = (0u64, 0u64);
+        let (mut eligible_n, mut young_n, mut purge_n) = (0u64, 0u64, 0u64);
         let present: HashSet<&str> = units.iter().map(|u| u.key.as_str()).collect();
         // A unit missing from the listing is gone unless it is queued or
         // under a directory that could not be listed (status-bar §11.4).
@@ -659,8 +722,17 @@ impl Du {
             let mut cache = lock(&self.cache);
             cache.units.retain(|k, _| keep(k, &queued));
             for u in units {
-                let path = self.root.join(&u.key);
+                let Some(path) = self.path_of(&u.key) else {
+                    continue;
+                };
                 let Ok((ino, mtime)) = stat(&path) else {
+                    // A checkout that cannot be read stays listed as not measured.
+                    if matches!(u.group, Group::Checkout(_)) {
+                        groups
+                            .entry(u.group.clone())
+                            .or_default()
+                            .add(cache.units.get(&u.key), Status::Pending);
+                    }
                     continue;
                 };
                 let (entry, st) = if u.kind == Kind::Always {
@@ -689,6 +761,9 @@ impl Du {
                     .entry(u.group.clone())
                     .or_default()
                     .add(entry.as_ref(), st);
+                if u.group == Group::Purge {
+                    purge_n += 1;
+                }
                 if u.group == Group::Trash {
                     if trash_age_ms(&self.root, &u.key, now) >= TRASH_FLOOR.as_millis() as u64 {
                         eligible.add(entry.as_ref(), st);
@@ -709,6 +784,7 @@ impl Du {
             Group::Blobs,
             Group::Tmp,
             Group::Trash,
+            Group::Purge,
             Group::StoreOther,
         ] {
             store.merge(&get(&g));
@@ -743,6 +819,20 @@ impl Du {
                 _ => {}
             }
         }
+        let mut projects = serde_json::Map::new();
+        let mut projects_all = Agg::default();
+        for repo in checkouts.keys() {
+            // A configured repo always has an entry, measured or not.
+            let a = groups.get(&Group::Checkout(repo.clone())).cloned().unwrap_or_else(|| {
+                let mut a = Agg::default();
+                a.add(None, Status::Pending);
+                a
+            });
+            let mut j = a.json();
+            j["path"] = json!(checkouts[repo].to_string_lossy());
+            projects.insert(repo.clone(), j);
+            projects_all.merge(&a);
+        }
         total.merge(&bases_all);
         total.merge(&deps_all);
         total.merge(&live);
@@ -758,6 +848,10 @@ impl Du {
         trash["young"] = yo;
         trash["floor_secs"] = json!(TRASH_FLOOR.as_secs());
         trash["gc"] = json!(GC_COMMAND);
+        // next-gc: what gc already queued and the purger has not finished
+        // deleting (`daemon_status.purge` has the live counters).
+        let mut purge = get(&Group::Purge).json();
+        purge["entries"] = json!(purge_n);
 
         json!({
             "root": self.root.to_string_lossy(),
@@ -770,10 +864,14 @@ impl Du {
                 "tmp": get(&Group::Tmp).json(),
                 "other": get(&Group::StoreOther).json(),
                 "trash": trash,
+                "trash_purge": purge,
             },
             "bases": { "all": bases_all.json(), "repos": bases },
             "deps": { "all": deps_all.json(), "repos": deps },
             "sessions": { "all": live.json(), "list": sessions },
+            // `du.checkouts`: project checkouts, outside the data root and
+            // not part of `total`.
+            "projects": { "all": projects_all.json(), "repos": projects },
             "savings": {
                 "live": {
                     "logical": live.fig.logical,
@@ -918,7 +1016,7 @@ impl Du {
     pub fn on_new_timed(self: &Arc<Self>, sid: &str, took: Option<Duration>) {
         let ms = took.map(|d| d.as_millis().min(u64::MAX as u128) as u64);
         lock(&self.scan).new_due.insert(sid.to_owned(), ms);
-        let pass = self.drain.background();
+        let pass = self.drain.background("du_scan");
         let keys = Self::session_keys(sid);
         {
             let mut st = self.scan_state();
@@ -1056,7 +1154,7 @@ impl Du {
     fn enqueue(self: &Arc<Self>, keys: Vec<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
-        let Some(pass) = self.drain.background() else {
+        let Some(pass) = self.drain.background("du_scan") else {
             return;
         };
         {
@@ -1074,6 +1172,21 @@ impl Du {
             }
         }
         self.kick(pass);
+    }
+
+    /// Start the scan again when a drain stopped it and left keys queued.
+    /// The reconcile loop calls this every tick; it does nothing while a
+    /// scan runs, while a drain is requested, or when nothing is queued.
+    pub fn resume_if_queued(self: &Arc<Self>) {
+        {
+            let st = self.scan_state();
+            if st.running || (st.queue.is_empty() && st.full_started.is_none()) {
+                return;
+            }
+        }
+        if let Some(pass) = self.drain.background("du_scan") {
+            self.kick(pass);
+        }
     }
 
     /// Start the pass thread unless one runs.
@@ -1127,12 +1240,23 @@ impl Du {
                 self.save();
                 return;
             }
+            // A drain asked the pass to stop: the rest stays queued (and a
+            // full pass stays open, so `last_full` is not set) until
+            // `resume_if_queued` starts it again.
+            if self.drain.drain_requested() {
+                st.running = false;
+                drop(st);
+                self.save();
+                return;
+            }
         }
     }
 
     fn work(&self) {
         loop {
-            if self.stop.load(Ordering::SeqCst) {
+            // A pending drain stops the pass between units; the keys left in
+            // the queue are picked up again by `resume_if_queued`.
+            if self.stop.load(Ordering::SeqCst) || self.drain.drain_requested() {
                 return;
             }
             // Dequeue and register as active in one `scan` critical
@@ -1152,12 +1276,18 @@ impl Du {
                 st.active.insert(key.clone(), token.clone());
                 (key, token)
             };
-            self.scan_unit_with(&key, &token);
+            let finished = self.scan_unit_inner(&key, &token, true, &|p, stop| usage_with(p, stop));
             let save = {
                 let mut st = self.scan_state();
                 st.active.remove(&key);
-                st.queued.remove(&key);
-                st.done += 1;
+                if finished {
+                    st.queued.remove(&key);
+                    st.done += 1;
+                } else {
+                    // Given up for a drain: nothing was written. The unit
+                    // goes back to the front, still marked queued.
+                    st.queue.push_front(key.clone());
+                }
                 self.scan_done.notify_all();
                 let due = st.last_save.is_none_or(|t| t.elapsed() >= SAVE_EVERY);
                 if due {
@@ -1185,20 +1315,47 @@ impl Du {
     /// [`Du::scan_unit_with`] with the sizing function given (tests reach
     /// the walk's `NoSuchPath` branch without racing a rename).
     fn scan_unit_using(&self, key: &str, cancel: &AtomicBool, size: &SizeFn) {
-        let path = self.root.join(key);
-        let stopped = || self.stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst);
+        self.scan_unit_inner(key, cancel, false, size);
+    }
+
+    /// [`Du::scan_unit_using`]. With `yield_to_drain` the walk also stops
+    /// when a drain is requested; that scan writes and records nothing and
+    /// this returns false, so the caller can queue the unit again.
+    fn scan_unit_inner(
+        &self,
+        key: &str,
+        cancel: &AtomicBool,
+        yield_to_drain: bool,
+        size: &SizeFn,
+    ) -> bool {
+        let Some(path) = self.path_of(key) else {
+            // A checkout whose repo left the config.
+            self.forget_unless_cancelled(key, cancel);
+            return true;
+        };
+        let yielded = AtomicBool::new(false);
+        let stopped = || {
+            if self.stop.load(Ordering::SeqCst) || cancel.load(Ordering::SeqCst) {
+                return true;
+            }
+            if yield_to_drain && self.drain.drain_requested() {
+                yielded.store(true, Ordering::SeqCst);
+                return true;
+            }
+            false
+        };
         let (ino, mtime) = match stat(&path) {
             Ok(s) => s,
             // Only a confirmed disappearance forgets the unit (status-bar
             // §11.4); any other error leaves it failed, figures kept.
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 self.forget_unless_cancelled(key, cancel);
-                return;
+                return true;
             }
             Err(e) => {
                 let e = strata_apfs::classify_io_error(&e, strata_apfs::IoSide::Read, &path);
                 self.fail_unless_stopped(key, e.message, &stopped);
-                return;
+                return !yielded.load(Ordering::SeqCst);
             }
         };
         let started = now_ms();
@@ -1216,24 +1373,25 @@ impl Du {
                 // critical section, serialised with a hold's registration.
                 let mut st = self.scan_state();
                 if cancel.load(Ordering::SeqCst) {
-                    return;
+                    return true;
                 }
                 st.unresolved.remove(key);
                 lock(&self.cache).units.insert(key.to_owned(), e);
             }
             Err(e) if e.code == strata_types::Code::NoSuchPath => {
                 if !self.forget_unless_cancelled(key, cancel) {
-                    return;
+                    return true;
                 }
             }
             Err(e) => {
                 self.fail_unless_stopped(key, e.message, &stopped);
-                return;
+                return !yielded.load(Ordering::SeqCst);
             }
         }
         if let Some(sid) = session_of(key) {
             self.maybe_record(sid);
         }
+        true
     }
 
     /// Record a failed measurement of `key`: one more `failed` entry and its
@@ -1413,6 +1571,28 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn purge_queue_is_listed_and_sized_apart_from_trash() {
+        let (_td, root) = tmp();
+        layout(&root);
+        file(&root.join(format!("store/trash-purge/1000-{}/a", "3".repeat(32))), 7_000);
+        file(&root.join(format!("store/trash-purge/1000-{}/b", "4".repeat(32))), 1_000);
+        let keys: Vec<Unit> = list_units(&root).units;
+        assert_eq!(keys.iter().filter(|u| u.key.starts_with("store/trash-purge/") && u.group == Group::Purge).count(), 2);
+        assert_eq!(keys.iter().filter(|u| u.group == Group::Trash).count(), 2, "the queue is not trash");
+        let du = Du::open(&root);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let r = du.report(false);
+        let q = &r["store"]["trash_purge"];
+        assert_eq!(q["entries"], 2, "{r}");
+        assert_eq!(q["logical"], 8_000, "{q}");
+        assert_eq!(r["store"]["trash"]["entries"], 2, "trash is unchanged: {r}");
+        // the queue counts toward the store total
+        let all = r["store"]["all"]["logical"].as_u64().unwrap();
+        assert!(all >= 8192 + 5000 + 10 + 60_000 + 8_000, "{all}");
     }
 
     #[test]
@@ -2015,6 +2195,90 @@ mod tests {
         assert!(r["scan"]["last_full"]["ended"].is_string());
     }
 
+    fn lease_on(drain: &crate::drain::Drain) -> serde_json::Value {
+        let on: crate::rpc::DrainParams = serde_json::from_value(json!({ "on": true })).unwrap();
+        drain.command(&on, Vec::new, |_| true).unwrap().0["lease_id"].clone()
+    }
+
+    fn lease_off(drain: &crate::drain::Drain, id: &serde_json::Value) {
+        let off: crate::rpc::DrainParams =
+            serde_json::from_value(json!({ "on": false, "lease_id": id })).unwrap();
+        drain.command(&off, Vec::new, |_| true).unwrap();
+    }
+
+    /// A lease stops the pass between units, leaves the keys queued and the
+    /// full pass open; after the lease ends `resume_if_queued` finishes it.
+    #[test]
+    fn a_drain_stops_the_scan_between_units_and_resume_finishes_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let keys = ["sessions/s-aaaaaaaa", "sessions/.repos/s-aaaaaaaa", "bases/app/t1"];
+        {
+            let mut st = du.scan_state();
+            for k in keys {
+                st.queued.insert(k.to_owned());
+                st.queue.push_back(k.to_owned());
+            }
+            st.full_started = Some(now_ms());
+            st.running = true;
+        }
+        let id = lease_on(&drain);
+        du.pass();
+        {
+            let st = du.scan_state();
+            assert!(!st.running);
+            assert_eq!(st.queue.len(), 3, "nothing was scanned");
+            assert_eq!(st.queued.len(), 3);
+            assert!(st.full_started.is_some(), "the full pass stays open");
+        }
+        assert!(lock(&du.cache).last_full.is_none());
+        assert!(lock(&du.cache).units.is_empty());
+        // No lease, no resume until something is queued; a lease blocks it.
+        du.resume_if_queued();
+        assert!(!du.scan_state().running, "a lease keeps the scan down");
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(du.scan_state().queue.is_empty());
+        assert!(lock(&du.cache).last_full.is_some());
+        assert!(keys.iter().all(|k| lock(&du.cache).units.contains_key(*k)));
+    }
+
+    /// A lease also stops the walk of one big unit: nothing is written or
+    /// recorded as failed, and the caller is told to queue the unit again.
+    #[test]
+    fn a_drain_stops_a_walk_in_progress_and_records_nothing() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let slow = |_: &Path, stop: &dyn Fn() -> bool| -> crate::Result<Usage> {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !stop() {
+                assert!(Instant::now() < end, "the walk was never asked to stop");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(strata_types::StrataError::new(
+                strata_types::Code::Busy,
+                "cancelled",
+            ))
+        };
+        let key = "sessions/s-aaaaaaaa";
+        let cancel = AtomicBool::new(false);
+        let finished = std::thread::scope(|s| {
+            let walk = s.spawn(|| du.scan_unit_inner(key, &cancel, true, &slow));
+            std::thread::sleep(Duration::from_millis(60));
+            lease_on(&drain);
+            walk.join().unwrap()
+        });
+        assert!(!finished, "a yielded unit is not finished");
+        assert!(lock(&du.cache).units.is_empty());
+        let st = du.scan_state();
+        assert!(st.failed.is_empty() && st.unresolved.is_empty());
+    }
+
     #[test]
     fn a_reopened_du_reads_its_cache() {
         let (_td, root) = tmp();
@@ -2030,5 +2294,94 @@ mod tests {
         let du = Du::open(&root);
         let r = du.report(false);
         assert_eq!(r["total"]["pending"], 0, "{r}");
+    }
+    /// `du.checkouts`: a configured repo gets a `projects.repos` entry even
+    /// before it is measured, the figures arrive after a pass, and none of it
+    /// enters `total`.
+    #[test]
+    fn checkouts_are_listed_unmeasured_then_measured_and_stay_out_of_total() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/src/main.rs"), 12_000);
+        file(&outside.join("app/.git/HEAD"), 30);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([
+            ("app".to_owned(), outside.join("app")),
+            ("gone".to_owned(), outside.join("gone")),
+        ]));
+        let first = du.report(false);
+        let app = &first["projects"]["repos"]["app"];
+        assert_eq!(app["path"], outside.join("app").to_string_lossy().as_ref());
+        assert_eq!((app["complete"].clone(), app["pending"].clone()), (json!(false), json!(1)));
+        assert!(app["as_of"].is_null(), "{first}");
+        assert_eq!(app["allocated"], 0);
+        assert_eq!(first["projects"]["repos"]["gone"]["pending"], 1, "an unreadable path is listed too");
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let second = du.report(false);
+        let app = &second["projects"]["repos"]["app"];
+        assert_eq!(app["complete"], true, "{second}");
+        assert!(app["logical"].as_u64().unwrap() >= 12_030, "{app}");
+        assert!(!app["as_of"].is_null());
+        assert_eq!(second["projects"]["all"]["units"], 2);
+        // Not in the data root's total, nor in its groups.
+        assert_eq!(second["total"]["logical"], {
+            let plain = Du::open(&root);
+            plain.report(true);
+            assert!(plain.wait_idle(Duration::from_secs(30)));
+            plain.report(false)["total"]["logical"].clone()
+        });
+    }
+
+    /// A repo that leaves the config or moves loses its cached figures; the
+    /// reply keeps one entry per configured repo only.
+    #[test]
+    fn a_removed_or_moved_checkout_forgets_its_figures() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("a/f"), 9_000);
+        file(&outside.join("b/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("a"))]));
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("checkout/app"));
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("b"))]));
+        assert!(!lock(&du.cache).units.contains_key("checkout/app"), "a moved path starts over");
+        let r = du.report(false);
+        assert_eq!(r["projects"]["repos"]["app"]["pending"], 1);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        du.set_checkouts(BTreeMap::new());
+        let r = du.report(false);
+        assert!(r["projects"]["repos"].as_object().unwrap().is_empty(), "{r}");
+        assert!(!lock(&du.cache).units.contains_key("checkout/app"));
+    }
+
+    /// A drain stops a checkout walk like any other unit's and leaves the
+    /// unit queued for the resume.
+    #[test]
+    fn a_drain_stops_a_checkout_walk_and_resume_measures_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/f"), 9_000);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("app"))]));
+        {
+            let mut st = du.scan_state();
+            st.queued.insert("checkout/app".to_owned());
+            st.queue.push_back("checkout/app".to_owned());
+            st.running = true;
+        }
+        let id = lease_on(&drain);
+        du.pass();
+        assert!(!lock(&du.cache).units.contains_key("checkout/app"));
+        assert_eq!(du.scan_state().queue.len(), 1);
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("checkout/app"));
     }
 }

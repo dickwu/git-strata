@@ -1,7 +1,7 @@
 {
   "name": "git-strata-desktop",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.3.4",
   "license": "MIT OR Apache-2.0",
   "scripts": {
     "dev": "next dev --turbopack -p ${PORT:-4001}",
@@ -19,7 +19,7 @@
     "@ant-design/icons": "^6.3.4",
     "@tailwindcss/postcss": "^4.3.5",
     "@tanstack/react-query": "^5.108.4",
-    "@tauri-apps/api": "^2.12.5",
+    "@tauri-apps/api": "^2.13.0",
     "antd": "^6.7.2",
     "next": "^16.4.6",
     "postcss": "^8.5.34",
@@ -29,12 +29,12 @@
     "zustand": "^5.1.0"
   },
   "devDependencies": {
-    "@tauri-apps/cli": "^2.12.6",
+    "@tauri-apps/cli": "^2.13.0",
     "@types/bun": "latest",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "oxlint": "^1.95.0",
+    "oxlint": "^1.96.0",
     "prettier": "^3.10.1",
     "typescript": "~7.0.2"
   }

@@ -1519,7 +1519,7 @@ pub fn deps_list(ctx: &Ctx, repo: Option<String>) -> Result<Envelope> {
 
 // ---- gc -------------------------------------------------------------------------------
 
-pub fn gc(ctx: &Ctx, store: bool, dry_run: bool) -> Result<Envelope> {
+pub fn gc(ctx: &Ctx, store: bool, dry_run: bool, purge_now: bool) -> Result<Envelope> {
     if dry_run {
         let v = ctx.call(
             "gc",
@@ -1530,7 +1530,11 @@ pub fn gc(ctx: &Ctx, store: bool, dry_run: bool) -> Result<Envelope> {
             json!({ "dry_run": true, "preview": v["preview"] }),
         ));
     }
-    let v = ctx.call("gc", json!({ "repo": null, "store": store }), Kind::Write)?;
+    let mut params = json!({ "repo": null, "store": store });
+    if purge_now {
+        params["purge_now"] = json!(true);
+    }
+    let v = ctx.call("gc", params, Kind::Write)?;
     // rm-followups R1: an older daemon has neither key; nothing is printed.
     for o in v["orphans"].as_array().into_iter().flatten() {
         eprintln!(
@@ -1553,7 +1557,14 @@ pub fn gc(ctx: &Ctx, store: bool, dry_run: bool) -> Result<Envelope> {
     }
     let t = &v["trash"];
     if t.is_object() {
-        eprintln!("gc trash: removed {} young {}", t["removed"], t["young"]);
+        if t["staged"].is_u64() {
+            eprintln!(
+                "gc trash: staged {} young {} (the daemon deletes in the background; `daemon status` shows purge)",
+                t["staged"], t["young"]
+            );
+        } else {
+            eprintln!("gc trash: removed {} young {}", t["removed"], t["young"]);
+        }
         for p in t["refused"].as_array().into_iter().flatten() {
             eprintln!("gc trash refused (still referenced): {p}");
         }
@@ -1596,7 +1607,7 @@ pub const STATUS_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_se
 
 /// `daemon_status` keys `daemon status` copies into `data` unchanged when
 /// the daemon sends them.
-pub const DAEMON_STATUS_PASSTHROUGH: [&str; 11] = [
+pub const DAEMON_STATUS_PASSTHROUGH: [&str; 13] = [
     "activity",
     "busy",
     "volume",
@@ -1605,6 +1616,8 @@ pub const DAEMON_STATUS_PASSTHROUGH: [&str; 11] = [
     "pid",
     "started",
     "draining",
+    "drain_prepare",
+    "seal_check",
     "inflight",
     "handover",
     "store_schema",

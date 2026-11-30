@@ -264,3 +264,34 @@ fn daemon_status_scan_follows_the_du_pass() {
     let du = ok(call(&server, "du", json!({ "refresh": false })));
     assert!(du["scan"]["last_full"]["ended"].is_string(), "{du}");
 }
+
+/// `du.checkouts`: the `du` reply carries `projects`, one entry per configured
+/// repo with its checkout path; it is measured by the same pass, and `total`
+/// does not include it.
+#[test]
+fn du_reports_project_checkouts_per_configured_repo() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let features = status(&server)["features"].clone();
+    assert!(features.as_array().unwrap().contains(&json!("du.checkouts")));
+    let first = ok(call(&server, "du", json!({ "refresh": false })));
+    let repos = first["projects"]["repos"].as_object().unwrap();
+    assert!(!repos.is_empty(), "{first}");
+    for (name, repo) in repos {
+        assert_eq!(repo["path"], fx.main(name).to_string_lossy().as_ref());
+        assert!(repo["as_of"].is_null() || repo["complete"] == true, "{repo}");
+    }
+    assert!(d.du.wait_idle(WAIT));
+    let second = ok(call(&server, "du", json!({ "refresh": false })));
+    for (name, repo) in second["projects"]["repos"].as_object().unwrap() {
+        assert_eq!(repo["complete"], true, "{name}: {second}");
+        assert!(repo["logical"].as_u64().unwrap() > 0, "{name}: {second}");
+    }
+    assert_eq!(
+        second["projects"]["all"]["units"].as_u64().unwrap(),
+        repos.len() as u64
+    );
+}

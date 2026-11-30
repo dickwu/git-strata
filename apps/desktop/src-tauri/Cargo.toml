@@ -1,6 +1,6 @@
 [package]
 name = "git-strata-desktop"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -26,7 +26,7 @@ tauri-build = { version = "2.7", features = [] }
 # `gui/<uid>` domain, S0), already in the graph through tauri.
 strata-client = { path = "../../../crates/strata-client" }
 strata-types = { path = "../../../crates/strata-types" }
-tauri = { version = "~2.12", features = ["tray-icon", "image-png"] }
+tauri = { version = "~2.13", features = ["tray-icon", "image-png"] }
 tauri-plugin-opener = "2.7"
 tauri-plugin-os = "2.4"
 tauri-plugin-single-instance = "2.5"
@@ -37,7 +37,7 @@ tokio = { version = "1", features = ["rt", "time", "sync"] }
 libc = "0.2"
 # Dev-only UI automation (gui.md §8.1 UI checks; G4: never in a release
 # build). Off unless `bun run tauri:dev` passes --features dev-connector.
-tauri-plugin-connector = { version = "0.17.10", optional = true }
+tauri-plugin-connector = { version = "0.17.12", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
