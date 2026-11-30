@@ -185,10 +185,9 @@ fn lease_expiry_renewal_and_read_only_calls() {
     );
     assert_eq!(later["inflight"], json!([]));
     let rejected = call(&server, "new", json!({ "ticket": null, "repos": ["tool"] }));
-    refused(rejected.clone(), "Busy", "upgrading");
-    // Not started, so the CLI may send it again (slice 10).
-    assert_eq!(rejected["error"]["detail"]["retry_safe"], true);
-    assert_eq!(rejected["error"]["detail"]["phase"], "lease");
+    // A plain lease (no soft-phase prepare) keeps the 0.3.3 wire.
+    refused(rejected.clone(), "Busy", "draining");
+    assert_eq!(rejected["error"]["detail"].get("retry_safe"), None);
     data(call(
         &server,
         "status",
@@ -277,6 +276,49 @@ fn prepare_soft_phase_admits_writes_and_ends_by_cancel_or_ttl() {
     assert!(parse_request(mixed.as_bytes()).is_err());
 }
 
+/// Wire compatibility with released clients (0.3.3): a write during a plain
+/// lease is still `Busy draining` without `retry_safe`. Only a lease taken or
+/// renewed during the soft phase (an upgrade flow) says `Busy upgrading`, and
+/// it keeps saying so after the prepare ends.
+#[test]
+fn only_an_upgrade_lease_refuses_writes_as_upgrading() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, _| {
+        let new = json!({ "ticket": null, "repos": ["tool"] });
+        let plain = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        let reply = rpc(socket, "new", new.clone());
+        refused(reply.clone(), "Busy", "draining");
+        assert_eq!(reply["error"]["detail"].get("retry_safe"), None, "{reply}");
+        assert_eq!(reply["error"]["detail"].get("phase"), None, "{reply}");
+
+        // Renewing the same lease during a prepare makes it an upgrade lease.
+        data(rpc(socket, "drain", json!({ "prepare": true })));
+        data(rpc(socket, "drain", json!({ "on": true, "lease_id": plain })));
+        data(rpc(socket, "drain", json!({ "prepare": false })));
+        let reply = rpc(socket, "new", new.clone());
+        refused(reply.clone(), "Busy", "upgrading");
+        assert_eq!(reply["error"]["detail"]["retry_safe"], true);
+        assert_eq!(reply["error"]["detail"]["phase"], "lease");
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": plain })));
+
+        // A fresh lease taken during a prepare is an upgrade lease from the start.
+        data(rpc(socket, "drain", json!({ "prepare": true })));
+        let upgrade = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        let reply = rpc(socket, "new", new.clone());
+        refused(reply.clone(), "Busy", "upgrading");
+        assert_eq!(reply["error"]["detail"]["retry_safe"], true);
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": upgrade })));
+        data(rpc(socket, "drain", json!({ "prepare": false })));
+
+        // With no lease left, the next plain lease is plain again.
+        let again = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        refused(rpc(socket, "new", new), "Busy", "draining");
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": again })));
+    });
+}
+
 #[test]
 fn held_lease_refuses_writes_as_upgrading_with_retry_safe() {
     let fx = Dfx::new();
@@ -323,13 +365,15 @@ fn a_write_sent_again_with_its_request_id_runs_once() {
         let reused = rpc_with_id(socket, "drain", json!({ "prepare": false }), "req-new-00000001");
         refused(reused, "InvalidInput", "request_id_reused");
 
-        // During a lease a recorded id still replays; a new one is refused
-        // `retry_safe`, is not recorded, and runs after the lease ends.
+        // During an upgrade lease a recorded id still replays; a new one is
+        // refused `retry_safe`, is not recorded, and runs after the lease ends.
+        data(rpc(socket, "drain", json!({ "prepare": true })));
         let lease = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
         assert_eq!(rpc_with_id(socket, "new", new.clone(), "req-new-00000001"), first);
         let held = rpc_with_id(socket, "new", new.clone(), "req-new-00000003");
         refused(held, "Busy", "upgrading");
         data(rpc(socket, "drain", json!({ "on": false, "lease_id": lease })));
+        data(rpc(socket, "drain", json!({ "prepare": false })));
         let ran = rpc_with_id(socket, "new", new.clone(), "req-new-00000003");
         assert_ne!(data(ran)["session"]["manifest"]["id"], id);
 
@@ -424,7 +468,7 @@ fn competing_write_is_either_queued_in_inflight_or_refused() {
                 serde_rfc3339::parse(row["started_at"].as_str().unwrap()).unwrap();
                 data(reply);
             } else {
-                refused(reply, "Busy", "upgrading");
+                refused(reply, "Busy", "draining");
             }
             assert_eq!(status(server)["inflight"], json!([]));
             data(call(server, "drain", json!({ "on": false })));
@@ -601,7 +645,7 @@ fn admitted_reload_can_finish_during_drain_even_after_pending_reply() {
         refused(
             call(&server, "config_reload", json!({})),
             "Busy",
-            "upgrading",
+            "draining",
         );
     });
 }

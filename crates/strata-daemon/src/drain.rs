@@ -84,6 +84,11 @@ struct Lease {
     deadline: Instant,
     expires_at: SystemTime,
     then: Option<DrainThen>,
+    /// Taken or renewed during a soft-phase prepare (`daemon.drain_prepare`),
+    /// i.e. by an upgrade flow. Only such a lease, or one sealed to restart
+    /// or hold, refuses writes as `Busy upgrading`; a plain lease keeps the
+    /// `Busy draining` refusal released clients (0.3.3) know for it.
+    upgrade: bool,
 }
 
 impl Lease {
@@ -489,12 +494,15 @@ impl Drain {
                     state.sync_yield();
                     return Ok((json!({}), false));
                 }
+                let preparing = state.prepare.is_some();
                 let lease = state.lease.get_or_insert_with(|| Lease {
                     id: random_id(),
                     deadline: Instant::now(),
                     expires_at: SystemTime::now(),
                     then: None,
+                    upgrade: false,
                 });
+                lease.upgrade |= preparing;
                 lease.renew(Duration::from_secs(u64::from(
                     ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
                 )));
@@ -686,10 +694,13 @@ fn draining() -> StrataError {
 /// A write refused while an upgrade lease exists. The request was not
 /// started, so the CLI may send it again (`retry_safe`, the same refusal
 /// handover parking gives). A lease sealed to stop says `draining`: that
-/// daemon is not coming back on its own.
+/// daemon is not coming back on its own. So does an unsealed lease taken
+/// outside a soft-phase prepare: that is the wire 0.3.3 shipped for it, and
+/// nothing says an upgrade follows.
 fn lease_refusal(lease: &Lease) -> StrataError {
     match lease.then {
         Some(DrainThen::Stop) => draining(),
+        None if !lease.upgrade => draining(),
         then => StrataError::new(
             Code::Busy,
             "the daemon is upgrading; the request was not started",
