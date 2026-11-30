@@ -1,7 +1,8 @@
 # Releasing git-strata
 
-Releases are built by `.github/workflows/release.yml` on a `macos-15` (Apple
-silicon) runner and installed with Homebrew from the existing tap
+Releases are built by `.github/workflows/release.yml` on the self-hosted Apple
+silicon runner `dsgnmac2`, falling back to GitHub's `macos-15` (see
+[Build runner](#build-runner)), and installed with Homebrew from the existing tap
 [dickwu/homebrew-tap](https://github.com/dickwu/homebrew-tap):
 
 ```sh
@@ -123,6 +124,80 @@ with the test bundle outside `/Applications`.
   cancels a respawn pending in launchd's throttle. Verify that launchd refuses
   `kickstart` for the disabled loaded job. A disabled-job respawn blocks the
   release until validated replacements exist for all dependent fences.
+
+## Build runner
+
+The macOS `build` job of `release.yml` runs on the self-hosted runner
+`dsgnmac2` (labels `self-hosted`, `macOS`, `ARM64`, `dsgnmac2`). The `publish`
+and `update-tap` jobs stay on `ubuntu-latest`. No other workflow (CI, desktop
+pack, wire contract) uses the self-hosted runner, and pull requests never do.
+
+A small `pick-runner` job on `ubuntu-latest` chooses the runner:
+
+1. A manual run (`workflow_dispatch`) has a `runner` input: `auto`,
+   `self-hosted` or `github-hosted`. `auto` goes to rule 2.
+2. The repository variable `RELEASE_RUNNER` (`self-hosted` or
+   `github-hosted`). Unset means `self-hosted`.
+3. If the secret `RELEASE_RUNNER_STATUS_TOKEN` is set (a fine-grained token for
+   this repository with **Administration: read**, which lists runners), a
+   `self-hosted` pick checks that `dsgnmac2` is online and otherwise builds on
+   `macos-15`. Without the secret, a tag build waits in the queue while
+   `dsgnmac2` is offline.
+
+Forks always build on `macos-15`.
+
+To build on GitHub's machines while `dsgnmac2` is down:
+
+```sh
+gh variable set RELEASE_RUNNER --body github-hosted -R dickwu/git-strata
+gh run cancel <run-id> -R dickwu/git-strata  # the tag build waiting for dsgnmac2
+gh run rerun <run-id> -R dickwu/git-strata
+gh variable delete RELEASE_RUNNER -R dickwu/git-strata   # back to self-hosted
+```
+
+For a one-off manual build: `gh workflow run release.yml -f runner=github-hosted`.
+
+### The runner on dsgnmac2
+
+| What | Where |
+|------|-------|
+| Runner install | `/Volumes/GWD/actions-runner/git-strata` |
+| Work dir (checkouts, `target/`, `_temp`) | `/Volumes/GWD/actions-runner/git-strata/_work` |
+| Caches (`CARGO_HOME`, `RUSTUP_HOME`, tool cache, `TMPDIR`, bun and npm caches) | `/Volumes/GWD/actions-runner/cache` |
+| Job guard hooks | `/Volumes/GWD/actions-runner/hooks` |
+| Service | LaunchAgent `actions.runner.dickwu-git-strata.dsgnmac2` (user `gwddeveloper`) |
+| Logs | `~/Library/Logs/actions.runner.dickwu-git-strata.dsgnmac2/`, `_diag/` |
+
+The runner's `.env` points every cache at `/Volumes/GWD` so builds do not fill
+the system disk. Rust comes from its own rustup under the cache dir, and
+setup-bun installs into the job temp dir, so a release build never changes the
+user's own `~/.cargo`, `~/.rustup` or `~/.bun`. `CARGO_TARGET_DIR` is not set:
+the workflow reads `target/` inside the checkout, which is already on
+`/Volumes/GWD`.
+
+The LaunchAgent starts the runner's bundled `node` directly (not `runsvc.sh`),
+because macOS asks for access to the external volume per program. That `node`
+needs the Removable Volumes permission (System Settings > Privacy & Security >
+Files and Folders). Without it the service hangs at start and the runner stays
+offline.
+
+Signing on a persistent machine: `import-identity.sh` creates a throwaway
+keychain in `$RUNNER_TEMP`, adds it to the user search list and never writes the
+login keychain. The restore step and a final `always()` cleanup step remove it
+from the search list and delete it. A preflight step drops one left by a job that
+was killed, and refuses to build with less than 80 GB free on the work volume.
+
+The runner's job-started hook (`ACTIONS_RUNNER_HOOK_JOB_STARTED`) runs on the
+host before any step. It fails every job that is not `release.yml` in
+`dickwu/git-strata` on a `v*` tag push or a `workflow_dispatch`. A pull request
+from a fork that edits a workflow to use the `self-hosted` label is refused
+there, before its code is checked out. Keep the repository setting
+**Require approval for all external contributors** as a second guard.
+
+Service commands (run in `/Volumes/GWD/actions-runner/git-strata`):
+`./svc.sh status`, `./svc.sh stop`, `./svc.sh start`. `./svc.sh install`
+rewrites the LaunchAgent to `runsvc.sh`; after a reinstall, point
+`ProgramArguments` at `externals/node24/bin/node bin/RunnerService.js` again.
 
 ## Release steps
 

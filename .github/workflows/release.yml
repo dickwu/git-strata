@@ -24,6 +24,20 @@
 # workflow updates dickwu/homebrew-tap (version, URLs, sha256) with
 # HOMEBREW_TAP_TOKEN (contents:write on that repo). homebrew.yml remains for
 # workflow_dispatch reruns and for a release published by hand.
+#
+# Build runner: the macOS build job runs on the self-hosted runner dsgnmac2
+# (labels self-hosted, macOS, ARM64, dsgnmac2) and falls back to the
+# GitHub-hosted macos-15. The pick-runner job decides, in this order:
+#   1. workflow_dispatch input `runner` (self-hosted / github-hosted; auto = next rule)
+#   2. repository variable RELEASE_RUNNER (self-hosted / github-hosted; unset = self-hosted)
+#   3. if secret RELEASE_RUNNER_STATUS_TOKEN is set (fine-grained PAT, this repo,
+#      Administration: read), a self-hosted pick that finds dsgnmac2 offline
+#      falls back to macos-15. Without that secret an offline dsgnmac2 leaves the
+#      job queued; flip RELEASE_RUNNER to github-hosted and re-run.
+# Forks always use macos-15. Only this workflow may use the self-hosted runner:
+# PR and push CI stays on GitHub-hosted runners, and the runner's job-started
+# hook on dsgnmac2 refuses every job that is not this workflow on a v* tag push
+# or workflow_dispatch. See docs/release.md.
 name: Release
 
 on:
@@ -31,6 +45,15 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'macOS build runner (auto = repository variable RELEASE_RUNNER, default self-hosted)'
+        type: choice
+        options:
+          - auto
+          - self-hosted
+          - github-hosted
+        default: auto
 
 permissions:
   contents: read
@@ -44,13 +67,82 @@ env:
   TARGET: aarch64-apple-darwin
 
 jobs:
+  pick-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runs_on: ${{ steps.pick.outputs.runs_on }}
+    steps:
+      - name: Pick the macOS build runner
+        id: pick
+        env:
+          INPUT_RUNNER: ${{ inputs.runner || 'auto' }}
+          VAR_RUNNER: ${{ vars.RELEASE_RUNNER }}
+          STATUS_TOKEN: ${{ secrets.RELEASE_RUNNER_STATUS_TOKEN }}
+        run: |
+          hosted='"macos-15"'
+          self='["self-hosted","macOS","ARM64","dsgnmac2"]'
+          choice="$INPUT_RUNNER"
+          [[ "$choice" == auto ]] && choice="${VAR_RUNNER:-self-hosted}"
+          case "$choice" in
+            self-hosted|github-hosted) ;;
+            *) echo "::warning::unknown runner choice '$choice'; using github-hosted"; choice=github-hosted ;;
+          esac
+          if [[ "$GITHUB_REPOSITORY" != dickwu/git-strata ]]; then
+            choice=github-hosted
+          fi
+          if [[ "$choice" == self-hosted && -n "$STATUS_TOKEN" ]]; then
+            if status="$(GH_TOKEN="$STATUS_TOKEN" gh api "repos/$GITHUB_REPOSITORY/actions/runners" \
+                --jq '[.runners[] | select(any(.labels[]; .name == "dsgnmac2")) | .status] | first // "missing"' 2>/dev/null)"; then
+              echo "dsgnmac2 is $status"
+              if [[ "$status" != online ]]; then
+                echo "::notice::self-hosted runner dsgnmac2 is $status; building on macos-15"
+                choice=github-hosted
+              fi
+            else
+              echo "::warning::could not read runner status; building on macos-15"
+              choice=github-hosted
+            fi
+          elif [[ "$choice" == self-hosted ]]; then
+            echo "::notice::no RELEASE_RUNNER_STATUS_TOKEN; the build waits for dsgnmac2. If it is offline, set RELEASE_RUNNER=github-hosted and re-run."
+          fi
+          if [[ "$choice" == self-hosted ]]; then runs_on="$self"; else runs_on="$hosted"; fi
+          echo "Build runner: $choice ($runs_on)"
+          echo "runs_on=$runs_on" >> "$GITHUB_OUTPUT"
+          echo "Build runner: **$choice**" >> "$GITHUB_STEP_SUMMARY"
+
   build:
-    runs-on: macos-15
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runs_on) }}
     timeout-minutes: 90
     outputs:
       version: ${{ steps.version.outputs.version }}
       sign_kind: ${{ steps.kind.outputs.kind }}
     steps:
+      # A persistent machine: refuse to start on a nearly full disk, and drop
+      # any throwaway signing keychain a killed earlier job left behind.
+      - name: Self-hosted preflight (disk space, stale signing keychains)
+        if: runner.environment == 'self-hosted'
+        run: |
+          free_gb="$(df -g "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
+          echo "free on the work volume: ${free_gb} GB"
+          (( free_gb >= 80 )) || { echo "::error::less than 80 GB free on the runner work volume"; exit 1; }
+          # Keep every search-list entry except keychains under this job's temp dir.
+          keep=(); stale=0
+          while IFS= read -r line; do
+            kc="$(sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//' <<<"$line")"
+            [[ -z "$kc" ]] && continue
+            if [[ "$kc" == "$RUNNER_TEMP/"* ]]; then stale=$((stale + 1)); else keep+=("$kc"); fi
+          done < <(/usr/bin/security list-keychains -d user)
+          if (( stale > 0 && ${#keep[@]} > 0 )); then
+            /usr/bin/security list-keychains -d user -s "${keep[@]}"
+            echo "removed $stale throwaway keychain(s) from the user search list"
+          fi
+          for kc in "$RUNNER_TEMP"/*.keychain-db; do
+            [[ -e "$kc" ]] && { /usr/bin/security delete-keychain "$kc" 2>/dev/null || rm -f "$kc"; }
+          done
+          /usr/bin/security list-keychains -d user
+
       - uses: actions/checkout@v5
 
       - name: Install Rust stable
@@ -114,6 +206,10 @@ jobs:
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+        # setup-bun installs into $HOME/.bun/bin. Point it at the job temp dir so
+        # a self-hosted run never replaces the machine user's own bun.
+        env:
+          HOME: ${{ runner.temp }}/bun-home
         with:
           bun-version: 1.4.4
 
@@ -254,6 +350,32 @@ jobs:
           name: release-${{ steps.version.outputs.version }}-arm64
           path: dist/
           if-no-files-found: error
+
+      # Runs even when signing or an earlier step failed or the job was
+      # cancelled: no throwaway keychain from this job may stay on the user
+      # search list of the persistent machine. Never touches the login keychain.
+      - name: Self-hosted cleanup (signing keychain)
+        if: always() && runner.environment == 'self-hosted'
+        run: |
+          # Keep every search-list entry except keychains under this job's temp dir.
+          keep=(); stale=0
+          while IFS= read -r line; do
+            kc="$(sed -E 's/^[[:space:]]*"//; s/"[[:space:]]*$//' <<<"$line")"
+            [[ -z "$kc" ]] && continue
+            if [[ "$kc" == "$RUNNER_TEMP/"* ]]; then stale=$((stale + 1)); else keep+=("$kc"); fi
+          done < <(/usr/bin/security list-keychains -d user)
+          if (( stale > 0 && ${#keep[@]} > 0 )); then
+            /usr/bin/security list-keychains -d user -s "${keep[@]}"
+            echo "removed $stale throwaway keychain(s) from the user search list"
+          fi
+          for kc in "$RUNNER_TEMP"/*.keychain-db; do
+            [[ -e "$kc" ]] && { /usr/bin/security delete-keychain "$kc" 2>/dev/null || rm -f "$kc"; }
+          done
+          /usr/bin/security list-keychains -d user
+          if /usr/bin/security list-keychains -d user | grep -Fq "$RUNNER_TEMP"; then
+            echo "::error::a throwaway keychain is still on the user search list"
+            exit 1
+          fi
 
   publish:
     needs: build
