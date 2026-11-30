@@ -120,6 +120,7 @@ impl RequestIds {
     pub(crate) fn open(config_dir: &Path) -> Self {
         let path = config_dir.join(FILE_NAME);
         let mut table = Table::default();
+        let existed = path.exists();
         if let Ok(file) = File::open(&path) {
             for line in BufReader::new(file).lines() {
                 let Ok(line) = line else { break };
@@ -151,7 +152,10 @@ impl RequestIds {
             path: Some(path),
             table: Mutex::new(table),
         };
-        ids.compact(&mut ids.lock());
+        // No file until the first recorded write.
+        if existed {
+            ids.compact(&mut ids.lock());
+        }
         ids
     }
 
@@ -377,5 +381,17 @@ mod tests {
         assert!(matches!(again.begin("req-00000004", "mark"), Begin::Replay(r) if r == ok(4)));
         assert!(matches!(again.begin("req-expired1", "mark"), Begin::Run(_)));
         assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1, "compacted");
+    }
+
+    #[test]
+    fn opening_creates_no_file_until_a_write_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = RequestIds::open(dir.path());
+        assert!(!dir.path().join(FILE_NAME).exists());
+        let Begin::Run(run) = ids.begin("req-00000005", "mark") else {
+            panic!()
+        };
+        run.finish(&ok(5));
+        assert!(dir.path().join(FILE_NAME).exists());
     }
 }
