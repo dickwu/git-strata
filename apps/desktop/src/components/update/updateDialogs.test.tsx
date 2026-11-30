@@ -13,7 +13,8 @@ import {
   UpdateSettingsContent,
   type InstallEligibility,
 } from './UpdateDialogs';
-import { VersionsBlock } from './VersionsBlock';
+import type { VersionUpdate } from '@/lib/versionView';
+import { VersionContent } from './VersionModal';
 
 const target: UpdateTarget = { version: '0.3.1', store_schema: 8 };
 const since = '2026-11-17T20:00:00Z';
@@ -338,7 +339,7 @@ describe('update confirmation and settings', () => {
           target={target}
           eligibility={eligibility}
           missingDrain={missingDrain}
-          onOpenVersions={noop}
+          onOpenSetup={noop}
         />
       );
     const formula = render({ version: target.version, kind: 'move' });
@@ -406,7 +407,7 @@ describe('update confirmation and settings', () => {
 
   test('Versions shows the app, daemon, PID and uptime from its real fields', () => {
     const html = renderToStaticMarkup(
-      <VersionsBlock
+      <VersionContent
         appVersion="0.3.1"
         now={Date.parse(since) + 120_000}
         status={{
@@ -441,13 +442,12 @@ describe('update confirmation and settings', () => {
   test('Versions renders native program and CLI origin labels when supplied', () => {
     const program = '/Applications/GIT STRATA.app/Contents/MacOS/git-stratad';
     const html = renderToStaticMarkup(
-      <VersionsBlock
+      <VersionContent
         program={program}
         cli={[
           { path: '/opt/homebrew/bin/git-strata', label: 'this app' },
           { path: '/usr/local/bin/git-strata', label: 'Homebrew formula 0.3.0' },
         ]}
-        actions={<button>Install CLI on PATH</button>}
         now={0}
         restarting={false}
         onSettings={noop}
@@ -456,6 +456,65 @@ describe('update confirmation and settings', () => {
     expect(html).toContain(program);
     expect(html).toContain('/opt/homebrew/bin/git-strata</code> · this app');
     expect(html).toContain('/usr/local/bin/git-strata</code> · Homebrew formula 0.3.0');
-    expect(html).toContain('Install CLI on PATH');
+  });
+
+  test('the version modal states the update status once, with Update only for an offer', () => {
+    const base = { now: 0, restarting: false, onSettings: noop, onUpdate: noop, onCheck: noop };
+    const html = (update: VersionUpdate, extra: object = {}) =>
+      renderToStaticMarkup(<VersionContent {...base} update={update} {...extra} />);
+    const offer = { version: '0.3.2', store_schema: 8, notes: 'Fixes things' };
+    const available = html(
+      { kind: 'available', target: offer },
+      { status: { store_schema: 7 } }
+    );
+    expect(available).toContain('Update 0.3.2 is available.');
+    expect(available).toContain('Fixes things');
+    expect(available).toContain('data-testid="version-update"');
+    expect(available).toContain('from schema 7 to 8');
+    expect(available).not.toContain('Up to date');
+    const sameSchema = html(
+      { kind: 'available', target: offer },
+      { status: { store_schema: 8 } }
+    );
+    expect(sameSchema).not.toContain('upgrades the data store');
+    for (const [update, text] of [
+      [{ kind: 'up_to_date' }, 'Up to date'],
+      [{ kind: 'checking' }, 'Checking for updates…'],
+      [{ kind: 'in_progress' }, 'An update is in progress'],
+      [{ kind: 'skipped', version: '0.3.2' }, 'you skipped it'],
+      [{ kind: 'failed' }, 'Check again'],
+      [{ kind: 'unchecked' }, 'Check now'],
+    ] as const) {
+      const out = html(update);
+      expect(out).toContain(text);
+      expect(out).not.toContain('data-testid="version-update"');
+    }
+    // Facts only (no update prop): no Update row at all.
+    expect(renderToStaticMarkup(<VersionContent {...base} />)).not.toContain('>Update<');
+  });
+
+  test('Store schema shows what the daemon reports', () => {
+    const html = renderToStaticMarkup(
+      <VersionContent now={0} restarting={false} onSettings={noop} status={{ store_schema: 7 } as DaemonStatus} />
+    );
+    expect(html).toContain('Store schema');
+    expect(html).toContain('>7<');
+  });
+
+  test('the version modal has no setup actions, a bottom Update settings link, and Restart only on request', () => {
+    const base = { now: 0, restarting: false, onSettings: noop };
+    const plain = renderToStaticMarkup(<VersionContent {...base} />);
+    expect(plain).not.toContain('Restart daemon');
+    expect(plain).not.toContain('Install CLI');
+    expect(plain).not.toContain('Move');
+    expect(plain.indexOf('Update settings')).toBeGreaterThan(plain.indexOf('CLI on PATH'));
+    expect(plain).toContain('data-testid="version-settings"');
+    const drift = renderToStaticMarkup(<VersionContent {...base} onRestart={noop} />);
+    expect(drift).toContain('Restart daemon');
+    const restarting = renderToStaticMarkup(
+      <VersionContent {...base} restarting onRestart={noop} />
+    );
+    expect(restarting).not.toContain('Restart daemon');
+    expect(restarting).toContain('Restarting…');
   });
 });

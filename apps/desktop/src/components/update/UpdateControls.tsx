@@ -30,7 +30,7 @@ export function UpdateControls({
   offer,
   onSkip,
   eligibility,
-  onOpenVersions,
+  onOpenSetup,
   recovery,
   updateSkill,
   cancelConsent,
@@ -43,7 +43,7 @@ export function UpdateControls({
   offer?: UpdateTarget;
   onSkip: (version: string) => void;
   eligibility?: InstallEligibility;
-  onOpenVersions: () => void;
+  onOpenSetup: () => void;
   recovery?: RecoveryActions;
   updateSkill?: () => Promise<string>;
   cancelConsent?: CancelAfterStopConsent;
@@ -174,7 +174,7 @@ export function UpdateControls({
         target={offer}
         eligibility={eligibility}
         missingDrain={daemon && !daemon.features?.includes('daemon.drain')}
-        onOpenVersions={onOpenVersions}
+        onOpenSetup={onOpenSetup}
         onLater={() => onDialog(null)}
         onSkip={() => {
           onSkip(offer.version);

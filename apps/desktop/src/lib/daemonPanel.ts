@@ -228,7 +228,7 @@ const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFi
  * The `du` fields the storage block reads beyond types.ts (du.rs `Agg::json` and `report`).
  * Local and optional on purpose: a daemon that lacks one shows less instead of breaking.
  */
-interface FigJson {
+export interface FigJson {
   private?: number;
   allocated?: number;
   logical?: number;
@@ -286,7 +286,7 @@ export interface StorageView {
   trash: { entries: number; eligible: number; young: number; floorSecs: number; gc: string } | null;
 }
 
-function figure(f: FigJson | undefined): Figure | null {
+export function figure(f: FigJson | undefined): Figure | null {
   const bytes = num(f?.private);
   if (!f || bytes === null) return null;
   const asOf = typeof f.as_of === 'string' ? f.as_of : null;
@@ -296,7 +296,7 @@ function figure(f: FigJson | undefined): Figure | null {
 }
 
 /** Units' figures summed, flags combined as du.rs `Agg::merge` does. */
-function merge(parts: FigJson[]): FigJson | undefined {
+export function merge(parts: FigJson[]): FigJson | undefined {
   if (parts.length === 0) return undefined;
   const total = (k: 'private' | 'pending' | 'stale') =>
     parts.reduce((a, p) => a + (num(p[k]) ?? 0), 0);

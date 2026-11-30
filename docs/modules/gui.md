@@ -1125,6 +1125,23 @@ the live lower/upper bounds (and that session's own), rather than treating alloc
 bytes as private measurements. An inexact total, base, dependency or store figure is not part
 of that sum and hides no savings.
 
+The volume free-space item opens its own Storage panel, not the daemon modal: the volume
+facts first, then Projects, then `git-strata data` (the private bounds above, with the trash
+note) and the scan line. The savings chip and size-scan chip still open the daemon modal,
+where the `Compared with git worktree` text lives; there is no refresh button, so opening the
+panel reads the cached `du` reply the bar already polls. Projects lists one row per
+configured repo, biggest first, each with its checkout path under the name; rows with no
+final figure (never measured, still measuring, `exact:false`) sit at the bottom by name and
+say `Measuring…` or `unavailable` instead of a zero. The rows come from `du.projects.repos`
+when `daemon_status.features` contains `du.checkouts` (the app tests the feature string, not
+the field, so a partial reply is "nothing reported yet", not "old daemon"); `projects` is
+never added into `total` or the `git-strata alone holds` headline. A daemon without the
+feature gets the same list built from each repo's bases + dependencies in the existing reply,
+with a note that project-folder sizes are not reported. With the feature, bases +
+dependencies by project move into a disclosure. The panel carries a note that project and
+git-strata sizes can share blocks, so they are not added together. The GUI never measures a
+checkout itself (G5).
+
 A scan chip appears only while running and either `full` or older than 60 s. With 0.2.2 it
 reads `Measuring storage · 412 done, 140 queued`, using `du.scan` counts. No percentage, ETA
 or invented active count is shown. `failed[]` is historical attempt data (duplicates and
@@ -1255,9 +1272,17 @@ shows unresolved unit/error/time rows. `Recent measuring errors` remains an old-
 history view and is hidden on P-b, whose failed history may contain resolved attempts.
 
 The footer shows `App X · daemon Y` and keeps the App version visible at the
-narrowest width. An available update appears beside the version pair. The
-Versions panel shows the verified launchd program, process facts and CLI link
-labels. Version drift offers a safe daemon restart. The expected restart
+narrowest width. An available update appears beside the version pair. Clicking the
+version pair, the `Restart daemon` chip or `Update to X` opens the Versions modal and
+nothing else (it is not a section of the daemon modal). It shows App, Daemon (with api),
+PID, uptime, the verified launchd program, the CLI link labels and the store schema, and
+one update status: checking, up to date, update available (release notes link, the store
+schema upgrade it would run, and an `Update to X` button that starts the existing confirm
+dialog), skipped, check failed with `Check again`, or an update already in progress.
+`Restart daemon` appears only when App and daemon versions differ. `Update settings` is a
+link at the bottom. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
+present only when one applies; the confirm dialog's `Open Daemon panel` opens it there.
+Version drift offers a safe daemon restart. The expected restart
 window suppresses disconnect notices while independent errors stay visible.
 Muted `Daemon restarted 2 min ago` appears only for a restart the App saw: a reply whose pid
 or `started` differs from an earlier reply's, while that start is less than ten minutes old.

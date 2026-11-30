@@ -20,6 +20,7 @@ import {
   type SpaceLevel,
 } from '@/lib/statusBar';
 import { asGuiError, reason } from '@/lib/tauri';
+import { versionUpdateView } from '@/lib/versionView';
 import type { DaemonStatus, DepsList, StatusReply, UpdateTarget } from '@/lib/types';
 import {
   isActive,
@@ -36,7 +37,8 @@ import type {
   InstallEligibility,
   RecoveryActions,
 } from './update/UpdateDialogs';
-import { VersionsBlock, type VersionDetails } from './update/VersionsBlock';
+import { StoragePanel } from './storage/StoragePanel';
+import { VersionModal, type VersionDetails } from './update/VersionModal';
 import css from './StatusBar.module.css';
 
 /** A section of the daemon status modal that a click can open at. */
@@ -47,6 +49,10 @@ const s = copy.statusBar;
 export interface StatusBarHandlers {
   /** Open the daemon status modal, at `section` when one is given. */
   onOpen: (section?: ModalSection) => void;
+  /** Open the version modal (and nothing else). */
+  onVersions: () => void;
+  /** Open the storage panel (the disk-free item). */
+  onStorage: () => void;
   /** Show what waits for a person: the Waiting list on the Sessions screen. */
   onWaiting: () => void;
   onSession: (id: string) => void;
@@ -152,7 +158,7 @@ function chipButton(chip: Chip, h: StatusBarHandlers) {
         data-chip={chip.id}
         aria-haspopup={dialog ? 'dialog' : undefined}
         aria-label={s.label(chip.text, versions ? 'Show versions' : action(chip.target))}
-        onClick={() => (versions ? h.onOpen('versions') : followTarget(chip.target, h))}
+        onClick={() => (versions ? h.onVersions() : followTarget(chip.target, h))}
       >
         <span className={css.mark} aria-hidden />
         <span className={css.text}>{chip.text}</span>
@@ -304,7 +310,7 @@ export function StatusBarView({
               data-testid="status-version"
               aria-haspopup="dialog"
               aria-label={s.label(pair, 'Show versions')}
-              onClick={() => h.onOpen('versions')}
+              onClick={h.onVersions}
             >
               <span className={css.versionFull}>{pair}</span>
               {!restarting && (
@@ -353,7 +359,7 @@ export function StatusBarView({
             data-sev={right.free.sev}
             aria-haspopup="dialog"
             aria-label={s.label(right.free.text, s.show.storage)}
-            onClick={() => h.onOpen('storage')}
+            onClick={h.onStorage}
             data-testid="status-free"
           >
             <span className={css.freeText}>{right.free.text}</span>
@@ -418,6 +424,7 @@ export function StatusBar({
   onSession,
   installEligibility,
   versionDetails,
+  setupActions,
   recovery,
   updateSkill,
   cancelConsent,
@@ -429,6 +436,8 @@ export function StatusBar({
   onSession: (id: string) => void;
   installEligibility?: InstallEligibility;
   versionDetails?: VersionDetails;
+  /** Move / Set up / Install CLI buttons that apply now; undefined when none does. */
+  setupActions?: ReactNode;
   recovery?: RecoveryActions;
   updateSkill?: () => Promise<string>;
   cancelConsent?: CancelAfterStopConsent;
@@ -452,11 +461,15 @@ export function StatusBar({
   if (observedStart !== daemonStart) setDaemonStart(observedStart);
   // null while closed; otherwise the section the click asked for (none: the top).
   const [modal, setModal] = useState<{ section?: ModalSection } | null>(null);
+  const [versionOpen, setVersionOpen] = useState(false);
+  const [storageOpen, setStorageOpen] = useState(false);
   const [updateDialog, setUpdateDialog] = useState<UpdateDialog | null>(null);
   const [skipped, setSkipped] = useState(skippedUpdate);
   const appVersion = useAppVersion();
   const snapshot = useUpdates((state) => state.snapshot);
-  const checking = useUpdates((state) => state.lastCheck?.phase === 'checking');
+  const lastCheck = useUpdates((state) => state.lastCheck);
+  const check = useUpdates((state) => state.check);
+  const checking = lastCheck?.phase === 'checking';
   const hasOperation = useUpdates((state) => state.operation !== null);
   const busy = hasOperation || checking || isActive(snapshot);
   const restarting = useUpdates(restartingDaemon);
@@ -506,8 +519,10 @@ export function StatusBar({
         versions={versions}
         offer={offer}
         updateDisabled={busy}
-        onUpdate={busy ? undefined : () => setUpdateDialog('confirm')}
+        onUpdate={busy ? undefined : () => setVersionOpen(true)}
         onOpen={(section) => setModal({ section })}
+        onVersions={() => setVersionOpen(true)}
+        onStorage={() => setStorageOpen(true)}
         onWaiting={onWaiting}
         onSession={onSession}
       >
@@ -522,27 +537,42 @@ export function StatusBar({
           sessions={sessions.data}
           now={at}
           restarting={restarting}
-          versions={
-            <VersionsBlock
-              {...versionDetails}
-              appVersion={appVersion}
-              status={current}
-              now={at}
-              restarting={restarting}
-              onRestart={
-                !busy && live && appVersion && current?.version && current.version !== appVersion
-                  ? () => {
-                      setModal(null);
-                      setUpdateDialog('restart');
-                    }
-                  : undefined
-              }
-              onSettings={() => {
-                setModal(null);
-                setUpdateDialog('settings');
-              }}
-            />
+          setup={restarting ? undefined : setupActions}
+        />
+        <StoragePanel
+          open={storageOpen}
+          onClose={() => setStorageOpen(false)}
+          status={status}
+          du={du}
+          now={at}
+          restarting={restarting}
+        />
+        <VersionModal
+          {...versionDetails}
+          open={versionOpen}
+          onClose={() => setVersionOpen(false)}
+          appVersion={appVersion}
+          status={current}
+          now={at}
+          restarting={restarting}
+          onRestart={
+            !busy && live && appVersion && current?.version && current.version !== appVersion
+              ? () => {
+                  setVersionOpen(false);
+                  setUpdateDialog('restart');
+                }
+              : undefined
           }
+          onSettings={() => {
+            setVersionOpen(false);
+            setUpdateDialog('settings');
+          }}
+          update={versionUpdateView({ snapshot, lastCheck, hasOperation, offer })}
+          onUpdate={() => {
+            setVersionOpen(false);
+            setUpdateDialog('confirm');
+          }}
+          onCheck={() => void check()}
         />
       </StatusBarView>
       <UpdateControls
@@ -553,9 +583,9 @@ export function StatusBar({
         activeSessions={sessions.isSuccess ? activeSessionCount(sessions.data) : undefined}
         offer={offer}
         eligibility={installEligibility}
-        onOpenVersions={() => {
+        onOpenSetup={() => {
           setUpdateDialog(null);
-          setModal({ section: 'versions' });
+          setModal({ section: 'setup' });
         }}
         recovery={recovery}
         updateSkill={updateSkill}

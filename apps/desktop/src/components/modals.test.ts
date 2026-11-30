@@ -339,6 +339,15 @@ describe('daemon modal content', () => {
     expect(html).not.toContain('data-background="false"');
   });
 
+  test('the Setup section exists only when setup actions are passed', () => {
+    const none = content({});
+    expect(none).not.toContain('data-section="setup"');
+    const some = content({ setup: createElement('button', null, 'Install command-line tool') });
+    expect(some).toContain('data-section="setup"');
+    expect(some).toContain('>Setup<');
+    expect(some).toContain('Install command-line tool');
+  });
+
   test('every chip target has its section; Now lists all chips, overflow too, as plain text', () => {
     const chips: Chip[] = [
       {

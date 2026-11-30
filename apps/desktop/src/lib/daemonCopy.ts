@@ -23,6 +23,28 @@ export const daemonCopy = {
   now: {
     heading: 'Now',
   },
+  /** The window the status bar's disk-free item opens. */
+  storagePanel: {
+    title: 'Storage',
+    projects: 'Projects',
+    /** A daemon without feature `du.checkouts`. */
+    fallbackNote:
+      'This daemon does not report project-folder sizes. Each row is what git-strata holds for that project (bases and dependencies), not the size of its folder.',
+    /** A project the daemon has not measured yet. */
+    measuringNow: 'Measuring…',
+    noProjects: 'No project folder sizes reported yet.',
+    projectsNote: 'Each row is what the project folder holds on its own, at least.',
+    byProject: 'Bases and dependencies by project',
+    data: 'git-strata data',
+    overlap:
+      'Project sizes and git-strata sizes can share disk blocks, so adding them overstates what is used.',
+    waiting: 'Storage sizes are not available yet.',
+    unreachable: 'The daemon is not reachable, so there are no storage sizes to show.',
+  },
+  /** Move / Set up / Install CLI, shown only when one applies to this installation. */
+  setup: {
+    heading: 'Setup',
+  },
   warnings: {
     heading: 'Warnings',
     none: 'No warnings.',

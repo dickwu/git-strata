@@ -21,7 +21,7 @@ import { DAEMON_LOG, operationErrorCopy, SKILL_COMMAND, updateCopy } from '@/lib
 import { CopyCommand } from '../CopyCommand';
 import css from './UpdateDialog.module.css';
 
-function ReleaseLink({ url, children }: { url: string; children: ReactNode }) {
+export function ReleaseLink({ url, children }: { url: string; children: ReactNode }) {
   const { message } = App.useApp();
   return (
     <Button
@@ -45,7 +45,7 @@ interface ConfirmProps {
   target: UpdateTarget;
   eligibility?: InstallEligibility;
   missingDrain?: boolean;
-  onOpenVersions?: () => void;
+  onOpenSetup?: () => void;
   onLater: () => void;
   onSkip: () => void;
   onUpdate: (schemaAcknowledgement?: number) => void;
@@ -196,7 +196,7 @@ export function ConfirmUpdateContent({
   target,
   eligibility,
   missingDrain,
-  onOpenVersions,
+  onOpenSetup,
   onLater,
   onSkip,
   onUpdate,
@@ -240,8 +240,8 @@ export function ConfirmUpdateContent({
         <p>{message}</p>
         <div className={css.actions}>
           <Button onClick={onLater}>Close</Button>
-          {!manual && (needsMove || needsSetup) && onOpenVersions && (
-            <Button type="primary" onClick={onOpenVersions}>
+          {!manual && (needsMove || needsSetup) && onOpenSetup && (
+            <Button type="primary" onClick={onOpenSetup}>
               Open Daemon panel
             </Button>
           )}
