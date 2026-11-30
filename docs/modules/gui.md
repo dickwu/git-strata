@@ -498,7 +498,7 @@ README 第一节改成「下载 app → 首次打开 → 引导」，cli 用法�
 - **单实例**：`tauri-plugin-single-instance`；第二次启动只把已有实例的窗口带到前台。
 - 关窗（⌘W、红点）→ 隐藏窗口并切 `ActivationPolicy::Accessory`；点 Dock / Finder 里的 app（`RunEvent::Reopen`）或托盘 `Open GIT STRATA` → 显示窗口并切回 `Regular`。⌘Q / 托盘 `Quit GIT STRATA` 才退出 GUI；退出 GUI 不影响 daemon。
 - 图标（peilin 14:1x 选定 concept b「workspace fork」）：app 图标是青色渐变圆角方块上，一个白色 Y 形分叉连起三块等距视角的工作区平板。源文件在 `apps/desktop/src-tauri/icons/src/`（`app-icon.svg`），`render.sh` 用 rsvg-convert 与 `tauri icon` 生成全部尺寸与 icns。
-- "Open at login"（`SMAppService.mainApp`，默认关）。登录启动时不弹窗口（识别方式由 P-pack 验证；识别不了就提供 "Start hidden" 偏好）。
+- "Open at login"（默认关）。机制是用户 LaunchAgent `io.github.dickwu.git-strata.login`（`~/Library/LaunchAgents/io.github.dickwu.git-strata.login.plist`），不是 `SMAppService.mainApp`：本 app 使用本地自签名证书、没有 Apple Developer ID，该 API 不可靠。plist 含 `RunAtLoad` 与 `--launched-at-login`，不含 `KeepAlive`；写入后不在当前会话加载（以免立刻拉起第二个实例），关闭时只删 plist、不卸载正在运行的 app。登录启动据此参数隐藏窗口并切 Accessory；普通启动（以及第二次启动，除非参数仍是登录启动）把窗口带到前台。开关打开时读取真实 OS 状态：plist 是我们的，且 label 未被 `launchctl print-disabled` 禁用。未安装的 `.app`（例如 `tauri dev`）不能登记。该 label 与 `com.gwd.git-stratad`、bundle 内 `io.github.dickwu.git-strata.daemon` 均不同，也不与默认关闭的 socket activation / hot swap 共用路径。
 - Owner-approved r9 replaces the earlier template-only, three-shape tray decision.
   The tray uses the same neutral workspace-fork glyph plus a colored state
   shape, 18×18 pt. Active session count never colors or widens the icon. No animation,
@@ -1279,8 +1279,8 @@ PID, uptime, the verified launchd program, the CLI link labels and the store sch
 one update status: checking, up to date, update available (release notes link, the store
 schema upgrade it would run, and an `Update to X` button that starts the existing confirm
 dialog), skipped, check failed with `Check again`, or an update already in progress.
-`Restart daemon` appears only when App and daemon versions differ. `Update settings` is a
-link at the bottom. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
+`Restart daemon` appears only when App and daemon versions differ. `Settings` is a
+link at the bottom; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
 present only when one applies; the confirm dialog's `Open Daemon panel` opens it there.
 Version drift offers a safe daemon restart. The expected restart
 window suppresses disconnect notices while independent errors stay visible.

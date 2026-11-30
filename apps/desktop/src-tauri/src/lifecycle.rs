@@ -26,3 +26,12 @@ pub fn hide_to_tray(s: &impl Shell) {
     s.hide_window();
     s.set_regular(false);
 }
+
+/// First show: hide to the tray when launched at login, otherwise the usual window.
+pub fn apply_initial_visibility(s: &impl Shell, launched_at_login: bool) {
+    if launched_at_login {
+        hide_to_tray(s);
+    } else {
+        bring_to_front(s);
+    }
+}

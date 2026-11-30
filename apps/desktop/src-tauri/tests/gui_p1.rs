@@ -553,3 +553,13 @@ fn gui_single_instance() {
     lifecycle::hide_to_tray(&s);
     assert_eq!(*s.0.borrow(), ["hide", "accessory"]);
 }
+
+#[test]
+fn login_launch_hides_to_the_tray_and_a_normal_launch_shows_the_window() {
+    let s = FakeShell::default();
+    lifecycle::apply_initial_visibility(&s, true);
+    assert_eq!(*s.0.borrow(), ["hide", "accessory"]);
+    s.0.borrow_mut().clear();
+    lifecycle::apply_initial_visibility(&s, false);
+    assert_eq!(*s.0.borrow(), ["regular", "show", "unminimize", "focus"]);
+}

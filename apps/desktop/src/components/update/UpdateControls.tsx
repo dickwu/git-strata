@@ -5,6 +5,7 @@ import { App, Button, Modal } from 'antd';
 import { inTauri } from '@/lib/tauri';
 import type { DaemonStatus, GuiError, UpdateState, UpdateTarget } from '@/lib/types';
 import { isProgress, schemaAcknowledgementRequest, useUpdates } from '@/lib/update';
+import { useLoginItem } from '@/lib/loginItem';
 import { useUpdateSettings } from '@/lib/updateSettings';
 import {
   CancelAfterStopDialog,
@@ -13,6 +14,7 @@ import {
   retryableDownload,
   SchemaAcknowledgementDialog,
   UpdateProgressDialog,
+  OpenAtLoginContent,
   UpdateSettingsContent,
   type CancelAfterStopConsent,
   type InstallEligibility,
@@ -69,6 +71,7 @@ export function UpdateControls({
     dismiss,
   } = useUpdates((state) => state);
   const { automatic, connect, saving, error: settingsError, setAutomatic } = useUpdateSettings();
+  const loginItem = useLoginItem();
   const [dismissedOperation, setDismissedOperation] = useState<string>();
   useEffect(() => {
     if (!inTauri()) return;
@@ -80,17 +83,22 @@ export function UpdateControls({
     const timer = setInterval(visible, 5000);
     let gone = false;
     let stopListeners: (() => void)[] = [];
-    void import('@tauri-apps/api/event').then(async ({ listen }) => {
-      const listeners = await Promise.all([
-        listen('strata://update-state', visible),
-        listen('strata://schema-pending', () => void refresh()),
-        listen<{ Ok: UpdateState } | { Err: GuiError }>(
-          'strata://update-check-result', ({ payload }) => fromTray(payload)
-        ),
-      ]);
-      if (gone) listeners.forEach((stop) => stop());
-      else stopListeners = listeners;
-    }).catch(() => { /* Visible polling still reads native state. */ });
+    void import('@tauri-apps/api/event')
+      .then(async ({ listen }) => {
+        const listeners = await Promise.all([
+          listen('strata://update-state', visible),
+          listen('strata://schema-pending', () => void refresh()),
+          listen<{ Ok: UpdateState } | { Err: GuiError }>(
+            'strata://update-check-result',
+            ({ payload }) => fromTray(payload)
+          ),
+        ]);
+        if (gone) listeners.forEach((stop) => stop());
+        else stopListeners = listeners;
+      })
+      .catch(() => {
+        /* Visible polling still reads native state. */
+      });
     document.addEventListener('visibilitychange', visible);
     return () => {
       gone = true;
@@ -100,6 +108,11 @@ export function UpdateControls({
       document.removeEventListener('visibilitychange', visible);
     };
   }, [connect, fromTray, refresh]);
+
+  useEffect(() => {
+    if (dialog !== 'settings') return;
+    return loginItem.connect();
+  }, [dialog, loginItem.connect]);
 
   useEffect(() => {
     if (checkError && dialog !== 'settings') {
@@ -229,7 +242,17 @@ export function UpdateControls({
           ? ({ phase: 'idle' } as const)
           : snapshot;
     return (
-      <Modal title="Update settings" open footer={null} onCancel={() => onDialog(null)}>
+      <Modal title="Settings" open footer={null} onCancel={() => onDialog(null)}>
+        <OpenAtLoginContent
+          enabled={loginItem.enabled}
+          saving={loginItem.saving}
+          error={loginItem.error}
+          onEnabledChange={
+            loginItem.enabled === undefined
+              ? undefined
+              : (enabled) => void loginItem.setEnabled(enabled)
+          }
+        />
         <UpdateSettingsContent
           state={checkState}
           automatic={automatic}

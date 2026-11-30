@@ -10,6 +10,7 @@ import {
   retryableDownload,
   SchemaAcknowledgementContent,
   UpdateProgressContent,
+  OpenAtLoginContent,
   UpdateSettingsContent,
   type InstallEligibility,
 } from './UpdateDialogs';
@@ -140,23 +141,40 @@ describe('update progress', () => {
       background: [],
       blockers: [
         { kind: 'background_pass', name: 'du_scan', started_at: '2026-11-17T12:00:00Z' },
-        { kind: 'session_queue', session: 's-abc', method: 'gc_trash', since: '2026-11-17T12:00:00Z' },
+        {
+          kind: 'session_queue',
+          session: 's-abc',
+          method: 'gc_trash',
+          since: '2026-11-17T12:00:00Z',
+        },
       ],
       waited_s: 10,
       hidden: false,
     };
     expect(updateCopy(state, '0.3.0', '0.3.1')).toMatch(/^Waiting for: size scan/);
-    const html = renderToStaticMarkup(<UpdateProgressContent {...progress} state={state} onCancel={noop} />);
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={state} onCancel={noop} />
+    );
     expect(html).toContain('Daemon tasks');
     expect(html).toContain('size scan');
     expect(html).toContain('gc_trash for s-abc');
   });
 
   test('a legacy daemon that is busy with unlisted work says so', () => {
-    const state: UpdateState = { phase: 'draining', inflight: [], background: [], blockers: [], hidden: true };
-    const html = renderToStaticMarkup(<UpdateProgressContent {...progress} state={state} onCancel={noop} />);
+    const state: UpdateState = {
+      phase: 'draining',
+      inflight: [],
+      background: [],
+      blockers: [],
+      hidden: true,
+    };
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={state} onCancel={noop} />
+    );
     expect(html).toContain('The daemon reports work this version can&#x27;t list.');
-    expect(updateCopy(state, '0.3.0', '0.3.1')).toBe("The daemon reports work this version can't list.");
+    expect(updateCopy(state, '0.3.0', '0.3.1')).toBe(
+      "The daemon reports work this version can't list."
+    );
   });
 
   test('slow stop exposes Keep waiting and Cancel', () => {
@@ -314,7 +332,8 @@ describe('update confirmation and settings', () => {
   });
 
   test('a native below-minimum offer shows only a verified disk-image link', () => {
-    const url = 'https://github.com/dickwu/git-strata/releases/download/v0.3.1/Git-Strata_0.3.1_arm64.dmg';
+    const url =
+      'https://github.com/dickwu/git-strata/releases/download/v0.3.1/Git-Strata_0.3.1_arm64.dmg';
     const manual = { ...target, min_updatable_from: '0.3.0', manual_download_url: url };
     const html = renderToStaticMarkup(
       <ConfirmUpdateContent {...confirm} appVersion="0.2.3" target={manual} />
@@ -405,6 +424,17 @@ describe('update confirmation and settings', () => {
     expect(controlled).toContain('Couldn&#x27;t check for updates');
   });
 
+  test('Open at login is default-off and follows the OS state when a handler is given', () => {
+    const html = renderToStaticMarkup(<OpenAtLoginContent />);
+    expect(html).toContain('Open at login');
+    expect(html).toContain('data-testid="open-at-login"');
+    expect(html).toContain('disabled=""');
+    expect(html).not.toContain('checked=""');
+    const on = renderToStaticMarkup(<OpenAtLoginContent enabled onEnabledChange={noop} />);
+    expect(on).toContain('checked=""');
+    expect(on).not.toContain('disabled=""');
+  });
+
   test('Versions shows the app, daemon, PID and uptime from its real fields', () => {
     const html = renderToStaticMarkup(
       <VersionContent
@@ -463,19 +493,13 @@ describe('update confirmation and settings', () => {
     const html = (update: VersionUpdate, extra: object = {}) =>
       renderToStaticMarkup(<VersionContent {...base} update={update} {...extra} />);
     const offer = { version: '0.3.2', store_schema: 8, notes: 'Fixes things' };
-    const available = html(
-      { kind: 'available', target: offer },
-      { status: { store_schema: 7 } }
-    );
+    const available = html({ kind: 'available', target: offer }, { status: { store_schema: 7 } });
     expect(available).toContain('Update 0.3.2 is available.');
     expect(available).toContain('Fixes things');
     expect(available).toContain('data-testid="version-update"');
     expect(available).toContain('from schema 7 to 8');
     expect(available).not.toContain('Up to date');
-    const sameSchema = html(
-      { kind: 'available', target: offer },
-      { status: { store_schema: 8 } }
-    );
+    const sameSchema = html({ kind: 'available', target: offer }, { status: { store_schema: 8 } });
     expect(sameSchema).not.toContain('upgrades the data store');
     for (const [update, text] of [
       [{ kind: 'up_to_date' }, 'Up to date'],
@@ -495,19 +519,24 @@ describe('update confirmation and settings', () => {
 
   test('Store schema shows what the daemon reports', () => {
     const html = renderToStaticMarkup(
-      <VersionContent now={0} restarting={false} onSettings={noop} status={{ store_schema: 7 } as DaemonStatus} />
+      <VersionContent
+        now={0}
+        restarting={false}
+        onSettings={noop}
+        status={{ store_schema: 7 } as DaemonStatus}
+      />
     );
     expect(html).toContain('Store schema');
     expect(html).toContain('>7<');
   });
 
-  test('the version modal has no setup actions, a bottom Update settings link, and Restart only on request', () => {
+  test('the version modal has no setup actions, a bottom Settings link, and Restart only on request', () => {
     const base = { now: 0, restarting: false, onSettings: noop };
     const plain = renderToStaticMarkup(<VersionContent {...base} />);
     expect(plain).not.toContain('Restart daemon');
     expect(plain).not.toContain('Install CLI');
     expect(plain).not.toContain('Move');
-    expect(plain.indexOf('Update settings')).toBeGreaterThan(plain.indexOf('CLI on PATH'));
+    expect(plain.indexOf('Settings')).toBeGreaterThan(plain.indexOf('CLI on PATH'));
     expect(plain).toContain('data-testid="version-settings"');
     const drift = renderToStaticMarkup(<VersionContent {...base} onRestart={noop} />);
     expect(drift).toContain('Restart daemon');

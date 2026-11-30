@@ -16,6 +16,7 @@
       {
         "label": "main",
         "title": "GIT STRATA",
+        "visible": false,
         "width": 1200,
         "height": 800,
         "minWidth": 880,

@@ -202,7 +202,7 @@ export function VersionContent({
       )}
       <div>
         <Button type="link" size="small" onClick={onSettings} data-testid="version-settings">
-          Update settings
+          Settings
         </Button>
       </div>
     </div>

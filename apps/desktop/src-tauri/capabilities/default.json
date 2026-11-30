@@ -29,6 +29,8 @@
     "allow-daemon-setup",
     "allow-cli-link-install",
     "allow-cli-link-replace-formula",
-    "allow-update-rollback"
+    "allow-update-rollback",
+    "allow-login-item-status",
+    "allow-login-item-set"
   ]
 }

@@ -75,7 +75,11 @@ To use in-app updates, first [move your existing daemon](#move-the-daemon-into-t
 or [set it up from the app](#set-up-daemon).
 
 Choose **Check for updates…** from the menu bar or the **⌘K** command menu.
-**Check for updates automatically** is on by default in Settings. Choose
+**Check for updates automatically** is on by default in Settings. **Open at login**
+is off by default there: when it is on, GIT STRATA starts in the menu bar after you
+log in and does not open the window until you choose **Open GIT STRATA**, click the
+Dock icon, or launch the app again. Enable it from the installed
+`GIT STRATA.app` (a dev build cannot register the login item). Choose
 **Update to …** to review and install a newer stable release. The app waits
 for daemon work to finish before replacing the bundle. New writes may get
 `Busy` with reason `draining` while the app waits. `Busy` with reason
@@ -180,7 +184,9 @@ finish. Resolve any other stop error before continuing. Check the job with
 after a timeout, retry the stop and check again. Continue only if `print`
 explicitly reports that the service could not be found in this domain (exit 113).
 
-Remove `~/Library/LaunchAgents/com.gwd.git-stratad.plist` and any `git-strata`
+Remove `~/Library/LaunchAgents/com.gwd.git-stratad.plist` and, if you turned on
+**Open at login**, `~/Library/LaunchAgents/io.github.dickwu.git-strata.login.plist`,
+and any `git-strata`
 and `git-stratad` symlinks in `/opt/homebrew/bin` or `/usr/local/bin` that point
 into this app and that the cask did not make (the cask removes its own). Then run `brew uninstall --cask dickwu/tap/git-strata-desktop`
 or move the app to the Trash. Keep the config, store and sessions.

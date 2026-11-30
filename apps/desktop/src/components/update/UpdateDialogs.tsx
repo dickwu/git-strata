@@ -55,7 +55,9 @@ interface ConfirmProps {
 export type { InstallEligibility } from '@/lib/types';
 
 function manualDownloadUrl(target: UpdateTarget) {
-  return target.manual_download_url ? diskImageUrl(target.version, target.manual_download_url) : undefined;
+  return target.manual_download_url
+    ? diskImageUrl(target.version, target.manual_download_url)
+    : undefined;
 }
 
 function diskImageUrl(target: string, reported: unknown) {
@@ -225,15 +227,17 @@ export function ConfirmUpdateContent({
     } else if (needsSetup) {
       message = 'Set up the daemon first.';
     } else if (checked?.kind === 'refused') {
-      const download = checked.manual_download_url && daemonVersion
-        ? diskImageUrl(daemonVersion, checked.manual_download_url)
-        : undefined;
+      const download =
+        checked.manual_download_url && daemonVersion
+          ? diskImageUrl(daemonVersion, checked.manual_download_url)
+          : undefined;
       message = download ? (
         <>
-          {checked.message}{' '}
-          <ReleaseLink url={download}>Download the disk image</ReleaseLink>
+          {checked.message} <ReleaseLink url={download}>Download the disk image</ReleaseLink>
         </>
-      ) : checked.message;
+      ) : (
+        checked.message
+      );
     }
     return (
       <div className={css.stack}>
@@ -389,7 +393,8 @@ export function UpdateProgressContent({
   const { message } = App.useApp();
   const [skillRunning, setSkillRunning] = useState(false);
   const [skillResult, setSkillResult] = useState<{ output: string; error?: boolean }>();
-  const error = (operation ? operationErrorCopy(operation) : undefined) ?? state.operation_error?.message;
+  const error =
+    (operation ? operationErrorCopy(operation) : undefined) ?? state.operation_error?.message;
   const manualUrl =
     operation?.target && operation.error && reason(operation.error) === 'below_min_updatable_from'
       ? diskImageUrl(
@@ -606,7 +611,8 @@ export function UpdateProgressDialog({
   const slowStop =
     state.phase === 'stopping' &&
     !operation?.error &&
-    (operation?.stopDetail?.slow === true || now >= since + 120_000) && now >= waitedUntil;
+    (operation?.stopDetail?.slow === true || now >= since + 120_000) &&
+    now >= waitedUntil;
   const canClose = canDismissUpdateProgress(state, operation, restartStatus);
   return (
     <Modal
@@ -634,6 +640,36 @@ export function UpdateProgressDialog({
         updateSkill={canClose ? updateSkill : undefined}
       />
     </Modal>
+  );
+}
+
+export function OpenAtLoginContent({
+  enabled,
+  saving,
+  error,
+  onEnabledChange,
+}: {
+  enabled?: boolean;
+  saving?: boolean;
+  error?: string;
+  onEnabledChange?: (enabled: boolean) => void;
+}) {
+  return (
+    <div className={css.stack}>
+      <Checkbox
+        checked={enabled ?? false}
+        disabled={!onEnabledChange || saving}
+        onChange={(e) => onEnabledChange?.(e.target.checked)}
+        data-testid="open-at-login"
+      >
+        Open at login
+      </Checkbox>
+      {error ? <p role="alert">{error}</p> : saving && <output>Saving preference…</output>}
+      <p>
+        Start GIT STRATA in the menu bar when you log in, without opening the window. The daemon
+        stays available after a restart.
+      </p>
+    </div>
   );
 }
 

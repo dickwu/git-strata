@@ -2,6 +2,7 @@
 //! screen and the session list / detail over existing read methods, the
 //! menu-bar item, single instance.
 
+pub mod autostart;
 pub mod daemon;
 pub mod error;
 pub mod lifecycle;
@@ -75,8 +76,10 @@ impl<R: Runtime> lifecycle::Shell for TauriShell<R> {
 pub fn run() {
     let builder = tauri::Builder::default()
         // First, so a second launch exits before it builds anything else.
-        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-            lifecycle::bring_to_front(&TauriShell(app.clone()))
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if !autostart::launched_at_login(&argv) {
+                lifecycle::bring_to_front(&TauriShell(app.clone()))
+            }
         }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_os::init())
@@ -93,7 +96,13 @@ pub fn run() {
             update::start(&handle);
             #[cfg(not(target_os = "macos"))]
             handle.manage(service::Starter::from_env());
+            handle.manage(autostart::Autostart::live());
             tray::install(&handle)?;
+            let args: Vec<String> = std::env::args().collect();
+            lifecycle::apply_initial_visibility(
+                &TauriShell(handle.clone()),
+                autostart::launched_at_login(&args),
+            );
             let h = handle.clone();
             app.state::<AppState>().set_on_change(move || {
                 let _ = tray::refresh(&h);
@@ -170,6 +179,8 @@ pub fn run() {
             commands::update_cmds::cli_link_install,
             commands::update_cmds::cli_link_replace_formula,
             commands::update_cmds::update_rollback,
+            commands::autostart::login_item_status,
+            commands::autostart::login_item_set,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| panic!("error while building {APP_NAME}: {e}"));
@@ -196,6 +207,7 @@ mod tests {
         assert_eq!(conf["app"]["windows"][0]["title"], APP_NAME);
         // The rename is display-only.
         assert_eq!(conf["identifier"], "io.github.dickwu.git-strata");
+        assert_eq!(conf["app"]["windows"][0]["visible"], false);
     }
 
     #[test]
@@ -246,7 +258,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(','))
             .filter_map(|l| l.rsplit("::").next())
             .collect();
-        assert_eq!(registered.len(), 19);
+        assert_eq!(registered.len(), 21);
         let build = include_str!("../build.rs");
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
@@ -281,6 +293,8 @@ mod tests {
             "allow-cli-link-install",
             "allow-cli-link-replace-formula",
             "allow-update-rollback",
+            "allow-login-item-status",
+            "allow-login-item-set",
         ] {
             assert!(!include_str!("../capabilities-dev/dev-connector.json").contains(p));
         }
@@ -299,6 +313,7 @@ mod tests {
             ("service.rs", include_str!("commands/service.rs")),
             ("mod.rs", include_str!("commands/mod.rs")),
             ("update_cmds.rs", include_str!("commands/update_cmds.rs")),
+            ("autostart.rs", include_str!("commands/autostart.rs")),
         ];
         let words = |src: &str| {
             src.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))

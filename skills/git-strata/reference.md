@@ -214,6 +214,11 @@ A non-conflict auto-deferral older than 24 hours appears as one Deferred item pe
 excluding sessions already covered by stuck apply proposals. Config relax items open Daemon.
 Error-class warnings may persist until the cause is dealt with and the human restarts the
 daemon. The tray never acknowledges, snoozes, approves or performs daemon writes.
+**Open at login** is off by default in the app's Settings (from the Versions modal).
+When on, the installed app starts in the menu bar after login without opening the
+window. Do not write or delete `~/Library/LaunchAgents/io.github.dickwu.git-strata.login.plist`
+yourself, and do not use `launchctl` on that label.
+
 
 ### Config reload
 
