@@ -180,9 +180,9 @@ dependencies = [
 
 [[package]]
 name = "arrayvec"
-version = "0.7.8"
+version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "assoc"
@@ -830,14 +830,12 @@ dependencies = [
 
 [[package]]
 name = "generator"
-version = "0.8.12"
+version = "0.8.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea6c6a73cd1aa4f4f00c02b109fa55d3a9d6ecc2fc4f53177b74ed6ee23b0c53"
+checksum = "66831419d9074e766421508dff218bf79d99616bc5e56e34599d3b433714a4a4"
 dependencies = [
- "cc",
  "libc",
  "log",
- "rustversion",
  "windows-core 0.100.0",
  "windows-sys 0.61.2",
 ]
@@ -905,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "git-strata"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "clap",
  "libc",
@@ -1254,9 +1252,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "is_terminal_polyfill"
@@ -2263,7 +2261,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strata-apfs"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "serde_json",
@@ -2275,7 +2273,7 @@ dependencies = [
 
 [[package]]
 name = "strata-client"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "serde",
@@ -2286,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "strata-confirm"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "block2",
  "libc",
@@ -2304,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "strata-daemon"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "serde",
@@ -2327,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "strata-deps"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "libc",
@@ -2344,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "strata-gitio"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "libc",
  "serde_json",
@@ -2358,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "strata-overlay"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "libc",
@@ -2378,7 +2376,7 @@ dependencies = [
 
 [[package]]
 name = "strata-publish"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "libc",
@@ -2399,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "strata-search"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "getrandom 0.4.3",
  "globset",
@@ -2420,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "strata-session"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "libc",
@@ -2438,7 +2436,7 @@ dependencies = [
 
 [[package]]
 name = "strata-store"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "blake3",
  "libc",
@@ -2454,7 +2452,7 @@ dependencies = [
 
 [[package]]
 name = "strata-types"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "serde",
  "serde_json",
