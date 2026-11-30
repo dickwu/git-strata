@@ -366,6 +366,9 @@ pub struct Request<'a> {
     pub method: &'a str,
     pub params: &'a Value,
     pub client: Option<&'a str>,
+    /// The envelope `request_id` (daemon feature `envelope.request_id`):
+    /// the same id on every retry of one write, so it runs once.
+    pub request_id: Option<&'a str>,
 }
 
 impl<'a> Request<'a> {
@@ -374,6 +377,7 @@ impl<'a> Request<'a> {
             method,
             params,
             client: None,
+            request_id: None,
         }
     }
 
@@ -381,6 +385,9 @@ impl<'a> Request<'a> {
         let mut envelope = json!({"id": id, "method": self.method, "params": self.params});
         if let Some(version) = self.client {
             envelope["client"] = json!(version);
+        }
+        if let Some(rid) = self.request_id {
+            envelope["request_id"] = json!(rid);
         }
         envelope.to_string()
     }

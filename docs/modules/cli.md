@@ -719,6 +719,18 @@ private five-second process deadline even when the regular timeout flag or
 `GIT_STRATA_TIMEOUT` is set. When a write deadline expires after its
 newline was sent, `Unknown client_timeout` reports `outcome: in_progress`.
 
+**Request ids** (slice 10c). When the probed `features` include
+`envelope.request_id`, every write sends a fresh `request_id` (32 hex digits)
+per parameter set, and all retries of that set reuse it. Two more refusals are
+then retried with the same budget and backoff: `Unknown socket_closed` (the
+connection closed after the request was sent; the CLI adds `retry_safe: true`
+and `request_id` to the detail) and the daemon's `Busy request_in_flight`
+(`retry_safe`, the first send is still running). The daemon replays the
+recorded reply, so a resent write runs once. Once the budget is spent the last
+`socket_closed` carries a `fix` saying it may have run. Without the feature,
+and for reads, nothing changes: no `request_id`, and `socket_closed` returns at
+once.
+
 A newer local store is reported as `Unsupported cli_too_old` before the
 checkpoint command sends an RPC. The repair identifies the release from
 `store_state.json` when its root and schema agree with the failed open.
