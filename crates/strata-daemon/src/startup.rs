@@ -326,6 +326,8 @@ pub struct Core {
     pub main_sync: crate::main_sync::State,
     /// `daemon_status.busy`: the `Busy` replies requests got.
     pub busy: crate::busy::BusyLog,
+    /// `request-ids.jsonl`: replies of writes sent with a `request_id`.
+    pub(crate) request_ids: crate::request_ids::RequestIds,
     /// `daemon_status.volume`: the data root's volume, sampled on a thread.
     pub volume: crate::volume::VolumeHandle,
     /// Status-bar §3.1: long work in flight (`daemon_status.activity`).
@@ -481,6 +483,7 @@ pub fn prepare_locked(
     let volume = crate::volume::Volume::start_guarded(&config.paths.root, drain.clone());
     Ok(Core {
         busy: Default::default(),
+        request_ids: crate::request_ids::RequestIds::open(&opts.config_dir),
         volume,
         catalog,
         commit: Mutex::new(()),
@@ -562,6 +565,22 @@ impl Core {
     pub fn snapshot(&self) -> Result<&crate::catalog::Catalog> {
         self.catalog.pinned()
     }
+    /// The repos of the pinned config; `None` outside an operation.
+    pub(crate) fn configured_repos(&self) -> Option<std::collections::BTreeSet<RepoName>> {
+        self.snapshot()
+            .ok()
+            .map(|c| c.config.repos.keys().cloned().collect())
+    }
+    /// Repo name -> checkout path of the pinned config; `None` outside an operation.
+    pub(crate) fn checkout_paths(&self) -> Option<std::collections::BTreeMap<String, PathBuf>> {
+        self.snapshot().ok().map(|c| {
+            c.config
+                .repos
+                .iter()
+                .map(|(name, repo)| (name.to_string(), repo.path.clone()))
+                .collect()
+        })
+    }
     /// The current pinned dependency policy, including a later `config relax`.
     pub fn effective_sync_deps(&self, repo: &RepoName) -> strata_types::SyncDeps {
         self.snapshot()
@@ -627,7 +646,7 @@ impl Core {
         let r = Arc::try_unwrap(store)
             .map_err(|_| StrataError::new(Code::Busy, "store is still borrowed"))
             .and_then(Store::close);
-        let _ = fs::remove_file(&opts.socket);
+        crate::launchd_socket::unlink(&opts.socket);
         if let Some(mode) = mode {
             let error = r.as_ref().err();
             if let Some(e) = error {
@@ -947,6 +966,7 @@ impl<'a> Daemon<'a> {
                                 id,
                                 stream,
                                 &self.core.busy,
+                                &self.core.request_ids,
                                 &mut io::stderr(),
                                 handle,
                             );
@@ -1020,6 +1040,13 @@ impl<'a> Daemon<'a> {
     pub fn daemon_status(&self, verify: bool) -> Result<Value> {
         let _catalog = self.core.admit();
         let (draining, inflight, handover) = self.core.drain.status();
+        // Feature `daemon.seal_check`: the seal's own idle test, so
+        // `idle: true` here means a seal would pass at this instant.
+        let configured = self.core.configured_repos();
+        let seal_check = self.core.drain.seal_check(
+            || self.core.locks.background_holders(),
+            |repo| configured.as_ref().is_none_or(|c| c.contains(repo)),
+        );
         // Status-bar §12.3: the activity registry is copied (and released)
         // before any lock FIFO or store read.
         let activity = self.core.activity.snapshot();
@@ -1115,6 +1142,8 @@ impl<'a> Daemon<'a> {
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "features": crate::FEATURES,
             "draining": draining,
+            "drain_prepare": self.core.drain.prepare_status(),
+            "seal_check": seal_check,
             "handover": handover,
             "inflight": inflight,
             "store_schema": strata_types::STORE_SCHEMA,
@@ -1205,6 +1234,11 @@ fn shed(stream: UnixStream) {
 /// Step 12: bind the socket (directory 0700, socket 0600). The caller
 /// holds the instance lock, so a socket file left by a crash is stale.
 pub fn bind(socket: &Path) -> Result<UnixListener> {
+    // A socket launchd listens on (plist `Sockets`) is used as it is: it is
+    // neither removed nor re-created, and its mode is the plist's.
+    if let Some(listener) = crate::launchd_socket::activated(socket) {
+        return Ok(listener);
+    }
     if let Some(dir) = socket.parent() {
         make_private_dir(dir)?;
     }

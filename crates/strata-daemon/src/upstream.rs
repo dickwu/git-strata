@@ -449,7 +449,7 @@ impl Cache {
             core.cfg_hash(repo)?,
         );
         let summary = if mode == ReadMode::Full
-            && let Some(pass) = core.drain.background()
+            && let Some(pass) = core.drain.background("deps_summary")
         {
             let cfg = &core.snapshot()?.config.repos[repo];
             let git = &core.snapshot()?.gits[repo];

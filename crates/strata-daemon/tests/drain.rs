@@ -123,10 +123,12 @@ fn lease_expiry_renewal_and_read_only_calls() {
 
     let initial = status(&server);
     assert_eq!(initial.get("handover"), Some(&Value::Null));
-    assert_eq!(
-        initial["features"].as_array().unwrap().last(),
-        Some(&json!("daemon.handover"))
-    );
+    let features = initial["features"].as_array().unwrap();
+    let handover = features
+        .iter()
+        .position(|f| f == "daemon.handover")
+        .unwrap();
+    assert_eq!(features.get(handover + 1), Some(&json!("daemon.seal_check")));
     assert!(daemon.begin_handover_parking("status-test", 42));
     let handover = status(&server)["handover"].clone();
     assert_eq!(handover["id"], "status-test");
@@ -179,7 +181,10 @@ fn lease_expiry_renewal_and_read_only_calls() {
     );
     assert_eq!(later["inflight"], json!([]));
     let rejected = call(&server, "new", json!({ "ticket": null, "repos": ["tool"] }));
-    refused(rejected, "Busy", "draining");
+    refused(rejected.clone(), "Busy", "upgrading");
+    // Not started, so the CLI may send it again (slice 10).
+    assert_eq!(rejected["error"]["detail"]["retry_safe"], true);
+    assert_eq!(rejected["error"]["detail"]["phase"], "lease");
     data(call(
         &server,
         "status",
@@ -222,6 +227,112 @@ fn lease_expiry_renewal_and_read_only_calls() {
         json!({ "session": session, "check": true }),
     ));
     assert_eq!(status(&server)["inflight"], json!([]));
+}
+
+#[test]
+fn prepare_soft_phase_admits_writes_and_ends_by_cancel_or_ttl() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let features = status(&server)["features"].clone();
+    assert!(features.as_array().unwrap().contains(&json!("daemon.drain_prepare")));
+    assert_eq!(status(&server)["drain_prepare"], Value::Null);
+
+    let soft = data(call(&server, "drain", json!({ "prepare": true })));
+    assert_eq!(soft["preparing"], true);
+    assert_eq!(soft["seal_check"]["idle"], true, "{soft}");
+    let expires = serde_rfc3339::parse(soft["expires_at"].as_str().unwrap()).unwrap();
+    assert!(
+        (119..=120).contains(&expires.duration_since(SystemTime::now()).unwrap().as_secs())
+    );
+    let state = status(&server);
+    assert_eq!(state["drain_prepare"]["expires_at"], soft["expires_at"]);
+    assert_eq!(state["draining"], Value::Null);
+    // Writes still run in the soft phase; background passes do not start.
+    assert!(new_session(&server).is_string());
+    assert!(handlers::catch_up_pass(&daemon, SystemTime::now()).is_empty());
+    // The soft phase does not block a lease, and the lease still refuses writes.
+    let id = lease(&server, json!({ "on": true }));
+    refused(
+        call(&server, "new", json!({ "ticket": null, "repos": ["tool"] })),
+        "Busy",
+        "upgrading",
+    );
+    data(call(&server, "drain", json!({ "on": false, "lease_id": id })));
+    assert!(!status(&server)["drain_prepare"].is_null());
+
+    let off = data(call(&server, "drain", json!({ "prepare": false })));
+    assert_eq!(off, json!({ "preparing": false }));
+    assert_eq!(status(&server)["drain_prepare"], Value::Null);
+    data(call(&server, "drain", json!({ "prepare": true, "ttl_s": 0 })));
+    assert_eq!(status(&server)["drain_prepare"], Value::Null, "ttl 0 ends at once");
+    // A mixed request matches no variant (older daemons reject `prepare` alike).
+    let mixed = request("drain", json!({ "prepare": true, "on": true }));
+    assert!(parse_request(mixed.as_bytes()).is_err());
+}
+
+#[test]
+fn held_lease_refuses_writes_as_upgrading_with_retry_safe() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, _| {
+        let id = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        seal_when_idle(socket, &id, "hold");
+        let reply = rpc(socket, "new", json!({ "ticket": null, "repos": ["tool"] }));
+        refused(reply.clone(), "Busy", "upgrading");
+        assert_eq!(reply["error"]["detail"]["retry_safe"], true);
+        assert_eq!(reply["error"]["detail"]["phase"], "sealed");
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": id })));
+    });
+}
+
+/// One request with an envelope `request_id` on a fresh connection.
+fn rpc_with_id(socket: &Path, method: &str, params: Value, request_id: &str) -> Value {
+    let mut socket = UnixStream::connect(socket).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let line = json!({ "id": 9, "method": method, "params": params, "request_id": request_id });
+    socket.write_all(format!("{line}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid reply {line:?}: {e}"))
+}
+
+#[test]
+fn a_write_sent_again_with_its_request_id_runs_once() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, _| {
+        let features = data(rpc(socket, "daemon_status", json!({})))["features"].clone();
+        assert!(features.as_array().unwrap().contains(&json!("envelope.request_id")));
+        let new = json!({ "ticket": null, "repos": ["tool"] });
+        let first = rpc_with_id(socket, "new", new.clone(), "req-new-00000001");
+        let id = data(first.clone())["session"]["manifest"]["id"].clone();
+        assert!(id.is_string(), "{first}");
+        // The same id replays the first reply: the same session, not a second one.
+        let again = rpc_with_id(socket, "new", new.clone(), "req-new-00000001");
+        assert_eq!(again, first);
+        // Another method under that id is refused and runs nothing.
+        let reused = rpc_with_id(socket, "drain", json!({ "prepare": false }), "req-new-00000001");
+        refused(reused, "InvalidInput", "request_id_reused");
+
+        // During a lease a recorded id still replays; a new one is refused
+        // `retry_safe`, is not recorded, and runs after the lease ends.
+        let lease = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        assert_eq!(rpc_with_id(socket, "new", new.clone(), "req-new-00000001"), first);
+        let held = rpc_with_id(socket, "new", new.clone(), "req-new-00000003");
+        refused(held, "Busy", "upgrading");
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": lease })));
+        let ran = rpc_with_id(socket, "new", new.clone(), "req-new-00000003");
+        assert_ne!(data(ran)["session"]["manifest"]["id"], id);
+
+        let bad = rpc_with_id(socket, "new", new, "short");
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["rpc"], "Failed", "{bad}");
+    });
 }
 
 #[test]
@@ -309,7 +420,7 @@ fn competing_write_is_either_queued_in_inflight_or_refused() {
                 serde_rfc3339::parse(row["started_at"].as_str().unwrap()).unwrap();
                 data(reply);
             } else {
-                refused(reply, "Busy", "draining");
+                refused(reply, "Busy", "upgrading");
             }
             assert_eq!(status(server)["inflight"], json!([]));
             data(call(server, "drain", json!({ "on": false })));
@@ -486,7 +597,7 @@ fn admitted_reload_can_finish_during_drain_even_after_pending_reply() {
         refused(
             call(&server, "config_reload", json!({})),
             "Busy",
-            "draining",
+            "upgrading",
         );
     });
 }
@@ -807,17 +918,25 @@ fn background_holder_blocks_seal_and_lease_pauses_new_passes() {
         inside.recv_timeout(WAIT).unwrap();
         let id = lease(&server, json!({ "on": true }));
         assert_eq!(status(&server)["inflight"], json!([]));
-        refused(
-            call(
-                &server,
-                "drain",
-                json!({ "seal": true, "lease_id": id, "then": "hold" }),
-            ),
-            "Busy",
-            "not_idle",
+        let refusal = call(
+            &server,
+            "drain",
+            json!({ "seal": true, "lease_id": id, "then": "hold" }),
         );
+        refused(refusal.clone(), "Busy", "not_idle");
+        let blockers = refusal["error"]["detail"]["blockers"].as_array().unwrap();
+        assert_eq!(blockers.len(), 1, "{refusal}");
+        assert_eq!(blockers[0]["kind"], "repo_lock");
+        assert_eq!(blockers[0]["repo"], "tool");
+        assert_eq!(blockers[0]["configured"], true);
+        assert_eq!(refusal["error"]["detail"]["more"], 0);
+        // The status shows the same blocker, and idle agrees with the seal.
+        let check = status(&server)["seal_check"].clone();
+        assert_eq!(check["idle"], false);
+        assert_eq!(check["blockers"], refusal["error"]["detail"]["blockers"]);
         release.send(()).unwrap();
         holder.join().unwrap();
+        assert_eq!(status(&server)["seal_check"]["idle"], true);
 
         let config = core.opts.config_file.clone();
         let changed = fs::read_to_string(&config).unwrap() + "\n# A new config revision\n";
@@ -942,14 +1061,22 @@ fn admitted_background_pass_blocks_seal_before_taking_locks() {
             assert_eq!(visible["holds"], json!([]));
             assert_eq!(visible["queues"], json!([]));
             assert_eq!(visible["inflight"], json!([]));
-            refused(
-                call(
-                    &server,
-                    "drain",
-                    json!({ "seal": true, "lease_id": id, "then": "hold" }),
-                ),
-                "Busy",
-                "not_idle",
+            // The old blind spot: nothing above names the blocker, but the
+            // seal check does.
+            let blockers = visible["seal_check"]["blockers"].as_array().unwrap();
+            assert_eq!(visible["seal_check"]["idle"], false);
+            assert_eq!(blockers.len(), 1, "{visible}");
+            assert_eq!(blockers[0]["kind"], "background_pass");
+            assert_eq!(blockers[0]["name"], "old_tree_check");
+            let refusal = call(
+                &server,
+                "drain",
+                json!({ "seal": true, "lease_id": id, "then": "hold" }),
+            );
+            refused(refusal.clone(), "Busy", "not_idle");
+            assert_eq!(
+                refusal["error"]["detail"]["blockers"],
+                visible["seal_check"]["blockers"]
             );
         }));
         stop.store(true, Ordering::SeqCst);
@@ -1009,7 +1136,7 @@ fn hold_is_permanent_until_matching_cancel_or_signal() {
         refused(
             rpc(socket, "new", json!({ "ticket": null, "repos": ["tool"] })),
             "Busy",
-            "draining",
+            "upgrading",
         );
         assert_eq!(
             data(rpc(
@@ -1033,7 +1160,9 @@ fn hold_is_permanent_until_matching_cancel_or_signal() {
             "Busy",
             "lease_lost",
         );
-        refused(seal(socket, &id, "restart"), "InvalidInput", "sealed");
+        // Only a restart may follow a hold (`daemon.hold_exit`, below).
+        refused(seal(socket, &id, "stop"), "InvalidInput", "sealed");
+        refused(seal(socket, &id, "hold"), "InvalidInput", "sealed");
         data(rpc(socket, "drain", json!({ "on": false, "lease_id": id })));
         assert_eq!(
             data(rpc(socket, "daemon_status", json!({})))["draining"],
@@ -1077,6 +1206,38 @@ fn terminal_seal_replies_and_exits_with_a_stalled_reader() {
         seal_when_idle(socket, &id, "restart");
         ended.recv_timeout(WAIT).unwrap().unwrap();
         drop(stalled);
+    });
+    drop(daemon);
+    assert_eq!(core.close_with_exit_code().unwrap(), 75);
+    assert_eq!(shutdown_record(&fx)["mode"], "restart");
+}
+
+/// `daemon.hold_exit`: a held daemon keeps serving reads while the updater
+/// replaces the bundle, then a second seal turns the hold into a restart.
+#[test]
+fn a_held_daemon_can_be_sealed_again_to_restart() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, ended| {
+        let id = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        seal_when_idle(socket, &id, "hold");
+        assert!(ended.recv_timeout(Duration::from_millis(300)).is_err());
+        // A hold is not sealed twice with another hold.
+        refused(
+            rpc(
+                socket,
+                "drain",
+                json!({ "seal": true, "lease_id": id, "then": "hold" }),
+            ),
+            "InvalidInput",
+            "sealed",
+        );
+        refused(seal(socket, &id, "stop"), "InvalidInput", "sealed");
+        let status = data(rpc(socket, "daemon_status", json!({})));
+        assert_eq!(status["draining"]["then"], "hold");
+        seal_when_idle(socket, &id, "restart");
+        ended.recv_timeout(WAIT).unwrap().unwrap();
     });
     drop(daemon);
     assert_eq!(core.close_with_exit_code().unwrap(), 75);
@@ -1337,4 +1498,83 @@ fn u2_terminal_stop_finishes_an_admitted_lock_waiter_and_refuses_the_parked_writ
             assert_eq!(data(admitted.join().unwrap())["mark"]["state"], "done");
         })
     });
+}
+
+/// A session queue place held with no request scope is background work: the
+/// status names it (`queues[].origin`, `seal_check`) and the seal refuses
+/// with the same blocker, then passes once it is released.
+#[test]
+fn session_queue_background_holder_is_named() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let session: SessionId = "s-abcdefgh".to_string().try_into().unwrap();
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let core = daemon.core;
+        let held = session.clone();
+        let holder = scope.spawn(move || {
+            core.locks
+                .with_sessions(std::slice::from_ref(&held), || {
+                    entered.send(()).unwrap();
+                    let _ = released.recv_timeout(WAIT);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        inside.recv_timeout(WAIT).unwrap();
+        let visible = status(&server);
+        assert_eq!(visible["queues"][0]["session"], session.as_str());
+        assert_eq!(visible["queues"][0]["origin"], "background");
+        assert_eq!(visible["seal_check"]["idle"], false);
+        assert_eq!(visible["seal_check"]["blockers"][0]["kind"], "session_queue");
+        assert_eq!(
+            visible["seal_check"]["blockers"][0]["session"],
+            session.as_str()
+        );
+        let id = lease(&server, json!({ "on": true }));
+        let refusal = call(
+            &server,
+            "drain",
+            json!({ "seal": true, "lease_id": id, "then": "hold" }),
+        );
+        refused(refusal.clone(), "Busy", "not_idle");
+        assert_eq!(
+            refusal["error"]["detail"]["blockers"],
+            status(&server)["seal_check"]["blockers"]
+        );
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        // With the lease held, nothing new can start: idle agrees with the seal.
+        assert_eq!(status(&server)["seal_check"]["idle"], true);
+        data(call(
+            &server,
+            "drain",
+            json!({ "seal": true, "lease_id": id, "then": "hold" }),
+        ));
+    });
+}
+
+/// `daemon.seal_check` is advertised, and an idle daemon says so.
+#[test]
+fn idle_daemon_reports_an_idle_seal_check() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let visible = status(&server);
+    assert!(
+        visible["features"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("daemon.seal_check"))
+    );
+    assert_eq!(
+        visible["seal_check"],
+        json!({ "idle": true, "blockers": [], "more": 0 })
+    );
 }

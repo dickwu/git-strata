@@ -44,6 +44,9 @@ pub(super) struct InstallDetails {
     pub(super) permission_wait_elapsed_ms: Option<u64>,
     pub(super) cancel_not_serving: bool,
     pub(super) stop_requested_ms: Option<u64>,
+    /// A hot swap (hold, swap, restart; no bootout). Set before the hold seal
+    /// is sent, so a crash can find and release the hold.
+    pub(super) hot: bool,
     /// Exact path returned by the plugin after a failed swap.
     pub(super) kept_bundle: Option<PathBuf>,
     /// Plugin destinations that were vacant before the swap began.

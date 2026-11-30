@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
@@ -10,6 +11,7 @@ use serde_json::{Value, json};
 use strata_types::{Code, RepoName, SessionId, StrataError, serde_rfc3339};
 
 use crate::Result;
+use crate::locks::BackgroundHolder;
 use crate::rpc::{DrainParams, DrainThen, Params, Request};
 
 #[path = "dispatcher.rs"]
@@ -28,7 +30,7 @@ pub(crate) enum Phase {
 }
 
 #[derive(Clone, Serialize)]
-struct Inflight {
+pub(crate) struct Inflight {
     method: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<SessionId>,
@@ -58,6 +60,20 @@ impl ShutdownMode {
             Self::Restart => 75,
             Self::Stop | Self::Hold | Self::Sigterm => 0,
         }
+    }
+}
+
+/// The soft phase of an upgrade (`drain {prepare: true}`): background
+/// passes yield and new ones wait, while writes are still admitted. It has
+/// its own TTL, so a crashed app never leaves the daemon yielding.
+struct Prepare {
+    deadline: Instant,
+    expires_at: SystemTime,
+}
+
+impl Prepare {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline || SystemTime::now() >= self.expires_at
     }
 }
 
@@ -94,13 +110,18 @@ impl Lease {
 #[derive(Default)]
 struct State {
     lease: Option<Lease>,
+    prepare: Option<Prepare>,
     parking: Option<dispatcher::Parking>,
     connections: BTreeMap<u64, UnixStream>,
     inflight: BTreeMap<u64, Inflight>,
     next: u64,
     // A pass counts from admission through completion, including periods
-    // between lock acquisitions or while a child process runs.
-    background: usize,
+    // between lock acquisitions or while a child process runs. Each pass
+    // is named so a blocked drain can say what it waits on.
+    background: BTreeMap<u64, Pass>,
+    // One flag per live background pass that asked for one
+    // (`Background::yield_flag`), true while a drain is requested.
+    yield_flags: Vec<Weak<AtomicBool>>,
     closing: bool,
     terminal_upgrade: Option<StrataError>,
     shutdown: Option<ShutdownMode>,
@@ -109,11 +130,112 @@ struct State {
     refusing: usize,
 }
 
+/// One admitted background pass: what it is and since when.
+#[derive(Clone, Copy)]
+pub(crate) struct Pass {
+    pub(crate) name: &'static str,
+    pub(crate) started_at: SystemTime,
+}
+
+/// How many blockers a seal refusal or `daemon_status.seal_check` lists.
+const BLOCKERS_MAX: usize = 20;
+
+/// One thing the seal waits on. The seal and `daemon_status.seal_check`
+/// build this list from the same inputs, so `idle` in the status means the
+/// seal would pass at that instant.
+#[derive(Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Blocker {
+    /// A write request that blocks the lease.
+    Request(Inflight),
+    /// A named background pass (`Drain::background`).
+    BackgroundPass {
+        name: &'static str,
+        #[serde(with = "serde_rfc3339")]
+        started_at: SystemTime,
+    },
+    /// A repo lock held by background work. `configured` is false for a
+    /// repo a config reload removed, which `holds` leaves out.
+    RepoLock {
+        repo: RepoName,
+        method: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+        #[serde(with = "serde_rfc3339")]
+        since: SystemTime,
+        configured: bool,
+    },
+    /// A session queue place held by background work.
+    SessionQueue {
+        session: SessionId,
+        method: String,
+        #[serde(with = "serde_rfc3339")]
+        since: SystemTime,
+    },
+}
+
+/// The seal's answer: idle, or the (capped) list of what is not.
+#[derive(Clone, Serialize)]
+pub(crate) struct SealCheck {
+    pub(crate) idle: bool,
+    pub(crate) blockers: Vec<Blocker>,
+    /// Blockers beyond [`BLOCKERS_MAX`] that are not listed.
+    pub(crate) more: usize,
+}
+
 impl State {
+    /// The blockers that live in the drain's own state: lease-blocking
+    /// requests and named background passes. Lock holders come from `Locks`.
+    /// `all_requests` also lists the rows a lease permits (handover
+    /// parking waits for every request, the seal only for these).
+    fn state_blockers(&self, all_requests: bool) -> Vec<Blocker> {
+        let requests = self
+            .inflight
+            .values()
+            .filter(|row| all_requests || row.blocks_lease)
+            .cloned()
+            .map(Blocker::Request);
+        let passes = self.background.values().map(|p| Blocker::BackgroundPass {
+            name: p.name,
+            started_at: p.started_at,
+        });
+        requests.chain(passes).collect()
+    }
+
+    pub(crate) fn background_count(&self) -> usize {
+        self.background.len()
+    }
+
     fn expire(&mut self) {
         if self.lease.as_ref().is_some_and(Lease::expired) {
             self.lease = None;
         }
+        if self.prepare.as_ref().is_some_and(Prepare::expired) {
+            self.prepare = None;
+        }
+        self.sync_yield();
+    }
+
+    /// A lease (unsealed or sealed) or a soft-phase prepare exists, or
+    /// handover parking holds.
+    fn drain_requested(&self) -> bool {
+        self.lease.is_some()
+            || self.prepare.is_some()
+            || self.parking.as_ref().is_some_and(|p| p.holding())
+    }
+
+    /// Brings every live yield flag in line with [`State::drain_requested`]
+    /// and forgets the flags of finished passes. Called wherever a lease or
+    /// the parking state changes.
+    fn sync_yield(&mut self) {
+        let requested = self.drain_requested();
+        self.yield_flags.retain(|flag| match flag.upgrade() {
+            Some(flag) => {
+                flag.store(requested, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        });
     }
 }
 
@@ -159,8 +281,8 @@ impl Drain {
         repo: Option<RepoName>,
         blocks_lease: bool,
     ) -> Result<Write> {
-        if blocks_lease && state.lease.is_some() {
-            return Err(draining());
+        if blocks_lease && let Some(lease) = &state.lease {
+            return Err(lease_refusal(lease));
         }
         if blocks_lease && state.closing {
             return Err(shutting_down());
@@ -220,27 +342,119 @@ impl Drain {
         self.admit_request_locked(&mut self.state(), req)
     }
 
-    pub(crate) fn background(&self) -> Option<Background> {
+    /// Admits one background pass named `name` (a stable snake_case label).
+    pub(crate) fn background(&self, name: &'static str) -> Option<Background> {
         let mut state = self.state();
         state.expire();
-        if state.closing
-            || state.lease.is_some()
-            || state.parking.as_ref().is_some_and(|p| p.holding())
-        {
+        // A soft-phase prepare also holds new passes back: they would only
+        // yield at their first boundary.
+        if state.closing || state.drain_requested() {
             return None;
         }
-        state.background += 1;
-        Some(Background(self.clone()))
+        state.next += 1;
+        let id = state.next;
+        state.background.insert(
+            id,
+            Pass {
+                name,
+                started_at: SystemTime::now(),
+            },
+        );
+        Some(Background(self.clone(), id))
+    }
+
+    /// The one idle test. `holders` lists the background lock holders and
+    /// `configured` says whether a repo is still in the config; both run
+    /// under the drain mutex, like the seal always did.
+    fn seal_check_locked(
+        state: &State,
+        holders: impl FnOnce() -> Vec<BackgroundHolder>,
+        configured: impl Fn(&RepoName) -> bool,
+    ) -> SealCheck {
+        let mut blockers = state.state_blockers(false);
+        for h in holders() {
+            blockers.push(match h.repo {
+                Some(repo) => Blocker::RepoLock {
+                    configured: configured(&repo),
+                    repo,
+                    method: h.method,
+                    session: h.session,
+                    since: h.since,
+                },
+                None => match h.session {
+                    Some(session) => Blocker::SessionQueue {
+                        session,
+                        method: h.method,
+                        since: h.since,
+                    },
+                    None => continue,
+                },
+            });
+        }
+        let idle = blockers.is_empty();
+        let more = blockers.len().saturating_sub(BLOCKERS_MAX);
+        blockers.truncate(BLOCKERS_MAX);
+        SealCheck {
+            idle,
+            blockers,
+            more,
+        }
+    }
+
+    /// True while a drain lease (unsealed or sealed) exists or handover
+    /// parking holds: background work should stop at its next safe boundary
+    /// and leave what remains queued.
+    pub(crate) fn drain_requested(&self) -> bool {
+        let mut state = self.state();
+        state.expire();
+        state.drain_requested()
+    }
+
+    /// What `daemon_status.seal_check` reports.
+    pub(crate) fn seal_check(
+        &self,
+        holders: impl FnOnce() -> Vec<BackgroundHolder>,
+        configured: impl Fn(&RepoName) -> bool,
+    ) -> SealCheck {
+        let mut state = self.state();
+        state.expire();
+        Self::seal_check_locked(&state, holders, configured)
     }
 
     pub(crate) fn command(
         &self,
         params: &DrainParams,
-        background_locked: impl FnOnce() -> bool,
+        holders: impl FnOnce() -> Vec<BackgroundHolder>,
+        configured: impl Fn(&RepoName) -> bool,
     ) -> Result<(Value, bool)> {
         let mut state = self.state();
         state.expire();
         match params {
+            DrainParams::Prepare { prepare, ttl_s } => {
+                if !prepare {
+                    state.prepare = None;
+                    state.sync_yield();
+                    return Ok((json!({ "preparing": false }), false));
+                }
+                if state.closing {
+                    return Err(shutting_down());
+                }
+                let ttl = Duration::from_secs(u64::from(
+                    ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
+                ));
+                let prepare = state.prepare.insert(Prepare {
+                    deadline: Instant::now() + ttl,
+                    expires_at: SystemTime::now() + ttl,
+                });
+                let expires_at = serde_rfc3339::format(&prepare.expires_at).ok();
+                // Every running pass is asked to stop at its next safe boundary.
+                state.sync_yield();
+                let check = Self::seal_check_locked(&state, holders, configured);
+                Ok((
+                    json!({ "preparing": true, "expires_at": expires_at, "seal_check": check }),
+                    false,
+                ))
+            }
             DrainParams::Lease {
                 on,
                 ttl_s,
@@ -272,6 +486,7 @@ impl Drain {
                 }
                 if !on {
                     state.lease = None;
+                    state.sync_yield();
                     return Ok((json!({}), false));
                 }
                 let lease = state.lease.get_or_insert_with(|| Lease {
@@ -283,7 +498,10 @@ impl Drain {
                 lease.renew(Duration::from_secs(u64::from(
                     ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
                 )));
-                Ok((json!({ "lease_id": lease.id }), false))
+                let reply = json!({ "lease_id": lease.id });
+                // Every running pass is asked to stop at its next safe boundary.
+                state.sync_yield();
+                Ok((reply, false))
             }
             DrainParams::Seal { lease_id, then, .. } => {
                 let lease = state
@@ -291,21 +509,20 @@ impl Drain {
                     .as_ref()
                     .filter(|l| l.id == *lease_id)
                     .ok_or_else(lease_lost)?;
-                if lease.then.is_some() {
+                // A hold may be turned into a restart once, so the updater can
+                // replace the bundle while this process keeps running from the
+                // old inode and then end it with exit 75 (`daemon.hold_exit`).
+                // Any other second seal is refused as before.
+                let upgrade = lease.then == Some(DrainThen::Hold) && *then == DrainThen::Restart;
+                if lease.then.is_some() && !upgrade {
                     return Err(sealed());
                 }
                 if state.closing {
                     return Err(shutting_down());
                 }
-                if state.inflight.values().any(|row| row.blocks_lease)
-                    || state.background != 0
-                    || background_locked()
-                {
-                    return Err(refusal(
-                        Code::Busy,
-                        "not_idle",
-                        "the daemon still has work in progress",
-                    ));
+                let check = Self::seal_check_locked(&state, holders, configured);
+                if !check.idle {
+                    return Err(not_idle(&check));
                 }
                 state
                     .lease
@@ -315,6 +532,15 @@ impl Drain {
                 Ok((json!({ "lease_id": lease_id }), *then != DrainThen::Hold))
             }
         }
+    }
+
+    /// `daemon_status.drain_prepare`: null, or when the soft phase ends.
+    pub(crate) fn prepare_status(&self) -> Value {
+        let mut state = self.state();
+        state.expire();
+        state.prepare.as_ref().map_or(Value::Null, |p| {
+            json!({ "expires_at": serde_rfc3339::format(&p.expires_at).ok() })
+        })
     }
 
     pub(crate) fn status(&self) -> (Value, Value, Value) {
@@ -408,13 +634,34 @@ impl Drop for Write {
     }
 }
 
-pub(crate) struct Background(Drain);
+pub(crate) struct Background(Drain, u64);
+
+impl Background {
+    /// A pass polls this between units of work. It never kills a child or
+    /// stops mid-write: it ends at a boundary and leaves the rest queued.
+    pub(crate) fn should_yield(&self) -> bool {
+        self.0.drain_requested()
+    }
+
+    /// A flag for `locks::with_yield` / `strata_apfs::with_walk_stop`, so
+    /// the cooperative lock yield also fires when a drain is requested. It
+    /// is true while a drain is requested and false again after it ends.
+    // Not read in this crate yet: the trash purger (wt-gc) passes it as its walk stop.
+    #[allow(dead_code)]
+    pub(crate) fn yield_flag(&self) -> Arc<AtomicBool> {
+        let mut state = self.0.state();
+        state.expire();
+        let flag = Arc::new(AtomicBool::new(state.drain_requested()));
+        state.yield_flags.push(Arc::downgrade(&flag));
+        flag
+    }
+}
 
 impl Drop for Background {
     fn drop(&mut self) {
         let mut state = self.0.state();
-        state.background -= 1;
-        if state.terminal_upgrade.is_some() && state.background == 0 {
+        state.background.remove(&self.1);
+        if state.terminal_upgrade.is_some() && state.background_count() == 0 {
             self.0.inner.replay.notify_all();
         }
     }
@@ -424,8 +671,38 @@ fn refusal(code: Code, reason: &str, message: &str) -> StrataError {
     StrataError::new(code, message).with_detail(json!({ "reason": reason }))
 }
 
+/// `not_idle` with the blockers, so a client can say what it waits on.
+/// Older clients read only `reason`.
+fn not_idle(check: &SealCheck) -> StrataError {
+    StrataError::new(Code::Busy, "the daemon still has work in progress").with_detail(json!({
+        "reason": "not_idle",
+        "blockers": check.blockers,
+        "more": check.more,
+    }))
+}
+
 fn draining() -> StrataError {
     refusal(Code::Busy, "draining", "the daemon is draining")
+}
+
+/// A write refused while an upgrade lease exists. The request was not
+/// started, so the CLI may send it again (`retry_safe`, the same refusal
+/// handover parking gives). A lease sealed to stop says `draining`: that
+/// daemon is not coming back on its own.
+fn lease_refusal(lease: &Lease) -> StrataError {
+    match lease.then {
+        Some(DrainThen::Stop) => draining(),
+        then => StrataError::new(
+            Code::Busy,
+            "the daemon is upgrading; the request was not started",
+        )
+        .with_detail(json!({
+            "reason": "upgrading",
+            "retry_safe": true,
+            "retry_after_ms": 500,
+            "phase": if then.is_some() { "sealed" } else { "lease" },
+        })),
+    }
 }
 
 fn lease_lost() -> StrataError {

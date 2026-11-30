@@ -88,8 +88,17 @@ fn xml(s: &str) -> String {
 /// instead of killing a ref transaction (launchd's default is about 20 s).
 pub const EXIT_TIMEOUT_SECS: u64 = 900;
 
-/// The plist text for `bin` (absolute) and `home` (absolute).
+/// The plist text for `bin` (absolute) and `home` (absolute), without the
+/// launchd `Sockets` entry: the daemon binds its own socket. The entry is
+/// opt-in ([`plist_text_with`]) until launchd socket activation has been
+/// verified under a real launchd.
 pub fn plist_text(bin: &Path, home: &Path) -> String {
+    plist_text_with(bin, home, false)
+}
+
+/// [`plist_text`], with the `Sockets` entry when `sockets` is true (and the
+/// socket path can be a unix socket address, see [`sockets_entry`]).
+pub fn plist_text_with(bin: &Path, home: &Path, sockets: bool) -> String {
     let err = crate::err_log_path(&crate::config_dir_for_home(home));
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -126,7 +135,7 @@ pub fn plist_text(bin: &Path, home: &Path) -> String {
     <string>{path}</string>
   </dict>
   <key>StandardErrorPath</key>
-  <string>{err}</string>
+  <string>{err}</string>{sockets}
 </dict>
 </plist>
 "#,
@@ -136,6 +145,61 @@ pub fn plist_text(bin: &Path, home: &Path) -> String {
         bin = xml(&bin.to_string_lossy()),
         path = xml(&crate::install_path_for_home(home)),
         err = xml(&err.to_string_lossy()),
+        sockets = if sockets {
+            sockets_entry(home)
+        } else {
+            String::new()
+        },
+    )
+}
+
+/// `sockaddr_un.sun_path` is 104 bytes on macOS, with the final NUL.
+const SUN_PATH_MAX: usize = 104;
+
+/// `SockListenBacklog` for the launchd socket. The kernel caps any listen
+/// backlog at `kern.ipc.somaxconn` (128 by default on macOS), so this only
+/// helps where that is raised; launchd's own default is smaller still.
+pub const SOCK_LISTEN_BACKLOG: u32 = 1024;
+
+/// The launchd `Sockets` entry that makes launchd own the daemon socket
+/// (feature `daemon.socket_activation`, `launchd_socket.rs`): clients that
+/// connect while the daemon restarts wait in the backlog. The path is the
+/// daemon's own socket path, written literally (a space needs no quoting in a
+/// plist string; only XML escaping). Mode 0600 matches `startup::bind`.
+/// Nothing is written when the path cannot be a unix socket address (too long
+/// or not UTF-8): the daemon then binds the socket itself as before.
+///
+/// launchd creates the socket before it starts the job, and does not create
+/// the directory: the config directory must exist when the job is loaded
+/// (`install_agent_with` and the app's setup create it).
+pub fn sockets_entry(home: &Path) -> String {
+    let socket = crate::socket_path(&crate::config_dir_for_home(home));
+    let Some(text) = socket.to_str() else {
+        return String::new();
+    };
+    if text.len() >= SUN_PATH_MAX {
+        return String::new();
+    }
+    format!(
+        r#"
+  <key>Sockets</key>
+  <dict>
+    <key>{name}</key>
+    <dict>
+      <key>SockPathName</key>
+      <string>{path}</string>
+      <key>SockPathMode</key>
+      <integer>{mode}</integer>
+      <key>SockType</key>
+      <string>stream</string>
+      <key>SockListenBacklog</key>
+      <integer>{backlog}</integer>
+    </dict>
+  </dict>"#,
+        name = crate::launchd_socket::SOCKET_NAME,
+        path = xml(text),
+        mode = 0o600,
+        backlog = SOCK_LISTEN_BACKLOG,
     )
 }
 
@@ -149,11 +213,15 @@ pub enum Invocation {
     Help,
     /// `--version` / `-V`.
     Version,
-    /// `--print-plist [BIN]`: the agent plist for `BIN` (absolute; default
-    /// this executable) and `$HOME`, for the human to save as
+    /// `--print-plist [--sockets] [BIN]`: the agent plist for `BIN` (absolute;
+    /// default this executable) and `$HOME`, for the human to save as
     /// `~/Library/LaunchAgents/com.gwd.git-stratad.plist`. A Homebrew
     /// install passes the stable `opt` path so upgrades keep it valid.
-    PrintPlist(Option<PathBuf>),
+    /// `--sockets` adds the launchd `Sockets` entry (off by default).
+    PrintPlist {
+        bin: Option<PathBuf>,
+        sockets: bool,
+    },
     /// `--check-config PATH`: validate an explicit file without starting.
     CheckConfig(PathBuf),
 }
@@ -161,7 +229,8 @@ pub enum Invocation {
 pub const USAGE: &str =
     "usage: git-stratad                          serve (launchd starts it this way)
        git-stratad --version | -V
-       git-stratad --print-plist [ABSOLUTE_BIN]  print the LaunchAgent plist for $HOME
+       git-stratad --print-plist [--sockets] [ABSOLUTE_BIN]
+                                                 print the LaunchAgent plist for $HOME
        git-stratad --check-config PATH         validate a config and print JSON
        git-stratad --help | -h
 ";
@@ -174,16 +243,25 @@ pub fn parse_invocation(args: &[std::ffi::OsString]) -> Result<Invocation> {
         [] => Ok(Invocation::Serve),
         [a] if a == "--help" || a == "-h" => Ok(Invocation::Help),
         [a] if a == "--version" || a == "-V" => Ok(Invocation::Version),
-        [a] if a == "--print-plist" => Ok(Invocation::PrintPlist(None)),
-        [a, bin] if a == "--print-plist" => {
-            let bin = PathBuf::from(bin);
-            if !bin.is_absolute() {
+        [a, rest @ ..] if a == "--print-plist" => {
+            let sockets = rest.iter().any(|r| r == "--sockets");
+            let mut paths = rest.iter().filter(|r| *r != "--sockets");
+            let bin = paths.next().map(PathBuf::from);
+            if paths.next().is_some() || rest.iter().filter(|r| *r == "--sockets").count() > 1 {
+                return Err(bad(format!(
+                    "unexpected arguments {:?}; see git-stratad --help",
+                    args
+                )));
+            }
+            if let Some(bin) = &bin
+                && !bin.is_absolute()
+            {
                 return Err(bad(format!(
                     "--print-plist needs an absolute path, got {}",
                     bin.display()
                 )));
             }
-            Ok(Invocation::PrintPlist(Some(bin)))
+            Ok(Invocation::PrintPlist { bin, sockets })
         }
         [a, path] if a == "--check-config" => Ok(Invocation::CheckConfig(PathBuf::from(path))),
         _ => Err(bad(format!(

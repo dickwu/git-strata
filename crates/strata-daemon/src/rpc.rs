@@ -125,6 +125,12 @@ pub enum DrainParams {
         lease_id: String,
         then: DrainThen,
     },
+    /// The soft phase (`daemon.drain_prepare`): passes yield, writes run.
+    Prepare {
+        prepare: bool,
+        #[serde(default)]
+        ttl_s: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -683,6 +689,15 @@ impl Reply {
 struct EnvelopeOptions {
     #[serde(default)]
     client: Option<String>,
+    #[serde(default)]
+    request_id: Option<String>,
+}
+
+/// The envelope `request_id` of a line `parse_request` accepted
+/// (feature `envelope.request_id`), or None.
+pub(crate) fn envelope_request_id(line: &[u8]) -> Option<String> {
+    let v: Value = serde_json::from_slice(line).ok()?;
+    v.get("request_id")?.as_str().map(str::to_string)
 }
 
 /// Parse one request line. An `Err` is the reply to send instead.
@@ -720,14 +735,28 @@ fn parse_with_client(line: &[u8], observed: impl FnOnce(&str)) -> Result<Request
         None => return Err(failed(&id, "missing method".into())),
     };
     let params = obj.remove("params");
-    if let Some(k) = obj.keys().find(|k| k.as_str() != "client") {
+    if let Some(k) = obj
+        .keys()
+        .find(|k| k.as_str() != "client" && k.as_str() != "request_id")
+    {
         return Err(failed(&id, format!("unknown envelope field {k:?}")));
     }
     if obj.get("client").is_some_and(Value::is_null) {
         return Err(failed(&id, "client must be a semantic version".into()));
     }
+    if obj.get("request_id").is_some_and(|v| !v.is_string()) {
+        return Err(failed(&id, "request_id must be a string".into()));
+    }
     let options: EnvelopeOptions = serde_json::from_value(Value::Object(obj))
         .map_err(|e| failed(&id, format!("invalid envelope: {e}")))?;
+    if let Some(rid) = &options.request_id
+        && !crate::request_ids::valid(rid)
+    {
+        return Err(failed(
+            &id,
+            "request_id must be 8 to 64 of [A-Za-z0-9_-]".into(),
+        ));
+    }
     if let Some(client) = options.client {
         let version = strata_types::release_version(&client)
             .ok_or_else(|| failed(&id, "client must be a semantic version".into()))?;

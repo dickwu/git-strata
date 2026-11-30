@@ -624,12 +624,37 @@ fn print_plist_and_version_only_print() {
     assert_eq!(parse_invocation(&os(&["-h"])).unwrap(), Invocation::Help);
     assert_eq!(
         parse_invocation(&os(&["--print-plist"])).unwrap(),
-        Invocation::PrintPlist(None)
+        Invocation::PrintPlist {
+            bin: None,
+            sockets: false
+        }
+    );
+    // `--sockets` is a flag, before or after the path, at most once.
+    for args in [
+        &["--print-plist", "--sockets", "/a"][..],
+        &["--print-plist", "/a", "--sockets"],
+    ] {
+        assert_eq!(
+            parse_invocation(&os(args)).unwrap(),
+            Invocation::PrintPlist {
+                bin: Some("/a".into()),
+                sockets: true
+            }
+        );
+    }
+    assert_eq!(
+        parse_invocation(&os(&["--print-plist", "--sockets"])).unwrap(),
+        Invocation::PrintPlist {
+            bin: None,
+            sockets: true
+        }
     );
     for bad in [
         &["--print-plist", "rel/git-stratad"][..],
         &["--serve"],
         &["--print-plist", "/a", "/b"],
+        &["--print-plist", "--sockets", "--sockets"],
+        &["--sockets"],
     ] {
         let e = parse_invocation(&os(bad)).unwrap_err();
         assert_eq!(e.code, Code::InvalidInput, "{bad:?}");
@@ -660,6 +685,14 @@ fn print_plist_and_version_only_print() {
         String::from_utf8(out.stdout).unwrap(),
         plist_text(Path::new(bin), home.path())
     );
+    let out = run(&["--print-plist", "--sockets", bin]);
+    assert!(out.status.success());
+    let with = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        with,
+        strata_daemon::plist::plist_text_with(Path::new(bin), home.path(), true)
+    );
+    assert!(with.contains("<key>Sockets</key>"));
     let out = run(&["--version"]);
     assert!(out.status.success());
     assert_eq!(
@@ -685,4 +718,45 @@ fn print_plist_and_version_only_print() {
         !strata_daemon::config_dir_for_home(home.path()).exists(),
         "nothing created under HOME"
     );
+}
+
+#[test]
+fn plist_gives_launchd_the_daemon_socket() {
+    use strata_daemon::plist::{plist_text, plist_text_with, sockets_entry};
+    let bin = Path::new("/Applications/GIT STRATA.app/Contents/MacOS/git-stratad");
+    // A space and an `&` in the path stay one literal string, XML-escaped.
+    let home = Path::new("/Users/a b&c");
+    // Off by default: the daemon binds its own socket.
+    assert!(!plist_text(bin, home).contains("Sockets"));
+    let text = plist_text_with(bin, home, true);
+    let socket = strata_daemon::socket_path(&strata_daemon::config_dir_for_home(home));
+    assert_eq!(
+        socket.to_str().unwrap(),
+        "/Users/a b&c/Library/Application Support/git-strata/daemon.sock"
+    );
+    for want in [
+        "<key>Sockets</key>",
+        "<key>Listener</key>",
+        "<key>SockPathName</key>\n      <string>/Users/a b&amp;c/Library/Application Support/git-strata/daemon.sock</string>",
+        "<key>SockPathMode</key>\n      <integer>384</integer>",
+        "<key>SockType</key>\n      <string>stream</string>",
+        "<key>SockListenBacklog</key>\n      <integer>1024</integer>",
+        "<key>SuccessfulExit</key>",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in {text}");
+    }
+    assert!(text.ends_with("</dict>\n</plist>\n"));
+    assert_eq!(
+        text.matches("<dict>").count(),
+        text.matches("</dict>").count()
+    );
+    // A path that cannot fit sockaddr_un leaves launchd out of it.
+    let long = std::path::PathBuf::from(format!("/Users/{}", "x".repeat(60)));
+    assert_eq!(sockets_entry(&long), "");
+    assert!(!plist_text_with(bin, &long, true).contains("Sockets"));
+    // The socket name is the one the daemon asks launchd for.
+    assert_eq!(strata_daemon::launchd_socket::SOCKET_NAME, "Listener");
+    assert_eq!(strata_daemon::plist::SOCK_LISTEN_BACKLOG, 1024);
+    // The plain plist has no backlog key either.
+    assert!(!plist_text(bin, home).contains("SockListenBacklog"));
 }

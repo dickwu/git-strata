@@ -47,6 +47,13 @@ struct Sim {
     sealed: bool,
     next_lease: u32,
     busy_until: u64,
+    /// When the busy work began (seconds since the epoch), if its row says.
+    busy_started: Option<u64>,
+    /// Answer with the daemon's own `seal_check` (a background size scan).
+    seal_check: bool,
+    /// Advertise `daemon.drain_prepare` (slice 10d soft phase).
+    prepare_feature: bool,
+    prepared: bool,
     seal_pause: u64,
     missing: bool,
     stopped: bool,
@@ -83,6 +90,10 @@ impl Default for Sim {
             sealed: false,
             next_lease: 1,
             busy_until: 0,
+            busy_started: None,
+            seal_check: false,
+            prepare_feature: false,
+            prepared: false,
             seal_pause: 0,
             missing: false,
             stopped: true,
@@ -409,15 +420,41 @@ impl MoveDrain for Fake {
                 })
             });
             let busy = now < sim.busy_until;
-            Ok(json!({
+            let mut status = json!({
                 "pid": pid, "version": version,
                 "started": strata_types::serde_rfc3339::format(&(SystemTime::UNIX_EPOCH + Duration::from_secs(sim.started))).unwrap(),
                 "features": if sim.feature { vec!["daemon.drain"] } else { Vec::new() },
                 "store_schema": sim.live_schema,
                 "draining": held,
-                "inflight": if busy { vec![json!({"phase":"confirming"})] } else { vec![] },
+                "inflight": if busy {
+                    let mut row = json!({"phase":"running"});
+                    if let Some(at) = sim.busy_started {
+                        row["started_at"] = json!(strata_types::serde_rfc3339::format(
+                            &(SystemTime::UNIX_EPOCH + Duration::from_secs(at))
+                        ).unwrap());
+                    }
+                    vec![row]
+                } else { vec![] },
                 "holds": if busy { vec![json!({"origin":"background"})] } else { vec![] },
-            }))
+            });
+            if sim.seal_check {
+                status["features"] = json!(["daemon.drain", "daemon.seal_check"]);
+                status["inflight"] = json!([]);
+                status["holds"] = json!([]);
+                status["seal_check"] = json!({
+                    "idle": !busy,
+                    "blockers": if busy {
+                        vec![json!({"kind":"background_pass","name":"du_scan","started_at":"1970-01-01T00:00:01Z"})]
+                    } else { vec![] },
+                    "more": 0,
+                });
+            }
+            if sim.prepare_feature
+                && let Some(features) = status["features"].as_array_mut()
+            {
+                features.push(json!(strata_client::DRAIN_PREPARE_FEATURE));
+            }
+            Ok(status)
         })
     }
 
@@ -428,6 +465,15 @@ impl MoveDrain for Fake {
             let from_bundle = sim.loaded == Loaded::Bundle;
             let now = self.time.load(Ordering::Relaxed);
             assert!(sim.pid.is_some());
+            if let Some(on) = params.get("prepare").and_then(Value::as_bool) {
+                assert!(sim.prepare_feature && !from_bundle);
+                assert_eq!(params, strata_client::drain_prepare_params(on));
+                // The soft phase never runs with a lease.
+                assert!(sim.lease.is_none());
+                sim.prepared = on;
+                sim.events.push(if on { "soft_on" } else { "soft_off" }.into());
+                return Ok(json!({ "preparing": on }));
+            }
             if from_bundle && params["on"] != false {
                 assert_eq!(self.saved().unwrap().phase, Phase::RollbackHold);
             }
@@ -692,7 +738,7 @@ async fn moves_formula_in_order_with_renewal_and_a_hold_longer_than_any_ttl() {
         ]
     );
     assert!(test.events().contains(&"renew".into()));
-    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { inflight, background } if inflight.len() == 1 && background.len() == 1)));
+    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { inflight, background, .. } if inflight.len() == 1 && background.len() == 1)));
     assert_eq!(progress.last(), Some(&UpdateState::Done));
     assert_eq!(test.fake.plist_program(), test.mover.program());
     assert_eq!(fs::read(test.mover.backup()).unwrap(), test.legacy);
@@ -2033,6 +2079,213 @@ async fn active_drain_consumes_cancel_without_waiting_for_the_daemon_to_be_idle(
     assert!(!test.fake.sim.lock().unwrap().disabled);
     assert!(test.fake.time.load(Ordering::Relaxed) < 120);
     assert!(!test.mover.has_pending_move().unwrap());
+}
+
+#[tokio::test]
+async fn move_draining_progress_uses_seal_check() {
+    let test = Test::new(Sim {
+        busy_until: 35,
+        seal_check: true,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    let draining: Vec<_> = progress
+        .iter()
+        .filter_map(|p| match p {
+            UpdateState::Draining {
+                inflight,
+                blockers,
+                hidden,
+                ..
+            } => Some((inflight.len(), blockers.clone(), *hidden)),
+            _ => None,
+        })
+        .collect();
+    assert!(!draining.is_empty());
+    for (inflight, blockers, hidden) in draining {
+        assert_eq!((inflight, blockers.len(), hidden), (0, 1, false));
+        assert_eq!(blockers[0]["name"], "du_scan");
+    }
+    assert_eq!(progress.last(), Some(&UpdateState::Done));
+}
+
+#[tokio::test]
+async fn move_soft_phase_waits_without_a_lease_then_holds() {
+    let test = Test::new(Sim {
+        busy_until: 5,
+        seal_check: true,
+        prepare_feature: true,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::Done));
+    let events = test.fake.sim.lock().unwrap().events.clone();
+    let at = |e: &str| events.iter().position(|x| x == e);
+    let soft = at("soft_on").expect("soft phase");
+    let drain = at("drain:old").expect("lease taken");
+    assert!(soft < drain, "{events:?}");
+    assert!(at("soft_off").is_none(), "the hold ends it: {events:?}");
+    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { .. })));
+}
+
+#[tokio::test]
+async fn move_soft_phase_timeout_restores_without_a_lease() {
+    let test = Test::new(Sim {
+        busy_until: 10_000,
+        busy_started: None,
+        seal_check: true,
+        prepare_feature: true,
+        ..Sim::default()
+    });
+    let error = test.mover.run(None, None, &mut |_| {}).await.unwrap_err();
+    let events = test.fake.sim.lock().unwrap().events.clone();
+    assert!(events.iter().any(|e| e == "soft_on"), "{events:?}");
+    assert!(events.iter().any(|e| e == "soft_off"), "{events:?}");
+    assert!(!events.iter().any(|e| e == "drain:old"), "no lease: {events:?}");
+    assert!(!test.fake.sim.lock().unwrap().prepared);
+    let text = format!("{:?}", error);
+    assert!(text.contains("move_drain_timeout"), "{text}");
+}
+
+#[tokio::test]
+async fn move_precheck_busy_saves_no_hold() {
+    let test = Test::new(Sim {
+        busy_until: 10_000,
+        busy_started: Some(0),
+        ..Sim::default()
+    });
+    test.fake.time.store(100, Ordering::Relaxed);
+    let mut progress = Vec::new();
+    let error = test
+        .mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert_eq!(error.detail["drain"]["reason"], "move_daemon_busy");
+    assert_eq!(
+        error.detail["drain"]["blockers"].as_array().unwrap().len(),
+        2
+    );
+    // No lease, no seal, no journal left behind, and the legacy daemon serves.
+    assert!(test.actions().is_empty(), "{:?}", test.events());
+    assert!(
+        !test
+            .events()
+            .iter()
+            .any(|e| e.starts_with("drain:") || e == "unseal")
+    );
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert!(
+        !progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { .. }))
+    );
+}
+
+#[tokio::test]
+async fn move_drain_timeout_releases_hold_and_restores_legacy() {
+    let test = Test::new(Sim {
+        busy_until: 10_000,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    let error = test
+        .mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"), "{error:?}");
+    assert_eq!(error.detail["drain"]["reason"], "move_drain_timeout");
+    assert_eq!(
+        error.detail["drain"]["blockers"].as_array().unwrap().len(),
+        2
+    );
+    assert!(test.events().iter().any(|e| e == "drain:old"));
+    assert!(
+        test.events().iter().any(|e| e == "unseal"),
+        "the lease is released"
+    );
+    assert!(!test.events().iter().any(|e| e.starts_with("seal:")));
+    assert!(!test.fake.sim.lock().unwrap().disabled);
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { waited_s, .. } if *waited_s >= 175))
+    );
+    let waited = test.fake.time.load(Ordering::Relaxed);
+    assert!((180..200).contains(&waited), "waited until {waited}");
+}
+
+#[tokio::test]
+async fn resumed_move_restarts_drain_timer() {
+    let test = Test::new(Sim::default());
+    test.interrupted(Phase::Drain, None).await;
+    let mut record = test.recorded(Phase::Drain);
+    record.hold = Some(Hold {
+        daemon: record.predecessor.clone().unwrap(),
+        lease_id: "saved-hold".into(),
+    });
+    test.mover.save(Some(&record)).unwrap();
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.lease = Some("saved-hold".into());
+        sim.busy_until = 100_000;
+    }
+    // The move began long ago; only the time since this run counts.
+    test.fake.time.fetch_add(5_000, Ordering::Relaxed);
+    let before = test.fake.time.load(Ordering::Relaxed);
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"), "{error:?}");
+    let waited = test.fake.time.load(Ordering::Relaxed) - before;
+    assert!((180..200).contains(&waited), "waited {waited}");
+    assert!(test.events().iter().any(|e| e == "unseal"));
+}
+
+#[tokio::test]
+async fn rollback_drain_does_not_release_on_timeout() {
+    let test = Test::new(Sim::default());
+    test.interrupted(Phase::RollbackHold, None).await;
+    fs::rename(test.mover.staged(), test.mover.plist()).unwrap();
+    let mut record = test.recorded(Phase::RollbackHold);
+    record.service_attempt = Some(ServiceAttempt::Enable);
+    test.mover.save(Some(&record)).unwrap();
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.loaded = Loaded::Bundle;
+        sim.disabled = true;
+        sim.pid = Some(21);
+        sim.started = 21;
+        sim.busy_until = 600;
+    }
+    let mut progress = Vec::new();
+    let _ = test.mover.check_repair(&mut |p| progress.push(p)).await;
+    let events = test.events();
+    let seal = events.iter().position(|e| e.starts_with("seal:"));
+    let unseal = events.iter().position(|e| e == "unseal");
+    assert!(
+        seal.is_some(),
+        "rollback waited out the busy work and sealed: {events:?}"
+    );
+    assert!(
+        unseal.is_none_or(|u| Some(u) > seal),
+        "never released before the seal: {events:?}"
+    );
+    assert!(test.fake.time.load(Ordering::Relaxed) >= 600);
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { waited_s, .. } if *waited_s >= 180))
+    );
 }
 
 #[tokio::test]

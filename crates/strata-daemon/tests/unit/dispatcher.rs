@@ -3,6 +3,7 @@
 
 use super::*;
 use std::io::{BufRead, Cursor, Write as _};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, mpsc};
 use std::thread::{self, Scope};
 
@@ -41,7 +42,7 @@ fn pair<'s>(
     client.write_all(initial).unwrap();
     drain.register(id, stream.try_clone().unwrap());
     scope.spawn(move || {
-        let _ = drain.serve_stream(id, stream, &BusyLog::default(), &mut io::sink(), handle);
+        let _ = drain.serve_stream(id, stream, &BusyLog::default(), &crate::request_ids::RequestIds::in_memory(), &mut io::sink(), handle);
     });
     BufReader::new(client)
 }
@@ -139,7 +140,7 @@ fn u2_count_cap_detaches_and_replays_in_sequence_with_the_exact_suffix() {
         assert_eq!(
             drain.status().2,
             json!({"id":ID,"phase":"park","to":TARGET,"parked":64,
-            "waiting_on":{"inflight":[],"background":0}})
+            "waiting_on":{"inflight":[],"background":0,"blockers":[]}})
         );
         assert!(drain.abort_parking(ID));
         for (id, client) in clients.iter_mut().enumerate() {
@@ -253,7 +254,7 @@ fn u2_preview_has_one_dispatch_guard_and_parking_fences_new_background_work() {
     let (entered, ready) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let released = Mutex::new(released);
-    let pass = drain.background().unwrap();
+    let pass = drain.background("test_pass").unwrap();
     let handle = |req: Request, write: Option<Write>| {
         assert!(write.is_some(), "preview entered handler without admission");
         if req.id == "first" {
@@ -273,21 +274,26 @@ fn u2_preview_has_one_dispatch_guard_and_parking_fences_new_background_work() {
         let (_, inflight, status) = drain.status();
         assert_eq!(inflight.as_array().unwrap().len(), 1);
         assert_eq!(inflight[0]["method"], "publish_plan");
-        assert_eq!(
-            status["waiting_on"],
-            json!({"inflight":inflight,"background":1})
-        );
-        assert!(drain.background().is_none());
+        let waiting = &status["waiting_on"];
+        assert_eq!(waiting["inflight"], inflight);
+        assert_eq!(waiting["background"], 1);
+        let blockers = waiting["blockers"].as_array().unwrap();
+        assert_eq!(blockers.len(), 2);
+        assert_eq!(blockers[0]["kind"], "request");
+        assert_eq!(blockers[0]["method"], "publish_plan");
+        assert_eq!(blockers[1]["kind"], "background_pass");
+        assert_eq!(blockers[1]["name"], "test_pass");
+        assert!(drain.background("test_pass").is_none());
         drop(pass);
         release.send(()).unwrap();
         assert_eq!(reply(&mut first)["id"], "first");
         assert_eq!(
             drain.status().2["waiting_on"],
-            json!({"inflight":[],"background":0})
+            json!({"inflight":[],"background":0,"blockers":[]})
         );
         assert!(drain.abort_parking(ID));
         assert_eq!(reply(&mut second)["id"], "second");
-        assert!(drain.background().is_some());
+        assert!(drain.background("test_pass").is_some());
     });
 }
 
@@ -298,7 +304,7 @@ fn u2_generation_bound_streams_refuse_every_id_through_abort_until_client_close_
     let handle = |req: Request, _: Option<Write>| {
         methods.lock().unwrap().push(req.method);
         let data = match &req.params {
-            Params::Drain(p) => drain.command(p, || false).unwrap().0,
+            Params::Drain(p) => drain.command(p, Vec::new, |_| true).unwrap().0,
             _ => json!({"pid": 17, "started":"fixture"}),
         };
         Reply::ok(&req.id, data)
@@ -491,6 +497,7 @@ fn u4_real_request_method_controls_admission_across_the_rpc_corpus() {
                 1,
                 stream,
                 &BusyLog::default(),
+                &crate::request_ids::RequestIds::in_memory(),
                 &mut io::sink(),
                 &|req, _| {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -581,6 +588,7 @@ fn u2_annotated_frame_logs_once_on_receipt_and_replays_despite_log_failure() {
                     0,
                     stream,
                     &BusyLog::default(),
+                    &crate::request_ids::RequestIds::in_memory(),
                     &mut Full(&count),
                     &|req, _| Reply::ok(&req.id, json!({})),
                 )
@@ -597,4 +605,214 @@ fn u2_annotated_frame_logs_once_on_receipt_and_replays_despite_log_failure() {
         );
     });
     assert_eq!(count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn background_pass_names_and_drop() {
+    let drain = Drain::default();
+    let names = |d: &Drain| -> Vec<&'static str> {
+        d.state().background.values().map(|p| p.name).collect()
+    };
+    let before = std::time::SystemTime::now();
+    let a = drain.background("du_scan").unwrap();
+    let b = drain.background("catch_up").unwrap();
+    assert_eq!(names(&drain), ["du_scan", "catch_up"]);
+    assert_eq!(drain.state().background_count(), 2);
+    assert!(
+        drain
+            .state()
+            .background
+            .values()
+            .all(|p| p.started_at >= before)
+    );
+    drop(a);
+    assert_eq!(names(&drain), ["catch_up"]);
+    assert_eq!(drain.state().background_count(), 1);
+    drop(b);
+    assert!(names(&drain).is_empty());
+    assert_eq!(drain.state().background_count(), 0);
+}
+
+#[test]
+fn background_pass_drop_wakes_terminal_stop_at_zero() {
+    let drain = Drain::default();
+    let pass = drain.background("volume_sample").unwrap();
+    drain.state().terminal_upgrade = Some(StrataError::upgrading("t", "park", 0));
+    thread::scope(|s| {
+        let waiter = s.spawn(|| {
+            let state = drain.state();
+            let _state = drain
+                .inner
+                .replay
+                .wait_while(state, |s| s.background_count() != 0)
+                .unwrap();
+        });
+        thread::sleep(Duration::from_millis(50));
+        assert!(!waiter.is_finished());
+        drop(pass);
+        waiter.join().unwrap();
+    });
+}
+
+#[test]
+fn seal_check_lists_every_seal_input() {
+    use crate::locks::BackgroundHolder;
+    let drain = Drain::default();
+    let tool = strata_types::RepoName::try_from("tool".to_string()).unwrap();
+    let session = strata_types::SessionId::try_from("s-abcdefgh".to_string()).unwrap();
+    let holders = |repo: bool, queue: bool| {
+        move || {
+            let now = std::time::SystemTime::now();
+            let mut out = Vec::new();
+            if repo {
+                out.push(BackgroundHolder {
+                    repo: Some(strata_types::RepoName::try_from("gone".to_string()).unwrap()),
+                    session: None,
+                    method: "catch_up".into(),
+                    since: now,
+                });
+            }
+            if queue {
+                out.push(BackgroundHolder {
+                    repo: None,
+                    session: Some(
+                        strata_types::SessionId::try_from("s-abcdefgh".to_string()).unwrap(),
+                    ),
+                    method: "daemon".into(),
+                    since: now,
+                });
+            }
+            out
+        }
+    };
+    let configured = |r: &strata_types::RepoName| r == &tool;
+    let idle = drain.seal_check(holders(false, false), configured);
+    assert!(idle.idle && idle.blockers.is_empty() && idle.more == 0);
+
+    let pass = drain.background("du_scan").unwrap();
+    let check = drain.seal_check(holders(true, true), configured);
+    assert!(!check.idle);
+    let json = serde_json::to_value(&check).unwrap();
+    let kinds: Vec<_> = json["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["background_pass", "repo_lock", "session_queue"]);
+    assert_eq!(json["blockers"][0]["name"], "du_scan");
+    // A lock on a repo the config no longer has is named, not hidden.
+    assert_eq!(json["blockers"][1]["repo"], "gone");
+    assert_eq!(json["blockers"][1]["configured"], false);
+    assert_eq!(json["blockers"][2]["session"], session.as_str());
+    assert_eq!(json["more"], 0);
+    // Remove each input in turn: idle only when all are gone.
+    assert!(!drain.seal_check(holders(true, false), configured).idle);
+    assert!(!drain.seal_check(holders(false, true), configured).idle);
+    assert!(!drain.seal_check(holders(false, false), configured).idle);
+    drop(pass);
+    assert!(drain.seal_check(holders(false, false), configured).idle);
+}
+
+#[test]
+fn seal_check_caps_the_blocker_list_and_counts_the_rest() {
+    let drain = Drain::default();
+    let passes: Vec<_> = (0..25)
+        .map(|_| drain.background("du_scan").unwrap())
+        .collect();
+    let check = drain.seal_check(Vec::new, |_| true);
+    assert!(!check.idle);
+    assert_eq!(check.blockers.len(), 20);
+    assert_eq!(check.more, 5);
+    drop(passes);
+}
+
+#[test]
+fn seal_refusal_detail_carries_the_seal_check_blockers() {
+    let drain = Drain::default();
+    let lease: DrainParams = serde_json::from_value(json!({ "on": true })).unwrap();
+    let id = drain.command(&lease, Vec::new, |_| true).unwrap().0["lease_id"].clone();
+    // A lease refuses new passes, so the pass has to exist first.
+    let drain2 = Drain::default();
+    let _pass = drain2.background("catch_up").unwrap();
+    let id2 = drain2.command(&lease, Vec::new, |_| true).unwrap().0["lease_id"].clone();
+    let seal: DrainParams =
+        serde_json::from_value(json!({ "seal": true, "lease_id": id2, "then": "hold" })).unwrap();
+    let error = drain2.command(&seal, Vec::new, |_| true).unwrap_err();
+    assert_eq!(error.detail.as_ref().unwrap()["reason"], "not_idle");
+    assert_eq!(
+        error.detail.as_ref().unwrap()["blockers"],
+        serde_json::to_value(drain2.seal_check(Vec::new, |_| true).blockers).unwrap()
+    );
+    assert_eq!(error.detail.as_ref().unwrap()["blockers"][0]["name"], "catch_up");
+    // The idle drain seals.
+    let seal: DrainParams =
+        serde_json::from_value(json!({ "seal": true, "lease_id": id, "then": "hold" })).unwrap();
+    assert!(drain.command(&seal, Vec::new, |_| true).is_ok());
+}
+
+fn lease_params(json: Value) -> DrainParams {
+    serde_json::from_value(json).unwrap()
+}
+
+#[test]
+fn lease_sets_yield_flags_and_release_clears_them() {
+    let drain = Drain::default();
+    let none = |_: &strata_types::RepoName| true;
+    let pass = drain.background("du_scan").unwrap();
+    let flag = pass.yield_flag();
+    assert!(!drain.drain_requested() && !pass.should_yield());
+    assert!(!flag.load(Ordering::SeqCst));
+    let id = drain
+        .command(&lease_params(json!({ "on": true })), Vec::new, none)
+        .unwrap()
+        .0["lease_id"]
+        .clone();
+    assert!(drain.drain_requested() && pass.should_yield());
+    assert!(flag.load(Ordering::SeqCst), "a lease asks a running pass to yield");
+    // A pass that registers its flag while a lease exists starts asked.
+    assert!(pass.yield_flag().load(Ordering::SeqCst));
+    drain
+        .command(
+            &lease_params(json!({ "on": false, "lease_id": id })),
+            Vec::new,
+            none,
+        )
+        .unwrap();
+    assert!(!drain.drain_requested() && !pass.should_yield());
+    assert!(!flag.load(Ordering::SeqCst), "the flag follows the lease back down");
+}
+
+#[test]
+fn expired_lease_clears_yield_flags_and_dead_flags_are_forgotten() {
+    let drain = Drain::default();
+    let pass = drain.background("du_scan").unwrap();
+    let flag = pass.yield_flag();
+    drain
+        .command(
+            &lease_params(json!({ "on": true, "ttl_s": 1 })),
+            Vec::new,
+            |_| true,
+        )
+        .unwrap();
+    assert!(flag.load(Ordering::SeqCst));
+    thread::sleep(Duration::from_millis(1100));
+    assert!(!drain.drain_requested());
+    assert!(!flag.load(Ordering::SeqCst));
+    drop(flag);
+    assert!(!drain.drain_requested());
+    assert!(drain.state().yield_flags.is_empty());
+}
+
+#[test]
+fn handover_parking_asks_passes_to_yield() {
+    let drain = Drain::default();
+    let pass = drain.background("catch_up").unwrap();
+    let flag = pass.yield_flag();
+    assert!(drain.begin_parking(ID, TARGET));
+    assert!(drain.drain_requested() && pass.should_yield());
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(drain.abort_parking(ID));
+    assert!(!drain.drain_requested());
+    assert!(!flag.load(Ordering::SeqCst));
 }

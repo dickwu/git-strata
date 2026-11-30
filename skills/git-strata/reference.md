@@ -82,6 +82,9 @@ data root (`[paths] root`, default `~/.strata`) as
 | `session ports` | `--session <S>`, `--repo <R>` (defaults: cwd's session; cwd's repo, else every repo), or `--all` (read-only, every live workspace; unleased ones show `ports: null`, `reason: "unleased"`); `--check` (who listens on each port); `--reassign` (move exactly one workspace's lease to another block) | no | yes when the lease exists | `{leases:[{session,repo,path,tauri_app_root,ports:{web,connector,connector_mcp,aux},env:{...},check?}]}` |
 | `session exec -- <CMD>...` | `--session <S>`, `--repo <R>` (exactly one workspace), `--tauri` (add `--config $STRATA_TAURI_DEV_CONFIG` to `tauri dev`), `--no-check` | no | yes when the lease exists | none: the process becomes `<CMD>` (its output and exit code) with the lease env set |
 
+Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
+a seal refuse).
+
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
 requests, and `waiting_on` lists inflight work and counts background passes.

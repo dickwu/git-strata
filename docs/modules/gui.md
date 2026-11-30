@@ -645,6 +645,8 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
 | watch 断开 / 45 s 无心跳 | 状态栏从 "Live" 变 "Reconnecting…"，切到轮询 | 自动重连；重连后按握手补发或快照 |
 | `store_unavailable`（daemon 在退避重试） | Daemon 屏说明正在重试与原因，附 TCC 引导 | 授权后自动恢复 |
 | `Busy draining` | "The daemon is finishing work before a restart." | drain 结束或到期后再试 |
+| `Busy daemon_busy` / `move_daemon_busy` (pre-check) | The refusal text plus "Blocked by: size scan (3 min), …" from `detail.blockers` (for a move, `detail.drain.blockers` under `move_restored`). No lease was taken. | Try again when the work finishes |
+| `Busy drain_timeout` / `move_drain_timeout` (3 min) | The same list. The lease was released and writes are open again. | Try again when the work finishes |
 | `Busy too_many_watchers` | 降级为轮询，状态栏写明 | 无需操作 |
 | 写调用 `Unknown` | 不重试，标记结果未知 | 照 README "Error codes and what to do" |
 | Touch ID 取消 / 超时 / `prompt_in_progress` | §5.4 第 6 条 | 可再点一次 |
@@ -1279,6 +1281,85 @@ The CLI negotiates that field per RPC. The existing desktop transport calls
 send the original envelope, including the identity check on a drain stream.
 The reply parser preserves the exact legacy unknown-`client` rejection so a
 CLI can distinguish it from a handler error before considering a resend.
+
+`strata_client::drain_idle(&status)` is the one idle test for a drain, shared by
+the app's restart and move flows. With `daemon.seal_check` it returns the
+daemon's own `seal_check` (`authoritative: true`: idle means a seal would pass).
+For an older daemon it builds the legacy view from `inflight`, `holds` with
+`origin == "background"` and every `queues[]` entry that has a holder, and marks
+it `authoritative: false`; the seal reply stays the final answer.
+`strata_client::not_idle_blockers(&error)` reads `detail.blockers` from a
+`not_idle` refusal and is empty for a daemon without the feature.
+
+The app's drain wait (`update/drain_wait.rs`, used by the restart flow):
+before it takes any lease it checks one status, and a blocker that has run for
+30 s or more (`PRECHECK_LONG`), or a request waiting on a confirmation prompt,
+refuses with `Busy daemon_busy` and the blockers in `detail.blockers`. No lease
+was taken, so writes were never fenced. After the first lease it waits at most
+3 min (`DRAIN_WAIT`, monotonic, not reset by a lease re-acquire); on timeout it
+releases the lease and returns `Busy drain_timeout` with `blockers` and
+`waited_s`. `UpdateState::Draining` carries `blockers`, `waited_s` (in 5 s
+steps) and `hidden`: true when an older daemon's status showed nothing but its
+seal said `not_idle`, i.e. work this version cannot list.
+The dialogs name each blocker through one map in `src/lib/drainBlockers.ts`
+(`du_scan` is "size scan"; an unknown pass shows its raw name) and show its age
+in minutes.
+
+The move flow (`move_daemon.rs`) uses the same module. The pre-check runs
+before `acquire` and before any journal hold, and only for the forward move; a
+refusal restores the formula daemon with `move_restored` and puts the cause
+(`move_daemon_busy`, or `move_drain_timeout` after 3 min) with its `blockers`
+in `detail.drain`. A rollback has already swapped, so it never releases: it
+keeps waiting and keeps showing `Draining` with `waited_s` and the blockers. A
+resumed move starts its 3 minutes again (the timer is not journaled).
+
+**Soft phase first** (slice 10d). When the daemon advertises
+`daemon.drain_prepare`, the drained restart (`restart.rs`) and the update
+install (`install.rs`) first send `drain{prepare:true, ttl_s:120}`, renew it
+every 30 s and poll `daemon_status` once a second, showing the same `Draining`
+blockers, until the daemon's seal check is idle. No lease exists yet, so
+writes still run; background passes yield. Then the lease and seal run as
+before and normally seal at once. The restart counts its 3-minute ceiling from
+the soft phase (one ceiling for both phases, `drain_timeout` with no lease ever
+taken if the soft phase never goes quiet). The install waits up to 3 minutes in
+the soft phase and then continues with the lease loop as before (it has no
+ceiling; Cancel ends it). On cancel or error the app sends
+`drain{prepare:false}`; after an accepted seal it does not (the daemon ends
+it). A crashed app leaves only the 120 s TTL. Older daemons: unchanged lease
+flow. The forward move (`move_daemon.rs`) does the same before its lease and journal hold, under its one 3-minute ceiling (`move_drain_timeout` restores the formula daemon without any lease); a rollback keeps the lease flow.
+
+The no-bootout swap (`hot_swap.rs`) is the ordering and the failure policy for
+a daemon that advertises `daemon.hold_exit`: hold the drained daemon (`seal`
+with `then: hold`), replace the bundle with one atomic rename (the held process
+keeps its old inode), then seal the same lease with `then: restart`. The daemon
+exits 75 and launchd's `KeepAlive` starts the new binary at the same path; the
+job is never booted out. A refused swap releases the hold; a refused restart
+after the swap puts the old bundle back and releases, or, if it cannot,
+releases and reports `bundle_newer_than_daemon` (the drained restart flow takes
+it from there). `hot_swap.rs` is the
+standalone ordering, tested against fakes; the install coordinator
+(`install.rs`) runs the same sequence as journaled steps. The hold is its own
+phase (`holding`, with `details.hot`); a held lease has no TTL, so a crash
+leaves writes refused until the next launch, and `reconcile` reads the daemon
+and releases an orphaned hold (or finishes the restart if the swap had already
+happened). The coordinator takes this path only when the daemon advertises
+`daemon.hold_exit`, the host says `hot_swap_ready` (plist needs no migration)
+and the setting is on; otherwise it runs the cold path unchanged. The setting is
+**off by default** (`GIT_STRATA_HOT_SWAP=1` turns it on in a developer's
+environment) until the swap has been verified under real launchd.
+
+The app asks the bundled daemon for a plist **without** `Sockets` unless
+`exec::socket_activation_enabled()` (off by default; `GIT_STRATA_SOCKET_ACTIVATION=1`
+adds `--sockets`), so with the default no plist is migrated and
+`allows_hot_swap` is always true. When it is on, the cold update path adds the
+launchd `Sockets` entry to an existing plist
+(`plist_migrate.rs`): right before `bootstrap`, with the job unloaded, a plist
+that is exactly the bundled template minus `Sockets` is replaced by the
+template (atomic write, 0644). A plist that differs in any other way is left
+alone and the daemon keeps binding its own socket. A plist that still needs the
+entry must take the cold path once, so `plist_migrate::allows_hot_swap` is
+false for it. A rollback bootstraps whatever plist is on disk; an older daemon
+does not know launchd's socket and binds its own over it.
 
 A worker advertising `daemon.handover` supplies the optional `handover`
 field on the desktop's status reply. If its identity-checked drain stream

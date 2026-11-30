@@ -104,6 +104,7 @@ const OUTPUT: &str = "OUTPUT
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
   Busy upgrading + retry_safe  retry budget spent; rerun the same command
+  Unknown socket_closed + request_id  resends spent; check status first
   Unsupported cli_too_old / InvalidInput client_too_old  use the updated CLI on PATH
   Busy pins_tightened rerun with the newly applied config
   Busy reload_pending rerun config reload; its current attempt continues

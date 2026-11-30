@@ -243,3 +243,63 @@ fn shed_reply_is_the_only_null_id_exception() {
         "rpc_id"
     );
 }
+
+/// launchd socket activation (`Sockets` in the plist): while the daemon
+/// restarts, the socket is bound and listening but nobody accepts. A client
+/// connects at once and its request waits in the backlog, so a call without a
+/// deadline, or with a budget longer than the restart window, still gets its
+/// reply; only a budget shorter than the window times out (never `Down`).
+#[test]
+fn a_listening_socket_that_accepts_late_is_a_wait_not_daemon_down() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("d.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let window = Duration::from_millis(1200);
+    let server = thread::spawn(move || {
+        // The restart window: three requests queue, then the new daemon
+        // starts accepting and answers each in order.
+        thread::sleep(window);
+        for _ in 0..3 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let req: Value = serde_json::from_str(line.trim_end()).unwrap();
+            let reply = json!({ "id": req["id"], "ok": true, "data": { "late": true } });
+            let _ = s.write_all(format!("{reply}\n").as_bytes());
+        }
+    });
+    let started = Instant::now();
+    let plain = {
+        let sock = sock.clone();
+        thread::spawn(move || call(&sock, "m_test", json!({}), Kind::Read))
+    };
+    let long = {
+        let sock = sock.clone();
+        thread::spawn(move || {
+            strata_client::call_within(
+                &sock,
+                "m_test",
+                json!({}),
+                Kind::Read,
+                Duration::from_secs(30),
+            )
+        })
+    };
+    // Shorter than the window: a timeout, not a daemon_down.
+    let short = strata_client::call_within(
+        &sock,
+        "m_test",
+        json!({}),
+        Kind::Read,
+        Duration::from_millis(200),
+    );
+    assert!(
+        matches!(short, Err(CallError::Timeout { .. })),
+        "{short:?}"
+    );
+    assert_eq!(plain.join().unwrap().unwrap()["late"], true);
+    assert_eq!(long.join().unwrap().unwrap()["late"], true);
+    assert!(started.elapsed() >= window);
+    server.join().unwrap();
+}

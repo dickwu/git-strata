@@ -590,3 +590,61 @@ fn c1_sync_keeps_its_envelope_downgrade_across_the_parameter_fallback() {
     assert!(frames[2].get("client").is_none() && frames[3].get("client").is_none());
     assert!(frames[3]["params"].get("caller_pids").is_none());
 }
+
+/// Slice 10c: with `envelope.request_id` a write carries a request id, and a
+/// lost reply (the connection closed after sending) or `request_in_flight` is
+/// sent again with the SAME id; the daemon replays instead of running twice.
+#[test]
+fn s10c_lost_write_reply_is_resent_with_the_same_request_id() {
+    for first in ["closed", "in_flight"] {
+        let h = Home::new();
+        let counter = AtomicUsize::new(0);
+        let d = FakeDaemon::start(&h.socket(), move |q| {
+            if q["method"] == "daemon_status" {
+                return ok(q, json!({"features":["envelope.client","envelope.request_id"]}));
+            }
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                return match first {
+                    "closed" => Value::Null,
+                    _ => refused(q, "Busy", "request_in_flight", json!(true)),
+                };
+            }
+            ok(q, json!({"done":true}))
+        });
+        h.run(&["gc"]).ok();
+        let qs = d.requests();
+        let writes: Vec<_> = qs.iter().filter(|q| q["method"] == "gc").collect();
+        assert_eq!(writes.len(), 2, "{first}: {qs:?}");
+        let rid = writes[0]["request_id"].as_str().unwrap();
+        assert_eq!(rid.len(), 32);
+        assert!(rid.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(writes[1]["request_id"], writes[0]["request_id"]);
+        assert_eq!(writes[0]["params"], writes[1]["params"]);
+    }
+}
+
+/// Without the feature nothing changes: no request id, and a lost write
+/// reply is `Unknown socket_closed` at once. Reads never carry an id.
+#[test]
+fn s10c_no_request_id_without_the_feature_and_never_on_reads() {
+    let h = Home::new();
+    let d = FakeDaemon::start(&h.socket(), |q| match q["method"].as_str().unwrap() {
+        "daemon_status" => ok(q, json!({"features":["envelope.client"]})),
+        _ => Value::Null,
+    });
+    let run = h.run(&["gc"]);
+    assert_eq!(run.err_code(), "Unknown");
+    let qs = d.requests();
+    let writes: Vec<_> = qs.iter().filter(|q| q["method"] == "gc").collect();
+    assert_eq!(writes.len(), 1, "{qs:?}");
+    assert!(writes[0].get("request_id").is_none());
+
+    let h = Home::new();
+    let d = FakeDaemon::start(&h.socket(), |q| match q["method"].as_str().unwrap() {
+        "daemon_status" => ok(q, json!({"features":["envelope.client","envelope.request_id"]})),
+        "du" => ok(q, json!({"bytes":13})),
+        _ => panic!("unexpected request {q}"),
+    });
+    assert_eq!(h.run(&["du"]).ok()["bytes"], 13);
+    assert!(d.requests().iter().all(|q| q.get("request_id").is_none()));
+}

@@ -101,10 +101,13 @@ impl Ctx {
                 Err(other) => return Err(other),
             }
         };
-        let client = status["features"]
-            .as_array()
-            .is_some_and(|f| f.iter().any(|v| v == "envelope.client"))
-            .then_some(env!("CARGO_PKG_VERSION"));
+        let has = |feature: &str| {
+            status["features"]
+                .as_array()
+                .is_some_and(|f| f.iter().any(|v| v == feature))
+        };
+        let client = has("envelope.client").then_some(env!("CARGO_PKG_VERSION"));
+        let request_ids = kind == Kind::Write && has("envelope.request_id");
         Ok(NegotiatedCall {
             ctx: self,
             method,
@@ -112,6 +115,7 @@ impl Ctx {
             deadline,
             retry,
             client,
+            request_ids,
             status,
         })
     }
@@ -159,11 +163,13 @@ impl Ctx {
             }
             Err(error) => return Ok(Err(error.into_error())),
         };
-        let result = operation.attempt(|client| {
+        let rid = operation.fresh_request_id();
+        let result = operation.attempt(rid.as_deref(), |client| {
             let request = Request {
                 method,
                 params: &params,
                 client,
+                request_id: rid.as_deref(),
             };
             match rpc::call_interruptible_request(
                 &self.paths.socket,
@@ -190,19 +196,24 @@ pub(crate) struct NegotiatedCall<'a> {
     deadline: Option<&'a Deadline>,
     retry: RetryBudget,
     client: Option<&'static str>,
+    /// The daemon dedupes `request_id` and this is a write.
+    request_ids: bool,
     pub(crate) status: Value,
 }
 
 impl NegotiatedCall<'_> {
     pub(crate) fn send(&mut self, params: &Value) -> Reply {
         let (ctx, method, kind, deadline) = (self.ctx, self.method, self.kind, self.deadline);
-        let data = self.attempt(|client| {
+        // One id per parameter set: a second variant is a different request.
+        let rid = self.fresh_request_id();
+        let data = self.attempt(rid.as_deref(), |client| {
             rpc::call_request(
                 &ctx.paths.socket,
                 Request {
                     method,
                     params,
                     client,
+                    request_id: rid.as_deref(),
                 },
                 kind,
                 deadline.and_then(Deadline::remaining),
@@ -215,22 +226,57 @@ impl NegotiatedCall<'_> {
         }
     }
 
-    fn attempt<T>(&mut self, mut send: impl FnMut(Option<&'static str>) -> Reply<T>) -> Reply<T> {
+    pub(crate) fn fresh_request_id(&self) -> Option<String> {
+        self.request_ids.then(new_request_id)
+    }
+
+    fn attempt<T>(
+        &mut self,
+        request_id: Option<&str>,
+        mut send: impl FnMut(Option<&'static str>) -> Reply<T>,
+    ) -> Reply<T> {
         self.retry
             .run(self.method, &self.ctx.wait, self.deadline, || {
-                match send(self.client) {
+                let reply = match send(self.client) {
                     Err(CallError::UnknownClientField(_)) if self.client.is_some() => {
                         self.client = None;
                         send(None)
                     }
                     other => other,
-                }
+                };
+                reply.map_err(|e| ambiguous_is_retry_safe(e, request_id))
             })
             .map_err(|error| match error {
                 CallError::UnknownClientField(e) => CallError::Failed(e),
                 other => other,
             })
     }
+}
+
+/// A write whose connection closed after it was sent may have run. With a
+/// `request_id` the daemon replays a recorded reply instead of running it
+/// again, so the same request may be sent again (slice 10c).
+fn ambiguous_is_retry_safe(e: CallError, request_id: Option<&str>) -> CallError {
+    match (e, request_id) {
+        (CallError::Failed(mut e), Some(rid))
+            if e.detail.as_ref().is_some_and(|d| d["reason"] == "socket_closed") =>
+        {
+            if let Some(d) = e.detail.as_mut().and_then(Value::as_object_mut) {
+                d.insert("retry_safe".into(), json!(true));
+                d.insert("request_id".into(), json!(rid));
+            }
+            CallError::Failed(e)
+        }
+        (e, _) => e,
+    }
+}
+
+/// 32 hex digits from the system CSPRNG.
+pub(crate) fn new_request_id() -> String {
+    let mut bytes = [0u8; 16];
+    // SAFETY: arc4random_buf writes exactly the length of this buffer.
+    unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
 /// MIN_DAEMON gate on a successful status reply. Every supported daemon

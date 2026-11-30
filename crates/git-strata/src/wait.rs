@@ -310,6 +310,14 @@ impl RetryBudget {
 /// new-lock §4.1: only the daemon's certification makes a refusal
 /// replay-safe; a bare `Busy lock_wait` (and every legacy daemon's) is not.
 fn should_retry(method: &str, e: &StrataError, wait_startup: bool) -> bool {
+    // A lost write reply (`Unknown socket_closed`) is retried only when the
+    // CLI sent a request_id (ctx.rs `ambiguous_is_retry_safe`).
+    if e.code == Code::Unknown
+        && let Some(d) = &e.detail
+        && d["reason"] == "socket_closed"
+    {
+        return d["retry_safe"] == true;
+    }
     if e.code != Code::Busy {
         return false;
     }
@@ -319,7 +327,9 @@ fn should_retry(method: &str, e: &StrataError, wait_startup: bool) -> bool {
     match detail["reason"].as_str() {
         Some("daemon_down") => false,
         Some("starting" | "store_unavailable") => wait_startup,
-        Some("upgrading") => detail["retry_safe"] == true,
+        // `socket_closed` is retry_safe only when the CLI sent a
+        // request_id (ctx.rs `ambiguous_is_retry_safe`).
+        Some("upgrading" | "request_in_flight") => detail["retry_safe"] == true,
         _ => matches!(method, "new" | "add") && detail["retry_safe"] == true,
     }
 }
@@ -331,6 +341,8 @@ fn spent(mut e: StrataError, retries: u64, waited: Duration) -> StrataError {
         d.insert("waited_ms".into(), json!(waited.as_millis() as u64));
         let fix = if d.get("reason").is_some_and(|v| v == "lock_wait") {
             RETRY_FIX
+        } else if d.get("reason").is_some_and(|v| v == "socket_closed") {
+            "the connection closed after the request was sent and every retry did too; it may have run: check `git-strata status` before you rerun"
         } else {
             "this RPC was refused before it ran; rerun the command, or use --timeout 0 to keep waiting"
         };
@@ -346,6 +358,18 @@ fn spent(mut e: StrataError, retries: u64, waited: Duration) -> StrataError {
 fn holder_line(method: &str, waited: Duration, e: &StrataError) -> Option<String> {
     let d = e.detail.as_ref()?;
     match d["reason"].as_str()? {
+        "socket_closed" if d["retry_safe"] == true => {
+            return Some(format!(
+                "waiting ({}s): {method}; connection lost after sending, resending with the same request id",
+                waited.as_secs()
+            ));
+        }
+        "request_in_flight" => {
+            return Some(format!(
+                "waiting ({}s): {method}; the first send is still running",
+                waited.as_secs()
+            ));
+        }
         "upgrading" | "starting" | "store_unavailable" => {
             return Some(format!(
                 "waiting ({}s): {method}; daemon {}",

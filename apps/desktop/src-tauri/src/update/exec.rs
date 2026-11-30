@@ -72,10 +72,14 @@ impl<'a> Operation<'a> {
                 ("/usr/bin/plutil", vec![flag("-lint"), plist.as_os_str()])
             }
             Self::DaemonVersion => (BUNDLED_DAEMON, vec![flag("--version")]),
-            Self::PrintDaemonPlist { program } => (
-                BUNDLED_DAEMON,
-                vec![flag("--print-plist"), program.as_os_str()],
-            ),
+            Self::PrintDaemonPlist { program } => {
+                let mut args = vec![flag("--print-plist")];
+                if socket_activation_enabled() {
+                    args.push(flag("--sockets"));
+                }
+                args.push(program.as_os_str());
+                (BUNDLED_DAEMON, args)
+            }
             Self::CheckDaemonConfig { config } => (
                 BUNDLED_DAEMON,
                 vec![flag("--check-config"), config.as_os_str()],
@@ -96,6 +100,16 @@ impl<'a> Operation<'a> {
         };
         (program, args.into_iter().map(OsStr::to_os_string).collect())
     }
+}
+
+/// Whether the LaunchAgent plist the app writes carries the launchd `Sockets`
+/// entry. Off until launchd socket activation has been verified under a real
+/// launchd (a stopped daemon must stay stopped); `GIT_STRATA_SOCKET_ACTIVATION=1`
+/// in the app's environment turns it on for a developer.
+const SOCKET_ACTIVATION_DEFAULT: bool = false;
+
+pub(super) fn socket_activation_enabled() -> bool {
+    std::env::var("GIT_STRATA_SOCKET_ACTIVATION").map_or(SOCKET_ACTIVATION_DEFAULT, |v| v == "1")
 }
 
 pub fn environment(login_home: &Path) -> [(&'static str, &OsStr); 2] {

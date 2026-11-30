@@ -14,6 +14,7 @@ use strata_types::StrataError;
 
 use super::{Drain, State, Write};
 use crate::busy::BusyLog;
+use crate::request_ids::{Begin, RequestIds};
 use crate::rpc::{self, DrainParams, Frame, Method, Params, Reply, Request};
 use crate::{MAX_FRAME, Result};
 
@@ -77,7 +78,8 @@ impl Parking {
             "id": self.id, "phase": if self.disposition == Disposition::Replay { "resuming" } else { "park" },
             "to": self.to, "parked": self.entries.len(),
             "waiting_on": { "inflight": state.inflight.values().collect::<Vec<_>>(),
-                            "background": state.background }
+                            "background": state.background_count(),
+                            "blockers": state.state_blockers(true) }
         })
     }
 }
@@ -100,6 +102,7 @@ impl Drop for ReplayTurn<'_> {
         if parking.active == 0 && parking.entries.is_empty() {
             state.parking = None;
         }
+        state.sync_yield();
         self.0.inner.replay.notify_all();
     }
 }
@@ -255,6 +258,8 @@ impl Drain {
             disposition: Disposition::Park,
             active: 0,
         });
+        // Handover parking asks running background work to yield too.
+        state.sync_yield();
         true
     }
 
@@ -265,6 +270,7 @@ impl Drain {
                 state.parking = None;
             }
         }
+        state.sync_yield();
         self.inner.replay.notify_all();
     }
 
@@ -297,7 +303,7 @@ impl Drain {
                     || s.parking.is_some()
                     || (s.terminal_upgrade.is_some()
                         && !poisoned
-                        && (!s.inflight.is_empty() || s.background != 0))
+                        && (!s.inflight.is_empty() || s.background_count() != 0))
             })
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -410,6 +416,7 @@ impl Drain {
         id: u64,
         stream: UnixStream,
         busy: &BusyLog,
+        ids: &RequestIds,
         log: &mut dyn io::Write,
         handle: &(dyn Fn(Request, Option<Write>) -> Reply + Sync),
     ) -> io::Result<()> {
@@ -445,6 +452,25 @@ impl Drain {
                         }
                 )
             );
+            // A write sent again with the same request_id gets the first
+            // reply instead of running twice (`envelope.request_id`).
+            let mut running = None;
+            if req.method.may_admit()
+                && let Some(rid) = rpc::envelope_request_id(&line)
+            {
+                match ids.begin(&rid, req.method.name()) {
+                    Begin::Run(run) => running = Some(run),
+                    Begin::Replay(mut reply) => {
+                        reply["id"] = req.id.clone();
+                        Reply(reply).write_to(reader.get_mut())?;
+                        continue;
+                    }
+                    Begin::Refuse(error) => {
+                        Reply::error(&req.id, &error).write_to(reader.get_mut())?;
+                        continue;
+                    }
+                }
+            }
             let mut turn = None;
             let admission = if req.method.may_admit() {
                 match self.route(id, reader, line, received_at, &req, bound) {
@@ -480,7 +506,14 @@ impl Drain {
                     Params::Drain(DrainParams::Lease { on: true, .. })
                 );
             let reply = match admission {
-                Ok(write) => req.serve(|req| handle(req, write)),
+                Ok(write) => {
+                    let admitted = write.is_some();
+                    let reply = req.serve(|req| handle(req, write));
+                    if admitted && let Some(run) = running.take() {
+                        run.finish(&reply.0);
+                    }
+                    reply
+                }
                 Err(error) => {
                     busy.record(
                         req.method.name(),

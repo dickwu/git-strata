@@ -132,6 +132,32 @@ describe('update progress', () => {
     expect(html).not.toContain('Force');
   });
 
+  test('drain with daemon blockers names background passes and the restart copy lists them', () => {
+    const state: Extract<UpdateState, { phase: 'draining' }> = {
+      phase: 'draining',
+      inflight: [],
+      background: [],
+      blockers: [
+        { kind: 'background_pass', name: 'du_scan', started_at: '2026-11-17T12:00:00Z' },
+        { kind: 'session_queue', session: 's-abc', method: 'gc_trash', since: '2026-11-17T12:00:00Z' },
+      ],
+      waited_s: 10,
+      hidden: false,
+    };
+    expect(updateCopy(state, '0.3.0', '0.3.1')).toMatch(/^Waiting for: size scan/);
+    const html = renderToStaticMarkup(<UpdateProgressContent {...progress} state={state} onCancel={noop} />);
+    expect(html).toContain('Daemon tasks');
+    expect(html).toContain('size scan');
+    expect(html).toContain('gc_trash for s-abc');
+  });
+
+  test('a legacy daemon that is busy with unlisted work says so', () => {
+    const state: UpdateState = { phase: 'draining', inflight: [], background: [], blockers: [], hidden: true };
+    const html = renderToStaticMarkup(<UpdateProgressContent {...progress} state={state} onCancel={noop} />);
+    expect(html).toContain('The daemon reports work this version can&#x27;t list.');
+    expect(updateCopy(state, '0.3.0', '0.3.1')).toBe("The daemon reports work this version can't list.");
+  });
+
   test('slow stop exposes Keep waiting and Cancel', () => {
     const html = renderToStaticMarkup(
       <UpdateProgressContent {...progress} state={{ phase: 'stopping' }} slowStop onCancel={noop} />

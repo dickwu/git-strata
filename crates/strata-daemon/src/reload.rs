@@ -633,7 +633,7 @@ pub fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
         while !stop() && !core.locks.is_shut_down() {
             // Explicit tickets carry their RPC admission through completion.
             // HUP, retries and polling need separate background admission.
-            let pass = core.drain.background();
+            let pass = core.drain.background("config_poll");
             let mut due = false;
             if pass.is_some() {
                 due = HUP.swap(false, Ordering::SeqCst);

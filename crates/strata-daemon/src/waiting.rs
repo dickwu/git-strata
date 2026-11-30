@@ -285,7 +285,7 @@ impl Waiting {
     /// Stop and remove the socket file (shutdown while still waiting).
     pub fn abandon(self, socket: &Path) {
         drop(self.finish());
-        let _ = std::fs::remove_file(socket);
+        crate::launchd_socket::unlink(socket);
     }
 }
 

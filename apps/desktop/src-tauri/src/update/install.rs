@@ -34,6 +34,8 @@ const STOP_BUDGET: Duration = Duration::from_secs(120);
 const START_BUDGET: Duration = Duration::from_secs(150);
 const LEASE_TTL_S: u32 = 120;
 const RENEW_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a hot swap retries a `not_idle` restart seal after the swap.
+const RESTART_SEAL_BUDGET: Duration = Duration::from_secs(60);
 
 pub type Progress<'a> = dyn FnMut(UpdateState) + Send + 'a;
 
@@ -51,6 +53,19 @@ pub enum DrainAction<'a> {
     },
     SealStop {
         lease_id: &'a str,
+    },
+    /// Seal `then: hold`: keep serving reads, refuse writes, no exit.
+    SealHold {
+        lease_id: &'a str,
+    },
+    /// Turn a held lease into a restart (`daemon.hold_exit`): exit 75.
+    SealRestart {
+        lease_id: &'a str,
+    },
+    /// Start or renew (`on`) or end the soft phase (`daemon.drain_prepare`):
+    /// background passes yield, writes still run, no lease.
+    Prepare {
+        on: bool,
     },
 }
 
@@ -198,6 +213,18 @@ pub trait InstallHost: Send + Sync {
     fn verify_loaded_policy(&self, _dump: &str) -> Result<(), GuiError> {
         Ok(())
     }
+    /// Cold path only, with the job unloaded and right before `bootstrap`:
+    /// add the launchd `Sockets` entry to a plist that is exactly the bundled
+    /// template without it (`plist_migrate`). Returns whether it was rewritten.
+    fn refresh_plist(&self, _plist: &Path) -> Result<bool, GuiError> {
+        Ok(false)
+    }
+    /// Whether the no-bootout swap may be used: it is enabled, and the plist
+    /// needs no migration (`plist_migrate::allows_hot_swap`). Any doubt is
+    /// false, which keeps the cold path.
+    fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
+        Ok(false)
+    }
     fn check_preconditions(&self, _running: Option<&str>, _bundled: &str) -> Result<(), GuiError> {
         Ok(())
     }
@@ -281,8 +308,18 @@ enum Eligible {
 #[derive(PartialEq, Eq)]
 enum Seal {
     Accepted,
+    /// Hot swap: the daemon is sealed `hold`; the job stays loaded.
+    Held,
     Uncertain,
     Cancelled,
+}
+
+/// The outcome of the hot bundle replacement.
+enum HotSwapped {
+    /// The new bundle is in place and the old daemon is still held under this lease.
+    Target(String),
+    /// Recovery or a refused swap already ended the install.
+    Done(InstallOutcome),
 }
 
 enum Stopped {
@@ -529,7 +566,24 @@ impl InstallCoordinator {
             let (job, sealed) = match eligible {
                 Eligible::Serving(identity, _) => {
                     txn.from_daemon = Some(identity);
-                    let seal = self.drain_and_seal(&mut txn, progress).await?;
+                    if self.hot_allowed().await {
+                        // Hold, swap under the hold, restart; the job is never
+                        // booted out. Everything after the hold seal is
+                        // journaled (`holding`, `details.hot`).
+                        match self.drain_and_seal(&mut txn, true, progress).await? {
+                            Seal::Cancelled => {
+                                return self.finish(&txn, InstallOutcome::Cancelled, progress);
+                            }
+                            Seal::Held => {
+                                return self.hot_swap(&mut txn, prepared.update, progress).await;
+                            }
+                            // The reply to the hold seal was lost: recovery
+                            // reads the daemon and releases or finishes it.
+                            Seal::Uncertain => return self.recover_hold(&mut txn, progress).await,
+                            Seal::Accepted => return Err(unexpected()),
+                        }
+                    }
+                    let seal = self.drain_and_seal(&mut txn, false, progress).await?;
                     if seal == Seal::Cancelled {
                         return self.finish(&txn, InstallOutcome::Cancelled, progress);
                     }
@@ -582,6 +636,28 @@ impl InstallCoordinator {
             }
         }
         self.swap(&mut txn, prepared.update, progress).await
+    }
+
+    /// The hot path needs the daemon to say it can end a hold with a restart
+    /// and the host to say the plist and settings allow it. Any failure to
+    /// find out is "no": the cold path is the default.
+    async fn hot_allowed(&self) -> bool {
+        let Ok(status) = self.adapters.daemon.status().await else {
+            return false;
+        };
+        let has = |name: &str| {
+            status["features"]
+                .as_array()
+                .is_some_and(|features| features.iter().any(|f| f == name))
+        };
+        if !(has("daemon.drain") && has("daemon.hold_exit")) {
+            return false;
+        }
+        let host = self.adapters.host.clone();
+        let plist = self.paths.plist.clone();
+        blocking(move || host.hot_swap_ready(&plist))
+            .await
+            .unwrap_or(false)
     }
 
     /// Recovery controls use fresh identity and schema evidence. A stale
@@ -1018,7 +1094,13 @@ impl InstallCoordinator {
             DrainAction::Acquire { .. } => (RollbackAction::Acquire, None),
             DrainAction::Renew { lease_id, .. } => (RollbackAction::Renew, Some(lease_id)),
             DrainAction::Release { .. } => (RollbackAction::Release, None),
-            DrainAction::SealStop { .. } => (RollbackAction::Seal, None),
+            DrainAction::SealStop { .. }
+            | DrainAction::SealHold { .. }
+            | DrainAction::SealRestart { .. } => {
+                (RollbackAction::Seal, None)
+            }
+            // Rollback drains never use the soft phase.
+            DrainAction::Prepare { .. } => return Err(unexpected()),
         };
         let Some(admitted) = self.store.advance_rollback(txn, attempt, |next| {
             if kind == RollbackAction::Seal {
@@ -1685,6 +1767,11 @@ impl InstallCoordinator {
         progress(UpdateState::Reconciling);
 
         let outcome = match phase {
+            Phase::Holding | Phase::Installing if self.store.install_details(&txn)?.hot => {
+                self.recover_hold(&mut txn, progress).await?
+            }
+            // Only a hot swap writes `holding`.
+            Phase::Holding => return Err(unexpected()),
             Phase::Draining => {
                 self.resume_old(
                     &txn,
@@ -1973,16 +2060,86 @@ impl InstallCoordinator {
 
     /// A lost seal reply is handled by inspecting the job and lease before
     /// draining again, since a second seal could otherwise target a respawn.
+    /// `hot` seals `hold` and journals `holding` (with `details.hot`) before
+    /// the seal is sent; otherwise it seals `stop` as before.
     async fn drain_and_seal(
         &self,
         txn: &mut Txn,
+        hot: bool,
         progress: &mut Progress<'_>,
+    ) -> Result<Seal, GuiError> {
+        let mut prepared = false;
+        let result = self.drain_and_seal_inner(txn, hot, progress, &mut prepared).await;
+        // A sealed daemon ends the soft phase itself (stop exits; a hold
+        // keeps a lease that yields anyway); an uncertain seal is left alone.
+        // Otherwise end it now; its 120 s TTL covers a crash.
+        if prepared && matches!(result, Ok(Seal::Cancelled) | Err(_)) {
+            let _ = self
+                .adapters
+                .daemon
+                .drain(DrainAction::Prepare { on: false })
+                .await;
+        }
+        result
+    }
+
+    /// Slice 10d soft phase: with `daemon.drain_prepare`, ask background
+    /// passes to yield while writes still run, and wait (no lease, nothing
+    /// fenced) for the daemon's seal check to go idle, up to `DRAIN_WAIT`.
+    /// Then the lease and seal below run as before; they normally seal at
+    /// once. A cancel is handled by the loop below (no lease to release).
+    async fn soft_phase(
+        &self,
+        predecessor: &DaemonIdentity,
+        progress: &mut Progress<'_>,
+        prepared: &mut bool,
+    ) -> Result<(), GuiError> {
+        let daemon = &self.adapters.daemon;
+        let clock = &self.adapters.clock;
+        let (_, status) = self.verified_drain_status().await?;
+        if !strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
+            || drain_observation(&status) != Some(DrainObservation::Absent)
+        {
+            return Ok(());
+        }
+        let started = clock.monotonic();
+        let mut renew_at = started;
+        loop {
+            if self.cancel_state().requested {
+                return Ok(());
+            }
+            let now = clock.monotonic();
+            if now >= renew_at {
+                daemon.drain(DrainAction::Prepare { on: true }).await?;
+                *prepared = true;
+                renew_at = now + RENEW_INTERVAL;
+            }
+            let (peer, status) = self.verified_drain_status().await?;
+            if peer != *predecessor {
+                return Err(daemon_identity());
+            }
+            if report_draining(&status, progress)
+                || now.duration_since(started) >= super::drain_wait::DRAIN_WAIT
+            {
+                return Ok(());
+            }
+            clock.sleep(POLL).await;
+        }
+    }
+
+    async fn drain_and_seal_inner(
+        &self,
+        txn: &mut Txn,
+        hot: bool,
+        progress: &mut Progress<'_>,
+        prepared: &mut bool,
     ) -> Result<Seal, GuiError> {
         let daemon = &self.adapters.daemon;
         let clock = &self.adapters.clock;
         let predecessor = txn.from_daemon.as_ref().ok_or_else(unexpected)?.clone();
         self.phase(txn, Phase::Draining)?;
         self.set_cancel(CancelMode::Drain, false);
+        self.soft_phase(&predecessor, progress, prepared).await?;
         let mut lease: Option<LiveLease> = None;
         loop {
             if self.cancel_state().requested {
@@ -2016,17 +2173,29 @@ impl InstallCoordinator {
             };
 
             if matches!(step, DrainStep::Seal) {
+                let action = match (hot, action) {
+                    (true, DrainAction::SealStop { lease_id }) => DrainAction::SealHold { lease_id },
+                    (_, action) => action,
+                };
                 {
                     let mut cancel = self.cancel_state();
                     if cancel.requested {
                         continue;
                     }
-                    self.install_phase(txn, Phase::Stopping, |details| {
-                        details.stop_requested_ms = Some(unix_millis(clock.now()));
-                    })?;
+                    if hot {
+                        // Written before the seal: a crash finds the hold.
+                        self.install_phase(txn, Phase::Holding, |details| {
+                            details.hot = true;
+                        })?;
+                    } else {
+                        self.install_phase(txn, Phase::Stopping, |details| {
+                            details.stop_requested_ms = Some(unix_millis(clock.now()));
+                        })?;
+                    }
                     cancel.mode = CancelMode::SealedStop;
                 }
                 match daemon.drain(action).await {
+                    Ok(_) if hot => return Ok(Seal::Held),
                     Ok(_) => return Ok(Seal::Accepted),
                     Err(error) if matches!(error.reason(), Some("not_idle" | "lease_lost")) => {
                         let mut cancel = self.cancel_state();
@@ -2036,7 +2205,10 @@ impl InstallCoordinator {
                             live.renew_at = clock.monotonic();
                         }
                         if !cancel.requested {
-                            self.phase(txn, Phase::Draining)?;
+                            // Back to draining: the hold flag must not outlive a refused seal.
+                            self.install_phase(txn, Phase::Draining, |details| {
+                                details.hot = false;
+                            })?;
                             cancel.mode = CancelMode::Drain;
                         }
                     }
@@ -2728,6 +2900,9 @@ impl InstallCoordinator {
             })?;
         }
         if bootstrap {
+            let host = self.adapters.host.clone();
+            let plist = self.paths.plist.clone();
+            blocking(move || host.refresh_plist(&plist)).await?;
             self.bootstrap().await?;
         }
         if relaunch {
@@ -2957,6 +3132,233 @@ impl InstallCoordinator {
                 Ok(true)
             }
             None => Err(not_quiescent()),
+        }
+    }
+
+    /// The lease of the predecessor daemon if it is still held (sealed
+    /// `hold`). A held lease has no TTL, so an updater that died holding it
+    /// leaves the daemon refusing writes until someone releases it.
+    async fn held_lease(&self, predecessor: &DaemonIdentity) -> Result<Option<String>, GuiError> {
+        let status = match self.adapters.daemon.status().await {
+            Ok(status) => status,
+            Err(error) if error.reason() == Some("daemon_down") => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if identity(&status).ok().as_ref() != Some(predecessor) {
+            return Ok(None);
+        }
+        let draining = &status["draining"];
+        Ok((draining["sealed"] == true && draining["then"] == "hold")
+            .then(|| draining["lease_id"].as_str().map(str::to_owned))
+            .flatten())
+    }
+
+    /// Hot swap, step 4: end the hold with a restart (exit 75). The start is
+    /// journaled first. A `not_idle` refusal (a pass started since the hold)
+    /// is retried for `RESTART_SEAL_BUDGET`; a lost reply or a hold that
+    /// already ended is fine, because `start_new` waits for the new process.
+    async fn seal_restart(&self, txn: &mut Txn, lease_id: &str) -> Result<(), GuiError> {
+        let clock = &self.adapters.clock;
+        let now = unix_millis(clock.now());
+        self.install_phase(txn, Phase::StartingDaemon, |details| {
+            details.start_requested_ms = Some(now);
+        })?;
+        let started = clock.monotonic();
+        loop {
+            match self
+                .adapters
+                .daemon
+                .drain(DrainAction::SealRestart { lease_id })
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(error)
+                    if error.code == Code::Unknown.as_str()
+                        || error.reason() == Some("lease_lost") =>
+                {
+                    return Ok(());
+                }
+                Err(error)
+                    if error.reason() == Some("not_idle")
+                        && clock.monotonic().duration_since(started) < RESTART_SEAL_BUDGET =>
+                {
+                    clock.sleep(POLL).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Hot swap: the whole hold-to-relaunch sequence after the hold seal.
+    /// Step 5: an error while the daemon is still held (before the restart
+    /// seal) never leaves it held if recovery can help: the hold is released,
+    /// or the restart is finished. The original error is reported when
+    /// recovery cannot finish either; the journal then still names the hold
+    /// for the next reconcile.
+    async fn hot_swap(
+        &self,
+        txn: &mut Txn,
+        update: VerifiedUpdate,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        match self.hot_swap_inner(txn, update, progress).await {
+            Ok(outcome) => Ok(outcome),
+            Err(error)
+                if txn.phase == Phase::Holding.name() || txn.phase == Phase::Installing.name() =>
+            {
+                match self.recover_hold(txn, progress).await {
+                    Ok(outcome) => Ok(outcome),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn hot_swap_inner(
+        &self,
+        txn: &mut Txn,
+        update: VerifiedUpdate,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        match self.hot_swap_bundle(txn, update, progress).await? {
+            HotSwapped::Done(outcome) => Ok(outcome),
+            HotSwapped::Target(lease_id) => {
+                self.seal_restart(txn, &lease_id).await?;
+                // The app is replaced too: it relaunches, and its reconcile
+                // waits for the new daemon (`StartingDaemon`).
+                self.start_new(txn, true, progress).await
+            }
+        }
+    }
+
+    /// Hot swap, step 3: replace the bundle while the daemon stays held and
+    /// the job stays loaded (no fence, no bootout). The daemon must still be
+    /// the held predecessor; otherwise recovery decides. A refused swap
+    /// releases the hold and ends `Unchanged`; an unverifiable bundle is left
+    /// to the restore flow (`recover_hold`).
+    async fn hot_swap_bundle(
+        &self,
+        txn: &mut Txn,
+        update: VerifiedUpdate,
+        progress: &mut Progress<'_>,
+    ) -> Result<HotSwapped, GuiError> {
+        if self.inspect_for_recovery(txn, progress).await? != Installed::Previous {
+            progress(UpdateState::RestoreFailed);
+            return Err(unexpected());
+        }
+        let held = match txn.from_daemon.clone() {
+            Some(predecessor) => self.held_lease(&predecessor).await?,
+            None => None,
+        };
+        let Some(lease_id) = held else {
+            return Ok(HotSwapped::Done(self.recover_hold(txn, progress).await?));
+        };
+        let vacant = self
+            .named_kept_paths()
+            .into_iter()
+            .filter(|path| {
+                fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            })
+            .collect();
+        self.install_phase(txn, Phase::Installing, |details| {
+            details.kept_candidates = vacant;
+        })?;
+        progress(UpdateState::Installing);
+        let bundles = self.adapters.bundles.clone();
+        let bundle = self.paths.bundle.clone();
+        let saved = txn.clone();
+        let kept = blocking(move || {
+            let result =
+                super::bundle::install_verified(bundles.as_ref(), update, &bundle, &saved)?;
+            Ok(match result {
+                Err(tauri_plugin_updater::Error::PreviousAppNotRestored(path)) => Some(path),
+                _ => None,
+            })
+        })
+        .await?;
+        if let Some(path) = kept {
+            self.store
+                .edit_install(txn, None, |details| details.kept_bundle = Some(path))?;
+        }
+        match self.inspect_for_recovery(txn, progress).await? {
+            Installed::Target => Ok(HotSwapped::Target(lease_id)),
+            Installed::Previous => {
+                self.release_hold(&lease_id).await?;
+                self.phase(txn, Phase::Unchanged)?;
+                Ok(HotSwapped::Done(
+                    self.resume_old(txn, InstallOutcome::Unchanged, progress)
+                        .await?,
+                ))
+            }
+            Installed::Invalid => Ok(HotSwapped::Done(self.recover_hold(txn, progress).await?)),
+        }
+    }
+
+    /// A `lease_lost` reply means the hold is already gone.
+    async fn release_hold(&self, lease_id: &str) -> Result<(), GuiError> {
+        match self
+            .adapters
+            .daemon
+            .drain(DrainAction::Release { lease_id })
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.reason() == Some("lease_lost") => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Crash recovery of a hot swap (phase `Holding`, or `Installing` with
+    /// `hot`). The bundle on disk says how far it got; the daemon's status
+    /// says whether it is still held.
+    async fn recover_hold(
+        &self,
+        txn: &mut Txn,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        let held = match txn.from_daemon.clone() {
+            Some(predecessor) => self.held_lease(&predecessor).await?,
+            None => None,
+        };
+        match self.inspect_for_recovery(txn, progress).await? {
+            Installed::Previous => {
+                // The swap never happened: let the old daemon serve again.
+                if let Some(id) = &held {
+                    self.release_hold(id).await?;
+                }
+                self.phase(txn, Phase::Interrupted)?;
+                self.resume_old(
+                    txn,
+                    InstallOutcome::Interrupted {
+                        from: txn.from.clone(),
+                    },
+                    progress,
+                )
+                .await
+            }
+            Installed::Target => {
+                if let Some(id) = &held {
+                    // The new bundle is in place but the held daemon is still
+                    // the old process: end the hold with a restart so launchd
+                    // starts the new binary.
+                    self.seal_restart(txn, id).await?;
+                }
+                self.start_new(txn, false, progress).await
+            }
+            Installed::Invalid => {
+                // The old daemon keeps serving; the bundle needs the restore
+                // flow, which this recovery does not start by itself.
+                if let Some(id) = &held {
+                    self.release_hold(id).await?;
+                }
+                progress(UpdateState::RestoreFailed);
+                Err(problem(
+                    Code::InvalidInput,
+                    "hold_bundle_invalid",
+                    "The update stopped with an unverifiable app bundle. The daemon is serving again; restore the app from the recovery archive.",
+                ))
+            }
         }
     }
 
@@ -3549,6 +3951,11 @@ fn retain_target(attempt: &mut RollbackAttempt, reason: TargetRecovery) {
 }
 
 fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
+    // The daemon's own seal check, or the legacy view for an older daemon.
+    if let Ok(view) = strata_client::drain_idle(status) {
+        progress(super::drain_wait::draining(&view, Duration::ZERO, false));
+        return view.idle;
+    }
     let inflight = list(status, "inflight");
     let background: Vec<_> = list(status, "holds")
         .into_iter()
@@ -3558,6 +3965,9 @@ fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
     progress(UpdateState::Draining {
         inflight,
         background,
+        blockers: Vec::new(),
+        waited_s: 0,
+        hidden: false,
     });
     idle
 }

@@ -16,6 +16,7 @@ import {
   type RestartStatus,
   type UpdateOperation,
 } from '@/lib/update';
+import { describeBlockers } from '@/lib/drainBlockers';
 import { DAEMON_LOG, operationErrorCopy, SKILL_COMMAND, updateCopy } from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
 import css from './UpdateDialog.module.css';
@@ -309,7 +310,13 @@ export function ConfirmUpdateDialog(props: ConfirmProps) {
 }
 
 function DrainWork({ state }: { state: Extract<UpdateState, { phase: 'draining' }> }) {
-  if (!state.inflight.length && !state.background.length) return null;
+  // Passes and queue places appear only in `blockers`; requests and lock holds have their own lists.
+  const tasks = (state.blockers ?? []).filter(
+    (b) => b.kind === 'background_pass' || b.kind === 'session_queue'
+  );
+  if (!state.inflight.length && !state.background.length && !tasks.length && !state.hidden) {
+    return null;
+  }
   return (
     <dl>
       {state.inflight.length > 0 && (
@@ -331,6 +338,13 @@ function DrainWork({ state }: { state: Extract<UpdateState, { phase: 'draining' 
           ))}
         </>
       )}
+      {tasks.length > 0 && (
+        <>
+          <dt>Daemon tasks</dt>
+          <dd>{describeBlockers(tasks)}</dd>
+        </>
+      )}
+      {state.hidden && <dd>The daemon reports work this version can&apos;t list.</dd>}
     </dl>
   );
 }

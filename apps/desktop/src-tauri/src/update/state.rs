@@ -27,8 +27,19 @@ pub enum UpdateState {
     Draining {
         /// The daemon's `inflight` entries.
         inflight: Vec<Value>,
-        /// Background entries from the daemon's `holds` list.
+        /// Repo-lock holders among the blockers (the dialog's older list).
         background: Vec<Value>,
+        /// Everything that blocks a seal, as the daemon's `seal_check` lists
+        /// it (or the legacy view for an older daemon).
+        #[serde(default)]
+        blockers: Vec<Value>,
+        /// Seconds since the lease was taken.
+        #[serde(default)]
+        waited_s: u64,
+        /// The seal said `not_idle` while an older daemon's status showed
+        /// nothing: there is work this version cannot list.
+        #[serde(default)]
+        hidden: bool,
     },
     Stopping,
     StopDetail {
@@ -61,11 +72,26 @@ pub enum UpdateState {
     FenceUncertain,
 }
 
+impl UpdateState {
+    /// `Draining` with nothing listed yet.
+    pub(super) fn draining_empty() -> Self {
+        Self::Draining {
+            inflight: Vec::new(),
+            background: Vec::new(),
+            blockers: Vec::new(),
+            waited_s: 0,
+            hidden: false,
+        }
+    }
+}
+
 /// Durable intents are written before the service or bundle operation they
 /// protect. Keep their names stable across app versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TxnPhase {
     Draining,
+    /// Hot swap: the daemon is (about to be) held and the job stays loaded.
+    Holding,
     Stopping,
     CancelAfterStop,
     Fencing,
@@ -84,8 +110,9 @@ pub(super) enum TxnPhase {
 }
 
 impl TxnPhase {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Draining,
+        Self::Holding,
         Self::Stopping,
         Self::CancelAfterStop,
         Self::Fencing,
@@ -110,6 +137,7 @@ impl TxnPhase {
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Draining => "draining",
+            Self::Holding => "holding",
             Self::Stopping => "stopping",
             Self::CancelAfterStop => "cancel_after_stop",
             Self::Fencing => "fencing",

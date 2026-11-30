@@ -226,6 +226,7 @@ plist; installing it is a human step. Its content (from
 - `RunAtLoad` true, `KeepAlive` with `SuccessfulExit` false, `LimitLoadToSessionType` `Aqua`, `ProcessType` `Interactive`, `ExitTimeOut` 900 (a stop waits for in-flight writes)
 - `EnvironmentVariables.PATH` `~/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin`
 - `StandardErrorPath` `~/Library/Application Support/git-strata/daemon.err.log`
+- Opt-in, off by default (`git-stratad --print-plist --sockets`): `Sockets.Listener` (`SockPathName` the daemon socket, `SockPathMode` 384, `SockType` stream): launchd owns the socket, so a client that connects while the daemon restarts waits instead of failing. Left out when the socket path is 104 bytes or longer; the daemon then binds its own socket. See `docs/modules/daemon.md`, "Socket activation"
 
 | Command | What it does | Result |
 | --- | --- | --- |
@@ -236,6 +237,10 @@ plist; installing it is a human step. Its content (from
 `draining`, `inflight` and `store_schema` are optional status fields from
 daemons with `daemon.drain`. If the status reports a sealed Move, open GIT STRATA
 to finish or cancel it. The App manages the drain lease.
+
+Workers advertising `daemon.seal_check` also report `seal_check`: `{idle, blockers, more}`, the same
+test a seal runs, naming each request, background pass or lock that would make it refuse (`not_idle`
+carries the same `blockers`).
 
 Workers advertising `daemon.handover` also report `handover`. It is null when
 idle. During parking it shows the target worker PID, how many requests are
@@ -1130,6 +1135,14 @@ Groups: `store` (`db` = store.db + -wal/-shm, sized every call; `blobs`, `tmp`,
 lengths), `allocated` (blocks per file; a shared clone extent counts once per
 file that has it), `private` (APFS private size: blocks only that file owns)
 and `shared` = allocated - private.
+
+Workers advertising `du.checkouts` also return `projects`: `projects.repos.<repo>`
+is the repo's project checkout (the configured `path`, outside the data root),
+measured with the same figures plus `path`, one entry per configured repo (a
+repo not measured yet has `complete: false`, `pending: 1`, `as_of: null`);
+`projects.all` sums them. Checkouts are not part of `total` or of any data-root
+group. They are re-measured like a mutable unit (10 min) and stop for a drain
+like every other unit.
 
 Accuracy: a unit's real cost is between `private` and `allocated`. Two clones
 of the same data both show the shared extent in `allocated` and neither in
