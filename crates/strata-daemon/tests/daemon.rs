@@ -2268,8 +2268,16 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
         assert_eq!(r["savings"]["cumulative"]["removed"], json!(1), "{r:#}");
 
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
-        assert!(g["trash"]["removed"].as_u64().unwrap() >= 1, "{g:#}");
+        // next-gc: gc only stages (O(1) renames); the purger thread deletes
+        assert!(g["trash"]["staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(!old.exists());
+        wait_for("trash purged", || {
+            fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true)
+        });
+        let s = ok(call(&sock, "daemon_status", json!({})));
+        assert!(s["features"].as_array().unwrap().contains(&json!("gc.purge")), "{s:#}");
+        assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
+        assert!(s["purge"]["files_removed"].as_u64().unwrap() >= 1, "{}", s["purge"]);
         let g = ok(call(&sock, "gc", json!({ "repo": "tool" })));
         assert_eq!(g["trash"], Value::Null, "a repo gc leaves trash alone");
     });
@@ -2318,6 +2326,8 @@ fn store_gc_is_opt_in_and_previews_first() {
         );
         assert_eq!(p["preview"]["keep_secs"], json!(30 * 24 * 3600), "{p:#}");
         assert!(old.exists(), "a dry run deletes nothing");
+        assert!(p["preview"]["trash_purge"]["entries"].is_u64(), "queue size in the preview: {p:#}");
+        assert!(p["preview"]["trash_purge_queued"].is_u64(), "{p:#}");
         assert_eq!(
             core.store.last_gc_report(None).unwrap(),
             runs,
@@ -2325,9 +2335,12 @@ fn store_gc_is_opt_in_and_previews_first() {
         );
 
         let g = ok(call(&sock, "gc", json!({ "repo": null, "store": true })));
-        assert!(g["store"]["trash_removed"].as_u64().unwrap() >= 1, "{g:#}");
+        assert!(g["store"]["trash_staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(g["store"]["error"].is_null(), "{g:#}");
         assert!(!old.exists());
+        wait_for("trash purged", || {
+            fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true)
+        });
         assert!(
             core.store.last_gc_report(None).unwrap().is_some(),
             "the store-wide run is recorded"
@@ -3169,4 +3182,64 @@ fn push_closed_ignores_disabled_sessions() {
             .count();
         assert_eq!(audits_after, audits_before, "no audit line for disabled");
     });
+}
+
+/// next-gc: a daemon that starts with entries already queued in
+/// `store/trash-purge/` (a restart mid-purge) carries on without any gc call.
+#[test]
+fn purger_resumes_a_queue_left_by_the_last_daemon() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    let root = fx.config.paths.root.clone();
+    let queue = root.join("store/trash-purge");
+    fs::create_dir_all(queue.join(format!("1000-{}/x", "1".repeat(32)))).unwrap();
+    fs::write(queue.join(format!("1000-{}/x/f", "1".repeat(32))), b"half deleted").unwrap();
+    serving(&d, || {
+        wait_for("the queue is purged", || fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true));
+        let s = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
+        assert!(s["purge"]["entries_removed"].as_u64().unwrap() >= 1, "{}", s["purge"]);
+    });
+    drop(d);
+    core.close().unwrap();
+}
+
+/// next-gc: `gc` with `purge_now` skips the age floor (a young entry goes
+/// to the purger) and keeps the reference checks; it is the plain global gc
+/// only; `rm --no-trash` goes with `--discard`.
+#[test]
+fn gc_purge_now_and_no_trash_shapes() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    let root = fx.config.paths.root.clone();
+    let trash = root.join("store/trash");
+    fs::create_dir_all(&trash).unwrap();
+    let young = trash.join(format!("{}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(), "7".repeat(32)));
+    fs::create_dir_all(young.join("x")).unwrap();
+    fs::write(young.join("x/f"), b"y").unwrap();
+    serving(&d, || {
+        let g = ok(call(&sock, "gc", json!({ "repo": null })));
+        assert_eq!((g["trash"]["staged"].clone(), g["trash"]["young"].clone()), (json!(0), json!(1)), "{g:#}");
+        assert!(young.exists(), "the floor still holds without purge_now");
+        for p in [
+            json!({ "repo": null, "store": true, "purge_now": true }),
+            json!({ "repo": "tool", "purge_now": true }),
+            json!({ "repo": null, "store": true, "dry_run": true, "purge_now": true }),
+        ] {
+            let r = call(&sock, "gc", p.clone());
+            assert_eq!(r["error"]["detail"]["reason"], json!("purge_now_scope"), "{p}: {r:#}");
+        }
+        let g = ok(call(&sock, "gc", json!({ "repo": null, "purge_now": true })));
+        assert_eq!(g["trash"]["staged"], json!(1), "{g:#}");
+        assert!(!young.exists());
+        wait_for("purged", || fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true));
+        let r = call(&sock, "rm", json!({ "session": "s-aaaaaaaa", "discard": false, "no_trash": true }));
+        assert_eq!(r["error"]["detail"]["reason"], json!("no_trash_without_discard"), "{r:#}");
+    });
+    drop(d);
+    core.close().unwrap();
 }

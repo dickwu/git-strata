@@ -332,6 +332,8 @@ pub struct Core {
     pub volume: crate::volume::VolumeHandle,
     /// Status-bar §3.1: long work in flight (`daemon_status.activity`).
     pub activity: Arc<crate::activity::Activities>,
+    /// `gc` stages trash; this wakes the purger thread (`purge::run`).
+    pub purger: crate::purge::Purger,
     instance: InstanceLock,
 }
 
@@ -494,6 +496,7 @@ pub fn prepare_locked(
         epoch: drain::random_id(),
         main_sync: Default::default(),
         activity: Default::default(),
+        purger: Default::default(),
         upstream: Default::default(),
         pins,
         sessions_audit,
@@ -1140,6 +1143,7 @@ impl<'a> Daemon<'a> {
             "warnings": warnings,
             "verify": verify_result,
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            "purge": crate::purge::status(self.core),
             "features": crate::FEATURES,
             "draining": draining,
             "drain_prepare": self.core.drain.prepare_status(),

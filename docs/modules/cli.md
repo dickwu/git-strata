@@ -743,3 +743,9 @@ before-publish checkpoints, asks the daemon for `publish_plan` and returns
 its `repos`, `subjects` and `already_published` in the success envelope.
 The command ends before confirmation, commit or push. Planning errors reach
 the caller directly.
+
+
+### next-gc：`gc --purge-now` 与 `rm --discard --no-trash`
+
+- `gc --purge-now`：只用于普通全局 `gc`（与 `--store`、`--dry-run` 互斥，clap 在解析时拒绝；daemon 对 `store`、repo、`dry_run` 同时给出时回 `InvalidInput`，`reason = purge_now_scope`）。守卫只去掉 1 小时年龄下限；`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging` 与 git 链接（alternates、worktree 的 gitdir 与 commondir）点名的条目照旧留下。参数只在给出时才发送：旧 daemon 的 `deny_unknown_fields` 会拒绝它，不会悄悄退回成不带 `--purge-now` 的 gc。`gc` 现在只把够老的条目改名进 `store/trash-purge/`，立刻返回 `trash = { removed: 0, staged, young, refused, stuck, purge }`；删除由 daemon 的清理线程在后台做（store.md §5.11c），进度看 `daemon status` 的 `purge`。
+- `rm --session S --discard --no-trash`：`--no-trash` 要求 `--discard`（clap `requires`），同样要 TTY（`require_tty_for("rm --discard --no-trash")`，非 TTY 回 `NotTty`，不连接 daemon）与 `--discard` 原有的确认。daemon 在 remove 成功之后，把这次 retire 的目录（`trash` 与 `orphans[].trash`）用 `trash_stage_entries` 改名进清理队列，不看年龄，引用检查照旧；某个条目仍被点名则留在 trash 并列在 `no_trash.refused`，gc 正在跑（`Busy`）则 `no_trash.error` 说明，条目留在 trash 由之后的 gc 处理，remove 本身已完成。

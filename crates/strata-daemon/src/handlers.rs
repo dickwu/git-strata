@@ -725,6 +725,11 @@ pub fn serve(
             })
         });
         s.spawn(|| {
+            crate::purge::run(d.core, &|| {
+                done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
+            })
+        });
+        s.spawn(|| {
             crate::reload::run(d.core, &|| {
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
@@ -1523,6 +1528,10 @@ impl<'d, 'a> Server<'d, 'a> {
                 })
             }
             Params::Rm(p) => {
+                if p.no_trash && !p.discard {
+                    return Err(StrataError::new(Code::InvalidInput, "--no-trash goes with --discard")
+                        .with_detail(json!({ "reason": "no_trash_without_discard" })));
+                }
                 // new-lock §3.4: the old-tree worker's descriptors are closed
                 // before the discard preflight scans; held to the request's
                 // end, so without an admission deadline.
@@ -1549,6 +1558,20 @@ impl<'d, 'a> Server<'d, 'a> {
                         e
                     })?;
                     let mut data = json_of(&r);
+                    if p.no_trash {
+                        // next-gc: the remove is done; its trash entries go to
+                        // the purge queue now (reference checks still apply). A
+                        // busy gc leaves them in trash for the normal gc.
+                        let mut all = r.trash.clone();
+                        all.extend(r.orphans.iter().map(|o| o.trash.clone()));
+                        data["no_trash"] = match core.store.trash_stage_entries(&all, &trash_refs(core)) {
+                            Ok(st) => {
+                                core.purger.kick();
+                                json!({ "staged": st.staged, "refused": st.refused })
+                            }
+                            Err(e) => json!({ "staged": 0, "error": json_of(&e) }),
+                        };
+                    }
                     if let Some(upstream) = &mut upstream {
                         upstream.as_of_rm = Some("before".into());
                         if !p.discard { for repo in upstream.repos.values_mut() { repo.unpublished = Some(false); } }
@@ -1575,6 +1598,10 @@ impl<'d, 'a> Server<'d, 'a> {
                     return Err(StrataError::new(Code::InvalidInput, "--store is the whole store; it takes no repo")
                         .with_detail(json!({ "reason": "store_with_repo" })));
                 }
+                if p.purge_now && (p.store || p.repo.is_some() || p.dry_run) {
+                    return Err(StrataError::new(Code::InvalidInput, "--purge-now is the trash step of the plain global gc; it takes no --store, --dry-run or repo")
+                        .with_detail(json!({ "reason": "purge_now_scope" })));
+                }
                 if p.dry_run && !p.store {
                     return Err(StrataError::new(Code::InvalidInput, "--dry-run previews the store-wide gc; add --store")
                         .with_detail(json!({ "reason": "dry_run_without_store" })));
@@ -1594,6 +1621,13 @@ impl<'d, 'a> Server<'d, 'a> {
                         .collect();
                     if let Value::Object(m) = &mut pv {
                         m.insert("orphans".into(), json!(orphans));
+                        // next-gc: the queue gc already staged, with sizes from
+                        // du's cache (a scan may still be pending: `pending`).
+                        let q = self.d.du.report(false)["store"]["trash_purge"].clone();
+                        m.insert("trash_purge".into(), json!({
+                            "entries": q["entries"], "logical": q["logical"],
+                            "allocated": q["allocated"], "pending": q["pending"],
+                        }));
                     }
                     return Ok(json!({ "dry_run": true, "preview": pv }));
                 }
@@ -1637,7 +1671,10 @@ impl<'d, 'a> Server<'d, 'a> {
                 // step has the same protection (store.md §5.11 step 5).
                 if p.store {
                     writing();
-                    let rep = core.store.gc_with(STORE_GC_KEEP, &trash_refs(core))?;
+                    // next-gc: the trash step only stages; the purger thread
+                    // deletes (no gc lock held for the deletion).
+                    let rep = core.store.gc_with_purge(STORE_GC_KEEP, &trash_refs(core), false)?;
+                    core.purger.kick();
                     return Ok(json!({
                         "done": done,
                         "skipped": skipped,
@@ -1649,7 +1686,18 @@ impl<'d, 'a> Server<'d, 'a> {
                 }
                 let trash = if p.repo.is_none() {
                     writing();
-                    Some(json_of(&core.store.gc_trash(&trash_refs(core))?))
+                    // next-gc: O(1) renames into store/trash-purge/, then the
+                    // purger thread deletes without a repo or gc lock.
+                    let st = core.store.trash_stage(&trash_refs(core), p.purge_now)?;
+                    core.purger.kick();
+                    Some(json!({
+                        "removed": 0,
+                        "staged": st.staged,
+                        "young": st.young,
+                        "refused": st.refused,
+                        "stuck": [],
+                        "purge": crate::purge::status(core),
+                    }))
                 } else {
                     None
                 };

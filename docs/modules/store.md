@@ -1691,6 +1691,16 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 只有写者能跑；与 `gc`、`gc_repo` 共用 `gc_running` 互斥。只删 `store/trash/` 的条目，不删行、不写 `gc_runs`。年龄按名字里的时刻（`<ms>-<hex32>`；解析不了就按 mtime 与 ctime 中较晚的）算，下限与守卫 (b) 相同（1 小时，`Seam::AgeFloor` 可改小）；不到下限的计入 `young`。引用集：`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging`（全部行，不论状态），加上调用方传入的 `extra`（daemon 传 git 的 alternates 与 worktree 链接），以及它们规范化（解析符号链接）之后的形式。任何引用落在条目之内（等于条目或是它的下级），条目都不删，记进 `refused`。其余条目一次 `apfs::remove_tree_rooted`，没删干净进 `stuck`。返回 `TrashReport { removed, young, refused, stuck }`。测试：`gc_trash_removes_only_old_unreferenced_trash`。
 
+### 5.11c 回收站的后台清理（next-gc）
+
+`gc_trash` 之前在 `gc_running` 之下把整个 `store/trash/` 一个条目一个条目地同步删完（单线程约 1 万次 unlink 每秒），大 trash 要几小时；这期间对账循环在 `gc_repo` 里持着 repo 锁等 `gc_running`，成了 LongHold。现在拆成三件事：
+
+1. **`gc_running` 不再等**：`gc_repo`、`gc_trash`、`gc_with` 与 `trash_stage` 用 `try_lock` 取 `gc_running`，别的 gc 在跑就立刻返回 `Busy`（`detail.reason = "gc_running"`，`outcome = "not_written"`）。对账循环的 `gc_repo` 于是在 repo 锁下最多空转一下，这一轮跳过；手工 `gc` 的 repo 段原来就把 `Busy` 记进 `skipped`。
+2. **`trash_stage(extra, purge_now)`**：取 `gc_running`，列 `store/trash/`，对够老（名字里的时刻早于年龄下限；`purge_now` 时下限为 0）且没有被引用集点名的条目，各做一次 `rename_rooted(Excl)` 改名进 `store/trash-purge/<同名>`（O(1)，不删任何东西），最后对两个目录各 `full_fsync` 一次。年龄与引用检查（行、`extra` 里的 alternates 与 gitdir 链接，含 worktree）与 `gc_trash` 完全相同；`young`、`refused` 照旧报告。`store/trash-purge/` 在第一次需要时创建（旧 store 不必迁移）。进了队列的条目不会再被任何东西引用：引用只会指向 `store/trash/` 下的老路径，那些已经在入队时检查过。
+3. **`purge_step(PurgeLimit { max_removed, stop, retry_stuck })`**：不取 `gc_running`，也不取任何 repo 锁，只取自己的互斥（几个 step 可以同时跑（每个清理线程一个），各取没有被别的 step 认领的条目，从不互相等待）。对队列里每个条目调 `apfs::remove_tree_rooted_limited`，预算用完（删了 `max_removed` 个文件系统条目）或 `stop()` 为真就在下一个条目处停下，返回 `halted = true`；没删完的目录原样留在队列里（目录只在里面空了之后才被删），下一次接着删。队列就是目录本身，所以崩溃或重启不丢东西，也不需要日志。删不干净的条目（`stuck`）按名字记在内存里，之后的 step 跳过，直到有调用方 `retry_stuck`（手工 `gc`、启动时）。`gc_preview` 的 `trash_purge_queued` 与 daemon 的 `gc --store --dry-run` 里的 `trash_purge`（条目数与 du 缓存里的字节）给出已入队未删的量；`du` 的 `store.trash_purge` 把 `store/trash-purge/` 的条目单独计大小并计入 store 总量。`purge_progress()` 给出 `{ pending_entries, running, entries_removed, files_removed, stuck, last_error }`（`daemon_status.purge`）。
+
+`gc_trash(extra)` 与 `gc`、`gc --store` 的 trash 步保持同步语义：先 `trash_stage` 再按 5000 个条目一步循环 `purge_step`，报告里的 `removed` 仍是真正删光的条目数（`gc_trash` 在删的时候不持 `gc_running`）。daemon 走异步路径：全局 `gc` 调 `trash_stage` 后唤醒清理线程，回复 `trash = { removed: 0, staged, young, refused, stuck: [], purge }`；`gc --store` 调 `gc_with_purge(.., inline_purge = false)`，`GcReport.trash_staged` 记入队数、`trash_removed` 为 0。清理线程（`strata-daemon/src/purge.rs`）启动时先扫一遍队列（续删上一个 daemon 留下的），之后被唤醒或每 60 秒扫一次；清理线程数是常量 `PURGE_THREADS`（缺省 1；实测 2 个线程约 1.6 倍、4 个约 2.0 倍），每个 step 是一个 `drain.background()` pass，step 之间放掉，所以 drain 最多等一个 step（2000 个条目，约 0.2 秒），`background()` 拒绝时线程空等；step 中途每 64 个条目问一次 `stop`。
+
 `gc_repo(repo, keep)`，调用方持有该 repo 的写锁：
 
 1. **保留集**，在一个读快照里算：

@@ -35,7 +35,7 @@ pub use attrs::{Attrs, FileKind, attrs_of};
 pub use clone::{clone_file, clone_tree};
 pub use clone_from::{CloneKind, clone_from_rooted};
 pub use meta::{FileMeta, make_removable, set_file_meta};
-pub use remove_tree::{RemoveReport, Stuck, StuckReason, remove_tree_rooted};
+pub use remove_tree::{RemoveLimit, RemoveReport, Stuck, StuckReason, remove_tree_rooted, remove_tree_rooted_limited};
 pub use rooted::{open_root, open_rooted, open_rooted_file};
 pub use rooted_remove::{RemoveKind, remove_rooted};
 pub use rooted_rename::{RenameMode, rename_rooted};

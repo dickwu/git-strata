@@ -154,9 +154,9 @@ pub fn config_relax(ctx: &Ctx, repo: &str) -> Result<Envelope> {
 
 // ---- rm --------------------------------------------------------------------
 
-pub fn rm(ctx: &Ctx, session: &str, discard: bool) -> Result<Envelope> {
+pub fn rm(ctx: &Ctx, session: &str, discard: bool, no_trash: bool) -> Result<Envelope> {
     if discard {
-        require_tty_for("rm --discard")?;
+        require_tty_for(if no_trash { "rm --discard --no-trash" } else { "rm --discard" })?;
     }
     let config = ctx.config()?;
     let store = ro::open_store(&config)?;
@@ -164,9 +164,17 @@ pub fn rm(ctx: &Ctx, session: &str, discard: bool) -> Result<Envelope> {
     if discard {
         eprintln!("remove session {id}: its unpublished changes will be discarded");
     }
+    if no_trash {
+        eprintln!("remove session {id}: its directories are deleted at once, not kept in the trash");
+    }
     // R2: Ctrl-C / SIGTERM tell "not sent" from "the daemon goes on".
     crate::interrupt::install();
-    let params = json!({ "session": id.as_str(), "discard": discard });
+    let mut params = json!({ "session": id.as_str(), "discard": discard });
+    if no_trash {
+        // Only sent when asked: an older daemon refuses the unknown field
+        // instead of quietly keeping the trash.
+        params["no_trash"] = json!(true);
+    }
     match ctx.call_interruptible("rm", params, Kind::Write) {
         Ok(r) => {
             let r = r?;

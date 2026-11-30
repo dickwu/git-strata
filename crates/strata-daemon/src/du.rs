@@ -162,6 +162,8 @@ pub enum Group {
     Blobs,
     Tmp,
     Trash,
+    /// `store/trash-purge/<entry>`: trash gc staged, the purger is deleting.
+    Purge,
     StoreOther,
     Base(String),
     Deps(String),
@@ -257,6 +259,13 @@ pub fn list_units(root: &Path) -> Listing {
             "trash" => {
                 for s in names(root, "store/trash", &mut unlisted) {
                     push(format!("store/trash/{s}"), Kind::Immutable, Group::Trash);
+                }
+            }
+            // next-gc: entries gc queued for the background purger. Shrinking,
+            // so a cached size is an upper bound until the entry changes.
+            "trash-purge" => {
+                for s in names(root, "store/trash-purge", &mut unlisted) {
+                    push(format!("store/trash-purge/{s}"), Kind::Immutable, Group::Purge);
                 }
             }
             "tmp" => push("store/tmp".into(), Kind::Mutable, Group::Tmp),
@@ -691,7 +700,7 @@ impl Du {
         let mut due = Vec::new();
         let mut groups: BTreeMap<Group, Agg> = BTreeMap::new();
         let (mut eligible, mut young) = (Agg::default(), Agg::default());
-        let (mut eligible_n, mut young_n) = (0u64, 0u64);
+        let (mut eligible_n, mut young_n, mut purge_n) = (0u64, 0u64, 0u64);
         let present: HashSet<&str> = units.iter().map(|u| u.key.as_str()).collect();
         // A unit missing from the listing is gone unless it is queued or
         // under a directory that could not be listed (status-bar §11.4).
@@ -752,6 +761,9 @@ impl Du {
                     .entry(u.group.clone())
                     .or_default()
                     .add(entry.as_ref(), st);
+                if u.group == Group::Purge {
+                    purge_n += 1;
+                }
                 if u.group == Group::Trash {
                     if trash_age_ms(&self.root, &u.key, now) >= TRASH_FLOOR.as_millis() as u64 {
                         eligible.add(entry.as_ref(), st);
@@ -772,6 +784,7 @@ impl Du {
             Group::Blobs,
             Group::Tmp,
             Group::Trash,
+            Group::Purge,
             Group::StoreOther,
         ] {
             store.merge(&get(&g));
@@ -835,6 +848,10 @@ impl Du {
         trash["young"] = yo;
         trash["floor_secs"] = json!(TRASH_FLOOR.as_secs());
         trash["gc"] = json!(GC_COMMAND);
+        // next-gc: what gc already queued and the purger has not finished
+        // deleting (`daemon_status.purge` has the live counters).
+        let mut purge = get(&Group::Purge).json();
+        purge["entries"] = json!(purge_n);
 
         json!({
             "root": self.root.to_string_lossy(),
@@ -847,6 +864,7 @@ impl Du {
                 "tmp": get(&Group::Tmp).json(),
                 "other": get(&Group::StoreOther).json(),
                 "trash": trash,
+                "trash_purge": purge,
             },
             "bases": { "all": bases_all.json(), "repos": bases },
             "deps": { "all": deps_all.json(), "repos": deps },
@@ -1553,6 +1571,28 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn purge_queue_is_listed_and_sized_apart_from_trash() {
+        let (_td, root) = tmp();
+        layout(&root);
+        file(&root.join(format!("store/trash-purge/1000-{}/a", "3".repeat(32))), 7_000);
+        file(&root.join(format!("store/trash-purge/1000-{}/b", "4".repeat(32))), 1_000);
+        let keys: Vec<Unit> = list_units(&root).units;
+        assert_eq!(keys.iter().filter(|u| u.key.starts_with("store/trash-purge/") && u.group == Group::Purge).count(), 2);
+        assert_eq!(keys.iter().filter(|u| u.group == Group::Trash).count(), 2, "the queue is not trash");
+        let du = Du::open(&root);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let r = du.report(false);
+        let q = &r["store"]["trash_purge"];
+        assert_eq!(q["entries"], 2, "{r}");
+        assert_eq!(q["logical"], 8_000, "{q}");
+        assert_eq!(r["store"]["trash"]["entries"], 2, "trash is unchanged: {r}");
+        // the queue counts toward the store total
+        let all = r["store"]["all"]["logical"].as_u64().unwrap();
+        assert!(all >= 8192 + 5000 + 10 + 60_000 + 8_000, "{all}");
     }
 
     #[test]

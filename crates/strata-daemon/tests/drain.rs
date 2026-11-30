@@ -123,12 +123,16 @@ fn lease_expiry_renewal_and_read_only_calls() {
 
     let initial = status(&server);
     assert_eq!(initial.get("handover"), Some(&Value::Null));
+    // FEATURES only grows: daemon.seal_check follows daemon.handover, and later
+    // features (gc.purge, ...) come after both.
     let features = initial["features"].as_array().unwrap();
     let handover = features
         .iter()
         .position(|f| f == "daemon.handover")
         .unwrap();
     assert_eq!(features.get(handover + 1), Some(&json!("daemon.seal_check")));
+    let purge = features.iter().position(|f| f == "gc.purge").unwrap();
+    assert!(handover < purge);
     assert!(daemon.begin_handover_parking("status-test", 42));
     let handover = status(&server)["handover"].clone();
     assert_eq!(handover["id"], "status-test");

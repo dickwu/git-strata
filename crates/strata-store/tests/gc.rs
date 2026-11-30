@@ -1111,3 +1111,256 @@ fn gc_deletes_sync_move_history_before_intents() {
     assert_eq!(count(&env, "SELECT count(*) FROM sync_move_history"), 0);
     assert!(s.session(&id).unwrap().is_none());
 }
+
+/// next-gc lock order: a gc that finds another one running does not wait
+/// for it (the reconcile loop calls `gc_repo` under the repo lock and would
+/// hold that lock for as long as a manual gc runs). It returns `Busy` with
+/// `reason: gc_running`, and the running gc is not disturbed.
+#[test]
+fn second_gc_is_busy_not_blocked() {
+    let (env, s) = setup();
+    floor0(&s);
+    s.arm(Seam::GcPauseBeforeRows);
+    let r = repo("app");
+    thread::scope(|sc| {
+        let h = sc.spawn(|| s.gc_repo(&r, K0));
+        s.wait_paused();
+        let t0 = Instant::now();
+        for e in [
+            s.gc_repo(&repo("app"), K0).unwrap_err(),
+            s.gc_trash(&[]).unwrap_err(),
+            s.gc(K0).unwrap_err(),
+        ] {
+            assert_eq!(e.code, Code::Busy, "{e:?}");
+            assert_eq!(e.detail.as_ref().unwrap()["reason"], "gc_running");
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "must not wait for the running gc");
+        s.release();
+        assert!(h.join().unwrap().unwrap().error.is_none());
+    });
+    // the lock is free again
+    s.gc_repo(&r, K0).unwrap();
+    assert!(!outcomes(&env, Some("app")).is_empty());
+}
+
+fn purge_dir(env: &Env) -> PathBuf {
+    env.store_dir().join("trash-purge")
+}
+fn queued(env: &Env) -> usize {
+    fs::read_dir(purge_dir(env)).map(|d| d.count()).unwrap_or(0)
+}
+/// A trash entry named `ms-<hex>` with `files` files in two directories.
+fn trash_entry(env: &Env, age_ms: u128, hex: char, files: usize) -> PathBuf {
+    let t_dir = env.store_dir().join("trash");
+    fs::create_dir_all(&t_dir).unwrap();
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() - age_ms;
+    let d = t_dir.join(format!("{ms}-{}", hex.to_string().repeat(32)));
+    for i in 0..files {
+        let sub = d.join(format!("d{}", i % 2));
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join(format!("f{i}")), b"x").unwrap();
+    }
+    d
+}
+const HOUR: u128 = 3600 * 1000;
+
+/// next-gc: staging is O(1) renames under the gc lock and honours the floor
+/// and the reference checks; the purger then deletes in bounded, resumable
+/// steps and reports progress.
+#[test]
+fn stage_then_purge_in_steps() {
+    let (env, s) = setup();
+    let free = trash_entry(&env, 2 * HOUR, '1', 30);
+    let young = trash_entry(&env, 0, '2', 2);
+    let by_extra = trash_entry(&env, 2 * HOUR, '4', 2);
+    let st = s.trash_stage(&[by_extra.join("d0")], false).unwrap();
+    assert_eq!((st.staged, st.young, st.refused.len()), (1, 1, 1), "{st:?}");
+    // nothing deleted yet: the entry only moved
+    assert!(!exists(&free) && young.exists() && by_extra.exists());
+    let q = purge_dir(&env).join(free.file_name().unwrap());
+    assert_eq!(count_files(&q), 30);
+    assert_eq!(s.purge_progress().unwrap().pending_entries, 1);
+    // bounded steps
+    let mut steps = 0;
+    let mut removed = 0;
+    loop {
+        let r = s.purge_step(PurgeLimit { max_removed: 10, ..Default::default() }).unwrap();
+        steps += 1;
+        removed += r.files_removed;
+        assert!(steps < 20 && r.stuck.is_empty());
+        if !r.halted {
+            assert_eq!(r.entries_removed, 1);
+            break;
+        }
+        assert_eq!(r.remaining, 1);
+        assert!(q.exists(), "a halted entry stays in the queue");
+    }
+    assert!(steps >= 3, "{steps}");
+    assert_eq!(removed, 30 + 2 + 1, "files, 2 dirs and the entry itself");
+    assert_eq!(queued(&env), 0);
+    let p = s.purge_progress().unwrap();
+    assert_eq!((p.pending_entries, p.entries_removed, p.files_removed, p.running), (0, 1, 33, false), "{p:?}");
+    // an empty queue is a no-op
+    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap(), PurgeStep::default());
+    // young and referenced entries were left where they were
+    assert!(young.exists() && by_extra.exists());
+}
+
+/// `purge_now` skips the 1 h floor and nothing else.
+#[test]
+fn stage_purge_now_skips_floor_keeps_refs() {
+    let (env, s) = setup();
+    let young = trash_entry(&env, 0, '2', 2);
+    let by_row = trash_entry(&env, 0, '3', 2);
+    let id = session(&env, &s, "livelive", &g('1', 'a'));
+    let ws = env.root.join("sessions").join(id.as_str());
+    fs::create_dir_all(&ws).unwrap();
+    symlink(&by_row, ws.join("app")).unwrap();
+    let st = s.trash_stage(&[], false).unwrap();
+    assert_eq!((st.staged, st.young), (0, 2), "{st:?}");
+    let st = s.trash_stage(&[], true).unwrap();
+    assert_eq!((st.staged, st.young, st.refused.len()), (1, 0, 1), "{st:?}");
+    assert!(!exists(&young) && by_row.exists(), "the row-named entry stays");
+}
+
+/// A restart loses nothing: the queue is a directory, a half-deleted entry
+/// carries on in a new handle.
+#[test]
+fn purge_resumes_after_reopen() {
+    let (env, s) = setup();
+    let e = trash_entry(&env, 2 * HOUR, '1', 40);
+    assert_eq!(s.trash_stage(&[], false).unwrap().staged, 1);
+    let r = s.purge_step(PurgeLimit { max_removed: 15, ..Default::default() }).unwrap();
+    assert!(r.halted && r.entries_removed == 0);
+    drop(s);
+    let s2 = env.open();
+    assert_eq!(s2.purge_progress().unwrap().pending_entries, 1);
+    let r = s2.purge_step(PurgeLimit::default()).unwrap();
+    assert!(!r.halted && r.entries_removed == 1, "{r:?}");
+    assert_eq!(queued(&env), 0);
+    assert!(!exists(&e));
+}
+
+/// A step takes no gc lock: gc and staging both run from inside one.
+#[test]
+fn purge_step_holds_no_gc_lock() {
+    let (env, s) = setup();
+    trash_entry(&env, 2 * HOUR, '1', 200);
+    let _ = s.trash_stage(&[], false).unwrap();
+    trash_entry(&env, 2 * HOUR, '5', 1);
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        if polls.get() == 1 {
+            // a repo gc and a stage, mid-purge, neither Busy
+            s.gc_repo(&repo("app"), K0).expect("gc_repo is not blocked by the purger");
+            assert_eq!(s.trash_stage(&[], false).expect("stage is not blocked by the purger").staged, 1);
+        }
+        false
+    };
+    let r = s.purge_step(PurgeLimit { stop: Some(&stop), ..Default::default() }).unwrap();
+    assert!(polls.get() >= 1);
+    assert!(!r.halted, "{r:?}");
+    // the entry staged mid-step was not in that step's listing; the next step takes it
+    assert_eq!((queued(&env), trash(&env).len()), (1, 0));
+    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap().entries_removed, 1);
+    assert_eq!(queued(&env), 0);
+}
+
+/// A stuck entry is skipped by later steps until a caller retries it.
+#[test]
+fn purge_remembers_stuck_entries() {
+    let (env, s) = setup();
+    trash_entry(&env, 2 * HOUR, '1', 2);
+    s.trash_stage(&[], false).unwrap();
+    s.arm(Seam::GcUnlinkFails { errno: libc::EIO });
+    let r = s.purge_step(PurgeLimit::default()).unwrap();
+    assert_eq!((r.entries_removed, r.stuck.len()), (0, 1), "{r:?}");
+    assert_eq!(queued(&env), 1);
+    let again = s.purge_step(PurgeLimit::default()).unwrap();
+    assert_eq!((again.entries_removed, again.stuck.len()), (0, 1), "not retried");
+    let p = s.purge_progress().unwrap();
+    assert_eq!((p.pending_entries, p.stuck.len()), (0, 1));
+    let r = s.purge_step(PurgeLimit { retry_stuck: true, ..Default::default() }).unwrap();
+    assert_eq!((r.entries_removed, r.stuck.len()), (1, 0), "{r:?}");
+    assert_eq!(queued(&env), 0);
+}
+
+fn count_files(p: &Path) -> usize {
+    let mut n = 0;
+    for e in fs::read_dir(p).unwrap() {
+        let p = e.unwrap().path();
+        n += if p.is_dir() { count_files(&p) } else { 1 };
+    }
+    n
+}
+
+/// `rm --discard --no-trash`: exactly the named trash entries are queued at
+/// any age; one a row names stays; a path that is no trash entry is refused.
+#[test]
+fn stage_entries_ignores_age_and_keeps_refs() {
+    let (env, s) = setup();
+    let mine = trash_entry(&env, 0, '1', 3);
+    let other = trash_entry(&env, 0, '2', 3);
+    let named = trash_entry(&env, 0, '3', 3);
+    let id = session(&env, &s, "livelive", &g('1', 'a'));
+    let ws = env.root.join("sessions").join(id.as_str());
+    fs::create_dir_all(&ws).unwrap();
+    symlink(&named, ws.join("app")).unwrap();
+    let st = s.trash_stage_entries(&[mine.clone(), named.clone()], &[]).unwrap();
+    assert_eq!((st.staged, st.young, st.refused.len()), (1, 0, 1), "{st:?}");
+    assert!(!exists(&mine) && other.exists() && named.exists(), "only the named, unreferenced entry moved");
+    assert_eq!(queued(&env), 1);
+    for bad in [env.root.join("sessions"), env.store_dir().join("trash").join("x/y"), env.store_dir().join("trash")] {
+        let e = s.trash_stage_entries(&[bad], &[]).unwrap_err();
+        assert_eq!(e.code, Code::InvalidInput);
+        assert_eq!(e.detail.as_ref().unwrap()["reason"], "not_trash_entry");
+    }
+    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap().entries_removed, 1);
+}
+
+/// Purge steps on several threads share the queue: every entry is removed
+/// exactly once and no step waits for another.
+#[test]
+fn concurrent_purge_steps_split_the_queue() {
+    let (env, s) = setup();
+    for c in ['1', '2', '3', '4', '5', '6'] {
+        trash_entry(&env, 2 * HOUR, c, 50);
+    }
+    assert_eq!(s.trash_stage(&[], false).unwrap().staged, 6);
+    let total: u64 = thread::scope(|sc| {
+        let hs: Vec<_> = (0..3)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut n = 0;
+                    loop {
+                        let r = s.purge_step(PurgeLimit { max_removed: 20, ..Default::default() }).unwrap();
+                        n += r.entries_removed;
+                        if !r.halted && r.remaining == 0 {
+                            return n;
+                        }
+                        if !r.halted {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).sum()
+    });
+    assert_eq!(total, 6, "each entry counted once");
+    assert_eq!(queued(&env), 0);
+    assert!(!s.purge_progress().unwrap().running);
+}
+
+/// The preview says how much is already queued for the purger.
+#[test]
+fn preview_reports_the_purge_queue() {
+    let (env, s) = setup();
+    trash_entry(&env, 2 * HOUR, '1', 3);
+    trash_entry(&env, 2 * HOUR, '2', 3);
+    assert_eq!(s.gc_preview(FOREVER, &[]).unwrap().trash_purge_queued, 0);
+    s.trash_stage(&[], false).unwrap();
+    let pv = s.gc_preview(FOREVER, &[]).unwrap();
+    assert_eq!((pv.trash_purge_queued, pv.trash_eligible), (2, 0), "{pv:?}");
+}

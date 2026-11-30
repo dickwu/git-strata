@@ -32,6 +32,7 @@ mod marks;
 mod move_activity;
 mod open;
 mod records;
+mod purge;
 mod retire;
 mod rm_state;
 mod schema;
@@ -47,6 +48,7 @@ pub use close_guard::{IfUnchanged, PendingKey};
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
+pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
 #[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
 
@@ -68,6 +70,7 @@ pub struct Store {
     /// unlink pass holds it exclusive.
     pub(crate) blob_gate: RwLock<()>,
     pub(crate) gc_running: Mutex<()>,
+    pub(crate) purge: purge::Purge,
     pub(crate) poisoned: AtomicBool,
     pub(crate) seams: seams::Seams,
     /// How new dev-port leases are chosen (the daemon sets it from config).
@@ -432,6 +435,10 @@ pub struct GcPreview {
     pub trash_eligible: u64,
     pub trash_young: u64,
     pub trash_refused: Vec<PathBuf>,
+    /// Entries already queued in `store/trash-purge/` (gc staged them; the
+    /// purger is deleting). Not part of `trash_eligible`.
+    #[serde(default)]
+    pub trash_purge_queued: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +462,10 @@ pub struct GcReport {
     pub blob_bytes: u64,
     pub dirs_retired: u64,
     pub trash_removed: u64,
+    /// Trash entries moved to the purge queue (not yet deleted) by a gc that
+    /// leaves the deleting to the caller's purger.
+    #[serde(default)]
+    pub trash_staged: u64,
     pub tmp_removed: u64,
     pub stuck: Vec<PathBuf>,
     pub verified: u64,
@@ -465,4 +476,42 @@ pub struct GcReport {
     pub trash_refused: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<StrataError>,
+}
+
+/// What [`Store::trash_stage`] did: entries moved into the purge queue,
+/// entries younger than the age floor, entries a row or caller path names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageReport {
+    pub staged: u64,
+    pub young: u64,
+    pub refused: Vec<PathBuf>,
+}
+
+/// What one [`Store::purge_step`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeStep {
+    /// Queue entries now completely gone.
+    pub entries_removed: u64,
+    /// Filesystem entries removed (files, links, directories).
+    pub files_removed: u64,
+    /// Queue entries left, not counting stuck ones.
+    pub remaining: u64,
+    /// The step stopped at its budget or on request; more is queued.
+    pub halted: bool,
+    /// Queue entries that could not be removed completely.
+    pub stuck: Vec<PathBuf>,
+}
+
+/// The purger's state for `daemon_status` (store.md §5.11c).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurgeProgress {
+    /// Entries queued in `store/trash-purge/` (stuck ones excluded).
+    pub pending_entries: u64,
+    pub running: bool,
+    /// Since this handle opened.
+    pub entries_removed: u64,
+    pub files_removed: u64,
+    pub stuck: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }

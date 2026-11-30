@@ -23,6 +23,7 @@ pub mod handlers;
 pub mod launchd_socket;
 pub mod locks;
 pub mod plist;
+pub mod purge;
 pub mod reload;
 mod request_ids;
 pub mod resolve;
@@ -175,6 +176,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.hold_exit",
     "daemon.drain_prepare",
     "envelope.request_id",
+    "gc.purge",
 ];
 
 /// The launchd label of the agent.

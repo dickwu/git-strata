@@ -192,7 +192,9 @@ session shares its blocks, and Time Machine snapshots can hold freed blocks.
 `savings.live` = logical - private of live sessions; `savings.cumulative`
 counts only sessions recorded since `since` (earlier: unknown).
 `store.trash.eligible` is what `git-strata gc` would try to delete; agents do
-not run `gc` unless asked.
+not run `gc` unless asked. `gc` only renames eligible trash into
+`store/trash-purge`; the daemon deletes in the background (`daemon status`
+`purge`). `gc --purge-now` skips the 1 h floor, never the reference checks.
 
 R2 additions: `new T --repo R --base LOCAL_REV` parks at a local commit at or
 ahead of main. For several repos, repeat `--base R=REV`; repos without it use
