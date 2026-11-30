@@ -62,6 +62,11 @@ pub enum DrainAction<'a> {
     SealRestart {
         lease_id: &'a str,
     },
+    /// Start or renew (`on`) or end the soft phase (`daemon.drain_prepare`):
+    /// background passes yield, writes still run, no lease.
+    Prepare {
+        on: bool,
+    },
 }
 
 /// Fresh, bounded RPCs to the daemon at this login home's socket. The drain
@@ -1094,6 +1099,8 @@ impl InstallCoordinator {
             | DrainAction::SealRestart { .. } => {
                 (RollbackAction::Seal, None)
             }
+            // Rollback drains never use the soft phase.
+            DrainAction::Prepare { .. } => return Err(unexpected()),
         };
         let Some(admitted) = self.store.advance_rollback(txn, attempt, |next| {
             if kind == RollbackAction::Seal {
@@ -2061,11 +2068,78 @@ impl InstallCoordinator {
         hot: bool,
         progress: &mut Progress<'_>,
     ) -> Result<Seal, GuiError> {
+        let mut prepared = false;
+        let result = self.drain_and_seal_inner(txn, hot, progress, &mut prepared).await;
+        // A sealed daemon ends the soft phase itself (stop exits; a hold
+        // keeps a lease that yields anyway); an uncertain seal is left alone.
+        // Otherwise end it now; its 120 s TTL covers a crash.
+        if prepared && matches!(result, Ok(Seal::Cancelled) | Err(_)) {
+            let _ = self
+                .adapters
+                .daemon
+                .drain(DrainAction::Prepare { on: false })
+                .await;
+        }
+        result
+    }
+
+    /// Slice 10d soft phase: with `daemon.drain_prepare`, ask background
+    /// passes to yield while writes still run, and wait (no lease, nothing
+    /// fenced) for the daemon's seal check to go idle, up to `DRAIN_WAIT`.
+    /// Then the lease and seal below run as before; they normally seal at
+    /// once. A cancel is handled by the loop below (no lease to release).
+    async fn soft_phase(
+        &self,
+        predecessor: &DaemonIdentity,
+        progress: &mut Progress<'_>,
+        prepared: &mut bool,
+    ) -> Result<(), GuiError> {
+        let daemon = &self.adapters.daemon;
+        let clock = &self.adapters.clock;
+        let (_, status) = self.verified_drain_status().await?;
+        if !strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
+            || drain_observation(&status) != Some(DrainObservation::Absent)
+        {
+            return Ok(());
+        }
+        let started = clock.monotonic();
+        let mut renew_at = started;
+        loop {
+            if self.cancel_state().requested {
+                return Ok(());
+            }
+            let now = clock.monotonic();
+            if now >= renew_at {
+                daemon.drain(DrainAction::Prepare { on: true }).await?;
+                *prepared = true;
+                renew_at = now + RENEW_INTERVAL;
+            }
+            let (peer, status) = self.verified_drain_status().await?;
+            if peer != *predecessor {
+                return Err(daemon_identity());
+            }
+            if report_draining(&status, progress)
+                || now.duration_since(started) >= super::drain_wait::DRAIN_WAIT
+            {
+                return Ok(());
+            }
+            clock.sleep(POLL).await;
+        }
+    }
+
+    async fn drain_and_seal_inner(
+        &self,
+        txn: &mut Txn,
+        hot: bool,
+        progress: &mut Progress<'_>,
+        prepared: &mut bool,
+    ) -> Result<Seal, GuiError> {
         let daemon = &self.adapters.daemon;
         let clock = &self.adapters.clock;
         let predecessor = txn.from_daemon.as_ref().ok_or_else(unexpected)?.clone();
         self.phase(txn, Phase::Draining)?;
         self.set_cancel(CancelMode::Drain, false);
+        self.soft_phase(&predecessor, progress, prepared).await?;
         let mut lease: Option<LiveLease> = None;
         loop {
             if self.cancel_state().requested {

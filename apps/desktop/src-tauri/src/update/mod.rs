@@ -274,6 +274,14 @@ async fn drain_at(
 ) -> Result<Option<String>, GuiError> {
     use install::DrainAction;
     let (lease_id, renew, seal) = match action {
+        DrainAction::Prepare { on } => {
+            return rpc_at(socket, move |socket| {
+                strata_client::drain_prepare(socket, on, RPC_BUDGET)
+                    .map(|_| None)
+                    .map_err(Into::into)
+            })
+            .await;
+        }
         DrainAction::Acquire { expected, .. } => {
             return acquire_at(socket, expected.clone()).await.map(Some);
         }

@@ -1313,6 +1313,21 @@ in `detail.drain`. A rollback has already swapped, so it never releases: it
 keeps waiting and keeps showing `Draining` with `waited_s` and the blockers. A
 resumed move starts its 3 minutes again (the timer is not journaled).
 
+**Soft phase first** (slice 10d). When the daemon advertises
+`daemon.drain_prepare`, the drained restart (`restart.rs`) and the update
+install (`install.rs`) first send `drain{prepare:true, ttl_s:120}`, renew it
+every 30 s and poll `daemon_status` once a second, showing the same `Draining`
+blockers, until the daemon's seal check is idle. No lease exists yet, so
+writes still run; background passes yield. Then the lease and seal run as
+before and normally seal at once. The restart counts its 3-minute ceiling from
+the soft phase (one ceiling for both phases, `drain_timeout` with no lease ever
+taken if the soft phase never goes quiet). The install waits up to 3 minutes in
+the soft phase and then continues with the lease loop as before (it has no
+ceiling; Cancel ends it). On cancel or error the app sends
+`drain{prepare:false}`; after an accepted seal it does not (the daemon ends
+it). A crashed app leaves only the 120 s TTL. Older daemons: unchanged lease
+flow. The move flow does not use the soft phase yet.
+
 The no-bootout swap (`hot_swap.rs`) is the ordering and the failure policy for
 a daemon that advertises `daemon.hold_exit`: hold the drained daemon (`seal`
 with `then: hold`), replace the bundle with one atomic rename (the held process

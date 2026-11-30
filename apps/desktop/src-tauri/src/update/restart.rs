@@ -245,6 +245,9 @@ impl RestartController {
         }
     }
 
+    /// Soft phase first when the daemon has it (slice 10d), then the lease
+    /// and seal. The soft phase ends here unless the seal went out (then
+    /// the daemon exits with it); its 120 s TTL covers a crashed app.
     async fn drain_and_seal(
         &self,
         target: &RestartTarget,
@@ -253,6 +256,85 @@ impl RestartController {
         flight: &RestartFlight<'_>,
         progress: &mut Progress<'_>,
         lease: &mut DrainLease,
+    ) -> Result<Option<RestartObservation>, GuiError> {
+        let mut prepared = false;
+        let result = self
+            .drain_and_seal_inner(target, acknowledgement, clock, flight, progress, lease, &mut prepared)
+            .await;
+        if prepared && !matches!(result, Ok(Some(_))) {
+            target.end_prepare().await;
+        }
+        result
+    }
+
+    /// The soft phase: background passes yield while writes still run,
+    /// until the daemon's seal check is idle (`Ok(Some(status))`), the
+    /// shared drain ceiling passes (drain_timeout) or the user cancels
+    /// (`Ok(None)`). No lease exists yet, so nothing is fenced.
+    #[allow(clippy::too_many_arguments)]
+    async fn soft_phase(
+        &self,
+        target: &RestartTarget,
+        previous: &DaemonIdentity,
+        clock: &dyn Clock,
+        flight: &RestartFlight<'_>,
+        progress: &mut Progress<'_>,
+        drain_started: Instant,
+        prepared: &mut bool,
+    ) -> Result<Option<Value>, GuiError> {
+        let mut renew_at = drain_started;
+        let mut last_progress = None;
+        loop {
+            if flight.cancelled() {
+                return Ok(None);
+            }
+            let now = clock.monotonic();
+            if now >= renew_at {
+                target
+                    .rpc(RPC_TIMEOUT, |socket, budget| {
+                        strata_client::drain_prepare(socket, true, budget)
+                    })
+                    .await?;
+                *prepared = true;
+                renew_at = now + RENEW_INTERVAL;
+            }
+            let status = target.status(RPC_TIMEOUT).await?;
+            if identity(&status)? != *previous {
+                return Err(failure(
+                    Code::Busy,
+                    "daemon_identity_changed",
+                    "The daemon changed while preparing to restart",
+                ));
+            }
+            let view = strata_client::drain_idle(&status)?;
+            if view.idle && !flight.cancelled() {
+                return Ok(Some(status));
+            }
+            let waited = clock.monotonic() - drain_started;
+            let next = drain_wait::draining(&view, waited, false);
+            if last_progress.as_ref() != Some(&next) {
+                progress(next.clone());
+                last_progress = Some(next);
+            }
+            if waited >= DRAIN_WAIT && !flight.cancelled() {
+                return Err(drain_wait::timeout_error("restart", view.blockers, waited));
+            }
+            if !flight.cancelled() {
+                clock.sleep(POLL_INTERVAL).await;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_and_seal_inner(
+        &self,
+        target: &RestartTarget,
+        acknowledgement: Option<u32>,
+        clock: &dyn Clock,
+        flight: &RestartFlight<'_>,
+        progress: &mut Progress<'_>,
+        lease: &mut DrainLease,
+        prepared: &mut bool,
     ) -> Result<Option<RestartObservation>, GuiError> {
         let status = target.status(RPC_TIMEOUT).await?;
         strata_client::require_feature(&status, DRAIN_FEATURE)?;
@@ -266,12 +348,25 @@ impl RestartController {
             return Err(drain_wait::busy_error("restart", blockers));
         }
 
+        // The ceiling counts from the soft phase, or else from the first
+        // lease. A re-acquire after `lease_lost` keeps it. One ceiling
+        // (DRAIN_WAIT) covers both phases.
+        let mut drain_started: Option<Instant> = None;
+        let mut status = status;
+        if strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE) {
+            let started = clock.monotonic();
+            drain_started = Some(started);
+            match self
+                .soft_phase(target, &previous, clock, flight, progress, started, prepared)
+                .await?
+            {
+                Some(quiet) => status = quiet,
+                None => return Ok(None),
+            }
+        }
         let mut first_status = Some(status);
         let mut renew_at = clock.monotonic();
         let mut last_progress = None;
-        // The ceiling counts from the first lease. A re-acquire after
-        // `lease_lost` keeps it.
-        let mut drain_started: Option<Instant> = None;
         let mut not_idle_seen = 0u32;
         let mut seal_blockers: Vec<Value> = Vec::new();
         loop {
@@ -549,6 +644,15 @@ impl RestartTarget {
             )?)
         })
         .await
+    }
+
+    /// Best effort: ends the soft phase. A failure leaves only its TTL.
+    async fn end_prepare(&self) {
+        let _ = self
+            .rpc(RPC_TIMEOUT, |socket, budget| {
+                strata_client::drain_prepare(socket, false, budget)
+            })
+            .await;
     }
 
     async fn release(&self, lease: String) -> Result<(), GuiError> {
@@ -1279,6 +1383,74 @@ mod tests {
         }
         script.push(cancel(lease));
         (script, lease)
+    }
+
+    /// A daemon with the soft phase (`daemon.drain_prepare`) and its own seal check.
+    fn soft(blockers: Value) -> Value {
+        let mut status = with_seal_check(status(OLD_PID, OLD_VERSION, None), blockers);
+        status["features"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(strata_client::DRAIN_PREPARE_FEATURE));
+        status
+    }
+
+    fn prepare(on: bool) -> Exchange {
+        Exchange::drain(
+            strata_client::drain_prepare_params(on),
+            Some(ok(json!({"preparing": on}))),
+        )
+    }
+
+    #[tokio::test]
+    async fn soft_phase_waits_for_quiet_without_a_lease_then_seals() {
+        let busy = json!([du_scan_since("1970-01-01T00:00:00Z")]);
+        let socket = FakeSocket::new(vec![
+            Exchange::status(soft(busy.clone())),
+            // Soft phase: no lease, writes still run; poll until quiet.
+            prepare(true),
+            Exchange::status(soft(busy)),
+            Exchange::status(soft(json!([]))),
+            // Hard phase: lease, seal at once.
+            acquire("after-soft"),
+            old(Some("after-soft")),
+            seal("after-soft", Some(ok(json!({})))),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, NEW_PID], &[false; 2]);
+        let mut events = Vec::new();
+        bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |state| events.push(state))
+            .await
+            .unwrap();
+        socket.finish(&service);
+        assert!(matches!(events.first(), Some(UpdateState::Draining { waited_s: 0, .. })), "{events:?}");
+        assert!(events.contains(&UpdateState::Stopping));
+        assert_eq!(events.last(), Some(&UpdateState::Done));
+    }
+
+    #[tokio::test]
+    async fn soft_phase_times_out_at_the_ceiling_and_ends_without_a_lease() {
+        let busy = json!([du_scan_since("1970-01-01T00:00:00Z")]);
+        let mut script = vec![Exchange::status(soft(busy.clone()))];
+        for e in 0..=180u64 {
+            if e % 30 == 0 {
+                script.push(prepare(true));
+            }
+            script.push(Exchange::status(soft(busy.clone())));
+        }
+        // No lease was ever taken; the soft phase is ended.
+        script.push(prepare(false));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("drain_timeout"));
+        assert_eq!(error.detail["waited_s"], 180);
+        assert_eq!(error.detail["blockers"][0]["name"], "du_scan");
     }
 
     #[tokio::test]

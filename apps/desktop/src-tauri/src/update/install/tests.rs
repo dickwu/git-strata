@@ -73,6 +73,9 @@ struct FakeState {
     hold: bool,
     /// The daemon advertises `daemon.hold_exit` and the host allows the hot swap.
     hot_feature: bool,
+    /// Advertise `daemon.drain_prepare` (slice 10d soft phase).
+    prepare_feature: bool,
+    prepared: bool,
     hot_ready: bool,
     lease_expires: Option<u64>,
     drain_status_override: Option<Option<Value>>,
@@ -129,6 +132,8 @@ impl Default for FakeState {
             lease: false,
             hold: false,
             hot_feature: false,
+            prepare_feature: false,
+            prepared: false,
             hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
@@ -641,16 +646,20 @@ impl InstallDaemon for Fake {
             let started =
                 SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + state.started);
             let busy = self.seconds() < state.drain_busy_until;
+            let mut features = match (state.feature, state.hot_feature) {
+                (true, true) => vec!["daemon.drain", "daemon.hold_exit"],
+                (true, false) => vec!["daemon.drain"],
+                _ => vec![],
+            };
+            if state.prepare_feature {
+                features.push(strata_client::DRAIN_PREPARE_FEATURE);
+            }
             let mut status = json!({
                 "pid": state.answering_pid.unwrap_or(pid),
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
                 "version": state.answering_version.unwrap_or(state.daemon_version),
                 "store_schema": 7,
-                "features": match (state.feature, state.hot_feature) {
-                    (true, true) => vec!["daemon.drain", "daemon.hold_exit"],
-                    (true, false) => vec!["daemon.drain"],
-                    _ => vec![],
-                },
+                "features": features,
                 "inflight": if busy {vec![json!({"phase": "confirming"})]} else {vec![]},
                 "holds": if busy {vec![json!({"origin": "background"})]} else {vec![]},
                 "draining": if state.lease {
@@ -680,6 +689,12 @@ impl InstallDaemon for Fake {
             let mut state = self.data();
             assert!(state.loaded && state.pid.is_some());
             match action {
+                DrainAction::Prepare { on } => {
+                    assert!(state.prepare_feature, "soft phase only with the feature");
+                    self.record(&mut state, if on { "soft_on" } else { "soft_off" });
+                    state.prepared = on;
+                    Ok(None)
+                }
                 DrainAction::Acquire { ttl_s, .. } => {
                     assert_eq!(ttl_s, 120);
                     self.record(&mut state, "acquire");
@@ -1201,6 +1216,49 @@ async fn renews_drain_and_cancel_releases_the_lease_without_a_seal() {
             .1,
         30
     );
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn soft_phase_waits_without_a_lease_until_quiet_then_seals() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 5;
+    assert_eq!(h.install().await, InstallOutcome::Relaunch);
+    let calls = h.fake.data().calls.clone();
+    let at = |op: &str| calls.iter().find(|(o, _)| *o == op).map(|(_, t)| *t);
+    let soft = at("soft_on").expect("soft phase started");
+    let acquire = at("acquire").expect("lease taken");
+    assert!(soft < acquire && acquire >= 5, "{calls:?}");
+    // The seal ends the daemon; no soft_off is sent.
+    assert!(at("soft_off").is_none(), "{calls:?}");
+    assert!(!h.fake.trace().contains(&"release"));
+}
+
+#[tokio::test]
+async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 90;
+    let mut requested = false;
+    let outcome = h
+        .coordinator
+        .install(TO, Some(8), &mut |state| {
+            if matches!(state, UpdateState::Draining { .. })
+                && h.fake.seconds() >= 3
+                && !requested
+            {
+                h.coordinator.cancel().unwrap();
+                requested = true;
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, InstallOutcome::Cancelled);
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"soft_on") && trace.contains(&"soft_off"), "{trace:?}");
+    assert!(!trace.contains(&"acquire"), "{trace:?}");
+    assert!(!h.fake.data().prepared);
     assert!(h.txn().is_none());
 }
 

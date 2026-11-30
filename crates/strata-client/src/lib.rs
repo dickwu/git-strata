@@ -184,6 +184,30 @@ fn drain_lease_id(reply: Value) -> Result<String, StrataError> {
         })
 }
 
+/// The daemon feature for the soft drain phase (`drain {prepare}`).
+pub const DRAIN_PREPARE_FEATURE: &str = "daemon.drain_prepare";
+
+/// Whether the status lists `feature`.
+pub fn has_feature(status: &Value, feature: &str) -> bool {
+    require_feature(status, feature).is_ok()
+}
+
+/// Build the parameters for starting or renewing (120 s) or ending the soft phase.
+pub fn drain_prepare_params(on: bool) -> Value {
+    if on {
+        json!({"prepare": true, "ttl_s": 120})
+    } else {
+        json!({"prepare": false})
+    }
+}
+
+/// Start or renew (`on`) or end the soft drain phase: background passes
+/// yield while writes still run. Only for a daemon with
+/// [`DRAIN_PREPARE_FEATURE`]; older daemons refuse the parameters.
+pub fn drain_prepare(socket: &Path, on: bool, budget: Duration) -> Result<Value, StrataError> {
+    call_drain(socket, drain_prepare_params(on), budget, None)
+}
+
 /// Build the parameters for releasing a drain lease by its id.
 pub fn drain_cancel_params(lease_id: &str) -> Value {
     json!({"on": false, "lease_id": lease_id})
