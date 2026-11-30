@@ -326,6 +326,8 @@ pub struct Core {
     pub main_sync: crate::main_sync::State,
     /// `daemon_status.busy`: the `Busy` replies requests got.
     pub busy: crate::busy::BusyLog,
+    /// `request-ids.jsonl`: replies of writes sent with a `request_id`.
+    pub(crate) request_ids: crate::request_ids::RequestIds,
     /// `daemon_status.volume`: the data root's volume, sampled on a thread.
     pub volume: crate::volume::VolumeHandle,
     /// Status-bar §3.1: long work in flight (`daemon_status.activity`).
@@ -481,6 +483,7 @@ pub fn prepare_locked(
     let volume = crate::volume::Volume::start_guarded(&config.paths.root, drain.clone());
     Ok(Core {
         busy: Default::default(),
+        request_ids: crate::request_ids::RequestIds::open(&opts.config_dir),
         volume,
         catalog,
         commit: Mutex::new(()),
@@ -963,6 +966,7 @@ impl<'a> Daemon<'a> {
                                 id,
                                 stream,
                                 &self.core.busy,
+                                &self.core.request_ids,
                                 &mut io::stderr(),
                                 handle,
                             );

@@ -1694,6 +1694,23 @@ available. The parser refuses a release below `MIN_CLIENT`
 with `InvalidInput client_too_old` before invoking any handler. Unknown keys
 still receive the original RPC `Failed` parser reply with the request ID.
 
+**Request ids** (feature `envelope.request_id`, slice 10). A request may carry
+`request_id`: 8 to 64 of `[A-Za-z0-9_-]`; anything else is an RPC `Failed`
+parser reply. For an admitted request (a write, `drain`, a sync check or a
+GC preview) the daemon records the reply, before writing it to the socket, in
+memory and in `<config dir>/request-ids.jsonl` (24 h TTL, at most 4096 ids,
+replies over 64 KiB in memory only; compacted on start). The same id again
+gets that reply with the new `id`, even during a lease and from the next
+daemon after an upgrade; nothing runs twice. While the first request still
+runs, the same id gets `Busy request_in_flight` (`retry_safe: true`,
+`retry_after_ms: 500`). The id under another method is `InvalidInput
+request_id_reused`. Not recorded: `retry_safe` refusals (nothing started; a
+retry must run) and requests refused before admission. Limit: a daemon that
+dies between a handler's commit and the record can run a retry again. Older
+daemons refuse the key (`unknown envelope field`), so clients send it only
+when the feature is advertised. The file is a sidecar, not a store table: no
+schema change, and an older daemon after a rollback ignores it.
+
 A handover owner can use `StrataError::upgrading` to refuse an unadmitted
 request. The detail identifies the handover, phase and retry delay. Genuine
 startup continues to answer `Busy starting` or `Busy store_unavailable`.

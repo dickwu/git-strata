@@ -289,6 +289,52 @@ fn held_lease_refuses_writes_as_upgrading_with_retry_safe() {
     });
 }
 
+/// One request with an envelope `request_id` on a fresh connection.
+fn rpc_with_id(socket: &Path, method: &str, params: Value, request_id: &str) -> Value {
+    let mut socket = UnixStream::connect(socket).unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let line = json!({ "id": 9, "method": method, "params": params, "request_id": request_id });
+    socket.write_all(format!("{line}\n").as_bytes()).unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap_or_else(|e| panic!("invalid reply {line:?}: {e}"))
+}
+
+#[test]
+fn a_write_sent_again_with_its_request_id_runs_once() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, _| {
+        let features = data(rpc(socket, "daemon_status", json!({})))["features"].clone();
+        assert!(features.as_array().unwrap().contains(&json!("envelope.request_id")));
+        let new = json!({ "ticket": null, "repos": ["tool"] });
+        let first = rpc_with_id(socket, "new", new.clone(), "req-new-00000001");
+        let id = data(first.clone())["session"]["manifest"]["id"].clone();
+        assert!(id.is_string(), "{first}");
+        // The same id replays the first reply: the same session, not a second one.
+        let again = rpc_with_id(socket, "new", new.clone(), "req-new-00000001");
+        assert_eq!(again, first);
+        // Another method under that id is refused and runs nothing.
+        let reused = rpc_with_id(socket, "drain", json!({ "prepare": false }), "req-new-00000001");
+        refused(reused, "InvalidInput", "request_id_reused");
+
+        // During a lease a recorded id still replays; a new one is refused
+        // `retry_safe`, is not recorded, and runs after the lease ends.
+        let lease = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        assert_eq!(rpc_with_id(socket, "new", new.clone(), "req-new-00000001"), first);
+        let held = rpc_with_id(socket, "new", new.clone(), "req-new-00000003");
+        refused(held, "Busy", "upgrading");
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": lease })));
+        let ran = rpc_with_id(socket, "new", new.clone(), "req-new-00000003");
+        assert_ne!(data(ran)["session"]["manifest"]["id"], id);
+
+        let bad = rpc_with_id(socket, "new", new, "short");
+        assert_eq!(bad["ok"], false);
+        assert_eq!(bad["error"]["rpc"], "Failed", "{bad}");
+    });
+}
+
 #[test]
 fn lease_less_client_cannot_renew_an_existing_drain() {
     let fx = Dfx::new();

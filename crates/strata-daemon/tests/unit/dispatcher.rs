@@ -42,7 +42,7 @@ fn pair<'s>(
     client.write_all(initial).unwrap();
     drain.register(id, stream.try_clone().unwrap());
     scope.spawn(move || {
-        let _ = drain.serve_stream(id, stream, &BusyLog::default(), &mut io::sink(), handle);
+        let _ = drain.serve_stream(id, stream, &BusyLog::default(), &crate::request_ids::RequestIds::in_memory(), &mut io::sink(), handle);
     });
     BufReader::new(client)
 }
@@ -497,6 +497,7 @@ fn u4_real_request_method_controls_admission_across_the_rpc_corpus() {
                 1,
                 stream,
                 &BusyLog::default(),
+                &crate::request_ids::RequestIds::in_memory(),
                 &mut io::sink(),
                 &|req, _| {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -587,6 +588,7 @@ fn u2_annotated_frame_logs_once_on_receipt_and_replays_despite_log_failure() {
                     0,
                     stream,
                     &BusyLog::default(),
+                    &crate::request_ids::RequestIds::in_memory(),
                     &mut Full(&count),
                     &|req, _| Reply::ok(&req.id, json!({})),
                 )
