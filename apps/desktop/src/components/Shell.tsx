@@ -65,7 +65,7 @@ export function Shell() {
       <>
         {versions.move_mode && <MoveDaemon mode={versions.move_mode} onMoved={refreshDaemon} />}
         {versions.can_setup && <SetupDaemon onReady={refreshDaemon} />}
-        {versions.can_link_cli && <CliLink onInstalled={() => void refreshUpdate()} />}
+        {versions.can_link_cli && <CliLink labels={versions.cli} onInstalled={() => void refreshUpdate()} />}
       </>
     ),
   };

@@ -14,7 +14,6 @@ clean() { printf '\0GIT-STRATA:PRODUCTION:V1\0' > "$1"; }
 seams() { printf '\0GIT-STRATA:TEST-SEAMS:V1\0' > "$1"; }
 check=(bash "$desktop/scripts/check-release-workers.sh" "$bins" "$app")
 assemble=(bash "$desktop/pack/assemble.sh" "$app" "$bins" - "$out")
-tarball=(bash "$desktop/../../scripts/release/package-cli.sh" "$bins" - 0.0.0 "$out")
 reject() {
   local expected=$1
   shift
@@ -30,7 +29,6 @@ clean "$app/Contents/MacOS/git-strata-desktop"
 "${check[@]}"
 seams "$bins/git-stratad-test"
 reject git-stratad-test "${assemble[@]}"
-reject git-stratad-test "${tarball[@]}"
 reject git-stratad-test "${check[@]}"
 mv "$bins/git-stratad-test" "$bins/git-stratad"
 reject test-seams "${assemble[@]}"

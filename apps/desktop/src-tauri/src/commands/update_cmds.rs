@@ -328,6 +328,19 @@ pub async fn cli_link_install(window: WebviewWindow) -> Result<(), GuiError> {
     cli_link::install(&window).await
 }
 
+/// Replace the deprecated Homebrew formula's links with the app's. The UI asks
+/// the user first; the command takes no argument that could skip that step, and
+/// it refuses unless the LaunchAgent already runs the bundled daemon.
+#[tauri::command]
+pub async fn cli_link_replace_formula(window: WebviewWindow) -> Result<(), GuiError> {
+    main_only(window.label())?;
+    let _guard = crate::update::lock_lifecycle(&window)?;
+    if let Some(installer) = window.try_state::<crate::update::install::InstallCoordinator>() {
+        installer.require_idle()?;
+    }
+    cli_link::replace_formula(&window).await
+}
+
 #[tauri::command]
 pub async fn update_rollback(
     window: WebviewWindow,

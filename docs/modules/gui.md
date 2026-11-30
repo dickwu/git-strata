@@ -439,7 +439,7 @@ README 第一节改成「下载 app → 首次打开 → 引导」，cli 用法�
 6. **注册 daemon**：写入指向 bundle 的用户 LaunchAgent（§5.7），按需启用后 bootstrap。核对版本、程序路径与应答 pid 后提供 CLI 链接安装。
 7. **权限（TCC）**：数据根在外置卷时，需要「可移除宗卷」授权。授权对象（git-stratad 还是 GIT STRATA）以 P-pack 实测为准，文案照实写。检测 `store_unavailable`，`open_privacy_pane`。
 8. **确认能力**：先发 `daemon_status{}` 取 `api`；`api ≥ 1` 才发 `daemon_status{probe: true}`（`DaemonStatusParams` 是 `deny_unknown_fields`，rpc.rs:246-251，旧 daemon 收到 `probe` 会回 `rpc_failed`）；不可用时说明要设登录密码 / Touch ID。
-9. **命令行工具**：`~/.local/bin/git-strata` → bundle 内 cli 的符号链接（免 sudo）。目标已存在且不是我们的链接 → 不覆盖，提示。之后用第 5 步拿到的 PATH 检查 `git-strata` 解析到哪里；若 `~/.cargo/bin` 的旧版排在前面，提示改名或调整顺序（删文件由用户自己做）。
+9. **命令行工具**：cask 的 `binary` 把 bundle 内的 `git-strata`、`git-stratad` 链到 `$(brew --prefix)/bin`；DMG 安装或修复时用按钮 `cli_link_install`，两个名字都链到 `/opt/homebrew/bin`（没有该前缀时用 `/usr/local/bin`，仅在用户点按钮时经 osascript 提权）。空路径和悬空链接可占用；指向 `Cellar/` 或 `opt/` 的 formula 链接和其他条目一律不覆盖（`cli_link_formula` / `cli_link_occupied`）。formula 已冻结在 0.3.3：LaunchAgent 已指向 bundle（`can_link_cli`）后，`cli_link_replace_formula` 先预检（daemon 在 bundle、无外来条目），再执行固定 argv 的 `brew uninstall --formula dickwu/tap/git-strata`，复核 daemon 与 formula 链接已消失，最后才写 app 的链接；顺序不可颠倒，因为 `brew uninstall` 按 receipt 删除 bin 里的两个名字，哪怕它们已指向 app。命令不接受任何跳过确认的参数，确认在 UI。失败时的状态：卸载前失败什么都没变；卸载后写链接失败返回 `cli_link_after_uninstall`，提示重试 Install command-line tool。之后用第 5 步拿到的 PATH 检查 `git-strata` 解析到哪里。
 10. **Claude Code 钩子**：给出 `SessionStart` / `PostToolUse` 片段，命令写**绝对路径**（复制时展开为 `/Users/<you>/.local/bin/git-strata`），因为钩子不一定继承交互 shell 的 PATH；只提供 `Copy`，不改 `~/.claude`。
 
 ### 5.7 LaunchAgent、升级与迁移（D4、D9、D13）
