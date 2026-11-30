@@ -804,9 +804,9 @@ fn daemon_md_method_table_matches_rpc() {
 fn c1_client_floor_accepts_unannounced_clients_and_refuses_before_dispatch() {
     let lines = [
         None,
-        Some("0.3.0"),
+        Some("0.3.3"),
         Some("0.10.0"),
-        Some("0.2.99"),
+        Some("0.3.2"),
         Some("bad"),
     ];
     let mut bytes = Vec::new();
@@ -833,7 +833,7 @@ fn c1_client_floor_accepts_unannounced_clients_and_refuses_before_dispatch() {
     assert_eq!(replies[3]["id"], 3);
     assert_eq!(replies[3]["error"]["code"], "InvalidInput");
     assert_eq!(replies[3]["error"]["detail"]["reason"], "client_too_old");
-    assert_eq!(replies[3]["error"]["detail"]["min_client"], "0.3.0");
+    assert_eq!(replies[3]["error"]["detail"]["min_client"], "0.3.3");
     assert_eq!(rpc_of(&replies[4]), "Failed");
     assert!(strata_daemon::FEATURES.contains(&"envelope.client"));
 }
@@ -856,13 +856,13 @@ fn u3_predispatch_handover_refusal_has_the_shipped_busy_shape() {
 
 #[test]
 fn c1_version_floor_orders_prereleases_and_ignores_build_metadata() {
-    for version in ["0.3.0+build.007", "0.10.0-rc.1"] {
+    for version in ["0.3.3+build.007", "0.10.0-rc.1"] {
         let mut q = status_req(json!(7));
         q["client"] = json!(version);
         req(q).unwrap();
     }
     let mut q = status_req(json!(7));
-    q["client"] = json!("0.3.0-rc.1");
+    q["client"] = json!("0.3.3-rc.1");
     assert_eq!(
         rejected(q.clone())["error"]["detail"]["reason"],
         "client_too_old"

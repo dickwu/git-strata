@@ -1,11 +1,12 @@
 # CLI and daemon wire compatibility
 
 **Upgrade the CLI and daemon together** until the hosted C1 matrix passes
-for the release. The candidate checks a 0.3.0 floor in both directions while
+for the release. The candidate checks a 0.3.3 floor in both directions while
 the store schema and config format match. A release that migrates the store or adds a
 config key must identify the affected older CLIs in its notes. If a local
-store open reports `cli_too_old`, use the updated CLI on PATH. Shipped
-0.3.x clients report `Corrupt user_version` after a store migration.
+store open reports `cli_too_old`, use the updated CLI on PATH. Releases before
+0.3.3 are not supported: the daemon refuses them with `client_too_old` and the
+CLI refuses such a daemon with `daemon_too_old`.
 
 The CLI retries an individual RPC that receives `Busy upgrading` with
 `retry_safe: true`. A multi-repo checkpoint keeps its earlier results.
@@ -41,19 +42,15 @@ current Cargo artifacts, build `git-stratad-test` with `test-seams`, then run
 the ignored `c1_fixture_worker_contract` test. It mounts an APFS sparse image
 and simulates a pre-`envelope.client` peer in front of that worker.
 
-C1 tests both directions for the compatibility floor, the oldest published
-release in the window, and the previous published release. They currently
-correspond to 0.3.0, 0.3.1 and 0.3.2. The 0.3.0 tag has no release tarball.
-CI verifies the tag against the recorded commit `fbc6a76` and builds its
-locked CLI and daemon on the hosted macOS runner. For the published releases,
-CI verifies the tarball checksums before using the binaries.
+C1 tests both directions for the compatibility floor (`MIN_CLIENT`) and the
+previous published release. Both currently correspond to 0.3.3, the last
+release with a CLI tarball. CI verifies the tarball checksums before using the
+binaries.
 
 Each pairing runs the shared RPC corpus and real new, checkpoint, status
 and publish preview commands. The candidate must successfully return the
-`publish --dry-run` plan for the expected repo. For historical 0.3.0–0.3.2
-CLIs that lack the flag, the harness observes the successful `publish_plan`
-reply before the real non-TTY gate. Both paths require a valid plan and
-zero publish RPCs. The matrix also checks migration errors and lets the
+`publish --dry-run` plan for the expected repo (every supported CLI has the
+flag), with a valid plan and zero publish RPCs. The matrix also checks migration errors and lets the
 older daemon's parser exercise the envelope downgrade.
 
 To run the local cases with Cargo:

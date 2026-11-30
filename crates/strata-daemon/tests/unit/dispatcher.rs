@@ -594,7 +594,7 @@ fn u2_annotated_frame_logs_once_on_receipt_and_replays_despite_log_failure() {
                 )
                 .unwrap()
         });
-        writeln!(client, "{}", json!({"id":"annotated","method":"publish_plan","params":{"group":{"id":0,"batches":[]}},"client":"0.3.2"})).unwrap();
+        writeln!(client, "{}", json!({"id":"annotated","method":"publish_plan","params":{"group":{"id":0,"batches":[]}},"client":"0.3.3"})).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         wait_parked(&drain, 1);
         assert_eq!(count.load(Ordering::SeqCst), 1);

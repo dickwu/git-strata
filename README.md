@@ -43,7 +43,7 @@ FSEvents and launchd.
 
 **Upgrade the CLI and daemon together** until the hosted Wire compatibility
 workflow passes for the release. The candidate negotiates optional features
-per RPC and checks a 0.3.0 floor in both directions when the store schema and
+per RPC and checks a 0.3.3 floor in both directions when the store schema and
 config format match. A migrating release or a new config key can end this window. Use the
 updated CLI on PATH if a local store open reports `Unsupported cli_too_old`.
 Older releases report `Corrupt user_version` after a store migration.

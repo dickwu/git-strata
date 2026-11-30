@@ -280,7 +280,7 @@ pub(crate) fn new_request_id() -> String {
 }
 
 /// MIN_DAEMON gate on a successful status reply. Every supported daemon
-/// (v0.3.0 on) reports a release `version`; v0.2.0 answers without one, so a
+/// (v0.3.3 on) reports a release `version`; v0.2.0 answers without one, so a
 /// missing or unparseable version is below the floor too (CR r2 #6).
 fn check_daemon_version(status: Value) -> Reply {
     let floor = release_version(MIN_DAEMON).expect("release floor");
