@@ -71,7 +71,13 @@ export function UpdateControls({
     dismiss,
   } = useUpdates((state) => state);
   const { automatic, connect, saving, error: settingsError, setAutomatic } = useUpdateSettings();
-  const loginItem = useLoginItem();
+  const {
+    enabled: loginEnabled,
+    saving: loginSaving,
+    error: loginError,
+    connect: connectLoginItem,
+    setEnabled: setLoginEnabled,
+  } = useLoginItem();
   const [dismissedOperation, setDismissedOperation] = useState<string>();
   useEffect(() => {
     if (!inTauri()) return;
@@ -111,8 +117,8 @@ export function UpdateControls({
 
   useEffect(() => {
     if (dialog !== 'settings') return;
-    return loginItem.connect();
-  }, [dialog, loginItem.connect]);
+    return connectLoginItem();
+  }, [dialog, connectLoginItem]);
 
   useEffect(() => {
     if (checkError && dialog !== 'settings') {
@@ -244,13 +250,11 @@ export function UpdateControls({
     return (
       <Modal title="Settings" open footer={null} onCancel={() => onDialog(null)}>
         <OpenAtLoginContent
-          enabled={loginItem.enabled}
-          saving={loginItem.saving}
-          error={loginItem.error}
+          enabled={loginEnabled}
+          saving={loginSaving}
+          error={loginError}
           onEnabledChange={
-            loginItem.enabled === undefined
-              ? undefined
-              : (enabled) => void loginItem.setEnabled(enabled)
+            loginEnabled === undefined ? undefined : (enabled) => void setLoginEnabled(enabled)
           }
         />
         <UpdateSettingsContent
