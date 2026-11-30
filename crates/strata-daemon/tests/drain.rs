@@ -181,7 +181,10 @@ fn lease_expiry_renewal_and_read_only_calls() {
     );
     assert_eq!(later["inflight"], json!([]));
     let rejected = call(&server, "new", json!({ "ticket": null, "repos": ["tool"] }));
-    refused(rejected, "Busy", "draining");
+    refused(rejected.clone(), "Busy", "upgrading");
+    // Not started, so the CLI may send it again (slice 10).
+    assert_eq!(rejected["error"]["detail"]["retry_safe"], true);
+    assert_eq!(rejected["error"]["detail"]["phase"], "lease");
     data(call(
         &server,
         "status",
@@ -224,6 +227,66 @@ fn lease_expiry_renewal_and_read_only_calls() {
         json!({ "session": session, "check": true }),
     ));
     assert_eq!(status(&server)["inflight"], json!([]));
+}
+
+#[test]
+fn prepare_soft_phase_admits_writes_and_ends_by_cancel_or_ttl() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let features = status(&server)["features"].clone();
+    assert!(features.as_array().unwrap().contains(&json!("daemon.drain_prepare")));
+    assert_eq!(status(&server)["drain_prepare"], Value::Null);
+
+    let soft = data(call(&server, "drain", json!({ "prepare": true })));
+    assert_eq!(soft["preparing"], true);
+    assert_eq!(soft["seal_check"]["idle"], true, "{soft}");
+    let expires = serde_rfc3339::parse(soft["expires_at"].as_str().unwrap()).unwrap();
+    assert!(
+        (119..=120).contains(&expires.duration_since(SystemTime::now()).unwrap().as_secs())
+    );
+    let state = status(&server);
+    assert_eq!(state["drain_prepare"]["expires_at"], soft["expires_at"]);
+    assert_eq!(state["draining"], Value::Null);
+    // Writes still run in the soft phase; background passes do not start.
+    assert!(new_session(&server).is_string());
+    assert!(handlers::catch_up_pass(&daemon, SystemTime::now()).is_empty());
+    // The soft phase does not block a lease, and the lease still refuses writes.
+    let id = lease(&server, json!({ "on": true }));
+    refused(
+        call(&server, "new", json!({ "ticket": null, "repos": ["tool"] })),
+        "Busy",
+        "upgrading",
+    );
+    data(call(&server, "drain", json!({ "on": false, "lease_id": id })));
+    assert!(!status(&server)["drain_prepare"].is_null());
+
+    let off = data(call(&server, "drain", json!({ "prepare": false })));
+    assert_eq!(off, json!({ "preparing": false }));
+    assert_eq!(status(&server)["drain_prepare"], Value::Null);
+    data(call(&server, "drain", json!({ "prepare": true, "ttl_s": 0 })));
+    assert_eq!(status(&server)["drain_prepare"], Value::Null, "ttl 0 ends at once");
+    // A mixed request matches no variant (older daemons reject `prepare` alike).
+    let mixed = request("drain", json!({ "prepare": true, "on": true }));
+    assert!(parse_request(mixed.as_bytes()).is_err());
+}
+
+#[test]
+fn held_lease_refuses_writes_as_upgrading_with_retry_safe() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, _, _| {
+        let id = data(rpc(socket, "drain", json!({ "on": true })))["lease_id"].clone();
+        seal_when_idle(socket, &id, "hold");
+        let reply = rpc(socket, "new", json!({ "ticket": null, "repos": ["tool"] }));
+        refused(reply.clone(), "Busy", "upgrading");
+        assert_eq!(reply["error"]["detail"]["retry_safe"], true);
+        assert_eq!(reply["error"]["detail"]["phase"], "sealed");
+        data(rpc(socket, "drain", json!({ "on": false, "lease_id": id })));
+    });
 }
 
 #[test]
@@ -311,7 +374,7 @@ fn competing_write_is_either_queued_in_inflight_or_refused() {
                 serde_rfc3339::parse(row["started_at"].as_str().unwrap()).unwrap();
                 data(reply);
             } else {
-                refused(reply, "Busy", "draining");
+                refused(reply, "Busy", "upgrading");
             }
             assert_eq!(status(server)["inflight"], json!([]));
             data(call(server, "drain", json!({ "on": false })));
@@ -488,7 +551,7 @@ fn admitted_reload_can_finish_during_drain_even_after_pending_reply() {
         refused(
             call(&server, "config_reload", json!({})),
             "Busy",
-            "draining",
+            "upgrading",
         );
     });
 }
@@ -1027,7 +1090,7 @@ fn hold_is_permanent_until_matching_cancel_or_signal() {
         refused(
             rpc(socket, "new", json!({ "ticket": null, "repos": ["tool"] })),
             "Busy",
-            "draining",
+            "upgrading",
         );
         assert_eq!(
             data(rpc(

@@ -1596,7 +1596,7 @@ pub const STATUS_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_se
 
 /// `daemon_status` keys `daemon status` copies into `data` unchanged when
 /// the daemon sends them.
-pub const DAEMON_STATUS_PASSTHROUGH: [&str; 12] = [
+pub const DAEMON_STATUS_PASSTHROUGH: [&str; 13] = [
     "activity",
     "busy",
     "volume",
@@ -1605,6 +1605,7 @@ pub const DAEMON_STATUS_PASSTHROUGH: [&str; 12] = [
     "pid",
     "started",
     "draining",
+    "drain_prepare",
     "seal_check",
     "inflight",
     "handover",

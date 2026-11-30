@@ -1138,6 +1138,7 @@ impl<'a> Daemon<'a> {
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "features": crate::FEATURES,
             "draining": draining,
+            "drain_prepare": self.core.drain.prepare_status(),
             "seal_check": seal_check,
             "handover": handover,
             "inflight": inflight,

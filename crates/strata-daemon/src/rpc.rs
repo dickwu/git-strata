@@ -125,6 +125,12 @@ pub enum DrainParams {
         lease_id: String,
         then: DrainThen,
     },
+    /// The soft phase (`daemon.drain_prepare`): passes yield, writes run.
+    Prepare {
+        prepare: bool,
+        #[serde(default)]
+        ttl_s: Option<u32>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

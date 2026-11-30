@@ -63,6 +63,20 @@ impl ShutdownMode {
     }
 }
 
+/// The soft phase of an upgrade (`drain {prepare: true}`): background
+/// passes yield and new ones wait, while writes are still admitted. It has
+/// its own TTL, so a crashed app never leaves the daemon yielding.
+struct Prepare {
+    deadline: Instant,
+    expires_at: SystemTime,
+}
+
+impl Prepare {
+    fn expired(&self) -> bool {
+        Instant::now() >= self.deadline || SystemTime::now() >= self.expires_at
+    }
+}
+
 struct Lease {
     id: String,
     // The wall clock includes time asleep on macOS. The monotonic
@@ -96,6 +110,7 @@ impl Lease {
 #[derive(Default)]
 struct State {
     lease: Option<Lease>,
+    prepare: Option<Prepare>,
     parking: Option<dispatcher::Parking>,
     connections: BTreeMap<u64, UnixStream>,
     inflight: BTreeMap<u64, Inflight>,
@@ -195,12 +210,18 @@ impl State {
         if self.lease.as_ref().is_some_and(Lease::expired) {
             self.lease = None;
         }
+        if self.prepare.as_ref().is_some_and(Prepare::expired) {
+            self.prepare = None;
+        }
         self.sync_yield();
     }
 
-    /// A lease (unsealed or sealed) exists, or handover parking holds.
+    /// A lease (unsealed or sealed) or a soft-phase prepare exists, or
+    /// handover parking holds.
     fn drain_requested(&self) -> bool {
-        self.lease.is_some() || self.parking.as_ref().is_some_and(|p| p.holding())
+        self.lease.is_some()
+            || self.prepare.is_some()
+            || self.parking.as_ref().is_some_and(|p| p.holding())
     }
 
     /// Brings every live yield flag in line with [`State::drain_requested`]
@@ -260,8 +281,8 @@ impl Drain {
         repo: Option<RepoName>,
         blocks_lease: bool,
     ) -> Result<Write> {
-        if blocks_lease && state.lease.is_some() {
-            return Err(draining());
+        if blocks_lease && let Some(lease) = &state.lease {
+            return Err(lease_refusal(lease));
         }
         if blocks_lease && state.closing {
             return Err(shutting_down());
@@ -325,10 +346,9 @@ impl Drain {
     pub(crate) fn background(&self, name: &'static str) -> Option<Background> {
         let mut state = self.state();
         state.expire();
-        if state.closing
-            || state.lease.is_some()
-            || state.parking.as_ref().is_some_and(|p| p.holding())
-        {
+        // A soft-phase prepare also holds new passes back: they would only
+        // yield at their first boundary.
+        if state.closing || state.drain_requested() {
             return None;
         }
         state.next += 1;
@@ -410,6 +430,31 @@ impl Drain {
         let mut state = self.state();
         state.expire();
         match params {
+            DrainParams::Prepare { prepare, ttl_s } => {
+                if !prepare {
+                    state.prepare = None;
+                    state.sync_yield();
+                    return Ok((json!({ "preparing": false }), false));
+                }
+                if state.closing {
+                    return Err(shutting_down());
+                }
+                let ttl = Duration::from_secs(u64::from(
+                    ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
+                ));
+                let prepare = state.prepare.insert(Prepare {
+                    deadline: Instant::now() + ttl,
+                    expires_at: SystemTime::now() + ttl,
+                });
+                let expires_at = serde_rfc3339::format(&prepare.expires_at).ok();
+                // Every running pass is asked to stop at its next safe boundary.
+                state.sync_yield();
+                let check = Self::seal_check_locked(&state, holders, configured);
+                Ok((
+                    json!({ "preparing": true, "expires_at": expires_at, "seal_check": check }),
+                    false,
+                ))
+            }
             DrainParams::Lease {
                 on,
                 ttl_s,
@@ -487,6 +532,15 @@ impl Drain {
                 Ok((json!({ "lease_id": lease_id }), *then != DrainThen::Hold))
             }
         }
+    }
+
+    /// `daemon_status.drain_prepare`: null, or when the soft phase ends.
+    pub(crate) fn prepare_status(&self) -> Value {
+        let mut state = self.state();
+        state.expire();
+        state.prepare.as_ref().map_or(Value::Null, |p| {
+            json!({ "expires_at": serde_rfc3339::format(&p.expires_at).ok() })
+        })
     }
 
     pub(crate) fn status(&self) -> (Value, Value, Value) {
@@ -629,6 +683,26 @@ fn not_idle(check: &SealCheck) -> StrataError {
 
 fn draining() -> StrataError {
     refusal(Code::Busy, "draining", "the daemon is draining")
+}
+
+/// A write refused while an upgrade lease exists. The request was not
+/// started, so the CLI may send it again (`retry_safe`, the same refusal
+/// handover parking gives). A lease sealed to stop says `draining`: that
+/// daemon is not coming back on its own.
+fn lease_refusal(lease: &Lease) -> StrataError {
+    match lease.then {
+        Some(DrainThen::Stop) => draining(),
+        then => StrataError::new(
+            Code::Busy,
+            "the daemon is upgrading; the request was not started",
+        )
+        .with_detail(json!({
+            "reason": "upgrading",
+            "retry_safe": true,
+            "retry_after_ms": 500,
+            "phase": if then.is_some() { "sealed" } else { "lease" },
+        })),
+    }
 }
 
 fn lease_lost() -> StrataError {
