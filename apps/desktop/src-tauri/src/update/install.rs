@@ -2907,16 +2907,19 @@ impl InstallCoordinator {
                 details.start_requested_ms = Some(now);
             })?;
         }
+        if relaunch {
+            // Bootstrap from the relaunched app so launchd stamps a
+            // constraint for this binary, not the process that swapped the
+            // bundle. A team-less self-signed build is pinned by cdhash.
+            self.phase(txn, Phase::Relaunching)?;
+            progress(UpdateState::Relaunching);
+            return Ok(InstallOutcome::Relaunch);
+        }
         if bootstrap {
             let host = self.adapters.host.clone();
             let plist = self.paths.plist.clone();
             blocking(move || host.refresh_plist(&plist)).await?;
             self.bootstrap().await?;
-        }
-        if relaunch {
-            self.phase(txn, Phase::Relaunching)?;
-            progress(UpdateState::Relaunching);
-            return Ok(InstallOutcome::Relaunch);
         }
 
         if details.permission_wait_elapsed_ms.is_none() {
@@ -3523,6 +3526,8 @@ impl InstallCoordinator {
         let mut mark = clock.monotonic();
         let mut paused = paused_at.is_some();
         let mut reason = "start_timeout";
+        let mut unloaded = 0_u8;
+        let mut healed = false;
         progress(if paused {
             UpdateState::WaitingPermission
         } else {
@@ -3542,6 +3547,7 @@ impl InstallCoordinator {
             let mut rollback_path = None;
             match (job, status) {
                 (Ok(Some(job)), Ok(status)) => {
+                    unloaded = 0;
                     let reply_matches = job.pid.is_some() && job.pid == status_pid(&status);
                     let new_process = predecessor.is_none_or(|old| {
                         identity(&status)
@@ -3598,7 +3604,27 @@ impl InstallCoordinator {
                     });
                     return Err(e);
                 }
-                _ => {}
+                (Ok(None), _) => {
+                    unloaded = unloaded.saturating_add(1);
+                    if unloaded >= 2 {
+                        if healed {
+                            progress(UpdateState::DaemonFailed {
+                                reason: "agent_removed".into(),
+                            });
+                            return Err(GuiError::new(
+                                Code::Busy,
+                                "The daemon's launch agent was removed after the update",
+                                json!({ "reason": "agent_removed" }),
+                            ));
+                        }
+                        self.bootstrap().await?;
+                        healed = true;
+                        unloaded = 0;
+                    }
+                }
+                _ => {
+                    unloaded = 0;
+                }
             }
             if paused {
                 paused = false;

@@ -1076,7 +1076,6 @@ async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
             "bootout",
             "install",
             "enable",
-            "bootstrap"
         ]
     );
     assert!(states.iter().any(|state| matches!(
@@ -1339,8 +1338,16 @@ async fn retries_a_transient_stop_read_without_abandoning_the_sealed_daemon() {
     assert!(
         h.fake
             .trace()
+            .ends_with(&["bootout", "install", "enable"])
+    );
+    // The relaunched app refreshes the plist and bootstraps.
+    assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(h.reconcile().await, InstallOutcome::Updated);
+    assert!(
+        h.fake
+            .trace()
             .ends_with(&["bootout", "install", "enable", "bootstrap"])
-    );    // The cold start refreshed the plist once, while the job was unloaded.
+    );
     assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 1);
 }
 
@@ -1367,7 +1374,7 @@ async fn retries_the_first_fence_read_after_sealed_stop() {
     assert!(
         h.fake
             .trace()
-            .ends_with(&["disable", "bootout", "install", "enable", "bootstrap"])
+            .ends_with(&["disable", "bootout", "install", "enable"])
     );
 }
 
@@ -1516,7 +1523,6 @@ async fn pid_appearing_after_disable_is_drained_before_any_bootout() {
             "bootout",
             "install",
             "enable",
-            "bootstrap"
         ]
     );
 }
@@ -1579,7 +1585,6 @@ async fn step_seven_never_boots_out_an_unsealed_respawn() {
                     "bootout",
                     "install",
                     "enable",
-                    "bootstrap"
                 ]
             );
         }

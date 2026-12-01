@@ -68,8 +68,10 @@ cask "git-strata-desktop" do
 
     Use the in-app updater for later releases. Homebrew can still replace the
     app, for example with a greedy upgrade. If it does, follow the app's
-    Restart daemon prompt. A daemon crash before that restart can cause launchd
-    to start the new bundled binary before you confirm the change.
+    Restart daemon prompt so the LaunchAgent is registered for the new binary.
+    A crash or respawn before that restart can make launchd kill the new
+    daemon (a launch constraint still pins the previous build) and remove the
+    job. Open GIT STRATA and start the daemon to register it again.
 
     Once the LaunchAgent runs the bundled daemon, quit GIT STRATA and stop
     the daemon before uninstalling the app.

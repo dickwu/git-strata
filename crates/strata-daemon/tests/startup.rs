@@ -759,4 +759,11 @@ fn plist_gives_launchd_the_daemon_socket() {
     assert_eq!(strata_daemon::plist::SOCK_LISTEN_BACKLOG, 1024);
     // The plain plist has no backlog key either.
     assert!(!plist_text(bin, home).contains("SockListenBacklog"));
+    // Launch constraints are not authored here. macOS may stamp a cdhash
+    // pin at bootstrap; writing one ourselves would not survive an upgrade.
+    for text in [plist_text(bin, home), plist_text_with(bin, home, true)] {
+        assert!(!text.contains("cdhash"), "{text}");
+        assert!(!text.contains("SpawnConstraint"), "{text}");
+        assert!(!text.contains("LaunchConstraint"), "{text}");
+    }
 }

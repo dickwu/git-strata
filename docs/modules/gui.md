@@ -452,7 +452,7 @@ README 第一节改成「下载 app → 首次打开 → 引导」，cli 用法�
 
 **启动是幂等的**。daemon 已应答时无需启动。已加载的 job 走 `kickstart`（无 `-k`）；明确未加载且已有 plist 时走 `bootstrap`。界面区分无 plist、已安装未加载、已禁用、已加载未运行和运行中。手动停用的 label 由用户保留，Move 和升级先要求它启用。Set up 对遗留的禁用记录先 `enable`，再 `bootstrap`。
 
-**升级**。下载后验签并保留回滚副本，再执行 §5.9 的停稳与卸载流程。job 已确认卸载且 label 处于禁用状态后才安装，恢复 bundle 的过程中也保留栅栏。bundle 验证成功后恢复先前启用状态并 `bootstrap`，用户 plist 仍指向原 bundle 路径。完成时核对新 daemon 的版本、bundle 程序路径，以及 `daemon_status.pid` 与 `print` 的 pid 一致。回滚前核对 store schema 兼容性。
+**升级**。下载后验签并保留回滚副本，再执行 §5.9 的停稳与卸载流程。job 已确认卸载且 label 处于禁用状态后才安装，恢复 bundle 的过程中也保留栅栏。bundle 验证成功后恢复先前启用状态；真正的 `bootstrap` 由重新打开的 App 执行，这样 launchd 为新二进制盖印约束，而不是为完成替换的旧进程。用户 plist 仍指向原 bundle 路径。完成时核对新 daemon 的版本、bundle 程序路径，以及 `daemon_status.pid` 与 `print` 的 pid 一致。回滚前核对 store schema 兼容性。仓库不在用户 plist 里写 LaunchConstraint / SpawnConstraint。自签名构建没有 Team ID，macOS 会在 bootstrap 时把约束钉在该次构建的 cdhash 上；用 KeepAlive 或 `kickstart` 拉起已替换的二进制会因约束不匹配被杀掉，launchd 随后卸掉 job。版本或 cdhash 与正在运行的 daemon 不同时，Restart daemon 改为封口 `then: stop`，再 disable → bootout → enable → bootstrap。等待新进程期间，若连续两次看到 job 未加载，会再 bootstrap 一次；若再次被卸掉则失败（`agent_removed`）。打开 App 后，若 daemon 未在运行，且上次成功注册的版本或 cdhash 与当前 bundle 不同（或尚无记录），则对已有的用户 plist 执行 disable/bootout（已加载时）再 enable/bootstrap，而不用 kickstart。同一构建被 Stop 后再次打开不会自动启动；其余情况仍可用 Start daemon。
 
 **Move the daemon into the app**。识别同一 label 的 formula 安装，比较并备份旧 plist。运行中的 daemon 必须支持 `daemon.drain`；用 §5.9 的 `hold` 封口并卸载。已加载但程序缺失时按同节的未提供服务分支核验。确认卸载后原子替换为指向 bundle 的用户 plist，恢复启用状态并 `bootstrap`，最后核对版本、程序路径和应答 pid。Move 保留原有配置、数据根与会话。
 
@@ -629,7 +629,7 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
 
 1. 运行中的 daemon 先核对 `daemon.drain` 与 job 身份，再 `drain{on:true}`。已加载但未提供服务的分支跳过 drain 与封口，走第 4 步的核验。
 2. 等 `inflight` 与后台持锁者为空，封口前每 30 s 续租。等待时可以 `Cancel`，用 `drain{on:false}` 解除。确认中的请求显示 "Waiting for someone to answer a Touch ID prompt"。
-3. 重启用 `then: "restart"`，然后等 launchd 拉起新进程。`daemon_stop` 用 `then: "stop"`，由 daemon 自行退出并保留已加载的 job，GUI 无需调用 launchctl。界面写明 "The daemon will start again at your next login."。需要启动时走 §5.7 的幂等启动。升级封口用 `then: "stop"`，Move 用 `then: "hold"`，接着取得第 4 步的栅栏。封口回 `not_idle` / `lease_lost` 时回第 1 步。
+3. 同一二进制的重启用 `then: "restart"`，然后等 launchd 拉起新进程。若 bundle 内的 daemon 版本或 cdhash 已变，改用 `then: "stop"` 并按 §5.7 重新 bootstrap，不要让 KeepAlive 或 `kickstart` 在旧 job 里拉起新二进制。`daemon_stop` 用 `then: "stop"`，由 daemon 自行退出并保留已加载的 job，GUI 无需调用 launchctl。界面写明 "The daemon will start again at your next login."。需要启动时走 §5.7 的幂等启动。升级封口用 `then: "stop"`，Move 用 `then: "hold"`，接着取得第 4 步的栅栏。封口回 `not_idle` / `lease_lost` 时回第 1 步。
 4. **核验并取得栅栏**。
    - 升级等待 `print` 无 pid、最后退出码为 0、socket 拒绝连接且 `daemon.lock` 可拿。残留 socket 文件可以保留。记录先前启用状态，`disable`，再复查停稳后 `bootout`。发现未封口的新 pid 时恢复记录的启用状态，回第 1 步。
    - Move 的 `hold` 先持久化 pid、`started` 与 `lease_id`。`disable` 前、`bootout` 前和恢复时都核对 `daemon_status` 中的同一 pid、启动时间与 `hold` 封口，还要与 `print` 的 pid 一致。核验通过才 `bootout`，由其 SIGTERM 关闭已封口的 daemon；卸载前核验不通过则恢复记录的启用状态，重新 drain。

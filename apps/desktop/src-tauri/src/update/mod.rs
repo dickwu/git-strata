@@ -11,6 +11,7 @@ pub mod install;
 pub mod manifest;
 pub mod move_daemon;
 pub mod plist_migrate;
+pub mod registration;
 pub mod restart;
 pub mod rollback;
 pub mod setup;
@@ -719,6 +720,7 @@ pub(crate) fn start(app: &AppHandle) {
         Ok(restart::RestartBundle {
             daemon_version_output: host.daemon_version_output()?,
             store_schema: info.store_schema,
+            cdhash: exec::bundled_daemon_cdhash(home).ok().flatten(),
         })
     }));
     if let Some(window) = app.get_webview_window("main") {
@@ -746,11 +748,24 @@ pub(crate) fn start(app: &AppHandle) {
             });
         });
     }
-    if app
+    let pending = app
         .state::<install::InstallCoordinator>()
         .pending()
-        .is_ok_and(|txn| txn.is_none())
-    {
+        .ok()
+        .flatten();
+    if pending.is_none() {
+        let home = installed.home.clone();
+        let socket = installed.socket.clone();
+        let host = installed.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                let version = host.daemon_version_output().ok()?;
+                let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
+                let bundle = registration::bundled_stamp(&home, &version, cdhash)?;
+                registration::recover_sync(&home, &socket, &Launchctl::new(), bundle).ok()
+            })
+            .await;
+        });
         return;
     }
     // Mark reconciliation synchronously so the first WebView read cannot offer an install.
