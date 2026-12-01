@@ -8,7 +8,17 @@ export function CopyCommand({ command }: { command: string }) {
   const [result, setResult] = useState('Copy');
   return (
     <span className="copy-command">
-      <code>{command}</code>
+      <code>
+        {command.split(/(\s+)/).map((part, i) =>
+          part === '' ? null : /\s/.test(part) ? (
+            part
+          ) : (
+            <span key={i} className="copy-command-token">
+              {part}
+            </span>
+          )
+        )}
+      </code>
       <Button
         size="small"
         onClick={async () => {

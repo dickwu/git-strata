@@ -1,0 +1,66 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { CopyCommand } from './CopyCommand';
+
+const css = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
+
+function rule(selector: string): string {
+  const start = css.indexOf(`${selector} {`);
+  expect(start).toBeGreaterThanOrEqual(0);
+  const end = css.indexOf('\n}', start);
+  return css.slice(start, end + 2);
+}
+
+describe('Waiting for you panel layout', () => {
+  test('the list sizes to its client box and keeps the title sticky', () => {
+    const list = rule('.waiting-list');
+    expect(list).toContain('overflow-x: hidden');
+    expect(list).toContain('overflow-y: auto');
+    expect(list).toContain('scrollbar-gutter: stable');
+    expect(list).toContain('max-width: 100%');
+    expect(list).toContain('min-width: 0');
+
+    const title = rule('.waiting-list-title');
+    expect(title).toContain('position: sticky');
+    expect(title).toContain('top: 0');
+    expect(title).toContain('background: var(--bg-panel)');
+
+    const time = rule('.waiting-head time');
+    expect(time).toContain('flex: none');
+    expect(time).toContain('white-space: nowrap');
+
+    const review = rule('.waiting-origin .waiting-review');
+    expect(review).toContain('flex: none');
+
+    const summary = rule('.waiting-summary');
+    expect(summary).toContain('overflow-wrap: break-word');
+    expect(summary).not.toContain('white-space: nowrap');
+    expect(summary).not.toContain('text-overflow: ellipsis');
+
+    const applying = rule('.applying-list');
+    expect(applying).toContain('overflow-x: hidden');
+    expect(applying).toContain('scrollbar-gutter: stable');
+  });
+
+  test('the sync command wraps on spaces and Copy keeps the full text', () => {
+    const command = 'cd ~ && git-strata sync --session s-jntjynfp --repo admin';
+    const block = rule('.copy-command code');
+    expect(block).toContain('white-space: pre-wrap');
+    const token = rule('.copy-command-token');
+    expect(token).toContain('display: inline-block');
+    expect(token).toContain('max-width: 100%');
+
+    const html = renderToStaticMarkup(<CopyCommand command={command} />);
+    // React escapes "&&" as "&amp;&amp;" in the Copy label; the visible command
+    // is split into nowrap tokens so flags like --repo stay on one line.
+    expect(html).toContain('class="copy-command-token"');
+    expect(html).toContain('--session');
+    expect(html).toContain('s-jntjynfp');
+    expect(html).toContain('--repo');
+    expect(html).toContain(
+      'aria-label="Copy cd ~ &amp;&amp; git-strata sync --session s-jntjynfp --repo admin"'
+    );
+  });
+});

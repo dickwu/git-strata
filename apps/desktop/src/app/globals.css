@@ -443,10 +443,39 @@ body {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
+/*
+ * Waiting-for-you popover (t347u). A fixed 340px list with overflow-y: auto
+ * made the vertical scrollbar eat the last few pixels, so the timestamp,
+ * package line and Review button were clipped, and `--` at a hyphen wrap
+ * in the sync command disappeared. Size the list to its client box, keep
+ * the title sticky with an opaque background so the first repo heading is
+ * never under it, and wrap long lines instead of overflowing.
+ */
+.waiting-popover {
+  box-sizing: border-box;
+  max-width: min(376px, calc(100vw - 24px));
+}
 .waiting-list {
+  box-sizing: border-box;
   width: 340px;
+  max-width: 100%;
   max-height: 60vh;
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
+  scrollbar-gutter: stable;
+}
+.waiting-list-title {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 0 0 8px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
 }
 .waiting-list ul {
   margin: 0;
@@ -456,6 +485,7 @@ body {
 .waiting-list li {
   padding: 8px 0;
   border-top: 1px solid var(--border);
+  min-width: 0;
 }
 .waiting-list li:first-child {
   border-top: 0;
@@ -464,14 +494,30 @@ body {
 .waiting-head {
   display: flex;
   justify-content: space-between;
+  align-items: baseline;
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 .waiting-label {
   font-weight: 500;
+  min-width: 0;
+  overflow-wrap: break-word;
+}
+.waiting-head time {
+  flex: none;
+  white-space: nowrap;
 }
 .waiting-how {
   margin-top: 2px;
   font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+.waiting-how .inline-code {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 .waiting-origin {
   display: flex;
@@ -480,9 +526,12 @@ body {
   justify-content: space-between;
   gap: 8px;
   font-size: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 .waiting-origin .waiting-review {
   margin-left: auto;
+  flex: none;
 }
 .waiting-origin .ant-btn-link {
   padding: 0;
@@ -520,19 +569,24 @@ body {
 }
 
 /* main-sync: quiet repository attribution, using the existing panel and type tokens. */
+.waiting-group {
+  min-width: 0;
+  max-width: 100%;
+}
 .waiting-group h3,
 .upstream-section h2 {
   margin: 0 0 8px;
   font-size: 14px;
+  overflow-wrap: break-word;
 }
 .waiting-group + .waiting-group {
   margin-top: 16px;
 }
 .waiting-summary {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   margin: 6px 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
 }
 .applying-note {
   color: var(--text-muted);
@@ -546,9 +600,13 @@ body {
   position: absolute;
   top: 24px;
   left: 0;
+  box-sizing: border-box;
   width: min(520px, 80vw);
   max-height: 60vh;
-  overflow: auto;
+  min-width: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
   z-index: 10;
   color: var(--text);
 }
@@ -562,13 +620,25 @@ body {
 }
 .copy-command {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: flex-start;
   gap: 8px;
-  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
 }
 .copy-command code {
-  overflow-wrap: anywhere;
+  min-width: 0;
+  white-space: pre-wrap;
   user-select: text;
+}
+/* Each argv stays together. Hyphens in flags such as --repo are otherwise
+ * soft wrap points, which hid "--" at the line end (t347u). A token longer
+ * than the line can still break as a last resort. */
+.copy-command-token {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
 }
 .upstream-repo + .upstream-repo {
   margin-top: 16px;
