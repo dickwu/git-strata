@@ -571,6 +571,27 @@ describe('main-sync waiting groups', () => {
     expect(waitingCount(s, d, capable, now)).toBe(0);
     expect(waitingCount(s, d, capable, now + 1)).toBe(1);
   });
+  test('confirm-mode drift is named and is not a silent approve prompt', () => {
+    const { s, d } = pending();
+    d.proposals[0].mode = 'confirm';
+    for (const e of s.sessions) e.status.workspaces.web.upstream!.deps!.mode = 'confirm';
+    s.sessions[0].status.workspaces.web.upstream!.deps!.state = 'drift';
+    const item = waitingGroups(s, d, capable, now)[0].items[0];
+    expect(item.mode).toBe('confirm');
+    expect(item.reason).toBe('dependency drift');
+  });
+  test('confirm-mode stays approvable when any affected session is waiting_human', () => {
+    const { s, d } = pending();
+    d.proposals[0].mode = 'confirm';
+    for (const e of s.sessions) {
+      e.status.workspaces.web.upstream!.deps!.mode = 'confirm';
+      e.status.workspaces.web.upstream!.deps!.state = 'waiting_human';
+    }
+    s.sessions[0].status.workspaces.web.upstream!.deps!.state = 'drift';
+    const item = waitingGroups(s, d, capable, now)[0].items[0];
+    expect(item.mode).toBe('confirm');
+    expect(item.reason).toBeUndefined();
+  });
   test.each(['install_failed', 'own_change', 'drift', 'waiting_human'])(
     '%s needs attention immediately',
     (state) => {

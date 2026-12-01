@@ -284,8 +284,9 @@ export function waitingGroups(
       !states.some((u) => u?.deps?.proposal === p.id && u.deps.mode === 'confirm')
         ? 'apply'
         : 'confirm');
+    const hasWaitingHuman = states.some((u) => u?.deps?.state === 'waiting_human');
     const reason =
-      mode === 'apply'
+      mode === 'apply' || !hasWaitingHuman
         ? affected.map((s) => stuckReason(s, p.repo, now, upstream)).find(Boolean)
         : undefined;
     const moved = ss.filter(

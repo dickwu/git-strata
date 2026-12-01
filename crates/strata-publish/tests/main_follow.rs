@@ -229,6 +229,69 @@ fn confirm_repo_never_auto_moves_deps() {
     );
 }
 
+#[test]
+fn confirm_mode_settles_when_no_tracked_session_is_off_target() {
+    let mut f = fx();
+    f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
+    let s = f.new_session(&["tool"]);
+    advance(&f, true);
+    let _target = seal_tip(&f);
+    reconcile(&f);
+    let pending: Vec<_> = strata_deps::open_proposals(f.store(), Some(&f.rn("tool")))
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.state == strata_deps::ProposalState::Pending)
+        .collect();
+    assert_eq!(
+        pending.len(),
+        1,
+        "expected one Pending while a session is off the target"
+    );
+    assert!(
+        f.store()
+            .set_lifecycle(
+                &s,
+                strata_store::Lifecycle::Active,
+                strata_store::Lifecycle::Removing,
+                None,
+                SystemTime::now(),
+            )
+            .unwrap()
+    );
+    assert!(
+        f.store()
+            .set_lifecycle(
+                &s,
+                strata_store::Lifecycle::Removing,
+                strata_store::Lifecycle::Removed,
+                None,
+                SystemTime::now(),
+            )
+            .unwrap()
+    );
+    let d = f.deps_ctx("tool");
+    main_follow::settle_auto(&d).unwrap();
+    let after = strata_deps::get_proposal(f.store(), pending[0].id).unwrap();
+    assert_eq!(after.state, strata_deps::ProposalState::Applied);
+
+    let mut f = fx();
+    f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
+    let s = f.new_session(&["tool"]);
+    let old = f.base_of(&s, "tool");
+    advance(&f, true);
+    reconcile(&f);
+    let d = f.deps_ctx("tool");
+    main_follow::settle_auto(&d).unwrap();
+    assert_eq!(f.base_of(&s, "tool").deps, old.deps);
+    assert!(
+        strata_deps::open_proposals(f.store(), Some(&f.rn("tool")))
+            .unwrap()
+            .iter()
+            .any(|p| p.state == strata_deps::ProposalState::Pending),
+        "a live session still off the target must keep the proposal Pending"
+    );
+}
+
 fn row(f: &Fx, s: &strata_types::SessionId) -> Option<strata_store::RebasePending> {
     f.store().rebase_pending_of(s, &f.rn("tool")).unwrap()
 }
