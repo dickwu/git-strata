@@ -111,7 +111,7 @@ jq -n --arg version "$version" --arg notes "$notes" --arg date "$(date -u +%Y-%m
   {
     version: $version, notes: $notes, pub_date: $date,
     platforms: {"darwin-aarch64": {signature: $signature, url: $url}},
-    git_strata: {store_schema: $schema, notes_url: $notes_url, min_updatable_from: "0.3.0"}
+    git_strata: {store_schema: $schema, notes_url: $notes_url, min_updatable_from: "0.3.3"}
   }
 ' > "$stage/latest.json"
 

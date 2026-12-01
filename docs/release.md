@@ -33,7 +33,7 @@ The assembly script reads the compiled release metadata from
 `cargo run --locked -p strata-types --example print-release-meta` and writes
 `GitStrataStoreSchema` and `GitStrataDowngradeFloor` into the app's signed
 `Info.plist`. The updater feed takes its advisory schema from that bundle and
-sets `min_updatable_from` to `0.3.0`.
+sets `min_updatable_from` to `0.3.3` (the wire compatibility floor).
 
 ## Signing modes
 
