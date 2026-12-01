@@ -186,6 +186,28 @@ describe('update progress', () => {
     expect(html).toContain('>Cancel<');
   });
 
+  test('a download shows bytes, percent and Cancel, and leaves the install untouched', () => {
+    const state = {
+      phase: 'downloading',
+      pct: 41,
+      received: 13_200_000,
+      total: 32_000_000,
+    } as const;
+    const operation: UpdateOperation = {
+      kind: 'install',
+      target: { version: '0.3.5', store_schema: 8 },
+      state,
+      since: 0,
+      running: true,
+    };
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={state} operation={operation} onCancel={noop} />
+    );
+    expect(updateCopy(state, '0.3.0', '0.3.5')).toBe('Downloading 0.3.5 · 41% (13.2 of 32.0 MB)');
+    expect(html).toContain('Downloading 0.3.5 · 41% (13.2 of 32.0 MB)');
+    expect(html).toContain('>Cancel<');
+  });
+
   test('a snapshot-only drain shows Cancel and disables it while cancellation is pending', () => {
     const html = renderToStaticMarkup(
       <UpdateProgressContent

@@ -1,7 +1,8 @@
 //! Updater check and download interface.
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -13,6 +14,48 @@ use super::UpdateFuture;
 use crate::error::GuiError;
 
 use super::manifest::{self, Manifest, PLATFORM};
+
+/// Cleared at the start of each download; set by Cancel during `CancelMode::Download`.
+static DOWNLOAD_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn reset_download_cancel() {
+    DOWNLOAD_CANCELLED.store(false, Ordering::SeqCst);
+}
+
+pub(crate) fn request_download_cancel() {
+    DOWNLOAD_CANCELLED.store(true, Ordering::SeqCst);
+}
+
+fn download_cancelled() -> bool {
+    DOWNLOAD_CANCELLED.load(Ordering::SeqCst)
+}
+
+/// Time bounds around the plugin download. Stall is "no new bytes"; total is wall time.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DownloadLimits {
+    pub stall: Duration,
+    pub total: Duration,
+    pub poll: Duration,
+}
+
+impl Default for DownloadLimits {
+    fn default() -> Self {
+        Self {
+            stall: Duration::from_secs(30),
+            total: Duration::from_secs(15 * 60),
+            poll: Duration::from_millis(250),
+        }
+    }
+}
+
+/// The updater plugin only installs a rustls provider on `Updater::check`.
+/// This app fetches the manifest itself, so a download would otherwise panic
+/// in reqwest (`No rustls crypto provider is configured`) before opening a socket.
+pub(crate) fn ensure_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
 
 /// Metadata returned by the update check. Manifest parsing uses `raw_json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +94,7 @@ pub(crate) struct PluginUpdateSource {
 
 impl PluginUpdateSource {
     pub(crate) fn new<R: Runtime>(app: &AppHandle<R>, installed: String) -> Result<Self, GuiError> {
+        ensure_crypto_provider();
         let endpoint = app
             .config()
             .plugins
@@ -75,8 +119,12 @@ impl PluginUpdateSource {
             .version_comparator(|current, release| {
                 release.version.pre.is_empty() && release.version.cmp_precedence(&current).is_gt()
             })
-            // Bound stalls without cutting off a download that is still making progress.
-            .configure_client(|client| client.read_timeout(Duration::from_secs(300)))
+            // Connect and stall bounds; a still-moving download is capped by DownloadLimits.
+            .configure_client(|client| {
+                client
+                    .connect_timeout(Duration::from_secs(15))
+                    .read_timeout(Duration::from_secs(30))
+            })
             .build()
             .map_err(|_| {
                 source_error(
@@ -157,15 +205,114 @@ impl UpdateSource for PluginUpdateSource {
                 raw_json: update.raw_json.clone(),
             };
             require_in_app_target(&candidate, &self.installed)?;
-            let bytes = update
-                .download(on_progress, || {})
-                .await
-                .map_err(download_error)?;
-            Ok(VerifiedUpdate {
-                bytes,
-                installer: Box::new(move |bytes| update.install(bytes)),
-            })
+            ensure_crypto_provider();
+            reset_download_cancel();
+            plugin_download(update, on_progress, DownloadLimits::default()).await
         })
+    }
+}
+
+/// Run the plugin download on its own task so a panic or a stall cannot
+/// leave `update_install` hanging with no reply.
+async fn plugin_download(
+    update: Update,
+    on_progress: &mut (dyn FnMut(usize, Option<u64>) + Send),
+    limits: DownloadLimits,
+) -> Result<VerifiedUpdate, GuiError> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let result = update
+            .download(
+                &mut |chunk, total| {
+                    let _ = tx.send((chunk, total));
+                },
+                || {},
+            )
+            .await;
+        result.map(|bytes| VerifiedUpdate {
+            bytes,
+            installer: Box::new(move |bytes| update.install(bytes)),
+        })
+    });
+    await_download_task(task, rx, on_progress, limits, download_cancelled).await
+}
+
+/// Shared wait loop for a spawned download: stall / total timeouts, cancel, panic.
+pub(crate) async fn await_download_task<T: Send + 'static>(
+    task: tokio::task::JoinHandle<Result<T, tauri_plugin_updater::Error>>,
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<(usize, Option<u64>)>,
+    on_progress: &mut (dyn FnMut(usize, Option<u64>) + Send),
+    limits: DownloadLimits,
+    cancelled: impl Fn() -> bool,
+) -> Result<T, GuiError> {
+    let started = Instant::now();
+    let mut last_byte = started;
+    let mut rx_open = true;
+    loop {
+        if cancelled() {
+            task.abort();
+            return Err(source_error(
+                "update_download_cancelled",
+                "The download was cancelled",
+            ));
+        }
+        let now = Instant::now();
+        if now.saturating_duration_since(started) >= limits.total {
+            task.abort();
+            return Err(source_error(
+                "update_download_timeout",
+                "The download took too long",
+            ));
+        }
+        if now.saturating_duration_since(last_byte) >= limits.stall {
+            task.abort();
+            return Err(source_error(
+                "update_download_stalled",
+                "The download stopped making progress",
+            ));
+        }
+        if task.is_finished() {
+            while let Ok((chunk, total)) = rx.try_recv() {
+                last_byte = Instant::now();
+                on_progress(chunk, total);
+            }
+            break;
+        }
+        if !rx_open {
+            break;
+        }
+        let wait = limits
+            .poll
+            .min(
+                limits
+                    .stall
+                    .saturating_sub(now.saturating_duration_since(last_byte)),
+            )
+            .min(
+                limits
+                    .total
+                    .saturating_sub(now.saturating_duration_since(started)),
+            );
+        match tokio::time::timeout(wait, rx.recv()).await {
+            Ok(Some((chunk, total))) => {
+                last_byte = Instant::now();
+                on_progress(chunk, total);
+            }
+            Ok(None) => rx_open = false,
+            Err(_) => {}
+        }
+    }
+    match task.await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => Err(download_error(error)),
+        Err(join) if join.is_cancelled() => Err(source_error(
+            "update_download_cancelled",
+            "The download was cancelled",
+        )),
+        Err(_) => Err(source_error(
+            "update_download_failed",
+            "The download ended unexpectedly",
+        )),
     }
 }
 
@@ -202,7 +349,11 @@ pub(crate) fn download_error(error: tauri_plugin_updater::Error) -> GuiError {
             "invalid_update_signature",
             "Could not verify the update signature",
         ),
-        _ => source_error("update_download_failed", "Could not download the update"),
+        other => GuiError::new(
+            Code::Unknown,
+            format!("Could not download the update: {other}"),
+            json!({ "reason": "update_download_failed" }),
+        ),
     }
 }
 
@@ -400,5 +551,85 @@ pub(crate) mod fake {
             Some("malformed_update_manifest")
         );
         assert_eq!(decode_response(204, &[]).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_returns_a_clear_error_instead_of_hanging() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<Result<u8, tauri_plugin_updater::Error>>().await
+        });
+        let mut progress = Vec::new();
+        let error = super::await_download_task(
+            task,
+            rx,
+            &mut |chunk, total| progress.push((chunk, total)),
+            super::DownloadLimits {
+                stall: std::time::Duration::from_millis(40),
+                total: std::time::Duration::from_secs(5),
+                poll: std::time::Duration::from_millis(10),
+            },
+            || false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_download_stalled"));
+        assert!(progress.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_aborts_the_task() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let _tx = tx;
+            std::future::pending::<Result<u8, tauri_plugin_updater::Error>>().await
+        });
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let error = super::await_download_task(
+            task,
+            rx,
+            &mut |_, _| {},
+            super::DownloadLimits {
+                stall: std::time::Duration::from_secs(5),
+                total: std::time::Duration::from_secs(5),
+                poll: std::time::Duration::from_millis(10),
+            },
+            || cancelled.load(std::sync::atomic::Ordering::SeqCst),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_download_cancelled"));
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_download_task_becomes_an_error() {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Option<u64>)>();
+        let task = tokio::spawn(async {
+            panic!("no rustls crypto provider is configured");
+            #[allow(unreachable_code)]
+            Ok::<u8, tauri_plugin_updater::Error>(0)
+        });
+        let error = super::await_download_task(
+            task,
+            rx,
+            &mut |_, _| {},
+            super::DownloadLimits {
+                stall: std::time::Duration::from_secs(5),
+                total: std::time::Duration::from_secs(5),
+                poll: std::time::Duration::from_millis(10),
+            },
+            || false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_download_failed"));
+        assert!(error.message.contains("ended unexpectedly"));
+    }
+
+    #[test]
+    fn the_ring_provider_can_be_installed_before_a_plugin_download() {
+        super::ensure_crypto_provider();
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 }

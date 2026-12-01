@@ -588,7 +588,7 @@ export type UpdateState = UpdatePresentation & (
   | { phase: 'available'; target: UpdateTarget }
   | { phase: 'check_failed' }
   | { phase: 'confirming' }
-  | { phase: 'downloading'; pct: number | null }
+  | { phase: 'downloading'; pct: number | null; received?: number | null; total?: number | null }
   | { phase: 'verifying_bundle' }
   | {
       phase: 'draining';

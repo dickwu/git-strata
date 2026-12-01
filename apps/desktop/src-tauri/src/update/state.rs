@@ -22,6 +22,12 @@ pub enum UpdateState {
     Downloading {
         /// Percent when the total download size is known.
         pct: Option<u8>,
+        /// Bytes received so far.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received: Option<u64>,
+        /// Total bytes, when the response advertised a size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
     },
     VerifyingBundle,
     Draining {
@@ -173,6 +179,31 @@ pub(super) enum RollbackPhase {
     StartingTarget,
     StartingPrevious,
     Relaunching,
+}
+
+/// Clears `active` if the command is dropped (including a panic) before `finish`.
+pub(crate) struct PresentationGuard<'a> {
+    view: &'a Presentation,
+    done: bool,
+}
+
+impl<'a> PresentationGuard<'a> {
+    pub(crate) fn new(view: &'a Presentation) -> Self {
+        Self { view, done: false }
+    }
+
+    pub(crate) fn finish(&mut self, error: Option<GuiError>) {
+        self.view.finish(error);
+        self.done = true;
+    }
+}
+
+impl Drop for PresentationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.view.finish(None);
+        }
+    }
 }
 
 #[cfg(test)]

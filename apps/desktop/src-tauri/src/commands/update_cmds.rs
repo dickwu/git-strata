@@ -144,12 +144,13 @@ pub async fn update_install(
         .try_state::<InstallCoordinator>()
         .ok_or_else(|| unavailable("update_disabled"))?;
     let view = start_presentation(&window)?;
+    let mut presentation = crate::update::state::PresentationGuard::new(&view);
     let result = installer
         .install(&target, schema_acknowledgement, &mut |state| {
             let _ = on_progress.send(view.wire_progress(state));
         })
         .await;
-    view.finish(result.as_ref().err().cloned());
+    presentation.finish(result.as_ref().err().cloned());
     if result.is_err() && installer.pending().is_ok_and(|txn| txn.is_none()) {
         view.clear_completed();
     }
@@ -192,9 +193,10 @@ pub async fn daemon_restart(
         installer.require_idle()?;
     }
     let view = start_presentation(&window)?;
+    let mut presentation = crate::update::state::PresentationGuard::new(&view);
     let result =
         crate::update::restart::command(&window, schema_acknowledgement, on_progress).await;
-    view.finish(result.as_ref().err().cloned());
+    presentation.finish(result.as_ref().err().cloned());
     result
 }
 
@@ -355,6 +357,7 @@ pub async fn update_rollback(
     let installer = window.state::<InstallCoordinator>();
     let (config, root) = installed.rollback_scope().await?;
     let view = start_presentation(&window)?;
+    let mut presentation = crate::update::state::PresentationGuard::new(&view);
     if let Ok(doc) =
         crate::update::cache::read_document(&crate::update::cache::path(&installed.home))
         && let Some(id) = doc.get("txn").and_then(|txn| txn["id"].as_str())
@@ -374,7 +377,7 @@ pub async fn update_rollback(
             .rollback_to_previous(&config, &root, &mut progress)
             .await
     };
-    view.finish(result.as_ref().err().cloned());
+    presentation.finish(result.as_ref().err().cloned());
     if result? {
         let app = window.app_handle().clone();
         window

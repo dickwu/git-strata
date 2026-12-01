@@ -268,6 +268,8 @@ pub struct InstallCoordinator {
 enum CancelMode {
     #[default]
     Closed,
+    /// The archive is downloading or being verified; nothing is journaled yet.
+    Download,
     Drain,
     SealedStop,
     NotServing,
@@ -494,6 +496,7 @@ impl InstallCoordinator {
                     details.cancel_not_serving = true;
                 })?;
             }
+            CancelMode::Download => crate::update::source::request_download_cancel(),
             CancelMode::Drain => {}
         }
         cancel.requested = true;
@@ -524,6 +527,8 @@ impl InstallCoordinator {
 
         let mut schema = self.observed_schema(&self.eligible().await?);
         let rollback_zip = self.rollback_zip(from);
+        self.set_cancel(CancelMode::Download, false);
+        crate::update::source::reset_download_cancel();
         let prepared = self
             .adapters
             .host
@@ -535,6 +540,7 @@ impl InstallCoordinator {
                 progress,
             )
             .await?;
+        self.set_cancel(CancelMode::Closed, false);
         if prepared.info.version != target {
             return Err(unexpected());
         }
@@ -1096,9 +1102,7 @@ impl InstallCoordinator {
             DrainAction::Release { .. } => (RollbackAction::Release, None),
             DrainAction::SealStop { .. }
             | DrainAction::SealHold { .. }
-            | DrainAction::SealRestart { .. } => {
-                (RollbackAction::Seal, None)
-            }
+            | DrainAction::SealRestart { .. } => (RollbackAction::Seal, None),
             // Rollback drains never use the soft phase.
             DrainAction::Prepare { .. } => return Err(unexpected()),
         };
@@ -2069,7 +2073,9 @@ impl InstallCoordinator {
         progress: &mut Progress<'_>,
     ) -> Result<Seal, GuiError> {
         let mut prepared = false;
-        let result = self.drain_and_seal_inner(txn, hot, progress, &mut prepared).await;
+        let result = self
+            .drain_and_seal_inner(txn, hot, progress, &mut prepared)
+            .await;
         // A sealed daemon ends the soft phase itself (stop exits; a hold
         // keeps a lease that yields anyway); an uncertain seal is left alone.
         // Otherwise end it now; its 120 s TTL covers a crash.
@@ -2174,7 +2180,9 @@ impl InstallCoordinator {
 
             if matches!(step, DrainStep::Seal) {
                 let action = match (hot, action) {
-                    (true, DrainAction::SealStop { lease_id }) => DrainAction::SealHold { lease_id },
+                    (true, DrainAction::SealStop { lease_id }) => {
+                        DrainAction::SealHold { lease_id }
+                    }
                     (_, action) => action,
                 };
                 {

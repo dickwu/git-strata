@@ -104,7 +104,7 @@ desktop 放在核心 workspace 之外（`exclude`）的理由：核心的 `cargo
 ### 2.3 crate 依赖
 
 - `strata-client` → `strata-types`、`serde`、`serde_json`。**不依赖** store、gitio、deps、session、daemon。types.md §8 在 P0 增加一层：`strata-client` 与 `strata-types` 之上、其余 crate 之下，只依赖第 0 层；daemon、cli、desktop 可以依赖它。
-- `git-strata-desktop` → `strata-client`、`strata-types`、`tauri` 与插件、`tokio`。菜单栏直接使用已锁定版本的 `objc2`、`objc2-foundation`、`objc2-app-kit`、`objc2-core-graphics`、`block2`；`png` 仅为 dev-dependency（资源比对与预览）。`tauri` 固定在 `~2.12` minor，因为使用 `with_inner_tray_icon`。不依赖 store / session / overlay / confirm / daemon。
+- `git-strata-desktop` → `strata-client`、`strata-types`、`tauri` 与插件、`tokio`，以及 `rustls`（`ring`，供 in-app 下载在绕过插件 `check()` 时安装 rustls CryptoProvider）。菜单栏直接使用已锁定版本的 `objc2`、`objc2-foundation`、`objc2-app-kit`、`objc2-core-graphics`、`block2`；`png` 仅为 dev-dependency（资源比对与预览）。`tauri` 固定在 `~2.13` minor，因为使用 `with_inner_tray_icon`。不依赖 store / session / overlay / confirm / daemon。
 - 本地计划读取（cli 的 `show::push_plan`、`confirm.rs` 的 `planned_moves`）**留在 cli**，不进 strata-client；GUI 用 daemon 的计划方法（§3.4）。等 daemon 有了计划方法后 cli 是否也改用，是 cli 自己的事（§9 Q-cli-plan）。
 
 ## 3. 公开接口（Rust）
@@ -689,6 +689,12 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
   after 15 seconds, every six hours, and on wake when a check is due. GitHub
   receives an IP and updater User-Agent for the feed check and the archive
   download. Debug and translocated builds have checks disabled.
+  The archive download installs a rustls CryptoProvider before the plugin
+  client is built (the plugin otherwise only does this in `check()`), shows
+  byte and percent progress, fails after about 30 seconds with no new bytes
+  or after 15 minutes overall, and can be cancelled before anything is
+  written. A timed-out, stalled, cancelled, or unexpectedly failed download
+  leaves the installed app untouched.
 
 The app protects its `update.json` check, Move and transaction records with
 one sibling `update.lock` across read, edit, rename and directory sync. A saved

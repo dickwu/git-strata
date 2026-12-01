@@ -135,7 +135,7 @@ const updateClock = {
 };
 
 export function canCancelUpdate(state: UpdateState) {
-  return state.phase === 'draining' || state.phase === 'stopping';
+  return state.phase === 'draining' || state.phase === 'stopping' || state.phase === 'downloading';
 }
 
 export interface UpdateOperation {

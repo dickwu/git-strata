@@ -423,15 +423,34 @@ impl install::InstallHost for Installed {
                     json!({"reason":"update_source_unavailable"}),
                 )
             })?;
-            progress(state::UpdateState::Downloading { pct: None });
+            progress(state::UpdateState::Downloading {
+                pct: None,
+                received: None,
+                total: None,
+            });
             let mut downloaded = 0u64;
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
             let update = source
                 .download(target, &mut |chunk, total| {
                     downloaded = downloaded.saturating_add(chunk as u64);
                     let pct = total
                         .filter(|n| *n > 0)
                         .map(|n| downloaded.saturating_mul(100).saturating_div(n).min(100) as u8);
-                    progress(state::UpdateState::Downloading { pct });
+                    let now = std::time::Instant::now();
+                    let done = total.is_some_and(|n| downloaded >= n);
+                    if done
+                        || now.saturating_duration_since(last_emit)
+                            >= std::time::Duration::from_millis(100)
+                    {
+                        last_emit = now;
+                        progress(state::UpdateState::Downloading {
+                            pct,
+                            received: Some(downloaded),
+                            total,
+                        });
+                    }
                 })
                 .await?;
             progress(state::UpdateState::VerifyingBundle);

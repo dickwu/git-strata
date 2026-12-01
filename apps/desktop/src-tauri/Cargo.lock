@@ -1582,6 +1582,7 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation",
  "png",
+ "rustls",
  "serde",
  "serde_json",
  "strata-client",

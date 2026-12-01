@@ -25,8 +25,14 @@ export function updateCopy(
       return "Couldn't check for updates";
     case 'confirming':
       return 'Checking update requirements…';
-    case 'downloading':
-      return `Downloading ${targetVersion ?? 'the update'}${state.pct == null ? '…' : ` · ${state.pct}%`}`;
+    case 'downloading': {
+      const name = targetVersion ?? 'the update';
+      const sizes = downloadSizes(state.received, state.total);
+      if (state.pct == null && !sizes) return `Downloading ${name}…`;
+      if (state.pct != null && sizes) return `Downloading ${name} · ${state.pct}% (${sizes})`;
+      if (state.pct != null) return `Downloading ${name} · ${state.pct}%`;
+      return `Downloading ${name}…`;
+    }
     case 'verifying_bundle':
       return 'Verifying the downloaded app…';
     case 'draining':
@@ -89,4 +95,13 @@ export function operationErrorCopy(operation: UpdateOperation): string | undefin
     error.message ||
     (operation.kind === 'restart' ? "Couldn't restart the daemon" : "Couldn't install the update")
   );
+}
+
+function downloadSizes(received?: number | null, total?: number | null): string | undefined {
+  if (received == null || total == null || total <= 0) return undefined;
+  return `${formatMb(received)} of ${formatMb(total)} MB`;
+}
+
+function formatMb(bytes: number): string {
+  return (bytes / 1_000_000).toFixed(1);
 }
