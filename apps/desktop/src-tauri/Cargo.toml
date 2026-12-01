@@ -31,6 +31,10 @@ tauri-plugin-opener = "2.7"
 tauri-plugin-os = "2.4"
 tauri-plugin-single-instance = "2.5"
 tauri-plugin-updater = "2.14"
+# The updater plugin's reqwest is built without a default rustls provider and
+# only installs one on its check() path. We fetch the manifest ourselves, so
+# PluginUpdateSource installs ring before any plugin download.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "time", "sync"] }

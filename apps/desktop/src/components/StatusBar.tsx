@@ -468,6 +468,8 @@ export function StatusBar({
   const appVersion = useAppVersion();
   const snapshot = useUpdates((state) => state.snapshot);
   const lastCheck = useUpdates((state) => state.lastCheck);
+  const checkedAt = useUpdates((state) => state.checkedAt);
+  const checkError = useUpdates((state) => state.checkError);
   const check = useUpdates((state) => state.check);
   const checking = lastCheck?.phase === 'checking';
   const hasOperation = useUpdates((state) => state.operation !== null);
@@ -567,12 +569,21 @@ export function StatusBar({
             setVersionOpen(false);
             setUpdateDialog('settings');
           }}
-          update={versionUpdateView({ snapshot, lastCheck, hasOperation, offer })}
+          update={versionUpdateView({
+            snapshot,
+            lastCheck,
+            hasOperation,
+            offer,
+            appVersion,
+            checkedAt,
+            checkError,
+          })}
           onUpdate={() => {
             setVersionOpen(false);
             setUpdateDialog('confirm');
           }}
           onCheck={() => void check()}
+          checkedAt={checkedAt}
         />
       </StatusBarView>
       <UpdateControls

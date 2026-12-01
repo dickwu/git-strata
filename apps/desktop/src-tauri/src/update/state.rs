@@ -22,6 +22,12 @@ pub enum UpdateState {
     Downloading {
         /// Percent when the total download size is known.
         pct: Option<u8>,
+        /// Bytes received so far.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received: Option<u64>,
+        /// Total bytes, when the response advertised a size.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
     },
     VerifyingBundle,
     Draining {
@@ -175,6 +181,33 @@ pub(super) enum RollbackPhase {
     Relaunching,
 }
 
+/// Clears `active` if the command is dropped (including a panic) before `finish`.
+pub(crate) struct PresentationGuard<'a> {
+    view: &'a Presentation,
+    done: bool,
+}
+
+impl<'a> PresentationGuard<'a> {
+    pub(crate) fn new(view: &'a Presentation) -> Self {
+        Self { view, done: false }
+    }
+
+    pub(crate) fn finish(&mut self, error: Option<GuiError>) {
+        self.view.finish(error);
+        self.done = true;
+    }
+}
+
+impl Drop for PresentationGuard<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.view.finish(Some(crate::error::GuiError::internal(
+                "The update operation ended unexpectedly",
+            )));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::UpdateState;
@@ -250,6 +283,40 @@ mod tests {
             assert_eq!(serde_json::to_value(&state).unwrap(), wire);
             assert_eq!(serde_json::from_value::<UpdateState>(wire).unwrap(), state);
         }
+    }
+
+    #[test]
+    fn a_cancelled_download_finishes_as_cancelled_without_an_error() {
+        let view = super::Presentation::default();
+        view.progress(UpdateState::Downloading {
+            pct: Some(100),
+            received: Some(32),
+            total: Some(32),
+        });
+        view.finish(Some(crate::error::GuiError::new(
+            strata_types::Code::InvalidInput,
+            "The download was cancelled",
+            serde_json::json!({"reason": "update_download_cancelled"}),
+        )));
+        let snapshot = view.snapshot(UpdateState::Idle, None);
+        assert_eq!(snapshot["phase"], "cancelled");
+        assert!(snapshot.get("operation_error").is_none());
+    }
+
+    #[test]
+    fn a_dropped_download_guard_does_not_leave_downloading_active() {
+        let view = super::Presentation::default();
+        view.progress(UpdateState::Downloading {
+            pct: Some(10),
+            received: Some(1),
+            total: Some(10),
+        });
+        {
+            let _guard = super::PresentationGuard::new(&view);
+        }
+        let snapshot = view.snapshot(UpdateState::Idle, None);
+        assert_eq!(snapshot["phase"], "install_failed_unchanged");
+        assert!(snapshot.get("operation_error").is_some());
     }
 }
 
@@ -413,6 +480,11 @@ impl Presentation {
         view.timing = None;
         view.consent = None;
         if let Some(error) = error {
+            if error.reason() == Some("update_download_cancelled") {
+                view.phase = Some(UpdateState::Cancelled);
+                view.error = None;
+                return;
+            }
             if matches!(
                 view.phase,
                 None | Some(
@@ -425,6 +497,13 @@ impl Presentation {
                 view.phase = Some(UpdateState::DaemonFailed {
                     reason: error.reason().unwrap_or("update_failed").into(),
                 });
+            } else if matches!(
+                view.phase,
+                Some(UpdateState::Downloading { .. } | UpdateState::VerifyingBundle)
+            ) {
+                // A dropped command must not leave Downloading active; nothing
+                // has been journaled yet, so the install is unchanged.
+                view.phase = Some(UpdateState::InstallFailedUnchanged);
             }
             view.error = Some(error);
         }

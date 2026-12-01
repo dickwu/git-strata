@@ -426,7 +426,10 @@ export function UpdateProgressContent({
     state.phase === 'restore_failed' ||
     state.phase === 'cancel_blocked';
   const canCancel =
-    !error && onCancel && canCancelUpdate(state) && (state.phase === 'draining' || slowStop);
+    !error &&
+    onCancel &&
+    canCancelUpdate(state) &&
+    (state.phase === 'draining' || state.phase === 'downloading' || slowStop);
   return (
     <div className={css.stack} data-phase={state.phase}>
       <p role={failed ? 'alert' : 'status'} className={failed ? css.error : undefined}>

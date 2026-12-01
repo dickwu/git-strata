@@ -11,6 +11,7 @@ pub mod install;
 pub mod manifest;
 pub mod move_daemon;
 pub mod plist_migrate;
+pub mod registration;
 pub mod restart;
 pub mod rollback;
 pub mod setup;
@@ -423,15 +424,34 @@ impl install::InstallHost for Installed {
                     json!({"reason":"update_source_unavailable"}),
                 )
             })?;
-            progress(state::UpdateState::Downloading { pct: None });
+            progress(state::UpdateState::Downloading {
+                pct: None,
+                received: None,
+                total: None,
+            });
             let mut downloaded = 0u64;
+            let mut last_emit = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .unwrap_or_else(std::time::Instant::now);
             let update = source
                 .download(target, &mut |chunk, total| {
                     downloaded = downloaded.saturating_add(chunk as u64);
                     let pct = total
                         .filter(|n| *n > 0)
                         .map(|n| downloaded.saturating_mul(100).saturating_div(n).min(100) as u8);
-                    progress(state::UpdateState::Downloading { pct });
+                    let now = std::time::Instant::now();
+                    let done = total.is_some_and(|n| downloaded >= n);
+                    if done
+                        || now.saturating_duration_since(last_emit)
+                            >= std::time::Duration::from_millis(100)
+                    {
+                        last_emit = now;
+                        progress(state::UpdateState::Downloading {
+                            pct,
+                            received: Some(downloaded),
+                            total,
+                        });
+                    }
                 })
                 .await?;
             progress(state::UpdateState::VerifyingBundle);
@@ -666,7 +686,7 @@ pub(crate) fn start(app: &AppHandle) {
             host: installed.clone(),
             clock: clock.clone(),
         },
-        lifecycle,
+        lifecycle.clone(),
     );
     app.manage(installer);
     if let Ok(mover) = move_daemon::MoveDaemon::new(
@@ -700,6 +720,7 @@ pub(crate) fn start(app: &AppHandle) {
         Ok(restart::RestartBundle {
             daemon_version_output: host.daemon_version_output()?,
             store_schema: info.store_schema,
+            cdhash: exec::bundled_daemon_cdhash(home).ok().flatten(),
         })
     }));
     if let Some(window) = app.get_webview_window("main") {
@@ -727,11 +748,31 @@ pub(crate) fn start(app: &AppHandle) {
             });
         });
     }
-    if app
-        .state::<install::InstallCoordinator>()
-        .pending()
-        .is_ok_and(|txn| txn.is_none())
-    {
+    let pending = app.state::<install::InstallCoordinator>().pending();
+    if matches!(pending, Ok(None)) {
+        let home = installed.home.clone();
+        let socket = installed.socket.clone();
+        let host = installed.clone();
+        let lifecycle = lifecycle.clone();
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(_guard) = lifecycle.try_lock() else {
+                return;
+            };
+            {
+                let installer = handle.state::<install::InstallCoordinator>();
+                if !matches!(installer.pending(), Ok(None)) {
+                    return;
+                }
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                let version = host.daemon_version_output().ok()?;
+                let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
+                let bundle = registration::bundled_stamp(&home, &version, cdhash)?;
+                registration::recover_sync(&home, &socket, &Launchctl::new(), bundle).ok()
+            })
+            .await;
+        });
         return;
     }
     // Mark reconciliation synchronously so the first WebView read cannot offer an install.

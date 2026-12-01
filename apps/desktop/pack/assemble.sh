@@ -26,6 +26,14 @@ swiftc -target "$arch-apple-macos13.0" -O -o "$macos/strata-pack-probe" "$here/p
 mkdir -p "$app/Contents/Library/LaunchAgents"
 install -m 644 "$here/$prefix.daemon.plist" "$app/Contents/Library/LaunchAgents/$prefix.daemon.plist"
 plutil -lint "$app/Contents/Library/LaunchAgents/$prefix.daemon.plist"
+# Launch constraints are not authored in the bundle. A cdhash in a shipped
+# plist would pin one build and fail the next.
+while IFS= read -r plist; do
+  if grep -q cdhash "$plist"; then
+    echo "error: bundled plist contains a cdhash: $plist" >&2
+    exit 1
+  fi
+done < <(find "$app" -name '*.plist' -print)
 
 info="$app/Contents/Info.plist"
 version="$(plutil -extract CFBundleShortVersionString raw -expect string "$info")"

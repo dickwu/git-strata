@@ -1163,6 +1163,7 @@ impl<'a> Daemon<'a> {
             "version": env!("CARGO_PKG_VERSION"),
             "pid": std::process::id(),
             "started": strata_types::serde_rfc3339::format(&self.core.started).ok(),
+            "cdhash": crate::cdhash::process_cdhash(),
             "busy": self.core.busy.json(),
             "volume": self.core.volume.json(),
             "scan": self.du.counts(),

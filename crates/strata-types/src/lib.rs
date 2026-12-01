@@ -19,6 +19,7 @@ macro_rules! mark_release_binary {
     };
 }
 
+pub mod cdhash;
 pub mod serde_rfc3339;
 
 mod config;

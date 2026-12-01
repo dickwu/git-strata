@@ -33,6 +33,8 @@ pub enum Operation<'a> {
     VerifyCodesign { bundle: &'a Path },
     LintPlist { plist: &'a Path },
     DaemonVersion,
+    DaemonCdhash,
+    DaemonRequirement,
     PrintDaemonPlist { program: &'a Path },
     CheckDaemonConfig { config: &'a Path },
     UpdateSkills,
@@ -73,6 +75,14 @@ impl<'a> Operation<'a> {
                 ("/usr/bin/plutil", vec![flag("-lint"), plist.as_os_str()])
             }
             Self::DaemonVersion => (BUNDLED_DAEMON, vec![flag("--version")]),
+            Self::DaemonCdhash => (
+                "/usr/bin/codesign",
+                vec![flag("-dv"), flag("--verbose=4"), flag(BUNDLED_DAEMON)],
+            ),
+            Self::DaemonRequirement => (
+                "/usr/bin/codesign",
+                vec![flag("-d"), flag("-r-"), flag(BUNDLED_DAEMON)],
+            ),
             Self::PrintDaemonPlist { program } => {
                 let mut args = vec![flag("--print-plist")];
                 if socket_activation_enabled() {
@@ -149,6 +159,57 @@ fn run(home: &Path, operation: Operation<'_>) -> Result<Output, GuiError> {
         })
 }
 
+/// `codesign -d` writes the display text to stderr.
+pub(super) fn checked_display(home: &Path, operation: Operation<'_>) -> Result<String, GuiError> {
+    let codesign = matches!(
+        operation,
+        Operation::DaemonCdhash | Operation::DaemonRequirement | Operation::VerifyCodesign { .. }
+    );
+    let output = run(home, operation)?;
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    if output.status.success() {
+        return Ok(text);
+    }
+    let (code, reason) = if codesign && output.status.code() == Some(1) {
+        (Code::CheckFailed, "bad_codesign")
+    } else {
+        (Code::Unknown, "update_exec_failed")
+    };
+    Err(GuiError::new(
+        code,
+        text.trim().chars().take(2048).collect::<String>(),
+        json!({"reason": reason, "status": output.status.code()}),
+    ))
+}
+
+#[allow(dead_code)]
+pub(super) const DAEMON_IDENTIFIER: &str = "io.github.dickwu.git-strata.daemon";
+
+pub(super) fn bundled_daemon_cdhash(home: &Path) -> Result<Option<String>, GuiError> {
+    Ok(strata_types::cdhash::parse_cdhash(&checked_display(
+        home,
+        Operation::DaemonCdhash,
+    )?))
+}
+
+#[allow(dead_code)]
+pub(super) fn require_stable_daemon_requirement(home: &Path) -> Result<(), GuiError> {
+    let text = checked_display(home, Operation::DaemonRequirement)?;
+    if strata_types::cdhash::requirement_pins_certificate(&text, DAEMON_IDENTIFIER) {
+        Ok(())
+    } else {
+        Err(GuiError::new(
+            Code::CheckFailed,
+            "The bundled daemon is not signed with a stable certificate requirement",
+            json!({"reason": "daemon_requirement"}),
+        ))
+    }
+}
+
 pub(super) fn checked(home: &Path, operation: Operation<'_>) -> Result<Vec<u8>, GuiError> {
     let codesign = matches!(operation, Operation::VerifyCodesign { .. });
     let admin = matches!(operation, Operation::AdminCliLink(_));
@@ -221,6 +282,8 @@ mod tests {
             Operation::VerifyCodesign { bundle },
             Operation::LintPlist { plist },
             Operation::DaemonVersion,
+            Operation::DaemonCdhash,
+            Operation::DaemonRequirement,
             Operation::PrintDaemonPlist { program },
             Operation::CheckDaemonConfig { config },
             Operation::UpdateSkills,
@@ -249,6 +312,8 @@ mod tests {
                 ),
                 Operation::LintPlist { .. } => ("/usr/bin/plutil", &["-lint", "/tmp/daemon.plist"]),
                 Operation::DaemonVersion => (daemon, &["--version"]),
+                Operation::DaemonCdhash => ("/usr/bin/codesign", &["-dv", "--verbose=4", daemon]),
+                Operation::DaemonRequirement => ("/usr/bin/codesign", &["-d", "-r-", daemon]),
                 Operation::PrintDaemonPlist { .. } => {
                     (daemon, &["--print-plist", "/tmp/legacy/bin/git-stratad"])
                 }

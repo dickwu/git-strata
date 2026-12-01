@@ -1076,7 +1076,6 @@ async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
             "bootout",
             "install",
             "enable",
-            "bootstrap"
         ]
     );
     assert!(states.iter().any(|state| matches!(
@@ -1339,8 +1338,16 @@ async fn retries_a_transient_stop_read_without_abandoning_the_sealed_daemon() {
     assert!(
         h.fake
             .trace()
+            .ends_with(&["bootout", "install", "enable"])
+    );
+    // The relaunched app refreshes the plist and bootstraps.
+    assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 0);
+    assert_eq!(h.reconcile().await, InstallOutcome::Updated);
+    assert!(
+        h.fake
+            .trace()
             .ends_with(&["bootout", "install", "enable", "bootstrap"])
-    );    // The cold start refreshed the plist once, while the job was unloaded.
+    );
     assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 1);
 }
 
@@ -1367,7 +1374,7 @@ async fn retries_the_first_fence_read_after_sealed_stop() {
     assert!(
         h.fake
             .trace()
-            .ends_with(&["disable", "bootout", "install", "enable", "bootstrap"])
+            .ends_with(&["disable", "bootout", "install", "enable"])
     );
 }
 
@@ -1516,7 +1523,6 @@ async fn pid_appearing_after_disable_is_drained_before_any_bootout() {
             "bootout",
             "install",
             "enable",
-            "bootstrap"
         ]
     );
 }
@@ -1579,7 +1585,6 @@ async fn step_seven_never_boots_out_an_unsealed_respawn() {
                     "bootout",
                     "install",
                     "enable",
-                    "bootstrap"
                 ]
             );
         }
@@ -2068,13 +2073,15 @@ async fn restart_timeout_starts_at_bootstrap_and_checks_version_and_launchd_pid(
             }
         }
         assert_eq!(h.install().await, InstallOutcome::Relaunch);
-        let at = h.fake.seconds();
         {
             let mut f = h.fake.data();
             f.answering_pid = pid;
             f.answering_version = version;
         }
+        // Relaunch delay must not consume the start budget: bootstrap
+        // happens in the relaunched app.
         h.fake.sleep(Duration::from_secs(20)).await;
+        let at = h.fake.seconds();
         let mut states = Vec::new();
         let e = h
             .app(TO)
@@ -2308,8 +2315,13 @@ async fn expired_budget_on_first_relaunch_still_checks_the_not_serving_path() {
         })
         .await
         .unwrap_err();
-    assert_eq!(failed_at, Some(at));
-    assert_eq!(h.fake.seconds(), at + NO_PID_GAP.as_secs());
+    // Bootstrap runs after relaunch, so the start budget is re-anchored
+    // even when the previous process's clock already expired.
+    assert_eq!(failed_at, Some(at + START_BUDGET.as_secs()));
+    assert_eq!(
+        h.fake.seconds(),
+        failed_at.unwrap() + NO_PID_GAP.as_secs()
+    );
     assert_eq!(error.detail["rollback_path"], "not_serving");
     assert!(h.txn().is_some());
 }

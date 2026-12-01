@@ -14,6 +14,7 @@ use strata_types::{RepoName, SessionId, StrataError};
 pub mod activity;
 mod auto_close;
 pub mod catalog;
+mod cdhash;
 pub mod client;
 pub mod confirm_flow;
 mod drain;
@@ -177,6 +178,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.drain_prepare",
     "envelope.request_id",
     "gc.purge",
+    "daemon.cdhash",
 ];
 
 /// The launchd label of the agent.

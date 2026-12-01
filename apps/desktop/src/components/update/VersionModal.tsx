@@ -1,10 +1,16 @@
 'use client';
 
+import { useEffect, useRef } from 'react';
 import { Button, Descriptions, Modal } from 'antd';
 import { duration, statusFacts } from '@/lib/daemonPanel';
 import type { DaemonStatus } from '@/lib/types';
 import { releaseNotesUrl } from '@/lib/update';
-import { schemaRow, type VersionUpdate } from '@/lib/versionView';
+import {
+  schemaRow,
+  shouldRecheckOnOpen,
+  upToDateLabel,
+  type VersionUpdate,
+} from '@/lib/versionView';
 import { ReleaseLink } from './UpdateDialogs';
 import css from './UpdateDialog.module.css';
 
@@ -34,6 +40,25 @@ export interface VersionContentProps extends VersionDetails {
   onCheck?: () => void;
 }
 
+/** The manual check already used for "not checked" and "failed"; also shown when up to date or an offer is present. */
+function CheckButton({ update, onCheck }: { update: VersionUpdate; onCheck?: () => void }) {
+  if (!onCheck || update.kind === 'in_progress') return null;
+  const checking = update.kind === 'checking';
+  const label =
+    update.kind === 'failed'
+      ? 'Check again'
+      : update.kind === 'unchecked'
+        ? 'Check now'
+        : 'Check for updates';
+  return (
+    <div className={css.actions}>
+      <Button loading={checking} disabled={checking} onClick={onCheck} data-testid="version-check">
+        {label}
+      </Button>
+    </div>
+  );
+}
+
 /** One line (and, for an offer, a link and the Update button) for the upgrade state. */
 function UpdateStatus({
   update,
@@ -46,29 +71,43 @@ function UpdateStatus({
   onUpdate?: () => void;
   onCheck?: () => void;
 }) {
+  const check = <CheckButton update={update} onCheck={onCheck} />;
   switch (update.kind) {
     case 'checking':
-      return <output>Checking for updates…</output>;
+      return (
+        <div className={css.stack}>
+          <output>Checking for updates…</output>
+          {check}
+        </div>
+      );
     case 'in_progress':
       return <output>An update is in progress. Its window shows the steps.</output>;
     case 'up_to_date':
-      return <span>Up to date</span>;
+      return (
+        <div className={css.stack}>
+          <span>{upToDateLabel(update)}</span>
+          {check}
+        </div>
+      );
     case 'skipped':
-      return <span>Update {update.version} is available, and you skipped it.</span>;
+      return (
+        <div className={css.stack}>
+          <span>Update {update.version} is available, and you skipped it.</span>
+          {check}
+        </div>
+      );
     case 'unchecked':
     case 'failed':
       return (
         <div className={css.stack}>
           <p role={update.kind === 'failed' ? 'alert' : undefined}>
-            {update.kind === 'failed' ? "Couldn't check for updates." : 'Not checked yet.'}
+            {update.kind === 'failed'
+              ? update.error
+                ? `Couldn't check for updates. ${update.error}`
+                : "Couldn't check for updates."
+              : 'Not checked yet.'}
           </p>
-          {onCheck && (
-            <div className={css.actions}>
-              <Button onClick={onCheck}>
-                {update.kind === 'failed' ? 'Check again' : 'Check now'}
-              </Button>
-            </div>
-          )}
+          {check}
         </div>
       );
     case 'available': {
@@ -89,13 +128,14 @@ function UpdateStatus({
                 : `This update upgrades the data store from schema ${liveSchema} to ${upgradeTo}.`}
             </p>
           )}
-          {onUpdate && (
-            <div className={css.actions}>
+          <div className={css.actions}>
+            {onUpdate && (
               <Button type="primary" onClick={onUpdate} data-testid="version-update">
                 Update to {target.version}
               </Button>
-            </div>
-          )}
+            )}
+          </div>
+          {check}
         </div>
       );
     }
@@ -213,8 +253,22 @@ export function VersionContent({
 export function VersionModal({
   open,
   onClose,
+  checkedAt,
   ...content
-}: VersionContentProps & { open: boolean; onClose: () => void }) {
+}: VersionContentProps & { open: boolean; onClose: () => void; checkedAt?: number }) {
+  const { onCheck, update } = content;
+  const checkedThisOpen = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      checkedThisOpen.current = false;
+      return;
+    }
+    if (checkedThisOpen.current || !onCheck) return;
+    if (update?.kind === 'checking' || update?.kind === 'in_progress') return;
+    if (!shouldRecheckOnOpen(checkedAt, Date.now())) return;
+    checkedThisOpen.current = true;
+    onCheck();
+  }, [open, onCheck, update?.kind, checkedAt]);
   return (
     <Modal title="Versions" open={open} onCancel={onClose} footer={null} destroyOnHidden>
       <VersionContent {...content} />

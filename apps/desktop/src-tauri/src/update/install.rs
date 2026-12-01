@@ -268,6 +268,8 @@ pub struct InstallCoordinator {
 enum CancelMode {
     #[default]
     Closed,
+    /// The archive is downloading or being verified; nothing is journaled yet.
+    Download,
     Drain,
     SealedStop,
     NotServing,
@@ -494,6 +496,7 @@ impl InstallCoordinator {
                     details.cancel_not_serving = true;
                 })?;
             }
+            CancelMode::Download => crate::update::source::request_download_cancel(),
             CancelMode::Drain => {}
         }
         cancel.requested = true;
@@ -524,7 +527,9 @@ impl InstallCoordinator {
 
         let mut schema = self.observed_schema(&self.eligible().await?);
         let rollback_zip = self.rollback_zip(from);
-        let prepared = self
+        self.set_cancel(CancelMode::Download, false);
+        crate::update::source::reset_download_cancel();
+        let prepared = match self
             .adapters
             .host
             .prepare(
@@ -534,7 +539,23 @@ impl InstallCoordinator {
                 &rollback_zip,
                 progress,
             )
-            .await?;
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) if error.reason() == Some("update_download_cancelled") => {
+                progress(UpdateState::Cancelled);
+                return Ok(InstallOutcome::Cancelled);
+            }
+            Err(error) => return Err(error),
+        };
+        // Nothing is journaled yet. Honor a Cancel that arrived after the
+        // last byte (signature check, inspect, save_previous) and only then
+        // drop the download cancel mode.
+        if self.close_cancel() {
+            progress(UpdateState::Cancelled);
+            return Ok(InstallOutcome::Cancelled);
+        }
+        self.set_cancel(CancelMode::Closed, false);
         if prepared.info.version != target {
             return Err(unexpected());
         }
@@ -1096,9 +1117,7 @@ impl InstallCoordinator {
             DrainAction::Release { .. } => (RollbackAction::Release, None),
             DrainAction::SealStop { .. }
             | DrainAction::SealHold { .. }
-            | DrainAction::SealRestart { .. } => {
-                (RollbackAction::Seal, None)
-            }
+            | DrainAction::SealRestart { .. } => (RollbackAction::Seal, None),
             // Rollback drains never use the soft phase.
             DrainAction::Prepare { .. } => return Err(unexpected()),
         };
@@ -2069,7 +2088,9 @@ impl InstallCoordinator {
         progress: &mut Progress<'_>,
     ) -> Result<Seal, GuiError> {
         let mut prepared = false;
-        let result = self.drain_and_seal_inner(txn, hot, progress, &mut prepared).await;
+        let result = self
+            .drain_and_seal_inner(txn, hot, progress, &mut prepared)
+            .await;
         // A sealed daemon ends the soft phase itself (stop exits; a hold
         // keeps a lease that yields anyway); an uncertain seal is left alone.
         // Otherwise end it now; its 120 s TTL covers a crash.
@@ -2174,7 +2195,9 @@ impl InstallCoordinator {
 
             if matches!(step, DrainStep::Seal) {
                 let action = match (hot, action) {
-                    (true, DrainAction::SealStop { lease_id }) => DrainAction::SealHold { lease_id },
+                    (true, DrainAction::SealStop { lease_id }) => {
+                        DrainAction::SealHold { lease_id }
+                    }
                     (_, action) => action,
                 };
                 {
@@ -2890,7 +2913,9 @@ impl InstallCoordinator {
         progress(UpdateState::StartingDaemon);
         let bootstrap = self.needs_bootstrap(txn).await?;
         if details.start_requested_ms.is_none()
-            || (bootstrap && txn.phase == Phase::StartingDaemon.name())
+            || (bootstrap
+                && (txn.phase == Phase::StartingDaemon.name()
+                    || txn.phase == Phase::Relaunching.name()))
         {
             // Place the anchor at the bootstrap attempt. If the App died
             // before dispatch, an unloaded job in StartingDaemon needs a fresh anchor.
@@ -2899,16 +2924,19 @@ impl InstallCoordinator {
                 details.start_requested_ms = Some(now);
             })?;
         }
+        if relaunch {
+            // Bootstrap from the relaunched app so launchd stamps a
+            // constraint for this binary, not the process that swapped the
+            // bundle. A team-less self-signed build is pinned by cdhash.
+            self.phase(txn, Phase::Relaunching)?;
+            progress(UpdateState::Relaunching);
+            return Ok(InstallOutcome::Relaunch);
+        }
         if bootstrap {
             let host = self.adapters.host.clone();
             let plist = self.paths.plist.clone();
             blocking(move || host.refresh_plist(&plist)).await?;
             self.bootstrap().await?;
-        }
-        if relaunch {
-            self.phase(txn, Phase::Relaunching)?;
-            progress(UpdateState::Relaunching);
-            return Ok(InstallOutcome::Relaunch);
         }
 
         if details.permission_wait_elapsed_ms.is_none() {
@@ -2924,6 +2952,19 @@ impl InstallCoordinator {
         .await?;
         if self.inspect_for_recovery(txn, progress).await? != Installed::Target {
             return Err(unexpected());
+        }
+        if let Some(home) = self.paths.plist.parent().and_then(Path::parent).and_then(Path::parent)
+        {
+            let cdhash = crate::update::exec::bundled_daemon_cdhash(home)
+                .ok()
+                .flatten();
+            let _ = crate::update::registration::write_stamp(
+                home,
+                &crate::update::registration::RegistrationStamp::from_bundle(
+                    &self.paths.app_version,
+                    cdhash,
+                ),
+            );
         }
         self.finish(txn, InstallOutcome::Updated, progress)
     }
@@ -3515,6 +3556,8 @@ impl InstallCoordinator {
         let mut mark = clock.monotonic();
         let mut paused = paused_at.is_some();
         let mut reason = "start_timeout";
+        let mut unloaded = 0_u8;
+        let mut healed = false;
         progress(if paused {
             UpdateState::WaitingPermission
         } else {
@@ -3534,6 +3577,7 @@ impl InstallCoordinator {
             let mut rollback_path = None;
             match (job, status) {
                 (Ok(Some(job)), Ok(status)) => {
+                    unloaded = 0;
                     let reply_matches = job.pid.is_some() && job.pid == status_pid(&status);
                     let new_process = predecessor.is_none_or(|old| {
                         identity(&status)
@@ -3590,7 +3634,27 @@ impl InstallCoordinator {
                     });
                     return Err(e);
                 }
-                _ => {}
+                (Ok(None), Err(_)) => {
+                    unloaded = unloaded.saturating_add(1);
+                    if unloaded >= 2 {
+                        if healed {
+                            progress(UpdateState::DaemonFailed {
+                                reason: "agent_removed".into(),
+                            });
+                            return Err(GuiError::new(
+                                Code::Busy,
+                                "The daemon's launch agent was removed after the update",
+                                json!({ "reason": "agent_removed" }),
+                            ));
+                        }
+                        self.bootstrap().await?;
+                        healed = true;
+                        unloaded = 0;
+                    }
+                }
+                _ => {
+                    unloaded = 0;
+                }
             }
             if paused {
                 paused = false;
