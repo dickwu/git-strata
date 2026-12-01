@@ -99,8 +99,14 @@ pub fn reregister_down_daemon(service: &dyn ServiceManager, plist: &Path) -> Res
                 ));
             }
             disable_and_bootout_stopped(service)?;
-            wait_unloaded(service, UNLOAD_WAIT)?;
-            enable_and_bootstrap(service, plist)?;
+            // Every exit after the disable must leave the label enabled:
+            // recovery and Start both treat a disabled label as user intent.
+            if let Err(error) = wait_unloaded(service, UNLOAD_WAIT)
+                .and_then(|()| enable_and_bootstrap(service, plist))
+            {
+                let _ = service.enable(AGENT_LABEL);
+                return Err(error);
+            }
         }
         AgentState::Installed => {
             enable_and_bootstrap(service, plist)?;
@@ -124,7 +130,6 @@ fn wait_unloaded(service: &dyn ServiceManager, budget: Duration) -> Result<(), G
             return Ok(());
         }
         if began.elapsed() >= budget {
-            let _ = service.enable(AGENT_LABEL);
             return Err(GuiError::new(
                 Code::Busy,
                 "The launch agent did not unload after re-registration",
@@ -314,6 +319,8 @@ mod tests {
         plist: PathBuf,
         trace: Mutex<Vec<&'static str>>,
         fail_bootout: bool,
+        fail_print_after_bootout: bool,
+        failed_enables: Mutex<u32>,
     }
 
     impl FakeService {
@@ -324,6 +331,8 @@ mod tests {
                 plist,
                 trace: Mutex::new(Vec::new()),
                 fail_bootout: false,
+                fail_print_after_bootout: false,
+                failed_enables: Mutex::new(0),
             }
         }
     }
@@ -331,6 +340,13 @@ mod tests {
     impl ServiceManager for FakeService {
         fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
             assert_eq!(label, AGENT_LABEL);
+            if self.fail_print_after_bootout && self.trace.lock().unwrap().contains(&"bootout") {
+                return Err(GuiError::new(
+                    Code::Unknown,
+                    "launchctl print failed",
+                    json!({"reason": "launchctl_failed"}),
+                ));
+            }
             match *self.state.lock().unwrap() {
                 AgentState::Loaded => {
                     let pid = match *self.pid.lock().unwrap() {
@@ -371,6 +387,15 @@ mod tests {
         }
         fn enable(&self, _: &str) -> Result<(), GuiError> {
             self.trace.lock().unwrap().push("enable");
+            let mut failed = self.failed_enables.lock().unwrap();
+            if *failed > 0 {
+                *failed -= 1;
+                return Err(GuiError::new(
+                    Code::Unknown,
+                    "launchctl enable failed",
+                    json!({"reason": "launchctl_failed"}),
+                ));
+            }
             Ok(())
         }
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
@@ -418,6 +443,36 @@ mod tests {
         assert_eq!(
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable"]
+        );
+    }
+
+    #[test]
+    fn a_print_failure_after_bootout_re_enables_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let mut service = FakeService::new(AgentState::Loaded, plist.clone());
+        service.fail_print_after_bootout = true;
+        let error = reregister_down_daemon(&service, &plist).unwrap_err();
+        assert_eq!(error.reason(), Some("launchctl_failed"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable"]
+        );
+    }
+
+    #[test]
+    fn a_failed_enable_after_bootout_is_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Loaded, plist.clone());
+        *service.failed_enables.lock().unwrap() = 1;
+        let error = reregister_down_daemon(&service, &plist).unwrap_err();
+        assert_eq!(error.reason(), Some("launchctl_failed"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "enable"]
         );
     }
 

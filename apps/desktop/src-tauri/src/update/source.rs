@@ -272,7 +272,6 @@ pub(crate) async fn await_download_task<T: Send + 'static>(
         }
         if task.is_finished() {
             while let Ok((chunk, total)) = rx.try_recv() {
-                last_byte = Instant::now();
                 on_progress(chunk, total);
             }
             break;
