@@ -201,7 +201,9 @@ impl<'a> PresentationGuard<'a> {
 impl Drop for PresentationGuard<'_> {
     fn drop(&mut self) {
         if !self.done {
-            self.view.finish(None);
+            self.view.finish(Some(crate::error::GuiError::internal(
+                "The update operation ended unexpectedly",
+            )));
         }
     }
 }
@@ -281,6 +283,40 @@ mod tests {
             assert_eq!(serde_json::to_value(&state).unwrap(), wire);
             assert_eq!(serde_json::from_value::<UpdateState>(wire).unwrap(), state);
         }
+    }
+
+    #[test]
+    fn a_cancelled_download_finishes_as_cancelled_without_an_error() {
+        let view = super::Presentation::default();
+        view.progress(UpdateState::Downloading {
+            pct: Some(100),
+            received: Some(32),
+            total: Some(32),
+        });
+        view.finish(Some(crate::error::GuiError::new(
+            strata_types::Code::InvalidInput,
+            "The download was cancelled",
+            serde_json::json!({"reason": "update_download_cancelled"}),
+        )));
+        let snapshot = view.snapshot(UpdateState::Idle, None);
+        assert_eq!(snapshot["phase"], "cancelled");
+        assert!(snapshot.get("operation_error").is_none());
+    }
+
+    #[test]
+    fn a_dropped_download_guard_does_not_leave_downloading_active() {
+        let view = super::Presentation::default();
+        view.progress(UpdateState::Downloading {
+            pct: Some(10),
+            received: Some(1),
+            total: Some(10),
+        });
+        {
+            let _guard = super::PresentationGuard::new(&view);
+        }
+        let snapshot = view.snapshot(UpdateState::Idle, None);
+        assert_eq!(snapshot["phase"], "install_failed_unchanged");
+        assert!(snapshot.get("operation_error").is_some());
     }
 }
 
@@ -444,6 +480,11 @@ impl Presentation {
         view.timing = None;
         view.consent = None;
         if let Some(error) = error {
+            if error.reason() == Some("update_download_cancelled") {
+                view.phase = Some(UpdateState::Cancelled);
+                view.error = None;
+                return;
+            }
             if matches!(
                 view.phase,
                 None | Some(
@@ -456,6 +497,13 @@ impl Presentation {
                 view.phase = Some(UpdateState::DaemonFailed {
                     reason: error.reason().unwrap_or("update_failed").into(),
                 });
+            } else if matches!(
+                view.phase,
+                Some(UpdateState::Downloading { .. } | UpdateState::VerifyingBundle)
+            ) {
+                // A dropped command must not leave Downloading active; nothing
+                // has been journaled yet, so the install is unchanged.
+                view.phase = Some(UpdateState::InstallFailedUnchanged);
             }
             view.error = Some(error);
         }

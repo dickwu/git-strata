@@ -1379,3 +1379,88 @@ fn nothing_else_spawns_a_process() {
         }
     }
 }
+
+#[test]
+fn reregister_stopped_job_goes_through_the_dispatch_fence() {
+    let h = home(true);
+    let plist = plist_for_home(h.path());
+    let dump = job_dump(plist.to_str(), None);
+
+    struct Fence {
+        home: PathBuf,
+        dump: String,
+        trace: Mutex<Vec<&'static str>>,
+    }
+
+    impl ServiceManager for Fence {
+        fn print(&self, _: &str) -> Result<Option<String>, GuiError> {
+            Ok(Some(self.dump.clone()))
+        }
+        fn kickstart(&self, _: &str) -> Result<(), GuiError> {
+            panic!("re-register must not kickstart")
+        }
+        fn bootstrap(&self, _: &Path) -> Result<(), GuiError> {
+            self.trace.lock().unwrap().push("bootstrap");
+            Ok(())
+        }
+        fn bootout(&self, label: &str) -> Result<(), GuiError> {
+            fence_call(
+                Verb::Bootout,
+                None,
+                label,
+                &self.home,
+                &self.home,
+                outcome(Some(0), "", &self.dump),
+            )
+            .0
+        }
+        fn bootout_targeted(&self, label: &str, target: BootoutTarget) -> Result<(), GuiError> {
+            let result = fence_call(
+                Verb::Bootout,
+                Some(target),
+                label,
+                &self.home,
+                &self.home,
+                outcome(Some(0), "", &self.dump),
+            )
+            .0;
+            if result.is_ok() {
+                self.trace.lock().unwrap().push("bootout");
+            }
+            result
+        }
+        fn disable(&self, _: &str) -> Result<(), GuiError> {
+            self.trace.lock().unwrap().push("disable");
+            Ok(())
+        }
+        fn enable(&self, _: &str) -> Result<(), GuiError> {
+            self.trace.lock().unwrap().push("enable");
+            Ok(())
+        }
+    }
+
+    let stopped = Fence {
+        home: h.path().to_path_buf(),
+        dump: dump.clone(),
+        trace: Mutex::new(Vec::new()),
+    };
+    reregister_stopped_job(&stopped, &plist).unwrap();
+    assert_eq!(
+        *stopped.trace.lock().unwrap(),
+        ["disable", "bootout", "enable", "bootstrap"]
+    );
+    assert_eq!(
+        stopped.bootout(AGENT_LABEL).unwrap_err().reason(),
+        Some("bootout_target_required")
+    );
+
+    let running = job_dump(plist.to_str(), Some(41));
+    let live = Fence {
+        home: h.path().to_path_buf(),
+        dump: running,
+        trace: Mutex::new(Vec::new()),
+    };
+    let error = reregister_stopped_job(&live, &plist).unwrap_err();
+    assert_eq!(error.reason(), Some("bootout_target_changed"));
+    assert_eq!(*live.trace.lock().unwrap(), ["disable", "enable"]);
+}

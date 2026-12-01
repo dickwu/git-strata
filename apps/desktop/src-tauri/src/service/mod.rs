@@ -587,5 +587,38 @@ impl Starter {
     }
 }
 
+
+/// Disable the label and unload a verified-stopped job. Re-enable on
+/// bootout failure so a later Start or login can still load it.
+pub fn disable_and_bootout_stopped(service: &dyn ServiceManager) -> Result<(), GuiError> {
+    service.disable(AGENT_LABEL)?;
+    match service.bootout_targeted(AGENT_LABEL, launchctl::BootoutTarget::Stopped) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = service.enable(AGENT_LABEL);
+            Err(error)
+        }
+    }
+}
+
+/// Restore the enabled state and load the job from this plist.
+pub fn enable_and_bootstrap(service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
+    service.enable(AGENT_LABEL)?;
+    service.bootstrap(plist)
+}
+
+/// Re-register a stopped job: disable, targeted bootout, enable, bootstrap.
+/// Re-enables the label if any step after disable fails.
+pub fn reregister_stopped_job(service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
+    disable_and_bootout_stopped(service)?;
+    match enable_and_bootstrap(service, plist) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let _ = service.enable(AGENT_LABEL);
+            Err(error)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

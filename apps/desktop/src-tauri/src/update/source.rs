@@ -206,7 +206,6 @@ impl UpdateSource for PluginUpdateSource {
             };
             require_in_app_target(&candidate, &self.installed)?;
             ensure_crypto_provider();
-            reset_download_cancel();
             plugin_download(update, on_progress, DownloadLimits::default()).await
         })
     }

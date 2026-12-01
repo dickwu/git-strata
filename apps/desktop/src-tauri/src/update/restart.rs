@@ -10,7 +10,9 @@ use strata_types::{Code, StrataError};
 use tauri::{Manager, WebviewWindow, ipc::Channel};
 
 use crate::error::GuiError;
-use crate::service::{AGENT_LABEL, ServiceManager, launchctl::Launchctl, plist_for_home, scope};
+use crate::service::{
+    self, AGENT_LABEL, ServiceManager, launchctl, launchctl::Launchctl, plist_for_home, scope,
+};
 use crate::state::AppState;
 
 use super::drain_wait::{self, DRAIN_WAIT, Precheck};
@@ -70,6 +72,7 @@ struct RestartObservation {
     previous: DaemonIdentity,
     expected_version: String,
     reregister: bool,
+    cdhash: Option<String>,
     seal_error: Option<GuiError>,
     deadline: Instant,
 }
@@ -77,6 +80,7 @@ struct RestartObservation {
 struct BundleDecision {
     version: String,
     reregister: bool,
+    cdhash: Option<String>,
 }
 
 const CDHASH_FEATURE: &str = "daemon.cdhash";
@@ -248,6 +252,13 @@ impl RestartController {
         };
         match waited {
             Ok(()) => {
+                let _ = super::registration::write_stamp(
+                    &target.login_home,
+                    &super::registration::RegistrationStamp::from_bundle(
+                        &observation.expected_version,
+                        observation.cdhash.clone(),
+                    ),
+                );
                 progress(UpdateState::Done);
                 Ok(())
             }
@@ -557,6 +568,7 @@ impl RestartController {
                             previous,
                             expected_version: expected.version,
                             reregister: expected.reregister,
+                            cdhash: expected.cdhash,
                             seal_error: result.err(),
                             deadline,
                         }));
@@ -643,6 +655,7 @@ impl RestartController {
         Ok(BundleDecision {
             version: version.to_owned(),
             reregister,
+            cdhash: bundle.cdhash,
         })
     }
 }
@@ -771,17 +784,72 @@ impl RestartTarget {
         .await
     }
 
-    async fn reregister(&self) -> Result<(), GuiError> {
+    async fn wait_until_stopped(
+        &self,
+        clock: &dyn Clock,
+        deadline: Instant,
+    ) -> Result<(), GuiError> {
+        loop {
+            let service = Arc::clone(&self.service);
+            let dump = blocking(move || service.print(AGENT_LABEL)).await?;
+            let running = dump.as_deref().and_then(launchctl::printed_pid).flatten();
+            if running.is_none() {
+                return Ok(());
+            }
+            if clock.monotonic() >= deadline {
+                return Err(failure(
+                    Code::Busy,
+                    "daemon_stop_timeout",
+                    "The sealed daemon did not exit before re-registration",
+                ));
+            }
+            let left = deadline.saturating_duration_since(clock.monotonic());
+            clock.sleep(left.min(POLL_INTERVAL)).await;
+        }
+    }
+
+    async fn reregister(&self, clock: &dyn Clock, deadline: Instant) -> Result<(), GuiError> {
+        self.wait_until_stopped(clock, deadline).await?;
         let service = Arc::clone(&self.service);
+        blocking(move || service::disable_and_bootout_stopped(service.as_ref())).await?;
         let plist = plist_for_home(&self.login_home);
-        blocking(move || {
-            service.disable(AGENT_LABEL)?;
-            service.bootout(AGENT_LABEL)?;
-            service.enable(AGENT_LABEL)?;
-            service.bootstrap(&plist)?;
-            Ok(())
+        let printer = Arc::clone(&self.service);
+        let outcome = service::wait_for_bootout(
+            || {
+                let service = Arc::clone(&printer);
+                async move { blocking(move || service.print(AGENT_LABEL)).await }
+            },
+            &plist,
+            clock,
+            deadline
+                .saturating_duration_since(clock.monotonic())
+                .max(Duration::from_secs(5)),
+            None,
+        )
+        .await;
+        if outcome != service::BootoutOutcome::Unloaded {
+            let service = Arc::clone(&self.service);
+            let _ = blocking(move || service.enable(AGENT_LABEL)).await;
+            return Err(failure(
+                Code::Busy,
+                "bootout_still_loaded",
+                "The launch agent did not unload after re-registration",
+            ));
+        }
+        let service = Arc::clone(&self.service);
+        let plist_for_bootstrap = plist.clone();
+        match blocking(move || {
+            service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
         })
         .await
+        {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let service = Arc::clone(&self.service);
+                let _ = blocking(move || service.enable(AGENT_LABEL)).await;
+                Err(error)
+            }
+        }
     }
 
     async fn job_loaded(&self) -> Result<bool, GuiError> {
@@ -838,7 +906,7 @@ async fn reregister_and_wait(
     progress: &mut Progress<'_>,
 ) -> Result<(), GuiError> {
     progress(UpdateState::StartingDaemon);
-    target.reregister().await?;
+    target.reregister(clock, observation.deadline).await?;
     wait_for_respawn(target, observation, clock, progress).await
 }
 
@@ -1126,8 +1194,19 @@ mod tests {
             self.trace.lock().unwrap().push("disable");
             Ok(())
         }
-        fn bootout(&self, label: &str) -> Result<(), GuiError> {
+        fn bootout(&self, _: &str) -> Result<(), GuiError> {
+            panic!("re-register must not call an unbound bootout")
+        }
+        fn bootout_targeted(
+            &self,
+            label: &str,
+            target: crate::service::launchctl::BootoutTarget,
+        ) -> Result<(), GuiError> {
             assert_eq!(label, AGENT_LABEL);
+            assert!(matches!(
+                target,
+                crate::service::launchctl::BootoutTarget::Stopped
+            ));
             self.trace.lock().unwrap().push("bootout");
             Ok(())
         }
@@ -1379,7 +1458,7 @@ mod tests {
             seal("brew-restart", Some(ok(json!({})))),
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, NEW_PID], &[false; 2]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
         let mut events = Vec::new();
         bundle(BUNDLE_VERSION, 7)
             .run(&target, None, &FakeClock::new(), &mut |state| {
@@ -1447,8 +1526,9 @@ mod tests {
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
         ]);
-        // Two drain verify probes, then four unloaded probes during wait after reregister.
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
+        // Two drain verify probes, two unloaded probes during reregister,
+        // then four unloaded probes during wait after reregister.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0, 0, 0], &[false; 2]);
         let error = bundle(BUNDLE_VERSION, 7)
             .run(&target, None, &FakeClock::new(), &mut |_| {})
             .await
@@ -1617,7 +1697,7 @@ mod tests {
             seal("after-soft", Some(ok(json!({})))),
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, NEW_PID], &[false; 2]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
         let mut events = Vec::new();
         bundle(BUNDLE_VERSION, 7)
             .run(&target, None, &FakeClock::new(), &mut |state| {
@@ -1798,7 +1878,9 @@ mod tests {
             }
         });
         let (target, service) = socket.target(
-            &[OLD_PID, OLD_PID, OLD_PID, OLD_PID, 0, NEW_PID, NEW_PID],
+            &[
+                OLD_PID, OLD_PID, OLD_PID, OLD_PID, 0, 0, 0, NEW_PID, NEW_PID,
+            ],
             &[false; 4],
         );
         let clock = FakeClock::new();
@@ -2214,7 +2296,8 @@ mod tests {
                 Exchange::disconnected_status(),
                 Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
             ]);
-            let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, NEW_PID], &[false; 2]);
+            let (target, service) =
+                socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, NEW_PID], &[false; 2]);
             let mut events = Vec::new();
             bundle(BUNDLE_VERSION, 7)
                 .run(&target, None, &FakeClock::new(), &mut |state| {
@@ -2245,7 +2328,7 @@ mod tests {
                     socket_clock.elapsed.fetch_add(5, Ordering::Relaxed);
                 }
             });
-            let (target, service) = socket.target(&[OLD_PID, OLD_PID], &[false; 2]);
+            let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
             let mut events = Vec::new();
             let error = bundle(BUNDLE_VERSION, 7)
                 .run(&target, None, &*clock, &mut |state| events.push(state))
@@ -2281,7 +2364,7 @@ mod tests {
             permission_status(),
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, NEW_PID], &[false; 2]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
         let clock = FakeClock::new();
         let mut events = Vec::new();
         bundle(BUNDLE_VERSION, 7)
@@ -2320,7 +2403,7 @@ mod tests {
         ];
         script.extend((0..30).map(|_| Exchange::status(status(NEW_PID, OLD_VERSION, None))));
         let socket = FakeSocket::new(script);
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID], &[false; 2]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
         let clock = FakeClock::new();
         let mut events = Vec::new();
         let error = bundle(BUNDLE_VERSION, 7)

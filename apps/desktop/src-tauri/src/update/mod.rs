@@ -686,7 +686,7 @@ pub(crate) fn start(app: &AppHandle) {
             host: installed.clone(),
             clock: clock.clone(),
         },
-        lifecycle,
+        lifecycle.clone(),
     );
     app.manage(installer);
     if let Ok(mover) = move_daemon::MoveDaemon::new(
@@ -748,16 +748,23 @@ pub(crate) fn start(app: &AppHandle) {
             });
         });
     }
-    let pending = app
-        .state::<install::InstallCoordinator>()
-        .pending()
-        .ok()
-        .flatten();
-    if pending.is_none() {
+    let pending = app.state::<install::InstallCoordinator>().pending();
+    if matches!(pending, Ok(None)) {
         let home = installed.home.clone();
         let socket = installed.socket.clone();
         let host = installed.clone();
+        let lifecycle = lifecycle.clone();
+        let handle = app.clone();
         tauri::async_runtime::spawn(async move {
+            let Ok(_guard) = lifecycle.try_lock() else {
+                return;
+            };
+            {
+                let installer = handle.state::<install::InstallCoordinator>();
+                if !matches!(installer.pending(), Ok(None)) {
+                    return;
+                }
+            }
             let _ = tokio::task::spawn_blocking(move || {
                 let version = host.daemon_version_output().ok()?;
                 let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();

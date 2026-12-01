@@ -529,7 +529,7 @@ impl InstallCoordinator {
         let rollback_zip = self.rollback_zip(from);
         self.set_cancel(CancelMode::Download, false);
         crate::update::source::reset_download_cancel();
-        let prepared = self
+        let prepared = match self
             .adapters
             .host
             .prepare(
@@ -539,7 +539,22 @@ impl InstallCoordinator {
                 &rollback_zip,
                 progress,
             )
-            .await?;
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) if error.reason() == Some("update_download_cancelled") => {
+                progress(UpdateState::Cancelled);
+                return Ok(InstallOutcome::Cancelled);
+            }
+            Err(error) => return Err(error),
+        };
+        // Nothing is journaled yet. Honor a Cancel that arrived after the
+        // last byte (signature check, inspect, save_previous) and only then
+        // drop the download cancel mode.
+        if self.close_cancel() {
+            progress(UpdateState::Cancelled);
+            return Ok(InstallOutcome::Cancelled);
+        }
         self.set_cancel(CancelMode::Closed, false);
         if prepared.info.version != target {
             return Err(unexpected());
@@ -2898,7 +2913,9 @@ impl InstallCoordinator {
         progress(UpdateState::StartingDaemon);
         let bootstrap = self.needs_bootstrap(txn).await?;
         if details.start_requested_ms.is_none()
-            || (bootstrap && txn.phase == Phase::StartingDaemon.name())
+            || (bootstrap
+                && (txn.phase == Phase::StartingDaemon.name()
+                    || txn.phase == Phase::Relaunching.name()))
         {
             // Place the anchor at the bootstrap attempt. If the App died
             // before dispatch, an unloaded job in StartingDaemon needs a fresh anchor.
@@ -2935,6 +2952,19 @@ impl InstallCoordinator {
         .await?;
         if self.inspect_for_recovery(txn, progress).await? != Installed::Target {
             return Err(unexpected());
+        }
+        if let Some(home) = self.paths.plist.parent().and_then(Path::parent).and_then(Path::parent)
+        {
+            let cdhash = crate::update::exec::bundled_daemon_cdhash(home)
+                .ok()
+                .flatten();
+            let _ = crate::update::registration::write_stamp(
+                home,
+                &crate::update::registration::RegistrationStamp::from_bundle(
+                    &self.paths.app_version,
+                    cdhash,
+                ),
+            );
         }
         self.finish(txn, InstallOutcome::Updated, progress)
     }
@@ -3604,7 +3634,7 @@ impl InstallCoordinator {
                     });
                     return Err(e);
                 }
-                (Ok(None), _) => {
+                (Ok(None), Err(_)) => {
                     unloaded = unloaded.saturating_add(1);
                     if unloaded >= 2 {
                         if healed {

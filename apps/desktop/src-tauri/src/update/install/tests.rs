@@ -2073,13 +2073,15 @@ async fn restart_timeout_starts_at_bootstrap_and_checks_version_and_launchd_pid(
             }
         }
         assert_eq!(h.install().await, InstallOutcome::Relaunch);
-        let at = h.fake.seconds();
         {
             let mut f = h.fake.data();
             f.answering_pid = pid;
             f.answering_version = version;
         }
+        // Relaunch delay must not consume the start budget: bootstrap
+        // happens in the relaunched app.
         h.fake.sleep(Duration::from_secs(20)).await;
+        let at = h.fake.seconds();
         let mut states = Vec::new();
         let e = h
             .app(TO)
@@ -2313,8 +2315,13 @@ async fn expired_budget_on_first_relaunch_still_checks_the_not_serving_path() {
         })
         .await
         .unwrap_err();
-    assert_eq!(failed_at, Some(at));
-    assert_eq!(h.fake.seconds(), at + NO_PID_GAP.as_secs());
+    // Bootstrap runs after relaunch, so the start budget is re-anchored
+    // even when the previous process's clock already expired.
+    assert_eq!(failed_at, Some(at + START_BUDGET.as_secs()));
+    assert_eq!(
+        h.fake.seconds(),
+        failed_at.unwrap() + NO_PID_GAP.as_secs()
+    );
     assert_eq!(error.detail["rollback_path"], "not_serving");
     assert!(h.txn().is_some());
 }

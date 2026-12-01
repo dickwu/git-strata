@@ -2,16 +2,21 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strata_types::Code;
 
 use crate::error::GuiError;
-use crate::service::{AGENT_LABEL, AgentState, ServiceManager, agent_state, plist_for_home};
+use crate::service::launchctl::printed_pid;
+use crate::service::{
+    AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
+    enable_and_bootstrap, plist_for_home,
+};
 
 const STAMP_NAME: &str = "daemon-registration.json";
+const UNLOAD_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistrationStamp {
@@ -59,20 +64,26 @@ fn io_error<E: std::fmt::Display>(error: E) -> GuiError {
 }
 
 /// Start only when the daemon is down, a user plist exists, the label is
-/// not disabled, and the last successful registration is missing or is for
-/// a different bundled daemon. A same-build Stop stays stopped.
+/// not disabled, the loaded job has no process, and the last successful
+/// registration is missing or is for a different bundled daemon. A
+/// same-build Stop stays stopped. Any daemon reply, including Busy, is "up".
 pub fn should_start_down_daemon_after_upgrade(
-    daemon_serving: bool,
+    daemon_up: bool,
     has_plist: bool,
     disabled: bool,
+    has_pid: bool,
     stamp: Option<&RegistrationStamp>,
     bundle: &RegistrationStamp,
 ) -> bool {
-    has_plist && !disabled && !daemon_serving && !stamp.is_some_and(|stamp| stamp.matches(bundle))
+    has_plist
+        && !disabled
+        && !daemon_up
+        && !has_pid
+        && !stamp.is_some_and(|stamp| stamp.matches(bundle))
 }
 
-/// Drop the possibly stale job and bootstrap the current plist. Kickstart
-/// would exec the new binary under the previous launch constraint.
+/// Drop a loaded-but-stopped job and bootstrap the current plist.
+/// Kickstart would exec the new binary under the previous launch constraint.
 pub fn reregister_down_daemon(service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
     let state = agent_state(service, plist)?;
     match state {
@@ -80,16 +91,48 @@ pub fn reregister_down_daemon(service: &dyn ServiceManager, plist: &Path) -> Res
             return Err(GuiError::plist_missing(plist));
         }
         AgentState::Loaded => {
-            service.disable(AGENT_LABEL)?;
-            service.bootout(AGENT_LABEL)?;
-            service.enable(AGENT_LABEL)?;
+            if loaded_pid(service)?.is_some() {
+                return Err(GuiError::new(
+                    Code::Busy,
+                    "The daemon is still running",
+                    json!({"reason": "daemon_still_running"}),
+                ));
+            }
+            disable_and_bootout_stopped(service)?;
+            wait_unloaded(service, UNLOAD_WAIT)?;
+            enable_and_bootstrap(service, plist)?;
         }
         AgentState::Installed => {
-            service.enable(AGENT_LABEL)?;
+            enable_and_bootstrap(service, plist)?;
         }
     }
-    service.bootstrap(plist)?;
     Ok(())
+}
+
+fn loaded_pid(service: &dyn ServiceManager) -> Result<Option<u32>, GuiError> {
+    Ok(service
+        .print(AGENT_LABEL)?
+        .as_deref()
+        .and_then(printed_pid)
+        .flatten())
+}
+
+fn wait_unloaded(service: &dyn ServiceManager, budget: Duration) -> Result<(), GuiError> {
+    let began = Instant::now();
+    loop {
+        if service.print(AGENT_LABEL)?.is_none() {
+            return Ok(());
+        }
+        if began.elapsed() >= budget {
+            let _ = service.enable(AGENT_LABEL);
+            return Err(GuiError::new(
+                Code::Busy,
+                "The launch agent did not unload after re-registration",
+                json!({"reason": "bootout_still_loaded"}),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 pub fn bundled_stamp(
@@ -109,7 +152,23 @@ pub fn plist_exists(home: &Path) -> bool {
     plist_for_home(home).is_file()
 }
 
-fn daemon_is_serving(socket: &Path) -> bool {
+/// Any reply from the daemon, including Busy or a store/TCC wait, is "up".
+/// Only an explicit down or a missing socket is "down".
+fn daemon_is_up(socket: &Path) -> bool {
+    match strata_client::call_within(
+        socket,
+        "daemon_status",
+        json!({"verify": false}),
+        strata_client::Kind::Read,
+        Duration::from_secs(2),
+    ) {
+        Ok(_) => true,
+        Err(strata_client::CallError::Down(_)) => false,
+        Err(_) => true,
+    }
+}
+
+fn daemon_status(socket: &Path) -> Option<serde_json::Value> {
     strata_client::call_within(
         socket,
         "daemon_status",
@@ -117,7 +176,7 @@ fn daemon_is_serving(socket: &Path) -> bool {
         strata_client::Kind::Read,
         Duration::from_secs(2),
     )
-    .is_ok()
+    .ok()
 }
 
 /// Bootstrap the current bundled daemon when an upgrade left it down.
@@ -128,32 +187,35 @@ pub fn recover_sync(
     service: &dyn ServiceManager,
     bundle: RegistrationStamp,
 ) -> Result<bool, GuiError> {
-    let serving = daemon_is_serving(socket);
-    let disabled = service.print_disabled(AGENT_LABEL).unwrap_or(false);
+    let up = daemon_is_up(socket);
+    let has_pid = loaded_pid(service)?.is_some();
+    // A failed disabled-state read must not be treated as "enabled": the
+    // following enable would undo a disable the user set.
+    let disabled = match service.print_disabled(AGENT_LABEL) {
+        Ok(disabled) => disabled,
+        Err(_) => return Ok(false),
+    };
     let has_plist = plist_for_home(home).is_file();
-    if serving {
-        if let Ok(status) = strata_client::call_within(
-            socket,
-            "daemon_status",
-            json!({"verify": false}),
-            strata_client::Kind::Read,
-            Duration::from_secs(2),
-        ) && status["version"].as_str() == Some(bundle.version.as_str())
+    if up {
+        if let Some(status) = daemon_status(socket)
+            && status["version"].as_str() == Some(bundle.version.as_str())
         {
             let _ = write_stamp(home, &bundle);
         }
         return Ok(false);
     }
     if !should_start_down_daemon_after_upgrade(
-        serving,
+        up,
         has_plist,
         disabled,
+        has_pid,
         read_stamp(home).as_ref(),
         &bundle,
     ) {
         return Ok(false);
     }
     reregister_down_daemon(service, &plist_for_home(home))?;
+    let _ = write_stamp(home, &bundle);
     Ok(true)
 }
 
@@ -161,6 +223,7 @@ pub fn recover_sync(
 mod tests {
     use super::*;
     use crate::error::GuiError;
+    use crate::service::launchctl::BootoutTarget;
     use std::sync::Mutex;
 
     fn bundle() -> RegistrationStamp {
@@ -177,12 +240,14 @@ mod tests {
             false,
             true,
             false,
+            false,
             Some(&old()),
             &bundle()
         ));
         assert!(should_start_down_daemon_after_upgrade(
             false,
             true,
+            false,
             false,
             None,
             &bundle()
@@ -195,6 +260,7 @@ mod tests {
             false,
             true,
             false,
+            false,
             Some(&bundle()),
             &bundle()
         ));
@@ -206,6 +272,7 @@ mod tests {
             true,
             true,
             false,
+            false,
             Some(&old()),
             &bundle()
         ));
@@ -213,6 +280,7 @@ mod tests {
             false,
             true,
             true,
+            false,
             Some(&old()),
             &bundle()
         ));
@@ -220,6 +288,15 @@ mod tests {
             false,
             false,
             false,
+            false,
+            Some(&old()),
+            &bundle()
+        ));
+        assert!(!should_start_down_daemon_after_upgrade(
+            false,
+            true,
+            false,
+            true,
             Some(&old()),
             &bundle()
         ));
@@ -233,18 +310,38 @@ mod tests {
 
     struct FakeService {
         state: Mutex<AgentState>,
+        pid: Mutex<Option<u32>>,
         plist: PathBuf,
         trace: Mutex<Vec<&'static str>>,
+        fail_bootout: bool,
+    }
+
+    impl FakeService {
+        fn new(state: AgentState, plist: PathBuf) -> Self {
+            Self {
+                state: Mutex::new(state),
+                pid: Mutex::new(None),
+                plist,
+                trace: Mutex::new(Vec::new()),
+                fail_bootout: false,
+            }
+        }
     }
 
     impl ServiceManager for FakeService {
         fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
             assert_eq!(label, AGENT_LABEL);
             match *self.state.lock().unwrap() {
-                AgentState::Loaded => Ok(Some(format!(
-                    "gui/501/{AGENT_LABEL} = {{\n\tpath = {}\n}}",
-                    self.plist.display()
-                ))),
+                AgentState::Loaded => {
+                    let pid = match *self.pid.lock().unwrap() {
+                        Some(pid) => format!("\n\tpid = {pid}"),
+                        None => String::new(),
+                    };
+                    Ok(Some(format!(
+                        "gui/501/{AGENT_LABEL} = {{\n\tpath = {}{pid}\n}}",
+                        self.plist.display()
+                    )))
+                }
                 _ => Ok(None),
             }
         }
@@ -256,6 +353,18 @@ mod tests {
             Ok(())
         }
         fn bootout(&self, _: &str) -> Result<(), GuiError> {
+            panic!("re-register must not call an unbound bootout")
+        }
+        fn bootout_targeted(&self, _: &str, target: BootoutTarget) -> Result<(), GuiError> {
+            assert!(matches!(target, BootoutTarget::Stopped));
+            if self.fail_bootout {
+                self.trace.lock().unwrap().push("bootout");
+                return Err(GuiError::new(
+                    Code::Busy,
+                    "the job's process changed before bootout",
+                    json!({"reason": "bootout_target_changed"}),
+                ));
+            }
             self.trace.lock().unwrap().push("bootout");
             *self.state.lock().unwrap() = AgentState::Installed;
             Ok(())
@@ -277,11 +386,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plist = dir.path().join("com.gwd.git-stratad.plist");
         fs::write(&plist, b"plist").unwrap();
-        let service = FakeService {
-            state: Mutex::new(AgentState::Loaded),
-            plist: plist.clone(),
-            trace: Mutex::new(Vec::new()),
-        };
+        let service = FakeService::new(AgentState::Loaded, plist.clone());
         reregister_down_daemon(&service, &plist).unwrap();
         assert_eq!(
             *service.trace.lock().unwrap(),
@@ -290,15 +395,38 @@ mod tests {
     }
 
     #[test]
+    fn a_loaded_job_with_a_pid_is_left_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Loaded, plist.clone());
+        *service.pid.lock().unwrap() = Some(41);
+        let error = reregister_down_daemon(&service, &plist).unwrap_err();
+        assert_eq!(error.reason(), Some("daemon_still_running"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_bootout_re_enables_the_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let mut service = FakeService::new(AgentState::Loaded, plist.clone());
+        service.fail_bootout = true;
+        let error = reregister_down_daemon(&service, &plist).unwrap_err();
+        assert_eq!(error.reason(), Some("bootout_target_changed"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable"]
+        );
+    }
+
+    #[test]
     fn an_unloaded_job_is_bootstrapped() {
         let dir = tempfile::tempdir().unwrap();
         let plist = dir.path().join("com.gwd.git-stratad.plist");
         fs::write(&plist, b"plist").unwrap();
-        let service = FakeService {
-            state: Mutex::new(AgentState::Installed),
-            plist: plist.clone(),
-            trace: Mutex::new(Vec::new()),
-        };
+        let service = FakeService::new(AgentState::Installed, plist.clone());
         reregister_down_daemon(&service, &plist).unwrap();
         assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
     }
