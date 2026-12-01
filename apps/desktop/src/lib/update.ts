@@ -154,6 +154,8 @@ interface Updates {
   snapshotDismissed: boolean;
   lastCheck?: UpdateState;
   checkError?: GuiError;
+  /** When the last finished check landed (manual, tray, or a new automatic result). */
+  checkedAt?: number;
   operation: UpdateOperation | null;
   restartStatus: RestartStatus;
   cancelPending: boolean;
@@ -202,8 +204,12 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
         if (Number.isFinite(since) && since <= now && since !== next?.nativeSince) {
           next = { nativeSince: since, deadline: since + START_BUDGET_MS };
         }
-      } else if (!next && (state.phase === 'stopping' || state.phase === 'installing'
-        || (fromChannel && state.phase === 'starting_daemon'))) {
+      } else if (
+        !next &&
+        (state.phase === 'stopping' ||
+          state.phase === 'installing' ||
+          (fromChannel && state.phase === 'starting_daemon'))
+      ) {
         // Only an observed start on this command's channel can supply a provisional deadline.
         // A reopened WebView in reconciling cannot infer when the native start happened.
         next = { deadline: now + START_BUDGET_MS };
@@ -240,16 +246,22 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
         const samePhase = snapshot.phase === prev.snapshot.phase;
         const sameTransaction = snapshot.transaction_id === prev.snapshot.transaction_id;
         if (!sameTransaction && !current?.running) timing = undefined;
-        const dismissed = snapshot.transaction_id !== undefined
-          ? snapshot.transaction_id === dismissedNativeId
-          : snapshot.phase === dismissedLegacyPhase || (samePhase && sameTransaction && prev.snapshotDismissed);
+        const dismissed =
+          snapshot.transaction_id !== undefined
+            ? snapshot.transaction_id === dismissedNativeId
+            : snapshot.phase === dismissedLegacyPhase ||
+              (samePhase && sameTransaction && prev.snapshotDismissed);
         if (snapshot.transaction_id === undefined && (!samePhase || dismissed))
           dismissedLegacyPhase = undefined;
         const next = {
           snapshot,
           snapshotSince: samePhase && sameTransaction ? prev.snapshotSince : clock.now(),
           snapshotDismissed: dismissed,
-          ...(!current || follow ? observePhase(snapshot.operation_error ? { phase: 'idle' } : snapshot) : {}),
+          // checkedAt is only set by check() / fromTray. A restored cache must
+          // not look like a check in this session (Versions re-checks on open).
+          ...(!current || follow
+            ? observePhase(snapshot.operation_error ? { phase: 'idle' } : snapshot)
+            : {}),
         };
         if (!follow) return next;
         if (!isProgress(snapshot)) return { ...next, operation: null };
@@ -266,8 +278,11 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
 
     function canBegin() {
       const { snapshot, operation, lastCheck } = get();
-      return !operation && lastCheck?.phase !== 'checking'
-        && (!isActive(snapshot) || snapshot.operation_error !== undefined);
+      return (
+        !operation &&
+        lastCheck?.phase !== 'checking' &&
+        (!isActive(snapshot) || snapshot.operation_error !== undefined)
+      );
     }
 
     async function run(
@@ -292,7 +307,10 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
         ...observePhase(state),
       });
       const runRevision = revision;
-      function change(patch: (op: UpdateOperation) => Partial<UpdateOperation>, fromChannel = false) {
+      function change(
+        patch: (op: UpdateOperation) => Partial<UpdateOperation>,
+        fromChannel = false
+      ) {
         const op = get().operation;
         if (!op?.running || revision !== runRevision) return;
         const next = { ...op, ...patch(op) };
@@ -320,9 +338,10 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
         const failure = asGuiError(error);
         change((op) => ({
           running: false,
-          error: isActive(op.state) || !isProgress(op.state) || op.state.transaction_id
-            ? failure
-            : undefined,
+          error:
+            isActive(op.state) || !isProgress(op.state) || op.state.transaction_id
+              ? failure
+              : undefined,
         }));
       }
     }
@@ -356,21 +375,33 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
         try {
           const checked = await ipc.check();
           setSnapshot(checked);
-          set({ lastCheck: checked });
+          set({ lastCheck: checked, checkedAt: clock.now() });
         } catch (error) {
-          set({ lastCheck: { phase: 'check_failed' }, checkError: asGuiError(error) });
+          set({
+            lastCheck: { phase: 'check_failed' },
+            checkError: asGuiError(error),
+            checkedAt: clock.now(),
+          });
         }
       },
       fromTray: (result) => {
         if ('Err' in result) {
-          set({ lastCheck: { phase: 'check_failed' }, checkError: result.Err });
+          set({
+            lastCheck: { phase: 'check_failed' },
+            checkError: result.Err,
+            checkedAt: clock.now(),
+          });
         } else {
-          set({ lastCheck: result.Ok, checkError: undefined });
+          set({ lastCheck: result.Ok, checkError: undefined, checkedAt: clock.now() });
           if (!get().operation?.running) void get().refresh();
         }
       },
       recover: (startOnly) =>
-        run('recovery', undefined, (progress) => ipc.recover?.(startOnly, progress) ?? Promise.resolve()),
+        run(
+          'recovery',
+          undefined,
+          (progress) => ipc.recover?.(startOnly, progress) ?? Promise.resolve()
+        ),
       install: (target, acknowledgement) =>
         run('install', target, (progress) =>
           ipc.install(target.version, acknowledgement, progress)
@@ -493,7 +524,10 @@ export async function updateSkillFromApp(): Promise<string> {
   const id = ++skillRequest;
   let resolve!: (output: string) => void;
   let reject!: (error: unknown) => void;
-  const result = new Promise<string>((ok, fail) => { resolve = ok; reject = fail; });
+  const result = new Promise<string>((ok, fail) => {
+    resolve = ok;
+    reject = fail;
+  });
   const unlisten = await listen<{ id: number; result: { Ok: string } | { Err: GuiError } }>(
     'strata://update-skill-result',
     ({ payload }) => {
@@ -503,7 +537,10 @@ export async function updateSkillFromApp(): Promise<string> {
       }
     }
   );
-  const timeout = setTimeout(() => reject(new Error('Could not confirm that the skill was updated')), 120_000);
+  const timeout = setTimeout(
+    () => reject(new Error('Could not confirm that the skill was updated')),
+    120_000
+  );
   try {
     await emitTo(skillTarget, 'git-strata-update-skill', id);
     return await result;

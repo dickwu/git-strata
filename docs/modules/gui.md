@@ -1276,9 +1276,16 @@ narrowest width. An available update appears beside the version pair. Clicking t
 version pair, the `Restart daemon` chip or `Update to X` opens the Versions modal and
 nothing else (it is not a section of the daemon modal). It shows App, Daemon (with api),
 PID, uptime, the verified launchd program, the CLI link labels and the store schema, and
-one update status: checking, up to date, update available (release notes link, the store
-schema upgrade it would run, and an `Update to X` button that starts the existing confirm
-dialog), skipped, check failed with `Check again`, or an update already in progress.
+one update status: checking (with a disabled, spinning `Check for updates`), up to date
+(the app version and last check time, and `Check for updates`), update available (release notes
+link, the store schema upgrade it would run, an `Update to X` button that starts the existing
+confirm dialog, and `Check for updates`), skipped (with `Check for updates`), not checked yet
+with `Check now`, check failed with the error and `Check again`, or an update already in
+progress (no check button; its window shows the steps). The check is the same command as the
+menu bar and Settings. Opening Versions also runs that check when the last result is from a
+previous launch or is older than an hour. Automatic checks (after 15 seconds, every six hours,
+and on wake when a check is due) still run in the background; a cached “Up to date” from an
+earlier session is not treated as a check in this one.
 `Restart daemon` appears only when App and daemon versions differ. `Settings` is a
 link at the bottom; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
 present only when one applies; the confirm dialog's `Open Daemon panel` opens it there.

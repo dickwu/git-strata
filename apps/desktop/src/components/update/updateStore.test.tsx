@@ -220,6 +220,36 @@ test('manual check failures are visible while passive failures retain the last o
   expect(store.getState().lastCheck?.phase).toBe('check_failed');
 });
 
+test('a finished check records when it landed, including a same-result re-check', async () => {
+  const clock = fakeClock();
+  const store = createUpdateStore(
+    fake({
+      check: async () => ({ phase: 'up_to_date' }),
+    }),
+    clock
+  );
+  await store.getState().check();
+  const first = store.getState().checkedAt;
+  expect(first).toBe(clock.now());
+  clock.advance(60_000);
+  await store.getState().check();
+  expect(store.getState().checkedAt).toBe(first! + 60_000);
+  expect(store.getState().lastCheck?.phase).toBe('up_to_date');
+});
+
+test('a cached up-to-date snapshot from a previous session is not a check in this one', async () => {
+  const clock = fakeClock();
+  const store = createUpdateStore(
+    fake({
+      state: async () => ({ phase: 'up_to_date' }),
+    }),
+    clock
+  );
+  await store.getState().refresh();
+  expect(store.getState().snapshot.phase).toBe('up_to_date');
+  expect(store.getState().checkedAt).toBeUndefined();
+});
+
 test('restart sends only the schema acknowledgement and clears suppression after failure', async () => {
   const error = { code: 'Busy', message: 'The daemon did not come back', detail: null };
   const restart = mock<UpdateClient['restart']>(async (_ack, progress) => {
@@ -410,7 +440,9 @@ test('closing an expired live operation leaves native progress and its install g
   const { operation, restartStatus, dismiss } = store.getState();
   expect(operation?.running).toBe(true);
   expect(restartStatus).toBe('expired');
-  expect(canDismissUpdateProgress({ phase: 'starting_daemon' }, operation, restartStatus)).toBe(true);
+  expect(canDismissUpdateProgress({ phase: 'starting_daemon' }, operation, restartStatus)).toBe(
+    true
+  );
   dismiss();
   await store.getState().install(candidate);
   expect(install).toHaveBeenCalledTimes(1);

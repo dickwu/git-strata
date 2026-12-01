@@ -14,7 +14,7 @@ import {
   UpdateSettingsContent,
   type InstallEligibility,
 } from './UpdateDialogs';
-import type { VersionUpdate } from '@/lib/versionView';
+import { formatCheckedAt, type VersionUpdate } from '@/lib/versionView';
 import { VersionContent } from './VersionModal';
 
 const target: UpdateTarget = { version: '0.3.1', store_schema: 8 };
@@ -499,8 +499,19 @@ describe('update confirmation and settings', () => {
     expect(available).toContain('data-testid="version-update"');
     expect(available).toContain('from schema 7 to 8');
     expect(available).not.toContain('Up to date');
+    expect(available).toContain('data-testid="version-check"');
+    expect(available).toContain('Check for updates');
     const sameSchema = html({ kind: 'available', target: offer }, { status: { store_schema: 8 } });
     expect(sameSchema).not.toContain('upgrades the data store');
+    const checkedAt = Date.parse('2026-12-01T15:05:00-06:00');
+    const current = html({ kind: 'up_to_date', version: '0.3.5', checkedAt });
+    expect(current).toContain(`Up to date (0.3.5, checked ${formatCheckedAt(checkedAt)})`);
+    expect(current).toContain('data-testid="version-check"');
+    expect(current).toContain('Check for updates');
+    const failed = html({ kind: 'failed', error: 'GitHub did not respond' });
+    expect(failed).toContain('Couldn&#x27;t check for updates. GitHub did not respond');
+    expect(failed).toContain('Check again');
+    expect(failed).toContain('role="alert"');
     for (const [update, text] of [
       [{ kind: 'up_to_date' }, 'Up to date'],
       [{ kind: 'checking' }, 'Checking for updates…'],
@@ -513,6 +524,20 @@ describe('update confirmation and settings', () => {
       expect(out).toContain(text);
       expect(out).not.toContain('data-testid="version-update"');
     }
+    expect(html({ kind: 'checking' })).toContain('data-testid="version-check"');
+    expect(html({ kind: 'skipped', version: '0.3.2' })).toContain('Check for updates');
+    expect(html({ kind: 'in_progress' })).not.toContain('data-testid="version-check"');
+    // Without onCheck, the existing labels stay but there is no button.
+    const noCheck = renderToStaticMarkup(
+      <VersionContent
+        now={0}
+        restarting={false}
+        onSettings={noop}
+        update={{ kind: 'up_to_date' }}
+      />
+    );
+    expect(noCheck).toContain('Up to date');
+    expect(noCheck).not.toContain('data-testid="version-check"');
     // Facts only (no update prop): no Update row at all.
     expect(renderToStaticMarkup(<VersionContent {...base} />)).not.toContain('>Update<');
   });
