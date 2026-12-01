@@ -125,6 +125,7 @@ export function WaitingNote({
     );
   const list = (
     <div className="waiting-list">
+      <h2 className="waiting-list-title">{w.title}</h2>
       {stale && <p className="waiting-stale">{w.stale}</p>}
       {groups
         .filter((g) => g.items.length > 0)
@@ -141,11 +142,11 @@ export function WaitingNote({
       {(count > 0 || conflicts > 0) && (
         <Popover
           content={list}
-          title={w.title}
           trigger="click"
           placement="bottomLeft"
           open={open}
           onOpenChange={setOpen}
+          classNames={{ container: 'waiting-popover' }}
         >
           <button type="button" className="waiting-note" aria-label={w.show(count, conflicts)}>
             <span className="dot" data-state="down" aria-hidden />
