@@ -1,6 +1,7 @@
 //! FSEvents watcher (§5.7). Hints only: never claims completeness.
 
 mod translate;
+mod exclude;
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -14,6 +15,7 @@ use strata_types::{Code, RepoPath, StrataError};
 
 use crate::error::{errno_error, refusal};
 use crate::{Result, WATCH_LATENCY_SECS};
+use exclude::stream_exclusion_paths;
 use translate::Translator;
 
 /// Watch events. The callback runs on the Watcher's private serial queue:
@@ -32,7 +34,9 @@ pub enum WatchEvent {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchOptions {
-    /// Directories under root whose events are dropped in the callback.
+    /// Directories under root whose events are dropped in the callback
+    /// and, when possible, also passed to `FSEventStreamSetExclusionPaths`
+    /// (at most 8, nested paths collapsed; see `stream_exclusion_paths`).
     pub exclude: Vec<RepoPath>,
 }
 
@@ -70,6 +74,7 @@ unsafe extern "C" {
     fn FSEventStreamInvalidate(s: StreamRef);
     fn FSEventStreamRelease(s: StreamRef);
     fn FSEventStreamFlushAsync(s: StreamRef) -> u64;
+    fn FSEventStreamSetExclusionPaths(s: StreamRef, paths: CFRef) -> u8;
 }
 
 unsafe extern "C" {
@@ -77,6 +82,71 @@ unsafe extern "C" {
     fn dispatch_sync_f(q: Queue, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_async_f(q: Queue, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
     fn dispatch_release(obj: *mut c_void);
+}
+
+
+#[cfg(feature = "test-seams")]
+static LAST_STREAM_EXCLUDES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Paths last passed to `FSEventStreamSetExclusionPaths` (test seam).
+#[cfg(feature = "test-seams")]
+pub fn last_stream_excludes() -> Vec<PathBuf> {
+    LAST_STREAM_EXCLUDES.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn set_exclusion_paths(stream: StreamRef, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    unsafe {
+        let mut cf_strs: Vec<CFRef> = Vec::with_capacity(paths.len());
+        for p in paths {
+            let bytes = p.as_os_str().as_bytes();
+            let s = CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, UTF8, 0);
+            if s.is_null() {
+                for s in &cf_strs {
+                    CFRelease(*s);
+                }
+                return false;
+            }
+            cf_strs.push(s);
+        }
+        let arr = CFArrayCreate(std::ptr::null(), cf_strs.as_ptr(), cf_strs.len() as isize, &kCFTypeArrayCallBacks as *const c_void);
+        let ok = if arr.is_null() {
+            false
+        } else {
+            let r = FSEventStreamSetExclusionPaths(stream, arr) != 0;
+            CFRelease(arr);
+            r
+        };
+        for s in cf_strs {
+            CFRelease(s);
+        }
+        ok
+    }
+}
+
+/// Best-effort stream-level exclusions. The callback filter still applies
+/// to the full list if this API fails or is capped at 8.
+fn apply_stream_exclusions(stream: StreamRef, canonical: &Path, exclude: &[RepoPath], case_sensitive: bool) {
+    let mut paths = stream_exclusion_paths(canonical, exclude, case_sensitive);
+    if paths.is_empty() {
+        #[cfg(feature = "test-seams")]
+        {
+            *LAST_STREAM_EXCLUDES.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        }
+        return;
+    }
+    if !set_exclusion_paths(stream, &paths) {
+        paths.retain(|p| p.is_dir());
+        if !paths.is_empty() {
+            let _ = set_exclusion_paths(stream, &paths);
+        }
+    }
+    #[cfg(feature = "test-seams")]
+    {
+        *LAST_STREAM_EXCLUDES.lock().unwrap_or_else(|e| e.into_inner()) = paths;
+    }
 }
 
 const UTF8: u32 = 0x0800_0100;
@@ -299,6 +369,7 @@ pub fn watch_with(root: &Path, opts: &WatchOptions, on_event: impl Fn(WatchEvent
             drop(Box::from_raw(state));
             return Err(fail("FSEventStreamCreate failed"));
         }
+        apply_stream_exclusions(stream, &canonical, &opts.exclude, case_sensitive);
         let queue = dispatch_queue_create(c"dev.git-strata.apfs.watch".as_ptr(), std::ptr::null());
         FSEventStreamSetDispatchQueue(stream, queue);
         if FSEventStreamStart(stream) == 0 {
