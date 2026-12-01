@@ -174,7 +174,7 @@ jq -e --arg version "$version" --arg notes "$notes" --arg name "$name" --rawfile
     url: ("https://github.com/dickwu/git-strata/releases/download/v" + $version + "/" + $name)
   }}
   and .git_strata == {
-    store_schema: 7, min_updatable_from: "0.3.3",
+    store_schema: 7, min_updatable_from: "0.3.6",
     notes_url: ("https://github.com/dickwu/git-strata/releases/tag/v" + $version)
   }
 ' "$dist/latest.json" >/dev/null || fail "latest.json did not match the updater manifest contract"
