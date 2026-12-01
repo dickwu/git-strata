@@ -281,6 +281,12 @@ fn watcher_excludes_configured_dirs_body() {
     let (tx, mut rec) = recorder();
     let opts = WatchOptions { exclude: vec![rp("node_modules")] };
     let _w = watch_with(&root, &opts, send_to(tx)).unwrap();
+    let stream_excl = strata_apfs::last_stream_excludes();
+    assert_eq!(
+        stream_excl,
+        vec![fs::canonicalize(&root).unwrap().join("node_modules")],
+        "SetExclusionPaths should get the collapsed absolute dir"
+    );
 
     // The canary window starts before the writes it vouches for.
     let since = Instant::now();

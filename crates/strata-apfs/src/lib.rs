@@ -61,6 +61,8 @@ pub use volume::{
 };
 pub use walk::{Walk, WalkOptions, list_dir, walk, walk_stopped, walk_with, with_walk_stop};
 pub use watch::{WatchEvent, WatchOptions, Watcher, watch, watch_with};
+#[cfg(feature = "test-seams")]
+pub use watch::last_stream_excludes;
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 

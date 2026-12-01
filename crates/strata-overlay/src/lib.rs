@@ -46,7 +46,7 @@ pub use rebase::{
     rebase_with,
 };
 pub use restore::{RestoreRequest, Restored, restore};
-pub use tracker::Tracker;
+pub use tracker::{Tracker, watch_exclude_paths};
 
 /// types.md §8 `Result<T>`.
 pub type Result<T> = std::result::Result<T, StrataError>;

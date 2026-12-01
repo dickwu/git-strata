@@ -224,4 +224,16 @@ mod tests {
         let nfc = tr(&["caf\u{e9}"], true);
         assert_eq!(one(&nfc, ITEM_CREATED, "/private/tmp/x/cafe\u{301}/y"), vec![], "both sides NFC");
     }
+
+    #[test]
+    fn translate_drops_a_large_excluded_batch_without_changed() {
+        let t = tr(&["node_modules"], false);
+        let owned: Vec<(u32, Vec<u8>)> = (0..50_000)
+            .map(|i| (ITEM_CREATED, format!("/private/tmp/x/node_modules/pkg/{i}").into_bytes()))
+            .collect();
+        let ev = t.translate(owned.iter().map(|(f, p)| (*f, p.as_slice())));
+        assert_eq!(ev, vec![], "excluded file-event storms must not become Changed");
+        let ev = t.translate([(ITEM_CREATED, b"/private/tmp/x/src/main.rs".as_slice())]);
+        assert_eq!(ev, vec![WatchEvent::Changed(vec!["/tmp/x/src/main.rs".into()])]);
+    }
 }
