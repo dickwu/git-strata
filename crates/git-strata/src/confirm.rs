@@ -156,7 +156,11 @@ pub fn config_relax(ctx: &Ctx, repo: &str) -> Result<Envelope> {
 
 pub fn rm(ctx: &Ctx, session: &str, discard: bool, no_trash: bool) -> Result<Envelope> {
     if discard {
-        require_tty_for(if no_trash { "rm --discard --no-trash" } else { "rm --discard" })?;
+        require_tty_for(if no_trash {
+            "rm --discard --no-trash"
+        } else {
+            "rm --discard"
+        })?;
     }
     let config = ctx.config()?;
     let store = ro::open_store(&config)?;
@@ -165,7 +169,9 @@ pub fn rm(ctx: &Ctx, session: &str, discard: bool, no_trash: bool) -> Result<Env
         eprintln!("remove session {id}: its unpublished changes will be discarded");
     }
     if no_trash {
-        eprintln!("remove session {id}: its directories are deleted at once, not kept in the trash");
+        eprintln!(
+            "remove session {id}: its directories are deleted at once, not kept in the trash"
+        );
     }
     // R2: Ctrl-C / SIGTERM tell "not sent" from "the daemon goes on".
     crate::interrupt::install();
@@ -389,7 +395,7 @@ fn planned_moves(
     store: &Store,
     id: ProposalId,
     only: &[SessionId],
-) -> Option<(RepoName, Vec<String>)> {
+) -> Option<ApprovePreview> {
     struct NoLock;
     impl strata_deps::RepoWriteLock for NoLock {
         fn with_write(
@@ -433,15 +439,71 @@ fn planned_moves(
         })
         .collect();
     let plan = strata_deps::plan_rollout(&ctx, id, &list, only.is_empty()).ok()?;
-    let moves = plan
-        .steps
-        .iter()
-        .filter_map(|s| match s {
-            strata_deps::RolloutStep::Move { session, .. } => Some(session.to_string()),
-            _ => None,
-        })
-        .collect();
-    Some((p.repo, moves))
+    let mut moves = Vec::new();
+    let mut blocked = Vec::new();
+    for s in &plan.steps {
+        match s {
+            strata_deps::RolloutStep::Move { session, .. } => moves.push(session.to_string()),
+            strata_deps::RolloutStep::Skip { session, reason } if !settling_skip(reason) => {
+                blocked.push((session.to_string(), skip_code(reason).to_string()));
+            }
+            _ => {}
+        }
+    }
+    Some(ApprovePreview {
+        repo: p.repo,
+        moves,
+        blocked,
+    })
+}
+
+/// Skips that still let `record_rollout` mark the proposal Applied.
+fn settling_skip(reason: &strata_deps::SkipReason) -> bool {
+    matches!(
+        reason,
+        strata_deps::SkipReason::Untracked
+            | strata_deps::SkipReason::AlreadyThere
+            | strata_deps::SkipReason::BaseAhead { .. }
+    )
+}
+
+fn skip_code(reason: &strata_deps::SkipReason) -> &'static str {
+    match reason {
+        strata_deps::SkipReason::BaseAhead { .. } => "BaseAhead",
+        strata_deps::SkipReason::Untracked => "Untracked",
+        strata_deps::SkipReason::AlreadyThere => "AlreadyThere",
+        strata_deps::SkipReason::NotReady => "NotReady",
+        strata_deps::SkipReason::OwnChange { .. } => "OwnChange",
+        strata_deps::SkipReason::Drift { .. } => "Drift",
+        strata_deps::SkipReason::OpenFiles { .. } => "OpenFiles",
+        strata_deps::SkipReason::Error { .. } => "Error",
+    }
+}
+
+struct ApprovePreview {
+    repo: RepoName,
+    moves: Vec<String>,
+    blocked: Vec<(String, String)>,
+}
+
+/// A skip that leaves the proposal Pending (not Untracked/AlreadyThere/BaseAhead).
+fn blocking_skip(result: &Value) -> bool {
+    if result.get("kind").and_then(Value::as_str) != Some("skipped") {
+        return false;
+    }
+    let kind = result
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| result.pointer("/detail/kind").and_then(Value::as_str))
+        .unwrap_or("");
+    !matches!(kind, "Untracked" | "AlreadyThere" | "BaseAhead")
+}
+
+fn state_kind(proposal: &Value) -> Option<&str> {
+    proposal
+        .pointer("/state/kind")
+        .and_then(Value::as_str)
+        .or_else(|| proposal.get("state").and_then(Value::as_str))
 }
 
 pub fn deps_approve(ctx: &Ctx, id: &str, sessions: &[String]) -> Result<Envelope> {
@@ -479,13 +541,22 @@ pub fn deps_approve_with_cwd(
         .as_ref()
         .and_then(|st| planned_moves(&config, st, pid, &only))
     {
-        Some((repo, moves)) => {
-            eprintln!("sessions of {repo} this approval moves:");
-            for s in &moves {
+        Some(preview) => {
+            eprintln!("sessions of {} this approval moves:", preview.repo);
+            for s in &preview.moves {
                 eprintln!("  {s}");
             }
-            if moves.is_empty() {
+            if preview.moves.is_empty() {
                 eprintln!("  (none)");
+            }
+            if !preview.blocked.is_empty() {
+                eprintln!("sessions this approval cannot move:");
+                for (s, code) in &preview.blocked {
+                    eprintln!("  {s}  {code}");
+                }
+                if preview.moves.is_empty() {
+                    eprintln!("approving will leave proposal {n} Pending");
+                }
             }
         }
         None => eprintln!("(the sessions to move could not be planned here; the daemon decides)"),
@@ -496,9 +567,34 @@ pub fn deps_approve_with_cwd(
         "sessions": if only.is_empty() { Value::Null } else { json!(only.iter().map(|s| s.as_str()).collect::<Vec<_>>()) },
     });
     match crate::cwd_guard::deps_call(ctx, "deps_approve", params, cwd) {
-        Ok(data) => Ok(Envelope::ok(
-            json!({ "results": data.get("results").cloned().unwrap_or_else(|| json!([])) }),
-        )),
+        Ok(data) => {
+            let results = data.get("results").cloned().unwrap_or_else(|| json!([]));
+            if let Some(arr) = results.as_array() {
+                for r in arr {
+                    if blocking_skip(r) {
+                        let session = r.get("session").and_then(Value::as_str).unwrap_or("?");
+                        let code = r
+                            .get("code")
+                            .and_then(Value::as_str)
+                            .or_else(|| r.pointer("/detail/kind").and_then(Value::as_str))
+                            .unwrap_or("skipped");
+                        eprintln!("session {session} skipped ({code})");
+                    }
+                }
+            }
+            let proposal = data.get("proposal").cloned();
+            if let Some(kind) = proposal.as_ref().and_then(state_kind) {
+                if kind == "Pending" {
+                    eprintln!("proposal {n} is still Pending");
+                } else {
+                    eprintln!("proposal {n} is now {kind}");
+                }
+            }
+            Ok(Envelope::ok(match proposal {
+                Some(p) => json!({ "results": results, "proposal": p }),
+                None => json!({ "results": results }),
+            }))
+        }
         Err(e) => {
             if e.code == Code::NoSuchProposal {
                 let d = e.detail.clone().unwrap_or(Value::Null);

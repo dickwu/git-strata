@@ -146,6 +146,83 @@ fn superseded_proposal_is_not_auto_approved() {
     assert_eq!(reqs[0]["params"]["sessions"], Value::Null);
 }
 
+fn approve_reply(req: &Value, data: Value) -> Value {
+    if req["method"] == "daemon_status" {
+        return json!({"id":req["id"],"ok":true,"data":{"features":[]}});
+    }
+    assert_eq!(req["method"], "deps_approve");
+    json!({ "id": req["id"], "ok": true, "error": null, "data": data })
+}
+
+/// The reported 359-shaped reply: every session skipped, one Drift, still Pending.
+#[test]
+fn approve_with_a_drift_skip_stays_pending_and_says_so() {
+    let results = json!([
+        {"detail":{"kind":"AlreadyThere"},"kind":"skipped","session":"s-2vfobknb"},
+        {"code":"Drift","detail":{"kind":"Drift"},"kind":"skipped","session":"s-mpmt3e7j"}
+    ]);
+    let reply_results = results.clone();
+    let h = guarded_home();
+    let d = FakeDaemon::start(&h.socket(), move |req| {
+        approve_reply(
+            req,
+            json!({
+                "results": reply_results.clone(),
+                "proposal": { "id": 359, "state": { "kind": "Pending" } }
+            }),
+        )
+    });
+    let r = h.run_tty(&["deps", "approve", "359"]);
+    let data = r.ok();
+    assert_eq!(data["proposal"]["state"]["kind"], "Pending", "{r:?}");
+    assert_eq!(data["results"], results, "{r:?}");
+    assert!(r.stderr.contains("s-mpmt3e7j"), "{r:?}");
+    assert!(r.stderr.contains("Drift"), "{r:?}");
+    assert!(r.stderr.contains("still Pending"), "{r:?}");
+    let reqs = d.operations();
+    assert_eq!(reqs.len(), 1, "approved again: {reqs:?}");
+    assert_eq!(reqs[0]["method"], "deps_approve");
+    assert_eq!(reqs[0]["params"]["proposal"], 359);
+}
+
+#[test]
+fn approve_applied_reply_prints_the_new_state() {
+    let h = guarded_home();
+    let _d = FakeDaemon::start(&h.socket(), |req| {
+        approve_reply(
+            req,
+            json!({
+                "results": [{"detail":{"kind":"AlreadyThere"},"kind":"skipped","session":"s-aaaaaaaa"}],
+                "proposal": { "id": 1, "state": { "kind": "Applied" } }
+            }),
+        )
+    });
+    let r = h.run_tty(&["deps", "approve", "1"]);
+    let data = r.ok();
+    assert_eq!(data["proposal"]["state"]["kind"], "Applied", "{r:?}");
+    assert!(r.stderr.contains("is now Applied"), "{r:?}");
+    assert!(!r.stderr.contains("still Pending"), "{r:?}");
+}
+
+#[test]
+fn approve_tolerates_a_reply_without_proposal() {
+    let h = guarded_home();
+    let _d = FakeDaemon::start(&h.socket(), |req| {
+        approve_reply(
+            req,
+            json!({
+                "results": [{"detail":{"kind":"AlreadyThere"},"kind":"skipped","session":"s-aaaaaaaa"}]
+            }),
+        )
+    });
+    let r = h.run_tty(&["deps", "approve", "1"]);
+    let data = r.ok();
+    assert!(data.get("proposal").is_none(), "{r:?}");
+    assert!(data["results"].is_array(), "{r:?}");
+    assert!(!r.stderr.contains("still Pending"), "{r:?}");
+    assert!(!r.stderr.contains("is now "), "{r:?}");
+}
+
 #[test]
 fn resolve_and_chain_require_an_explicit_choice() {
     let h = guarded_home();

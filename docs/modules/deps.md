@@ -910,7 +910,7 @@ the self-locking convenience API.
 `record_rollout(store, plan, moved)`：
 
 1. `P = get_proposal(plan.proposal)`。`P.state` 不是 Pending（自换时的 AwaitingPublish，或者在计划与记录之间被取代了）：原样返回 P。
-2. 同时满足三个条件时，用 `decide_proposal(P.id, ProposalDecision::Applied, 当前时间)` 把 P 从 Pending 记为 Applied：`plan.complete` 为真；每个 Move 的会话都在 `moved` 里；每个 Skip 的原因都只是 Untracked 或 AlreadyThere。否则不改。返回 false（P 刚被取代）时同样不改。
+2. 同时满足三个条件时，用 `decide_proposal(P.id, ProposalDecision::Applied, 当前时间)` 把 P 从 Pending 记为 Applied：`plan.complete` 为真；每个 Move 的会话都在 `moved` 里；每个 Skip 的原因都只是 Untracked、AlreadyThere 或 BaseAhead。否则不改（Drift、OwnChange、OpenFiles 等会让提议留在 Pending）。返回 false（P 刚被取代）时同样不改。
 3. 返回 P 的当前状态。
 
 ### 5.11 `open_files(dir)`

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 use strata_deps::{self as deps, ProposalState};
-use strata_store::{DepsAutoState, Health, Lifecycle, MoveState, PendingSource};
+use strata_store::{DepsAutoState, Health, Lifecycle, MoveState, PendingSource, ProposalDecision};
 use strata_types::{Code, CommitOid, DepsSetId, StrataError, SyncDeps, TreeOid};
 
 static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
@@ -267,7 +267,11 @@ pub fn reconcile_locked(ctx: &deps::Ctx, p: &PreparedMain) -> Result<()> {
 
 // An observation with an already-current deps_main (or no previous record)
 // need not create a Pending. Residue still needs an owner before its row exists.
-fn ensure_owner(ctx: &deps::Ctx, ws: &strata_types::WorkspaceState, p: &PreparedMain) -> Result<()> {
+fn ensure_owner(
+    ctx: &deps::Ctx,
+    ws: &strata_types::WorkspaceState,
+    p: &PreparedMain,
+) -> Result<()> {
     if deps::find_set(ctx.store, ctx.repo, &p.deps)?.is_some()
         || deps::open_proposals(ctx.store, Some(ctx.repo))?
             .iter()
@@ -297,10 +301,9 @@ fn ensure_owner(ctx: &deps::Ctx, ws: &strata_types::WorkspaceState, p: &Prepared
 /// Caller holds the repo lock. Unknown/Creating/scene workspaces count;
 /// only Removed sessions and untracked workspaces are excluded.
 pub fn settle_auto(ctx: &deps::Ctx) -> Result<()> {
-    if ctx.cfg.sync.deps != SyncDeps::Apply {
-        return Ok(());
+    if ctx.cfg.sync.deps == SyncDeps::Apply {
+        refresh_ready(ctx)?;
     }
-    refresh_ready(ctx)?;
     let sessions = ctx.store.sessions()?;
     for p in deps::open_proposals(ctx.store, Some(ctx.repo))?
         .into_iter()
@@ -309,13 +312,23 @@ pub fn settle_auto(ctx: &deps::Ctx) -> Result<()> {
         if deps::find_set(ctx.store, ctx.repo, &p.to)?.is_some()
             && !sessions.iter().any(|s| {
                 s.lifecycle != Lifecycle::Removed
-                    && s.manifest
-                        .repos
-                        .get(ctx.repo)
-                        .is_some_and(|w| w.tracked && w.base.deps != p.to && p.head.as_ref().is_none_or(|h| ctx.git.is_ancestor(&w.head, h).unwrap_or(true)))
+                    && s.manifest.repos.get(ctx.repo).is_some_and(|w| {
+                        w.tracked
+                            && w.base.deps != p.to
+                            && p.head
+                                .as_ref()
+                                .is_none_or(|h| ctx.git.is_ancestor(&w.head, h).unwrap_or(true))
+                    })
             })
         {
-            ctx.store.auto_applied(p.id, SystemTime::now())?;
+            // Apply-mode records the automatic decision; confirm-mode only
+            // marks Applied when nobody is left off `to` (nothing to approve).
+            if ctx.cfg.sync.deps == SyncDeps::Apply {
+                ctx.store.auto_applied(p.id, SystemTime::now())?;
+            } else {
+                ctx.store
+                    .decide_proposal(p.id, ProposalDecision::Applied, SystemTime::now())?;
+            }
         }
     }
     Ok(())

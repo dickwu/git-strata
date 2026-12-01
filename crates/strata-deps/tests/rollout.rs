@@ -1151,6 +1151,49 @@ fn record_rollout_applies_only_complete_successful_plans() {
 }
 
 #[test]
+fn record_rollout_applies_a_complete_plan_of_only_settling_skips() {
+    if std::env::var_os(HOLDER_ENV).is_some() {
+        return;
+    }
+    let run = |steps: Vec<RolloutStep>| {
+        let w = world();
+        let fx = &w.fx;
+        let ctx = fx.ctx();
+        let p = propose(
+            &ctx,
+            pa(
+                ProposalOrigin::Main,
+                (&set('a'), &hex('a')),
+                (&set('b'), &hex('b')),
+                Some(&w.t1),
+            ),
+        )
+        .unwrap();
+        record_rollout(
+            fx.store(),
+            &RolloutPlan {
+                proposal: p.id,
+                repo: fx.repo.clone(),
+                complete: true,
+                steps,
+            },
+            &[],
+        )
+        .unwrap()
+        .state
+    };
+    assert_eq!(run(vec![]), ProposalState::Applied);
+    let (s1, s2) = (sid("aaaaaaab"), sid("aaaaaaac"));
+    assert_eq!(
+        run(vec![
+            sk(&s1, SkipReason::AlreadyThere),
+            sk(&s2, SkipReason::Untracked),
+        ]),
+        ProposalState::Applied
+    );
+}
+
+#[test]
 fn approve_of_non_pending_proposal_is_no_such_proposal() {
     if std::env::var_os(HOLDER_ENV).is_some() {
         return;
