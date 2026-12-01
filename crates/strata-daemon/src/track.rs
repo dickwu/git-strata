@@ -1,6 +1,6 @@
 //! The ToolCall path of a checkpoint (§5.4, I8): runs on the request
 //! thread after the session queue was taken. The FSEvents callback only
-//! ever calls `Inbox::note` (wired by `Tracker::watch`); `hint`, `flush`
+//! ever calls `Inbox::note` (wired by `Tracker::watch_excluding`); `hint`, `flush`
 //! and dropping a `Watcher` never happen on the callback thread.
 
 use strata_overlay::Tracker;
@@ -27,10 +27,11 @@ pub fn ready_for_upstream(tracker: &Tracker, flush: bool) -> bool {
     !tracker.needs_full() && tracker.inbox().is_empty()
 }
 
-/// Start watching (request thread). If the watch cannot start, the next
+/// Start watching (request thread). `exclude` is `.git` plus the repo's
+/// `deps_dirs` and `seed_caches`. If the watch cannot start, the next
 /// reconcile must be a full scan. Returns whether it is watching.
-pub fn watch_or_full(tracker: &mut Tracker) -> bool {
-    if tracker.watch().is_ok() {
+pub fn watch_or_full(tracker: &mut Tracker, exclude: &[RepoPath]) -> bool {
+    if tracker.watch_excluding(exclude).is_ok() {
         return true;
     }
     tracker.inbox().require_full();

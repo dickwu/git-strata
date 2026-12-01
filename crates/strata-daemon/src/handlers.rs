@@ -18,6 +18,7 @@ use strata_apfs::{IoSide, classify_io_error};
 use strata_gitio::Git;
 use strata_overlay::{
     Base, DEFAULT_DIRTY_CAPACITY, Overlay, RestoreRequest, Tracker, WorkspaceRef,
+    watch_exclude_paths,
 };
 use strata_search::{GrepOpts, Hit, OverlaySource, Search, Which};
 use strata_session::Layout;
@@ -279,7 +280,20 @@ pub struct Trackers<'a> {
 #[path = "../tests/unit/upstream_tracker.rs"]
 mod upstream_tracker_tests;
 
+fn watch_excludes(core: &Core, repo: &RepoName) -> Vec<RepoPath> {
+    match core.snapshot().ok().and_then(|s| {
+        s.config
+            .repos
+            .get(repo)
+            .map(|c| (c.deps_dirs.clone(), c.seed_caches.clone()))
+    }) {
+        Some((deps, caches)) => watch_exclude_paths(&deps, &caches),
+        None => watch_exclude_paths(&[], &[]),
+    }
+}
+
 impl<'a> Trackers<'a> {
+
     pub fn new(core: &'a Core) -> Trackers<'a> {
         Trackers {
             core,
@@ -336,7 +350,7 @@ impl<'a> Trackers<'a> {
         t.generation = generation;
         t.config_hash = config_hash;
         if !t.watching {
-            t.watching = track::watch_or_full(&mut t.tracker);
+            t.watching = track::watch_or_full(&mut t.tracker, &watch_excludes(self.core, repo));
         }
         t
     }
@@ -425,7 +439,7 @@ impl<'a> Trackers<'a> {
         let old = guard(&self.map).remove(&(s.clone(), repo.clone()));
         if let Some(mut t) = old {
             t.tracker.reset();
-            t.watching = track::watch_or_full(&mut t.tracker);
+            t.watching = track::watch_or_full(&mut t.tracker, &watch_excludes(self.core, repo));
             self.put(s, repo, t);
         }
     }
