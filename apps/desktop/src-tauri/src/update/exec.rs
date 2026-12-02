@@ -178,8 +178,8 @@ fn run(home: &Path, operation: Operation<'_>) -> Result<Output, GuiError> {
     }
 }
 
-/// `Command::output` with a deadline: past it the child (ours) is killed
-/// and reaped, and the caller gets `update_exec_timeout`.
+/// `Command::output` with a deadline: past it the child (ours) gets
+/// SIGTERM and a reaper thread, and the caller gets `update_exec_timeout`.
 pub(super) fn output_within(command: &mut Command, deadline: Duration) -> Result<Output, GuiError> {
     use std::io::Read;
     let mut child = command
@@ -215,8 +215,17 @@ pub(super) fn output_within(command: &mut Command, deadline: Duration) -> Result
             break status;
         }
         if began.elapsed() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Never a force-kill (U5 custody rule): ask it to stop, and if
+            // it ignores that, leave it to a reaper thread. Either way the
+            // caller returns now.
+            // SAFETY: the pid is our own unreaped child, so it cannot have
+            // been reused.
+            unsafe {
+                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+            }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             return Err(GuiError::new(
                 Code::Busy,
                 format!(
