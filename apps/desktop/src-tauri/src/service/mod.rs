@@ -466,7 +466,8 @@ pub struct Starter {
     busy: AtomicBool,
     lifecycle: Option<Arc<tokio::sync::Mutex<()>>>,
     /// Whether the bundled daemon differs from the last recorded
-    /// registration (bounded probes; `true` when unknown).
+    /// registration (bounded probes; `true` when unknown, and when there
+    /// is no check at all).
     build_changed: Option<BuildCheck>,
 }
 
@@ -581,11 +582,14 @@ impl Starter {
         }
         let _slot = Slot(&self.busy);
         // Probes run before the lifecycle lock (they are bounded but slow).
+        // Codex l2r1 #5: no check means no build identity (a release app
+        // opened outside /Applications): unconfirmed counts as changed, so
+        // a stopped job is re-registered rather than kickstarted.
         let changed = match self.build_changed.clone() {
             Some(check) => tokio::task::spawn_blocking(move || check())
                 .await
                 .unwrap_or(true),
-            None => false,
+            None => true,
         };
         let mut journal = None;
         let mut stamp_home = None;

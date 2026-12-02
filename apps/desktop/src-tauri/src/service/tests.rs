@@ -1545,6 +1545,34 @@ fn changed_build_starter(home: &Path, sm: Arc<OldProcess>) -> Starter {
         .with_build_check(Arc::new(|| true))
 }
 
+/// Codex l2r1 #5: a release app opened outside /Applications has no build
+/// check (no installed build identity). Unknown is changed: a stopped job
+/// is re-registered, never kickstarted on a possibly replaced executable.
+#[test]
+fn start_without_a_build_check_reregisters_instead_of_kickstarting() {
+    let h = home(true);
+    let old = OldProcess::new(0);
+    let watched = old.clone();
+    let probe = move || {
+        std::future::ready(if watched.count(Verb::Bootstrap) > 0 {
+            Ok(json!({}))
+        } else {
+            down()
+        })
+    };
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    rt().block_on(starter.start(probe, &mut on)).unwrap();
+    assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
+}
+
 #[test]
 fn start_never_kickstarts_a_changed_build_whose_process_is_still_running() {
     let h = home(true);
