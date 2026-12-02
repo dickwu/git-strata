@@ -421,6 +421,9 @@ struct ScanState {
     /// sweep longer than [`MUTABLE_TTL`] from ever ending, so its age (and a
     /// restart's wait on it) grew without bound.
     pass_closed: bool,
+    /// After a user's cancel (`du{cancel}`), reads queue nothing before this
+    /// wall time (ms) unless they ask for a refresh; the cached figures stay.
+    quiet_until_ms: Option<u64>,
     started_ms: u64,
     queue: VecDeque<String>,
     queued: HashSet<String>,
@@ -447,6 +450,7 @@ struct ScanState {
 #[derive(Debug, Default)]
 struct Counts {
     running: AtomicBool,
+    started_ms: AtomicU64,
     active: AtomicU64,
     queued: AtomicU64,
     done: AtomicU64,
@@ -458,6 +462,7 @@ impl Counts {
     fn copy(&self, st: &ScanState) {
         let n = |len: usize| len as u64;
         self.running.store(st.running, Ordering::Relaxed);
+        self.started_ms.store(st.started_ms, Ordering::Relaxed);
         self.active.store(n(st.active.len()), Ordering::Relaxed);
         self.queued.store(n(st.queue.len()), Ordering::Relaxed);
         self.done.store(st.done, Ordering::Relaxed);
@@ -681,6 +686,55 @@ impl Du {
             "full": c.full.load(Ordering::Relaxed),
             "unresolved_n": c.unresolved.load(Ordering::Relaxed),
         })
+    }
+
+    /// `daemon_status.progress` row for the scan, from the copied counters:
+    /// units done of units known (done + queued + active), and the time
+    /// since the pass started. `None` when no pass runs.
+    pub fn progress_row(&self) -> Option<Value> {
+        let c = &self.counts;
+        if !c.running.load(Ordering::Relaxed) {
+            return None;
+        }
+        let done = c.done.load(Ordering::Relaxed);
+        let total = done + c.queued.load(Ordering::Relaxed) + c.active.load(Ordering::Relaxed);
+        let started = c.started_ms.load(Ordering::Relaxed);
+        Some(json!({
+            "id": "du_scan",
+            "source": "daemon",
+            "kind": "du_scan",
+            "done": done,
+            "total": total,
+            "unit": "units",
+            "elapsed_ms": now_ms().saturating_sub(started),
+            "cancel": "cancel",
+        }))
+    }
+
+    /// A user's cancel (`du{cancel:true}`): the queue is emptied, running
+    /// unit scans are given up (they write nothing, so the cache keeps its
+    /// last figures) and the pass ends. Reads queue nothing for
+    /// [`MUTABLE_TTL`] unless they ask for a refresh.
+    pub fn cancel_scan(&self) -> Value {
+        let mut st = self.scan_state();
+        let ScanState {
+            running,
+            queue,
+            queued,
+            active,
+            full_started,
+            quiet_until_ms,
+            ..
+        } = &mut *st;
+        let dropped = queue.len();
+        queue.clear();
+        queued.retain(|k| active.contains_key(k));
+        *full_started = None;
+        for token in active.values() {
+            token.store(true, Ordering::SeqCst);
+        }
+        *quiet_until_ms = Some(now_ms() + MUTABLE_TTL.as_millis() as u64);
+        json!({"cancelled": *running, "dropped": dropped})
     }
 
     pub fn cache_path(&self) -> PathBuf {
@@ -1167,8 +1221,16 @@ impl Du {
     fn enqueue(self: &Arc<Self>, keys: Vec<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
-        if self.scan_state().pass_closed {
-            return;
+        {
+            let mut st = self.scan_state();
+            if st.pass_closed {
+                return;
+            }
+            if full {
+                st.quiet_until_ms = None;
+            } else if st.quiet_until_ms.is_some_and(|t| now_ms() < t) {
+                return;
+            }
         }
         let Some(pass) = self.drain.background("du_scan") else {
             return;
@@ -1806,6 +1868,68 @@ mod tests {
         }
         du.enqueue(vec!["store/tmp".into()], false);
         assert!(lock(&du.scan).queued.contains("store/tmp"));
+        lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn cancel_empties_the_queue_keeps_the_figures_and_quiets_reads() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        let token = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = du.scan_state();
+            st.running = true;
+            st.started_ms = now_ms() - 5_000;
+            st.done = 2;
+            st.full_started = Some(1);
+            for k in ["store/tmp", "bases/app/t1"] {
+                st.queued.insert(k.to_owned());
+                st.queue.push_back(k.to_owned());
+            }
+            st.queued.insert("sessions/s-aaaaaaaa".into());
+            st.active
+                .insert("sessions/s-aaaaaaaa".into(), token.clone());
+        }
+        let row = du.progress_row().expect("a pass runs");
+        assert_eq!(
+            (row["done"].as_u64(), row["total"].as_u64()),
+            (Some(2), Some(5))
+        );
+        assert!(row["elapsed_ms"].as_u64().unwrap() >= 5_000);
+        assert_eq!(row["cancel"], "cancel");
+        let reply = du.cancel_scan();
+        assert_eq!(reply, json!({"cancelled": true, "dropped": 2}));
+        assert!(
+            token.load(Ordering::SeqCst),
+            "the running unit scan is given up"
+        );
+        {
+            let st = lock(&du.scan);
+            assert!(st.queue.is_empty() && st.full_started.is_none());
+            assert_eq!(
+                st.queued.len(),
+                1,
+                "the active unit stays until its worker ends"
+            );
+        }
+        // Reads queue nothing for a while; an explicit refresh still does.
+        {
+            let mut st = du.scan_state();
+            st.running = false;
+            st.active.clear();
+            st.queued.clear();
+        }
+        du.enqueue(vec!["store/tmp".into()], false);
+        assert!(lock(&du.scan).queue.is_empty(), "quiet after a cancel");
+        assert!(du.progress_row().is_none());
+        lock(&du.scan).running = true;
+        du.enqueue(vec!["store/tmp".into()], true);
+        assert!(
+            lock(&du.scan).queued.contains("store/tmp"),
+            "a refresh ends the quiet"
+        );
+        assert!(lock(&du.scan).quiet_until_ms.is_none());
         lock(&du.scan).running = false;
     }
 

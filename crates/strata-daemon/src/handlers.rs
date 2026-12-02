@@ -293,7 +293,6 @@ fn watch_excludes(core: &Core, repo: &RepoName) -> Vec<RepoPath> {
 }
 
 impl<'a> Trackers<'a> {
-
     pub fn new(core: &'a Core) -> Trackers<'a> {
         Trackers {
             core,
@@ -992,8 +991,10 @@ fn old_tree_loop_with_retry(
             }));
             // A drain stopped the walk (not a shutdown): it wrote no verdict,
             // so the claim goes back in the queue for after the drain.
-            if matches!(r, Ok(Ok(strata_session::OldTreeOutcome::Skipped("stopped"))))
-                && !flag.load(Ordering::SeqCst)
+            if matches!(
+                r,
+                Ok(Ok(strata_session::OldTreeOutcome::Skipped("stopped")))
+            ) && !flag.load(Ordering::SeqCst)
             {
                 d.sessions
                     .requeue_old_tree(key.clone(), claim_path, claim_ino);
@@ -1747,6 +1748,12 @@ impl<'d, 'a> Server<'d, 'a> {
                 // The checkouts come from the config this call is pinned to.
                 if let Some(paths) = core.checkout_paths() {
                     self.d.du.set_checkouts(paths);
+                }
+                if p.cancel {
+                    let cancel = self.d.du.cancel_scan();
+                    let mut reply = self.d.du.report(p.refresh);
+                    reply["cancel"] = cancel;
+                    return Ok(reply);
                 }
                 Ok(self.d.du.report(p.refresh))
             }

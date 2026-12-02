@@ -288,6 +288,10 @@
   .updateArrow {
     display: inline;
   }
+  /* The progress bar keeps its track, figure and Cancel; the label is in its tooltip. */
+  .progressLabel {
+    display: none;
+  }
 }
 
 /* Tooltip bodies. */
@@ -301,4 +305,131 @@
 .tipList {
   margin: 0;
   padding-left: 16px;
+}
+
+/*
+ * The progress bar (gui.md "Progress bar"): label, a thin track, the figure or elapsed time,
+ * "+N", and Cancel for the size scan. It sits between the trigger and the chips and gives way
+ * like a chip when the bar is short of room (the label goes first).
+ */
+.progress {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  margin-right: 6px;
+}
+.progressButton {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: default;
+}
+.progressButton:hover {
+  background: color-mix(in srgb, var(--text) 7%, transparent);
+  color: var(--text);
+}
+.progressLabel {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.progressTrack {
+  flex: none;
+  width: 72px;
+  height: 4px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--sev-blue) 18%, transparent);
+  appearance: none;
+}
+.progressTrack::-webkit-progress-bar {
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--sev-blue) 18%, transparent);
+}
+.progressTrack::-webkit-progress-value {
+  border-radius: 2px;
+  background: var(--sev-blue);
+  transition: width 0.4s ease-out;
+}
+.progressTrack::-moz-progress-bar {
+  border-radius: 2px;
+  background: var(--sev-blue);
+}
+/* No figure: a stripe moves along the track. */
+.progressTrack:indeterminate {
+  background:
+    linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--sev-blue) 35%,
+        var(--sev-blue) 50%,
+        transparent 85%
+      )
+      0 0 / 40% 100% no-repeat,
+    color-mix(in srgb, var(--sev-blue) 18%, transparent);
+  animation: strata-progress-slide 1.4s ease-in-out infinite;
+}
+.progressTrack:indeterminate::-webkit-progress-bar {
+  background: transparent;
+}
+@keyframes strata-progress-slide {
+  from {
+    background-position:
+      -60% 0,
+      0 0;
+  }
+  to {
+    background-position:
+      160% 0,
+      0 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progressTrack:indeterminate {
+    background: color-mix(in srgb, var(--sev-blue) 45%, transparent);
+    animation: none;
+  }
+}
+.progressDetail {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.progressMore {
+  flex: none;
+  color: var(--text-muted);
+}
+.progressCancel {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--text-muted) 40%, transparent);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: default;
+}
+.progressCancel:hover:not(:disabled) {
+  border-color: var(--text);
+  color: var(--text);
+}
+.progressCancel:disabled {
+  opacity: 0.6;
 }

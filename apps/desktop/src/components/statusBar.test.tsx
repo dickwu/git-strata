@@ -8,8 +8,11 @@ import { contrast, mix } from '../lib/contrast';
 import { statusBarModel, type Chip, type StatusBarModel } from '../lib/statusBar';
 import type { DaemonStatus, DuReply, SessionEntry, StatusReply } from '../lib/types';
 import { TOKENS, type ThemeName } from '../lib/tokens';
+import type { ProgressView } from '../lib/progressRows';
 import {
+  ProgressItem,
   StatusBarView,
+  withoutScanChip,
   activeSessionCount,
   followTarget,
   observeDaemonHealth,
@@ -922,5 +925,87 @@ describe('status bar chip colours', () => {
         expect(read(blocks[theme], `--sev-${sev}`), `${sev} ${theme}`).toBe(
           tray.get(`${name}:${theme}`)
         );
+  });
+});
+
+describe('progress bar', () => {
+  const scan: ProgressView = {
+    row: {
+      id: 'du_scan',
+      source: 'daemon',
+      kind: 'du_scan',
+      done: 120,
+      total: 300,
+      unit: 'units',
+      elapsed_ms: 130_000,
+      cancel: 'cancel',
+    },
+    label: 'Measuring storage',
+    detail: '120 of 300 · 2 min 10 s',
+    percent: 40,
+    more: 1,
+    others: ['Reconciling workspaces'],
+    cancel: true,
+  };
+
+  test('shows the figure, the bar, +N and Cancel; the click opens the scan section', () => {
+    const { calls, h } = recorder();
+    let cancelled = 0;
+    const tree = StatusBarView({
+      model: calm,
+      progress: scan,
+      onCancelProgress: () => cancelled++,
+      ...h,
+    });
+    const html = renderToStaticMarkup(tree);
+    expect(html).toContain('data-testid="status-progress"');
+    expect(html).toMatch(/<progress[^>]*max="100"[^>]*value="40"/);
+    expect(html).toContain('120 of 300 · 2 min 10 s');
+    expect(html).toContain('+1');
+    expect(html).toContain('aria-label="Cancel the size scan"');
+    const item = elements(tree).find((e) => e.type === ProgressItem)!;
+    const inner = ProgressItem(item.props as Parameters<typeof ProgressItem>[0]);
+    for (const b of buttons(inner)) (b.props.onClick as () => void)();
+    expect(calls).toEqual([['open', 'scan']]);
+    expect(cancelled).toBe(1);
+  });
+
+  test('no Cancel without the feature, a moving stripe without a figure, nothing when idle', () => {
+    const plain = renderToStaticMarkup(
+      <StatusBarView
+        model={calm}
+        progress={{ ...scan, cancel: false, percent: null, detail: '75 min', more: 0 }}
+        {...recorder().h}
+      />
+    );
+    expect(plain).not.toContain('status-progress-cancel');
+    expect(plain).toMatch(/<progress[^>]*max="100"[^>]*\/?>/);
+    expect(plain).not.toMatch(/<progress[^>]*value=/);
+    expect(render(calm)).not.toContain('status-progress');
+  });
+
+  test('a cancel in flight disables the button; the scan chip gives way to the bar', () => {
+    const html = renderToStaticMarkup(
+      <StatusBarView
+        model={calm}
+        progress={scan}
+        cancelling
+        onCancelProgress={() => {}}
+        {...recorder().h}
+      />
+    );
+    expect(html).toContain('Cancelling…');
+    expect(html).toMatch(
+      /data-testid="status-progress-cancel"[^>]*disabled=""|disabled=""[^>]*data-testid="status-progress-cancel"/
+    );
+    const chip: Chip = {
+      id: 'scan',
+      sev: 'muted',
+      rank: 6,
+      text: 'Measuring storage · 1 done, 2 queued',
+    };
+    const withChip: StatusBarModel = { ...calm, chips: [chip] };
+    expect(withoutScanChip(withChip, scan).chips).toEqual([]);
+    expect(withoutScanChip(withChip, null).chips).toEqual([chip]);
   });
 });

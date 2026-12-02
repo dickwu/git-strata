@@ -150,6 +150,9 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `volume`, `scan`, `version`, `pid`, `started`);
 /// `daemon_status.volume_name`: `volume` also says which volume it measured
 /// (`path`, `mount`, `name`).
+/// `daemon_status.progress`: a `progress` array of rows for long background
+/// work (`{id, source, kind, done?, total?, unit, elapsed_ms, cancel}`).
+/// `du.cancel`: `du` takes `cancel` (stop the size scan, keep the figures).
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -179,6 +182,8 @@ pub const FEATURES: &[&str] = &[
     "envelope.request_id",
     "gc.purge",
     "daemon.cdhash",
+    "daemon_status.progress",
+    "du.cancel",
 ];
 
 /// The launchd label of the agent.

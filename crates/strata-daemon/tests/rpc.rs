@@ -277,6 +277,21 @@ fn drain_accepts_only_the_lease_and_seal_shapes() {
 /// `new.agent`: `agent` is optional, nullable, and a plain string on the
 /// wire (the handler validates the name); a non-string is a shape error.
 #[test]
+fn du_cancel_is_an_optional_bool() {
+    let du = |p: Value| req(json!({ "id": 1, "method": "du", "params": p }));
+    let of = |q: rpc::Request| match q.params {
+        Params::Du(p) => (p.refresh, p.cancel),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(of(du(json!({})).unwrap()), (false, false));
+    assert_eq!(of(du(json!({ "cancel": true })).unwrap()), (false, true));
+    let r = du(json!({ "cancel": "yes" }))
+        .expect_err("a string is a shape error")
+        .0;
+    assert_eq!(rpc_of(&r), "Failed", "{r:#}");
+}
+
+#[test]
 fn new_agent_is_an_optional_string() {
     let new = |p: Value| req(json!({ "id": 1, "method": "new", "params": p }));
     let agent_of = |q: rpc::Request| match q.params {
@@ -673,7 +688,10 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"new.fetch_skip"),
         "{features:?}"
     );
-    let handover = features.iter().position(|f| *f == "daemon.handover").unwrap();
+    let handover = features
+        .iter()
+        .position(|f| *f == "daemon.handover")
+        .unwrap();
     assert_eq!(
         features.get(handover + 1),
         Some(&"daemon.seal_check"),

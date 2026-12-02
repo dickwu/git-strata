@@ -165,6 +165,7 @@ pub fn run() {
             commands::sessions::sessions_list,
             commands::sessions::session_status,
             commands::storage::du,
+            commands::storage::du_cancel,
             commands::deps::deps_list,
             commands::deps::deps_approve,
             commands::service::legacy_agent,
@@ -258,7 +259,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(','))
             .filter_map(|l| l.rsplit("::").next())
             .collect();
-        assert_eq!(registered.len(), 21);
+        assert_eq!(registered.len(), 22);
         let build = include_str!("../build.rs");
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();

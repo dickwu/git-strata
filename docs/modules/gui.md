@@ -1164,6 +1164,32 @@ or invented active count is shown. `failed[]` is historical attempt data (duplic
 resolved failures may remain); show it as `Recent measuring errors` in the modal, without
 an amber failure chip.
 
+### Progress bar
+
+Long work shows as a progress bar between the trigger and the chips (`StatusBar.tsx`
+`ProgressItem`, model in `src/lib/progressRows.ts`). It shows one row, then `+N` for the rest
+(their names are in the tooltip). The app's own work comes first, because the person started
+it: an update download (bytes, or percent when the size is unknown) and a drain wait (time
+waited). Work with a figure comes next, then work without one.
+
+The rows come from `daemon_status.progress` (feature `daemon_status.progress`, daemon.md
+"Progress rows"). For a daemon without it (0.3.6 and older) the app builds the size-scan row
+from `daemon_status.scan` (`done` of `done + queued + active`) and takes its age from the
+`du_scan` blocker in `seal_check`. The size scan shows once it has run 10 s, or at once for a
+full pass, so the short passes the 60 s `du` read starts do not flash the bar. Other passes
+have no figure: they show a moving stripe and their age, and only after a minute. While a row
+with a figure shows (and the window is visible and the daemon up), `daemon_status` is polled
+every second (`pollPlan` `progress`); otherwise the usual plan applies. While the bar shows
+the scan, the scan chip is dropped so the two do not repeat each other.
+
+**Cancel.** The size-scan row has a Cancel button when the row says `cancel: "cancel"` and
+`features` lists `du.cancel`. It calls the `du_cancel` command, which sends
+`du{refresh:false, cancel:true}` as `Kind::Read` (`du` is a read-only method, so the GUI
+still sends no write but `deps_approve`). The daemon drops the queue, gives up the units in
+progress and keeps the figures it has; plain reads do not start a scan again for 10 minutes,
+while an explicit refresh does. Older daemons refuse the field, so the button is hidden for
+them. A failed cancel shows its error in the bar's tooltip.
+
 ### Daemon modal and Daemon screen (S3/S4)
 
 The daemon modal opens from the trigger or a chip. Its title tag follows the S1 trigger's

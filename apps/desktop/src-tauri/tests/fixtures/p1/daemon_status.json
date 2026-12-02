@@ -10,6 +10,7 @@
   "holds": [],
   "inflight": [],
   "pid": 4242,
+  "progress": [],
   "reconcile": {
     "last": null,
     "runs": 0

@@ -10,6 +10,7 @@ export type Command =
   | 'sessions_list'
   | 'session_status'
   | 'du'
+  | 'du_cancel'
   | 'deps_list'
   | 'legacy_agent'
   | 'daemon_start'

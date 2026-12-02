@@ -363,6 +363,38 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// `du{refresh:false, cancel:true}` (feature `du.cancel`): give up the
+    /// size scan in flight. Still `Kind::Read`: the daemon lists `du` as a
+    /// read-only method, and a cancel only drops cache work the next read
+    /// would redo. The reply is the usual `du` report plus `cancel`.
+    /// Callers check the feature first; an older daemon refuses the field.
+    pub async fn du_cancel(&self) -> Reply {
+        let flight = self.take_flight(DU_CANCEL.to_string(), "du")?;
+        let socket = self.socket.clone();
+        let deadline = self
+            .deadline_override
+            .unwrap_or_else(|| Read::Du.deadline());
+        let task = tokio::task::spawn_blocking(move || {
+            let _flight = flight;
+            strata_client::call(&socket, "du", du_cancel_params(), Kind::Read)
+        });
+        match tokio::time::timeout(deadline, task).await {
+            Err(_) => Err(GuiError::timeout("du", deadline.as_secs())),
+            Ok(Err(join)) => Err(GuiError::internal(format!(
+                "the `du` cancel request thread failed: {join}"
+            ))),
+            Ok(Ok(reply)) => reply.map_err(GuiError::from),
+        }
+    }
+}
+
+/// The params of [`Daemon::du_cancel`], exactly as sent.
+pub fn du_cancel_params() -> Value {
+    json!({ "refresh": false, "cancel": true })
+}
+
+const DU_CANCEL: &str = "du:cancel";
 const APPROVE: &str = "deps_approve";
 
 /// The request carried `chains` and the daemon refused it as an unknown

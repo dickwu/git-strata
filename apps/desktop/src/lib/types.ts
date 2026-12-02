@@ -202,6 +202,25 @@ export interface DaemonStatus {
   } | null;
   store_schema?: number;
   scan?: DaemonScan;
+  /** Feature `daemon_status.progress` (daemon.md Progress rows). Older daemons omit it. */
+  progress?: ProgressRow[];
+}
+
+/**
+ * One long piece of work the status bar can draw as a progress bar. The daemon sends rows with
+ * `source: 'daemon'`; the app adds its own (`source: 'app'`, src/lib/progressRows.ts). `done` and
+ * `total` are null when the work has no determinate figure. `cancel` names the action that stops
+ * it (`'cancel'`: `du{cancel:true}`, feature `du.cancel`), or null.
+ */
+export interface ProgressRow {
+  id: string;
+  source: 'daemon' | 'app';
+  kind: string;
+  done: number | null;
+  total: number | null;
+  unit: string;
+  elapsed_ms: number | null;
+  cancel: string | null;
 }
 
 export interface BaseRef {
@@ -505,6 +524,8 @@ export interface DuReply {
     cumulative: DuCumulative;
   };
   scan?: DuScan;
+  /** Only on a `du{cancel:true}` reply (feature `du.cancel`). */
+  cancel?: { cancelled: boolean; dropped: number };
 }
 
 /** `du.scan` (du.rs `scan_json`). `failed` is attempt history (last 20, duplicates, not cleared). */

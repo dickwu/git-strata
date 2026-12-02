@@ -1,9 +1,9 @@
 'use client';
 
 import { useEffect, useState, type ReactNode } from 'react';
-import { UnorderedListOutlined } from '@ant-design/icons';
+import { CloseOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
-import type { UseQueryResult } from '@tanstack/react-query';
+import { useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { copy } from '@/lib/copy';
 import { useDu } from '@/lib/queries';
 import {
@@ -19,7 +19,8 @@ import {
   type StatusBarModel,
   type SpaceLevel,
 } from '@/lib/statusBar';
-import { asGuiError, reason } from '@/lib/tauri';
+import { progressView, type ProgressView } from '@/lib/progressRows';
+import { asGuiError, call, reason } from '@/lib/tauri';
 import { versionUpdateView } from '@/lib/versionView';
 import type { DaemonStatus, DepsList, StatusReply, UpdateTarget } from '@/lib/types';
 import {
@@ -167,6 +168,87 @@ function chipButton(chip: Chip, h: StatusBarHandlers) {
   );
 }
 
+/** Drop the size-scan chip while the progress bar shows the scan (it says the same, with a bar). */
+export function withoutScanChip(
+  model: StatusBarModel,
+  progress: ProgressView | null
+): StatusBarModel {
+  if (progress?.row.kind !== 'du_scan') return model;
+  return {
+    ...model,
+    ...capChips([...model.chips, ...model.overflow].filter((chip) => chip.id !== 'scan')),
+  };
+}
+
+/**
+ * The progress bar (gui.md "Progress bar"): one row by priority, its figure or elapsed time,
+ * "+N" for the rest and, for the size scan on a daemon with `du.cancel`, a Cancel button.
+ */
+export function ProgressItem({
+  progress,
+  onOpen,
+  onCancel,
+  cancelling,
+  cancelError,
+}: {
+  progress: ProgressView;
+  onOpen: () => void;
+  onCancel?: () => void;
+  cancelling?: boolean;
+  cancelError?: string | null;
+}) {
+  const { label, detail, percent, more, others, cancel } = progress;
+  const text = detail ? `${label} · ${detail}` : label;
+  return (
+    <div className={css.progress} data-testid="status-progress" data-kind={progress.row.kind}>
+      <Tooltip
+        title={
+          <div className={css.tip}>
+            <div className={css.tipHead}>{text}</div>
+            {more > 0 && <div>Also running: {others.join(', ')}</div>}
+            {cancelError && <div>{cancelError}</div>}
+          </div>
+        }
+        placement="top"
+        mouseEnterDelay={0.35}
+      >
+        <button
+          type="button"
+          className={css.progressButton}
+          aria-haspopup="dialog"
+          aria-label={s.label(text, s.show.scan)}
+          onClick={onOpen}
+        >
+          <span className={css.progressLabel}>{label}</span>
+          <progress
+            className={css.progressTrack}
+            aria-label={label}
+            max={100}
+            value={percent ?? undefined}
+          />
+          {detail && <span className={css.progressDetail}>{detail}</span>}
+          {more > 0 && <span className={css.progressMore}>+{more}</span>}
+        </button>
+      </Tooltip>
+      {cancel && onCancel && (
+        <Tooltip title="Stop this size scan. Figures already measured stay." placement="top">
+          <button
+            type="button"
+            className={css.progressCancel}
+            onClick={onCancel}
+            disabled={cancelling}
+            aria-label={cancelling ? 'Cancelling the size scan' : 'Cancel the size scan'}
+            data-testid="status-progress-cancel"
+          >
+            <CloseOutlined aria-hidden="true" />
+            <span>{cancelling ? 'Cancelling…' : 'Cancel'}</span>
+          </button>
+        </Tooltip>
+      )}
+    </div>
+  );
+}
+
 interface Versions {
   app?: string;
   daemon?: string;
@@ -223,10 +305,19 @@ export function StatusBarView({
   offer,
   onUpdate,
   updateDisabled,
+  progress,
+  onCancelProgress,
+  cancelling,
+  cancelError,
   children,
   ...h
 }: StatusBarHandlers & {
   model: StatusBarModel;
+  /** The progress bar's row (src/lib/progressRows.ts), or null when nothing long runs. */
+  progress?: ProgressView | null;
+  onCancelProgress?: () => void;
+  cancelling?: boolean;
+  cancelError?: string | null;
   versions?: Versions;
   offer?: UpdateTarget;
   onUpdate?: () => void;
@@ -261,6 +352,15 @@ export function StatusBarView({
           )}
         </button>
       </Tooltip>
+      {progress && (
+        <ProgressItem
+          progress={progress}
+          onOpen={() => h.onOpen(progress.row.kind === 'du_scan' ? 'scan' : undefined)}
+          onCancel={onCancelProgress}
+          cancelling={cancelling}
+          cancelError={cancelError}
+        />
+      )}
       <div className={css.chips} data-testid="status-chips">
         {chips.map((c) => chipButton(c, h))}
         {overflow.length > 0 && (
@@ -465,6 +565,9 @@ export function StatusBar({
   const [storageOpen, setStorageOpen] = useState(false);
   const [updateDialog, setUpdateDialog] = useState<UpdateDialog | null>(null);
   const [skipped, setSkipped] = useState(skippedUpdate);
+  const [cancelling, setCancelling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const queryClient = useQueryClient();
   const appVersion = useAppVersion();
   const snapshot = useUpdates((state) => state.snapshot);
   const lastCheck = useUpdates((state) => state.lastCheck);
@@ -511,7 +614,21 @@ export function StatusBar({
   const current = live || retainsReply(daemon, at, observedHealth) ? status.data : undefined;
   const independentError = status.isError && !isExpectedDaemonRestartError(status.error);
   const versions = { app: appVersion, daemon: current?.version, restarting, independentError };
-  const model = versionedStatusBar(baseModel, versions);
+  const progress = progressView(live ? status.data : undefined, snapshot, at);
+  const model = versionedStatusBar(withoutScanChip(baseModel, progress), versions);
+  const cancelScan = async () => {
+    setCancelling(true);
+    setCancelError(null);
+    try {
+      await call('du_cancel');
+    } catch (e) {
+      setCancelError(`Couldn't cancel the size scan: ${asGuiError(e).message}`);
+    } finally {
+      setCancelling(false);
+      void queryClient.invalidateQueries({ queryKey: ['daemonStatus'] });
+      void queryClient.invalidateQueries({ queryKey: ['du'] });
+    }
+  };
   if (model.spaceLevel !== undefined && model.spaceLevel !== spaceLevel)
     setSpaceLevel(model.spaceLevel);
   return (
@@ -522,6 +639,10 @@ export function StatusBar({
         offer={offer}
         updateDisabled={busy}
         onUpdate={busy ? undefined : () => setVersionOpen(true)}
+        progress={progress}
+        onCancelProgress={() => void cancelScan()}
+        cancelling={cancelling}
+        cancelError={cancelError}
         onOpen={(section) => setModal({ section })}
         onVersions={() => setVersionOpen(true)}
         onStorage={() => setStorageOpen(true)}
