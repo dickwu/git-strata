@@ -414,6 +414,9 @@ impl Agg {
 
 #[derive(Debug, Default)]
 struct ScanState {
+    /// A pass thread runs (internal: `kick`, `resume_if_queued` and
+    /// `wait_idle` key on it). The public `running` is [`ScanState::owed`]
+    /// or this.
     running: bool,
     /// A pass thread is sizing the keys it was started with and takes no
     /// more from a read: the pass ends after one sweep, and the next read
@@ -454,7 +457,10 @@ struct ScanState {
 /// The counters `daemon_status.scan` reads ([`Du::counts`]).
 #[derive(Debug, Default)]
 struct Counts {
+    /// Public `running`: a pass runs or a sweep is owed.
     running: AtomicBool,
+    /// Public `paused`: no pass runs, but a sweep is owed or units wait.
+    paused: AtomicBool,
     started_ms: AtomicU64,
     active: AtomicU64,
     queued: AtomicU64,
@@ -466,13 +472,13 @@ struct Counts {
 impl Counts {
     fn copy(&self, st: &ScanState) {
         let n = |len: usize| len as u64;
-        self.running.store(st.running, Ordering::Relaxed);
+        self.running.store(st.public_running(), Ordering::Relaxed);
+        self.paused.store(st.paused(), Ordering::Relaxed);
         self.started_ms.store(st.started_ms, Ordering::Relaxed);
         self.active.store(n(st.active.len()), Ordering::Relaxed);
         self.queued.store(n(st.queue.len()), Ordering::Relaxed);
         self.done.store(st.done, Ordering::Relaxed);
-        self.full
-            .store(st.full_started.is_some(), Ordering::Relaxed);
+        self.full.store(st.owed(), Ordering::Relaxed);
         self.unresolved
             .store(n(st.unresolved.len()), Ordering::Relaxed);
     }
@@ -506,6 +512,25 @@ impl std::ops::DerefMut for ScanGuard<'_> {
 }
 
 impl ScanState {
+    /// A full sweep is owed: one is under way (`full_started`) or a refresh
+    /// waits for its turn (`follow_up`, e.g. behind a drain). Codex r3 #7.
+    fn owed(&self) -> bool {
+        self.full_started.is_some() || self.follow_up.is_some()
+    }
+
+    /// Public `running`: "a sweep is owed or a pass runs". A caller that
+    /// asked for a refresh polls until this is false; it stays true through
+    /// a drain that holds the sweep back (then `paused` is true).
+    fn public_running(&self) -> bool {
+        self.running || self.owed()
+    }
+
+    /// Public `paused`: no pass runs (a drain stopped it or holds it back),
+    /// yet a sweep is owed or units wait in the queue.
+    fn paused(&self) -> bool {
+        !self.running && (self.owed() || !self.queue.is_empty())
+    }
+
     /// Queue a pending full refresh as a new sweep starting now.
     fn start_follow_up(&mut self) {
         let Some(keys) = self.follow_up.take() else {
@@ -693,13 +718,15 @@ impl Du {
         }
     }
 
-    /// `daemon_status.scan`: `{running, active, queued, done, full,
+    /// `daemon_status.scan`: `{running, paused, active, queued, done, full,
     /// unresolved_n}` from the copied counters (no lock; the fields may be
-    /// a moment apart).
+    /// a moment apart). `running` means a sweep is owed or a pass runs;
+    /// `paused` (added in 0.3.7; absent reads as false) that none runs now.
     pub fn counts(&self) -> Value {
         let c = &self.counts;
         json!({
             "running": c.running.load(Ordering::Relaxed),
+            "paused": c.paused.load(Ordering::Relaxed),
             "active": c.active.load(Ordering::Relaxed),
             "queued": c.queued.load(Ordering::Relaxed),
             "done": c.done.load(Ordering::Relaxed),
@@ -710,10 +737,12 @@ impl Du {
 
     /// `daemon_status.progress` row for the scan, from the copied counters:
     /// units done of units known (done + queued + active), and the time
-    /// since the pass started. `None` when no pass runs.
+    /// since the pass started. `paused: true` while a drain holds the scan
+    /// back. `None` when the scan is neither running nor paused.
     pub fn progress_row(&self) -> Option<Value> {
         let c = &self.counts;
-        if !c.running.load(Ordering::Relaxed) {
+        let paused = c.paused.load(Ordering::Relaxed);
+        if !c.running.load(Ordering::Relaxed) && !paused {
             return None;
         }
         let done = c.done.load(Ordering::Relaxed);
@@ -728,6 +757,7 @@ impl Du {
             "unit": "units",
             "elapsed_ms": now_ms().saturating_sub(started),
             "cancel": "cancel",
+            "paused": paused,
         }))
     }
 
@@ -979,13 +1009,15 @@ impl Du {
     fn scan_json(&self) -> Value {
         let st = lock(&self.scan);
         let last_full = lock(&self.cache).last_full;
+        let running = st.public_running();
         json!({
-            "running": st.running,
-            "started": if st.running { ts(st.started_ms) } else { Value::Null },
+            "running": running,
+            "paused": st.paused(),
+            "started": if running { ts(st.started_ms) } else { Value::Null },
             "done": st.done,
             "queued": st.queue.len(),
             "active": st.active.len(),
-            "full": st.full_started.is_some(),
+            "full": st.owed(),
             "failed": st.failed.iter().map(|(k, e)| json!({ "unit": k, "error": e })).collect::<Vec<_>>(),
             "unresolved": st.unresolved.iter().map(|(k, (e, at))| json!({ "unit": k, "error": e, "at": ts(*at) })).collect::<Vec<_>>(),
             "last_full": last_full.map(|f| json!({ "started": ts(f.started_ms), "ended": ts(f.ended_ms) })).unwrap_or(Value::Null),
@@ -1253,6 +1285,11 @@ impl Du {
             }
             if full {
                 st.quiet_until_ms = None;
+                // Recorded before the drain is consulted (Codex r3 #7): a
+                // refresh that arrives while a drain holds the scan back is
+                // kept, reported as owed (`running`, `paused`), and
+                // `resume_if_queued` runs it after the drain.
+                st.follow_up = Some(keys.clone());
             } else if st.quiet_until_ms.is_some_and(|t| now_ms() < t) {
                 return;
             }
@@ -1268,12 +1305,16 @@ impl Du {
                 }
                 return;
             }
-            if full && st.full_started.is_none() {
-                st.full_started = Some(now_ms());
-            }
-            for k in keys {
-                if !st.held(&k) && st.queued.insert(k.clone()) {
-                    st.queue.push_back(k);
+            if full {
+                // The recorded refresh becomes this sweep (it restamps
+                // `full_started`, so `last_full.started` is at or after the
+                // request). A racing pass may already have taken it.
+                st.start_follow_up();
+            } else {
+                for k in keys {
+                    if !st.held(&k) && st.queued.insert(k.clone()) {
+                        st.queue.push_back(k);
+                    }
                 }
             }
             if st.queue.is_empty() && st.full_started.is_none() {
@@ -2347,7 +2388,7 @@ mod tests {
         let (_td, root) = tmp();
         layout(&root);
         let du = Du::open(&root);
-        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "active": active, "queued": queued, "done": done, "full": full, "unresolved_n": 0 });
+        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "paused": false, "active": active, "queued": queued, "done": done, "full": full, "unresolved_n": 0 });
         assert_eq!(du.counts(), counts(false, 0, 0, 0, false));
         // No pass thread: the test runs the workers itself.
         du.scan_state().running = true;
@@ -2579,11 +2620,82 @@ mod tests {
             );
         }
         assert!(du.scan_json()["full"].as_bool().unwrap());
+        // Codex r3 #7: the public reply says the sweep is still owed, and
+        // paused, while the lease holds it back.
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], true, "{scan}");
+            assert_eq!(scan["paused"], true, "{scan}");
+            assert_eq!(scan["full"], true, "{scan}");
+        }
+        let row = du.progress_row().expect("a paused scan keeps its row");
+        assert_eq!(row["paused"], true);
+        assert_eq!(row["cancel"], "cancel");
         lease_off(&drain, &id);
         du.resume_if_queued();
         assert!(du.wait_idle(Duration::from_secs(30)));
         assert!(lock(&du.cache).units.contains_key("store/tmp"));
         assert!(lock(&du.cache).last_full.is_some());
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], false, "{scan}");
+            assert_eq!(scan["paused"], false, "{scan}");
+        }
+        assert!(du.progress_row().is_none());
+    }
+
+    /// Codex r3 #7: a refresh that arrives during a drain with no pass in
+    /// flight is recorded (reported as owed and paused), not dropped, and
+    /// runs after the drain; `last_full.started` is at or after the request.
+    #[test]
+    fn a_refresh_requested_during_a_drain_is_kept_and_runs_after_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let id = lease_on(&drain);
+        let asked = now_ms();
+        du.enqueue(vec!["store/tmp".into(), "bases/app/t1".into()], true);
+        assert!(!du.scan_state().running, "the lease keeps the pass down");
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], true, "{scan}");
+            assert_eq!(scan["paused"], true, "{scan}");
+            assert_eq!(scan["full"], true, "{scan}");
+        }
+        assert_eq!(du.progress_row().expect("paused row")["paused"], true);
+        du.resume_if_queued();
+        assert!(!du.scan_state().running, "still held by the lease");
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
+        assert!(lock(&du.cache).units.contains_key("bases/app/t1"));
+        let last = lock(&du.cache).last_full.expect("the sweep ran");
+        assert!(last.started_ms >= asked);
+        assert_eq!(du.scan_json()["running"], false);
+        assert_eq!(du.counts()["running"], false);
+    }
+
+    /// A cancel drops a refresh that waits behind a drain: nothing is owed.
+    #[test]
+    fn a_cancel_drops_a_refresh_pending_behind_a_drain() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let id = lease_on(&drain);
+        du.enqueue(vec!["store/tmp".into()], true);
+        assert_eq!(du.counts()["running"], true);
+        let reply = du.cancel_scan();
+        assert_eq!(reply["cancelled"], false, "no pass was running");
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], false, "{scan}");
+            assert_eq!(scan["paused"], false, "{scan}");
+            assert_eq!(scan["full"], false, "{scan}");
+        }
+        assert!(du.progress_row().is_none());
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).last_full.is_none(), "the refresh is gone");
     }
 
     /// A refresh pending alone (older state) is still resumed.

@@ -240,7 +240,7 @@ fn daemon_status_scan_follows_the_du_pass() {
     let d = Daemon::start(&core).unwrap();
     let trackers = Trackers::new(&core);
     let server = Server::new(&d, &trackers);
-    let idle = json!({ "running": false, "active": 0, "queued": 0, "done": 0, "full": false, "unresolved_n": 0 });
+    let idle = json!({ "running": false, "paused": false, "active": 0, "queued": 0, "done": 0, "full": false, "unresolved_n": 0 });
     assert_eq!(status(&server)["scan"], idle);
     let du = ok(call(&server, "du", json!({ "refresh": true })));
     assert!(du["scan"]["active"].is_u64(), "{du}");
