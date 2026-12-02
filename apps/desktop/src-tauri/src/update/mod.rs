@@ -588,6 +588,10 @@ impl install::InstallDaemon for Installed {
         (at >= after && report["mode"] == "stop" && !report["close_error"].is_null())
             .then(|| report["close_error"].clone())
     }
+    fn config_dir(&self) -> Option<std::path::PathBuf> {
+        self.socket.parent().map(std::path::Path::to_path_buf)
+    }
+
     fn retained_store_schema(&self) -> Option<u32> {
         self.retained_schema()
     }
@@ -787,8 +791,9 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
             let journal = registration::journal(&home);
             // Finish an interrupted re-register first; then an install,
             // rollback or Move record owns the daemon and its own
-            // reconciliation starts it.
-            let app_unloaded = reregister_journal::reconcile(&journal, &service)?;
+            // reconciliation starts it. Who unloaded the job is read from
+            // the persistent unload evidence, not from this pass.
+            reregister_journal::reconcile(&journal, &service)?;
             journal.require_idle()?;
             registration::recover_sync(
                 &home,
@@ -797,7 +802,6 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
                 bundle,
                 &program,
                 registration::SERVE_WAIT,
-                app_unloaded,
             )
         })
         .await;

@@ -808,12 +808,22 @@ impl RestartTarget {
         }
     }
 
+    /// The socket's directory: the launch gate, stop intent and shutdown
+    /// record live there.
+    fn config_dir(&self) -> PathBuf {
+        self.socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
     async fn reregister(&self, clock: &dyn Clock, deadline: Instant) -> Result<(), GuiError> {
         self.wait_until_stopped(clock, deadline).await?;
         let plist = plist_for_home(&self.login_home);
         let journal = Arc::new(crate::update::registration::journal(&self.login_home));
         // verify_job refused a disabled label before the drain (agent_disabled).
-        crate::update::reregister_journal::begin_known(&journal, true, &plist)?;
+        let config_dir = self.config_dir();
+        crate::update::reregister_journal::begin_known(&journal, true, &plist, &config_dir)?;
         let unwind = |journal: Arc<crate::update::txn::TxnStore>| {
             let service = Arc::clone(&self.service);
             blocking(move || {
@@ -850,16 +860,26 @@ impl RestartTarget {
                 "The launch agent did not unload after re-registration",
             ));
         }
-        let _ = crate::update::reregister_journal::advance(&journal, "booted_out");
+        let _ = crate::update::reregister_journal::advance_unloaded(&journal, &config_dir);
         let service = Arc::clone(&self.service);
         let plist_for_bootstrap = plist.clone();
+        let gate_dir = config_dir.clone();
+        // Codex r3 #1: a CLI stop that lands while the job is unloaded wins.
         match blocking(move || {
-            service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
+            crate::update::registration::gated_launch(&gate_dir, || {
+                service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
+            })
         })
         .await
         {
             Ok(()) => {
-                let _ = crate::update::reregister_journal::clear(&journal);
+                let service = Arc::clone(&self.service);
+                let settled = Arc::clone(&journal);
+                let _ = blocking(move || {
+                    crate::update::reregister_journal::settle(&settled, service.as_ref());
+                    Ok(())
+                })
+                .await;
                 Ok(())
             }
             Err(error) => {
@@ -877,7 +897,12 @@ impl RestartTarget {
     async fn bootstrap_job(&self) -> Result<(), GuiError> {
         let service = Arc::clone(&self.service);
         let plist = plist_for_home(&self.login_home);
-        blocking(move || service.bootstrap(&plist)).await
+        let config_dir = self.config_dir();
+        // Codex r3 #1: the heal after two unloaded reads honors a CLI stop.
+        blocking(move || {
+            crate::update::registration::gated_launch(&config_dir, || service.bootstrap(&plist))
+        })
+        .await
     }
 }
 

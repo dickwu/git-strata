@@ -159,8 +159,9 @@ pub struct Observed<'a> {
     pub same_build: bool,
     /// A CLI `daemon stop` recorded its intent ([`STOP_INTENT`]).
     pub stop_intent: bool,
-    /// This pass closed an interrupted re-register record: the app itself
-    /// unloaded the job, so an older `sigterm` record is not a CLI stop.
+    /// The app's own unload evidence matches the current shutdown record
+    /// ([`reregister_journal::app_unloaded`]): an older `sigterm` record is
+    /// then not a CLI stop.
     pub app_unloaded: bool,
 }
 
@@ -193,23 +194,83 @@ pub fn supervise(o: &Observed) -> Supervise {
 }
 
 /// `git-strata daemon stop`'s recorded intent, next to `last_shutdown.json`
-/// (the CLI writes it before booting out, also against an unloaded job;
-/// `daemon start` and the app's Start remove it).
-pub const STOP_INTENT: &str = "stop_intent.json";
+/// (the CLI writes it under the launch gate before booting out, also
+/// against an unloaded job; `daemon start` and the app's Start remove it).
+pub const STOP_INTENT: &str = strata_client::launch_gate::STOP_INTENT;
 
+pub use strata_client::launch_gate::LaunchGate;
+
+/// How long the app waits for a CLI start/stop to release the launch gate.
+pub const GATE_WAIT: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(15)
+};
+
+/// Strict read for a display or a decision: an unreadable intent counts as
+/// recorded (Codex r3 #1: marker I/O failures are never "no stop").
 pub fn stop_intended(config_dir: &Path) -> bool {
-    config_dir.join(STOP_INTENT).exists()
+    strata_client::launch_gate::stop_intended(config_dir).unwrap_or(true)
+}
+
+/// Take the cross-process launch gate the CLI's `daemon stop` holds.
+pub fn acquire_gate(config_dir: &Path) -> Result<LaunchGate, GuiError> {
+    LaunchGate::acquire(config_dir, GATE_WAIT).map_err(|e| {
+        GuiError::new(
+            Code::Busy,
+            "A daemon start or stop from the command line has not finished",
+            json!({"reason": "launch_in_flight", "error": e.to_string()}),
+        )
+    })
+}
+
+pub fn cli_stopped() -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        "The daemon was stopped with `git-strata daemon stop`; it stays stopped until Start",
+        json!({"reason": "cli_stopped"}),
+    )
+}
+
+/// Codex r3 #1: every launch the app dispatches on its own runs here: under
+/// the launch gate, after a strict intent read. A CLI stop is then wholly
+/// before (no launch) or wholly after it (its bootout unloads the job).
+pub fn gated_launch<T>(
+    config_dir: &Path,
+    dispatch: impl FnOnce() -> Result<T, GuiError>,
+) -> Result<T, GuiError> {
+    let gate = acquire_gate(config_dir)?;
+    if gate.stop_intended().unwrap_or(true) {
+        return Err(cli_stopped());
+    }
+    let result = dispatch();
+    drop(gate);
+    result
 }
 
 /// The user asked the app to start the daemon: a CLI stop no longer holds.
-pub fn clear_stop_intent(home: &Path) {
-    if let Some(dir) = crate::socket::socket_for_home(home).parent() {
-        let _ = fs::remove_file(dir.join(STOP_INTENT));
-    }
+/// The caller keeps the gate until its own launch was dispatched.
+pub fn clear_stop_intent(config_dir: &Path) -> Result<LaunchGate, GuiError> {
+    let gate = acquire_gate(config_dir)?;
+    gate.clear_stop_intent().map_err(|e| {
+        GuiError::new(
+            Code::Unknown,
+            "The recorded `git-strata daemon stop` could not be removed",
+            json!({"reason": "stop_intent_unwritable", "error": e.to_string()}),
+        )
+    })?;
+    Ok(gate)
 }
 
-/// The daemon's `last_shutdown.json` mode, next to its socket.
-pub fn last_shutdown_mode(config_dir: &Path) -> Option<String> {
+/// The config dir (socket's parent) for a login home.
+pub fn config_dir_for_home(home: &Path) -> PathBuf {
+    crate::socket::socket_for_home(home)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default()
+}
+
+fn last_shutdown(config_dir: &Path) -> Option<serde_json::Value> {
     use std::io::Read;
     let mut text = String::new();
     fs::File::open(config_dir.join("last_shutdown.json"))
@@ -217,8 +278,24 @@ pub fn last_shutdown_mode(config_dir: &Path) -> Option<String> {
         .take(65536)
         .read_to_string(&mut text)
         .ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value["mode"].as_str().map(str::to_owned)
+    serde_json::from_str(&text).ok()
+}
+
+/// Which shutdown `last_shutdown.json` describes: its `epoch` (one per
+/// daemon run), else its `at`.
+pub fn last_shutdown_identity(config_dir: &Path) -> Option<String> {
+    let value = last_shutdown(config_dir)?;
+    value["epoch"]
+        .as_str()
+        .or_else(|| value["at"].as_str())
+        .map(str::to_owned)
+}
+
+/// The daemon's `last_shutdown.json` mode, next to its socket.
+pub fn last_shutdown_mode(config_dir: &Path) -> Option<String> {
+    last_shutdown(config_dir)?["mode"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Drop a loaded-but-stopped job and bootstrap the current plist.
@@ -228,7 +305,25 @@ pub fn reregister_down_daemon(
     service: &dyn ServiceManager,
     plist: &Path,
     journal: &TxnStore,
+    config_dir: &Path,
 ) -> Result<(), GuiError> {
+    reregister_down_daemon_gated(service, plist, journal, config_dir, None)
+}
+
+/// [`reregister_down_daemon`] for a caller that already holds the launch
+/// gate (`held`, Start); otherwise the launch takes it.
+pub fn reregister_down_daemon_gated(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    journal: &TxnStore,
+    config_dir: &Path,
+    held: Option<&LaunchGate>,
+) -> Result<(), GuiError> {
+    let launch = |dispatch: &dyn Fn() -> Result<(), GuiError>| match held {
+        Some(gate) if gate.stop_intended().unwrap_or(true) => Err(cli_stopped()),
+        Some(_) => dispatch(),
+        None => gated_launch(config_dir, dispatch),
+    };
     let state = agent_state(service, plist)?;
     match state {
         AgentState::NotInstalled | AgentState::Foreign => {
@@ -253,19 +348,18 @@ pub fn reregister_down_daemon(
                     json!({"reason": "agent_disabled"}),
                 ));
             }
-            reregister_journal::begin_known(journal, true, plist)?;
+            reregister_journal::begin_known(journal, true, plist, config_dir)?;
             let result = disable_and_bootout_stopped(service)
                 .and_then(|()| wait_unloaded(service, UNLOAD_WAIT))
                 .and_then(|()| {
-                    let _ = reregister_journal::advance(journal, "booted_out");
-                    enable_and_bootstrap(service, plist)
+                    let _ = reregister_journal::advance_unloaded(journal, config_dir);
+                    launch(&|| enable_and_bootstrap(service, plist))
                 });
             // Every exit after the disable must leave the label enabled:
-            // recovery and Start both treat a disabled label as a fence.
+            // recovery and Start both treat a disabled label as a fence. A
+            // CLI stop seen at the gate leaves the job unloaded, enabled.
             match result {
-                Ok(()) => {
-                    let _ = reregister_journal::clear(journal);
-                }
+                Ok(()) => reregister_journal::settle(journal, service),
                 Err(error) => {
                     reregister_journal::unwind(journal, service);
                     return Err(error);
@@ -273,7 +367,20 @@ pub fn reregister_down_daemon(
             }
         }
         AgentState::Installed => {
-            enable_and_bootstrap(service, plist)?;
+            // Codex r3 #3: never enable here (a disabled label is a fence
+            // someone owns), and journal the bootstrap: a timed-out child
+            // can still land, so the record stays until none is running.
+            if service.print_disabled(AGENT_LABEL)? {
+                return Err(GuiError::new(
+                    Code::Unsupported,
+                    "The daemon's launch agent is disabled",
+                    json!({"reason": "agent_disabled"}),
+                ));
+            }
+            reregister_journal::begin_bootstrap(journal, plist)?;
+            let result = launch(&|| service.bootstrap(plist));
+            reregister_journal::settle(journal, service);
+            result?;
         }
     }
     Ok(())
@@ -426,7 +533,6 @@ pub fn recover_sync(
     bundle: RegistrationStamp,
     program: &Path,
     serve_wait: Duration,
-    app_unloaded: bool,
 ) -> Result<Supervise, GuiError> {
     if daemon_is_up(socket) {
         if let Some(status) = daemon_status(socket)
@@ -446,7 +552,8 @@ pub fn recover_sync(
         Err(_) => return Ok(Supervise::Leave),
     };
     let plist = plist_for_home(home);
-    let mode = socket.parent().and_then(last_shutdown_mode);
+    let config_dir = socket.parent().unwrap_or(Path::new("/"));
+    let mode = last_shutdown_mode(config_dir);
     let decision = supervise(&Observed {
         up: false,
         has_plist: plist.is_file(),
@@ -454,8 +561,8 @@ pub fn recover_sync(
         job,
         last_shutdown: mode.as_deref(),
         same_build: read_stamp(home).is_some_and(|stamp| stamp.matches(&bundle)),
-        stop_intent: socket.parent().is_none_or(stop_intended),
-        app_unloaded,
+        stop_intent: stop_intended(config_dir),
+        app_unloaded: reregister_journal::app_unloaded(&journal(home), config_dir),
     });
     match decision {
         Supervise::Leave | Supervise::StayStopped => return Ok(decision),
@@ -489,14 +596,14 @@ pub fn recover_sync(
                     }),
                 ));
             }
-            service.kickstart(AGENT_LABEL)?;
+            gated_launch(config_dir, || service.kickstart(AGENT_LABEL))?;
         }
         Supervise::Reregister => {
             let planned = plist_program(&plist);
             if !planned.as_deref().is_some_and(|p| same_file(p, program)) {
                 return Err(program_mismatch(planned.as_deref(), program));
             }
-            reregister_down_daemon(service, &plist, &journal(home))?;
+            reregister_down_daemon(service, &plist, &journal(home), config_dir)?;
         }
     }
     stamp_when_serving(home, socket, &bundle, serve_wait);
@@ -621,6 +728,9 @@ mod tests {
         program: Mutex<Option<PathBuf>>,
         disabled: Mutex<bool>,
         outstanding: Mutex<bool>,
+        /// A CLI `daemon stop` that completes right after the app's bootout
+        /// (the unloaded interval): its intent lands in this config dir.
+        intent_on_bootout: Option<PathBuf>,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -641,6 +751,7 @@ mod tests {
                 program: Mutex::new(None),
                 disabled: Mutex::new(false),
                 outstanding: Mutex::new(false),
+                intent_on_bootout: None,
             }
         }
     }
@@ -707,6 +818,9 @@ mod tests {
             }
             self.trace.lock().unwrap().push("bootout");
             *self.state.lock().unwrap() = AgentState::Installed;
+            if let Some(dir) = &self.intent_on_bootout {
+                fs::write(dir.join(STOP_INTENT), b"{}").unwrap();
+            }
             Ok(())
         }
         fn enable(&self, _: &str) -> Result<(), GuiError> {
@@ -737,7 +851,7 @@ mod tests {
         let plist = dir.path().join("com.gwd.git-stratad.plist");
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Loaded, plist.clone());
-        reregister_down_daemon(&service, &plist, &store(&dir)).unwrap();
+        reregister_down_daemon(&service, &plist, &store(&dir), dir.path()).unwrap();
         assert_eq!(
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable", "bootstrap"]
@@ -751,7 +865,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Loaded, plist.clone());
         *service.pid.lock().unwrap() = Some(41);
-        let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
+        let error = reregister_down_daemon(&service, &plist, &store(&dir), dir.path()).unwrap_err();
         assert_eq!(error.reason(), Some("daemon_still_running"));
         assert!(service.trace.lock().unwrap().is_empty());
     }
@@ -764,7 +878,7 @@ mod tests {
         let mut service = FakeService::new(AgentState::Loaded, plist.clone());
         *service.disabled.lock().unwrap() = true;
         service.fail_bootout = true;
-        let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
+        let error = reregister_down_daemon(&service, &plist, &store(&dir), dir.path()).unwrap_err();
         assert_eq!(error.reason(), Some("agent_disabled"));
         assert!(service.trace.lock().unwrap().is_empty(), "nothing changed");
         assert!(*service.disabled.lock().unwrap(), "still disabled");
@@ -778,7 +892,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let mut service = FakeService::new(AgentState::Loaded, plist.clone());
         service.fail_bootout = true;
-        let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
+        let error = reregister_down_daemon(&service, &plist, &store(&dir), dir.path()).unwrap_err();
         assert_eq!(error.reason(), Some("bootout_target_changed"));
         assert_eq!(
             *service.trace.lock().unwrap(),
@@ -795,7 +909,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let mut service = FakeService::new(AgentState::Loaded, plist.clone());
         service.fail_print_after_bootout = true;
-        let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
+        let error = reregister_down_daemon(&service, &plist, &store(&dir), dir.path()).unwrap_err();
         assert_eq!(error.reason(), Some("launchctl_failed"));
         assert_eq!(
             *service.trace.lock().unwrap(),
@@ -810,7 +924,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Loaded, plist.clone());
         *service.failed_enables.lock().unwrap() = 1;
-        let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
+        let error = reregister_down_daemon(&service, &plist, &store(&dir), dir.path()).unwrap_err();
         assert_eq!(error.reason(), Some("launchctl_failed"));
         assert_eq!(
             *service.trace.lock().unwrap(),
@@ -824,8 +938,95 @@ mod tests {
         let plist = dir.path().join("com.gwd.git-stratad.plist");
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Installed, plist.clone());
-        reregister_down_daemon(&service, &plist, &store(&dir)).unwrap();
-        assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
+        let journal = store(&dir);
+        reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap();
+        // Codex r3 #3: no redundant enable, and the record closed once no
+        // mutation was outstanding.
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
+    #[test]
+    fn an_unloaded_job_behind_a_disabled_label_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        *service.disabled.lock().unwrap() = true;
+        let journal = store(&dir);
+        let error = reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap_err();
+        assert_eq!(error.reason(), Some("agent_disabled"));
+        assert!(service.trace.lock().unwrap().is_empty());
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
+    // Codex r3 #3: a bootstrap child still running past its deadline keeps
+    // the record open, so the next owner waits for it.
+    #[test]
+    fn a_delayed_bootstrap_child_keeps_the_record_until_it_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        *service.outstanding.lock().unwrap() = true;
+        let journal = store(&dir);
+        reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap();
+        let record = reregister_journal::pending(&journal).unwrap().unwrap();
+        assert_eq!(record["phase"], json!("bootstrapping"));
+        assert_eq!(
+            journal.require_idle().unwrap_err().reason(),
+            Some("reregister_pending")
+        );
+        assert_eq!(
+            reregister_journal::reconcile(&journal, &service)
+                .unwrap_err()
+                .reason(),
+            Some("reregister_pending")
+        );
+        *service.outstanding.lock().unwrap() = false;
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
+    // Codex r3 #1: a CLI stop that completes while the app has the job
+    // unloaded wins: no bootstrap, label enabled again, job stays down.
+    #[test]
+    fn a_cli_stop_during_the_unloaded_interval_is_not_reversed() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let mut service = FakeService::new(AgentState::Loaded, plist.clone());
+        service.intent_on_bootout = Some(dir.path().to_path_buf());
+        let journal = store(&dir);
+        let error = reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap_err();
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable"]
+        );
+        assert!(!*service.disabled.lock().unwrap());
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
+    // Codex r3 #1: while a CLI start/stop holds the gate the app dispatches
+    // nothing; it reports Busy and the next pass decides again.
+    #[test]
+    fn no_launch_is_dispatched_while_the_cli_holds_the_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        let held = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        let journal = store(&dir);
+        let error = reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap_err();
+        assert_eq!(error.reason(), Some("launch_in_flight"));
+        assert!(service.trace.lock().unwrap().is_empty());
+        drop(held);
+        // An unreadable intent counts as a stop, never as "no stop".
+        fs::create_dir(dir.path().join(STOP_INTENT)).unwrap();
+        assert!(stop_intended(dir.path()));
+        let error = gated_launch(dir.path(), || Ok(())).unwrap_err();
+        assert_eq!(error.reason(), Some("cli_stopped"));
     }
 
     /// A home with a plist that runs `<home>/git-stratad` (returned as the
@@ -892,7 +1093,6 @@ mod tests {
                 bundle(),
                 &self.program,
                 Duration::ZERO,
-                false,
             )
         }
     }
@@ -930,7 +1130,7 @@ mod tests {
         write_stamp(&d.home, &bundle()).unwrap();
         let service = d.service(AgentState::Installed);
         assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
-        assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
 
         let d = down_home(None);
         write_stamp(&d.home, &bundle()).unwrap();
@@ -1035,6 +1235,77 @@ mod tests {
         assert!(service.trace.lock().unwrap().is_empty());
     }
 
+    fn shutdown(d: &Down, epoch: &str) {
+        fs::write(
+            d.socket.parent().unwrap().join("last_shutdown.json"),
+            format!(r#"{{"mode":"sigterm","epoch":"{epoch}"}}"#),
+        )
+        .unwrap();
+    }
+
+    // Codex r3 #2: the app's unload evidence outlives the re-register record.
+    // A crash right after its clear still lets an older SIGTERM restart.
+    #[test]
+    fn the_apps_unload_survives_a_crash_after_the_record_was_cleared() {
+        let d = down_home(None);
+        write_stamp(&d.home, &bundle()).unwrap();
+        shutdown(&d, "e1");
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap();
+        let plist = plist_for_home(&d.home);
+        reregister_journal::begin_known(&journal, true, &plist, config).unwrap();
+        reregister_journal::advance_unloaded(&journal, config).unwrap();
+        reregister_journal::clear(&journal).unwrap();
+        // crash here: nothing in this process remembers the unload.
+        let service = d.service(AgentState::Installed);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
+    }
+
+    // Codex r3 #2: a 0.3.4/0.3.5 CLI (no intent, no gate) stops the daemon
+    // after the app's bootstrap and before its record closed: the new
+    // SIGTERM is not the app's, so it holds.
+    #[test]
+    fn a_frozen_cli_stop_after_the_apps_bootstrap_holds() {
+        let d = down_home(None);
+        write_stamp(&d.home, &bundle()).unwrap();
+        shutdown(&d, "e1");
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap();
+        let plist = plist_for_home(&d.home);
+        reregister_journal::begin_known(&journal, true, &plist, config).unwrap();
+        reregister_journal::advance_unloaded(&journal, config).unwrap();
+        // The bootstrapped daemon ran (epoch e2) and the old CLI booted it
+        // out; the app crashed before clearing its record.
+        shutdown(&d, "e2");
+        let service = d.service(AgentState::Installed);
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        // Reconcile only re-enabled the label; nothing loaded the job.
+        assert_eq!(*service.trace.lock().unwrap(), ["enable"]);
+    }
+
+    // Codex r3 #2: no shutdown identity proves nothing; an unloaded job
+    // after a SIGTERM stays stopped until Start.
+    #[test]
+    fn unload_evidence_without_a_shutdown_identity_does_not_restart() {
+        let d = down_home(Some("sigterm"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap();
+        reregister_journal::begin_known(&journal, true, &plist_for_home(&d.home), config).unwrap();
+        reregister_journal::clear(&journal).unwrap();
+        assert!(!reregister_journal::app_unloaded(&journal, config));
+        let service = d.service(AgentState::Installed);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        // Start forgets the evidence.
+        shutdown(&d, "e1");
+        reregister_journal::begin_known(&journal, true, &plist_for_home(&d.home), config).unwrap();
+        assert!(reregister_journal::app_unloaded(&journal, config));
+        reregister_journal::forget_unload(&journal).unwrap();
+        assert!(!reregister_journal::app_unloaded(&journal, config));
+    }
+
     #[test]
     fn two_missing_hashes_never_prove_the_same_build() {
         let unsigned = RegistrationStamp::from_bundle("0.3.6", None);
@@ -1115,7 +1386,7 @@ mod tests {
             }
         }
         let spy = Spy(&service, &journal, Mutex::new(None));
-        reregister_down_daemon(&spy, &plist, &journal).unwrap();
+        reregister_down_daemon(&spy, &plist, &journal, dir.path()).unwrap();
         assert_eq!(*spy.2.lock().unwrap(), Some(true));
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
     }
@@ -1129,7 +1400,7 @@ mod tests {
         // Every enable fails: the record must survive the attempt.
         *service.failed_enables.lock().unwrap() = 10;
         let journal = store(&dir);
-        reregister_down_daemon(&service, &plist, &journal).unwrap_err();
+        reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap_err();
         let record = reregister_journal::pending(&journal).unwrap().unwrap();
         assert_eq!(record["was_enabled"], json!(true));
         assert_eq!(record["phase"], json!("booted_out"));
@@ -1160,7 +1431,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Installed, plist.clone());
         let journal = store(&dir);
-        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        reregister_journal::begin(&journal, &service, &plist, dir.path()).unwrap();
         service.disable(AGENT_LABEL).unwrap();
         // The disable timed out and is still running.
         *service.outstanding.lock().unwrap() = true;
@@ -1188,7 +1459,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Installed, plist.clone());
         let journal = store(&dir);
-        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        reregister_journal::begin(&journal, &service, &plist, dir.path()).unwrap();
         *service.disabled.lock().unwrap() = true;
         // A Move record written alongside (older build) owns the fence.
         journal
@@ -1216,7 +1487,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            reregister_journal::begin_known(&journal, true, &plist)
+            reregister_journal::begin_known(&journal, true, &plist, dir.path())
                 .unwrap_err()
                 .reason(),
             Some("update_in_progress")
@@ -1231,7 +1502,7 @@ mod tests {
         let service = FakeService::new(AgentState::Installed, plist.clone());
         *service.disabled.lock().unwrap() = true;
         let journal = store(&dir);
-        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        reregister_journal::begin(&journal, &service, &plist, dir.path()).unwrap();
         reregister_journal::unwind(&journal, &service);
         assert!(*service.disabled.lock().unwrap());
         assert!(!service.trace.lock().unwrap().contains(&"enable"));
@@ -1246,7 +1517,7 @@ mod tests {
         let service = FakeService::new(AgentState::Loaded, plist.clone());
         let journal = store(&dir);
         // Crash between writing the record and dispatching disable.
-        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        reregister_journal::begin(&journal, &service, &plist, dir.path()).unwrap();
         assert!(reregister_journal::reconcile(&journal, &service).unwrap());
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
     }
@@ -1259,14 +1530,14 @@ mod tests {
         let service = FakeService::new(AgentState::Installed, plist.clone());
         *service.disabled.lock().unwrap() = true;
         let journal = store(&dir);
-        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        reregister_journal::begin(&journal, &service, &plist, dir.path()).unwrap();
         assert_eq!(
             reregister_journal::pending(&journal).unwrap().unwrap()["was_enabled"],
             json!(false)
         );
         // A second flow cannot open another record.
         assert_eq!(
-            reregister_journal::begin(&journal, &service, &plist)
+            reregister_journal::begin(&journal, &service, &plist, dir.path())
                 .unwrap_err()
                 .reason(),
             Some("reregister_pending")

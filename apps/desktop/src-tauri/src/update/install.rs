@@ -91,6 +91,11 @@ pub trait InstallDaemon: Send + Sync {
     fn close_error(&self, after: SystemTime) -> Option<Value>;
     /// The last verified schema for the current config's store root, if known.
     fn retained_store_schema(&self) -> Option<u32>;
+    /// The daemon's config dir (launch gate, stop intent). `None` skips the
+    /// gate (adapters without a CLI to race).
+    fn config_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Inspect the two files in the daemon's config directory. A stale Unix
@@ -3103,6 +3108,17 @@ impl InstallCoordinator {
         self.service(|service| service.kickstart(AGENT_LABEL)).await
     }
 
+    async fn gated_bootstrap(&self) -> Result<(), GuiError> {
+        let Some(dir) = self.adapters.daemon.config_dir() else {
+            return self.bootstrap().await;
+        };
+        let plist = self.paths.plist.clone();
+        self.service(move |service| {
+            crate::update::registration::gated_launch(&dir, || service.bootstrap(&plist))
+        })
+        .await
+    }
+
     async fn require_enabled(&self) -> Result<(), GuiError> {
         if self.disabled().await? {
             Err(agent_disabled())
@@ -3755,7 +3771,17 @@ impl InstallCoordinator {
                                 json!({ "reason": "agent_removed" }),
                             ));
                         }
-                        self.bootstrap().await?;
+                        // Codex r3 #1: two unloaded reads may be a CLI
+                        // stop; the heal runs under the launch gate and
+                        // honors a recorded stop.
+                        if let Err(error) = self.gated_bootstrap().await {
+                            if error.reason() == Some("cli_stopped") {
+                                progress(UpdateState::DaemonFailed {
+                                    reason: "cli_stopped".into(),
+                                });
+                            }
+                            return Err(error);
+                        }
                         healed = true;
                         unloaded = 0;
                     }

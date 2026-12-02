@@ -582,6 +582,8 @@ impl Starter {
         };
         let mut journal = None;
         let mut stamp_home = None;
+        let mut config_dir = None;
+        let mut launch_gate = None;
         let _lifecycle = if let Some(lifecycle) = &self.lifecycle {
             let guard = lifecycle
                 .try_lock()
@@ -599,9 +601,21 @@ impl Starter {
                 .map_err(|e| GuiError::internal(format!("reconcile panicked: {e}")))??;
             }
             store.require_idle()?;
+            // The user asked to start: a recorded CLI stop no longer holds,
+            // nor does earlier unload evidence. The launch gate stays held
+            // until this Start dispatched, so a CLI stop issued meanwhile
+            // runs after it (Codex r3 #1).
+            let dir = crate::update::registration::config_dir_for_home(&home);
+            let gate = tokio::task::spawn_blocking({
+                let dir = dir.clone();
+                move || crate::update::registration::clear_stop_intent(&dir)
+            })
+            .await
+            .map_err(|e| GuiError::internal(format!("launch gate panicked: {e}")))??;
+            launch_gate = Some(gate);
+            crate::update::reregister_journal::forget_unload(&store)?;
             journal = Some(store);
-            // The user asked to start: a recorded CLI stop no longer holds.
-            crate::update::registration::clear_stop_intent(&home);
+            config_dir = Some(dir);
             stamp_home = Some(home);
             Some(guard)
         } else {
@@ -630,16 +644,28 @@ impl Starter {
         }
         progress(Progress::Launching { action });
         let p = plist.clone();
-        tokio::task::spawn_blocking(move || match journal.filter(|_| reregister) {
-            Some(store) => {
-                match crate::update::registration::reregister_down_daemon(sm.as_ref(), &p, &store) {
-                    Err(e) if e.reason() == Some("daemon_still_running") => {
-                        run(sm.as_ref(), Action::Kickstart, &p)
+        // Start holds the gate itself (taken above): its re-register
+        // dispatches under that gate instead of taking it again.
+        let dir = config_dir.unwrap_or_default();
+        tokio::task::spawn_blocking(move || {
+            let held = launch_gate;
+            match journal.filter(|_| reregister) {
+                Some(store) => {
+                    match crate::update::registration::reregister_down_daemon_gated(
+                        sm.as_ref(),
+                        &p,
+                        &store,
+                        &dir,
+                        held.as_ref(),
+                    ) {
+                        Err(e) if e.reason() == Some("daemon_still_running") => {
+                            run(sm.as_ref(), Action::Kickstart, &p)
+                        }
+                        other => other,
                     }
-                    other => other,
                 }
+                None => run(sm.as_ref(), action, &p),
             }
-            None => run(sm.as_ref(), action, &p),
         })
         .await
         .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??;

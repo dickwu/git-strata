@@ -58,13 +58,42 @@ pub fn pending(store: &TxnStore) -> Result<Option<Value>, GuiError> {
 
 /// Write the record before `disable`. A failed disabled-state read stops
 /// here, before anything changed.
-pub fn begin(store: &TxnStore, service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
+pub fn begin(
+    store: &TxnStore,
+    service: &dyn ServiceManager,
+    plist: &Path,
+    config_dir: &Path,
+) -> Result<(), GuiError> {
     let was_enabled = !service.print_disabled(AGENT_LABEL)?;
-    begin_known(store, was_enabled, plist)
+    begin_known(store, was_enabled, plist, config_dir)
 }
 
-/// [`begin`] for a caller that already verified the label's state.
-pub fn begin_known(store: &TxnStore, was_enabled: bool, plist: &Path) -> Result<(), GuiError> {
+/// [`begin`] for a caller that already verified the label's state. Also
+/// records [`UNLOAD_KEY`]: the app is about to unload the job itself.
+pub fn begin_known(
+    store: &TxnStore,
+    was_enabled: bool,
+    plist: &Path,
+    config_dir: &Path,
+) -> Result<(), GuiError> {
+    open_record(store, "disabling", was_enabled, plist, Some(config_dir))
+}
+
+/// Codex r3 #3: a bootstrap of an already-unloaded job is journaled too
+/// (a timed-out child can land late). The app did not unload this job, so
+/// no unload evidence is written.
+pub fn begin_bootstrap(store: &TxnStore, plist: &Path) -> Result<(), GuiError> {
+    open_record(store, "bootstrapping", true, plist, None)
+}
+
+fn open_record(
+    store: &TxnStore,
+    phase: &str,
+    was_enabled: bool,
+    plist: &Path,
+    unload_evidence: Option<&Path>,
+) -> Result<(), GuiError> {
+    let prior = unload_evidence.map(super::registration::last_shutdown_identity);
     store.edit_document(|document| {
         if document.get(KEY).is_some_and(|value| !value.is_null()) {
             return Err(pending_error());
@@ -77,12 +106,23 @@ pub fn begin_known(store: &TxnStore, was_enabled: bool, plist: &Path) -> Result<
         document.insert(
             KEY.into(),
             json!({
-                "phase": "disabling",
+                "phase": phase,
                 "was_enabled": was_enabled,
                 "plist": plist.display().to_string(),
                 "requested_ms": now_ms(),
             }),
         );
+        if let Some(prior) = prior {
+            document.insert(
+                UNLOAD_KEY.into(),
+                json!({
+                    "prior_shutdown": prior,
+                    "after_unload": null,
+                    "plist": plist.display().to_string(),
+                    "at_ms": now_ms(),
+                }),
+            );
+        }
         Ok(())
     })
 }
@@ -95,6 +135,60 @@ pub fn advance(store: &TxnStore, phase: &str) -> Result<(), GuiError> {
         }
         Ok(())
     })
+}
+
+/// `booted_out`, plus the shutdown record seen once the app's own bootout
+/// was confirmed (a daemon that was still exiting may have written one).
+pub fn advance_unloaded(store: &TxnStore, config_dir: &Path) -> Result<(), GuiError> {
+    let after = super::registration::last_shutdown_identity(config_dir);
+    store.edit_document(|document| {
+        if let Some(Value::Object(record)) = document.get_mut(KEY) {
+            record.insert("phase".into(), json!("booted_out"));
+        }
+        if let Some(Value::Object(evidence)) = document.get_mut(UNLOAD_KEY) {
+            evidence.insert("after_unload".into(), json!(after));
+        }
+        Ok(())
+    })
+}
+
+/// Codex r3 #2: evidence that the app itself unloaded the job, kept past the
+/// re-register record (a crash right after its clear keeps it). Not an
+/// owner: nothing waits on it. Start removes it; the next unload replaces it.
+pub const UNLOAD_KEY: &str = "app_unload";
+
+/// The last unload was the app's and no daemon has shut down since: the
+/// current `last_shutdown.json` is the one seen when the app began, or right
+/// after its bootout. A missing record or identity proves nothing.
+pub fn app_unloaded(store: &TxnStore, config_dir: &Path) -> bool {
+    let Some(current) = super::registration::last_shutdown_identity(config_dir) else {
+        return false;
+    };
+    let Ok(document) = store.document() else {
+        return false;
+    };
+    let Some(evidence) = document.get(UNLOAD_KEY).filter(|v| v.is_object()) else {
+        return false;
+    };
+    ["prior_shutdown", "after_unload"]
+        .iter()
+        .any(|key| evidence[*key].as_str() == Some(current.as_str()))
+}
+
+/// The user asked to start: earlier unload evidence no longer matters.
+pub fn forget_unload(store: &TxnStore) -> Result<(), GuiError> {
+    store.edit_document(|document| {
+        document.remove(UNLOAD_KEY);
+        Ok(())
+    })
+}
+
+/// Close the record once no label mutation can still land; otherwise keep it
+/// for [`reconcile`] (Codex r3 #3).
+pub fn settle(store: &TxnStore, service: &dyn ServiceManager) {
+    if matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) {
+        let _ = clear(store);
+    }
 }
 
 pub fn clear(store: &TxnStore) -> Result<(), GuiError> {
@@ -130,7 +224,8 @@ fn settled_enabled(service: &dyn ServiceManager) -> bool {
 }
 
 /// Finish an interrupted re-register. Caller holds the lifecycle lock.
-/// Returns whether there was a record. The record guards the disable
+/// Returns whether there was a record. Who unloaded the job is not decided
+/// here: [`UNLOAD_KEY`] outlives this record (Codex r3 #2). The record guards the disable
 /// fence, so it closes once the label is observed enabled again (or was
 /// disabled before the flow began). It never loads the job.
 pub fn reconcile(store: &TxnStore, service: &dyn ServiceManager) -> Result<bool, GuiError> {
