@@ -1008,6 +1008,42 @@ impl RestartTarget {
         .await
     }
 
+    /// The shutdown record's identity now (`last_shutdown.json`).
+    async fn shutdown_identity(&self) -> Option<String> {
+        let dir = self.config_dir();
+        blocking(move || Ok(crate::update::registration::last_shutdown_identity(&dir)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Codex l2r1 #3: the job read unloaded twice, and something other than
+    /// this Restart unloaded it (Restart never unloads or SIGTERMs anything
+    /// once its wait began): a 0.3.4–0.3.6 CLI's stop, which records no
+    /// intent. Evidence, any of: this wait saw the new process (`seen_new`,
+    /// a reply from a new PID or its volume prompt); the app's own
+    /// bootstrap landed and no daemon shut down since
+    /// ([`reregister_journal::external_unload`]); or a daemon run ended on
+    /// SIGTERM after the wait began (`baseline` is the record then). A
+    /// failed read counts as a stop: the job stays down until Start.
+    async fn stopped_externally(&self, seen_new: bool, baseline: Option<String>) -> bool {
+        if seen_new {
+            return true;
+        }
+        let dir = self.config_dir();
+        let journal = crate::update::registration::journal(&self.login_home);
+        blocking(move || {
+            use crate::update::registration::{last_shutdown_identity, last_shutdown_mode};
+            Ok(
+                crate::update::reregister_journal::external_unload(&journal, &dir)
+                    || (last_shutdown_mode(&dir).as_deref() == Some("sigterm")
+                        && last_shutdown_identity(&dir) != baseline),
+            )
+        })
+        .await
+        .unwrap_or(true)
+    }
+
     async fn job_loaded(&self) -> Result<bool, GuiError> {
         let service = Arc::clone(&self.service);
         blocking(move || Ok(service.print(AGENT_LABEL)?.is_some())).await
@@ -1143,6 +1179,10 @@ async fn wait_for_respawn(
     let mut mismatched_cdhash: Option<String> = None;
     let mut unloaded = 0_u8;
     let mut healed = false;
+    // Codex l2r1 #3: what this wait starts from, for telling a stop by a
+    // CLI that records no intent from an unload nobody asked for.
+    let baseline = target.shutdown_identity().await;
+    let mut seen_new = false;
     progress(waiting.clone());
     loop {
         let left = deadline.saturating_duration_since(clock.monotonic());
@@ -1154,6 +1194,7 @@ async fn wait_for_respawn(
             .await
             .unwrap_or_else(|_| Err(GuiError::timeout("daemon_status", budget.as_secs())));
         let asking = status.as_ref().is_err_and(permission_shaped);
+        seen_new |= asking;
         if asking != permission {
             permission = asking;
             progress(if asking {
@@ -1182,6 +1223,9 @@ async fn wait_for_respawn(
                                 "The daemon's launch agent was removed after the restart",
                             ));
                         }
+                        if target.stopped_externally(seen_new, baseline.clone()).await {
+                            return Err(crate::update::registration::cli_stopped());
+                        }
                         target.bootstrap_job().await?;
                         healed = true;
                         unloaded = 0;
@@ -1199,6 +1243,7 @@ async fn wait_for_respawn(
             && candidate.pid != observation.previous.pid
             && candidate.started > observation.previous.started
         {
+            seen_new = true;
             let found_cdhash = status["cdhash"].as_str();
             if candidate.version != observation.expected_version {
                 last_mismatch = Some("daemon_version_mismatch");
@@ -1839,29 +1884,147 @@ mod tests {
         );
     }
 
+    /// A respawn (same binary) whose job reads unloaded twice with no sign
+    /// of anyone stopping it: the heal bootstraps only the app's plist. The
+    /// plist is replaced when the seal arrives.
     #[tokio::test]
     async fn the_heal_does_not_bootstrap_a_plist_that_names_another_program() {
-        let socket = FakeSocket::new(vec![
-            old(None),
-            acquire("heal"),
-            old(Some("heal")),
-            seal("heal", Some(ok(json!({})))),
-            Exchange::disconnected_status(),
-            Exchange::disconnected_status(),
-        ]);
-        // Two drain probes, two during the re-register, two unloaded reads.
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
-        *service.swap_plist.lock().unwrap() = Some(("bootstrap", other_program(&target)));
-        let error = bundle(BUNDLE_VERSION, 7)
+        let swap: Arc<Mutex<Option<(PathBuf, PathBuf)>>> = Arc::default();
+        let on_seal = Arc::clone(&swap);
+        let socket = FakeSocket::with_request_hook(
+            vec![
+                Exchange::status(same_binary_status(OLD_PID, None)),
+                Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                    json!({"on":true,"ttl_s":120}),
+                    Some(ok(json!({"lease_id":"heal"}))),
+                )),
+                Exchange::status(same_binary_status(OLD_PID, Some("heal"))),
+                seal_restart("heal", Some(ok(json!({})))),
+                Exchange::disconnected_status(),
+                Exchange::disconnected_status(),
+            ],
+            move |request| {
+                if request["params"]["seal"] == json!(true)
+                    && let Some((plist, other)) = on_seal.lock().unwrap().take()
+                {
+                    crate::update::registration::write_test_plist(&plist, &other);
+                }
+            },
+        );
+        // Two drain probes, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        *swap.lock().unwrap() = Some((plist_for_home(&target.login_home), other_program(&target)));
+        let error = same_binary_bundle()
             .run(&target, None, &FakeClock::new(), &mut |_| {})
             .await
             .unwrap_err();
         socket.finish(&service);
         assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    /// Codex l2r1 #3: a 0.3.4–0.3.6 CLI boots out the job Restart just
+    /// bootstrapped, before its process ran (no new shutdown record). The
+    /// app's `bootstrapped` evidence makes it a stop: no heal.
+    #[tokio::test]
+    async fn a_frozen_bootout_of_the_restarted_job_is_not_healed() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("frozen"),
+            old(Some("frozen")),
+            seal("frozen", Some(ok(json!({})))),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        // Two drain probes, two during the re-register, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("cli_stopped"));
         assert_eq!(
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable", "bootstrap"]
         );
+    }
+
+    /// Codex l2r1 #3: the respawned process waits on the volume prompt and
+    /// a frozen CLI boots it out (its early SIGTERM is recorded). Having seen
+    /// the new process, two unloaded reads are a stop: no heal.
+    #[tokio::test]
+    async fn a_frozen_stop_during_the_permission_wait_is_not_healed() {
+        let socket = FakeSocket::new(vec![
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"prompt"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("prompt"))),
+            seal_restart("prompt", Some(ok(json!({})))),
+            permission_status(),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        let error = same_binary_bundle()
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    /// Codex l2r1 #3: a new daemon run ended on SIGTERM during the wait
+    /// (recorded after the wait began) and the job is gone: a stop, even
+    /// though no poll saw the new process.
+    #[tokio::test]
+    async fn a_sigterm_recorded_during_the_wait_is_not_healed() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let socket = FakeSocket::with_request_hook(
+            vec![
+                Exchange::status(same_binary_status(OLD_PID, None)),
+                Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                    json!({"on":true,"ttl_s":120}),
+                    Some(ok(json!({"lease_id":"term"}))),
+                )),
+                Exchange::status(same_binary_status(OLD_PID, Some("term"))),
+                seal_restart("term", Some(ok(json!({})))),
+                Exchange::disconnected_status(),
+                Exchange::disconnected_status(),
+            ],
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let config = socket.dir.path().to_path_buf();
+        std::fs::write(
+            config.join("last_shutdown.json"),
+            r#"{"mode":"restart","epoch":"old"}"#,
+        )
+        .unwrap();
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        let clock = FakeClock::new();
+        let error = same_binary_bundle()
+            .run(&target, None, &clock, &mut |state| {
+                // The wait began: a new run is SIGTERMed and records it.
+                if matches!(state, UpdateState::WaitingDaemon { .. }) {
+                    std::fs::write(
+                        config.join("last_shutdown.json"),
+                        r#"{"mode":"sigterm","epoch":"new"}"#,
+                    )
+                    .unwrap();
+                }
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert!(requests.load(Ordering::SeqCst) >= 6);
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert!(service.trace.lock().unwrap().is_empty());
     }
 
     fn same_binary_bundle() -> RestartController {
@@ -1969,31 +2132,33 @@ mod tests {
         assert!(service.trace.lock().unwrap().is_empty());
     }
 
+    /// A respawn whose job disappears with no sign of a stop (Codex l2r1 #3:
+    /// after a re-register's landed bootstrap the same reads are a stop, see
+    /// `a_frozen_bootout_of_the_restarted_job_is_not_healed`).
     #[tokio::test]
     async fn a_removed_job_is_bootstrapped_once_then_fails_with_agent_removed() {
         let socket = FakeSocket::new(vec![
-            old(None),
-            acquire("gone"),
-            old(Some("gone")),
-            seal("gone", Some(ok(json!({})))),
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"gone"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("gone"))),
+            seal_restart("gone", Some(ok(json!({})))),
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
         ]);
-        // Two drain verify probes, two unloaded probes during reregister,
-        // then four unloaded probes during wait after reregister.
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0, 0, 0], &[false; 2]);
-        let error = bundle(BUNDLE_VERSION, 7)
+        // Two drain verify probes, then four unloaded probes while waiting.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
+        let error = same_binary_bundle()
             .run(&target, None, &FakeClock::new(), &mut |_| {})
             .await
             .unwrap_err();
         socket.finish(&service);
         assert_eq!(error.reason(), Some("agent_removed"));
-        assert_eq!(
-            *service.trace.lock().unwrap(),
-            ["disable", "bootout", "enable", "bootstrap", "bootstrap"]
-        );
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
     }
 
     #[tokio::test]
