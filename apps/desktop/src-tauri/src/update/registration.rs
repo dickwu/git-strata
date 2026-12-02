@@ -267,7 +267,7 @@ fn settled(service: &dyn ServiceManager, budget: Duration) -> bool {
     }
 }
 
-fn launch_unsettled() -> GuiError {
+pub(crate) fn launch_unsettled() -> GuiError {
     GuiError::new(
         Code::Busy,
         "An earlier launchctl change of the daemon's launch agent is still running",
@@ -559,6 +559,38 @@ fn plist_program(_plist: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Codex r3 #5 (mythos plan slice 6): the plist a re-register or heal is
+/// about to bootstrap must name `program` (the app's bundled daemon). An
+/// unreadable plist proves nothing and refuses too.
+pub(crate) fn check_plist_program(plist: &Path, program: &Path) -> Result<(), GuiError> {
+    let planned = plist_program(plist);
+    if planned.as_deref().is_some_and(|p| same_file(p, program)) {
+        Ok(())
+    } else {
+        Err(program_mismatch(planned.as_deref(), program))
+    }
+}
+
+/// A LaunchAgent plist that runs `program` (tests of the flows above).
+#[cfg(test)]
+pub(crate) fn write_test_plist(plist: &Path, program: &Path) {
+    use crate::update::move_daemon::PlistValue;
+    let mut doc = crate::update::move_daemon::Plist::new();
+    doc.insert("Label".into(), PlistValue::String(AGENT_LABEL.into()));
+    doc.insert(
+        "ProgramArguments".into(),
+        PlistValue::Array(vec![PlistValue::String(program.display().to_string())]),
+    );
+    if let Some(parent) = plist.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(
+        plist,
+        crate::update::bundle::encode_move_plist(&doc).unwrap(),
+    )
+    .unwrap();
+}
+
 fn program_mismatch(found: Option<&Path>, expected: &Path) -> GuiError {
     GuiError::new(
         Code::Unsupported,
@@ -669,10 +701,7 @@ pub fn recover_sync(
             gated_launch(config_dir, service, || service.kickstart(AGENT_LABEL))?;
         }
         Supervise::Reregister => {
-            let planned = plist_program(&plist);
-            if !planned.as_deref().is_some_and(|p| same_file(p, program)) {
-                return Err(program_mismatch(planned.as_deref(), program));
-            }
+            check_plist_program(&plist, program)?;
             reregister_down_daemon(service, &plist, &journal(home), config_dir)?;
         }
     }
@@ -1162,18 +1191,7 @@ mod tests {
     }
 
     fn write_plist(plist: &Path, program: &Path) {
-        use crate::update::move_daemon::PlistValue;
-        let mut doc = crate::update::move_daemon::Plist::new();
-        doc.insert("Label".into(), PlistValue::String(AGENT_LABEL.into()));
-        doc.insert(
-            "ProgramArguments".into(),
-            PlistValue::Array(vec![PlistValue::String(program.display().to_string())]),
-        );
-        fs::write(
-            plist,
-            crate::update::bundle::encode_move_plist(&doc).unwrap(),
-        )
-        .unwrap();
+        super::write_test_plist(plist, program);
     }
 
     fn down_home(mode: Option<&str>) -> Down {

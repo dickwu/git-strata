@@ -374,8 +374,12 @@ impl RestartController {
         strata_client::require_feature(&status, DRAIN_FEATURE)?;
         let previous = identity(&status)?;
         target.verify_job(previous.pid, true).await?;
-        self.check_bundle(target, &status, &previous.version, acknowledgement)
+        let first = self
+            .check_bundle(target, &status, &previous.version, acknowledgement)
             .await?;
+        if first.reregister {
+            target.check_reregister().await?;
+        }
         // Before any lease: a request waiting on a person refuses; a daemon
         // without the soft phase also refuses on long work, so writes are
         // never fenced for a wait that cannot end soon.
@@ -525,6 +529,11 @@ impl RestartController {
                     .check_bundle(target, &status, &previous.version, acknowledgement)
                     .await?;
                 target.verify_job(previous.pid, true).await?;
+                // Codex r3 #5: never seal (stop) for a re-register that
+                // could not bootstrap the app's daemon.
+                if expected.reregister {
+                    target.check_reregister().await?;
+                }
                 if !flight.begin_seal() {
                     return Ok(None);
                 }
@@ -817,9 +826,32 @@ impl RestartTarget {
             .unwrap_or_default()
     }
 
+    /// Before a re-register changes anything: the plist must name the
+    /// bundled daemon, and no earlier label change may still land.
+    async fn check_reregister(&self) -> Result<(), GuiError> {
+        let plist = plist_for_home(&self.login_home);
+        let program = self.program.clone();
+        let service = Arc::clone(&self.service);
+        blocking(move || {
+            crate::update::registration::check_plist_program(&plist, &program)?;
+            if service.mutation_outstanding(AGENT_LABEL)? {
+                return Err(crate::update::registration::launch_unsettled());
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn reregister(&self, clock: &dyn Clock, deadline: Instant) -> Result<(), GuiError> {
         self.wait_until_stopped(clock, deadline).await?;
         let plist = plist_for_home(&self.login_home);
+        // Checked again after the stop: the plist may have changed while
+        // the daemon drained. Nothing has changed yet; the job stays down.
+        {
+            let (plist, program) = (plist.clone(), self.program.clone());
+            blocking(move || crate::update::registration::check_plist_program(&plist, &program))
+                .await?;
+        }
         let journal = Arc::new(crate::update::registration::journal(&self.login_home));
         // verify_job refused a disabled label before the drain (agent_disabled).
         let config_dir = self.config_dir();
@@ -863,9 +895,13 @@ impl RestartTarget {
         let _ = crate::update::reregister_journal::advance_unloaded(&journal, &config_dir);
         let service = Arc::clone(&self.service);
         let plist_for_bootstrap = plist.clone();
+        let program = self.program.clone();
         let gate_dir = config_dir.clone();
         // Codex r3 #1: a CLI stop that lands while the job is unloaded wins.
+        // Codex r3 #5: a plist replaced after the unload is not bootstrapped
+        // (the unwind re-enables the label; the job stays down).
         match blocking(move || {
+            crate::update::registration::check_plist_program(&plist_for_bootstrap, &program)?;
             crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
                 service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
             })
@@ -899,8 +935,11 @@ impl RestartTarget {
         let service = Arc::clone(&self.service);
         let plist = plist_for_home(&self.login_home);
         let config_dir = self.config_dir();
+        let program = self.program.clone();
         // Codex r3 #1: the heal after two unloaded reads honors a CLI stop.
+        // Codex r3 #5: and bootstraps only a plist naming the app's daemon.
         blocking(move || {
+            crate::update::registration::check_plist_program(&plist, &program)?;
             crate::update::registration::gated_launch(&config_dir, service.as_ref(), || {
                 service.bootstrap(&plist)
             })
@@ -1198,9 +1237,29 @@ mod tests {
         plist: PathBuf,
         program: PathBuf,
         trace: Mutex<Vec<&'static str>>,
+        /// An earlier label change that can still land.
+        outstanding: AtomicBool,
+        /// After this verb, the plist on disk names this other program.
+        swap_plist: Mutex<Option<(&'static str, PathBuf)>>,
+    }
+
+    impl FakeService {
+        fn after(&self, verb: &'static str) {
+            self.trace.lock().unwrap().push(verb);
+            let mut swap = self.swap_plist.lock().unwrap();
+            if swap.as_ref().is_some_and(|(at, _)| *at == verb) {
+                let (_, other) = swap.take().unwrap();
+                crate::update::registration::write_test_plist(&self.plist, &other);
+            }
+        }
     }
 
     impl ServiceManager for FakeService {
+        fn mutation_outstanding(&self, label: &str) -> Result<bool, GuiError> {
+            assert_eq!(label, AGENT_LABEL);
+            Ok(self.outstanding.load(Ordering::Relaxed))
+        }
+
         fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
             assert_eq!(label, AGENT_LABEL);
             let pid = self
@@ -1252,7 +1311,7 @@ mod tests {
                 target,
                 crate::service::launchctl::BootoutTarget::Stopped
             ));
-            self.trace.lock().unwrap().push("bootout");
+            self.after("bootout");
             Ok(())
         }
         fn enable(&self, label: &str) -> Result<(), GuiError> {
@@ -1262,7 +1321,7 @@ mod tests {
         }
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
             assert_eq!(plist, &self.plist);
-            self.trace.lock().unwrap().push("bootstrap");
+            self.after("bootstrap");
             Ok(())
         }
     }
@@ -1406,6 +1465,8 @@ mod tests {
                 .join("Contents/MacOS/git-stratad");
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();
             std::fs::write(&program, b"fixture only").unwrap();
+            // The app's plist names the bundled daemon (Codex r3 #5).
+            crate::update::registration::write_test_plist(&plist_for_home(&login_home), &program);
             let service = Arc::new(FakeService {
                 pids: Mutex::new(pids.iter().copied().collect()),
                 disabled: Mutex::new(disabled.iter().copied().collect()),
@@ -1413,6 +1474,8 @@ mod tests {
                 plist: plist_for_home(&login_home),
                 program: program.clone(),
                 trace: Mutex::new(Vec::new()),
+                outstanding: AtomicBool::new(false),
+                swap_plist: Mutex::new(None),
             });
             let target = RestartTarget {
                 socket: self.socket.clone(),
@@ -1515,6 +1578,132 @@ mod tests {
         assert!(events.contains(&UpdateState::Stopping));
         assert!(events.contains(&UpdateState::StartingDaemon));
         assert_eq!(events.last(), Some(&UpdateState::Done));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "bootstrap"]
+        );
+    }
+
+    /// Another daemon binary next to the app's (Codex r3 #5 fixtures).
+    fn other_program(target: &RestartTarget) -> PathBuf {
+        let other = target.login_home.join("other-stratad");
+        std::fs::write(&other, b"another daemon").unwrap();
+        other
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_before_the_seal_when_the_plist_names_another_program() {
+        // Already wrong before the drain: refused before any lease.
+        let socket = FakeSocket::new(vec![old(None)]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        crate::update::registration::write_test_plist(
+            &plist_for_home(&target.login_home),
+            &other_program(&target),
+        );
+        let mut events = Vec::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                events.push(state)
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(events.is_empty(), "{events:?}");
+        assert!(service.trace.lock().unwrap().is_empty());
+
+        // Changed during the drain: the lease is released and nothing sealed.
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            cancel("first"),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID], &[false, false]);
+        let (plist, other) = (plist_for_home(&target.login_home), other_program(&target));
+        let calls = Mutex::new(0);
+        let controller = RestartController::new(move |_| {
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            if *n == 2 {
+                crate::update::registration::write_test_plist(&plist, &other);
+            }
+            Ok(RestartBundle {
+                daemon_version_output: format!("git-stratad {BUNDLE_VERSION}\n"),
+                store_schema: 7,
+                cdhash: None,
+            })
+        });
+        let mut events = Vec::new();
+        let error = controller
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                events.push(state)
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(!events.contains(&UpdateState::Stopping), "{events:?}");
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_before_the_seal_while_a_label_change_is_outstanding() {
+        let socket = FakeSocket::new(vec![old(None)]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        service.outstanding.store(true, Ordering::Relaxed);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("launch_in_flight"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_plist_replaced_after_the_unload_is_not_bootstrapped() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("swap"),
+            old(Some("swap")),
+            seal("swap", Some(ok(json!({})))),
+        ]);
+        // The unwind re-checks the label after enabling it (third probe).
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 3]);
+        *service.swap_plist.lock().unwrap() = Some(("bootout", other_program(&target)));
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        // Unwound: the label is enabled again; the job stays down.
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_heal_does_not_bootstrap_a_plist_that_names_another_program() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("heal"),
+            old(Some("heal")),
+            seal("heal", Some(ok(json!({})))),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        // Two drain probes, two during the re-register, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
+        *service.swap_plist.lock().unwrap() = Some(("bootstrap", other_program(&target)));
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
         assert_eq!(
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable", "bootstrap"]
