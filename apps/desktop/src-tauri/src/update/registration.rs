@@ -24,8 +24,16 @@ use crate::update::txn::TxnStore;
 const STAMP_NAME: &str = "daemon-registration.json";
 const UNLOAD_WAIT: Duration = Duration::from_secs(15);
 
+/// Codex l2r1 #6: the stamp's format. v0.3.6 wrote `{version, cdhash}`
+/// (format 0), also after a version-only reply: such a stamp proves
+/// nothing and is never read as evidence. The file name stays the same, so
+/// an older app's registration changes still remove ours.
+pub const STAMP_FORMAT: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegistrationStamp {
+    #[serde(default)]
+    pub format: u32,
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cdhash: Option<String>,
@@ -34,6 +42,7 @@ pub struct RegistrationStamp {
 impl RegistrationStamp {
     pub fn from_bundle(version: impl Into<String>, cdhash: Option<String>) -> Self {
         Self {
+            format: STAMP_FORMAT,
             version: version.into(),
             cdhash: cdhash.map(|value| value.to_ascii_lowercase()),
         }
@@ -53,7 +62,9 @@ pub fn stamp_path(home: &Path) -> PathBuf {
 
 pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
     let text = fs::read_to_string(stamp_path(home)).ok()?;
-    serde_json::from_str(&text).ok()
+    serde_json::from_str(&text)
+        .ok()
+        .filter(|stamp: &RegistrationStamp| stamp.format == STAMP_FORMAT)
 }
 
 /// Atomic: a torn stamp would read as "missing" and is harmless, but a
@@ -1589,6 +1600,22 @@ mod tests {
         let mut no_hash = running("0.3.6", "x");
         no_hash["cdhash"] = serde_json::Value::Null;
         assert_eq!(serving_verdict(&no_hash, &b), Serving::Unconfirmed);
+    }
+
+    // Codex l2r1 #6: v0.3.6 wrote an unversioned stamp, also after a
+    // version-only reply. It is never read as evidence; ours carries the
+    // format.
+    #[test]
+    fn an_unversioned_0_3_6_stamp_is_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = stamp_path(dir.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, r#"{"version":"0.3.6","cdhash":"1a554a3d"}"#).unwrap();
+        assert_eq!(read_stamp(dir.path()), None);
+        write_stamp(dir.path(), &bundle()).unwrap();
+        assert_eq!(read_stamp(dir.path()), Some(bundle()));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"format\""), "{text}");
     }
 
     #[test]
