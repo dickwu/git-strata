@@ -229,23 +229,98 @@ fn launch_gate(home: &Path) -> Result<Gate> {
     })
 }
 
+use strata_client::launch_gate::{Inflight, LAUNCH_CEILING};
+
+/// How long `stop` waits on a fresh in-flight marker before it goes ahead.
+const LAUNCH_BOUND: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    LAUNCH_CEILING
+};
+/// How long a stop that went ahead of an app launch keeps re-checking.
+const RECHECK: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(15)
+};
+/// The bound on the one `pgrep` for a launch child past the ceiling.
+const PROBE_WAIT: Duration = Duration::from_secs(5);
+
+/// A bounded look for a label-changing launchctl of this login (`None`
+/// when it fails); tests inject their own.
+pub(crate) type LaunchProbe<'a> = &'a dyn Fn() -> Option<bool>;
+
+fn launch_child_running() -> Option<bool> {
+    strata_client::launch_gate::agent_mutation_running(PROBE_WAIT)
+}
+
+/// Why a stop went ahead without the app's launch having settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ahead {
+    /// The marker stayed fresh for the whole [`LAUNCH_BOUND`].
+    Unsettled,
+    /// Past the app's ceiling and its launchctl child still runs (the app
+    /// no longer polices it, e.g. it died).
+    Overdue,
+}
+
+impl Ahead {
+    fn as_str(self) -> &'static str {
+        match self {
+            Ahead::Unsettled => "launch_unsettled",
+            Ahead::Overdue => "launch_child_overdue",
+        }
+    }
+}
+
 /// For `stop`: the gate, once no app launch child can still land (the app's
 /// [`INFLIGHT`](strata_client::launch_gate::INFLIGHT) marker). The gate is
 /// let go between polls so the app's next launch can clear the marker.
-fn settled_launch_gate(home: &Path) -> Result<Gate> {
-    let deadline = Instant::now() + GATE_WAIT;
+/// Never longer than `bound` (peilin's decision, mythos plan slice 4): past
+/// it, or with a child past the app's ceiling, the stop goes ahead (and
+/// [`recheck`]s afterwards) instead of refusing.
+fn settled_launch_gate(home: &Path, probe: LaunchProbe<'_>, bound: Duration) -> Result<(Gate, Option<Ahead>)> {
+    let deadline = Instant::now() + bound;
     loop {
         let gate = launch_gate(home)?;
-        if !gate.inflight_live() {
-            return Ok(gate);
+        match gate.inflight(probe) {
+            Inflight::Settled => return Ok((gate, None)),
+            Inflight::Overdue => return Ok((gate, Some(Ahead::Overdue))),
+            Inflight::Fresh if Instant::now() >= deadline => return Ok((gate, Some(Ahead::Unsettled))),
+            Inflight::Fresh => {}
         }
         drop(gate);
-        if Instant::now() >= deadline {
-            return Err(StrataError::new(
-                Code::Busy,
-                "the app's last daemon launch has not settled; try again in a minute",
-            )
-            .with_detail(json!({ "reason": "launch_in_flight", "step": "app_launch" })));
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
+/// After a stop that went ahead of an app launch: a late `bootstrap` can
+/// still load the job, so keep looking (with the gate and the intent held)
+/// until no launch child is seen or `window` ends, booting out whatever
+/// loads meanwhile. A probe that fails counts as no child (one last print
+/// is still made). Returns the extra bootouts and whether a child was still
+/// seen at the end.
+fn recheck(home: &Path, lc: &dyn Launchctl, probe: LaunchProbe<'_>, window: Duration) -> Result<(u32, bool)> {
+    let deadline = Instant::now() + window;
+    let mut bootouts = 0;
+    loop {
+        if loaded_owned(lc, home)?.is_some() {
+            let (status, text) = lc.run(&["bootout", &target()])?;
+            if status != Some(0) {
+                return Err(failed("bootout", &text));
+            }
+            bootouts += 1;
+            if Instant::now() >= deadline {
+                // A job that keeps reloading: report it rather than loop.
+                let child = loaded_owned(lc, home)?.is_some() || probe() == Some(true);
+                return Ok((bootouts, child));
+            }
+            std::thread::sleep(STOP_POLL);
+            continue;
+        }
+        let child = probe() == Some(true);
+        if !child || Instant::now() >= deadline {
+            return Ok((bootouts, child));
         }
         std::thread::sleep(STOP_POLL);
     }
@@ -312,19 +387,49 @@ pub fn start_with(home: &Path, login: Option<&Path>, lc: &dyn Launchctl) -> Resu
 
 /// No plist needed: an agent loaded from a since-deleted plist still stops.
 pub fn stop_with(home: &Path, login: Option<&Path>, lc: &dyn Launchctl) -> Result<Envelope> {
-    stop_wait(home, login, lc, STOP_WAIT)
+    stop_probed(home, login, lc, STOP_WAIT, &launch_child_running)
 }
 
+#[cfg(test)]
 fn stop_wait(home: &Path, login: Option<&Path>, lc: &dyn Launchctl, wait: Duration) -> Result<Envelope> {
+    stop_probed(home, login, lc, wait, &|| Some(false))
+}
+
+fn stop_probed(
+    home: &Path,
+    login: Option<&Path>,
+    lc: &dyn Launchctl,
+    wait: Duration,
+    probe: LaunchProbe<'_>,
+) -> Result<Envelope> {
     let home = lifecycle_scope(home, login)?;
     // Recorded first, also when the job is already unloaded, so the app
     // never starts the daemon behind this stop. The gate is held until
     // launchd dropped the job, so no app launch interleaves.
-    let gate = settled_launch_gate(&home)?;
+    let (gate, ahead) = settled_launch_gate(&home, probe, LAUNCH_BOUND)?;
     record_stop_intent(&gate)?;
-    if loaded_owned(lc, &home)?.is_none() {
-        return Ok(Envelope::ok(json!({ "already": true })));
+    let mut data = if loaded_owned(lc, &home)?.is_none() {
+        json!({ "already": true })
+    } else {
+        bootout_and_wait(lc, wait)?;
+        json!({})
+    };
+    if let Some(ahead) = ahead {
+        let (bootouts, child) = recheck(&home, lc, probe, RECHECK)?;
+        data["ahead_of_launch"] = json!(ahead.as_str());
+        data["rebootouts"] = json!(bootouts);
+        if child {
+            data["launch_child_running"] = json!(true);
+            eprintln!(
+                "An earlier launchctl change by GIT STRATA is still running; if the daemon comes back, run `git-strata daemon stop` again"
+            );
+        }
     }
+    drop(gate);
+    Ok(Envelope::ok(data))
+}
+
+fn bootout_and_wait(lc: &dyn Launchctl, wait: Duration) -> Result<()> {
     let (status, text) = lc.run(&["bootout", &target()])?;
     if status != Some(0) {
         return Err(failed("bootout", &text));
@@ -333,7 +438,7 @@ fn stop_wait(home: &Path, login: Option<&Path>, lc: &dyn Launchctl, wait: Durati
     let deadline = Instant::now() + wait;
     loop {
         let message = match print_agent(lc) {
-            Ok(None) => return Ok(Envelope::ok(json!({}))),
+            Ok(None) => return Ok(()),
             Ok(Some(_)) => "launchctl bootout returned but the agent is still loaded".into(),
             Err(e) => format!(
                 "launchctl bootout returned but unloading could not be confirmed: {}",
@@ -517,25 +622,138 @@ mod tests {
     }
 
     // Slice 1b: an app launch child that outlived the app's hold of the gate
-    // (its marker) keeps stop from recording or booting out until it settles.
+    // (its marker) keeps stop from recording or booting out while it can
+    // settle; mythos slice 4 + peilin: never past a bounded time, after which
+    // the stop goes ahead (and re-checks).
     #[test]
     fn stop_waits_for_an_unsettled_app_launch() {
         let h = homes();
         let dir = strata_daemon::config_dir_for_home(&h.home);
         Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
-        let m = mock(|verb, _| panic!("unexpected verb {verb}"));
-        let r = stop_wait(&h.home, Some(&h.home), &m, Duration::from_millis(1));
-        let detail = r.err().unwrap().detail.unwrap();
-        assert_eq!(detail["reason"], json!("launch_in_flight"));
-        assert_eq!(detail["step"], json!("app_launch"));
-        assert!(!stop_intent_path(&h.home).exists());
-        Gate::acquire(&dir, Duration::ZERO).unwrap().clear_inflight().unwrap();
+        let clearer = {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                Gate::acquire(&dir, Duration::from_secs(5)).unwrap().clear_inflight().unwrap();
+            })
+        };
         let m = mock(|verb, _| match verb {
             "print" => not_found(),
             _ => panic!("unexpected verb {verb}"),
         });
+        let began = Instant::now();
         let r = stop_wait(&h.home, Some(&h.home), &m, Duration::from_millis(1));
+        clearer.join().unwrap();
+        // Settled inside the bound: an ordinary stop, nothing extra.
         assert_eq!(r.unwrap().data, json!({ "already": true }));
+        assert!(began.elapsed() >= Duration::from_millis(100));
+        assert!(stop_intent_path(&h.home).exists());
+    }
+
+    #[test]
+    fn stop_goes_ahead_after_the_bound_and_rechecks() {
+        let h = homes();
+        let dir = strata_daemon::config_dir_for_home(&h.home);
+        Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
+        let m = mock(|verb, _| match verb {
+            "print" => not_found(),
+            _ => panic!("unexpected verb {verb}"),
+        });
+        let began = Instant::now();
+        let data = stop_wait(&h.home, Some(&h.home), &m, Duration::from_millis(1)).unwrap().data;
+        assert!(began.elapsed() >= LAUNCH_BOUND);
+        assert!(began.elapsed() < LAUNCH_BOUND + Duration::from_secs(5), "bounded");
+        assert_eq!(data["already"], json!(true));
+        assert_eq!(data["ahead_of_launch"], json!("launch_unsettled"));
+        assert_eq!(data["rebootouts"], json!(0));
+        assert!(stop_intent_path(&h.home).exists());
+    }
+
+    fn age_marker(dir: &Path) {
+        let at = std::time::SystemTime::now() - LAUNCH_CEILING * 2;
+        fs::File::options()
+            .write(true)
+            .open(dir.join(strata_client::launch_gate::INFLIGHT))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
+    // An app launch child past the app's ceiling (the app died): stop goes
+    // ahead at once and boots out a bootstrap that lands after its unload.
+    #[test]
+    fn stop_boots_out_a_late_landing_from_an_overdue_launch_child() {
+        let h = homes();
+        let p = agent_plist_path(&h.home);
+        let dir = strata_daemon::config_dir_for_home(&h.home);
+        Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
+        age_marker(&dir);
+        // 0 print: loaded; 1 bootout; 2 print: gone; 3 print (recheck): the
+        // late bootstrap landed; 4 bootout; 5.. print: gone.
+        let m = mock(|verb, n| match (verb, n) {
+            ("print", 0 | 3) => (0, dump(&p)),
+            ("print", _) => not_found(),
+            ("bootout", 1 | 4) => (0, String::new()),
+            _ => panic!("unexpected {verb} #{n}"),
+        });
+        let probes = std::cell::Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            // Running for the gate and the first recheck look, then gone.
+            Some(probes.get() <= 2)
+        };
+        let began = Instant::now();
+        let data = stop_probed(&h.home, Some(&h.home), &m, Duration::from_secs(1), &probe).unwrap().data;
+        assert!(began.elapsed() < LAUNCH_BOUND, "an overdue child is not waited on");
+        assert_eq!(data["ahead_of_launch"], json!("launch_child_overdue"));
+        assert_eq!(data["rebootouts"], json!(1));
+        assert!(data.get("launch_child_running").is_none());
+        let t = target();
+        assert_eq!(calls(&m)[..5], [
+            format!("print {t}"),
+            format!("bootout {t}"),
+            format!("print {t}"),
+            format!("print {t}"),
+            format!("bootout {t}"),
+        ]);
+        assert!(stop_intent_path(&h.home).exists());
+    }
+
+    #[test]
+    fn stop_reports_a_launch_child_that_outlives_the_recheck() {
+        let h = homes();
+        let dir = strata_daemon::config_dir_for_home(&h.home);
+        Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
+        age_marker(&dir);
+        let m = mock(|verb, _| match verb {
+            "print" => not_found(),
+            _ => panic!("unexpected verb {verb}"),
+        });
+        let data = stop_probed(&h.home, Some(&h.home), &m, Duration::from_millis(1), &|| Some(true))
+            .unwrap()
+            .data;
+        assert_eq!(data["already"], json!(true));
+        assert_eq!(data["ahead_of_launch"], json!("launch_child_overdue"));
+        assert_eq!(data["launch_child_running"], json!(true));
+    }
+
+    // A stale marker with no child (or a failed probe) is no hold at all.
+    #[test]
+    fn a_stale_marker_without_a_child_does_not_hold_stop() {
+        let h = homes();
+        let dir = strata_daemon::config_dir_for_home(&h.home);
+        Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
+        age_marker(&dir);
+        for probe in [Some(false), None] {
+            let m = mock(|verb, _| match verb {
+                "print" => not_found(),
+                _ => panic!("unexpected verb {verb}"),
+            });
+            let data = stop_probed(&h.home, Some(&h.home), &m, Duration::from_millis(1), &|| probe)
+                .unwrap()
+                .data;
+            assert_eq!(data, json!({ "already": true }), "{probe:?}");
+        }
     }
 
     // Codex r3 #1: a stop whose intent cannot be recorded does not run.

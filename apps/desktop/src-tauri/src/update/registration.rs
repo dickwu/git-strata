@@ -280,7 +280,8 @@ fn launch_unsettled() -> GuiError {
 /// and the gate is kept after dispatch until the launchctl child exited. A
 /// child still running after [`LAUNCH_SETTLE`] (or an app that died during
 /// it) leaves the in-flight marker, written before dispatch, which `daemon
-/// stop` waits out, so a late landing is never unserialized.
+/// stop` waits out for at most the launchctl ceiling; past it the stop goes
+/// ahead and re-checks for a late landing (mythos plan slice 4).
 pub fn launch_under<T>(
     gate: &LaunchGate,
     service: &dyn ServiceManager,
