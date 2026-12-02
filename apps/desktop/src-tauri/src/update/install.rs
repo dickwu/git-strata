@@ -267,7 +267,21 @@ pub struct InstallCoordinator {
     adapters: InstallAdapters,
     store: TxnStore,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
+    /// The lifecycle guard an install or reconciliation holds, kept here so
+    /// a passive wait (the soft drain phase, the volume-permission wait) can
+    /// let go of it while the `update.json` transaction owns the daemon, and
+    /// take it back before the next step. See [`Self::let_go`].
+    held: Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
     cancel: Mutex<Cancel>,
+}
+
+/// Clears [`InstallCoordinator::held`] when the flow that took it ends.
+struct HoldScope<'a>(&'a InstallCoordinator);
+
+impl Drop for HoldScope<'_> {
+    fn drop(&mut self) {
+        drop(self.0.held.lock().unwrap_or_else(|p| p.into_inner()).take());
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -454,8 +468,46 @@ impl InstallCoordinator {
             adapters,
             store,
             lifecycle,
+            held: Mutex::new(None),
             cancel: Mutex::new(Cancel::default()),
         }
+    }
+
+    /// Take the lifecycle lock for this flow (refused while another holds it).
+    fn hold(&self) -> Result<HoldScope<'_>, GuiError> {
+        let guard = self
+            .lifecycle
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| lifecycle_busy())?;
+        *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
+        Ok(HoldScope(self))
+    }
+
+    /// Let go of the lifecycle lock for a passive wait. Only while an open
+    /// `update.json` transaction owns the daemon: every other lifecycle
+    /// command that takes the lock meanwhile finds it (`require_idle`,
+    /// reconcile's owner check, Move's journal check) and refuses without
+    /// touching anything, so Restart, Move or Start answer at once instead of
+    /// "busy" for hours. Returns whether it let go.
+    fn let_go(&self) -> bool {
+        let guard = self.held.lock().unwrap_or_else(|p| p.into_inner()).take();
+        guard.is_some()
+    }
+
+    /// Take the lock back after [`Self::let_go`] and revalidate before the
+    /// next step: the transaction must still be open (the daemon's identity
+    /// is checked again by the caller's next status read).
+    async fn take_back(&self, released: bool) -> Result<(), GuiError> {
+        if !released {
+            return Ok(());
+        }
+        let guard = self.lifecycle.clone().lock_owned().await;
+        *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
+        if self.store.load()?.is_none() {
+            return Err(unexpected());
+        }
+        Ok(())
     }
 
     pub(crate) fn pending(&self) -> Result<Option<Txn>, GuiError> {
@@ -515,7 +567,7 @@ impl InstallCoordinator {
         schema_acknowledgement: Option<u32>,
         progress: &mut Progress<'_>,
     ) -> Result<InstallOutcome, GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        let _guard = self.hold()?;
         let _cancel = CancelScope(self);
         self.store.require_idle()?;
         self.validate().await?;
@@ -1762,7 +1814,7 @@ impl InstallCoordinator {
         &self,
         progress: &mut Progress<'_>,
     ) -> Result<Option<InstallOutcome>, GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        let _guard = self.hold()?;
         let _cancel = CancelScope(self);
         let Some(mut txn) = self.store.load()? else {
             return Ok(None);
@@ -2152,7 +2204,11 @@ impl InstallCoordinator {
             if report_draining(&status, now.duration_since(since), progress) {
                 return Ok(true);
             }
+            // The wait has no limit: hold the lifecycle lock only around
+            // steps, never across the sleep (the Draining txn owns the daemon).
+            let released = self.let_go();
             clock.sleep(POLL).await;
+            self.take_back(released).await?;
         }
     }
 
@@ -3669,7 +3725,12 @@ impl InstallCoordinator {
                         progress(UpdateState::WaitingPermission);
                     }
                     paused = true;
+                    // An unanswered macOS prompt can wait for ever: let go
+                    // of the lifecycle lock across the sleep, but only while
+                    // the transaction records this wait.
+                    let released = journal.is_some() && self.let_go();
                     clock.sleep(POLL).await;
+                    self.take_back(released).await?;
                     continue;
                 }
                 (_, Err(e)) if e.reason() == Some("store_unavailable") => {

@@ -1267,6 +1267,37 @@ async fn soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited() {
     assert!(!h.fake.trace().contains(&"release"));
 }
 
+/// Codex r2 #4: a passive wait lets go of the lifecycle lock while the
+/// transaction owns the daemon, and takes it back (revalidated) before the
+/// next step; with no open transaction it never lets go.
+#[tokio::test]
+async fn a_passive_wait_lets_go_of_the_lifecycle_lock_only_while_a_txn_owns_it() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let txn = h.record(Phase::Draining, true, Some(true));
+    let scope = c.hold().unwrap();
+    assert!(c.lifecycle.try_lock().is_err(), "held for steps");
+    let released = c.let_go();
+    assert!(released);
+    assert!(c.lifecycle.try_lock().is_ok(), "free across the wait");
+    c.take_back(released).await.unwrap();
+    assert!(
+        c.lifecycle.try_lock().is_err(),
+        "held again before the next step"
+    );
+    // The transaction went away during the wait: the flow stops.
+    let released = c.let_go();
+    c.store.clear(&txn).unwrap();
+    assert_eq!(
+        c.take_back(released).await.unwrap_err().reason(),
+        Some("update_txn_unexpected")
+    );
+    drop(scope);
+    assert!(c.lifecycle.try_lock().is_ok(), "the flow's end frees it");
+    // Not holding: nothing to let go of.
+    assert!(!c.let_go());
+}
+
 #[tokio::test]
 async fn work_admitted_just_before_the_lease_does_not_keep_writes_fenced() {
     let h = Harness::new();
