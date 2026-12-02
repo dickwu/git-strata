@@ -225,7 +225,7 @@ GUI 不拥有持久业务数据。它写的东西都由人按按钮触发：首�
 - **G6 不信任仓库内容**：diff、路径、提交信息、ticket、提议理由都是 agent 写的，按纯文本渲染（Monaco 只读、AntD 文本），不渲染 HTML / Markdown，严格 CSP。
 - **G7 托盘不批准、不显示 agent 文本**：托盘只显示种类、编号、仓库名与受影响会话数（如 "Deps proposal 12 in tool · 2 sessions"），不显示 ticket、提交标题、提议理由；点击只打开主窗口到对应对话框；Quit 只退 GUI。
 - **G8 bundle 内 cli 与外部 cli 同权**：bundle 里的 `git-strata` 没有额外能力，确认仍由 daemon 弹框。
-- **G9 不在有写操作时重启 daemon**。运行中的 daemon 先按 §5.9 drain、封口。`bootout` 前须禁用 label 并复查，目标只能是仍保持 `hold` 封口的同一进程，或已核验停止或未提供服务的 job。`kickstart` 只用于启动，始终省略 `-k`；GUI 不发 SIGKILL。
+- **G9 不在有写操作时重启 daemon**。运行中的 daemon 先按 §5.9 drain、封口。`bootout` 前须禁用 label 并复查，目标只能是仍保持 `hold` 封口的同一进程，或已核验停止或未提供服务的 job。`kickstart` 只用于启动，始终省略 `-k`。GUI 从不向 daemon、更新探测子进程（`--version`、`codesign`、`pgrep`）或任何别人的进程发 SIGKILL。唯一的例外是 GUI 自己派生的、改变登记的 `/bin/launchctl` 子进程（`kickstart`、`disable`、`enable`、`bootout`、`bootstrap`）：派发 15 s 后不再等它的回答但不发信号，派发 60 s 后发 SIGTERM，再过 10 s 仍未退出才发 SIGKILL，且只发给仍未回收的这个子进程（`service/bounded.rs` 的 `AtDeadline::Ceiling`，只有 `service/launchctl.rs` 构造它；`crates/git-strata/tests/custody.rs` 只放行这一行）。`print` / `print-disabled` 到时只发 SIGTERM。
 
 ## 5. 流程与算法
 
