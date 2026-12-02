@@ -191,7 +191,18 @@ pub fn reregister_down_daemon(
                     json!({"reason": "daemon_still_running"}),
                 ));
             }
-            reregister_journal::begin(journal, service, plist)?;
+            // A label disabled before this flow is refused before anything
+            // changes: the helpers below enable it on success and on most
+            // failures, so re-registering would lift a disable the user (or
+            // another tool) set. Restart and Install refuse it the same way.
+            if service.print_disabled(AGENT_LABEL)? {
+                return Err(GuiError::new(
+                    Code::Unsupported,
+                    "The daemon's launch agent is disabled",
+                    json!({"reason": "agent_disabled"}),
+                ));
+            }
+            reregister_journal::begin_known(journal, true, plist)?;
             let result = disable_and_bootout_stopped(service)
                 .and_then(|()| wait_unloaded(service, UNLOAD_WAIT))
                 .and_then(|()| {
@@ -666,6 +677,21 @@ mod tests {
         let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
         assert_eq!(error.reason(), Some("daemon_still_running"));
         assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_loaded_label_is_refused_before_any_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let mut service = FakeService::new(AgentState::Loaded, plist.clone());
+        *service.disabled.lock().unwrap() = true;
+        service.fail_bootout = true;
+        let error = reregister_down_daemon(&service, &plist, &store(&dir)).unwrap_err();
+        assert_eq!(error.reason(), Some("agent_disabled"));
+        assert!(service.trace.lock().unwrap().is_empty(), "nothing changed");
+        assert!(*service.disabled.lock().unwrap(), "still disabled");
+        assert_eq!(reregister_journal::pending(&store(&dir)).unwrap(), None);
     }
 
     #[test]
