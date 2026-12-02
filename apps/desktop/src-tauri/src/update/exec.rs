@@ -188,14 +188,19 @@ pub(super) fn output_within(command: &mut Command, deadline: Duration) -> Result
         .stderr(Stdio::piped())
         .spawn()
         .map_err(spawn_error)?;
+    // Each pipe is read on its own thread and handed back over a channel,
+    // so a descendant that keeps a pipe open past the child's exit cannot
+    // hold the caller past the deadline.
     let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
             if let Some(mut pipe) = pipe {
                 let _ = pipe.read_to_end(&mut bytes);
             }
-            bytes
-        })
+            let _ = tx.send(bytes);
+        });
+        rx
     };
     let stdout = drain(
         child
@@ -226,22 +231,37 @@ pub(super) fn output_within(command: &mut Command, deadline: Duration) -> Result
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            return Err(GuiError::new(
-                Code::Busy,
-                format!(
-                    "An updater check did not finish within {} s",
-                    deadline.as_secs()
-                ),
-                json!({"reason": "update_exec_timeout", "deadline_s": deadline.as_secs()}),
-            ));
+            return Err(exec_timeout(deadline));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        let left = deadline.saturating_sub(began.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(bytes) => Ok(bytes),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
+            // The reader thread stays behind until the pipe closes.
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(exec_timeout(deadline)),
+        }
+    };
+    let stdout = collect(stdout)?;
+    let stderr = collect(stderr)?;
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout,
+        stderr,
     })
+}
+
+fn exec_timeout(deadline: Duration) -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        format!(
+            "An updater check did not finish within {} s",
+            deadline.as_secs()
+        ),
+        json!({"reason": "update_exec_timeout", "deadline_s": deadline.as_secs()}),
+    )
 }
 
 /// `codesign -d` writes the display text to stderr.
@@ -364,6 +384,20 @@ mod bounded_tests {
         .unwrap_err();
         assert_eq!(error.reason(), Some("update_exec_timeout"));
         assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_descendant_holding_a_pipe_cannot_outlast_the_deadline() {
+        // The direct child exits at once; its background `sleep` keeps
+        // stdout open for 3 s (and then exits on its own).
+        let began = Instant::now();
+        let error = output_within(
+            Command::new("/bin/sh").args(["-c", "/bin/sleep 3 & echo out"]),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_exec_timeout"));
+        assert!(began.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
