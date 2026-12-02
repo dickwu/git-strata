@@ -153,6 +153,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `daemon_status.progress`: a `progress` array of rows for long background
 /// work (`{id, source, kind, done?, total?, unit, elapsed_ms, cancel}`).
 /// `du.cancel`: `du` takes `cancel` (stop the size scan, keep the figures).
+/// `daemon.cdhash_running`: `daemon_status.cdhash` is the running image's
+/// CDHash (Security.framework, then the kernel), never the pathname's.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -184,6 +186,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.cdhash",
     "daemon_status.progress",
     "du.cancel",
+    "daemon.cdhash_running",
 ];
 
 /// The launchd label of the agent.
