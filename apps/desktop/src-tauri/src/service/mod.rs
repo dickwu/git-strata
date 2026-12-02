@@ -654,18 +654,29 @@ impl Starter {
         // Start holds the gate itself (taken above): its re-register
         // dispatches under that gate instead of taking it again.
         let dir = config_dir.unwrap_or_default();
+        let update_json = stamp_home.as_deref().map(crate::update::cache::path);
         let observing = {
             let (sm, dir) = (sm.clone(), dir.clone());
             tokio::task::spawn_blocking(move || {
                 let held = launch_gate;
                 // Start's own launch settles under the gate too (slice 1b).
-                let go = |action: Action| match held.as_ref() {
-                    Some(gate) => {
-                        crate::update::registration::launch_under(gate, sm.as_ref(), || {
-                            run(sm.as_ref(), action, &p)
-                        })
+                let go = |action: Action| {
+                    if action == Action::Bootstrap
+                        && let Some(update_json) = &update_json
+                    {
+                        crate::update::registration::drop_stamp_before(
+                            update_json,
+                            crate::update::registration::RegistrationChange::StartBootstrap,
+                        );
                     }
-                    None => run(sm.as_ref(), action, &p),
+                    match held.as_ref() {
+                        Some(gate) => {
+                            crate::update::registration::launch_under(gate, sm.as_ref(), || {
+                                run(sm.as_ref(), action, &p)
+                            })
+                        }
+                        None => run(sm.as_ref(), action, &p),
+                    }
                 };
                 match journal.filter(|_| reregister) {
                     Some(store) => match crate::update::registration::reregister_down_daemon_gated(

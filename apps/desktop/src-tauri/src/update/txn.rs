@@ -205,6 +205,12 @@ impl TxnStore {
         }
     }
 
+    /// The `update.json` this store edits (the registration stamp lives
+    /// beside it).
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     pub fn load(&self) -> Result<Option<Txn>, GuiError> {
         read_txn(&self.read_document()?)
     }

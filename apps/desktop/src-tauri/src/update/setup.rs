@@ -495,6 +495,10 @@ impl Setup<'_> {
         let config_dir = self.paths.config_dir();
         fs::create_dir_all(&config_dir).map_err(|e| file_error(&config_dir, e))?;
         starting();
+        crate::update::registration::drop_stamp_before(
+            &crate::update::cache::path(&self.paths.home),
+            crate::update::registration::RegistrationChange::SetupBootstrap,
+        );
         self.service.bootstrap(&plist_path)
     }
 }

@@ -2658,6 +2658,10 @@ impl InstallCoordinator {
     }
 
     async fn unload(&self, job: &Job) -> Unload {
+        super::registration::drop_stamp_before(
+            &self.paths.app_support.join("update.json"),
+            super::registration::RegistrationChange::InstallBootout,
+        );
         let error = self
             .service(|service| {
                 service.bootout_targeted(
@@ -3112,6 +3116,10 @@ impl InstallCoordinator {
     async fn bootstrap(&self) -> Result<(), GuiError> {
         let plist = self.paths.plist.clone();
         let dir = self.adapters.daemon.config_dir();
+        super::registration::drop_stamp_before(
+            &self.paths.app_support.join("update.json"),
+            super::registration::RegistrationChange::InstallBootstrap,
+        );
         self.service(move |service| gate(dir.as_deref(), service, || service.bootstrap(&plist)))
             .await
     }

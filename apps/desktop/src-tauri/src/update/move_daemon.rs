@@ -427,6 +427,7 @@ impl MoveDaemon {
         self.save(Some(record))
             .inspect_err(|_| record.service_attempt = None)?;
         let plist = self.plist();
+        let update_json = self.journal();
         let result = self
             .service(move |s| {
                 if let Some(expected) = expected
@@ -437,7 +438,13 @@ impl MoveDaemon {
                 match attempt {
                     ServiceAttempt::Disable => s.disable(AGENT_LABEL),
                     ServiceAttempt::Enable => s.enable(AGENT_LABEL),
-                    ServiceAttempt::Bootstrap => s.bootstrap(&plist),
+                    ServiceAttempt::Bootstrap => {
+                        super::registration::drop_stamp_before(
+                            &update_json,
+                            super::registration::RegistrationChange::MoveBootstrap,
+                        );
+                        s.bootstrap(&plist)
+                    }
                 }
             })
             .await;
@@ -1391,6 +1398,10 @@ impl MoveDaemon {
         let target = job
             .pid
             .map_or(BootoutTarget::Stopped, BootoutTarget::Sealed);
+        super::registration::drop_stamp_before(
+            &self.journal(),
+            super::registration::RegistrationChange::MoveBootout,
+        );
         let result = self
             .service(move |s| s.bootout_targeted(AGENT_LABEL, target))
             .await;

@@ -138,6 +138,70 @@ pub fn apply_evidence(home: &Path, status: Option<&serde_json::Value>, bundle: &
     }
 }
 
+/// Every app flow that unloads or loads the daemon's job (Codex r3 #6,
+/// mythos plan slice 9, peilin's decision 2). Each one drops the stamp
+/// itself, right before it dispatches, through [`drop_stamp_before`]; the
+/// enumerating test in this module fails when a dispatch site has no drop or
+/// a variant is never used. Not a side effect of `Launchctl::run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationChange {
+    /// Set up's first `bootstrap`.
+    SetupBootstrap,
+    /// Start's `bootstrap` of an unloaded job.
+    StartBootstrap,
+    /// Supervisor / Start re-register of a loaded, stopped job.
+    Reregister,
+    /// Supervisor / Start `bootstrap` of an unloaded job.
+    BootstrapUnloaded,
+    /// Restart's disable + bootout of the stopped job.
+    RestartReregister,
+    /// Restart's enable + bootstrap after the unload.
+    RestartBootstrap,
+    /// Restart's heal after two unloaded reads.
+    RestartHeal,
+    /// Move's bootout.
+    MoveBootout,
+    /// Move's bootstrap.
+    MoveBootstrap,
+    /// Install's (and rollback's) bootout.
+    InstallBootout,
+    /// Install's (and rollback's / resume's) bootstrap.
+    InstallBootstrap,
+}
+
+impl RegistrationChange {
+    pub const ALL: [RegistrationChange; 11] = [
+        Self::SetupBootstrap,
+        Self::StartBootstrap,
+        Self::Reregister,
+        Self::BootstrapUnloaded,
+        Self::RestartReregister,
+        Self::RestartBootstrap,
+        Self::RestartHeal,
+        Self::MoveBootout,
+        Self::MoveBootstrap,
+        Self::InstallBootout,
+        Self::InstallBootstrap,
+    ];
+}
+
+/// Drop the stamp beside `update_json` before `change` dispatches: from
+/// here until a serving daemon proves the bundle ([`apply_evidence`]),
+/// nothing claims which build the registration runs.
+pub fn drop_stamp_before(update_json: &Path, change: RegistrationChange) {
+    #[cfg(test)]
+    if let Some(home) = std::env::var_os("HOME") {
+        // A test must never reach the live install's stamp.
+        assert!(
+            !update_json.starts_with(Path::new(&home).join("Library")),
+            "{change:?} would drop a real stamp at {}",
+            update_json.display()
+        );
+    }
+    let _ = change;
+    let _ = fs::remove_file(update_json.with_file_name(STAMP_NAME));
+}
+
 /// Remove the stamp: the registration changed and nothing has proven yet
 /// which build it runs.
 pub fn forget_stamp(home: &Path) {
@@ -461,6 +525,7 @@ pub fn reregister_down_daemon_gated(
                 ));
             }
             reregister_journal::begin_known(journal, true, plist, config_dir)?;
+            drop_stamp_before(journal.path(), RegistrationChange::Reregister);
             let result = disable_and_bootout_stopped(service)
                 .and_then(|()| wait_unloaded(service, UNLOAD_WAIT))
                 .and_then(|()| {
@@ -493,6 +558,7 @@ pub fn reregister_down_daemon_gated(
                 ));
             }
             reregister_journal::begin_bootstrap(journal, plist)?;
+            drop_stamp_before(journal.path(), RegistrationChange::BootstrapUnloaded);
             let result = launch(&|| service.bootstrap(plist));
             if result.is_ok() {
                 let _ = reregister_journal::mark_bootstrapped(journal);
@@ -548,7 +614,13 @@ pub fn plist_exists(home: &Path) -> bool {
 
 /// Any reply from the daemon, including Busy or a store/TCC wait, is "up".
 /// Only an explicit down or a missing socket is "down".
-fn daemon_is_up(socket: &Path) -> bool {
+enum Probe {
+    Down,
+    /// Up; the reply when it was a readable status.
+    Up(Option<serde_json::Value>),
+}
+
+fn probe_status(socket: &Path) -> Probe {
     match strata_client::call_within(
         socket,
         "daemon_status",
@@ -556,9 +628,9 @@ fn daemon_is_up(socket: &Path) -> bool {
         strata_client::Kind::Read,
         Duration::from_secs(2),
     ) {
-        Ok(_) => true,
-        Err(strata_client::CallError::Down(_)) => false,
-        Err(_) => true,
+        Ok(status) => Probe::Up(Some(status)),
+        Err(strata_client::CallError::Down(_)) => Probe::Down,
+        Err(_) => Probe::Up(None),
     }
 }
 
@@ -682,10 +754,15 @@ pub fn recover_sync(
     program: &Path,
     serve_wait: Duration,
 ) -> Result<Supervise, GuiError> {
-    if daemon_is_up(socket) {
-        // Any contrary reply drops a positive stamp (Codex r3 #6).
-        apply_evidence(home, daemon_status(socket).as_ref(), &bundle);
-        return Ok(Supervise::Leave);
+    // One probe both decides "up" and is the stamp evidence: a second call
+    // could reach another daemon, or none.
+    match probe_status(socket) {
+        Probe::Down => {}
+        Probe::Up(status) => {
+            // Any contrary reply drops a positive stamp (Codex r3 #6).
+            apply_evidence(home, status.as_ref(), &bundle);
+            return Ok(Supervise::Leave);
+        }
     }
     let Some(job) = job(service)? else {
         return Ok(Supervise::Leave);
@@ -1296,8 +1373,9 @@ mod tests {
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable", "bootstrap"]
         );
-        // Nobody served afterwards, so the registration is not recorded.
-        assert_eq!(read_stamp(&d.home), Some(old()));
+        // The re-register dropped the old stamp before dispatch, and nobody
+        // served afterwards, so nothing is recorded.
+        assert_eq!(read_stamp(&d.home), None);
     }
 
     #[test]
@@ -1434,7 +1512,25 @@ mod tests {
                         Ok((stream, _)) => {
                             stream.set_nonblocking(false).unwrap();
                             let mut line = String::new();
-                            if BufReader::new(&stream).read_line(&mut line).is_err() {
+                            let mut reader = BufReader::new(&stream);
+                            // A busy machine may interrupt the read; retry
+                            // instead of dropping the client unanswered.
+                            let read = loop {
+                                match reader.read_line(&mut line) {
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            std::io::ErrorKind::Interrupted
+                                                | std::io::ErrorKind::WouldBlock
+                                        ) =>
+                                    {
+                                        std::thread::sleep(Duration::from_millis(1));
+                                    }
+                                    other => break other,
+                                }
+                            };
+                            if let Err(e) = read {
+                                eprintln!("Answering: read failed: {e:?}");
                                 continue;
                             }
                             let request: serde_json::Value =
@@ -1865,5 +1961,179 @@ mod tests {
         write_stamp(home, &stamp).unwrap();
         assert_eq!(read_stamp(home).as_ref(), Some(&stamp));
         assert!(stamp_path(home).ends_with("daemon-registration.json"));
+    }
+}
+
+/// Codex r3 #6 / peilin's decision 2: every flow that dispatches a
+/// registration change drops the stamp itself, just before it. This test
+/// walks the app's non-test sources, finds each dispatch site, and requires a
+/// `drop_stamp_before` a few lines above it; every `RegistrationChange` must
+/// be used, and no unknown one.
+#[cfg(test)]
+mod stamp_drop_enumeration {
+    use super::RegistrationChange;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    /// Calls that unload or load the job, outside the wrappers below.
+    const DISPATCH: &[&str] = &[
+        ".bootstrap(&",
+        ".bootstrap(plist",
+        ".bootstrap(p)",
+        "bootout_targeted(",
+        "enable_and_bootstrap(",
+        "disable_and_bootout_stopped(",
+        "reregister_stopped_job(",
+        "run(sm.as_ref(), action",
+    ];
+    /// Thin wrappers in service/mod.rs; their callers are the sites.
+    const WRAPPERS: &[&str] = &[
+        "run",
+        "disable_and_bootout_stopped",
+        "enable_and_bootstrap",
+        "reregister_stopped_job",
+        "bootout_targeted",
+    ];
+    const LOOKBACK: usize = 15;
+
+    fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if name != "tests" {
+                    sources(&path, out);
+                }
+            } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Code lines with `#[cfg(..test..)] mod .. { .. }` blocks and comments
+    /// removed (line numbers are not kept; only order matters).
+    fn code_lines(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("#[cfg(")
+                && trimmed.contains("test")
+                && let Some(next) = lines.peek()
+                && next.trim_start().starts_with("mod ")
+                && next.trim_end().ends_with('{')
+            {
+                let mut depth = 0_i32;
+                for inner in lines.by_ref() {
+                    depth += inner.matches('{').count() as i32;
+                    depth -= inner.matches('}').count() as i32;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            out.push(line.to_owned());
+        }
+        out
+    }
+
+    fn fn_name(line: &str) -> Option<&str> {
+        let at = line.find("fn ")?;
+        let before = &line[..at];
+        if !before.split_whitespace().all(|w| {
+            matches!(
+                w,
+                "pub" | "pub(crate)" | "pub(super)" | "async" | "const" | "unsafe"
+            )
+        }) {
+            return None;
+        }
+        let rest = &line[at + 3..];
+        let end = rest.find(|c: char| !(c.is_alphanumeric() || c == '_'))?;
+        Some(&rest[..end])
+    }
+
+    #[test]
+    fn every_registration_change_drops_the_stamp_first() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        files.sort();
+        let mut sites = 0;
+        let mut used = BTreeSet::new();
+        let mut missing = Vec::new();
+        for file in &files {
+            let rel = file
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            let lines = code_lines(&fs::read_to_string(file).unwrap());
+            let mut current = None;
+            for (i, line) in lines.iter().enumerate() {
+                if let Some(name) = fn_name(line) {
+                    current = Some(name.to_owned());
+                }
+                if let Some(at) = line.find("RegistrationChange::") {
+                    let rest = &line[at + "RegistrationChange::".len()..];
+                    let end = rest
+                        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .unwrap_or(rest.len());
+                    if rel != "update/registration.rs" || line.contains("drop_stamp_before") {
+                        used.insert(rest[..end].to_owned());
+                    }
+                }
+                if !DISPATCH.iter().any(|d| line.contains(d)) || fn_name(line).is_some() {
+                    continue;
+                }
+                let wrapper = rel == "service/mod.rs"
+                    && current.as_deref().is_some_and(|f| WRAPPERS.contains(&f));
+                if wrapper {
+                    continue;
+                }
+                sites += 1;
+                let from = i.saturating_sub(LOOKBACK);
+                if !lines[from..i]
+                    .iter()
+                    .any(|l| l.contains("drop_stamp_before("))
+                {
+                    missing.push(format!("{rel}: {}", line.trim()));
+                }
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "dispatch without a stamp drop: {missing:#?}"
+        );
+        assert!(
+            sites >= RegistrationChange::ALL.len(),
+            "only {sites} sites found"
+        );
+        let all: BTreeSet<String> = RegistrationChange::ALL
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
+        assert_eq!(used, all, "variants used vs declared");
+    }
+
+    #[test]
+    fn a_registration_change_forgets_the_stamp_before_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let update_json = crate::update::cache::path(dir.path());
+        super::write_stamp(
+            dir.path(),
+            &super::RegistrationStamp::from_bundle("0.3.6", None),
+        )
+        .unwrap();
+        assert!(super::read_stamp(dir.path()).is_some());
+        for change in RegistrationChange::ALL {
+            super::drop_stamp_before(&update_json, change);
+            assert_eq!(super::read_stamp(dir.path()), None, "{change:?}");
+        }
     }
 }

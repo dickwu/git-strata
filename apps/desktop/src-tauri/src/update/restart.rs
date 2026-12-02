@@ -83,8 +83,6 @@ struct BundleDecision {
     cdhash: Option<String>,
 }
 
-const CDHASH_FEATURE: &str = "daemon.cdhash";
-
 struct RestartFlight<'a>(&'a Mutex<Option<Phase>>);
 
 impl RestartFlight<'_> {
@@ -652,9 +650,10 @@ impl RestartController {
         let running_hash = status["cdhash"]
             .as_str()
             .map(|value| value.to_ascii_lowercase());
-        let reports_hash = status["features"]
-            .as_array()
-            .is_some_and(|features| features.iter().any(|feature| feature == CDHASH_FEATURE));
+        // Only the running image's hash proves what serves (Codex r3 #6): a
+        // 0.3.4-0.3.6 daemon's `daemon.cdhash` hashes its file, which an
+        // update may already have replaced, so such a daemon is re-registered.
+        let reports_hash = super::registration::reports_running_hash(status);
         let reregister = version != running_version
             || !reports_hash
             || match (bundle.cdhash.as_deref(), running_hash.as_deref()) {
@@ -864,6 +863,10 @@ impl RestartTarget {
             })
         };
         let service = Arc::clone(&self.service);
+        crate::update::registration::drop_stamp_before(
+            journal.path(),
+            crate::update::registration::RegistrationChange::RestartReregister,
+        );
         if let Err(error) =
             blocking(move || service::disable_and_bootout_stopped(service.as_ref())).await
         {
@@ -897,11 +900,16 @@ impl RestartTarget {
         let plist_for_bootstrap = plist.clone();
         let program = self.program.clone();
         let gate_dir = config_dir.clone();
+        let update_json = journal.path().to_path_buf();
         // Codex r3 #1: a CLI stop that lands while the job is unloaded wins.
         // Codex r3 #5: a plist replaced after the unload is not bootstrapped
         // (the unwind re-enables the label; the job stays down).
         match blocking(move || {
             crate::update::registration::check_plist_program(&plist_for_bootstrap, &program)?;
+            crate::update::registration::drop_stamp_before(
+                &update_json,
+                crate::update::registration::RegistrationChange::RestartBootstrap,
+            );
             crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
                 service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
             })
@@ -936,10 +944,15 @@ impl RestartTarget {
         let plist = plist_for_home(&self.login_home);
         let config_dir = self.config_dir();
         let program = self.program.clone();
+        let update_json = crate::update::cache::path(&self.login_home);
         // Codex r3 #1: the heal after two unloaded reads honors a CLI stop.
         // Codex r3 #5: and bootstraps only a plist naming the app's daemon.
         blocking(move || {
             crate::update::registration::check_plist_program(&plist, &program)?;
+            crate::update::registration::drop_stamp_before(
+                &update_json,
+                crate::update::registration::RegistrationChange::RestartHeal,
+            );
             crate::update::registration::gated_launch(&config_dir, service.as_ref(), || {
                 service.bootstrap(&plist)
             })
@@ -1004,6 +1017,7 @@ async fn wait_for_respawn(
     let waiting = UpdateState::WaitingDaemon { since: clock.now() };
     let mut permission_since = None;
     let mut last_mismatch = None;
+    let mut mismatched_cdhash: Option<String> = None;
     let mut unloaded = 0_u8;
     let mut healed = false;
     progress(waiting.clone());
@@ -1070,8 +1084,18 @@ async fn wait_for_respawn(
             && candidate.pid != observation.previous.pid
             && candidate.started > observation.previous.started
         {
+            let found_cdhash = status["cdhash"].as_str();
             if candidate.version != observation.expected_version {
                 last_mismatch = Some("daemon_version_mismatch");
+            } else if let (Some(expected), Some(found)) =
+                (observation.cdhash.as_deref(), found_cdhash)
+                && super::registration::reports_running_hash(status)
+                && !expected.eq_ignore_ascii_case(found)
+            {
+                // Same version, another running image: not the restarted
+                // bundle (Codex r3 #6). Keep waiting; report both hashes.
+                last_mismatch = Some("daemon_cdhash_mismatch");
+                mismatched_cdhash = Some(found.to_ascii_lowercase());
             } else {
                 let left = deadline.saturating_duration_since(clock.monotonic());
                 match tokio::time::timeout(left, target.verify_job(candidate.pid, false)).await {
@@ -1086,10 +1110,15 @@ async fn wait_for_respawn(
         let left = deadline.saturating_duration_since(clock.monotonic());
         clock.sleep(left.min(POLL_INTERVAL)).await;
     }
+    let mut detail = json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version});
+    if last_mismatch == Some("daemon_cdhash_mismatch") {
+        detail["expected_cdhash"] = json!(observation.cdhash);
+        detail["found_cdhash"] = json!(mismatched_cdhash);
+    }
     Err(GuiError::new(
         Code::Busy,
         "Could not verify a new daemon with the expected version within 150 seconds",
-        json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version}),
+        detail,
     ))
 }
 
@@ -1722,7 +1751,11 @@ mod tests {
 
     fn same_binary_status(pid: u32, lease: Option<&str>) -> Value {
         let mut body = status(pid, OLD_VERSION, lease);
-        body["features"] = json!([DRAIN_FEATURE, CDHASH_FEATURE]);
+        body["features"] = json!([
+            DRAIN_FEATURE,
+            "daemon.cdhash",
+            crate::update::registration::CDHASH_RUNNING_FEATURE
+        ]);
         body["cdhash"] = json!("AAAAAAAAAAAAAAAA");
         body
     }
@@ -1745,6 +1778,69 @@ mod tests {
             .await
             .unwrap();
         socket.finish(&service);
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_bundle_reregisters_a_daemon_without_the_running_hash_feature() {
+        let socket = FakeSocket::new(Vec::new());
+        let (target, _service) = socket.target(&[], &[]);
+        let controller = same_binary_bundle();
+        // A 0.3.4-0.3.6 daemon: same version and the bundle's hash, but the
+        // hash is its file's, not its running image's.
+        let mut file_hash = same_binary_status(OLD_PID, None);
+        file_hash["features"] = json!([DRAIN_FEATURE, "daemon.cdhash"]);
+        let decision = controller
+            .check_bundle(&target, &file_hash, OLD_VERSION, None)
+            .await
+            .unwrap();
+        assert!(decision.reregister);
+        let running = same_binary_status(OLD_PID, None);
+        let decision = controller
+            .check_bundle(&target, &running, OLD_VERSION, None)
+            .await
+            .unwrap();
+        assert!(!decision.reregister);
+        let mut other = same_binary_status(OLD_PID, None);
+        other["cdhash"] = json!("bbbbbbbbbbbbbbbb");
+        let decision = controller
+            .check_bundle(&target, &other, OLD_VERSION, None)
+            .await
+            .unwrap();
+        assert!(decision.reregister);
+    }
+
+    #[tokio::test]
+    async fn a_respawn_with_another_hash_is_not_the_restarted_daemon() {
+        let mut other = same_binary_status(NEW_PID, None);
+        other["cdhash"] = json!("BBBBBBBBBBBBBBBB");
+        let mut script = vec![
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"same"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("same"))),
+            seal_restart("same", Some(ok(json!({})))),
+        ];
+        script.extend((0..30).map(|_| Exchange::status(other.clone())));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        let error = same_binary_bundle()
+            .run(&target, None, &clock, &mut |state| {
+                if matches!(state, UpdateState::WaitingDaemon { .. })
+                    && clock.elapsed.load(Ordering::Relaxed) == 0
+                {
+                    clock.elapsed.store(120, Ordering::Relaxed);
+                }
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("daemon_cdhash_mismatch"));
+        assert_eq!(error.detail["expected_cdhash"], json!("aaaaaaaaaaaaaaaa"));
+        assert_eq!(error.detail["found_cdhash"], json!("bbbbbbbbbbbbbbbb"));
         assert!(service.trace.lock().unwrap().is_empty());
     }
 
