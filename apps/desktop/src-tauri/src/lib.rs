@@ -82,11 +82,12 @@ pub(crate) fn open_window<R: Runtime>(app: &AppHandle<R>) {
 
 /// Consecutive `daemon_status` polls that found the daemon down (no socket
 /// or nothing listening); any other outcome resets the count.
-fn next_down_count(downs: u32, result: &Result<serde_json::Value, error::GuiError>) -> u32 {
-    match result {
-        Err(e) if e.reason() == Some("daemon_down") => downs.saturating_add(1),
-        _ => 0,
-    }
+/// The native poller wakes the supervisor on a new down observation once
+/// two are in a row; `seen` is the count it last acted on.
+fn supervisor_due(seen: &mut u32, downs: u32) -> bool {
+    let due = downs >= 2 && downs != *seen;
+    *seen = downs;
+    due
 }
 
 pub fn run() {
@@ -131,7 +132,7 @@ pub fn run() {
             ] {
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
-                    let mut downs = 0u32;
+                    let mut seen_downs = 0u32;
                     loop {
                         let state = h.state::<AppState>();
                         let visible = h
@@ -141,13 +142,7 @@ pub fn run() {
                         let wait = state.snapshot().due_in(&kind, visible, now);
                         match wait {
                             Some(wait) if wait.is_zero() => {
-                                let result = state.poll_read(kind.clone()).await;
-                                if kind == daemon::Read::DaemonStatus {
-                                    downs = next_down_count(downs, &result);
-                                    if downs >= 2 {
-                                        update::supervise(&h);
-                                    }
-                                }
+                                let _ = state.poll_read(kind.clone()).await;
                             }
                             // Recheck visibility/recovery at least every 5 s, while
                             // exact due times avoid 5 s quantization of the cadence.
@@ -158,6 +153,13 @@ pub fn run() {
                                 .await
                             }
                             None => tokio::time::sleep(Duration::from_secs(5)).await,
+                        }
+                        // Down replies count from the window's polls too (a
+                        // visible window keeps pushing the native poll back).
+                        if kind == daemon::Read::DaemonStatus
+                            && supervisor_due(&mut seen_downs, state.snapshot().status_downs)
+                        {
+                            update::supervise(&h);
                         }
                         // Missing HOME cannot advance last_attempt; avoid a busy loop.
                         if state.socket().is_none() {
@@ -223,27 +225,15 @@ mod tests {
     use super::APP_NAME;
 
     #[test]
-    fn two_down_polls_in_a_row_wake_the_supervisor() {
-        use crate::error::GuiError;
-        let down: Result<serde_json::Value, GuiError> = Err(GuiError::new(
-            strata_types::Code::Unknown,
-            "down",
-            serde_json::json!({"reason": "daemon_down"}),
-        ));
-        let busy: Result<serde_json::Value, GuiError> = Err(GuiError::new(
-            strata_types::Code::Busy,
-            "busy",
-            serde_json::json!({"reason": "too_many_open_files"}),
-        ));
-        let up: Result<serde_json::Value, GuiError> = Ok(serde_json::json!({}));
-        let mut downs = 0;
-        downs = super::next_down_count(downs, &down);
-        assert_eq!(downs, 1);
-        downs = super::next_down_count(downs, &down);
-        assert_eq!(downs, 2);
-        // A reply of any kind, Busy included, means the daemon is up.
-        assert_eq!(super::next_down_count(downs, &busy), 0);
-        assert_eq!(super::next_down_count(downs, &up), 0);
+    fn the_supervisor_wakes_once_per_new_down_observation() {
+        let mut seen = 0;
+        assert!(!super::supervisor_due(&mut seen, 1));
+        assert!(super::supervisor_due(&mut seen, 2));
+        // No new observation: no second wake.
+        assert!(!super::supervisor_due(&mut seen, 2));
+        assert!(super::supervisor_due(&mut seen, 3));
+        assert!(!super::supervisor_due(&mut seen, 0));
+        assert!(super::supervisor_due(&mut seen, 2));
     }
 
     #[test]
