@@ -593,6 +593,71 @@ impl install::InstallDaemon for Installed {
     }
 }
 
+/// One Move drain call, decoded from the parameters Move sends. The soft
+/// phase (`{"prepare": ...}`) carries no lease, so it is matched before a
+/// lease ID is required.
+#[derive(Debug, PartialEq, Eq)]
+enum MoveDrainRequest {
+    Prepare(bool),
+    Seal(String),
+    Renew(String),
+    Cancel(String),
+}
+
+impl MoveDrainRequest {
+    fn parse(params: &Value) -> Result<Self, GuiError> {
+        if let Some(on) = params.get("prepare").and_then(Value::as_bool) {
+            return Ok(Self::Prepare(on));
+        }
+        let id = params["lease_id"]
+            .as_str()
+            .ok_or_else(|| GuiError::internal("Move has no drain lease ID"))?
+            .to_owned();
+        Ok(if params["seal"] == true {
+            Self::Seal(id)
+        } else if params["on"] == true {
+            Self::Renew(id)
+        } else {
+            Self::Cancel(id)
+        })
+    }
+}
+
+#[cfg(test)]
+mod move_drain_request_tests {
+    use super::MoveDrainRequest;
+    use serde_json::json;
+
+    #[test]
+    fn the_soft_phase_needs_no_lease_id() {
+        assert_eq!(
+            MoveDrainRequest::parse(&strata_client::drain_prepare_params(true)).unwrap(),
+            MoveDrainRequest::Prepare(true)
+        );
+        assert_eq!(
+            MoveDrainRequest::parse(&strata_client::drain_prepare_params(false)).unwrap(),
+            MoveDrainRequest::Prepare(false)
+        );
+    }
+
+    #[test]
+    fn lease_calls_still_need_a_lease_id() {
+        assert_eq!(
+            MoveDrainRequest::parse(&json!({"lease_id": "l", "seal": true})).unwrap(),
+            MoveDrainRequest::Seal("l".into())
+        );
+        assert_eq!(
+            MoveDrainRequest::parse(&json!({"lease_id": "l", "on": true})).unwrap(),
+            MoveDrainRequest::Renew("l".into())
+        );
+        assert_eq!(
+            MoveDrainRequest::parse(&strata_client::drain_cancel_params("l")).unwrap(),
+            MoveDrainRequest::Cancel("l".into())
+        );
+        assert!(MoveDrainRequest::parse(&json!({"on": true})).is_err());
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl move_daemon::MoveDrain for Installed {
     fn status(&self) -> UpdateFuture<'_, Result<Value, GuiError>> {
@@ -608,18 +673,23 @@ impl move_daemon::MoveDrain for Installed {
     }
     fn drain(&self, params: Value) -> UpdateFuture<'_, Result<Value, GuiError>> {
         Box::pin(async move {
-            let id = params["lease_id"]
-                .as_str()
-                .ok_or_else(|| GuiError::internal("Move has no drain lease ID"))?
-                .to_owned();
+            let request = MoveDrainRequest::parse(&params)?;
             rpc_at(&self.socket, move |socket| {
-                if params["seal"] == true {
-                    strata_client::drain_seal(socket, &id, "hold", RPC_BUDGET).map(|()| json!({}))
-                } else if params["on"] == true {
-                    strata_client::drain_on(socket, Some(&id), RPC_BUDGET)
-                        .map(|id| json!({"lease_id":id}))
-                } else {
-                    strata_client::drain_cancel(socket, &id, RPC_BUDGET).map(|()| json!({}))
+                match request {
+                    MoveDrainRequest::Prepare(on) => {
+                        strata_client::drain_prepare(socket, on, RPC_BUDGET)
+                    }
+                    MoveDrainRequest::Seal(id) => {
+                        strata_client::drain_seal(socket, &id, "hold", RPC_BUDGET)
+                            .map(|()| json!({}))
+                    }
+                    MoveDrainRequest::Renew(id) => {
+                        strata_client::drain_on(socket, Some(&id), RPC_BUDGET)
+                            .map(|id| json!({"lease_id":id}))
+                    }
+                    MoveDrainRequest::Cancel(id) => {
+                        strata_client::drain_cancel(socket, &id, RPC_BUDGET).map(|()| json!({}))
+                    }
                 }
                 .map_err(Into::into)
             })
