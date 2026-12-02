@@ -108,6 +108,15 @@ pub fn clear(store: &TxnStore) -> Result<(), GuiError> {
 /// when the enable succeeded; otherwise the next Start or supervisor pass
 /// reconciles it.
 pub fn unwind(store: &TxnStore, service: &dyn ServiceManager) {
+    // A label that was disabled before the flow began stays disabled.
+    let was_enabled = pending(store)
+        .ok()
+        .flatten()
+        .is_none_or(|record| record["was_enabled"] != json!(false));
+    if !was_enabled {
+        let _ = clear(store);
+        return;
+    }
     if service.enable(AGENT_LABEL).is_ok() && settled_enabled(service) {
         let _ = clear(store);
     }

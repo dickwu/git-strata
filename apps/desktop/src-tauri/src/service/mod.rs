@@ -458,7 +458,7 @@ pub struct Starter {
     busy: AtomicBool,
     lifecycle: Option<Arc<tokio::sync::Mutex<()>>>,
     /// Whether the bundled daemon differs from the last recorded
-    /// registration (bounded probes; `false` when unknown).
+    /// registration (bounded probes; `true` when unknown).
     build_changed: Option<BuildCheck>,
 }
 
@@ -576,7 +576,7 @@ impl Starter {
         let changed = match self.build_changed.clone() {
             Some(check) => tokio::task::spawn_blocking(move || check())
                 .await
-                .unwrap_or(false),
+                .unwrap_or(true),
             None => false,
         };
         let mut journal = None;

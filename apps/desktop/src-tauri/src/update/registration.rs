@@ -1050,6 +1050,21 @@ mod tests {
     }
 
     #[test]
+    fn unwind_keeps_a_label_the_user_disabled_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        *service.disabled.lock().unwrap() = true;
+        let journal = store(&dir);
+        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        reregister_journal::unwind(&journal, &service);
+        assert!(*service.disabled.lock().unwrap());
+        assert!(!service.trace.lock().unwrap().contains(&"enable"));
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
+    #[test]
     fn a_record_whose_disable_never_ran_closes() {
         let dir = tempfile::tempdir().unwrap();
         let plist = dir.path().join("com.gwd.git-stratad.plist");

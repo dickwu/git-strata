@@ -830,12 +830,14 @@ pub(crate) fn start(app: &AppHandle) {
     // Start re-registers a changed or unrecorded build instead of
     // kickstarting it under the old registration.
     let host = installed.clone();
+    // A probe that fails counts as changed: re-registering a stopped job is
+    // always safe, kickstarting a replaced binary is not.
     app.manage(starter.with_build_check(Arc::new(move || {
         let Ok(version) = host.daemon_version_output() else {
-            return false;
+            return true;
         };
         let cdhash = exec::bundled_daemon_cdhash(&host.home).ok().flatten();
-        registration::bundled_stamp(&host.home, &version, cdhash).is_some_and(|bundle| {
+        registration::bundled_stamp(&host.home, &version, cdhash).is_none_or(|bundle| {
             !registration::read_stamp(&host.home).is_some_and(|stamp| stamp.matches(&bundle))
         })
     })));
