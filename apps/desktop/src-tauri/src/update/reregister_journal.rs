@@ -83,7 +83,15 @@ pub fn begin_known(
 /// (a timed-out child can land late). The app did not unload this job, so
 /// no unload evidence is written.
 pub fn begin_bootstrap(store: &TxnStore, plist: &Path) -> Result<(), GuiError> {
-    open_record(store, "bootstrapping", true, plist, None)
+    open_record(store, BOOTSTRAPPING, true, plist, None)
+}
+
+/// The phase of a [`begin_bootstrap`] record: this flow never disabled the
+/// label, so its recovery never enables it (Codex l2r1 #4).
+const BOOTSTRAPPING: &str = "bootstrapping";
+
+fn bootstrap_only(record: &Value) -> bool {
+    record["phase"] == json!(BOOTSTRAPPING)
 }
 
 fn open_record(
@@ -217,11 +225,14 @@ pub fn clear(store: &TxnStore) -> Result<(), GuiError> {
 /// when the enable succeeded; otherwise the next Start or supervisor pass
 /// reconciles it.
 pub fn unwind(store: &TxnStore, service: &dyn ServiceManager) {
+    let record = pending(store).ok().flatten();
+    // A bootstrap-only flow never disabled the label: nothing to undo.
+    if record.as_ref().is_some_and(bootstrap_only) {
+        settle(store, service);
+        return;
+    }
     // A label that was disabled before the flow began stays disabled.
-    let was_enabled = pending(store)
-        .ok()
-        .flatten()
-        .is_none_or(|record| record["was_enabled"] != json!(false));
+    let was_enabled = record.is_none_or(|record| record["was_enabled"] != json!(false));
     if !was_enabled {
         let _ = clear(store);
         return;
@@ -252,6 +263,16 @@ pub fn reconcile(store: &TxnStore, service: &dyn ServiceManager) -> Result<bool,
     // purpose as its fence): leave both to that flow's own recovery.
     if let Some(owner) = other_owner(&document) {
         return Err(owned_error(owner));
+    }
+    // Codex l2r1 #4: a bootstrap-only record never disabled the label, so
+    // it only waits for its child: any disable seen now is someone else's
+    // fence (a Move's, or the user's) and stays.
+    if bootstrap_only(&record) {
+        if service.mutation_outstanding(AGENT_LABEL)? {
+            return Err(pending_error());
+        }
+        clear(store)?;
+        return Ok(true);
     }
     let was_enabled = record["was_enabled"] != json!(false);
     if was_enabled {

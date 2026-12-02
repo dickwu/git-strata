@@ -2009,6 +2009,37 @@ mod tests {
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
     }
 
+    // Codex l2r1 #4: a bootstrap-only record never disabled the label, so
+    // its recovery never enables it: a disable set since (a Move's fence,
+    // or the user's) stays. It closes once no label change can land.
+    #[test]
+    fn a_bootstrap_only_record_is_reconciled_without_enable() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        let journal = store(&dir);
+        reregister_journal::begin_bootstrap(&journal, &plist).unwrap();
+        *service.disabled.lock().unwrap() = true;
+        *service.outstanding.lock().unwrap() = true;
+        assert_eq!(
+            reregister_journal::reconcile(&journal, &service)
+                .unwrap_err()
+                .reason(),
+            Some("reregister_pending")
+        );
+        *service.outstanding.lock().unwrap() = false;
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+        assert!(service.trace.lock().unwrap().is_empty(), "no enable");
+        assert!(*service.disabled.lock().unwrap());
+        // Unwind of such a record does not enable either.
+        reregister_journal::begin_bootstrap(&journal, &plist).unwrap();
+        reregister_journal::unwind(&journal, &service);
+        assert!(service.trace.lock().unwrap().is_empty(), "no enable");
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
     #[test]
     fn a_label_the_user_disabled_stays_disabled_after_reconcile() {
         let dir = tempfile::tempdir().unwrap();
