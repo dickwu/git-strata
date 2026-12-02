@@ -76,6 +76,10 @@ struct FakeState {
     /// Advertise `daemon.drain_prepare` (slice 10d soft phase).
     prepare_feature: bool,
     prepared: bool,
+    /// A successor replaces the open transaction (same content, new ID)
+    /// during the first sleep of the soft phase, while the flow has let go
+    /// of the lifecycle lock.
+    replace_txn_in_soft_wait: bool,
     hot_ready: bool,
     lease_expires: Option<u64>,
     drain_status_override: Option<Option<Value>>,
@@ -139,6 +143,7 @@ impl Default for FakeState {
             hot_feature: false,
             prepare_feature: false,
             prepared: false,
+            replace_txn_in_soft_wait: false,
             hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
@@ -475,6 +480,16 @@ impl Clock for Fake {
     fn sleep(&self, duration: Duration) -> UpdateFuture<'_, ()> {
         if let Some((lock, free)) = self.sleep_probe.lock().unwrap().as_mut() {
             free.push(lock.try_lock().is_ok());
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.replace_txn_in_soft_wait && state.prepared {
+                state.replace_txn_in_soft_wait = false;
+                let store = TxnStore::new(self.update_lock.with_file_name("update.json"));
+                let txn = store.load().unwrap().unwrap();
+                store.clear(&txn).unwrap();
+                store.begin(&txn).unwrap();
+            }
         }
         Box::pin(async move {
             let at = self
@@ -1451,6 +1466,30 @@ async fn work_admitted_just_before_the_lease_does_not_keep_writes_fenced() {
         !seals.is_empty() && seals.iter().all(|t| *t >= acquires[1]),
         "{calls:?}"
     );
+}
+
+/// Codex l2r1 #8: an Install that loses ownership during the soft phase's
+/// wait (another transaction took over while the lock was let go) stops
+/// without ending the soft phase: `prepare:false` carries no owner and would
+/// clear the successor's. The whole install call path.
+#[tokio::test]
+async fn an_install_that_loses_ownership_leaves_the_successors_soft_phase_alone() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 90;
+    h.fake.data().replace_txn_in_soft_wait = true;
+    let error = h
+        .coordinator
+        .install(TO, Some(8), &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(!h.fake.data().replace_txn_in_soft_wait, "replaced");
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"soft_on"), "{trace:?}");
+    assert!(!trace.contains(&"soft_off"), "{trace:?}");
+    assert!(h.fake.data().prepared, "the successor's preparation stays");
+    assert!(h.txn().is_some(), "the successor's transaction stays");
 }
 
 #[tokio::test]

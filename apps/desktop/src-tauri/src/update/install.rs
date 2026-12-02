@@ -2232,13 +2232,25 @@ impl InstallCoordinator {
         progress: &mut Progress<'_>,
     ) -> Result<Seal, GuiError> {
         let mut prepared = false;
+        let ours = self.store.id(txn).ok();
         let result = self
             .drain_and_seal_inner(txn, hot, progress, &mut prepared)
             .await;
         // A sealed daemon ends the soft phase itself (stop exits; a hold
         // keeps a lease that yields anyway); an uncertain seal is left alone.
-        // Otherwise end it now; its 120 s TTL covers a crash.
-        if prepared && matches!(result, Ok(Seal::Cancelled) | Err(_)) {
+        // Otherwise end it now; its 120 s TTL covers a crash. Codex l2r1 #8:
+        // only while this flow still owns the update. `prepare:false` carries
+        // no owner, so after a take-back refusal (another transaction, or
+        // none) it would end a successor's soft phase; the TTL covers ours.
+        let still_ours = || {
+            result
+                .as_ref()
+                .err()
+                .is_none_or(|e| e.reason() != Some("update_owner_changed"))
+                && ours.is_some()
+                && self.store.id(txn).ok() == ours
+        };
+        if prepared && matches!(result, Ok(Seal::Cancelled) | Err(_)) && still_ours() {
             let _ = self
                 .adapters
                 .daemon
