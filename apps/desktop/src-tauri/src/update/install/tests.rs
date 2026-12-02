@@ -1091,7 +1091,7 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
     let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
     let error = app.reconcile(&mut |_| {}).await.unwrap_err();
     assert_eq!(error.reason(), Some("cli_stopped"));
-    assert!(!h.fake.trace().iter().any(|op| *op == "bootstrap"));
+    assert!(!h.fake.trace().contains(&"bootstrap"));
     assert!(h.txn().is_some(), "the txn waits for Start");
     fs::remove_file(config.join(crate::update::registration::STOP_INTENT)).unwrap();
     assert_eq!(h.reconcile().await, InstallOutcome::Updated);
