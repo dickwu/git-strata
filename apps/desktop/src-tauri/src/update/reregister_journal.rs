@@ -157,9 +157,12 @@ pub fn advance_unloaded(store: &TxnStore, config_dir: &Path) -> Result<(), GuiEr
 /// owner: nothing waits on it. Start removes it; the next unload replaces it.
 pub const UNLOAD_KEY: &str = "app_unload";
 
-/// The last unload was the app's and no daemon has shut down since: the
-/// current `last_shutdown.json` is the one seen when the app began, or right
-/// after its bootout. A missing record or identity proves nothing.
+/// The last unload was the app's, the app has not loaded the job again since,
+/// and no daemon has shut down since: the current `last_shutdown.json` is the
+/// one seen when the app began, or right after its bootout. A missing record
+/// or identity proves nothing. Slice 1b: once the app's bootstrap landed
+/// (`bootstrapped`), a later unload with no new shutdown is someone else's
+/// bootout of a loaded job that was not running (an old CLI), so it holds.
 pub fn app_unloaded(store: &TxnStore, config_dir: &Path) -> bool {
     let Some(current) = super::registration::last_shutdown_identity(config_dir) else {
         return false;
@@ -170,9 +173,21 @@ pub fn app_unloaded(store: &TxnStore, config_dir: &Path) -> bool {
     let Some(evidence) = document.get(UNLOAD_KEY).filter(|v| v.is_object()) else {
         return false;
     };
-    ["prior_shutdown", "after_unload"]
-        .iter()
-        .any(|key| evidence[*key].as_str() == Some(current.as_str()))
+    evidence["bootstrapped"] != json!(true)
+        && ["prior_shutdown", "after_unload"]
+            .iter()
+            .any(|key| evidence[*key].as_str() == Some(current.as_str()))
+}
+
+/// The app's bootstrap after its own unload succeeded: from here the job is
+/// loaded, and the unload evidence no longer explains an unloaded job.
+pub fn mark_bootstrapped(store: &TxnStore) -> Result<(), GuiError> {
+    store.edit_document(|document| {
+        if let Some(Value::Object(evidence)) = document.get_mut(UNLOAD_KEY) {
+            evidence.insert("bootstrapped".into(), json!(true));
+        }
+        Ok(())
+    })
 }
 
 /// The user asked to start: earlier unload evidence no longer matters.

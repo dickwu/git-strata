@@ -417,7 +417,10 @@ pub fn reregister_down_daemon_gated(
             // recovery and Start both treat a disabled label as a fence. A
             // CLI stop seen at the gate leaves the job unloaded, enabled.
             match result {
-                Ok(()) => reregister_journal::settle(journal, service),
+                Ok(()) => {
+                    let _ = reregister_journal::mark_bootstrapped(journal);
+                    reregister_journal::settle(journal, service);
+                }
                 Err(error) => {
                     reregister_journal::unwind(journal, service);
                     return Err(error);
@@ -437,6 +440,9 @@ pub fn reregister_down_daemon_gated(
             }
             reregister_journal::begin_bootstrap(journal, plist)?;
             let result = launch(&|| service.bootstrap(plist));
+            if result.is_ok() {
+                let _ = reregister_journal::mark_bootstrapped(journal);
+            }
             reregister_journal::settle(journal, service);
             result?;
         }
@@ -1370,6 +1376,27 @@ mod tests {
         let service = d.service(AgentState::Installed);
         assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
         assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
+    }
+
+    // Slice 1b: a 0.3.4/0.3.5 CLI boots out the job the app just loaded
+    // before the daemon ran (no new shutdown record). The evidence matches
+    // the epoch, but the app's bootstrap had landed, so it stays down.
+    #[test]
+    fn a_frozen_cli_bootout_of_the_apps_freshly_loaded_job_holds() {
+        let d = down_home(None);
+        write_stamp(&d.home, &bundle()).unwrap();
+        shutdown(&d, "e1");
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap();
+        let service = d.service(AgentState::Loaded);
+        reregister_down_daemon(&service, &plist_for_home(&d.home), &journal, config).unwrap();
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+        // The old CLI's bootout: unloaded, last_shutdown still e1.
+        *service.state.lock().unwrap() = AgentState::Installed;
+        service.trace.lock().unwrap().clear();
+        assert!(!reregister_journal::app_unloaded(&journal, config));
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
     }
 
     // Codex r3 #2: a 0.3.4/0.3.5 CLI (no intent, no gate) stops the daemon

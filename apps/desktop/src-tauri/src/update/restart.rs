@@ -876,6 +876,7 @@ impl RestartTarget {
                 let service = Arc::clone(&self.service);
                 let settled = Arc::clone(&journal);
                 let _ = blocking(move || {
+                    let _ = crate::update::reregister_journal::mark_bootstrapped(&settled);
                     crate::update::reregister_journal::settle(&settled, service.as_ref());
                     Ok(())
                 })
