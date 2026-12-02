@@ -777,6 +777,10 @@ mod tests {
         schema_up.raw_json["git_strata"]["store_schema"] = json!(8);
         let mut below_minimum = candidate("0.4.0");
         below_minimum.raw_json["git_strata"]["min_updatable_from"] = json!("0.3.1");
+        below_minimum.raw_json["git_strata"]["manual_reason"] =
+            json!("  Its download step\nstops before it starts.\u{7}  ");
+        let mut reason_without_floor = candidate("0.3.1");
+        reason_without_floor.raw_json["git_strata"]["manual_reason"] = json!("ignored");
         malformed.raw_json["version"] = json!("broken");
         let (checker, _) = setup(
             [
@@ -788,6 +792,7 @@ mod tests {
                 no_platform,
                 schema_up,
                 below_minimum,
+                reason_without_floor,
             ]
             .into_iter()
             .map(|candidate| Ok(Some(candidate))),
@@ -811,7 +816,13 @@ mod tests {
         );
         assert!(
             matches!(checker.manual().await.unwrap(), UpdateState::Available { target }
-            if target.manual_download_url.as_deref() == Some("https://github.com/dickwu/git-strata/releases/download/v0.4.0/Git-Strata_0.4.0_arm64.dmg"))
+            if target.manual_download_url.as_deref() == Some("https://github.com/dickwu/git-strata/releases/download/v0.4.0/Git-Strata_0.4.0_arm64.dmg")
+                && target.manual_reason.as_deref() == Some("Its download step stops before it starts."))
+        );
+        // A reason without a by-hand offer is not shown.
+        assert!(
+            matches!(checker.manual().await.unwrap(), UpdateState::Available { target }
+            if target.manual_download_url.is_none() && target.manual_reason.is_none())
         );
     }
 

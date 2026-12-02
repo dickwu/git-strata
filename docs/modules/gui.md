@@ -695,6 +695,16 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
   or after 15 minutes overall, and can be cancelled before anything is
   written. A timed-out, stalled, cancelled, or unexpectedly failed download
   leaves the installed app untouched.
+- **By-hand updates.** When the installed app is below the feed's
+  `git_strata.min_updatable_from`, the offer carries `manual_download_url`
+  and the confirmation dialog says why: the installed version, the feed's
+  optional plain-text `manual_reason` (control characters folded to spaces,
+  at most 400 characters, rendered as text), the floor, and three steps (quit
+  from the menu-bar icon; `brew upgrade --cask dickwu/tap/git-strata-desktop`
+  with a Copy button, or the disk image; reopen and choose Restart daemon).
+  `update_state` skips the install preflight (launchctl, codesign,
+  `--version`) for such an offer, since it can never be installed from the
+  app.
 
 The app protects its `update.json` check, Move and transaction records with
 one sibling `update.lock` across read, edit, rename and directory sync. A saved

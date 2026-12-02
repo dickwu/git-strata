@@ -78,11 +78,45 @@ export function updateCopy(
   }
 }
 
+/** The Homebrew command for a by-hand update of the app. */
+export const BREW_UPGRADE_COMMAND = 'brew upgrade --cask dickwu/tap/git-strata-desktop';
+
+/** The short form, for an error line: why there is no in-app update. */
+export const MANUAL_UPDATE_SHORT =
+  'This version can’t install the update itself. Install it by hand';
+
+/**
+ * The opening of the by-hand dialog: what cannot happen and why. `reason` is
+ * the feed's plain-text `manual_reason`, rendered as text, never as markup.
+ */
+export function manualUpdateIntro({
+  appVersion,
+  minUpdatableFrom,
+  reason,
+}: {
+  appVersion?: string;
+  minUpdatableFrom?: string;
+  reason?: string;
+}): string {
+  const who = appVersion ? `GIT STRATA ${appVersion}` : 'This version of GIT STRATA';
+  const parts = [`${who} can’t install this update from inside the app.`];
+  if (reason) parts.push(reason);
+  if (minUpdatableFrom) {
+    parts.push(
+      `In-app updates start at ${minUpdatableFrom}, so this one update has to be installed by hand.`
+    );
+  } else {
+    parts.push('This one update has to be installed by hand.');
+  }
+  parts.push('Your sessions, store and settings are not touched.');
+  return parts.join(' ');
+}
+
 export function operationErrorCopy(operation: UpdateOperation): string | undefined {
   const error = operation.error;
   if (!error) return undefined;
   const why = reason(error);
-  if (why === 'below_min_updatable_from') return 'Update by hand';
+  if (why === 'below_min_updatable_from') return MANUAL_UPDATE_SHORT;
   const drained = drainErrorCopy(error);
   if (drained !== null) return drained;
   if (

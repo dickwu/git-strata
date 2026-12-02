@@ -175,6 +175,7 @@ jq -e --arg version "$version" --arg notes "$notes" --arg name "$name" --rawfile
   }}
   and .git_strata == {
     store_schema: 7, min_updatable_from: "0.3.6",
+    manual_reason: "Versions 0.3.3 to 0.3.5 stop at Downloading when they update themselves, so they cannot install this release from the app.",
     notes_url: ("https://github.com/dickwu/git-strata/releases/tag/v" + $version)
   }
 ' "$dist/latest.json" >/dev/null || fail "latest.json did not match the updater manifest contract"

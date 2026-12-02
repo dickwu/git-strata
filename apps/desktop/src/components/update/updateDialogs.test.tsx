@@ -281,7 +281,7 @@ describe('update progress', () => {
     const manualHtml = renderToStaticMarkup(
       <UpdateProgressContent {...progress} state={manual.state} operation={manual} />
     );
-    expect(manualHtml).toContain('Update by hand');
+    expect(manualHtml).toContain('Install it by hand');
     expect(manualHtml).toContain('Download the disk image');
     expect(manualHtml).not.toContain('>Retry<');
   });
@@ -356,18 +356,28 @@ describe('update confirmation and settings', () => {
   test('a native below-minimum offer shows only a verified disk-image link', () => {
     const url =
       'https://github.com/dickwu/git-strata/releases/download/v0.3.1/Git-Strata_0.3.1_arm64.dmg';
-    const manual = { ...target, min_updatable_from: '0.3.0', manual_download_url: url };
+    const manual = {
+      ...target,
+      min_updatable_from: '0.3.0',
+      manual_download_url: url,
+      manual_reason: 'Its updater <b>stops</b> early.',
+    };
     const html = renderToStaticMarkup(
       <ConfirmUpdateContent {...confirm} appVersion="0.2.3" target={manual} />
     );
-    expect(html).toContain('Update by hand');
+    expect(html).toContain('GIT STRATA 0.2.3 can’t install this update from inside the app.');
+    expect(html).toContain('Its updater &lt;b&gt;stops&lt;/b&gt; early.');
+    expect(html).toContain('In-app updates start at 0.3.0');
+    expect(html).toContain('brew upgrade --cask dickwu/tap/git-strata-desktop'.split(' ')[0]);
+    expect(html).toContain('aria-label="Copy brew upgrade --cask dickwu/tap/git-strata-desktop"');
+    expect(html).toContain('Restart daemon');
     expect(html).toContain(`href="${url}"`);
     expect(html).not.toContain('>Update<');
     expect(html).not.toContain('I understand');
 
     const untrusted = { ...manual, manual_download_url: 'https://example.test/installer.dmg' };
     const refused = renderToStaticMarkup(<ConfirmUpdateContent {...confirm} target={untrusted} />);
-    expect(refused).toContain('Update by hand');
+    expect(refused).toContain('install this update from inside the app');
     expect(refused).not.toContain(untrusted.manual_download_url);
     expect(refused).not.toContain('>Update<');
   });

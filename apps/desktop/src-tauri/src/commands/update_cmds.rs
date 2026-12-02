@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use strata_types::Code;
 use tauri::{Manager, WebviewWindow, ipc::Channel};
 
@@ -81,7 +81,12 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
                 latest_offer = Some(target.clone());
                 let mode = versions.as_ref();
                 let version = &target.version;
-                let offer = if mode.is_some_and(|v| v["move_mode"].is_string())
+                // A by-hand offer can never be installed from the app: skip
+                // the launchctl, codesign and --version preflight the
+                // window would otherwise run on every 5 s poll.
+                let offer = if target.manual_download_url.is_some() {
+                    Value::Null
+                } else if mode.is_some_and(|v| v["move_mode"].is_string())
                     && window.try_state::<MoveDaemon>().is_some()
                 {
                     json!({"version":version,"kind":"move"})
@@ -95,7 +100,7 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
                         }
                     }
                 };
-                eligibility = Some(offer);
+                eligibility = (!offer.is_null()).then_some(offer);
             }
         }
     }

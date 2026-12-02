@@ -553,6 +553,8 @@ export interface UpdateTarget {
   store_schema?: number;
   min_updatable_from?: string;
   manual_download_url?: string;
+  /** Plain text from the feed: why this update must be installed by hand. */
+  manual_reason?: string;
 }
 
 export type InstallEligibility = { version: string } & (
