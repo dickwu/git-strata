@@ -60,6 +60,8 @@ export function updateCopy(
         : "Daemon didn't come back after the update";
     case 'waiting_permission':
       return 'Waiting for macOS permission (Files and Folders)';
+    case 'permission_pending':
+      return 'The daemon is waiting for macOS permission (Files and Folders)';
     case 'cancelled':
       return kind === 'restart' ? 'Restart cancelled' : 'Update cancelled';
     case 'not_starting':

@@ -642,6 +642,8 @@ export type UpdateState = UpdatePresentation & (
   | { phase: 'done' }
   | { phase: 'daemon_failed'; reason: string }
   | { phase: 'waiting_permission' }
+  // Restart only: its budget ended on the macOS permission prompt (terminal, closable).
+  | { phase: 'permission_pending' }
   | { phase: 'cancelled' }
   | { phase: 'not_starting' }
   | { phase: 'install_failed_unchanged' }

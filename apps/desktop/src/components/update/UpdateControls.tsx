@@ -162,6 +162,9 @@ export function UpdateControls({
     // A refused or timed-out restart changed nothing: offer it again.
     const drainRetry =
       operation?.kind === 'restart' && !operation.running && drainRefusal(operation.error) !== null;
+    // A restart that ended waiting for permission: the next click only finishes it.
+    const permissionRetry =
+      operation?.kind === 'restart' && !operation.running && state.phase === 'permission_pending';
     return (
       <UpdateProgressDialog
         state={state}
@@ -176,7 +179,7 @@ export function UpdateControls({
         recovery={operation?.kind !== 'restart' ? recovery : undefined}
         updateSkill={updateSkill}
         onRetry={
-          drainRetry
+          drainRetry || permissionRetry
             ? () => {
                 close();
                 setDismissedOperation(undefined);
@@ -189,7 +192,7 @@ export function UpdateControls({
                 }
               : undefined
         }
-        retryLabel={drainRetry ? 'Try again' : undefined}
+        retryLabel={drainRetry ? 'Try again' : permissionRetry ? 'Finish restart' : undefined}
       />
     );
   }

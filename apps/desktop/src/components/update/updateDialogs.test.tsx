@@ -6,6 +6,7 @@ import { releaseNotesUrl, schemaWarning, type UpdateOperation } from '@/lib/upda
 import { DAEMON_LOG, operationErrorCopy, updateCopy } from '@/lib/updateCopy';
 import { DaemonStatusContent } from '../DaemonStatusModal';
 import {
+  canDismissUpdateProgress,
   ConfirmUpdateContent,
   retryableDownload,
   SchemaAcknowledgementContent,
@@ -88,6 +89,10 @@ const phases = {
   waiting_permission: [
     { phase: 'waiting_permission' },
     'Waiting for macOS permission (Files and Folders)',
+  ],
+  permission_pending: [
+    { phase: 'permission_pending' },
+    'The daemon is waiting for macOS permission (Files and Folders)',
   ],
   cancelled: [{ phase: 'cancelled' }, 'Update cancelled'],
   not_starting: [{ phase: 'not_starting' }, 'Nothing installed; the daemon is not starting'],
@@ -274,6 +279,26 @@ describe('update progress', () => {
     expect(html).toContain('stayed busy for 3 min 5 s');
     expect(html).toContain('Still running: push staff-api');
     expect(html).toContain('>Try again<');
+  });
+
+  test('a restart that ends waiting for permission is a closable terminal state', () => {
+    const state: UpdateState = { phase: 'permission_pending' };
+    const operation: UpdateOperation = { kind: 'restart', state, since: 0, running: false };
+    expect(canDismissUpdateProgress(state, operation, null)).toBe(true);
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={state}
+        operation={operation}
+        onClose={noop}
+        onRetry={noop}
+        retryLabel="Finish restart"
+      />
+    );
+    expect(html).toContain('Privacy &amp; Security → Files and Folders');
+    expect(html).toContain('It does not restart the daemon again.');
+    expect(html).toContain('>Close<');
+    expect(html).toContain('>Finish restart<');
   });
 
   test('a failed download includes the target and can be retried', () => {
