@@ -1,4 +1,8 @@
-//! After an upgrade, start a down daemon so launchd registers the new binary.
+//! The app supervisor: while the app runs, start the daemon whenever it is
+//! down, except after an explicit `git-strata daemon stop`. A changed build
+//! is re-registered (bootstrapped from the current plist), never kickstarted.
+//! launchd keeps login, crashes and same-build respawns. It never stops
+//! anything.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +13,7 @@ use serde_json::json;
 use strata_types::Code;
 
 use crate::error::GuiError;
-use crate::service::launchctl::printed_pid;
+use crate::service::launchctl::{printed_failed_exit, printed_pid};
 use crate::service::{
     AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
     enable_and_bootstrap, plist_for_home,
@@ -63,23 +67,75 @@ fn io_error<E: std::fmt::Display>(error: E) -> GuiError {
     )
 }
 
-/// Start only when the daemon is down, a user plist exists, the label is
-/// not disabled, the loaded job has no process, and the last successful
-/// registration is missing or is for a different bundled daemon. A
-/// same-build Stop stays stopped. Any daemon reply, including Busy, is "up".
-pub fn should_start_down_daemon_after_upgrade(
-    daemon_up: bool,
-    has_plist: bool,
-    disabled: bool,
-    has_pid: bool,
-    stamp: Option<&RegistrationStamp>,
-    bundle: &RegistrationStamp,
-) -> bool {
-    has_plist
-        && !disabled
-        && !daemon_up
-        && !has_pid
-        && !stamp.is_some_and(|stamp| stamp.matches(bundle))
+/// launchd's view of the job, for [`supervise`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    /// launchd does not have the label.
+    Unloaded,
+    /// Loaded with a process.
+    Running,
+    /// Loaded with no process; `failed` when it last ended on a signal or a
+    /// non-zero exit (launchd's own respawn handles those).
+    Stopped { failed: bool },
+}
+
+/// What the supervisor does about the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Supervise {
+    /// Up, starting, not ours to start, or left to launchd.
+    Leave,
+    /// The same build, loaded with no process after a clean exit: start it.
+    Kickstart,
+    /// A different or unrecorded build, or an unloaded job: bootstrap the
+    /// current plist (a kickstart would run a changed binary under the old
+    /// registration).
+    Reregister,
+    /// `git-strata daemon stop`: unloaded after a SIGTERM, same build. It
+    /// stays stopped until Start.
+    StayStopped,
+}
+
+/// The supervisor's facts. Any daemon reply, including Busy, is `up`.
+#[derive(Debug, Clone, Copy)]
+pub struct Observed<'a> {
+    pub up: bool,
+    pub has_plist: bool,
+    pub disabled: bool,
+    pub job: Job,
+    /// `last_shutdown.json` `mode`: `stop`, `hold`, `restart` or `sigterm`.
+    pub last_shutdown: Option<&'a str>,
+    /// The last registration this app recorded is the bundled daemon.
+    pub same_build: bool,
+}
+
+/// Decision table (fable report Rule 3; peilin: auto-start in every case
+/// except an explicit CLI stop). A disabled label is a fence a flow owns
+/// (its journal reconciles it), so it is left alone; a crash is launchd's.
+pub fn supervise(o: &Observed) -> Supervise {
+    if o.up || !o.has_plist || o.disabled {
+        return Supervise::Leave;
+    }
+    match o.job {
+        Job::Running => Supervise::Leave,
+        _ if !o.same_build => Supervise::Reregister,
+        Job::Unloaded if o.last_shutdown == Some("sigterm") => Supervise::StayStopped,
+        Job::Unloaded => Supervise::Reregister,
+        Job::Stopped { failed: true } => Supervise::Leave,
+        Job::Stopped { failed: false } => Supervise::Kickstart,
+    }
+}
+
+/// The daemon's `last_shutdown.json` mode, next to its socket.
+pub fn last_shutdown_mode(config_dir: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    fs::File::open(config_dir.join("last_shutdown.json"))
+        .ok()?
+        .take(65536)
+        .read_to_string(&mut text)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value["mode"].as_str().map(str::to_owned)
 }
 
 /// Drop a loaded-but-stopped job and bootstrap the current plist.
@@ -184,44 +240,60 @@ fn daemon_status(socket: &Path) -> Option<serde_json::Value> {
     .ok()
 }
 
-/// Bootstrap the current bundled daemon when an upgrade left it down.
-/// Returns whether a re-registration was attempted.
+fn job(service: &dyn ServiceManager) -> Result<Option<Job>, GuiError> {
+    let Some(dump) = service.print(AGENT_LABEL)? else {
+        return Ok(Some(Job::Unloaded));
+    };
+    Ok(match (printed_pid(&dump), printed_failed_exit(&dump)) {
+        (Some(Some(_)), _) => Some(Job::Running),
+        (Some(None), Some(failed)) => Some(Job::Stopped { failed }),
+        // An inconclusive dump proves nothing; leave the job alone.
+        _ => None,
+    })
+}
+
+/// One supervisor pass: start the daemon if it is down and the table says
+/// so. Returns what it decided (and did).
 pub fn recover_sync(
     home: &Path,
     socket: &Path,
     service: &dyn ServiceManager,
     bundle: RegistrationStamp,
-) -> Result<bool, GuiError> {
+) -> Result<Supervise, GuiError> {
     let up = daemon_is_up(socket);
-    let has_pid = loaded_pid(service)?.is_some();
-    // A failed disabled-state read must not be treated as "enabled": the
-    // following enable would undo a disable the user set.
-    let disabled = match service.print_disabled(AGENT_LABEL) {
-        Ok(disabled) => disabled,
-        Err(_) => return Ok(false),
-    };
-    let has_plist = plist_for_home(home).is_file();
     if up {
         if let Some(status) = daemon_status(socket)
             && status["version"].as_str() == Some(bundle.version.as_str())
         {
             let _ = write_stamp(home, &bundle);
         }
-        return Ok(false);
+        return Ok(Supervise::Leave);
     }
-    if !should_start_down_daemon_after_upgrade(
+    let Some(job) = job(service)? else {
+        return Ok(Supervise::Leave);
+    };
+    // A failed disabled-state read must not be treated as "enabled": the
+    // following enable would undo a disable the user set.
+    let disabled = match service.print_disabled(AGENT_LABEL) {
+        Ok(disabled) => disabled,
+        Err(_) => return Ok(Supervise::Leave),
+    };
+    let mode = socket.parent().and_then(last_shutdown_mode);
+    let decision = supervise(&Observed {
         up,
-        has_plist,
+        has_plist: plist_for_home(home).is_file(),
         disabled,
-        has_pid,
-        read_stamp(home).as_ref(),
-        &bundle,
-    ) {
-        return Ok(false);
+        job,
+        last_shutdown: mode.as_deref(),
+        same_build: read_stamp(home).is_some_and(|stamp| stamp.matches(&bundle)),
+    });
+    match decision {
+        Supervise::Leave | Supervise::StayStopped => return Ok(decision),
+        Supervise::Kickstart => service.kickstart(AGENT_LABEL)?,
+        Supervise::Reregister => reregister_down_daemon(service, &plist_for_home(home))?,
     }
-    reregister_down_daemon(service, &plist_for_home(home))?;
     let _ = write_stamp(home, &bundle);
-    Ok(true)
+    Ok(decision)
 }
 
 #[cfg(test)]
@@ -239,72 +311,79 @@ mod tests {
         RegistrationStamp::from_bundle("0.3.5", Some("bf3cf246".into()))
     }
 
-    #[test]
-    fn a_down_daemon_after_an_upgrade_is_started() {
-        assert!(should_start_down_daemon_after_upgrade(
-            false,
-            true,
-            false,
-            false,
-            Some(&old()),
-            &bundle()
-        ));
-        assert!(should_start_down_daemon_after_upgrade(
-            false,
-            true,
-            false,
-            false,
-            None,
-            &bundle()
-        ));
+    fn observed(job: Job, mode: Option<&'static str>, same_build: bool) -> Observed<'static> {
+        Observed {
+            up: false,
+            has_plist: true,
+            disabled: false,
+            job,
+            last_shutdown: mode,
+            same_build,
+        }
     }
 
     #[test]
-    fn a_same_build_stop_stays_stopped() {
-        assert!(!should_start_down_daemon_after_upgrade(
-            false,
-            true,
-            false,
-            false,
-            Some(&bundle()),
-            &bundle()
-        ));
+    fn the_supervisor_starts_a_down_daemon_except_after_a_cli_stop() {
+        use Supervise::*;
+        let stopped = Job::Stopped { failed: false };
+        // An explicit `git-strata daemon stop`: unloaded, SIGTERM, same build.
+        assert_eq!(
+            supervise(&observed(Job::Unloaded, Some("sigterm"), true)),
+            StayStopped
+        );
+        // Everything else that is down starts.
+        for mode in [None, Some("stop"), Some("hold"), Some("restart")] {
+            assert_eq!(
+                supervise(&observed(Job::Unloaded, mode, true)),
+                Reregister,
+                "{mode:?}"
+            );
+        }
+        for mode in [None, Some("stop"), Some("hold"), Some("sigterm")] {
+            // A same-build app Stop or a stray signal, loaded with no process.
+            assert_eq!(
+                supervise(&observed(stopped, mode, true)),
+                Kickstart,
+                "{mode:?}"
+            );
+        }
+        // A changed or unrecorded build is never kickstarted.
+        for job in [Job::Unloaded, stopped] {
+            for mode in [None, Some("sigterm")] {
+                assert_eq!(
+                    supervise(&observed(job, mode, false)),
+                    Reregister,
+                    "{job:?} {mode:?}"
+                );
+            }
+        }
     }
 
     #[test]
-    fn a_running_or_disabled_or_unset_agent_is_left_alone() {
-        assert!(!should_start_down_daemon_after_upgrade(
-            true,
-            true,
-            false,
-            false,
-            Some(&old()),
-            &bundle()
-        ));
-        assert!(!should_start_down_daemon_after_upgrade(
-            false,
-            true,
-            true,
-            false,
-            Some(&old()),
-            &bundle()
-        ));
-        assert!(!should_start_down_daemon_after_upgrade(
-            false,
-            false,
-            false,
-            false,
-            Some(&old()),
-            &bundle()
-        ));
-        assert!(!should_start_down_daemon_after_upgrade(
-            false,
-            true,
-            false,
-            true,
-            Some(&old()),
-            &bundle()
-        ));
+    fn the_supervisor_leaves_up_running_disabled_crashed_or_plistless_jobs() {
+        let base = observed(Job::Stopped { failed: false }, Some("stop"), false);
+        for o in [
+            Observed { up: true, ..base },
+            Observed {
+                job: Job::Running,
+                ..base
+            },
+            Observed {
+                disabled: true,
+                ..base
+            },
+            Observed {
+                has_plist: false,
+                ..base
+            },
+            Observed {
+                job: Job::Stopped { failed: true },
+                same_build: true,
+                ..base
+            },
+        ] {
+            assert_eq!(supervise(&o), Supervise::Leave, "{o:?}");
+        }
     }
 
     #[test]
@@ -321,6 +400,7 @@ mod tests {
         fail_bootout: bool,
         fail_print_after_bootout: bool,
         failed_enables: Mutex<u32>,
+        last_exit: Mutex<i64>,
     }
 
     impl FakeService {
@@ -333,6 +413,7 @@ mod tests {
                 fail_bootout: false,
                 fail_print_after_bootout: false,
                 failed_enables: Mutex::new(0),
+                last_exit: Mutex::new(0),
             }
         }
     }
@@ -351,7 +432,10 @@ mod tests {
                 AgentState::Loaded => {
                     let pid = match *self.pid.lock().unwrap() {
                         Some(pid) => format!("\n\tpid = {pid}"),
-                        None => String::new(),
+                        None => format!(
+                            "\n\tstate = not running\n\tlast exit code = {}",
+                            *self.last_exit.lock().unwrap()
+                        ),
                     };
                     Ok(Some(format!(
                         "gui/501/{AGENT_LABEL} = {{\n\tpath = {}{pid}\n}}",
@@ -362,7 +446,12 @@ mod tests {
             }
         }
         fn kickstart(&self, _: &str) -> Result<(), GuiError> {
-            panic!("upgrade recovery must not kickstart")
+            self.trace.lock().unwrap().push("kickstart");
+            *self.pid.lock().unwrap() = Some(4242);
+            Ok(())
+        }
+        fn print_disabled(&self, _: &str) -> Result<bool, GuiError> {
+            Ok(false)
         }
         fn disable(&self, _: &str) -> Result<(), GuiError> {
             self.trace.lock().unwrap().push("disable");
@@ -484,6 +573,83 @@ mod tests {
         let service = FakeService::new(AgentState::Installed, plist.clone());
         reregister_down_daemon(&service, &plist).unwrap();
         assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
+    }
+
+    /// A home with the plist, a socket path nobody serves (the daemon is
+    /// down) and, when given, the daemon's last shutdown mode.
+    fn down_home(mode: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let plist = plist_for_home(&home);
+        fs::create_dir_all(plist.parent().unwrap()).unwrap();
+        fs::write(&plist, b"plist").unwrap();
+        let config = home.join("cfg");
+        fs::create_dir_all(&config).unwrap();
+        if let Some(mode) = mode {
+            fs::write(
+                config.join("last_shutdown.json"),
+                format!(r#"{{"mode":"{mode}"}}"#),
+            )
+            .unwrap();
+        }
+        (dir, home, config.join("d.sock"))
+    }
+
+    #[test]
+    fn recover_kickstarts_the_same_build_and_reregisters_a_changed_one() {
+        let (_d, home, socket) = down_home(Some("stop"));
+        write_stamp(&home, &bundle()).unwrap();
+        let service = FakeService::new(AgentState::Loaded, plist_for_home(&home));
+        assert_eq!(
+            recover_sync(&home, &socket, &service, bundle()).unwrap(),
+            Supervise::Kickstart
+        );
+        assert_eq!(*service.trace.lock().unwrap(), ["kickstart"]);
+
+        let (_d, home, socket) = down_home(Some("stop"));
+        write_stamp(&home, &old()).unwrap();
+        let service = FakeService::new(AgentState::Loaded, plist_for_home(&home));
+        assert_eq!(
+            recover_sync(&home, &socket, &service, bundle()).unwrap(),
+            Supervise::Reregister
+        );
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "bootstrap"]
+        );
+        assert_eq!(read_stamp(&home), Some(bundle()));
+    }
+
+    #[test]
+    fn recover_keeps_a_cli_stop_stopped_and_leaves_a_crash_to_launchd() {
+        let (_d, home, socket) = down_home(Some("sigterm"));
+        write_stamp(&home, &bundle()).unwrap();
+        let service = FakeService::new(AgentState::Installed, plist_for_home(&home));
+        assert_eq!(
+            recover_sync(&home, &socket, &service, bundle()).unwrap(),
+            Supervise::StayStopped
+        );
+        assert!(service.trace.lock().unwrap().is_empty());
+
+        // Unloaded after an app flow (not a SIGTERM): bootstrap it again.
+        let (_d, home, socket) = down_home(Some("hold"));
+        write_stamp(&home, &bundle()).unwrap();
+        let service = FakeService::new(AgentState::Installed, plist_for_home(&home));
+        assert_eq!(
+            recover_sync(&home, &socket, &service, bundle()).unwrap(),
+            Supervise::Reregister
+        );
+        assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
+
+        let (_d, home, socket) = down_home(None);
+        write_stamp(&home, &bundle()).unwrap();
+        let service = FakeService::new(AgentState::Loaded, plist_for_home(&home));
+        *service.last_exit.lock().unwrap() = 1;
+        assert_eq!(
+            recover_sync(&home, &socket, &service, bundle()).unwrap(),
+            Supervise::Leave
+        );
+        assert!(service.trace.lock().unwrap().is_empty());
     }
 
     #[test]

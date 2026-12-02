@@ -193,6 +193,16 @@ pub fn printed_pid(dump: &str) -> Option<Option<u32>> {
     printed_job_fields(dump).map(|fields| fields.pid)
 }
 
+/// Whether a loaded job's last run ended badly: a terminating signal or a
+/// non-zero exit code. `None` when the dump is inconclusive.
+pub fn printed_failed_exit(dump: &str) -> Option<bool> {
+    let fields = printed_job_fields(dump)?;
+    Some(
+        fields.last_signal.is_some_and(|signal| signal > 0)
+            || fields.last_exit_code.is_some_and(|code| code != 0),
+    )
+}
+
 /// The pid of a loaded job whose dump names the expected plist.
 pub(super) fn printed_owned_pid(dump: &str, expected_plist: &Path) -> Option<Option<u32>> {
     let fields = printed_job_fields(dump)?;

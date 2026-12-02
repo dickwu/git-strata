@@ -652,12 +652,75 @@ impl move_daemon::MovePlatform for Installed {
     }
 }
 
+/// Limits [`supervise`] to one pass at a time and one per [`SUPERVISE_GAP`].
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(crate) struct SupervisorGate(std::sync::Mutex<Option<Instant>>);
+
+#[cfg(target_os = "macos")]
+const SUPERVISE_GAP: Duration = Duration::from_secs(15);
+
+#[cfg(target_os = "macos")]
+impl SupervisorGate {
+    fn admit(&self, now: Instant) -> bool {
+        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_some_and(|at| now.duration_since(at) < SUPERVISE_GAP) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// The app supervisor (fable report Rule 3): start the daemon when it is
+/// down, except after an explicit `git-strata daemon stop`. Runs at launch,
+/// when the window is brought back, and when the poller sees the daemon
+/// down twice in a row. Skipped while a lifecycle flow or an install
+/// reconciliation owns the daemon.
+#[cfg(target_os = "macos")]
+pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let (Some(installed), Some(lifecycle), Some(gate)) = (
+        app.try_state::<Arc<Installed>>().map(|s| s.inner().clone()),
+        app.try_state::<Lifecycle>().map(|s| s.inner().clone()),
+        app.try_state::<SupervisorGate>(),
+    ) else {
+        return;
+    };
+    if !gate.admit(Instant::now()) {
+        return;
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Ok(_guard) = lifecycle.try_lock() else {
+            return;
+        };
+        if let Some(installer) = handle.try_state::<install::InstallCoordinator>()
+            && !matches!(installer.pending(), Ok(None))
+        {
+            return;
+        }
+        let (home, socket, host) = (installed.home.clone(), installed.socket.clone(), installed);
+        let _ = tokio::task::spawn_blocking(move || {
+            let version = host.daemon_version_output().ok()?;
+            let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
+            let bundle = registration::bundled_stamp(&home, &version, cdhash)?;
+            registration::recover_sync(&home, &socket, &Launchctl::new(), bundle).ok()
+        })
+        .await;
+    });
+}
+
+/// No supervisor off macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn supervise<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn start(app: &AppHandle) {
     let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
     app.manage(lifecycle.clone());
     app.manage(crate::service::Starter::from_env().with_lifecycle(lifecycle.clone()));
     app.manage(state::Presentation::default());
+    app.manage(SupervisorGate::default());
     let Ok(paths) = setup::SetupPaths::installed() else {
         return;
     };
@@ -750,29 +813,7 @@ pub(crate) fn start(app: &AppHandle) {
     }
     let pending = app.state::<install::InstallCoordinator>().pending();
     if matches!(pending, Ok(None)) {
-        let home = installed.home.clone();
-        let socket = installed.socket.clone();
-        let host = installed.clone();
-        let lifecycle = lifecycle.clone();
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let Ok(_guard) = lifecycle.try_lock() else {
-                return;
-            };
-            {
-                let installer = handle.state::<install::InstallCoordinator>();
-                if !matches!(installer.pending(), Ok(None)) {
-                    return;
-                }
-            }
-            let _ = tokio::task::spawn_blocking(move || {
-                let version = host.daemon_version_output().ok()?;
-                let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
-                let bundle = registration::bundled_stamp(&home, &version, cdhash)?;
-                registration::recover_sync(&home, &socket, &Launchctl::new(), bundle).ok()
-            })
-            .await;
-        });
+        supervise(app);
         return;
     }
     // Mark reconciliation synchronously so the first WebView read cannot offer an install.
@@ -853,5 +894,20 @@ impl Installed {
     pub(crate) async fn rollback_scope(self: &Arc<Self>) -> Result<(PathBuf, PathBuf), GuiError> {
         let installed = self.clone();
         background(move || Ok((installed.config_dir().to_path_buf(), installed.data_root()?))).await
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod supervisor_gate_tests {
+    use super::{SUPERVISE_GAP, SupervisorGate};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_gate_admits_one_pass_per_gap() {
+        let gate = SupervisorGate::default();
+        let t0 = Instant::now();
+        assert!(gate.admit(t0));
+        assert!(!gate.admit(t0 + Duration::from_secs(1)));
+        assert!(gate.admit(t0 + SUPERVISE_GAP));
     }
 }

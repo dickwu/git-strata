@@ -1237,9 +1237,14 @@ fn service_uses_only_fixed_launchctl_verbs() {
     let forbidden = [
         "stop", "kill", "remove", "unload", "-k", "signal", "sigterm",
     ];
+    // Keys `launchctl print` writes, read by the dump parser, never argv.
+    let parsed_keys = ["last terminating signal"];
     for (name, src) in files {
         let c = code(src);
         for lit in literals(&c) {
+            if name == "scope.rs" && parsed_keys.contains(&lit.as_str()) {
+                continue;
+            }
             for token in lit.split_whitespace() {
                 assert!(
                     !forbidden.iter().any(|arg| token.eq_ignore_ascii_case(arg)),

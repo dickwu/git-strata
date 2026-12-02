@@ -808,7 +808,10 @@ impl InstallHost for Fake {
 
     fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
         assert_eq!(plist, self.plist);
-        assert!(!self.data().loaded, "the plist is only rewritten while unloaded");
+        assert!(
+            !self.data().loaded,
+            "the plist is only rewritten while unloaded"
+        );
         self.refreshes.fetch_add(1, AtomicOrdering::SeqCst);
         Ok(false)
     }
@@ -1076,13 +1079,7 @@ async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
     assert_eq!(
         h.fake.trace(),
         [
-            "prepare",
-            "acquire",
-            "seal",
-            "disable",
-            "bootout",
-            "install",
-            "enable",
+            "prepare", "acquire", "seal", "disable", "bootout", "install", "enable",
         ]
     );
     assert!(states.iter().any(|state| matches!(
@@ -1263,7 +1260,10 @@ async fn soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited() {
     assert!(acquire >= 600, "no lease while the work runs: {calls:?}");
     assert!(waited >= 595, "the dialog shows the wait: {waited}");
     let renewals = calls.iter().filter(|(o, _)| *o == "soft_on").count();
-    assert!(renewals >= 20, "the soft phase is renewed every 30 s: {renewals}");
+    assert!(
+        renewals >= 20,
+        "the soft phase is renewed every 30 s: {renewals}"
+    );
     assert!(!h.fake.trace().contains(&"release"));
 }
 
@@ -1291,7 +1291,10 @@ async fn work_admitted_just_before_the_lease_does_not_keep_writes_fenced() {
     assert!(at("soft_on").iter().any(|t| *t > releases[0]), "{calls:?}");
     assert!(acquires[1] >= acquires[0] + 120, "{calls:?}");
     let seals = at("seal");
-    assert!(!seals.is_empty() && seals.iter().all(|t| *t >= acquires[1]), "{calls:?}");
+    assert!(
+        !seals.is_empty() && seals.iter().all(|t| *t >= acquires[1]),
+        "{calls:?}"
+    );
 }
 
 #[tokio::test]
@@ -1303,9 +1306,7 @@ async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
     let outcome = h
         .coordinator
         .install(TO, Some(8), &mut |state| {
-            if matches!(state, UpdateState::Draining { .. })
-                && h.fake.seconds() >= 3
-                && !requested
+            if matches!(state, UpdateState::Draining { .. }) && h.fake.seconds() >= 3 && !requested
             {
                 h.coordinator.cancel().unwrap();
                 requested = true;
@@ -1315,7 +1316,10 @@ async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
         .unwrap();
     assert_eq!(outcome, InstallOutcome::Cancelled);
     let trace = h.fake.trace();
-    assert!(trace.contains(&"soft_on") && trace.contains(&"soft_off"), "{trace:?}");
+    assert!(
+        trace.contains(&"soft_on") && trace.contains(&"soft_off"),
+        "{trace:?}"
+    );
     assert!(!trace.contains(&"acquire"), "{trace:?}");
     assert!(!h.fake.data().prepared);
     assert!(h.txn().is_none());
@@ -1395,11 +1399,7 @@ async fn retries_a_transient_stop_read_without_abandoning_the_sealed_daemon() {
         .await
         .unwrap();
     assert_eq!(outcome, InstallOutcome::Relaunch);
-    assert!(
-        h.fake
-            .trace()
-            .ends_with(&["bootout", "install", "enable"])
-    );
+    assert!(h.fake.trace().ends_with(&["bootout", "install", "enable"]));
     // The relaunched app refreshes the plist and bootstraps.
     assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 0);
     assert_eq!(h.reconcile().await, InstallOutcome::Updated);
@@ -1574,14 +1574,7 @@ async fn pid_appearing_after_disable_is_drained_before_any_bootout() {
     assert_eq!(
         h.fake.trace(),
         [
-            "prepare",
-            "disable",
-            "enable",
-            "acquire",
-            "seal",
-            "disable",
-            "bootout",
-            "install",
+            "prepare", "disable", "enable", "acquire", "seal", "disable", "bootout", "install",
             "enable",
         ]
     );
@@ -1636,15 +1629,8 @@ async fn step_seven_never_boots_out_an_unsealed_respawn() {
             assert_eq!(
                 h.fake.trace(),
                 [
-                    "prepare",
-                    "acquire",
-                    "seal",
-                    "acquire",
-                    "seal",
-                    "disable",
-                    "bootout",
-                    "install",
-                    "enable",
+                    "prepare", "acquire", "seal", "acquire", "seal", "disable", "bootout",
+                    "install", "enable",
                 ]
             );
         }
@@ -2378,10 +2364,7 @@ async fn expired_budget_on_first_relaunch_still_checks_the_not_serving_path() {
     // Bootstrap runs after relaunch, so the start budget is re-anchored
     // even when the previous process's clock already expired.
     assert_eq!(failed_at, Some(at + START_BUDGET.as_secs()));
-    assert_eq!(
-        h.fake.seconds(),
-        failed_at.unwrap() + NO_PID_GAP.as_secs()
-    );
+    assert_eq!(h.fake.seconds(), failed_at.unwrap() + NO_PID_GAP.as_secs());
     assert_eq!(error.detail["rollback_path"], "not_serving");
     assert!(h.txn().is_some());
 }
@@ -3752,11 +3735,7 @@ async fn a_missing_bundle_releases_the_hold_and_reports_it() {
 async fn holding_without_the_hot_flag_is_not_a_phase_this_app_wrote() {
     let h = Harness::new();
     h.record(Phase::Holding, true, Some(true));
-    let error = h
-        .app(FROM)
-        .reconcile(&mut |_| {})
-        .await
-        .unwrap_err();
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
     assert_eq!(error.reason(), Some("update_txn_unexpected"));
 }
 
@@ -3799,7 +3778,10 @@ async fn a_refused_hold_seal_returns_to_draining_without_the_hot_flag() {
     assert!(seal == Seal::Held);
     // The refusal went back to draining (not hot) and the lease was renewed;
     // the retry journaled `holding` with the hot flag again.
-    assert_eq!(h.fake.trace(), ["acquire", "seal_hold", "renew", "seal_hold"]);
+    assert_eq!(
+        h.fake.trace(),
+        ["acquire", "seal_hold", "renew", "seal_hold"]
+    );
     assert!(h.coordinator.store.install_details(&txn).unwrap().hot);
     // A cold seal never sets the flag.
     let h = Harness::new();
@@ -3824,7 +3806,10 @@ impl Harness {
             .await?;
         let mut txn = self.record(Phase::Draining, true, None);
         assert!(
-            coordinator.drain_and_seal(&mut txn, true, &mut |_| {}).await? == Seal::Held
+            coordinator
+                .drain_and_seal(&mut txn, true, &mut |_| {})
+                .await?
+                == Seal::Held
         );
         coordinator
             .hot_swap(&mut txn, prepared.update, &mut |_| {})
@@ -3841,11 +3826,18 @@ async fn a_hot_swap_replaces_the_bundle_under_a_hold_and_restarts_without_bootou
         trace.ends_with(&["acquire", "seal_hold", "install", "seal_restart"]),
         "{trace:?}"
     );
-    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "disable", "enable"].contains(op)));
+    assert!(
+        !trace
+            .iter()
+            .any(|op| ["bootout", "bootstrap", "disable", "enable"].contains(op))
+    );
     {
         let f = h.fake.data();
         assert!(f.loaded && !f.disabled && !f.hold && !f.lease);
-        assert_eq!((f.bundle, f.daemon_version, f.pid), (Some(TO), TO, Some(PID + 1)));
+        assert_eq!(
+            (f.bundle, f.daemon_version, f.pid),
+            (Some(TO), TO, Some(PID + 1))
+        );
     }
     assert_eq!(
         h.txn().map(|t| t.phase),
@@ -3897,8 +3889,15 @@ async fn a_refused_hot_swap_releases_the_hold_and_ends_unchanged() {
     h.fake.data().swap = Swap::Unchanged;
     assert_eq!(h.hot_install().await.unwrap(), InstallOutcome::Unchanged);
     let trace = h.fake.trace();
-    assert!(trace.ends_with(&["seal_hold", "install", "release"]), "{trace:?}");
-    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "seal_restart"].contains(op)));
+    assert!(
+        trace.ends_with(&["seal_hold", "install", "release"]),
+        "{trace:?}"
+    );
+    assert!(
+        !trace
+            .iter()
+            .any(|op| ["bootout", "bootstrap", "seal_restart"].contains(op))
+    );
     let f = h.fake.data();
     assert!(!f.hold && !f.lease && f.loaded && f.pid == Some(PID));
     drop(f);
@@ -3921,7 +3920,11 @@ async fn a_hot_swap_that_loses_the_bundle_never_leaves_the_daemon_held() {
 
 #[tokio::test]
 async fn install_takes_the_hot_path_only_when_daemon_and_host_both_allow_it() {
-    for (feature, ready, hot) in [(true, true, true), (true, false, false), (false, true, false)] {
+    for (feature, ready, hot) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
         let h = Harness::new();
         {
             let mut f = h.fake.data();

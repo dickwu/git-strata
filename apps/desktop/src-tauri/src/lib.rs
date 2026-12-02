@@ -73,12 +73,28 @@ impl<R: Runtime> lifecycle::Shell for TauriShell<R> {
     }
 }
 
+/// Second launch, Dock reopen, tray "Open": show the window and let the
+/// supervisor start a down daemon.
+pub(crate) fn open_window<R: Runtime>(app: &AppHandle<R>) {
+    lifecycle::bring_to_front(&TauriShell(app.clone()));
+    update::supervise(app);
+}
+
+/// Consecutive `daemon_status` polls that found the daemon down (no socket
+/// or nothing listening); any other outcome resets the count.
+fn next_down_count(downs: u32, result: &Result<serde_json::Value, error::GuiError>) -> u32 {
+    match result {
+        Err(e) if e.reason() == Some("daemon_down") => downs.saturating_add(1),
+        _ => 0,
+    }
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         // First, so a second launch exits before it builds anything else.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if !autostart::launched_at_login(&argv) {
-                lifecycle::bring_to_front(&TauriShell(app.clone()))
+                open_window(app)
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -115,6 +131,7 @@ pub fn run() {
             ] {
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    let mut downs = 0u32;
                     loop {
                         let state = h.state::<AppState>();
                         let visible = h
@@ -124,7 +141,13 @@ pub fn run() {
                         let wait = state.snapshot().due_in(&kind, visible, now);
                         match wait {
                             Some(wait) if wait.is_zero() => {
-                                let _ = state.poll_read(kind.clone()).await;
+                                let result = state.poll_read(kind.clone()).await;
+                                if kind == daemon::Read::DaemonStatus {
+                                    downs = next_down_count(downs, &result);
+                                    if downs >= 2 {
+                                        update::supervise(&h);
+                                    }
+                                }
                             }
                             // Recheck visibility/recovery at least every 5 s, while
                             // exact due times avoid 5 s quantization of the cadence.
@@ -188,7 +211,7 @@ pub fn run() {
     app.run(|app, event| {
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen { .. } = event {
-            lifecycle::bring_to_front(&TauriShell(app.clone()));
+            open_window(app);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (app, event);
@@ -198,6 +221,30 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::APP_NAME;
+
+    #[test]
+    fn two_down_polls_in_a_row_wake_the_supervisor() {
+        use crate::error::GuiError;
+        let down: Result<serde_json::Value, GuiError> = Err(GuiError::new(
+            strata_types::Code::Unknown,
+            "down",
+            serde_json::json!({"reason": "daemon_down"}),
+        ));
+        let busy: Result<serde_json::Value, GuiError> = Err(GuiError::new(
+            strata_types::Code::Busy,
+            "busy",
+            serde_json::json!({"reason": "too_many_open_files"}),
+        ));
+        let up: Result<serde_json::Value, GuiError> = Ok(serde_json::json!({}));
+        let mut downs = 0;
+        downs = super::next_down_count(downs, &down);
+        assert_eq!(downs, 1);
+        downs = super::next_down_count(downs, &down);
+        assert_eq!(downs, 2);
+        // A reply of any kind, Busy included, means the daemon is up.
+        assert_eq!(super::next_down_count(downs, &busy), 0);
+        assert_eq!(super::next_down_count(downs, &up), 0);
+    }
 
     #[test]
     fn app_name_matches_tauri_conf() {

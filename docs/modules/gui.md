@@ -625,6 +625,18 @@ daemon 侧（P5）：
 2. `daemon_status.inflight[]`：每个已接受但未完成的写请求一项：`{method, session?, repo?, phase: queued / confirming / locked / running, started_at}`，覆盖今天 holds / waiters 看不到的阶段（确认框等待中、依赖构建中）。P-b `activity[]` 是用于展示的长任务（包括后台工作），不能替代准入栅栏的 `inflight[]`；drain UI 可展示正在等待的请求所对应的 activity。
 3. 收到 SIGTERM：照 daemon.md §5.9 停止 accept、在跑的请求做完、**还在排队的以 `ReadOnly shutting_down` 失败**、订阅者收到 `bye`；plist 的 `ExitTimeOut 900` 给足时间。所以 GUI 必须等 inflight（含 queued）为空才发停机。
 
+**App 监督（supervisor）**。app 进程活着时，只有一个监督者会自动启动停掉的 daemon：app 启动时、窗口被带回前台时（第二次启动、Dock 重新打开、托盘「Open」），以及原生轮询连续两次看到 daemon 不在时各跑一次，同一时间只跑一轮，两轮至少隔 15 s。生命周期操作持锁或安装待对账时跳过。它从不停止任何东西。判断表（`update/registration.rs` 的 `supervise`）：
+
+| job | `last_shutdown.mode` | 登记戳与内置 daemon | 动作 |
+|---|---|---|---|
+| 已卸载 | `sigterm` | 相同 | 保持停止（`git-strata daemon stop`），等手动 Start |
+| 已卸载 | 其他 | 任意 | 重新登记（bootstrap 当前 plist） |
+| 已加载、无进程、退出码 0 | 任意 | 相同 | kickstart |
+| 已加载、无进程 | 任意 | 不同或缺失 | 重新登记，从不 kickstart 换过的二进制 |
+| 已加载、无进程、非 0 退出或信号 | — | 相同 | 交给 launchd 节流重启 |
+| label 被 disable、无 plist、daemon 有任何回复 | — | — | 不动 |
+
+
 GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config.reload` 的收紧仍走热加载）。
 
 1. 运行中的 daemon 先核对 `daemon.drain` 与 job 身份，再 `drain{on:true}`。已加载但未提供服务的分支跳过 drain 与封口，走第 4 步的核验。

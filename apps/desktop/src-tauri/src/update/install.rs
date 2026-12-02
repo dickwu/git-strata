@@ -2995,7 +2995,12 @@ impl InstallCoordinator {
         if self.inspect_for_recovery(txn, progress).await? != Installed::Target {
             return Err(unexpected());
         }
-        if let Some(home) = self.paths.plist.parent().and_then(Path::parent).and_then(Path::parent)
+        if let Some(home) = self
+            .paths
+            .plist
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
         {
             let cdhash = crate::update::exec::bundled_daemon_cdhash(home)
                 .ok()
