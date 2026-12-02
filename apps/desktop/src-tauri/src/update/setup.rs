@@ -367,6 +367,17 @@ fn lock_daemon_instance(paths: &SetupPaths) -> Result<File, GuiError> {
     }
 }
 
+/// The recorded CLI stop's bytes (`None`: none). Strict: an unreadable
+/// intent is an error, never "no stop".
+fn read_stop_intent(config_dir: &Path) -> Result<Option<Vec<u8>>, GuiError> {
+    let path = config_dir.join(crate::update::registration::STOP_INTENT);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(file_error(&path, e)),
+    }
+}
+
 fn config_changed() -> GuiError {
     failure(
         Code::Busy,
@@ -425,6 +436,10 @@ impl Setup<'_> {
         starting: impl FnOnce(),
     ) -> Result<(), GuiError> {
         require_fresh(self.paths, self.service)?;
+        // Codex l2r1 #1: a CLI stop recorded before this click is lifted by
+        // it (as Start does); one recorded during setup holds.
+        let gate_dir = crate::update::registration::config_dir_for_home(&self.paths.home);
+        let stop_at_click = read_stop_intent(&gate_dir)?;
         let config_path = self.paths.config();
         let (text, staged_config) = match (read_optional(&config_path)?, &picks) {
             (Some(text), None) => (text, None),
@@ -492,6 +507,24 @@ impl Setup<'_> {
             self.service.enable(AGENT_LABEL)?;
             require_fresh(self.paths, self.service)?;
         }
+        // The launch gate from before anything is published until the
+        // bootstrap was dispatched, so a CLI stop is wholly before (setup
+        // refuses, nothing published, still eligible) or wholly after (its
+        // bootout unloads the new job).
+        let gate = crate::update::registration::acquire_gate(&gate_dir)?;
+        match read_stop_intent(&gate_dir)? {
+            None => {}
+            Some(now) if stop_at_click.as_ref() == Some(&now) => {
+                gate.clear_stop_intent().map_err(|e| {
+                    failure(
+                        Code::Unknown,
+                        "stop_intent_unwritable",
+                        format!("The recorded `git-strata daemon stop` could not be removed: {e}"),
+                    )
+                })?;
+            }
+            Some(_) => return Err(crate::update::registration::cli_stopped()),
+        }
         if read_optional(checked_path)?.as_ref() != Some(&text) {
             return Err(config_changed());
         }
@@ -509,11 +542,13 @@ impl Setup<'_> {
         let config_dir = self.paths.config_dir();
         fs::create_dir_all(&config_dir).map_err(|e| file_error(&config_dir, e))?;
         starting();
-        crate::update::registration::drop_stamp_before(
-            &crate::update::cache::path(&self.paths.home),
-            crate::update::registration::RegistrationChange::SetupBootstrap,
-        );
-        self.service.bootstrap(&plist_path)
+        crate::update::registration::launch_under(&gate, self.service, || {
+            crate::update::registration::drop_stamp_before(
+                &crate::update::cache::path(&self.paths.home),
+                crate::update::registration::RegistrationChange::SetupBootstrap,
+            );
+            self.service.bootstrap(&plist_path)
+        })
     }
 }
 
@@ -942,6 +977,9 @@ mod tests {
         change_config_after_check: bool,
         /// What `launchctl print` shows for the agent (None: not loaded).
         job: Option<String>,
+        /// A CLI `daemon stop` records its intent while setup renders the
+        /// plist (after the click, before anything is published).
+        stop_during_render: bool,
     }
 
     impl SetupExecutor for Fake {
@@ -967,6 +1005,12 @@ mod tests {
                 [flag, program] if *flag == "--print-plist" => {
                     assert!(Path::new(program).ends_with("Contents/MacOS/git-stratad"));
                     self.calls.lock().unwrap().push("print-plist");
+                    if self.stop_during_render {
+                        let dir = crate::update::registration::config_dir_for_home(home);
+                        fs::create_dir_all(&dir).unwrap();
+                        fs::write(dir.join(crate::update::registration::STOP_INTENT), b"{}")
+                            .unwrap();
+                    }
                     if self.change_config_after_check {
                         fs::write(
                             home.join("Library/Application Support/git-strata/config.toml"),
@@ -1132,6 +1176,66 @@ mod tests {
                 "bootstrap"
             ]
         );
+    }
+
+    fn stop_intent(paths: &SetupPaths) -> PathBuf {
+        crate::update::registration::config_dir_for_home(&paths.home)
+            .join(crate::update::registration::STOP_INTENT)
+    }
+
+    // Codex l2r1 #1: a CLI stop recorded during setup holds. The bootstrap
+    // goes through the launch gate, which is taken before the plist is
+    // published, so a refusal leaves nothing behind and setup stays
+    // eligible; the next click (after the stop) sets up normally.
+    #[test]
+    fn a_cli_stop_during_setup_holds_and_publishes_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, picks) = fixture(temp.path());
+        let fake = Fake {
+            stop_during_render: true,
+            ..Fake::default()
+        };
+        let setup = Setup {
+            paths: &paths,
+            service: &fake,
+            exec: &fake,
+        };
+        let error = setup
+            .bootstrap(
+                Some(picks.clone()),
+                8,
+                &mut None,
+                || Ok(()),
+                || panic!("launch started"),
+            )
+            .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert!(!fake.calls.lock().unwrap().contains(&"bootstrap"));
+        assert!(!entry_exists(&plist_for_home(&paths.home)).unwrap());
+        assert!(!entry_exists(&paths.config()).unwrap());
+        assert!(stop_intent(&paths).exists(), "the stop stands");
+        require_fresh(&paths, &fake).unwrap();
+    }
+
+    // The user's Setup click supersedes a stop recorded before it, as Start
+    // does: that intent is removed under the gate and setup bootstraps.
+    #[test]
+    fn a_stop_recorded_before_the_setup_click_is_lifted_by_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, picks) = fixture(temp.path());
+        let intent = stop_intent(&paths);
+        fs::create_dir_all(intent.parent().unwrap()).unwrap();
+        fs::write(&intent, b"{}").unwrap();
+        let fake = Fake::default();
+        Setup {
+            paths: &paths,
+            service: &fake,
+            exec: &fake,
+        }
+        .bootstrap(Some(picks), 8, &mut None, || Ok(()), || {})
+        .unwrap();
+        assert!(fake.calls.lock().unwrap().contains(&"bootstrap"));
+        assert!(!intent.exists());
     }
 
     #[test]
