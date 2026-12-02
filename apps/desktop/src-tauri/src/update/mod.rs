@@ -727,23 +727,48 @@ impl move_daemon::MovePlatform for Installed {
     }
 }
 
-/// Limits [`supervise`] to one pass at a time and one per [`SUPERVISE_GAP`].
+/// Limits [`supervise`] to one pass at a time and one per [`SUPERVISE_GAP`]
+/// (Codex r3 #8, mythos plan slice 3): a pass whose probes or reconcile
+/// hang keeps the gate until it ends, so later triggers never stack passes.
 #[cfg(target_os = "macos")]
 #[derive(Default)]
-pub(crate) struct SupervisorGate(std::sync::Mutex<Option<Instant>>);
+pub(crate) struct SupervisorGate(Arc<std::sync::Mutex<GateState>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct GateState {
+    last: Option<Instant>,
+    running: bool,
+}
 
 #[cfg(target_os = "macos")]
 const SUPERVISE_GAP: Duration = Duration::from_secs(15);
 
+/// An admitted pass. Dropping it, wherever the pass ends, frees the gate.
+#[cfg(target_os = "macos")]
+pub(crate) struct Pass(Arc<std::sync::Mutex<GateState>>);
+
+#[cfg(target_os = "macos")]
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).running = false;
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl SupervisorGate {
-    fn admit(&self, now: Instant) -> bool {
-        let mut last = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        if last.is_some_and(|at| now.duration_since(at) < SUPERVISE_GAP) {
-            return false;
+    fn admit(&self, now: Instant) -> Option<Pass> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.running
+            || state
+                .last
+                .is_some_and(|at| now.duration_since(at) < SUPERVISE_GAP)
+        {
+            return None;
         }
-        *last = Some(now);
-        true
+        state.last = Some(now);
+        state.running = true;
+        Some(Pass(self.0.clone()))
     }
 }
 
@@ -761,11 +786,13 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
     ) else {
         return;
     };
-    if !gate.admit(Instant::now()) {
+    let Some(pass) = gate.admit(Instant::now()) else {
         return;
-    }
+    };
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
+        // Held to the end of the pass, the blocking reconcile included.
+        let pass = pass;
         // Bounded probes, run before the lifecycle lock so a slow
         // `codesign` never makes Start, Restart or Update report "busy".
         let probe = {
@@ -786,7 +813,7 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
         let (home, socket) = (installed.home.clone(), installed.socket.clone());
         let program = PathBuf::from(exec::Operation::DaemonVersion.argv().0);
         let _ = tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let (_guard, _pass) = (guard, pass);
             let service = Launchctl::new();
             let journal = registration::journal(&home);
             // Finish an interrupted re-register first; then an install,
@@ -1019,8 +1046,31 @@ mod supervisor_gate_tests {
     fn the_gate_admits_one_pass_per_gap() {
         let gate = SupervisorGate::default();
         let t0 = Instant::now();
-        assert!(gate.admit(t0));
-        assert!(!gate.admit(t0 + Duration::from_secs(1)));
-        assert!(gate.admit(t0 + SUPERVISE_GAP));
+        drop(gate.admit(t0).expect("first pass"));
+        assert!(gate.admit(t0 + Duration::from_secs(1)).is_none());
+        assert!(gate.admit(t0 + SUPERVISE_GAP).is_some());
+    }
+
+    #[test]
+    fn a_second_pass_is_not_admitted_while_one_runs() {
+        let gate = SupervisorGate::default();
+        let t0 = Instant::now();
+        let running = gate.admit(t0).expect("first pass");
+        // Long past the gap, but the first pass (a hung probe) has not ended.
+        assert!(gate.admit(t0 + SUPERVISE_GAP * 10).is_none());
+        drop(running);
+        assert!(gate.admit(t0 + SUPERVISE_GAP * 10).is_some());
+    }
+
+    #[test]
+    fn the_gap_still_applies_after_a_pass_ends() {
+        let gate = SupervisorGate::default();
+        let t0 = Instant::now();
+        drop(gate.admit(t0).expect("first pass"));
+        assert!(
+            gate.admit(t0 + SUPERVISE_GAP - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(gate.admit(t0 + SUPERVISE_GAP).is_some());
     }
 }
