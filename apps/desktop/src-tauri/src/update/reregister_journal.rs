@@ -187,6 +187,29 @@ pub fn app_unloaded(store: &TxnStore, config_dir: &Path) -> bool {
             .any(|key| evidence[*key].as_str() == Some(current.as_str()))
 }
 
+/// Codex l2r1 #3: the app's bootstrap after its own unload landed
+/// (`bootstrapped`) and no daemon has shut down since: the shutdown record
+/// is still the one seen when the app began or right after its bootout
+/// (none on both sides counts as the same). A job unloaded now was booted
+/// out by someone else before its process ran or recorded anything (a
+/// 0.3.4–0.3.6 CLI), whatever the earlier shutdown's mode (`restart`,
+/// `hold` or absent), so it stays down until Start.
+pub fn external_unload(store: &TxnStore, config_dir: &Path) -> bool {
+    let Ok(document) = store.document() else {
+        return false;
+    };
+    let Some(evidence) = document.get(UNLOAD_KEY).filter(|v| v.is_object()) else {
+        return false;
+    };
+    if evidence["bootstrapped"] != json!(true) {
+        return false;
+    }
+    let current = super::registration::last_shutdown_identity(config_dir);
+    let after = evidence["after_unload"].as_str();
+    current.as_deref() == evidence["prior_shutdown"].as_str()
+        || (after.is_some() && current.as_deref() == after)
+}
+
 /// The app's bootstrap after its own unload succeeded: from here the job is
 /// loaded, and the unload evidence no longer explains an unloaded job.
 pub fn mark_bootstrapped(store: &TxnStore) -> Result<(), GuiError> {

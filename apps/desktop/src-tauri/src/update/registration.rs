@@ -275,6 +275,10 @@ pub struct Observed<'a> {
     /// ([`reregister_journal::app_unloaded`]): an older `sigterm` record is
     /// then not a CLI stop.
     pub app_unloaded: bool,
+    /// The app's own bootstrap landed and no daemon has shut down since
+    /// ([`reregister_journal::external_unload`]): an unloaded job is then
+    /// someone else's bootout of it.
+    pub external_unload: bool,
 }
 
 /// Decision table (fable report Rule 3; peilin: auto-start in every case
@@ -290,6 +294,10 @@ pub fn supervise(o: &Observed) -> Supervise {
     }
     match o.job {
         Job::Running => Supervise::Leave,
+        // Codex l2r1 #3: a frozen CLI's bootout of the job the app just
+        // loaded, before it ran: no new shutdown record, whatever mode the
+        // earlier one had.
+        Job::Unloaded if o.external_unload => Supervise::StayStopped,
         // An explicit stop wins over a changed or unrecorded build: an
         // unloaded job after a SIGTERM stays stopped until Start (a stale
         // stamp must never reverse a CLI stop). Frozen CLIs record no
@@ -818,6 +826,7 @@ pub fn recover_sync(
         same_build: read_stamp(home).is_some_and(|stamp| stamp.matches(&bundle)),
         stop_intent: stop_intended(config_dir),
         app_unloaded: reregister_journal::app_unloaded(&journal(home), config_dir),
+        external_unload: reregister_journal::external_unload(&journal(home), config_dir),
     });
     match decision {
         Supervise::Leave | Supervise::StayStopped => return Ok(decision),
@@ -887,6 +896,7 @@ mod tests {
             same_build,
             stop_intent: false,
             app_unloaded: false,
+            external_unload: false,
         }
     }
 
@@ -1747,6 +1757,65 @@ mod tests {
         assert!(!reregister_journal::app_unloaded(&journal, config));
         assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
         assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    // Codex l2r1 #3: the same frozen bootout of the freshly loaded job when
+    // the earlier shutdown's mode was `restart`, `hold` or absent (not
+    // `sigterm`): the recorded `bootstrapped` evidence alone keeps it down.
+    #[test]
+    fn a_frozen_bootout_of_the_freshly_loaded_job_holds_after_any_earlier_mode() {
+        for mode in [Some("restart"), Some("hold"), None] {
+            let d = down_home(None);
+            write_stamp(&d.home, &bundle()).unwrap();
+            let config = d.socket.parent().unwrap();
+            if let Some(mode) = mode {
+                fs::write(
+                    config.join("last_shutdown.json"),
+                    format!(r#"{{"mode":"{mode}","epoch":"e1"}}"#),
+                )
+                .unwrap();
+            }
+            let journal = journal(&d.home);
+            let service = d.service(AgentState::Loaded);
+            reregister_down_daemon(&service, &plist_for_home(&d.home), &journal, config).unwrap();
+            *service.state.lock().unwrap() = AgentState::Installed;
+            service.trace.lock().unwrap().clear();
+            assert!(
+                reregister_journal::external_unload(&journal, config),
+                "{mode:?}"
+            );
+            assert_eq!(
+                d.recover(&service).unwrap(),
+                Supervise::StayStopped,
+                "{mode:?}"
+            );
+            assert!(service.trace.lock().unwrap().is_empty(), "{mode:?}");
+            // Start forgets the evidence: the next unloaded read re-registers.
+            reregister_journal::forget_unload(&journal).unwrap();
+            assert!(!reregister_journal::external_unload(&journal, config));
+        }
+    }
+
+    // Codex l2r1 #3: a daemon that ran and shut down since the app's
+    // bootstrap is not this case (its own record decides).
+    #[test]
+    fn a_shutdown_after_the_apps_bootstrap_is_not_an_external_unload() {
+        let d = down_home(None);
+        let config = d.socket.parent().unwrap();
+        fs::write(
+            config.join("last_shutdown.json"),
+            r#"{"mode":"restart","epoch":"e1"}"#,
+        )
+        .unwrap();
+        let journal = journal(&d.home);
+        let service = d.service(AgentState::Loaded);
+        reregister_down_daemon(&service, &plist_for_home(&d.home), &journal, config).unwrap();
+        fs::write(
+            config.join("last_shutdown.json"),
+            r#"{"mode":"hold","epoch":"e2"}"#,
+        )
+        .unwrap();
+        assert!(!reregister_journal::external_unload(&journal, config));
     }
 
     // Codex r3 #2: a 0.3.4/0.3.5 CLI (no intent, no gate) stops the daemon
