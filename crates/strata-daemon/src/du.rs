@@ -265,7 +265,11 @@ pub fn list_units(root: &Path) -> Listing {
             // so a cached size is an upper bound until the entry changes.
             "trash-purge" => {
                 for s in names(root, "store/trash-purge", &mut unlisted) {
-                    push(format!("store/trash-purge/{s}"), Kind::Immutable, Group::Purge);
+                    push(
+                        format!("store/trash-purge/{s}"),
+                        Kind::Immutable,
+                        Group::Purge,
+                    );
                 }
             }
             "tmp" => push("store/tmp".into(), Kind::Mutable, Group::Tmp),
@@ -411,6 +415,12 @@ impl Agg {
 #[derive(Debug, Default)]
 struct ScanState {
     running: bool,
+    /// A pass thread is sizing the keys it was started with and takes no
+    /// more from a read: the pass ends after one sweep, and the next read
+    /// after it starts a new pass. Without this, reads every minute kept a
+    /// sweep longer than [`MUTABLE_TTL`] from ever ending, so its age (and a
+    /// restart's wait on it) grew without bound.
+    pass_closed: bool,
     started_ms: u64,
     queue: VecDeque<String>,
     queued: HashSet<String>,
@@ -823,11 +833,14 @@ impl Du {
         let mut projects_all = Agg::default();
         for repo in checkouts.keys() {
             // A configured repo always has an entry, measured or not.
-            let a = groups.get(&Group::Checkout(repo.clone())).cloned().unwrap_or_else(|| {
-                let mut a = Agg::default();
-                a.add(None, Status::Pending);
-                a
-            });
+            let a = groups
+                .get(&Group::Checkout(repo.clone()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut a = Agg::default();
+                    a.add(None, Status::Pending);
+                    a
+                });
             let mut j = a.json();
             j["path"] = json!(checkouts[repo].to_string_lossy());
             projects.insert(repo.clone(), j);
@@ -1154,11 +1167,17 @@ impl Du {
     fn enqueue(self: &Arc<Self>, keys: Vec<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
+        if self.scan_state().pass_closed {
+            return;
+        }
         let Some(pass) = self.drain.background("du_scan") else {
             return;
         };
         {
             let mut st = self.scan_state();
+            if st.pass_closed {
+                return;
+            }
             if full && st.full_started.is_none() {
                 st.full_started = Some(now_ms());
             }
@@ -1197,6 +1216,7 @@ impl Du {
                 return;
             }
             st.running = true;
+            st.pass_closed = true;
             st.started_ms = now_ms();
             st.done = 0;
         }
@@ -1208,7 +1228,9 @@ impl Du {
                 me.pass();
             });
         if spawned.is_err() {
-            self.scan_state().running = false;
+            let mut st = self.scan_state();
+            st.running = false;
+            st.pass_closed = false;
         }
     }
 
@@ -1236,6 +1258,7 @@ impl Du {
                     });
                 }
                 st.running = false;
+                st.pass_closed = false;
                 drop(st);
                 self.save();
                 return;
@@ -1245,6 +1268,7 @@ impl Du {
             // `resume_if_queued` starts it again.
             if self.drain.drain_requested() {
                 st.running = false;
+                st.pass_closed = false;
                 drop(st);
                 self.save();
                 return;
@@ -1501,10 +1525,12 @@ unsafe extern "C" {
 }
 
 /// This thread's disk I/O at utility priority (sys/resource.h:
-/// IOPOL_TYPE_DISK 0, IOPOL_SCOPE_THREAD 1, IOPOL_UTILITY 4).
+/// IOPOL_TYPE_DISK 0, IOPOL_SCOPE_THREAD 1, IOPOL_UTILITY 4), and its CPU at
+/// the utility QoS class, so a long walk gives way to interactive work.
 pub(crate) fn utility_io() {
     unsafe {
         setiopolicy_np(0, 1, 4);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
 }
 
@@ -1577,11 +1603,26 @@ mod tests {
     fn purge_queue_is_listed_and_sized_apart_from_trash() {
         let (_td, root) = tmp();
         layout(&root);
-        file(&root.join(format!("store/trash-purge/1000-{}/a", "3".repeat(32))), 7_000);
-        file(&root.join(format!("store/trash-purge/1000-{}/b", "4".repeat(32))), 1_000);
+        file(
+            &root.join(format!("store/trash-purge/1000-{}/a", "3".repeat(32))),
+            7_000,
+        );
+        file(
+            &root.join(format!("store/trash-purge/1000-{}/b", "4".repeat(32))),
+            1_000,
+        );
         let keys: Vec<Unit> = list_units(&root).units;
-        assert_eq!(keys.iter().filter(|u| u.key.starts_with("store/trash-purge/") && u.group == Group::Purge).count(), 2);
-        assert_eq!(keys.iter().filter(|u| u.group == Group::Trash).count(), 2, "the queue is not trash");
+        assert_eq!(
+            keys.iter()
+                .filter(|u| u.key.starts_with("store/trash-purge/") && u.group == Group::Purge)
+                .count(),
+            2
+        );
+        assert_eq!(
+            keys.iter().filter(|u| u.group == Group::Trash).count(),
+            2,
+            "the queue is not trash"
+        );
         let du = Du::open(&root);
         du.report(false);
         assert!(du.wait_idle(Duration::from_secs(30)));
@@ -1733,6 +1774,63 @@ mod tests {
         du.enqueue(vec!["sessions/s-aaaaaaaa".into()], false);
         assert!(lock(&du.scan).queued.contains("sessions/s-aaaaaaaa"));
         lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn a_read_never_extends_a_pass_in_flight() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        // A pass thread is working on what it was started with.
+        {
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+        }
+        du.enqueue(vec!["bases/app/t1".into(), "store/tmp".into()], true);
+        {
+            let st = lock(&du.scan);
+            assert!(
+                st.queue.is_empty() && st.queued.is_empty(),
+                "nothing appended"
+            );
+            assert!(
+                st.full_started.is_none(),
+                "a refresh does not reopen the pass"
+            );
+        }
+        // Once it ends, the next read starts a new pass with the due units.
+        {
+            let mut st = du.scan_state();
+            st.pass_closed = false;
+        }
+        du.enqueue(vec!["store/tmp".into()], false);
+        assert!(lock(&du.scan).queued.contains("store/tmp"));
+        lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn a_pass_ends_after_one_sweep_and_the_next_read_starts_another() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.enqueue(vec!["store/tmp".into()], false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while du.scan_state().running {
+            assert!(Instant::now() < deadline, "the pass ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = lock(&du.scan);
+        assert!(!st.pass_closed && st.queue.is_empty());
+        drop(st);
+        lock(&du.cache).units.clear();
+        du.enqueue(vec!["store/tmp".into()], false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while du.scan_state().running {
+            assert!(Instant::now() < deadline, "the second pass ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
     }
 
     #[test]
@@ -2214,7 +2312,11 @@ mod tests {
         layout(&root);
         let drain = crate::drain::Drain::default();
         let du = Du::open_guarded(&root, drain.clone());
-        let keys = ["sessions/s-aaaaaaaa", "sessions/.repos/s-aaaaaaaa", "bases/app/t1"];
+        let keys = [
+            "sessions/s-aaaaaaaa",
+            "sessions/.repos/s-aaaaaaaa",
+            "bases/app/t1",
+        ];
         {
             let mut st = du.scan_state();
             for k in keys {
@@ -2313,10 +2415,16 @@ mod tests {
         let first = du.report(false);
         let app = &first["projects"]["repos"]["app"];
         assert_eq!(app["path"], outside.join("app").to_string_lossy().as_ref());
-        assert_eq!((app["complete"].clone(), app["pending"].clone()), (json!(false), json!(1)));
+        assert_eq!(
+            (app["complete"].clone(), app["pending"].clone()),
+            (json!(false), json!(1))
+        );
         assert!(app["as_of"].is_null(), "{first}");
         assert_eq!(app["allocated"], 0);
-        assert_eq!(first["projects"]["repos"]["gone"]["pending"], 1, "an unreadable path is listed too");
+        assert_eq!(
+            first["projects"]["repos"]["gone"]["pending"], 1,
+            "an unreadable path is listed too"
+        );
         assert!(du.wait_idle(Duration::from_secs(30)));
         let second = du.report(false);
         let app = &second["projects"]["repos"]["app"];
@@ -2348,13 +2456,19 @@ mod tests {
         assert!(du.wait_idle(Duration::from_secs(30)));
         assert!(lock(&du.cache).units.contains_key("checkout/app"));
         du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("b"))]));
-        assert!(!lock(&du.cache).units.contains_key("checkout/app"), "a moved path starts over");
+        assert!(
+            !lock(&du.cache).units.contains_key("checkout/app"),
+            "a moved path starts over"
+        );
         let r = du.report(false);
         assert_eq!(r["projects"]["repos"]["app"]["pending"], 1);
         assert!(du.wait_idle(Duration::from_secs(30)));
         du.set_checkouts(BTreeMap::new());
         let r = du.report(false);
-        assert!(r["projects"]["repos"].as_object().unwrap().is_empty(), "{r}");
+        assert!(
+            r["projects"]["repos"].as_object().unwrap().is_empty(),
+            "{r}"
+        );
         assert!(!lock(&du.cache).units.contains_key("checkout/app"));
     }
 
