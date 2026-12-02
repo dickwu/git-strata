@@ -39,6 +39,18 @@ impl Slot {
     pub(crate) fn busy(&self) -> bool {
         self.leftover().is_some() || self.turn.try_lock().is_err()
     }
+
+    /// Hold this kind's turn (a test standing in for a running child).
+    #[cfg(test)]
+    pub(crate) fn occupy(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.turn.lock().unwrap()
+    }
+
+    /// Stand in for a child left past its deadline (tests only).
+    #[cfg(test)]
+    pub(crate) fn mark_leftover(&self, pid: Option<u32>) {
+        self.set_leftover(pid);
+    }
 }
 
 /// What happens to a child still running at the caller's deadline.
@@ -72,8 +84,9 @@ pub(crate) enum Refusal {
 #[derive(Debug)]
 pub(crate) struct Finished {
     pub status: ExitStatus,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+    /// A reader that failed (or panicked) is an error the caller judges.
+    pub stdout: io::Result<Vec<u8>>,
+    pub stderr: io::Result<Vec<u8>>,
 }
 
 type Reader<P> = Box<dyn FnOnce(P) -> io::Result<Vec<u8>> + Send>;
@@ -138,12 +151,14 @@ pub(crate) fn run(
             && out.is_finished()
             && err.is_finished()
         {
-            let join = |h: JoinHandle<io::Result<Vec<u8>>>| h.join().ok().and_then(Result::ok);
-            let (stdout, stderr) = (join(out), join(err));
+            let join = |h: JoinHandle<io::Result<Vec<u8>>>| {
+                h.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("pipe reader panicked")))
+            };
             return Ok(Finished {
                 status,
-                stdout: stdout.unwrap_or_default(),
-                stderr: stderr.unwrap_or_default(),
+                stdout: join(out),
+                stderr: join(err),
             });
         }
         if spawned.elapsed() >= left {
@@ -392,7 +407,7 @@ mod tests {
         for (n, handle) in handles.into_iter().enumerate() {
             let finished = handle.join().unwrap();
             assert!(finished.status.success());
-            assert_eq!(finished.stdout, format!("{n}\n").into_bytes());
+            assert_eq!(finished.stdout.unwrap(), format!("{n}\n").into_bytes());
         }
         let _ = Path::new("/");
     }

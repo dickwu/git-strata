@@ -245,7 +245,9 @@ pub fn gated_launch<T>(
 }
 
 /// How long a launch keeps the gate after dispatch for its launchctl child
-/// to exit (one past its deadline is SIGTERMed and reaped).
+/// to exit. One past its deadline is left to answer, holding its launchctl
+/// slot, until its hard ceiling (SIGTERM at 60 s, SIGKILL 10 s later); the
+/// in-flight marker covers the rest.
 pub const LAUNCH_SETTLE: Duration = if cfg!(test) {
     Duration::from_millis(150)
 } else {

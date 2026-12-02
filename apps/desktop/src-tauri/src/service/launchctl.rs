@@ -8,14 +8,13 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde_json::json;
 use strata_types::Code;
 
+use super::bounded::{self, AtDeadline, Refusal, Slot};
 use super::{AGENT_LABEL, ServiceManager, plist_for_home, scope};
 use crate::error::GuiError;
 
@@ -24,17 +23,40 @@ pub const LAUNCHCTL: &str = "/bin/launchctl";
 /// launchctl answers in milliseconds; a hung one is reported, not waited out.
 const DEADLINE: Duration = Duration::from_secs(15);
 
-/// Label-mutating `launchctl` children of this process (`disable`,
-/// `enable`, `bootout`, `bootstrap`) that have not exited yet, timed-out ones
-/// included (they keep running under a reaper thread and can still land).
-static MUTATIONS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// One slot per verb kind (Codex r3 #8, mythos plan slice 2). The four
+/// label changes (`disable`, `enable`, `bootout`, `bootstrap`) share one:
+/// no second change is dispatched while one can still land.
+static PRINT: Slot = Slot::new();
+static PRINT_DISABLED: Slot = Slot::new();
+static KICKSTART: Slot = Slot::new();
+static MUTATION: Slot = Slot::new();
 
-/// Whether a label mutation can still land: one of ours (counted) or one
-/// left by an earlier app process for this login (a fixed `pgrep` in the
-/// updater runner matching the exact executable, verb, domain and label). A
-/// pgrep that fails or does not answer counts as outstanding.
+/// A state-changing launchctl past [`DEADLINE`] is left to answer (the
+/// request may already be with launchd and its exit is the only evidence),
+/// but never without bound: SIGTERM at this ceiling, SIGKILL 10 s later.
+const CEILING: Duration = Duration::from_secs(60);
+const KILL_AFTER: Duration = Duration::from_secs(10);
+
+fn slot(verb: Verb) -> (&'static Slot, AtDeadline) {
+    let ceiling = AtDeadline::Ceiling {
+        term_after: CEILING,
+        kill_after: KILL_AFTER,
+    };
+    match verb {
+        Verb::Print => (&PRINT, AtDeadline::Sigterm),
+        Verb::PrintDisabled => (&PRINT_DISABLED, AtDeadline::Sigterm),
+        Verb::Kickstart => (&KICKSTART, ceiling),
+        Verb::Bootstrap | Verb::Bootout | Verb::Disable | Verb::Enable => (&MUTATION, ceiling),
+    }
+}
+
+/// Whether a label mutation can still land: one of ours is running or past
+/// its deadline (the mutation slot), or one left by an earlier app process
+/// for this login is (a fixed `pgrep` in the updater runner matching the
+/// exact executable, verb, domain and label). A pgrep that fails or does not
+/// answer counts as outstanding.
 fn mutation_outstanding() -> bool {
-    MUTATIONS_IN_FLIGHT.load(Ordering::SeqCst) > 0 || crate::update::exec::agent_mutation_running()
+    MUTATION.busy() || crate::update::exec::agent_mutation_running()
 }
 /// Limit for diagnostics. The structured probes need the full stdout.
 const OUTPUT_CAP: usize = 8 * 1024;
@@ -266,26 +288,6 @@ fn diagnostic_lines(text: &str) -> impl Iterator<Item = &str> {
     complete.lines()
 }
 
-type PipeRead = thread::JoinHandle<io::Result<Vec<u8>>>;
-
-/// Wait for `child` until `deadline`. A launchctl that outlives it is left
-/// to finish on its own. The deadline also covers draining both pipes.
-fn wait(
-    mut child: Child,
-    deadline: Duration,
-    out: &PipeRead,
-    err: &PipeRead,
-) -> Result<std::process::ExitStatus, Child> {
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) if out.is_finished() && err.is_finished() => return Ok(st),
-            Ok(_) if start.elapsed() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => return Err(child),
-        }
-    }
-}
-
 /// The job identity verified by the upgrade coordinator after it takes the
 /// fence. A sealed running process must still have the same pid at dispatch.
 #[derive(Clone, Copy, Debug)]
@@ -316,66 +318,57 @@ impl Launchctl {
     fn run(&self, verb: Verb, label: &str, plist: Option<&Path>) -> Result<Outcome, GuiError> {
         check_label(verb, label)?;
         let step = verb.as_str();
-        let counted = matches!(
-            verb,
-            Verb::Disable | Verb::Enable | Verb::Bootout | Verb::Bootstrap
-        );
-        if counted {
-            MUTATIONS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-        }
-        let settle = move || {
-            if counted {
-                MUTATIONS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-            }
-        };
-        let child = Command::new(LAUNCHCTL)
+        let (slot, at) = slot(verb);
+        let mut command = Command::new(LAUNCHCTL);
+        command
             .args(argv(verb, label, plist))
             .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
+            .current_dir("/");
+        let finished = bounded::run(
+            slot,
+            &mut command,
+            DEADLINE,
+            at,
+            Box::new(move |pipe| read_stdout(verb, pipe)),
+            Box::new(|pipe| read_output(pipe, false)),
+        );
+        let finished = match finished {
+            Ok(finished) => finished,
+            Err(Refusal::Spawn(e)) => {
                 let mut error =
                     GuiError::launchctl_failed(step, None, &format!("cannot run {LAUNCHCTL}: {e}"));
                 error.detail["dispatched"] = json!(false);
-                error
-            });
-        let mut child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                settle();
                 return Err(error);
             }
-        };
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = child.stderr.take().expect("piped stderr");
-        let out = thread::spawn(move || read_stdout(verb, stdout));
-        let err = thread::spawn(move || read_output(stderr, false));
-        let status = match wait(child, DEADLINE, &out, &err) {
-            Ok(st) => {
-                settle();
-                st
+            Err(Refusal::Outstanding { pid }) => {
+                // Verified before any child: a pre-dispatch refusal.
+                let mut error = GuiError::launchctl_failed(
+                    step,
+                    None,
+                    "an earlier launchctl call of this kind is still running",
+                );
+                error.detail["dispatched"] = json!(false);
+                error.detail["outstanding_pid"] = json!(pid);
+                return Err(error);
             }
-            Err(mut child) => {
-                thread::spawn(move || {
-                    let _ = child.wait();
-                    settle();
-                });
-                return Err(GuiError::launchctl_failed(
+            Err(Refusal::TimedOut { pid }) => {
+                let mut error = GuiError::launchctl_failed(
                     step,
                     None,
                     &format!("no answer within {} s", DEADLINE.as_secs()),
-                ));
+                );
+                error.detail["pid"] = json!(pid);
+                return Err(error);
             }
         };
-        let join = |h: PipeRead| {
-            h.join().ok().and_then(Result::ok).ok_or_else(|| {
+        let status = finished.status;
+        let read = |bytes: io::Result<Vec<u8>>| {
+            bytes.map_err(|_| {
                 GuiError::launchctl_failed(step, None, "could not read launchctl output")
             })
         };
-        let out = join(out)?;
+        let out = read(finished.stdout)?;
+        let err = read(finished.stderr)?;
         let out = if status.success() && verb.has_structured_stdout() {
             String::from_utf8(out).map_err(|_| {
                 GuiError::launchctl_failed(step, status.code(), "launchctl output was not UTF-8")
@@ -386,7 +379,7 @@ impl Launchctl {
         Ok(Outcome {
             status: status.code(),
             success: status.success(),
-            stderr: String::from_utf8_lossy(&join(err)?).into_owned(),
+            stderr: String::from_utf8_lossy(&err).into_owned(),
             out,
         })
     }
@@ -514,11 +507,65 @@ impl ServiceManager for Launchctl {
 
 #[cfg(all(test, target_os = "macos"))]
 mod outstanding_tests {
+    use super::{AGENT_LABEL, Verb};
+
     #[test]
-    fn the_in_flight_count_alone_makes_a_mutation_outstanding() {
-        use std::sync::atomic::Ordering;
-        super::MUTATIONS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    fn a_busy_mutation_slot_alone_makes_a_mutation_outstanding() {
+        let _running = super::MUTATION.occupy();
         assert!(super::mutation_outstanding());
-        super::MUTATIONS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn mutating_verbs_share_one_slot_and_are_never_signalled() {
+        use super::bounded::AtDeadline;
+        let (shared, _) = super::slot(Verb::Disable);
+        for verb in [Verb::Enable, Verb::Bootout, Verb::Bootstrap] {
+            let (slot, at) = super::slot(verb);
+            assert!(std::ptr::eq(slot, shared), "{verb:?} has its own slot");
+            // Not signalled at the deadline: only past a hard ceiling.
+            match at {
+                AtDeadline::Ceiling {
+                    term_after,
+                    kill_after,
+                } => {
+                    assert!(term_after > super::DEADLINE);
+                    assert!(kill_after > std::time::Duration::ZERO);
+                }
+                AtDeadline::Sigterm => panic!("{verb:?} is signalled at its deadline"),
+            }
+        }
+        for verb in [Verb::Print, Verb::PrintDisabled, Verb::Kickstart] {
+            assert!(!std::ptr::eq(super::slot(verb).0, shared), "{verb:?}");
+        }
+    }
+
+    #[test]
+    fn read_verbs_are_signalled_at_the_deadline() {
+        use super::bounded::AtDeadline;
+        for verb in [Verb::Print, Verb::PrintDisabled] {
+            assert!(
+                matches!(super::slot(verb).1, AtDeadline::Sigterm),
+                "{verb:?}"
+            );
+        }
+        assert!(!std::ptr::eq(
+            super::slot(Verb::Print).0,
+            super::slot(Verb::PrintDisabled).0
+        ));
+    }
+
+    #[test]
+    fn an_outstanding_slot_is_a_pre_dispatch_refusal() {
+        // A leftover in the slot refuses before any child: no launchctl runs.
+        super::KICKSTART.mark_leftover(Some(4242));
+        let error = super::Launchctl::new()
+            .run(Verb::Kickstart, AGENT_LABEL, None)
+            .err();
+        super::KICKSTART.mark_leftover(None);
+        let error = error.expect("refused");
+        assert_eq!(error.reason(), Some("launchctl_failed"));
+        assert_eq!(error.detail["dispatched"], false);
+        assert_eq!(error.detail["outstanding_pid"], 4242);
+        assert!(crate::service::pre_dispatch_error(&error));
     }
 }

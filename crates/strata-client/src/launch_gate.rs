@@ -22,7 +22,9 @@ pub const STOP_INTENT: &str = "stop_intent.json";
 /// can still land). Live for [`INFLIGHT_TTL`] from its mtime, or until the
 /// app's next launch finds the child gone and removes it.
 pub const INFLIGHT: &str = "launch_inflight.json";
-/// Past the app's 20 s launchctl deadline plus its SIGTERM and settle wait.
+/// Past the app's hard ceiling on a state-changing launchctl child (SIGTERM
+/// 60 s after spawn, SIGKILL 10 s later), so a live marker always outlasts
+/// the child it stands for.
 pub const INFLIGHT_TTL: Duration = Duration::from_secs(120);
 
 const POLL: Duration = Duration::from_millis(50);

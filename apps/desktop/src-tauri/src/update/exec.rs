@@ -251,10 +251,11 @@ pub(super) fn output_within(
         Box::new(bounded::read_all),
         Box::new(bounded::read_all),
     ) {
+        // Probe output is best effort, as before: a failed read is empty.
         Ok(finished) => Ok(Output {
             status: finished.status,
-            stdout: finished.stdout,
-            stderr: finished.stderr,
+            stdout: finished.stdout.unwrap_or_default(),
+            stderr: finished.stderr.unwrap_or_default(),
         }),
         Err(Refusal::Spawn(error)) => Err(spawn_error(error)),
         Err(Refusal::TimedOut { pid }) => {
