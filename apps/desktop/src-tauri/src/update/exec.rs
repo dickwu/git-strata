@@ -20,13 +20,9 @@ use crate::service::bounded::{self, AtDeadline, Refusal, Slot};
 const BUNDLED_DAEMON: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad";
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 /// A label mutation the app runs, as `pgrep -f` sees it, for this login's
-/// domain only: `/bin/launchctl disable|enable|bootout gui/<uid>/<label>`
-/// and `/bin/launchctl bootstrap gui/<uid> <home>/Library/LaunchAgents/<label>.plist`.
-pub(crate) fn agent_mutation_pattern(uid: u32) -> String {
-    format!(
-        "^/bin/launchctl ((disable|enable|bootout) gui/{uid}/com[.]gwd[.]git-stratad|bootstrap gui/{uid} /.*/com[.]gwd[.]git-stratad[.]plist)$"
-    )
-}
+/// domain only. Shared with `git-strata daemon stop` (mythos plan slice 4),
+/// which looks for the same process once an in-flight marker is stale.
+pub(crate) use strata_client::launch_gate::agent_mutation_pattern;
 
 /// Source and destination pairs for the administrator-approved CLI links.
 pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [

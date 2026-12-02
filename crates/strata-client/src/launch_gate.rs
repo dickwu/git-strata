@@ -19,13 +19,78 @@ pub const LOCK: &str = "launch.lock";
 pub const STOP_INTENT: &str = "stop_intent.json";
 /// The app dispatched a `bootstrap`/`kickstart` whose launchctl child had
 /// not exited when the app let go of the gate (it outlived its deadline and
-/// can still land). Live for [`INFLIGHT_TTL`] from its mtime, or until the
-/// app's next launch finds the child gone and removes it.
+/// can still land). Written before dispatch; removed once the app sees the
+/// child gone. See [`Inflight`] for how long it holds.
 pub const INFLIGHT: &str = "launch_inflight.json";
-/// Past the app's hard ceiling on a state-changing launchctl child (SIGTERM
-/// 60 s after spawn, SIGKILL 10 s later), so a live marker always outlasts
-/// the child it stands for.
-pub const INFLIGHT_TTL: Duration = Duration::from_secs(120);
+/// The app's hard ceiling on a state-changing launchctl child (SIGTERM 60 s
+/// after spawn, SIGKILL 10 s later) plus a margin. A marker younger than
+/// this stands for a child the app can still be waiting on; past it, only a
+/// child seen running (one the app no longer polices, e.g. after the app
+/// died) keeps it, and `daemon stop` then proceeds and re-checks instead of
+/// waiting further (peilin's decision, mythos plan slice 4).
+pub const LAUNCH_CEILING: Duration = Duration::from_secs(75);
+
+/// What the in-flight marker says about an app launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inflight {
+    /// No marker, or one past [`LAUNCH_CEILING`] with no launch child seen.
+    Settled,
+    /// A marker younger than [`LAUNCH_CEILING`] (or one without a readable
+    /// mtime): the child may still be running under the app's ceiling.
+    Fresh,
+    /// Past [`LAUNCH_CEILING`] and a label-changing launchctl for this login
+    /// is still running: nothing will stop it in a bounded time.
+    Overdue,
+}
+
+/// A label change the app runs, as `pgrep -f` sees it, for this login's
+/// domain only: `/bin/launchctl disable|enable|bootout gui/<uid>/<label>`
+/// and `/bin/launchctl bootstrap gui/<uid> <home>/Library/LaunchAgents/<label>.plist`.
+/// A late `kickstart` needs no match: it cannot load an unloaded job.
+pub fn agent_mutation_pattern(uid: u32) -> String {
+    format!(
+        "^/bin/launchctl ((disable|enable|bootout) gui/{uid}/com[.]gwd[.]git-stratad|bootstrap gui/{uid} /.*/com[.]gwd[.]git-stratad[.]plist)$"
+    )
+}
+
+/// Whether a label change by `launchctl` is running for this login (a fixed
+/// `pgrep -f` of [`agent_mutation_pattern`], bounded by `wait`). `None` when
+/// pgrep fails or does not answer in time.
+pub fn agent_mutation_running(wait: Duration) -> Option<bool> {
+    use std::process::{Command, Stdio};
+    // SAFETY: getuid has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    let mut child = Command::new("/usr/bin/pgrep")
+        .arg("-f")
+        .arg(agent_mutation_pattern(uid))
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let began = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Some(true),
+                    Some(1) => Some(false),
+                    _ => None,
+                };
+            }
+            Ok(None) if began.elapsed() < wait => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                // Our own unreaped pgrep: SIGTERM, then reap it off-thread.
+                // SAFETY: kill on our own child's pid has no memory effects.
+                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+                std::thread::spawn(move || child.wait());
+                return None;
+            }
+        }
+    }
+}
 
 const POLL: Duration = Duration::from_millis(50);
 
@@ -109,10 +174,17 @@ impl LaunchGate {
         }
     }
 
-    /// A launch child of the app may still land. Strict: an unreadable
-    /// marker counts as live (it still expires with its mtime).
+    /// A launch child of the app may still land under the app's ceiling.
+    /// Strict: an unreadable marker counts as fresh.
     pub fn inflight_live(&self) -> bool {
-        inflight_live_at(&self.dir, std::time::SystemTime::now())
+        self.inflight(|| None) == Inflight::Fresh
+    }
+
+    /// The marker's state. `child_running` (a bounded probe such as
+    /// [`agent_mutation_running`]) is asked only for a marker past
+    /// [`LAUNCH_CEILING`]; a failed probe (`None`) never extends it.
+    pub fn inflight(&self, child_running: impl FnOnce() -> Option<bool>) -> Inflight {
+        inflight_at(&self.dir, std::time::SystemTime::now(), child_running)
     }
 
     /// The user asked to start: drop the intent. A missing file is fine.
@@ -124,13 +196,22 @@ impl LaunchGate {
     }
 }
 
-fn inflight_live_at(dir: &Path, now: std::time::SystemTime) -> bool {
-    match fs::symlink_metadata(dir.join(INFLIGHT)) {
-        Err(e) if e.kind() == ErrorKind::NotFound => false,
+fn inflight_at(
+    dir: &Path,
+    now: std::time::SystemTime,
+    child_running: impl FnOnce() -> Option<bool>,
+) -> Inflight {
+    let fresh = match fs::symlink_metadata(dir.join(INFLIGHT)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Inflight::Settled,
         Err(_) => true,
-        Ok(meta) => meta
-            .modified()
-            .map_or(true, |at| at + INFLIGHT_TTL > now),
+        Ok(meta) => meta.modified().map_or(true, |at| at + LAUNCH_CEILING > now),
+    };
+    if fresh {
+        Inflight::Fresh
+    } else if child_running() == Some(true) {
+        Inflight::Overdue
+    } else {
+        Inflight::Settled
     }
 }
 
@@ -170,6 +251,10 @@ mod tests {
         assert!(!gate.stop_intended().unwrap());
     }
 
+    fn past_the_ceiling() -> std::time::SystemTime {
+        std::time::SystemTime::now() + LAUNCH_CEILING + Duration::from_secs(1)
+    }
+
     #[test]
     fn the_inflight_marker_is_live_until_cleared_or_expired() {
         let dir = tempfile::tempdir().unwrap();
@@ -177,11 +262,66 @@ mod tests {
         assert!(!gate.inflight_live());
         gate.mark_inflight().unwrap();
         assert!(gate.inflight_live());
-        let later = std::time::SystemTime::now() + INFLIGHT_TTL + Duration::from_secs(1);
-        assert!(!inflight_live_at(dir.path(), later), "it expires");
+        // A fresh marker never asks the probe.
+        assert_eq!(gate.inflight(|| panic!("probed")), Inflight::Fresh);
+        let later = past_the_ceiling();
+        assert_eq!(
+            inflight_at(dir.path(), later, || Some(false)),
+            Inflight::Settled,
+            "it expires"
+        );
         gate.clear_inflight().unwrap();
         assert!(!gate.inflight_live());
+        assert_eq!(gate.inflight(|| panic!("probed")), Inflight::Settled);
         gate.clear_inflight().unwrap();
+    }
+
+    #[test]
+    fn a_stale_marker_stays_live_while_a_launch_child_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        gate.mark_inflight().unwrap();
+        assert_eq!(
+            inflight_at(dir.path(), past_the_ceiling(), || Some(true)),
+            Inflight::Overdue
+        );
+    }
+
+    #[test]
+    fn a_stale_marker_without_a_child_is_dead() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        gate.mark_inflight().unwrap();
+        assert_eq!(
+            inflight_at(dir.path(), past_the_ceiling(), || Some(false)),
+            Inflight::Settled
+        );
+    }
+
+    #[test]
+    fn a_failed_probe_does_not_extend_a_stale_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        gate.mark_inflight().unwrap();
+        assert_eq!(
+            inflight_at(dir.path(), past_the_ceiling(), || None),
+            Inflight::Settled
+        );
+    }
+
+    #[test]
+    fn the_mutation_pattern_is_the_one_the_app_matches() {
+        let p = agent_mutation_pattern(501);
+        assert!(p.starts_with("^/bin/launchctl ") && p.ends_with('$'));
+        assert!(p.contains("gui/501/com[.]gwd[.]git-stratad"));
+        assert!(!p.contains("kickstart"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_label_change_runs_during_tests() {
+        // Read-only pgrep; nothing changes the agent's label while tests run.
+        assert_eq!(agent_mutation_running(Duration::from_secs(5)), Some(false));
     }
 
     #[test]
