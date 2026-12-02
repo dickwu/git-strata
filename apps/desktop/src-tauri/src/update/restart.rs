@@ -973,8 +973,15 @@ impl RestartTarget {
                 &update_json,
                 crate::update::registration::RegistrationChange::RestartBootstrap,
             );
+            // Codex l2r1 #5: checked again inside the gated dispatch, after
+            // `enable` and right before `bootstrap` (the plist can change
+            // while this flow waits for the gate).
             crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
-                service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
+                service::enable_and_bootstrap_checked(
+                    service.as_ref(),
+                    &plist_for_bootstrap,
+                    Some(&program),
+                )
             })
         })
         .await
@@ -1064,7 +1071,7 @@ impl RestartTarget {
                 crate::update::registration::RegistrationChange::RestartHeal,
             );
             crate::update::registration::gated_launch(&config_dir, service.as_ref(), || {
-                service.bootstrap(&plist)
+                service::bootstrap_checked(service.as_ref(), &plist, Some(&program))
             })
         })
         .await
@@ -1515,7 +1522,7 @@ mod tests {
         }
         fn enable(&self, label: &str) -> Result<(), GuiError> {
             assert_eq!(label, AGENT_LABEL);
-            self.trace.lock().unwrap().push("enable");
+            self.after("enable");
             Ok(())
         }
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
@@ -1881,6 +1888,32 @@ mod tests {
         assert_eq!(
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable"]
+        );
+    }
+
+    /// Codex l2r1 #5: the plist is replaced after the pre-gate check (while
+    /// the flow waits for the launch gate, or during `enable`): the program
+    /// is checked again inside the gated dispatch, right before bootstrap.
+    #[tokio::test]
+    async fn a_plist_replaced_during_the_gated_enable_is_not_bootstrapped() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("gated"),
+            old(Some("gated")),
+            seal("gated", Some(ok(json!({})))),
+        ]);
+        // The unwind re-checks the label after enabling it (third probe).
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 3]);
+        *service.swap_plist.lock().unwrap() = Some(("enable", other_program(&target)));
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "enable"]
         );
     }
 

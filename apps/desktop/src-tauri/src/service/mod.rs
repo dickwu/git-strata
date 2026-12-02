@@ -689,6 +689,7 @@ impl Starter {
                         &store,
                         &dir,
                         held.as_ref(),
+                        None,
                     ) {
                         // A changed build is never kickstarted (Codex r3
                         // #5): the old process may exit at any moment and
@@ -755,6 +756,7 @@ where
                 &journal,
                 &d,
                 None,
+                None,
             );
             (result, journal)
         })
@@ -793,6 +795,33 @@ pub fn disable_and_bootout_stopped(service: &dyn ServiceManager) -> Result<(), G
 /// Restore the enabled state and load the job from this plist.
 pub fn enable_and_bootstrap(service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
     service.enable(AGENT_LABEL)?;
+    service.bootstrap(plist)
+}
+
+/// Codex l2r1 #5: a gated launch's `enable` then [`bootstrap_checked`]: the
+/// plist's program is read after `enable`, right before `bootstrap`.
+pub fn enable_and_bootstrap_checked(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+) -> Result<(), GuiError> {
+    service.enable(AGENT_LABEL)?;
+    bootstrap_checked(service, plist, program)
+}
+
+/// Codex l2r1 #5: inside the gated dispatch, check that the plist still
+/// names `program` (the app's bundled daemon) immediately before
+/// `bootstrap` reads it: a plist replaced while the flow waited for the
+/// launch gate is never bootstrapped. `None`: the caller has no bundled
+/// program to check (Start).
+pub fn bootstrap_checked(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+) -> Result<(), GuiError> {
+    if let Some(program) = program {
+        crate::update::registration::check_plist_program(plist, program)?;
+    }
     service.bootstrap(plist)
 }
 

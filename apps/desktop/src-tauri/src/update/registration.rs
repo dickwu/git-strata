@@ -15,8 +15,8 @@ use strata_types::Code;
 use crate::error::GuiError;
 use crate::service::launchctl::{printed_failed_exit, printed_path, printed_pid, printed_program};
 use crate::service::{
-    AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
-    enable_and_bootstrap, plist_for_home,
+    AGENT_LABEL, AgentState, ServiceManager, agent_state, bootstrap_checked,
+    disable_and_bootout_stopped, enable_and_bootstrap_checked, plist_for_home,
 };
 use crate::update::reregister_journal;
 use crate::update::txn::TxnStore;
@@ -525,17 +525,20 @@ pub fn reregister_down_daemon(
     journal: &TxnStore,
     config_dir: &Path,
 ) -> Result<(), GuiError> {
-    reregister_down_daemon_gated(service, plist, journal, config_dir, None)
+    reregister_down_daemon_gated(service, plist, journal, config_dir, None, None)
 }
 
 /// [`reregister_down_daemon`] for a caller that already holds the launch
-/// gate (`held`, Start); otherwise the launch takes it.
+/// gate (`held`, Start); otherwise the launch takes it. With `program`
+/// (the supervisor), the plist must still name it inside the gated
+/// dispatch, right before `bootstrap` (Codex l2r1 #5).
 pub fn reregister_down_daemon_gated(
     service: &dyn ServiceManager,
     plist: &Path,
     journal: &TxnStore,
     config_dir: &Path,
     held: Option<&LaunchGate>,
+    program: Option<&Path>,
 ) -> Result<(), GuiError> {
     let launch = |dispatch: &dyn Fn() -> Result<(), GuiError>| match held {
         Some(gate) => launch_under(gate, service, dispatch),
@@ -571,7 +574,7 @@ pub fn reregister_down_daemon_gated(
                 .and_then(|()| wait_unloaded(service, UNLOAD_WAIT))
                 .and_then(|()| {
                     let _ = reregister_journal::advance_unloaded(journal, config_dir);
-                    launch(&|| enable_and_bootstrap(service, plist))
+                    launch(&|| enable_and_bootstrap_checked(service, plist, program))
                 });
             // Every exit after the disable must leave the label enabled:
             // recovery and Start both treat a disabled label as a fence. A
@@ -600,7 +603,7 @@ pub fn reregister_down_daemon_gated(
             }
             reregister_journal::begin_bootstrap(journal, plist)?;
             drop_stamp_before(journal.path(), RegistrationChange::BootstrapUnloaded);
-            let result = launch(&|| service.bootstrap(plist));
+            let result = launch(&|| bootstrap_checked(service, plist, program));
             if result.is_ok() {
                 let _ = reregister_journal::mark_bootstrapped(journal);
             }
@@ -864,7 +867,14 @@ pub fn recover_sync(
         }
         Supervise::Reregister => {
             check_plist_program(&plist, program)?;
-            reregister_down_daemon(service, &plist, &journal(home), config_dir)?;
+            reregister_down_daemon_gated(
+                service,
+                &plist,
+                &journal(home),
+                config_dir,
+                None,
+                Some(program),
+            )?;
         }
     }
     stamp_when_serving(home, socket, &bundle, serve_wait);
@@ -995,6 +1005,8 @@ mod tests {
         intent_on_bootout: Option<PathBuf>,
         /// The bootstrap's launchctl child outlives its deadline.
         outstanding_after_bootstrap: bool,
+        /// `enable` leaves the plist naming this other program.
+        swap_on_enable: Mutex<Option<PathBuf>>,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -1017,6 +1029,7 @@ mod tests {
                 outstanding: Mutex::new(false),
                 intent_on_bootout: None,
                 outstanding_after_bootstrap: false,
+                swap_on_enable: Mutex::new(None),
             }
         }
     }
@@ -1090,6 +1103,9 @@ mod tests {
         }
         fn enable(&self, _: &str) -> Result<(), GuiError> {
             self.trace.lock().unwrap().push("enable");
+            if let Some(other) = self.swap_on_enable.lock().unwrap().take() {
+                super::write_test_plist(&self.plist, &other);
+            }
             let mut failed = self.failed_enables.lock().unwrap();
             if *failed > 0 {
                 *failed -= 1;
@@ -1877,6 +1893,23 @@ mod tests {
         assert_eq!(read_stamp(dir.path()), None);
     }
 
+    // Codex l2r1 #5: the supervisor checks the plist before the re-register
+    // and again inside the gated dispatch, after `enable`, right before
+    // `bootstrap`: a plist replaced in between is never bootstrapped.
+    #[test]
+    fn recover_checks_the_program_again_right_before_bootstrap() {
+        let d = down_home(Some("stop"));
+        let service = d.service(AgentState::Loaded);
+        let other = d.home.join("other-stratad");
+        fs::write(&other, b"another daemon").unwrap();
+        *service.swap_on_enable.lock().unwrap() = Some(other);
+        let error = d.recover(&service).unwrap_err();
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        let trace = service.trace.lock().unwrap().clone();
+        assert!(!trace.contains(&"bootstrap"), "{trace:?}");
+        assert_eq!(trace[..3], ["disable", "bootout", "enable"]);
+    }
+
     #[test]
     fn recover_never_kickstarts_a_job_loaded_from_a_foreign_plist() {
         let d = down_home(Some("stop"));
@@ -2164,6 +2197,7 @@ mod stamp_drop_enumeration {
         ".bootstrap(p)",
         "bootout_targeted(",
         "enable_and_bootstrap(",
+        "bootstrap_checked(",
         "disable_and_bootout_stopped(",
         "reregister_stopped_job(",
         "run(sm.as_ref(), action",
@@ -2173,6 +2207,8 @@ mod stamp_drop_enumeration {
         "run",
         "disable_and_bootout_stopped",
         "enable_and_bootstrap",
+        "enable_and_bootstrap_checked",
+        "bootstrap_checked",
         "reregister_stopped_job",
         "bootout_targeted",
     ];
