@@ -478,6 +478,9 @@ impl install::InstallHost for Installed {
         });
         check::install_preconditions(state, Some(bundled))
     }
+    fn daemon_cdhash(&self) -> Option<String> {
+        exec::bundled_daemon_cdhash(&self.home).ok().flatten()
+    }
     fn daemon_version(&self) -> Result<String, GuiError> {
         use bundle::BundleOps as _;
         self.bundles()?.codesign_verify(&self.bundle)?;

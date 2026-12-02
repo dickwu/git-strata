@@ -236,6 +236,11 @@ pub trait InstallHost: Send + Sync {
     fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
         Ok(false)
     }
+    /// Codex l2r1 #7: the installed bundle's daemon CDHash (`codesign`),
+    /// the forward start's target; `None` when it cannot be read.
+    fn daemon_cdhash(&self) -> Option<String> {
+        None
+    }
     fn check_preconditions(&self, _running: Option<&str>, _bundled: &str) -> Result<(), GuiError> {
         Ok(())
     }
@@ -1803,7 +1808,7 @@ impl InstallCoordinator {
         } else {
             self.require_enabled().await?;
             let predecessor = attempt.subject.daemon().or(txn.from_daemon.as_ref());
-            self.wait_ready(&txn.from, predecessor, None, true, progress)
+            self.wait_ready(&txn.from, predecessor, None, true, None, progress)
                 .await?;
             self.verify_exchanged_bundle(&evidence.previous).await?;
             if !self.store.finish_rollback(txn, attempt, true)? {
@@ -1886,7 +1891,7 @@ impl InstallCoordinator {
         } else {
             None
         };
-        self.wait_ready(version, predecessor, None, true, progress)
+        self.wait_ready(version, predecessor, None, true, None, progress)
             .await?;
         if let Some(admitted) = admitted {
             self.settle_rollback(txn, &admitted, |_| {})?;
@@ -3153,11 +3158,18 @@ impl InstallCoordinator {
         if details.permission_wait_elapsed_ms.is_none() {
             self.phase(txn, Phase::WaitingDaemon)?;
         }
+        // Codex l2r1 #7: the installed target's hash, when readable. A
+        // daemon that reports another running image is never `Updated`.
+        let target_cdhash = {
+            let host = self.adapters.host.clone();
+            blocking(move || Ok(host.daemon_cdhash())).await?
+        };
         self.wait_ready(
             &self.paths.app_version,
             txn.from_daemon.as_ref(),
             Some(txn.clone()),
             false,
+            target_cdhash.as_deref(),
             progress,
         )
         .await?;
@@ -3171,14 +3183,11 @@ impl InstallCoordinator {
             .and_then(Path::parent)
             .and_then(Path::parent)
         {
-            let cdhash = crate::update::exec::bundled_daemon_cdhash(home)
-                .ok()
-                .flatten();
             crate::update::registration::record_serving(
                 home,
                 &crate::update::registration::RegistrationStamp::from_bundle(
                     &self.paths.app_version,
-                    cdhash,
+                    target_cdhash,
                 ),
                 self.adapters.service.as_ref(),
             );
@@ -3382,7 +3391,7 @@ impl InstallCoordinator {
         }
         let starts = self.start_without_fence().await?;
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
-        self.wait_ready(&txn.from, predecessor, None, true, progress)
+        self.wait_ready(&txn.from, predecessor, None, true, None, progress)
             .await?;
         self.require_previous(txn).await?;
         self.finish(txn, outcome, progress)
@@ -3664,8 +3673,15 @@ impl InstallCoordinator {
             // and its registered job are enough for step 8(b).
             self.loaded().await?;
         } else {
-            self.wait_ready(&txn.from, txn.from_daemon.as_ref(), None, false, progress)
-                .await?;
+            self.wait_ready(
+                &txn.from,
+                txn.from_daemon.as_ref(),
+                None,
+                false,
+                None,
+                progress,
+            )
+            .await?;
         }
         self.require_previous(txn).await?;
         self.finish(txn, outcome, progress)
@@ -3712,7 +3728,7 @@ impl InstallCoordinator {
         };
         let starts = self.start_without_fence().await?;
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
-        self.wait_ready(&version, predecessor, None, true, progress)
+        self.wait_ready(&version, predecessor, None, true, None, progress)
             .await?;
         if self.bundle_info_at(&self.paths.bundle).await?.version != version {
             return Err(unexpected());
@@ -3768,6 +3784,7 @@ impl InstallCoordinator {
         predecessor: Option<&DaemonIdentity>,
         mut journal: Option<Txn>,
         require_unsealed: bool,
+        expected_cdhash: Option<&str>,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
@@ -3830,9 +3847,19 @@ impl InstallCoordinator {
                             .is_ok_and(|new| new.pid != old.pid && new.started > old.started)
                     });
                     let drain = drain_observation(&status);
+                    // Codex l2r1 #7: a known running-image hash that is not
+                    // the target's is never ready (a missing one proves
+                    // nothing either way: older daemons, unreadable hash).
+                    let other_image = expected_cdhash.is_some_and(|expected| {
+                        super::registration::reports_running_hash(&status)
+                            && status["cdhash"]
+                                .as_str()
+                                .is_some_and(|found| !found.eq_ignore_ascii_case(expected))
+                    });
                     if reply_matches
                         && status["version"] == version
                         && new_process
+                        && !other_image
                         && (!require_unsealed
                             || (drain == Some(DrainObservation::Absent)
                                 && identity(&status).is_ok()))
@@ -3854,6 +3881,8 @@ impl InstallCoordinator {
                         "daemon_identity"
                     } else if status["version"] != version {
                         "daemon_version"
+                    } else if other_image {
+                        "daemon_cdhash"
                     } else {
                         "draining"
                     };

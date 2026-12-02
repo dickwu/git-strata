@@ -115,6 +115,11 @@ struct FakeState {
     config_dir: Option<PathBuf>,
     /// At this fake second a 0.3.4–0.3.6 CLI boots the job out (no intent).
     frozen_bootout_at: Option<u64>,
+    /// The installed bundle's daemon CDHash (`InstallHost::daemon_cdhash`).
+    bundled_cdhash: Option<&'static str>,
+    /// The running image's CDHash the daemon reports
+    /// (`daemon.cdhash_running`).
+    running_cdhash: Option<&'static str>,
 }
 
 impl Default for FakeState {
@@ -177,6 +182,8 @@ impl Default for FakeState {
             calls: Vec::new(),
             config_dir: None,
             frozen_bootout_at: None,
+            bundled_cdhash: None,
+            running_cdhash: None,
         }
     }
 }
@@ -695,6 +702,9 @@ impl InstallDaemon for Fake {
             if state.prepare_feature {
                 features.push(strata_client::DRAIN_PREPARE_FEATURE);
             }
+            if state.running_cdhash.is_some() {
+                features.push(crate::update::registration::CDHASH_RUNNING_FEATURE);
+            }
             let mut status = json!({
                 "pid": state.answering_pid.unwrap_or(pid),
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
@@ -711,6 +721,9 @@ impl InstallDaemon for Fake {
                         "expires_at": (!sealed).then_some("2030-01-01T00:00:00Z")})
                 } else {Value::Null}
             });
+            if let Some(cdhash) = state.running_cdhash {
+                status["cdhash"] = json!(cdhash);
+            }
             match &state.drain_status_override {
                 Some(Some(value)) => status["draining"] = value.clone(),
                 Some(None) => {
@@ -845,6 +858,10 @@ impl InstallDaemon for Fake {
 impl InstallHost for Fake {
     fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
         Ok(self.data().hot_ready)
+    }
+
+    fn daemon_cdhash(&self) -> Option<String> {
+        self.data().bundled_cdhash.map(str::to_owned)
     }
 
     fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
@@ -1119,7 +1136,7 @@ async fn a_frozen_stop_during_the_installs_permission_wait_is_not_healed() {
     let mut states = Vec::new();
     let error = h
         .coordinator
-        .wait_ready(TO, None, Some(txn), false, &mut |s| states.push(s))
+        .wait_ready(TO, None, Some(txn), false, None, &mut |s| states.push(s))
         .await
         .unwrap_err();
     drop(scope);
@@ -1160,6 +1177,33 @@ async fn a_relaunched_app_does_not_restart_a_landed_start_that_was_stopped() {
     assert_eq!(error.reason(), Some("cli_stopped"));
     assert!(!h.fake.trace().contains(&"bootstrap"));
     assert!(h.txn().is_some());
+}
+
+/// Codex l2r1 #7: the started daemon reports its running image's hash and
+/// it is not the installed target's: the update is never `Updated` (the
+/// txn stays for recovery). The same hash in another case is.
+#[tokio::test]
+async fn a_daemon_running_another_image_is_never_updated() {
+    for (running, updated) in [("bbbbbbbb", false), ("AAAAAAAA", true)] {
+        let h = Harness::new();
+        h.record(Phase::WaitingDaemon, false, Some(true));
+        {
+            let mut f = h.fake.data();
+            f.bundle = Some(TO);
+            f.daemon_version = TO;
+            f.bundled_cdhash = Some("aaaaaaaa");
+            f.running_cdhash = Some(running);
+        }
+        let result = h.app(TO).reconcile(&mut |_| {}).await;
+        if updated {
+            assert_eq!(result.unwrap(), Some(InstallOutcome::Updated));
+            assert!(h.txn().is_none());
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.detail["reason"], "daemon_cdhash", "{error:?}");
+            assert!(h.txn().is_some());
+        }
+    }
 }
 
 /// Slice 1b: Install's own start runs under the launch gate. A CLI stop
@@ -4253,7 +4297,7 @@ async fn a_permission_wait_lets_go_whenever_a_transaction_is_open_even_without_a
     let scope = c.hold().unwrap();
     h.probe_sleeps();
     let mut states = Vec::new();
-    c.wait_ready(TO, None, None, false, &mut |s| states.push(s))
+    c.wait_ready(TO, None, None, false, None, &mut |s| states.push(s))
         .await
         .unwrap();
     let sleeps = h.sleeps();
@@ -4286,7 +4330,7 @@ async fn a_permission_wait_without_an_open_transaction_is_bounded() {
     let start = h.fake.seconds();
     let mut states = Vec::new();
     let error = c
-        .wait_ready(TO, None, None, false, &mut |s| states.push(s))
+        .wait_ready(TO, None, None, false, None, &mut |s| states.push(s))
         .await
         .unwrap_err();
     assert_eq!(error.detail["reason"], "waiting_permission");
