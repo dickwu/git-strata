@@ -198,6 +198,7 @@ pub async fn daemon_restart(
         installer.require_idle()?;
     }
     let view = start_presentation(&window)?;
+    view.bound_permission_wait();
     let mut presentation = crate::update::state::PresentationGuard::new(&view);
     let result =
         crate::update::restart::command(&window, schema_acknowledgement, on_progress).await;

@@ -235,6 +235,28 @@ mod tests {
         assert!(!view.expected_restart());
     }
 
+    /// mythos 15: Restart's countdown never pauses for the permission
+    /// prompt (its budget does not); Install's still does.
+    #[test]
+    fn only_install_pauses_the_countdown_for_permission() {
+        for bounded in [false, true] {
+            let view = super::Presentation::default();
+            assert!(view.begin());
+            if bounded {
+                view.bound_permission_wait();
+            }
+            view.progress(UpdateState::Stopping);
+            view.progress(UpdateState::StartingDaemon);
+            let wire = view.wire_progress(UpdateState::WaitingPermission);
+            let timing = view.0.lock().unwrap().timing.unwrap();
+            assert_eq!(timing.paused_elapsed.is_some(), !bounded);
+            assert_eq!(
+                wire.get("permission_pauses"),
+                bounded.then_some(&json!(false))
+            );
+        }
+    }
+
     #[test]
     fn stopping_details_are_additive() {
         let state = UpdateState::Stopping;
@@ -357,6 +379,9 @@ struct View {
     error: Option<GuiError>,
     consent: Option<Value>,
     timing: Option<RestartTiming>,
+    /// Restart (mythos 14b/15): the permission prompt never pauses the
+    /// budget, so neither does the countdown. Install keeps the pause.
+    bounded: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -407,6 +432,13 @@ impl Presentation {
         true
     }
 
+    /// For an operation whose permission wait spends its budget (Restart):
+    /// the countdown keeps running, and the wire says so
+    /// (`permission_pauses: false`) so the WebView does not pause either.
+    pub(crate) fn bound_permission_wait(&self) {
+        self.0.lock().unwrap().bounded = true;
+    }
+
     pub(crate) fn transaction_id(&self) -> Option<String> {
         self.0.lock().unwrap().id.clone()
     }
@@ -420,6 +452,9 @@ impl Presentation {
         let mut value = serde_json::to_value(phase).expect("serialize update progress");
         if let Some(id) = self.transaction_id() {
             value["transaction_id"] = json!(id);
+        }
+        if self.0.lock().unwrap().bounded {
+            value["permission_pauses"] = json!(false);
         }
         value
     }
@@ -447,6 +482,7 @@ impl Presentation {
                 view.timing = Some(RestartTiming::new(now_ms(), None));
             }
             UpdateState::StartingDaemon => {}
+            UpdateState::WaitingPermission if view.bounded => {}
             UpdateState::WaitingPermission => {
                 if let Some(window) = &mut view.timing {
                     let remaining = window
@@ -547,6 +583,9 @@ impl Presentation {
         }
         if let Some(consent) = &view.consent {
             snapshot["schema_consent"] = consent.clone();
+        }
+        if view.bounded {
+            snapshot["permission_pauses"] = json!(false);
         }
         if let Some(timing) = view.timing {
             snapshot["start_requested_ms"] = json!(timing.start_ms);

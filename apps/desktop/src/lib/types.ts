@@ -597,6 +597,8 @@ interface UpdatePresentation {
   transaction_id?: string;
   start_requested_ms?: number;
   permission_wait_elapsed_ms?: number | null;
+  // Restart: the permission prompt spends the budget, so the countdown never pauses.
+  permission_pauses?: false;
   operation_error?: GuiError;
   install_eligibility?: InstallEligibility;
   latest_offer?: UpdateTarget;
