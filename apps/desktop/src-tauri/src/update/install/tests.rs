@@ -1224,9 +1224,15 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
     );
     fs::write(config.join(crate::update::registration::STOP_INTENT), b"{}").unwrap();
     let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
-    let error = app.reconcile(&mut |_| {}).await.unwrap_err();
+    let mut states = Vec::new();
+    let error = app.reconcile(&mut |s| states.push(s)).await.unwrap_err();
     assert_eq!(error.reason(), Some("cli_stopped"));
     assert!(!h.fake.trace().contains(&"bootstrap"));
+    // The dialog shows the failure, with recovery Start beside it.
+    assert!(matches!(
+        states.last(),
+        Some(UpdateState::DaemonFailed { reason }) if reason == "cli_stopped"
+    ));
     assert!(h.txn().is_some(), "the txn waits for Start");
     // Codex l2r1 #7: the target is verified and unloaded, so recovery
     // offers Start; that user action clears the intent under the gate and

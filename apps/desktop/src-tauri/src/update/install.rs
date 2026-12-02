@@ -3204,7 +3204,16 @@ impl InstallCoordinator {
             let host = self.adapters.host.clone();
             let plist = self.paths.plist.clone();
             blocking(move || host.refresh_plist(&plist)).await?;
-            self.bootstrap().await?;
+            if let Err(error) = self.bootstrap().await {
+                // A recorded CLI stop: the dialog shows it, and recovery
+                // offers Start for the unloaded target (Codex l2r1 #7).
+                if error.reason() == Some("cli_stopped") {
+                    progress(UpdateState::DaemonFailed {
+                        reason: "cli_stopped".into(),
+                    });
+                }
+                return Err(error);
+            }
             self.store
                 .edit_install(txn, None, |details| details.loaded_seen = true)?;
         }
