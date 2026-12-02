@@ -6,9 +6,10 @@
 //! Order (peilin's decision 3): public Security.framework first
 //! (`SecCodeCopySelf` + `SecCodeCopySigningInformation` with dynamic
 //! information, `kSecCodeInfoUnique`), then the kernel's own record via
-//! `csops(CS_OPS_CDHASH)`. When both answer and disagree, the kernel's wins:
-//! it is the hash the running image was admitted with. No answer is `None`
-//! (reported as `cdhash: null`); the pathname is never consulted.
+//! `csops(CS_OPS_CDHASH)`. When both answer and disagree, there is no hash
+//! (`None`, logged as a warning): the app then treats the daemon as
+//! unconfirmed and never stamps it (peilin, 2026-12-02). No answer is also
+//! `None` (reported as `cdhash: null`); the pathname is never consulted.
 //! Announced by the `daemon.cdhash_running` feature.
 
 use std::sync::OnceLock;
@@ -23,10 +24,18 @@ fn read() -> Option<String> {
     choose(security_cdhash(), kernel_cdhash())
 }
 
-/// Security.framework's answer, unless the kernel disagrees.
+/// Security.framework's answer, else the kernel's; no hash when both answer
+/// and disagree (an identity the two sources dispute proves nothing).
 fn choose(security: Option<String>, kernel: Option<String>) -> Option<String> {
     match (security, kernel) {
-        (Some(s), Some(k)) if s != k => Some(k),
+        (Some(s), Some(k)) if s != k => {
+            tracing::warn!(
+                security = %s,
+                kernel = %k,
+                "the running image's CDHash differs between Security.framework and csops; reporting no hash"
+            );
+            None
+        }
         (Some(s), _) => Some(s),
         (None, k) => k,
     }
@@ -163,9 +172,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_kernel_wins_when_the_two_sources_disagree() {
+    fn a_disagreement_between_the_two_sources_reports_no_hash() {
         let (s, k) = (Some("aa".to_owned()), Some("bb".to_owned()));
-        assert_eq!(choose(s.clone(), k.clone()), k);
+        assert_eq!(choose(s.clone(), k.clone()), None);
         assert_eq!(choose(s.clone(), s.clone()), s);
         assert_eq!(choose(s.clone(), None), s);
         assert_eq!(choose(None, k.clone()), k);
