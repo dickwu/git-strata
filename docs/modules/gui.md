@@ -629,16 +629,17 @@ daemon 侧（P5）：
 
 | job | `last_shutdown.mode` | 登记戳与内置 daemon | 动作 |
 |---|---|---|---|
-| 已卸载 | `sigterm` | 相同 | 保持停止（`git-strata daemon stop`），等手动 Start |
+| 任意（daemon 不在） | 有 `stop_intent.json` | 任意 | 保持停止：`git-strata daemon stop` 在 bootout 之前写下它（job 已卸载时也写），`daemon start` 和 app 的 Start 删掉它 |
+| 已卸载 | `sigterm` | 相同 | 保持停止（旧版 CLI 不写 `stop_intent.json`，这是它唯一的信号），等手动 Start；本轮刚对账掉一条被打断的重新登记记录时不算（是 app 自己卸的） |
 | 已卸载 | 其他 | 任意 | 重新登记（bootstrap 当前 plist） |
 | 已加载、无进程、退出码 0 | 任意 | 相同 | kickstart |
 | 已加载、无进程 | 任意 | 不同或缺失 | 重新登记，从不 kickstart 换过的二进制 |
 | 已加载、无进程、非 0 退出或信号 | — | 相同 | 交给 launchd 节流重启 |
 | label 被 disable、无 plist、daemon 有任何回复 | — | — | 不动 |
 
-`git-stratad --version` 与 `codesign` 探测在拿生命周期锁之前跑，各有时限（20 s，`codesign --verify --deep` 120 s），超时就杀掉子进程，所以卡住的 `codesign` 不会让 Start、重启、更新报「正在进行」。拿锁后先看 `update.json`：有安装、回滚或 Move 记录就不动（`require_idle`）。kickstart 前核对已加载 job 的 `program`，重新登记前核对 plist 的 `Program` / `ProgramArguments[0]`，指向别的 daemon 就不启动（`agent_program_mismatch`）。登记戳只在 daemon 起来并以内置版本（daemon 报 cdhash 时连 cdhash 一起）提供服务后才原子写入；30 s 内没起来就留给下一轮记。
+`git-stratad --version` 与 `codesign` 探测在拿生命周期锁之前跑，各有时限（20 s，`codesign --verify --deep` 120 s），超时就杀掉子进程，所以卡住的 `codesign` 不会让 Start、重启、更新报「正在进行」。拿锁后先看 `update.json`：有安装、回滚或 Move 记录就不动（`require_idle`）。kickstart 前核对已加载 job 的 `program` 和它的 plist `path` 是 app 的 plist（`agent_plist_mismatch`），重新登记前核对 plist 的 `Program` / `ProgramArguments[0]`，指向别的 daemon 就不启动（`agent_program_mismatch`）。登记戳只在 daemon 起来并以内置版本和内置 cdhash 提供服务后才原子写入（重启、安装、监督者共用 `record_serving`）；不报 cdhash 的旧 daemon 照常可用，但身份算未确认，不写戳，并删掉旧戳。两边都没有 cdhash 时登记戳不算相同。Start 重新登记前先删旧戳。30 s 内没起来就留给下一轮记。
 
-**重新登记写日志**。每次重新登记（重启换 daemon、监督者、Start）在 `disable` 之前先往 `update.json` 写 `reregister` 记录 `{phase, was_enabled, plist, requested_ms}`，看到 launchd 卸掉 job 后 phase 改为 `booted_out`，`enable` + `bootstrap` 成功后删除；中途失败时重新 enable，enable 成功才删。记录还在时 `require_idle` 回 `Busy reregister_pending`。Start 和监督者拿到生命周期锁后先对账：原来是启用的就 enable 并复查（迟到的 `disable` 会让对账留到下一次），删记录，job 没加载就 bootstrap。这样「disabled」只表示用户自己或进行中的流程设的栅栏，不会是被打断的重新登记。Start 遇到已加载、无进程、而内置 daemon 与登记戳不同（或没有登记戳）时，走同一个带日志的重新登记，不再 kickstart 换过的二进制。
+**重新登记写日志**。每次重新登记（重启换 daemon、监督者、Start）在 `disable` 之前先往 `update.json` 写 `reregister` 记录 `{phase, was_enabled, plist, requested_ms}`，看到 launchd 卸掉 job 后 phase 改为 `booted_out`，`enable` + `bootstrap` 成功后删除；中途失败时重新 enable，enable 成功才删。记录还在时 `require_idle` 回 `Busy reregister_pending`。Start 和监督者拿到生命周期锁后先对账：原来是启用的就 enable 并复查，删记录；对账本身不 bootstrap（Start 自己加载，监督者按上表决定）。本进程或更早进程的 `launchctl disable`、`enable`、`bootout`、`bootstrap`（超时后仍在跑的也算；跨进程用固定的 `pgrep`，只匹配 `/bin/launchctl`、本登录的 `gui/<uid>` 和这个 label）还没结束时，记录一直留着。重新登记遇到事先就被 disable 的 label 直接拒绝（`agent_disabled`），什么都不改。这样「disabled」只表示用户自己或进行中的流程设的栅栏，不会是被打断的重新登记。Start 遇到已加载、无进程、而内置 daemon 与登记戳不同（或没有登记戳）时，走同一个带日志的重新登记，不再 kickstart 换过的二进制。
 
 
 GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config.reload` 的收紧仍走热加载）。

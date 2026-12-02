@@ -193,8 +193,35 @@ pub fn stop(home: &Path) -> Result<Envelope> {
     stop_with(home, login_home().as_deref(), &PathLaunchctl)
 }
 
+/// `daemon stop`'s recorded intent, next to `last_shutdown.json`. The app's
+/// supervisor never starts the daemon while it exists, whatever the job's
+/// state (a stop against an already-unloaded job, or a daemon that exits
+/// while waiting for volume permission, leaves nothing else to see).
+/// `daemon start` and the app's Start remove it.
+pub const STOP_INTENT: &str = "stop_intent.json";
+
+fn stop_intent_path(home: &Path) -> std::path::PathBuf {
+    strata_daemon::config_dir_for_home(home).join(STOP_INTENT)
+}
+
+/// Best effort: a stop still runs when the note cannot be written (the
+/// daemon's own `sigterm` shutdown record is the fallback).
+fn record_stop_intent(home: &Path) {
+    let path = stop_intent_path(home);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let at = strata_types::serde_rfc3339::format(&std::time::SystemTime::now()).ok();
+    let _ = std::fs::write(&path, format!("{}\n", json!({ "by": "cli", "at": at })));
+}
+
+fn clear_stop_intent(home: &Path) {
+    let _ = std::fs::remove_file(stop_intent_path(home));
+}
+
 pub fn start_with(home: &Path, login: Option<&Path>, lc: &dyn Launchctl) -> Result<Envelope> {
     let home = lifecycle_scope(home, login)?;
+    clear_stop_intent(&home);
     // The canonical spelling, so launchd records a canonical `path`.
     let p = agent_plist_path(&home);
     if !p.is_file() {
@@ -239,6 +266,9 @@ pub fn stop_with(home: &Path, login: Option<&Path>, lc: &dyn Launchctl) -> Resul
 
 fn stop_wait(home: &Path, login: Option<&Path>, lc: &dyn Launchctl, wait: Duration) -> Result<Envelope> {
     let home = lifecycle_scope(home, login)?;
+    // Recorded first, also when the job is already unloaded, so the app
+    // never starts the daemon behind this stop.
+    record_stop_intent(&home);
     if loaded_owned(lc, &home)?.is_none() {
         return Ok(Envelope::ok(json!({ "already": true })));
     }
@@ -439,10 +469,14 @@ mod tests {
             }
             _ => panic!("unexpected verb {verb}"),
         });
+        let intent = stop_intent_path(&h.home);
         assert_eq!(start_with(&h.home, Some(&h.home), &m).unwrap().data, json!({}));
         assert_eq!(start_with(&h.home, Some(&h.home), &m).unwrap().data, json!({ "already": true }));
         assert_eq!(stop_with(&h.home, Some(&h.home), &m).unwrap().data, json!({}));
+        assert!(intent.is_file(), "a stop records its intent for the app");
+        fs::remove_file(&intent).unwrap();
         assert_eq!(stop_with(&h.home, Some(&h.home), &m).unwrap().data, json!({ "already": true }));
+        assert!(intent.is_file(), "also against an already-unloaded job");
         let (uid, t) = (uid(), target());
         let want = vec![
             format!("print {t}"),

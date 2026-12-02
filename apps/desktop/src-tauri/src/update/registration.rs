@@ -157,6 +157,11 @@ pub struct Observed<'a> {
     pub last_shutdown: Option<&'a str>,
     /// The last registration this app recorded is the bundled daemon.
     pub same_build: bool,
+    /// A CLI `daemon stop` recorded its intent ([`STOP_INTENT`]).
+    pub stop_intent: bool,
+    /// This pass closed an interrupted re-register record: the app itself
+    /// unloaded the job, so an older `sigterm` record is not a CLI stop.
+    pub app_unloaded: bool,
 }
 
 /// Decision table (fable report Rule 3; peilin: auto-start in every case
@@ -166,16 +171,40 @@ pub fn supervise(o: &Observed) -> Supervise {
     if o.up || !o.has_plist || o.disabled {
         return Supervise::Leave;
     }
+    // A recorded CLI stop holds in every job state until Start.
+    if o.stop_intent {
+        return Supervise::StayStopped;
+    }
     match o.job {
         Job::Running => Supervise::Leave,
         // An explicit stop wins over a changed or unrecorded build: an
         // unloaded job after a SIGTERM stays stopped until Start (a stale
-        // stamp must never reverse a CLI stop).
-        Job::Unloaded if o.last_shutdown == Some("sigterm") => Supervise::StayStopped,
+        // stamp must never reverse a CLI stop). Frozen CLIs record no
+        // intent, so this is their only signal; it does not apply when the
+        // app's own interrupted re-register unloaded the job.
+        Job::Unloaded if o.last_shutdown == Some("sigterm") && !o.app_unloaded => {
+            Supervise::StayStopped
+        }
         _ if !o.same_build => Supervise::Reregister,
         Job::Unloaded => Supervise::Reregister,
         Job::Stopped { failed: true } => Supervise::Leave,
         Job::Stopped { failed: false } => Supervise::Kickstart,
+    }
+}
+
+/// `git-strata daemon stop`'s recorded intent, next to `last_shutdown.json`
+/// (the CLI writes it before booting out, also against an unloaded job;
+/// `daemon start` and the app's Start remove it).
+pub const STOP_INTENT: &str = "stop_intent.json";
+
+pub fn stop_intended(config_dir: &Path) -> bool {
+    config_dir.join(STOP_INTENT).exists()
+}
+
+/// The user asked the app to start the daemon: a CLI stop no longer holds.
+pub fn clear_stop_intent(home: &Path) {
+    if let Some(dir) = crate::socket::socket_for_home(home).parent() {
+        let _ = fs::remove_file(dir.join(STOP_INTENT));
     }
 }
 
@@ -397,6 +426,7 @@ pub fn recover_sync(
     bundle: RegistrationStamp,
     program: &Path,
     serve_wait: Duration,
+    app_unloaded: bool,
 ) -> Result<Supervise, GuiError> {
     if daemon_is_up(socket) {
         if let Some(status) = daemon_status(socket)
@@ -424,6 +454,8 @@ pub fn recover_sync(
         job,
         last_shutdown: mode.as_deref(),
         same_build: read_stamp(home).is_some_and(|stamp| stamp.matches(&bundle)),
+        stop_intent: socket.parent().is_none_or(stop_intended),
+        app_unloaded,
     });
     match decision {
         Supervise::Leave | Supervise::StayStopped => return Ok(decision),
@@ -494,6 +526,8 @@ mod tests {
             job,
             last_shutdown: mode,
             same_build,
+            stop_intent: false,
+            app_unloaded: false,
         }
     }
 
@@ -858,6 +892,7 @@ mod tests {
                 bundle(),
                 &self.program,
                 Duration::ZERO,
+                false,
             )
         }
     }
@@ -957,6 +992,47 @@ mod tests {
             &json!({"version": "0.3.6", "cdhash": "1a554a3d"}),
             &unsigned
         ));
+    }
+
+    #[test]
+    fn a_recorded_cli_stop_holds_in_every_job_state() {
+        for job in [
+            Job::Unloaded,
+            Job::Stopped { failed: false },
+            Job::Stopped { failed: true },
+        ] {
+            for same_build in [true, false] {
+                let o = Observed {
+                    stop_intent: true,
+                    app_unloaded: true,
+                    ..observed(job, Some("restart"), same_build)
+                };
+                assert_eq!(supervise(&o), Supervise::StayStopped, "{job:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_sigterm_does_not_hold_after_the_apps_own_unload() {
+        let o = Observed {
+            app_unloaded: true,
+            ..observed(Job::Unloaded, Some("sigterm"), true)
+        };
+        assert_eq!(supervise(&o), Supervise::Reregister);
+        assert_eq!(
+            supervise(&observed(Job::Unloaded, Some("sigterm"), true)),
+            Supervise::StayStopped
+        );
+    }
+
+    #[test]
+    fn recover_keeps_a_recorded_cli_stop_stopped() {
+        let d = down_home(Some("hold"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        fs::write(d.socket.parent().unwrap().join(STOP_INTENT), b"{}").unwrap();
+        let service = d.service(AgentState::Installed);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
     }
 
     #[test]

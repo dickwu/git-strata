@@ -600,6 +600,8 @@ impl Starter {
             }
             store.require_idle()?;
             journal = Some(store);
+            // The user asked to start: a recorded CLI stop no longer holds.
+            crate::update::registration::clear_stop_intent(&home);
             stamp_home = Some(home);
             Some(guard)
         } else {
