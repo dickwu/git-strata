@@ -336,6 +336,16 @@ pub fn acquire_gate(config_dir: &Path) -> Result<LaunchGate, GuiError> {
     })
 }
 
+/// The launch gate refused before any launchctl child ran: a recorded CLI
+/// stop, a gate or label change still in flight, or an in-flight marker
+/// that could not be written. Nothing can land; the caller may retry.
+pub fn gate_refused(error: &GuiError) -> bool {
+    matches!(
+        error.reason(),
+        Some("cli_stopped" | "launch_in_flight" | "launch_marker_unwritable")
+    )
+}
+
 pub fn cli_stopped() -> GuiError {
     GuiError::new(
         Code::Busy,

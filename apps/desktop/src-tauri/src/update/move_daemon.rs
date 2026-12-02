@@ -428,6 +428,7 @@ impl MoveDaemon {
             .inspect_err(|_| record.service_attempt = None)?;
         let plist = self.plist();
         let update_json = self.journal();
+        let config_dir = super::registration::config_dir_for_home(&self.home);
         let result = self
             .service(move |s| {
                 if let Some(expected) = expected
@@ -438,16 +439,33 @@ impl MoveDaemon {
                 match attempt {
                     ServiceAttempt::Disable => s.disable(AGENT_LABEL),
                     ServiceAttempt::Enable => s.enable(AGENT_LABEL),
+                    // Codex l2r1 #1: under the launch gate, like every launch
+                    // the app dispatches on its own, so a CLI stop recorded
+                    // while Move had the job unloaded holds.
                     ServiceAttempt::Bootstrap => {
-                        super::registration::drop_stamp_before(
-                            &update_json,
-                            super::registration::RegistrationChange::MoveBootstrap,
-                        );
-                        s.bootstrap(&plist)
+                        super::registration::gated_launch(&config_dir, s, || {
+                            super::registration::drop_stamp_before(
+                                &update_json,
+                                super::registration::RegistrationChange::MoveBootstrap,
+                            );
+                            s.bootstrap(&plist)
+                        })
                     }
                 }
             })
             .await;
+        // The gate refused before any launchctl child: nothing can land, so
+        // the attempt is not outstanding and the phase is retried as is.
+        if attempt == ServiceAttempt::Bootstrap
+            && result
+                .as_ref()
+                .is_err_and(super::registration::gate_refused)
+        {
+            record.service_attempt = None;
+            self.save(Some(record))
+                .inspect_err(|_| record.service_attempt = Some(attempt))?;
+            return result;
+        }
         if result.is_ok()
             || result.as_ref().is_err_and(|e| {
                 matches!(e.reason(), Some("move_plist_changed" | "move_file"))
@@ -706,6 +724,16 @@ impl MoveDaemon {
             Err(e) if is_permission_pending(&e) => {
                 progress(UpdateState::PermissionPending);
                 Ok(())
+            }
+            // A CLI stop (or another gate refusal) before the new agent's
+            // bootstrap: nothing was dispatched and the record stays in
+            // Start, so the next click retries once the stop is lifted. A
+            // rollback would only be refused the same way.
+            Err(e)
+                if record.service_attempt.is_none()
+                    && super::registration::gate_refused(&e) =>
+            {
+                Err(stopped_during_move(e))
             }
             Err(e) if record.service_attempt.is_some() => {
                 progress(UpdateState::FenceUncertain);
@@ -1925,6 +1953,11 @@ impl MoveDaemon {
                 progress(UpdateState::PermissionPending);
                 return Ok(());
             }
+            // Codex l2r1 #1: a CLI stop refused the legacy bootstrap before
+            // dispatch; the record stays in StartLegacy for the next click.
+            if record.service_attempt.is_none() && super::registration::gate_refused(&e) {
+                return Err(stopped_during_move(e));
+            }
             return Err(self.incomplete(record, Some(&e.message)));
         }
         if record.retry_after_restore {
@@ -2720,6 +2753,19 @@ fn identity_changed() -> GuiError {
         Code::Busy,
         "move_identity_changed",
         "The LaunchAgent and the daemon no longer match. No unverified process was stopped.",
+    )
+}
+
+/// A CLI stop while Move had the job unloaded: Start is not offered during a
+/// Move, so say how to go on. Other gate refusals pass through.
+fn stopped_during_move(error: GuiError) -> GuiError {
+    if error.reason() != Some("cli_stopped") {
+        return error;
+    }
+    GuiError::new(
+        Code::Busy,
+        "The daemon was stopped with `git-strata daemon stop` while the move had it unloaded. Run `git-strata daemon start`, then continue the move.",
+        error.detail,
     )
 }
 

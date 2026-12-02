@@ -78,6 +78,9 @@ struct Sim {
     events: Vec<String>,
     /// A label mutation from an earlier owner is still running.
     outstanding: bool,
+    /// A CLI `daemon stop` completes right after this job's bootout (it
+    /// finds the job unloaded, records its intent and returns `already`).
+    stop_on_bootout: Option<Loaded>,
 }
 
 impl Default for Sim {
@@ -119,6 +122,7 @@ impl Default for Sim {
             enable_count: 0,
             events: Vec::new(),
             outstanding: false,
+            stop_on_bootout: None,
         }
     }
 }
@@ -296,6 +300,14 @@ impl ServiceManager for Fake {
         } else {
             sim.rollback_bootout
         };
+        if sim
+            .stop_on_bootout
+            .is_some_and(|loaded| loaded == sim.loaded)
+        {
+            let dir = crate::update::registration::config_dir_for_home(&self.home);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(crate::update::registration::STOP_INTENT), b"{}").unwrap();
+        }
         match reply {
             BootoutReply::Done => {
                 sim.loaded = Loaded::None;
@@ -754,6 +766,74 @@ async fn moves_formula_in_order_with_renewal_and_a_hold_longer_than_any_ttl() {
         test.mover.update_doc().unwrap()["future_check"],
         json!({ "enabled": true })
     );
+    assert!(test.fake.saved().is_none());
+}
+
+fn stop_intent(test: &Test) -> PathBuf {
+    crate::update::registration::config_dir_for_home(&test.fake.home)
+        .join(crate::update::registration::STOP_INTENT)
+}
+
+// Codex l2r1 #1: a CLI stop while Move has the job unloaded holds. The
+// bootstrap goes through the launch gate, is refused before dispatch, and
+// the record stays in Start (retryable, no rollback) until the stop is
+// lifted; the next click then finishes the move.
+#[tokio::test]
+async fn a_cli_stop_while_the_move_has_the_job_unloaded_holds() {
+    let test = Test::new(Sim {
+        stop_on_bootout: Some(Loaded::Legacy),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(
+        test.actions(),
+        [
+            "drain:old",
+            "seal:old",
+            "disable:old",
+            "bootout:old",
+            "enable:bundle",
+        ]
+    );
+    assert_eq!(test.recorded(Phase::Start).service_attempt, None);
+    assert!(test.fake.sim.lock().unwrap().loaded == Loaded::None);
+    // Still stopped on a retry while the intent stands.
+    assert_eq!(test.run().await.unwrap_err().reason(), Some("cli_stopped"));
+    assert_eq!(test.recorded(Phase::Start).service_attempt, None);
+    fs::remove_file(stop_intent(&test)).unwrap();
+    test.run().await.unwrap();
+    assert_eq!(
+        test.actions().last().map(String::as_str),
+        Some("bootstrap:bundle")
+    );
+    assert!(test.fake.saved().is_none());
+}
+
+// The same for the rollback's legacy bootstrap: a stop during its unloaded
+// interval holds, and the record stays in StartLegacy (never incomplete).
+#[tokio::test]
+async fn a_cli_stop_during_the_rollbacks_unloaded_interval_holds() {
+    let test = Test::new(Sim {
+        new_start: StartReply::NoPid,
+        stop_on_bootout: Some(Loaded::Bundle),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(
+        &test.actions()[6..],
+        ["disable:bundle", "bootout:bundle", "enable:old"]
+    );
+    assert_eq!(test.recorded(Phase::StartLegacy).service_attempt, None);
+    fs::remove_file(stop_intent(&test)).unwrap();
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert_eq!(
+        test.actions().last().map(String::as_str),
+        Some("bootstrap:old")
+    );
+    assert_eq!(test.fake.plist_program(), Path::new(FORMULA));
     assert!(test.fake.saved().is_none());
 }
 
