@@ -78,16 +78,64 @@ pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiErro
     result.map_err(io_error)
 }
 
-/// A serving daemon is proven to be the bundled build: the same version and
-/// the same CDHash, reported by the daemon (`daemon_status.cdhash`) and known
-/// for the bundle. A hashless (older) daemon stays usable, but its identity is
-/// unconfirmed, so nothing records it as the bundled build.
+/// The daemon's `cdhash` is its running image's (Codex r3 #6, slice 7). A
+/// 0.3.6 daemon advertises only `daemon.cdhash`, whose value is a
+/// `codesign` of the file at its path and proves nothing once the file was
+/// replaced.
+pub const CDHASH_RUNNING_FEATURE: &str = "daemon.cdhash_running";
+
+/// What one `daemon_status` reply proves about the bundled build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Serving {
+    /// Same version, and the running image's hash (feature
+    /// [`CDHASH_RUNNING_FEATURE`]) equals the bundle's.
+    Match,
+    /// Another version, or another running-image hash.
+    Mismatch,
+    /// Nothing proven either way (no version, an older daemon without the
+    /// running hash, no hash on either side).
+    Unconfirmed,
+}
+
+pub fn reports_running_hash(status: &serde_json::Value) -> bool {
+    status["features"]
+        .as_array()
+        .is_some_and(|features| features.iter().any(|f| f == CDHASH_RUNNING_FEATURE))
+}
+
+pub fn serving_verdict(status: &serde_json::Value, bundle: &RegistrationStamp) -> Serving {
+    match status["version"].as_str() {
+        None => return Serving::Unconfirmed,
+        Some(version) if version != bundle.version => return Serving::Mismatch,
+        Some(_) => {}
+    }
+    if !reports_running_hash(status) {
+        return Serving::Unconfirmed;
+    }
+    match (status["cdhash"].as_str(), bundle.cdhash.as_deref()) {
+        (Some(theirs), Some(ours)) if ours.eq_ignore_ascii_case(theirs) => Serving::Match,
+        (Some(_), Some(_)) => Serving::Mismatch,
+        _ => Serving::Unconfirmed,
+    }
+}
+
+/// A serving daemon is proven to be the bundled build ([`Serving::Match`]).
 pub fn serving_matches(status: &serde_json::Value, bundle: &RegistrationStamp) -> bool {
-    status["version"].as_str() == Some(bundle.version.as_str())
-        && match (status["cdhash"].as_str(), bundle.cdhash.as_deref()) {
-            (Some(theirs), Some(ours)) => ours.eq_ignore_ascii_case(theirs),
-            _ => false,
+    serving_verdict(status, bundle) == Serving::Match
+}
+
+/// The one place a reply becomes stamp evidence: a [`Serving::Match`]
+/// records the bundle; any other reply removes a stamp (it no longer
+/// describes what serves). No reply (`None`) is no evidence: the stamp is
+/// left as it is.
+pub fn apply_evidence(home: &Path, status: Option<&serde_json::Value>, bundle: &RegistrationStamp) {
+    match status.map(|status| serving_verdict(status, bundle)) {
+        Some(Serving::Match) => {
+            let _ = write_stamp(home, bundle);
         }
+        Some(Serving::Mismatch | Serving::Unconfirmed) => forget_stamp(home),
+        None => {}
+    }
 }
 
 /// Remove the stamp: the registration changed and nothing has proven yet
@@ -103,10 +151,10 @@ pub fn forget_stamp(home: &Path) {
 pub fn record_serving(home: &Path, bundle: &RegistrationStamp) {
     let socket = crate::socket::socket_for_home(home);
     match daemon_status(&socket) {
-        Some(status) if serving_matches(&status, bundle) => {
-            let _ = write_stamp(home, bundle);
-        }
-        _ => forget_stamp(home),
+        Some(status) => apply_evidence(home, Some(&status), bundle),
+        // Called right after a registration change: the old stamp is stale
+        // even when the daemon does not answer yet.
+        None => forget_stamp(home),
     }
 }
 
@@ -609,9 +657,7 @@ fn stamp_when_serving(home: &Path, socket: &Path, bundle: &RegistrationStamp, wa
     let began = Instant::now();
     loop {
         if let Some(status) = daemon_status(socket) {
-            if serving_matches(&status, bundle) {
-                let _ = write_stamp(home, bundle);
-            }
+            apply_evidence(home, Some(&status), bundle);
             return;
         }
         if began.elapsed() >= wait {
@@ -637,11 +683,8 @@ pub fn recover_sync(
     serve_wait: Duration,
 ) -> Result<Supervise, GuiError> {
     if daemon_is_up(socket) {
-        if let Some(status) = daemon_status(socket)
-            && serving_matches(&status, &bundle)
-        {
-            let _ = write_stamp(home, &bundle);
-        }
+        // Any contrary reply drops a positive stamp (Codex r3 #6).
+        apply_evidence(home, daemon_status(socket).as_ref(), &bundle);
         return Ok(Supervise::Leave);
     }
     let Some(job) = job(service)? else {
@@ -1312,26 +1355,132 @@ mod tests {
         assert!(service.trace.lock().unwrap().is_empty());
     }
 
+    fn running(version: &str, cdhash: &str) -> serde_json::Value {
+        json!({"version": version, "cdhash": cdhash,
+               "features": ["daemon.cdhash", CDHASH_RUNNING_FEATURE]})
+    }
+
     #[test]
     fn only_a_daemon_serving_the_bundled_build_is_recorded() {
         let b = bundle();
         // Codex r2 #6: a hashless peer is usable but unconfirmed.
         assert!(!serving_matches(&json!({"version": "0.3.6"}), &b));
-        assert!(serving_matches(
-            &json!({"version": "0.3.6", "cdhash": "1A554A3D"}),
-            &b
-        ));
-        assert!(!serving_matches(
-            &json!({"version": "0.3.6", "cdhash": "bf3cf246"}),
-            &b
-        ));
+        assert!(serving_matches(&running("0.3.6", "1A554A3D"), &b));
+        assert!(!serving_matches(&running("0.3.6", "bf3cf246"), &b));
         assert!(!serving_matches(&json!({"version": "0.3.5"}), &b));
         assert!(!serving_matches(&json!({}), &b));
         let unsigned = RegistrationStamp::from_bundle("0.3.6", None);
-        assert!(!serving_matches(
-            &json!({"version": "0.3.6", "cdhash": "1a554a3d"}),
-            &unsigned
-        ));
+        assert!(!serving_matches(&running("0.3.6", "1a554a3d"), &unsigned));
+    }
+
+    #[test]
+    fn a_pathname_hash_daemon_is_never_recorded_as_the_bundle() {
+        // 0.3.6: `daemon.cdhash` only; its hash is the file's, not the
+        // process's, even when it happens to equal the bundle's.
+        let b = bundle();
+        let pathname = json!({"version": "0.3.6", "cdhash": "1a554a3d",
+                              "features": ["daemon.cdhash"]});
+        assert_eq!(serving_verdict(&pathname, &b), Serving::Unconfirmed);
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &b).unwrap();
+        apply_evidence(dir.path(), Some(&pathname), &b);
+        assert_eq!(read_stamp(dir.path()), None, "a positive stamp is dropped");
+        apply_evidence(dir.path(), Some(&running("0.3.6", "1a554a3d")), &b);
+        assert_eq!(read_stamp(dir.path()), Some(b));
+    }
+
+    #[test]
+    fn a_different_version_is_a_mismatch_without_any_hash() {
+        let b = bundle();
+        assert_eq!(
+            serving_verdict(&json!({"version": "0.3.5"}), &b),
+            Serving::Mismatch
+        );
+        assert_eq!(
+            serving_verdict(&running("0.3.6", "bf3cf246"), &b),
+            Serving::Mismatch
+        );
+        assert_eq!(serving_verdict(&json!({}), &b), Serving::Unconfirmed);
+        let mut no_hash = running("0.3.6", "x");
+        no_hash["cdhash"] = serde_json::Value::Null;
+        assert_eq!(serving_verdict(&no_hash, &b), Serving::Unconfirmed);
+    }
+
+    #[test]
+    fn a_silent_daemon_is_no_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        apply_evidence(dir.path(), None, &bundle());
+        assert_eq!(read_stamp(dir.path()), Some(bundle()));
+    }
+
+    /// Answers `daemon_status` with `status` on `socket` until dropped.
+    struct Answering {
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Answering {
+        fn new(socket: &Path, status: serde_json::Value) -> Answering {
+            use std::io::{BufRead, BufReader, Write};
+            use std::sync::atomic::Ordering;
+            let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop = done.clone();
+            let thread = std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
+                            let mut line = String::new();
+                            if BufReader::new(&stream).read_line(&mut line).is_err() {
+                                continue;
+                            }
+                            let request: serde_json::Value =
+                                serde_json::from_str(&line).unwrap_or_default();
+                            let reply = json!({"ok": true, "data": status, "error": null,
+                                               "id": request["id"]});
+                            let _ = writeln!(&stream, "{reply}");
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                    }
+                }
+            });
+            Answering {
+                done,
+                thread: Some(thread),
+            }
+        }
+    }
+
+    impl Drop for Answering {
+        fn drop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.thread.take().map(std::thread::JoinHandle::join);
+        }
+    }
+
+    #[test]
+    fn the_supervisor_forgets_a_positive_stamp_when_the_serving_daemon_does_not_prove_the_bundle() {
+        for status in [
+            json!({"version": "0.3.6", "cdhash": "1a554a3d", "features": ["daemon.cdhash"]}),
+            running("0.3.6", "bf3cf246"),
+            json!({"version": "0.3.5"}),
+        ] {
+            let d = down_home(None);
+            write_stamp(&d.home, &bundle()).unwrap();
+            let _daemon = Answering::new(&d.socket, status.clone());
+            let service = d.service(AgentState::Loaded);
+            assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
+            assert_eq!(read_stamp(&d.home), None, "{status}");
+            assert!(service.trace.lock().unwrap().is_empty());
+        }
+        let d = down_home(None);
+        let _daemon = Answering::new(&d.socket, running("0.3.6", "1a554a3d"));
+        let service = d.service(AgentState::Loaded);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
+        assert_eq!(read_stamp(&d.home), Some(bundle()));
     }
 
     #[test]
