@@ -1058,14 +1058,9 @@ impl MoveDaemon {
                 progress(update.clone());
                 last_progress = Some(update);
             }
-            // Asked first, judged now: long work that did not pause refuses,
-            // still without a lease or a journal hold.
-            if let Some(stuck) = drain_wait::unpausable(&view.blockers, clock.now(), waited) {
-                return Err(drain_wait::busy_error("move", stuck));
-            }
-            if waited >= DRAIN_WAIT {
-                return Err(drain_wait::timeout_error("move", view.blockers, waited));
-            }
+            // No ceiling here: nothing is fenced and no journal hold
+            // exists; what is left is shown until it finishes or the user
+            // cancels.
             clock.sleep(POLL).await;
         }
     }
@@ -1080,7 +1075,6 @@ impl MoveDaemon {
         prepared: &mut bool,
     ) -> Result<(), GuiError> {
         check_cancel(cancel_requested)?;
-        let mut soft_started = None;
         let job = self.job_for(program).await?;
         let (daemon, status) = self.serving(&job).await?;
         if !rollback {
@@ -1117,7 +1111,6 @@ impl MoveDaemon {
                 && strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
             {
                 let started = self.adapters.clock.monotonic();
-                soft_started = Some(started);
                 self.soft_phase(
                     program,
                     &daemon,
@@ -1141,9 +1134,10 @@ impl MoveDaemon {
         let clock = &self.adapters.clock;
         let mut renewed = clock.monotonic();
         let mut last_progress = None;
-        // Not journaled: a resumed move starts the wait again. With a soft
-        // phase the ceiling counts from its start.
-        let drain_started = soft_started.unwrap_or(renewed);
+        // Not journaled: a resumed move starts the wait again. The ceiling
+        // counts from the lease, when writes are fenced; the soft phase
+        // before it has none.
+        let drain_started = renewed;
         let mut not_idle_seen = 0u32;
         let mut seal_blockers: Vec<Value> = Vec::new();
         loop {

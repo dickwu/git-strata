@@ -302,9 +302,9 @@ impl RestartController {
     }
 
     /// The soft phase: background passes yield while writes still run,
-    /// until the daemon's seal check is idle (`Ok(Some(status))`), the
-    /// shared drain ceiling passes (drain_timeout) or the user cancels
-    /// (`Ok(None)`). No lease exists yet, so nothing is fenced.
+    /// until the daemon's seal check is idle (`Ok(Some(status))`) or the
+    /// user cancels (`Ok(None)`). No lease exists yet, so nothing is fenced
+    /// and the wait has no ceiling.
     #[allow(clippy::too_many_arguments)]
     async fn soft_phase(
         &self,
@@ -350,14 +350,9 @@ impl RestartController {
                 progress(next.clone());
                 last_progress = Some(next);
             }
-            // Asked first, judged now: long work that did not pause refuses,
-            // still without a lease.
-            if let Some(stuck) = drain_wait::unpausable(&view.blockers, clock.now(), waited) {
-                return Err(drain_wait::busy_error("restart", stuck));
-            }
-            if waited >= DRAIN_WAIT && !flight.cancelled() {
-                return Err(drain_wait::timeout_error("restart", view.blockers, waited));
-            }
+            // No ceiling here: nothing is fenced, background passes have
+            // been asked to pause, and what is left (a user's push, say) is
+            // shown with its age until it finishes or the user cancels.
             if !flight.cancelled() {
                 clock.sleep(POLL_INTERVAL).await;
             }
@@ -388,14 +383,13 @@ impl RestartController {
             return Err(drain_wait::busy_error("restart", blockers));
         }
 
-        // The ceiling counts from the soft phase, or else from the first
-        // lease. A re-acquire after `lease_lost` keeps it. One ceiling
-        // (DRAIN_WAIT) covers both phases.
+        // The ceiling (DRAIN_WAIT) counts from the first lease, when writes
+        // are fenced; a re-acquire after `lease_lost` keeps it. The soft
+        // phase before it fences nothing and has no ceiling.
         let mut drain_started: Option<Instant> = None;
         let mut status = status;
         if strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE) {
             let started = clock.monotonic();
-            drain_started = Some(started);
             match self
                 .soft_phase(
                     target, &previous, clock, flight, progress, started, prepared,
@@ -1725,10 +1719,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soft_phase_times_out_at_the_ceiling_and_ends_without_a_lease() {
+    async fn soft_phase_has_no_ceiling_and_a_cancel_ends_it_without_a_lease() {
         let busy = json!([du_scan_since("1970-01-01T00:00:00Z")]);
         let mut script = vec![Exchange::status(soft(busy.clone()))];
-        for e in 0..=180u64 {
+        for e in 0..=400u64 {
             if e % 30 == 0 {
                 script.push(prepare(true));
             }
@@ -1738,37 +1732,90 @@ mod tests {
         script.push(prepare(false));
         let socket = FakeSocket::new(script);
         let (target, service) = socket.target(&[OLD_PID], &[false]);
-        let error = bundle(BUNDLE_VERSION, 7)
-            .run(&target, None, &FakeClock::new(), &mut |_| {})
+        let controller = bundle(BUNDLE_VERSION, 7);
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                if let UpdateState::Draining { waited_s, .. } = &state
+                    && *waited_s >= 400
+                {
+                    assert!(controller.request_cancel());
+                }
+                events.push(state);
+            })
             .await
-            .unwrap_err();
+            .unwrap();
         socket.finish(&service);
-        assert_eq!(error.reason(), Some("drain_timeout"));
-        assert_eq!(error.detail["waited_s"], 180);
-        assert_eq!(error.detail["blockers"][0]["name"], "du_scan");
+        // Past 3 minutes is not a timeout: only the cancel ends it.
+        assert_eq!(events.last(), Some(&UpdateState::Cancelled));
+    }
+
+    /// The feature list of a 0.3.4 / 0.3.5 daemon: no pause method beyond
+    /// `drain{prepare}`.
+    fn old_daemon(blockers: Value) -> Value {
+        let mut status = with_seal_check(status(OLD_PID, OLD_VERSION, None), blockers);
+        status["features"] = json!([
+            "old_tree.yield",
+            "daemon.drain",
+            "daemon.handover",
+            "daemon.seal_check",
+            "du.checkouts",
+            "daemon.socket_activation",
+            "daemon.hold_exit",
+            "daemon.drain_prepare",
+            "daemon.sock",
+            "daemon.lock"
+        ]);
+        status
     }
 
     #[tokio::test]
-    async fn soft_phase_refuses_unpausable_work_after_the_settle_without_a_lease() {
-        let publish = json!([{"kind": "request", "method": "publish", "phase": "running",
-            "started_at": "1970-01-01T00:00:00Z"}]);
-        let mut script = vec![Exchange::status(soft(publish.clone())), prepare(true)];
-        for _ in 0..=10u64 {
-            script.push(Exchange::status(soft(publish.clone())));
+    async fn an_old_daemon_pauses_its_scan_and_waits_for_a_push_with_no_ceiling() {
+        // The dsgnmac2 case: a size scan 75 minutes old and a push an hour old.
+        let scan = du_scan_since("1970-01-01T00:00:00Z");
+        let push = json!({"kind": "request", "method": "push", "phase": "locked",
+            "repo": "staff-api", "started_at": "1970-01-01T00:15:00Z"});
+        let both = json!([scan, push.clone()]);
+        let mut script = vec![Exchange::status(old_daemon(both.clone()))];
+        for e in 0..=300u64 {
+            if e % 30 == 0 {
+                script.push(prepare(true));
+            }
+            // The scan yields to `drain{prepare}` within a few polls; the
+            // push runs to its end.
+            let blockers = match e {
+                0..5 => both.clone(),
+                5..300 => json!([push.clone()]),
+                _ => json!([]),
+            };
+            script.push(Exchange::status(old_daemon(blockers)));
         }
-        // No acquire: the refusal comes before any lease; the soft phase ends.
-        script.push(prepare(false));
+        script.extend([
+            acquire("after-soft"),
+            old(Some("after-soft")),
+            seal("after-soft", Some(ok(json!({})))),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
         let socket = FakeSocket::new(script);
-        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
         let clock = FakeClock::new();
-        clock.elapsed.store(100, Ordering::Relaxed);
-        let error = bundle(BUNDLE_VERSION, 7)
-            .run(&target, None, &clock, &mut |_| {})
+        clock.elapsed.store(75 * 60, Ordering::Relaxed);
+        let mut events = Vec::new();
+        bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |state| events.push(state))
             .await
-            .unwrap_err();
+            .unwrap();
         socket.finish(&service);
-        assert_eq!(error.reason(), Some("daemon_busy"));
-        assert_eq!(error.detail["blockers"][0]["method"], "publish");
+        let waiting_on_push = events.iter().any(|e| {
+            matches!(e, UpdateState::Draining { blockers, waited_s, .. }
+                if *waited_s >= 200 && blockers.len() == 1 && blockers[0]["method"] == "push")
+        });
+        assert!(
+            waiting_on_push,
+            "the push is shown while it runs: {events:?}"
+        );
+        assert!(events.contains(&UpdateState::Stopping));
+        assert_eq!(events.last(), Some(&UpdateState::Done));
     }
 
     #[tokio::test]

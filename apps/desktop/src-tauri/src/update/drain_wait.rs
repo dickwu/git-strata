@@ -1,15 +1,15 @@
 //! What the restart and the move flow share while they wait for a drain: the
-//! pre-check that refuses before a lease, the verdict after the soft phase has
-//! settled, the overall ceiling, and the progress state built from the
-//! daemon's own idle test (`strata_client::drain_idle`).
+//! pre-check before anything is asked, the lease-phase ceiling, and the
+//! progress state built from the daemon's own idle test
+//! (`strata_client::drain_idle`).
 //!
-//! Policy: ask first, then judge. A daemon with the soft phase is asked to
-//! pause its background passes before anything is judged; only a request
-//! waiting on a person refuses up front. After [`SOFT_SETTLE`], work that
-//! could not be paused (a request or a lock holder at least [`PRECHECK_LONG`]
-//! old) refuses, still without a lease. A pausable pass never refuses: it
-//! yields, and the wait for it is bounded by the ceiling. A daemon without the
-//! soft phase keeps the age pre-check.
+//! Policy: pause first. A daemon with the soft phase (`daemon.drain_prepare`,
+//! every daemon since 0.3.4) is asked to pause before anything is judged;
+//! only a request waiting on a person refuses up front. Background passes
+//! (size scan, old-tree, catch-up, ...) stop within a directory or a claim;
+//! a user's request (a push, say) is waited for with no ceiling, shown with
+//! its age, until it finishes or the user cancels. Nothing is fenced during
+//! that wait. A daemon without the soft phase keeps the age pre-check.
 
 use std::time::{Duration, SystemTime};
 
@@ -20,17 +20,14 @@ use strata_types::{Code, serde_rfc3339};
 use super::state::UpdateState;
 use crate::error::GuiError;
 
-/// Overall wait for a drain, monotonic, from the first lease. A re-acquire
-/// after `lease_lost` does not reset it.
+/// Overall wait for a drain, monotonic, from the first lease (writes fenced).
+/// A re-acquire after `lease_lost` does not reset it. The soft phase before
+/// the lease fences nothing and has no ceiling.
 pub(super) const DRAIN_WAIT: Duration = Duration::from_secs(180);
-/// A blocker at least this old makes the pre-check refuse before any lease,
-/// so a long job never fences writes for a wait that cannot end soon. With
-/// the soft phase it applies only to work that cannot be paused, after
-/// [`SOFT_SETTLE`].
+/// A blocker at least this old makes the pre-check of a daemon without the
+/// soft phase refuse before any lease, so a long job never fences writes for
+/// a wait that cannot end soon.
 pub(super) const PRECHECK_LONG: Duration = Duration::from_secs(30);
-/// How long the soft phase runs before what is left is judged. Passes stop
-/// within one directory or one claim, so this is ample.
-pub(super) const SOFT_SETTLE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Precheck {
@@ -61,12 +58,6 @@ fn is_confirming(blocker: &Value) -> bool {
     blocker["kind"] == "request" && blocker["phase"] == "confirming"
 }
 
-/// A named background pass yields to the soft phase and resumes in the next
-/// daemon (size scan, old-tree, catch-up, reconcile, seed refresh, purge).
-fn is_pausable(blocker: &Value) -> bool {
-    blocker["kind"] == "background_pass"
-}
-
 /// Decide from one status whether to go on at all. With the soft phase only a
 /// request waiting on a person refuses here; everything else is first asked
 /// to pause. Without it a blocker at least [`PRECHECK_LONG`] old refuses. The
@@ -83,25 +74,6 @@ pub(super) fn precheck(status: &Value, now: SystemTime) -> Result<Precheck, GuiE
     } else {
         Ok(Precheck::Ready)
     }
-}
-
-/// The verdict during the soft phase, once it has run for [`SOFT_SETTLE`]:
-/// the blockers that could not be paused and are long, or `None` to keep
-/// waiting. A request waiting on a person always counts.
-pub(super) fn unpausable(
-    blockers: &[Value],
-    now: SystemTime,
-    soft: Duration,
-) -> Option<Vec<Value>> {
-    if soft < SOFT_SETTLE {
-        return None;
-    }
-    let stuck: Vec<Value> = blockers
-        .iter()
-        .filter(|b| !is_pausable(b) && is_long(b, now))
-        .cloned()
-        .collect();
-    (!stuck.is_empty()).then_some(stuck)
 }
 
 fn blockers_detail(reason: &str, blockers: Vec<Value>, extra: Value) -> Value {
@@ -233,30 +205,12 @@ mod tests {
             pass("old_tree", at(1))
         ]));
         assert_eq!(precheck(&scan, now).unwrap(), Precheck::Ready);
-        let blockers = strata_client::drain_idle(&scan).unwrap().blockers;
+        let push = status(json!([request("push", "locked", at(10_000 - 3600))]));
         assert_eq!(
-            unpausable(&blockers, now, Duration::from_secs(170)),
-            None,
-            "a pass is waited for, never refused"
+            precheck(&push, now).unwrap(),
+            Precheck::Ready,
+            "a long request is waited for, not refused"
         );
-    }
-
-    #[test]
-    fn a_blocker_that_survives_the_settle_refuses_without_a_lease() {
-        let now = at(1_000);
-        let publish = request("publish", "running", at(1_000 - 240));
-        let young = request("sync", "running", at(1_000 - 5));
-        let blockers = vec![pass("du_scan", at(1)), publish.clone(), young];
-        // Not judged before the settle.
-        assert_eq!(
-            unpausable(&blockers, now, SOFT_SETTLE - Duration::from_secs(1)),
-            None
-        );
-        // After it, only the long work that cannot pause is named.
-        assert_eq!(unpausable(&blockers, now, SOFT_SETTLE), Some(vec![publish]));
-        let lock = json!({"kind": "repo_lock", "repo": "r", "method": "fetch",
-            "since": serde_rfc3339::format(&at(1)).unwrap(), "configured": true});
-        assert!(unpausable(&[lock], now, SOFT_SETTLE).is_some());
     }
 
     #[test]

@@ -471,7 +471,8 @@ impl MoveDrain for Fake {
                 // The soft phase never runs with a lease.
                 assert!(sim.lease.is_none());
                 sim.prepared = on;
-                sim.events.push(if on { "soft_on" } else { "soft_off" }.into());
+                sim.events
+                    .push(if on { "soft_on" } else { "soft_off" }.into());
                 return Ok(json!({ "preparing": on }));
             }
             if from_bundle && params["on"] != false {
@@ -2133,26 +2134,39 @@ async fn move_soft_phase_waits_without_a_lease_then_holds() {
     let drain = at("drain:old").expect("lease taken");
     assert!(soft < drain, "{events:?}");
     assert!(at("soft_off").is_none(), "the hold ends it: {events:?}");
-    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { .. })));
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { .. }))
+    );
 }
 
 #[tokio::test]
-async fn move_soft_phase_timeout_restores_without_a_lease() {
+async fn move_soft_phase_has_no_ceiling_and_takes_the_lease_once_quiet() {
     let test = Test::new(Sim {
-        busy_until: 10_000,
+        busy_until: 400,
         busy_started: None,
         seal_check: true,
         prepare_feature: true,
         ..Sim::default()
     });
-    let error = test.mover.run(None, None, &mut |_| {}).await.unwrap_err();
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::Done));
     let events = test.fake.sim.lock().unwrap().events.clone();
-    assert!(events.iter().any(|e| e == "soft_on"), "{events:?}");
-    assert!(events.iter().any(|e| e == "soft_off"), "{events:?}");
-    assert!(!events.iter().any(|e| e == "drain:old"), "no lease: {events:?}");
-    assert!(!test.fake.sim.lock().unwrap().prepared);
-    let text = format!("{:?}", error);
-    assert!(text.contains("move_drain_timeout"), "{text}");
+    let at = |e: &str| events.iter().position(|x| x == e);
+    let soft = at("soft_on").expect("soft phase");
+    let drain = at("drain:old").expect("lease taken once quiet");
+    assert!(soft < drain, "{events:?}");
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { waited_s, .. } if *waited_s >= 300)),
+        "the wait ran past 3 minutes: {progress:?}"
+    );
 }
 
 #[tokio::test]
