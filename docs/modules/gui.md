@@ -638,6 +638,8 @@ daemon 侧（P5）：
 
 `git-stratad --version` 与 `codesign` 探测在拿生命周期锁之前跑，各有时限（20 s，`codesign --verify --deep` 120 s），超时就杀掉子进程，所以卡住的 `codesign` 不会让 Start、重启、更新报「正在进行」。拿锁后先看 `update.json`：有安装、回滚或 Move 记录就不动（`require_idle`）。kickstart 前核对已加载 job 的 `program`，重新登记前核对 plist 的 `Program` / `ProgramArguments[0]`，指向别的 daemon 就不启动（`agent_program_mismatch`）。登记戳只在 daemon 起来并以内置版本（daemon 报 cdhash 时连 cdhash 一起）提供服务后才原子写入；30 s 内没起来就留给下一轮记。
 
+**重新登记写日志**。每次重新登记（重启换 daemon、监督者、Start）在 `disable` 之前先往 `update.json` 写 `reregister` 记录 `{phase, was_enabled, plist, requested_ms}`，看到 launchd 卸掉 job 后 phase 改为 `booted_out`，`enable` + `bootstrap` 成功后删除；中途失败时重新 enable，enable 成功才删。记录还在时 `require_idle` 回 `Busy reregister_pending`。Start 和监督者拿到生命周期锁后先对账：原来是启用的就 enable 并复查（迟到的 `disable` 会让对账留到下一次），删记录，job 没加载就 bootstrap。这样「disabled」只表示用户自己或进行中的流程设的栅栏，不会是被打断的重新登记。Start 遇到已加载、无进程、而内置 daemon 与登记戳不同（或没有登记戳）时，走同一个带日志的重新登记，不再 kickstart 换过的二进制。
+
 
 GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config.reload` 的收紧仍走热加载）。
 

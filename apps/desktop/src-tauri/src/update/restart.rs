@@ -810,9 +810,24 @@ impl RestartTarget {
 
     async fn reregister(&self, clock: &dyn Clock, deadline: Instant) -> Result<(), GuiError> {
         self.wait_until_stopped(clock, deadline).await?;
-        let service = Arc::clone(&self.service);
-        blocking(move || service::disable_and_bootout_stopped(service.as_ref())).await?;
         let plist = plist_for_home(&self.login_home);
+        let journal = Arc::new(crate::update::registration::journal(&self.login_home));
+        // verify_job refused a disabled label before the drain (agent_disabled).
+        crate::update::reregister_journal::begin_known(&journal, true, &plist)?;
+        let unwind = |journal: Arc<crate::update::txn::TxnStore>| {
+            let service = Arc::clone(&self.service);
+            blocking(move || {
+                crate::update::reregister_journal::unwind(&journal, service.as_ref());
+                Ok(())
+            })
+        };
+        let service = Arc::clone(&self.service);
+        if let Err(error) =
+            blocking(move || service::disable_and_bootout_stopped(service.as_ref())).await
+        {
+            let _ = unwind(Arc::clone(&journal)).await;
+            return Err(error);
+        }
         let printer = Arc::clone(&self.service);
         let outcome = service::wait_for_bootout(
             || {
@@ -828,14 +843,14 @@ impl RestartTarget {
         )
         .await;
         if outcome != service::BootoutOutcome::Unloaded {
-            let service = Arc::clone(&self.service);
-            let _ = blocking(move || service.enable(AGENT_LABEL)).await;
+            let _ = unwind(Arc::clone(&journal)).await;
             return Err(failure(
                 Code::Busy,
                 "bootout_still_loaded",
                 "The launch agent did not unload after re-registration",
             ));
         }
+        let _ = crate::update::reregister_journal::advance(&journal, "booted_out");
         let service = Arc::clone(&self.service);
         let plist_for_bootstrap = plist.clone();
         match blocking(move || {
@@ -843,10 +858,12 @@ impl RestartTarget {
         })
         .await
         {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                let _ = crate::update::reregister_journal::clear(&journal);
+                Ok(())
+            }
             Err(error) => {
-                let service = Arc::clone(&self.service);
-                let _ = blocking(move || service.enable(AGENT_LABEL)).await;
+                let _ = unwind(Arc::clone(&journal)).await;
                 Err(error)
             }
         }

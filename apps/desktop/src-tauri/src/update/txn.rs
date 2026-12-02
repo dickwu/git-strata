@@ -462,6 +462,10 @@ impl TxnStore {
     fn read_document(&self) -> Result<Map<String, Value>, GuiError> {
         super::cache::read_document(&self.path).map_err(map_document_error)
     }
+
+    pub(crate) fn document(&self) -> Result<Map<String, Value>, GuiError> {
+        self.read_document()
+    }
 }
 
 fn read_txn(document: &Map<String, Value>) -> Result<Option<Txn>, GuiError> {
@@ -482,6 +486,16 @@ fn require_idle(document: &Map<String, Value>) -> Result<(), GuiError> {
             Code::Busy,
             "Finish moving the daemon before installing an update",
             json!({"reason": "update_move_pending"}),
+        ));
+    }
+    if document
+        .get(super::reregister_journal::KEY)
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(GuiError::new(
+            Code::Busy,
+            "A daemon re-registration has not finished",
+            json!({"reason": "reregister_pending"}),
         ));
     }
     Ok(())

@@ -451,7 +451,12 @@ pub struct Starter {
     policy: WaitPolicy,
     busy: AtomicBool,
     lifecycle: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// Whether the bundled daemon differs from the last recorded
+    /// registration (bounded probes; `false` when unknown).
+    build_changed: Option<BuildCheck>,
 }
+
+pub type BuildCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct Slot<'a>(&'a AtomicBool);
 impl Drop for Slot<'_> {
@@ -474,6 +479,7 @@ impl Starter {
             policy,
             busy: AtomicBool::new(false),
             lifecycle: None,
+            build_changed: None,
         }
     }
 
@@ -491,6 +497,11 @@ impl Starter {
 
     pub(crate) fn with_lifecycle(mut self, lifecycle: Arc<tokio::sync::Mutex<()>>) -> Self {
         self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    pub(crate) fn with_build_check(mut self, check: BuildCheck) -> Self {
+        self.build_changed = Some(check);
         self
     }
 
@@ -555,12 +566,32 @@ impl Starter {
             return Err(GuiError::start_in_flight());
         }
         let _slot = Slot(&self.busy);
+        // Probes run before the lifecycle lock (they are bounded but slow).
+        let changed = match self.build_changed.clone() {
+            Some(check) => tokio::task::spawn_blocking(move || check())
+                .await
+                .unwrap_or(false),
+            None => false,
+        };
+        let mut journal = None;
         let _lifecycle = if let Some(lifecycle) = &self.lifecycle {
             let guard = lifecycle
                 .try_lock()
                 .map_err(|_| GuiError::start_in_flight())?;
             let home = scope::lifecycle_scope(self.home()?, self.login.as_deref())?;
-            crate::update::txn::TxnStore::new(crate::update::cache::path(&home)).require_idle()?;
+            let document = crate::update::cache::path(&home);
+            let store = crate::update::txn::TxnStore::new(document.clone());
+            {
+                let (sm, p) = (self.sm.clone(), plist.clone());
+                tokio::task::spawn_blocking(move || {
+                    let store = crate::update::txn::TxnStore::new(document);
+                    crate::update::reregister_journal::reconcile(&store, sm.as_ref(), &p)
+                })
+                .await
+                .map_err(|e| GuiError::internal(format!("reconcile panicked: {e}")))??;
+            }
+            store.require_idle()?;
+            journal = Some(store);
             Some(guard)
         } else {
             None
@@ -573,12 +604,28 @@ impl Starter {
                 .await
                 .map_err(|e| GuiError::internal(format!("agent check panicked: {e}")))??
         };
-        let action = choose(state, &plist)?;
+        let mut action = choose(state, &plist)?;
+        // A changed build is never kickstarted: re-register it (journaled)
+        // when the loaded job has no process.
+        let reregister = action == Action::Kickstart && changed && journal.is_some();
+        if reregister {
+            action = Action::Bootstrap;
+        }
         progress(Progress::Launching { action });
         let p = plist.clone();
-        tokio::task::spawn_blocking(move || run(sm.as_ref(), action, &p))
-            .await
-            .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??;
+        tokio::task::spawn_blocking(move || match journal.filter(|_| reregister) {
+            Some(store) => {
+                match crate::update::registration::reregister_down_daemon(sm.as_ref(), &p, &store) {
+                    Err(e) if e.reason() == Some("daemon_still_running") => {
+                        run(sm.as_ref(), Action::Kickstart, &p)
+                    }
+                    other => other,
+                }
+            }
+            None => run(sm.as_ref(), action, &p),
+        })
+        .await
+        .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??;
         let waited = wait_ready(probe, self.policy, progress).await?;
         Ok(Started {
             action,
@@ -586,7 +633,6 @@ impl Starter {
         })
     }
 }
-
 
 /// Disable the label and unload a verified-stopped job. Re-enable on
 /// bootout failure so a later Start or login can still load it.

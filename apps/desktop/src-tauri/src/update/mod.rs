@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod move_daemon;
 pub mod plist_migrate;
 pub mod registration;
+pub mod reregister_journal;
 pub mod restart;
 pub mod rollback;
 pub mod setup;
@@ -707,20 +708,22 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
         let Ok(guard) = lifecycle.try_lock_owned() else {
             return;
         };
-        // An install, rollback or Move record owns the daemon; its own
-        // reconciliation starts it.
-        match handle.try_state::<install::InstallCoordinator>() {
-            Some(installer) if installer.require_idle().is_ok() => {}
-            _ => return,
-        }
+        let _ = &handle;
         let (home, socket) = (installed.home.clone(), installed.socket.clone());
         let program = PathBuf::from(exec::Operation::DaemonVersion.argv().0);
         let _ = tokio::task::spawn_blocking(move || {
             let _guard = guard;
+            let service = Launchctl::new();
+            let journal = registration::journal(&home);
+            // Finish an interrupted re-register first; then an install,
+            // rollback or Move record owns the daemon and its own
+            // reconciliation starts it.
+            reregister_journal::reconcile(&journal, &service, &plist_for_home(&home))?;
+            journal.require_idle()?;
             registration::recover_sync(
                 &home,
                 &socket,
-                &Launchctl::new(),
+                &service,
                 bundle,
                 &program,
                 registration::SERVE_WAIT,
@@ -738,10 +741,11 @@ pub(crate) fn supervise<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
 pub(crate) fn start(app: &AppHandle) {
     let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
     app.manage(lifecycle.clone());
-    app.manage(crate::service::Starter::from_env().with_lifecycle(lifecycle.clone()));
+    let starter = crate::service::Starter::from_env().with_lifecycle(lifecycle.clone());
     app.manage(state::Presentation::default());
     app.manage(SupervisorGate::default());
     let Ok(paths) = setup::SetupPaths::installed() else {
+        app.manage(starter);
         return;
     };
     let socket = crate::socket::socket_for_home(&paths.home);
@@ -753,6 +757,18 @@ pub(crate) fn start(app: &AppHandle) {
         app: app.clone(),
     });
     app.manage(installed.clone());
+    // Start re-registers a changed or unrecorded build instead of
+    // kickstarting it under the old registration.
+    let host = installed.clone();
+    app.manage(starter.with_build_check(Arc::new(move || {
+        let Ok(version) = host.daemon_version_output() else {
+            return false;
+        };
+        let cdhash = exec::bundled_daemon_cdhash(&host.home).ok().flatten();
+        registration::bundled_stamp(&host.home, &version, cdhash).is_some_and(|bundle| {
+            !registration::read_stamp(&host.home).is_some_and(|stamp| stamp.matches(&bundle))
+        })
+    })));
     let service = Arc::new(Launchctl::new());
     let clock = Arc::new(restart::SystemClock);
     let installer = install::InstallCoordinator::new(
