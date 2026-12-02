@@ -802,7 +802,8 @@ impl InstallCoordinator {
         root: &Path,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        // Through `hold()` so its permission wait can let go (Codex r3 #4).
+        let _guard = self.hold()?;
         let mut txn = self.store.load()?.ok_or_else(unexpected)?;
         if self.recovery(&txn, config, root).await?["start"] != true
             || !self.can_offer_not_serving().await
@@ -831,7 +832,8 @@ impl InstallCoordinator {
         root: &Path,
         progress: &mut Progress<'_>,
     ) -> Result<bool, GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        // Through `hold()` so its permission wait can let go (Codex r3 #4).
+        let _guard = self.hold()?;
         let txn = self.store.load()?.ok_or_else(unexpected)?;
         let scope = self.rollback_scope(config, root);
         if self.store.rollback(&txn)?.is_none() {
@@ -3687,6 +3689,8 @@ impl InstallCoordinator {
             .unwrap_or_else(|| clock.now().duration_since(since).unwrap_or_default());
         let mut mark = clock.monotonic();
         let mut paused = paused_at.is_some();
+        // A permission prompt shown during a bounded (transaction-less) wait.
+        let mut permission_shown = false;
         let mut reason = "start_timeout";
         let mut unloaded = 0_u8;
         let mut healed = false;
@@ -3707,6 +3711,7 @@ impl InstallCoordinator {
             let looks_not_serving =
                 matches!(&job, Ok(Some(job)) if job.pid.is_none()) && status.is_err();
             let mut rollback_path = None;
+            let mut asking = false;
             match (job, status) {
                 (Ok(Some(job)), Ok(status)) => {
                     unloaded = 0;
@@ -3744,7 +3749,11 @@ impl InstallCoordinator {
                         "draining"
                     };
                 }
-                (Ok(Some(job)), Err(e)) if job.pid.is_some() && waiting_permission(&e) => {
+                (Ok(Some(job)), Err(e))
+                    if job.pid.is_some()
+                        && waiting_permission(&e)
+                        && (journal.is_some() || self.store.load()?.is_some()) =>
+                {
                     if !paused {
                         if let Some(txn) = &mut journal {
                             self.install_phase(txn, Phase::WaitingPermission, |details| {
@@ -3755,12 +3764,25 @@ impl InstallCoordinator {
                     }
                     paused = true;
                     // An unanswered macOS prompt can wait for ever: let go
-                    // of the lifecycle lock across the sleep, but only while
-                    // the transaction records this wait.
-                    let released = journal.is_some() && self.let_go();
+                    // of the lifecycle lock across the sleep whenever an
+                    // open transaction owns the daemon (Codex r3 #4: not only
+                    // when this caller journals the phase). `journal` decides
+                    // only the `WaitingPermission` phase write.
+                    let released = self.let_go();
                     clock.sleep(POLL).await;
                     self.take_back(released).await?;
                     continue;
+                }
+                (Ok(Some(job)), Err(e)) if job.pid.is_some() && waiting_permission(&e) => {
+                    // No open transaction owns the daemon, so nothing may
+                    // let go of the lock: the wait is not paused and the
+                    // start budget bounds it (Codex r3 #4).
+                    if !permission_shown {
+                        progress(UpdateState::WaitingPermission);
+                        permission_shown = true;
+                    }
+                    reason = "waiting_permission";
+                    asking = true;
                 }
                 (_, Err(e)) if e.reason() == Some("store_unavailable") => {
                     reason = "store_unavailable";
@@ -3802,6 +3824,10 @@ impl InstallCoordinator {
                 _ => {
                     unloaded = 0;
                 }
+            }
+            if permission_shown && !asking {
+                permission_shown = false;
+                progress(UpdateState::WaitingDaemon { since });
             }
             if paused {
                 paused = false;

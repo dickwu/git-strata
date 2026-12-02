@@ -183,6 +183,8 @@ struct Fake {
     state: Mutex<FakeState>,
     /// `refresh_plist` calls: once per cold start, before its bootstrap.
     refreshes: AtomicU64,
+    /// When set, each sleep records whether this lifecycle lock was free.
+    sleep_probe: Mutex<Option<(Arc<tokio::sync::Mutex<()>>, Vec<bool>)>>,
 }
 
 impl Fake {
@@ -351,6 +353,7 @@ impl Harness {
             update_lock: paths.app_support.join("update.lock"),
             state: Mutex::new(FakeState::default()),
             refreshes: AtomicU64::new(0),
+            sleep_probe: Mutex::new(None),
         });
         let adapters = InstallAdapters {
             service: fake.clone(),
@@ -467,6 +470,9 @@ impl Clock for Fake {
     }
 
     fn sleep(&self, duration: Duration) -> UpdateFuture<'_, ()> {
+        if let Some((lock, free)) = self.sleep_probe.lock().unwrap().as_mut() {
+            free.push(lock.try_lock().is_ok());
+        }
         Box::pin(async move {
             let at = self
                 .elapsed
@@ -4009,4 +4015,128 @@ async fn install_takes_the_hot_path_only_when_daemon_and_host_both_allow_it() {
         );
         assert!(h.txn().is_none());
     }
+}
+
+impl Harness {
+    /// Record, at every fake sleep from now on, whether the lifecycle lock
+    /// was free.
+    fn probe_sleeps(&self) {
+        *self.fake.sleep_probe.lock().unwrap() =
+            Some((self.coordinator.lifecycle.clone(), Vec::new()));
+    }
+
+    fn sleeps(&self) -> Vec<bool> {
+        self.fake
+            .sleep_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, free)| free.clone())
+            .unwrap_or_default()
+    }
+
+    /// A loaded job whose daemon process waits on the volume-permission
+    /// prompt for `seconds`, then serves `TO`.
+    fn boot_behind_permission(&self, seconds: u64) {
+        let mut f = self.fake.data();
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.loaded = true;
+        f.boot = Boot::Permission(seconds);
+        f.pid = Some(PID + 10);
+        f.boot_at = Some(self.fake.seconds());
+    }
+}
+
+/// Codex r3 #4 (mythos slice 12): the permission wait lets go of the
+/// lifecycle lock whenever an open transaction owns the daemon, also for the
+/// callers that do not journal the phase (recovery start, rollback start,
+/// resume of a cancel, finish of the old daemon). The wait itself is not
+/// limited.
+#[tokio::test]
+async fn a_permission_wait_lets_go_whenever_a_transaction_is_open_even_without_a_journal() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    h.boot_behind_permission(400);
+    let scope = c.hold().unwrap();
+    h.probe_sleeps();
+    let mut states = Vec::new();
+    c.wait_ready(TO, None, None, false, &mut |s| states.push(s))
+        .await
+        .unwrap();
+    let sleeps = h.sleeps();
+    assert!(
+        sleeps.len() >= 300,
+        "longer than the start budget: {}",
+        sleeps.len()
+    );
+    assert!(
+        sleeps.iter().all(|free| *free),
+        "the lock is free across every permission sleep"
+    );
+    assert!(
+        c.lifecycle.try_lock().is_err(),
+        "held again for the next step"
+    );
+    assert!(states.contains(&UpdateState::WaitingPermission));
+    drop(scope);
+}
+
+/// Without an open transaction nothing may let go of the lock, so the
+/// permission wait is not paused: the start budget bounds it.
+#[tokio::test]
+async fn a_permission_wait_without_an_open_transaction_is_bounded() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.boot_behind_permission(900);
+    let scope = c.hold().unwrap();
+    h.probe_sleeps();
+    let start = h.fake.seconds();
+    let mut states = Vec::new();
+    let error = c
+        .wait_ready(TO, None, None, false, &mut |s| states.push(s))
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail["reason"], "waiting_permission");
+    assert_eq!(h.fake.seconds() - start, START_BUDGET.as_secs());
+    assert!(h.sleeps().iter().all(|free| !free), "never let go");
+    assert!(states.contains(&UpdateState::WaitingPermission));
+    assert!(matches!(
+        states.last(),
+        Some(UpdateState::DaemonFailed { reason }) if reason == "waiting_permission"
+    ));
+    drop(scope);
+}
+
+/// Recovery start and rollback take the lock through `hold()`, so their
+/// waits can let go of it; and while either runs, another flow is refused.
+#[tokio::test]
+async fn recovery_start_and_rollback_take_the_lifecycle_lock_through_hold() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    let scope = c.hold().unwrap();
+    let (config, root) = (h.fake.bundle.clone(), h.fake.bundle.clone());
+    for error in [
+        c.start_recovery(&config, &root, &mut |_| {})
+            .await
+            .unwrap_err(),
+        c.rollback_to_previous(&config, &root, &mut |_| {})
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.reason(), lifecycle_busy().reason());
+    }
+    drop(scope);
+    let source = include_str!("../install.rs");
+    let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+    let direct: Vec<&str> = code
+        .lines()
+        .filter(|l| l.contains("lifecycle.try_lock") || l.contains("lifecycle.lock"))
+        .collect();
+    assert!(
+        direct.is_empty(),
+        "take the lock only through hold(): {direct:#?}"
+    );
 }
