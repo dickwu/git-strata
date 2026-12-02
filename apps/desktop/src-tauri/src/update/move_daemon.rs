@@ -701,6 +701,12 @@ impl MoveDaemon {
                 progress(UpdateState::Done);
                 Ok(())
             }
+            // The record stays in `Verify`: the next click only re-verifies.
+            // Never a rollback: the new daemon is ours and waits on the prompt.
+            Err(e) if is_permission_pending(&e) => {
+                progress(UpdateState::PermissionPending);
+                Ok(())
+            }
             Err(e) if record.service_attempt.is_some() => {
                 progress(UpdateState::FenceUncertain);
                 Err(self.incomplete(&record, Some(&e.message)))
@@ -1914,6 +1920,11 @@ impl MoveDaemon {
     ) -> Result<(), GuiError> {
         let result = self.restore_and_verify(record, progress).await;
         if let Err(e) = result {
+            if is_permission_pending(&e) {
+                // The record stays in `VerifyLegacy`: the next click re-verifies.
+                progress(UpdateState::PermissionPending);
+                return Ok(());
+            }
             return Err(self.incomplete(record, Some(&e.message)));
         }
         if record.retry_after_restore {
@@ -2142,8 +2153,11 @@ impl MoveDaemon {
         let since = clock.now();
         let mut budget = VERIFY_TIMEOUT;
         let mut last_progress = None;
+        // Bounded (mythos 14b): the permission prompt spends the same budget,
+        // so the command's lifecycle lock is never held without a limit.
         loop {
             let start = clock.monotonic();
+            let pending;
             let state = match self.job().await {
                 Ok(job) => match self.adapters.daemon.status().await {
                     Ok(status) => {
@@ -2156,29 +2170,39 @@ impl MoveDaemon {
                         verify_daemon(job.as_ref(), &status, program, Some(version), predecessor)?;
                         return Ok(());
                     }
-                    Err(e) if tcc_pending(&e) => UpdateState::WaitingPermission,
-                    Err(_) => UpdateState::WaitingDaemon { since },
+                    Err(e) if tcc_pending(&e) => {
+                        // Only launchd's process for this program may end pending.
+                        pending = job.as_ref().is_some_and(|job| {
+                            job.pid.is_some() && same_program(&job.program, program)
+                        });
+                        UpdateState::WaitingPermission
+                    }
+                    Err(_) => {
+                        pending = false;
+                        UpdateState::WaitingDaemon { since }
+                    }
                 },
                 Err(e) if e.reason() == Some("launchctl_failed") => {
+                    pending = false;
                     UpdateState::WaitingDaemon { since }
                 }
                 Err(e) => return Err(e),
             };
-            let paused = state == UpdateState::WaitingPermission;
             if last_progress.as_ref() != Some(&state) {
                 progress(state.clone());
                 last_progress = Some(state);
             }
             if budget.is_zero() {
+                if pending {
+                    return Err(permission_pending());
+                }
                 return Err(refuse(
                     "move_verify_timeout",
                     "The daemon did not answer within 150 seconds.",
                 ));
             }
             clock.sleep(budget.min(POLL)).await;
-            if !paused {
-                budget = budget.saturating_sub(clock.monotonic().saturating_duration_since(start));
-            }
+            budget = budget.saturating_sub(clock.monotonic().saturating_duration_since(start));
         }
     }
 
@@ -2657,6 +2681,22 @@ fn lease_id(reply: &Value) -> Result<&str, GuiError> {
                 "The daemon did not return a drain lease.",
             )
         })
+}
+
+/// Internal: a verify whose budget ended on the permission prompt while
+/// launchd runs the expected program. Never reaches the frontend.
+const PERMISSION_PENDING: &str = "move_permission_pending";
+
+fn permission_pending() -> GuiError {
+    move_error(
+        Code::Busy,
+        PERMISSION_PENDING,
+        "The daemon is waiting for macOS permission.",
+    )
+}
+
+fn is_permission_pending(error: &GuiError) -> bool {
+    error.reason() == Some(PERMISSION_PENDING)
 }
 
 fn tcc_pending(error: &GuiError) -> bool {

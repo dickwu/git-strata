@@ -1366,7 +1366,7 @@ async fn failed_restore_keeps_the_fence_and_does_not_start_any_daemon() {
 }
 
 #[tokio::test]
-async fn verify_rejects_wrong_answering_pid_and_pauses_the_budget_for_tcc() {
+async fn verify_rejects_wrong_answering_pid() {
     let wrong = Test::new(Sim {
         new_start: StartReply::WrongSocketPid,
         ..Sim::default()
@@ -1381,18 +1381,60 @@ async fn verify_rejects_wrong_answering_pid_and_pauses_the_budget_for_tcc() {
             .unwrap()
             .contains("answering daemon")
     );
-    let waiting = Test::new(Sim {
-        tcc_for: 200,
+}
+
+/// mythos 14b: the permission prompt spends the verify budget. At its end
+/// the Move is pending (record kept in `Verify`, no rollback); while the
+/// prompt is open another click says so again; once access is allowed the
+/// next click only re-verifies and finishes.
+#[tokio::test]
+async fn a_permission_wait_ends_the_move_as_pending_and_the_next_click_finishes() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
         ..Sim::default()
     });
     let mut progress = Vec::new();
-    waiting
-        .mover
+    test.mover
         .run(None, None, &mut |p| progress.push(p))
         .await
         .unwrap();
     assert!(progress.contains(&UpdateState::WaitingPermission));
-    assert!(waiting.fake.time.load(Ordering::Relaxed) > VERIFY_TIMEOUT.as_secs());
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    assert!(
+        test.fake.time.load(Ordering::Relaxed) < 1_000,
+        "never suspended"
+    );
+    let record = test.recorded(Phase::Verify);
+    assert!(record.failure.is_none());
+    let actions = test.actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a.contains("old") && a.starts_with("bootstrap"))
+    );
+
+    let mut again = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| again.push(p))
+        .await
+        .unwrap();
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::Verify);
+    assert_eq!(test.actions(), actions, "re-verify changes nothing");
+
+    test.fake.time.fetch_add(1_000, Ordering::Relaxed);
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert_eq!(
+        test.actions(),
+        actions,
+        "finishing changes nothing in launchd"
+    );
 }
 
 #[tokio::test]
