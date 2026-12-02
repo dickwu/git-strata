@@ -34,6 +34,12 @@ const STOP_BUDGET: Duration = Duration::from_secs(120);
 const START_BUDGET: Duration = Duration::from_secs(150);
 const LEASE_TTL_S: u32 = 120;
 const RENEW_INTERVAL: Duration = Duration::from_secs(30);
+/// How long the install keeps a lease while the daemon is still busy (a
+/// request admitted just before it, say) before it lets go and goes back to
+/// the soft phase. A lease fences new writes; long work must not keep them
+/// waiting behind it. Only with `daemon.drain_prepare`: without a soft phase
+/// the lease is the only way to wait.
+const LEASE_PATIENCE: Duration = Duration::from_secs(10);
 /// How long a hot swap retries a `not_idle` restart seal after the swap.
 const RESTART_SEAL_BUDGET: Duration = Duration::from_secs(60);
 
@@ -1018,7 +1024,7 @@ impl InstallCoordinator {
             return Ok(());
         }
 
-        let idle = report_draining(&status, progress);
+        let idle = report_draining(&status, Duration::ZERO, progress);
         if let Some(action) = attempt.action() {
             match action {
                 // A status on a second connection can overtake a fully sent
@@ -2104,30 +2110,34 @@ impl InstallCoordinator {
         result
     }
 
-    /// Slice 10d soft phase: with `daemon.drain_prepare`, ask background
-    /// passes to yield while writes still run, and wait (no lease, nothing
-    /// fenced) for the daemon's seal check to go idle, up to `DRAIN_WAIT`.
-    /// Then the lease and seal below run as before; they normally seal at
-    /// once. A cancel is handled by the loop below (no lease to release).
+    /// Soft phase: with `daemon.drain_prepare`, ask background passes to
+    /// yield while writes still run, and wait (no lease, nothing fenced)
+    /// for the daemon's seal check to go idle. There is no time limit: a
+    /// push or a Touch ID prompt is waited for as long as it takes, and the
+    /// dialog shows what it is and how long the wait has been (`waited`
+    /// counts from `since`, the start of the whole drain). Cancel ends it.
+    /// Then the lease and seal below run; they normally seal at once.
+    /// Returns whether the daemon has the soft phase at all.
     async fn soft_phase(
         &self,
         predecessor: &DaemonIdentity,
+        since: std::time::Instant,
         progress: &mut Progress<'_>,
         prepared: &mut bool,
-    ) -> Result<(), GuiError> {
+    ) -> Result<bool, GuiError> {
         let daemon = &self.adapters.daemon;
         let clock = &self.adapters.clock;
         let (_, status) = self.verified_drain_status().await?;
-        if !strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
-            || drain_observation(&status) != Some(DrainObservation::Absent)
-        {
-            return Ok(());
+        if !strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE) {
+            return Ok(false);
         }
-        let started = clock.monotonic();
-        let mut renew_at = started;
+        if drain_observation(&status) != Some(DrainObservation::Absent) {
+            return Ok(true);
+        }
+        let mut renew_at = clock.monotonic();
         loop {
             if self.cancel_state().requested {
-                return Ok(());
+                return Ok(true);
             }
             let now = clock.monotonic();
             if now >= renew_at {
@@ -2139,10 +2149,8 @@ impl InstallCoordinator {
             if peer != *predecessor {
                 return Err(daemon_identity());
             }
-            if report_draining(&status, progress)
-                || now.duration_since(started) >= super::drain_wait::DRAIN_WAIT
-            {
-                return Ok(());
+            if report_draining(&status, now.duration_since(since), progress) {
+                return Ok(true);
             }
             clock.sleep(POLL).await;
         }
@@ -2160,8 +2168,13 @@ impl InstallCoordinator {
         let predecessor = txn.from_daemon.as_ref().ok_or_else(unexpected)?.clone();
         self.phase(txn, Phase::Draining)?;
         self.set_cancel(CancelMode::Drain, false);
-        self.soft_phase(&predecessor, progress, prepared).await?;
+        let since = clock.monotonic();
+        let soft = self
+            .soft_phase(&predecessor, since, progress, prepared)
+            .await?;
         let mut lease: Option<LiveLease> = None;
+        // When this install took the lease it holds now (not a renewal).
+        let mut taken_at: Option<std::time::Instant> = None;
         loop {
             if self.cancel_state().requested {
                 self.close_cancel();
@@ -2185,8 +2198,34 @@ impl InstallCoordinator {
             if observation == DrainObservation::Absent {
                 lease = None;
             }
-            let idle = lease.is_some() && report_draining(&status, progress);
-            let step = next_drain_step(observation, lease.as_ref(), idle, clock.monotonic())?;
+            let now = clock.monotonic();
+            let idle =
+                lease.is_some() && report_draining(&status, now.duration_since(since), progress);
+            // Work that outlasts a short lease (admitted just before it) is
+            // waited for without the fence: let go and go back to the soft phase.
+            if soft
+                && !idle
+                && let (Some(live), Some(at)) = (lease.as_ref(), taken_at)
+                && now.duration_since(at) >= LEASE_PATIENCE
+            {
+                if self.cancel_state().requested {
+                    continue;
+                }
+                match daemon
+                    .drain(DrainAction::Release { lease_id: &live.id })
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) if error.reason() == Some("lease_lost") => {}
+                    Err(error) => return Err(error),
+                }
+                lease = None;
+                taken_at = None;
+                self.soft_phase(&predecessor, since, progress, prepared)
+                    .await?;
+                continue;
+            }
+            let step = next_drain_step(observation, lease.as_ref(), idle, now)?;
             let id = lease.as_ref().map(|live| live.id.as_str());
             let Some(action) = step.action(&predecessor, id)? else {
                 clock.sleep(POLL).await;
@@ -2254,6 +2293,9 @@ impl InstallCoordinator {
             };
             match daemon.drain(action).await {
                 Ok(Some(id)) if valid_lease_grant(Some(&id), renew) => {
+                    if renew.is_none() {
+                        taken_at = Some(clock.monotonic());
+                    }
                     lease = Some(LiveLease {
                         id,
                         peer: peer.clone(),
@@ -4014,10 +4056,10 @@ fn retain_target(attempt: &mut RollbackAttempt, reason: TargetRecovery) {
     attempt.target_recovery = Some(reason);
 }
 
-fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
+fn report_draining(status: &Value, waited: Duration, progress: &mut Progress<'_>) -> bool {
     // The daemon's own seal check, or the legacy view for an older daemon.
     if let Ok(view) = strata_client::drain_idle(status) {
-        progress(super::drain_wait::draining(&view, Duration::ZERO, false));
+        progress(super::drain_wait::draining(&view, waited, false));
         return view.idle;
     }
     let inflight = list(status, "inflight");
@@ -4030,7 +4072,7 @@ fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
         inflight,
         background,
         blockers: Vec::new(),
-        waited_s: 0,
+        waited_s: waited.as_secs() / 5 * 5,
         hidden: false,
     });
     idle

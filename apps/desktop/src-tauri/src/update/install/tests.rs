@@ -81,6 +81,9 @@ struct FakeState {
     drain_status_override: Option<Option<Value>>,
     drain_status_override_until: Option<u64>,
     drain_busy_until: u64,
+    /// The first `acquire` makes the daemon busy for this many more seconds
+    /// (a request admitted just before the lease).
+    busy_on_acquire: Option<u64>,
     seal_race: Option<&'static str>,
     seals: u32,
     seal_at: Option<u64>,
@@ -139,6 +142,7 @@ impl Default for FakeState {
             drain_status_override: None,
             drain_status_override_until: None,
             drain_busy_until: 0,
+            busy_on_acquire: None,
             seal_race: None,
             seals: 0,
             seal_at: None,
@@ -698,6 +702,9 @@ impl InstallDaemon for Fake {
                 DrainAction::Acquire { ttl_s, .. } => {
                     assert_eq!(ttl_s, 120);
                     self.record(&mut state, "acquire");
+                    if let Some(more) = state.busy_on_acquire.take() {
+                        state.drain_busy_until = self.seconds() + more;
+                    }
                     state.lease = true;
                     Ok(Some("lease".into()))
                 }
@@ -1232,6 +1239,59 @@ async fn soft_phase_waits_without_a_lease_until_quiet_then_seals() {
     // The seal ends the daemon; no soft_off is sent.
     assert!(at("soft_off").is_none(), "{calls:?}");
     assert!(!h.fake.trace().contains(&"release"));
+}
+
+#[tokio::test]
+async fn soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    // Far past the restart's 180 s DRAIN_WAIT: a long push is waited for.
+    h.fake.data().drain_busy_until = 600;
+    let mut waited = 0;
+    let outcome = h
+        .coordinator
+        .install(TO, Some(8), &mut |state| {
+            if let UpdateState::Draining { waited_s, .. } = state {
+                waited = waited.max(waited_s);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, InstallOutcome::Relaunch);
+    let calls = h.fake.data().calls.clone();
+    let acquire = calls.iter().find(|(o, _)| *o == "acquire").unwrap().1;
+    assert!(acquire >= 600, "no lease while the work runs: {calls:?}");
+    assert!(waited >= 595, "the dialog shows the wait: {waited}");
+    let renewals = calls.iter().filter(|(o, _)| *o == "soft_on").count();
+    assert!(renewals >= 20, "the soft phase is renewed every 30 s: {renewals}");
+    assert!(!h.fake.trace().contains(&"release"));
+}
+
+#[tokio::test]
+async fn work_admitted_just_before_the_lease_does_not_keep_writes_fenced() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 5;
+    h.fake.data().busy_on_acquire = Some(120);
+    assert_eq!(h.install().await, InstallOutcome::Relaunch);
+    let calls = h.fake.data().calls.clone();
+    let at = |op: &str| -> Vec<u64> {
+        calls
+            .iter()
+            .filter(|(o, _)| *o == op)
+            .map(|(_, t)| *t)
+            .collect()
+    };
+    let (acquires, releases) = (at("acquire"), at("release"));
+    assert_eq!(acquires.len(), 2, "{calls:?}");
+    assert_eq!(releases.len(), 1, "{calls:?}");
+    // The lease lets go after LEASE_PATIENCE, long before the work ends...
+    assert!(releases[0] - acquires[0] <= 12, "{calls:?}");
+    // ...the soft phase carries the wait, and the lease comes back once quiet.
+    assert!(at("soft_on").iter().any(|t| *t > releases[0]), "{calls:?}");
+    assert!(acquires[1] >= acquires[0] + 120, "{calls:?}");
+    let seals = at("seal");
+    assert!(!seals.is_empty() && seals.iter().all(|t| *t >= acquires[1]), "{calls:?}");
 }
 
 #[tokio::test]

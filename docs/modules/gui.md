@@ -1404,9 +1404,15 @@ every 30 s and poll `daemon_status` once a second, showing the same `Draining`
 blockers, until the daemon's seal check is idle. No lease exists yet, so
 writes still run; background passes yield. Then the lease and seal run as
 before and normally seal at once. The soft phase has no ceiling (it fences
-nothing; Cancel ends it); the restart's 3-minute ceiling counts from the lease. The install waits up to 3 minutes in
-the soft phase and then continues with the lease loop as before (it has no
-ceiling; Cancel ends it). On cancel or error the app sends
+nothing; Cancel ends it); the restart's 3-minute ceiling counts from the lease. The install's soft phase has no ceiling
+either: a push or a Touch ID prompt is waited for as long as it takes, and
+the dialog lists it with the time waited (counted from the start of the drain,
+in 5 s steps). If work admitted just before the lease keeps the daemon busy
+for 10 s (`LEASE_PATIENCE`), the install releases the lease and goes back to
+the soft phase, so new writes are not fenced behind long work; it takes the
+lease again once the daemon is quiet. Cancel ends either wait. Tests:
+`soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited`,
+`work_admitted_just_before_the_lease_does_not_keep_writes_fenced`. On cancel or error the app sends
 `drain{prepare:false}`; after an accepted seal it does not (the daemon ends
 it). A crashed app leaves only the 120 s TTL. Older daemons: unchanged lease
 flow. The forward move (`move_daemon.rs`) does the same before its lease and journal hold, with no ceiling until the lease (the 3-minute `move_drain_timeout` counts from the lease); a rollback keeps the lease flow.
