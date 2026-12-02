@@ -993,7 +993,14 @@ impl MoveDaemon {
     ) -> Result<(), GuiError> {
         let mut prepared = false;
         let result = self
-            .drain_to_hold_inner(record, program, rollback, cancel_requested, progress, &mut prepared)
+            .drain_to_hold_inner(
+                record,
+                program,
+                rollback,
+                cancel_requested,
+                progress,
+                &mut prepared,
+            )
             .await;
         if prepared && result.is_err() {
             let _ = self
@@ -1051,6 +1058,11 @@ impl MoveDaemon {
                 progress(update.clone());
                 last_progress = Some(update);
             }
+            // Asked first, judged now: long work that did not pause refuses,
+            // still without a lease or a journal hold.
+            if let Some(stuck) = drain_wait::unpausable(&view.blockers, clock.now(), waited) {
+                return Err(drain_wait::busy_error("move", stuck));
+            }
             if waited >= DRAIN_WAIT {
                 return Err(drain_wait::timeout_error("move", view.blockers, waited));
             }
@@ -1091,9 +1103,9 @@ impl MoveDaemon {
             if !status["draining"].is_null() {
                 return Err(drain_busy());
             }
-            // Long-running work refuses before any lease or journal hold, so
-            // writes are never fenced for a wait that cannot end soon. A
-            // rollback has already swapped and never gives up here.
+            // Before any lease or journal hold: a request waiting on a person
+            // refuses, and a daemon without the soft phase also refuses on
+            // long work. A rollback has already swapped and never gives up.
             if !rollback
                 && let Precheck::Busy(blockers) =
                     drain_wait::precheck(&status, self.adapters.clock.now())?
@@ -1106,8 +1118,15 @@ impl MoveDaemon {
             {
                 let started = self.adapters.clock.monotonic();
                 soft_started = Some(started);
-                self.soft_phase(program, &daemon, started, cancel_requested, progress, prepared)
-                    .await?;
+                self.soft_phase(
+                    program,
+                    &daemon,
+                    started,
+                    cancel_requested,
+                    progress,
+                    prepared,
+                )
+                .await?;
             }
             record.hold = None;
             let reply = self.adapters.daemon.acquire(&daemon).await?;

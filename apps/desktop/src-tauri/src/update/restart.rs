@@ -350,6 +350,11 @@ impl RestartController {
                 progress(next.clone());
                 last_progress = Some(next);
             }
+            // Asked first, judged now: long work that did not pause refuses,
+            // still without a lease.
+            if let Some(stuck) = drain_wait::unpausable(&view.blockers, clock.now(), waited) {
+                return Err(drain_wait::busy_error("restart", stuck));
+            }
             if waited >= DRAIN_WAIT && !flight.cancelled() {
                 return Err(drain_wait::timeout_error("restart", view.blockers, waited));
             }
@@ -376,7 +381,8 @@ impl RestartController {
         target.verify_job(previous.pid, true).await?;
         self.check_bundle(target, &status, &previous.version, acknowledgement)
             .await?;
-        // A long-running blocker refuses here, before any lease, so writes are
+        // Before any lease: a request waiting on a person refuses; a daemon
+        // without the soft phase also refuses on long work, so writes are
         // never fenced for a wait that cannot end soon.
         if let Precheck::Busy(blockers) = drain_wait::precheck(&status, clock.now())? {
             return Err(drain_wait::busy_error("restart", blockers));
@@ -1698,11 +1704,12 @@ mod tests {
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
         let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        // The scan has run for 21 minutes: it is asked to pause, not refused.
+        let clock = FakeClock::new();
+        clock.elapsed.store(21 * 60, Ordering::Relaxed);
         let mut events = Vec::new();
         bundle(BUNDLE_VERSION, 7)
-            .run(&target, None, &FakeClock::new(), &mut |state| {
-                events.push(state)
-            })
+            .run(&target, None, &clock, &mut |state| events.push(state))
             .await
             .unwrap();
         socket.finish(&service);
@@ -1739,6 +1746,44 @@ mod tests {
         assert_eq!(error.reason(), Some("drain_timeout"));
         assert_eq!(error.detail["waited_s"], 180);
         assert_eq!(error.detail["blockers"][0]["name"], "du_scan");
+    }
+
+    #[tokio::test]
+    async fn soft_phase_refuses_unpausable_work_after_the_settle_without_a_lease() {
+        let publish = json!([{"kind": "request", "method": "publish", "phase": "running",
+            "started_at": "1970-01-01T00:00:00Z"}]);
+        let mut script = vec![Exchange::status(soft(publish.clone())), prepare(true)];
+        for _ in 0..=10u64 {
+            script.push(Exchange::status(soft(publish.clone())));
+        }
+        // No acquire: the refusal comes before any lease; the soft phase ends.
+        script.push(prepare(false));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let clock = FakeClock::new();
+        clock.elapsed.store(100, Ordering::Relaxed);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("daemon_busy"));
+        assert_eq!(error.detail["blockers"][0]["method"], "publish");
+    }
+
+    #[tokio::test]
+    async fn precheck_refuses_a_confirming_request_before_the_soft_phase() {
+        let waiting = json!([{"kind": "request", "method": "rm", "phase": "confirming",
+            "started_at": "1970-01-01T00:00:00Z"}]);
+        // No prepare and no acquire.
+        let socket = FakeSocket::new(vec![Exchange::status(soft(waiting))]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("daemon_busy"));
     }
 
     #[tokio::test]

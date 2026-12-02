@@ -645,7 +645,7 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
 | watch 断开 / 45 s 无心跳 | 状态栏从 "Live" 变 "Reconnecting…"，切到轮询 | 自动重连；重连后按握手补发或快照 |
 | `store_unavailable`（daemon 在退避重试） | Daemon 屏说明正在重试与原因，附 TCC 引导 | 授权后自动恢复 |
 | `Busy draining` | "The daemon is finishing work before a restart." | drain 结束或到期后再试 |
-| `Busy daemon_busy` / `move_daemon_busy` (pre-check) | The refusal text plus "Blocked by: size scan (3 min), …" from `detail.blockers` (for a move, `detail.drain.blockers` under `move_restored`). No lease was taken. | Try again when the work finishes |
+| `Busy daemon_busy` / `move_daemon_busy` (pre-check or settle verdict) | The refusal text plus "Blocked by: publish tool s-x (4 min), …" from `detail.blockers` (for a move, `detail.drain.blockers` under `move_restored`): a Touch ID wait, or work that did not pause within 10 s. A pausable pass such as the size scan is never listed here on a daemon with the soft phase. No lease was taken. | Try again when the work finishes |
 | `Busy drain_timeout` / `move_drain_timeout` (3 min) | The same list. The lease was released and writes are open again. | Try again when the work finishes |
 | `Busy too_many_watchers` | 降级为轮询，状态栏写明 | 无需操作 |
 | 写调用 `Unknown` | 不重试，标记结果未知 | 照 README "Error codes and what to do" |
@@ -1329,11 +1329,18 @@ it `authoritative: false`; the seal reply stays the final answer.
 `strata_client::not_idle_blockers(&error)` reads `detail.blockers` from a
 `not_idle` refusal and is empty for a daemon without the feature.
 
-The app's drain wait (`update/drain_wait.rs`, used by the restart flow):
-before it takes any lease it checks one status, and a blocker that has run for
-30 s or more (`PRECHECK_LONG`), or a request waiting on a confirmation prompt,
-refuses with `Busy daemon_busy` and the blockers in `detail.blockers`. No lease
-was taken, so writes were never fenced. After the first lease it waits at most
+The app's drain wait (`update/drain_wait.rs`, used by the restart and move
+flows) asks first, then judges. Before anything else it checks one status: a
+request waiting on a confirmation prompt refuses with `Busy daemon_busy` and the
+blockers in `detail.blockers`. A daemon with the soft phase
+(`daemon.drain_prepare`) is then asked to pause its background passes; after a
+10 s settle (`SOFT_SETTLE`), work that could not be paused (a request or lock
+holder that has run for 30 s or more, `PRECHECK_LONG`) refuses the same way,
+naming only that work. A background pass (size scan, old-tree, catch-up,
+reconcile, seed refresh, purge) never refuses, whatever its age: it yields and
+is waited for under the ceiling. An older daemon without the soft phase keeps
+the age pre-check: any blocker 30 s old refuses up front. No lease was taken,
+so writes were never fenced. After the first lease it waits at most
 3 min (`DRAIN_WAIT`, monotonic, not reset by a lease re-acquire); on timeout it
 releases the lease and returns `Busy drain_timeout` with `blockers` and
 `waited_s`. `UpdateState::Draining` carries `blockers`, `waited_s` (in 5 s
@@ -1343,8 +1350,9 @@ The dialogs name each blocker through one map in `src/lib/drainBlockers.ts`
 (`du_scan` is "size scan"; an unknown pass shows its raw name) and show its age
 in minutes.
 
-The move flow (`move_daemon.rs`) uses the same module. The pre-check runs
-before `acquire` and before any journal hold, and only for the forward move; a
+The move flow (`move_daemon.rs`) uses the same module. The pre-check and the
+settle verdict run before `acquire` and before any journal hold, and only for
+the forward move; a
 refusal restores the formula daemon with `move_restored` and puts the cause
 (`move_daemon_busy`, or `move_drain_timeout` after 3 min) with its `blockers`
 in `detail.drain`. A rollback has already swapped, so it never releases: it
