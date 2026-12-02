@@ -20,7 +20,7 @@ use super::bundle::{BundleInfo, BundleOps, ExchangeError, ExchangeEvidence};
 use super::source::VerifiedUpdate;
 use super::state::{RollbackPhase, TxnPhase as Phase, UpdateState};
 use super::txn::{
-    DaemonIdentity, InstallDetails, RollbackAction, RollbackAttempt, RollbackScope,
+    Admission, DaemonIdentity, InstallDetails, RollbackAction, RollbackAttempt, RollbackScope,
     RollbackSubject, TargetRecovery, Txn, TxnStore, not_cancellable, stale_rollback,
 };
 use super::{Clock, UpdateFuture};
@@ -280,6 +280,40 @@ pub struct InstallCoordinator {
     cancel: Mutex<Cancel>,
 }
 
+/// Who owns the daemon while a passive wait has let go of the lifecycle lock
+/// (Codex r3 #4, mythos slice 13): the open transaction's ID and phase, and
+/// its rollback attempt's ID, phase and pending admission. Read just before
+/// [`InstallCoordinator::let_go`]; [`InstallCoordinator::take_back`] returns
+/// the lock to the flow only while it is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    id: String,
+    phase: String,
+    rollback: Option<(String, RollbackPhase, Option<Admission>)>,
+}
+
+impl Owner {
+    /// `now` still belongs to the flow that let go of the lock. The one
+    /// change allowed is this App's own Cancel moving a phase to
+    /// `cancel_after_stop` (it persists that while the lock is free).
+    fn continues(&self, now: &Owner, cancel_requested: bool) -> bool {
+        let cancelled = |before: &str, after: &str| {
+            before == after || (cancel_requested && after == Phase::CancelAfterStop.name())
+        };
+        let rollback = match (&self.rollback, &now.rollback) {
+            (None, None) => true,
+            (Some((id, phase, pending)), Some((id_now, phase_now, pending_now))) => {
+                id == id_now
+                    && pending == pending_now
+                    && (phase == phase_now
+                        || (cancel_requested && *phase_now == RollbackPhase::CancelAfterStop))
+            }
+            _ => false,
+        };
+        self.id == now.id && cancelled(&self.phase, &now.phase) && rollback
+    }
+}
+
 /// Clears [`InstallCoordinator::held`] when the flow that took it ends.
 struct HoldScope<'a>(&'a InstallCoordinator);
 
@@ -495,22 +529,61 @@ impl InstallCoordinator {
     /// reconcile's owner check, Move's journal check) and refuses without
     /// touching anything, so Restart, Move or Start answer at once instead of
     /// "busy" for hours. Returns whether it let go.
-    fn let_go(&self) -> bool {
+    ///
+    /// Returns the ticket [`Self::take_back`] needs: the [`Owner`] read just
+    /// before letting go, or `None` when it kept the lock (no open
+    /// transaction, or this flow does not hold it).
+    fn let_go(&self) -> Result<Option<Owner>, GuiError> {
+        let Some(owner) = self.owner()? else {
+            return Ok(None);
+        };
         let guard = self.held.lock().unwrap_or_else(|p| p.into_inner()).take();
-        guard.is_some()
+        Ok(guard.map(|_| owner))
+    }
+
+    /// The open transaction's [`Owner`], if any.
+    fn owner(&self) -> Result<Option<Owner>, GuiError> {
+        let Some(txn) = self.store.load()? else {
+            return Ok(None);
+        };
+        let id = self.store.id(&txn)?;
+        let rollback = self
+            .store
+            .rollback(&txn)?
+            .map(|attempt| (attempt.id, attempt.phase, attempt.pending));
+        Ok(Some(Owner {
+            id,
+            phase: txn.phase,
+            rollback,
+        }))
     }
 
     /// Take the lock back after [`Self::let_go`] and revalidate before the
-    /// next step: the transaction must still be open (the daemon's identity
-    /// is checked again by the caller's next status read).
-    async fn take_back(&self, released: bool) -> Result<(), GuiError> {
-        if !released {
+    /// next step: the lock returns only to the same owner (Codex r3 #4). The
+    /// transaction must still be open with the same ID and phase, and the
+    /// same rollback attempt (ID, phase, pending admission); otherwise Busy
+    /// `update_owner_changed` (a closed transaction stays
+    /// `update_txn_unexpected`) and the flow touches nothing more. The
+    /// daemon's identity is checked again by the caller's next status read.
+    async fn take_back(&self, ticket: Option<Owner>) -> Result<(), GuiError> {
+        let Some(ticket) = ticket else {
             return Ok(());
-        }
+        };
         let guard = self.lifecycle.clone().lock_owned().await;
         *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
-        if self.store.load()?.is_none() {
+        let Some(now) = self.owner()? else {
             return Err(unexpected());
+        };
+        if !ticket.continues(&now, self.cancel_state().requested) {
+            return Err(GuiError::new(
+                Code::Busy,
+                "The update changed hands while this step waited",
+                json!({
+                    "reason": "update_owner_changed",
+                    "expected": {"id": ticket.id, "phase": ticket.phase},
+                    "found": {"id": now.id, "phase": now.phase},
+                }),
+            ));
         }
         Ok(())
     }
@@ -2219,9 +2292,9 @@ impl InstallCoordinator {
             }
             // The wait has no limit: hold the lifecycle lock only around
             // steps, never across the sleep (the Draining txn owns the daemon).
-            let released = self.let_go();
+            let ticket = self.let_go()?;
             clock.sleep(POLL).await;
-            self.take_back(released).await?;
+            self.take_back(ticket).await?;
         }
     }
 
@@ -3768,9 +3841,9 @@ impl InstallCoordinator {
                     // open transaction owns the daemon (Codex r3 #4: not only
                     // when this caller journals the phase). `journal` decides
                     // only the `WaitingPermission` phase write.
-                    let released = self.let_go();
+                    let ticket = self.let_go()?;
                     clock.sleep(POLL).await;
-                    self.take_back(released).await?;
+                    self.take_back(ticket).await?;
                     continue;
                 }
                 (Ok(Some(job)), Err(e)) if job.pid.is_some() && waiting_permission(&e) => {

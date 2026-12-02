@@ -1317,25 +1317,107 @@ async fn a_passive_wait_lets_go_of_the_lifecycle_lock_only_while_a_txn_owns_it()
     let txn = h.record(Phase::Draining, true, Some(true));
     let scope = c.hold().unwrap();
     assert!(c.lifecycle.try_lock().is_err(), "held for steps");
-    let released = c.let_go();
-    assert!(released);
+    let ticket = c.let_go().unwrap();
+    assert!(ticket.is_some());
     assert!(c.lifecycle.try_lock().is_ok(), "free across the wait");
-    c.take_back(released).await.unwrap();
+    c.take_back(ticket).await.unwrap();
     assert!(
         c.lifecycle.try_lock().is_err(),
         "held again before the next step"
     );
     // The transaction went away during the wait: the flow stops.
-    let released = c.let_go();
+    let ticket = c.let_go().unwrap();
     c.store.clear(&txn).unwrap();
     assert_eq!(
-        c.take_back(released).await.unwrap_err().reason(),
+        c.take_back(ticket).await.unwrap_err().reason(),
         Some("update_txn_unexpected")
     );
     drop(scope);
     assert!(c.lifecycle.try_lock().is_ok(), "the flow's end frees it");
+    // No open transaction: it keeps the lock (nothing owns the daemon).
+    let scope = c.hold().unwrap();
+    assert!(c.let_go().unwrap().is_none());
+    assert!(c.lifecycle.try_lock().is_err());
+    drop(scope);
     // Not holding: nothing to let go of.
-    assert!(!c.let_go());
+    h.record(Phase::Draining, true, Some(true));
+    assert!(c.let_go().unwrap().is_none());
+}
+
+/// Codex r3 #4 (mythos slice 13): the lock returns only to the flow that
+/// let go of it. Another transaction ID, a changed phase or a new rollback
+/// attempt is refused with `update_owner_changed`; this App's own Cancel
+/// moving the phase to `cancel_after_stop` is not.
+#[tokio::test]
+async fn take_back_refuses_another_transaction_id() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let txn = h.record(Phase::Draining, true, Some(true));
+    let _scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    c.store.clear(&txn).unwrap();
+    h.record(Phase::Draining, true, Some(true));
+    let error = c.take_back(ticket).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    assert!(c.lifecycle.try_lock().is_err(), "held until the flow ends");
+}
+
+#[tokio::test]
+async fn take_back_refuses_a_changed_phase() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let mut txn = h.record(Phase::WaitingPermission, false, Some(true));
+    let _scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    txn.phase = Phase::WaitingDaemon.name().into();
+    c.store.save(&txn).unwrap();
+    let error = c.take_back(ticket).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    assert_eq!(error.detail["expected"]["phase"], "waiting_permission");
+    assert_eq!(error.detail["found"]["phase"], "waiting_daemon");
+}
+
+#[tokio::test]
+async fn take_back_accepts_this_apps_own_cancel_after_stop() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let mut txn = h.record(Phase::Stopping, true, Some(true));
+    let _scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    txn.phase = Phase::CancelAfterStop.name().into();
+    c.store.save(&txn).unwrap();
+    // Not requested by this App: someone else changed it.
+    assert_eq!(
+        c.take_back(ticket.clone()).await.unwrap_err().reason(),
+        Some("update_owner_changed")
+    );
+    c.set_cancel(CancelMode::SealedStop, true);
+    c.let_go().unwrap();
+    c.take_back(ticket).await.unwrap();
+}
+
+#[tokio::test]
+async fn take_back_refuses_a_new_rollback_attempt() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let txn = h.record(Phase::WaitingDaemon, true, Some(true));
+    let (config, root) = prepare_explicit_rollback(&h, &txn);
+    let scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    assert!(ticket.as_ref().unwrap().rollback.is_none());
+    // A rollback attempt appears while the lock is free.
+    let parent_id = c.store.id(&txn).unwrap();
+    c.store
+        .begin_rollback(
+            &txn,
+            &parent_id,
+            RollbackSubject::NoPid,
+            c.rollback_scope(&config, &root),
+        )
+        .unwrap();
+    let error = c.take_back(ticket).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    drop(scope);
 }
 
 #[tokio::test]
