@@ -200,6 +200,7 @@ pub fn stop(home: &Path) -> Result<Envelope> {
 /// `daemon start` and the app's Start remove it.
 pub const STOP_INTENT: &str = strata_client::launch_gate::STOP_INTENT;
 
+#[cfg(test)]
 fn stop_intent_path(home: &Path) -> std::path::PathBuf {
     strata_daemon::config_dir_for_home(home).join(STOP_INTENT)
 }
