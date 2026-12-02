@@ -1318,15 +1318,11 @@ impl MoveDaemon {
     }
 
     async fn confirm_disabled(&self) -> Result<(), GuiError> {
-        if !self.disabled().await? {
-            return Err(refuse(
-                "move_fence_lost",
-                "The LaunchAgent label is enabled again.",
-            ));
-        }
         // Codex r3 #3: the fence is trusted only once no label mutation can
         // still land, e.g. a timed-out `enable` of an older re-register this
-        // Move resumed past. It would lift the disable after this check.
+        // Move resumed past. Codex l2r1 #4: settled first, then the disabled
+        // read, so an `enable` that lands and exits during the settle check
+        // shows in the read instead of after it.
         if self
             .service(|s| s.mutation_outstanding(AGENT_LABEL))
             .await?
@@ -1334,6 +1330,12 @@ impl MoveDaemon {
             return Err(refuse(
                 "move_mutation_outstanding",
                 "An earlier launchctl change of the LaunchAgent label is still running.",
+            ));
+        }
+        if !self.disabled().await? {
+            return Err(refuse(
+                "move_fence_lost",
+                "The LaunchAgent label is enabled again.",
             ));
         }
         Ok(())

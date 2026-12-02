@@ -81,6 +81,9 @@ struct Sim {
     /// A CLI `daemon stop` completes right after this job's bootout (it
     /// finds the job unloaded, records its intent and returns `already`).
     stop_on_bootout: Option<Loaded>,
+    /// An earlier owner's timed-out `enable` lands (lifting the disable)
+    /// and exits just as the outstanding-mutation probe runs.
+    late_enable_on_probe: bool,
 }
 
 impl Default for Sim {
@@ -123,6 +126,7 @@ impl Default for Sim {
             events: Vec::new(),
             outstanding: false,
             stop_on_bootout: None,
+            late_enable_on_probe: false,
         }
     }
 }
@@ -233,7 +237,14 @@ impl ServiceManager for Fake {
     }
 
     fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
-        Ok(self.sim.lock().unwrap().outstanding)
+        let mut sim = self.sim.lock().unwrap();
+        if sim.late_enable_on_probe && sim.disabled {
+            sim.late_enable_on_probe = false;
+            sim.disabled = false;
+            sim.events.push("late-enable".into());
+            return Ok(false);
+        }
+        Ok(sim.outstanding)
     }
 
     fn kickstart(&self, _: &str) -> Result<(), GuiError> {
@@ -835,6 +846,29 @@ async fn a_cli_stop_during_the_rollbacks_unloaded_interval_holds() {
     );
     assert_eq!(test.fake.plist_program(), Path::new(FORMULA));
     assert!(test.fake.saved().is_none());
+}
+
+// Codex l2r1 #4: the fence is read only after earlier label changes
+// settled. An `enable` that lands and exits during the settle check is
+// then seen (the label reads enabled) and nothing is booted out.
+#[tokio::test]
+async fn a_late_enable_landing_during_the_settle_check_is_seen_before_bootout() {
+    let test = Test::new(Sim {
+        late_enable_on_probe: true,
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    let actions = test.actions();
+    assert!(test.events().contains(&"late-enable".into()));
+    // The old daemon keeps serving: unsealed, nothing unloaded, no record.
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert_eq!(actions, ["drain:old", "seal:old", "disable:old", "unseal"]);
+    assert!(test.fake.saved().is_none());
+    assert!(
+        !actions.iter().any(|a| a.starts_with("bootout:")),
+        "booted out under a lifted fence: {actions:?} ({:?})",
+        error.reason()
+    );
 }
 
 #[tokio::test]
