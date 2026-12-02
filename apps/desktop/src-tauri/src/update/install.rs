@@ -810,6 +810,12 @@ impl InstallCoordinator {
             return Err(not_quiescent());
         }
         self.require_enabled().await?;
+        // The user asked to start: a recorded CLI stop no longer holds (the
+        // kickstart below still re-reads it under the launch gate).
+        if let Some(dir) = self.adapters.daemon.config_dir() {
+            blocking(move || crate::update::registration::clear_stop_intent(&dir).map(drop))
+                .await?;
+        }
         self.install_phase(&mut txn, Phase::WaitingDaemon, |details| {
             details.start_requested_ms = Some(unix_millis(self.adapters.clock.now()));
             details.permission_wait_elapsed_ms = None;
@@ -3099,22 +3105,21 @@ impl InstallCoordinator {
         Ok(unloaded)
     }
 
+    /// Slice 1b: every Install and rollback launch runs under the launch
+    /// gate (registration::gated_launch) when the adapter names the config
+    /// dir. A recorded CLI stop refuses before dispatch (`cli_stopped`, a
+    /// pre-dispatch error) and the txn waits for Start or `daemon start`.
     async fn bootstrap(&self) -> Result<(), GuiError> {
         let plist = self.paths.plist.clone();
-        self.service(move |service| service.bootstrap(&plist)).await
+        let dir = self.adapters.daemon.config_dir();
+        self.service(move |service| gate(dir.as_deref(), service, || service.bootstrap(&plist)))
+            .await
     }
 
     async fn kickstart(&self) -> Result<(), GuiError> {
-        self.service(|service| service.kickstart(AGENT_LABEL)).await
-    }
-
-    async fn gated_bootstrap(&self) -> Result<(), GuiError> {
-        let Some(dir) = self.adapters.daemon.config_dir() else {
-            return self.bootstrap().await;
-        };
-        let plist = self.paths.plist.clone();
+        let dir = self.adapters.daemon.config_dir();
         self.service(move |service| {
-            crate::update::registration::gated_launch(&dir, || service.bootstrap(&plist))
+            gate(dir.as_deref(), service, || service.kickstart(AGENT_LABEL))
         })
         .await
     }
@@ -3774,7 +3779,7 @@ impl InstallCoordinator {
                         // Codex r3 #1: two unloaded reads may be a CLI
                         // stop; the heal runs under the launch gate and
                         // honors a recorded stop.
-                        if let Err(error) = self.gated_bootstrap().await {
+                        if let Err(error) = self.bootstrap().await {
                             if error.reason() == Some("cli_stopped") {
                                 progress(UpdateState::DaemonFailed {
                                     reason: "cli_stopped".into(),
@@ -4247,6 +4252,17 @@ fn unexpected() -> GuiError {
         "update_txn_unexpected",
         "The installed app or daemon differs from the update transaction",
     )
+}
+
+fn gate(
+    dir: Option<&Path>,
+    service: &dyn ServiceManager,
+    dispatch: impl FnOnce() -> Result<(), GuiError>,
+) -> Result<(), GuiError> {
+    match dir {
+        Some(dir) => crate::update::registration::gated_launch(dir, service, dispatch),
+        None => dispatch(),
+    }
 }
 
 fn agent_disabled() -> GuiError {

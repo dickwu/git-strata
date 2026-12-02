@@ -102,6 +102,8 @@ pub(crate) fn pre_dispatch_error(error: &GuiError) -> bool {
         Some("launchctl_failed") => {
             error.detail["step"] == "print" || error.detail["dispatched"] == false
         }
+        // The launch gate refused before any launchctl child (slice 1b).
+        Some("cli_stopped" | "launch_in_flight") => true,
         Some(
             "no_home"
             | "foreign_home"
@@ -649,6 +651,13 @@ impl Starter {
         let dir = config_dir.unwrap_or_default();
         tokio::task::spawn_blocking(move || {
             let held = launch_gate;
+            // Start's own launch settles under the gate too (slice 1b).
+            let go = |action: Action| match held.as_ref() {
+                Some(gate) => crate::update::registration::launch_under(gate, sm.as_ref(), || {
+                    run(sm.as_ref(), action, &p)
+                }),
+                None => run(sm.as_ref(), action, &p),
+            };
             match journal.filter(|_| reregister) {
                 Some(store) => {
                     match crate::update::registration::reregister_down_daemon_gated(
@@ -659,12 +668,12 @@ impl Starter {
                         held.as_ref(),
                     ) {
                         Err(e) if e.reason() == Some("daemon_still_running") => {
-                            run(sm.as_ref(), Action::Kickstart, &p)
+                            go(Action::Kickstart)
                         }
                         other => other,
                     }
                 }
-                None => run(sm.as_ref(), action, &p),
+                None => go(action),
             }
         })
         .await

@@ -107,6 +107,8 @@ struct FakeState {
     replace_during_confirmation: Option<&'static str>,
     close_error: Option<Value>,
     calls: Vec<(&'static str, u64)>,
+    /// The daemon's config dir: launches run under its launch gate.
+    config_dir: Option<PathBuf>,
 }
 
 impl Default for FakeState {
@@ -166,6 +168,7 @@ impl Default for FakeState {
             replace_during_confirmation: None,
             close_error: None,
             calls: Vec::new(),
+            config_dir: None,
         }
     }
 }
@@ -799,6 +802,10 @@ impl InstallDaemon for Fake {
     fn retained_store_schema(&self) -> Option<u32> {
         self.data().retained_schema
     }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.data().config_dir.clone()
+    }
 }
 
 impl InstallHost for Fake {
@@ -1062,6 +1069,33 @@ impl BundleOps for Fake {
             ))
         }
     }
+}
+
+/// Slice 1b: Install's own start runs under the launch gate. A CLI stop
+/// recorded while the swapped app relaunches is honored: no bootstrap, the
+/// txn stays open, and it completes once the stop is withdrawn.
+#[tokio::test]
+async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
+    let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    assert_eq!(
+        h.coordinator
+            .install(TO, Some(8), &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    fs::write(config.join(crate::update::registration::STOP_INTENT), b"{}").unwrap();
+    let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
+    let error = app.reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert!(!h.fake.trace().iter().any(|op| *op == "bootstrap"));
+    assert!(h.txn().is_some(), "the txn waits for Start");
+    fs::remove_file(config.join(crate::update::registration::STOP_INTENT)).unwrap();
+    assert_eq!(h.reconcile().await, InstallOutcome::Updated);
+    assert!(h.txn().is_none());
 }
 
 #[tokio::test]

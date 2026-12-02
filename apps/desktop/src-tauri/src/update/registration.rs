@@ -237,14 +237,73 @@ pub fn cli_stopped() -> GuiError {
 /// before (no launch) or wholly after it (its bootout unloads the job).
 pub fn gated_launch<T>(
     config_dir: &Path,
+    service: &dyn ServiceManager,
     dispatch: impl FnOnce() -> Result<T, GuiError>,
 ) -> Result<T, GuiError> {
     let gate = acquire_gate(config_dir)?;
+    launch_under(&gate, service, dispatch)
+}
+
+/// How long a launch keeps the gate after dispatch for its launchctl child
+/// to exit (one past its deadline is SIGTERMed and reaped).
+pub const LAUNCH_SETTLE: Duration = if cfg!(test) {
+    Duration::from_millis(150)
+} else {
+    Duration::from_secs(30)
+};
+
+fn settled(service: &dyn ServiceManager, budget: Duration) -> bool {
+    let began = Instant::now();
+    loop {
+        if matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) {
+            return true;
+        }
+        if began.elapsed() >= budget {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn launch_unsettled() -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        "An earlier launchctl change of the daemon's launch agent is still running",
+        json!({"reason": "launch_in_flight", "step": "mutation_outstanding"}),
+    )
+}
+
+/// [`gated_launch`] under a gate the caller already holds (Start). Slice 1b:
+/// no launch is dispatched while an earlier label mutation can still land,
+/// and the gate is kept after dispatch until the launchctl child exited. A
+/// child still running after [`LAUNCH_SETTLE`] leaves the in-flight marker,
+/// which `daemon stop` waits out, so a late landing is never unserialized.
+pub fn launch_under<T>(
+    gate: &LaunchGate,
+    service: &dyn ServiceManager,
+    dispatch: impl FnOnce() -> Result<T, GuiError>,
+) -> Result<T, GuiError> {
+    launch_settling(gate, service, LAUNCH_SETTLE, dispatch)
+}
+
+fn launch_settling<T>(
+    gate: &LaunchGate,
+    service: &dyn ServiceManager,
+    settle: Duration,
+    dispatch: impl FnOnce() -> Result<T, GuiError>,
+) -> Result<T, GuiError> {
     if gate.stop_intended().unwrap_or(true) {
         return Err(cli_stopped());
     }
+    if !settled(service, settle) {
+        return Err(launch_unsettled());
+    }
+    // The child an earlier marker stood for has exited.
+    let _ = gate.clear_inflight();
     let result = dispatch();
-    drop(gate);
+    if !settled(service, settle) {
+        let _ = gate.mark_inflight();
+    }
     result
 }
 
@@ -320,9 +379,8 @@ pub fn reregister_down_daemon_gated(
     held: Option<&LaunchGate>,
 ) -> Result<(), GuiError> {
     let launch = |dispatch: &dyn Fn() -> Result<(), GuiError>| match held {
-        Some(gate) if gate.stop_intended().unwrap_or(true) => Err(cli_stopped()),
-        Some(_) => dispatch(),
-        None => gated_launch(config_dir, dispatch),
+        Some(gate) => launch_under(gate, service, dispatch),
+        None => gated_launch(config_dir, service, dispatch),
     };
     let state = agent_state(service, plist)?;
     match state {
@@ -596,7 +654,7 @@ pub fn recover_sync(
                     }),
                 ));
             }
-            gated_launch(config_dir, || service.kickstart(AGENT_LABEL))?;
+            gated_launch(config_dir, service, || service.kickstart(AGENT_LABEL))?;
         }
         Supervise::Reregister => {
             let planned = plist_program(&plist);
@@ -731,6 +789,8 @@ mod tests {
         /// A CLI `daemon stop` that completes right after the app's bootout
         /// (the unloaded interval): its intent lands in this config dir.
         intent_on_bootout: Option<PathBuf>,
+        /// The bootstrap's launchctl child outlives its deadline.
+        outstanding_after_bootstrap: bool,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -752,6 +812,7 @@ mod tests {
                 disabled: Mutex::new(false),
                 outstanding: Mutex::new(false),
                 intent_on_bootout: None,
+                outstanding_after_bootstrap: false,
             }
         }
     }
@@ -841,6 +902,9 @@ mod tests {
             assert_eq!(plist, self.plist);
             self.trace.lock().unwrap().push("bootstrap");
             *self.state.lock().unwrap() = AgentState::Loaded;
+            if self.outstanding_after_bootstrap {
+                *self.outstanding.lock().unwrap() = true;
+            }
             Ok(())
         }
     }
@@ -967,12 +1031,24 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let plist = dir.path().join("com.gwd.git-stratad.plist");
         fs::write(&plist, b"plist").unwrap();
-        let service = FakeService::new(AgentState::Installed, plist.clone());
-        *service.outstanding.lock().unwrap() = true;
+        let mut service = FakeService::new(AgentState::Installed, plist.clone());
+        service.outstanding_after_bootstrap = true;
         let journal = store(&dir);
         reregister_down_daemon(&service, &plist, &journal, dir.path()).unwrap();
         let record = reregister_journal::pending(&journal).unwrap().unwrap();
         assert_eq!(record["phase"], json!("bootstrapping"));
+        // Slice 1b: the child outlived the settle wait, so the gate was let
+        // go with the in-flight marker that `daemon stop` waits out, and no
+        // further launch is dispatched while the child can still land.
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        assert!(gate.inflight_live());
+        let error = launch_under(&gate, &service, || -> Result<(), GuiError> {
+            panic!("dispatched while a launch child was outstanding")
+        })
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("launch_in_flight"));
+        assert!(crate::service::pre_dispatch_error(&error));
+        drop(gate);
         assert_eq!(
             journal.require_idle().unwrap_err().reason(),
             Some("reregister_pending")
@@ -986,6 +1062,40 @@ mod tests {
         *service.outstanding.lock().unwrap() = false;
         assert!(reregister_journal::reconcile(&journal, &service).unwrap());
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+        // Once the child exited, the next launch clears the marker and
+        // settles normally.
+        gated_launch(dir.path(), &service, || Ok(())).unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        assert!(!gate.inflight_live());
+    }
+
+    // Slice 1b: a launch keeps the gate until its launchctl child exited.
+    #[test]
+    fn a_launch_keeps_the_gate_until_its_child_settles() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = std::sync::Arc::new(FakeService::new(AgentState::Installed, plist.clone()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = {
+            let (service, dir) = (service.clone(), dir.path().to_path_buf());
+            std::thread::spawn(move || {
+                let gate = LaunchGate::acquire(&dir, Duration::ZERO).unwrap();
+                launch_settling(&gate, service.as_ref(), Duration::from_secs(30), || {
+                    // The child is still running when bootstrap returns.
+                    *service.outstanding.lock().unwrap() = true;
+                    tx.send(()).unwrap();
+                    Ok(())
+                })
+            })
+        };
+        rx.recv().unwrap();
+        // A CLI stop now cannot take the gate.
+        assert!(LaunchGate::acquire(dir.path(), Duration::from_millis(30)).is_err());
+        *service.outstanding.lock().unwrap() = false;
+        worker.join().unwrap().unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        assert!(!gate.inflight_live(), "settled in time: no marker");
     }
 
     // Codex r3 #1: a CLI stop that completes while the app has the job
@@ -1025,7 +1135,7 @@ mod tests {
         // An unreadable intent counts as a stop, never as "no stop".
         fs::create_dir(dir.path().join(STOP_INTENT)).unwrap();
         assert!(stop_intended(dir.path()));
-        let error = gated_launch(dir.path(), || Ok(())).unwrap_err();
+        let error = gated_launch(dir.path(), &service, || Ok(())).unwrap_err();
         assert_eq!(error.reason(), Some("cli_stopped"));
     }
 

@@ -866,7 +866,7 @@ impl RestartTarget {
         let gate_dir = config_dir.clone();
         // Codex r3 #1: a CLI stop that lands while the job is unloaded wins.
         match blocking(move || {
-            crate::update::registration::gated_launch(&gate_dir, || {
+            crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
                 service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
             })
         })
@@ -900,7 +900,9 @@ impl RestartTarget {
         let config_dir = self.config_dir();
         // Codex r3 #1: the heal after two unloaded reads honors a CLI stop.
         blocking(move || {
-            crate::update::registration::gated_launch(&config_dir, || service.bootstrap(&plist))
+            crate::update::registration::gated_launch(&config_dir, service.as_ref(), || {
+                service.bootstrap(&plist)
+            })
         })
         .await
     }
