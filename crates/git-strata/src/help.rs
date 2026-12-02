@@ -677,7 +677,11 @@ fresh (missing, inode/mtime changed, or older than 10 min for tmp, sessions
 and dot-dirs, 24 h for bases/deps snapshots, blob shards and trash entries)
 are re-sized in the background (4 threads, utility I/O). store.db* is sized
 every call. --refresh re-sizes everything in the background; poll `du` until
-scan.running is false. Needs the daemon (Busy daemon_down otherwise).
+scan.running is false, then scan.last_full.started at or after your request
+confirms the sweep. scan.running stays true while a refresh is owed, also
+while an update, restart or move holds the scan back (scan.paused is true
+then). A cancel or a daemon restart ends the scan without that sweep. Needs
+the daemon (Busy daemon_down otherwise).
 
 FIGURES (bytes)
   logical    sum of file lengths (what `ls -l` adds up)
@@ -691,8 +695,8 @@ DATA
   {root, now, total, store{all, db, blobs, tmp, other, trash{..., entries,
    eligible{entries, reclaim_min, reclaim_max}, young, floor_secs, gc}},
    bases{all, repos}, deps{all, repos}, sessions{all, list[{session, savings}]},
-   savings{live, cumulative}, scan{running, started, active, done, queued,
-   full, failed, unresolved, last_full}, took_ms}
+   savings{live, cumulative}, scan{running, paused, started, active, done,
+   queued, full, failed, unresolved, last_full}, took_ms}
   scan.active: units being measured now. scan.failed: every failed
   measurement; scan.unresolved: one {unit, error, at} per unit whose last
   measurement failed, until it is measured or confirmed gone.

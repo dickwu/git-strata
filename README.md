@@ -1190,17 +1190,23 @@ PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 ## Disk usage (`du`)
 
 `git-strata du` reports the data root's size from the daemon's cache in about
-a second; `git-strata du --refresh` re-sizes everything in the background
-(poll `du` until `data.scan.running` is false). Every figure carries `as_of`
+a second; `git-strata du --refresh` re-sizes everything in the background.
+Poll `du` until `data.scan.running` is false; then `data.scan.last_full.started`
+at or after your request confirms the sweep. `running` stays true while a
+refresh is owed, also while an update, restart or move holds the scan back
+(`data.scan.paused` is true then). A cancel or a daemon restart ends the scan
+without that sweep. Every figure carries `as_of`
 (when it was measured) plus `stale` / `pending` unit counts. Read-only; needs
 the daemon.
 
-`data.scan` reports the background pass: `running`, `started`, `active` (units
+`data.scan` reports the background pass: `running` (a pass runs or a full
+sweep is owed), `paused` (none runs now, yet a sweep is owed or units wait;
+absent from daemons before 0.3.7, read it as false), `started`, `active` (units
 being measured now), `done`, `queued`, `full`, `last_full`, `failed` (every
 failed measurement) and `unresolved` (one `{unit, error, at}` per unit whose
 last measurement failed, dropped once that unit is measured or confirmed gone;
 a directory that cannot be read keeps the entries of the units under it).
-`daemon status` carries `running`, `active`, `queued`, `done`, `full` and
+`daemon status` carries `running`, `paused`, `active`, `queued`, `done`, `full` and
 `unresolved_n` (the length of `unresolved`) as `data.scan`.
 
 Groups: `store` (`db` = store.db + -wal/-shm, sized every call; `blobs`, `tmp`,
