@@ -356,14 +356,27 @@ pub fn gated_launch<T>(
     launch_under(&gate, service, dispatch)
 }
 
-/// How long a launch keeps the gate after dispatch for its launchctl child
-/// to exit. One past its deadline is left to answer, holding its launchctl
-/// slot, until its hard ceiling (SIGTERM at 60 s, SIGKILL 10 s later); the
-/// in-flight marker covers the rest.
+/// How long a launch holds the gate in all, from its intent read to its
+/// launchctl child's exit (Codex l2r1 #2): well below the CLI stop's 30 s
+/// gate wait, so settling never makes a stop wait out the app. A child
+/// still running then is left to answer, holding its launchctl slot, until
+/// its hard ceiling (SIGTERM at 60 s, SIGKILL 10 s later); the in-flight
+/// marker covers the rest. A dispatch that itself overruns (a hung child is
+/// reported at its 15 s deadline) still ends the hold right after it, and a
+/// stop past its own wait goes ahead of the gate anyway.
 pub const LAUNCH_SETTLE: Duration = if cfg!(test) {
     Duration::from_millis(150)
 } else {
-    Duration::from_secs(30)
+    Duration::from_secs(20)
+};
+
+/// The part of [`LAUNCH_SETTLE`] a launch waits, before dispatch, for an
+/// earlier label change to settle; past it the launch is refused
+/// (`launch_in_flight`, retryable).
+const PRE_SETTLE: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(2)
 };
 
 fn settled(service: &dyn ServiceManager, budget: Duration) -> bool {
@@ -405,24 +418,34 @@ pub fn launch_under<T>(
 fn launch_settling<T>(
     gate: &LaunchGate,
     service: &dyn ServiceManager,
-    settle: Duration,
+    hold: Duration,
     dispatch: impl FnOnce() -> Result<T, GuiError>,
 ) -> Result<T, GuiError> {
+    let began = Instant::now();
     if gate.stop_intended().unwrap_or(true) {
         return Err(cli_stopped());
     }
-    if !settled(service, settle) {
+    if !settled(service, PRE_SETTLE.min(hold)) {
         return Err(launch_unsettled());
     }
     // Written before dispatch, so an app that dies while its child still
     // runs (the gate goes with the process) leaves the marker behind; it is
-    // removed only once the child is seen gone.
-    let _ = gate.mark_inflight();
+    // removed only once the child is seen gone. Codex l2r1 #1: no marker,
+    // no dispatch (a child nobody accounts for could land after a stop).
+    gate.mark_inflight().map_err(marker_unwritable)?;
     let result = dispatch();
-    if settled(service, settle) {
+    if settled(service, hold.saturating_sub(began.elapsed())) {
         let _ = gate.clear_inflight();
     }
     result
+}
+
+fn marker_unwritable(error: std::io::Error) -> GuiError {
+    GuiError::new(
+        Code::Unknown,
+        "The daemon launch could not be recorded for `git-strata daemon stop`",
+        json!({"reason": "launch_marker_unwritable", "error": error.to_string()}),
+    )
 }
 
 /// The user asked the app to start the daemon: a CLI stop no longer holds.
@@ -1257,6 +1280,54 @@ mod tests {
         worker.join().unwrap().unwrap();
         let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
         assert!(!gate.inflight_live(), "settled in time: no marker");
+    }
+
+    // Codex l2r1 #2: the gate is held for at most `hold` in all, dispatch
+    // included, so a CLI stop waiting on it is never outlasted by settling.
+    #[test]
+    fn a_launch_lets_go_of_the_gate_within_its_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        let service = FakeService::new(AgentState::Installed, plist);
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        let began = Instant::now();
+        launch_settling(&gate, &service, Duration::from_secs(1), || {
+            // A slow child that is still running when its call returns.
+            std::thread::sleep(Duration::from_millis(800));
+            *service.outstanding.lock().unwrap() = true;
+            Ok(())
+        })
+        .unwrap();
+        let held = began.elapsed();
+        assert!(
+            held < Duration::from_millis(1_400),
+            "held the gate {held:?}"
+        );
+        assert!(
+            gate.inflight_live(),
+            "unsettled: the marker covers the rest"
+        );
+    }
+
+    // Codex l2r1 #1: no dispatch without its in-flight marker; a marker that
+    // cannot be written is a refusal before any launchctl child.
+    #[test]
+    fn a_launch_whose_marker_cannot_be_written_is_not_dispatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        let service = FakeService::new(AgentState::Installed, plist);
+        fs::create_dir_all(
+            dir.path()
+                .join(strata_client::launch_gate::INFLIGHT)
+                .join("blocker"),
+        )
+        .unwrap();
+        let error = gated_launch(dir.path(), &service, || -> Result<(), GuiError> {
+            panic!("dispatched without its in-flight marker")
+        })
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("launch_marker_unwritable"));
+        assert!(crate::service::pre_dispatch_error(&error));
     }
 
     // Codex r3 #1: a CLI stop that completes while the app has the job

@@ -104,7 +104,7 @@ pub(crate) fn pre_dispatch_error(error: &GuiError) -> bool {
             error.detail["step"] == "print" || error.detail["dispatched"] == false
         }
         // The launch gate refused before any launchctl child (slice 1b).
-        Some("cli_stopped" | "launch_in_flight") => true,
+        Some("cli_stopped" | "launch_in_flight" | "launch_marker_unwritable") => true,
         Some(
             "no_home"
             | "foreign_home"
