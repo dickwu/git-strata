@@ -1289,7 +1289,9 @@ impl Du {
     pub fn resume_if_queued(self: &Arc<Self>) {
         {
             let st = self.scan_state();
-            if st.running || (st.queue.is_empty() && st.full_started.is_none()) {
+            if st.running
+                || (st.queue.is_empty() && st.full_started.is_none() && st.follow_up.is_none())
+            {
                 return;
             }
         }
@@ -1309,6 +1311,8 @@ impl Du {
             st.pass_closed = true;
             st.started_ms = now_ms();
             st.done = 0;
+            // A refresh a stopped pass left pending becomes this pass's sweep.
+            st.start_follow_up();
         }
         let me = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -1338,11 +1342,13 @@ impl Du {
                 }
             });
             let mut st = self.scan_state();
-            if st.queue.is_empty()
-                && !self.stop.load(Ordering::SeqCst)
-                && !self.drain.drain_requested()
-                && st.follow_up.is_some()
-            {
+            if st.queue.is_empty() && !self.stop.load(Ordering::SeqCst) && st.follow_up.is_some() {
+                // The sweep ended with a refresh pending. Queue it as a new
+                // full sweep before anything can report the scan idle: if a
+                // drain arrived meanwhile, the pass stops below with the
+                // follow-up queued (`full` stays true) and
+                // `resume_if_queued` runs it, so `running == false` never
+                // stands for a refresh that has not run.
                 if let Some(started) = st.full_started.take() {
                     lock(&self.cache).last_full = Some(FullPass {
                         started_ms: started,
@@ -1350,7 +1356,9 @@ impl Du {
                     });
                 }
                 st.start_follow_up();
-                continue;
+                if !self.drain.drain_requested() {
+                    continue;
+                }
             }
             if st.queue.is_empty() || self.stop.load(Ordering::SeqCst) {
                 if let Some(started) = st.full_started.take()
@@ -2541,6 +2549,55 @@ mod tests {
         assert!(du.scan_state().queue.is_empty());
         assert!(lock(&du.cache).last_full.is_some());
         assert!(keys.iter().all(|k| lock(&du.cache).units.contains_key(*k)));
+    }
+
+    /// Codex r2 #7: a drain that lands as the last unit finishes, with a
+    /// refresh pending, leaves that refresh queued as an open full sweep
+    /// (never an idle scan with the refresh lost), and resume runs it.
+    #[test]
+    fn a_drain_at_sweep_end_keeps_the_pending_refresh_and_resume_runs_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        {
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+            st.follow_up = Some(vec!["store/tmp".into(), "bases/app/t1".into()]);
+        }
+        let id = lease_on(&drain);
+        du.pass();
+        {
+            let st = du.scan_state();
+            assert!(!st.running);
+            assert!(st.follow_up.is_none());
+            assert_eq!(st.queue.len(), 2, "the refresh is queued, not dropped");
+            assert!(
+                st.full_started.is_some(),
+                "and reported as an open full sweep"
+            );
+        }
+        assert!(du.scan_json()["full"].as_bool().unwrap());
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
+        assert!(lock(&du.cache).last_full.is_some());
+    }
+
+    /// A refresh pending alone (older state) is still resumed.
+    #[test]
+    fn resume_runs_a_pending_refresh_with_nothing_else_queued() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.scan_state().follow_up = Some(vec!["store/tmp".into()]);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(du.scan_state().follow_up.is_none());
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
+        assert!(lock(&du.cache).last_full.is_some());
     }
 
     /// A lease also stops the walk of one big unit: nothing is written or
