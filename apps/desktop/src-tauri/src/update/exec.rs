@@ -18,6 +18,8 @@ use crate::error::GuiError;
 
 const BUNDLED_DAEMON: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad";
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+/// `launchctl disable gui/<uid>/com.gwd.git-stratad` as `pgrep -f` sees it.
+const AGENT_DISABLE_PATTERN: &str = "launchctl disable gui/[0-9]+/com[.]gwd[.]git-stratad$";
 
 /// Source and destination pairs for the administrator-approved CLI links.
 pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [
@@ -29,18 +31,35 @@ pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [
 ];
 
 pub enum Operation<'a> {
-    ZipBackup { bundle: &'a Path, zip: &'a Path },
-    UnzipBackup { zip: &'a Path, staging: &'a Path },
-    VerifyCodesign { bundle: &'a Path },
-    LintPlist { plist: &'a Path },
+    ZipBackup {
+        bundle: &'a Path,
+        zip: &'a Path,
+    },
+    UnzipBackup {
+        zip: &'a Path,
+        staging: &'a Path,
+    },
+    VerifyCodesign {
+        bundle: &'a Path,
+    },
+    LintPlist {
+        plist: &'a Path,
+    },
     DaemonVersion,
     DaemonCdhash,
     DaemonRequirement,
-    PrintDaemonPlist { program: &'a Path },
-    CheckDaemonConfig { config: &'a Path },
+    PrintDaemonPlist {
+        program: &'a Path,
+    },
+    CheckDaemonConfig {
+        config: &'a Path,
+    },
     UpdateSkills,
     BrewUninstallFormula,
     AdminCliLink(AdminCliLinkOperation),
+    /// `pgrep -f` for a still-running `launchctl disable` of the agent
+    /// label (read-only; exit 0 = found, 1 = none).
+    FindAgentDisable,
 }
 
 impl<'a> Operation<'a> {
@@ -115,6 +134,10 @@ impl<'a> Operation<'a> {
                     flag("dickwu/tap/git-strata"),
                 ],
             ),
+            Self::FindAgentDisable => (
+                "/usr/bin/pgrep",
+                vec![flag("-f"), flag(AGENT_DISABLE_PATTERN)],
+            ),
             Self::AdminCliLink(operation) => {
                 let (program, args) = operation.argv();
                 return (program, Vec::from(args));
@@ -152,6 +175,7 @@ fn probe_deadline(operation: &Operation<'_>) -> Option<Duration> {
         Operation::DaemonVersion | Operation::DaemonCdhash | Operation::DaemonRequirement => {
             Some(Duration::from_secs(20))
         }
+        Operation::FindAgentDisable => Some(Duration::from_secs(5)),
         // `--deep --strict` reads every file in the bundle.
         Operation::VerifyCodesign { .. } => Some(Duration::from_secs(120)),
         _ => None,
@@ -262,6 +286,15 @@ fn exec_timeout(deadline: Duration) -> GuiError {
         ),
         json!({"reason": "update_exec_timeout", "deadline_s": deadline.as_secs()}),
     )
+}
+
+/// Whether a `launchctl disable` of the agent label is still running for
+/// this login. Anything but pgrep's "no match" (exit 1) counts as running.
+pub(crate) fn agent_disable_running() -> bool {
+    let Some(home) = crate::service::scope::login_home() else {
+        return true;
+    };
+    !matches!(run(&home, Operation::FindAgentDisable), Ok(output) if output.status.code() == Some(1))
 }
 
 /// `codesign -d` writes the display text to stderr.
@@ -387,6 +420,24 @@ mod bounded_tests {
     }
 
     #[test]
+    fn the_disable_pattern_names_the_agent_label() {
+        assert_eq!(
+            super::AGENT_DISABLE_PATTERN.replace("[.]", "."),
+            format!(
+                "launchctl disable gui/[0-9]+/{}$",
+                crate::service::AGENT_LABEL
+            )
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_agent_disable_runs_during_tests() {
+        // Read-only pgrep; nothing disables the agent while tests run.
+        assert!(!super::agent_disable_running());
+    }
+
+    #[test]
     fn a_descendant_holding_a_pipe_cannot_outlast_the_deadline() {
         // The direct child exits at once; its background `sleep` keeps
         // stdout open for 3 s (and then exits on its own).
@@ -438,6 +489,7 @@ mod tests {
             Operation::CheckDaemonConfig { config },
             Operation::UpdateSkills,
             Operation::BrewUninstallFormula,
+            Operation::FindAgentDisable,
             Operation::AdminCliLink(AdminCliLinkOperation::fixture()),
         ];
         for operation in operations {
@@ -477,6 +529,13 @@ mod tests {
                 Operation::BrewUninstallFormula => (
                     "/opt/homebrew/bin/brew",
                     &["uninstall", "--formula", "dickwu/tap/git-strata"],
+                ),
+                Operation::FindAgentDisable => (
+                    "/usr/bin/pgrep",
+                    &[
+                        "-f",
+                        "launchctl disable gui/[0-9]+/com[.]gwd[.]git-stratad$",
+                    ],
                 ),
                 Operation::AdminCliLink(operation) => {
                     let (_, expected) = operation.argv();

@@ -28,50 +28,12 @@ const DEADLINE: Duration = Duration::from_secs(15);
 /// ones included (they keep running under a reaper thread).
 static DISABLES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a `launchctl disable` of `label` is running anywhere for this
-/// user: ours (counted) or one left by an earlier app process (found with
-/// `pgrep`). A pgrep that fails or does not answer counts as outstanding.
-fn disable_outstanding(label: &str) -> bool {
-    if DISABLES_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
-        return true;
-    }
-    let pattern = format!(
-        "launchctl disable gui/[0-9]+/{}$",
-        label.replace('.', "[.]")
-    );
-    let uid = unsafe { libc::getuid() }.to_string();
-    let Ok(mut child) = Command::new("/usr/bin/pgrep")
-        .args(["-U", &uid, "-f", &pattern])
-        .env_clear()
-        .current_dir("/")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return true;
-    };
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            // pgrep: 0 = a match, 1 = none, anything else = error.
-            Ok(Some(status)) => return status.code() != Some(1),
-            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
-                thread::sleep(Duration::from_millis(20))
-            }
-            _ => {
-                // Never a force-kill (U5): SIGTERM and a reaper.
-                // SAFETY: our own unreaped child.
-                unsafe {
-                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-                }
-                thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return true;
-            }
-        }
-    }
+/// Whether a `launchctl disable` of the agent label is running anywhere:
+/// ours (counted) or one left by an earlier app process (a fixed `pgrep`
+/// in the updater runner). A pgrep that fails or does not answer counts as
+/// outstanding.
+fn disable_outstanding() -> bool {
+    DISABLES_IN_FLIGHT.load(Ordering::SeqCst) > 0 || crate::update::exec::agent_disable_running()
 }
 /// Limit for diagnostics. The structured probes need the full stdout.
 const OUTPUT_CAP: usize = 8 * 1024;
@@ -531,7 +493,8 @@ impl ServiceManager for Launchctl {
     }
 
     fn disable_outstanding(&self, label: &str) -> Result<bool, GuiError> {
-        Ok(disable_outstanding(label))
+        check_label(Verb::Disable, label)?;
+        Ok(disable_outstanding())
     }
 
     fn print_disabled(&self, label: &str) -> Result<bool, GuiError> {
@@ -543,8 +506,10 @@ impl ServiceManager for Launchctl {
 #[cfg(all(test, target_os = "macos"))]
 mod outstanding_tests {
     #[test]
-    fn no_disable_of_an_unknown_label_is_outstanding() {
-        // Read-only: pgrep for a label nothing uses.
-        assert!(!super::disable_outstanding("io.example.never-registered"));
+    fn the_in_flight_count_alone_makes_a_disable_outstanding() {
+        use std::sync::atomic::Ordering;
+        super::DISABLES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        assert!(super::disable_outstanding());
+        super::DISABLES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 }
