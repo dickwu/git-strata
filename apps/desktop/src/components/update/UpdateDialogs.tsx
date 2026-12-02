@@ -23,6 +23,7 @@ import {
   manualUpdateIntro,
   operationErrorCopy,
   SKILL_COMMAND,
+  permissionPendingCopy,
   updateCopy,
 } from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
@@ -516,12 +517,7 @@ export function UpdateProgressContent({
       {state.phase === 'waiting_permission' && (
         <p>Allow access in System Settings → Privacy &amp; Security → Files and Folders.</p>
       )}
-      {state.phase === 'permission_pending' && (
-        <p>
-          Allow access in System Settings → Privacy &amp; Security → Files and Folders, then click
-          Finish restart. It does not restart the daemon again.
-        </p>
-      )}
+      {state.phase === 'permission_pending' && <p>{permissionPendingCopy('restart').hint}</p>}
       {state.phase === 'daemon_failed' && (
         <>
           <p>{state.reason}</p>

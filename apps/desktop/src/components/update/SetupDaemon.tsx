@@ -4,6 +4,7 @@ import { Alert, Button, Checkbox, Modal, Space } from 'antd';
 import { useState } from 'react';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateCommandResults, UpdateState } from '@/lib/types';
+import { permissionPendingCopy } from '@/lib/updateCopy';
 import { CliLink } from './CliLink';
 
 interface SchemaWarning {
@@ -53,6 +54,8 @@ export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
   const [warning, setWarning] = useState<SchemaWarning | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [done, setDone] = useState(false);
+  // The budget ended on the permission prompt; the next click only re-verifies.
+  const [pending, setPending] = useState(false);
 
   async function setup(review?: SchemaWarning) {
     setBusy(true);
@@ -63,7 +66,11 @@ export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
       if (!inTauri()) throw new Error('Open GIT STRATA to set up the daemon.');
       const { Channel, invoke } = await import('@tauri-apps/api/core');
       const onProgress = new Channel<UpdateState>();
-      onProgress.onmessage = (update) => setPhase(update.phase);
+      let last = 'idle' as UpdateState['phase'];
+      onProgress.onmessage = (update) => {
+        last = update.phase;
+        setPhase(update.phase);
+      };
       const args: UpdateCommandArgs['daemon_setup'] = {
         onProgress,
         schemaAcknowledgement: review?.target,
@@ -72,6 +79,10 @@ export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
         ...args,
         setupReviewId: review?.reviewId,
       });
+      if (last === 'permission_pending') {
+        setPending(true);
+        return;
+      }
     } catch (cause) {
       const problem = asGuiError(cause);
       const migration = readWarning(problem);
@@ -85,6 +96,7 @@ export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
       setBusy(false);
     }
     setWarning(null);
+    setPending(false);
     setDone(true);
     onReady?.();
   }
@@ -98,10 +110,18 @@ export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
         </>
       ) : (
         <Button type="primary" loading={busy} onClick={() => void setup()}>
-          Set up daemon
+          {pending ? permissionPendingCopy('setup').action : 'Set up daemon'}
         </Button>
       )}
       {busy && <output>{progressText(phase)}</output>}
+      {pending && !busy && !done && (
+        <Alert
+          type="info"
+          showIcon
+          title="The daemon is waiting for macOS permission."
+          description={permissionPendingCopy('setup').hint}
+        />
+      )}
       {error && <Alert type="error" showIcon title={error} />}
       <Modal
         title="Confirm store migration"

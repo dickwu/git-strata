@@ -5,6 +5,7 @@ import { useRef, useState } from 'react';
 import { drainErrorCopy, drainingText } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
+import { permissionPendingCopy } from '@/lib/updateCopy';
 
 export type MoveDaemonMode = 'formula' | 'program_missing' | 'resume' | 'unavailable';
 
@@ -82,6 +83,8 @@ export function MoveDaemon({
   const repair = incomplete && detail.retry_move !== true;
   const needsServiceExit = repair && detail.confirm_service_exit === true;
   const done = state?.phase === 'done';
+  // The budget ended on the permission prompt; the record stays at its verify phase.
+  const pending = state?.phase === 'permission_pending';
   const cancelled = state?.phase === 'cancelled';
   const restored = state?.phase === 'restored';
   const finished = done || cancelled || restored;
@@ -152,7 +155,8 @@ export function MoveDaemon({
     }
   }
 
-  const buttonText = repair ? 'Check repair'
+  const buttonText = pending ? permissionPendingCopy('move').action
+    : repair ? 'Check repair'
     : review ? 'Recheck and move'
     : incomplete ? 'Try the move again'
     : resume ? 'Resume move'
@@ -186,7 +190,7 @@ export function MoveDaemon({
           ) : (
             <>
               <Button onClick={() => setOpen(false)}>Close</Button>
-              {resume && !review && !incomplete && !finished && kind !== 'move_cancel_blocked' && (
+              {resume && !review && !incomplete && !finished && !pending && kind !== 'move_cancel_blocked' && (
                 <Button onClick={() => move('cancel')}>Cancel saved move</Button>
               )}
               {repair && detail.can_resume === true && (
@@ -208,10 +212,18 @@ export function MoveDaemon({
         {running && <p aria-live="polite">{cancelling ? 'Checking whether the move can be cancelled…' : progressText(state)}</p>}
         {done && <Alert type="success" showIcon title="The app’s daemon is running." />}
         {cancelled && <Alert type="info" showIcon title="The daemon move was cancelled." />}
+        {pending && !running && (
+          <Alert
+            type="info"
+            showIcon
+            title="The daemon is waiting for macOS permission."
+            description={permissionPendingCopy('move').hint}
+          />
+        )}
         {restored && (
           <Alert type="info" showIcon title={error?.message ?? 'The formula daemon is running again.'} />
         )}
-        {!running && !error && !finished && (
+        {!running && !error && !finished && !pending && (
           <p>
             {resume
               ? 'GIT STRATA will check the saved move and continue from the recorded phase.'

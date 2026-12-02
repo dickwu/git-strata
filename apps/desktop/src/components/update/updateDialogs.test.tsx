@@ -3,7 +3,12 @@ import { QueryClient, QueryClientProvider, type UseQueryResult } from '@tanstack
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DaemonStatus, DuReply, UpdateState, UpdateTarget } from '@/lib/types';
 import { releaseNotesUrl, schemaWarning, type UpdateOperation } from '@/lib/update';
-import { DAEMON_LOG, operationErrorCopy, updateCopy } from '@/lib/updateCopy';
+import {
+  DAEMON_LOG,
+  operationErrorCopy,
+  permissionPendingCopy,
+  updateCopy,
+} from '@/lib/updateCopy';
 import { DaemonStatusContent } from '../DaemonStatusModal';
 import {
   canDismissUpdateProgress,
@@ -299,6 +304,20 @@ describe('update progress', () => {
     expect(html).toContain('It does not restart the daemon again.');
     expect(html).toContain('>Close<');
     expect(html).toContain('>Finish restart<');
+  });
+
+  test('restart, Move and Setup each finish a permission wait with their own click', () => {
+    for (const [kind, action, again] of [
+      ['restart', 'Finish restart', 'It does not restart the daemon again.'],
+      ['move', 'Finish move', 'It only checks the daemon again.'],
+      ['setup', 'Finish setup', 'It does not set up the daemon again.'],
+    ] as const) {
+      const copy = permissionPendingCopy(kind);
+      expect(copy.action).toBe(action);
+      expect(copy.hint).toContain('Privacy & Security → Files and Folders');
+      expect(copy.hint).toContain(`then click ${action}.`);
+      expect(copy.hint).toContain(again);
+    }
   });
 
   test('a failed download includes the target and can be retried', () => {

@@ -7,6 +7,7 @@ import type { DaemonStatus, GuiError, UpdateState, UpdateTarget } from '@/lib/ty
 import { isProgress, schemaAcknowledgementRequest, useUpdates } from '@/lib/update';
 import { useLoginItem } from '@/lib/loginItem';
 import { drainRefusal } from '@/lib/drainBlockers';
+import { permissionPendingCopy } from '@/lib/updateCopy';
 import { useUpdateSettings } from '@/lib/updateSettings';
 import {
   CancelAfterStopDialog,
@@ -192,7 +193,13 @@ export function UpdateControls({
                 }
               : undefined
         }
-        retryLabel={drainRetry ? 'Try again' : permissionRetry ? 'Finish restart' : undefined}
+        retryLabel={
+          drainRetry
+            ? 'Try again'
+            : permissionRetry
+              ? permissionPendingCopy('restart').action
+              : undefined
+        }
       />
     );
   }

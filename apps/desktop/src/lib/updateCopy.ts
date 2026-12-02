@@ -141,3 +141,26 @@ function downloadSizes(received?: number | null, total?: number | null): string 
 function formatMb(bytes: number): string {
   return (bytes / 1_000_000).toFixed(1);
 }
+
+export type PermissionPendingKind = 'restart' | 'move' | 'setup';
+
+/**
+ * A restart, Move or Setup whose budget ended on the macOS permission
+ * prompt: what to allow, and the one click that finishes without starting
+ * the operation over.
+ */
+export function permissionPendingCopy(kind: PermissionPendingKind): {
+  action: string;
+  hint: string;
+} {
+  const action = { restart: 'Finish restart', move: 'Finish move', setup: 'Finish setup' }[kind];
+  const again = {
+    restart: 'It does not restart the daemon again.',
+    move: 'It only checks the daemon again.',
+    setup: 'It does not set up the daemon again.',
+  }[kind];
+  return {
+    action,
+    hint: `Allow access in System Settings → Privacy & Security → Files and Folders, then click ${action}. ${again}`,
+  };
+}
