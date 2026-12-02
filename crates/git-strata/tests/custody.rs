@@ -55,6 +55,25 @@ impl Rules {
                 // this worker spawned. Supervisor and App have no exemption.
                 code = code.replacen("libc::killpg(child.id() as i32, libc::SIGKILL);", "", 1);
             }
+            if path.ends_with("apps/desktop/src-tauri/src/service/bounded.rs") {
+                // peilin's decision (mythos plan slice 2): the app's own
+                // label-change `launchctl` child past its hard ceiling gets
+                // SIGTERM, then SIGKILL. Only the Ceiling policy sends it,
+                // and only service/launchctl.rs builds that policy (checked
+                // below); the daemon and probes are never force-killed.
+                code = code.replacen("signal(&mut child, libc::SIGKILL);", "", 1);
+            }
+            if path.extension().is_some_and(|x| x == "rs")
+                && path.to_string_lossy().contains("apps/desktop/src-tauri/src/")
+                && !path.ends_with("service/bounded.rs")
+                && !path.ends_with("service/launchctl.rs")
+            {
+                assert!(
+                    !code.contains("AtDeadline::Ceiling"),
+                    "the SIGKILL ceiling outside launchctl in {}",
+                    path.display()
+                );
+            }
             assert!(
                 !self.unlock.is_match(&code),
                 "explicit custody unlock in {}",
