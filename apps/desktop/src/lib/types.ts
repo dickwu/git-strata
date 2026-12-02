@@ -561,7 +561,8 @@ export type StartProgress =
   | { phase: 'ready' };
 
 export interface Started {
-  action: 'kickstart' | 'bootstrap';
+  /** 'observed': a changed build's old process was still running; nothing was dispatched. */
+  action: 'kickstart' | 'bootstrap' | 'observed';
   waited_ms: number;
 }
 

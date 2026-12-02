@@ -148,6 +148,9 @@ pub struct LegacyAgent {
 pub enum Action {
     Kickstart,
     Bootstrap,
+    /// Nothing dispatched: a changed build's old process was still running,
+    /// so Start only waited on it (Codex r3 #5, mythos plan slice 5).
+    Observed,
 }
 
 /// Progress for the Start button, sent over a channel while it runs.
@@ -336,6 +339,7 @@ pub fn run(sm: &dyn ServiceManager, action: Action, plist: &Path) -> Result<(), 
     match action {
         Action::Kickstart => sm.kickstart(AGENT_LABEL),
         Action::Bootstrap => sm.bootstrap(plist),
+        Action::Observed => Ok(()),
     }
 }
 
@@ -650,40 +654,111 @@ impl Starter {
         // Start holds the gate itself (taken above): its re-register
         // dispatches under that gate instead of taking it again.
         let dir = config_dir.unwrap_or_default();
-        tokio::task::spawn_blocking(move || {
-            let held = launch_gate;
-            // Start's own launch settles under the gate too (slice 1b).
-            let go = |action: Action| match held.as_ref() {
-                Some(gate) => crate::update::registration::launch_under(gate, sm.as_ref(), || {
-                    run(sm.as_ref(), action, &p)
-                }),
-                None => run(sm.as_ref(), action, &p),
-            };
-            match journal.filter(|_| reregister) {
-                Some(store) => {
-                    match crate::update::registration::reregister_down_daemon_gated(
+        let observing = {
+            let (sm, dir) = (sm.clone(), dir.clone());
+            tokio::task::spawn_blocking(move || {
+                let held = launch_gate;
+                // Start's own launch settles under the gate too (slice 1b).
+                let go = |action: Action| match held.as_ref() {
+                    Some(gate) => {
+                        crate::update::registration::launch_under(gate, sm.as_ref(), || {
+                            run(sm.as_ref(), action, &p)
+                        })
+                    }
+                    None => run(sm.as_ref(), action, &p),
+                };
+                match journal.filter(|_| reregister) {
+                    Some(store) => match crate::update::registration::reregister_down_daemon_gated(
                         sm.as_ref(),
                         &p,
                         &store,
                         &dir,
                         held.as_ref(),
                     ) {
+                        // A changed build is never kickstarted (Codex r3
+                        // #5): the old process may exit at any moment and
+                        // a kickstart would then launch the new binary on
+                        // the old registration. Send nothing; watch it. The
+                        // gate is let go while watching (a CLI stop may run;
+                        // the later re-register takes the gate and honours
+                        // its intent).
                         Err(e) if e.reason() == Some("daemon_still_running") => {
-                            go(Action::Kickstart)
+                            drop(held);
+                            Ok(Some(store))
                         }
-                        other => other,
-                    }
+                        other => other.map(|()| None),
+                    },
+                    None => go(action).map(|()| None),
                 }
-                None => go(action),
-            }
-        })
-        .await
-        .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??;
+            })
+            .await
+            .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??
+        };
+        let mut probe = probe;
+        if let Some(store) = observing {
+            action = Action::Observed;
+            observe_running(&mut probe, self.policy, sm, plist.clone(), store, dir).await?;
+        }
         let waited = wait_ready(probe, self.policy, progress).await?;
         Ok(Started {
             action,
             waited_ms: waited.as_millis() as u64,
         })
+    }
+}
+
+/// Start found a changed build's old process still running and sent
+/// nothing. Wait for it within the start budget: if it serves, Start is
+/// done; once `print` shows it gone, re-register (journaled, through the
+/// launch gate) exactly once, then [`wait_ready`] as usual. Nothing is ever
+/// kickstarted here.
+async fn observe_running<F, Fut>(
+    probe: &mut F,
+    policy: WaitPolicy,
+    sm: Arc<dyn ServiceManager>,
+    plist: PathBuf,
+    store: crate::update::txn::TxnStore,
+    dir: PathBuf,
+) -> Result<(), GuiError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Value, GuiError>>,
+{
+    let started = Instant::now();
+    let mut store = Some(store);
+    loop {
+        if classify(&probe().await) == Seen::Ready {
+            return Ok(());
+        }
+        let journal = store.take().expect("observing journal");
+        let (sm2, p, d) = (sm.clone(), plist.clone(), dir.clone());
+        let (result, journal) = tokio::task::spawn_blocking(move || {
+            // Takes the gate itself: a CLI stop since this Start holds.
+            let result = crate::update::registration::reregister_down_daemon_gated(
+                sm2.as_ref(),
+                &p,
+                &journal,
+                &d,
+                None,
+            );
+            (result, journal)
+        })
+        .await
+        .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))?;
+        match result {
+            // Re-registered once; the caller waits for it to serve.
+            Ok(()) => return Ok(()),
+            Err(e) if e.reason() == Some("daemon_still_running") => {}
+            Err(e) => return Err(e),
+        }
+        store = Some(journal);
+        if started.elapsed() + policy.interval > policy.timeout {
+            return Err(GuiError::start_waited(
+                &Seen::Down,
+                policy.timeout.as_secs(),
+            ));
+        }
+        tokio::time::sleep(policy.interval).await;
     }
 }
 

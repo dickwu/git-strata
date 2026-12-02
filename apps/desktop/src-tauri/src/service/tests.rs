@@ -1469,3 +1469,148 @@ fn reregister_stopped_job_goes_through_the_dispatch_fence() {
     assert_eq!(error.reason(), Some("bootout_target_changed"));
     assert_eq!(*live.trace.lock().unwrap(), ["disable", "enable"]);
 }
+
+/// Codex r3 #5 (mythos plan slice 5): a launchd job whose process stays up
+/// for the first `running_prints` prints, then exits; bootout unloads it and
+/// bootstrap loads and starts it again.
+struct OldProcess {
+    running_prints: Mutex<u32>,
+    loaded: Mutex<bool>,
+    calls: Mutex<Vec<Verb>>,
+}
+
+impl OldProcess {
+    fn new(running_prints: u32) -> Arc<OldProcess> {
+        Arc::new(OldProcess {
+            running_prints: Mutex::new(running_prints),
+            loaded: Mutex::new(true),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+    fn calls(&self) -> Vec<Verb> {
+        self.calls.lock().unwrap().clone()
+    }
+    fn count(&self, verb: Verb) -> usize {
+        self.calls().iter().filter(|v| **v == verb).count()
+    }
+    fn record(&self, verb: Verb) {
+        self.calls.lock().unwrap().push(verb);
+    }
+}
+
+impl ServiceManager for OldProcess {
+    fn print(&self, _label: &str) -> Result<Option<String>, GuiError> {
+        self.record(Verb::Print);
+        if !*self.loaded.lock().unwrap() {
+            return Ok(None);
+        }
+        let mut left = self.running_prints.lock().unwrap();
+        let pid = (*left > 0).then_some(42);
+        *left = left.saturating_sub(1);
+        Ok(Some(job_dump(None, pid)))
+    }
+    fn kickstart(&self, _label: &str) -> Result<(), GuiError> {
+        self.record(Verb::Kickstart);
+        Ok(())
+    }
+    fn bootstrap(&self, _plist: &Path) -> Result<(), GuiError> {
+        self.record(Verb::Bootstrap);
+        *self.loaded.lock().unwrap() = true;
+        *self.running_prints.lock().unwrap() = u32::MAX;
+        Ok(())
+    }
+    fn bootout(&self, _label: &str) -> Result<(), GuiError> {
+        self.record(Verb::Bootout);
+        *self.loaded.lock().unwrap() = false;
+        Ok(())
+    }
+    fn disable(&self, _label: &str) -> Result<(), GuiError> {
+        self.record(Verb::Disable);
+        Ok(())
+    }
+    fn enable(&self, _label: &str) -> Result<(), GuiError> {
+        self.record(Verb::Enable);
+        Ok(())
+    }
+    fn print_disabled(&self, _label: &str) -> Result<bool, GuiError> {
+        self.record(Verb::PrintDisabled);
+        Ok(false)
+    }
+}
+
+/// A Start with the lifecycle lock and a build check reporting a change.
+fn changed_build_starter(home: &Path, sm: Arc<OldProcess>) -> Starter {
+    Starter::new(Some(home.to_path_buf()), Some(home.to_path_buf()), sm, FAST)
+        .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())))
+        .with_build_check(Arc::new(|| true))
+}
+
+#[test]
+fn start_never_kickstarts_a_changed_build_whose_process_is_still_running() {
+    let h = home(true);
+    let old = OldProcess::new(u32::MAX);
+    let mut on = |_p: Progress| {};
+    let r = rt()
+        .block_on(
+            changed_build_starter(h.path(), old.clone())
+                .start(scripted(vec![down(), down(), Ok(json!({}))]), &mut on),
+        )
+        .unwrap();
+    // The old process answered: Start is done, and nothing was dispatched.
+    assert_eq!(r.action, Action::Observed);
+    for verb in [
+        Verb::Kickstart,
+        Verb::Bootstrap,
+        Verb::Disable,
+        Verb::Bootout,
+        Verb::Enable,
+    ] {
+        assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
+    }
+}
+
+#[test]
+fn start_reregisters_once_the_old_process_is_gone() {
+    let h = home(true);
+    // Running for Start's own print and the first observation's two.
+    let old = OldProcess::new(5);
+    let watched = old.clone();
+    let probe = move || {
+        std::future::ready(if watched.count(Verb::Bootstrap) > 0 {
+            Ok(json!({}))
+        } else {
+            down()
+        })
+    };
+    let mut on = |_p: Progress| {};
+    let r = rt()
+        .block_on(changed_build_starter(h.path(), old.clone()).start(probe, &mut on))
+        .unwrap();
+    assert_eq!(r.action, Action::Observed);
+    assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Disable), 1, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Bootout), 1, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
+}
+
+#[test]
+fn start_times_out_without_dispatching_when_the_process_never_serves() {
+    let h = home(true);
+    let old = OldProcess::new(u32::MAX);
+    let mut on = |_p: Progress| {};
+    let e = rt()
+        .block_on(
+            changed_build_starter(h.path(), old.clone()).start(scripted(vec![down()]), &mut on),
+        )
+        .unwrap_err();
+    assert_eq!(e.reason(), GuiError::start_waited(&Seen::Down, 0).reason());
+    for verb in [
+        Verb::Kickstart,
+        Verb::Bootstrap,
+        Verb::Disable,
+        Verb::Bootout,
+        Verb::Enable,
+    ] {
+        assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
+    }
+}
