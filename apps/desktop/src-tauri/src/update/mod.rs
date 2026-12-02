@@ -788,7 +788,7 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
             // Finish an interrupted re-register first; then an install,
             // rollback or Move record owns the daemon and its own
             // reconciliation starts it.
-            reregister_journal::reconcile(&journal, &service, &plist_for_home(&home))?;
+            reregister_journal::reconcile(&journal, &service)?;
             journal.require_idle()?;
             registration::recover_sync(
                 &home,

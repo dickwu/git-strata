@@ -1,9 +1,9 @@
 //! Journaled re-register (fable report Rule 4). Every re-register writes
 //! `update.json.reregister` before it disables the label, so a quit, crash
 //! or late `disable` between `disable` and `enable` is never read as the
-//! user's intent. The record is reconciled (label enabled again, the job
-//! bootstrapped if it is not loaded) under the lifecycle lock before any
-//! Start or supervisor pass, and `require_idle` refuses while it exists.
+//! user's intent. The record is reconciled (label enabled again) under the
+//! lifecycle lock before any Start or supervisor pass, which then decide
+//! whether to load the job; `require_idle` refuses while it exists.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -123,13 +123,8 @@ fn settled_enabled(service: &dyn ServiceManager) -> bool {
 /// Finish an interrupted re-register. Caller holds the lifecycle lock.
 /// Returns whether there was a record. The record guards the disable
 /// fence, so it closes once the label is observed enabled again (or was
-/// disabled before the flow began); loading the job is then best effort,
-/// and a job that stays unloaded is the supervisor's ordinary case.
-pub fn reconcile(
-    store: &TxnStore,
-    service: &dyn ServiceManager,
-    plist: &Path,
-) -> Result<bool, GuiError> {
+/// disabled before the flow began). It never loads the job.
+pub fn reconcile(store: &TxnStore, service: &dyn ServiceManager) -> Result<bool, GuiError> {
     let document = store.document()?;
     let Some(record) = document.get(KEY).filter(|value| !value.is_null()).cloned() else {
         return Ok(false);
@@ -153,10 +148,8 @@ pub fn reconcile(
         }
     }
     clear(store)?;
-    // Bootstrap only the plist this record was written for.
-    let same_plist = record["plist"].as_str() == Some(&*plist.display().to_string());
-    if was_enabled && same_plist && service.print(AGENT_LABEL)?.is_none() && plist.is_file() {
-        service.bootstrap(plist)?;
-    }
+    // Loading the job is left to the caller: Start loads it (the user asked)
+    // and the supervisor's table decides, so a CLI stop issued after an
+    // interrupted bootstrap is never reversed here.
     Ok(true)
 }

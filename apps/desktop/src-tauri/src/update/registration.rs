@@ -119,8 +119,8 @@ pub enum Supervise {
     /// current plist (a kickstart would run a changed binary under the old
     /// registration).
     Reregister,
-    /// `git-strata daemon stop`: unloaded after a SIGTERM, same build. It
-    /// stays stopped until Start.
+    /// `git-strata daemon stop`: unloaded after a SIGTERM, whatever the
+    /// recorded build. It stays stopped until Start.
     StayStopped,
 }
 
@@ -146,8 +146,11 @@ pub fn supervise(o: &Observed) -> Supervise {
     }
     match o.job {
         Job::Running => Supervise::Leave,
-        _ if !o.same_build => Supervise::Reregister,
+        // An explicit stop wins over a changed or unrecorded build: an
+        // unloaded job after a SIGTERM stays stopped until Start (a stale
+        // stamp must never reverse a CLI stop).
         Job::Unloaded if o.last_shutdown == Some("sigterm") => Supervise::StayStopped,
+        _ if !o.same_build => Supervise::Reregister,
         Job::Unloaded => Supervise::Reregister,
         Job::Stopped { failed: true } => Supervise::Leave,
         Job::Stopped { failed: false } => Supervise::Kickstart,
@@ -444,11 +447,15 @@ mod tests {
     fn the_supervisor_starts_a_down_daemon_except_after_a_cli_stop() {
         use Supervise::*;
         let stopped = Job::Stopped { failed: false };
-        // An explicit `git-strata daemon stop`: unloaded, SIGTERM, same build.
-        assert_eq!(
-            supervise(&observed(Job::Unloaded, Some("sigterm"), true)),
-            StayStopped
-        );
+        // An explicit `git-strata daemon stop`: unloaded, SIGTERM, with the
+        // same build or a stale/unrecorded stamp.
+        for same in [true, false] {
+            assert_eq!(
+                supervise(&observed(Job::Unloaded, Some("sigterm"), same)),
+                StayStopped,
+                "same_build={same}"
+            );
+        }
         // Everything else that is down starts.
         for mode in [None, Some("stop"), Some("hold"), Some("restart")] {
             assert_eq!(
@@ -465,9 +472,13 @@ mod tests {
                 "{mode:?}"
             );
         }
-        // A changed or unrecorded build is never kickstarted.
-        for job in [Job::Unloaded, stopped] {
-            for mode in [None, Some("sigterm")] {
+        // A changed or unrecorded build is never kickstarted (an unloaded
+        // job after a SIGTERM stays stopped, above).
+        for (job, modes) in [
+            (Job::Unloaded, &[None][..]),
+            (stopped, &[None, Some("sigterm")][..]),
+        ] {
+            for &mode in modes {
                 assert_eq!(
                     supervise(&observed(job, mode, false)),
                     Reregister,
@@ -957,13 +968,15 @@ mod tests {
         // Next Start or supervisor pass: enable, bootstrap, close.
         *service.failed_enables.lock().unwrap() = 0;
         service.trace.lock().unwrap().clear();
-        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
-        assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        // Reconcile only lifts the fence; loading is the caller's decision
+        // (Start loads; the supervisor's table honors a CLI stop).
+        assert_eq!(*service.trace.lock().unwrap(), ["enable"]);
         assert!(!*service.disabled.lock().unwrap());
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
         journal.require_idle().unwrap();
         // Nothing to do the second time.
-        assert!(!reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert!(!reregister_journal::reconcile(&journal, &service).unwrap());
     }
 
     #[test]
@@ -980,7 +993,7 @@ mod tests {
         reregister_journal::unwind(&journal, &service);
         assert!(reregister_journal::pending(&journal).unwrap().is_some());
         assert_eq!(
-            reregister_journal::reconcile(&journal, &service, &plist)
+            reregister_journal::reconcile(&journal, &service)
                 .unwrap_err()
                 .reason(),
             Some("reregister_pending")
@@ -989,7 +1002,7 @@ mod tests {
         // It landed late (label disabled again) and exited: reconcile repairs it.
         *service.disabled.lock().unwrap() = true;
         *service.outstanding.lock().unwrap() = false;
-        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
         assert!(!*service.disabled.lock().unwrap());
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
     }
@@ -1012,7 +1025,7 @@ mod tests {
             .unwrap();
         service.trace.lock().unwrap().clear();
         assert_eq!(
-            reregister_journal::reconcile(&journal, &service, &plist)
+            reregister_journal::reconcile(&journal, &service)
                 .unwrap_err()
                 .reason(),
             Some("move_in_progress")
@@ -1037,18 +1050,6 @@ mod tests {
     }
 
     #[test]
-    fn a_record_for_another_plist_is_not_bootstrapped() {
-        let dir = tempfile::tempdir().unwrap();
-        let plist = dir.path().join("com.gwd.git-stratad.plist");
-        fs::write(&plist, b"plist").unwrap();
-        let service = FakeService::new(AgentState::Installed, plist.clone());
-        let journal = store(&dir);
-        reregister_journal::begin_known(&journal, true, &dir.path().join("old.plist")).unwrap();
-        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
-        assert!(!service.trace.lock().unwrap().contains(&"bootstrap"));
-    }
-
-    #[test]
     fn a_record_whose_disable_never_ran_closes() {
         let dir = tempfile::tempdir().unwrap();
         let plist = dir.path().join("com.gwd.git-stratad.plist");
@@ -1057,7 +1058,7 @@ mod tests {
         let journal = store(&dir);
         // Crash between writing the record and dispatching disable.
         reregister_journal::begin(&journal, &service, &plist).unwrap();
-        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
     }
 
@@ -1081,7 +1082,7 @@ mod tests {
                 .reason(),
             Some("reregister_pending")
         );
-        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
         assert!(*service.disabled.lock().unwrap());
         assert!(!service.trace.lock().unwrap().contains(&"enable"));
     }

@@ -588,10 +588,10 @@ impl Starter {
             let document = crate::update::cache::path(&home);
             let store = crate::update::txn::TxnStore::new(document.clone());
             {
-                let (sm, p) = (self.sm.clone(), plist.clone());
+                let sm = self.sm.clone();
                 tokio::task::spawn_blocking(move || {
                     let store = crate::update::txn::TxnStore::new(document);
-                    crate::update::reregister_journal::reconcile(&store, sm.as_ref(), &p)
+                    crate::update::reregister_journal::reconcile(&store, sm.as_ref())
                 })
                 .await
                 .map_err(|e| GuiError::internal(format!("reconcile panicked: {e}")))??;
