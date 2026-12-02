@@ -1277,14 +1277,25 @@ impl MoveDaemon {
     }
 
     async fn confirm_disabled(&self) -> Result<(), GuiError> {
-        if self.disabled().await? {
-            Ok(())
-        } else {
-            Err(refuse(
+        if !self.disabled().await? {
+            return Err(refuse(
                 "move_fence_lost",
                 "The LaunchAgent label is enabled again.",
-            ))
+            ));
         }
+        // Codex r3 #3: the fence is trusted only once no label mutation can
+        // still land, e.g. a timed-out `enable` of an older re-register this
+        // Move resumed past. It would lift the disable after this check.
+        if self
+            .service(|s| s.mutation_outstanding(AGENT_LABEL))
+            .await?
+        {
+            return Err(refuse(
+                "move_mutation_outstanding",
+                "An earlier launchctl change of the LaunchAgent label is still running.",
+            ));
+        }
+        Ok(())
     }
 
     async fn missing_program_stopped(&self, program: &Path) -> Result<Job, GuiError> {

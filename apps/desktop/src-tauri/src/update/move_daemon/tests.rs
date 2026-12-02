@@ -76,6 +76,8 @@ struct Sim {
     bundle_print_failures: u32,
     enable_count: u32,
     events: Vec<String>,
+    /// A label mutation from an earlier owner is still running.
+    outstanding: bool,
 }
 
 impl Default for Sim {
@@ -116,6 +118,7 @@ impl Default for Sim {
             bundle_print_failures: 0,
             enable_count: 0,
             events: Vec::new(),
+            outstanding: false,
         }
     }
 }
@@ -223,6 +226,10 @@ impl ServiceManager for Fake {
     fn print_disabled(&self, label: &str) -> Result<bool, GuiError> {
         assert_eq!(label, AGENT_LABEL);
         Ok(self.sim.lock().unwrap().disabled)
+    }
+
+    fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+        Ok(self.sim.lock().unwrap().outstanding)
     }
 
     fn kickstart(&self, _: &str) -> Result<(), GuiError> {
@@ -2471,6 +2478,26 @@ async fn move_then_update_uses_the_same_plist_and_journal() {
     assert_eq!(document.get("check").unwrap()["automatic"], false);
     assert!(document.get("txn").is_none());
     assert!(document.get("move").is_none());
+}
+
+/// Codex r3 #3: a late `enable` from an earlier owner (an older re-register
+/// whose child outlived its deadline) must not lift the Move's fence after
+/// it was checked: the Move stops before any bootout and restores.
+#[tokio::test]
+async fn a_late_label_mutation_from_an_earlier_owner_holds_the_move_before_bootout() {
+    let test = Test::new(Sim {
+        outstanding: true,
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    // Refused at the fence check, then the formula daemon is restored.
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert!(error.message.contains("still running"), "{error:?}");
+    assert!(
+        !test.actions().iter().any(|a| a.starts_with("bootout")),
+        "{:?}",
+        test.actions()
+    );
 }
 
 /// Codex r2 #2: an older build left a Move and a re-register record side by
