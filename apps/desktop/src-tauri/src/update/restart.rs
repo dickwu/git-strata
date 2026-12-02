@@ -43,6 +43,40 @@ type Progress<'a> = dyn FnMut(UpdateState) + Send + 'a;
 pub struct RestartController {
     inspect_bundle: Arc<InspectBundle>,
     phase: Mutex<Option<Phase>>,
+    /// A restart that ended [`UpdateState::PermissionPending`]: the next
+    /// Restart finishes it instead of restarting again (in memory only; a
+    /// relaunched App runs a normal restart).
+    pending: Mutex<Option<PendingRestart>>,
+}
+
+/// What a permission-pending restart waits for: launchd's new process
+/// `pid` serving `expected_version` (and, from a daemon that reports it,
+/// the bundle's running-image hash).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRestart {
+    pid: u32,
+    expected_version: String,
+    cdhash: Option<String>,
+}
+
+/// How a restart's wait for the new daemon ended without an error.
+#[derive(Debug, PartialEq, Eq)]
+enum Respawned {
+    /// The new daemon serves the expected build.
+    Serving,
+    /// The budget ran out while launchd's new process `pid` (verified
+    /// against the plist and program) waits on the volume-permission prompt.
+    PermissionPending { pid: u32 },
+}
+
+/// What the next Restart found for a [`PendingRestart`].
+enum Pending {
+    /// The process serves the expected build: the restart is done.
+    Finished,
+    /// It still waits on the permission prompt.
+    Waiting,
+    /// It is gone or something else serves: run a normal restart.
+    Gone,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -126,6 +160,7 @@ impl RestartController {
         Self {
             inspect_bundle: Arc::new(inspect_bundle),
             phase: Mutex::new(None),
+            pending: Mutex::new(None),
         }
     }
 
@@ -161,6 +196,24 @@ impl RestartController {
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let flight = self.begin()?;
+        // A restart that ended waiting for permission: once access is
+        // allowed, this click finishes it (no second restart). Asking again
+        // while the prompt is still open is harmless.
+        let pending = self.pending.lock().unwrap().clone();
+        if let Some(pending) = pending {
+            match pending_state(target, &pending).await {
+                Pending::Finished => {
+                    *self.pending.lock().unwrap() = None;
+                    progress(UpdateState::Done);
+                    return Ok(());
+                }
+                Pending::Waiting => {
+                    progress(UpdateState::PermissionPending);
+                    return Ok(());
+                }
+                Pending::Gone => *self.pending.lock().unwrap() = None,
+            }
+        }
         let mut lease = DrainLease::Absent;
         let mut last_progress = None;
         let seal = self
@@ -249,7 +302,17 @@ impl RestartController {
             wait_for_respawn(target, &observation, clock, progress).await
         };
         match waited {
-            Ok(()) => {
+            Ok(Respawned::PermissionPending { pid }) => {
+                // Bounded (Codex r3 #4): no stamp; the next Restart finishes.
+                *self.pending.lock().unwrap() = Some(PendingRestart {
+                    pid,
+                    expected_version: observation.expected_version.clone(),
+                    cdhash: observation.cdhash.clone(),
+                });
+                progress(UpdateState::PermissionPending);
+                Ok(())
+            }
+            Ok(Respawned::Serving) => {
                 super::registration::record_serving(
                     &target.login_home,
                     &super::registration::RegistrationStamp::from_bundle(
@@ -934,6 +997,17 @@ impl RestartTarget {
         }
     }
 
+    /// launchd's PID for the job, when it is loaded and running.
+    async fn job_pid(&self) -> Result<Option<u32>, GuiError> {
+        let service = Arc::clone(&self.service);
+        blocking(move || {
+            Ok(service
+                .print(AGENT_LABEL)?
+                .and_then(|dump| job_field(&dump, "pid").and_then(|pid| pid.parse().ok())))
+        })
+        .await
+    }
+
     async fn job_loaded(&self) -> Result<bool, GuiError> {
         let service = Arc::clone(&self.service);
         blocking(move || Ok(service.print(AGENT_LABEL)?.is_some())).await
@@ -1001,10 +1075,57 @@ async fn reregister_and_wait(
     observation: &RestartObservation,
     clock: &dyn Clock,
     progress: &mut Progress<'_>,
-) -> Result<(), GuiError> {
+) -> Result<Respawned, GuiError> {
     progress(UpdateState::StartingDaemon);
     target.reregister(clock, observation.deadline).await?;
     wait_for_respawn(target, observation, clock, progress).await
+}
+
+/// The macOS volume-permission prompt holds the daemon's store open.
+fn permission_shaped(error: &GuiError) -> bool {
+    busy(error, "store_unavailable")
+        && matches!(
+            error.detail["last_error"]["detail"]["errno"].as_i64(),
+            Some(1 | 4 | 13)
+        )
+}
+
+/// The next Restart's check of a permission-pending restart: one status
+/// read and launchd's job, never a launchctl change.
+async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pending {
+    match target.status(RPC_TIMEOUT).await {
+        Ok(status) => {
+            let serves = identity(&status)
+                .is_ok_and(|id| id.pid == pending.pid && id.version == pending.expected_version);
+            let other_image = super::registration::reports_running_hash(&status)
+                && matches!(
+                    (pending.cdhash.as_deref(), status["cdhash"].as_str()),
+                    (Some(expected), Some(found)) if !expected.eq_ignore_ascii_case(found)
+                );
+            if serves && !other_image && target.verify_job(pending.pid, false).await.is_ok() {
+                super::registration::record_serving(
+                    &target.login_home,
+                    &super::registration::RegistrationStamp::from_bundle(
+                        &pending.expected_version,
+                        pending.cdhash.clone(),
+                    ),
+                );
+                Pending::Finished
+            } else {
+                Pending::Gone
+            }
+        }
+        Err(error) if permission_shaped(&error) => {
+            if target.job_pid().await.ok().flatten() == Some(pending.pid)
+                && target.verify_job(pending.pid, false).await.is_ok()
+            {
+                Pending::Waiting
+            } else {
+                Pending::Gone
+            }
+        }
+        Err(_) => Pending::Gone,
+    }
 }
 
 async fn wait_for_respawn(
@@ -1012,10 +1133,12 @@ async fn wait_for_respawn(
     observation: &RestartObservation,
     clock: &dyn Clock,
     progress: &mut Progress<'_>,
-) -> Result<(), GuiError> {
-    let mut deadline = observation.deadline;
+) -> Result<Respawned, GuiError> {
+    // Bounded (Codex r3 #4): the permission wait no longer suspends the
+    // deadline. A wait that ends on the prompt is PermissionPending.
+    let deadline = observation.deadline;
     let waiting = UpdateState::WaitingDaemon { since: clock.now() };
-    let mut permission_since = None;
+    let mut permission = false;
     let mut last_mismatch = None;
     let mut mismatched_cdhash: Option<String> = None;
     let mut unloaded = 0_u8;
@@ -1023,39 +1146,31 @@ async fn wait_for_respawn(
     progress(waiting.clone());
     loop {
         let left = deadline.saturating_duration_since(clock.monotonic());
-        let budget = if permission_since.is_some() {
-            RPC_TIMEOUT
-        } else if left.is_zero() {
+        if left.is_zero() {
             break;
-        } else {
-            left.min(RPC_TIMEOUT)
-        };
+        }
+        let budget = left.min(RPC_TIMEOUT);
         let status = tokio::time::timeout(budget, target.status(budget))
             .await
             .unwrap_or_else(|_| Err(GuiError::timeout("daemon_status", budget.as_secs())));
-        let now = clock.monotonic();
-        if permission_since.is_none() && now >= deadline {
+        let asking = status.as_ref().is_err_and(permission_shaped);
+        if asking != permission {
+            permission = asking;
+            progress(if asking {
+                UpdateState::WaitingPermission
+            } else {
+                waiting.clone()
+            });
+        }
+        if clock.monotonic() >= deadline {
             break;
         }
-        if status.as_ref().is_err_and(|error| {
-            busy(error, "store_unavailable")
-                && matches!(
-                    error.detail["last_error"]["detail"]["errno"].as_i64(),
-                    Some(1 | 4 | 13)
-                )
-        }) {
-            if permission_since.is_none() {
-                permission_since = Some(now);
-                progress(UpdateState::WaitingPermission);
-            }
-            clock.sleep(POLL_INTERVAL).await;
+        if asking {
+            let left = deadline.saturating_duration_since(clock.monotonic());
+            clock.sleep(left.min(POLL_INTERVAL)).await;
             continue;
         }
-        if let Some(since) = permission_since.take() {
-            deadline += now.duration_since(since);
-            progress(waiting.clone());
-        }
-        if permission_since.is_none() && status.is_err() {
+        if status.is_err() {
             match target.job_loaded().await {
                 Ok(false) => {
                     unloaded = unloaded.saturating_add(1);
@@ -1099,7 +1214,7 @@ async fn wait_for_respawn(
             } else {
                 let left = deadline.saturating_duration_since(clock.monotonic());
                 match tokio::time::timeout(left, target.verify_job(candidate.pid, false)).await {
-                    Ok(Ok(())) if clock.monotonic() < deadline => return Ok(()),
+                    Ok(Ok(())) if clock.monotonic() < deadline => return Ok(Respawned::Serving),
                     Ok(Err(error)) if error.reason() == Some("daemon_pid_mismatch") => {
                         last_mismatch = Some("daemon_pid_mismatch")
                     }
@@ -1109,6 +1224,16 @@ async fn wait_for_respawn(
         }
         let left = deadline.saturating_duration_since(clock.monotonic());
         clock.sleep(left.min(POLL_INTERVAL)).await;
+    }
+    if permission {
+        // The last reply was the permission prompt: a new process launchd
+        // runs from this app's plist and program waits on it.
+        if let Ok(Some(pid)) = target.job_pid().await
+            && pid != observation.previous.pid
+        {
+            target.verify_job(pid, false).await?;
+            return Ok(Respawned::PermissionPending { pid });
+        }
     }
     let mut detail = json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version});
     if last_mismatch == Some("daemon_cdhash_mismatch") {
@@ -2775,21 +2900,34 @@ mod tests {
         }
     }
 
+    /// peilin's decision (2026-12-02), Codex r3 #4, mythos slice 14: the
+    /// permission wait is bounded. At the deadline, with launchd's new
+    /// process verified, the restart ends PermissionPending (no stamp); while
+    /// the prompt is still open another click says so again; once access is
+    /// allowed, one more click finishes without a second restart.
     #[tokio::test]
-    async fn permission_can_outlast_restart_budget_before_the_daemon_answers() {
+    async fn a_permission_wait_ends_the_restart_as_pending_at_the_deadline() {
         let socket = FakeSocket::new(vec![
             old(None),
             acquire("first"),
             old(Some("first")),
             seal("first", Some(ok(json!({})))),
             permission_status(),
+            // Second click: the prompt is still open.
             permission_status(),
+            // Third click: access allowed, the new daemon serves.
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        let (target, service) = socket.target(
+            &[
+                OLD_PID, OLD_PID, 0, 0, NEW_PID, NEW_PID, NEW_PID, NEW_PID, NEW_PID,
+            ],
+            &[false; 2],
+        );
         let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
         let mut events = Vec::new();
-        bundle(BUNDLE_VERSION, 7)
+        controller
             .run(&target, None, &clock, &mut |state| {
                 if state == UpdateState::WaitingPermission {
                     clock.elapsed.fetch_add(175, Ordering::Relaxed);
@@ -2798,8 +2936,10 @@ mod tests {
             })
             .await
             .unwrap();
-        socket.finish(&service);
-        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 177);
+        assert!(
+            clock.elapsed.load(Ordering::Relaxed) < 180,
+            "never suspended"
+        );
         assert!(matches!(
             events.as_slice(),
             [
@@ -2808,14 +2948,76 @@ mod tests {
                 UpdateState::StartingDaemon,
                 UpdateState::WaitingDaemon { .. },
                 UpdateState::WaitingPermission,
-                UpdateState::WaitingDaemon { .. },
-                UpdateState::Done,
+                UpdateState::PermissionPending,
             ]
         ));
+        assert_eq!(
+            crate::update::registration::read_stamp(&target.login_home),
+            None,
+            "no stamp while pending"
+        );
+        let trace = service.trace.lock().unwrap().clone();
+        let mut again = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| again.push(state))
+            .await
+            .unwrap();
+        assert_eq!(again, [UpdateState::PermissionPending]);
+        let mut last = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| last.push(state))
+            .await
+            .unwrap();
+        assert_eq!(last, [UpdateState::Done]);
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            trace,
+            "finishing changes nothing in launchd"
+        );
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
     }
 
+    /// A pending restart whose process is gone (or replaced) is forgotten:
+    /// that click runs a normal restart.
     #[tokio::test]
-    async fn wrong_version_times_out_using_the_remaining_budget_after_permission() {
+    async fn a_pending_restart_still_requires_the_verified_job() {
+        let socket = FakeSocket::new(vec![
+            // The pending process no longer answers: an old daemon serves.
+            Exchange::status(status(OLD_PID, OLD_VERSION, None)),
+            // ... so this click is a normal restart.
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(PendingRestart {
+            pid: NEW_PID + 7,
+            expected_version: BUNDLE_VERSION.into(),
+            cdhash: None,
+        });
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(events.last(), Some(&UpdateState::Done));
+        assert!(
+            events.contains(&UpdateState::Stopping),
+            "a real restart ran"
+        );
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
+    }
+
+    /// The permission wait spends the same 150 s budget: a wrong version
+    /// after it times out at the original deadline.
+    #[tokio::test]
+    async fn the_restart_budget_is_never_suspended() {
         let mut script = vec![
             old(None),
             acquire("first"),
@@ -2824,6 +3026,36 @@ mod tests {
             permission_status(),
         ];
         script.extend((0..30).map(|_| Exchange::status(status(NEW_PID, OLD_VERSION, None))));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        let clock = FakeClock::new();
+        let mut events = Vec::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |state| {
+                if state == UpdateState::WaitingPermission {
+                    clock.elapsed.fetch_add(119, Ordering::Relaxed);
+                }
+                events.push(state);
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("daemon_version_mismatch"));
+        assert!(clock.elapsed.load(Ordering::Relaxed) <= 151);
+        assert!(events.contains(&UpdateState::WaitingPermission));
+    }
+
+    #[tokio::test]
+    async fn wrong_version_times_out_at_the_original_deadline_after_permission() {
+        let mut script = vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+            permission_status(),
+        ];
+        // The permission poll spends a second of the budget (never suspended).
+        script.extend((0..29).map(|_| Exchange::status(status(NEW_PID, OLD_VERSION, None))));
         let socket = FakeSocket::new(script);
         let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
         let clock = FakeClock::new();
@@ -2841,7 +3073,8 @@ mod tests {
             .unwrap_err();
         socket.finish(&service);
         assert_eq!(error.reason(), Some("daemon_version_mismatch"));
-        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 151);
+        // The original 150 s deadline.
+        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 150);
         assert!(events.contains(&UpdateState::WaitingPermission));
         assert_eq!(
             events.last(),

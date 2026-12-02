@@ -66,6 +66,11 @@ pub enum UpdateState {
         reason: String,
     },
     WaitingPermission,
+    /// Restart only: the budget ran out while the new daemon (launchd's job,
+    /// verified) waits on the volume-permission prompt. Terminal and
+    /// closable; after the user allows access, Restart again finishes
+    /// without another restart (peilin, 2026-12-02; mythos slice 14).
+    PermissionPending,
     Cancelled,
     NotStarting,
     InstallFailedUnchanged,
