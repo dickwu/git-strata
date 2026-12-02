@@ -173,6 +173,9 @@ impl Default for FakeState {
     }
 }
 
+/// The lifecycle lock a [`Fake`] sleep checks, and what each check saw.
+type SleepProbe = (Arc<tokio::sync::Mutex<()>>, Vec<bool>);
+
 struct Fake {
     epoch: Instant,
     elapsed: AtomicU64,
@@ -184,7 +187,7 @@ struct Fake {
     /// `refresh_plist` calls: once per cold start, before its bootstrap.
     refreshes: AtomicU64,
     /// When set, each sleep records whether this lifecycle lock was free.
-    sleep_probe: Mutex<Option<(Arc<tokio::sync::Mutex<()>>, Vec<bool>)>>,
+    sleep_probe: Mutex<Option<SleepProbe>>,
 }
 
 impl Fake {
