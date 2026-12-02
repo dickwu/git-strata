@@ -60,8 +60,41 @@ pub fn stamp_path(home: &Path) -> PathBuf {
     crate::update::cache::path(home).with_file_name(STAMP_NAME)
 }
 
+/// Stamp paths this process could neither unlink nor empty (Codex l2r1
+/// #6): never read as evidence until a later write or removal succeeds.
+static UNTRUSTED: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn untrusted() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<PathBuf>> {
+    UNTRUSTED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Codex l2r1 #6: invalidation never fails open. Unlink; if that fails
+/// (a read-only directory), empty the file, which then reads as no stamp;
+/// if that fails too, this process stops trusting the path.
+fn invalidate(path: &Path) {
+    let gone = match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .is_ok(),
+    };
+    if gone {
+        untrusted().remove(path);
+    } else {
+        untrusted().insert(path.to_path_buf());
+    }
+}
+
 pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
-    let text = fs::read_to_string(stamp_path(home)).ok()?;
+    let path = stamp_path(home);
+    if untrusted().contains(&path) {
+        return None;
+    }
+    let text = fs::read_to_string(path).ok()?;
     serde_json::from_str(&text)
         .ok()
         .filter(|stamp: &RegistrationStamp| stamp.format == STAMP_FORMAT)
@@ -85,6 +118,8 @@ pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiErro
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+    } else {
+        untrusted().remove(&path);
     }
     result.map_err(io_error)
 }
@@ -220,13 +255,13 @@ pub fn drop_stamp_before(update_json: &Path, change: RegistrationChange) {
         );
     }
     let _ = change;
-    let _ = fs::remove_file(update_json.with_file_name(STAMP_NAME));
+    invalidate(&update_json.with_file_name(STAMP_NAME));
 }
 
 /// Remove the stamp: the registration changed and nothing has proven yet
-/// which build it runs.
+/// which build it runs. Never fails open ([`invalidate`]).
 pub fn forget_stamp(home: &Path) {
-    let _ = fs::remove_file(stamp_path(home));
+    invalidate(&stamp_path(home));
 }
 
 /// The one serving-build check every stamp writer uses (Restart, Install,
@@ -1660,6 +1695,54 @@ mod tests {
         assert_eq!(read_stamp(dir.path()), Some(bundle()));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"format\""), "{text}");
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    // Codex l2r1 #6: a stamp that cannot be unlinked (its directory is not
+    // writable) is still invalidated: emptied, so it never reads again.
+    #[test]
+    fn a_stamp_that_cannot_be_unlinked_is_emptied() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        set_mode(&parent, 0o555);
+        forget_stamp(dir.path());
+        let after_forget = read_stamp(dir.path());
+        write_stamp(dir.path(), &bundle()).unwrap_err();
+        drop_stamp_before(
+            &crate::update::cache::path(dir.path()),
+            RegistrationChange::Reregister,
+        );
+        let after_drop = read_stamp(dir.path());
+        set_mode(&parent, 0o755);
+        assert_eq!(after_forget, None);
+        assert_eq!(after_drop, None);
+    }
+
+    // Codex l2r1 #6: neither unlinked nor emptied (the file is read-only
+    // too): this process never reads it as evidence again until a write
+    // succeeds.
+    #[test]
+    fn a_stamp_that_cannot_be_invalidated_is_never_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        set_mode(&path, 0o444);
+        set_mode(&parent, 0o555);
+        forget_stamp(dir.path());
+        let after_forget = read_stamp(dir.path());
+        set_mode(&parent, 0o755);
+        set_mode(&path, 0o644);
+        assert_eq!(after_forget, None);
+        assert_eq!(read_stamp(dir.path()), None, "still not trusted");
+        write_stamp(dir.path(), &bundle()).unwrap();
+        assert_eq!(read_stamp(dir.path()), Some(bundle()));
     }
 
     #[test]
