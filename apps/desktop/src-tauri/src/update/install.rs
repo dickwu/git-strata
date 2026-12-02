@@ -3133,10 +3133,21 @@ impl InstallCoordinator {
             return Ok(InstallOutcome::Relaunch);
         }
         if bootstrap {
+            // Codex l2r1 #3: this start already landed and the job is gone
+            // again: someone stopped it (a 0.3.4–0.3.6 CLI records no
+            // intent). It stays down until recovery Start.
+            if details.loaded_seen {
+                progress(UpdateState::DaemonFailed {
+                    reason: "cli_stopped".into(),
+                });
+                return Err(super::registration::cli_stopped());
+            }
             let host = self.adapters.host.clone();
             let plist = self.paths.plist.clone();
             blocking(move || host.refresh_plist(&plist)).await?;
             self.bootstrap().await?;
+            self.store
+                .edit_install(txn, None, |details| details.loaded_seen = true)?;
         }
 
         if details.permission_wait_elapsed_ms.is_none() {
@@ -3779,6 +3790,11 @@ impl InstallCoordinator {
         let mut reason = "start_timeout";
         let mut unloaded = 0_u8;
         let mut healed = false;
+        // Codex l2r1 #3: nothing in this wait unloads the job or SIGTERMs a
+        // daemon, so once the job was seen loaded (or a run ended on SIGTERM
+        // after `baseline`), an unloaded job is someone's stop.
+        let mut seen_loaded = details.loaded_seen;
+        let baseline = self.shutdown_identity().await;
         progress(if paused {
             UpdateState::WaitingPermission
         } else {
@@ -3786,6 +3802,13 @@ impl InstallCoordinator {
         });
         loop {
             let job = self.job().await;
+            if matches!(&job, Ok(Some(_))) && !seen_loaded {
+                seen_loaded = true;
+                if let Some(txn) = &journal {
+                    self.store
+                        .edit_install(txn, None, |details| details.loaded_seen = true)?;
+                }
+            }
             let status = self.adapters.daemon.status().await;
             let now = clock.monotonic();
             if !paused {
@@ -3891,6 +3914,14 @@ impl InstallCoordinator {
                                 json!({ "reason": "agent_removed" }),
                             ));
                         }
+                        // Codex l2r1 #3: a stop by a CLI that records no
+                        // intent is not healed either.
+                        if seen_loaded || self.sigterm_since(baseline.clone()).await {
+                            progress(UpdateState::DaemonFailed {
+                                reason: "cli_stopped".into(),
+                            });
+                            return Err(super::registration::cli_stopped());
+                        }
                         // Codex r3 #1: two unloaded reads may be a CLI
                         // stop; the heal runs under the launch gate and
                         // honors a recorded stop.
@@ -3942,6 +3973,31 @@ impl InstallCoordinator {
             }
             clock.sleep(POLL.min(START_BUDGET - elapsed)).await;
         }
+    }
+
+    /// The shutdown record's identity now, when the daemon names its
+    /// config dir.
+    async fn shutdown_identity(&self) -> Option<String> {
+        let dir = self.adapters.daemon.config_dir()?;
+        blocking(move || Ok(super::registration::last_shutdown_identity(&dir)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Codex l2r1 #3: a daemon run ended on SIGTERM after `baseline` was
+    /// read (its early-SIGTERM record). A failed read counts as one.
+    async fn sigterm_since(&self, baseline: Option<String>) -> bool {
+        let Some(dir) = self.adapters.daemon.config_dir() else {
+            return false;
+        };
+        blocking(move || {
+            use super::registration::{last_shutdown_identity, last_shutdown_mode};
+            Ok(last_shutdown_mode(&dir).as_deref() == Some("sigterm")
+                && last_shutdown_identity(&dir) != baseline)
+        })
+        .await
+        .unwrap_or(true)
     }
 
     async fn can_offer_not_serving(&self) -> bool {

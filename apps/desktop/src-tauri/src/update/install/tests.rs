@@ -113,6 +113,8 @@ struct FakeState {
     calls: Vec<(&'static str, u64)>,
     /// The daemon's config dir: launches run under its launch gate.
     config_dir: Option<PathBuf>,
+    /// At this fake second a 0.3.4–0.3.6 CLI boots the job out (no intent).
+    frozen_bootout_at: Option<u64>,
 }
 
 impl Default for FakeState {
@@ -174,6 +176,7 @@ impl Default for FakeState {
             close_error: None,
             calls: Vec::new(),
             config_dir: None,
+            frozen_bootout_at: None,
         }
     }
 }
@@ -218,6 +221,13 @@ impl Fake {
             state.disable_at = None;
             state.disabled = true;
             self.record(&mut state, "disable_effect");
+        }
+        if state.frozen_bootout_at.is_some_and(|at| now >= at) {
+            state.frozen_bootout_at = None;
+            state.loaded = false;
+            state.pid = None;
+            state.boot_at = None;
+            self.record(&mut state, "frozen_bootout");
         }
         if let Some(sealed_at) = state.seal_at {
             match state.stop {
@@ -1093,6 +1103,63 @@ impl BundleOps for Fake {
             ))
         }
     }
+}
+
+/// Codex l2r1 #3: a 0.3.4–0.3.6 CLI boots out the new daemon while it waits
+/// on the volume prompt (no intent; the daemon records an early SIGTERM).
+/// The wait saw the job loaded, so two unloaded reads are a stop: no heal,
+/// and the transaction remembers it for a relaunched app.
+#[tokio::test]
+async fn a_frozen_stop_during_the_installs_permission_wait_is_not_healed() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingDaemon, false, Some(true));
+    h.boot_behind_permission(400);
+    h.fake.data().frozen_bootout_at = Some(h.fake.seconds() + 30);
+    let scope = h.coordinator.hold().unwrap();
+    let mut states = Vec::new();
+    let error = h
+        .coordinator
+        .wait_ready(TO, None, Some(txn), false, &mut |s| states.push(s))
+        .await
+        .unwrap_err();
+    drop(scope);
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert!(h.fake.trace().contains(&"frozen_bootout"));
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    let txn = h.txn().expect("the txn waits for recovery Start");
+    assert!(
+        h.coordinator
+            .store
+            .install_details(&txn)
+            .unwrap()
+            .loaded_seen
+    );
+}
+
+/// Codex l2r1 #3: the same stop seen by a relaunched app (the earlier one
+/// quit during the wait): the recorded start is not repeated.
+#[tokio::test]
+async fn a_relaunched_app_does_not_restart_a_landed_start_that_was_stopped() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingPermission, false, Some(true));
+    h.coordinator
+        .store
+        .edit_install(&txn, None, |details| {
+            details.start_requested_ms = Some(unix_millis(h.fake.now()));
+            details.loaded_seen = true;
+        })
+        .unwrap();
+    {
+        let mut f = h.fake.data();
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.loaded = false;
+        f.pid = None;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(h.txn().is_some());
 }
 
 /// Slice 1b: Install's own start runs under the launch gate. A CLI stop

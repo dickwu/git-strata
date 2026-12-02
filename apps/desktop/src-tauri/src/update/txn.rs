@@ -51,6 +51,11 @@ pub(super) struct InstallDetails {
     pub(super) kept_bundle: Option<PathBuf>,
     /// Plugin destinations that were vacant before the swap began.
     pub(super) kept_candidates: Vec<PathBuf>,
+    /// Codex l2r1 #3: this transaction's start landed (its bootstrap
+    /// returned, or its wait saw the job loaded). From here an unloaded job
+    /// is someone else's stop (a 0.3.4–0.3.6 CLI records no intent): the
+    /// start is not repeated until the user asks (recovery Start).
+    pub(super) loaded_seen: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
