@@ -229,6 +229,28 @@ fn launch_gate(home: &Path) -> Result<Gate> {
     })
 }
 
+/// For `stop`: the gate, once no app launch child can still land (the app's
+/// [`INFLIGHT`](strata_client::launch_gate::INFLIGHT) marker). The gate is
+/// let go between polls so the app's next launch can clear the marker.
+fn settled_launch_gate(home: &Path) -> Result<Gate> {
+    let deadline = Instant::now() + GATE_WAIT;
+    loop {
+        let gate = launch_gate(home)?;
+        if !gate.inflight_live() {
+            return Ok(gate);
+        }
+        drop(gate);
+        if Instant::now() >= deadline {
+            return Err(StrataError::new(
+                Code::Busy,
+                "the app's last daemon launch has not settled; try again in a minute",
+            )
+            .with_detail(json!({ "reason": "launch_in_flight", "step": "app_launch" })));
+        }
+        std::thread::sleep(STOP_POLL);
+    }
+}
+
 fn intent_error(e: std::io::Error, what: &str) -> StrataError {
     StrataError::new(Code::Unknown, format!("could not {what}: {e}"))
         .with_detail(json!({ "reason": "stop_intent_unwritable" }))
@@ -298,7 +320,7 @@ fn stop_wait(home: &Path, login: Option<&Path>, lc: &dyn Launchctl, wait: Durati
     // Recorded first, also when the job is already unloaded, so the app
     // never starts the daemon behind this stop. The gate is held until
     // launchd dropped the job, so no app launch interleaves.
-    let gate = launch_gate(&home)?;
+    let gate = settled_launch_gate(&home)?;
     record_stop_intent(&gate)?;
     if loaded_owned(lc, &home)?.is_none() {
         return Ok(Envelope::ok(json!({ "already": true })));
@@ -492,6 +514,28 @@ mod tests {
         assert!(!stop_intent_path(&h.home).exists());
         assert!(calls(&m).is_empty());
         drop(held);
+    }
+
+    // Slice 1b: an app launch child that outlived the app's hold of the gate
+    // (its marker) keeps stop from recording or booting out until it settles.
+    #[test]
+    fn stop_waits_for_an_unsettled_app_launch() {
+        let h = homes();
+        let dir = strata_daemon::config_dir_for_home(&h.home);
+        Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
+        let m = mock(|verb, _| panic!("unexpected verb {verb}"));
+        let r = stop_wait(&h.home, Some(&h.home), &m, Duration::from_millis(1));
+        let detail = r.err().unwrap().detail.unwrap();
+        assert_eq!(detail["reason"], json!("launch_in_flight"));
+        assert_eq!(detail["step"], json!("app_launch"));
+        assert!(!stop_intent_path(&h.home).exists());
+        Gate::acquire(&dir, Duration::ZERO).unwrap().clear_inflight().unwrap();
+        let m = mock(|verb, _| match verb {
+            "print" => not_found(),
+            _ => panic!("unexpected verb {verb}"),
+        });
+        let r = stop_wait(&h.home, Some(&h.home), &m, Duration::from_millis(1));
+        assert_eq!(r.unwrap().data, json!({ "already": true }));
     }
 
     // Codex r3 #1: a stop whose intent cannot be recorded does not run.

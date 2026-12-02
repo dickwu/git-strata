@@ -17,6 +17,13 @@ pub const LOCK: &str = "launch.lock";
 /// `git-strata daemon stop`'s recorded intent (removed by `daemon start`
 /// and the app's Start).
 pub const STOP_INTENT: &str = "stop_intent.json";
+/// The app dispatched a `bootstrap`/`kickstart` whose launchctl child had
+/// not exited when the app let go of the gate (it outlived its deadline and
+/// can still land). Live for [`INFLIGHT_TTL`] from its mtime, or until the
+/// app's next launch finds the child gone and removes it.
+pub const INFLIGHT: &str = "launch_inflight.json";
+/// Past the app's 20 s launchctl deadline plus its SIGTERM and settle wait.
+pub const INFLIGHT_TTL: Duration = Duration::from_secs(120);
 
 const POLL: Duration = Duration::from_millis(50);
 
@@ -84,12 +91,44 @@ impl LaunchGate {
         result
     }
 
+    /// Leave the in-flight marker (see [`INFLIGHT`]).
+    pub fn mark_inflight(&self) -> io::Result<()> {
+        let path = self.dir.join(INFLIGHT);
+        let body = format!("{{\"pid\":{}}}\n", std::process::id());
+        let mut file = File::create(&path)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()
+    }
+
+    pub fn clear_inflight(&self) -> io::Result<()> {
+        match fs::remove_file(self.dir.join(INFLIGHT)) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// A launch child of the app may still land. Strict: an unreadable
+    /// marker counts as live (it still expires with its mtime).
+    pub fn inflight_live(&self) -> bool {
+        inflight_live_at(&self.dir, std::time::SystemTime::now())
+    }
+
     /// The user asked to start: drop the intent. A missing file is fine.
     pub fn clear_stop_intent(&self) -> io::Result<()> {
         match fs::remove_file(self.dir.join(STOP_INTENT)) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+}
+
+fn inflight_live_at(dir: &Path, now: std::time::SystemTime) -> bool {
+    match fs::symlink_metadata(dir.join(INFLIGHT)) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+        Ok(meta) => meta
+            .modified()
+            .map_or(true, |at| at + INFLIGHT_TTL > now),
     }
 }
 
@@ -127,6 +166,20 @@ mod tests {
         assert!(stop_intended(dir.path()).unwrap());
         gate.clear_stop_intent().unwrap();
         assert!(!gate.stop_intended().unwrap());
+    }
+
+    #[test]
+    fn the_inflight_marker_is_live_until_cleared_or_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        assert!(!gate.inflight_live());
+        gate.mark_inflight().unwrap();
+        assert!(gate.inflight_live());
+        let later = std::time::SystemTime::now() + INFLIGHT_TTL + Duration::from_secs(1);
+        assert!(!inflight_live_at(dir.path(), later), "it expires");
+        gate.clear_inflight().unwrap();
+        assert!(!gate.inflight_live());
+        gate.clear_inflight().unwrap();
     }
 
     #[test]
