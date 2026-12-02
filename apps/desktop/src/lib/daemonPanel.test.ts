@@ -570,6 +570,13 @@ describe('scanView', () => {
       expect(scanText(scanView(s)!, fmt)).not.toMatch(/%|eta|left|remaining/i);
   });
 
+  test('paused: a drain holds the owed sweep back', () => {
+    expect(scanText(scanView(scan({ paused: true, active: 0 }))!, fmt)).toBe(
+      'Measuring storage · paused while the daemon finishes other work · 412 done, 140 queued'
+    );
+    expect(scanText(scanView(scan({ running: false, paused: true }))!, fmt)).toMatch(/paused/);
+  });
+
   test('idle: when the last full pass ended, or just idle', () => {
     const ended = '2026-11-13T15:20:00Z';
     const idle = scan({ running: false, last_full: { started: '2026-11-13T15:00:00Z', ended } });

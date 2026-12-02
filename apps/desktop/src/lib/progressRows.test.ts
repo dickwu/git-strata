@@ -76,6 +76,46 @@ describe('daemon rows', () => {
     expect(progressView(full, undefined, NOW)?.row.kind).toBe('du_scan');
   });
 
+  test('a paused scan row is shown without fast polling', () => {
+    const features = ['daemon_status.progress', 'du.cancel'];
+    const s = status({
+      features,
+      progress: [scanRow({ paused: true })],
+      scan: {
+        running: true,
+        paused: true,
+        active: 0,
+        queued: 180,
+        done: 120,
+        full: true,
+        unresolved_n: 0,
+      },
+    });
+    const v = progressView(s, undefined, NOW)!;
+    expect(v.label).toBe('Measuring storage');
+    expect(v.detail).toBe('Paused · 120 of 300 · 2 min 10 s');
+    expect(v.cancel).toBe(true);
+    expect(wantsFastPoll(s, NOW)).toBe(false);
+    // An old daemon without progress rows: the paused flag comes from scan.
+    const old = status({
+      scan: {
+        running: true,
+        paused: true,
+        active: 0,
+        queued: 180,
+        done: 120,
+        full: true,
+        unresolved_n: 0,
+      },
+    });
+    expect(daemonProgress(old, NOW)[0].paused).toBe(true);
+    expect(wantsFastPoll(old, NOW)).toBe(false);
+    // A 0.3.6 daemon never sends paused: the row is a running one.
+    const legacy = status({ progress: [scanRow()] });
+    expect(daemonProgress(legacy, NOW)[0].paused).toBeUndefined();
+    expect(wantsFastPoll(legacy, NOW)).toBe(true);
+  });
+
   test('an idle daemon has no bar and no fast poll', () => {
     for (const s of [status({ progress: [] }), status({}), undefined]) {
       expect(progressView(s, undefined, NOW)).toBeNull();

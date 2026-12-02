@@ -53,6 +53,7 @@ function normal(r: ProgressRow): ProgressRow {
     unit: typeof r.unit === 'string' ? r.unit : '',
     elapsed_ms: num(r.elapsed_ms),
     cancel: typeof r.cancel === 'string' ? r.cancel : null,
+    ...(r.paused === true ? { paused: true } : {}),
   };
 }
 
@@ -84,7 +85,7 @@ export function daemonProgress(status: DaemonStatus | undefined, now: number): P
   if (!status) return [];
   if (Array.isArray(status.progress)) return status.progress.filter(valid).map(normal);
   const scan = status.scan;
-  if (!scan?.running) return [];
+  if (!scan?.running && scan?.paused !== true) return [];
   const blocker = status.seal_check?.blockers.find(
     (b): b is Extract<Blocker, { kind: 'background_pass' }> =>
       b.kind === 'background_pass' && b.name === 'du_scan'
@@ -100,6 +101,7 @@ export function daemonProgress(status: DaemonStatus | undefined, now: number): P
       unit: 'units',
       elapsed_ms: Number.isFinite(started) ? Math.max(0, now - started) : null,
       cancel: null,
+      ...(scan.paused === true ? { paused: true } : {}),
     },
   ];
 }
@@ -177,7 +179,8 @@ function figure(row: ProgressRow): string {
 }
 
 export function progressDetail(row: ProgressRow): string {
-  const parts = [figure(row)];
+  // A paused scan (a drain holds it back) says so; it keeps its figure and Cancel.
+  const parts = [row.paused ? 'Paused' : '', figure(row)];
   if (row.elapsed_ms !== null) parts.push(formatWaited(row.elapsed_ms / 1000));
   return parts.filter(Boolean).join(' · ');
 }
@@ -205,8 +208,13 @@ export function progressView(
   };
 }
 
-/** Poll `daemon_status` fast (1 s) only while a daemon row with a figure shows. */
+/**
+ * Poll `daemon_status` fast (1 s) only while a daemon row with a figure shows and moves: a paused
+ * scan does not move until the drain ends, so it keeps the normal pace.
+ */
 export function wantsFastPoll(status: DaemonStatus | undefined, now: number): boolean {
   const scanFull = status?.scan?.full === true;
-  return daemonProgress(status, now).some((r) => isDeterminate(r) && shown(r, scanFull));
+  return daemonProgress(status, now).some(
+    (r) => isDeterminate(r) && !r.paused && shown(r, scanFull)
+  );
 }

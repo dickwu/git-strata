@@ -1326,7 +1326,12 @@ whole.
 
 P-b scan chips use the lightweight `daemon_status.scan` counters, so they do not need du:
 `Measuring storage · 412 done · 4 in progress · 136 queued`. They appear only while running
-and for a full pass or a pass older than 60 s. The status contract has no start time, and
+and for a full pass or a pass older than 60 s. From 0.3.7 `running` means a pass runs or a
+full sweep is owed; while a drain holds the owed sweep back, `scan.paused` is true and the
+chip reads `Measuring storage · paused · 412 done · 136 queued` (the Daemon modal: "paused
+while the daemon finishes other work"). The progress row stays with its Cancel and the detail
+starts with `Paused`, but a paused row does not ask for the 1 s poll. A missing `paused`
+(0.3.6 and older) reads as false (Codex r3 #7, mythos plan slice 11). The status contract has no start time, and
 `du.scan.started` may be an earlier pass's, so the App times a pass from the first reply it saw
 running, until a reply shows none running (never before the daemon's `started`). Unresolved count
 comes from `scan.unresolved_n`, falling back to `du.scan.unresolved.length` if not reported.

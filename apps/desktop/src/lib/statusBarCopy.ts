@@ -109,6 +109,8 @@ export const statusBarCopy = {
     `Measuring storage · ${done === undefined ? '' : `${done} done, `}${queued} queued`,
   scanProgress: (done: number, active: number, queued: number) =>
     `Measuring storage · ${done} done · ${active} in progress · ${queued} queued`,
+  scanPaused: (done: number, queued: number) =>
+    `Measuring storage · paused · ${done} done · ${queued} queued`,
   scanUnresolved: (n: number) => `Couldn't measure ${n} ${n === 1 ? 'item' : 'items'}`,
   busy: (n: string, scope: string | undefined, holder: string | undefined) =>
     scope

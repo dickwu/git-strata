@@ -92,7 +92,10 @@ export interface VolumeSpace {
 }
 
 export interface DaemonScan {
+  /** A pass runs or a full sweep is owed (0.3.7; before, a pass runs). */
   running: boolean;
+  /** 0.3.7: no pass runs now (a drain holds it back), yet a sweep is owed or units wait. Absent = false. */
+  paused?: boolean;
   active: number;
   queued: number;
   done: number;
@@ -221,6 +224,8 @@ export interface ProgressRow {
   unit: string;
   elapsed_ms: number | null;
   cancel: string | null;
+  /** The size scan's row while a drain holds it back (0.3.7). Absent = false. */
+  paused?: boolean;
 }
 
 export interface BaseRef {
@@ -531,6 +536,8 @@ export interface DuReply {
 /** `du.scan` (du.rs `scan_json`). `failed` is attempt history (last 20, duplicates, not cleared). */
 export interface DuScan {
   running: boolean;
+  /** 0.3.7: see {@link DaemonScan.paused}. Absent = false. */
+  paused?: boolean;
   queued: number;
   last_full: { started: string; ended: string } | null;
   started?: string | null;

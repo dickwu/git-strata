@@ -141,6 +141,13 @@ export const daemonCopy = {
       ].filter((p) => p !== null);
       return `Measuring storage · ${counts.join(active === null ? ', ' : ' · ')}`;
     },
+    paused: (done: string | null, queued: string) =>
+      `Measuring storage · paused while the daemon finishes other work · ${[
+        done === null ? null : `${done} done`,
+        `${queued} queued`,
+      ]
+        .filter((p) => p !== null)
+        .join(', ')}`,
     idle: (ended: string | null) => (ended ? `Idle, last full pass ${ended}` : 'Idle'),
     failed: 'Recent measuring errors',
     unresolvedCount: (n: number) => `Couldn't measure ${n} ${n === 1 ? 'item' : 'items'}`,

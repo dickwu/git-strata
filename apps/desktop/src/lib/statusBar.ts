@@ -1021,7 +1021,9 @@ export function statusBarModel(
         sev: 'muted',
         text:
           pb && daemon.scan
-            ? t.scanProgress(daemon.scan.done, daemon.scan.active, daemon.scan.queued)
+            ? daemon.scan.paused === true
+              ? t.scanPaused(daemon.scan.done, daemon.scan.queued)
+              : t.scanProgress(daemon.scan.done, daemon.scan.active, daemon.scan.queued)
             : t.scan(scan.done, scan.queued),
         target: modal('scan'),
         since: scanStarted,
