@@ -63,7 +63,9 @@ export function Shell() {
   const setupActions = versions && (versions.move_mode || versions.can_setup || versions.can_link_cli) && (
     <Space wrap>
       {versions.move_mode && <MoveDaemon mode={versions.move_mode} onMoved={refreshDaemon} />}
-      {versions.can_setup && <SetupDaemon onReady={refreshDaemon} />}
+      {versions.can_setup && (
+        <SetupDaemon onReady={refreshDaemon} pending={versions.setup_pending} />
+      )}
       {versions.can_link_cli && <CliLink labels={versions.cli} onInstalled={() => void refreshUpdate()} />}
     </Space>
   );

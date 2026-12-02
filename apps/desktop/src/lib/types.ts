@@ -608,8 +608,12 @@ interface UpdatePresentation {
     cli?: { path: string; label: 'this app' | `Homebrew formula ${string}` | 'other' }[];
     move_mode?: 'formula' | 'program_missing' | 'resume';
     can_setup?: boolean;
+    /** A Setup ended waiting for macOS permission: its next click is Finish setup. */
+    setup_pending?: boolean;
     can_link_cli?: boolean;
   };
+  /** A Restart ended waiting for macOS permission: Finish restart stays offered after dismissal. */
+  restart_pending?: boolean;
   recovery?: { start?: boolean; rollback_version?: string | null };
 }
 

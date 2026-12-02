@@ -106,8 +106,22 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
     }
     let mut snapshot = presentation.snapshot(ready, txid);
     if !presentation.active() {
-        if let Some(versions) = versions {
+        if let Some(mut versions) = versions {
+            // Codex l2r1 #9: a running or permission-pending Setup keeps its
+            // panel (and Finish setup) mounted once the job has loaded.
+            if let Some(pending) = setup::presence() {
+                versions["can_setup"] = json!(true);
+                if pending {
+                    versions["setup_pending"] = json!(true);
+                }
+            }
             snapshot["version_details"] = versions;
+        }
+        if window
+            .try_state::<crate::update::restart::RestartController>()
+            .is_some_and(|controller| controller.finish_pending())
+        {
+            snapshot["restart_pending"] = json!(true);
         }
         if let Some(offer) = latest_offer {
             snapshot["latest_offer"] = json!(offer);

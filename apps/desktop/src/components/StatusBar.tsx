@@ -21,7 +21,8 @@ import {
 } from '@/lib/statusBar';
 import { progressView, type ProgressView } from '@/lib/progressRows';
 import { asGuiError, call, reason } from '@/lib/tauri';
-import { versionUpdateView } from '@/lib/versionView';
+import { permissionPendingCopy } from '@/lib/updateCopy';
+import { restartOffer, versionUpdateView } from '@/lib/versionView';
 import type { DaemonStatus, DepsList, StatusReply, UpdateTarget } from '@/lib/types';
 import {
   isActive,
@@ -574,6 +575,7 @@ export function StatusBar({
   const checkedAt = useUpdates((state) => state.checkedAt);
   const checkError = useUpdates((state) => state.checkError);
   const check = useUpdates((state) => state.check);
+  const restart = useUpdates((state) => state.restart);
   const checking = lastCheck?.phase === 'checking';
   const hasOperation = useUpdates((state) => state.operation !== null);
   const busy = hasOperation || checking || isActive(snapshot);
@@ -612,6 +614,13 @@ export function StatusBar({
     spaceLevel
   );
   const current = live || retainsReply(daemon, at, observedHealth) ? status.data : undefined;
+  const restartAction = restartOffer({
+    busy,
+    live,
+    appVersion,
+    daemonVersion: current?.version,
+    restartPending: snapshot.restart_pending,
+  });
   const independentError = status.isError && !isExpectedDaemonRestartError(status.error);
   const versions = { app: appVersion, daemon: current?.version, restarting, independentError };
   const progress = progressView(live ? status.data : undefined, snapshot, at);
@@ -679,12 +688,21 @@ export function StatusBar({
           now={at}
           restarting={restarting}
           onRestart={
-            !busy && live && appVersion && current?.version && current.version !== appVersion
+            restartAction === 'finish'
               ? () => {
+                  // Finishing only re-checks the pending restart; no second restart.
                   setVersionOpen(false);
-                  setUpdateDialog('restart');
+                  void restart();
                 }
-              : undefined
+              : restartAction === 'restart'
+                ? () => {
+                    setVersionOpen(false);
+                    setUpdateDialog('restart');
+                  }
+                : undefined
+          }
+          restartLabel={
+            restartAction === 'finish' ? permissionPendingCopy('restart').action : undefined
           }
           onSettings={() => {
             setVersionOpen(false);

@@ -47,7 +47,14 @@ function progressText(phase: UpdateState['phase']): string {
   }
 }
 
-export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
+export function SetupDaemon({
+  onReady,
+  pending: nativePending = false,
+}: {
+  onReady?: () => void;
+  /** Native: a Setup waits for its Finish click (survives this panel remounting). */
+  pending?: boolean;
+} = {}) {
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState<UpdateState['phase']>('idle');
   const [error, setError] = useState<string | null>(null);
@@ -55,7 +62,8 @@ export function SetupDaemon({ onReady }: { onReady?: () => void } = {}) {
   const [acknowledged, setAcknowledged] = useState(false);
   const [done, setDone] = useState(false);
   // The budget ended on the permission prompt; the next click only re-verifies.
-  const [pending, setPending] = useState(false);
+  const [localPending, setPending] = useState(false);
+  const pending = localPending || nativePending;
 
   async function setup(review?: SchemaWarning) {
     setBusy(true);

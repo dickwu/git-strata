@@ -1,6 +1,35 @@
 import type { GuiError, UpdateState, UpdateTarget } from './types';
 import { isActive, schemaWarning } from './update';
 
+export interface RestartOfferInput {
+  busy: boolean;
+  /** The last daemon_status answered. */
+  live: boolean;
+  appVersion?: string;
+  daemonVersion?: string;
+  /** Native: a permission-pending restart waits for its Finish click. */
+  restartPending?: boolean;
+}
+
+/**
+ * The version modal's daemon action. A permission-pending restart stays finishable after its
+ * dialog is closed (Codex l2r1 #9), even while the daemon cannot answer; otherwise Restart is
+ * offered only for a live version mismatch.
+ */
+export function restartOffer({
+  busy,
+  live,
+  appVersion,
+  daemonVersion,
+  restartPending,
+}: RestartOfferInput): 'finish' | 'restart' | undefined {
+  if (busy) return undefined;
+  if (restartPending) return 'finish';
+  return live && appVersion && daemonVersion && daemonVersion !== appVersion
+    ? 'restart'
+    : undefined;
+}
+
 /** What the version modal says about upgrades: exactly one of these. */
 export type VersionUpdate =
   | { kind: 'unchecked' }

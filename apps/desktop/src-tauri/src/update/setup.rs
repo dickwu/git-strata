@@ -7,7 +7,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Deserialize;
@@ -30,6 +30,32 @@ static SETUP: tokio::sync::Mutex<Option<PendingSetup>> = tokio::sync::Mutex::con
 /// [`UpdateState::PermissionPending`] (memory only, mythos 14b). The next
 /// Setup re-verifies instead of bootstrapping again.
 static PERMISSION_PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// A Setup command is running (its whole bounded wait included). Separate
+/// from [`SETUP`] so the window's status poll never contends for that lock.
+static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Native Setup state for the window (Codex l2r1 #9): `Some(pending)` while
+/// a Setup runs or waits for its Finish click, so the panel that owns
+/// **Finish setup** stays mounted after the job loads.
+pub(crate) fn presence() -> Option<bool> {
+    let pending = PERMISSION_PENDING.lock().unwrap().is_some();
+    (pending || IN_FLIGHT.load(Ordering::Relaxed)).then_some(pending)
+}
+
+struct InFlight;
+
+impl InFlight {
+    fn enter() -> Self {
+        IN_FLIGHT.store(true, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.store(false, Ordering::Relaxed);
+    }
+}
 
 /// How setup's bounded verification ended without an error.
 #[derive(Debug, PartialEq, Eq)]
@@ -565,6 +591,7 @@ pub(crate) async fn run(
             "Daemon setup is already in progress.",
         )
     })?;
+    let _in_flight = InFlight::enter();
     let paths = SetupPaths::installed()?;
     let runtime = window
         .try_state::<SetupRuntime>()
@@ -589,7 +616,7 @@ pub(crate) async fn run(
     .await
     .map_err(|e| GuiError::internal(e.to_string()))??;
     if resume {
-        return verify(window, service, &paths, &version, &progress).await;
+        return verify(window, service, &paths, &version, true, &progress).await;
     }
     let mut pending = PendingSetup::take_acknowledged(&mut setup, acknowledgement, review_id)?;
     let (paths, kept) = tokio::task::spawn_blocking({
@@ -647,24 +674,32 @@ pub(crate) async fn run(
     .map_err(|e| GuiError::internal(e.to_string()))??;
     *setup = confirmation;
     result?;
-    verify(window, service, &paths, &version, &progress).await
+    verify(window, service, &paths, &version, false, &progress).await
 }
 
 /// Whether this click resumes a permission-pending setup. Only while
 /// launchd still runs this bundle's daemon from this login's plist;
-/// otherwise the pending setup is forgotten and a normal setup runs.
+/// otherwise the pending setup is forgotten and a normal setup runs. The
+/// token is kept through a failed read (Codex l2r1 #9): only a job that
+/// proves changed, or the verification's own end, settles it.
 fn resume_pending(
     service: &dyn ServiceManager,
     paths: &SetupPaths,
     version: &str,
 ) -> Result<bool, GuiError> {
-    let Some(pending) = PERMISSION_PENDING.lock().unwrap().take() else {
+    let Some(pending) = PERMISSION_PENDING.lock().unwrap().clone() else {
         return Ok(false);
     };
-    if pending != version {
-        return Ok(false);
+    let ours = pending == version
+        && match our_job(service, paths) {
+            Ok(ours) => ours,
+            Err(error) if error.reason() == Some("foreign_agent") => false,
+            Err(error) => return Err(error),
+        };
+    if !ours {
+        *PERMISSION_PENDING.lock().unwrap() = None;
     }
-    our_job(service, paths)
+    Ok(ours)
 }
 
 /// launchd's job for this login's plist runs the bundled daemon with a pid.
@@ -682,6 +717,7 @@ async fn verify(
     service: Arc<dyn ServiceManager>,
     paths: &SetupPaths,
     version: &str,
+    resumed: bool,
     progress: &Channel<UpdateState>,
 ) -> Result<(), GuiError> {
     let state = window.state::<AppState>();
@@ -691,18 +727,27 @@ async fn verify(
         paths,
         version,
         SETUP_BUDGET,
+        resumed,
         &|state| {
             let _ = progress.send(state);
         },
     )
     .await;
-    let _ = progress.send(settle(result.as_ref(), version));
+    let _ = progress.send(settle_after(result.as_ref(), version, resumed));
     result.map(|_| ())
 }
 
 /// The final state of a verification; remembers a pending one for the
 /// next click and forgets it otherwise.
+#[cfg(test)]
 fn settle(result: Result<&Verified, &GuiError>, version: &str) -> UpdateState {
+    settle_after(result, version, false)
+}
+
+/// [`settle`] for a resumed (Finish setup) verification: an error that does
+/// not prove the job changed (a failed launchctl read) keeps the pending
+/// token, so the next click still only re-verifies (Codex l2r1 #9).
+fn settle_after(result: Result<&Verified, &GuiError>, version: &str, resumed: bool) -> UpdateState {
     let mut pending = PERMISSION_PENDING.lock().unwrap();
     *pending = None;
     match result {
@@ -711,9 +756,14 @@ fn settle(result: Result<&Verified, &GuiError>, version: &str) -> UpdateState {
             *pending = Some(version.to_owned());
             UpdateState::PermissionPending
         }
-        Err(e) => UpdateState::DaemonFailed {
-            reason: e.reason().unwrap_or("setup_verify").into(),
-        },
+        Err(e) => {
+            if resumed && !matches!(e.reason(), Some("setup_verify_timeout" | "foreign_agent")) {
+                *pending = Some(version.to_owned());
+            }
+            UpdateState::DaemonFailed {
+                reason: e.reason().unwrap_or("setup_verify").into(),
+            }
+        }
     }
 }
 
@@ -764,6 +814,7 @@ async fn wait_for_daemon<F, Fut>(
     paths: &SetupPaths,
     version: &str,
     budget: Duration,
+    resumed: bool,
     progress: &(dyn Fn(UpdateState) + Sync),
 ) -> Result<Verified, GuiError>
 where
@@ -775,6 +826,11 @@ where
     };
     progress(waiting.clone());
     let mut waiting_for_permission = false;
+    // Sticky (Codex l2r1 #9): once the prompt was seen (or this click
+    // resumes a pending setup), an inconclusive later reply such as `Busy
+    // starting` right after access was allowed does not undo it; launchd's
+    // job is checked at the end.
+    let mut seen_permission = resumed;
     let mut remaining = budget;
     let program = paths.program();
     let plist = plist_for_home(&paths.home);
@@ -799,6 +855,7 @@ where
             });
             waiting_for_permission = permission;
         }
+        seen_permission |= permission;
         match status {
             Ok(reply) => {
                 let service = service.clone();
@@ -834,7 +891,7 @@ where
             break;
         }
     }
-    if waiting_for_permission {
+    if seen_permission {
         let paths = paths.clone();
         let ours = tokio::task::spawn_blocking(move || our_job(service.as_ref(), &paths))
             .await
@@ -966,6 +1023,9 @@ mod tests {
 
     use super::*;
 
+    /// Tests that touch the process-wide pending-setup token run one at a time.
+    static PENDING_TESTS: Mutex<()> = Mutex::new(());
+
     const TEMPLATE: &str = "# Example config\n\n[paths]\nroot = \"/Users/you/code/.strata\"\n[repo.web]\ninstall = \"bun install\"\n";
 
     #[derive(Default)]
@@ -980,6 +1040,8 @@ mod tests {
         /// A CLI `daemon stop` records its intent while setup renders the
         /// plist (after the click, before anything is published).
         stop_during_render: bool,
+        /// The next `launchctl print` fails (a transient launchctl error).
+        fail_print_once: AtomicBool,
     }
 
     impl SetupExecutor for Fake {
@@ -1028,6 +1090,13 @@ mod tests {
     impl ServiceManager for Fake {
         fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
             assert_eq!(label, AGENT_LABEL);
+            if self.fail_print_once.swap(false, Ordering::Relaxed) {
+                return Err(failure(
+                    Code::Unknown,
+                    "launchctl_failed",
+                    "launchctl print failed",
+                ));
+            }
             Ok(self.job.clone())
         }
 
@@ -1778,6 +1847,7 @@ mod tests {
             &paths,
             "0.3.1",
             Duration::from_millis(1_200),
+            false,
             &|state| events.lock().unwrap().push(state),
         )
         .await
@@ -1800,6 +1870,7 @@ mod tests {
             &paths,
             "0.3.1",
             Duration::from_millis(1_200),
+            false,
             &|_| {},
         )
         .await
@@ -1818,6 +1889,7 @@ mod tests {
             &paths,
             "0.3.1",
             Duration::from_millis(600),
+            false,
             &|_| {},
         )
         .await
@@ -1829,6 +1901,7 @@ mod tests {
     /// launchd still runs its job; anything else forgets the pending setup.
     #[test]
     fn a_pending_setup_resumes_only_for_the_same_version_and_its_job() {
+        let _serial = PENDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let root = tempfile::tempdir().unwrap();
         let (paths, _) = fixture(root.path());
         let ours = running(&paths);
@@ -1836,8 +1909,8 @@ mod tests {
         assert_eq!(settle(pending, "0.3.1"), UpdateState::PermissionPending);
         assert!(resume_pending(&ours, &paths, "0.3.1").unwrap());
         assert!(
-            !resume_pending(&ours, &paths, "0.3.1").unwrap(),
-            "taken once"
+            resume_pending(&ours, &paths, "0.3.1").unwrap(),
+            "kept until the verification settles (Codex l2r1 #9)"
         );
         settle(pending, "0.3.1");
         assert!(!resume_pending(&ours, &paths, "0.3.2").unwrap());
@@ -1854,5 +1927,89 @@ mod tests {
             "done clears"
         );
         assert!(ours.calls.lock().unwrap().is_empty());
+    }
+
+    /// Codex l2r1 #9: a transient `launchctl print` failure while resuming
+    /// keeps the pending token, so the next click still only re-verifies
+    /// (it used to hit `setup_agent_loaded`).
+    #[test]
+    fn a_failed_print_keeps_the_pending_setup() {
+        let _serial = PENDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _) = fixture(root.path());
+        let ours = running(&paths);
+        settle(Ok(&Verified::PermissionPending), "0.3.1");
+        ours.fail_print_once.store(true, Ordering::Relaxed);
+        assert!(resume_pending(&ours, &paths, "0.3.1").is_err());
+        assert!(
+            resume_pending(&ours, &paths, "0.3.1").unwrap(),
+            "the token survived the failed read"
+        );
+        settle(Ok(&Verified::Serving), "0.3.1");
+    }
+
+    /// Codex l2r1 #9: once the prompt was seen, an inconclusive last poll
+    /// (`Busy starting` right after access was allowed) still ends pending
+    /// while launchd runs the bundled daemon, not in a verify timeout.
+    #[tokio::test]
+    async fn an_inconclusive_last_poll_keeps_the_setup_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _) = fixture(root.path());
+        let polls = AtomicUsize::new(0);
+        let result = wait_for_daemon(
+            || {
+                let first = polls.fetch_add(1, Ordering::Relaxed) == 0;
+                async move {
+                    if first {
+                        asking()
+                    } else {
+                        Err(failure(Code::Busy, "starting", "starting"))
+                    }
+                }
+            },
+            Arc::new(running(&paths)),
+            &paths,
+            "0.3.1",
+            Duration::from_millis(1_200),
+            false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Verified::PermissionPending);
+        assert!(polls.load(Ordering::Relaxed) > 1);
+    }
+
+    /// A Finish setup click starts from the pending state: replies that never
+    /// show the prompt again (`Busy starting`) still end pending while
+    /// launchd runs the bundled daemon; an inconclusive error keeps the
+    /// token, a proven change forgets it.
+    #[tokio::test]
+    async fn a_finish_setup_click_keeps_pending_on_inconclusive_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _) = fixture(root.path());
+        let result = wait_for_daemon(
+            || async { Err(failure(Code::Busy, "starting", "starting")) },
+            Arc::new(running(&paths)),
+            &paths,
+            "0.3.1",
+            Duration::from_millis(600),
+            true,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Verified::PermissionPending);
+        let _serial = PENDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let transient = failure(Code::Unknown, "launchctl_failed", "print failed");
+        settle(Ok(&Verified::PermissionPending), "0.3.1");
+        settle_after(Err(&transient), "0.3.1", true);
+        assert_eq!(presence(), Some(true), "kept");
+        settle_after(Err(&verification_timeout(None)), "0.3.1", true);
+        assert_eq!(
+            PERMISSION_PENDING.lock().unwrap().clone(),
+            None,
+            "forgotten"
+        );
     }
 }

@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import type { UpdateState, UpdateTarget } from './types';
 import {
   formatCheckedAt,
+  restartOffer,
   schemaRow,
   shouldRecheckOnOpen,
   STALE_CHECK_MS,
@@ -110,5 +111,21 @@ describe('shouldRecheckOnOpen', () => {
     expect(shouldRecheckOnOpen(now - STALE_CHECK_MS - 1, now)).toBe(true);
     expect(shouldRecheckOnOpen(now - STALE_CHECK_MS + 1, now)).toBe(false);
     expect(shouldRecheckOnOpen(now, now)).toBe(false);
+  });
+});
+
+describe('restartOffer', () => {
+  const base = { busy: false, live: true, appVersion: '0.3.7', daemonVersion: '0.3.7' };
+  test('a matching live daemon offers nothing', () => {
+    expect(restartOffer(base)).toBeUndefined();
+  });
+  test('a live mismatch offers Restart', () => {
+    expect(restartOffer({ ...base, daemonVersion: '0.3.6' })).toBe('restart');
+  });
+  test('a pending restart stays finishable after dismissal, even with no live daemon', () => {
+    expect(restartOffer({ ...base, live: false, restartPending: true })).toBe('finish');
+  });
+  test('nothing while another operation runs', () => {
+    expect(restartOffer({ ...base, busy: true, restartPending: true })).toBeUndefined();
   });
 });
