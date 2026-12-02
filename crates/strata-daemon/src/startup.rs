@@ -665,6 +665,14 @@ impl Core {
     }
 }
 
+/// Codex r3 #2: a SIGTERM while startup still waits (store or volume
+/// permission) opened nothing, but leaves a `sigterm` record so the app can
+/// tell a `daemon stop` there (an old CLI records no intent) from its own
+/// unload. Best effort: the config dir may be what is unreadable.
+pub(crate) fn record_early_sigterm(dir: &Path) -> io::Result<()> {
+    record_shutdown(dir, ShutdownMode::Sigterm, &drain::random_id(), None)
+}
+
 fn record_shutdown(
     dir: &Path,
     mode: ShutdownMode,
@@ -1419,6 +1427,25 @@ mod progress_tests {
         assert_eq!(rows[1]["cancel"], Value::Null);
         assert!(rows[1]["elapsed_ms"].as_u64().unwrap() >= 89_000);
         assert!(progress_rows(&json!({}), None).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod early_sigterm_tests {
+    use super::*;
+    #[test]
+    fn a_sigterm_while_waiting_leaves_a_fresh_sigterm_record() {
+        let dir = tempfile::tempdir().unwrap();
+        record_early_sigterm(dir.path()).unwrap();
+        let read = || -> Value {
+            serde_json::from_slice(&fs::read(dir.path().join("last_shutdown.json")).unwrap())
+                .unwrap()
+        };
+        let first = read();
+        assert_eq!(first["mode"], json!("sigterm"));
+        assert!(first["epoch"].as_str().is_some_and(|e| !e.is_empty()));
+        record_early_sigterm(dir.path()).unwrap();
+        assert_ne!(read()["epoch"], first["epoch"], "each stop is a new epoch");
     }
 }
 

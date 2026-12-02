@@ -75,9 +75,13 @@ pub fn serve(
     let core = match got {
         Ok(Some(core)) => core,
         Ok(None) => {
-            // SIGTERM while waiting: nothing was opened.
+            // SIGTERM while waiting: nothing was opened, but the stop is
+            // recorded (Codex r3 #2).
             if let Some(w) = waiting {
                 w.abandon(&opts.socket);
+            }
+            if let Err(e) = startup::record_early_sigterm(&opts.config_dir) {
+                alert(&format!("cannot record the shutdown: {e}"));
             }
             return Ok(());
         }
