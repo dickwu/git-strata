@@ -9,6 +9,7 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,56 @@ pub const LAUNCHCTL: &str = "/bin/launchctl";
 
 /// launchctl answers in milliseconds; a hung one is reported, not waited out.
 const DEADLINE: Duration = Duration::from_secs(15);
+
+/// `disable` children of this process that have not exited yet, timed-out
+/// ones included (they keep running under a reaper thread).
+static DISABLES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a `launchctl disable` of `label` is running anywhere for this
+/// user: ours (counted) or one left by an earlier app process (found with
+/// `pgrep`). A pgrep that fails or does not answer counts as outstanding.
+fn disable_outstanding(label: &str) -> bool {
+    if DISABLES_IN_FLIGHT.load(Ordering::SeqCst) > 0 {
+        return true;
+    }
+    let pattern = format!(
+        "launchctl disable gui/[0-9]+/{}$",
+        label.replace('.', "[.]")
+    );
+    let uid = unsafe { libc::getuid() }.to_string();
+    let Ok(mut child) = Command::new("/usr/bin/pgrep")
+        .args(["-U", &uid, "-f", &pattern])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return true;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            // pgrep: 0 = a match, 1 = none, anything else = error.
+            Ok(Some(status)) => return status.code() != Some(1),
+            Ok(None) if start.elapsed() < Duration::from_secs(5) => {
+                thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                // Never a force-kill (U5): SIGTERM and a reaper.
+                // SAFETY: our own unreaped child.
+                unsafe {
+                    libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                }
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return true;
+            }
+        }
+    }
+}
 /// Limit for diagnostics. The structured probes need the full stdout.
 const OUTPUT_CAP: usize = 8 * 1024;
 
@@ -297,7 +348,16 @@ impl Launchctl {
     fn run(&self, verb: Verb, label: &str, plist: Option<&Path>) -> Result<Outcome, GuiError> {
         check_label(verb, label)?;
         let step = verb.as_str();
-        let mut child = Command::new(LAUNCHCTL)
+        let counted = verb == Verb::Disable;
+        if counted {
+            DISABLES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        }
+        let settle = move || {
+            if counted {
+                DISABLES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let child = Command::new(LAUNCHCTL)
             .args(argv(verb, label, plist))
             .env_clear()
             .current_dir("/")
@@ -310,16 +370,27 @@ impl Launchctl {
                     GuiError::launchctl_failed(step, None, &format!("cannot run {LAUNCHCTL}: {e}"));
                 error.detail["dispatched"] = json!(false);
                 error
-            })?;
+            });
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                settle();
+                return Err(error);
+            }
+        };
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let out = thread::spawn(move || read_stdout(verb, stdout));
         let err = thread::spawn(move || read_output(stderr, false));
         let status = match wait(child, DEADLINE, &out, &err) {
-            Ok(st) => st,
+            Ok(st) => {
+                settle();
+                st
+            }
             Err(mut child) => {
                 thread::spawn(move || {
                     let _ = child.wait();
+                    settle();
                 });
                 return Err(GuiError::launchctl_failed(
                     step,
@@ -459,8 +530,21 @@ impl ServiceManager for Launchctl {
         self.change_fence(Verb::Enable, label)
     }
 
+    fn disable_outstanding(&self, label: &str) -> Result<bool, GuiError> {
+        Ok(disable_outstanding(label))
+    }
+
     fn print_disabled(&self, label: &str) -> Result<bool, GuiError> {
         scope::current_login_home()?;
         self.run(Verb::PrintDisabled, label, None)?.disabled(label)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod outstanding_tests {
+    #[test]
+    fn no_disable_of_an_unknown_label_is_outstanding() {
+        // Read-only: pgrep for a label nothing uses.
+        assert!(!super::disable_outstanding("io.example.never-registered"));
     }
 }

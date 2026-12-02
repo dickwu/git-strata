@@ -79,6 +79,12 @@ pub trait ServiceManager: Send + Sync {
     fn print_disabled(&self, _label: &str) -> Result<bool, GuiError> {
         Err(upgrade_unavailable())
     }
+    /// Whether a `disable` of the label may still land: one of ours is
+    /// still running (e.g. past its deadline), or a launchctl left by an
+    /// earlier app process is. A re-register record stays open while true.
+    fn disable_outstanding(&self, _label: &str) -> Result<bool, GuiError> {
+        Ok(false)
+    }
 }
 
 fn upgrade_unavailable() -> GuiError {

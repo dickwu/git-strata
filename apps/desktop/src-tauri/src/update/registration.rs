@@ -521,6 +521,7 @@ mod tests {
         last_exit: Mutex<i64>,
         program: Mutex<Option<PathBuf>>,
         disabled: Mutex<bool>,
+        outstanding: Mutex<bool>,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -540,6 +541,7 @@ mod tests {
                 last_exit: Mutex::new(0),
                 program: Mutex::new(None),
                 disabled: Mutex::new(false),
+                outstanding: Mutex::new(false),
             }
         }
     }
@@ -582,6 +584,9 @@ mod tests {
         }
         fn print_disabled(&self, _: &str) -> Result<bool, GuiError> {
             Ok(*self.disabled.lock().unwrap())
+        }
+        fn disable_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+            Ok(*self.outstanding.lock().unwrap())
         }
         fn disable(&self, _: &str) -> Result<(), GuiError> {
             self.trace.lock().unwrap().push("disable");
@@ -959,6 +964,47 @@ mod tests {
         journal.require_idle().unwrap();
         // Nothing to do the second time.
         assert!(!reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+    }
+
+    #[test]
+    fn a_disable_that_can_still_land_keeps_the_record_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        let journal = store(&dir);
+        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        service.disable(AGENT_LABEL).unwrap();
+        // The disable timed out and is still running.
+        *service.outstanding.lock().unwrap() = true;
+        reregister_journal::unwind(&journal, &service);
+        assert!(reregister_journal::pending(&journal).unwrap().is_some());
+        assert_eq!(
+            reregister_journal::reconcile(&journal, &service, &plist)
+                .unwrap_err()
+                .reason(),
+            Some("reregister_pending")
+        );
+        assert!(reregister_journal::pending(&journal).unwrap().is_some());
+        // It landed late (label disabled again) and exited: reconcile repairs it.
+        *service.disabled.lock().unwrap() = true;
+        *service.outstanding.lock().unwrap() = false;
+        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert!(!*service.disabled.lock().unwrap());
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
+    }
+
+    #[test]
+    fn a_record_whose_disable_never_ran_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Loaded, plist.clone());
+        let journal = store(&dir);
+        // Crash between writing the record and dispatching disable.
+        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
     }
 
     #[test]

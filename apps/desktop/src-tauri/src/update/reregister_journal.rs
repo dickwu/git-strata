@@ -87,9 +87,16 @@ pub fn clear(store: &TxnStore) -> Result<(), GuiError> {
 /// when the enable succeeded; otherwise the next Start or supervisor pass
 /// reconciles it.
 pub fn unwind(store: &TxnStore, service: &dyn ServiceManager) {
-    if service.enable(AGENT_LABEL).is_ok() {
+    if service.enable(AGENT_LABEL).is_ok() && settled_enabled(service) {
         let _ = clear(store);
     }
+}
+
+/// The label reads enabled and no `disable` of it can still land (a
+/// timed-out one keeps running). Any failed read counts as unsettled.
+fn settled_enabled(service: &dyn ServiceManager) -> bool {
+    matches!(service.disable_outstanding(AGENT_LABEL), Ok(false))
+        && matches!(service.print_disabled(AGENT_LABEL), Ok(false))
 }
 
 /// Finish an interrupted re-register. Caller holds the lifecycle lock.
@@ -107,9 +114,14 @@ pub fn reconcile(
     };
     let was_enabled = record["was_enabled"] != json!(false);
     if was_enabled {
+        // A `disable` that timed out (ours, or an earlier process's) can
+        // land after our enable: keep the record until none is running. A
+        // record whose disable never ran finds none and closes.
+        if service.disable_outstanding(AGENT_LABEL)? {
+            return Err(pending_error());
+        }
         service.enable(AGENT_LABEL)?;
-        // A `disable` that timed out can land after our enable.
-        if service.print_disabled(AGENT_LABEL)? {
+        if service.disable_outstanding(AGENT_LABEL)? || service.print_disabled(AGENT_LABEL)? {
             return Err(pending_error());
         }
     }
