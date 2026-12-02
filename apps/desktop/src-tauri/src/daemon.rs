@@ -375,16 +375,18 @@ impl Daemon {
         let deadline = self
             .deadline_override
             .unwrap_or_else(|| Read::Du.deadline());
+        // The deadline bounds the socket call itself, so the flight slot
+        // is released when it passes even if the peer never replies;
+        // otherwise every later Cancel would answer `request_in_flight`.
         let task = tokio::task::spawn_blocking(move || {
             let _flight = flight;
-            strata_client::call(&socket, "du", du_cancel_params(), Kind::Read)
+            strata_client::call_within(&socket, "du", du_cancel_params(), Kind::Read, deadline)
         });
-        match tokio::time::timeout(deadline, task).await {
-            Err(_) => Err(GuiError::timeout("du", deadline.as_secs())),
-            Ok(Err(join)) => Err(GuiError::internal(format!(
+        match task.await {
+            Err(join) => Err(GuiError::internal(format!(
                 "the `du` cancel request thread failed: {join}"
             ))),
-            Ok(Ok(reply)) => reply.map_err(GuiError::from),
+            Ok(reply) => reply.map_err(GuiError::from),
         }
     }
 }

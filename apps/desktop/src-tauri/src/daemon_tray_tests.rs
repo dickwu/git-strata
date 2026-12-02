@@ -460,3 +460,20 @@ async fn du_cancel_sends_the_cancel_field_and_refuses_a_second_click() {
     assert_eq!(first.await.unwrap().unwrap()["cancel"]["dropped"], 3);
     read.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn du_cancel_frees_its_slot_when_the_peer_never_replies() {
+    let fake = Fake::new();
+    let d = Daemon::new(fake.socket.clone()).with_deadline(Duration::from_millis(300));
+    let d1 = d.clone();
+    let first = tokio::spawn(async move { d1.du_cancel().await });
+    let _silent = fake.next();
+    assert!(first.await.unwrap().is_err());
+    // The slot is free again: a second Cancel reaches the daemon.
+    let d2 = d.clone();
+    let second = tokio::spawn(async move { d2.du_cancel().await });
+    let held = fake.next();
+    assert_eq!(held.value["params"]["cancel"], true);
+    held.reply(json!({"cancel": {"cancelled": true, "dropped": 0}}));
+    second.await.unwrap().unwrap();
+}
