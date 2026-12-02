@@ -3005,7 +3005,7 @@ impl InstallCoordinator {
             let cdhash = crate::update::exec::bundled_daemon_cdhash(home)
                 .ok()
                 .flatten();
-            let _ = crate::update::registration::write_stamp(
+            crate::update::registration::record_serving(
                 home,
                 &crate::update::registration::RegistrationStamp::from_bundle(
                     &self.paths.app_version,

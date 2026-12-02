@@ -13,7 +13,7 @@ use serde_json::json;
 use strata_types::Code;
 
 use crate::error::GuiError;
-use crate::service::launchctl::{printed_failed_exit, printed_pid, printed_program};
+use crate::service::launchctl::{printed_failed_exit, printed_path, printed_pid, printed_program};
 use crate::service::{
     AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
     enable_and_bootstrap, plist_for_home,
@@ -39,8 +39,11 @@ impl RegistrationStamp {
         }
     }
 
+    /// The same build, proven by a CDHash on both sides. Two missing hashes
+    /// prove nothing (a rebuild keeps the version), so they never match and
+    /// the job is re-registered rather than kickstarted.
     pub fn matches(&self, bundle: &Self) -> bool {
-        self.version == bundle.version && self.cdhash == bundle.cdhash
+        self.version == bundle.version && self.cdhash.is_some() && self.cdhash == bundle.cdhash
     }
 }
 
@@ -75,17 +78,36 @@ pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiErro
     result.map_err(io_error)
 }
 
-/// A serving daemon is the bundled build: same version, and the same
-/// cdhash when the daemon reports one (`daemon.cdhash`).
+/// A serving daemon is proven to be the bundled build: the same version and
+/// the same CDHash, reported by the daemon (`daemon_status.cdhash`) and known
+/// for the bundle. A hashless (older) daemon stays usable, but its identity is
+/// unconfirmed, so nothing records it as the bundled build.
 pub fn serving_matches(status: &serde_json::Value, bundle: &RegistrationStamp) -> bool {
     status["version"].as_str() == Some(bundle.version.as_str())
-        && match status["cdhash"].as_str() {
-            Some(cdhash) => bundle
-                .cdhash
-                .as_deref()
-                .is_some_and(|ours| ours.eq_ignore_ascii_case(cdhash)),
-            None => true,
+        && match (status["cdhash"].as_str(), bundle.cdhash.as_deref()) {
+            (Some(theirs), Some(ours)) => ours.eq_ignore_ascii_case(theirs),
+            _ => false,
         }
+}
+
+/// Remove the stamp: the registration changed and nothing has proven yet
+/// which build it runs.
+pub fn forget_stamp(home: &Path) {
+    let _ = fs::remove_file(stamp_path(home));
+}
+
+/// The one serving-build check every stamp writer uses (Restart, Install,
+/// the supervisor): ask the daemon at this home's socket and record the
+/// bundle only when it proves it serves that build; otherwise forget the
+/// previous stamp, which described the registration before the change.
+pub fn record_serving(home: &Path, bundle: &RegistrationStamp) {
+    let socket = crate::socket::socket_for_home(home);
+    match daemon_status(&socket) {
+        Some(status) if serving_matches(&status, bundle) => {
+            let _ = write_stamp(home, bundle);
+        }
+        _ => forget_stamp(home),
+    }
 }
 
 fn io_error<E: std::fmt::Display>(error: E) -> GuiError {
@@ -413,6 +435,27 @@ pub fn recover_sync(
                 .map(PathBuf::from);
             if !loaded.as_deref().is_some_and(|p| same_file(p, program)) {
                 return Err(program_mismatch(loaded.as_deref(), program));
+            }
+            // The loaded job must also come from our plist: a foreign
+            // same-label plist can point at the bundled executable.
+            let loaded_plist = service
+                .print(AGENT_LABEL)?
+                .as_deref()
+                .and_then(printed_path)
+                .map(PathBuf::from);
+            if !loaded_plist
+                .as_deref()
+                .is_some_and(|p| same_file(p, &plist))
+            {
+                return Err(GuiError::new(
+                    Code::Unsupported,
+                    "The loaded launch agent is not the app's, so the app did not start it",
+                    json!({
+                        "reason": "agent_plist_mismatch",
+                        "found": loaded_plist.map(|p| p.display().to_string()),
+                        "expected": plist.display().to_string(),
+                    }),
+                ));
             }
             service.kickstart(AGENT_LABEL)?;
         }
@@ -897,7 +940,8 @@ mod tests {
     #[test]
     fn only_a_daemon_serving_the_bundled_build_is_recorded() {
         let b = bundle();
-        assert!(serving_matches(&json!({"version": "0.3.6"}), &b));
+        // Codex r2 #6: a hashless peer is usable but unconfirmed.
+        assert!(!serving_matches(&json!({"version": "0.3.6"}), &b));
         assert!(serving_matches(
             &json!({"version": "0.3.6", "cdhash": "1A554A3D"}),
             &b
@@ -913,6 +957,34 @@ mod tests {
             &json!({"version": "0.3.6", "cdhash": "1a554a3d"}),
             &unsigned
         ));
+    }
+
+    #[test]
+    fn two_missing_hashes_never_prove_the_same_build() {
+        let unsigned = RegistrationStamp::from_bundle("0.3.6", None);
+        assert!(!unsigned.matches(&unsigned.clone()));
+        assert!(bundle().matches(&bundle()));
+    }
+
+    #[test]
+    fn record_serving_forgets_the_stamp_when_nothing_proves_the_build() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &old()).unwrap();
+        record_serving(dir.path(), &bundle());
+        assert_eq!(read_stamp(dir.path()), None);
+    }
+
+    #[test]
+    fn recover_never_kickstarts_a_job_loaded_from_a_foreign_plist() {
+        let d = down_home(Some("stop"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        let foreign = d.home.join("foreign.plist");
+        fs::write(&foreign, b"plist").unwrap();
+        let mut service = d.service(AgentState::Loaded);
+        service.plist = foreign;
+        let error = d.recover(&service).unwrap_err();
+        assert_eq!(error.reason(), Some("agent_plist_mismatch"));
+        assert!(service.trace.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -202,6 +202,11 @@ pub fn printed_program(dump: &str) -> Option<&str> {
     printed_job_fields(dump)?.program
 }
 
+/// The plist path launchd loaded the job from (`path = ...`).
+pub fn printed_path(dump: &str) -> Option<&str> {
+    printed_job_fields(dump)?.path
+}
+
 pub fn printed_pid(dump: &str) -> Option<Option<u32>> {
     printed_job_fields(dump).map(|fields| fields.pid)
 }

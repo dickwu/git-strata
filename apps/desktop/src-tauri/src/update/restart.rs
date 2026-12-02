@@ -252,7 +252,7 @@ impl RestartController {
         };
         match waited {
             Ok(()) => {
-                let _ = super::registration::write_stamp(
+                super::registration::record_serving(
                     &target.login_home,
                     &super::registration::RegistrationStamp::from_bundle(
                         &observation.expected_version,

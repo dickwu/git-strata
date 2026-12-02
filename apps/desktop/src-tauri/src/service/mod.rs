@@ -580,6 +580,7 @@ impl Starter {
             None => false,
         };
         let mut journal = None;
+        let mut stamp_home = None;
         let _lifecycle = if let Some(lifecycle) = &self.lifecycle {
             let guard = lifecycle
                 .try_lock()
@@ -598,6 +599,7 @@ impl Starter {
             }
             store.require_idle()?;
             journal = Some(store);
+            stamp_home = Some(home);
             Some(guard)
         } else {
             None
@@ -616,6 +618,12 @@ impl Starter {
         let reregister = action == Action::Kickstart && changed && journal.is_some();
         if reregister {
             action = Action::Bootstrap;
+            // The registration is about to change: the previous positive
+            // stamp no longer describes it. The supervisor records the new
+            // one once the daemon proves it serves the bundled build.
+            if let Some(home) = &stamp_home {
+                crate::update::registration::forget_stamp(home);
+            }
         }
         progress(Progress::Launching { action });
         let p = plist.clone();
