@@ -421,6 +421,11 @@ struct ScanState {
     /// sweep longer than [`MUTABLE_TTL`] from ever ending, so its age (and a
     /// restart's wait on it) grew without bound.
     pass_closed: bool,
+    /// A full refresh (`du{refresh}`) asked for while a pass was closed: the
+    /// pass runs one more sweep over these keys when its own ends, so the
+    /// refresh is never lost and `last_full` only covers a sweep that began
+    /// after the request.
+    follow_up: Option<Vec<String>>,
     /// After a user's cancel (`du{cancel}`), reads queue nothing before this
     /// wall time (ms) unless they ask for a refresh; the cached figures stay.
     quiet_until_ms: Option<u64>,
@@ -501,6 +506,21 @@ impl std::ops::DerefMut for ScanGuard<'_> {
 }
 
 impl ScanState {
+    /// Queue a pending full refresh as a new sweep starting now.
+    fn start_follow_up(&mut self) {
+        let Some(keys) = self.follow_up.take() else {
+            return;
+        };
+        self.full_started = Some(now_ms());
+        self.started_ms = now_ms();
+        self.done = 0;
+        for k in keys {
+            if !self.held(&k) && self.queued.insert(k.clone()) {
+                self.queue.push_back(k);
+            }
+        }
+    }
+
     fn held(&self, key: &str) -> bool {
         session_of(key).is_some_and(|sid| self.holds.contains_key(sid))
     }
@@ -724,10 +744,12 @@ impl Du {
             active,
             full_started,
             quiet_until_ms,
+            follow_up,
             ..
         } = &mut *st;
         let dropped = queue.len();
         queue.clear();
+        *follow_up = None;
         queued.retain(|k| active.contains_key(k));
         *full_started = None;
         for token in active.values() {
@@ -1224,6 +1246,9 @@ impl Du {
         {
             let mut st = self.scan_state();
             if st.pass_closed {
+                if full {
+                    st.follow_up = Some(keys);
+                }
                 return;
             }
             if full {
@@ -1238,6 +1263,9 @@ impl Du {
         {
             let mut st = self.scan_state();
             if st.pass_closed {
+                if full {
+                    st.follow_up = Some(keys);
+                }
                 return;
             }
             if full && st.full_started.is_none() {
@@ -1310,6 +1338,20 @@ impl Du {
                 }
             });
             let mut st = self.scan_state();
+            if st.queue.is_empty()
+                && !self.stop.load(Ordering::SeqCst)
+                && !self.drain.drain_requested()
+                && st.follow_up.is_some()
+            {
+                if let Some(started) = st.full_started.take() {
+                    lock(&self.cache).last_full = Some(FullPass {
+                        started_ms: started,
+                        ended_ms: now_ms(),
+                    });
+                }
+                st.start_follow_up();
+                continue;
+            }
             if st.queue.is_empty() || self.stop.load(Ordering::SeqCst) {
                 if let Some(started) = st.full_started.take()
                     && !self.stop.load(Ordering::SeqCst)
@@ -1329,6 +1371,9 @@ impl Du {
             // full pass stays open, so `last_full` is not set) until
             // `resume_if_queued` starts it again.
             if self.drain.drain_requested() {
+                // A pending refresh joins the queue, so the resumed pass
+                // sweeps it too.
+                st.start_follow_up();
                 st.running = false;
                 st.pass_closed = false;
                 drop(st);
@@ -1860,6 +1905,22 @@ mod tests {
                 st.full_started.is_none(),
                 "a refresh does not reopen the pass"
             );
+            assert_eq!(
+                st.follow_up.as_deref(),
+                Some(&["bases/app/t1".to_owned(), "store/tmp".to_owned()][..]),
+                "but it is kept for one follow-up sweep"
+            );
+        }
+        // The pass's own sweep ends: the follow-up starts as a new full sweep.
+        {
+            let mut st = du.scan_state();
+            st.start_follow_up();
+            assert!(st.follow_up.is_none());
+            assert!(st.full_started.is_some());
+            assert_eq!(st.queue.len(), 2);
+            st.queue.clear();
+            st.queued.clear();
+            st.full_started = None;
         }
         // Once it ends, the next read starts a new pass with the due units.
         {
@@ -1869,6 +1930,16 @@ mod tests {
         du.enqueue(vec!["store/tmp".into()], false);
         assert!(lock(&du.scan).queued.contains("store/tmp"));
         lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn cancel_drops_a_pending_refresh() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.scan_state().follow_up = Some(vec!["store/tmp".into()]);
+        du.cancel_scan();
+        assert!(lock(&du.scan).follow_up.is_none());
     }
 
     #[test]
