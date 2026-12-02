@@ -744,6 +744,25 @@ the journal for recovery. An uncertain unload retains the fence. A vanished
 App before the swap can unwind only after rechecking the socket and instance
 lock. An acknowledged schema rise may make rollback unavailable.
 
+Permission waits and the lifecycle lock. Install releases the lifecycle
+lock for every permission wait while a transaction is open, journal or
+not; with no open transaction the wait keeps the lock and is bounded by
+the 150 s start budget (`waiting_permission`). Recovery start and rollback
+take the lock the same way as an update. Only the same transaction may take
+the lock back: same id, same phase and the same rollback attempt (this
+App's own Cancel moving to `cancel_after_stop` is the one allowed change);
+anything else is `Busy update_owner_changed` (closed: `update_txn_unexpected`).
+Restart never suspends its 150 s budget. When the budget ends on the
+permission prompt and launchd's new process (a new pid, verified against
+the plist and program) waits on it, the restart ends `permission_pending`:
+no registration stamp, closable, with Finish restart. That click reads one
+status: the same pid serving the expected version (and hash, from a daemon
+that reports it) stamps and ends `done` with no launchctl change; the
+prompt still open on the same verified job ends `permission_pending`
+again; anything else forgets the pending restart and restarts normally.
+The pending record lives in memory only. Move and Setup verify still
+suspend their budget under the command-level lock (open issue).
+
 ## 7. 测试清单
 
 | 测试名 | 断言 | 来源（矩阵行 或 新增） |
