@@ -760,8 +760,28 @@ status: the same pid serving the expected version (and hash, from a daemon
 that reports it) stamps and ends `done` with no launchctl change; the
 prompt still open on the same verified job ends `permission_pending`
 again; anything else forgets the pending restart and restarts normally.
-The pending record lives in memory only. Move and Setup verify still
-suspend their budget under the command-level lock (open issue).
+The pending record lives in memory only. Restart's countdown runs through
+the prompt as well: its progress and snapshot carry `permission_pauses:
+false`, and neither the native timing nor the WebView pauses for
+`waiting_permission` then (Install, which releases the lock while waiting,
+keeps the pause).
+
+Move and Setup verify the same way: the prompt spends the 150 s budget, so
+the command's lifecycle lock is always bounded. When it ends on the prompt
+while launchd runs the expected program with a pid, the operation ends
+`permission_pending` (never a rollback, never "incomplete"). Move keeps its
+record in `verify` (or `verify_legacy` during a rollback), so Finish move
+resumes at that phase and only re-verifies; the open record still blocks
+other lifecycle actions until then. Setup remembers the app version in
+memory; Finish setup re-verifies while launchd still runs that job from this
+login's plist, and otherwise runs a normal setup (a repeated bootstrap used
+to fail with `setup_agent_loaded`).
+
+Known limitation (mythos §3, item 7, deferred): a 0.3.4 to 0.3.6 CLI
+`daemon stop` that runs while the app has unloaded the job but not yet
+re-bootstrapped it (an app crash in between) writes nothing, so the next
+launch starts the daemon once. A second `daemon stop` holds. The 0.3.7 CLI
+records the stop intent before checking the job and closes the window.
 
 ## 7. 测试清单
 
