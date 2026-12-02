@@ -143,10 +143,7 @@ pub(crate) fn run(
     let err = thread::spawn(move || err(stderr));
     let left = deadline.saturating_sub(began.elapsed());
     loop {
-        let reaped = match child.try_wait() {
-            Ok(status) => status,
-            Err(_) => None,
-        };
+        let reaped = child.try_wait().unwrap_or_default();
         if let Some(status) = reaped
             && out.is_finished()
             && err.is_finished()
