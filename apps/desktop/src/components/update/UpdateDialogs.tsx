@@ -422,6 +422,8 @@ type ProgressProps = {
   onKeepWaiting: () => void;
   onCancel?: () => void;
   onRetry?: () => void;
+  /** The retry button's text; "Retry" by default. */
+  retryLabel?: string;
   onClose?: () => void;
   /** Supplied only when native code verified the job and rollback eligibility. */
   recovery?: RecoveryActions;
@@ -439,6 +441,7 @@ export function UpdateProgressContent({
   onKeepWaiting,
   onCancel,
   onRetry,
+  retryLabel,
   onClose,
   recovery,
   updateSkill,
@@ -612,7 +615,7 @@ export function UpdateProgressContent({
         {onClose && <Button onClick={onClose}>Close</Button>}
         {onRetry && (
           <Button type="primary" onClick={onRetry}>
-            Retry
+            {retryLabel ?? 'Retry'}
           </Button>
         )}
       </div>
@@ -646,6 +649,7 @@ export function UpdateProgressDialog({
   onDismiss,
   onCancel,
   onRetry,
+  retryLabel,
   recovery,
   updateSkill,
 }: {
@@ -659,6 +663,7 @@ export function UpdateProgressDialog({
   onDismiss: () => void;
   onCancel: () => void;
   onRetry?: () => void;
+  retryLabel?: string;
   recovery?: RecoveryActions;
   updateSkill?: () => Promise<string>;
 }) {
@@ -691,6 +696,7 @@ export function UpdateProgressDialog({
         onKeepWaiting={() => setWaitedUntil(Date.now() + 120_000)}
         onCancel={onCancel}
         onRetry={canClose ? onRetry : undefined}
+        retryLabel={retryLabel}
         onClose={canClose ? onDismiss : undefined}
         recovery={canClose ? recovery : undefined}
         updateSkill={canClose ? updateSkill : undefined}

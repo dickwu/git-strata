@@ -1358,7 +1358,10 @@ steps) and `hidden`: true when an older daemon's status showed nothing but its
 seal said `not_idle`, i.e. work this version cannot list.
 The dialogs name each blocker through one map in `src/lib/drainBlockers.ts`
 (`du_scan` is "size scan"; an unknown pass shows its raw name) and show its age
-in minutes.
+in minutes. While waiting they also show the time waited ("Waited 4 min 10 s")
+and name a request waiting for Touch ID. A refusal or timeout says why, that
+nothing was changed, how long it waited and what still runs
+(`drainErrorCopy`); a refused or timed-out restart offers **Try again**.
 
 The move flow (`move_daemon.rs`) uses the same module. The pre-check runs
 before `acquire` and before any journal hold, and only for the forward move; a

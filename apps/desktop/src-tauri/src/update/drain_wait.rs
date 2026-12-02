@@ -93,7 +93,7 @@ pub(super) fn busy_error(kind: &str, blockers: Vec<Value>) -> GuiError {
     };
     GuiError::new(
         Code::Busy,
-        "The daemon is busy with work that may take a while. Nothing was changed and writes stay open. Try again when it finishes.",
+        "The daemon can't stop yet. Nothing was changed and writes stayed open. Try again when the work it names finishes.",
         blockers_detail(reason, blockers, json!({})),
     )
 }
@@ -107,7 +107,7 @@ pub(super) fn timeout_error(kind: &str, blockers: Vec<Value>, waited: Duration) 
     };
     GuiError::new(
         Code::Busy,
-        "The daemon did not become idle in time. No changes were made and writes are open again. Try again when it finishes.",
+        "The daemon stayed busy after new writes were paused, so this was called off. Nothing was changed and writes are open again. Try again when the work it names finishes.",
         blockers_detail(reason, blockers, json!({"waited_s": waited.as_secs()})),
     )
 }

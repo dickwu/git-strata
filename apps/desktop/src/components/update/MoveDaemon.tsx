@@ -2,7 +2,7 @@
 
 import { Alert, Button, Checkbox, Modal } from 'antd';
 import { useRef, useState } from 'react';
-import { describeBlockers, drainErrorCopy, drainingText, errorBlockers } from '@/lib/drainBlockers';
+import { drainErrorCopy, drainingText } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
 
@@ -243,12 +243,7 @@ export function MoveDaemon({
             title={error.message}
             description={
               drainErrorCopy(error) !== null ? (
-                <>
-                  {errorBlockers(error).length > 0 && (
-                    <p>Blocked by: {describeBlockers(errorBlockers(error))}.</p>
-                  )}
-                  <p>No changes were made and writes are open again. Try again when it finishes.</p>
-                </>
+                <p>{drainErrorCopy(error)}</p>
               ) : review ? (
                 <>
                   {names(detail.carry_over).length > 0 && <p>Settings that can be kept include {names(detail.carry_over).join(', ')}.</p>}

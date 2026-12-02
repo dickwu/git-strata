@@ -246,6 +246,36 @@ describe('update progress', () => {
     expect(eligible).toContain('Roll back to 0.3.0');
   });
 
+  test('a refused restart says what still runs, how long it waited, and offers Try again', () => {
+    const operation: UpdateOperation = {
+      kind: 'restart',
+      state: { phase: 'idle' },
+      since: 0,
+      running: false,
+      error: {
+        code: 'Busy',
+        message: 'native text',
+        detail: {
+          reason: 'drain_timeout',
+          waited_s: 185,
+          blockers: [{ kind: 'request', method: 'push', repo: 'staff-api', phase: 'locked', started_at: '2026-12-02T12:19:11Z' }],
+        },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={operation.state}
+        operation={operation}
+        onRetry={noop}
+        retryLabel="Try again"
+      />
+    );
+    expect(html).toContain('stayed busy for 3 min 5 s');
+    expect(html).toContain('Still running: push staff-api');
+    expect(html).toContain('>Try again<');
+  });
+
   test('a failed download includes the target and can be retried', () => {
     const operation: UpdateOperation = {
       kind: 'install',
