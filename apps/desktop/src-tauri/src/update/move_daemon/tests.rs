@@ -2466,9 +2466,44 @@ async fn move_then_update_uses_the_same_plist_and_journal() {
     )
     .await;
     writer.join().unwrap();
-    let document = super::super::cache::read_document(&journal).unwrap();
+    let document = crate::update::cache::read_document(&journal).unwrap();
     assert_eq!(document.get("future_check"), Some(&json!({"enabled":true})));
     assert_eq!(document.get("check").unwrap()["automatic"], false);
     assert!(document.get("txn").is_none());
     assert!(document.get("move").is_none());
+}
+
+/// Codex r2 #2: an older build left a Move and a re-register record side by
+/// side. Re-register recovery yields to the Move, so the Move must still
+/// resume and close its own record; the re-register record is left for its
+/// own recovery afterwards.
+#[tokio::test]
+async fn a_recorded_move_resumes_past_an_older_reregister_record() {
+    let test = Test::new(Sim::default());
+    test.interrupted(Phase::Bootout, attempted(10)).await;
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.disabled = true;
+        sim.loaded = Loaded::None;
+        sim.pid = None;
+    }
+    crate::update::txn::TxnStore::new(test.mover.journal())
+        .edit_document(|doc| {
+            doc.insert(
+                crate::update::reregister_journal::KEY.into(),
+                serde_json::json!({"phase": "disabling", "was_enabled": true}),
+            );
+            Ok(())
+        })
+        .unwrap();
+    test.run().await.unwrap();
+    assert_eq!(test.actions(), ["enable:bundle", "bootstrap:bundle"]);
+    let doc = crate::update::cache::read_document(&test.mover.journal()).unwrap();
+    assert!(doc.get("move").is_none(), "the Move closed its record");
+    assert!(doc.get(crate::update::reregister_journal::KEY).is_some());
+    // A new Move is still refused while that record is open.
+    assert_eq!(
+        test.run().await.unwrap_err().reason(),
+        Some("reregister_pending")
+    );
 }

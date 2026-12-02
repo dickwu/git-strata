@@ -327,6 +327,11 @@ impl MoveDaemon {
         Ok(doc)
     }
 
+    /// An install journal blocks every Move step. An unfinished re-register
+    /// blocks only a new Move: a Move already recorded (an older build could
+    /// leave both keys) still loads, resumes, cancels and clears its own
+    /// record, since re-register recovery yields to it; otherwise the two
+    /// would wait on each other for ever.
     fn require_no_update(doc: &serde_json::Map<String, Value>) -> Result<(), GuiError> {
         if doc.get("txn").is_some_and(|v| !v.is_null()) {
             return Err(move_error(
@@ -337,9 +342,11 @@ impl MoveDaemon {
         }
         // An unfinished re-register owns the label until Start or the
         // supervisor reconciles it.
-        if doc
-            .get(super::reregister_journal::KEY)
-            .is_some_and(|v| !v.is_null())
+        let moving = doc.get("move").is_some_and(|v| !v.is_null());
+        if !moving
+            && doc
+                .get(super::reregister_journal::KEY)
+                .is_some_and(|v| !v.is_null())
         {
             return Err(move_error(
                 Code::Busy,
