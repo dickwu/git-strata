@@ -858,16 +858,21 @@ impl InstallCoordinator {
         if self.installed(txn).await? != Installed::Target {
             return Err(unexpected());
         }
-        let eligible = self.eligible().await?;
-        let (start, evidence) = match eligible {
-            Eligible::Serving(_, schema) => (false, super::rollback::StoreEvidence::Live(schema)),
-            Eligible::NotServing => (
-                true,
-                super::rollback::StoreEvidence::Down {
-                    config_dir: config,
-                    data_root: root,
-                },
-            ),
+        let down = super::rollback::StoreEvidence::Down {
+            config_dir: config,
+            data_root: root,
+        };
+        // Codex l2r1 #7: a stop that won during the relaunch or the wait
+        // leaves the verified target unloaded; Start is offered for it too.
+        let (start, evidence) = if self.unloaded_target(txn).await? {
+            (true, down)
+        } else {
+            match self.eligible().await? {
+                Eligible::Serving(_, schema) => {
+                    (false, super::rollback::StoreEvidence::Live(schema))
+                }
+                Eligible::NotServing => (true, down),
+            }
         };
         let rollback = super::rollback::check(txn, evidence).is_ok()
             && fs::symlink_metadata(&txn.rollback_zip).is_ok_and(|meta| meta.is_file());
@@ -883,25 +888,74 @@ impl InstallCoordinator {
         // Through `hold()` so its permission wait can let go (Codex r3 #4).
         let _guard = self.hold()?;
         let mut txn = self.store.load()?.ok_or_else(unexpected)?;
+        let unloaded = self.unloaded_target(&txn).await?;
         if self.recovery(&txn, config, root).await?["start"] != true
-            || !self.can_offer_not_serving().await
+            || !if unloaded {
+                self.stays_unloaded(&txn).await
+            } else {
+                self.can_offer_not_serving().await
+            }
         {
             return Err(not_quiescent());
         }
-        self.require_enabled().await?;
+        if !unloaded {
+            self.require_enabled().await?;
+        }
         // The user asked to start: a recorded CLI stop no longer holds (the
         // kickstart below still re-reads it under the launch gate).
         if let Some(dir) = self.adapters.daemon.config_dir() {
             blocking(move || crate::update::registration::clear_stop_intent(&dir).map(drop))
                 .await?;
         }
+        // The user asked to start: an earlier landed start that was stopped
+        // no longer holds (Codex l2r1 #3/#7).
         self.install_phase(&mut txn, Phase::WaitingDaemon, |details| {
             details.start_requested_ms = Some(unix_millis(self.adapters.clock.now()));
             details.permission_wait_elapsed_ms = None;
+            details.loaded_seen = false;
         })?;
-        self.kickstart().await?;
+        // An unloaded target is bootstrapped by start_new (under the launch
+        // gate, after the label is restored); a loaded one is kickstarted.
+        if !unloaded {
+            self.kickstart().await?;
+        }
         self.start_new(&mut txn, false, progress).await?;
         Ok(())
+    }
+
+    /// Codex l2r1 #7: the installed target's job is unloaded (a stop won
+    /// during the relaunch or the wait), this transaction recorded the label
+    /// enabled, the store is quiescent and the bundled daemon is this app's
+    /// version: an explicit recovery Start may bootstrap it.
+    async fn unloaded_target(&self, txn: &Txn) -> Result<bool, GuiError> {
+        if self.job().await?.is_some() {
+            return Ok(false);
+        }
+        if txn.was_enabled != Some(true) {
+            return Err(unexpected());
+        }
+        if !self.adapters.daemon.quiescent()? {
+            return Err(not_quiescent());
+        }
+        let bundled = self.daemon_version().await?;
+        self.check_preconditions(None, &bundled).await?;
+        if bundled != self.paths.app_version {
+            return Err(unexpected());
+        }
+        Ok(true)
+    }
+
+    /// Two unloaded, quiescent samples [`NO_PID_GAP`] apart.
+    async fn stays_unloaded(&self, txn: &Txn) -> bool {
+        for sample in 0..2 {
+            if sample != 0 {
+                self.adapters.clock.sleep(NO_PID_GAP).await;
+            }
+            if !matches!(self.unloaded_target(txn).await, Ok(true)) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) async fn rollback_to_previous(

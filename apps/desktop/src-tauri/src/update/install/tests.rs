@@ -1228,9 +1228,67 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
     assert_eq!(error.reason(), Some("cli_stopped"));
     assert!(!h.fake.trace().contains(&"bootstrap"));
     assert!(h.txn().is_some(), "the txn waits for Start");
-    fs::remove_file(config.join(crate::update::registration::STOP_INTENT)).unwrap();
-    assert_eq!(h.reconcile().await, InstallOutcome::Updated);
-    assert!(h.txn().is_none());
+    // Codex l2r1 #7: the target is verified and unloaded, so recovery
+    // offers Start; that user action clears the intent under the gate and
+    // bootstraps (no kickstart of an unloaded job), completing the update.
+    let txn = h.txn().unwrap();
+    let root = h.fake.bundle.clone();
+    assert_eq!(
+        app.recovery(&txn, &config, &root).await.unwrap()["start"],
+        true
+    );
+    app.start_recovery(&config, &root, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(h.txn().is_none(), "Updated");
+    assert!(
+        !config
+            .join(crate::update::registration::STOP_INTENT)
+            .exists()
+    );
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"bootstrap"), "{trace:?}");
+    assert!(!trace.contains(&"kickstart"), "{trace:?}");
+}
+
+/// Codex l2r1 #7: a frozen CLI's stop of the landed start (no intent):
+/// recovery Start restarts it once the user asks.
+#[tokio::test]
+async fn recovery_start_restarts_a_landed_start_that_was_stopped() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingPermission, false, Some(true));
+    h.coordinator
+        .store
+        .edit_install(&txn, None, |details| {
+            details.start_requested_ms = Some(unix_millis(h.fake.now()));
+            details.loaded_seen = true;
+        })
+        .unwrap();
+    {
+        let mut f = h.fake.data();
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.loaded = false;
+        f.pid = None;
+    }
+    let app = h.app(TO);
+    assert_eq!(
+        app.reconcile(&mut |_| {}).await.unwrap_err().reason(),
+        Some("cli_stopped")
+    );
+    let txn = h.txn().unwrap();
+    let dir = h.fake.bundle.clone();
+    assert_eq!(app.recovery(&txn, &dir, &dir).await.unwrap()["start"], true);
+    app.start_recovery(&dir, &dir, &mut |_| {}).await.unwrap();
+    assert!(h.txn().is_none(), "Updated");
+    assert_eq!(
+        h.fake
+            .trace()
+            .iter()
+            .filter(|op| **op == "bootstrap")
+            .count(),
+        1
+    );
 }
 
 #[tokio::test]
