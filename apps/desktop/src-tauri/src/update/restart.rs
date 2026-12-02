@@ -49,12 +49,11 @@ pub struct RestartController {
     pending: Mutex<Option<PendingRestart>>,
 }
 
-/// What a permission-pending restart waits for: launchd's new process
-/// `pid` serving `expected_version` (and, from a daemon that reports it,
-/// the bundle's running-image hash).
+/// What a permission-pending restart waits for: launchd's process for this
+/// plist and program serving `expected_version` (and, from a daemon that
+/// reports it, the bundle's running-image hash).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingRestart {
-    pid: u32,
     expected_version: String,
     cdhash: Option<String>,
 }
@@ -66,16 +65,18 @@ enum Respawned {
     Serving,
     /// The budget ran out while launchd's new process `pid` (verified
     /// against the plist and program) waits on the volume-permission prompt.
-    PermissionPending { pid: u32 },
+    PermissionPending,
 }
 
 /// What the next Restart found for a [`PendingRestart`].
 enum Pending {
     /// The process serves the expected build: the restart is done.
     Finished,
-    /// It still waits on the permission prompt.
+    /// It still waits on the permission prompt, or the reads were
+    /// inconclusive: keep it, the next click checks again.
     Waiting,
-    /// It is gone or something else serves: run a normal restart.
+    /// Positive evidence it is gone or something else serves: run a normal
+    /// restart.
     Gone,
 }
 
@@ -162,6 +163,13 @@ impl RestartController {
             phase: Mutex::new(None),
             pending: Mutex::new(None),
         }
+    }
+
+    /// Whether a permission-pending restart waits for its Finish click. The
+    /// window reads it so **Finish restart** stays reachable after the
+    /// dialog is closed (Codex l2r1 #9).
+    pub fn finish_pending(&self) -> bool {
+        self.pending.lock().unwrap().is_some()
     }
 
     /// Returns true when this restart accepted Cancel. A seal in flight or a
@@ -302,10 +310,9 @@ impl RestartController {
             wait_for_respawn(target, &observation, clock, progress).await
         };
         match waited {
-            Ok(Respawned::PermissionPending { pid }) => {
+            Ok(Respawned::PermissionPending) => {
                 // Bounded (Codex r3 #4): no stamp; the next Restart finishes.
                 *self.pending.lock().unwrap() = Some(PendingRestart {
-                    pid,
                     expected_version: observation.expected_version.clone(),
                     cdhash: observation.cdhash.clone(),
                 });
@@ -1135,42 +1142,63 @@ fn permission_shaped(error: &GuiError) -> bool {
 }
 
 /// The next Restart's check of a permission-pending restart: one status
-/// read and launchd's job, never a launchctl change.
+/// read and launchd's job, never a launchctl change. Only positive evidence
+/// forgets it (Codex l2r1 #9): another build answering, or launchd no
+/// longer running the restarted job. A `Busy starting` reply right after
+/// access was allowed, a transient error or an unreadable job keeps it.
 async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pending {
     match target.status(RPC_TIMEOUT).await {
         Ok(status) => {
-            let serves = identity(&status)
-                .is_ok_and(|id| id.pid == pending.pid && id.version == pending.expected_version);
+            let Ok(id) = identity(&status) else {
+                return Pending::Waiting;
+            };
             let other_image = super::registration::reports_running_hash(&status)
                 && matches!(
                     (pending.cdhash.as_deref(), status["cdhash"].as_str()),
                     (Some(expected), Some(found)) if !expected.eq_ignore_ascii_case(found)
                 );
-            if serves && !other_image && target.verify_job(pending.pid, false).await.is_ok() {
-                super::registration::record_serving(
-                    &target.login_home,
-                    &super::registration::RegistrationStamp::from_bundle(
-                        &pending.expected_version,
-                        pending.cdhash.clone(),
-                    ),
-                    target.service.as_ref(),
-                );
-                Pending::Finished
-            } else {
-                Pending::Gone
+            if id.version != pending.expected_version || other_image {
+                return Pending::Gone;
+            }
+            // launchd's process for this plist and program serves the
+            // expected build: the restart's target, whether or not launchd
+            // respawned it after access was allowed.
+            match target.verify_job(id.pid, false).await {
+                Ok(()) => {
+                    super::registration::record_serving(
+                        &target.login_home,
+                        &super::registration::RegistrationStamp::from_bundle(
+                            &pending.expected_version,
+                            pending.cdhash.clone(),
+                        ),
+                        target.service.as_ref(),
+                    );
+                    Pending::Finished
+                }
+                Err(error) if job_changed(&error) => Pending::Gone,
+                Err(_) => Pending::Waiting,
             }
         }
-        Err(error) if permission_shaped(&error) => {
-            if target.job_pid().await.ok().flatten() == Some(pending.pid)
-                && target.verify_job(pending.pid, false).await.is_ok()
-            {
-                Pending::Waiting
-            } else {
-                Pending::Gone
-            }
-        }
-        Err(_) => Pending::Gone,
+        // The prompt, `Busy starting` or a transient failure: launchd's job
+        // decides.
+        Err(_) => match target.job_pid().await {
+            Ok(Some(pid)) => match target.verify_job(pid, false).await {
+                Ok(()) => Pending::Waiting,
+                Err(error) if job_changed(&error) => Pending::Gone,
+                Err(_) => Pending::Waiting,
+            },
+            Ok(None) => Pending::Gone,
+            Err(_) => Pending::Waiting,
+        },
     }
+}
+
+/// A launchd read proving the restarted job is no longer this app's job.
+fn job_changed(error: &GuiError) -> bool {
+    matches!(
+        error.reason(),
+        Some("agent_unloaded" | "agent_program_mismatch" | "foreign_agent")
+    )
 }
 
 async fn wait_for_respawn(
@@ -1286,7 +1314,7 @@ async fn wait_for_respawn(
             && pid != observation.previous.pid
         {
             target.verify_job(pid, false).await?;
-            return Ok(Respawned::PermissionPending { pid });
+            return Ok(Respawned::PermissionPending);
         }
     }
     let mut detail = json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version});
@@ -3196,7 +3224,6 @@ mod tests {
         let clock = FakeClock::new();
         let controller = bundle(BUNDLE_VERSION, 7);
         *controller.pending.lock().unwrap() = Some(PendingRestart {
-            pid: NEW_PID + 7,
             expected_version: BUNDLE_VERSION.into(),
             cdhash: None,
         });
@@ -3282,5 +3309,113 @@ mod tests {
                 reason: "daemon_version_mismatch".into()
             })
         );
+    }
+
+    fn pending_restart() -> PendingRestart {
+        PendingRestart {
+            expected_version: BUNDLE_VERSION.into(),
+            cdhash: None,
+        }
+    }
+
+    fn status_reply(reply: Value) -> Exchange {
+        Exchange {
+            reply: FakeReply::Envelope(reply),
+            ..Exchange::disconnected_status()
+        }
+    }
+
+    /// Codex l2r1 #9: right after access is allowed the pending process
+    /// answers `Busy starting`. That keeps the pending restart (never a
+    /// second restart of the recovered daemon); the next click finishes.
+    #[tokio::test]
+    async fn a_post_grant_starting_reply_keeps_the_pending_restart() {
+        let socket = FakeSocket::new(vec![
+            status_reply(refused("starting")),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[NEW_PID, NEW_PID, NEW_PID], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut first = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| first.push(state))
+            .await
+            .unwrap();
+        assert_eq!(first, [UpdateState::PermissionPending]);
+        assert!(controller.pending.lock().unwrap().is_some(), "kept");
+        let mut second = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| second.push(state))
+            .await
+            .unwrap();
+        assert_eq!(second, [UpdateState::Done]);
+        assert!(
+            service.trace.lock().unwrap().is_empty(),
+            "no launchctl change"
+        );
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
+    }
+
+    /// Codex l2r1 #9: a transient status failure is inconclusive: the
+    /// pending restart survives while launchd still runs the verified job.
+    #[tokio::test]
+    async fn a_transient_status_error_keeps_the_pending_restart() {
+        let socket = FakeSocket::new(vec![Exchange::disconnected_status()]);
+        let (target, service) = socket.target(&[NEW_PID, NEW_PID], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(events, [UpdateState::PermissionPending]);
+        assert!(controller.pending.lock().unwrap().is_some());
+        assert!(service.trace.lock().unwrap().is_empty());
+        socket.finish(&service);
+    }
+
+    /// Codex l2r1 #9: launchd respawned the restarted job after access was
+    /// allowed: its new process serving the expected build finishes the
+    /// restart (positive evidence), with no second restart.
+    #[tokio::test]
+    async fn a_respawned_job_serving_the_expected_build_finishes_the_pending_restart() {
+        let socket = FakeSocket::new(vec![Exchange::status(status(
+            NEW_PID + 1,
+            BUNDLE_VERSION,
+            None,
+        ))]);
+        let (target, service) = socket.target(&[NEW_PID + 1], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(events, [UpdateState::Done]);
+        assert!(service.trace.lock().unwrap().is_empty());
+        socket.finish(&service);
+    }
+
+    /// The job is gone (unloaded): positive evidence, the pending restart is
+    /// forgotten (a normal restart may run on a later click).
+    #[tokio::test]
+    async fn an_unloaded_job_forgets_the_pending_restart() {
+        let socket = FakeSocket::new(vec![Exchange::disconnected_status()]);
+        let (target, service) = socket.target(&[0], &[]);
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        assert!(matches!(
+            pending_state(&target, &pending_restart()).await,
+            Pending::Gone
+        ));
+        drop(controller);
+        socket.finish(&service);
     }
 }
