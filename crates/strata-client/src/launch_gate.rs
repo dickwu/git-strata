@@ -141,21 +141,7 @@ impl LaunchGate {
 
     /// Record a CLI stop durably (tmp, fsync, rename, fsync dir).
     pub fn record_stop_intent(&self, body: &str) -> io::Result<()> {
-        let path = self.dir.join(STOP_INTENT);
-        let tmp = self
-            .dir
-            .join(format!(".{STOP_INTENT}.{}.tmp", std::process::id()));
-        let result = (|| {
-            let mut file = File::create(&tmp)?;
-            file.write_all(body.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            File::open(&self.dir)?.sync_all()
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        record_stop_intent(&self.dir, body)
     }
 
     /// Leave the in-flight marker (see [`INFLIGHT`]).
@@ -213,6 +199,25 @@ fn inflight_at(
     } else {
         Inflight::Settled
     }
+}
+
+/// [`LaunchGate::record_stop_intent`] without the gate: `daemon stop` going
+/// ahead of an app that held the gate past stop's wait (Codex l2r1 #2;
+/// peilin: stop always proceeds). The write is atomic either way.
+pub fn record_stop_intent(config_dir: &Path, body: &str) -> io::Result<()> {
+    let path = config_dir.join(STOP_INTENT);
+    let tmp = config_dir.join(format!(".{STOP_INTENT}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = File::create(&tmp)?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        File::open(config_dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// [`LaunchGate::stop_intended`] without the gate (a read for display).

@@ -262,6 +262,9 @@ enum Ahead {
     /// Past the app's ceiling and its launchctl child still runs (the app
     /// no longer polices it, e.g. it died).
     Overdue,
+    /// The app held the launch gate for all of [`GATE_WAIT`] (Codex l2r1
+    /// #2): stop goes ahead without the gate instead of refusing.
+    GateHeld,
 }
 
 impl Ahead {
@@ -269,6 +272,7 @@ impl Ahead {
         match self {
             Ahead::Unsettled => "launch_unsettled",
             Ahead::Overdue => "launch_child_overdue",
+            Ahead::GateHeld => "launch_gate_held",
         }
     }
 }
@@ -278,15 +282,29 @@ impl Ahead {
 /// let go between polls so the app's next launch can clear the marker.
 /// Never longer than `bound` (peilin's decision, mythos plan slice 4): past
 /// it, or with a child past the app's ceiling, the stop goes ahead (and
-/// [`recheck`]s afterwards) instead of refusing.
-fn settled_launch_gate(home: &Path, probe: LaunchProbe<'_>, bound: Duration) -> Result<(Gate, Option<Ahead>)> {
+/// [`recheck`]s afterwards) instead of refusing. An app that holds the gate
+/// itself for all of [`GATE_WAIT`] is no refusal either (Codex l2r1 #2): the
+/// stop goes ahead without it (`None`).
+fn settled_launch_gate(
+    home: &Path,
+    probe: LaunchProbe<'_>,
+    bound: Duration,
+) -> Result<(Option<Gate>, Option<Ahead>)> {
     let deadline = Instant::now() + bound;
     loop {
-        let gate = launch_gate(home)?;
+        let gate = match launch_gate(home) {
+            Ok(gate) => gate,
+            Err(e) if e.detail.as_ref().is_some_and(|d| d["reason"] == "launch_in_flight") => {
+                return Ok((None, Some(Ahead::GateHeld)));
+            }
+            Err(e) => return Err(e),
+        };
         match gate.inflight(probe) {
-            Inflight::Settled => return Ok((gate, None)),
-            Inflight::Overdue => return Ok((gate, Some(Ahead::Overdue))),
-            Inflight::Fresh if Instant::now() >= deadline => return Ok((gate, Some(Ahead::Unsettled))),
+            Inflight::Settled => return Ok((Some(gate), None)),
+            Inflight::Overdue => return Ok((Some(gate), Some(Ahead::Overdue))),
+            Inflight::Fresh if Instant::now() >= deadline => {
+                return Ok((Some(gate), Some(Ahead::Unsettled)));
+            }
             Inflight::Fresh => {}
         }
         drop(gate);
@@ -295,15 +313,18 @@ fn settled_launch_gate(home: &Path, probe: LaunchProbe<'_>, bound: Duration) -> 
 }
 
 /// After a stop that went ahead of an app launch: a late `bootstrap` can
-/// still load the job, so keep looking (with the gate and the intent held)
-/// until no launch child is seen or `window` ends, booting out whatever
-/// loads meanwhile. A probe that fails counts as no child (one last print
-/// is still made). Returns the extra bootouts and whether a child was still
-/// seen at the end.
+/// still load the job, so keep looking (with the intent held) until no
+/// launch child is seen or `window` ends, booting out whatever loads
+/// meanwhile. A probe that fails counts as no child. Each pass samples the
+/// child first and the job after it (Codex l2r1 #2): a child that lands and
+/// exits in between is seen as loaded, so the pass that sees no child has
+/// already made the final observation. Returns the extra bootouts and
+/// whether a child was still seen at the end.
 fn recheck(home: &Path, lc: &dyn Launchctl, probe: LaunchProbe<'_>, window: Duration) -> Result<(u32, bool)> {
     let deadline = Instant::now() + window;
     let mut bootouts = 0;
     loop {
+        let child = probe() == Some(true);
         if loaded_owned(lc, home)?.is_some() {
             let (status, text) = lc.run(&["bootout", &target()])?;
             if status != Some(0) {
@@ -318,7 +339,6 @@ fn recheck(home: &Path, lc: &dyn Launchctl, probe: LaunchProbe<'_>, window: Dura
             std::thread::sleep(STOP_POLL);
             continue;
         }
-        let child = probe() == Some(true);
         if !child || Instant::now() >= deadline {
             return Ok((bootouts, child));
         }
@@ -333,9 +353,11 @@ fn intent_error(e: std::io::Error, what: &str) -> StrataError {
 
 /// Recorded durably before anything changes; a stop whose intent cannot be
 /// written does not run (the app could otherwise start the daemon again).
-fn record_stop_intent(gate: &Gate) -> Result<()> {
+/// Atomic, so it needs no gate (a stop gone ahead of a held gate).
+fn record_stop_intent(home: &Path) -> Result<()> {
     let at = strata_types::serde_rfc3339::format(&std::time::SystemTime::now()).ok();
-    gate.record_stop_intent(&format!("{}\n", json!({ "by": "cli", "at": at })))
+    let dir = strata_daemon::config_dir_for_home(home);
+    strata_client::launch_gate::record_stop_intent(&dir, &format!("{}\n", json!({ "by": "cli", "at": at })))
         .map_err(|e| intent_error(e, "record the stop for the app"))
 }
 
@@ -407,7 +429,7 @@ fn stop_probed(
     // never starts the daemon behind this stop. The gate is held until
     // launchd dropped the job, so no app launch interleaves.
     let (gate, ahead) = settled_launch_gate(&home, probe, LAUNCH_BOUND)?;
-    record_stop_intent(&gate)?;
+    record_stop_intent(&home)?;
     let mut data = if loaded_owned(lc, &home)?.is_none() {
         json!({ "already": true })
     } else {
@@ -415,7 +437,12 @@ fn stop_probed(
         json!({})
     };
     if let Some(ahead) = ahead {
-        let (bootouts, child) = recheck(&home, lc, probe, RECHECK)?;
+        // Without the gate, an app still holding it may yet dispatch: that
+        // counts as a launch child for the recheck.
+        let dir = strata_daemon::config_dir_for_home(&home);
+        let held = || Gate::acquire(&dir, Duration::ZERO).is_err();
+        let child = || if gate.is_none() && held() { Some(true) } else { probe() };
+        let (bootouts, child) = recheck(&home, lc, &child, RECHECK)?;
         data["ahead_of_launch"] = json!(ahead.as_str());
         data["rebootouts"] = json!(bootouts);
         if child {
@@ -606,19 +633,76 @@ mod tests {
         assert_eq!(r.err().unwrap().detail.unwrap()["step"], json!("bootout_wait"));
     }
 
-    // Codex r3 #1: while the app holds the launch gate (a launch it is
-    // dispatching), stop neither records nor boots out; it reports Busy.
+    // Codex l2r1 #2 (peilin: stop always proceeds): an app that holds the
+    // launch gate past stop's wait no longer makes stop refuse. It records
+    // the intent, boots out, and keeps re-checking while the gate is held.
     #[test]
-    fn stop_waits_for_the_apps_launch_gate_and_changes_nothing_meanwhile() {
+    fn stop_goes_ahead_when_the_app_holds_the_gate_past_its_wait() {
         let h = homes();
+        let p = agent_plist_path(&h.home);
         let dir = strata_daemon::config_dir_for_home(&h.home);
         let held = Gate::acquire(&dir, Duration::ZERO).unwrap();
-        let m = mock(|verb, _| panic!("unexpected verb {verb}"));
-        let r = stop_wait(&h.home, Some(&h.home), &m, Duration::from_millis(1));
-        assert_eq!(r.err().unwrap().detail.unwrap()["reason"], json!("launch_in_flight"));
-        assert!(!stop_intent_path(&h.home).exists());
-        assert!(calls(&m).is_empty());
+        let loaded = std::cell::Cell::new(true);
+        let m = mock(|verb, _| match verb {
+            "print" if loaded.get() => (0, dump(&p)),
+            "print" => not_found(),
+            "bootout" => {
+                loaded.set(false);
+                (0, String::new())
+            }
+            _ => panic!("unexpected verb {verb}"),
+        });
+        let began = Instant::now();
+        let data = stop_wait(&h.home, Some(&h.home), &m, Duration::from_secs(1)).unwrap().data;
+        assert!(began.elapsed() >= GATE_WAIT);
+        assert!(began.elapsed() < GATE_WAIT + RECHECK + Duration::from_secs(5), "bounded");
+        assert_eq!(data["ahead_of_launch"], json!("launch_gate_held"));
+        // The app still holds the gate at the end: reported, not waited out.
+        assert_eq!(data["launch_child_running"], json!(true));
+        assert!(stop_intent_path(&h.home).exists());
+        assert!(!loaded.get());
+        assert!(calls(&m).contains(&format!("bootout {}", target())));
         drop(held);
+    }
+
+    // Codex l2r1 #2: a late bootstrap that lands and exits between the
+    // recheck's job look and its child look is still booted out (the child
+    // is sampled first; the job is observed after it).
+    #[test]
+    fn a_landing_between_the_recheck_samples_is_booted_out() {
+        let h = homes();
+        let p = agent_plist_path(&h.home);
+        let dir = strata_daemon::config_dir_for_home(&h.home);
+        Gate::acquire(&dir, Duration::ZERO).unwrap().mark_inflight().unwrap();
+        age_marker(&dir);
+        let loaded = std::cell::Cell::new(false);
+        let m = mock(|verb, _| match verb {
+            "print" if loaded.get() => (0, dump(&p)),
+            "print" => not_found(),
+            "bootout" => {
+                loaded.set(false);
+                (0, String::new())
+            }
+            _ => panic!("unexpected verb {verb}"),
+        });
+        let probes = std::cell::Cell::new(0);
+        let probe = || {
+            probes.set(probes.get() + 1);
+            match probes.get() {
+                // The gate's look: an overdue child, so stop goes ahead.
+                1 => Some(true),
+                // The child lands its bootstrap and exits right now.
+                2 => {
+                    loaded.set(true);
+                    Some(false)
+                }
+                _ => Some(false),
+            }
+        };
+        let data = stop_probed(&h.home, Some(&h.home), &m, Duration::from_secs(1), &probe).unwrap().data;
+        assert_eq!(data["ahead_of_launch"], json!("launch_child_overdue"));
+        assert_eq!(data["rebootouts"], json!(1));
+        assert!(!loaded.get(), "the late landing was booted out");
     }
 
     // Slice 1b: an app launch child that outlived the app's hold of the gate
