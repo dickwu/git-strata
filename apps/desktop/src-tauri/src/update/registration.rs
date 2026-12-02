@@ -995,6 +995,60 @@ mod tests {
     }
 
     #[test]
+    fn a_move_or_install_journal_owns_the_label_over_a_reregister() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        let journal = store(&dir);
+        reregister_journal::begin(&journal, &service, &plist).unwrap();
+        *service.disabled.lock().unwrap() = true;
+        // A Move record written alongside (older build) owns the fence.
+        journal
+            .edit_document(|doc| {
+                doc.insert("move".into(), json!({"phase": "disabled"}));
+                Ok(())
+            })
+            .unwrap();
+        service.trace.lock().unwrap().clear();
+        assert_eq!(
+            reregister_journal::reconcile(&journal, &service, &plist)
+                .unwrap_err()
+                .reason(),
+            Some("move_in_progress")
+        );
+        assert!(service.trace.lock().unwrap().is_empty());
+        assert!(*service.disabled.lock().unwrap());
+        // And no new re-register opens while an install txn is open.
+        let other = tempfile::tempdir().unwrap();
+        let journal = store(&other);
+        journal
+            .edit_document(|doc| {
+                doc.insert("txn".into(), json!({"phase": "fenced"}));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            reregister_journal::begin_known(&journal, true, &plist)
+                .unwrap_err()
+                .reason(),
+            Some("update_in_progress")
+        );
+    }
+
+    #[test]
+    fn a_record_for_another_plist_is_not_bootstrapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let plist = dir.path().join("com.gwd.git-stratad.plist");
+        fs::write(&plist, b"plist").unwrap();
+        let service = FakeService::new(AgentState::Installed, plist.clone());
+        let journal = store(&dir);
+        reregister_journal::begin_known(&journal, true, &dir.path().join("old.plist")).unwrap();
+        assert!(reregister_journal::reconcile(&journal, &service, &plist).unwrap());
+        assert!(!service.trace.lock().unwrap().contains(&"bootstrap"));
+    }
+
+    #[test]
     fn a_record_whose_disable_never_ran_closes() {
         let dir = tempfile::tempdir().unwrap();
         let plist = dir.path().join("com.gwd.git-stratad.plist");

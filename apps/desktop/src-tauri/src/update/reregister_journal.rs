@@ -31,6 +31,22 @@ fn pending_error() -> GuiError {
     )
 }
 
+/// The update or Move journal that owns the label, if one is open.
+fn other_owner(document: &serde_json::Map<String, Value>) -> Option<&'static str> {
+    ["txn", "move"]
+        .into_iter()
+        .find(|key| document.get(*key).is_some_and(|value| !value.is_null()))
+}
+
+fn owned_error(owner: &str) -> GuiError {
+    let (reason, message) = if owner == "move" {
+        ("move_in_progress", "A daemon move has not finished")
+    } else {
+        ("update_in_progress", "An app update has not finished")
+    };
+    GuiError::new(Code::Busy, message, json!({"reason": reason}))
+}
+
 /// The open record, if any.
 pub fn pending(store: &TxnStore) -> Result<Option<Value>, GuiError> {
     Ok(store
@@ -52,6 +68,11 @@ pub fn begin_known(store: &TxnStore, was_enabled: bool, plist: &Path) -> Result<
     store.edit_document(|document| {
         if document.get(KEY).is_some_and(|value| !value.is_null()) {
             return Err(pending_error());
+        }
+        // One owner of the label at a time: an install or Move journal
+        // owns it until its own recovery closes it.
+        if let Some(owner) = other_owner(document) {
+            return Err(owned_error(owner));
         }
         document.insert(
             KEY.into(),
@@ -109,9 +130,15 @@ pub fn reconcile(
     service: &dyn ServiceManager,
     plist: &Path,
 ) -> Result<bool, GuiError> {
-    let Some(record) = pending(store)? else {
+    let document = store.document()?;
+    let Some(record) = document.get(KEY).filter(|value| !value.is_null()).cloned() else {
         return Ok(false);
     };
+    // An install or Move journal owns the label (it may be disabled on
+    // purpose as its fence): leave both to that flow's own recovery.
+    if let Some(owner) = other_owner(&document) {
+        return Err(owned_error(owner));
+    }
     let was_enabled = record["was_enabled"] != json!(false);
     if was_enabled {
         // A `disable` that timed out (ours, or an earlier process's) can
@@ -126,7 +153,9 @@ pub fn reconcile(
         }
     }
     clear(store)?;
-    if was_enabled && service.print(AGENT_LABEL)?.is_none() && plist.is_file() {
+    // Bootstrap only the plist this record was written for.
+    let same_plist = record["plist"].as_str() == Some(&*plist.display().to_string());
+    if was_enabled && same_plist && service.print(AGENT_LABEL)?.is_none() && plist.is_file() {
         service.bootstrap(plist)?;
     }
     Ok(true)

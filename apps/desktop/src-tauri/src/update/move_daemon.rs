@@ -335,6 +335,18 @@ impl MoveDaemon {
                 "Finish the pending app update before moving the daemon.",
             ));
         }
+        // An unfinished re-register owns the label until Start or the
+        // supervisor reconciles it.
+        if doc
+            .get(super::reregister_journal::KEY)
+            .is_some_and(|v| !v.is_null())
+        {
+            return Err(move_error(
+                Code::Busy,
+                "reregister_pending",
+                "A daemon re-registration has not finished. Start the daemon, then move it.",
+            ));
+        }
         Ok(())
     }
 
