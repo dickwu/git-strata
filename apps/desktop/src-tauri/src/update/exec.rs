@@ -18,8 +18,14 @@ use crate::error::GuiError;
 
 const BUNDLED_DAEMON: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad";
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
-/// `launchctl disable gui/<uid>/com.gwd.git-stratad` as `pgrep -f` sees it.
-const AGENT_DISABLE_PATTERN: &str = "launchctl disable gui/[0-9]+/com[.]gwd[.]git-stratad$";
+/// A label mutation the app runs, as `pgrep -f` sees it, for this login's
+/// domain only: `/bin/launchctl disable|enable|bootout gui/<uid>/<label>`
+/// and `/bin/launchctl bootstrap gui/<uid> <home>/Library/LaunchAgents/<label>.plist`.
+pub(crate) fn agent_mutation_pattern(uid: u32) -> String {
+    format!(
+        "^/bin/launchctl ((disable|enable|bootout) gui/{uid}/com[.]gwd[.]git-stratad|bootstrap gui/{uid} /.*/com[.]gwd[.]git-stratad[.]plist)$"
+    )
+}
 
 /// Source and destination pairs for the administrator-approved CLI links.
 pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [
@@ -57,9 +63,11 @@ pub enum Operation<'a> {
     UpdateSkills,
     BrewUninstallFormula,
     AdminCliLink(AdminCliLinkOperation),
-    /// `pgrep -f` for a still-running `launchctl disable` of the agent
-    /// label (read-only; exit 0 = found, 1 = none).
-    FindAgentDisable,
+    /// `pgrep -f` for a still-running label mutation by `launchctl` in this
+    /// login's domain (read-only; exit 0 = found, 1 = none).
+    FindAgentMutation {
+        uid: u32,
+    },
 }
 
 impl<'a> Operation<'a> {
@@ -134,10 +142,12 @@ impl<'a> Operation<'a> {
                     flag("dickwu/tap/git-strata"),
                 ],
             ),
-            Self::FindAgentDisable => (
-                "/usr/bin/pgrep",
-                vec![flag("-f"), flag(AGENT_DISABLE_PATTERN)],
-            ),
+            Self::FindAgentMutation { uid } => {
+                return (
+                    "/usr/bin/pgrep",
+                    vec!["-f".into(), agent_mutation_pattern(uid).into()],
+                );
+            }
             Self::AdminCliLink(operation) => {
                 let (program, args) = operation.argv();
                 return (program, Vec::from(args));
@@ -175,7 +185,7 @@ fn probe_deadline(operation: &Operation<'_>) -> Option<Duration> {
         Operation::DaemonVersion | Operation::DaemonCdhash | Operation::DaemonRequirement => {
             Some(Duration::from_secs(20))
         }
-        Operation::FindAgentDisable => Some(Duration::from_secs(5)),
+        Operation::FindAgentMutation { .. } => Some(Duration::from_secs(5)),
         // `--deep --strict` reads every file in the bundle.
         Operation::VerifyCodesign { .. } => Some(Duration::from_secs(120)),
         _ => None,
@@ -288,13 +298,15 @@ fn exec_timeout(deadline: Duration) -> GuiError {
     )
 }
 
-/// Whether a `launchctl disable` of the agent label is still running for
-/// this login. Anything but pgrep's "no match" (exit 1) counts as running.
-pub(crate) fn agent_disable_running() -> bool {
+/// Whether a label mutation by `launchctl` is still running for this
+/// login. Anything but pgrep's "no match" (exit 1) counts as running.
+pub(crate) fn agent_mutation_running() -> bool {
     let Some(home) = crate::service::scope::login_home() else {
         return true;
     };
-    !matches!(run(&home, Operation::FindAgentDisable), Ok(output) if output.status.code() == Some(1))
+    // SAFETY: getuid has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    !matches!(run(&home, Operation::FindAgentMutation { uid }), Ok(output) if output.status.code() == Some(1))
 }
 
 /// `codesign -d` writes the display text to stderr.
@@ -420,21 +432,56 @@ mod bounded_tests {
     }
 
     #[test]
-    fn the_disable_pattern_names_the_agent_label() {
-        assert_eq!(
-            super::AGENT_DISABLE_PATTERN.replace("[.]", "."),
-            format!(
-                "launchctl disable gui/[0-9]+/{}$",
-                crate::service::AGENT_LABEL
-            )
-        );
+    fn the_mutation_pattern_names_this_login_and_the_agent_label() {
+        let source = super::agent_mutation_pattern(501);
+        let pattern = ere_matcher(&source);
+        assert!(pattern(
+            "/bin/launchctl disable gui/501/com.gwd.git-stratad"
+        ));
+        assert!(pattern("/bin/launchctl enable gui/501/com.gwd.git-stratad"));
+        assert!(pattern(
+            "/bin/launchctl bootout gui/501/com.gwd.git-stratad"
+        ));
+        assert!(pattern(
+            "/bin/launchctl bootstrap gui/501 /Users/a/Library/LaunchAgents/com.gwd.git-stratad.plist"
+        ));
+        // Another login's domain, another label or executable: not ours.
+        assert!(!pattern(
+            "/bin/launchctl disable gui/502/com.gwd.git-stratad"
+        ));
+        assert!(!pattern(
+            "/bin/launchctl disable gui/5010/com.gwd.git-stratad"
+        ));
+        assert!(!pattern(
+            "/bin/launchctl disable gui/501/com.gwd.git-stratadx"
+        ));
+        assert!(!pattern(
+            "/tmp/launchctl disable gui/501/com.gwd.git-stratad"
+        ));
+        assert!(!pattern(
+            "/bin/launchctl kickstart gui/501/com.gwd.git-stratad"
+        ));
+    }
+
+    /// Run the pattern through the same ERE engine pgrep uses (`grep -E`).
+    fn ere_matcher(pattern: &str) -> impl Fn(&str) -> bool + '_ {
+        move |line: &str| {
+            use std::io::Write;
+            let mut child = Command::new("/usr/bin/grep")
+                .args(["-E", "-q", pattern])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+            child.wait().unwrap().success()
+        }
     }
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn no_agent_disable_runs_during_tests() {
+    fn no_agent_mutation_runs_during_tests() {
         // Read-only pgrep; nothing disables the agent while tests run.
-        assert!(!super::agent_disable_running());
+        assert!(!super::agent_mutation_running());
     }
 
     #[test]
@@ -489,7 +536,7 @@ mod tests {
             Operation::CheckDaemonConfig { config },
             Operation::UpdateSkills,
             Operation::BrewUninstallFormula,
-            Operation::FindAgentDisable,
+            Operation::FindAgentMutation { uid: 501 },
             Operation::AdminCliLink(AdminCliLinkOperation::fixture()),
         ];
         for operation in operations {
@@ -530,11 +577,11 @@ mod tests {
                     "/opt/homebrew/bin/brew",
                     &["uninstall", "--formula", "dickwu/tap/git-strata"],
                 ),
-                Operation::FindAgentDisable => (
+                Operation::FindAgentMutation { .. } => (
                     "/usr/bin/pgrep",
                     &[
                         "-f",
-                        "launchctl disable gui/[0-9]+/com[.]gwd[.]git-stratad$",
+                        "^/bin/launchctl ((disable|enable|bootout) gui/501/com[.]gwd[.]git-stratad|bootstrap gui/501 /.*/com[.]gwd[.]git-stratad[.]plist)$",
                     ],
                 ),
                 Operation::AdminCliLink(operation) => {

@@ -650,7 +650,7 @@ mod tests {
         fn print_disabled(&self, _: &str) -> Result<bool, GuiError> {
             Ok(*self.disabled.lock().unwrap())
         }
-        fn disable_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+        fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
             Ok(*self.outstanding.lock().unwrap())
         }
         fn disable(&self, _: &str) -> Result<(), GuiError> {

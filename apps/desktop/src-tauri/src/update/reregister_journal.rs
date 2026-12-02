@@ -125,7 +125,7 @@ pub fn unwind(store: &TxnStore, service: &dyn ServiceManager) {
 /// The label reads enabled and no `disable` of it can still land (a
 /// timed-out one keeps running). Any failed read counts as unsettled.
 fn settled_enabled(service: &dyn ServiceManager) -> bool {
-    matches!(service.disable_outstanding(AGENT_LABEL), Ok(false))
+    matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false))
         && matches!(service.print_disabled(AGENT_LABEL), Ok(false))
 }
 
@@ -148,11 +148,11 @@ pub fn reconcile(store: &TxnStore, service: &dyn ServiceManager) -> Result<bool,
         // A `disable` that timed out (ours, or an earlier process's) can
         // land after our enable: keep the record until none is running. A
         // record whose disable never ran finds none and closes.
-        if service.disable_outstanding(AGENT_LABEL)? {
+        if service.mutation_outstanding(AGENT_LABEL)? {
             return Err(pending_error());
         }
         service.enable(AGENT_LABEL)?;
-        if service.disable_outstanding(AGENT_LABEL)? || service.print_disabled(AGENT_LABEL)? {
+        if service.mutation_outstanding(AGENT_LABEL)? || service.print_disabled(AGENT_LABEL)? {
             return Err(pending_error());
         }
     }

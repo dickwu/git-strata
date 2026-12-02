@@ -24,16 +24,17 @@ pub const LAUNCHCTL: &str = "/bin/launchctl";
 /// launchctl answers in milliseconds; a hung one is reported, not waited out.
 const DEADLINE: Duration = Duration::from_secs(15);
 
-/// `disable` children of this process that have not exited yet, timed-out
-/// ones included (they keep running under a reaper thread).
-static DISABLES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// Label-mutating `launchctl` children of this process (`disable`,
+/// `enable`, `bootout`, `bootstrap`) that have not exited yet, timed-out ones
+/// included (they keep running under a reaper thread and can still land).
+static MUTATIONS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether a `launchctl disable` of the agent label is running anywhere:
-/// ours (counted) or one left by an earlier app process (a fixed `pgrep`
-/// in the updater runner). A pgrep that fails or does not answer counts as
-/// outstanding.
-fn disable_outstanding() -> bool {
-    DISABLES_IN_FLIGHT.load(Ordering::SeqCst) > 0 || crate::update::exec::agent_disable_running()
+/// Whether a label mutation can still land: one of ours (counted) or one
+/// left by an earlier app process for this login (a fixed `pgrep` in the
+/// updater runner matching the exact executable, verb, domain and label). A
+/// pgrep that fails or does not answer counts as outstanding.
+fn mutation_outstanding() -> bool {
+    MUTATIONS_IN_FLIGHT.load(Ordering::SeqCst) > 0 || crate::update::exec::agent_mutation_running()
 }
 /// Limit for diagnostics. The structured probes need the full stdout.
 const OUTPUT_CAP: usize = 8 * 1024;
@@ -315,13 +316,16 @@ impl Launchctl {
     fn run(&self, verb: Verb, label: &str, plist: Option<&Path>) -> Result<Outcome, GuiError> {
         check_label(verb, label)?;
         let step = verb.as_str();
-        let counted = verb == Verb::Disable;
+        let counted = matches!(
+            verb,
+            Verb::Disable | Verb::Enable | Verb::Bootout | Verb::Bootstrap
+        );
         if counted {
-            DISABLES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+            MUTATIONS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
         }
         let settle = move || {
             if counted {
-                DISABLES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+                MUTATIONS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
             }
         };
         let child = Command::new(LAUNCHCTL)
@@ -497,9 +501,9 @@ impl ServiceManager for Launchctl {
         self.change_fence(Verb::Enable, label)
     }
 
-    fn disable_outstanding(&self, label: &str) -> Result<bool, GuiError> {
+    fn mutation_outstanding(&self, label: &str) -> Result<bool, GuiError> {
         check_label(Verb::Disable, label)?;
-        Ok(disable_outstanding())
+        Ok(mutation_outstanding())
     }
 
     fn print_disabled(&self, label: &str) -> Result<bool, GuiError> {
@@ -511,10 +515,10 @@ impl ServiceManager for Launchctl {
 #[cfg(all(test, target_os = "macos"))]
 mod outstanding_tests {
     #[test]
-    fn the_in_flight_count_alone_makes_a_disable_outstanding() {
+    fn the_in_flight_count_alone_makes_a_mutation_outstanding() {
         use std::sync::atomic::Ordering;
-        super::DISABLES_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-        assert!(super::disable_outstanding());
-        super::DISABLES_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        super::MUTATIONS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        assert!(super::mutation_outstanding());
+        super::MUTATIONS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
     }
 }
