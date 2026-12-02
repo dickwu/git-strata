@@ -276,8 +276,9 @@ fn launch_unsettled() -> GuiError {
 /// [`gated_launch`] under a gate the caller already holds (Start). Slice 1b:
 /// no launch is dispatched while an earlier label mutation can still land,
 /// and the gate is kept after dispatch until the launchctl child exited. A
-/// child still running after [`LAUNCH_SETTLE`] leaves the in-flight marker,
-/// which `daemon stop` waits out, so a late landing is never unserialized.
+/// child still running after [`LAUNCH_SETTLE`] (or an app that died during
+/// it) leaves the in-flight marker, written before dispatch, which `daemon
+/// stop` waits out, so a late landing is never unserialized.
 pub fn launch_under<T>(
     gate: &LaunchGate,
     service: &dyn ServiceManager,
@@ -298,11 +299,13 @@ fn launch_settling<T>(
     if !settled(service, settle) {
         return Err(launch_unsettled());
     }
-    // The child an earlier marker stood for has exited.
-    let _ = gate.clear_inflight();
+    // Written before dispatch, so an app that dies while its child still
+    // runs (the gate goes with the process) leaves the marker behind; it is
+    // removed only once the child is seen gone.
+    let _ = gate.mark_inflight();
     let result = dispatch();
-    if !settled(service, settle) {
-        let _ = gate.mark_inflight();
+    if settled(service, settle) {
+        let _ = gate.clear_inflight();
     }
     result
 }
