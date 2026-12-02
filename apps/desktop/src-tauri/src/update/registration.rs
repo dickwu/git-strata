@@ -135,17 +135,27 @@ pub fn serving_matches(status: &serde_json::Value, bundle: &RegistrationStamp) -
     serving_verdict(status, bundle) == Serving::Match
 }
 
-/// The one place a reply becomes stamp evidence: a [`Serving::Match`]
+/// The one place a reply becomes stamp evidence: a [`Serving::Match`] from
+/// the process launchd runs for the job (`owned_pid`, read after the reply)
 /// records the bundle; any other reply removes a stamp (it no longer
-/// describes what serves). No reply (`None`) is no evidence: the stamp is
-/// left as it is.
-pub fn apply_evidence(home: &Path, status: Option<&serde_json::Value>, bundle: &RegistrationStamp) {
-    match status.map(|status| serving_verdict(status, bundle)) {
-        Some(Serving::Match) => {
-            let _ = write_stamp(home, bundle);
-        }
-        Some(Serving::Mismatch | Serving::Unconfirmed) => forget_stamp(home),
-        None => {}
+/// describes what serves). Codex l2r1 #6: a matching responder that is not
+/// launchd's process for the job (a separately started daemon, a stopped
+/// job) proves nothing about the registration. No reply (`None`) is no
+/// evidence: the stamp is left as it is.
+pub fn apply_evidence(
+    home: &Path,
+    status: Option<&serde_json::Value>,
+    bundle: &RegistrationStamp,
+    owned_pid: Option<u32>,
+) {
+    let Some(status) = status else {
+        return;
+    };
+    let owned = owned_pid.is_some_and(|pid| status["pid"].as_u64() == Some(u64::from(pid)));
+    if owned && serving_verdict(status, bundle) == Serving::Match {
+        let _ = write_stamp(home, bundle);
+    } else {
+        forget_stamp(home);
     }
 }
 
@@ -220,13 +230,17 @@ pub fn forget_stamp(home: &Path) {
 }
 
 /// The one serving-build check every stamp writer uses (Restart, Install,
-/// the supervisor): ask the daemon at this home's socket and record the
-/// bundle only when it proves it serves that build; otherwise forget the
-/// previous stamp, which described the registration before the change.
-pub fn record_serving(home: &Path, bundle: &RegistrationStamp) {
+/// the supervisor): ask the daemon at this home's socket, then launchd for
+/// the job's PID, and record the bundle only when launchd's process proves
+/// it serves that build; otherwise forget the previous stamp, which
+/// described the registration before the change.
+pub fn record_serving(home: &Path, bundle: &RegistrationStamp, service: &dyn ServiceManager) {
     let socket = crate::socket::socket_for_home(home);
     match daemon_status(&socket) {
-        Some(status) => apply_evidence(home, Some(&status), bundle),
+        Some(status) => {
+            let owned = owned_pid_for(&status, bundle, service);
+            apply_evidence(home, Some(&status), bundle, owned)
+        }
         // Called right after a registration change: the old stamp is stale
         // even when the daemon does not answer yet.
         None => forget_stamp(home),
@@ -625,6 +639,19 @@ pub fn reregister_down_daemon_gated(
     Ok(())
 }
 
+/// launchd's PID for the job, read after `status` and only when that reply
+/// would otherwise prove the bundle (no launchctl call for other replies).
+fn owned_pid_for(
+    status: &serde_json::Value,
+    bundle: &RegistrationStamp,
+    service: &dyn ServiceManager,
+) -> Option<u32> {
+    if serving_verdict(status, bundle) != Serving::Match {
+        return None;
+    }
+    loaded_pid(service).ok().flatten()
+}
+
 fn loaded_pid(service: &dyn ServiceManager) -> Result<Option<u32>, GuiError> {
     Ok(service
         .print(AGENT_LABEL)?
@@ -780,11 +807,18 @@ fn program_mismatch(found: Option<&Path>, expected: &Path) -> GuiError {
 
 /// After a start, wait up to `wait` for the daemon to serve, and record
 /// the registration only once it serves the bundled build.
-fn stamp_when_serving(home: &Path, socket: &Path, bundle: &RegistrationStamp, wait: Duration) {
+fn stamp_when_serving(
+    home: &Path,
+    socket: &Path,
+    bundle: &RegistrationStamp,
+    wait: Duration,
+    service: &dyn ServiceManager,
+) {
     let began = Instant::now();
     loop {
         if let Some(status) = daemon_status(socket) {
-            apply_evidence(home, Some(&status), bundle);
+            let owned = owned_pid_for(&status, bundle, service);
+            apply_evidence(home, Some(&status), bundle, owned);
             return;
         }
         if began.elapsed() >= wait {
@@ -814,8 +848,13 @@ pub fn recover_sync(
     match probe_status(socket) {
         Probe::Down => {}
         Probe::Up(status) => {
-            // Any contrary reply drops a positive stamp (Codex r3 #6).
-            apply_evidence(home, status.as_ref(), &bundle);
+            // Any contrary reply drops a positive stamp (Codex r3 #6), and
+            // so does a matching one from a process launchd does not run
+            // for the job (Codex l2r1 #6).
+            let owned = status
+                .as_ref()
+                .and_then(|status| owned_pid_for(status, &bundle, service));
+            apply_evidence(home, status.as_ref(), &bundle, owned);
             return Ok(Supervise::Leave);
         }
     }
@@ -888,7 +927,7 @@ pub fn recover_sync(
             )?;
         }
     }
-    stamp_when_serving(home, socket, &bundle, serve_wait);
+    stamp_when_serving(home, socket, &bundle, serve_wait, service);
     Ok(decision)
 }
 
@@ -1552,7 +1591,7 @@ mod tests {
     }
 
     fn running(version: &str, cdhash: &str) -> serde_json::Value {
-        json!({"version": version, "cdhash": cdhash,
+        json!({"version": version, "cdhash": cdhash, "pid": 777,
                "features": ["daemon.cdhash", CDHASH_RUNNING_FEATURE]})
     }
 
@@ -1579,9 +1618,14 @@ mod tests {
         assert_eq!(serving_verdict(&pathname, &b), Serving::Unconfirmed);
         let dir = tempfile::tempdir().unwrap();
         write_stamp(dir.path(), &b).unwrap();
-        apply_evidence(dir.path(), Some(&pathname), &b);
+        apply_evidence(dir.path(), Some(&pathname), &b, Some(777));
         assert_eq!(read_stamp(dir.path()), None, "a positive stamp is dropped");
-        apply_evidence(dir.path(), Some(&running("0.3.6", "1a554a3d")), &b);
+        apply_evidence(
+            dir.path(),
+            Some(&running("0.3.6", "1a554a3d")),
+            &b,
+            Some(777),
+        );
         assert_eq!(read_stamp(dir.path()), Some(b));
     }
 
@@ -1622,7 +1666,7 @@ mod tests {
     fn a_silent_daemon_is_no_evidence() {
         let dir = tempfile::tempdir().unwrap();
         write_stamp(dir.path(), &bundle()).unwrap();
-        apply_evidence(dir.path(), None, &bundle());
+        apply_evidence(dir.path(), None, &bundle(), None);
         assert_eq!(read_stamp(dir.path()), Some(bundle()));
     }
 
@@ -1709,6 +1753,31 @@ mod tests {
         let d = down_home(None);
         let _daemon = Answering::new(&d.socket, running("0.3.6", "1a554a3d"));
         let service = d.service(AgentState::Loaded);
+        *service.pid.lock().unwrap() = Some(777);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
+        assert_eq!(read_stamp(&d.home), Some(bundle()));
+    }
+
+    // Codex l2r1 #6: a socket responder proves the bundle only as the job
+    // launchd owns: a separately started daemon (another PID, or a job with
+    // no process) never vouches for the registration.
+    #[test]
+    fn only_the_launchd_owned_pid_can_vouch_for_the_registration() {
+        let mut status = running("0.3.6", "1a554a3d");
+        status["pid"] = json!(777);
+        for owned in [None, Some(4242)] {
+            let d = down_home(None);
+            write_stamp(&d.home, &bundle()).unwrap();
+            let _daemon = Answering::new(&d.socket, status.clone());
+            let service = d.service(AgentState::Loaded);
+            *service.pid.lock().unwrap() = owned;
+            assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
+            assert_eq!(read_stamp(&d.home), None, "{owned:?}");
+        }
+        let d = down_home(None);
+        let _daemon = Answering::new(&d.socket, status);
+        let service = d.service(AgentState::Loaded);
+        *service.pid.lock().unwrap() = Some(777);
         assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
         assert_eq!(read_stamp(&d.home), Some(bundle()));
     }
@@ -1916,7 +1985,8 @@ mod tests {
     fn record_serving_forgets_the_stamp_when_nothing_proves_the_build() {
         let dir = tempfile::tempdir().unwrap();
         write_stamp(dir.path(), &old()).unwrap();
-        record_serving(dir.path(), &bundle());
+        let service = FakeService::new(AgentState::Installed, plist_for_home(dir.path()));
+        record_serving(dir.path(), &bundle(), &service);
         assert_eq!(read_stamp(dir.path()), None);
     }
 

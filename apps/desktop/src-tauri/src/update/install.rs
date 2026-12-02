@@ -3180,6 +3180,7 @@ impl InstallCoordinator {
                     &self.paths.app_version,
                     cdhash,
                 ),
+                self.adapters.service.as_ref(),
             );
         }
         self.finish(txn, InstallOutcome::Updated, progress)

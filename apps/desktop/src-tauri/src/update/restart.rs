@@ -319,6 +319,7 @@ impl RestartController {
                         &observation.expected_version,
                         observation.cdhash.clone(),
                     ),
+                    target.service.as_ref(),
                 );
                 progress(UpdateState::Done);
                 Ok(())
@@ -1152,6 +1153,7 @@ async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pend
                         &pending.expected_version,
                         pending.cdhash.clone(),
                     ),
+                    target.service.as_ref(),
                 );
                 Pending::Finished
             } else {
