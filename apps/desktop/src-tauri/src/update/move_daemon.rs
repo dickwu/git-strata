@@ -2397,7 +2397,7 @@ pub(super) fn validate_template(plist: &Plist, program: &Path) -> Result<(), Gui
     Ok(())
 }
 
-fn effective_program(plist: &Plist) -> Option<&Path> {
+pub(crate) fn effective_program(plist: &Plist) -> Option<&Path> {
     if plist.contains_key("BundleProgram") {
         return None;
     }

@@ -636,6 +636,8 @@ daemon 侧（P5）：
 | 已加载、无进程、非 0 退出或信号 | — | 相同 | 交给 launchd 节流重启 |
 | label 被 disable、无 plist、daemon 有任何回复 | — | — | 不动 |
 
+`git-stratad --version` 与 `codesign` 探测在拿生命周期锁之前跑，各有时限（20 s，`codesign --verify --deep` 120 s），超时就杀掉子进程，所以卡住的 `codesign` 不会让 Start、重启、更新报「正在进行」。拿锁后先看 `update.json`：有安装、回滚或 Move 记录就不动（`require_idle`）。kickstart 前核对已加载 job 的 `program`，重新登记前核对 plist 的 `Program` / `ProgramArguments[0]`，指向别的 daemon 就不启动（`agent_program_mismatch`）。登记戳只在 daemon 起来并以内置版本（daemon 报 cdhash 时连 cdhash 一起）提供服务后才原子写入；30 s 内没起来就留给下一轮记。
+
 
 GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config.reload` 的收紧仍走热加载）。
 

@@ -691,20 +691,40 @@ pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
-        let Ok(_guard) = lifecycle.try_lock() else {
+        // Bounded probes, run before the lifecycle lock so a slow
+        // `codesign` never makes Start, Restart or Update report "busy".
+        let probe = {
+            let (home, host) = (installed.home.clone(), installed.clone());
+            tokio::task::spawn_blocking(move || {
+                let version = host.daemon_version_output().ok()?;
+                let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
+                registration::bundled_stamp(&home, &version, cdhash)
+            })
+        };
+        let Ok(Some(bundle)) = probe.await else {
             return;
         };
-        if let Some(installer) = handle.try_state::<install::InstallCoordinator>()
-            && !matches!(installer.pending(), Ok(None))
-        {
+        let Ok(guard) = lifecycle.try_lock_owned() else {
             return;
+        };
+        // An install, rollback or Move record owns the daemon; its own
+        // reconciliation starts it.
+        match handle.try_state::<install::InstallCoordinator>() {
+            Some(installer) if installer.require_idle().is_ok() => {}
+            _ => return,
         }
-        let (home, socket, host) = (installed.home.clone(), installed.socket.clone(), installed);
+        let (home, socket) = (installed.home.clone(), installed.socket.clone());
+        let program = PathBuf::from(exec::Operation::DaemonVersion.argv().0);
         let _ = tokio::task::spawn_blocking(move || {
-            let version = host.daemon_version_output().ok()?;
-            let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
-            let bundle = registration::bundled_stamp(&home, &version, cdhash)?;
-            registration::recover_sync(&home, &socket, &Launchctl::new(), bundle).ok()
+            let _guard = guard;
+            registration::recover_sync(
+                &home,
+                &socket,
+                &Launchctl::new(),
+                bundle,
+                &program,
+                registration::SERVE_WAIT,
+            )
         })
         .await;
     });

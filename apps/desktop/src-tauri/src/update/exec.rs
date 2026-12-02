@@ -6,7 +6,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use strata_types::Code;
@@ -144,19 +145,94 @@ fn command(operation: Operation<'_>, login_home: &Path) -> Command {
     command
 }
 
+/// How long a read-only probe (`git-stratad --version`, `codesign`) may run.
+/// A hung probe must not hold the lifecycle lock or a supervisor pass.
+fn probe_deadline(operation: &Operation<'_>) -> Option<Duration> {
+    match operation {
+        Operation::DaemonVersion | Operation::DaemonCdhash | Operation::DaemonRequirement => {
+            Some(Duration::from_secs(20))
+        }
+        // `--deep --strict` reads every file in the bundle.
+        Operation::VerifyCodesign { .. } => Some(Duration::from_secs(120)),
+        _ => None,
+    }
+}
+
+fn spawn_error(error: std::io::Error) -> GuiError {
+    GuiError::new(
+        Code::Unknown,
+        format!("Could not run the updater operation: {error}"),
+        json!({"reason": "update_exec_spawn", "errno": error.raw_os_error()}),
+    )
+}
+
 fn run(home: &Path, operation: Operation<'_>) -> Result<Output, GuiError> {
     let login = crate::service::scope::login_home();
     let home = crate::service::scope::lifecycle_scope(home, login.as_deref())?;
-    command(operation, &home)
-        .current_dir("/")
-        .output()
-        .map_err(|error| {
-            GuiError::new(
-                Code::Unknown,
-                format!("Could not run the updater operation: {error}"),
-                json!({"reason": "update_exec_spawn", "errno": error.raw_os_error()}),
-            )
+    let deadline = probe_deadline(&operation);
+    let mut command = command(operation, &home);
+    command.current_dir("/");
+    match deadline {
+        Some(deadline) => output_within(&mut command, deadline),
+        None => command.output().map_err(spawn_error),
+    }
+}
+
+/// `Command::output` with a deadline: past it the child (ours) is killed
+/// and reaped, and the caller gets `update_exec_timeout`.
+pub(super) fn output_within(command: &mut Command, deadline: Duration) -> Result<Output, GuiError> {
+    use std::io::Read;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(spawn_error)?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
         })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let began = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(spawn_error)? {
+            break status;
+        }
+        if began.elapsed() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GuiError::new(
+                Code::Busy,
+                format!(
+                    "An updater check did not finish within {} s",
+                    deadline.as_secs()
+                ),
+                json!({"reason": "update_exec_timeout", "deadline_s": deadline.as_secs()}),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
 }
 
 /// `codesign -d` writes the display text to stderr.
@@ -260,6 +336,37 @@ impl SetupExecutor for FixedRunner {
 impl AdminCliLinkInstaller for FixedRunner {
     fn run(&self, home: &Path, operation: AdminCliLinkOperation) -> Result<Vec<u8>, GuiError> {
         checked(home, Operation::AdminCliLink(operation))
+    }
+}
+
+#[cfg(test)]
+mod bounded_tests {
+    use super::output_within;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_hanging_probe_returns_within_its_deadline() {
+        let began = Instant::now();
+        let error = output_within(
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_exec_timeout"));
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_quick_probe_keeps_its_output() {
+        let output = output_within(
+            Command::new("/bin/sh").args(["-c", "echo out; echo err >&2"]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
     }
 }
 

@@ -13,7 +13,7 @@ use serde_json::json;
 use strata_types::Code;
 
 use crate::error::GuiError;
-use crate::service::launchctl::{printed_failed_exit, printed_pid};
+use crate::service::launchctl::{printed_failed_exit, printed_pid, printed_program};
 use crate::service::{
     AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
     enable_and_bootstrap, plist_for_home,
@@ -51,12 +51,39 @@ pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
     serde_json::from_str(&text).ok()
 }
 
+/// Atomic: a torn stamp would read as "missing" and is harmless, but a
+/// partial write must never read as another build.
 pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiError> {
+    use std::io::Write;
     let path = stamp_path(home);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(io_error)?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| io_error("the stamp path has no parent"))?;
+    fs::create_dir_all(parent).map_err(io_error)?;
+    let tmp = parent.join(format!(".{STAMP_NAME}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(stamp)?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    fs::write(&path, serde_json::to_vec_pretty(stamp).map_err(io_error)?).map_err(io_error)
+    result.map_err(io_error)
+}
+
+/// A serving daemon is the bundled build: same version, and the same
+/// cdhash when the daemon reports one (`daemon.cdhash`).
+pub fn serving_matches(status: &serde_json::Value, bundle: &RegistrationStamp) -> bool {
+    status["version"].as_str() == Some(bundle.version.as_str())
+        && match status["cdhash"].as_str() {
+            Some(cdhash) => bundle
+                .cdhash
+                .as_deref()
+                .is_some_and(|ours| ours.eq_ignore_ascii_case(cdhash)),
+            None => true,
+        }
 }
 
 fn io_error<E: std::fmt::Display>(error: E) -> GuiError {
@@ -252,18 +279,71 @@ fn job(service: &dyn ServiceManager) -> Result<Option<Job>, GuiError> {
     })
 }
 
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// The program the plist would run (`Program` or `ProgramArguments[0]`).
+#[cfg(target_os = "macos")]
+fn plist_program(plist: &Path) -> Option<PathBuf> {
+    let bytes = fs::read(plist).ok()?;
+    let plist = crate::update::bundle::decode_move_plist(&bytes).ok()?;
+    crate::update::move_daemon::effective_program(&plist).map(Path::to_path_buf)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn plist_program(_plist: &Path) -> Option<PathBuf> {
+    None
+}
+
+fn program_mismatch(found: Option<&Path>, expected: &Path) -> GuiError {
+    GuiError::new(
+        Code::Unsupported,
+        "The launch agent runs another daemon, so the app did not start it",
+        json!({
+            "reason": "agent_program_mismatch",
+            "found": found.map(|p| p.display().to_string()),
+            "expected": expected.display().to_string(),
+        }),
+    )
+}
+
+/// After a start, wait up to `wait` for the daemon to serve, and record
+/// the registration only once it serves the bundled build.
+fn stamp_when_serving(home: &Path, socket: &Path, bundle: &RegistrationStamp, wait: Duration) {
+    let began = Instant::now();
+    loop {
+        if let Some(status) = daemon_status(socket) {
+            if serving_matches(&status, bundle) {
+                let _ = write_stamp(home, bundle);
+            }
+            return;
+        }
+        if began.elapsed() >= wait {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// How long a supervisor pass waits for a started daemon to serve before
+/// it gives up on recording the registration (the next pass records it).
+pub const SERVE_WAIT: Duration = Duration::from_secs(30);
+
 /// One supervisor pass: start the daemon if it is down and the table says
-/// so. Returns what it decided (and did).
+/// so. `program` is the bundled daemon; a job or plist that runs anything
+/// else is never started. Returns what it decided (and did).
 pub fn recover_sync(
     home: &Path,
     socket: &Path,
     service: &dyn ServiceManager,
     bundle: RegistrationStamp,
+    program: &Path,
+    serve_wait: Duration,
 ) -> Result<Supervise, GuiError> {
-    let up = daemon_is_up(socket);
-    if up {
+    if daemon_is_up(socket) {
         if let Some(status) = daemon_status(socket)
-            && status["version"].as_str() == Some(bundle.version.as_str())
+            && serving_matches(&status, &bundle)
         {
             let _ = write_stamp(home, &bundle);
         }
@@ -278,10 +358,11 @@ pub fn recover_sync(
         Ok(disabled) => disabled,
         Err(_) => return Ok(Supervise::Leave),
     };
+    let plist = plist_for_home(home);
     let mode = socket.parent().and_then(last_shutdown_mode);
     let decision = supervise(&Observed {
-        up,
-        has_plist: plist_for_home(home).is_file(),
+        up: false,
+        has_plist: plist.is_file(),
         disabled,
         job,
         last_shutdown: mode.as_deref(),
@@ -289,10 +370,26 @@ pub fn recover_sync(
     });
     match decision {
         Supervise::Leave | Supervise::StayStopped => return Ok(decision),
-        Supervise::Kickstart => service.kickstart(AGENT_LABEL)?,
-        Supervise::Reregister => reregister_down_daemon(service, &plist_for_home(home))?,
+        Supervise::Kickstart => {
+            let loaded = service
+                .print(AGENT_LABEL)?
+                .as_deref()
+                .and_then(printed_program)
+                .map(PathBuf::from);
+            if !loaded.as_deref().is_some_and(|p| same_file(p, program)) {
+                return Err(program_mismatch(loaded.as_deref(), program));
+            }
+            service.kickstart(AGENT_LABEL)?;
+        }
+        Supervise::Reregister => {
+            let planned = plist_program(&plist);
+            if !planned.as_deref().is_some_and(|p| same_file(p, program)) {
+                return Err(program_mismatch(planned.as_deref(), program));
+            }
+            reregister_down_daemon(service, &plist)?;
+        }
     }
-    let _ = write_stamp(home, &bundle);
+    stamp_when_serving(home, socket, &bundle, serve_wait);
     Ok(decision)
 }
 
@@ -401,6 +498,7 @@ mod tests {
         fail_print_after_bootout: bool,
         failed_enables: Mutex<u32>,
         last_exit: Mutex<i64>,
+        program: Mutex<Option<PathBuf>>,
     }
 
     impl FakeService {
@@ -414,6 +512,7 @@ mod tests {
                 fail_print_after_bootout: false,
                 failed_enables: Mutex::new(0),
                 last_exit: Mutex::new(0),
+                program: Mutex::new(None),
             }
         }
     }
@@ -437,8 +536,12 @@ mod tests {
                             *self.last_exit.lock().unwrap()
                         ),
                     };
+                    let program = match &*self.program.lock().unwrap() {
+                        Some(program) => format!("\n\tprogram = {}", program.display()),
+                        None => String::new(),
+                    };
                     Ok(Some(format!(
-                        "gui/501/{AGENT_LABEL} = {{\n\tpath = {}{pid}\n}}",
+                        "gui/501/{AGENT_LABEL} = {{\n\tpath = {}{program}{pid}\n}}",
                         self.plist.display()
                     )))
                 }
@@ -575,14 +678,39 @@ mod tests {
         assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
     }
 
-    /// A home with the plist, a socket path nobody serves (the daemon is
-    /// down) and, when given, the daemon's last shutdown mode.
-    fn down_home(mode: Option<&str>) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    /// A home with a plist that runs `<home>/git-stratad` (returned as the
+    /// bundled program), a socket path nobody serves (the daemon is down)
+    /// and, when given, the daemon's last shutdown mode.
+    struct Down {
+        _dir: tempfile::TempDir,
+        home: PathBuf,
+        socket: PathBuf,
+        program: PathBuf,
+    }
+
+    fn write_plist(plist: &Path, program: &Path) {
+        use crate::update::move_daemon::PlistValue;
+        let mut doc = crate::update::move_daemon::Plist::new();
+        doc.insert("Label".into(), PlistValue::String(AGENT_LABEL.into()));
+        doc.insert(
+            "ProgramArguments".into(),
+            PlistValue::Array(vec![PlistValue::String(program.display().to_string())]),
+        );
+        fs::write(
+            plist,
+            crate::update::bundle::encode_move_plist(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn down_home(mode: Option<&str>) -> Down {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().to_path_buf();
+        let program = home.join("git-stratad");
+        fs::write(&program, b"daemon").unwrap();
         let plist = plist_for_home(&home);
         fs::create_dir_all(plist.parent().unwrap()).unwrap();
-        fs::write(&plist, b"plist").unwrap();
+        write_plist(&plist, &program);
         let config = home.join("cfg");
         fs::create_dir_all(&config).unwrap();
         if let Some(mode) = mode {
@@ -592,64 +720,140 @@ mod tests {
             )
             .unwrap();
         }
-        (dir, home, config.join("d.sock"))
+        Down {
+            _dir: dir,
+            socket: config.join("d.sock"),
+            home,
+            program,
+        }
+    }
+
+    impl Down {
+        fn service(&self, state: AgentState) -> FakeService {
+            let service = FakeService::new(state, plist_for_home(&self.home));
+            *service.program.lock().unwrap() = Some(self.program.clone());
+            service
+        }
+        fn recover(&self, service: &FakeService) -> Result<Supervise, GuiError> {
+            recover_sync(
+                &self.home,
+                &self.socket,
+                service,
+                bundle(),
+                &self.program,
+                Duration::ZERO,
+            )
+        }
     }
 
     #[test]
     fn recover_kickstarts_the_same_build_and_reregisters_a_changed_one() {
-        let (_d, home, socket) = down_home(Some("stop"));
-        write_stamp(&home, &bundle()).unwrap();
-        let service = FakeService::new(AgentState::Loaded, plist_for_home(&home));
-        assert_eq!(
-            recover_sync(&home, &socket, &service, bundle()).unwrap(),
-            Supervise::Kickstart
-        );
+        let d = down_home(Some("stop"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        let service = d.service(AgentState::Loaded);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Kickstart);
         assert_eq!(*service.trace.lock().unwrap(), ["kickstart"]);
 
-        let (_d, home, socket) = down_home(Some("stop"));
-        write_stamp(&home, &old()).unwrap();
-        let service = FakeService::new(AgentState::Loaded, plist_for_home(&home));
-        assert_eq!(
-            recover_sync(&home, &socket, &service, bundle()).unwrap(),
-            Supervise::Reregister
-        );
+        let d = down_home(Some("stop"));
+        write_stamp(&d.home, &old()).unwrap();
+        let service = d.service(AgentState::Loaded);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
         assert_eq!(
             *service.trace.lock().unwrap(),
             ["disable", "bootout", "enable", "bootstrap"]
         );
-        assert_eq!(read_stamp(&home), Some(bundle()));
+        // Nobody served afterwards, so the registration is not recorded.
+        assert_eq!(read_stamp(&d.home), Some(old()));
     }
 
     #[test]
     fn recover_keeps_a_cli_stop_stopped_and_leaves_a_crash_to_launchd() {
-        let (_d, home, socket) = down_home(Some("sigterm"));
-        write_stamp(&home, &bundle()).unwrap();
-        let service = FakeService::new(AgentState::Installed, plist_for_home(&home));
-        assert_eq!(
-            recover_sync(&home, &socket, &service, bundle()).unwrap(),
-            Supervise::StayStopped
-        );
+        let d = down_home(Some("sigterm"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        let service = d.service(AgentState::Installed);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
         assert!(service.trace.lock().unwrap().is_empty());
 
         // Unloaded after an app flow (not a SIGTERM): bootstrap it again.
-        let (_d, home, socket) = down_home(Some("hold"));
-        write_stamp(&home, &bundle()).unwrap();
-        let service = FakeService::new(AgentState::Installed, plist_for_home(&home));
-        assert_eq!(
-            recover_sync(&home, &socket, &service, bundle()).unwrap(),
-            Supervise::Reregister
-        );
+        let d = down_home(Some("hold"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        let service = d.service(AgentState::Installed);
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
         assert_eq!(*service.trace.lock().unwrap(), ["enable", "bootstrap"]);
 
-        let (_d, home, socket) = down_home(None);
-        write_stamp(&home, &bundle()).unwrap();
-        let service = FakeService::new(AgentState::Loaded, plist_for_home(&home));
+        let d = down_home(None);
+        write_stamp(&d.home, &bundle()).unwrap();
+        let service = d.service(AgentState::Loaded);
         *service.last_exit.lock().unwrap() = 1;
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn recover_never_starts_a_job_or_plist_that_runs_another_daemon() {
+        // Loaded, same build, but the job runs a different binary.
+        let d = down_home(Some("stop"));
+        write_stamp(&d.home, &bundle()).unwrap();
+        let service = d.service(AgentState::Loaded);
+        let other = d.home.join("other-stratad");
+        fs::write(&other, b"other").unwrap();
+        *service.program.lock().unwrap() = Some(other.clone());
+        let error = d.recover(&service).unwrap_err();
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(service.trace.lock().unwrap().is_empty());
+
+        // Unloaded, and the plist points at another daemon.
+        let d = down_home(Some("stop"));
+        write_plist(&plist_for_home(&d.home), &other);
+        let service = d.service(AgentState::Installed);
+        let error = d.recover(&service).unwrap_err();
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(service.trace.lock().unwrap().is_empty());
+
+        // An unreadable plist proves nothing either.
+        let d = down_home(Some("stop"));
+        fs::write(plist_for_home(&d.home), b"not a plist").unwrap();
+        let service = d.service(AgentState::Installed);
         assert_eq!(
-            recover_sync(&home, &socket, &service, bundle()).unwrap(),
-            Supervise::Leave
+            d.recover(&service).unwrap_err().reason(),
+            Some("agent_program_mismatch")
         );
         assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_a_daemon_serving_the_bundled_build_is_recorded() {
+        let b = bundle();
+        assert!(serving_matches(&json!({"version": "0.3.6"}), &b));
+        assert!(serving_matches(
+            &json!({"version": "0.3.6", "cdhash": "1A554A3D"}),
+            &b
+        ));
+        assert!(!serving_matches(
+            &json!({"version": "0.3.6", "cdhash": "bf3cf246"}),
+            &b
+        ));
+        assert!(!serving_matches(&json!({"version": "0.3.5"}), &b));
+        assert!(!serving_matches(&json!({}), &b));
+        let unsigned = RegistrationStamp::from_bundle("0.3.6", None);
+        assert!(!serving_matches(
+            &json!({"version": "0.3.6", "cdhash": "1a554a3d"}),
+            &unsigned
+        ));
+    }
+
+    #[test]
+    fn the_stamp_write_is_atomic_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &old()).unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        assert_eq!(read_stamp(dir.path()), Some(bundle()));
+        let parent = stamp_path(dir.path()).parent().unwrap().to_path_buf();
+        let names: Vec<_> = fs::read_dir(parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.ends_with(".tmp")), "{names:?}");
     }
 
     #[test]
