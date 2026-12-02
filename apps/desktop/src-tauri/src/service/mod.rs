@@ -13,6 +13,7 @@
 //! readable plist path for fence changes. Tests use fake responses and
 //! record the actual service argv.
 
+pub(crate) mod bounded;
 pub mod launchctl;
 pub mod scope;
 

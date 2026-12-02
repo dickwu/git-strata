@@ -6,8 +6,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde_json::json;
 use strata_types::Code;
@@ -15,6 +15,7 @@ use strata_types::Code;
 use super::cli_link::{AdminCliLinkInstaller, AdminCliLinkOperation};
 use super::setup::SetupExecutor;
 use crate::error::GuiError;
+use crate::service::bounded::{self, AtDeadline, Refusal, Slot};
 
 const BUNDLED_DAEMON: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad";
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
@@ -204,87 +205,71 @@ fn run(home: &Path, operation: Operation<'_>) -> Result<Output, GuiError> {
     let login = crate::service::scope::login_home();
     let home = crate::service::scope::lifecycle_scope(home, login.as_deref())?;
     let deadline = probe_deadline(&operation);
+    let slot = probe_slot(&operation);
     let mut command = command(operation, &home);
     command.current_dir("/");
     match deadline {
-        Some(deadline) => output_within(&mut command, deadline),
+        Some(deadline) => output_within(slot, &mut command, deadline),
         None => command.output().map_err(spawn_error),
     }
 }
 
-/// `Command::output` with a deadline: past it the child (ours) gets
-/// SIGTERM and a reaper thread, and the caller gets `update_exec_timeout`.
-pub(super) fn output_within(command: &mut Command, deadline: Duration) -> Result<Output, GuiError> {
-    use std::io::Read;
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(spawn_error)?;
-    // Each pipe is read on its own thread and handed back over a channel,
-    // so a descendant that keeps a pipe open past the child's exit cannot
-    // hold the caller past the deadline.
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            let _ = tx.send(bytes);
-        });
-        rx
-    };
-    let stdout = drain(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let began = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(spawn_error)? {
-            break status;
+/// One slot per deadlined probe kind (Codex r3 #8): a hung probe of a kind
+/// keeps its slot until it settles, and later calls of that kind are refused
+/// without spawning.
+fn probe_slot(operation: &Operation<'_>) -> &'static Slot {
+    static VERSION: Slot = Slot::new();
+    static CDHASH: Slot = Slot::new();
+    static REQUIREMENT: Slot = Slot::new();
+    static MUTATION: Slot = Slot::new();
+    static VERIFY: Slot = Slot::new();
+    static OTHER: Slot = Slot::new();
+    match operation {
+        Operation::DaemonVersion => &VERSION,
+        Operation::DaemonCdhash => &CDHASH,
+        Operation::DaemonRequirement => &REQUIREMENT,
+        Operation::FindAgentMutation { .. } => &MUTATION,
+        Operation::VerifyCodesign { .. } => &VERIFY,
+        _ => &OTHER,
+    }
+}
+
+/// `Command::output` with a deadline, through the bounded runner: past it
+/// the child (ours) gets SIGTERM (never a force-kill, U5 custody rule) and
+/// keeps `slot` occupied until it is reaped and both readers returned; the
+/// caller gets `update_exec_timeout`.
+pub(super) fn output_within(
+    slot: &'static Slot,
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<Output, GuiError> {
+    match bounded::run(
+        slot,
+        command,
+        deadline,
+        AtDeadline::Sigterm,
+        Box::new(bounded::read_all),
+        Box::new(bounded::read_all),
+    ) {
+        Ok(finished) => Ok(Output {
+            status: finished.status,
+            stdout: finished.stdout,
+            stderr: finished.stderr,
+        }),
+        Err(Refusal::Spawn(error)) => Err(spawn_error(error)),
+        Err(Refusal::TimedOut { pid }) => {
+            let mut error = exec_timeout(deadline);
+            error.detail["pid"] = json!(pid);
+            Err(error)
         }
-        if began.elapsed() >= deadline {
-            // Never a force-kill (U5 custody rule): ask it to stop, and if
-            // it ignores that, leave it to a reaper thread. Either way the
-            // caller returns now.
-            // SAFETY: the pid is our own unreaped child, so it cannot have
-            // been reused.
-            unsafe {
-                libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
-            }
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-            return Err(exec_timeout(deadline));
+        Err(Refusal::Outstanding { pid }) => {
+            let mut error = exec_timeout(deadline);
+            error.detail["outstanding"] = json!(true);
+            error.detail["spawned"] = json!(false);
+            error.detail["outstanding_pid"] = json!(pid);
+            Err(error)
         }
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
-        let left = deadline.saturating_sub(began.elapsed());
-        match rx.recv_timeout(left) {
-            Ok(bytes) => Ok(bytes),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(Vec::new()),
-            // The reader thread stays behind until the pipe closes.
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(exec_timeout(deadline)),
-        }
-    };
-    let stdout = collect(stdout)?;
-    let stderr = collect(stderr)?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+    }
 }
 
 fn exec_timeout(deadline: Duration) -> GuiError {
@@ -416,6 +401,7 @@ impl AdminCliLinkInstaller for FixedRunner {
 #[cfg(test)]
 mod bounded_tests {
     use super::output_within;
+    use crate::service::bounded::Slot;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
@@ -423,6 +409,10 @@ mod bounded_tests {
     fn a_hanging_probe_returns_within_its_deadline() {
         let began = Instant::now();
         let error = output_within(
+            {
+                static S: Slot = Slot::new();
+                &S
+            },
             Command::new("/bin/sleep").arg("30"),
             Duration::from_millis(300),
         )
@@ -490,6 +480,10 @@ mod bounded_tests {
         // stdout open for 3 s (and then exits on its own).
         let began = Instant::now();
         let error = output_within(
+            {
+                static S: Slot = Slot::new();
+                &S
+            },
             Command::new("/bin/sh").args(["-c", "/bin/sleep 3 & echo out"]),
             Duration::from_millis(300),
         )
@@ -501,6 +495,10 @@ mod bounded_tests {
     #[test]
     fn a_quick_probe_keeps_its_output() {
         let output = output_within(
+            {
+                static S: Slot = Slot::new();
+                &S
+            },
             Command::new("/bin/sh").args(["-c", "echo out; echo err >&2"]),
             Duration::from_secs(10),
         )
