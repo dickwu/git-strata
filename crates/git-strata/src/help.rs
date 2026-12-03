@@ -683,6 +683,10 @@ while an update, restart or move holds the scan back (scan.paused is true
 then). A cancel or a daemon restart ends the scan without that sweep. Needs
 the daemon (Busy daemon_down otherwise). A plain poll reports scan as it
 was before that poll queued stale units, so a finished sweep reads complete.
+For 2 min after a sweep ends plain polls queue no stale unit (never-measured
+ones still go), so scan.running reads false then. scan.last_full.started at
+or after your request alone also confirms the sweep, whatever scan.running
+says: that reply's figures include it.
 
 FIGURES (bytes)
   logical    sum of file lengths (what `ls -l` adds up)

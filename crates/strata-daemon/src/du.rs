@@ -63,6 +63,11 @@ const MAX_FAILED: usize = 20;
 /// failed again only this long after the failure (a refresh always does),
 /// so a unit that always fails cannot keep a pass running on every poll.
 pub const FAILED_RETRY: Duration = MUTABLE_TTL;
+/// Codex l3r1 #7: after a full sweep ends, ordinary reads queue no stale
+/// unit for this long (new, never-measured units still go), so `running`
+/// reads false for a client polling for it (the 0.3.6 contract) even when
+/// slow units are past their TTL again by the sweep's end.
+pub const SWEEP_IDLE: Duration = Duration::from_secs(120);
 
 /// The command that empties eligible trash (never run by `du`).
 pub const GC_COMMAND: &str = "git-strata gc";
@@ -436,6 +441,9 @@ struct ScanState {
     /// After a user's cancel (`du{cancel}`), reads queue nothing before this
     /// wall time (ms) unless they ask for a refresh; the cached figures stay.
     quiet_until_ms: Option<u64>,
+    /// When a full sweep ended: ordinary reads queue no stale unit before
+    /// this time ([`SWEEP_IDLE`], on [`Du::clock_ms`]); a refresh clears it.
+    idle_until_ms: Option<u64>,
     /// Bumped (under this lock) only when a full sweep ends, with its
     /// `last_full` (Codex l2r2 #10). `report` holds back a completion
     /// newer than its figures by this counter, so incidental partial
@@ -858,8 +866,9 @@ impl Du {
         // Review P1-4: lock order is `recorded` → `scan` → `cache`; the
         // queue is read before the cache lock, never inside it. A unit gone
         // is no longer unresolved.
-        let (queued, retry_later) = {
+        let (queued, retry_later, idle) = {
             let mut st = self.scan_state();
+            let idle = st.idle_until_ms.is_some_and(|t| now < t);
             let ScanState {
                 unresolved, queued, ..
             } = &mut *st;
@@ -871,7 +880,7 @@ impl Du {
                 .filter(|(_, (_, at))| now.saturating_sub(*at) < FAILED_RETRY.as_millis() as u64)
                 .map(|(k, _)| k.clone())
                 .collect();
-            (queued.clone(), retry_later)
+            (queued.clone(), retry_later, idle)
         };
         {
             let mut cache = lock(&self.cache);
@@ -907,7 +916,14 @@ impl Du {
                 } else {
                     let e = cache.units.get(&u.key).copied();
                     let s = status(e.as_ref(), u.kind, ino, mtime, now);
-                    if refresh || (s != Status::Fresh && !retry_later.contains(&u.key)) {
+                    // Codex l3r1 #7: right after a sweep only never-measured
+                    // units go; stale ones wait for the idle window's end.
+                    let wanted = match s {
+                        Status::Fresh => false,
+                        Status::Stale => !idle,
+                        Status::Pending => true,
+                    };
+                    if refresh || (wanted && !retry_later.contains(&u.key)) {
                         due.push(u.key.clone());
                     }
                     (e, s)
@@ -1364,6 +1380,7 @@ impl Du {
             }
             if full {
                 st.quiet_until_ms = None;
+                st.idle_until_ms = None;
                 // Recorded before the drain is consulted (Codex r3 #7): a
                 // refresh that arrives while a drain holds the scan back is
                 // kept, reported as owed (`running`, `paused`), and
@@ -1512,6 +1529,7 @@ impl Du {
     fn end_sweep(&self, st: &mut ScanState) {
         if let Some(started) = st.full_started.take() {
             st.sweeps += 1;
+            st.idle_until_ms = Some(self.clock_ms() + SWEEP_IDLE.as_millis() as u64);
             lock(&self.cache).last_full = Some(FullPass {
                 started_ms: started,
                 ended_ms: now_ms(),
@@ -3139,5 +3157,88 @@ mod tests {
         let r = finished.expect("the refresh's sweep never read as complete");
         assert_eq!(r["scan"]["unresolved"], json!([]), "{}", r["scan"]);
         assert!(lock(&du.cache).units.contains_key("checkout/app"));
+    }
+
+    /// Codex l3r1 #7: two checkouts whose concurrent walks take 11m55s and
+    /// 23m55s (skewed clock). When the refresh's sweep ends the first is
+    /// already past [`MUTABLE_TTL`]; a desktop poll that queued it before
+    /// each CLI poll kept the CLI seeing `running:true` pass after pass.
+    /// After a sweep, ordinary reads re-queue no stale unit for
+    /// [`SWEEP_IDLE`], so a client that polls for `running:false` (the
+    /// shipped 0.3.6 contract) sees it; past the window they do again.
+    #[test]
+    fn two_staggered_slow_checkouts_leave_a_refresh_an_idle_window() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("alpha/f"), 9_000);
+        file(&outside.join("beta/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([
+            ("alpha".to_owned(), outside.join("alpha")),
+            ("beta".to_owned(), outside.join("beta")),
+        ]));
+        let skewed = du.skew_ms.clone();
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            let measured = usage_with(p, stop);
+            let (real, took) = if p.ends_with("alpha") {
+                (80, (11 * 60 + 55) * 1000)
+            } else if p.ends_with("beta") {
+                (200, (23 * 60 + 55) * 1000)
+            } else {
+                return measured;
+            };
+            let from = skewed.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(real));
+            skewed.fetch_max(from + took, Ordering::SeqCst);
+            measured
+        });
+        *lock(&du.walk) = Some(walk);
+        let requested = now_ms();
+        let complete = |scan: &Value| {
+            scan["running"] == false
+                && scan["last_full"]["started"]
+                    .as_str()
+                    .and_then(|at| strata_types::serde_rfc3339::parse(at).ok())
+                    .is_some_and(|at| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            >= requested / 1000 * 1000
+                    })
+        };
+        du.report(true);
+        let mut seen = None;
+        for _ in 0..300 {
+            // The desktop's minute poll, then the CLI's half-minute poll.
+            du.report(false);
+            let cli = du.report(false);
+            if complete(&cli["scan"]) {
+                seen = Some(cli);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cli = seen.expect("the polling CLI never saw the sweep complete");
+        // A checkout is past its TTL (alpha when the walks overlap, beta
+        // when the pool ran them one after the other), yet nothing runs.
+        assert!(
+            cli["projects"]["all"]["stale"].as_u64() >= Some(1),
+            "{}",
+            cli["projects"]
+        );
+        // The window holds for every reader while it lasts.
+        for _ in 0..3 {
+            du.report(false);
+            let again = du.report(false);
+            assert!(complete(&again["scan"]), "{}", again["scan"]);
+        }
+        // Past it, stale units are measured again.
+        du.skew_ms
+            .fetch_add(SWEEP_IDLE.as_millis() as u64 + 1, Ordering::SeqCst);
+        du.report(false);
+        let after = du.report(false);
+        assert_eq!(after["scan"]["running"], true, "{}", after["scan"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
     }
 }
