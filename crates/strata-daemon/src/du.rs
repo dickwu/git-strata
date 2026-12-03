@@ -1337,6 +1337,12 @@ impl Du {
                 // kept, reported as owed (`running`, `paused`), and
                 // `resume_if_queued` runs it after the drain.
                 st.follow_up = Some(keys.clone());
+                if !st.running {
+                    // Owed but possibly paused before any pass starts: its
+                    // progress counts from the request, not from 1970
+                    // (Codex l2r1). A pass restamps it when it starts.
+                    st.started_ms = now_ms();
+                }
             } else if st.quiet_until_ms.is_some_and(|t| now_ms() < t) {
                 return;
             }
@@ -2762,6 +2768,31 @@ mod tests {
         let next = du.report(false);
         assert_eq!(next["store"]["tmp"]["pending"], 0, "{next}");
         assert!(next["scan"]["last_full"].is_object(), "{}", next["scan"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+    }
+
+    /// Codex l2r1 (non-blocker): the first refresh on a fresh daemon that
+    /// is already draining is paused before any pass started; its progress
+    /// row counts from the request, not from 1970.
+    #[test]
+    fn a_paused_first_refresh_counts_its_elapsed_time_from_the_request() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let id = lease_on(&drain);
+        du.enqueue(vec!["store/tmp".into()], true);
+        let row = du.progress_row().expect("a paused row");
+        assert_eq!(row["paused"], true);
+        let elapsed = row["elapsed_ms"].as_u64().unwrap();
+        assert!(elapsed < 60_000, "elapsed since the request: {elapsed} ms");
+        let started = du.scan_json()["started"].clone();
+        assert!(
+            started.as_str().is_some_and(|at| !at.starts_with("1970")),
+            "{started}"
+        );
+        lease_off(&drain, &id);
+        du.resume_if_queued();
         assert!(du.wait_idle(Duration::from_secs(30)));
     }
 
