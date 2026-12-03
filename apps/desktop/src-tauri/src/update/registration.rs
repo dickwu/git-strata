@@ -71,7 +71,9 @@ fn untrusted() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Path
 
 /// Codex l2r1 #6: invalidation never fails open. Unlink; if that fails
 /// (a read-only directory), empty the file, which then reads as no stamp;
-/// if that fails too, this process stops trusting the path.
+/// if that fails too, this process stops trusting the path and records
+/// that file's identity in a marker outside its directory, so a relaunched
+/// app does not trust it either.
 fn invalidate(path: &Path) {
     let gone = match fs::remove_file(path) {
         Ok(()) => true,
@@ -86,12 +88,49 @@ fn invalidate(path: &Path) {
         untrusted().remove(path);
     } else {
         untrusted().insert(path.to_path_buf());
+        if let (Some(marker), Some(identity)) = (untrusted_marker(path), file_identity(path)) {
+            // Best effort: when even this fails, only this process knows.
+            let _ = fs::write(marker, identity);
+        }
     }
+}
+
+/// The persisted distrust of an un-invalidatable stamp: one level up, since
+/// the stamp's own directory is the one that refused the unlink (e.g.
+/// `Application Support/io.github.dickwu.git-strata.daemon-registration.json.untrusted`).
+fn untrusted_marker(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let mut name = parent.file_name()?.to_os_string();
+    name.push(".");
+    name.push(path.file_name()?);
+    name.push(".untrusted");
+    Some(parent.with_file_name(name))
+}
+
+/// Device, inode, size and mtime: a successful write (temp file + rename)
+/// is a new file, so the marker never matches it.
+fn file_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some(format!(
+        "{} {} {} {}.{}",
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    ))
+}
+
+fn marked_untrusted(path: &Path) -> bool {
+    untrusted_marker(path)
+        .and_then(|marker| fs::read_to_string(marker).ok())
+        .is_some_and(|marked| Some(marked) == file_identity(path))
 }
 
 pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
     let path = stamp_path(home);
-    if untrusted().contains(&path) {
+    if untrusted().contains(&path) || marked_untrusted(&path) {
         return None;
     }
     let text = fs::read_to_string(path).ok()?;
@@ -120,6 +159,10 @@ pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiErro
         let _ = fs::remove_file(&tmp);
     } else {
         untrusted().remove(&path);
+        if let Some(marker) = untrusted_marker(&path) {
+            // Tidy only: the renamed stamp no longer matches the marker.
+            let _ = fs::remove_file(marker);
+        }
     }
     result.map_err(io_error)
 }
@@ -1740,6 +1783,27 @@ mod tests {
         set_mode(&parent, 0o755);
         set_mode(&path, 0o644);
         assert_eq!(after_forget, None);
+        assert_eq!(read_stamp(dir.path()), None, "still not trusted");
+        write_stamp(dir.path(), &bundle()).unwrap();
+        assert_eq!(read_stamp(dir.path()), Some(bundle()));
+    }
+
+    /// Codex l2r1 cleanup: the distrust outlives the app. After a relaunch
+    /// (the in-memory set is empty), the same un-invalidatable stamp is
+    /// still not evidence; a later successful write is.
+    #[test]
+    fn an_uninvalidatable_stamp_stays_untrusted_after_an_app_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        set_mode(&path, 0o444);
+        set_mode(&parent, 0o555);
+        forget_stamp(dir.path());
+        set_mode(&parent, 0o755);
+        set_mode(&path, 0o644);
+        // A relaunched app: nothing in memory.
+        untrusted().remove(&path);
         assert_eq!(read_stamp(dir.path()), None, "still not trusted");
         write_stamp(dir.path(), &bundle()).unwrap();
         assert_eq!(read_stamp(dir.path()), Some(bundle()));
