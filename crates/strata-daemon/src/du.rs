@@ -59,6 +59,10 @@ pub const TRASH_FLOOR: Duration = Duration::from_secs(3600);
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 const CACHE_VERSION: u32 = 1;
 const MAX_FAILED: usize = 20;
+/// Codex l2r2 #10: an ordinary read queues a unit whose last measurement
+/// failed again only this long after the failure (a refresh always does),
+/// so a unit that always fails cannot keep a pass running on every poll.
+pub const FAILED_RETRY: Duration = MUTABLE_TTL;
 
 /// The command that empties eligible trash (never run by `du`).
 pub const GC_COMMAND: &str = "git-strata gc";
@@ -432,11 +436,11 @@ struct ScanState {
     /// After a user's cancel (`du{cancel}`), reads queue nothing before this
     /// wall time (ms) unless they ask for a refresh; the cached figures stay.
     quiet_until_ms: Option<u64>,
-    /// Bumped (under this lock) whenever a sweep ends or a pass stops: a
-    /// `report` compares it before its figures and with its scan state, so
-    /// a completion in between is never paired with older figures (Codex
-    /// l2r1 #10).
-    generation: u64,
+    /// Bumped (under this lock) only when a full sweep ends, with its
+    /// `last_full` (Codex l2r2 #10). `report` holds back a completion
+    /// newer than its figures by this counter, so incidental partial
+    /// passes (retries of stale units) never hide a finished sweep.
+    sweeps: u64,
     started_ms: u64,
     queue: VecDeque<String>,
     queued: HashSet<String>,
@@ -814,9 +818,9 @@ impl Du {
         let t0 = Instant::now();
         // Codex l2r1 #10: the completion state the figures below are at
         // least as new as. `scan_since` reports nothing newer as complete.
-        let (generation, last_full) = {
+        let (sweeps, last_full) = {
             let st = self.scan_state();
-            (st.generation, lock(&self.cache).last_full)
+            (st.sweeps, lock(&self.cache).last_full)
         };
         let now = now_ms();
         let listing = list_units(&self.root);
@@ -843,13 +847,20 @@ impl Du {
         // Review P1-4: lock order is `recorded` → `scan` → `cache`; the
         // queue is read before the cache lock, never inside it. A unit gone
         // is no longer unresolved.
-        let queued = {
+        let (queued, retry_later) = {
             let mut st = self.scan_state();
             let ScanState {
                 unresolved, queued, ..
             } = &mut *st;
             unresolved.retain(|k, _| keep(k, queued));
-            queued.clone()
+            // Codex l2r2 #10: failed recently, retried on a refresh or
+            // after FAILED_RETRY, not by every ordinary read.
+            let retry_later: HashSet<String> = unresolved
+                .iter()
+                .filter(|(_, (_, at))| now.saturating_sub(*at) < FAILED_RETRY.as_millis() as u64)
+                .map(|(k, _)| k.clone())
+                .collect();
+            (queued.clone(), retry_later)
         };
         {
             let mut cache = lock(&self.cache);
@@ -885,7 +896,7 @@ impl Du {
                 } else {
                     let e = cache.units.get(&u.key).copied();
                     let s = status(e.as_ref(), u.kind, ino, mtime, now);
-                    if refresh || s != Status::Fresh {
+                    if refresh || (s != Status::Fresh && !retry_later.contains(&u.key)) {
                         due.push(u.key.clone());
                     }
                     (e, s)
@@ -1022,19 +1033,22 @@ impl Du {
                 },
                 "cumulative": self.cumulative(),
             },
-            "scan": self.scan_since(generation, last_full),
+            "scan": self.scan_since(sweeps, last_full),
             "took_ms": t0.elapsed().as_millis() as u64,
         })
     }
 
-    /// [`Du::scan_json`] for figures read after `generation`: when a sweep
-    /// ended or a pass stopped since, those figures may predate it, so the
-    /// reply still says `running` with the earlier `last_full`; the next
-    /// read reports the completion with figures that include it.
-    fn scan_since(&self, generation: u64, last_full: Option<FullPass>) -> Value {
+    /// [`Du::scan_json`] for figures read at `sweeps`: when a full sweep
+    /// ended since, those figures may predate it, so the reply still says
+    /// `running` with the earlier `last_full`; the next read reports the
+    /// completion with figures that include it. A partial pass ending in
+    /// between (an incidental retry) does not hold the completion back
+    /// (Codex l2r2 #10); a pass stopped by a drain with a sweep owed still
+    /// reads `running` (`full`/`paused`).
+    fn scan_since(&self, sweeps: u64, last_full: Option<FullPass>) -> Value {
         let st = self.scan_state();
         let mut scan = Self::scan_json_locked(&st, lock(&self.cache).last_full);
-        if st.generation != generation {
+        if st.sweeps != sweeps {
             scan["running"] = json!(true);
             scan["started"] = ts(st.started_ms);
             scan["last_full"] = Self::last_full_json(last_full);
@@ -1455,7 +1469,6 @@ impl Du {
                 }
                 st.running = false;
                 st.pass_closed = false;
-                st.generation += 1;
                 drop(st);
                 self.save();
                 return;
@@ -1469,7 +1482,6 @@ impl Du {
                 st.start_follow_up();
                 st.running = false;
                 st.pass_closed = false;
-                st.generation += 1;
                 drop(st);
                 self.save();
                 return;
@@ -1480,8 +1492,8 @@ impl Du {
     /// Close the open full sweep: its `last_full` (scan lock held, then the
     /// cache lock, the documented order).
     fn end_sweep(&self, st: &mut ScanState) {
-        st.generation += 1;
         if let Some(started) = st.full_started.take() {
+            st.sweeps += 1;
             lock(&self.cache).last_full = Some(FullPass {
                 started_ms: started,
                 ended_ms: now_ms(),
@@ -2983,5 +2995,54 @@ mod tests {
         du.resume_if_queued();
         assert!(du.wait_idle(Duration::from_secs(30)));
         assert!(lock(&du.cache).units.contains_key("checkout/app"));
+    }
+
+    /// Codex l2r2 #10: a checkout whose root stats but whose walk always
+    /// fails. The requested sweep counts it as done with an error
+    /// (`unresolved`); successive ordinary polls do not restart it, so the
+    /// documented completion test (`running` false, then `last_full.started`
+    /// at or after the request) succeeds and stays true.
+    #[test]
+    fn a_persistently_unreadable_checkout_does_not_keep_a_refresh_running() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("app"))]));
+        let _locked = Locked::new(&outside.join("app"));
+        let requested = now_ms();
+        du.report(true);
+        let mut finished = None;
+        for _ in 0..200 {
+            let r = du.report(false);
+            let scan = &r["scan"];
+            if scan["running"] == false
+                && scan["last_full"]["started"]
+                    .as_str()
+                    .and_then(|at| strata_types::serde_rfc3339::parse(at).ok())
+                    .is_some_and(|at| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            >= requested / 1000 * 1000
+                    })
+            {
+                finished = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let r = finished.expect("the refresh's sweep never read as complete");
+        assert_eq!(
+            units_of(&r["scan"]["unresolved"]),
+            ["checkout/app"],
+            "{}",
+            r["scan"]
+        );
+        for _ in 0..3 {
+            let again = du.report(false);
+            assert_eq!(again["scan"]["running"], false, "{}", again["scan"]);
+        }
     }
 }
