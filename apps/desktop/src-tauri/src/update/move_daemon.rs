@@ -737,6 +737,12 @@ impl MoveDaemon {
                 progress(UpdateState::PermissionPending);
                 Ok(())
             }
+            // Codex l3r1 follow-up: an absence launchd could not confirm.
+            // The record stays in `Verify`; the next click re-verifies.
+            Err(e) if is_verify_inconclusive(&e) => {
+                self.save(Some(&record))?;
+                Err(e)
+            }
             // Codex l2r3 #3: the started daemon was booted out (a frozen
             // CLI stop) while it was verified: never a rollback. The next
             // click starts it again (under the launch gate).
@@ -1979,6 +1985,12 @@ impl MoveDaemon {
                 progress(UpdateState::PermissionPending);
                 return Ok(());
             }
+            // Codex l3r1 follow-up: an unconfirmed absence; the record
+            // stays in `VerifyLegacy` and the next click re-verifies.
+            if is_verify_inconclusive(&e) {
+                self.save(Some(record))?;
+                return Err(e);
+            }
             // Codex l2r3 #3: the restored legacy daemon was booted out while
             // it was verified; the next click starts it again.
             if is_daemon_stopped(&e) {
@@ -2339,8 +2351,16 @@ impl MoveDaemon {
                 last_progress = Some(state);
             }
             if budget.is_zero() {
-                if absent > 0 && matches!(self.job().await, Ok(None)) {
-                    return Err(daemon_stopped_during_move());
+                if absent > 0 {
+                    match self.job().await {
+                        Ok(None) => return Err(daemon_stopped_during_move()),
+                        Ok(Some(_)) => {}
+                        // Codex l3r1 follow-up: the confirming read failed,
+                        // so the absence is unconfirmed. It authorizes no
+                        // timeout, identity error or rollback: the record
+                        // stays in its verify phase for the next click.
+                        Err(_) => return Err(verify_inconclusive()),
+                    }
                 }
                 if race_streak >= 2
                     && let Some(e) = raced
@@ -2951,6 +2971,20 @@ fn daemon_stopped_during_move() -> GuiError {
 
 fn is_daemon_stopped(error: &GuiError) -> bool {
     error.reason() == Some("move_daemon_stopped")
+}
+
+/// The job was absent on one read at the verification's deadline and
+/// launchctl failed on the confirming read: neither a stop nor a failure.
+fn verify_inconclusive() -> GuiError {
+    move_error(
+        Code::Busy,
+        "move_verify_inconclusive",
+        "Launchd could not be read to confirm whether the daemon is still loaded. Nothing was rolled back. Click Resume move to check again.",
+    )
+}
+
+fn is_verify_inconclusive(error: &GuiError) -> bool {
+    error.reason() == Some("move_verify_inconclusive")
 }
 
 fn stopped_during_move(error: GuiError) -> GuiError {

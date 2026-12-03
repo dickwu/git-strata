@@ -107,6 +107,12 @@ struct Sim {
     /// Codex l3r1 regression: during a verification, a job read right after
     /// a socket read (the PID re-read) fails.
     fail_print_after_status: bool,
+    /// Codex l3r1 follow-up: during a verification, every job read after
+    /// one that found the job unloaded fails (launchctl itself fails on the
+    /// confirming read).
+    fail_print_after_absent: bool,
+    /// Set by a verification job read that found the job unloaded.
+    absent_read: bool,
 }
 
 impl Default for Sim {
@@ -158,6 +164,8 @@ impl Default for Sim {
             quit_after_respawn: false,
             legacy_pid_quits_at: None,
             fail_print_after_status: false,
+            fail_print_after_absent: false,
+            absent_read: false,
         }
     }
 }
@@ -260,7 +268,10 @@ impl ServiceManager for Fake {
                 .is_some_and(|event| event.starts_with("status:"));
         let event = self.record_lifecycle(sim.loaded, "print");
         sim.events.push(event);
-        if sim.print_failed || (recheck && sim.fail_print_after_status) {
+        if sim.print_failed
+            || (recheck && sim.fail_print_after_status)
+            || (verifying && sim.fail_print_after_absent && sim.absent_read)
+        {
             return Err(GuiError::launchctl_failed("print", Some(1), "probe failed"));
         }
         if sim.loaded == Loaded::Bundle && sim.bundle_print_failures > 0 {
@@ -270,7 +281,10 @@ impl ServiceManager for Fake {
         let program = match sim.loaded {
             Loaded::Legacy => Path::new(FORMULA),
             Loaded::Bundle => &self.program,
-            Loaded::None => return Ok(None),
+            Loaded::None => {
+                sim.absent_read |= verifying;
+                return Ok(None);
+            }
         };
         let pid = sim
             .pid
@@ -3162,6 +3176,116 @@ async fn a_frozen_stop_on_the_final_forward_verification_poll_is_not_rolled_back
             );
             assert_ne!(test.fake.plist_program(), Path::new(FORMULA));
             assert!(!test.recorded(Phase::Start).permission_pending);
+        }
+    }
+}
+
+/// Codex l3r1 follow-up: the confirming read of a frozen stop on the final
+/// poll fails (launchctl itself). One absent read that no second read
+/// confirmed is inconclusive: no timeout, no identity error and no rollback
+/// to the formula daemon; the record stays in `Verify` for the next click.
+#[tokio::test]
+async fn an_unconfirmed_absence_at_the_forward_deadline_keeps_the_move_retryable() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    for (name, base) in [
+        (
+            "prompt",
+            (|| Sim {
+                tcc_for: 1_000,
+                ..Sim::default()
+            }) as fn() -> Sim,
+        ),
+        ("starting", || Sim {
+            starting_until: 1_000,
+            ..Sim::default()
+        }),
+    ] {
+        let stop_on_poll = Sim {
+            bundle_pid_quits_at: Some(end),
+            fail_print_after_absent: true,
+            ..base()
+        };
+        let stop_on_recheck = Sim {
+            tcc_for: end,
+            starting_until: 0,
+            respawn_after_verify_print: Some(Loaded::Bundle),
+            respawn_at: end,
+            quit_after_respawn: true,
+            fail_print_after_absent: true,
+            ..base()
+        };
+        for (case, sim) in [("poll", stop_on_poll), ("recheck", stop_on_recheck)] {
+            let test = Test::new(sim);
+            let error = test.run().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("move_verify_inconclusive"),
+                "{name}/{case}: {error:?} {:?}",
+                test.events()
+            );
+            assert_eq!(test.fake.time.load(Ordering::Relaxed), end, "{name}/{case}");
+            let actions = test.actions();
+            assert!(
+                !actions.contains(&"bootstrap:old".into()),
+                "{name}/{case}: {actions:?}"
+            );
+            assert_ne!(test.fake.plist_program(), Path::new(FORMULA));
+            test.recorded(Phase::Verify);
+            assert!(test.mover.has_pending_move().unwrap(), "{name}/{case}");
+        }
+    }
+}
+
+/// The same unconfirmed absence on the restored legacy daemon's final
+/// poll: the record stays in `VerifyLegacy`, never `move_incomplete` or a
+/// second legacy bootstrap.
+#[tokio::test]
+async fn an_unconfirmed_absence_at_the_restore_deadline_keeps_the_move_retryable() {
+    let end = verify_deadline(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    })
+    .await;
+    for (name, asks) in [("prompt", u64::MAX), ("starting", 0)] {
+        let base = || Sim {
+            new_start: StartReply::WrongVersion,
+            legacy_after_rollback: Some((asks, u64::MAX)),
+            fail_print_after_absent: true,
+            ..Sim::default()
+        };
+        let stop_on_poll = Sim {
+            legacy_pid_quits_at: Some(end),
+            ..base()
+        };
+        let stop_on_recheck = Sim {
+            legacy_after_rollback: Some((end, end)),
+            respawn_after_verify_print: Some(Loaded::Legacy),
+            respawn_at: end,
+            quit_after_respawn: true,
+            ..base()
+        };
+        for (case, sim) in [("poll", stop_on_poll), ("recheck", stop_on_recheck)] {
+            let test = Test::new(sim);
+            let error = test.run().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("move_verify_inconclusive"),
+                "{name}/{case}: {error:?} {:?}",
+                test.events()
+            );
+            assert_eq!(test.fake.time.load(Ordering::Relaxed), end, "{name}/{case}");
+            let actions = test.actions();
+            assert_eq!(
+                actions.iter().filter(|a| *a == "bootstrap:old").count(),
+                1,
+                "{name}/{case}: {actions:?}"
+            );
+            test.recorded(Phase::VerifyLegacy);
         }
     }
 }
