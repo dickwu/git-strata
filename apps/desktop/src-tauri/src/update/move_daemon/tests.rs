@@ -2911,3 +2911,41 @@ async fn a_respawn_between_the_job_and_socket_reads_does_not_fail_the_rollback()
     assert_eq!(error.reason(), Some("move_restored"));
     assert!(!test.mover.has_pending_move().unwrap());
 }
+
+/// Codex l2r3 #3 (Move): a 0.3.4-0.3.6 CLI boots out the newly registered
+/// bundled daemon while forward verification waits for volume permission.
+/// The saved `Verify` phase says the forward bootstrap landed, so the job
+/// leaving launchd is a stop: no rollback, no legacy start, the formula
+/// plist is not restored. The record goes back to `Start`; the next Finish
+/// move click starts the bundled daemon again and finishes.
+#[tokio::test]
+async fn a_frozen_stop_during_forward_verification_leaves_the_move_retryable() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
+        bundle_pid_quits_at: Some(20),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_daemon_stopped"), "{error:?}");
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootstrap:old".into()), "{actions:?}");
+    assert_ne!(test.fake.plist_program(), Path::new(FORMULA));
+    let record = test.recorded(Phase::Start);
+    assert!(!record.permission_pending);
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.bundle_pid_quits_at = None;
+        sim.tcc_for = 0;
+    }
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(!test.mover.has_pending_move().unwrap());
+    let again = test.actions();
+    assert_eq!(
+        again
+            .iter()
+            .filter(|a| a.starts_with("bootstrap:bundle"))
+            .count(),
+        2,
+        "{again:?}"
+    );
+}

@@ -737,6 +737,14 @@ impl MoveDaemon {
                 progress(UpdateState::PermissionPending);
                 Ok(())
             }
+            // Codex l2r3 #3: the started daemon was booted out (a frozen
+            // CLI stop) while it was verified: never a rollback. The next
+            // click starts it again (under the launch gate).
+            Err(e) if is_daemon_stopped(&e) => {
+                record.permission_pending = false;
+                self.phase(&mut record, Phase::Start)?;
+                Err(e)
+            }
             // A CLI stop (or another gate refusal) before the new agent's
             // bootstrap: nothing was dispatched and the record stays in
             // Start, so the next click retries once the stop is lifted. A
@@ -1971,6 +1979,13 @@ impl MoveDaemon {
                 progress(UpdateState::PermissionPending);
                 return Ok(());
             }
+            // Codex l2r3 #3: the restored legacy daemon was booted out while
+            // it was verified; the next click starts it again.
+            if is_daemon_stopped(&e) {
+                record.permission_pending = false;
+                self.phase(record, Phase::StartLegacy)?;
+                return Err(e);
+            }
             // Codex l2r1 #1: a CLI stop refused the legacy bootstrap before
             // dispatch; the record stays in StartLegacy for the next click.
             if record.service_attempt.is_none() && super::registration::gate_refused(&e) {
@@ -2222,11 +2237,25 @@ impl MoveDaemon {
         // Codex l2r2 #8: a reply whose PID still differs from launchd's
         // after a re-read; at the deadline it is the verification's error.
         let mut raced: Option<GuiError> = None;
+        // Codex l2r3 #3: verification runs only once this Move's start
+        // landed (`Verify`/`VerifyLegacy`), and nothing here unloads the
+        // job. Two consecutive reads without it are someone's bootout (a
+        // 0.3.4-0.3.6 CLI stop records no intent), never a failed start.
+        let mut absent = 0_u8;
         // Bounded (mythos 14b): the permission prompt spends the same budget,
         // so the command's lifecycle lock is never held without a limit.
         loop {
             let start = clock.monotonic();
-            let state = match self.job().await {
+            let job_read = self.job().await;
+            if matches!(job_read, Ok(None)) {
+                absent += 1;
+                if absent >= 2 {
+                    return Err(daemon_stopped_during_move());
+                }
+            } else if job_read.is_ok() {
+                absent = 0;
+            }
+            let state = match job_read {
                 Ok(job) => {
                     let ours = job
                         .as_ref()
@@ -2856,6 +2885,20 @@ fn identity_changed() -> GuiError {
 
 /// A CLI stop while Move had the job unloaded: Start is not offered during a
 /// Move, so say how to go on. Other gate refusals pass through.
+/// Codex l2r3 #3: the job this Move started left launchd during its
+/// verification. The caller puts the record back to its start phase.
+fn daemon_stopped_during_move() -> GuiError {
+    move_error(
+        Code::Busy,
+        "move_daemon_stopped",
+        "The daemon was stopped (`git-strata daemon stop`) before it answered. Click Finish move to start it again.",
+    )
+}
+
+fn is_daemon_stopped(error: &GuiError) -> bool {
+    error.reason() == Some("move_daemon_stopped")
+}
+
 fn stopped_during_move(error: GuiError) -> GuiError {
     if error.reason() != Some("cli_stopped") {
         return error;
