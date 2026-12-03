@@ -149,6 +149,10 @@ struct FakeState {
     /// loaded (between `needs_bootstrap`'s two job reads), a 0.3.4-0.3.6
     /// CLI boots the job out (no intent, no shutdown record).
     frozen_bootout_on_enabled_check: bool,
+    /// Codex l3r3 #3: this many fake seconds after the last bootstrap, a
+    /// 0.3.4-0.3.6 CLI boots the job out inside a status RPC: the poll's
+    /// job read before it saw the job, the RPC fails.
+    frozen_bootout_in_status_after: Option<u64>,
 }
 
 impl Default for FakeState {
@@ -182,6 +186,7 @@ impl Default for FakeState {
             replace_txn_in_soft_wait: false,
             stop_on_sleep: false,
             frozen_bootout_on_enabled_check: false,
+            frozen_bootout_in_status_after: None,
             bootstrap_times_out_settled: false,
             frozen_bootout_after_bootstrap: false,
             hot_ready: false,
@@ -770,6 +775,22 @@ impl InstallDaemon for Fake {
     fn status(&self) -> UpdateFuture<'_, Result<Value, GuiError>> {
         Box::pin(async {
             let mut state = self.data();
+            if let Some(after) = state.frozen_bootout_in_status_after {
+                let booted = state
+                    .calls
+                    .iter()
+                    .rev()
+                    .find(|(op, _)| *op == "bootstrap")
+                    .map(|(_, at)| *at);
+                if booted.is_some_and(|at| self.seconds() >= at + after) {
+                    state.frozen_bootout_in_status_after = None;
+                    state.loaded = false;
+                    state.pid = None;
+                    state.boot_at = None;
+                    self.record(&mut state, "frozen_bootout");
+                    return Err(problem(Code::Busy, "daemon_down", "no reply"));
+                }
+            }
             if state.boot_at.is_some() && matches!(state.boot, Boot::Permission(_)) {
                 return Err(GuiError::new(
                     Code::Busy,
@@ -5333,6 +5354,60 @@ async fn a_frozen_stop_before_rollback_readiness_is_kept_by_shipped_apps() {
         "{document:#}"
     );
     // The stop is kept for this version's supervisor too.
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// Codex l3r3 #3: the rollback's bootstrap of the previous daemon lands
+/// but never serves; on the readiness wait's final poll the job read sees
+/// it and a frozen CLI boots it out inside the status RPC, so the deadline
+/// comes with no absent read. The wait confirms the registration (two
+/// absent reads) and the outgoing app closes the handoff with the stop
+/// kept: no shipped release launches it again.
+#[tokio::test]
+async fn a_frozen_stop_inside_the_final_rollback_readiness_rpc_is_kept_by_shipped_apps() {
+    const CDHASH: &str = "1A554A3D";
+    let h = Harness::new();
+    rollback_with_frozen_stop_at_start(&h, CDHASH);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut state = h.fake.data();
+        state.frozen_bootout_after_bootstrap = false;
+        state.boot = Boot::Never;
+        state.frozen_bootout_in_status_after = Some(START_BUDGET.as_secs());
+        state.config_dir = Some(config.clone());
+    }
+    let outgoing = h.app(TO);
+    assert!(outgoing.rollback_relaunch_pending().unwrap());
+    let outcome = outgoing.reconcile(&mut |_| {}).await;
+    assert!(
+        h.fake.trace().contains(&"frozen_bootout"),
+        "{:?}",
+        h.fake.trace()
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Some(InstallOutcome::Restored),
+        "{:?}",
+        h.fake.trace()
+    );
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(!h.fake.data().loaded);
+    let (document, stamp) = handoff_on_disk(&h);
+    let lower = CDHASH.to_ascii_lowercase();
+    assert_eq!(
+        shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+        ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+        "{document:#} {stamp:?}"
+    );
+    assert_eq!(
+        shipped_v035_startup(&document),
+        ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+        "{document:#}"
+    );
     assert!(crate::update::reregister_journal::external_unload(
         &h.coordinator.store,
         &config

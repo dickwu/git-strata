@@ -4501,6 +4501,22 @@ impl InstallCoordinator {
                 progress(UpdateState::WaitingDaemon { since });
             }
             if elapsed >= START_BUDGET {
+                // Codex l3r3 #3: a frozen CLI stop can land inside the final
+                // status RPC (the poll's job read saw the job, the call
+                // failed), leaving the deadline with no absent read. Confirm
+                // the registration first: absent on two reads after the job
+                // was seen loaded (or a SIGTERM since the baseline) is that
+                // stop, never a timeout a shipped restored app restarts.
+                if !healed
+                    && matches!(self.job().await, Ok(None))
+                    && matches!(self.job().await, Ok(None))
+                    && (seen_loaded || self.sigterm_since(baseline.clone()).await)
+                {
+                    progress(UpdateState::DaemonFailed {
+                        reason: "cli_stopped".into(),
+                    });
+                    return Err(super::registration::cli_stopped());
+                }
                 progress(UpdateState::DaemonFailed {
                     reason: reason.into(),
                 });
