@@ -523,6 +523,18 @@ fn call_on_stream(
     if !sent && kind == Kind::Write {
         return Err(broken(false));
     }
+    read_reply(stream, until, sent, &timeout, &broken)
+        .and_then(|reply| parse_reply(method, &id, &reply))
+}
+
+/// The reply line after the request (`sent`: its final newline went out).
+fn read_reply(
+    stream: &mut UnixStream,
+    until: Option<Instant>,
+    sent: bool,
+    timeout: &dyn Fn(&'static str, bool) -> CallError,
+    broken: &dyn Fn(bool) -> CallError,
+) -> Result<String, CallError> {
     // The shed path replies before reading, then closes. A read may hit EPIPE
     // with a reply already queued; consume that line without resending.
     let mut reply = Vec::new();
@@ -560,8 +572,7 @@ fn call_on_stream(
             Err(_) => return Err(broken(sent)),
         }
     }
-    let reply = String::from_utf8(reply).map_err(|_| broken(sent))?;
-    parse_reply(method, &id, &reply)
+    String::from_utf8(reply).map_err(|_| broken(sent))
 }
 
 /// One reply line (without or with its newline) checked against the
