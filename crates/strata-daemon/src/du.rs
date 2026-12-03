@@ -930,16 +930,18 @@ impl Du {
                 }
             }
         }
+        // Between the figures and the scan state (Codex l3r1 §3): a sweep
+        // ending here is what `scan_since`'s generation check guards.
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.after_figures).take() {
+            hook();
+        }
         // Codex l2r3 #6: an ordinary poll reports the scan as it was before
         // this read queued anything, so a sweep that ended is observed as
         // complete before the next partial pass (stale units) starts. A
         // refresh reports after queueing: its sweep is owed from now.
         let observed = (!refresh).then(|| self.scan_since(sweeps, last_full));
         self.enqueue(due, refresh);
-        #[cfg(test)]
-        if let Some(hook) = lock(&self.after_figures).take() {
-            hook();
-        }
 
         let get = |g: &Group| groups.get(g).cloned().unwrap_or_default();
         let mut store = Agg::default();
