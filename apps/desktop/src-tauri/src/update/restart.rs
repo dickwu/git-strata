@@ -80,6 +80,15 @@ enum Pending {
     Gone,
 }
 
+/// launchd's job for this app's plist and program (Codex l2r2 #7).
+enum OwnedJob {
+    Running(u32),
+    /// Loaded, between processes: right after access was allowed launchd
+    /// can show the job without a PID before it respawns. Not absent: a
+    /// pending restart waits through it.
+    AwaitingPid,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Draining,
@@ -807,6 +816,39 @@ impl RestartTarget {
     }
 
     async fn verify_job(&self, pid: u32, require_respawn: bool) -> Result<(), GuiError> {
+        let dump = self.owned_dump(require_respawn).await?;
+        if job_field(&dump, "pid").and_then(|value| value.parse().ok()) != Some(pid) {
+            return Err(failure(
+                Code::Busy,
+                "daemon_pid_mismatch",
+                "The daemon answering the socket does not match the launch agent's PID",
+            ));
+        }
+        if require_respawn && !has_restart_policy(&dump) {
+            return Err(failure(
+                Code::Unsupported,
+                "agent_keepalive_mismatch",
+                "The loaded launch agent must have KeepAlive.SuccessfulExit set to false",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Codex l2r2 #7: launchd's job for this app's plist and program,
+    /// running or loaded between processes (no PID yet, e.g. right after
+    /// access was allowed). An unloaded job is `agent_unloaded`.
+    async fn owned_job(&self) -> Result<OwnedJob, GuiError> {
+        let dump = self.owned_dump(false).await?;
+        Ok(
+            match job_field(&dump, "pid").and_then(|value| value.parse().ok()) {
+                Some(pid) => OwnedJob::Running(pid),
+                None => OwnedJob::AwaitingPid,
+            },
+        )
+    }
+
+    /// The loaded job's dump, verified to be this app's plist and program.
+    async fn owned_dump(&self, require_respawn: bool) -> Result<String, GuiError> {
         let program = self.program.clone();
         let plist = plist_for_home(&self.login_home);
         let service = Arc::clone(&self.service);
@@ -845,21 +887,7 @@ impl RestartTarget {
                     "The launch agent does not run this app's bundled daemon",
                 ));
             }
-            if job_field(&dump, "pid").and_then(|value| value.parse().ok()) != Some(pid) {
-                return Err(failure(
-                    Code::Busy,
-                    "daemon_pid_mismatch",
-                    "The daemon answering the socket does not match the launch agent's PID",
-                ));
-            }
-            if require_respawn && !has_restart_policy(&dump) {
-                return Err(failure(
-                    Code::Unsupported,
-                    "agent_keepalive_mismatch",
-                    "The loaded launch agent must have KeepAlive.SuccessfulExit set to false",
-                ));
-            }
-            Ok(())
+            Ok(dump)
         })
         .await
     }
@@ -1029,17 +1057,6 @@ impl RestartTarget {
         }
     }
 
-    /// launchd's PID for the job, when it is loaded and running.
-    async fn job_pid(&self) -> Result<Option<u32>, GuiError> {
-        let service = Arc::clone(&self.service);
-        blocking(move || {
-            Ok(service
-                .print(AGENT_LABEL)?
-                .and_then(|dump| job_field(&dump, "pid").and_then(|pid| pid.parse().ok())))
-        })
-        .await
-    }
-
     /// The shutdown record's identity now (`last_shutdown.json`).
     async fn shutdown_identity(&self) -> Option<String> {
         let dir = self.config_dir();
@@ -1162,7 +1179,8 @@ fn permission_shaped(error: &GuiError) -> bool {
 /// read and launchd's job, never a launchctl change. Only positive evidence
 /// forgets it (Codex l2r1 #9): another build answering, or launchd no
 /// longer running the restarted job. A `Busy starting` reply right after
-/// access was allowed, a transient error or an unreadable job keeps it.
+/// access was allowed, a transient error, an unreadable job or this app's
+/// job loaded between processes (Codex l2r2 #7) keeps it.
 async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pending {
     match target.status(RPC_TIMEOUT).await {
         Ok(status) => {
@@ -1198,14 +1216,11 @@ async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pend
             }
         }
         // The prompt, `Busy starting` or a transient failure: launchd's job
-        // decides.
-        Err(_) => match target.job_pid().await {
-            Ok(Some(pid)) => match target.verify_job(pid, false).await {
-                Ok(()) => Pending::Waiting,
-                Err(error) if job_changed(&error) => Pending::Gone,
-                Err(_) => Pending::Waiting,
-            },
-            Ok(None) => Pending::Gone,
+        // decides. Running or awaiting its PID, this app's job is still the
+        // restart's target; only an unloaded or changed job is gone.
+        Err(_) => match target.owned_job().await {
+            Ok(OwnedJob::Running(_) | OwnedJob::AwaitingPid) => Pending::Waiting,
+            Err(error) if job_changed(&error) => Pending::Gone,
             Err(_) => Pending::Waiting,
         },
     }
@@ -1230,6 +1245,10 @@ async fn wait_for_respawn(
     let deadline = observation.deadline;
     let waiting = UpdateState::WaitingDaemon { since: clock.now() };
     let mut permission = false;
+    // Codex l2r2 #7: the prompt was the last conclusive read. A transient
+    // error afterwards keeps it (only a reply proves the prompt passed), so
+    // a wait that ends on one is still pending.
+    let mut prompt = false;
     let mut last_mismatch = None;
     let mut mismatched_cdhash: Option<String> = None;
     let mut unloaded = 0_u8;
@@ -1250,6 +1269,11 @@ async fn wait_for_respawn(
             .unwrap_or_else(|_| Err(GuiError::timeout("daemon_status", budget.as_secs())));
         let asking = status.as_ref().is_err_and(permission_shaped);
         seen_new |= asking;
+        if asking {
+            prompt = true;
+        } else if status.is_ok() {
+            prompt = false;
+        }
         if asking != permission {
             permission = asking;
             progress(if asking {
@@ -1325,14 +1349,25 @@ async fn wait_for_respawn(
         let left = deadline.saturating_duration_since(clock.monotonic());
         clock.sleep(left.min(POLL_INTERVAL)).await;
     }
-    if permission {
-        // The last reply was the permission prompt: a new process launchd
-        // runs from this app's plist and program waits on it.
-        if let Ok(Some(pid)) = target.job_pid().await
-            && pid != observation.previous.pid
-        {
-            target.verify_job(pid, false).await?;
-            return Ok(Respawned::PermissionPending);
+    if prompt {
+        // The last conclusive read was the permission prompt: a new process
+        // launchd runs from this app's plist and program waits on it, or
+        // (access just allowed) the job is loaded between processes.
+        match target.owned_job().await {
+            Ok(OwnedJob::Running(pid)) if pid != observation.previous.pid => {
+                return Ok(Respawned::PermissionPending);
+            }
+            Ok(OwnedJob::AwaitingPid) => return Ok(Respawned::PermissionPending),
+            // Another registration: never pending on it.
+            Err(error)
+                if matches!(
+                    error.reason(),
+                    Some("agent_path_unknown" | "agent_program_mismatch" | "foreign_agent")
+                ) =>
+            {
+                return Err(error);
+            }
+            _ => {}
         }
     }
     let mut detail = json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version});
@@ -1451,6 +1486,9 @@ mod tests {
 
     const OLD_PID: u32 = 41;
     const NEW_PID: u32 = 42;
+    /// A `pids` entry for a job launchd shows loaded from this app's plist
+    /// and program between processes (no `pid` line yet).
+    const AWAITING_PID: u32 = u32::MAX;
     const OLD_VERSION: &str = "0.3.10";
     const BUNDLE_VERSION: &str = "0.3.11";
     const RESTART_POLICY: &str = "\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n";
@@ -1533,8 +1571,13 @@ mod tests {
             }
             let exit = if pid == OLD_PID { 0 } else { 75 };
             let policy = *self.policy.lock().unwrap();
+            let pid = if pid == AWAITING_PID {
+                String::new()
+            } else {
+                format!("\tpid = {pid}\n")
+            };
             Ok(Some(format!(
-                "gui/501/{AGENT_LABEL} = {{\n\tpath = {}\n\tprogram = {}\n\tpid = {pid}\n\tlast exit code = {exit}\n{policy}\tproperties = runatload\n}}",
+                "gui/501/{AGENT_LABEL} = {{\n\tpath = {}\n\tprogram = {}\n{pid}\tlast exit code = {exit}\n{policy}\tproperties = runatload\n}}",
                 self.plist.display(),
                 self.program.display(),
             )))
@@ -3205,9 +3248,9 @@ mod tests {
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
         let (target, service) = socket.target(
-            &[
-                OLD_PID, OLD_PID, 0, 0, NEW_PID, NEW_PID, NEW_PID, NEW_PID, NEW_PID,
-            ],
+            // One read of the job at the deadline and on the second click
+            // (Codex l2r2 #7: the ownership check carries the PID).
+            &[OLD_PID, OLD_PID, 0, 0, NEW_PID, NEW_PID, NEW_PID],
             &[false; 2],
         );
         let clock = FakeClock::new();
@@ -3392,7 +3435,7 @@ mod tests {
             status_reply(refused("starting")),
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
-        let (target, service) = socket.target(&[NEW_PID, NEW_PID, NEW_PID], &[]);
+        let (target, service) = socket.target(&[NEW_PID, NEW_PID], &[]);
         let clock = FakeClock::new();
         let controller = bundle(BUNDLE_VERSION, 7);
         *controller.pending.lock().unwrap() = Some(pending_restart());
@@ -3422,7 +3465,7 @@ mod tests {
     #[tokio::test]
     async fn a_transient_status_error_keeps_the_pending_restart() {
         let socket = FakeSocket::new(vec![Exchange::disconnected_status()]);
-        let (target, service) = socket.target(&[NEW_PID, NEW_PID], &[]);
+        let (target, service) = socket.target(&[NEW_PID], &[]);
         let clock = FakeClock::new();
         let controller = bundle(BUNDLE_VERSION, 7);
         *controller.pending.lock().unwrap() = Some(pending_restart());
@@ -3474,6 +3517,75 @@ mod tests {
             Pending::Gone
         ));
         drop(controller);
+        socket.finish(&service);
+    }
+
+    /// Codex l2r2 #7: right after access is allowed launchd can show this
+    /// app's job loaded between processes (no PID yet). That is not Gone:
+    /// the click keeps the pending restart (no fresh drain), the next one
+    /// finishes it.
+    #[tokio::test]
+    async fn a_loaded_job_awaiting_its_pid_keeps_the_pending_restart() {
+        let socket = FakeSocket::new(vec![
+            Exchange::disconnected_status(),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[AWAITING_PID, NEW_PID], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut first = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| first.push(state))
+            .await
+            .unwrap();
+        assert_eq!(first, [UpdateState::PermissionPending]);
+        assert!(controller.pending.lock().unwrap().is_some(), "kept");
+        let mut second = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| second.push(state))
+            .await
+            .unwrap();
+        assert_eq!(second, [UpdateState::Done]);
+        assert!(
+            service.trace.lock().unwrap().is_empty(),
+            "no launchctl change"
+        );
+        socket.finish(&service);
+    }
+
+    /// Codex l2r2 #7: the prompt was the last conclusive read; a transient
+    /// status error at the deadline does not lose it, and the job loaded
+    /// between processes (access just allowed) ends the restart pending.
+    #[tokio::test]
+    async fn a_transient_error_after_the_prompt_still_ends_the_restart_pending() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+            permission_status(),
+            Exchange::disconnected_status(),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, AWAITING_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        let mut events = Vec::new();
+        let mut prompted = false;
+        controller
+            .run(&target, None, &clock, &mut |state| {
+                if state == UpdateState::WaitingPermission {
+                    prompted = true;
+                    clock.elapsed.fetch_add(100, Ordering::Relaxed);
+                } else if prompted && matches!(state, UpdateState::WaitingDaemon { .. }) {
+                    clock.elapsed.fetch_add(100, Ordering::Relaxed);
+                }
+                events.push(state);
+            })
+            .await
+            .unwrap();
+        assert_eq!(events.last(), Some(&UpdateState::PermissionPending));
+        assert!(controller.pending.lock().unwrap().is_some());
         socket.finish(&service);
     }
 }
