@@ -1460,7 +1460,7 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
         app.recovery(&txn, &config, &root).await.unwrap()["start"],
         true
     );
-    app.start_recovery(&config, &root, &mut |_| {})
+    app.start_recovery(at_click(&app).await, &config, &root, &mut |_| {})
         .await
         .unwrap();
     assert!(h.txn().is_none(), "Updated");
@@ -1498,13 +1498,63 @@ async fn a_cli_stop_after_the_recovery_start_click_holds() {
     let root = h.fake.bundle.clone();
     h.fake.data().stop_on_sleep = true;
     let error = app
-        .start_recovery(&config, &root, &mut |_| {})
+        .start_recovery(at_click(&app).await, &config, &root, &mut |_| {})
         .await
         .unwrap_err();
     assert!(!h.fake.data().stop_on_sleep, "the stop ran in the gap");
     assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
     assert_eq!(fs::read(&intent).unwrap(), b"{\"pid\":9}\n");
     assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(h.txn().is_some(), "the txn still waits for Start");
+}
+
+/// Codex l3r1 #1: the click's stop sample with no preflight.
+async fn at_click(c: &InstallCoordinator) -> StopAtClick {
+    c.after_click(async { Ok(()) }).await.unwrap().0
+}
+
+/// Codex l3r1 #1: the CLI stop is issued while the recovery Start command
+/// discovers its rollback scope, before the coordinator runs. That stop is
+/// newer than the click: it holds, nothing is bootstrapped.
+#[tokio::test]
+async fn a_cli_stop_during_the_recovery_start_preflight_holds() {
+    let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    assert_eq!(
+        h.coordinator
+            .install(TO, Some(8), &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    let intent = config.join(crate::update::registration::STOP_INTENT);
+    fs::write(&intent, b"{}").unwrap();
+    let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
+    let error = app.reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    let root = h.fake.bundle.clone();
+    // The barrier is scope discovery itself: the coordinator polls the
+    // preflight only after its stop sample, and the current CLI stops the
+    // unloaded target (`already:true`) and records a new intent inside it.
+    let preflight = async {
+        fs::write(&intent, b"{\"pid\":9}\n").unwrap();
+        Ok((config.clone(), root.clone()))
+    };
+    let (at_click, (config, root)) = app.after_click(preflight).await.unwrap();
+    let error = app
+        .start_recovery(at_click, &config, &root, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(
+        fs::read(&intent).unwrap(),
+        b"{\"pid\":9}\n",
+        "the marker survives"
+    );
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(!h.fake.trace().contains(&"kickstart"));
     assert!(h.txn().is_some(), "the txn still waits for Start");
 }
 
@@ -1536,7 +1586,9 @@ async fn recovery_start_restarts_a_landed_start_that_was_stopped() {
     let txn = h.txn().unwrap();
     let dir = h.fake.bundle.clone();
     assert_eq!(app.recovery(&txn, &dir, &dir).await.unwrap()["start"], true);
-    app.start_recovery(&dir, &dir, &mut |_| {}).await.unwrap();
+    app.start_recovery(at_click(&app).await, &dir, &dir, &mut |_| {})
+        .await
+        .unwrap();
     assert!(h.txn().is_none(), "Updated");
     assert_eq!(
         h.fake
@@ -4706,7 +4758,7 @@ async fn recovery_start_and_rollback_take_the_lifecycle_lock_through_hold() {
     let scope = c.hold().unwrap();
     let (config, root) = (h.fake.bundle.clone(), h.fake.bundle.clone());
     for error in [
-        c.start_recovery(&config, &root, &mut |_| {})
+        c.start_recovery(at_click(c).await, &config, &root, &mut |_| {})
             .await
             .unwrap_err(),
         c.rollback_to_previous(&config, &root, &mut |_| {})

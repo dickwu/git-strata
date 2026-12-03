@@ -394,7 +394,8 @@ pub async fn update_rollback(
         .try_state::<std::sync::Arc<Installed>>()
         .ok_or_else(|| unavailable("update_disabled"))?;
     let installer = window.state::<InstallCoordinator>();
-    let (config, root) = installed.rollback_scope().await?;
+    // Codex l3r1 #1: the recorded stop is sampled before the preflight.
+    let (at_click, (config, root)) = installer.after_click(installed.rollback_scope()).await?;
     let view = start_presentation(&window)?;
     let mut presentation = crate::update::state::PresentationGuard::new(&view);
     if let Ok(doc) =
@@ -408,7 +409,7 @@ pub async fn update_rollback(
     };
     let result = if start_only == Some(true) {
         installer
-            .start_recovery(&config, &root, &mut progress)
+            .start_recovery(at_click, &config, &root, &mut progress)
             .await
             .map(|()| false)
     } else {

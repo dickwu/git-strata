@@ -271,6 +271,12 @@ pub struct InstallAdapters {
 
 /// Managed once in Tauri. The lifecycle lock can also be shared by the
 /// Move, Restart, Set up and Roll back coordinators when wiring the App.
+/// Codex l3r1 #1: the recorded CLI stop as the recovery Start click saw it,
+/// sampled at the native command boundary before any preflight (rollback
+/// scope discovery, the update document read). Only this observation may
+/// be lifted; a stop recorded during the preflight holds.
+pub(crate) struct StopAtClick(Option<Vec<u8>>);
+
 pub struct InstallCoordinator {
     paths: InstallPaths,
     program: PathBuf,
@@ -879,21 +885,34 @@ impl InstallCoordinator {
         Ok(json!({"start":start, "rollback_version":rollback.then_some(&txn.from)}))
     }
 
-    pub(crate) async fn start_recovery(
+    /// Codex l3r1 #1: sample the recorded CLI stop first, then run the
+    /// click's preflight. The command calls this before anything that can
+    /// wait, so a stop issued during the preflight is newer than the click.
+    pub(crate) async fn after_click<T>(
         &self,
-        config: &Path,
-        root: &Path,
-        progress: &mut Progress<'_>,
-    ) -> Result<(), GuiError> {
-        // Codex l2r3 #1: the click's view of a recorded CLI stop, taken on
-        // entry, before the two unloaded samples; only this observation is
-        // lifted below, so a stop issued during that gap holds.
-        let stop_at_click = match self.adapters.daemon.config_dir() {
+        preflight: impl std::future::Future<Output = Result<T, GuiError>>,
+    ) -> Result<(StopAtClick, T), GuiError> {
+        let at_click = match self.adapters.daemon.config_dir() {
             Some(dir) => {
                 blocking(move || crate::update::registration::read_stop_intent(&dir)).await?
             }
             None => None,
         };
+        Ok((StopAtClick(at_click), preflight.await?))
+    }
+
+    pub(crate) async fn start_recovery(
+        &self,
+        at_click: StopAtClick,
+        config: &Path,
+        root: &Path,
+        progress: &mut Progress<'_>,
+    ) -> Result<(), GuiError> {
+        // Codex l2r3 #1 / l3r1 #1: the click's view of a recorded CLI stop,
+        // taken at the command boundary before its preflight and the two
+        // unloaded samples; only this observation is lifted below, so a stop
+        // issued after the click holds.
+        let stop_at_click = at_click.0;
         // Through `hold()` so its permission wait can let go (Codex r3 #4).
         let _guard = self.hold()?;
         let mut txn = self.store.load()?.ok_or_else(unexpected)?;
