@@ -799,7 +799,10 @@ Known limitation (mythos §3, item 7, deferred): a 0.3.4 to 0.3.6 CLI
 `daemon stop` that runs while the app has unloaded the job but not yet
 re-bootstrapped it (an app crash in between) writes nothing, so the next
 launch starts the daemon once. A second `daemon stop` holds. The 0.3.7 CLI
-records the stop intent before checking the job and closes the window.
+records the stop intent before checking the job and closes the window. This
+is the only frozen-CLI case left: a stop of a job the app loaded or verified
+is recognised (Codex l2r3 #3, below), but a stop of a job that is already
+unloaded changes nothing launchd or the daemon can show.
 
 Launch evidence (Codex l2r2 #4). Every launch the app makes on its own
 journals that it was dispatched before the launchctl call, with the
@@ -810,7 +813,10 @@ app's own unload evidence), the forward Install start
 (`txn.launch_dispatched`, `txn.launch_baseline`) and a rollback's bootstrap
 (saved with its admission, `rollback.launch_dispatched`). A launch that
 returns an error is cleared only when it cannot have landed (nothing was
-dispatched, or its launchctl child exited and launchd has no job). So an
+dispatched, or its launchctl child exited with a failure status before its
+deadline and launchd has no job; Codex l2r3 #2: a timed-out child stays
+uncertain even when launchd shows no job, since it may have landed and been
+booted out before the error was classified). So an
 app that dies at any point after dispatch, or a child that outlives its
 deadline, leaves an uncertain launch, and an unloaded job with no new
 shutdown record is then someone's bootout (a 0.3.4 to 0.3.6 CLI records
@@ -825,6 +831,27 @@ launch gate, so a daemon replaced while it waited is re-registered, never
 kickstarted, and its bootstrap refuses a plist that names another program.
 Move compares the saved plist bytes, and Install validates the bundle and
 plist, inside the gated dispatch.
+
+The stop seen at the click (Codex l2r3 #1). Start, recovery Start and Setup
+read the recorded CLI stop when the command begins and, under the launch
+gate, remove only that observation. A stop recorded after the click (during
+recovery Start's five-second gap, Start's journal reconciliation or the
+Setup folder picker) holds: `cli_stopped`, nothing launched. Re-register and
+Restart re-read the intent after `enable`, right before `bootstrap`, so a
+stop that went ahead of a slow `enable` is honoured too.
+
+Frozen-CLI stops of a job the app loaded (Codex l2r3 #3). Start's bootstrap
+of an unloaded plist and first Setup's bootstrap are journaled like the
+supervisor's first bootstrap, so a 0.3.4 to 0.3.6 CLI's bootout of the new
+job before its daemon records anything holds. A changed-build Start that
+watches the old process treats the whole job leaving launchd as a stop, not
+a process exit. Install's rollback handoff, the rollback's own start and
+`finish_old` know the job was verified running or loaded by them: an
+unloaded job is a stop, never healed; the handoff and `finish_old` close the
+transaction and record the stop for the supervisor (`app_unload` with
+`bootstrapped`), so it stays down until Start. Move's verification treats
+the job leaving launchd as a stop (`move_daemon_stopped`): no rollback, the
+record goes back to its start phase, and Finish move starts it again.
 
 ## 7. 测试清单
 
