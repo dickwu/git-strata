@@ -16,7 +16,7 @@ use strata_types::Code;
 use crate::error::GuiError;
 use crate::service::launchctl::{printed_failed_exit, printed_path, printed_pid, printed_program};
 use crate::service::{
-    AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
+    AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_seen_loaded,
     journaled_bootstrap, plist_for_home,
 };
 use crate::update::reregister_journal;
@@ -778,10 +778,18 @@ pub fn reregister_down_daemon_gated(
                     json!({"reason": "agent_disabled"}),
                 ));
             }
+            // The shutdown record seen with the job loaded: the caller's
+            // observation, else this flow's own read above.
+            let seen = match if_unloaded {
+                IfUnloaded::Hold { baseline } => baseline.clone(),
+                IfUnloaded::Bootstrap => last_shutdown_identity(config_dir),
+            };
             reregister_journal::begin_known(journal, true, plist, config_dir)?;
+            #[cfg(test)]
+            service.test_point("reregister_journaled");
             drop_stamp_before(journal.path(), RegistrationChange::Reregister);
             let dispatched = Cell::new(false);
-            let result = disable_and_bootout_stopped(service)
+            let result = disable_and_bootout_seen_loaded(service)
                 .and_then(|()| wait_unloaded(service, UNLOAD_WAIT))
                 .and_then(|()| {
                     let _ = reregister_journal::advance_unloaded(journal, config_dir);
@@ -806,9 +814,18 @@ pub fn reregister_down_daemon_gated(
                     let _ = reregister_journal::mark_bootstrapped(journal);
                     reregister_journal::settle(journal, service);
                 }
-                Err(error) => {
+                Err(mut error) => {
                     reregister_journal::launch_failed(journal, service, dispatched.get(), &error);
                     reregister_journal::unwind(journal, service);
+                    if error.detail["observed"] == json!("unloaded")
+                        && let Err(e) = reregister_journal::note_external_stop_since(
+                            journal,
+                            config_dir,
+                            seen.as_deref(),
+                        )
+                    {
+                        error.detail["evidence_error"] = json!(e.to_string());
+                    }
                     return Err(error);
                 }
             }
@@ -990,16 +1007,45 @@ fn daemon_status(socket: &Path) -> Option<serde_json::Value> {
     .ok()
 }
 
-fn job(service: &dyn ServiceManager) -> Result<Option<Job>, GuiError> {
+/// launchd's view of the job, with the plist a loaded job came from
+/// (Codex l3r2: ownership is kept from this first read, so only the app's
+/// own job's later disappearance can count as a stop of it).
+fn job(service: &dyn ServiceManager) -> Result<Option<(Job, Option<PathBuf>)>, GuiError> {
     let Some(dump) = service.print(AGENT_LABEL)? else {
-        return Ok(Some(Job::Unloaded));
+        return Ok(Some((Job::Unloaded, None)));
     };
+    let path = printed_path(&dump).map(PathBuf::from);
     Ok(match (printed_pid(&dump), printed_failed_exit(&dump)) {
-        (Some(Some(_)), _) => Some(Job::Running),
-        (Some(None), Some(failed)) => Some(Job::Stopped { failed }),
+        (Some(Some(_)), _) => Some((Job::Running, path)),
+        (Some(None), Some(failed)) => Some((Job::Stopped { failed }, path)),
         // An inconclusive dump proves nothing; leave the job alone.
         _ => None,
     })
+}
+
+fn plist_mismatch(found: Option<&Path>, expected: &Path) -> GuiError {
+    GuiError::new(
+        Code::Unsupported,
+        "The loaded launch agent is not the app's, so the app did not start it",
+        json!({
+            "reason": "agent_plist_mismatch",
+            "found": found.map(|p| p.display().to_string()),
+            "expected": expected.display().to_string(),
+        }),
+    )
+}
+
+/// Codex l3r2 #1: the app's own job, seen loaded by this pass, is gone:
+/// someone else booted it out (a 0.3.4-0.3.6 CLI stop records no intent).
+/// The stop is kept as unload evidence with `baseline`, the shutdown record
+/// seen at that observation, so the next pass leaves it down too.
+fn seen_loaded_then_gone(
+    home: &Path,
+    config_dir: &Path,
+    baseline: Option<&str>,
+) -> Result<Supervise, GuiError> {
+    reregister_journal::note_external_stop_since(&journal(home), config_dir, baseline)?;
+    Ok(Supervise::StayStopped)
 }
 
 /// The `update.json` store next to the registration stamp.
@@ -1136,16 +1182,17 @@ pub fn recover_sync(
             return Ok(Supervise::Leave);
         }
     }
-    let Some(job) = job(service)? else {
+    let plist = plist_for_home(home);
+    let Some((job, loaded_from)) = job(service)? else {
         return Ok(Supervise::Leave);
     };
+    let owned = loaded_from.as_deref().is_none_or(|p| same_file(p, &plist));
     // A failed disabled-state read must not be treated as "enabled": the
     // following enable would undo a disable the user set.
     let disabled = match service.print_disabled(AGENT_LABEL) {
         Ok(disabled) => disabled,
         Err(_) => return Ok(Supervise::Leave),
     };
-    let plist = plist_for_home(home);
     let config_dir = socket.parent().unwrap_or(Path::new("/"));
     let mode = last_shutdown_mode(config_dir);
     // Codex l3r1 #3: the shutdown record seen with this observation; a job
@@ -1165,37 +1212,38 @@ pub fn recover_sync(
     });
     match decision {
         Supervise::Leave | Supervise::StayStopped => return Ok(decision),
+        // Codex l3r2 regression: a job loaded from another plist is not the
+        // app's to start, nor to record as stopped when it goes (the
+        // documented repair removes it); a later pass starts the owned plist.
+        _ if !owned => return Err(plist_mismatch(loaded_from.as_deref(), &plist)),
         Supervise::Kickstart => {
-            let loaded = service
-                .print(AGENT_LABEL)?
-                .as_deref()
-                .and_then(printed_program)
-                .map(PathBuf::from);
+            // One read for the final check (Codex l3r2 #1): the app's job
+            // seen loaded above and now gone was booted out by someone else.
+            let Some(dump) = service.print(AGENT_LABEL)? else {
+                return seen_loaded_then_gone(home, config_dir, baseline.as_deref());
+            };
+            let loaded = printed_program(&dump).map(PathBuf::from);
             if !loaded.as_deref().is_some_and(|p| same_file(p, program)) {
                 return Err(program_mismatch(loaded.as_deref(), program));
             }
             // The loaded job must also come from our plist: a foreign
             // same-label plist can point at the bundled executable.
-            let loaded_plist = service
-                .print(AGENT_LABEL)?
-                .as_deref()
-                .and_then(printed_path)
-                .map(PathBuf::from);
+            let loaded_plist = printed_path(&dump).map(PathBuf::from);
             if !loaded_plist
                 .as_deref()
                 .is_some_and(|p| same_file(p, &plist))
             {
-                return Err(GuiError::new(
-                    Code::Unsupported,
-                    "The loaded launch agent is not the app's, so the app did not start it",
-                    json!({
-                        "reason": "agent_plist_mismatch",
-                        "found": loaded_plist.map(|p| p.display().to_string()),
-                        "expected": plist.display().to_string(),
-                    }),
-                ));
+                return Err(plist_mismatch(loaded_plist.as_deref(), &plist));
             }
-            gated_launch(config_dir, service, || service.kickstart(AGENT_LABEL))?;
+            if let Err(error) = gated_launch(config_dir, service, || service.kickstart(AGENT_LABEL))
+            {
+                // A kickstart sent to a job launchd no longer has: the same
+                // stop. (A refused gate sent nothing; a CLI holds it.)
+                if !gate_refused(&error) && matches!(service.print(AGENT_LABEL), Ok(None)) {
+                    return seen_loaded_then_gone(home, config_dir, baseline.as_deref());
+                }
+                return Err(error);
+            }
         }
         Supervise::Reregister => {
             check_plist_program(&plist, program)?;
@@ -1362,6 +1410,9 @@ mod tests {
         /// Codex l3r1 #3: a frozen CLI boots the job out right after the
         /// first `print` (the supervisor's observation) returned.
         vanish_after_print: Mutex<bool>,
+        /// Codex l3r2 #1: a frozen CLI boots the job out when the flow
+        /// reaches this [`ServiceManager::test_point`].
+        vanish_at: Mutex<Option<&'static str>>,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -1389,6 +1440,7 @@ mod tests {
                 fail_bootstrap: false,
                 timeout_bootstrap: false,
                 vanish_after_print: Mutex::new(false),
+                vanish_at: Mutex::new(None),
             }
         }
     }
@@ -1433,6 +1485,13 @@ mod tests {
             *self.pid.lock().unwrap() = Some(4242);
             Ok(())
         }
+        fn test_point(&self, point: &'static str) {
+            let mut at = self.vanish_at.lock().unwrap();
+            if *at == Some(point) {
+                *at = None;
+                *self.state.lock().unwrap() = AgentState::Installed;
+            }
+        }
         fn print_disabled(&self, _: &str) -> Result<bool, GuiError> {
             Ok(*self.disabled.lock().unwrap())
         }
@@ -1463,6 +1522,22 @@ mod tests {
                 fs::write(dir.join(STOP_INTENT), b"{}").unwrap();
             }
             Ok(())
+        }
+        /// The production adapter's view: a job launchd no longer has is
+        /// reported absent, not unloaded by this call.
+        fn bootout_targeted_outcome(
+            &self,
+            label: &str,
+            target: BootoutTarget,
+        ) -> Result<crate::service::launchctl::BootoutOutcome, GuiError> {
+            use crate::service::launchctl::BootoutOutcome;
+            if !matches!(*self.state.lock().unwrap(), AgentState::Loaded) {
+                assert!(matches!(target, BootoutTarget::Stopped));
+                self.trace.lock().unwrap().push("bootout");
+                return Ok(BootoutOutcome::Absent);
+            }
+            self.bootout_targeted(label, target)
+                .map(|()| BootoutOutcome::Unloaded)
         }
         fn enable(&self, _: &str) -> Result<(), GuiError> {
             self.trace.lock().unwrap().push("enable");
@@ -1877,6 +1952,86 @@ mod tests {
         assert!(service.trace.lock().unwrap().is_empty());
         assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
         assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    fn no_launch(service: &FakeService) {
+        let trace = service.trace.lock().unwrap().clone();
+        assert!(
+            !trace.contains(&"bootstrap") && !trace.contains(&"kickstart"),
+            "{trace:?}"
+        );
+    }
+
+    /// Codex l3r2 #1: the pass saw the app's own job loaded with no
+    /// process; a frozen CLI booted it out while the pass journaled its
+    /// re-register (stale stamp) or checked the job it would kickstart
+    /// (matching stamp: the disappearance lands before that check's read).
+    /// After any earlier shutdown mode, that is a stop: nothing is launched
+    /// in this pass or the next.
+    #[test]
+    fn a_job_booted_out_mid_pass_stays_stopped_with_a_matching_or_stale_stamp() {
+        for mode in [Some("hold"), Some("stop"), Some("restart"), None] {
+            for (stamp, at) in [
+                (old(), "observed"),
+                (old(), "reregister_journaled"),
+                (bundle(), "observed"),
+            ] {
+                let case = format!("{mode:?} {} {at}", stamp.version);
+                let d = down_home(mode);
+                write_stamp(&d.home, &stamp).unwrap();
+                let service = d.service(AgentState::Loaded);
+                if at == "observed" {
+                    *service.vanish_after_print.lock().unwrap() = true;
+                } else {
+                    *service.vanish_at.lock().unwrap() = Some(at);
+                }
+                assert_eq!(
+                    d.recover(&service).ok(),
+                    Some(Supervise::StayStopped),
+                    "{case}"
+                );
+                no_launch(&service);
+                assert_eq!(
+                    d.recover(&service).ok(),
+                    Some(Supervise::StayStopped),
+                    "{case}"
+                );
+                no_launch(&service);
+                assert!(!*service.disabled.lock().unwrap(), "{case}");
+            }
+        }
+    }
+
+    /// Codex l3r2 regression: a foreign same-label job, seen loaded and then
+    /// removed (the documented repair), is not a stop of the app's job: the
+    /// next pass starts the owned plist. (A foreign job is refused at the
+    /// first read, before any journal write.)
+    #[test]
+    fn removing_a_foreign_job_mid_pass_lets_the_next_pass_start_the_owned_plist() {
+        for mode in [Some("hold"), Some("stop"), Some("restart"), None] {
+            for stamp in [old(), bundle()] {
+                let case = format!("{mode:?} {}", stamp.version);
+                let d = down_home(mode);
+                write_stamp(&d.home, &stamp).unwrap();
+                let foreign = d.home.join("Elsewhere/com.gwd.git-stratad.plist");
+                fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+                write_plist(&foreign, &d.program);
+                let mut service = d.service(AgentState::Loaded);
+                service.plist = foreign;
+                *service.vanish_after_print.lock().unwrap() = true;
+                let error = d.recover(&service).unwrap_err();
+                assert_eq!(error.reason(), Some("agent_plist_mismatch"), "{case}");
+                assert!(service.trace.lock().unwrap().is_empty(), "{case}");
+                service.plist = plist_for_home(&d.home);
+                assert_eq!(
+                    d.recover(&service).ok(),
+                    Some(Supervise::Reregister),
+                    "{case}"
+                );
+                let trace = service.trace.lock().unwrap().clone();
+                assert_eq!(trace, ["bootstrap"], "{case}");
+            }
+        }
     }
 
     #[test]
@@ -3002,6 +3157,9 @@ mod stamp_drop_enumeration {
         "bootstrap_checked(",
         "journaled_bootstrap(",
         "disable_and_bootout_stopped(",
+        "disable_and_bootout_stopped_outcome(",
+        "bootout_targeted_outcome(",
+        "disable_and_bootout_seen_loaded(",
         "reregister_stopped_job(",
         "run(sm.as_ref(), action",
     ];
@@ -3009,6 +3167,9 @@ mod stamp_drop_enumeration {
     const WRAPPERS: &[&str] = &[
         "run",
         "disable_and_bootout_stopped",
+        "disable_and_bootout_stopped_outcome",
+        "bootout_targeted_outcome",
+        "disable_and_bootout_seen_loaded",
         "enable_and_bootstrap",
         "enable_and_bootstrap_checked",
         "bootstrap_checked",

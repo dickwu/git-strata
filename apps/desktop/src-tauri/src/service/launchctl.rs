@@ -296,6 +296,15 @@ pub enum BootoutTarget {
     Sealed(u32),
 }
 
+/// Codex l3r2 #1: what a targeted bootout found. `Absent`: launchd no
+/// longer had the job when the fence read it, so nothing was unloaded by
+/// this call (someone else's bootout, when the caller saw it loaded).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootoutOutcome {
+    Unloaded,
+    Absent,
+}
+
 #[derive(Default)]
 pub struct Launchctl {
     bootout_target: Option<BootoutTarget>,
@@ -389,7 +398,11 @@ impl Launchctl {
     }
 
     fn change_fence(&self, verb: Verb, label: &str) -> Result<(), GuiError> {
-        dispatch_fence(
+        self.change_fence_outcome(verb, label).map(|_| ())
+    }
+
+    fn change_fence_outcome(&self, verb: Verb, label: &str) -> Result<BootoutOutcome, GuiError> {
+        dispatch_fence_outcome(
             verb,
             label,
             self.bootout_target,
@@ -410,13 +423,26 @@ fn check_label(verb: Verb, label: &str) -> Result<(), GuiError> {
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn dispatch_fence(
     verb: Verb,
     label: &str,
     target: Option<BootoutTarget>,
     login_home: impl FnOnce() -> Result<PathBuf, GuiError>,
-    mut run: impl FnMut(Verb) -> Result<Outcome, GuiError>,
+    run: impl FnMut(Verb) -> Result<Outcome, GuiError>,
 ) -> Result<(), GuiError> {
+    dispatch_fence_outcome(verb, label, target, login_home, run).map(|_| ())
+}
+
+/// [`dispatch_fence`], telling an already-absent bootout target apart
+/// from this call's own unload (Codex l3r2 #1).
+fn dispatch_fence_outcome(
+    verb: Verb,
+    label: &str,
+    target: Option<BootoutTarget>,
+    login_home: impl FnOnce() -> Result<PathBuf, GuiError>,
+    mut run: impl FnMut(Verb) -> Result<Outcome, GuiError>,
+) -> Result<BootoutOutcome, GuiError> {
     check_label(verb, label)?;
     let plist = plist_for_home(&login_home()?);
     let target = if verb == Verb::Bootout {
@@ -460,9 +486,9 @@ pub(super) fn dispatch_fence(
             }
         }
     } else if verb == Verb::Bootout {
-        return Ok(());
+        return Ok(BootoutOutcome::Absent);
     }
-    run(verb)?.checked(verb).map(|_| ())
+    run(verb)?.checked(verb).map(|_| BootoutOutcome::Unloaded)
 }
 
 impl ServiceManager for Launchctl {
@@ -484,6 +510,14 @@ impl ServiceManager for Launchctl {
 
     fn bootout_targeted(&self, label: &str, target: BootoutTarget) -> Result<(), GuiError> {
         Self::for_bootout(target).bootout(label)
+    }
+
+    fn bootout_targeted_outcome(
+        &self,
+        label: &str,
+        target: BootoutTarget,
+    ) -> Result<BootoutOutcome, GuiError> {
+        Self::for_bootout(target).change_fence_outcome(Verb::Bootout, label)
     }
 
     fn disable(&self, label: &str) -> Result<(), GuiError> {

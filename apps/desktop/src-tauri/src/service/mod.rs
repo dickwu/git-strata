@@ -68,6 +68,21 @@ pub trait ServiceManager: Send + Sync {
     ) -> Result<(), GuiError> {
         self.bootout(label)
     }
+    /// [`ServiceManager::bootout_targeted`], reporting a job launchd no
+    /// longer had as [`launchctl::BootoutOutcome::Absent`] instead of
+    /// success (Codex l3r2 #1). The default cannot tell: it reports its own
+    /// unload.
+    fn bootout_targeted_outcome(
+        &self,
+        label: &str,
+        target: launchctl::BootoutTarget,
+    ) -> Result<launchctl::BootoutOutcome, GuiError> {
+        self.bootout_targeted(label, target)
+            .map(|()| launchctl::BootoutOutcome::Unloaded)
+    }
+    /// Test-only injection point named by the flow that reaches it.
+    #[cfg(test)]
+    fn test_point(&self, _point: &'static str) {}
     /// Inhibit launches of the label in the login user's domain.
     fn disable(&self, _label: &str) -> Result<(), GuiError> {
         Err(upgrade_unavailable())
@@ -911,13 +926,42 @@ where
 /// Disable the label and unload a verified-stopped job. Re-enable on
 /// bootout failure so a later Start or login can still load it.
 pub fn disable_and_bootout_stopped(service: &dyn ServiceManager) -> Result<(), GuiError> {
+    disable_and_bootout_stopped_outcome(service).map(|_| ())
+}
+
+/// [`disable_and_bootout_stopped`], telling a job that was already gone
+/// apart from the app's own unload (Codex l3r2 #1). An absent job leaves
+/// the label disabled, like a successful bootout: the caller's unwind
+/// enables it.
+pub fn disable_and_bootout_stopped_outcome(
+    service: &dyn ServiceManager,
+) -> Result<launchctl::BootoutOutcome, GuiError> {
     service.disable(AGENT_LABEL)?;
-    match service.bootout_targeted(AGENT_LABEL, launchctl::BootoutTarget::Stopped) {
-        Ok(()) => Ok(()),
+    match service.bootout_targeted_outcome(AGENT_LABEL, launchctl::BootoutTarget::Stopped) {
+        Ok(outcome) => Ok(outcome),
         Err(error) => {
             let _ = service.enable(AGENT_LABEL);
             Err(error)
         }
+    }
+}
+
+/// Codex l3r2 #1: disable and unload the stopped job the caller read loaded
+/// from the app's plist. A job already gone at the app's bootout, or gone
+/// after a failed one, was unloaded by someone else (a 0.3.4-0.3.6 CLI
+/// stop), not by the app:
+/// [`unloaded_elsewhere`](crate::update::registration::unloaded_elsewhere),
+/// so nothing is bootstrapped.
+pub fn disable_and_bootout_seen_loaded(service: &dyn ServiceManager) -> Result<(), GuiError> {
+    let outcome = disable_and_bootout_stopped_outcome(service).or_else(|error| {
+        match service.print(AGENT_LABEL) {
+            Ok(None) => Ok(launchctl::BootoutOutcome::Absent),
+            _ => Err(error),
+        }
+    })?;
+    match outcome {
+        launchctl::BootoutOutcome::Absent => Err(crate::update::registration::unloaded_elsewhere()),
+        launchctl::BootoutOutcome::Unloaded => Ok(()),
     }
 }
 
