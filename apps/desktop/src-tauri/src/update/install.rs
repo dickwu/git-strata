@@ -3652,8 +3652,18 @@ impl InstallCoordinator {
         }
         let starts = self.start_without_fence().await?;
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
-        self.wait_ready(&txn.from, predecessor, None, true, None, progress)
-            .await?;
+        // Codex l3r1 #5c: `start_without_fence` saw the job loaded or
+        // loaded it itself: unloaded from the first read on is a stop.
+        match self
+            .wait_ready_seen(&txn.from, predecessor, None, true, None, true, progress)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if error.reason() == Some("cli_stopped") => {
+                return self.finish_stopped(txn, outcome, progress).await;
+            }
+            Err(error) => return Err(error),
+        }
         self.require_previous(txn).await?;
         self.finish(txn, outcome, progress)
     }
@@ -4057,10 +4067,21 @@ impl InstallCoordinator {
         };
         let starts = self.start_without_fence().await?;
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
-        self.wait_ready(&version, predecessor, None, true, None, progress)
-            .await?;
+        // Codex l3r1 #5c: as in `resume_old`, the job was seen loaded or
+        // loaded here; a stop before the first read is kept, not healed.
+        let stopped = match self
+            .wait_ready_seen(&version, predecessor, None, true, None, true, progress)
+            .await
+        {
+            Ok(()) => false,
+            Err(error) if error.reason() == Some("cli_stopped") => true,
+            Err(error) => return Err(error),
+        };
         if self.bundle_info_at(&self.paths.bundle).await?.version != version {
             return Err(unexpected());
+        }
+        if stopped {
+            self.note_external_stop().await;
         }
         self.finish(txn, outcome, progress)
     }

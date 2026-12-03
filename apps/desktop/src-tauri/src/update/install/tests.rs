@@ -2444,6 +2444,49 @@ async fn cancel_refuses_to_start_a_bundle_replaced_during_schema_confirmation() 
     assert_eq!(h.txn(), Some(txn));
 }
 
+/// Codex l3r1 #5c: interrupted Install (`resume_old`) and the cancel
+/// path (`resume_cancel`, here through a bootout failure's recovery; a
+/// sealed cancel finds the job loaded and kickstarts it) start the
+/// unloaded job themselves; a frozen CLI boots it out before the wait's
+/// first read. The wait knows the registration: a stop, not healed with a
+/// second bootstrap, and kept for the supervisor after the close.
+#[tokio::test]
+async fn a_frozen_stop_after_resume_starts_the_job_is_not_healed() {
+    for (phase, outcome, was_enabled) in [
+        (
+            Phase::Draining,
+            InstallOutcome::Interrupted { from: FROM.into() },
+            None,
+        ),
+        (
+            Phase::BootoutFailed,
+            InstallOutcome::BootoutFailed,
+            Some(true),
+        ),
+    ] {
+        let h = Harness::new();
+        h.record(phase, true, was_enabled);
+        let config = h._dir.path().join("cfg");
+        fs::create_dir_all(&config).unwrap();
+        {
+            let mut f = h.fake.data();
+            f.pid = None;
+            f.disabled = false;
+            f.loaded = false;
+            f.config_dir = Some(config.clone());
+            f.frozen_bootout_after_bootstrap = true;
+        }
+        assert_eq!(h.reconcile().await, outcome, "phase {}", phase.name());
+        assert_eq!(bootstraps(&h), 1, "{} {:?}", phase.name(), h.fake.trace());
+        assert!(h.txn().is_none());
+        assert!(
+            crate::update::reregister_journal::external_unload(&h.coordinator.store, &config),
+            "phase {}",
+            phase.name()
+        );
+    }
+}
+
 #[tokio::test]
 async fn only_definite_bootout_failure_restores_enabled_state_and_restarts() {
     for failure in [Bootout::Failed, Bootout::Uncertain, Bootout::PrintFailed] {
