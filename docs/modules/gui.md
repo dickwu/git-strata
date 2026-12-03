@@ -853,6 +853,34 @@ transaction and record the stop for the supervisor (`app_unload` with
 the job leaving launchd as a stop (`move_daemon_stopped`): no rollback, the
 record goes back to its start phase, and Finish move starts it again.
 
+The stop sampled at the command boundary (Codex l3r1 #1). Recovery Start
+reads the recorded CLI stop in the native command itself, before it
+discovers the rollback scope or reads the update document, and passes that
+sample to the coordinator. A stop that a 0.3.7 CLI records during that
+preflight (it returns `already:true` for an unloaded job) is therefore after
+the click: it holds, `cli_stopped`, nothing launched.
+
+The final recheck before bootstrap (Codex l3r1 #2). A journaled bootstrap
+checks the plist's program and the recorded CLI stop, commits its dispatch
+evidence (which may wait on the update lock), and then checks both again
+immediately before the launchctl call. A plist replaced, or a stop recorded,
+during that wait is never bootstrapped. Dispatch is marked only after the
+final check passes, so a refused final check is undispatched: no uncertain
+launch is left behind (`agent_program_mismatch` or `cli_stopped`).
+
+A shipped app on the other side of the rollback handoff (Codex l3r1 #4).
+The restored app reads the handoff with its own code. A 0.3.6 app that finds
+`Relaunching` bootstraps a job a frozen CLI unloaded, and 0.3.4 / 0.3.5 wait
+it out and leave the transaction open. So when the previous version is older
+than 0.3.7, the outgoing app closes the verified handoff itself: it writes
+the previous bundle's registration stamp (`{version, cdhash}` in format 0,
+which 0.3.6 matches and this version never reads as evidence) and removes
+the transaction before relaunching. With no transaction, 0.3.6 leaves a down
+daemon whose stamp matches its bundle stopped, and 0.3.4 / 0.3.5 do nothing.
+If the stamp cannot be written, the handoff stays at `Relaunching` as
+before. A 0.3.7 or later restored app keeps the handoff and its own
+stop-aware wait.
+
 ## 7. 测试清单
 
 | 测试名 | 断言 | 来源（矩阵行 或 新增） |
