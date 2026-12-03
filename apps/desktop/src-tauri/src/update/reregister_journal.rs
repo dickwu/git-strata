@@ -299,12 +299,35 @@ pub fn mark_bootstrapped(store: &TxnStore) -> Result<(), GuiError> {
 /// has shut down since) until the user's Start forgets it.
 pub fn note_external_stop(store: &TxnStore, config_dir: &Path) -> Result<(), GuiError> {
     let prior = super::registration::last_shutdown_identity(config_dir);
+    note_stop(store, prior, None)
+}
+
+/// Codex l3r1 #3: [`note_external_stop`] for a flow that saw the job loaded
+/// earlier (Start watching an old process, a supervisor pass between its
+/// two reads) and then found it gone. Both the shutdown record seen at that
+/// observation (`baseline`) and the current one count as "no daemon shut
+/// down since", so the stop holds whether the old process recorded its
+/// exit before or after the bootout, also across a relaunch.
+pub fn note_external_stop_since(
+    store: &TxnStore,
+    config_dir: &Path,
+    baseline: Option<&str>,
+) -> Result<(), GuiError> {
+    let now = super::registration::last_shutdown_identity(config_dir);
+    note_stop(store, baseline.map(str::to_owned), now)
+}
+
+fn note_stop(
+    store: &TxnStore,
+    prior: Option<String>,
+    after: Option<String>,
+) -> Result<(), GuiError> {
     store.edit_document(|document| {
         document.insert(
             UNLOAD_KEY.into(),
             json!({
                 "prior_shutdown": prior,
-                "after_unload": null,
+                "after_unload": after,
                 "kind": BOOTSTRAP_KIND,
                 "bootstrapped": true,
                 "at_ms": now_ms(),

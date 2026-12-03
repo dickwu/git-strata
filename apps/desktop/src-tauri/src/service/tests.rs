@@ -1876,9 +1876,19 @@ fn start_journals_its_bootstrap_of_an_unloaded_job() {
 /// Codex l2r3 #3: Start watches a changed build's old process. A frozen
 /// CLI boots the whole job out meanwhile: that is a stop, not a process
 /// exit (which leaves the registration loaded), so nothing is re-registered.
+/// Codex l3r1 #3: Start cleared the earlier unload evidence, so it keeps
+/// this stop as evidence: with an older non-SIGTERM shutdown record the
+/// next supervisor pass leaves the job stopped too.
 #[test]
 fn start_never_reregisters_a_job_booted_out_while_it_observed() {
     let h = home(true);
+    let dir = crate::update::registration::config_dir_for_home(h.path());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("last_shutdown.json"),
+        r#"{"mode":"hold","epoch":"e1"}"#,
+    )
+    .unwrap();
     let old = OldProcess::new(u32::MAX);
     let watched = old.clone();
     let probe = move || {
@@ -1890,6 +1900,23 @@ fn start_never_reregisters_a_job_booted_out_while_it_observed() {
         .block_on(changed_build_starter(h.path(), old.clone()).start(probe, &mut on))
         .unwrap_err();
     assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    for verb in [Verb::Kickstart, Verb::Bootstrap, Verb::Enable] {
+        assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
+    }
+    // The next supervisor pass (as after a relaunch: only disk state).
+    let decision = crate::update::registration::recover_sync(
+        h.path(),
+        &crate::socket::socket_for_home(h.path()),
+        old.as_ref(),
+        crate::update::registration::RegistrationStamp::from_bundle("0.3.7", None),
+        &h.path().join("git-stratad"),
+        Duration::ZERO,
+    )
+    .unwrap();
+    assert_eq!(
+        decision,
+        crate::update::registration::Supervise::StayStopped
+    );
     for verb in [Verb::Kickstart, Verb::Bootstrap, Verb::Enable] {
         assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
     }

@@ -708,17 +708,39 @@ pub fn reregister_down_daemon(
     journal: &TxnStore,
     config_dir: &Path,
 ) -> Result<(), GuiError> {
-    reregister_down_daemon_gated(service, plist, journal, config_dir, None, None, true)
+    reregister_down_daemon_gated(
+        service,
+        plist,
+        journal,
+        config_dir,
+        None,
+        None,
+        &IfUnloaded::Bootstrap,
+    )
+}
+
+/// What a re-register does when launchd no longer has the job at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IfUnloaded {
+    /// The caller saw it unloaded too: bootstrap it (journaled).
+    Bootstrap,
+    /// The caller saw the job loaded (Start, which watched it; a supervisor
+    /// pass that read it loaded and pidless): it was booted out by someone
+    /// else since (a 0.3.4-0.3.6 CLI stop records no intent). It is left
+    /// unloaded (`cli_stopped`) and the stop is kept as unload evidence
+    /// with `baseline`, the shutdown record seen at that observation
+    /// (Codex l3r1 #3).
+    Hold { baseline: Option<String> },
 }
 
 /// [`reregister_down_daemon`] for a caller that already holds the launch
 /// gate (`held`, Start); otherwise the launch takes it. With `program`
 /// (the supervisor), the plist must still name it inside the gated
 /// dispatch, right before `bootstrap` (Codex l2r1 #5). With
-/// `bootstrap_unloaded` false (Start, which saw the job loaded), a job that
-/// is no longer loaded at all was booted out by someone else (a 0.3.4-0.3.6
-/// CLI stop, Codex l2r3 #3): it is left unloaded (`cli_stopped`), never
-/// bootstrapped.
+/// [`IfUnloaded::Hold`] (the caller saw the job loaded), a job that is no
+/// longer loaded at all was booted out by someone else (a 0.3.4-0.3.6 CLI
+/// stop, Codex l2r3 #3): it is left unloaded (`cli_stopped`), never
+/// bootstrapped, and the stop is recorded for the supervisor.
 pub fn reregister_down_daemon_gated(
     service: &dyn ServiceManager,
     plist: &Path,
@@ -726,7 +748,7 @@ pub fn reregister_down_daemon_gated(
     config_dir: &Path,
     held: Option<&LaunchGate>,
     program: Option<&Path>,
-    bootstrap_unloaded: bool,
+    if_unloaded: &IfUnloaded,
 ) -> Result<(), GuiError> {
     let launch = |dispatch: &dyn Fn() -> Result<(), GuiError>| match held {
         Some(gate) => launch_under(gate, service, dispatch),
@@ -791,8 +813,16 @@ pub fn reregister_down_daemon_gated(
                 }
             }
         }
-        AgentState::Installed if !bootstrap_unloaded => {
-            return Err(unloaded_elsewhere());
+        AgentState::Installed if let IfUnloaded::Hold { baseline } = if_unloaded => {
+            let mut error = unloaded_elsewhere();
+            if let Err(e) = reregister_journal::note_external_stop_since(
+                journal,
+                config_dir,
+                baseline.as_deref(),
+            ) {
+                error.detail["evidence_error"] = json!(e.to_string());
+            }
+            return Err(error);
         }
         AgentState::Installed => {
             // Codex r3 #3: never enable here (a disabled label is a fence
@@ -1118,6 +1148,10 @@ pub fn recover_sync(
     let plist = plist_for_home(home);
     let config_dir = socket.parent().unwrap_or(Path::new("/"));
     let mode = last_shutdown_mode(config_dir);
+    // Codex l3r1 #3: the shutdown record seen with this observation; a job
+    // seen loaded here and gone at the re-register's own read was booted
+    // out by someone else since.
+    let baseline = last_shutdown_identity(config_dir);
     let decision = supervise(&Observed {
         up: false,
         has_plist: plist.is_file(),
@@ -1165,15 +1199,25 @@ pub fn recover_sync(
         }
         Supervise::Reregister => {
             check_plist_program(&plist, program)?;
-            reregister_down_daemon_gated(
+            let if_unloaded = if job == Job::Unloaded {
+                IfUnloaded::Bootstrap
+            } else {
+                IfUnloaded::Hold { baseline }
+            };
+            match reregister_down_daemon_gated(
                 service,
                 &plist,
                 &journal(home),
                 config_dir,
                 None,
                 Some(program),
-                true,
-            )?;
+                &if_unloaded,
+            ) {
+                Err(e) if e.detail["observed"] == json!("unloaded") => {
+                    return Ok(Supervise::StayStopped);
+                }
+                other => other?,
+            }
         }
     }
     stamp_when_serving(home, socket, &bundle, program, serve_wait, service);
@@ -1315,6 +1359,9 @@ mod tests {
         /// time the error is classified it has landed the job, a frozen CLI
         /// has booted it out, and the child has exited.
         timeout_bootstrap: bool,
+        /// Codex l3r1 #3: a frozen CLI boots the job out right after the
+        /// first `print` (the supervisor's observation) returned.
+        vanish_after_print: Mutex<bool>,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -1341,6 +1388,7 @@ mod tests {
                 crash_after_bootstrap: false,
                 fail_bootstrap: false,
                 timeout_bootstrap: false,
+                vanish_after_print: Mutex::new(false),
             }
         }
     }
@@ -1355,7 +1403,11 @@ mod tests {
                     json!({"reason": "launchctl_failed"}),
                 ));
             }
-            match *self.state.lock().unwrap() {
+            let state = *self.state.lock().unwrap();
+            if std::mem::take(&mut *self.vanish_after_print.lock().unwrap()) {
+                *self.state.lock().unwrap() = AgentState::Installed;
+            }
+            match state {
                 AgentState::Loaded => {
                     let pid = match *self.pid.lock().unwrap() {
                         Some(pid) => format!("\n\tpid = {pid}"),
@@ -1810,6 +1862,21 @@ mod tests {
         // The re-register dropped the old stamp before dispatch, and nobody
         // served afterwards, so nothing is recorded.
         assert_eq!(read_stamp(&d.home), None);
+    }
+
+    /// Codex l3r1 #3: the supervisor saw the job loaded with no process; a
+    /// frozen CLI booted it out before the re-register's own read. That is
+    /// a stop: nothing is bootstrapped, in this pass or the next.
+    #[test]
+    fn recover_never_bootstraps_a_job_booted_out_after_it_was_seen_loaded() {
+        let d = down_home(Some("hold"));
+        write_stamp(&d.home, &old()).unwrap();
+        let service = d.service(AgentState::Loaded);
+        *service.vanish_after_print.lock().unwrap() = true;
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
     }
 
     #[test]

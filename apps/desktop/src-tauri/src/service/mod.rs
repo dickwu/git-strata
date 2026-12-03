@@ -585,6 +585,7 @@ impl Starter {
         let mut stamp_home = None;
         let mut config_dir = None;
         let mut launch_gate = None;
+        let mut shutdown_baseline = None;
         let _lifecycle = if let Some(lifecycle) = &self.lifecycle {
             let guard = lifecycle
                 .try_lock()
@@ -594,14 +595,23 @@ impl Starter {
             // Codex l2r3 #1: the click's view of a recorded CLI stop, before
             // the journal reconciliation (which can wait); only this
             // observation is lifted below.
-            let stop_at_click = {
+            // Codex l3r1 #3: with it, the shutdown record seen now; a job
+            // this Start sees loaded and then finds booted out keeps that
+            // stop as evidence with this baseline.
+            let (stop_at_click, baseline) = {
                 let dir = dir.clone();
                 tokio::task::spawn_blocking(move || {
-                    crate::update::registration::read_stop_intent(&dir)
+                    crate::update::registration::read_stop_intent(&dir).map(|intent| {
+                        (
+                            intent,
+                            crate::update::registration::last_shutdown_identity(&dir),
+                        )
+                    })
                 })
                 .await
                 .map_err(|e| GuiError::internal(format!("intent read panicked: {e}")))??
             };
+            shutdown_baseline = baseline;
             let document = crate::update::cache::path(&home);
             let store = crate::update::txn::TxnStore::new(document.clone());
             {
@@ -706,6 +716,7 @@ impl Starter {
             .filter(|_| action == Action::Kickstart);
         let (observing, launched) = {
             let (sm, dir, program) = (sm.clone(), dir.clone(), program.clone());
+            let baseline = shutdown_baseline.clone();
             tokio::task::spawn_blocking(move || {
                 let held = launch_gate;
                 // Start's own launch settles under the gate too (slice 1b).
@@ -757,7 +768,9 @@ impl Starter {
                             &dir,
                             held.as_ref(),
                             program.as_deref(),
-                            false,
+                            &crate::update::registration::IfUnloaded::Hold {
+                                baseline: baseline.clone(),
+                            },
                         ) {
                             // A changed build is never kickstarted (Codex r3
                             // #5): the old process may exit at any moment and
@@ -805,16 +818,13 @@ impl Starter {
         let mut probe = probe;
         if let Some(store) = observing {
             action = Action::Observed;
-            observe_running(
-                &mut probe,
-                self.policy,
-                sm,
-                plist.clone(),
+            let watched = Watched {
+                plist: plist.clone(),
                 program,
-                store,
                 dir,
-            )
-            .await?;
+                baseline: shutdown_baseline,
+            };
+            observe_running(&mut probe, self.policy, sm, watched, store).await?;
         }
         let waited = wait_ready(probe, self.policy, progress).await?;
         Ok(Started {
@@ -822,6 +832,16 @@ impl Starter {
             waited_ms: waited.as_millis() as u64,
         })
     }
+}
+
+/// The registration Start watches: its plist, the program that plist named,
+/// the config dir, and the shutdown record seen at the click (Codex l3r1
+/// #3: kept as the baseline of a bootout seen while watching).
+struct Watched {
+    plist: PathBuf,
+    program: Option<PathBuf>,
+    dir: PathBuf,
+    baseline: Option<String>,
 }
 
 /// Start found a changed build's old process still running and sent
@@ -833,10 +853,8 @@ async fn observe_running<F, Fut>(
     probe: &mut F,
     policy: WaitPolicy,
     sm: Arc<dyn ServiceManager>,
-    plist: PathBuf,
-    program: Option<PathBuf>,
+    watched: Watched,
     store: crate::update::txn::TxnStore,
-    dir: PathBuf,
 ) -> Result<(), GuiError>
 where
     F: FnMut() -> Fut,
@@ -849,7 +867,15 @@ where
             return Ok(());
         }
         let journal = store.take().expect("observing journal");
-        let (sm2, p, d, program) = (sm.clone(), plist.clone(), dir.clone(), program.clone());
+        let (sm2, p, d, program) = (
+            sm.clone(),
+            watched.plist.clone(),
+            watched.dir.clone(),
+            watched.program.clone(),
+        );
+        let if_unloaded = crate::update::registration::IfUnloaded::Hold {
+            baseline: watched.baseline.clone(),
+        };
         let (result, journal) = tokio::task::spawn_blocking(move || {
             // Takes the gate itself: a CLI stop since this Start holds.
             let result = crate::update::registration::reregister_down_daemon_gated(
@@ -859,7 +885,7 @@ where
                 &d,
                 None,
                 program.as_deref(),
-                false,
+                &if_unloaded,
             );
             (result, journal)
         })
