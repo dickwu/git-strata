@@ -745,14 +745,16 @@ fn resume_pending(
     Ok(ours)
 }
 
-/// launchd's job for this login's plist runs the bundled daemon with a pid.
+/// launchd's job for this login's plist runs the bundled daemon, or is
+/// loaded between its processes (Codex l2r2 #7: no PID yet right after
+/// access was allowed is still this setup's job, never absent).
 fn our_job(service: &dyn ServiceManager, paths: &SetupPaths) -> Result<bool, GuiError> {
     let Some(job) = service.print(AGENT_LABEL)? else {
         return Ok(false);
     };
     scope::owned(&job, &plist_for_home(&paths.home))?;
-    let (program, pid) = job_identity(&job);
-    Ok(program == Some(paths.program().as_path()) && pid.is_some())
+    let (program, _pid) = job_identity(&job);
+    Ok(program == Some(paths.program().as_path()))
 }
 
 async fn verify(
@@ -2105,6 +2107,53 @@ mod tests {
             PERMISSION_PENDING.lock().unwrap().clone(),
             None,
             "forgotten"
+        );
+    }
+
+    /// launchd shows this login's job for the bundled daemon loaded between
+    /// processes (no `pid` line yet).
+    fn awaiting_pid(paths: &SetupPaths) -> Fake {
+        Fake {
+            job: Some(format!(
+                "gui/501/{AGENT_LABEL} = {{\n\tprogram = {}\n\tstate = spawn scheduled\n}}",
+                paths.program().display()
+            )),
+            ..Fake::default()
+        }
+    }
+
+    /// Codex l2r2 #7: right after access is allowed the job can be loaded
+    /// without a PID. Finish setup keeps the token and only re-verifies (it
+    /// used to forget it and refuse with `setup_agent_loaded`); a wait that
+    /// ends there is still pending.
+    #[tokio::test]
+    async fn a_job_awaiting_its_pid_keeps_the_setup_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _) = fixture(root.path());
+        let between = Arc::new(awaiting_pid(&paths));
+        let result = wait_for_daemon(
+            || async { asking() },
+            between.clone(),
+            &paths,
+            "0.3.1",
+            Duration::from_millis(600),
+            false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Verified::PermissionPending);
+        let _serial = PENDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        settle(Ok(&Verified::PermissionPending), "0.3.1");
+        assert!(
+            resume_pending(between.as_ref(), &paths, "0.3.1").unwrap(),
+            "resumes, never a fresh setup"
+        );
+        assert_eq!(presence(), Some(true), "kept");
+        settle(Ok(&Verified::Serving), "0.3.1");
+        assert!(
+            between.calls.lock().unwrap().is_empty(),
+            "no launchctl change"
         );
     }
 }
