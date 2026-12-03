@@ -1380,7 +1380,8 @@ impl Du {
     /// [`Du::enqueue`] for a read's selection. Codex l3r2 #5: `stale` (keys
     /// selected only for being past their TTL) are dropped at insertion,
     /// under the scan lock, when a full sweep ended after the selection and
-    /// its [`SWEEP_IDLE`] window is open; never-measured keys still go.
+    /// its [`SWEEP_IDLE`] window is open; never-measured keys still go,
+    /// unless that sweep measured them after the selection.
     fn enqueue_selected(self: &Arc<Self>, keys: Vec<String>, stale: &HashSet<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
@@ -1428,8 +1429,15 @@ impl Du {
                 st.start_follow_up();
             } else {
                 let idle = st.idle_until_ms.is_some_and(|t| self.clock_ms() < t);
+                // Codex l3r3 #7: a key selected never-measured that a sweep
+                // measured since (its write is under this same lock) is not
+                // walked again inside that sweep's idle window.
+                let cache = idle.then(|| lock(&self.cache));
                 for k in keys {
                     if idle && stale.contains(&k) {
+                        continue;
+                    }
+                    if cache.as_ref().is_some_and(|c| c.units.contains_key(&k)) {
                         continue;
                     }
                     if !st.held(&k) && st.queued.insert(k.clone()) {
@@ -3329,5 +3337,59 @@ mod tests {
             assert!(du.wait_idle(Duration::from_secs(30)));
             assert_eq!(measured(&alpha), Some(first), "alpha was not walked again");
         }
+    }
+
+    /// Codex l3r3 #7: a plain poll selects two never-measured checkouts;
+    /// before it queues them, the running sweep measures one and ends,
+    /// opening its idle window. That checkout is not walked again; the one
+    /// still unmeasured is.
+    #[test]
+    fn a_pending_checkout_measured_before_insertion_is_walked_once() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("alpha/f"), 9_000);
+        file(&outside.join("gamma/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([
+            ("alpha".to_owned(), outside.join("alpha")),
+            ("gamma".to_owned(), outside.join("gamma")),
+        ]));
+        let walks: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
+        let counted = Arc::clone(&walks);
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                *lock(&counted).entry(name.to_owned()).or_default() += 1;
+            }
+            usage_with(p, stop)
+        });
+        *lock(&du.walk) = Some(walk);
+        {
+            // A refresh's sweep runs (its pass thread is simulated).
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+            st.full_started = Some(now_ms());
+        }
+        let ending = Arc::clone(&*du);
+        let alpha = checkout_key("alpha");
+        *lock(&du.after_figures) = Some(Box::new(move || {
+            // The sweep measures alpha, then ends: figures, then the state.
+            assert!(ending.pass_walk(&alpha, &AtomicBool::new(false)));
+            let mut st = ending.scan_state();
+            ending.end_sweep(&mut st);
+            st.running = false;
+            st.pass_closed = false;
+        }));
+        let reply = du.report(false);
+        assert_eq!(
+            reply["projects"]["all"]["pending"], 2,
+            "both were selected unmeasured: {}",
+            reply["projects"]
+        );
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let walks = lock(&walks).clone();
+        assert_eq!(walks.get("alpha"), Some(&1), "{walks:?}");
+        assert_eq!(walks.get("gamma"), Some(&1), "{walks:?}");
     }
 }
