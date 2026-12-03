@@ -952,9 +952,17 @@ pub fn disable_and_bootout_stopped_outcome(
 /// stop), not by the app:
 /// [`unloaded_elsewhere`](crate::update::registration::unloaded_elsewhere),
 /// so nothing is bootstrapped.
+///
+/// Codex l3r3 #2: a job gone after the app's own bootout call failed past
+/// dispatch (`dispatched: true`: its child timed out or failed, and the
+/// unload may have landed) is the app's unload, not a stop: the caller
+/// re-registers it as intended.
 pub fn disable_and_bootout_seen_loaded(service: &dyn ServiceManager) -> Result<(), GuiError> {
     let outcome = disable_and_bootout_stopped_outcome(service).or_else(|error| {
         match service.print(AGENT_LABEL) {
+            Ok(None) if error.detail["dispatched"] == json!(true) => {
+                Ok(launchctl::BootoutOutcome::Unloaded)
+            }
             Ok(None) => Ok(launchctl::BootoutOutcome::Absent),
             _ => Err(error),
         }

@@ -1413,6 +1413,9 @@ mod tests {
         /// Codex l3r2 #1: a frozen CLI boots the job out when the flow
         /// reaches this [`ServiceManager::test_point`].
         vanish_at: Mutex<Option<&'static str>>,
+        /// Codex l3r3 #2: the app's own `bootout` child unloads the job but
+        /// outlives its deadline: the adapter reports a dispatched failure.
+        timeout_bootout: bool,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -1441,6 +1444,7 @@ mod tests {
                 timeout_bootstrap: false,
                 vanish_after_print: Mutex::new(false),
                 vanish_at: Mutex::new(None),
+                timeout_bootout: false,
             }
         }
     }
@@ -1518,6 +1522,12 @@ mod tests {
             }
             self.trace.lock().unwrap().push("bootout");
             *self.state.lock().unwrap() = AgentState::Installed;
+            if self.timeout_bootout {
+                let mut error =
+                    GuiError::launchctl_failed("bootout", None, "no answer within 30 s");
+                error.detail["dispatched"] = json!(true);
+                return Err(error);
+            }
             if let Some(dir) = &self.intent_on_bootout {
                 fs::write(dir.join(STOP_INTENT), b"{}").unwrap();
             }
@@ -2000,6 +2010,38 @@ mod tests {
                 assert!(!*service.disabled.lock().unwrap(), "{case}");
             }
         }
+    }
+
+    /// Codex l3r3 #2: the re-register's own bootout unloads the job and its
+    /// child then times out. The job gone after that dispatched bootout was
+    /// unloaded by the app, not by a CLI stop: the pass re-registers it
+    /// (one bootstrap) and records no stop, so the next pass does not leave
+    /// it down.
+    #[test]
+    fn the_reregisters_own_timed_out_bootout_is_not_a_stop() {
+        let d = down_home(Some("hold"));
+        write_stamp(&d.home, &old()).unwrap();
+        let mut service = d.service(AgentState::Loaded);
+        service.timeout_bootout = true;
+        let first = d.recover(&service);
+        assert_eq!(
+            first.as_ref().ok(),
+            Some(&Supervise::Reregister),
+            "{first:?}"
+        );
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "enable", "bootstrap"]
+        );
+        assert!(!*service.disabled.lock().unwrap());
+        // Nobody served; the next pass starts the loaded job again rather
+        // than keeping a stop nobody asked for.
+        let next = d.recover(&service);
+        assert_ne!(
+            next.as_ref().ok(),
+            Some(&Supervise::StayStopped),
+            "{next:?}"
+        );
     }
 
     /// Codex l3r2 regression: a foreign same-label job, seen loaded and then

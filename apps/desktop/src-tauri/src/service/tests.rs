@@ -2089,3 +2089,36 @@ fn a_change_during_the_journal_write_is_never_bootstrapped() {
         assert_eq!(old.count(Verb::Bootstrap), 0, "{change}: {:?}", old.calls());
     }
 }
+
+/// Codex l3r3 #2: a failure of the bootout call itself (its child timed out
+/// or exited non-zero) can follow an unload that landed, so it is marked
+/// `dispatched: true`; a refusal before the call (the preflight print) is
+/// not.
+#[test]
+fn a_failed_bootout_call_is_marked_dispatched_and_a_preflight_refusal_is_not() {
+    let h = home(true);
+    let plist = plist_for_home(h.path());
+    let dump = job_dump(plist.to_str(), None);
+    let call = |fail_print: bool| {
+        dispatch_fence(
+            Verb::Bootout,
+            AGENT_LABEL,
+            Some(BootoutTarget::Stopped),
+            || scope::lifecycle_scope(h.path(), Some(h.path())),
+            |step| match step {
+                Verb::Print if fail_print => {
+                    Err(GuiError::launchctl_failed("print", Some(1), "probe failed"))
+                }
+                Verb::Print => Ok(outcome(Some(0), "", &dump)),
+                _ => Err(GuiError::launchctl_failed(
+                    "bootout",
+                    None,
+                    "no answer within 30 s",
+                )),
+            },
+        )
+        .unwrap_err()
+    };
+    assert_eq!(call(false).detail["dispatched"], json!(true));
+    assert_ne!(call(true).detail["dispatched"], json!(true));
+}

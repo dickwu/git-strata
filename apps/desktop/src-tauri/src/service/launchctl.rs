@@ -488,7 +488,19 @@ fn dispatch_fence_outcome(
     } else if verb == Verb::Bootout {
         return Ok(BootoutOutcome::Absent);
     }
-    run(verb)?.checked(verb).map(|_| BootoutOutcome::Unloaded)
+    // Codex l3r3 #2: from here the change was handed to launchctl unless the
+    // call says otherwise (`dispatched: false`, refused before any child). A
+    // timed-out or failed child may still have landed it, so its error is
+    // marked `dispatched: true`: a job gone afterwards may be this call's.
+    run(verb)
+        .and_then(|outcome| outcome.checked(verb))
+        .map(|_| BootoutOutcome::Unloaded)
+        .map_err(|mut error| {
+            if error.detail["dispatched"] != json!(false) {
+                error.detail["dispatched"] = json!(true);
+            }
+            error
+        })
 }
 
 impl ServiceManager for Launchctl {
