@@ -3770,12 +3770,17 @@ impl InstallCoordinator {
                 mark(true)?;
                 Ok(Resume::Serving)
             }
-            Some(_) if self.adapters.daemon.quiescent()? => {
+            // Codex l3r3 #5: the registration is journaled before the
+            // fallible quiescence check, so a refused resume keeps it: a
+            // later recovery that finds the job unloaded keeps that stop.
+            Some(_) => {
                 mark(true)?;
+                if !self.adapters.daemon.quiescent()? {
+                    return Err(not_quiescent());
+                }
                 self.kickstart().await?;
                 Ok(Resume::Started)
             }
-            Some(_) => Err(not_quiescent()),
             None if landed => Ok(Resume::StoppedAfterLanding),
             None if self.adapters.daemon.quiescent()? => {
                 mark(true)?;

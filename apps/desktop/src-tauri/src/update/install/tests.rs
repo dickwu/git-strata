@@ -2834,6 +2834,70 @@ async fn a_frozen_stop_between_the_recovery_reads_is_not_bootstrapped() {
     ));
 }
 
+/// Codex l3r3 #5: interrupted Install (`resume_old`) and the cancel path
+/// (`resume_cancel`, through a bootout failure's recovery) read the owned,
+/// registered pidless job, but the daemon lock is held, so the resume is
+/// refused `update_not_quiescent` before it starts anything. A frozen CLI
+/// then stops that registration and the lock is released. The next app's
+/// recovery knows the job was registered: it closes with the stop kept,
+/// with no bootstrap or kickstart.
+#[tokio::test]
+async fn a_frozen_stop_after_a_refused_resume_is_not_started_by_the_next_app() {
+    for (phase, outcome, was_enabled) in [
+        (
+            Phase::Draining,
+            InstallOutcome::Interrupted { from: FROM.into() },
+            None,
+        ),
+        (
+            Phase::BootoutFailed,
+            InstallOutcome::BootoutFailed,
+            Some(true),
+        ),
+    ] {
+        let case = phase.name();
+        let h = Harness::new();
+        h.record(phase, true, was_enabled);
+        let config = h._dir.path().join("cfg");
+        fs::create_dir_all(&config).unwrap();
+        {
+            let mut f = h.fake.data();
+            f.pid = None;
+            f.disabled = false;
+            f.loaded = true;
+            f.lock_busy = true;
+            f.boot = Boot::Never;
+            f.config_dir = Some(config.clone());
+        }
+        let first = h.app(FROM).reconcile(&mut |_| {}).await;
+        assert!(
+            matches!(&first, Err(e) if e.reason() == Some("update_not_quiescent")),
+            "{case}: {first:?}"
+        );
+        assert_eq!(h.txn().unwrap().phase, phase.name(), "{case}");
+        let before = h.fake.trace();
+
+        // A 0.3.4-0.3.6 CLI stops the registered job; the lock is free again.
+        {
+            let mut f = h.fake.data();
+            f.loaded = false;
+            f.pid = None;
+            f.lock_busy = false;
+        }
+        assert_eq!(h.reconcile().await, outcome, "{case}");
+        let trace = h.fake.trace();
+        assert_eq!(bootstraps(&h), 0, "{case} {trace:?}");
+        assert!(!trace.contains(&"kickstart"), "{case} {trace:?}");
+        assert_eq!(trace.len(), before.len(), "{case} {trace:?}");
+        assert!(!h.fake.data().loaded, "{case}");
+        assert!(h.txn().is_none(), "{case}");
+        assert!(
+            crate::update::reregister_journal::external_unload(&h.coordinator.store, &config),
+            "{case}"
+        );
+    }
+}
+
 /// Codex l3r2 #3b, sealed cancel (`CancelAfterStop` -> `cancel_stopped`
 /// -> `resume_cancel`): the recovery kickstarts the loaded, stopped job
 /// and the wait times out with the transaction kept. A frozen CLI then
@@ -5345,7 +5409,9 @@ async fn a_handoff_stamp_that_cannot_be_written_is_never_relaunched_into() {
                 shipped_v036_startup(&document, None, FROM, Some(&lower)),
                 ShippedStartup::Bootstraps(_)
             ));
-            // The user fixes the path and chooses Roll Back again.
+            // The user fixes the path. The app's next automatic recovery
+            // (reconcile) finishes the handoff; the Roll Back button's
+            // explicit path is not exercised here.
             fs::remove_dir(&stamp_path).unwrap();
             FROM_READS_STAMP.with(|forced| forced.set(Some(true)));
             let again = h.app(TO).reconcile(&mut |_| {}).await;
