@@ -3156,13 +3156,15 @@ mod stamp_drop_enumeration {
     fn a_registration_change_forgets_the_stamp_before_dispatch() {
         let dir = tempfile::tempdir().unwrap();
         let update_json = crate::update::cache::path(dir.path());
-        super::write_stamp(
-            dir.path(),
-            &super::RegistrationStamp::from_bundle("0.3.6", None),
-        )
-        .unwrap();
-        assert!(super::read_stamp(dir.path()).is_some());
+        // Reseed for every variant: each one must drop a present stamp, not
+        // just observe the one the first variant already removed.
         for change in RegistrationChange::ALL {
+            super::write_stamp(
+                dir.path(),
+                &super::RegistrationStamp::from_bundle("0.3.6", None),
+            )
+            .unwrap();
+            assert!(super::read_stamp(dir.path()).is_some(), "{change:?}");
             super::drop_stamp_before(&update_json, change);
             assert_eq!(super::read_stamp(dir.path()), None, "{change:?}");
         }
