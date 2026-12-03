@@ -3917,9 +3917,10 @@ impl InstallCoordinator {
         // Codex l2r3 #3: an earlier pass of this recovery dispatched its
         // start (journaled below) and the job is gone again: a stop (a
         // frozen CLI's) after that start. It is not repeated.
-        let launched = {
+        let (launched, launch_baseline) = {
             let details = self.store.install_details(txn)?;
-            details.launch_dispatched || details.loaded_seen
+            let baseline = details.launch_baseline.filter(|saved| !saved.is_empty());
+            (details.launch_dispatched || details.loaded_seen, baseline)
         };
         match self.needs_bootstrap(txn).await {
             Ok(true) if launched => return self.finish_stopped(txn, outcome, progress).await,
@@ -3941,6 +3942,11 @@ impl InstallCoordinator {
             // There was no healthy predecessor. The verified old bundle
             // and its registered job are enough for step 8(b).
             self.loaded().await?;
+            // Codex l3r1 #5b: that job has no process to record a SIGTERM,
+            // so the landing (and its baseline) must outlive the
+            // transaction: a later frozen CLI stop is then kept by the
+            // supervisor instead of restarted.
+            self.note_external_stop_since(launch_baseline).await;
         } else {
             // Codex l2r3 #3: the job is loaded (by this bootstrap or
             // before): unloaded from the first read on is a stop.
@@ -3989,6 +3995,22 @@ impl InstallCoordinator {
             let store = TxnStore::new(self.store.path().to_path_buf());
             let _ = blocking(move || {
                 crate::update::reregister_journal::note_external_stop(&store, &dir)
+            })
+            .await;
+        }
+    }
+
+    /// [`Self::note_external_stop`] with the shutdown record seen before
+    /// this flow's launch (`baseline`) also counting as "none since".
+    async fn note_external_stop_since(&self, baseline: Option<String>) {
+        if let Some(dir) = self.adapters.daemon.config_dir() {
+            let store = TxnStore::new(self.store.path().to_path_buf());
+            let _ = blocking(move || {
+                crate::update::reregister_journal::note_external_stop_since(
+                    &store,
+                    &dir,
+                    baseline.as_deref(),
+                )
             })
             .await;
         }

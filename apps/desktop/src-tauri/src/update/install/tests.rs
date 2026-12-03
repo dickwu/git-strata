@@ -2626,15 +2626,22 @@ async fn crash_recovery_uses_the_verified_kept_bundle_without_a_zip() {
     }
 }
 
+/// Codex l3r1 #5b: after the close, a frozen CLI stop unloads the
+/// registered (never running) job: no daemon records a SIGTERM, so the
+/// landing evidence must outlive the transaction for the supervisor's
+/// pass to leave it stopped.
 #[tokio::test]
 async fn unchanged_not_serving_finishes_after_verified_bootstrap() {
     let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
     {
         let mut f = h.fake.data();
         f.pid = None;
         f.last_exit = 12;
         f.swap = Swap::Unchanged;
         f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
     }
     assert_eq!(h.install().await, InstallOutcome::Unchanged);
     assert!(
@@ -2643,6 +2650,45 @@ async fn unchanged_not_serving_finishes_after_verified_bootstrap() {
             .ends_with(&["install", "enable", "bootstrap"])
     );
     assert!(h.txn().is_none());
+    assert_frozen_stop_stays_stopped(&h, &config);
+}
+
+/// Codex l3r1 #5b: `finish_old` confirms an already registered job with no
+/// PID (nothing to bootstrap) and closes `Unchanged`.
+#[tokio::test]
+async fn unchanged_with_a_registered_pidless_job_keeps_its_landing_evidence() {
+    let h = Harness::new();
+    h.record(Phase::Unchanged, false, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.loaded = true;
+        f.disabled = false;
+        f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
+    }
+    assert_eq!(h.reconcile().await, InstallOutcome::Unchanged);
+    assert_eq!(bootstraps(&h), 0, "{:?}", h.fake.trace());
+    assert!(h.txn().is_none());
+    assert_frozen_stop_stays_stopped(&h, &config);
+}
+
+/// A frozen CLI stop unloads the job after the transaction closed; the
+/// supervisor's pass ([`crate::update::registration`]: an unloaded job with
+/// `external_unload` is `StayStopped`) must not start it again.
+fn assert_frozen_stop_stays_stopped(h: &Harness, config: &Path) {
+    {
+        let mut f = h.fake.data();
+        f.loaded = false;
+        f.pid = None;
+        f.boot_at = None;
+    }
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        config
+    ));
 }
 
 #[tokio::test]
