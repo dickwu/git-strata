@@ -2499,6 +2499,78 @@ async fn a_frozen_stop_after_resume_starts_the_job_is_not_healed() {
     }
 }
 
+/// Codex l3r2 #3b: interrupted Install (`resume_old`) and the cancel path
+/// (`resume_cancel`) start the job (bootstrap, or kickstart of a loaded
+/// pidless job), and it never serves: the wait times out with the job still
+/// registered and the transaction kept. A frozen CLI then stops it. The
+/// next app's recovery knows that start landed: it closes with the stop
+/// kept instead of bootstrapping again.
+#[tokio::test]
+async fn a_frozen_stop_after_a_timed_out_resume_is_not_restarted_by_the_next_app() {
+    for loaded in [false, true] {
+        for (phase, outcome, was_enabled) in [
+            (
+                Phase::Draining,
+                InstallOutcome::Interrupted { from: FROM.into() },
+                None,
+            ),
+            (
+                Phase::BootoutFailed,
+                InstallOutcome::BootoutFailed,
+                Some(true),
+            ),
+        ] {
+            let case = format!("{} loaded={loaded}", phase.name());
+            let h = Harness::new();
+            h.record(phase, true, was_enabled);
+            let config = h._dir.path().join("cfg");
+            fs::create_dir_all(&config).unwrap();
+            {
+                let mut f = h.fake.data();
+                f.pid = None;
+                f.disabled = false;
+                f.loaded = loaded;
+                f.boot = Boot::Never;
+                f.config_dir = Some(config.clone());
+            }
+            let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+            assert_eq!(error.reason(), Some("start_timeout"), "{case}");
+            assert_eq!(h.txn().unwrap().phase, phase.name(), "{case}");
+            assert!(h.fake.data().loaded, "{case}");
+            let first = h.fake.trace();
+            assert_eq!(bootstraps(&h), usize::from(!loaded), "{case} {first:?}");
+            assert_eq!(first.contains(&"kickstart"), loaded, "{case} {first:?}");
+
+            // A 0.3.4-0.3.6 CLI stops the registered, never-serving job.
+            {
+                let mut f = h.fake.data();
+                f.loaded = false;
+                f.pid = None;
+                f.boot_at = None;
+            }
+            assert_eq!(h.reconcile().await, outcome, "{case}");
+            assert_eq!(
+                bootstraps(&h),
+                usize::from(!loaded),
+                "{case} {:?}",
+                h.fake.trace()
+            );
+            assert_eq!(
+                h.fake.trace().len(),
+                first.len(),
+                "{case} {:?}",
+                h.fake.trace()
+            );
+            assert!(!h.fake.data().loaded, "{case}");
+            assert!(h.txn().is_none(), "{case}");
+            assert!(
+                crate::update::reregister_journal::external_unload(&h.coordinator.store, &config),
+                "{case}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn only_definite_bootout_failure_restores_enabled_state_and_restarts() {
     for failure in [Bootout::Failed, Bootout::Uncertain, Bootout::PrintFailed] {

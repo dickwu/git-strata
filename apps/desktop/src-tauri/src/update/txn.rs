@@ -64,6 +64,12 @@ pub(super) struct InstallDetails {
     /// when there was none): a SIGTERM since is someone's stop, also for a
     /// relaunched app.
     pub(super) launch_baseline: Option<String>,
+    /// Codex l3r2 #3b: the old job's restart by interrupted-Install or
+    /// cancel recovery (`resume_old`, `resume_cancel`) saw it loaded or
+    /// was dispatched (written before the launchctl call, cleared when it
+    /// is known not to have landed). A later recovery that finds the job
+    /// unloaded treats it as someone's stop and does not start it again.
+    pub(super) resume_landed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

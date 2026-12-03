@@ -3727,7 +3727,15 @@ impl InstallCoordinator {
         if self.daemon_version().await? != txn.from {
             return Err(unexpected());
         }
-        let starts = self.start_without_fence().await?;
+        let starts = match self.start_without_fence(txn).await? {
+            Resume::Serving => false,
+            Resume::Started => true,
+            // Codex l3r2 #3b: an earlier recovery's start landed and the
+            // job is gone: a stop, kept.
+            Resume::StoppedAfterLanding => {
+                return self.finish_stopped(txn, outcome, progress).await;
+            }
+        };
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
         // Codex l3r1 #5c: `start_without_fence` saw the job loaded or
         // loaded it itself: unloaded from the first read on is a stop.
@@ -3746,19 +3754,38 @@ impl InstallCoordinator {
     }
 
     /// This path had no successful bootout. A loaded job needs kickstart;
-    /// an already serving job stays in place.
-    async fn start_without_fence(&self) -> Result<bool, GuiError> {
+    /// an already serving job stays in place. Codex l3r2 #3b: a loaded job,
+    /// and a bootstrap from here on its dispatch, is journaled
+    /// (`resume_landed`) so a later recovery that finds the job unloaded
+    /// keeps that stop instead of starting it again.
+    async fn start_without_fence(&self, txn: &Txn) -> Result<Resume, GuiError> {
         self.require_enabled().await?;
+        let landed = self.store.install_details(txn)?.resume_landed;
+        let mark = |landed: bool| {
+            self.store
+                .edit_install(txn, None, |details| details.resume_landed = landed)
+        };
         match self.job().await? {
-            Some(job) if job.pid.is_some() => Ok(false),
+            Some(job) if job.pid.is_some() => {
+                mark(true)?;
+                Ok(Resume::Serving)
+            }
             Some(_) if self.adapters.daemon.quiescent()? => {
+                mark(true)?;
                 self.kickstart().await?;
-                Ok(true)
+                Ok(Resume::Started)
             }
             Some(_) => Err(not_quiescent()),
+            None if landed => Ok(Resume::StoppedAfterLanding),
             None if self.adapters.daemon.quiescent()? => {
-                self.bootstrap().await?;
-                Ok(true)
+                mark(true)?;
+                if let Err((error, landing)) = self.bootstrap_landing().await {
+                    if landing == Landing::NotLanded {
+                        let _ = mark(false);
+                    }
+                    return Err(error);
+                }
+                Ok(Resume::Started)
             }
             None => Err(not_quiescent()),
         }
@@ -4151,18 +4178,25 @@ impl InstallCoordinator {
             progress(UpdateState::CancelBlocked);
             return Ok(InstallOutcome::CancelBlocked);
         };
-        let starts = self.start_without_fence().await?;
+        let (starts, stopped) = match self.start_without_fence(txn).await? {
+            Resume::Serving => (false, false),
+            Resume::Started => (true, false),
+            // Codex l3r2 #3b: an earlier recovery's start landed and the
+            // job is gone: a stop, kept.
+            Resume::StoppedAfterLanding => (false, true),
+        };
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
         // Codex l3r1 #5c: as in `resume_old`, the job was seen loaded or
         // loaded here; a stop before the first read is kept, not healed.
-        let stopped = match self
-            .wait_ready_seen(&version, predecessor, None, true, None, true, progress)
-            .await
-        {
-            Ok(()) => false,
-            Err(error) if error.reason() == Some("cli_stopped") => true,
-            Err(error) => return Err(error),
-        };
+        let stopped = stopped
+            || match self
+                .wait_ready_seen(&version, predecessor, None, true, None, true, progress)
+                .await
+            {
+                Ok(()) => false,
+                Err(error) if error.reason() == Some("cli_stopped") => true,
+                Err(error) => return Err(error),
+            };
         if self.bundle_info_at(&self.paths.bundle).await?.version != version {
             return Err(unexpected());
         }
@@ -5006,6 +5040,17 @@ thread_local! {
     /// Whether the transaction's `from` release reads the registration
     /// stamp, overriding its version (the harness restores "0.3.0").
     static FROM_READS_STAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`InstallCoordinator::start_without_fence`] did.
+enum Resume {
+    /// The job already serves.
+    Serving,
+    /// It kickstarted the loaded job or bootstrapped the unloaded one.
+    Started,
+    /// The job is unloaded after an earlier recovery's start landed
+    /// (`resume_landed`, Codex l3r2 #3b): someone stopped it.
+    StoppedAfterLanding,
 }
 
 /// What [`InstallCoordinator::needs_bootstrap`] found on its second read.
