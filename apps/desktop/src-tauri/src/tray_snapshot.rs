@@ -52,6 +52,10 @@ pub struct Snapshot {
     pub last_status_ok: Option<Stamp>,
     pub last_down: Option<(Stamp, DownWhy)>,
     pub fd_at: Option<Stamp>,
+    /// `daemon_down` replies to `daemon_status` in a row, counted once per
+    /// flight from every caller (native poller and window alike); any other
+    /// outcome resets it. Two in a row wake the supervisor.
+    pub status_downs: u32,
 }
 impl Snapshot {
     pub fn input(&self, r: &Read) -> Option<&Input> {
@@ -146,6 +150,12 @@ impl Snapshot {
             }
             input.applied_gen = generation;
         }
+        if *r == Read::DaemonStatus {
+            self.status_downs = match result {
+                Err(e) if e.reason() == Some("daemon_down") => self.status_downs.saturating_add(1),
+                _ => 0,
+            };
+        }
         match result {
             Ok(value) => {
                 if let Some(input) = self.input_mut(r) {
@@ -205,6 +215,8 @@ impl Snapshot {
             return;
         }
         self.last_timeout_at = Some(now);
+        // Not responding is not down: the supervisor leaves a live daemon alone.
+        self.status_downs = 0;
         self.status_timeouts = self.status_timeouts.saturating_add(1);
         if self.status_timeouts >= 2
             && self
@@ -213,5 +225,42 @@ impl Snapshot {
         {
             self.last_down = Some((now, DownWhy::NotResponding));
         }
+    }
+}
+
+#[cfg(test)]
+mod status_downs_tests {
+    use super::{Read, Snapshot, Stamp};
+    use crate::error::GuiError;
+    use serde_json::json;
+
+    #[test]
+    fn down_replies_from_any_caller_count_once_per_flight() {
+        let down: Result<serde_json::Value, GuiError> = Err(GuiError::new(
+            strata_types::Code::Unknown,
+            "down",
+            json!({"reason": "daemon_down"}),
+        ));
+        let busy: Result<serde_json::Value, GuiError> = Err(GuiError::new(
+            strata_types::Code::Busy,
+            "busy",
+            json!({"reason": "too_many_open_files"}),
+        ));
+        let mut s = Snapshot::default();
+        let now = Stamp::now();
+        // Window flight (generation 1), then native flight (generation 2).
+        s.record(&Read::DaemonStatus, Some(1), now, now, &down);
+        assert_eq!(s.status_downs, 1);
+        // A stale or repeated generation is not a new observation.
+        s.record(&Read::DaemonStatus, Some(1), now, now, &down);
+        assert_eq!(s.status_downs, 1);
+        s.record(&Read::DaemonStatus, Some(2), now, now, &down);
+        assert_eq!(s.status_downs, 2);
+        // A reply of any kind, Busy included, means the daemon is up.
+        s.record(&Read::DaemonStatus, Some(3), now, now, &busy);
+        assert_eq!(s.status_downs, 0);
+        s.record(&Read::DaemonStatus, Some(4), now, now, &down);
+        s.record(&Read::DaemonStatus, Some(5), now, now, &Ok(json!({})));
+        assert_eq!(s.status_downs, 0);
     }
 }

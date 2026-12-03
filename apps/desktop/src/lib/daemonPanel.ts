@@ -365,6 +365,8 @@ export function age(secs: number): string {
 
 export interface ScanView {
   running: boolean;
+  /** 0.3.7: a drain holds an owed sweep back (no pass runs now). */
+  paused: boolean;
   /** Units measured in this pass; null from a daemon that does not say. */
   done: number | null;
   /** Units being measured right now (newer daemons, `scan.active`); null on 0.2.2. */
@@ -396,6 +398,7 @@ export function scanView(scan: DuScan | undefined, daemon?: DaemonStatus): ScanV
   }
   return {
     running: progress.running,
+    paused: progress.paused === true,
     done: num(progress.done),
     active: num(progress.active),
     queued: num(progress.queued) ?? 0,
@@ -408,8 +411,9 @@ export function scanView(scan: DuScan | undefined, daemon?: DaemonStatus): ScanV
 
 /** "Measuring storage · 412 done, 140 queued": counts only (units are uneven: no %, no ETA). */
 export function scanText(v: ScanView, fmt: (iso: string) => string = when): string {
-  if (!v.running) return t.scan.idle(v.lastFull ? fmt(v.lastFull) : null);
+  if (!v.running && !v.paused) return t.scan.idle(v.lastFull ? fmt(v.lastFull) : null);
   const opt = (n: number | null) => (n === null ? null : count(n));
+  if (v.paused) return t.scan.paused(opt(v.done), count(v.queued));
   return t.scan.running(opt(v.done), count(v.queued), opt(v.active));
 }
 

@@ -324,7 +324,7 @@ fn require_in_app_target(candidate: &UpdateCandidate, installed: &str) -> Result
     if let Some(url) = release.manual_download_url {
         return Err(GuiError::new(
             Code::Unsupported,
-            "Update by hand",
+            "This version can't install the update itself. Install it by hand",
             json!({ "reason": "below_min_updatable_from", "url": url }),
         ));
     }

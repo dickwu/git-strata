@@ -433,3 +433,47 @@ async fn slow_wire_replies_keep_start_age_and_completion_liveness_separate() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn du_cancel_sends_the_cancel_field_and_refuses_a_second_click() {
+    let fake = Fake::new();
+    let d = Daemon::new(fake.socket.clone()).with_deadline(Duration::from_secs(2));
+    let d1 = d.clone();
+    let first = tokio::spawn(async move { d1.du_cancel().await });
+    let held = fake.next();
+    assert_eq!(held.value["method"], "du");
+    assert_eq!(
+        held.value["params"],
+        json!({"refresh": false, "cancel": true})
+    );
+    assert_eq!(
+        d.du_cancel().await.unwrap_err().reason(),
+        Some("request_in_flight")
+    );
+    // A plain du read is a different flight and still runs.
+    let d2 = d.clone();
+    let read = tokio::spawn(async move { d2.read(Read::Du).await });
+    let plain = fake.next();
+    assert_eq!(plain.value["params"], json!({"refresh": false}));
+    plain.reply(json!({"scan": {"running": true}}));
+    held.reply(json!({"cancel": {"cancelled": true, "dropped": 3}}));
+    assert_eq!(first.await.unwrap().unwrap()["cancel"]["dropped"], 3);
+    read.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn du_cancel_frees_its_slot_when_the_peer_never_replies() {
+    let fake = Fake::new();
+    let d = Daemon::new(fake.socket.clone()).with_deadline(Duration::from_millis(300));
+    let d1 = d.clone();
+    let first = tokio::spawn(async move { d1.du_cancel().await });
+    let _silent = fake.next();
+    assert!(first.await.unwrap().is_err());
+    // The slot is free again: a second Cancel reaches the daemon.
+    let d2 = d.clone();
+    let second = tokio::spawn(async move { d2.du_cancel().await });
+    let held = fake.next();
+    assert_eq!(held.value["params"]["cancel"], true);
+    held.reply(json!({"cancel": {"cancelled": true, "dropped": 0}}));
+    second.await.unwrap().unwrap();
+}

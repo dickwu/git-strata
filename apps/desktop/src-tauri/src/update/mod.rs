@@ -12,6 +12,7 @@ pub mod manifest;
 pub mod move_daemon;
 pub mod plist_migrate;
 pub mod registration;
+pub mod reregister_journal;
 pub mod restart;
 pub mod rollback;
 pub mod setup;
@@ -477,6 +478,9 @@ impl install::InstallHost for Installed {
         });
         check::install_preconditions(state, Some(bundled))
     }
+    fn daemon_cdhash(&self) -> Option<String> {
+        exec::bundled_daemon_cdhash(&self.home).ok().flatten()
+    }
     fn daemon_version(&self) -> Result<String, GuiError> {
         use bundle::BundleOps as _;
         self.bundles()?.codesign_verify(&self.bundle)?;
@@ -587,8 +591,77 @@ impl install::InstallDaemon for Installed {
         (at >= after && report["mode"] == "stop" && !report["close_error"].is_null())
             .then(|| report["close_error"].clone())
     }
+    fn config_dir(&self) -> Option<std::path::PathBuf> {
+        self.socket.parent().map(std::path::Path::to_path_buf)
+    }
+
     fn retained_store_schema(&self) -> Option<u32> {
         self.retained_schema()
+    }
+}
+
+/// One Move drain call, decoded from the parameters Move sends. The soft
+/// phase (`{"prepare": ...}`) carries no lease, so it is matched before a
+/// lease ID is required.
+#[derive(Debug, PartialEq, Eq)]
+enum MoveDrainRequest {
+    Prepare(bool),
+    Seal(String),
+    Renew(String),
+    Cancel(String),
+}
+
+impl MoveDrainRequest {
+    fn parse(params: &Value) -> Result<Self, GuiError> {
+        if let Some(on) = params.get("prepare").and_then(Value::as_bool) {
+            return Ok(Self::Prepare(on));
+        }
+        let id = params["lease_id"]
+            .as_str()
+            .ok_or_else(|| GuiError::internal("Move has no drain lease ID"))?
+            .to_owned();
+        Ok(if params["seal"] == true {
+            Self::Seal(id)
+        } else if params["on"] == true {
+            Self::Renew(id)
+        } else {
+            Self::Cancel(id)
+        })
+    }
+}
+
+#[cfg(test)]
+mod move_drain_request_tests {
+    use super::MoveDrainRequest;
+    use serde_json::json;
+
+    #[test]
+    fn the_soft_phase_needs_no_lease_id() {
+        assert_eq!(
+            MoveDrainRequest::parse(&strata_client::drain_prepare_params(true)).unwrap(),
+            MoveDrainRequest::Prepare(true)
+        );
+        assert_eq!(
+            MoveDrainRequest::parse(&strata_client::drain_prepare_params(false)).unwrap(),
+            MoveDrainRequest::Prepare(false)
+        );
+    }
+
+    #[test]
+    fn lease_calls_still_need_a_lease_id() {
+        assert_eq!(
+            MoveDrainRequest::parse(&json!({"lease_id": "l", "seal": true})).unwrap(),
+            MoveDrainRequest::Seal("l".into())
+        );
+        assert_eq!(
+            MoveDrainRequest::parse(&json!({"lease_id": "l", "on": true})).unwrap(),
+            MoveDrainRequest::Renew("l".into())
+        );
+        assert_eq!(
+            MoveDrainRequest::parse(&strata_client::drain_cancel_params("l")).unwrap(),
+            MoveDrainRequest::Cancel("l".into())
+        );
+        assert!(MoveDrainRequest::parse(&json!({"on": true})).is_err());
     }
 }
 
@@ -607,18 +680,23 @@ impl move_daemon::MoveDrain for Installed {
     }
     fn drain(&self, params: Value) -> UpdateFuture<'_, Result<Value, GuiError>> {
         Box::pin(async move {
-            let id = params["lease_id"]
-                .as_str()
-                .ok_or_else(|| GuiError::internal("Move has no drain lease ID"))?
-                .to_owned();
+            let request = MoveDrainRequest::parse(&params)?;
             rpc_at(&self.socket, move |socket| {
-                if params["seal"] == true {
-                    strata_client::drain_seal(socket, &id, "hold", RPC_BUDGET).map(|()| json!({}))
-                } else if params["on"] == true {
-                    strata_client::drain_on(socket, Some(&id), RPC_BUDGET)
-                        .map(|id| json!({"lease_id":id}))
-                } else {
-                    strata_client::drain_cancel(socket, &id, RPC_BUDGET).map(|()| json!({}))
+                match request {
+                    MoveDrainRequest::Prepare(on) => {
+                        strata_client::drain_prepare(socket, on, RPC_BUDGET)
+                    }
+                    MoveDrainRequest::Seal(id) => {
+                        strata_client::drain_seal(socket, &id, "hold", RPC_BUDGET)
+                            .map(|()| json!({}))
+                    }
+                    MoveDrainRequest::Renew(id) => {
+                        strata_client::drain_on(socket, Some(&id), RPC_BUDGET)
+                            .map(|id| json!({"lease_id":id}))
+                    }
+                    MoveDrainRequest::Cancel(id) => {
+                        strata_client::drain_cancel(socket, &id, RPC_BUDGET).map(|()| json!({}))
+                    }
                 }
                 .map_err(Into::into)
             })
@@ -652,13 +730,127 @@ impl move_daemon::MovePlatform for Installed {
     }
 }
 
+/// Limits [`supervise`] to one pass at a time and one per [`SUPERVISE_GAP`]
+/// (Codex r3 #8, mythos plan slice 3): a pass whose probes or reconcile
+/// hang keeps the gate until it ends, so later triggers never stack passes.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(crate) struct SupervisorGate(Arc<std::sync::Mutex<GateState>>);
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct GateState {
+    last: Option<Instant>,
+    running: bool,
+}
+
+#[cfg(target_os = "macos")]
+const SUPERVISE_GAP: Duration = Duration::from_secs(15);
+
+/// An admitted pass. Dropping it, wherever the pass ends, frees the gate.
+#[cfg(target_os = "macos")]
+pub(crate) struct Pass(Arc<std::sync::Mutex<GateState>>);
+
+#[cfg(target_os = "macos")]
+impl Drop for Pass {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).running = false;
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SupervisorGate {
+    fn admit(&self, now: Instant) -> Option<Pass> {
+        let mut state = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if state.running
+            || state
+                .last
+                .is_some_and(|at| now.duration_since(at) < SUPERVISE_GAP)
+        {
+            return None;
+        }
+        state.last = Some(now);
+        state.running = true;
+        Some(Pass(self.0.clone()))
+    }
+}
+
+/// The app supervisor (fable report Rule 3): start the daemon when it is
+/// down, except after an explicit `git-strata daemon stop`. Runs at launch,
+/// when the window is brought back, and when the poller sees the daemon
+/// down twice in a row. Skipped while a lifecycle flow or an install
+/// reconciliation owns the daemon.
+#[cfg(target_os = "macos")]
+pub(crate) fn supervise<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let (Some(installed), Some(lifecycle), Some(gate)) = (
+        app.try_state::<Arc<Installed>>().map(|s| s.inner().clone()),
+        app.try_state::<Lifecycle>().map(|s| s.inner().clone()),
+        app.try_state::<SupervisorGate>(),
+    ) else {
+        return;
+    };
+    let Some(pass) = gate.admit(Instant::now()) else {
+        return;
+    };
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Held to the end of the pass, the blocking reconcile included.
+        let pass = pass;
+        // Bounded probes, run before the lifecycle lock so a slow
+        // `codesign` never makes Start, Restart or Update report "busy".
+        let probe = {
+            let (home, host) = (installed.home.clone(), installed.clone());
+            tokio::task::spawn_blocking(move || {
+                let version = host.daemon_version_output().ok()?;
+                let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
+                registration::bundled_stamp(&home, &version, cdhash)
+            })
+        };
+        let Ok(Some(bundle)) = probe.await else {
+            return;
+        };
+        let Ok(guard) = lifecycle.try_lock_owned() else {
+            return;
+        };
+        let _ = &handle;
+        let (home, socket) = (installed.home.clone(), installed.socket.clone());
+        let program = PathBuf::from(exec::Operation::DaemonVersion.argv().0);
+        let _ = tokio::task::spawn_blocking(move || {
+            let (_guard, _pass) = (guard, pass);
+            let service = Launchctl::new();
+            let journal = registration::journal(&home);
+            // Finish an interrupted re-register first; then an install,
+            // rollback or Move record owns the daemon and its own
+            // reconciliation starts it. Who unloaded the job is read from
+            // the persistent unload evidence, not from this pass.
+            reregister_journal::reconcile(&journal, &service)?;
+            journal.require_idle()?;
+            registration::recover_sync(
+                &home,
+                &socket,
+                &service,
+                bundle,
+                &program,
+                registration::SERVE_WAIT,
+            )
+        })
+        .await;
+    });
+}
+
+/// No supervisor off macOS.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn supervise<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn start(app: &AppHandle) {
     let lifecycle = Arc::new(tokio::sync::Mutex::new(()));
     app.manage(lifecycle.clone());
-    app.manage(crate::service::Starter::from_env().with_lifecycle(lifecycle.clone()));
+    let starter = crate::service::Starter::from_env().with_lifecycle(lifecycle.clone());
     app.manage(state::Presentation::default());
+    app.manage(SupervisorGate::default());
     let Ok(paths) = setup::SetupPaths::installed() else {
+        app.manage(starter);
         return;
     };
     let socket = crate::socket::socket_for_home(&paths.home);
@@ -670,6 +862,20 @@ pub(crate) fn start(app: &AppHandle) {
         app: app.clone(),
     });
     app.manage(installed.clone());
+    // Start re-registers a changed or unrecorded build instead of
+    // kickstarting it under the old registration.
+    let host = installed.clone();
+    // A probe that fails counts as changed: re-registering a stopped job is
+    // always safe, kickstarting a replaced binary is not.
+    app.manage(starter.with_build_check(Arc::new(move || {
+        let Ok(version) = host.daemon_version_output() else {
+            return true;
+        };
+        let cdhash = exec::bundled_daemon_cdhash(&host.home).ok().flatten();
+        registration::bundled_stamp(&host.home, &version, cdhash).is_none_or(|bundle| {
+            !registration::read_stamp(&host.home).is_some_and(|stamp| stamp.matches(&bundle))
+        })
+    })));
     let service = Arc::new(Launchctl::new());
     let clock = Arc::new(restart::SystemClock);
     let installer = install::InstallCoordinator::new(
@@ -750,29 +956,7 @@ pub(crate) fn start(app: &AppHandle) {
     }
     let pending = app.state::<install::InstallCoordinator>().pending();
     if matches!(pending, Ok(None)) {
-        let home = installed.home.clone();
-        let socket = installed.socket.clone();
-        let host = installed.clone();
-        let lifecycle = lifecycle.clone();
-        let handle = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let Ok(_guard) = lifecycle.try_lock() else {
-                return;
-            };
-            {
-                let installer = handle.state::<install::InstallCoordinator>();
-                if !matches!(installer.pending(), Ok(None)) {
-                    return;
-                }
-            }
-            let _ = tokio::task::spawn_blocking(move || {
-                let version = host.daemon_version_output().ok()?;
-                let cdhash = exec::bundled_daemon_cdhash(&home).ok().flatten();
-                let bundle = registration::bundled_stamp(&home, &version, cdhash)?;
-                registration::recover_sync(&home, &socket, &Launchctl::new(), bundle).ok()
-            })
-            .await;
-        });
+        supervise(app);
         return;
     }
     // Mark reconciliation synchronously so the first WebView read cannot offer an install.
@@ -800,10 +984,11 @@ pub(crate) fn start(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let installer = app_handle.state::<install::InstallCoordinator>();
         let view = app_handle.state::<state::Presentation>();
+        let relaunch = installer.rollback_relaunch_pending().unwrap_or(false);
         let result = installer.reconcile(&mut |state| view.progress(state)).await;
         view.finish(result.as_ref().err().cloned());
         if matches!(result, Ok(Some(install::InstallOutcome::Restored)))
-            && installer.rollback_relaunch_pending().unwrap_or(false)
+            && relaunch
             && let Some(window) = app_handle.get_webview_window("main")
         {
             let handle = app_handle.clone();
@@ -853,5 +1038,43 @@ impl Installed {
     pub(crate) async fn rollback_scope(self: &Arc<Self>) -> Result<(PathBuf, PathBuf), GuiError> {
         let installed = self.clone();
         background(move || Ok((installed.config_dir().to_path_buf(), installed.data_root()?))).await
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod supervisor_gate_tests {
+    use super::{SUPERVISE_GAP, SupervisorGate};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_gate_admits_one_pass_per_gap() {
+        let gate = SupervisorGate::default();
+        let t0 = Instant::now();
+        drop(gate.admit(t0).expect("first pass"));
+        assert!(gate.admit(t0 + Duration::from_secs(1)).is_none());
+        assert!(gate.admit(t0 + SUPERVISE_GAP).is_some());
+    }
+
+    #[test]
+    fn a_second_pass_is_not_admitted_while_one_runs() {
+        let gate = SupervisorGate::default();
+        let t0 = Instant::now();
+        let running = gate.admit(t0).expect("first pass");
+        // Long past the gap, but the first pass (a hung probe) has not ended.
+        assert!(gate.admit(t0 + SUPERVISE_GAP * 10).is_none());
+        drop(running);
+        assert!(gate.admit(t0 + SUPERVISE_GAP * 10).is_some());
+    }
+
+    #[test]
+    fn the_gap_still_applies_after_a_pass_ends() {
+        let gate = SupervisorGate::default();
+        let t0 = Instant::now();
+        drop(gate.admit(t0).expect("first pass"));
+        assert!(
+            gate.admit(t0 + SUPERVISE_GAP - Duration::from_millis(1))
+                .is_none()
+        );
+        assert!(gate.admit(t0 + SUPERVISE_GAP).is_some());
     }
 }

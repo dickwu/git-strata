@@ -136,6 +136,10 @@ pub(super) struct JobFields<'a> {
     pub(super) program: Option<&'a str>,
     pub(super) pid: Option<u32>,
     pub(super) exit_timeout_s: Option<u64>,
+    /// `last exit code = N` (or `N: text`); absent or `(never exited)` is None.
+    pub(super) last_exit_code: Option<i64>,
+    /// `last terminating signal = Name: N`.
+    pub(super) last_signal: Option<u32>,
 }
 
 /// Read the body after the service heading, including its closing brace.
@@ -191,6 +195,14 @@ pub(super) fn job_fields<'a>(lines: impl Iterator<Item = &'a str>) -> Option<Job
                     if fields.exit_timeout_s.replace(timeout).is_some() {
                         return None;
                     }
+                }
+                "last exit code" => {
+                    fields.last_exit_code =
+                        value.split(':').next().and_then(|n| n.trim().parse().ok());
+                }
+                "last terminating signal" => {
+                    fields.last_signal =
+                        value.rsplit(':').next().and_then(|n| n.trim().parse().ok());
                 }
                 "state" if !value.is_empty() && state.is_none() => state = Some(value),
                 "state" => return None,

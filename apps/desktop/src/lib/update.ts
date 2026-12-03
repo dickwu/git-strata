@@ -217,7 +217,9 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
       if (!next) return { restartStatus: 'unknown' };
 
       if (!nativeTiming) {
-        if (state.phase === 'waiting_permission') {
+        // Restart's budget runs through the permission prompt (`permission_pauses: false`).
+        const pauses = !('permission_pauses' in state && state.permission_pauses === false);
+        if (state.phase === 'waiting_permission' && pauses) {
           if (next.pausedAt === undefined && next.deadline > now) {
             next = { ...next, pausedAt: now };
           }

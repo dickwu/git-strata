@@ -1,7 +1,15 @@
 //! What the restart and the move flow share while they wait for a drain: the
-//! pre-check that refuses before a lease, the overall ceiling, and the
+//! pre-check before anything is asked, the lease-phase ceiling, and the
 //! progress state built from the daemon's own idle test
 //! (`strata_client::drain_idle`).
+//!
+//! Policy: pause first. A daemon with the soft phase (`daemon.drain_prepare`,
+//! every daemon since 0.3.4) is asked to pause before anything is judged;
+//! only a request waiting on a person refuses up front. Background passes
+//! (size scan, old-tree, catch-up, ...) stop within a directory or a claim;
+//! a user's request (a push, say) is waited for with no ceiling, shown with
+//! its age, until it finishes or the user cancels. Nothing is fenced during
+//! that wait. A daemon without the soft phase keeps the age pre-check.
 
 use std::time::{Duration, SystemTime};
 
@@ -12,11 +20,13 @@ use strata_types::{Code, serde_rfc3339};
 use super::state::UpdateState;
 use crate::error::GuiError;
 
-/// Overall wait for a drain, monotonic, from the first lease. A re-acquire
-/// after `lease_lost` does not reset it.
+/// Overall wait for a drain, monotonic, from the first lease (writes fenced).
+/// A re-acquire after `lease_lost` does not reset it. The soft phase before
+/// the lease fences nothing and has no ceiling.
 pub(super) const DRAIN_WAIT: Duration = Duration::from_secs(180);
-/// A blocker at least this old makes the pre-check refuse before any lease,
-/// so a long job never fences writes for a wait that cannot end soon.
+/// A blocker at least this old makes the pre-check of a daemon without the
+/// soft phase refuse before any lease, so a long job never fences writes for
+/// a wait that cannot end soon.
 pub(super) const PRECHECK_LONG: Duration = Duration::from_secs(30);
 
 #[derive(Debug, PartialEq)]
@@ -38,17 +48,28 @@ fn began(blocker: &Value) -> Option<SystemTime> {
 
 fn is_long(blocker: &Value, now: SystemTime) -> bool {
     // A request waiting on a person has no deadline of its own.
-    if blocker["kind"] == "request" && blocker["phase"] == "confirming" {
+    if is_confirming(blocker) {
         return true;
     }
     began(blocker).is_some_and(|at| now.duration_since(at).is_ok_and(|age| age >= PRECHECK_LONG))
 }
 
-/// Decide from one status whether to take a lease at all. The refusal lists
-/// every blocker, not only the long ones.
+fn is_confirming(blocker: &Value) -> bool {
+    blocker["kind"] == "request" && blocker["phase"] == "confirming"
+}
+
+/// Decide from one status whether to go on at all. With the soft phase only a
+/// request waiting on a person refuses here; everything else is first asked
+/// to pause. Without it a blocker at least [`PRECHECK_LONG`] old refuses. The
+/// refusal lists every blocker, not only the long ones.
 pub(super) fn precheck(status: &Value, now: SystemTime) -> Result<Precheck, GuiError> {
     let idle = strata_client::drain_idle(status)?;
-    if idle.blockers.iter().any(|b| is_long(b, now)) {
+    let refuses = if strata_client::has_feature(status, strata_client::DRAIN_PREPARE_FEATURE) {
+        idle.blockers.iter().any(is_confirming)
+    } else {
+        idle.blockers.iter().any(|b| is_long(b, now))
+    };
+    if refuses {
         Ok(Precheck::Busy(idle.blockers))
     } else {
         Ok(Precheck::Ready)
@@ -72,7 +93,7 @@ pub(super) fn busy_error(kind: &str, blockers: Vec<Value>) -> GuiError {
     };
     GuiError::new(
         Code::Busy,
-        "The daemon is busy with work that may take a while. Nothing was changed and writes stay open. Try again when it finishes.",
+        "The daemon can't stop yet. Nothing was changed and writes stayed open. Try again when the work it names finishes.",
         blockers_detail(reason, blockers, json!({})),
     )
 }
@@ -86,7 +107,7 @@ pub(super) fn timeout_error(kind: &str, blockers: Vec<Value>, waited: Duration) 
     };
     GuiError::new(
         Code::Busy,
-        "The daemon did not become idle in time. No changes were made and writes are open again. Try again when it finishes.",
+        "The daemon stayed busy after new writes were paused, so this was called off. Nothing was changed and writes are open again. Try again when the work it names finishes.",
         blockers_detail(reason, blockers, json!({"waited_s": waited.as_secs()})),
     )
 }
@@ -136,7 +157,7 @@ mod tests {
 
     fn status(blockers: Value) -> Value {
         json!({
-            "features": ["daemon.seal_check"],
+            "features": ["daemon.seal_check", strata_client::DRAIN_PREPARE_FEATURE],
             "seal_check": {"idle": blockers.as_array().unwrap().is_empty(),
                            "blockers": blockers, "more": 0},
         })
@@ -147,12 +168,25 @@ mod tests {
                "started_at": serde_rfc3339::format(&start).unwrap()})
     }
 
+    fn legacy(blockers: Value) -> Value {
+        json!({
+            "features": ["daemon.seal_check"],
+            "seal_check": {"idle": blockers.as_array().unwrap().is_empty(),
+                           "blockers": blockers, "more": 0},
+        })
+    }
+
+    fn request(method: &str, phase: &str, start: SystemTime) -> Value {
+        json!({"kind": "request", "method": method, "phase": phase,
+               "started_at": serde_rfc3339::format(&start).unwrap()})
+    }
+
     #[test]
-    fn a_young_blocker_is_ready_and_an_old_one_is_busy() {
+    fn a_legacy_daemon_keeps_the_age_precheck() {
         let now = at(1_000);
-        let young = status(json!([pass("du_scan", at(1_000 - 29))]));
+        let young = legacy(json!([pass("du_scan", at(1_000 - 29))]));
         assert_eq!(precheck(&young, now).unwrap(), Precheck::Ready);
-        let old = status(json!([
+        let old = legacy(json!([
             pass("du_scan", at(1_000 - 30)),
             pass("catch_up", at(999))
         ]));
@@ -160,17 +194,32 @@ mod tests {
             panic!("an old blocker refuses");
         };
         assert_eq!(all.len(), 2, "the refusal lists every blocker");
-        assert_eq!(precheck(&status(json!([])), now).unwrap(), Precheck::Ready);
+        assert_eq!(precheck(&legacy(json!([])), now).unwrap(), Precheck::Ready);
     }
 
     #[test]
-    fn a_confirming_request_is_long_whatever_its_age() {
-        let now = at(1_000);
-        let status = status(
-            json!([{"kind": "request", "method": "rm", "phase": "confirming",
-            "started_at": serde_rfc3339::format(&at(999)).unwrap()}]),
+    fn a_yielding_scan_of_any_age_does_not_refuse() {
+        let now = at(10_000);
+        let scan = status(json!([
+            pass("du_scan", at(10_000 - 21 * 60)),
+            pass("old_tree", at(1))
+        ]));
+        assert_eq!(precheck(&scan, now).unwrap(), Precheck::Ready);
+        let push = status(json!([request("push", "locked", at(10_000 - 3600))]));
+        assert_eq!(
+            precheck(&push, now).unwrap(),
+            Precheck::Ready,
+            "a long request is waited for, not refused"
         );
+    }
+
+    #[test]
+    fn a_confirming_request_refuses_before_prepare() {
+        let now = at(1_000);
+        let status = status(json!([request("rm", "confirming", at(999))]));
         assert!(matches!(precheck(&status, now).unwrap(), Precheck::Busy(_)));
+        let legacy = legacy(json!([request("rm", "confirming", at(999))]));
+        assert!(matches!(precheck(&legacy, now).unwrap(), Precheck::Busy(_)));
     }
 
     #[test]

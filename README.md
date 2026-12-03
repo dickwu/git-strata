@@ -305,7 +305,7 @@ plist; installing it is a human step. Its content (from
 | --- | --- | --- |
 | `git-strata daemon status` | Asks the socket; never fails for a down daemon or missing config | `{running, socket, session?, holders:[], unknown_publishes:[], alerts:[], config?:{generation,hash,loaded_at,last_attempt,restart_required}, version?, pid?, started?, activity?, busy?, volume?, scan?, draining?, inflight?, store_schema?, handover?}` |
 | `git-strata daemon start` | Bootstraps an unloaded agent or kickstarts a loaded, stopped agent | `{}` on start, `{already:true}` if running. `InvalidInput` `no_plist` if the plist is missing. A disabled agent returns `Unsupported` (`agent_disabled`). Open GIT STRATA to finish an app update if one is in progress. See `foreign_home` / `foreign_agent` below. |
-| `git-strata daemon stop` | `launchctl bootout`, then waits up to 10 s for launchd to confirm the label is absent | `{}` after unload or `{already:true}` if absent. `Unknown` `launchctl` at `step: print` for a failed initial probe or `step: bootout_wait` on timeout. See `foreign_home` / `foreign_agent` below. |
+| `git-strata daemon stop` | `launchctl bootout`, then waits up to 10 s for launchd to confirm the label is absent | `{}` after unload or `{already:true}` if absent. `Unknown` `launchctl` at `step: print` for a failed initial probe or `step: bootout_wait` on timeout. Waits at most 75 s for a launch GIT STRATA has in flight; then (or at once if that launchctl outlived the app's limit, or if the app held the launch gate for all of its 30 s wait: `ahead_of_launch: launch_gate_held`) it stops anyway and re-checks for 15 s, adding `ahead_of_launch`, `rebootouts` and, if the launch is still running, `launch_child_running: true` (run `daemon stop` again if the daemon comes back). A failed check for that launchctl past the limit still re-checks (`ahead_of_launch: launch_child_unknown`, `launch_child_unknown: true`). Each re-check bootout waits for launchd to confirm the unload, and a job still loaded when the re-check ends is `step: bootout_wait`, never success. See `foreign_home` / `foreign_agent` below. |
 
 `draining`, `inflight` and `store_schema` are optional status fields from
 daemons with `daemon.drain`. If the status reports a sealed Move, open GIT STRATA
@@ -1190,17 +1190,26 @@ PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 ## Disk usage (`du`)
 
 `git-strata du` reports the data root's size from the daemon's cache in about
-a second; `git-strata du --refresh` re-sizes everything in the background
-(poll `du` until `data.scan.running` is false). Every figure carries `as_of`
-(when it was measured) plus `stale` / `pending` unit counts. Read-only; needs
+a second; `git-strata du --refresh` re-sizes everything in the background.
+Poll `du` until `data.scan.running` is false; then `data.scan.last_full.started`
+at or after your request confirms the sweep. `running` stays true while a
+refresh is owed, also while an update, restart or move holds the scan back
+(`data.scan.paused` is true then). A cancel or a daemon restart ends the scan
+without that sweep. Every figure carries `as_of`
+(when its measurement finished) plus `stale` / `pending` unit counts. Read-only; needs
 the daemon.
 
-`data.scan` reports the background pass: `running`, `started`, `active` (units
+`data.scan` reports the background pass: `running` (a pass runs or a full
+sweep is owed), `paused` (none runs now, yet a sweep is owed or units wait;
+absent from daemons before 0.3.7, read it as false), `started`, `active` (units
 being measured now), `done`, `queued`, `full`, `last_full`, `failed` (every
 failed measurement) and `unresolved` (one `{unit, error, at}` per unit whose
 last measurement failed, dropped once that unit is measured or confirmed gone;
-a directory that cannot be read keeps the entries of the units under it).
-`daemon status` carries `running`, `active`, `queued`, `done`, `full` and
+a directory that cannot be read keeps the entries of the units under it). A
+`--refresh` sweep counts a unit whose measurement fails as done with that error;
+plain reads retry it 10 minutes after the failure, so a unit that always fails
+never keeps `running` true.
+`daemon status` carries `running`, `paused`, `active`, `queued`, `done`, `full` and
 `unresolved_n` (the length of `unresolved`) as `data.scan`.
 
 Groups: `store` (`db` = store.db + -wal/-shm, sized every call; `blobs`, `tmp`,

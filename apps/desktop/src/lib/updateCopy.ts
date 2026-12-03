@@ -60,6 +60,8 @@ export function updateCopy(
         : "Daemon didn't come back after the update";
     case 'waiting_permission':
       return 'Waiting for macOS permission (Files and Folders)';
+    case 'permission_pending':
+      return 'The daemon is waiting for macOS permission (Files and Folders)';
     case 'cancelled':
       return kind === 'restart' ? 'Restart cancelled' : 'Update cancelled';
     case 'not_starting':
@@ -78,11 +80,46 @@ export function updateCopy(
   }
 }
 
+/** The Homebrew command for a by-hand update of the app. */
+export const BREW_UPGRADE_COMMAND = 'brew upgrade --cask dickwu/tap/git-strata-desktop';
+
+/** The short form, for an error line: why there is no in-app update. */
+export const MANUAL_UPDATE_SHORT =
+  'This version can’t install the update itself. Install it by hand';
+
+/**
+ * The opening of the by-hand dialog: what cannot happen and why. `reason` is
+ * the feed's plain-text `manual_reason`, rendered as text, never as markup.
+ */
+export function manualUpdateIntro({
+  appVersion,
+  minUpdatableFrom,
+  reason,
+}: {
+  appVersion?: string;
+  minUpdatableFrom?: string;
+  reason?: string;
+}): string {
+  const who = appVersion ? `GIT STRATA ${appVersion}` : 'This version of GIT STRATA';
+  const parts = [`${who} can’t install this update from inside the app.`];
+  if (reason) parts.push(reason);
+  if (minUpdatableFrom) {
+    parts.push(
+      `In-app updates start at ${minUpdatableFrom}, so this one update has to be installed by hand.`
+    );
+  } else {
+    parts.push('This one update has to be installed by hand.');
+  }
+  parts.push('Your sessions, store and settings are not touched.');
+  return parts.join(' ');
+}
+
 export function operationErrorCopy(operation: UpdateOperation): string | undefined {
   const error = operation.error;
   if (!error) return undefined;
   const why = reason(error);
-  if (why === 'below_min_updatable_from') return 'Update by hand';
+  if (why === 'below_min_updatable_from') return MANUAL_UPDATE_SHORT;
+  if (why === 'update_handoff_unrecorded') return handoffUnrecordedCopy(error.detail);
   const drained = drainErrorCopy(error);
   if (drained !== null) return drained;
   if (
@@ -97,6 +134,23 @@ export function operationErrorCopy(operation: UpdateOperation): string | undefin
   );
 }
 
+/**
+ * A rollback whose daemon handoff could not be saved: the earlier app is not
+ * reopened, since without that record it would start a stopped daemon again.
+ */
+function handoffUnrecordedCopy(detail: unknown): string {
+  const from =
+    detail && typeof detail === 'object' && typeof (detail as { from?: unknown }).from === 'string'
+      ? (detail as { from: string }).from
+      : undefined;
+  const app = from ? `GIT STRATA ${from}` : 'the earlier version';
+  return (
+    `The rollback to ${app} is not finished: GIT STRATA couldn’t save the daemon handoff, ` +
+    `so ${app} was not reopened. Check that ~/Library/Application Support has free space ` +
+    `and can be written to, then roll back again.`
+  );
+}
+
 function downloadSizes(received?: number | null, total?: number | null): string | undefined {
   if (received == null || total == null || total <= 0) return undefined;
   return `${formatMb(received)} of ${formatMb(total)} MB`;
@@ -104,4 +158,27 @@ function downloadSizes(received?: number | null, total?: number | null): string 
 
 function formatMb(bytes: number): string {
   return (bytes / 1_000_000).toFixed(1);
+}
+
+export type PermissionPendingKind = 'restart' | 'move' | 'setup';
+
+/**
+ * A restart, Move or Setup whose budget ended on the macOS permission
+ * prompt: what to allow, and the one click that finishes without starting
+ * the operation over.
+ */
+export function permissionPendingCopy(kind: PermissionPendingKind): {
+  action: string;
+  hint: string;
+} {
+  const action = { restart: 'Finish restart', move: 'Finish move', setup: 'Finish setup' }[kind];
+  const again = {
+    restart: 'It does not restart the daemon again.',
+    move: 'It only checks the daemon again.',
+    setup: 'It does not set up the daemon again.',
+  }[kind];
+  return {
+    action,
+    hint: `Allow access in System Settings → Privacy & Security → Files and Folders, then click ${action}. ${again}`,
+  };
 }

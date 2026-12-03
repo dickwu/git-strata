@@ -33,6 +33,11 @@ pub struct UpdateTarget {
     /// The running App is below the manifest's minimum for in-app updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manual_download_url: Option<String>,
+    /// Plain text from the feed (`git_strata.manual_reason`): why an App
+    /// below the minimum must update by hand. Shown only with
+    /// `manual_download_url`, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual_reason: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +52,24 @@ struct AppMetadata {
     notes_url: Option<String>,
     store_schema: Option<u32>,
     min_updatable_from: Option<String>,
+    manual_reason: Option<String>,
+}
+
+/// Longest `manual_reason` shown; a longer one is cut at a character.
+const MANUAL_REASON_MAX: usize = 400;
+
+/// The feed's reason as one plain line: control characters become spaces,
+/// runs of whitespace collapse, and it is cut at [`MANUAL_REASON_MAX`].
+fn plain_reason(raw: &str) -> Option<String> {
+    let line = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cut: String = line.chars().take(MANUAL_REASON_MAX).collect();
+    (!cut.is_empty()).then_some(cut)
 }
 
 pub(crate) fn malformed_manifest() -> GuiError {
@@ -93,6 +116,10 @@ pub(crate) fn read(candidate: &UpdateCandidate, installed: &str) -> Result<Manif
         }
         None => None,
     };
+    let manual_reason = manual_download_url
+        .as_ref()
+        .and(metadata.manual_reason.as_deref())
+        .and_then(plain_reason);
     let notes_url = metadata
         .notes_url
         .filter(|url| tauri::Url::parse(url).is_ok_and(|parsed| parsed.scheme() == "https"));
@@ -103,6 +130,7 @@ pub(crate) fn read(candidate: &UpdateCandidate, installed: &str) -> Result<Manif
         store_schema: metadata.store_schema,
         min_updatable_from: metadata.min_updatable_from,
         manual_download_url,
+        manual_reason,
     }))
 }
 

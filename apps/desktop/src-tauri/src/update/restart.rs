@@ -43,6 +43,50 @@ type Progress<'a> = dyn FnMut(UpdateState) + Send + 'a;
 pub struct RestartController {
     inspect_bundle: Arc<InspectBundle>,
     phase: Mutex<Option<Phase>>,
+    /// A restart that ended [`UpdateState::PermissionPending`]: the next
+    /// Restart finishes it instead of restarting again (in memory only; a
+    /// relaunched App runs a normal restart).
+    pending: Mutex<Option<PendingRestart>>,
+}
+
+/// What a permission-pending restart waits for: launchd's process for this
+/// plist and program serving `expected_version` (and, from a daemon that
+/// reports it, the bundle's running-image hash).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingRestart {
+    expected_version: String,
+    cdhash: Option<String>,
+}
+
+/// How a restart's wait for the new daemon ended without an error.
+#[derive(Debug, PartialEq, Eq)]
+enum Respawned {
+    /// The new daemon serves the expected build.
+    Serving,
+    /// The budget ran out while launchd's new process `pid` (verified
+    /// against the plist and program) waits on the volume-permission prompt.
+    PermissionPending,
+}
+
+/// What the next Restart found for a [`PendingRestart`].
+enum Pending {
+    /// The process serves the expected build: the restart is done.
+    Finished,
+    /// It still waits on the permission prompt, or the reads were
+    /// inconclusive: keep it, the next click checks again.
+    Waiting,
+    /// Positive evidence it is gone or something else serves: run a normal
+    /// restart.
+    Gone,
+}
+
+/// launchd's job for this app's plist and program (Codex l2r2 #7).
+enum OwnedJob {
+    Running(u32),
+    /// Loaded, between processes: right after access was allowed launchd
+    /// can show the job without a PID before it respawns. Not absent: a
+    /// pending restart waits through it.
+    AwaitingPid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,8 +126,6 @@ struct BundleDecision {
     reregister: bool,
     cdhash: Option<String>,
 }
-
-const CDHASH_FEATURE: &str = "daemon.cdhash";
 
 struct RestartFlight<'a>(&'a Mutex<Option<Phase>>);
 
@@ -128,7 +170,15 @@ impl RestartController {
         Self {
             inspect_bundle: Arc::new(inspect_bundle),
             phase: Mutex::new(None),
+            pending: Mutex::new(None),
         }
+    }
+
+    /// Whether a permission-pending restart waits for its Finish click. The
+    /// window reads it so **Finish restart** stays reachable after the
+    /// dialog is closed (Codex l2r1 #9).
+    pub fn finish_pending(&self) -> bool {
+        self.pending.lock().unwrap().is_some()
     }
 
     /// Returns true when this restart accepted Cancel. A seal in flight or a
@@ -163,6 +213,24 @@ impl RestartController {
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let flight = self.begin()?;
+        // A restart that ended waiting for permission: once access is
+        // allowed, this click finishes it (no second restart). Asking again
+        // while the prompt is still open is harmless.
+        let pending = self.pending.lock().unwrap().clone();
+        if let Some(pending) = pending {
+            match pending_state(target, &pending).await {
+                Pending::Finished => {
+                    *self.pending.lock().unwrap() = None;
+                    progress(UpdateState::Done);
+                    return Ok(());
+                }
+                Pending::Waiting => {
+                    progress(UpdateState::PermissionPending);
+                    return Ok(());
+                }
+                Pending::Gone => *self.pending.lock().unwrap() = None,
+            }
+        }
         let mut lease = DrainLease::Absent;
         let mut last_progress = None;
         let seal = self
@@ -251,13 +319,24 @@ impl RestartController {
             wait_for_respawn(target, &observation, clock, progress).await
         };
         match waited {
-            Ok(()) => {
-                let _ = super::registration::write_stamp(
+            Ok(Respawned::PermissionPending) => {
+                // Bounded (Codex r3 #4): no stamp; the next Restart finishes.
+                *self.pending.lock().unwrap() = Some(PendingRestart {
+                    expected_version: observation.expected_version.clone(),
+                    cdhash: observation.cdhash.clone(),
+                });
+                progress(UpdateState::PermissionPending);
+                Ok(())
+            }
+            Ok(Respawned::Serving) => {
+                super::registration::record_serving(
                     &target.login_home,
                     &super::registration::RegistrationStamp::from_bundle(
                         &observation.expected_version,
                         observation.cdhash.clone(),
                     ),
+                    &target.program,
+                    target.service.as_ref(),
                 );
                 progress(UpdateState::Done);
                 Ok(())
@@ -302,9 +381,9 @@ impl RestartController {
     }
 
     /// The soft phase: background passes yield while writes still run,
-    /// until the daemon's seal check is idle (`Ok(Some(status))`), the
-    /// shared drain ceiling passes (drain_timeout) or the user cancels
-    /// (`Ok(None)`). No lease exists yet, so nothing is fenced.
+    /// until the daemon's seal check is idle (`Ok(Some(status))`) or the
+    /// user cancels (`Ok(None)`). No lease exists yet, so nothing is fenced
+    /// and the wait has no ceiling.
     #[allow(clippy::too_many_arguments)]
     async fn soft_phase(
         &self,
@@ -350,9 +429,9 @@ impl RestartController {
                 progress(next.clone());
                 last_progress = Some(next);
             }
-            if waited >= DRAIN_WAIT && !flight.cancelled() {
-                return Err(drain_wait::timeout_error("restart", view.blockers, waited));
-            }
+            // No ceiling here: nothing is fenced, background passes have
+            // been asked to pause, and what is left (a user's push, say) is
+            // shown with its age until it finishes or the user cancels.
             if !flight.cancelled() {
                 clock.sleep(POLL_INTERVAL).await;
             }
@@ -374,22 +453,26 @@ impl RestartController {
         strata_client::require_feature(&status, DRAIN_FEATURE)?;
         let previous = identity(&status)?;
         target.verify_job(previous.pid, true).await?;
-        self.check_bundle(target, &status, &previous.version, acknowledgement)
+        let first = self
+            .check_bundle(target, &status, &previous.version, acknowledgement)
             .await?;
-        // A long-running blocker refuses here, before any lease, so writes are
+        if first.reregister {
+            target.check_reregister().await?;
+        }
+        // Before any lease: a request waiting on a person refuses; a daemon
+        // without the soft phase also refuses on long work, so writes are
         // never fenced for a wait that cannot end soon.
         if let Precheck::Busy(blockers) = drain_wait::precheck(&status, clock.now())? {
             return Err(drain_wait::busy_error("restart", blockers));
         }
 
-        // The ceiling counts from the soft phase, or else from the first
-        // lease. A re-acquire after `lease_lost` keeps it. One ceiling
-        // (DRAIN_WAIT) covers both phases.
+        // The ceiling (DRAIN_WAIT) counts from the first lease, when writes
+        // are fenced; a re-acquire after `lease_lost` keeps it. The soft
+        // phase before it fences nothing and has no ceiling.
         let mut drain_started: Option<Instant> = None;
         let mut status = status;
         if strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE) {
             let started = clock.monotonic();
-            drain_started = Some(started);
             match self
                 .soft_phase(
                     target, &previous, clock, flight, progress, started, prepared,
@@ -525,6 +608,11 @@ impl RestartController {
                     .check_bundle(target, &status, &previous.version, acknowledgement)
                     .await?;
                 target.verify_job(previous.pid, true).await?;
+                // Codex r3 #5: never seal (stop) for a re-register that
+                // could not bootstrap the app's daemon.
+                if expected.reregister {
+                    target.check_reregister().await?;
+                }
                 if !flight.begin_seal() {
                     return Ok(None);
                 }
@@ -643,9 +731,10 @@ impl RestartController {
         let running_hash = status["cdhash"]
             .as_str()
             .map(|value| value.to_ascii_lowercase());
-        let reports_hash = status["features"]
-            .as_array()
-            .is_some_and(|features| features.iter().any(|feature| feature == CDHASH_FEATURE));
+        // Only the running image's hash proves what serves (Codex r3 #6): a
+        // 0.3.4-0.3.6 daemon's `daemon.cdhash` hashes its file, which an
+        // update may already have replaced, so such a daemon is re-registered.
+        let reports_hash = super::registration::reports_running_hash(status);
         let reregister = version != running_version
             || !reports_hash
             || match (bundle.cdhash.as_deref(), running_hash.as_deref()) {
@@ -727,6 +816,39 @@ impl RestartTarget {
     }
 
     async fn verify_job(&self, pid: u32, require_respawn: bool) -> Result<(), GuiError> {
+        let dump = self.owned_dump(require_respawn).await?;
+        if job_field(&dump, "pid").and_then(|value| value.parse().ok()) != Some(pid) {
+            return Err(failure(
+                Code::Busy,
+                "daemon_pid_mismatch",
+                "The daemon answering the socket does not match the launch agent's PID",
+            ));
+        }
+        if require_respawn && !has_restart_policy(&dump) {
+            return Err(failure(
+                Code::Unsupported,
+                "agent_keepalive_mismatch",
+                "The loaded launch agent must have KeepAlive.SuccessfulExit set to false",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Codex l2r2 #7: launchd's job for this app's plist and program,
+    /// running or loaded between processes (no PID yet, e.g. right after
+    /// access was allowed). An unloaded job is `agent_unloaded`.
+    async fn owned_job(&self) -> Result<OwnedJob, GuiError> {
+        let dump = self.owned_dump(false).await?;
+        Ok(
+            match job_field(&dump, "pid").and_then(|value| value.parse().ok()) {
+                Some(pid) => OwnedJob::Running(pid),
+                None => OwnedJob::AwaitingPid,
+            },
+        )
+    }
+
+    /// The loaded job's dump, verified to be this app's plist and program.
+    async fn owned_dump(&self, require_respawn: bool) -> Result<String, GuiError> {
         let program = self.program.clone();
         let plist = plist_for_home(&self.login_home);
         let service = Arc::clone(&self.service);
@@ -765,21 +887,7 @@ impl RestartTarget {
                     "The launch agent does not run this app's bundled daemon",
                 ));
             }
-            if job_field(&dump, "pid").and_then(|value| value.parse().ok()) != Some(pid) {
-                return Err(failure(
-                    Code::Busy,
-                    "daemon_pid_mismatch",
-                    "The daemon answering the socket does not match the launch agent's PID",
-                ));
-            }
-            if require_respawn && !has_restart_policy(&dump) {
-                return Err(failure(
-                    Code::Unsupported,
-                    "agent_keepalive_mismatch",
-                    "The loaded launch agent must have KeepAlive.SuccessfulExit set to false",
-                ));
-            }
-            Ok(())
+            Ok(dump)
         })
         .await
     }
@@ -808,11 +916,63 @@ impl RestartTarget {
         }
     }
 
+    /// The socket's directory: the launch gate, stop intent and shutdown
+    /// record live there.
+    fn config_dir(&self) -> PathBuf {
+        self.socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    /// Before a re-register changes anything: the plist must name the
+    /// bundled daemon, and no earlier label change may still land.
+    async fn check_reregister(&self) -> Result<(), GuiError> {
+        let plist = plist_for_home(&self.login_home);
+        let program = self.program.clone();
+        let service = Arc::clone(&self.service);
+        blocking(move || {
+            crate::update::registration::check_plist_program(&plist, &program)?;
+            if service.mutation_outstanding(AGENT_LABEL)? {
+                return Err(crate::update::registration::launch_unsettled());
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn reregister(&self, clock: &dyn Clock, deadline: Instant) -> Result<(), GuiError> {
         self.wait_until_stopped(clock, deadline).await?;
-        let service = Arc::clone(&self.service);
-        blocking(move || service::disable_and_bootout_stopped(service.as_ref())).await?;
         let plist = plist_for_home(&self.login_home);
+        // Checked again after the stop: the plist may have changed while
+        // the daemon drained. Nothing has changed yet; the job stays down.
+        {
+            let (plist, program) = (plist.clone(), self.program.clone());
+            blocking(move || crate::update::registration::check_plist_program(&plist, &program))
+                .await?;
+        }
+        let journal = Arc::new(crate::update::registration::journal(&self.login_home));
+        // verify_job refused a disabled label before the drain (agent_disabled).
+        let config_dir = self.config_dir();
+        crate::update::reregister_journal::begin_known(&journal, true, &plist, &config_dir)?;
+        let unwind = |journal: Arc<crate::update::txn::TxnStore>| {
+            let service = Arc::clone(&self.service);
+            blocking(move || {
+                crate::update::reregister_journal::unwind(&journal, service.as_ref());
+                Ok(())
+            })
+        };
+        let service = Arc::clone(&self.service);
+        crate::update::registration::drop_stamp_before(
+            journal.path(),
+            crate::update::registration::RegistrationChange::RestartReregister,
+        );
+        if let Err(error) =
+            blocking(move || service::disable_and_bootout_stopped(service.as_ref())).await
+        {
+            let _ = unwind(Arc::clone(&journal)).await;
+            return Err(error);
+        }
         let printer = Arc::clone(&self.service);
         let outcome = service::wait_for_bootout(
             || {
@@ -828,28 +988,112 @@ impl RestartTarget {
         )
         .await;
         if outcome != service::BootoutOutcome::Unloaded {
-            let service = Arc::clone(&self.service);
-            let _ = blocking(move || service.enable(AGENT_LABEL)).await;
+            let _ = unwind(Arc::clone(&journal)).await;
             return Err(failure(
                 Code::Busy,
                 "bootout_still_loaded",
                 "The launch agent did not unload after re-registration",
             ));
         }
+        let _ = crate::update::reregister_journal::advance_unloaded(&journal, &config_dir);
         let service = Arc::clone(&self.service);
         let plist_for_bootstrap = plist.clone();
+        let program = self.program.clone();
+        let gate_dir = config_dir.clone();
+        let update_json = journal.path().to_path_buf();
+        let launch_journal = Arc::clone(&journal);
+        // Codex r3 #1: a CLI stop that lands while the job is unloaded wins.
+        // Codex r3 #5: a plist replaced after the unload is not bootstrapped
+        // (the unwind re-enables the label; the job stays down).
         match blocking(move || {
-            service::enable_and_bootstrap(service.as_ref(), &plist_for_bootstrap)
+            crate::update::registration::check_plist_program(&plist_for_bootstrap, &program)?;
+            crate::update::registration::drop_stamp_before(
+                &update_json,
+                crate::update::registration::RegistrationChange::RestartBootstrap,
+            );
+            // Codex l2r1 #5: checked again inside the gated dispatch, after
+            // `enable` and right before `bootstrap` (the plist can change
+            // while this flow waits for the gate).
+            // Codex l2r2 #4: the launch evidence is journaled right before
+            // the bootstrap; a failure that may still land keeps it.
+            let dispatched = std::cell::Cell::new(false);
+            let result =
+                crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
+                    service.enable(AGENT_LABEL)?;
+                    crate::update::registration::recheck_stop(&gate_dir)?;
+                    service::journaled_bootstrap(
+                        service.as_ref(),
+                        &plist_for_bootstrap,
+                        Some(&program),
+                        &gate_dir,
+                        &launch_journal,
+                        &dispatched,
+                    )
+                });
+            if let Err(error) = &result {
+                crate::update::reregister_journal::launch_failed(
+                    &launch_journal,
+                    service.as_ref(),
+                    dispatched.get(),
+                    error,
+                );
+            }
+            result
         })
         .await
         {
-            Ok(()) => Ok(()),
-            Err(error) => {
+            Ok(()) => {
                 let service = Arc::clone(&self.service);
-                let _ = blocking(move || service.enable(AGENT_LABEL)).await;
+                let settled = Arc::clone(&journal);
+                let _ = blocking(move || {
+                    let _ = crate::update::reregister_journal::mark_bootstrapped(&settled);
+                    crate::update::reregister_journal::settle(&settled, service.as_ref());
+                    Ok(())
+                })
+                .await;
+                Ok(())
+            }
+            Err(error) => {
+                let _ = unwind(Arc::clone(&journal)).await;
                 Err(error)
             }
         }
+    }
+
+    /// The shutdown record's identity now (`last_shutdown.json`).
+    async fn shutdown_identity(&self) -> Option<String> {
+        let dir = self.config_dir();
+        blocking(move || Ok(crate::update::registration::last_shutdown_identity(&dir)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Codex l2r1 #3: the job read unloaded twice, and something other than
+    /// this Restart unloaded it (Restart never unloads or SIGTERMs anything
+    /// once its wait began): a 0.3.4–0.3.6 CLI's stop, which records no
+    /// intent. Evidence, any of: this wait saw the new process (`seen_new`,
+    /// a reply from a new PID or its volume prompt); the app's own
+    /// bootstrap landed and no daemon shut down since
+    /// ([`reregister_journal::external_unload`]); or a daemon run ended on
+    /// SIGTERM after the wait began (`baseline` is the record then). A
+    /// failed read counts as a stop: the job stays down until Start.
+    async fn stopped_externally(&self, seen_new: bool, baseline: Option<String>) -> bool {
+        if seen_new {
+            return true;
+        }
+        let dir = self.config_dir();
+        let journal = crate::update::registration::journal(&self.login_home);
+        blocking(move || {
+            use crate::update::registration::{last_shutdown_identity, last_shutdown_mode};
+            Ok(
+                crate::update::reregister_journal::external_unload(&journal, &dir)
+                    || (last_shutdown_mode(&dir).as_deref() == Some("sigterm")
+                        && last_shutdown_identity(&dir) != baseline),
+            )
+        })
+        .await
+        .unwrap_or(true)
     }
 
     async fn job_loaded(&self) -> Result<bool, GuiError> {
@@ -860,7 +1104,22 @@ impl RestartTarget {
     async fn bootstrap_job(&self) -> Result<(), GuiError> {
         let service = Arc::clone(&self.service);
         let plist = plist_for_home(&self.login_home);
-        blocking(move || service.bootstrap(&plist)).await
+        let config_dir = self.config_dir();
+        let program = self.program.clone();
+        let update_json = crate::update::cache::path(&self.login_home);
+        // Codex r3 #1: the heal after two unloaded reads honors a CLI stop.
+        // Codex r3 #5: and bootstraps only a plist naming the app's daemon.
+        blocking(move || {
+            crate::update::registration::check_plist_program(&plist, &program)?;
+            crate::update::registration::drop_stamp_before(
+                &update_json,
+                crate::update::registration::RegistrationChange::RestartHeal,
+            );
+            crate::update::registration::gated_launch(&config_dir, service.as_ref(), || {
+                service::bootstrap_checked(service.as_ref(), &plist, Some(&program))
+            })
+        })
+        .await
     }
 }
 
@@ -904,10 +1163,78 @@ async fn reregister_and_wait(
     observation: &RestartObservation,
     clock: &dyn Clock,
     progress: &mut Progress<'_>,
-) -> Result<(), GuiError> {
+) -> Result<Respawned, GuiError> {
     progress(UpdateState::StartingDaemon);
     target.reregister(clock, observation.deadline).await?;
     wait_for_respawn(target, observation, clock, progress).await
+}
+
+/// The macOS volume-permission prompt holds the daemon's store open.
+fn permission_shaped(error: &GuiError) -> bool {
+    busy(error, "store_unavailable")
+        && matches!(
+            error.detail["last_error"]["detail"]["errno"].as_i64(),
+            Some(1 | 4 | 13)
+        )
+}
+
+/// The next Restart's check of a permission-pending restart: one status
+/// read and launchd's job, never a launchctl change. Only positive evidence
+/// forgets it (Codex l2r1 #9): another build answering, or launchd no
+/// longer running the restarted job. A `Busy starting` reply right after
+/// access was allowed, a transient error, an unreadable job or this app's
+/// job loaded between processes (Codex l2r2 #7) keeps it.
+async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pending {
+    match target.status(RPC_TIMEOUT).await {
+        Ok(status) => {
+            let Ok(id) = identity(&status) else {
+                return Pending::Waiting;
+            };
+            let other_image = super::registration::reports_running_hash(&status)
+                && matches!(
+                    (pending.cdhash.as_deref(), status["cdhash"].as_str()),
+                    (Some(expected), Some(found)) if !expected.eq_ignore_ascii_case(found)
+                );
+            if id.version != pending.expected_version || other_image {
+                return Pending::Gone;
+            }
+            // launchd's process for this plist and program serves the
+            // expected build: the restart's target, whether or not launchd
+            // respawned it after access was allowed.
+            match target.verify_job(id.pid, false).await {
+                Ok(()) => {
+                    super::registration::record_serving(
+                        &target.login_home,
+                        &super::registration::RegistrationStamp::from_bundle(
+                            &pending.expected_version,
+                            pending.cdhash.clone(),
+                        ),
+                        &target.program,
+                        target.service.as_ref(),
+                    );
+                    Pending::Finished
+                }
+                Err(error) if job_changed(&error) => Pending::Gone,
+                Err(_) => Pending::Waiting,
+            }
+        }
+        // The prompt, `Busy starting` or a transient failure: launchd's job
+        // decides. Running or awaiting its PID, this app's job is still the
+        // restart's target; only an unloaded or changed job is gone.
+        Err(_) => match target.owned_job().await {
+            Ok(OwnedJob::Running(_) | OwnedJob::AwaitingPid) => Pending::Waiting,
+            Err(error) if job_changed(&error) => Pending::Gone,
+            Err(_) => Pending::Waiting,
+        },
+    }
+}
+
+/// A launchd read proving the restarted job is no longer this app's job.
+fn job_changed(error: &GuiError) -> bool {
+    matches!(
+        error.reason(),
+        Some("agent_unloaded" | "agent_program_mismatch" | "foreign_agent")
+    )
 }
 
 async fn wait_for_respawn(
@@ -915,49 +1242,58 @@ async fn wait_for_respawn(
     observation: &RestartObservation,
     clock: &dyn Clock,
     progress: &mut Progress<'_>,
-) -> Result<(), GuiError> {
-    let mut deadline = observation.deadline;
+) -> Result<Respawned, GuiError> {
+    // Bounded (Codex r3 #4): the permission wait no longer suspends the
+    // deadline. A wait that ends on the prompt is PermissionPending.
+    let deadline = observation.deadline;
     let waiting = UpdateState::WaitingDaemon { since: clock.now() };
-    let mut permission_since = None;
+    let mut permission = false;
+    // Codex l2r2 #7: the prompt was the last conclusive read. A transient
+    // error afterwards keeps it (only a reply proves the prompt passed), so
+    // a wait that ends on one is still pending.
+    let mut prompt = false;
     let mut last_mismatch = None;
+    let mut mismatched_cdhash: Option<String> = None;
     let mut unloaded = 0_u8;
     let mut healed = false;
+    // Codex l2r1 #3: what this wait starts from, for telling a stop by a
+    // CLI that records no intent from an unload nobody asked for.
+    let baseline = target.shutdown_identity().await;
+    let mut seen_new = false;
     progress(waiting.clone());
     loop {
         let left = deadline.saturating_duration_since(clock.monotonic());
-        let budget = if permission_since.is_some() {
-            RPC_TIMEOUT
-        } else if left.is_zero() {
+        if left.is_zero() {
             break;
-        } else {
-            left.min(RPC_TIMEOUT)
-        };
+        }
+        let budget = left.min(RPC_TIMEOUT);
         let status = tokio::time::timeout(budget, target.status(budget))
             .await
             .unwrap_or_else(|_| Err(GuiError::timeout("daemon_status", budget.as_secs())));
-        let now = clock.monotonic();
-        if permission_since.is_none() && now >= deadline {
+        let asking = status.as_ref().is_err_and(permission_shaped);
+        seen_new |= asking;
+        if asking {
+            prompt = true;
+        } else if status.is_ok() {
+            prompt = false;
+        }
+        if asking != permission {
+            permission = asking;
+            progress(if asking {
+                UpdateState::WaitingPermission
+            } else {
+                waiting.clone()
+            });
+        }
+        if clock.monotonic() >= deadline {
             break;
         }
-        if status.as_ref().is_err_and(|error| {
-            busy(error, "store_unavailable")
-                && matches!(
-                    error.detail["last_error"]["detail"]["errno"].as_i64(),
-                    Some(1 | 4 | 13)
-                )
-        }) {
-            if permission_since.is_none() {
-                permission_since = Some(now);
-                progress(UpdateState::WaitingPermission);
-            }
-            clock.sleep(POLL_INTERVAL).await;
+        if asking {
+            let left = deadline.saturating_duration_since(clock.monotonic());
+            clock.sleep(left.min(POLL_INTERVAL)).await;
             continue;
         }
-        if let Some(since) = permission_since.take() {
-            deadline += now.duration_since(since);
-            progress(waiting.clone());
-        }
-        if permission_since.is_none() && status.is_err() {
+        if status.is_err() {
             match target.job_loaded().await {
                 Ok(false) => {
                     unloaded = unloaded.saturating_add(1);
@@ -968,6 +1304,9 @@ async fn wait_for_respawn(
                                 "agent_removed",
                                 "The daemon's launch agent was removed after the restart",
                             ));
+                        }
+                        if target.stopped_externally(seen_new, baseline.clone()).await {
+                            return Err(crate::update::registration::cli_stopped());
                         }
                         target.bootstrap_job().await?;
                         healed = true;
@@ -986,12 +1325,23 @@ async fn wait_for_respawn(
             && candidate.pid != observation.previous.pid
             && candidate.started > observation.previous.started
         {
+            seen_new = true;
+            let found_cdhash = status["cdhash"].as_str();
             if candidate.version != observation.expected_version {
                 last_mismatch = Some("daemon_version_mismatch");
+            } else if let (Some(expected), Some(found)) =
+                (observation.cdhash.as_deref(), found_cdhash)
+                && super::registration::reports_running_hash(status)
+                && !expected.eq_ignore_ascii_case(found)
+            {
+                // Same version, another running image: not the restarted
+                // bundle (Codex r3 #6). Keep waiting; report both hashes.
+                last_mismatch = Some("daemon_cdhash_mismatch");
+                mismatched_cdhash = Some(found.to_ascii_lowercase());
             } else {
                 let left = deadline.saturating_duration_since(clock.monotonic());
                 match tokio::time::timeout(left, target.verify_job(candidate.pid, false)).await {
-                    Ok(Ok(())) if clock.monotonic() < deadline => return Ok(()),
+                    Ok(Ok(())) if clock.monotonic() < deadline => return Ok(Respawned::Serving),
                     Ok(Err(error)) if error.reason() == Some("daemon_pid_mismatch") => {
                         last_mismatch = Some("daemon_pid_mismatch")
                     }
@@ -1002,10 +1352,36 @@ async fn wait_for_respawn(
         let left = deadline.saturating_duration_since(clock.monotonic());
         clock.sleep(left.min(POLL_INTERVAL)).await;
     }
+    if prompt {
+        // The last conclusive read was the permission prompt: a new process
+        // launchd runs from this app's plist and program waits on it, or
+        // (access just allowed) the job is loaded between processes.
+        match target.owned_job().await {
+            Ok(OwnedJob::Running(pid)) if pid != observation.previous.pid => {
+                return Ok(Respawned::PermissionPending);
+            }
+            Ok(OwnedJob::AwaitingPid) => return Ok(Respawned::PermissionPending),
+            // Another registration: never pending on it.
+            Err(error)
+                if matches!(
+                    error.reason(),
+                    Some("agent_path_unknown" | "agent_program_mismatch" | "foreign_agent")
+                ) =>
+            {
+                return Err(error);
+            }
+            _ => {}
+        }
+    }
+    let mut detail = json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version});
+    if last_mismatch == Some("daemon_cdhash_mismatch") {
+        detail["expected_cdhash"] = json!(observation.cdhash);
+        detail["found_cdhash"] = json!(mismatched_cdhash);
+    }
     Err(GuiError::new(
         Code::Busy,
         "Could not verify a new daemon with the expected version within 150 seconds",
-        json!({"reason": last_mismatch.unwrap_or("restart_timeout"), "expected_version": observation.expected_version}),
+        detail,
     ))
 }
 
@@ -1113,6 +1489,9 @@ mod tests {
 
     const OLD_PID: u32 = 41;
     const NEW_PID: u32 = 42;
+    /// A `pids` entry for a job launchd shows loaded from this app's plist
+    /// and program between processes (no `pid` line yet).
+    const AWAITING_PID: u32 = u32::MAX;
     const OLD_VERSION: &str = "0.3.10";
     const BUNDLE_VERSION: &str = "0.3.11";
     const RESTART_POLICY: &str = "\tsemaphores = {\n\t\tsuccessful exit => 0\n\t}\n";
@@ -1153,9 +1532,35 @@ mod tests {
         plist: PathBuf,
         program: PathBuf,
         trace: Mutex<Vec<&'static str>>,
+        /// An earlier label change that can still land.
+        outstanding: AtomicBool,
+        /// After this verb, the plist on disk names this other program.
+        swap_plist: Mutex<Option<(&'static str, PathBuf)>>,
+        /// On the next outstanding-label-change probe (inside the launch
+        /// gate, before dispatch), the plist names this other program.
+        swap_on_probe: Mutex<Option<PathBuf>>,
+    }
+
+    impl FakeService {
+        fn after(&self, verb: &'static str) {
+            self.trace.lock().unwrap().push(verb);
+            let mut swap = self.swap_plist.lock().unwrap();
+            if swap.as_ref().is_some_and(|(at, _)| *at == verb) {
+                let (_, other) = swap.take().unwrap();
+                crate::update::registration::write_test_plist(&self.plist, &other);
+            }
+        }
     }
 
     impl ServiceManager for FakeService {
+        fn mutation_outstanding(&self, label: &str) -> Result<bool, GuiError> {
+            assert_eq!(label, AGENT_LABEL);
+            if let Some(other) = self.swap_on_probe.lock().unwrap().take() {
+                crate::update::registration::write_test_plist(&self.plist, &other);
+            }
+            Ok(self.outstanding.load(Ordering::Relaxed))
+        }
+
         fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
             assert_eq!(label, AGENT_LABEL);
             let pid = self
@@ -1169,8 +1574,13 @@ mod tests {
             }
             let exit = if pid == OLD_PID { 0 } else { 75 };
             let policy = *self.policy.lock().unwrap();
+            let pid = if pid == AWAITING_PID {
+                String::new()
+            } else {
+                format!("\tpid = {pid}\n")
+            };
             Ok(Some(format!(
-                "gui/501/{AGENT_LABEL} = {{\n\tpath = {}\n\tprogram = {}\n\tpid = {pid}\n\tlast exit code = {exit}\n{policy}\tproperties = runatload\n}}",
+                "gui/501/{AGENT_LABEL} = {{\n\tpath = {}\n\tprogram = {}\n{pid}\tlast exit code = {exit}\n{policy}\tproperties = runatload\n}}",
                 self.plist.display(),
                 self.program.display(),
             )))
@@ -1207,17 +1617,17 @@ mod tests {
                 target,
                 crate::service::launchctl::BootoutTarget::Stopped
             ));
-            self.trace.lock().unwrap().push("bootout");
+            self.after("bootout");
             Ok(())
         }
         fn enable(&self, label: &str) -> Result<(), GuiError> {
             assert_eq!(label, AGENT_LABEL);
-            self.trace.lock().unwrap().push("enable");
+            self.after("enable");
             Ok(())
         }
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
             assert_eq!(plist, &self.plist);
-            self.trace.lock().unwrap().push("bootstrap");
+            self.after("bootstrap");
             Ok(())
         }
     }
@@ -1361,6 +1771,8 @@ mod tests {
                 .join("Contents/MacOS/git-stratad");
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();
             std::fs::write(&program, b"fixture only").unwrap();
+            // The app's plist names the bundled daemon (Codex r3 #5).
+            crate::update::registration::write_test_plist(&plist_for_home(&login_home), &program);
             let service = Arc::new(FakeService {
                 pids: Mutex::new(pids.iter().copied().collect()),
                 disabled: Mutex::new(disabled.iter().copied().collect()),
@@ -1368,6 +1780,9 @@ mod tests {
                 plist: plist_for_home(&login_home),
                 program: program.clone(),
                 trace: Mutex::new(Vec::new()),
+                outstanding: AtomicBool::new(false),
+                swap_plist: Mutex::new(None),
+                swap_on_probe: Mutex::new(None),
             });
             let target = RestartTarget {
                 socket: self.socket.clone(),
@@ -1476,6 +1891,309 @@ mod tests {
         );
     }
 
+    /// Another daemon binary next to the app's (Codex r3 #5 fixtures).
+    fn other_program(target: &RestartTarget) -> PathBuf {
+        let other = target.login_home.join("other-stratad");
+        std::fs::write(&other, b"another daemon").unwrap();
+        other
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_before_the_seal_when_the_plist_names_another_program() {
+        // Already wrong before the drain: refused before any lease.
+        let socket = FakeSocket::new(vec![old(None)]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        crate::update::registration::write_test_plist(
+            &plist_for_home(&target.login_home),
+            &other_program(&target),
+        );
+        let mut events = Vec::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                events.push(state)
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(events.is_empty(), "{events:?}");
+        assert!(service.trace.lock().unwrap().is_empty());
+
+        // Changed during the drain: the lease is released and nothing sealed.
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            cancel("first"),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID], &[false, false]);
+        let (plist, other) = (plist_for_home(&target.login_home), other_program(&target));
+        let calls = Mutex::new(0);
+        let controller = RestartController::new(move |_| {
+            let mut n = calls.lock().unwrap();
+            *n += 1;
+            if *n == 2 {
+                crate::update::registration::write_test_plist(&plist, &other);
+            }
+            Ok(RestartBundle {
+                daemon_version_output: format!("git-stratad {BUNDLE_VERSION}\n"),
+                store_schema: 7,
+                cdhash: None,
+            })
+        });
+        let mut events = Vec::new();
+        let error = controller
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                events.push(state)
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(!events.contains(&UpdateState::Stopping), "{events:?}");
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_before_the_seal_while_a_label_change_is_outstanding() {
+        let socket = FakeSocket::new(vec![old(None)]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
+        service.outstanding.store(true, Ordering::Relaxed);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("launch_in_flight"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_plist_replaced_after_the_unload_is_not_bootstrapped() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("swap"),
+            old(Some("swap")),
+            seal("swap", Some(ok(json!({})))),
+        ]);
+        // The unwind re-checks the label after enabling it (third probe).
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 3]);
+        *service.swap_plist.lock().unwrap() = Some(("bootout", other_program(&target)));
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        // Unwound: the label is enabled again; the job stays down.
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable"]
+        );
+    }
+
+    /// Codex l2r1 #5: the plist is replaced after the pre-gate check (while
+    /// the flow waits for the launch gate, or during `enable`): the program
+    /// is checked again inside the gated dispatch, right before bootstrap.
+    #[tokio::test]
+    async fn a_plist_replaced_during_the_gated_enable_is_not_bootstrapped() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("gated"),
+            old(Some("gated")),
+            seal("gated", Some(ok(json!({})))),
+        ]);
+        // The unwind re-checks the label after enabling it (third probe).
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 3]);
+        *service.swap_plist.lock().unwrap() = Some(("enable", other_program(&target)));
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "enable"]
+        );
+    }
+
+    /// A respawn (same binary) whose job reads unloaded twice with no sign
+    /// of anyone stopping it: the heal bootstraps only the app's plist. The
+    /// plist is replaced when the seal arrives.
+    #[tokio::test]
+    async fn the_heal_does_not_bootstrap_a_plist_that_names_another_program() {
+        let swap: Arc<Mutex<Option<(PathBuf, PathBuf)>>> = Arc::default();
+        let on_seal = Arc::clone(&swap);
+        let socket = FakeSocket::with_request_hook(
+            vec![
+                Exchange::status(same_binary_status(OLD_PID, None)),
+                Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                    json!({"on":true,"ttl_s":120}),
+                    Some(ok(json!({"lease_id":"heal"}))),
+                )),
+                Exchange::status(same_binary_status(OLD_PID, Some("heal"))),
+                seal_restart("heal", Some(ok(json!({})))),
+                Exchange::disconnected_status(),
+                Exchange::disconnected_status(),
+            ],
+            move |request| {
+                if request["params"]["seal"] == json!(true)
+                    && let Some((plist, other)) = on_seal.lock().unwrap().take()
+                {
+                    crate::update::registration::write_test_plist(&plist, &other);
+                }
+            },
+        );
+        // Two drain probes, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        *swap.lock().unwrap() = Some((plist_for_home(&target.login_home), other_program(&target)));
+        let error = same_binary_bundle()
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    /// Codex l2r1 #5 (residual from slice B): the heal's program check is
+    /// repeated inside the gated dispatch. The plist is replaced after the
+    /// heal's early check, while the launch gate waits for label changes to
+    /// settle: nothing is bootstrapped.
+    #[tokio::test]
+    async fn the_heal_checks_the_program_again_inside_the_gate() {
+        let socket = FakeSocket::new(vec![
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"gated-heal"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("gated-heal"))),
+            seal_restart("gated-heal", Some(ok(json!({})))),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        // Two drain probes, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        *service.swap_on_probe.lock().unwrap() = Some(other_program(&target));
+        let error = same_binary_bundle()
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(
+            service.swap_on_probe.lock().unwrap().is_none(),
+            "the plist was replaced inside the gate"
+        );
+        assert!(service.trace.lock().unwrap().is_empty(), "no bootstrap");
+    }
+
+    /// Codex l2r1 #3: a 0.3.4–0.3.6 CLI boots out the job Restart just
+    /// bootstrapped, before its process ran (no new shutdown record). The
+    /// app's `bootstrapped` evidence makes it a stop: no heal.
+    #[tokio::test]
+    async fn a_frozen_bootout_of_the_restarted_job_is_not_healed() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("frozen"),
+            old(Some("frozen")),
+            seal("frozen", Some(ok(json!({})))),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        // Two drain probes, two during the re-register, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            ["disable", "bootout", "enable", "bootstrap"]
+        );
+    }
+
+    /// Codex l2r1 #3: the respawned process waits on the volume prompt and
+    /// a frozen CLI boots it out (its early SIGTERM is recorded). Having seen
+    /// the new process, two unloaded reads are a stop: no heal.
+    #[tokio::test]
+    async fn a_frozen_stop_during_the_permission_wait_is_not_healed() {
+        let socket = FakeSocket::new(vec![
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"prompt"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("prompt"))),
+            seal_restart("prompt", Some(ok(json!({})))),
+            permission_status(),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        let error = same_binary_bundle()
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    /// Codex l2r1 #3: a new daemon run ended on SIGTERM during the wait
+    /// (recorded after the wait began) and the job is gone: a stop, even
+    /// though no poll saw the new process.
+    #[tokio::test]
+    async fn a_sigterm_recorded_during_the_wait_is_not_healed() {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&requests);
+        let socket = FakeSocket::with_request_hook(
+            vec![
+                Exchange::status(same_binary_status(OLD_PID, None)),
+                Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                    json!({"on":true,"ttl_s":120}),
+                    Some(ok(json!({"lease_id":"term"}))),
+                )),
+                Exchange::status(same_binary_status(OLD_PID, Some("term"))),
+                seal_restart("term", Some(ok(json!({})))),
+                Exchange::disconnected_status(),
+                Exchange::disconnected_status(),
+            ],
+            move |_| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let config = socket.dir.path().to_path_buf();
+        std::fs::write(
+            config.join("last_shutdown.json"),
+            r#"{"mode":"restart","epoch":"old"}"#,
+        )
+        .unwrap();
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        let clock = FakeClock::new();
+        let error = same_binary_bundle()
+            .run(&target, None, &clock, &mut |state| {
+                // The wait began: a new run is SIGTERMed and records it.
+                if matches!(state, UpdateState::WaitingDaemon { .. }) {
+                    std::fs::write(
+                        config.join("last_shutdown.json"),
+                        r#"{"mode":"sigterm","epoch":"new"}"#,
+                    )
+                    .unwrap();
+                }
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert!(requests.load(Ordering::SeqCst) >= 6);
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
     fn same_binary_bundle() -> RestartController {
         RestartController::new(move |_| {
             Ok(RestartBundle {
@@ -1488,7 +2206,11 @@ mod tests {
 
     fn same_binary_status(pid: u32, lease: Option<&str>) -> Value {
         let mut body = status(pid, OLD_VERSION, lease);
-        body["features"] = json!([DRAIN_FEATURE, CDHASH_FEATURE]);
+        body["features"] = json!([
+            DRAIN_FEATURE,
+            "daemon.cdhash",
+            crate::update::registration::CDHASH_RUNNING_FEATURE
+        ]);
         body["cdhash"] = json!("AAAAAAAAAAAAAAAA");
         body
     }
@@ -1515,30 +2237,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn check_bundle_reregisters_a_daemon_without_the_running_hash_feature() {
+        let socket = FakeSocket::new(Vec::new());
+        let (target, _service) = socket.target(&[], &[]);
+        let controller = same_binary_bundle();
+        // A 0.3.4-0.3.6 daemon: same version and the bundle's hash, but the
+        // hash is its file's, not its running image's.
+        let mut file_hash = same_binary_status(OLD_PID, None);
+        file_hash["features"] = json!([DRAIN_FEATURE, "daemon.cdhash"]);
+        let decision = controller
+            .check_bundle(&target, &file_hash, OLD_VERSION, None)
+            .await
+            .unwrap();
+        assert!(decision.reregister);
+        let running = same_binary_status(OLD_PID, None);
+        let decision = controller
+            .check_bundle(&target, &running, OLD_VERSION, None)
+            .await
+            .unwrap();
+        assert!(!decision.reregister);
+        let mut other = same_binary_status(OLD_PID, None);
+        other["cdhash"] = json!("bbbbbbbbbbbbbbbb");
+        let decision = controller
+            .check_bundle(&target, &other, OLD_VERSION, None)
+            .await
+            .unwrap();
+        assert!(decision.reregister);
+    }
+
+    #[tokio::test]
+    async fn a_respawn_with_another_hash_is_not_the_restarted_daemon() {
+        let mut other = same_binary_status(NEW_PID, None);
+        other["cdhash"] = json!("BBBBBBBBBBBBBBBB");
+        let mut script = vec![
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"same"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("same"))),
+            seal_restart("same", Some(ok(json!({})))),
+        ];
+        script.extend((0..30).map(|_| Exchange::status(other.clone())));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        let error = same_binary_bundle()
+            .run(&target, None, &clock, &mut |state| {
+                if matches!(state, UpdateState::WaitingDaemon { .. })
+                    && clock.elapsed.load(Ordering::Relaxed) == 0
+                {
+                    clock.elapsed.store(120, Ordering::Relaxed);
+                }
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("daemon_cdhash_mismatch"));
+        assert_eq!(error.detail["expected_cdhash"], json!("aaaaaaaaaaaaaaaa"));
+        assert_eq!(error.detail["found_cdhash"], json!("bbbbbbbbbbbbbbbb"));
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    /// A respawn whose job disappears with no sign of a stop (Codex l2r1 #3:
+    /// after a re-register's landed bootstrap the same reads are a stop, see
+    /// `a_frozen_bootout_of_the_restarted_job_is_not_healed`).
+    #[tokio::test]
     async fn a_removed_job_is_bootstrapped_once_then_fails_with_agent_removed() {
         let socket = FakeSocket::new(vec![
-            old(None),
-            acquire("gone"),
-            old(Some("gone")),
-            seal("gone", Some(ok(json!({})))),
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"gone"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("gone"))),
+            seal_restart("gone", Some(ok(json!({})))),
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
             Exchange::disconnected_status(),
         ]);
-        // Two drain verify probes, two unloaded probes during reregister,
-        // then four unloaded probes during wait after reregister.
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0, 0, 0], &[false; 2]);
-        let error = bundle(BUNDLE_VERSION, 7)
+        // Two drain verify probes, then four unloaded probes while waiting.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, 0, 0], &[false; 2]);
+        let error = same_binary_bundle()
             .run(&target, None, &FakeClock::new(), &mut |_| {})
             .await
             .unwrap_err();
         socket.finish(&service);
         assert_eq!(error.reason(), Some("agent_removed"));
-        assert_eq!(
-            *service.trace.lock().unwrap(),
-            ["disable", "bootout", "enable", "bootstrap", "bootstrap"]
-        );
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
     }
 
     #[tokio::test]
@@ -1698,11 +2485,12 @@ mod tests {
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
         let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        // The scan has run for 21 minutes: it is asked to pause, not refused.
+        let clock = FakeClock::new();
+        clock.elapsed.store(21 * 60, Ordering::Relaxed);
         let mut events = Vec::new();
         bundle(BUNDLE_VERSION, 7)
-            .run(&target, None, &FakeClock::new(), &mut |state| {
-                events.push(state)
-            })
+            .run(&target, None, &clock, &mut |state| events.push(state))
             .await
             .unwrap();
         socket.finish(&service);
@@ -1718,10 +2506,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soft_phase_times_out_at_the_ceiling_and_ends_without_a_lease() {
+    async fn soft_phase_has_no_ceiling_and_a_cancel_ends_it_without_a_lease() {
         let busy = json!([du_scan_since("1970-01-01T00:00:00Z")]);
         let mut script = vec![Exchange::status(soft(busy.clone()))];
-        for e in 0..=180u64 {
+        for e in 0..=400u64 {
             if e % 30 == 0 {
                 script.push(prepare(true));
             }
@@ -1731,14 +2519,105 @@ mod tests {
         script.push(prepare(false));
         let socket = FakeSocket::new(script);
         let (target, service) = socket.target(&[OLD_PID], &[false]);
+        let controller = bundle(BUNDLE_VERSION, 7);
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &FakeClock::new(), &mut |state| {
+                if let UpdateState::Draining { waited_s, .. } = &state
+                    && *waited_s >= 400
+                {
+                    assert!(controller.request_cancel());
+                }
+                events.push(state);
+            })
+            .await
+            .unwrap();
+        socket.finish(&service);
+        // Past 3 minutes is not a timeout: only the cancel ends it.
+        assert_eq!(events.last(), Some(&UpdateState::Cancelled));
+    }
+
+    /// The feature list of a 0.3.4 / 0.3.5 daemon: no pause method beyond
+    /// `drain{prepare}`.
+    fn old_daemon(blockers: Value) -> Value {
+        let mut status = with_seal_check(status(OLD_PID, OLD_VERSION, None), blockers);
+        status["features"] = json!([
+            "old_tree.yield",
+            "daemon.drain",
+            "daemon.handover",
+            "daemon.seal_check",
+            "du.checkouts",
+            "daemon.socket_activation",
+            "daemon.hold_exit",
+            "daemon.drain_prepare",
+            "daemon.sock",
+            "daemon.lock"
+        ]);
+        status
+    }
+
+    #[tokio::test]
+    async fn an_old_daemon_pauses_its_scan_and_waits_for_a_push_with_no_ceiling() {
+        // The dsgnmac2 case: a size scan 75 minutes old and a push an hour old.
+        let scan = du_scan_since("1970-01-01T00:00:00Z");
+        let push = json!({"kind": "request", "method": "push", "phase": "locked",
+            "repo": "staff-api", "started_at": "1970-01-01T00:15:00Z"});
+        let both = json!([scan, push.clone()]);
+        let mut script = vec![Exchange::status(old_daemon(both.clone()))];
+        for e in 0..=300u64 {
+            if e % 30 == 0 {
+                script.push(prepare(true));
+            }
+            // The scan yields to `drain{prepare}` within a few polls; the
+            // push runs to its end.
+            let blockers = match e {
+                0..5 => both.clone(),
+                5..300 => json!([push.clone()]),
+                _ => json!([]),
+            };
+            script.push(Exchange::status(old_daemon(blockers)));
+        }
+        script.extend([
+            acquire("after-soft"),
+            old(Some("after-soft")),
+            seal("after-soft", Some(ok(json!({})))),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        clock.elapsed.store(75 * 60, Ordering::Relaxed);
+        let mut events = Vec::new();
+        bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        socket.finish(&service);
+        let waiting_on_push = events.iter().any(|e| {
+            matches!(e, UpdateState::Draining { blockers, waited_s, .. }
+                if *waited_s >= 200 && blockers.len() == 1 && blockers[0]["method"] == "push")
+        });
+        assert!(
+            waiting_on_push,
+            "the push is shown while it runs: {events:?}"
+        );
+        assert!(events.contains(&UpdateState::Stopping));
+        assert_eq!(events.last(), Some(&UpdateState::Done));
+    }
+
+    #[tokio::test]
+    async fn precheck_refuses_a_confirming_request_before_the_soft_phase() {
+        let waiting = json!([{"kind": "request", "method": "rm", "phase": "confirming",
+            "started_at": "1970-01-01T00:00:00Z"}]);
+        // No prepare and no acquire.
+        let socket = FakeSocket::new(vec![Exchange::status(soft(waiting))]);
+        let (target, service) = socket.target(&[OLD_PID], &[false]);
         let error = bundle(BUNDLE_VERSION, 7)
             .run(&target, None, &FakeClock::new(), &mut |_| {})
             .await
             .unwrap_err();
         socket.finish(&service);
-        assert_eq!(error.reason(), Some("drain_timeout"));
-        assert_eq!(error.detail["waited_s"], 180);
-        assert_eq!(error.detail["blockers"][0]["name"], "du_scan");
+        assert_eq!(error.reason(), Some("daemon_busy"));
     }
 
     #[tokio::test]
@@ -2353,21 +3232,34 @@ mod tests {
         }
     }
 
+    /// peilin's decision (2026-12-02), Codex r3 #4, mythos slice 14: the
+    /// permission wait is bounded. At the deadline, with launchd's new
+    /// process verified, the restart ends PermissionPending (no stamp); while
+    /// the prompt is still open another click says so again; once access is
+    /// allowed, one more click finishes without a second restart.
     #[tokio::test]
-    async fn permission_can_outlast_restart_budget_before_the_daemon_answers() {
+    async fn a_permission_wait_ends_the_restart_as_pending_at_the_deadline() {
         let socket = FakeSocket::new(vec![
             old(None),
             acquire("first"),
             old(Some("first")),
             seal("first", Some(ok(json!({})))),
             permission_status(),
+            // Second click: the prompt is still open.
             permission_status(),
+            // Third click: access allowed, the new daemon serves.
             Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
         ]);
-        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        let (target, service) = socket.target(
+            // One read of the job at the deadline and on the second click
+            // (Codex l2r2 #7: the ownership check carries the PID).
+            &[OLD_PID, OLD_PID, 0, 0, NEW_PID, NEW_PID, NEW_PID],
+            &[false; 2],
+        );
         let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
         let mut events = Vec::new();
-        bundle(BUNDLE_VERSION, 7)
+        controller
             .run(&target, None, &clock, &mut |state| {
                 if state == UpdateState::WaitingPermission {
                     clock.elapsed.fetch_add(175, Ordering::Relaxed);
@@ -2376,8 +3268,10 @@ mod tests {
             })
             .await
             .unwrap();
-        socket.finish(&service);
-        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 177);
+        assert!(
+            clock.elapsed.load(Ordering::Relaxed) < 180,
+            "never suspended"
+        );
         assert!(matches!(
             events.as_slice(),
             [
@@ -2386,14 +3280,75 @@ mod tests {
                 UpdateState::StartingDaemon,
                 UpdateState::WaitingDaemon { .. },
                 UpdateState::WaitingPermission,
-                UpdateState::WaitingDaemon { .. },
-                UpdateState::Done,
+                UpdateState::PermissionPending,
             ]
         ));
+        assert_eq!(
+            crate::update::registration::read_stamp(&target.login_home),
+            None,
+            "no stamp while pending"
+        );
+        let trace = service.trace.lock().unwrap().clone();
+        let mut again = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| again.push(state))
+            .await
+            .unwrap();
+        assert_eq!(again, [UpdateState::PermissionPending]);
+        let mut last = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| last.push(state))
+            .await
+            .unwrap();
+        assert_eq!(last, [UpdateState::Done]);
+        assert_eq!(
+            *service.trace.lock().unwrap(),
+            trace,
+            "finishing changes nothing in launchd"
+        );
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
     }
 
+    /// A pending restart whose process is gone (or replaced) is forgotten:
+    /// that click runs a normal restart.
     #[tokio::test]
-    async fn wrong_version_times_out_using_the_remaining_budget_after_permission() {
+    async fn a_pending_restart_still_requires_the_verified_job() {
+        let socket = FakeSocket::new(vec![
+            // The pending process no longer answers: an old daemon serves.
+            Exchange::status(status(OLD_PID, OLD_VERSION, None)),
+            // ... so this click is a normal restart.
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(PendingRestart {
+            expected_version: BUNDLE_VERSION.into(),
+            cdhash: None,
+        });
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(events.last(), Some(&UpdateState::Done));
+        assert!(
+            events.contains(&UpdateState::Stopping),
+            "a real restart ran"
+        );
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
+    }
+
+    /// The permission wait spends the same 150 s budget: a wrong version
+    /// after it times out at the original deadline.
+    #[tokio::test]
+    async fn the_restart_budget_is_never_suspended() {
         let mut script = vec![
             old(None),
             acquire("first"),
@@ -2402,6 +3357,36 @@ mod tests {
             permission_status(),
         ];
         script.extend((0..30).map(|_| Exchange::status(status(NEW_PID, OLD_VERSION, None))));
+        let socket = FakeSocket::new(script);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        let clock = FakeClock::new();
+        let mut events = Vec::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |state| {
+                if state == UpdateState::WaitingPermission {
+                    clock.elapsed.fetch_add(119, Ordering::Relaxed);
+                }
+                events.push(state);
+            })
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("daemon_version_mismatch"));
+        assert!(clock.elapsed.load(Ordering::Relaxed) <= 151);
+        assert!(events.contains(&UpdateState::WaitingPermission));
+    }
+
+    #[tokio::test]
+    async fn wrong_version_times_out_at_the_original_deadline_after_permission() {
+        let mut script = vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+            permission_status(),
+        ];
+        // The permission poll spends a second of the budget (never suspended).
+        script.extend((0..29).map(|_| Exchange::status(status(NEW_PID, OLD_VERSION, None))));
         let socket = FakeSocket::new(script);
         let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
         let clock = FakeClock::new();
@@ -2419,7 +3404,8 @@ mod tests {
             .unwrap_err();
         socket.finish(&service);
         assert_eq!(error.reason(), Some("daemon_version_mismatch"));
-        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 151);
+        // The original 150 s deadline.
+        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 150);
         assert!(events.contains(&UpdateState::WaitingPermission));
         assert_eq!(
             events.last(),
@@ -2427,5 +3413,182 @@ mod tests {
                 reason: "daemon_version_mismatch".into()
             })
         );
+    }
+
+    fn pending_restart() -> PendingRestart {
+        PendingRestart {
+            expected_version: BUNDLE_VERSION.into(),
+            cdhash: None,
+        }
+    }
+
+    fn status_reply(reply: Value) -> Exchange {
+        Exchange {
+            reply: FakeReply::Envelope(reply),
+            ..Exchange::disconnected_status()
+        }
+    }
+
+    /// Codex l2r1 #9: right after access is allowed the pending process
+    /// answers `Busy starting`. That keeps the pending restart (never a
+    /// second restart of the recovered daemon); the next click finishes.
+    #[tokio::test]
+    async fn a_post_grant_starting_reply_keeps_the_pending_restart() {
+        let socket = FakeSocket::new(vec![
+            status_reply(refused("starting")),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[NEW_PID, NEW_PID], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut first = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| first.push(state))
+            .await
+            .unwrap();
+        assert_eq!(first, [UpdateState::PermissionPending]);
+        assert!(controller.pending.lock().unwrap().is_some(), "kept");
+        let mut second = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| second.push(state))
+            .await
+            .unwrap();
+        assert_eq!(second, [UpdateState::Done]);
+        assert!(
+            service.trace.lock().unwrap().is_empty(),
+            "no launchctl change"
+        );
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
+    }
+
+    /// Codex l2r1 #9: a transient status failure is inconclusive: the
+    /// pending restart survives while launchd still runs the verified job.
+    #[tokio::test]
+    async fn a_transient_status_error_keeps_the_pending_restart() {
+        let socket = FakeSocket::new(vec![Exchange::disconnected_status()]);
+        let (target, service) = socket.target(&[NEW_PID], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(events, [UpdateState::PermissionPending]);
+        assert!(controller.pending.lock().unwrap().is_some());
+        assert!(service.trace.lock().unwrap().is_empty());
+        socket.finish(&service);
+    }
+
+    /// Codex l2r1 #9: launchd respawned the restarted job after access was
+    /// allowed: its new process serving the expected build finishes the
+    /// restart (positive evidence), with no second restart.
+    #[tokio::test]
+    async fn a_respawned_job_serving_the_expected_build_finishes_the_pending_restart() {
+        let socket = FakeSocket::new(vec![Exchange::status(status(
+            NEW_PID + 1,
+            BUNDLE_VERSION,
+            None,
+        ))]);
+        let (target, service) = socket.target(&[NEW_PID + 1], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(events, [UpdateState::Done]);
+        assert!(service.trace.lock().unwrap().is_empty());
+        socket.finish(&service);
+    }
+
+    /// The job is gone (unloaded): positive evidence, the pending restart is
+    /// forgotten (a normal restart may run on a later click).
+    #[tokio::test]
+    async fn an_unloaded_job_forgets_the_pending_restart() {
+        let socket = FakeSocket::new(vec![Exchange::disconnected_status()]);
+        let (target, service) = socket.target(&[0], &[]);
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        assert!(matches!(
+            pending_state(&target, &pending_restart()).await,
+            Pending::Gone
+        ));
+        drop(controller);
+        socket.finish(&service);
+    }
+
+    /// Codex l2r2 #7: right after access is allowed launchd can show this
+    /// app's job loaded between processes (no PID yet). That is not Gone:
+    /// the click keeps the pending restart (no fresh drain), the next one
+    /// finishes it.
+    #[tokio::test]
+    async fn a_loaded_job_awaiting_its_pid_keeps_the_pending_restart() {
+        let socket = FakeSocket::new(vec![
+            Exchange::disconnected_status(),
+            Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)),
+        ]);
+        let (target, service) = socket.target(&[AWAITING_PID, NEW_PID], &[]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        *controller.pending.lock().unwrap() = Some(pending_restart());
+        let mut first = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| first.push(state))
+            .await
+            .unwrap();
+        assert_eq!(first, [UpdateState::PermissionPending]);
+        assert!(controller.pending.lock().unwrap().is_some(), "kept");
+        let mut second = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| second.push(state))
+            .await
+            .unwrap();
+        assert_eq!(second, [UpdateState::Done]);
+        assert!(
+            service.trace.lock().unwrap().is_empty(),
+            "no launchctl change"
+        );
+        socket.finish(&service);
+    }
+
+    /// Codex l2r2 #7: the prompt was the last conclusive read; a transient
+    /// status error at the deadline does not lose it, and the job loaded
+    /// between processes (access just allowed) ends the restart pending.
+    #[tokio::test]
+    async fn a_transient_error_after_the_prompt_still_ends_the_restart_pending() {
+        let socket = FakeSocket::new(vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+            permission_status(),
+            Exchange::disconnected_status(),
+        ]);
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, AWAITING_PID], &[false; 2]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        let mut events = Vec::new();
+        let mut prompted = false;
+        controller
+            .run(&target, None, &clock, &mut |state| {
+                if state == UpdateState::WaitingPermission {
+                    prompted = true;
+                    clock.elapsed.fetch_add(100, Ordering::Relaxed);
+                } else if prompted && matches!(state, UpdateState::WaitingDaemon { .. }) {
+                    clock.elapsed.fetch_add(100, Ordering::Relaxed);
+                }
+                events.push(state);
+            })
+            .await
+            .unwrap();
+        assert_eq!(events.last(), Some(&UpdateState::PermissionPending));
+        assert!(controller.pending.lock().unwrap().is_some());
+        socket.finish(&service);
     }
 }

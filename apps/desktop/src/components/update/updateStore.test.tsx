@@ -480,6 +480,31 @@ test('a reopened daemon wait uses its native start time and pauses for macOS per
   expect(restartingDaemon(store.getState())).toBe(false);
 });
 
+test('a restart countdown never pauses for macOS permission; an install countdown does', async () => {
+  for (const bounded of [true, false]) {
+    const clock = fakeClock();
+    let finish = () => {};
+    const permission: UpdateState = bounded
+      ? { phase: 'waiting_permission', permission_pauses: false }
+      : { phase: 'waiting_permission' };
+    const call = mock<UpdateClient['restart']>(async (_ack, progress) => {
+      progress(stopping);
+      clock.advance(10_000);
+      progress(permission);
+      await new Promise<void>((resolve) => (finish = resolve));
+    });
+    const store = createUpdateStore(fake({ restart: call }), clock);
+    const pending = store.getState().restart();
+    await Promise.resolve();
+    clock.advance(139_999);
+    expect(restartingDaemon(store.getState())).toBe(true);
+    clock.advance(1);
+    expect(restartingDaemon(store.getState())).toBe(!bounded);
+    finish();
+    await pending;
+  }
+});
+
 test('a cold reopen restores the native permission pause and resumes with the same remaining budget', async () => {
   const clock = fakeClock();
   const since = clock.now();

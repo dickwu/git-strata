@@ -29,6 +29,17 @@ describe('pollPlan', () => {
     expect(h.sessions).toBe(120000);
     expect(h.du).toBe(false);
   });
+  test('a progress row with a figure polls daemon_status every second, only while visible and up', () => {
+    for (const legacy of [true, false]) {
+      expect(pollPlan({ visible: true, up: true, legacy, progress: true }).daemonStatus).toBe(1000);
+      expect(pollPlan({ visible: false, up: true, legacy, progress: true }).daemonStatus).toBe(
+        10000
+      );
+    }
+    expect(pollPlan({ visible: true, up: false, legacy: false, progress: true }).daemonStatus).toBe(
+      5000
+    );
+  });
   test('daemon down: only daemon_status polls', () => {
     for (const visible of [true, false]) {
       const p = pollPlan({ visible, up: false, legacy: true });

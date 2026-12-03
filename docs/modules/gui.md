@@ -225,7 +225,7 @@ GUI 不拥有持久业务数据。它写的东西都由人按按钮触发：首�
 - **G6 不信任仓库内容**：diff、路径、提交信息、ticket、提议理由都是 agent 写的，按纯文本渲染（Monaco 只读、AntD 文本），不渲染 HTML / Markdown，严格 CSP。
 - **G7 托盘不批准、不显示 agent 文本**：托盘只显示种类、编号、仓库名与受影响会话数（如 "Deps proposal 12 in tool · 2 sessions"），不显示 ticket、提交标题、提议理由；点击只打开主窗口到对应对话框；Quit 只退 GUI。
 - **G8 bundle 内 cli 与外部 cli 同权**：bundle 里的 `git-strata` 没有额外能力，确认仍由 daemon 弹框。
-- **G9 不在有写操作时重启 daemon**。运行中的 daemon 先按 §5.9 drain、封口。`bootout` 前须禁用 label 并复查，目标只能是仍保持 `hold` 封口的同一进程，或已核验停止或未提供服务的 job。`kickstart` 只用于启动，始终省略 `-k`；GUI 不发 SIGKILL。
+- **G9 不在有写操作时重启 daemon**。运行中的 daemon 先按 §5.9 drain、封口。`bootout` 前须禁用 label 并复查，目标只能是仍保持 `hold` 封口的同一进程，或已核验停止或未提供服务的 job。`kickstart` 只用于启动，始终省略 `-k`。GUI 从不向 daemon、更新探测子进程（`--version`、`codesign`、`pgrep`）或任何别人的进程发 SIGKILL。唯一的例外是 GUI 自己派生的、改变登记的 `/bin/launchctl` 子进程（`kickstart`、`disable`、`enable`、`bootout`、`bootstrap`）：派发 15 s 后不再等它的回答但不发信号，派发 60 s 后发 SIGTERM，再过 10 s 仍未退出才发 SIGKILL，且只发给仍未回收的这个子进程（`service/bounded.rs` 的 `AtDeadline::Ceiling`，只有 `service/launchctl.rs` 构造它；`crates/git-strata/tests/custody.rs` 只放行这一行）。`print` / `print-disabled` 到时只发 SIGTERM。
 
 ## 5. 流程与算法
 
@@ -625,6 +625,27 @@ daemon 侧（P5）：
 2. `daemon_status.inflight[]`：每个已接受但未完成的写请求一项：`{method, session?, repo?, phase: queued / confirming / locked / running, started_at}`，覆盖今天 holds / waiters 看不到的阶段（确认框等待中、依赖构建中）。P-b `activity[]` 是用于展示的长任务（包括后台工作），不能替代准入栅栏的 `inflight[]`；drain UI 可展示正在等待的请求所对应的 activity。
 3. 收到 SIGTERM：照 daemon.md §5.9 停止 accept、在跑的请求做完、**还在排队的以 `ReadOnly shutting_down` 失败**、订阅者收到 `bye`；plist 的 `ExitTimeOut 900` 给足时间。所以 GUI 必须等 inflight（含 queued）为空才发停机。
 
+**App 监督（supervisor）**。app 进程活着时，只有一个监督者会自动启动停掉的 daemon：app 启动时、窗口被带回前台时（第二次启动、Dock 重新打开、托盘「Open」），以及原生轮询连续两次看到 daemon 不在时各跑一次，同一时间只跑一轮，两轮至少隔 15 s。生命周期操作持锁或安装待对账时跳过。它从不停止任何东西。判断表（`update/registration.rs` 的 `supervise`）：
+
+| job | `last_shutdown.mode` | 登记戳与内置 daemon | 动作 |
+|---|---|---|---|
+| 任意（daemon 不在） | 有 `stop_intent.json`（读不了也算有） | 任意 | 保持停止：`git-strata daemon stop` 在启动闸门内、bootout 之前持久写下它（job 已卸载时也写；写不进去就不停，回 `stop_intent_unwritable`），`daemon start` 和 app 的 Start 删掉它 |
+| 已卸载 | `sigterm` | 任意 | 保持停止（旧版 CLI 不写 `stop_intent.json`，这是它唯一的信号），等手动 Start；只有 `update.json` 的 `app_unload` 证据里记的收尾记录（`prior_shutdown` / `after_unload`）正是当前 `last_shutdown.json` 的 `epoch` 时不算（是 app 自己卸的）。没有 epoch 就当分不清，等手动 Start |
+| 已卸载 | 其他 | 任意 | 重新登记（bootstrap 当前 plist） |
+| 已加载、无进程、退出码 0 | 任意 | 相同 | kickstart |
+| 已加载、无进程 | 任意 | 不同或缺失 | 重新登记，从不 kickstart 换过的二进制 |
+| 已加载、无进程、非 0 退出或信号 | — | 相同 | 交给 launchd 节流重启 |
+| label 被 disable、无 plist、daemon 有任何回复 | — | — | 不动 |
+
+`git-stratad --version` 与 `codesign` 探测在拿生命周期锁之前跑，各有时限（20 s，`codesign --verify --deep` 120 s），超时就杀掉子进程，所以卡住的 `codesign` 不会让 Start、重启、更新报「正在进行」。拿锁后先看 `update.json`：有安装、回滚或 Move 记录就不动（`require_idle`）。kickstart 前核对已加载 job 的 `program` 和它的 plist `path` 是 app 的 plist（`agent_plist_mismatch`），重新登记前核对 plist 的 `Program` / `ProgramArguments[0]`，指向别的 daemon 就不启动（`agent_program_mismatch`）。登记戳只在 daemon 起来并证明自己就是内置构建后才原子写入：版本相同、声明 feature `daemon.cdhash_running`、且 `cdhash`（运行中映像的 CDHash）等于内置 daemon 的（`registration::serving_verdict` 判为 `Match`）。每次 `daemon_status` 应答都经 `apply_evidence` 处理：`Match` 写戳，版本不同或运行哈希不同（`Mismatch`）、证明不了（`Unconfirmed`，包括 0.3.4–0.3.6 daemon：0.3.6 只有 `daemon.cdhash`，那是路径上文件的哈希）都删戳；没有应答不算证据，戳不动。旧 daemon 照常可用，只是永远不被记为内置构建，下线时会被重新登记。两边都没有 cdhash 时登记戳不算相同。每个改变登记的流程（Setup、Start 的 bootstrap、监督者的重新登记与 bootstrap、重启的重新登记 / bootstrap / 补救、Move 的 bootout / bootstrap、安装的 bootout / bootstrap）都在派发前自己调用 `drop_stamp_before` 删戳，不是 `Launchctl::run` 的副作用；`stamp_drop_enumeration` 测试扫描 app 源码，有派发点上方没有删戳、或有 `RegistrationChange` 没用到就失败。重启的 `check_bundle` 只认 `daemon.cdhash_running`；同版本但运行哈希不同的新进程不算重启后的 daemon，继续等，到时回 `daemon_cdhash_mismatch`，带 `expected_cdhash` 与 `found_cdhash`（Codex r3 #6，mythos 计划第 8、9 片）。30 s 内没起来就留给下一轮记。 Start 遇到 bundle 里的 daemon 与登记不同、旧进程却还在跑时，不发 `kickstart`（旧进程随时可能退出，kickstart 会用旧登记拉起新二进制）：什么都不发，在启动预算内等它。它应答就算启动完成（`action: observed`）；`print` 显示进程没了，就经启动闸门（会遵守期间的 CLI stop）重新登记一次再等；预算用完仍没应答则按超时报错，同样什么都没发（Codex r3 #5，mythos 计划第 5 片）。 重启同样核对 plist 的 `Program` / `ProgramArguments[0]` 是 bundle 里的 daemon：决定重新登记时，拿租约前和封口前各查一次（同时有未结束的 label 变更就回 `Busy launch_in_flight`，不封口）；daemon 停下后、`disable` 前再查一次；bootout 之后、闸门里 `enable` + `bootstrap` 之前再查一次；两次看到已卸载后的补救 `bootstrap` 之前也查。卸载之后才不符时撤回（重新 enable label），回 `agent_program_mismatch`，job 保持停止（Codex r3 #5，mythos 计划第 6 片）。
+
+**启动闸门**。`<config dir>/launch.lock` 上的跨进程 `flock`。CLI `daemon stop` 从写 `stop_intent.json` 一直持有到 launchd 卸掉 job；`daemon start` 在删意图时持有。app 自己发起的每次启动（监督者的 kickstart 和重新登记、重启的 bootstrap 和两次看到已卸载后的补救、安装的补救）都在闸门内先严格读意图、再发 `bootstrap` / `kickstart`；有意图就回 `Busy cli_stopped`，不发。Start 在闸门内删意图并一直持有到自己的启动发出。这样 CLI stop 要么整个在 app 启动之前（app 看到意图不启动），要么整个在之后（它的 bootout 卸掉刚加载的 job）。app 等闸门 15 s，拿不到就回 `Busy launch_in_flight`，什么都不改；CLI `stop` 等 30 s，拿不到也照常停（见下）。Move 的 bootstrap（正向和回滚）也走闸门：被 CLI stop 拦下时什么都不发，记录停在 Start / StartLegacy（不回滚、不算未完成），`git-strata daemon start` 之后再点 Move 就继续。Setup 在发布 config 和 plist 之前取闸门，一直持有到 bootstrap 发出：点击之前就有的 stop 意图由这次 Setup 删除（同 Start），Setup 期间新记录的则回 `cli_stopped`，什么都不发布，Setup 仍可再点（Codex l2r1 #1）。安装自己的启动（换完 bundle 后的 bootstrap/kickstart、补救、回滚、恢复）也走这道闸门；被 CLI stop 拦下时事务留着，等 Start（恢复界面的 Start 会先删意图）或 `daemon start`。每次启动发出前，若还有未结束的 label 变更就回 `launch_in_flight`；发出后一直持有闸门，直到 launchctl 子进程退出；每次启动从读意图起连同派发总共最多持有 20 s（派发前等之前的 label 变更最多 2 s），远低于 CLI stop 的 30 s（Codex l2r1 #2）。超过还没退出就留下 `launch_inflight.json`（下一次顺利的启动删掉它；标记在派发前写入，写不进就不派发，回 `launch_marker_unwritable`）。app 对改变登记的 launchctl 子进程有硬上限：派发后 60 s 发 SIGTERM，再过 10 s 发 SIGKILL。按 mtime 75 s（上限加余量）内标记有效；过了 75 s，只有仍能看到本登录的 label 变更 launchctl 进程（`pgrep -f` 固定模式，5 s 上限；失败不延长等待，但 stop 仍会复查）时才算还在。CLI `daemon stop` 最多等 75 s：标记在此期间失效就照常停；到时仍有效，或标记已过上限但子进程还在（app 已死，不再有人管它），就不再等，直接写意图、bootout，然后在闸门和意图都持有的情况下复查最多 15 s，期间 job 再被加载就再 bootout，回复带 `ahead_of_launch`、`rebootouts`，子进程到最后还在则带 `launch_child_running: true` 并在 stderr 提示再停一次（peilin 的决定，mythos 计划第 4 片）。pgrep 失败不再算“没有”：过上限的标记加失败的查询也照常复查（`launch_child_unknown`）；复查里每次 bootout 都等 launchd 确认卸载，结束时 job 仍在就回 `bootout_wait`，不报成功（Codex l2r2 #3）。复查每一轮先看子进程再看 job，所以子进程退出后总还有一次 job 观察；app 一直持有闸门时 stop 不经闸门照常进行（`launch_gate_held`），复查期间闸门仍被持有就算子进程还在（Codex l2r1 #2）。只做 bootstrap 的重新登记记录（`bootstrapping`，job 原本就已卸载）恢复时从不 `enable`：那个流程没禁用过 label，此时看到的禁用是别人的栅栏（Move 的或用户的），只等子进程结束就关记录（Codex l2r1 #4）。Move 每次信任栅栏前先确认之前的 label 变更都已结束，再读禁用状态（Codex l2r1 #4）。安装在被动等待后拿回锁失败（`update_owner_changed`，或事务已不是这次的）时不再发 `prepare:false`：它不带 owner，会清掉接手者的软阶段；自己的由 120 s TTL 兜底（Codex l2r1 #8）。
+
+**卸载证据**。重新登记写 `reregister` 记录的同一次编辑里也写 `app_unload` `{prior_shutdown, after_unload, plist, at_ms}`：开始时和确认 bootout 之后 `last_shutdown.json` 的 `epoch`（没有就用 `at`）。它不是属主，`require_idle`、Move、安装都不看它。对账和成功都不删它（删掉记录后崩溃也还在），Start 删，下一次重新登记覆盖。app 自己的 bootstrap 成功后记 `bootstrapped: true`：此后 job 是 app 加载的，再次已卸载而没有新 epoch，说明是别人（旧版 CLI）把一个已加载、没在跑的 job bootout 了，保持停止。daemon 在启动等待（store、卷权限）中收到 SIGTERM 也写一条 `sigterm` 收尾记录，所以旧版 CLI 在那时的 stop 也有新 epoch。
+
+**重新登记写日志**。每次重新登记（重启换 daemon、监督者、Start）在 `disable` 之前先往 `update.json` 写 `reregister` 记录 `{phase, was_enabled, plist, requested_ms}`，看到 launchd 卸掉 job 后 phase 改为 `booted_out`，`enable` + `bootstrap` 成功后删除；中途失败时重新 enable，enable 成功才删。记录还在时 `require_idle` 回 `Busy reregister_pending`。Start 和监督者拿到生命周期锁后先对账：原来是启用的就 enable 并复查，删记录；对账本身不 bootstrap（Start 自己加载，监督者按上表决定）。本进程或更早进程的 `launchctl disable`、`enable`、`bootout`、`bootstrap`（超时后仍在跑的也算；跨进程用固定的 `pgrep`，只匹配 `/bin/launchctl`、本登录的 `gui/<uid>` 和这个 label）还没结束时，记录一直留着。重新登记遇到事先就被 disable 的 label 直接拒绝（`agent_disabled`），什么都不改。job 本来就已卸载时只发 `bootstrap`（不发多余的 `enable`），同样先写 `phase: "bootstrapping"` 的记录；成功路径也只在没有未结束的 label 变更时才删记录。Move 每次核对栅栏（`confirm_disabled`）除了 label 是 disabled，还要求没有未结束的 label 变更，否则 `move_mutation_outstanding`，在 bootout 之前停下并恢复。这样「disabled」只表示用户自己或进行中的流程设的栅栏，不会是被打断的重新登记。Start 遇到已加载、无进程、而内置 daemon 与登记戳不同（或没有登记戳）时，走同一个带日志的重新登记，不再 kickstart 换过的二进制。
+
+
 GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config.reload` 的收紧仍走热加载）。
 
 1. 运行中的 daemon 先核对 `daemon.drain` 与 job 身份，再 `drain{on:true}`。已加载但未提供服务的分支跳过 drain 与封口，走第 4 步的核验。
@@ -645,7 +666,7 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
 | watch 断开 / 45 s 无心跳 | 状态栏从 "Live" 变 "Reconnecting…"，切到轮询 | 自动重连；重连后按握手补发或快照 |
 | `store_unavailable`（daemon 在退避重试） | Daemon 屏说明正在重试与原因，附 TCC 引导 | 授权后自动恢复 |
 | `Busy draining` | "The daemon is finishing work before a restart." | drain 结束或到期后再试 |
-| `Busy daemon_busy` / `move_daemon_busy` (pre-check) | The refusal text plus "Blocked by: size scan (3 min), …" from `detail.blockers` (for a move, `detail.drain.blockers` under `move_restored`). No lease was taken. | Try again when the work finishes |
+| `Busy daemon_busy` / `move_daemon_busy` (pre-check) | The refusal text plus "Blocked by: …" from `detail.blockers` (for a move, `detail.drain.blockers` under `move_restored`): a request waiting for Touch ID, or, on a daemon without the soft phase, work 30 s old. No lease was taken. | Try again when the work finishes |
 | `Busy drain_timeout` / `move_drain_timeout` (3 min) | The same list. The lease was released and writes are open again. | Try again when the work finishes |
 | `Busy too_many_watchers` | 降级为轮询，状态栏写明 | 无需操作 |
 | 写调用 `Unknown` | 不重试，标记结果未知 | 照 README "Error codes and what to do" |
@@ -695,6 +716,16 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
   or after 15 minutes overall, and can be cancelled before anything is
   written. A timed-out, stalled, cancelled, or unexpectedly failed download
   leaves the installed app untouched.
+- **By-hand updates.** When the installed app is below the feed's
+  `git_strata.min_updatable_from`, the offer carries `manual_download_url`
+  and the confirmation dialog says why: the installed version, the feed's
+  optional plain-text `manual_reason` (control characters folded to spaces,
+  at most 400 characters, rendered as text), the floor, and three steps (quit
+  from the menu-bar icon; `brew upgrade --cask dickwu/tap/git-strata-desktop`
+  with a Copy button, or the disk image; reopen and choose Restart daemon).
+  `update_state` skips the install preflight (launchctl, codesign,
+  `--version`) for such an offer, since it can never be installed from the
+  app.
 
 The app protects its `update.json` check, Move and transaction records with
 one sibling `update.lock` across read, edit, rename and directory sync. A saved
@@ -712,6 +743,174 @@ anchor and elapsed budget during a permission pause. Unknown phases preserve
 the journal for recovery. An uncertain unload retains the fence. A vanished
 App before the swap can unwind only after rechecking the socket and instance
 lock. An acknowledged schema rise may make rollback unavailable.
+
+Permission waits and the lifecycle lock. Install releases the lifecycle
+lock for every permission wait while a transaction is open, journal or
+not; with no open transaction the wait keeps the lock and is bounded by
+the 150 s start budget (`waiting_permission`). Recovery start and rollback
+take the lock the same way as an update. Only the same transaction may take
+the lock back: same id, same phase and the same rollback attempt (this
+App's own Cancel moving to `cancel_after_stop` is the one allowed change);
+anything else is `Busy update_owner_changed` (closed: `update_txn_unexpected`).
+Restart never suspends its 150 s budget. When the budget ends on the
+permission prompt and launchd's new process (a new pid, verified against
+the plist and program) waits on it, the restart ends `permission_pending`:
+no registration stamp, closable, with Finish restart. That click reads one
+status: the same pid serving the expected version (and hash, from a daemon
+that reports it) stamps and ends `done` with no launchctl change; the
+prompt still open on the same verified job ends `permission_pending`
+again; anything else forgets the pending restart and restarts normally.
+The pending record lives in memory only. Restart's countdown runs through
+the prompt as well: its progress and snapshot carry `permission_pauses:
+false`, and neither the native timing nor the WebView pauses for
+`waiting_permission` then (Install, which releases the lock while waiting,
+keeps the pause).
+
+Move and Setup verify the same way: the prompt spends the 150 s budget, so
+the command's lifecycle lock is always bounded. When it ends on the prompt
+while launchd runs the expected program with a pid, the operation ends
+`permission_pending` (never a rollback, never "incomplete"). Move keeps its
+record in `verify` (or `verify_legacy` during a rollback), so Finish move
+resumes at that phase and only re-verifies; the open record still blocks
+other lifecycle actions until then. Setup remembers the app version in
+memory; Finish setup re-verifies while launchd still runs that job from this
+login's plist, and otherwise runs a normal setup (a repeated bootstrap used
+to fail with `setup_agent_loaded`).
+
+Between processes (Codex l2r2 #7). Right after access is allowed launchd
+can show the job loaded from this app's plist and program without a pid
+before it respawns. Restart and Setup read that as "awaiting its pid", not
+as gone: Finish restart keeps the pending restart (no new drain) and Finish
+setup keeps its token (no `setup_agent_loaded`); a wait that ends there, or
+on a transient status error after the prompt, is still `permission_pending`.
+Only an unloaded job or another registration forgets them. Finish move
+(Codex l2r2 #8) re-reads the job when the answering daemon's pid differs
+from launchd's first read (a respawn between the two reads); a mismatch
+that is still only that race keeps verifying (and a pending verification
+pending) until the budget ends, never a rollback of a healthy daemon.
+
+Saved work outside the Versions probe (Codex l2r2 #9). `update_state`
+publishes `move_pending` (a saved Move record) and `setup_active` /
+`setup_pending` (native Setup) on the snapshot itself, so a failed launchctl
+Versions probe, which drops `version_details`, never unmounts Resume move or
+Finish setup.
+
+Known limitation (mythos §3, item 7, deferred): a 0.3.4 to 0.3.6 CLI
+`daemon stop` that runs while the app has unloaded the job but not yet
+re-bootstrapped it (an app crash in between) writes nothing, so the next
+launch starts the daemon once. A second `daemon stop` holds. The 0.3.7 CLI
+records the stop intent before checking the job and closes the window. This
+is the only frozen-CLI case left: a stop of a job the app loaded or verified
+is recognised (Codex l2r3 #3, below), but a stop of a job that is already
+unloaded changes nothing launchd or the daemon can show.
+
+Launch evidence (Codex l2r2 #4). Every launch the app makes on its own
+journals that it was dispatched before the launchctl call, with the
+shutdown record's identity at that point: the supervisor's first bootstrap
+of a job that was not loaded (`update.json.app_unload`, `kind: bootstrap`,
+`launch: dispatched`), a re-register or Restart (`launch: dispatched` on the
+app's own unload evidence), the forward Install start
+(`txn.launch_dispatched`, `txn.launch_baseline`) and a rollback's bootstrap
+(saved with its admission, `rollback.launch_dispatched`). A launch that
+returns an error is cleared only when it cannot have landed (nothing was
+dispatched, or its launchctl child exited with a failure status before its
+deadline and launchd has no job; Codex l2r3 #2: a timed-out child stays
+uncertain even when launchd shows no job, since it may have landed and been
+booted out before the error was classified). So an
+app that dies at any point after dispatch, or a child that outlives its
+deadline, leaves an uncertain launch, and an unloaded job with no new
+shutdown record is then someone's bootout (a 0.3.4 to 0.3.6 CLI records
+nothing): the supervisor and Install recovery leave it down until Start,
+and startup reconciliation leaves a rollback's stopped launch down until
+Roll Back. The cost is the rare crash between the record and the call: that
+launch also waits for Start.
+
+Revalidation right before dispatch (Codex l2r2 #5). Start reads the build
+check and the plist's program after it holds the lifecycle lock and the
+launch gate, so a daemon replaced while it waited is re-registered, never
+kickstarted, and its bootstrap refuses a plist that names another program.
+Move compares the saved plist bytes, and Install validates the bundle and
+plist, inside the gated dispatch.
+
+The stop seen at the click (Codex l2r3 #1). Start, recovery Start and Setup
+read the recorded CLI stop when the command begins and, under the launch
+gate, remove only that observation. A stop recorded after the click (during
+recovery Start's five-second gap, Start's journal reconciliation or the
+Setup folder picker) holds: `cli_stopped`, nothing launched. Re-register and
+Restart re-read the intent after `enable`, right before `bootstrap`, so a
+stop that went ahead of a slow `enable` is honoured too.
+
+Frozen-CLI stops of a job the app loaded (Codex l2r3 #3). Start's bootstrap
+of an unloaded plist and first Setup's bootstrap are journaled like the
+supervisor's first bootstrap, so a 0.3.4 to 0.3.6 CLI's bootout of the new
+job before its daemon records anything holds. A changed-build Start that
+watches the old process treats the whole job leaving launchd as a stop, not
+a process exit. Install's rollback handoff, the rollback's own start and
+`finish_old` know the job was verified running or loaded by them: an
+unloaded job is a stop, never healed; the handoff and `finish_old` close the
+transaction and record the stop for the supervisor (`app_unload` with
+`bootstrapped`), so it stays down until Start. Move's verification treats
+the job leaving launchd as a stop (`move_daemon_stopped`): no rollback, the
+record goes back to its start phase, and Resume move starts it again (after
+`git-strata daemon start` when a current CLI recorded the stop).
+
+The stop sampled at the command boundary (Codex l3r1 #1). Recovery Start
+reads the recorded CLI stop in the native command itself, before it
+discovers the rollback scope or reads the update document, and passes that
+sample to the coordinator. A stop that a 0.3.7 CLI records during that
+preflight (it returns `already:true` for an unloaded job) is therefore after
+the click: it holds, `cli_stopped`, nothing launched.
+
+The final recheck before bootstrap (Codex l3r1 #2). A journaled bootstrap
+checks the plist's program and the recorded CLI stop, commits its dispatch
+evidence (which may wait on the update lock), and then checks both again
+immediately before the launchctl call. A plist replaced, or a stop recorded,
+during that wait is never bootstrapped. Dispatch is marked only after the
+final check passes, so a refused final check is undispatched: no uncertain
+launch is left behind (`agent_program_mismatch` or `cli_stopped`).
+
+A shipped app on the other side of the rollback handoff (Codex l3r1 #4).
+The restored app reads the handoff with its own code. A 0.3.6 app that finds
+`Relaunching` bootstraps a job a frozen CLI unloaded, and 0.3.4 / 0.3.5 wait
+it out and leave the transaction open. So when the previous version is older
+than 0.3.7, the outgoing app closes the verified handoff itself: it writes
+the previous bundle's registration stamp (`{version, cdhash}` in format 0,
+which 0.3.6 matches and this version never reads as evidence) and removes
+the transaction before relaunching. With no transaction, 0.3.6 leaves a down
+daemon whose stamp matches its bundle stopped, and 0.3.4 / 0.3.5 do nothing.
+If the stamp cannot be written for a 0.3.6 restore, the rollback fails with
+`update_handoff_unrecorded` and nothing is relaunched (Codex l3r2 #2b); for
+0.3.4 / 0.3.5, which never read the stamp, the transaction is closed without
+it. A 0.3.7 or later restored app keeps the handoff and its own
+stop-aware wait.
+
+Absence is resolved on two reads (Codex l3r1 #6). A single read of Move's
+verification that finds no job, whether a poll's first read or the PID
+re-read after a respawn, is unresolved: it keeps a pending verification
+pending and is never an identity failure. The next read confirms it; at the
+deadline, verification takes that confirming read before it returns
+`move_verify_timeout`, the identity error or `permission_pending`. Confirmed
+absence is `move_daemon_stopped`, so a frozen stop on the final poll neither
+rolls a forward Move back to the formula daemon nor fails a restore. Only a
+re-read that observed a PID still different from the reply counts toward the
+corroborated mismatch (`race_streak`); a failed re-read, or one that finds
+the job loaded without a PID, does not. When
+launchctl itself fails on the deadline's confirming read, the absence is
+unconfirmed: verification returns `move_verify_inconclusive`, never a
+timeout, identity error or `permission_pending`, so nothing rolls back or
+fails, and the record stays in `Verify`/`VerifyLegacy` for Resume move to
+check again.
+
+A verification that saw launchd's job for its program and still fails
+(timeout, identity or schema error) confirms the registration before the
+caller acts on the failure (Codex l3r2 #4). A frozen stop can land inside
+the final poll's status RPC, after that poll's job read saw the job, so the
+deadline has no absent read to resolve. Two reads without the job then
+return `move_daemon_stopped` (the forward Move goes back to `Start` and keeps
+the bundled plist; the restore goes back to `StartLegacy`), and an absent
+read whose confirming read fails returns `move_verify_inconclusive`. When
+launchctl fails on the first of those reads, the original error stands and
+the rollback's own fenced reads decide.
 
 ## 7. 测试清单
 
@@ -1154,6 +1353,32 @@ or invented active count is shown. `failed[]` is historical attempt data (duplic
 resolved failures may remain); show it as `Recent measuring errors` in the modal, without
 an amber failure chip.
 
+### Progress bar
+
+Long work shows as a progress bar between the trigger and the chips (`StatusBar.tsx`
+`ProgressItem`, model in `src/lib/progressRows.ts`). It shows one row, then `+N` for the rest
+(their names are in the tooltip). The app's own work comes first, because the person started
+it: an update download (bytes, or percent when the size is unknown) and a drain wait (time
+waited). Work with a figure comes next, then work without one.
+
+The rows come from `daemon_status.progress` (feature `daemon_status.progress`, daemon.md
+"Progress rows"). For a daemon without it (0.3.6 and older) the app builds the size-scan row
+from `daemon_status.scan` (`done` of `done + queued + active`) and takes its age from the
+`du_scan` blocker in `seal_check`. The size scan shows once it has run 10 s, or at once for a
+full pass, so the short passes the 60 s `du` read starts do not flash the bar. Other passes
+have no figure: they show a moving stripe and their age, and only after a minute. While a row
+with a figure shows (and the window is visible and the daemon up), `daemon_status` is polled
+every second (`pollPlan` `progress`); otherwise the usual plan applies. While the bar shows
+the scan, the scan chip is dropped so the two do not repeat each other.
+
+**Cancel.** The size-scan row has a Cancel button when the row says `cancel: "cancel"` and
+`features` lists `du.cancel`. It calls the `du_cancel` command, which sends
+`du{refresh:false, cancel:true}` as `Kind::Read` (`du` is a read-only method, so the GUI
+still sends no write but `deps_approve`). The daemon drops the queue, gives up the units in
+progress and keeps the figures it has; plain reads do not start a scan again for 10 minutes,
+while an explicit refresh does. Older daemons refuse the field, so the button is hidden for
+them. A failed cancel shows its error in the bar's tooltip.
+
 ### Daemon modal and Daemon screen (S3/S4)
 
 The daemon modal opens from the trigger or a chip. Its title tag follows the S1 trigger's
@@ -1269,7 +1494,12 @@ whole.
 
 P-b scan chips use the lightweight `daemon_status.scan` counters, so they do not need du:
 `Measuring storage · 412 done · 4 in progress · 136 queued`. They appear only while running
-and for a full pass or a pass older than 60 s. The status contract has no start time, and
+and for a full pass or a pass older than 60 s. From 0.3.7 `running` means a pass runs or a
+full sweep is owed; while a drain holds the owed sweep back, `scan.paused` is true and the
+chip reads `Measuring storage · paused · 412 done · 136 queued` (the Daemon modal: "paused
+while the daemon finishes other work"). The progress row stays with its Cancel and the detail
+starts with `Paused`, but a paused row does not ask for the 1 s poll. A missing `paused`
+(0.3.6 and older) reads as false (Codex r3 #7, mythos plan slice 11). The status contract has no start time, and
 `du.scan.started` may be an earlier pass's, so the App times a pass from the first reply it saw
 running, until a reply shows none running (never before the daemon's `started`). Unresolved count
 comes from `scan.unresolved_n`, falling back to `du.scan.unresolved.length` if not reported.
@@ -1329,19 +1559,29 @@ it `authoritative: false`; the seal reply stays the final answer.
 `strata_client::not_idle_blockers(&error)` reads `detail.blockers` from a
 `not_idle` refusal and is empty for a daemon without the feature.
 
-The app's drain wait (`update/drain_wait.rs`, used by the restart flow):
-before it takes any lease it checks one status, and a blocker that has run for
-30 s or more (`PRECHECK_LONG`), or a request waiting on a confirmation prompt,
-refuses with `Busy daemon_busy` and the blockers in `detail.blockers`. No lease
-was taken, so writes were never fenced. After the first lease it waits at most
-3 min (`DRAIN_WAIT`, monotonic, not reset by a lease re-acquire); on timeout it
+The app's drain wait (`update/drain_wait.rs`, used by the restart and move
+flows) pauses first. Before anything else it checks one status: a request
+waiting on a confirmation prompt refuses with `Busy daemon_busy` and the
+blockers in `detail.blockers`. A daemon with the soft phase
+(`daemon.drain_prepare`, every daemon since 0.3.4, which needs no newer
+method) is then asked to pause: background passes (size scan, old-tree,
+catch-up, reconcile, seed refresh, purge) stop within a directory or a claim,
+whatever their age, and a user's request (a push, say) is waited for with no
+ceiling, shown with its age, until it ends or the user cancels. Nothing is
+fenced during that wait. An older daemon without the soft phase keeps the age
+pre-check: any blocker that has run for 30 s or more (`PRECHECK_LONG`) refuses
+up front, without a lease. After the first lease it waits at most
+3 min (`DRAIN_WAIT`, monotonic, from the lease, not reset by a lease re-acquire); on timeout it
 releases the lease and returns `Busy drain_timeout` with `blockers` and
 `waited_s`. `UpdateState::Draining` carries `blockers`, `waited_s` (in 5 s
 steps) and `hidden`: true when an older daemon's status showed nothing but its
 seal said `not_idle`, i.e. work this version cannot list.
 The dialogs name each blocker through one map in `src/lib/drainBlockers.ts`
 (`du_scan` is "size scan"; an unknown pass shows its raw name) and show its age
-in minutes.
+in minutes. While waiting they also show the time waited ("Waited 4 min 10 s")
+and name a request waiting for Touch ID. A refusal or timeout says why, that
+nothing was changed, how long it waited and what still runs
+(`drainErrorCopy`); a refused or timed-out restart offers **Try again**.
 
 The move flow (`move_daemon.rs`) uses the same module. The pre-check runs
 before `acquire` and before any journal hold, and only for the forward move; a
@@ -1357,14 +1597,19 @@ install (`install.rs`) first send `drain{prepare:true, ttl_s:120}`, renew it
 every 30 s and poll `daemon_status` once a second, showing the same `Draining`
 blockers, until the daemon's seal check is idle. No lease exists yet, so
 writes still run; background passes yield. Then the lease and seal run as
-before and normally seal at once. The restart counts its 3-minute ceiling from
-the soft phase (one ceiling for both phases, `drain_timeout` with no lease ever
-taken if the soft phase never goes quiet). The install waits up to 3 minutes in
-the soft phase and then continues with the lease loop as before (it has no
-ceiling; Cancel ends it). On cancel or error the app sends
+before and normally seal at once. The soft phase has no ceiling (it fences
+nothing; Cancel ends it); the restart's 3-minute ceiling counts from the lease. The install's soft phase has no ceiling
+either: a push or a Touch ID prompt is waited for as long as it takes, and
+the dialog lists it with the time waited (counted from the start of the drain,
+in 5 s steps). If work admitted just before the lease keeps the daemon busy
+for 10 s (`LEASE_PATIENCE`), the install releases the lease and goes back to
+the soft phase, so new writes are not fenced behind long work; it takes the
+lease again once the daemon is quiet. Cancel ends either wait. Tests:
+`soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited`,
+`work_admitted_just_before_the_lease_does_not_keep_writes_fenced`. On cancel or error the app sends
 `drain{prepare:false}`; after an accepted seal it does not (the daemon ends
 it). A crashed app leaves only the 120 s TTL. Older daemons: unchanged lease
-flow. The forward move (`move_daemon.rs`) does the same before its lease and journal hold, under its one 3-minute ceiling (`move_drain_timeout` restores the formula daemon without any lease); a rollback keeps the lease flow.
+flow. The forward move (`move_daemon.rs`) does the same before its lease and journal hold, with no ceiling until the lease (the 3-minute `move_drain_timeout` counts from the lease); a rollback keeps the lease flow.
 
 The no-bootout swap (`hot_swap.rs`) is the ordering and the failure policy for
 a daemon that advertises `daemon.hold_exit`: hold the drained daemon (`seal`

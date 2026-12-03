@@ -91,6 +91,13 @@ impl AppState {
             .read(r)
             .await
     }
+    pub async fn du_cancel(&self) -> Result<Value, GuiError> {
+        self.daemon
+            .as_ref()
+            .ok_or_else(GuiError::no_home)?
+            .du_cancel()
+            .await
+    }
     pub async fn poll_read(&self, r: Read) -> Result<Value, GuiError> {
         self.daemon
             .as_ref()

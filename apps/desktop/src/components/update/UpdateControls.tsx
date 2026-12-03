@@ -6,6 +6,8 @@ import { inTauri } from '@/lib/tauri';
 import type { DaemonStatus, GuiError, UpdateState, UpdateTarget } from '@/lib/types';
 import { isProgress, schemaAcknowledgementRequest, useUpdates } from '@/lib/update';
 import { useLoginItem } from '@/lib/loginItem';
+import { drainRefusal } from '@/lib/drainBlockers';
+import { permissionPendingCopy } from '@/lib/updateCopy';
 import { useUpdateSettings } from '@/lib/updateSettings';
 import {
   CancelAfterStopDialog,
@@ -158,6 +160,12 @@ export function UpdateControls({
   }
 
   if (showProgress) {
+    // A refused or timed-out restart changed nothing: offer it again.
+    const drainRetry =
+      operation?.kind === 'restart' && !operation.running && drainRefusal(operation.error) !== null;
+    // A restart that ended waiting for permission: the next click only finishes it.
+    const permissionRetry =
+      operation?.kind === 'restart' && !operation.running && state.phase === 'permission_pending';
     return (
       <UpdateProgressDialog
         state={state}
@@ -172,12 +180,25 @@ export function UpdateControls({
         recovery={operation?.kind !== 'restart' ? recovery : undefined}
         updateSkill={updateSkill}
         onRetry={
-          retryableDownload(operation) && offer?.version === operation?.target?.version
+          drainRetry || permissionRetry
             ? () => {
                 close();
-                onDialog('confirm');
+                setDismissedOperation(undefined);
+                void restart();
               }
-            : undefined
+            : retryableDownload(operation) && offer?.version === operation?.target?.version
+              ? () => {
+                  close();
+                  onDialog('confirm');
+                }
+              : undefined
+        }
+        retryLabel={
+          drainRetry
+            ? 'Try again'
+            : permissionRetry
+              ? permissionPendingCopy('restart').action
+              : undefined
         }
       />
     );

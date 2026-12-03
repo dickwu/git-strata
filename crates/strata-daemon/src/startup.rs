@@ -665,6 +665,14 @@ impl Core {
     }
 }
 
+/// Codex r3 #2: a SIGTERM while startup still waits (store or volume
+/// permission) opened nothing, but leaves a `sigterm` record so the app can
+/// tell a `daemon stop` there (an old CLI records no intent) from its own
+/// unload. Best effort: the config dir may be what is unreadable.
+pub(crate) fn record_early_sigterm(dir: &Path) -> io::Result<()> {
+    record_shutdown(dir, ShutdownMode::Sigterm, &drain::random_id(), None)
+}
+
 fn record_shutdown(
     dir: &Path,
     mode: ShutdownMode,
@@ -1050,6 +1058,10 @@ impl<'a> Daemon<'a> {
             || self.core.locks.background_holders(),
             |repo| configured.as_ref().is_none_or(|c| c.contains(repo)),
         );
+        let progress = progress_rows(
+            &serde_json::to_value(&seal_check).unwrap_or_default(),
+            self.du.progress_row(),
+        );
         // Status-bar §12.3: the activity registry is copied (and released)
         // before any lock FIFO or store read.
         let activity = self.core.activity.snapshot();
@@ -1167,8 +1179,39 @@ impl<'a> Daemon<'a> {
             "busy": self.core.busy.json(),
             "volume": self.core.volume.json(),
             "scan": self.du.counts(),
+            "progress": progress,
         }))
     }
+}
+
+/// `daemon_status.progress` (FEATURES `daemon_status.progress`): one row per
+/// background pass the seal check lists, the size scan's with units done of
+/// units known and a cancel. Other passes report elapsed time only.
+pub(crate) fn progress_rows(seal_check: &Value, du: Option<Value>) -> Vec<Value> {
+    let now = SystemTime::now();
+    let mut rows: Vec<Value> = du.into_iter().collect();
+    for b in seal_check["blockers"].as_array().into_iter().flatten() {
+        if b["kind"] != "background_pass" || b["name"] == "du_scan" {
+            continue;
+        }
+        let Some(name) = b["name"].as_str() else {
+            continue;
+        };
+        let elapsed = b["started_at"]
+            .as_str()
+            .and_then(|t| strata_types::serde_rfc3339::parse(t).ok())
+            .and_then(|at| now.duration_since(at).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+        rows.push(json!({
+            "id": name,
+            "source": "daemon",
+            "kind": name,
+            "unit": "s",
+            "elapsed_ms": elapsed,
+            "cancel": null,
+        }));
+    }
+    rows
 }
 
 const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(20);
@@ -1359,6 +1402,50 @@ fn sweep_exports(root: &Path) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn progress_lists_the_scan_first_then_other_passes_with_elapsed_time() {
+        let scan = json!({"id": "du_scan", "kind": "du_scan", "done": 3, "total": 10});
+        let started =
+            strata_types::serde_rfc3339::format(&(SystemTime::now() - Duration::from_secs(90)))
+                .unwrap();
+        let seal = json!({"blockers": [
+            {"kind": "background_pass", "name": "du_scan", "started_at": started},
+            {"kind": "background_pass", "name": "old_tree_check", "started_at": started},
+            {"kind": "request", "method": "push", "started_at": started},
+        ]});
+        let rows = progress_rows(&seal, Some(scan.clone()));
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0], scan);
+        assert_eq!(rows[1]["kind"], "old_tree_check");
+        assert_eq!(rows[1]["cancel"], Value::Null);
+        assert!(rows[1]["elapsed_ms"].as_u64().unwrap() >= 89_000);
+        assert!(progress_rows(&json!({}), None).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod early_sigterm_tests {
+    use super::*;
+    #[test]
+    fn a_sigterm_while_waiting_leaves_a_fresh_sigterm_record() {
+        let dir = tempfile::tempdir().unwrap();
+        record_early_sigterm(dir.path()).unwrap();
+        let read = || -> Value {
+            serde_json::from_slice(&fs::read(dir.path().join("last_shutdown.json")).unwrap())
+                .unwrap()
+        };
+        let first = read();
+        assert_eq!(first["mode"], json!("sigterm"));
+        assert!(first["epoch"].as_str().is_some_and(|e| !e.is_empty()));
+        record_early_sigterm(dir.path()).unwrap();
+        assert_ne!(read()["epoch"], first["epoch"], "each stop is a new epoch");
     }
 }
 

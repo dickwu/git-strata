@@ -13,6 +13,7 @@
 //! readable plist path for fence changes. Tests use fake responses and
 //! record the actual service argv.
 
+pub(crate) mod bounded;
 pub mod launchctl;
 pub mod scope;
 
@@ -67,6 +68,21 @@ pub trait ServiceManager: Send + Sync {
     ) -> Result<(), GuiError> {
         self.bootout(label)
     }
+    /// [`ServiceManager::bootout_targeted`], reporting a job launchd no
+    /// longer had as [`launchctl::BootoutOutcome::Absent`] instead of
+    /// success (Codex l3r2 #1). The default cannot tell: it reports its own
+    /// unload.
+    fn bootout_targeted_outcome(
+        &self,
+        label: &str,
+        target: launchctl::BootoutTarget,
+    ) -> Result<launchctl::BootoutOutcome, GuiError> {
+        self.bootout_targeted(label, target)
+            .map(|()| launchctl::BootoutOutcome::Unloaded)
+    }
+    /// Test-only injection point named by the flow that reaches it.
+    #[cfg(test)]
+    fn test_point(&self, _point: &'static str) {}
     /// Inhibit launches of the label in the login user's domain.
     fn disable(&self, _label: &str) -> Result<(), GuiError> {
         Err(upgrade_unavailable())
@@ -78,6 +94,13 @@ pub trait ServiceManager: Send + Sync {
     /// Whether the label is disabled in the login user's domain.
     fn print_disabled(&self, _label: &str) -> Result<bool, GuiError> {
         Err(upgrade_unavailable())
+    }
+    /// Whether a label mutation (`disable`, `enable`, `bootout`,
+    /// `bootstrap`) may still land: one of ours is still running (e.g. past
+    /// its deadline), or a launchctl left by an earlier app process for this
+    /// login is. A re-register record stays open while true.
+    fn mutation_outstanding(&self, _label: &str) -> Result<bool, GuiError> {
+        Ok(false)
     }
 }
 
@@ -95,6 +118,8 @@ pub(crate) fn pre_dispatch_error(error: &GuiError) -> bool {
         Some("launchctl_failed") => {
             error.detail["step"] == "print" || error.detail["dispatched"] == false
         }
+        // The launch gate refused before any launchctl child (slice 1b).
+        Some("cli_stopped" | "launch_in_flight" | "launch_marker_unwritable") => true,
         Some(
             "no_home"
             | "foreign_home"
@@ -138,6 +163,9 @@ pub struct LegacyAgent {
 pub enum Action {
     Kickstart,
     Bootstrap,
+    /// Nothing dispatched: a changed build's old process was still running,
+    /// so Start only waited on it (Codex r3 #5, mythos plan slice 5).
+    Observed,
 }
 
 /// Progress for the Start button, sent over a channel while it runs.
@@ -326,6 +354,7 @@ pub fn run(sm: &dyn ServiceManager, action: Action, plist: &Path) -> Result<(), 
     match action {
         Action::Kickstart => sm.kickstart(AGENT_LABEL),
         Action::Bootstrap => sm.bootstrap(plist),
+        Action::Observed => Ok(()),
     }
 }
 
@@ -451,7 +480,13 @@ pub struct Starter {
     policy: WaitPolicy,
     busy: AtomicBool,
     lifecycle: Option<Arc<tokio::sync::Mutex<()>>>,
+    /// Whether the bundled daemon differs from the last recorded
+    /// registration (bounded probes; `true` when unknown, and when there
+    /// is no check at all).
+    build_changed: Option<BuildCheck>,
 }
+
+pub type BuildCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct Slot<'a>(&'a AtomicBool);
 impl Drop for Slot<'_> {
@@ -474,6 +509,7 @@ impl Starter {
             policy,
             busy: AtomicBool::new(false),
             lifecycle: None,
+            build_changed: None,
         }
     }
 
@@ -491,6 +527,11 @@ impl Starter {
 
     pub(crate) fn with_lifecycle(mut self, lifecycle: Arc<tokio::sync::Mutex<()>>) -> Self {
         self.lifecycle = Some(lifecycle);
+        self
+    }
+
+    pub(crate) fn with_build_check(mut self, check: BuildCheck) -> Self {
+        self.build_changed = Some(check);
         self
     }
 
@@ -555,12 +596,70 @@ impl Starter {
             return Err(GuiError::start_in_flight());
         }
         let _slot = Slot(&self.busy);
+        let mut journal = None;
+        let mut stamp_home = None;
+        let mut config_dir = None;
+        let mut launch_gate = None;
+        let mut shutdown_baseline = None;
         let _lifecycle = if let Some(lifecycle) = &self.lifecycle {
             let guard = lifecycle
                 .try_lock()
                 .map_err(|_| GuiError::start_in_flight())?;
             let home = scope::lifecycle_scope(self.home()?, self.login.as_deref())?;
-            crate::update::txn::TxnStore::new(crate::update::cache::path(&home)).require_idle()?;
+            let dir = crate::update::registration::config_dir_for_home(&home);
+            // Codex l2r3 #1: the click's view of a recorded CLI stop, before
+            // the journal reconciliation (which can wait); only this
+            // observation is lifted below.
+            // Codex l3r1 #3: with it, the shutdown record seen now; a job
+            // this Start sees loaded and then finds booted out keeps that
+            // stop as evidence with this baseline.
+            let (stop_at_click, baseline) = {
+                let dir = dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::update::registration::read_stop_intent(&dir).map(|intent| {
+                        (
+                            intent,
+                            crate::update::registration::last_shutdown_identity(&dir),
+                        )
+                    })
+                })
+                .await
+                .map_err(|e| GuiError::internal(format!("intent read panicked: {e}")))??
+            };
+            shutdown_baseline = baseline;
+            let document = crate::update::cache::path(&home);
+            let store = crate::update::txn::TxnStore::new(document.clone());
+            {
+                let sm = self.sm.clone();
+                tokio::task::spawn_blocking(move || {
+                    let store = crate::update::txn::TxnStore::new(document);
+                    crate::update::reregister_journal::reconcile(&store, sm.as_ref())
+                })
+                .await
+                .map_err(|e| GuiError::internal(format!("reconcile panicked: {e}")))??;
+            }
+            store.require_idle()?;
+            // The user asked to start: the CLI stop recorded when they
+            // clicked no longer holds, nor does earlier unload evidence; a
+            // stop recorded since does (Codex l2r3 #1). The launch gate
+            // stays held until this Start dispatched, so a CLI stop issued
+            // meanwhile runs after it (Codex r3 #1).
+            let gate = tokio::task::spawn_blocking({
+                let dir = dir.clone();
+                move || {
+                    crate::update::registration::supersede_stop_intent(
+                        &dir,
+                        stop_at_click.as_deref(),
+                    )
+                }
+            })
+            .await
+            .map_err(|e| GuiError::internal(format!("launch gate panicked: {e}")))??;
+            launch_gate = Some(gate);
+            crate::update::reregister_journal::forget_unload(&store)?;
+            journal = Some(store);
+            config_dir = Some(dir);
+            stamp_home = Some(home);
             Some(guard)
         } else {
             None
@@ -573,12 +672,175 @@ impl Starter {
                 .await
                 .map_err(|e| GuiError::internal(format!("agent check panicked: {e}")))??
         };
-        let action = choose(state, &plist)?;
+        let mut action = choose(state, &plist)?;
+        // Codex l2r2 #5: the build check runs here, under the lifecycle
+        // lock and the launch gate, right before dispatch: a same-version
+        // daemon replaced while Start waited for either is seen. Codex l2r1
+        // #5: no check means no build identity (a release app opened
+        // outside /Applications): unconfirmed counts as changed, so a
+        // stopped job is re-registered rather than kickstarted.
+        let changed = match self.build_changed.clone() {
+            Some(check) if action == Action::Kickstart => {
+                tokio::task::spawn_blocking(move || check())
+                    .await
+                    .unwrap_or(true)
+            }
+            Some(_) => false,
+            None => true,
+        };
+        // The program the plist names now: the bootstrap below must still
+        // find it there (a plist replaced meanwhile is never loaded). Codex
+        // l2r3 #4: kept as the identity even when the executable is missing
+        // now (the check at dispatch then refuses unless it is there and the
+        // plist still names it); a plist with no readable program is never
+        // bootstrapped.
+        let program = {
+            let p = plist.clone();
+            tokio::task::spawn_blocking(move || crate::update::registration::plist_program(&p))
+                .await
+                .ok()
+                .flatten()
+        };
+        // A changed build is never kickstarted: re-register it (journaled)
+        // when the loaded job has no process.
+        let reregister = action == Action::Kickstart && changed && journal.is_some();
+        if reregister {
+            action = Action::Bootstrap;
+            // The registration is about to change: the previous positive
+            // stamp no longer describes it. The supervisor records the new
+            // one once the daemon proves it serves the bundled build.
+            if let Some(home) = &stamp_home {
+                crate::update::registration::forget_stamp(home);
+            }
+        }
+        if action == Action::Bootstrap && program.is_none() && cfg!(target_os = "macos") {
+            return Err(crate::update::registration::program_unreadable(&plist));
+        }
         progress(Progress::Launching { action });
         let p = plist.clone();
-        tokio::task::spawn_blocking(move || run(sm.as_ref(), action, &p))
+        // Start holds the gate itself (taken above): its re-register
+        // dispatches under that gate instead of taking it again.
+        let dir = config_dir.unwrap_or_default();
+        let update_json = stamp_home.as_deref().map(crate::update::cache::path);
+        // Codex l2r3 #4: a kickstart's final build check runs inside the
+        // gated dispatch, after the earlier label change settled; a build
+        // replaced during that wait is re-registered instead.
+        let late_check = self
+            .build_changed
+            .clone()
+            .filter(|_| action == Action::Kickstart);
+        let (observing, launched) = {
+            let (sm, dir, program) = (sm.clone(), dir.clone(), program.clone());
+            let baseline = shutdown_baseline.clone();
+            tokio::task::spawn_blocking(move || {
+                let held = launch_gate;
+                // Start's own launch settles under the gate too (slice 1b).
+                let go =
+                    |action: Action, held: Option<&crate::update::registration::LaunchGate>| {
+                        // Codex l2r2 #5: right before a bootstrap reads it, the
+                        // plist must still name the program it named above.
+                        let checked = || {
+                            if action == Action::Bootstrap
+                                && let Some(program) = &program
+                            {
+                                crate::update::registration::check_plist_program(&p, program)?;
+                            }
+                            if action == Action::Kickstart
+                                && let Some(check) = &late_check
+                                && check()
+                            {
+                                return Err(build_changed_at_dispatch());
+                            }
+                            if action == Action::Bootstrap
+                                && let Some(update_json) = &update_json
+                            {
+                                crate::update::registration::drop_stamp_before(
+                                    update_json,
+                                    crate::update::registration::RegistrationChange::StartBootstrap,
+                                );
+                            }
+                            run(sm.as_ref(), action, &p)
+                        };
+                        match held {
+                            Some(gate) => crate::update::registration::launch_under(
+                                gate,
+                                sm.as_ref(),
+                                checked,
+                            ),
+                            None => checked(),
+                        }
+                    };
+                let rereg =
+                    |store: crate::update::txn::TxnStore,
+                     held: Option<crate::update::registration::LaunchGate>| {
+                        if program.is_none() && cfg!(target_os = "macos") {
+                            return Err(crate::update::registration::program_unreadable(&p));
+                        }
+                        match crate::update::registration::reregister_down_daemon_gated(
+                            sm.as_ref(),
+                            &p,
+                            &store,
+                            &dir,
+                            held.as_ref(),
+                            program.as_deref(),
+                            &crate::update::registration::IfUnloaded::Hold {
+                                baseline: baseline.clone(),
+                            },
+                        ) {
+                            // A changed build is never kickstarted (Codex r3
+                            // #5): the old process may exit at any moment and
+                            // a kickstart would then launch the new binary on
+                            // the old registration. Send nothing; watch it. The
+                            // gate is let go while watching (a CLI stop may run;
+                            // the later re-register takes the gate and honours
+                            // its intent).
+                            Err(e) if e.reason() == Some("daemon_still_running") => {
+                                drop(held);
+                                Ok((Some(store), Action::Bootstrap))
+                            }
+                            other => other.map(|()| (None, Action::Bootstrap)),
+                        }
+                    };
+                match journal {
+                    Some(store) if reregister => rereg(store, held),
+                    // Codex l2r3 #3: an unloaded job is bootstrapped with
+                    // launch evidence, like the supervisor's first bootstrap.
+                    Some(store) if action == Action::Bootstrap => {
+                        crate::update::registration::bootstrap_journaled(
+                            sm.as_ref(),
+                            &p,
+                            program.as_deref(),
+                            &store,
+                            &dir,
+                            held.as_ref(),
+                            crate::update::registration::RegistrationChange::StartBootstrap,
+                        )
+                        .map(|()| (None, action))
+                    }
+                    Some(store) => match go(action, held.as_ref()) {
+                        Err(e) if e.reason() == Some("build_changed_at_dispatch") => {
+                            rereg(store, held)
+                        }
+                        other => other.map(|()| (None, action)),
+                    },
+                    None => go(action, held.as_ref()).map(|()| (None, action)),
+                }
+            })
             .await
-            .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??;
+            .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??
+        };
+        action = launched;
+        let mut probe = probe;
+        if let Some(store) = observing {
+            action = Action::Observed;
+            let watched = Watched {
+                plist: plist.clone(),
+                program,
+                dir,
+                baseline: shutdown_baseline,
+            };
+            observe_running(&mut probe, self.policy, sm, watched, store).await?;
+        }
         let waited = wait_ready(probe, self.policy, progress).await?;
         Ok(Started {
             action,
@@ -587,13 +849,96 @@ impl Starter {
     }
 }
 
+/// The registration Start watches: its plist, the program that plist named,
+/// the config dir, and the shutdown record seen at the click (Codex l3r1
+/// #3: kept as the baseline of a bootout seen while watching).
+struct Watched {
+    plist: PathBuf,
+    program: Option<PathBuf>,
+    dir: PathBuf,
+    baseline: Option<String>,
+}
+
+/// Start found a changed build's old process still running and sent
+/// nothing. Wait for it within the start budget: if it serves, Start is
+/// done; once `print` shows it gone, re-register (journaled, through the
+/// launch gate) exactly once, then [`wait_ready`] as usual. Nothing is ever
+/// kickstarted here.
+async fn observe_running<F, Fut>(
+    probe: &mut F,
+    policy: WaitPolicy,
+    sm: Arc<dyn ServiceManager>,
+    watched: Watched,
+    store: crate::update::txn::TxnStore,
+) -> Result<(), GuiError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Value, GuiError>>,
+{
+    let started = Instant::now();
+    let mut store = Some(store);
+    loop {
+        if classify(&probe().await) == Seen::Ready {
+            return Ok(());
+        }
+        let journal = store.take().expect("observing journal");
+        let (sm2, p, d, program) = (
+            sm.clone(),
+            watched.plist.clone(),
+            watched.dir.clone(),
+            watched.program.clone(),
+        );
+        let if_unloaded = crate::update::registration::IfUnloaded::Hold {
+            baseline: watched.baseline.clone(),
+        };
+        let (result, journal) = tokio::task::spawn_blocking(move || {
+            // Takes the gate itself: a CLI stop since this Start holds.
+            let result = crate::update::registration::reregister_down_daemon_gated(
+                sm2.as_ref(),
+                &p,
+                &journal,
+                &d,
+                None,
+                program.as_deref(),
+                &if_unloaded,
+            );
+            (result, journal)
+        })
+        .await
+        .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))?;
+        match result {
+            // Re-registered once; the caller waits for it to serve.
+            Ok(()) => return Ok(()),
+            Err(e) if e.reason() == Some("daemon_still_running") => {}
+            Err(e) => return Err(e),
+        }
+        store = Some(journal);
+        if started.elapsed() + policy.interval > policy.timeout {
+            return Err(GuiError::start_waited(
+                &Seen::Down,
+                policy.timeout.as_secs(),
+            ));
+        }
+        tokio::time::sleep(policy.interval).await;
+    }
+}
 
 /// Disable the label and unload a verified-stopped job. Re-enable on
 /// bootout failure so a later Start or login can still load it.
 pub fn disable_and_bootout_stopped(service: &dyn ServiceManager) -> Result<(), GuiError> {
+    disable_and_bootout_stopped_outcome(service).map(|_| ())
+}
+
+/// [`disable_and_bootout_stopped`], telling a job that was already gone
+/// apart from the app's own unload (Codex l3r2 #1). An absent job leaves
+/// the label disabled, like a successful bootout: the caller's unwind
+/// enables it.
+pub fn disable_and_bootout_stopped_outcome(
+    service: &dyn ServiceManager,
+) -> Result<launchctl::BootoutOutcome, GuiError> {
     service.disable(AGENT_LABEL)?;
-    match service.bootout_targeted(AGENT_LABEL, launchctl::BootoutTarget::Stopped) {
-        Ok(()) => Ok(()),
+    match service.bootout_targeted_outcome(AGENT_LABEL, launchctl::BootoutTarget::Stopped) {
+        Ok(outcome) => Ok(outcome),
         Err(error) => {
             let _ = service.enable(AGENT_LABEL);
             Err(error)
@@ -601,9 +946,160 @@ pub fn disable_and_bootout_stopped(service: &dyn ServiceManager) -> Result<(), G
     }
 }
 
+/// Codex l3r2 #1: disable and unload the stopped job the caller read loaded
+/// from the app's plist. A job already gone at the app's bootout, or gone
+/// after a failed one, was unloaded by someone else (a 0.3.4-0.3.6 CLI
+/// stop), not by the app:
+/// [`unloaded_elsewhere`](crate::update::registration::unloaded_elsewhere),
+/// so nothing is bootstrapped.
+///
+/// Codex l3r3 #2: a job gone after the app's own bootout call failed past
+/// dispatch (`dispatched: true`: its child timed out or failed, and the
+/// unload may have landed) is the app's unload, not a stop: the caller
+/// re-registers it as intended.
+pub fn disable_and_bootout_seen_loaded(service: &dyn ServiceManager) -> Result<(), GuiError> {
+    let outcome = disable_and_bootout_stopped_outcome(service).or_else(|error| {
+        match service.print(AGENT_LABEL) {
+            Ok(None) if error.detail["dispatched"] == json!(true) => {
+                Ok(launchctl::BootoutOutcome::Unloaded)
+            }
+            Ok(None) => Ok(launchctl::BootoutOutcome::Absent),
+            _ => Err(error),
+        }
+    })?;
+    match outcome {
+        launchctl::BootoutOutcome::Absent => Err(crate::update::registration::unloaded_elsewhere()),
+        launchctl::BootoutOutcome::Unloaded => Ok(()),
+    }
+}
+
 /// Restore the enabled state and load the job from this plist.
 pub fn enable_and_bootstrap(service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
     service.enable(AGENT_LABEL)?;
+    service.bootstrap(plist)
+}
+
+/// Codex l2r1 #5: a gated launch's `enable` then [`bootstrap_checked`]: the
+/// plist's program is read after `enable`, right before `bootstrap`.
+pub fn enable_and_bootstrap_checked(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+) -> Result<(), GuiError> {
+    service.enable(AGENT_LABEL)?;
+    bootstrap_checked(service, plist, program)
+}
+
+/// Codex l2r1 #5: inside the gated dispatch, check that the plist still
+/// names `program` (the app's bundled daemon) immediately before
+/// `bootstrap` reads it: a plist replaced while the flow waited for the
+/// launch gate is never bootstrapped. `None`: the caller has no bundled
+/// program to check (Start).
+pub fn bootstrap_checked(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+) -> Result<(), GuiError> {
+    if let Some(program) = program {
+        crate::update::registration::check_plist_program(plist, program)?;
+    }
+    service.bootstrap(plist)
+}
+
+/// Codex l2r3 #4: a kickstart's final build check, inside the gated
+/// dispatch, found the bundled build replaced: nothing was sent; Start
+/// re-registers it instead.
+fn build_changed_at_dispatch() -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        "The bundled daemon changed while Start waited",
+        json!({"reason": "build_changed_at_dispatch", "dispatched": false}),
+    )
+}
+
+/// What a launch that returned an error left behind (Codex l2r2 #4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// Nothing was dispatched, or its child exited with a failure status
+    /// and launchd has no job.
+    NotLanded,
+    /// launchd has the job: the launch loaded it.
+    Landed,
+    /// A child past its deadline may still land it (or already landed it
+    /// and someone else unloaded it since), or a read failed.
+    Uncertain,
+}
+
+/// Codex l2r3 #2: the launchctl child exited with a failure status before
+/// its deadline. Only that (or a refusal before any child ran) is known not
+/// to have registered the job; a child that outlived its deadline (its
+/// error carries the child's `pid`), an unreadable reply or an error from
+/// elsewhere may have landed it, even when launchd shows no job now (a
+/// frozen CLI can boot a late landing out before the error is classified).
+fn exited_with_failure(error: &GuiError) -> bool {
+    error.reason() == Some("launchctl_failed")
+        && error.detail["status"].is_i64()
+        && error.detail.get("pid").is_none()
+}
+
+/// After a launch returned `error`: see [`Landing`]. `dispatched`: the
+/// launchctl call was made.
+pub fn landing_after_error(
+    service: &dyn ServiceManager,
+    dispatched: bool,
+    error: &GuiError,
+) -> Landing {
+    if !dispatched || error.detail["dispatched"] == serde_json::json!(false) {
+        return Landing::NotLanded;
+    }
+    match service.print(AGENT_LABEL) {
+        Ok(Some(_)) => Landing::Landed,
+        Ok(None)
+            if exited_with_failure(error)
+                && matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) =>
+        {
+            // Read again after the child check: a child that landed just
+            // before it exited shows up here.
+            match service.print(AGENT_LABEL) {
+                Ok(None) => Landing::NotLanded,
+                Ok(Some(_)) => Landing::Landed,
+                Err(_) => Landing::Uncertain,
+            }
+        }
+        _ => Landing::Uncertain,
+    }
+}
+
+/// [`bootstrap_checked`], with the journal's launch evidence written right
+/// before the launchctl call (Codex l2r2 #4): an app that dies at any
+/// point after it leaves an uncertain launch, never none. A failed write
+/// dispatches nothing. `dispatched` tells the caller's failure path
+/// whether the call was made.
+///
+/// Codex l3r1 #2: the evidence write takes a blocking lock and syncs, so
+/// the plist's program and the recorded CLI stop are checked again after
+/// it, immediately before the service call. A failed final check is
+/// undispatched (`dispatched` stays false).
+pub fn journaled_bootstrap(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+    config_dir: &Path,
+    journal: &crate::update::txn::TxnStore,
+    dispatched: &std::cell::Cell<bool>,
+) -> Result<(), GuiError> {
+    let check = || {
+        if let Some(program) = program {
+            crate::update::registration::check_plist_program(plist, program)?;
+        }
+        crate::update::registration::recheck_stop(config_dir)
+    };
+    check()?;
+    #[cfg(test)]
+    tests::after_first_check();
+    crate::update::reregister_journal::mark_dispatched(journal)?;
+    check()?;
+    dispatched.set(true);
     service.bootstrap(plist)
 }
 

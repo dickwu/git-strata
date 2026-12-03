@@ -92,7 +92,10 @@ export interface VolumeSpace {
 }
 
 export interface DaemonScan {
+  /** A pass runs or a full sweep is owed (0.3.7; before, a pass runs). */
   running: boolean;
+  /** 0.3.7: no pass runs now (a drain holds it back), yet a sweep is owed or units wait. Absent = false. */
+  paused?: boolean;
   active: number;
   queued: number;
   done: number;
@@ -202,6 +205,27 @@ export interface DaemonStatus {
   } | null;
   store_schema?: number;
   scan?: DaemonScan;
+  /** Feature `daemon_status.progress` (daemon.md Progress rows). Older daemons omit it. */
+  progress?: ProgressRow[];
+}
+
+/**
+ * One long piece of work the status bar can draw as a progress bar. The daemon sends rows with
+ * `source: 'daemon'`; the app adds its own (`source: 'app'`, src/lib/progressRows.ts). `done` and
+ * `total` are null when the work has no determinate figure. `cancel` names the action that stops
+ * it (`'cancel'`: `du{cancel:true}`, feature `du.cancel`), or null.
+ */
+export interface ProgressRow {
+  id: string;
+  source: 'daemon' | 'app';
+  kind: string;
+  done: number | null;
+  total: number | null;
+  unit: string;
+  elapsed_ms: number | null;
+  cancel: string | null;
+  /** The size scan's row while a drain holds it back (0.3.7). Absent = false. */
+  paused?: boolean;
 }
 
 export interface BaseRef {
@@ -505,11 +529,15 @@ export interface DuReply {
     cumulative: DuCumulative;
   };
   scan?: DuScan;
+  /** Only on a `du{cancel:true}` reply (feature `du.cancel`). */
+  cancel?: { cancelled: boolean; dropped: number };
 }
 
 /** `du.scan` (du.rs `scan_json`). `failed` is attempt history (last 20, duplicates, not cleared). */
 export interface DuScan {
   running: boolean;
+  /** 0.3.7: see {@link DaemonScan.paused}. Absent = false. */
+  paused?: boolean;
   queued: number;
   last_full: { started: string; ended: string } | null;
   started?: string | null;
@@ -540,7 +568,8 @@ export type StartProgress =
   | { phase: 'ready' };
 
 export interface Started {
-  action: 'kickstart' | 'bootstrap';
+  /** 'observed': a changed build's old process was still running; nothing was dispatched. */
+  action: 'kickstart' | 'bootstrap' | 'observed';
   waited_ms: number;
 }
 
@@ -553,6 +582,8 @@ export interface UpdateTarget {
   store_schema?: number;
   min_updatable_from?: string;
   manual_download_url?: string;
+  /** Plain text from the feed: why this update must be installed by hand. */
+  manual_reason?: string;
 }
 
 export type InstallEligibility = { version: string } & (
@@ -566,6 +597,8 @@ interface UpdatePresentation {
   transaction_id?: string;
   start_requested_ms?: number;
   permission_wait_elapsed_ms?: number | null;
+  // Restart: the permission prompt spends the budget, so the countdown never pauses.
+  permission_pauses?: false;
   operation_error?: GuiError;
   install_eligibility?: InstallEligibility;
   latest_offer?: UpdateTarget;
@@ -575,8 +608,18 @@ interface UpdatePresentation {
     cli?: { path: string; label: 'this app' | `Homebrew formula ${string}` | 'other' }[];
     move_mode?: 'formula' | 'program_missing' | 'resume';
     can_setup?: boolean;
+    /** A Setup ended waiting for macOS permission: its next click is Finish setup. */
+    setup_pending?: boolean;
     can_link_cli?: boolean;
   };
+  /** A Restart ended waiting for macOS permission: Finish restart stays offered after dismissal. */
+  restart_pending?: boolean;
+  /** A saved Move record (published even when the Versions probe failed). */
+  move_pending?: boolean;
+  /** Native Setup is running or waits for Finish setup (independent of version_details). */
+  setup_active?: boolean;
+  /** That Setup ended waiting for macOS permission: its next click is Finish setup. */
+  setup_pending?: boolean;
   recovery?: { start?: boolean; rollback_version?: string | null };
 }
 
@@ -611,6 +654,8 @@ export type UpdateState = UpdatePresentation & (
   | { phase: 'done' }
   | { phase: 'daemon_failed'; reason: string }
   | { phase: 'waiting_permission' }
+  // Restart only: its budget ended on the macOS permission prompt (terminal, closable).
+  | { phase: 'permission_pending' }
   | { phase: 'cancelled' }
   | { phase: 'not_starting' }
   | { phase: 'install_failed_unchanged' }

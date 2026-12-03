@@ -73,12 +73,29 @@ impl<R: Runtime> lifecycle::Shell for TauriShell<R> {
     }
 }
 
+/// Second launch, Dock reopen, tray "Open": show the window and let the
+/// supervisor start a down daemon.
+pub(crate) fn open_window<R: Runtime>(app: &AppHandle<R>) {
+    lifecycle::bring_to_front(&TauriShell(app.clone()));
+    update::supervise(app);
+}
+
+/// Consecutive `daemon_status` polls that found the daemon down (no socket
+/// or nothing listening); any other outcome resets the count.
+/// The native poller wakes the supervisor on a new down observation once
+/// two are in a row; `seen` is the count it last acted on.
+fn supervisor_due(seen: &mut u32, downs: u32) -> bool {
+    let due = downs >= 2 && downs != *seen;
+    *seen = downs;
+    due
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         // First, so a second launch exits before it builds anything else.
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if !autostart::launched_at_login(&argv) {
-                lifecycle::bring_to_front(&TauriShell(app.clone()))
+                open_window(app)
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -115,6 +132,7 @@ pub fn run() {
             ] {
                 let h = handle.clone();
                 tauri::async_runtime::spawn(async move {
+                    let mut seen_downs = 0u32;
                     loop {
                         let state = h.state::<AppState>();
                         let visible = h
@@ -135,6 +153,13 @@ pub fn run() {
                                 .await
                             }
                             None => tokio::time::sleep(Duration::from_secs(5)).await,
+                        }
+                        // Down replies count from the window's polls too (a
+                        // visible window keeps pushing the native poll back).
+                        if kind == daemon::Read::DaemonStatus
+                            && supervisor_due(&mut seen_downs, state.snapshot().status_downs)
+                        {
+                            update::supervise(&h);
                         }
                         // Missing HOME cannot advance last_attempt; avoid a busy loop.
                         if state.socket().is_none() {
@@ -165,6 +190,7 @@ pub fn run() {
             commands::sessions::sessions_list,
             commands::sessions::session_status,
             commands::storage::du,
+            commands::storage::du_cancel,
             commands::deps::deps_list,
             commands::deps::deps_approve,
             commands::service::legacy_agent,
@@ -187,7 +213,7 @@ pub fn run() {
     app.run(|app, event| {
         #[cfg(target_os = "macos")]
         if let RunEvent::Reopen { .. } = event {
-            lifecycle::bring_to_front(&TauriShell(app.clone()));
+            open_window(app);
         }
         #[cfg(not(target_os = "macos"))]
         let _ = (app, event);
@@ -197,6 +223,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::APP_NAME;
+
+    #[test]
+    fn the_supervisor_wakes_once_per_new_down_observation() {
+        let mut seen = 0;
+        assert!(!super::supervisor_due(&mut seen, 1));
+        assert!(super::supervisor_due(&mut seen, 2));
+        // No new observation: no second wake.
+        assert!(!super::supervisor_due(&mut seen, 2));
+        assert!(super::supervisor_due(&mut seen, 3));
+        assert!(!super::supervisor_due(&mut seen, 0));
+        assert!(super::supervisor_due(&mut seen, 2));
+    }
 
     #[test]
     fn app_name_matches_tauri_conf() {
@@ -258,7 +296,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(','))
             .filter_map(|l| l.rsplit("::").next())
             .collect();
-        assert_eq!(registered.len(), 21);
+        assert_eq!(registered.len(), 22);
         let build = include_str!("../build.rs");
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();

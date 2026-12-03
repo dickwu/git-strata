@@ -672,12 +672,25 @@ of what --store would reclaim now. Run it first.
 
 pub const DU_AFTER: &str =
     "Read-only. Answers from the daemon's size cache in about a second; every
-figure has as_of (when it was measured) and stale/pending counts. Units not
-fresh (missing, inode/mtime changed, or older than 10 min for tmp, sessions
-and dot-dirs, 24 h for bases/deps snapshots, blob shards and trash entries)
-are re-sized in the background (4 threads, utility I/O). store.db* is sized
+figure has as_of (when its measurement finished) and stale/pending counts.
+Units not fresh (missing, inode/mtime changed, or older than 10 min for tmp,
+sessions and dot-dirs, 24 h for bases/deps snapshots, blob shards and trash
+entries) are re-sized in the background (4 threads, utility I/O). store.db* is sized
 every call. --refresh re-sizes everything in the background; poll `du` until
-scan.running is false. Needs the daemon (Busy daemon_down otherwise).
+scan.running is false, then scan.last_full.started at or after your request
+confirms the sweep. scan.running stays true while a refresh is owed, also
+while an update, restart or move holds the scan back (scan.paused is true
+then). A cancel or a daemon restart ends the scan without that sweep. Needs
+the daemon (Busy daemon_down otherwise).
+With daemon 0.3.7 or later (`git-strata daemon status` shows its version):
+a plain poll reports scan as it was before that poll queued stale units, so
+a finished sweep reads complete; for 2 min after a sweep ends plain polls
+queue no stale unit (never-measured ones still go), so scan.running reads
+false then; and scan.last_full.started at or after your request alone also
+confirms the sweep, whatever scan.running says: that reply's figures
+include it. Daemons before 0.3.7
+read the figures before scan, so a sweep can finish in between: once a reply
+shows the sweep complete, run `du` once more for figures that include it.
 
 FIGURES (bytes)
   logical    sum of file lengths (what `ls -l` adds up)
@@ -691,11 +704,13 @@ DATA
   {root, now, total, store{all, db, blobs, tmp, other, trash{..., entries,
    eligible{entries, reclaim_min, reclaim_max}, young, floor_secs, gc}},
    bases{all, repos}, deps{all, repos}, sessions{all, list[{session, savings}]},
-   savings{live, cumulative}, scan{running, started, active, done, queued,
-   full, failed, unresolved, last_full}, took_ms}
+   savings{live, cumulative}, scan{running, paused, started, active, done,
+   queued, full, failed, unresolved, last_full}, took_ms}
   scan.active: units being measured now. scan.failed: every failed
   measurement; scan.unresolved: one {unit, error, at} per unit whose last
-  measurement failed, until it is measured or confirmed gone.
+  measurement failed, until it is measured or confirmed gone. A --refresh
+  sweep counts such a unit as done with that error; plain reads retry it
+  10 min after the failure, so they never keep scan.running true.
   savings.live: logical - private of live sessions. savings.cumulative: from
   sessions created/removed since `since`; earlier sessions are unknown.
   trash.eligible is what `git-strata gc` would try to delete (it may still

@@ -7,6 +7,7 @@
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use serde_json::json;
 use strata_types::Code;
@@ -14,9 +15,14 @@ use strata_types::Code;
 use super::cli_link::{AdminCliLinkInstaller, AdminCliLinkOperation};
 use super::setup::SetupExecutor;
 use crate::error::GuiError;
+use crate::service::bounded::{self, AtDeadline, Refusal, Slot};
 
 const BUNDLED_DAEMON: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad";
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
+/// A label mutation the app runs, as `pgrep -f` sees it, for this login's
+/// domain only. Shared with `git-strata daemon stop` (mythos plan slice 4),
+/// which looks for the same process once an in-flight marker is stale.
+pub(crate) use strata_client::launch_gate::agent_mutation_pattern;
 
 /// Source and destination pairs for the administrator-approved CLI links.
 pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [
@@ -28,18 +34,37 @@ pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [
 ];
 
 pub enum Operation<'a> {
-    ZipBackup { bundle: &'a Path, zip: &'a Path },
-    UnzipBackup { zip: &'a Path, staging: &'a Path },
-    VerifyCodesign { bundle: &'a Path },
-    LintPlist { plist: &'a Path },
+    ZipBackup {
+        bundle: &'a Path,
+        zip: &'a Path,
+    },
+    UnzipBackup {
+        zip: &'a Path,
+        staging: &'a Path,
+    },
+    VerifyCodesign {
+        bundle: &'a Path,
+    },
+    LintPlist {
+        plist: &'a Path,
+    },
     DaemonVersion,
     DaemonCdhash,
     DaemonRequirement,
-    PrintDaemonPlist { program: &'a Path },
-    CheckDaemonConfig { config: &'a Path },
+    PrintDaemonPlist {
+        program: &'a Path,
+    },
+    CheckDaemonConfig {
+        config: &'a Path,
+    },
     UpdateSkills,
     BrewUninstallFormula,
     AdminCliLink(AdminCliLinkOperation),
+    /// `pgrep -f` for a still-running label mutation by `launchctl` in this
+    /// login's domain (read-only; exit 0 = found, 1 = none).
+    FindAgentMutation {
+        uid: u32,
+    },
 }
 
 impl<'a> Operation<'a> {
@@ -114,6 +139,12 @@ impl<'a> Operation<'a> {
                     flag("dickwu/tap/git-strata"),
                 ],
             ),
+            Self::FindAgentMutation { uid } => {
+                return (
+                    "/usr/bin/pgrep",
+                    vec!["-f".into(), agent_mutation_pattern(uid).into()],
+                );
+            }
             Self::AdminCliLink(operation) => {
                 let (program, args) = operation.argv();
                 return (program, Vec::from(args));
@@ -144,19 +175,120 @@ fn command(operation: Operation<'_>, login_home: &Path) -> Command {
     command
 }
 
+/// How long a read-only probe (`git-stratad --version`, `codesign`) may run.
+/// A hung probe must not hold the lifecycle lock or a supervisor pass.
+fn probe_deadline(operation: &Operation<'_>) -> Option<Duration> {
+    match operation {
+        Operation::DaemonVersion | Operation::DaemonCdhash | Operation::DaemonRequirement => {
+            Some(Duration::from_secs(20))
+        }
+        Operation::FindAgentMutation { .. } => Some(Duration::from_secs(5)),
+        // `--deep --strict` reads every file in the bundle.
+        Operation::VerifyCodesign { .. } => Some(Duration::from_secs(120)),
+        _ => None,
+    }
+}
+
+fn spawn_error(error: std::io::Error) -> GuiError {
+    GuiError::new(
+        Code::Unknown,
+        format!("Could not run the updater operation: {error}"),
+        json!({"reason": "update_exec_spawn", "errno": error.raw_os_error()}),
+    )
+}
+
 fn run(home: &Path, operation: Operation<'_>) -> Result<Output, GuiError> {
     let login = crate::service::scope::login_home();
     let home = crate::service::scope::lifecycle_scope(home, login.as_deref())?;
-    command(operation, &home)
-        .current_dir("/")
-        .output()
-        .map_err(|error| {
-            GuiError::new(
-                Code::Unknown,
-                format!("Could not run the updater operation: {error}"),
-                json!({"reason": "update_exec_spawn", "errno": error.raw_os_error()}),
-            )
-        })
+    let deadline = probe_deadline(&operation);
+    let slot = probe_slot(&operation);
+    let mut command = command(operation, &home);
+    command.current_dir("/");
+    match deadline {
+        Some(deadline) => output_within(slot, &mut command, deadline),
+        None => command.output().map_err(spawn_error),
+    }
+}
+
+/// One slot per deadlined probe kind (Codex r3 #8): a hung probe of a kind
+/// keeps its slot until it settles, and later calls of that kind are refused
+/// without spawning.
+fn probe_slot(operation: &Operation<'_>) -> &'static Slot {
+    static VERSION: Slot = Slot::new();
+    static CDHASH: Slot = Slot::new();
+    static REQUIREMENT: Slot = Slot::new();
+    static MUTATION: Slot = Slot::new();
+    static VERIFY: Slot = Slot::new();
+    static OTHER: Slot = Slot::new();
+    match operation {
+        Operation::DaemonVersion => &VERSION,
+        Operation::DaemonCdhash => &CDHASH,
+        Operation::DaemonRequirement => &REQUIREMENT,
+        Operation::FindAgentMutation { .. } => &MUTATION,
+        Operation::VerifyCodesign { .. } => &VERIFY,
+        _ => &OTHER,
+    }
+}
+
+/// `Command::output` with a deadline, through the bounded runner: past it
+/// the child (ours) gets SIGTERM (never a force-kill, U5 custody rule) and
+/// keeps `slot` occupied until it is reaped and both readers returned; the
+/// caller gets `update_exec_timeout`.
+pub(super) fn output_within(
+    slot: &'static Slot,
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<Output, GuiError> {
+    match bounded::run(
+        slot,
+        command,
+        deadline,
+        AtDeadline::Sigterm,
+        Box::new(bounded::read_all),
+        Box::new(bounded::read_all),
+    ) {
+        // Probe output is best effort, as before: a failed read is empty.
+        Ok(finished) => Ok(Output {
+            status: finished.status,
+            stdout: finished.stdout.unwrap_or_default(),
+            stderr: finished.stderr.unwrap_or_default(),
+        }),
+        Err(Refusal::Spawn(error)) => Err(spawn_error(error)),
+        Err(Refusal::TimedOut { pid }) => {
+            let mut error = exec_timeout(deadline);
+            error.detail["pid"] = json!(pid);
+            Err(error)
+        }
+        Err(Refusal::Outstanding { pid }) => {
+            let mut error = exec_timeout(deadline);
+            error.detail["outstanding"] = json!(true);
+            error.detail["spawned"] = json!(false);
+            error.detail["outstanding_pid"] = json!(pid);
+            Err(error)
+        }
+    }
+}
+
+fn exec_timeout(deadline: Duration) -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        format!(
+            "An updater check did not finish within {} s",
+            deadline.as_secs()
+        ),
+        json!({"reason": "update_exec_timeout", "deadline_s": deadline.as_secs()}),
+    )
+}
+
+/// Whether a label mutation by `launchctl` is still running for this
+/// login. Anything but pgrep's "no match" (exit 1) counts as running.
+pub(crate) fn agent_mutation_running() -> bool {
+    let Some(home) = crate::service::scope::login_home() else {
+        return true;
+    };
+    // SAFETY: getuid has no failure mode.
+    let uid = unsafe { libc::getuid() };
+    !matches!(run(&home, Operation::FindAgentMutation { uid }), Ok(output) if output.status.code() == Some(1))
 }
 
 /// `codesign -d` writes the display text to stderr.
@@ -264,6 +396,117 @@ impl AdminCliLinkInstaller for FixedRunner {
 }
 
 #[cfg(test)]
+mod bounded_tests {
+    use super::output_within;
+    use crate::service::bounded::Slot;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_hanging_probe_returns_within_its_deadline() {
+        let began = Instant::now();
+        let error = output_within(
+            {
+                static S: Slot = Slot::new();
+                &S
+            },
+            Command::new("/bin/sleep").arg("30"),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_exec_timeout"));
+        assert!(began.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn the_mutation_pattern_names_this_login_and_the_agent_label() {
+        let source = super::agent_mutation_pattern(501);
+        let pattern = ere_matcher(&source);
+        assert!(pattern(
+            "/bin/launchctl disable gui/501/com.gwd.git-stratad"
+        ));
+        assert!(pattern("/bin/launchctl enable gui/501/com.gwd.git-stratad"));
+        assert!(pattern(
+            "/bin/launchctl bootout gui/501/com.gwd.git-stratad"
+        ));
+        assert!(pattern(
+            "/bin/launchctl bootstrap gui/501 /Users/a/Library/LaunchAgents/com.gwd.git-stratad.plist"
+        ));
+        // Another login's domain, another label or executable: not ours.
+        assert!(!pattern(
+            "/bin/launchctl disable gui/502/com.gwd.git-stratad"
+        ));
+        assert!(!pattern(
+            "/bin/launchctl disable gui/5010/com.gwd.git-stratad"
+        ));
+        assert!(!pattern(
+            "/bin/launchctl disable gui/501/com.gwd.git-stratadx"
+        ));
+        assert!(!pattern(
+            "/tmp/launchctl disable gui/501/com.gwd.git-stratad"
+        ));
+        assert!(!pattern(
+            "/bin/launchctl kickstart gui/501/com.gwd.git-stratad"
+        ));
+    }
+
+    /// Run the pattern through the same ERE engine pgrep uses (`grep -E`).
+    fn ere_matcher(pattern: &str) -> impl Fn(&str) -> bool + '_ {
+        move |line: &str| {
+            use std::io::Write;
+            let mut child = Command::new("/usr/bin/grep")
+                .args(["-E", "-q", pattern])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+            child.wait().unwrap().success()
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_agent_mutation_runs_during_tests() {
+        // Read-only pgrep; nothing disables the agent while tests run.
+        assert!(!super::agent_mutation_running());
+    }
+
+    #[test]
+    fn a_descendant_holding_a_pipe_cannot_outlast_the_deadline() {
+        // The direct child exits at once; its background `sleep` keeps
+        // stdout open for 3 s (and then exits on its own).
+        let began = Instant::now();
+        let error = output_within(
+            {
+                static S: Slot = Slot::new();
+                &S
+            },
+            Command::new("/bin/sh").args(["-c", "/bin/sleep 3 & echo out"]),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_exec_timeout"));
+        assert!(began.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_quick_probe_keeps_its_output() {
+        let output = output_within(
+            {
+                static S: Slot = Slot::new();
+                &S
+            },
+            Command::new("/bin/sh").args(["-c", "echo out; echo err >&2"]),
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"out\n");
+        assert_eq!(output.stderr, b"err\n");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -288,6 +531,7 @@ mod tests {
             Operation::CheckDaemonConfig { config },
             Operation::UpdateSkills,
             Operation::BrewUninstallFormula,
+            Operation::FindAgentMutation { uid: 501 },
             Operation::AdminCliLink(AdminCliLinkOperation::fixture()),
         ];
         for operation in operations {
@@ -327,6 +571,13 @@ mod tests {
                 Operation::BrewUninstallFormula => (
                     "/opt/homebrew/bin/brew",
                     &["uninstall", "--formula", "dickwu/tap/git-strata"],
+                ),
+                Operation::FindAgentMutation { .. } => (
+                    "/usr/bin/pgrep",
+                    &[
+                        "-f",
+                        "^/bin/launchctl ((disable|enable|bootout) gui/501/com[.]gwd[.]git-stratad|bootstrap gui/501 /.*/com[.]gwd[.]git-stratad[.]plist)$",
+                    ],
                 ),
                 Operation::AdminCliLink(operation) => {
                     let (_, expected) = operation.argv();

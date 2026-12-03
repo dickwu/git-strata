@@ -196,6 +196,15 @@ struct MoveRecord {
     schema_block: Option<GuiError>,
     #[serde(default)]
     retry_after_restore: bool,
+    /// The last verification ended on the permission prompt (Codex l2r1
+    /// #9): a Finish move click keeps it pending through inconclusive reads.
+    #[serde(default)]
+    permission_pending: bool,
+    /// Codex l3r3 #6: in memory only. The failed verification this
+    /// rollback follows confirmed launchd's job for the bundled program, so
+    /// until Move's own bootout an absent job is someone's stop.
+    #[serde(skip)]
+    rollback_registered: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -327,12 +336,31 @@ impl MoveDaemon {
         Ok(doc)
     }
 
+    /// An install journal blocks every Move step. An unfinished re-register
+    /// blocks only a new Move: a Move already recorded (an older build could
+    /// leave both keys) still loads, resumes, cancels and clears its own
+    /// record, since re-register recovery yields to it; otherwise the two
+    /// would wait on each other for ever.
     fn require_no_update(doc: &serde_json::Map<String, Value>) -> Result<(), GuiError> {
         if doc.get("txn").is_some_and(|v| !v.is_null()) {
             return Err(move_error(
                 Code::Busy,
                 "update_in_progress",
                 "Finish the pending app update before moving the daemon.",
+            ));
+        }
+        // An unfinished re-register owns the label until Start or the
+        // supervisor reconciles it.
+        let moving = doc.get("move").is_some_and(|v| !v.is_null());
+        if !moving
+            && doc
+                .get(super::reregister_journal::KEY)
+                .is_some_and(|v| !v.is_null())
+        {
+            return Err(move_error(
+                Code::Busy,
+                "reregister_pending",
+                "A daemon re-registration has not finished. Start the daemon, then move it.",
             ));
         }
         Ok(())
@@ -408,20 +436,51 @@ impl MoveDaemon {
         self.save(Some(record))
             .inspect_err(|_| record.service_attempt = None)?;
         let plist = self.plist();
+        let update_json = self.journal();
+        let config_dir = super::registration::config_dir_for_home(&self.home);
         let result = self
             .service(move |s| {
-                if let Some(expected) = expected
-                    && read_optional(&plist)?.as_deref() != Some(expected.as_slice())
-                {
-                    return Err(plist_changed());
-                }
+                let unchanged = || {
+                    if let Some(expected) = &expected
+                        && read_optional(&plist)?.as_deref() != Some(expected.as_slice())
+                    {
+                        return Err(plist_changed());
+                    }
+                    Ok(())
+                };
                 match attempt {
-                    ServiceAttempt::Disable => s.disable(AGENT_LABEL),
-                    ServiceAttempt::Enable => s.enable(AGENT_LABEL),
-                    ServiceAttempt::Bootstrap => s.bootstrap(&plist),
+                    ServiceAttempt::Disable => unchanged().and_then(|()| s.disable(AGENT_LABEL)),
+                    ServiceAttempt::Enable => unchanged().and_then(|()| s.enable(AGENT_LABEL)),
+                    // Codex l2r1 #1: under the launch gate, like every launch
+                    // the app dispatches on its own, so a CLI stop recorded
+                    // while Move had the job unloaded holds. Codex l2r2 #5:
+                    // the saved bytes are compared inside the gate, right
+                    // before bootstrap reads the pathname.
+                    ServiceAttempt::Bootstrap => {
+                        super::registration::gated_launch(&config_dir, s, || {
+                            unchanged()?;
+                            super::registration::drop_stamp_before(
+                                &update_json,
+                                super::registration::RegistrationChange::MoveBootstrap,
+                            );
+                            s.bootstrap(&plist)
+                        })
+                    }
                 }
             })
             .await;
+        // The gate refused before any launchctl child: nothing can land, so
+        // the attempt is not outstanding and the phase is retried as is.
+        if attempt == ServiceAttempt::Bootstrap
+            && result
+                .as_ref()
+                .is_err_and(super::registration::gate_refused)
+        {
+            record.service_attempt = None;
+            self.save(Some(record))
+                .inspect_err(|_| record.service_attempt = Some(attempt))?;
+            return result;
+        }
         if result.is_ok()
             || result.as_ref().is_err_and(|e| {
                 matches!(e.reason(), Some("move_plist_changed" | "move_file"))
@@ -675,6 +734,35 @@ impl MoveDaemon {
                 progress(UpdateState::Done);
                 Ok(())
             }
+            // The record stays in `Verify`: the next click only re-verifies.
+            // Never a rollback: the new daemon is ours and waits on the prompt.
+            Err(e) if is_permission_pending(&e) => {
+                record.permission_pending = true;
+                self.save(Some(&record))?;
+                progress(UpdateState::PermissionPending);
+                Ok(())
+            }
+            // Codex l3r1 follow-up: an absence launchd could not confirm.
+            // The record stays in `Verify`; the next click re-verifies.
+            Err(e) if is_verify_inconclusive(&e) => {
+                self.save(Some(&record))?;
+                Err(e)
+            }
+            // Codex l2r3 #3: the started daemon was booted out (a frozen
+            // CLI stop) while it was verified: never a rollback. The next
+            // click starts it again (under the launch gate).
+            Err(e) if is_daemon_stopped(&e) => {
+                record.permission_pending = false;
+                self.phase(&mut record, Phase::Start)?;
+                Err(e)
+            }
+            // A CLI stop (or another gate refusal) before the new agent's
+            // bootstrap: nothing was dispatched and the record stays in
+            // Start, so the next click retries once the stop is lifted. A
+            // rollback would only be refused the same way.
+            Err(e) if record.service_attempt.is_none() && super::registration::gate_refused(&e) => {
+                Err(stopped_during_move(e))
+            }
             Err(e) if record.service_attempt.is_some() => {
                 progress(UpdateState::FenceUncertain);
                 Err(self.incomplete(&record, Some(&e.message)))
@@ -888,6 +976,8 @@ impl MoveDaemon {
                 service_attempt: None,
                 schema_block: None,
                 retry_after_restore: false,
+                permission_pending: false,
+                rollback_registered: false,
             },
             original,
             review,
@@ -993,7 +1083,14 @@ impl MoveDaemon {
     ) -> Result<(), GuiError> {
         let mut prepared = false;
         let result = self
-            .drain_to_hold_inner(record, program, rollback, cancel_requested, progress, &mut prepared)
+            .drain_to_hold_inner(
+                record,
+                program,
+                rollback,
+                cancel_requested,
+                progress,
+                &mut prepared,
+            )
             .await;
         if prepared && result.is_err() {
             let _ = self
@@ -1051,9 +1148,9 @@ impl MoveDaemon {
                 progress(update.clone());
                 last_progress = Some(update);
             }
-            if waited >= DRAIN_WAIT {
-                return Err(drain_wait::timeout_error("move", view.blockers, waited));
-            }
+            // No ceiling here: nothing is fenced and no journal hold
+            // exists; what is left is shown until it finishes or the user
+            // cancels.
             clock.sleep(POLL).await;
         }
     }
@@ -1068,7 +1165,6 @@ impl MoveDaemon {
         prepared: &mut bool,
     ) -> Result<(), GuiError> {
         check_cancel(cancel_requested)?;
-        let mut soft_started = None;
         let job = self.job_for(program).await?;
         let (daemon, status) = self.serving(&job).await?;
         if !rollback {
@@ -1091,9 +1187,9 @@ impl MoveDaemon {
             if !status["draining"].is_null() {
                 return Err(drain_busy());
             }
-            // Long-running work refuses before any lease or journal hold, so
-            // writes are never fenced for a wait that cannot end soon. A
-            // rollback has already swapped and never gives up here.
+            // Before any lease or journal hold: a request waiting on a person
+            // refuses, and a daemon without the soft phase also refuses on
+            // long work. A rollback has already swapped and never gives up.
             if !rollback
                 && let Precheck::Busy(blockers) =
                     drain_wait::precheck(&status, self.adapters.clock.now())?
@@ -1105,9 +1201,15 @@ impl MoveDaemon {
                 && strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
             {
                 let started = self.adapters.clock.monotonic();
-                soft_started = Some(started);
-                self.soft_phase(program, &daemon, started, cancel_requested, progress, prepared)
-                    .await?;
+                self.soft_phase(
+                    program,
+                    &daemon,
+                    started,
+                    cancel_requested,
+                    progress,
+                    prepared,
+                )
+                .await?;
             }
             record.hold = None;
             let reply = self.adapters.daemon.acquire(&daemon).await?;
@@ -1122,9 +1224,10 @@ impl MoveDaemon {
         let clock = &self.adapters.clock;
         let mut renewed = clock.monotonic();
         let mut last_progress = None;
-        // Not journaled: a resumed move starts the wait again. With a soft
-        // phase the ceiling counts from its start.
-        let drain_started = soft_started.unwrap_or(renewed);
+        // Not journaled: a resumed move starts the wait again. The ceiling
+        // counts from the lease, when writes are fenced; the soft phase
+        // before it has none.
+        let drain_started = renewed;
         let mut not_idle_seen = 0u32;
         let mut seal_blockers: Vec<Value> = Vec::new();
         loop {
@@ -1245,14 +1348,27 @@ impl MoveDaemon {
     }
 
     async fn confirm_disabled(&self) -> Result<(), GuiError> {
-        if self.disabled().await? {
-            Ok(())
-        } else {
-            Err(refuse(
+        // Codex r3 #3: the fence is trusted only once no label mutation can
+        // still land, e.g. a timed-out `enable` of an older re-register this
+        // Move resumed past. Codex l2r1 #4: settled first, then the disabled
+        // read, so an `enable` that lands and exits during the settle check
+        // shows in the read instead of after it.
+        if self
+            .service(|s| s.mutation_outstanding(AGENT_LABEL))
+            .await?
+        {
+            return Err(refuse(
+                "move_mutation_outstanding",
+                "An earlier launchctl change of the LaunchAgent label is still running.",
+            ));
+        }
+        if !self.disabled().await? {
+            return Err(refuse(
                 "move_fence_lost",
                 "The LaunchAgent label is enabled again.",
-            ))
+            ));
         }
+        Ok(())
     }
 
     async fn missing_program_stopped(&self, program: &Path) -> Result<Job, GuiError> {
@@ -1348,6 +1464,10 @@ impl MoveDaemon {
         let target = job
             .pid
             .map_or(BootoutTarget::Stopped, BootoutTarget::Sealed);
+        super::registration::drop_stamp_before(
+            &self.journal(),
+            super::registration::RegistrationChange::MoveBootout,
+        );
         let result = self
             .service(move |s| s.bootout_targeted(AGENT_LABEL, target))
             .await;
@@ -1565,6 +1685,8 @@ impl MoveDaemon {
             &program,
             &record.bundle_version,
             record.predecessor.as_ref(),
+            record.permission_pending,
+            &mut record.rollback_registered,
             progress,
         )
         .await
@@ -1628,6 +1750,9 @@ impl MoveDaemon {
             record.bootout = None;
             self.phase(record, Phase::RollbackHold)?;
         }
+        if record.bootout.is_some() {
+            record.rollback_registered = false;
+        }
         if record.retry_enable_pending {
             self.finish_rollback_retry_enable(record).await?;
         }
@@ -1656,6 +1781,17 @@ impl MoveDaemon {
         loop {
             let result = self.fence_rollback_job(record, observed, progress).await;
             match result {
+                // Codex l3r3 #6: the job the failed verification confirmed
+                // left launchd before Move's own bootout (a frozen CLI's
+                // stop): never a formula restore. The bundled plist stands
+                // and the next click starts it again (under the launch gate).
+                Err(e) if is_daemon_stopped(&e) => {
+                    record.rollback_registered = false;
+                    record.failure = None;
+                    record.permission_pending = false;
+                    self.phase(record, Phase::Start)?;
+                    return Err(e);
+                }
                 Ok(false) => return self.restore_legacy(record, progress).await,
                 Ok(true) => {
                     return self
@@ -1725,6 +1861,15 @@ impl MoveDaemon {
     ) -> Result<bool, GuiError> {
         let program = self.program();
         let observed = self.wait_for_loaded_pid(observed?, &program).await?;
+        // Codex l3r3 #6: Move has issued no bootout yet, so the confirmed
+        // registration gone on two reads is a stop.
+        if observed.is_none()
+            && record.rollback_registered
+            && record.bootout.is_none()
+            && self.job().await?.is_none()
+        {
+            return Err(daemon_stopped_during_move());
+        }
         let Some(job) = observed else {
             self.disable(record).await?;
             self.confirm_unloaded_fence().await?;
@@ -1860,6 +2005,31 @@ impl MoveDaemon {
     ) -> Result<(), GuiError> {
         let result = self.restore_and_verify(record, progress).await;
         if let Err(e) = result {
+            if is_permission_pending(&e) {
+                // The record stays in `VerifyLegacy`: the next click re-verifies.
+                record.permission_pending = true;
+                self.save(Some(record))?;
+                progress(UpdateState::PermissionPending);
+                return Ok(());
+            }
+            // Codex l3r1 follow-up: an unconfirmed absence; the record
+            // stays in `VerifyLegacy` and the next click re-verifies.
+            if is_verify_inconclusive(&e) {
+                self.save(Some(record))?;
+                return Err(e);
+            }
+            // Codex l2r3 #3: the restored legacy daemon was booted out while
+            // it was verified; the next click starts it again.
+            if is_daemon_stopped(&e) {
+                record.permission_pending = false;
+                self.phase(record, Phase::StartLegacy)?;
+                return Err(e);
+            }
+            // Codex l2r1 #1: a CLI stop refused the legacy bootstrap before
+            // dispatch; the record stays in StartLegacy for the next click.
+            if record.service_attempt.is_none() && super::registration::gate_refused(&e) {
+                return Err(stopped_during_move(e));
+            }
             return Err(self.incomplete(record, Some(&e.message)));
         }
         if record.retry_after_restore {
@@ -1916,8 +2086,16 @@ impl MoveDaemon {
         if record.phase == Phase::StartLegacy {
             self.start_agent(record, Target::Legacy, progress).await?;
         }
-        self.verify(&record.old_program, &record.bundle_version, None, progress)
-            .await
+        let mut confirmed = false;
+        self.verify(
+            &record.old_program,
+            &record.bundle_version,
+            None,
+            record.permission_pending,
+            &mut confirmed,
+            progress,
+        )
+        .await
     }
 
     async fn release_rollback_hold(&self, record: &MoveRecord) -> Result<(), GuiError> {
@@ -2077,54 +2255,270 @@ impl MoveDaemon {
         Ok(())
     }
 
+    /// Codex l3r2 #4: a verification that saw launchd's job for `program`
+    /// and still failed (a timeout, an identity or schema error) confirms
+    /// the registration before the caller acts on the failure. A frozen CLI
+    /// stop can land inside the final status RPC: the poll's job read saw
+    /// the job, the socket call failed, and the deadline came with no absent
+    /// read. Two reads without the job are that stop
+    /// (`move_daemon_stopped`: the caller returns to its start phase, never
+    /// a rollback that restores and starts the formula daemon); one absent
+    /// read whose confirming read fails is `move_verify_inconclusive`.
+    ///
+    /// `confirmed`: set when a failure stands because the confirming read
+    /// found launchd's job for `program` (Codex l3r3 #6).
     async fn verify(
         &self,
         program: &Path,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
+        already_pending: bool,
+        confirmed: &mut bool,
+        progress: &mut Progress<'_>,
+    ) -> Result<(), GuiError> {
+        *confirmed = false;
+        let mut registered = false;
+        let result = self
+            .poll_verify(
+                program,
+                version,
+                predecessor,
+                already_pending,
+                &mut registered,
+                progress,
+            )
+            .await;
+        match result {
+            Err(e)
+                if registered
+                    && !is_permission_pending(&e)
+                    && !is_daemon_stopped(&e)
+                    && !is_verify_inconclusive(&e) =>
+            {
+                let (error, found) = self.confirm_registration(e, program).await;
+                *confirmed = found;
+                Err(error)
+            }
+            result => result,
+        }
+    }
+
+    /// The registration check behind a failed verification: `error` stands
+    /// unless launchd no longer has the job; `true` when a read found the
+    /// job for `program`.
+    async fn confirm_registration(&self, error: GuiError, program: &Path) -> (GuiError, bool) {
+        let ours = |job: &Job| same_program(&job.program, program);
+        match self.job().await {
+            Ok(None) => match self.job().await {
+                Ok(None) => (daemon_stopped_during_move(), false),
+                Ok(Some(job)) => (error, ours(&job)),
+                Err(_) => (verify_inconclusive(), false),
+            },
+            Ok(Some(job)) => (error, ours(&job)),
+            Err(_) => (error, false),
+        }
+    }
+
+    async fn poll_verify(
+        &self,
+        program: &Path,
+        version: &str,
+        predecessor: Option<&DaemonIdentity>,
+        already_pending: bool,
+        registered: &mut bool,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
         let since = clock.now();
         let mut budget = VERIFY_TIMEOUT;
         let mut last_progress = None;
+        // Codex l2r1 #9: pending is sticky. It starts set on a Finish move
+        // click and is set by the prompt from launchd's process for this
+        // program; only positive evidence (the job unloaded or running
+        // another program) clears it. An inconclusive read (`Busy starting`
+        // right after access was allowed, a transient launchctl or status
+        // failure) never turns a pending verification into a timeout, a
+        // rollback or `move_incomplete`.
+        let mut pending = already_pending;
+        // Codex l2r2 #8: a reply whose PID still differs from launchd's
+        // after a re-read; at the deadline it is the verification's error.
+        let mut raced: Option<GuiError> = None;
+        // Codex l2r3 #5: consecutive polls whose reply stayed a mismatch
+        // after the re-read. Two or more ending at the deadline are a
+        // persistent, corroborated foreign responder: positive evidence
+        // that outranks a pending prompt (a process that answers is not
+        // waiting on one). Codex l3r1: only a re-read that observed a PID
+        // still different from the reply counts; a failed re-read does not.
+        let mut race_streak = 0_u32;
+        // Codex l2r3 #3: verification runs only once this Move's start
+        // landed (`Verify`/`VerifyLegacy`), and nothing here unloads the
+        // job. Two consecutive reads without it are someone's bootout (a
+        // 0.3.4-0.3.6 CLI stop records no intent), never a failed start.
+        // Codex l3r1 #6: one absent read (a poll's or the PID re-read's)
+        // is unresolved: it keeps pending as it was, and the deadline takes
+        // the confirming read before any timeout or identity error.
+        let mut absent = 0_u8;
+        // Bounded (mythos 14b): the permission prompt spends the same budget,
+        // so the command's lifecycle lock is never held without a limit.
         loop {
             let start = clock.monotonic();
-            let state = match self.job().await {
-                Ok(job) => match self.adapters.daemon.status().await {
-                    Ok(status) => {
-                        if self.disabled().await? {
-                            return Err(refuse(
-                                "agent_disabled",
-                                "The LaunchAgent is still disabled.",
-                            ));
+            let mut sample_raced = false;
+            let job_read = self.job().await;
+            if matches!(job_read, Ok(None)) {
+                absent += 1;
+                if absent >= 2 {
+                    return Err(daemon_stopped_during_move());
+                }
+            } else if job_read.is_ok() {
+                absent = 0;
+            }
+            let state = match job_read {
+                Ok(None) => UpdateState::WaitingDaemon { since },
+                Ok(job) => {
+                    let ours = job
+                        .as_ref()
+                        .is_some_and(|job| same_program(&job.program, program));
+                    *registered |= ours;
+                    match self.adapters.daemon.status().await {
+                        Ok(status) => match self.disabled().await {
+                            Ok(true) => {
+                                return Err(refuse(
+                                    "agent_disabled",
+                                    "The LaunchAgent is still disabled.",
+                                ));
+                            }
+                            Ok(false) => {
+                                match self
+                                    .check_answer(
+                                        job.as_ref(),
+                                        &status,
+                                        program,
+                                        version,
+                                        predecessor,
+                                    )
+                                    .await?
+                                {
+                                    Answer::Verified => return Ok(()),
+                                    Answer::Raced {
+                                        error,
+                                        corroborated,
+                                    } => {
+                                        raced = Some(error);
+                                        sample_raced = corroborated;
+                                        UpdateState::WaitingDaemon { since }
+                                    }
+                                    Answer::Absent => {
+                                        absent += 1;
+                                        if absent >= 2 {
+                                            return Err(daemon_stopped_during_move());
+                                        }
+                                        UpdateState::WaitingDaemon { since }
+                                    }
+                                }
+                            }
+                            Err(_) if pending => UpdateState::WaitingDaemon { since },
+                            Err(e) => return Err(e),
+                        },
+                        Err(e) if tcc_pending(&e) => {
+                            // Only launchd's process for this program may set
+                            // pending. Codex l2r3 #5: a sample of that job
+                            // without a PID (between PIDs) is inconclusive
+                            // and keeps an established pending; only the job
+                            // unloaded or running another program clears it.
+                            pending = ours
+                                && (pending || job.as_ref().is_some_and(|job| job.pid.is_some()));
+                            UpdateState::WaitingPermission
                         }
-                        verify_daemon(job.as_ref(), &status, program, Some(version), predecessor)?;
-                        return Ok(());
+                        Err(_) => {
+                            pending &= ours;
+                            UpdateState::WaitingDaemon { since }
+                        }
                     }
-                    Err(e) if tcc_pending(&e) => UpdateState::WaitingPermission,
-                    Err(_) => UpdateState::WaitingDaemon { since },
-                },
+                }
                 Err(e) if e.reason() == Some("launchctl_failed") => {
                     UpdateState::WaitingDaemon { since }
                 }
                 Err(e) => return Err(e),
             };
-            let paused = state == UpdateState::WaitingPermission;
+            race_streak = if sample_raced { race_streak + 1 } else { 0 };
             if last_progress.as_ref() != Some(&state) {
                 progress(state.clone());
                 last_progress = Some(state);
             }
             if budget.is_zero() {
+                if absent > 0 {
+                    match self.job().await {
+                        Ok(None) => return Err(daemon_stopped_during_move()),
+                        Ok(Some(_)) => {}
+                        // Codex l3r1 follow-up: the confirming read failed,
+                        // so the absence is unconfirmed. It authorizes no
+                        // timeout, identity error or rollback: the record
+                        // stays in its verify phase for the next click.
+                        Err(_) => return Err(verify_inconclusive()),
+                    }
+                }
+                if race_streak >= 2
+                    && let Some(e) = raced
+                {
+                    return Err(e);
+                }
+                if pending {
+                    return Err(permission_pending());
+                }
+                if let Some(e) = raced {
+                    return Err(e);
+                }
                 return Err(refuse(
                     "move_verify_timeout",
                     "The daemon did not answer within 150 seconds.",
                 ));
             }
             clock.sleep(budget.min(POLL)).await;
-            if !paused {
-                budget = budget.saturating_sub(clock.monotonic().saturating_duration_since(start));
-            }
+            budget = budget.saturating_sub(clock.monotonic().saturating_duration_since(start));
+        }
+    }
+
+    /// Checks the answering daemon against launchd's job for `program`.
+    /// `Raced` (Codex l2r2 #8): a respawn between the job read and the
+    /// socket read paired an old (or no) PID with the new PID's reply, and a
+    /// re-read of the job against the answering PID is still only that
+    /// race: inconclusive, so the verification keeps polling (a pending one
+    /// stays pending) instead of rolling back a healthy daemon. It is
+    /// `corroborated` only when the re-read observed a PID still different
+    /// from the reply (Codex l3r1); a pidless re-read does not (Codex
+    /// l3r2). `Absent` (Codex l3r1 #6): the re-read
+    /// found no job, unresolved until a second read confirms it. `Err`:
+    /// positive evidence.
+    async fn check_answer(
+        &self,
+        job: Option<&Job>,
+        status: &Value,
+        program: &Path,
+        version: &str,
+        predecessor: Option<&DaemonIdentity>,
+    ) -> Result<Answer, GuiError> {
+        let check = |job: Option<&Job>| {
+            verify_daemon(job, status, program, Some(version), predecessor).map(|_| ())
+        };
+        match check(job) {
+            Err(e) if pid_race(job, status, program) => match self.job().await {
+                Ok(None) => Ok(Answer::Absent),
+                Ok(again) => match check(again.as_ref()) {
+                    Ok(()) => Ok(Answer::Verified),
+                    // Codex l3r2: a pidless re-read observed no different
+                    // PID, so it is still the race but corroborates nothing.
+                    Err(error) if pid_race(again.as_ref(), status, program) => Ok(Answer::Raced {
+                        error,
+                        corroborated: again.as_ref().is_some_and(|job| job.pid.is_some()),
+                    }),
+                    Err(e) => Err(e),
+                },
+                Err(_) => Ok(Answer::Raced {
+                    error: e,
+                    corroborated: false,
+                }),
+            },
+            result => result.map(|()| Answer::Verified),
         }
     }
 
@@ -2384,7 +2778,7 @@ pub(super) fn validate_template(plist: &Plist, program: &Path) -> Result<(), Gui
     Ok(())
 }
 
-fn effective_program(plist: &Plist) -> Option<&Path> {
+pub(crate) fn effective_program(plist: &Plist) -> Option<&Path> {
     if plist.contains_key("BundleProgram") {
         return None;
     }
@@ -2520,6 +2914,22 @@ fn status_identity(status: &Value) -> Result<DaemonIdentity, GuiError> {
         })
 }
 
+/// One verification sample's answer (`check_answer`).
+enum Answer {
+    Verified,
+    Raced { error: GuiError, corroborated: bool },
+    Absent,
+}
+
+/// Codex l2r2 #8: the reply's PID differs from launchd's PID for this
+/// program's job (none yet, or the one before a respawn): the two reads
+/// straddled a respawn. Not positive evidence that another daemon serves.
+fn pid_race(job: Option<&Job>, status: &Value, program: &Path) -> bool {
+    status_identity(status).is_ok_and(|daemon| {
+        job.is_some_and(|job| same_program(&job.program, program) && job.pid != Some(daemon.pid))
+    })
+}
+
 fn verify_daemon(
     job: Option<&Job>,
     status: &Value,
@@ -2605,6 +3015,22 @@ fn lease_id(reply: &Value) -> Result<&str, GuiError> {
         })
 }
 
+/// Internal: a verify whose budget ended on the permission prompt while
+/// launchd runs the expected program. Never reaches the frontend.
+const PERMISSION_PENDING: &str = "move_permission_pending";
+
+fn permission_pending() -> GuiError {
+    move_error(
+        Code::Busy,
+        PERMISSION_PENDING,
+        "The daemon is waiting for macOS permission.",
+    )
+}
+
+fn is_permission_pending(error: &GuiError) -> bool {
+    error.reason() == Some(PERMISSION_PENDING)
+}
+
 fn tcc_pending(error: &GuiError) -> bool {
     error.reason() == Some("store_unavailable")
         && matches!(
@@ -2626,6 +3052,47 @@ fn identity_changed() -> GuiError {
         Code::Busy,
         "move_identity_changed",
         "The LaunchAgent and the daemon no longer match. No unverified process was stopped.",
+    )
+}
+
+/// A CLI stop while Move had the job unloaded: Start is not offered during a
+/// Move, so say how to go on. Other gate refusals pass through.
+/// Codex l2r3 #3: the job this Move started left launchd during its
+/// verification. The caller puts the record back to its start phase.
+fn daemon_stopped_during_move() -> GuiError {
+    move_error(
+        Code::Busy,
+        "move_daemon_stopped",
+        "The daemon was stopped (`git-strata daemon stop`) before it answered. Click Resume move to start it again. If the stop came from a current CLI, run `git-strata daemon start` first.",
+    )
+}
+
+fn is_daemon_stopped(error: &GuiError) -> bool {
+    error.reason() == Some("move_daemon_stopped")
+}
+
+/// The job was absent on one read at the verification's deadline and
+/// launchctl failed on the confirming read: neither a stop nor a failure.
+fn verify_inconclusive() -> GuiError {
+    move_error(
+        Code::Busy,
+        "move_verify_inconclusive",
+        "Launchd could not be read to confirm whether the daemon is still loaded. Nothing was rolled back. Click Resume move to check again.",
+    )
+}
+
+fn is_verify_inconclusive(error: &GuiError) -> bool {
+    error.reason() == Some("move_verify_inconclusive")
+}
+
+fn stopped_during_move(error: GuiError) -> GuiError {
+    if error.reason() != Some("cli_stopped") {
+        return error;
+    }
+    GuiError::new(
+        Code::Busy,
+        "The daemon was stopped with `git-strata daemon stop` while the move had it unloaded. Run `git-strata daemon start`, then continue the move.",
+        error.detail,
     )
 }
 

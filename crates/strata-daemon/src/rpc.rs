@@ -460,6 +460,10 @@ pub struct DaemonStatusParams {
 pub struct DuParams {
     #[serde(default)]
     pub refresh: bool,
+    /// Stop the size scan now (FEATURES `du.cancel`); the reply also
+    /// carries `cancel: {cancelled, dropped}`.
+    #[serde(default)]
+    pub cancel: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

@@ -111,7 +111,8 @@ jq -n --arg version "$version" --arg notes "$notes" --arg date "$(date -u +%Y-%m
   {
     version: $version, notes: $notes, pub_date: $date,
     platforms: {"darwin-aarch64": {signature: $signature, url: $url}},
-    git_strata: {store_schema: $schema, notes_url: $notes_url, min_updatable_from: "0.3.6"}
+    git_strata: {store_schema: $schema, notes_url: $notes_url, min_updatable_from: "0.3.6",
+      manual_reason: "Versions 0.3.3 to 0.3.5 stop at Downloading when they update themselves, so they cannot install this release from the app."}
   }
 ' > "$stage/latest.json"
 

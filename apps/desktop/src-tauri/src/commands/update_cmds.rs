@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use strata_types::Code;
 use tauri::{Manager, WebviewWindow, ipc::Channel};
 
@@ -64,8 +64,8 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
     let mut eligibility = None;
     let mut recovery = None;
     let mut latest_offer = None;
+    let move_pending = document.get("move").is_some_and(|record| !record.is_null());
     if !presentation.active() {
-        let move_pending = document.get("move").is_some_and(|record| !record.is_null());
         if saved.is_none() {
             versions = installed.versions(move_pending).await.ok();
         }
@@ -81,7 +81,12 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
                 latest_offer = Some(target.clone());
                 let mode = versions.as_ref();
                 let version = &target.version;
-                let offer = if mode.is_some_and(|v| v["move_mode"].is_string())
+                // A by-hand offer can never be installed from the app: skip
+                // the launchctl, codesign and --version preflight the
+                // window would otherwise run on every 5 s poll.
+                let offer = if target.manual_download_url.is_some() {
+                    Value::Null
+                } else if mode.is_some_and(|v| v["move_mode"].is_string())
                     && window.try_state::<MoveDaemon>().is_some()
                 {
                     json!({"version":version,"kind":"move"})
@@ -95,14 +100,31 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
                         }
                     }
                 };
-                eligibility = Some(offer);
+                eligibility = (!offer.is_null()).then_some(offer);
             }
         }
     }
     let mut snapshot = presentation.snapshot(ready, txid);
     if !presentation.active() {
-        if let Some(versions) = versions {
+        let setup_presence = setup::presence();
+        // Codex l2r2 #9: independent of the optional Versions probe.
+        publish_saved_work(&mut snapshot, move_pending, setup_presence);
+        if let Some(mut versions) = versions {
+            // Codex l2r1 #9: a running or permission-pending Setup keeps its
+            // panel (and Finish setup) mounted once the job has loaded.
+            if let Some(pending) = setup_presence {
+                versions["can_setup"] = json!(true);
+                if pending {
+                    versions["setup_pending"] = json!(true);
+                }
+            }
             snapshot["version_details"] = versions;
+        }
+        if window
+            .try_state::<crate::update::restart::RestartController>()
+            .is_some_and(|controller| controller.finish_pending())
+        {
+            snapshot["restart_pending"] = json!(true);
         }
         if let Some(offer) = latest_offer {
             snapshot["latest_offer"] = json!(offer);
@@ -115,6 +137,22 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
         }
     }
     Ok(snapshot)
+}
+
+/// Codex l2r2 #9: a saved Move record and native Setup presence, published
+/// whether or not the optional Versions probe (launchctl) answered. A
+/// failed probe drops `version_details`; these keep the only controls that
+/// can finish the saved work (Resume move, Finish setup) mounted.
+fn publish_saved_work(snapshot: &mut Value, move_pending: bool, setup: Option<bool>) {
+    if move_pending {
+        snapshot["move_pending"] = json!(true);
+    }
+    if let Some(pending) = setup {
+        snapshot["setup_active"] = json!(true);
+        if pending {
+            snapshot["setup_pending"] = json!(true);
+        }
+    }
 }
 
 #[tauri::command]
@@ -193,6 +231,7 @@ pub async fn daemon_restart(
         installer.require_idle()?;
     }
     let view = start_presentation(&window)?;
+    view.bound_permission_wait();
     let mut presentation = crate::update::state::PresentationGuard::new(&view);
     let result =
         crate::update::restart::command(&window, schema_acknowledgement, on_progress).await;
@@ -355,7 +394,8 @@ pub async fn update_rollback(
         .try_state::<std::sync::Arc<Installed>>()
         .ok_or_else(|| unavailable("update_disabled"))?;
     let installer = window.state::<InstallCoordinator>();
-    let (config, root) = installed.rollback_scope().await?;
+    // Codex l3r1 #1: the recorded stop is sampled before the preflight.
+    let (at_click, (config, root)) = installer.after_click(installed.rollback_scope()).await?;
     let view = start_presentation(&window)?;
     let mut presentation = crate::update::state::PresentationGuard::new(&view);
     if let Ok(doc) =
@@ -369,7 +409,7 @@ pub async fn update_rollback(
     };
     let result = if start_only == Some(true) {
         installer
-            .start_recovery(&config, &root, &mut progress)
+            .start_recovery(at_click, &config, &root, &mut progress)
             .await
             .map(|()| false)
     } else {
@@ -385,4 +425,27 @@ pub async fn update_rollback(
             .map_err(|e| GuiError::internal(format!("Cannot relaunch GIT STRATA: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codex l2r2 #9: a snapshot whose Versions probe failed (no
+    /// `version_details`) still carries the saved Move and native Setup.
+    #[test]
+    fn saved_work_is_published_without_version_details() {
+        let mut snapshot = json!({"phase": "idle"});
+        publish_saved_work(&mut snapshot, true, Some(true));
+        assert_eq!(
+            snapshot,
+            json!({"phase": "idle", "move_pending": true, "setup_active": true, "setup_pending": true})
+        );
+        let mut snapshot = json!({"phase": "idle"});
+        publish_saved_work(&mut snapshot, false, Some(false));
+        assert_eq!(snapshot, json!({"phase": "idle", "setup_active": true}));
+        let mut snapshot = json!({"phase": "idle"});
+        publish_saved_work(&mut snapshot, false, None);
+        assert_eq!(snapshot, json!({"phase": "idle"}));
+    }
 }

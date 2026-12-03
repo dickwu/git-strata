@@ -995,8 +995,13 @@ fn background_holder_blocks_seal_and_lease_pauses_new_passes() {
             let before = data(rpc(socket, "daemon_status", json!({})));
             assert_eq!(before["reconcile"]["runs"], 0);
             assert_eq!(before["config"]["generation"], 1);
-            assert_eq!(before["scan"]["running"], false);
+            // Codex r3 #7: the refresh is kept behind the drain: owed
+            // (`running`) and `paused`, with nothing queued or scanning yet.
+            assert_eq!(before["scan"]["running"], true);
+            assert_eq!(before["scan"]["paused"], true);
+            assert_eq!(before["scan"]["full"], true);
             assert_eq!(before["scan"]["queued"], 0);
+            assert_eq!(before["scan"]["active"], 0);
             assert!(handlers::catch_up_pass(&daemon, SystemTime::now()).is_empty());
             data(rpc(socket, "drain", json!({ "on": false })));
             until(|| {

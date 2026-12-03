@@ -260,3 +260,19 @@ fn mark_help_says_a_done_session_can_close() {
     );
     assert!(!gate.contains("agents finish with mark done"), "{gate}");
 }
+
+/// Codex l3r2 regression 2: released daemons (0.3.4-0.3.6) copy the figures
+/// before they read `last_full`, so the same-reply guarantee and the idle
+/// window are promised for 0.3.7 and later only, with a re-read for older.
+#[test]
+fn du_help_qualifies_freshness_by_daemon_version() {
+    let du = one_line(&Home::new(), &["du", "--help"]);
+    for said in [
+        "With daemon 0.3.7 or later (`git-strata daemon status` shows its version):",
+        "that reply's figures include it.",
+        "Daemons before 0.3.7 read the figures before scan",
+        "run `du` once more for figures that include it.",
+    ] {
+        assert!(du.contains(said), "{said}: {du}");
+    }
+}

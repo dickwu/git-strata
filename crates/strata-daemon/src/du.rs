@@ -59,6 +59,15 @@ pub const TRASH_FLOOR: Duration = Duration::from_secs(3600);
 const SAVE_EVERY: Duration = Duration::from_secs(3);
 const CACHE_VERSION: u32 = 1;
 const MAX_FAILED: usize = 20;
+/// Codex l2r2 #10: an ordinary read queues a unit whose last measurement
+/// failed again only this long after the failure (a refresh always does),
+/// so a unit that always fails cannot keep a pass running on every poll.
+pub const FAILED_RETRY: Duration = MUTABLE_TTL;
+/// Codex l3r1 #7: after a full sweep ends, ordinary reads queue no stale
+/// unit for this long (new, never-measured units still go), so `running`
+/// reads false for a client polling for it (the 0.3.6 contract) even when
+/// slow units are past their TTL again by the sweep's end.
+pub const SWEEP_IDLE: Duration = Duration::from_secs(120);
 
 /// The command that empties eligible trash (never run by `du`).
 pub const GC_COMMAND: &str = "git-strata gc";
@@ -265,7 +274,11 @@ pub fn list_units(root: &Path) -> Listing {
             // so a cached size is an upper bound until the entry changes.
             "trash-purge" => {
                 for s in names(root, "store/trash-purge", &mut unlisted) {
-                    push(format!("store/trash-purge/{s}"), Kind::Immutable, Group::Purge);
+                    push(
+                        format!("store/trash-purge/{s}"),
+                        Kind::Immutable,
+                        Group::Purge,
+                    );
                 }
             }
             "tmp" => push("store/tmp".into(), Kind::Mutable, Group::Tmp),
@@ -410,7 +423,32 @@ impl Agg {
 
 #[derive(Debug, Default)]
 struct ScanState {
+    /// A pass thread runs (internal: `kick`, `resume_if_queued` and
+    /// `wait_idle` key on it). The public `running` is [`ScanState::owed`]
+    /// or this.
     running: bool,
+    /// A pass thread is sizing the keys it was started with and takes no
+    /// more from a read: the pass ends after one sweep, and the next read
+    /// after it starts a new pass. Without this, reads every minute kept a
+    /// sweep longer than [`MUTABLE_TTL`] from ever ending, so its age (and a
+    /// restart's wait on it) grew without bound.
+    pass_closed: bool,
+    /// A full refresh (`du{refresh}`) asked for while a pass was closed: the
+    /// pass runs one more sweep over these keys when its own ends, so the
+    /// refresh is never lost and `last_full` only covers a sweep that began
+    /// after the request.
+    follow_up: Option<Vec<String>>,
+    /// After a user's cancel (`du{cancel}`), reads queue nothing before this
+    /// wall time (ms) unless they ask for a refresh; the cached figures stay.
+    quiet_until_ms: Option<u64>,
+    /// When a full sweep ended: ordinary reads queue no stale unit before
+    /// this time ([`SWEEP_IDLE`], on [`Du::clock_ms`]); a refresh clears it.
+    idle_until_ms: Option<u64>,
+    /// Bumped (under this lock) only when a full sweep ends, with its
+    /// `last_full` (Codex l2r2 #10). `report` holds back a completion
+    /// newer than its figures by this counter, so incidental partial
+    /// passes (retries of stale units) never hide a finished sweep.
+    sweeps: u64,
     started_ms: u64,
     queue: VecDeque<String>,
     queued: HashSet<String>,
@@ -436,7 +474,11 @@ struct ScanState {
 /// The counters `daemon_status.scan` reads ([`Du::counts`]).
 #[derive(Debug, Default)]
 struct Counts {
+    /// Public `running`: a pass runs or a sweep is owed.
     running: AtomicBool,
+    /// Public `paused`: no pass runs, but a sweep is owed or units wait.
+    paused: AtomicBool,
+    started_ms: AtomicU64,
     active: AtomicU64,
     queued: AtomicU64,
     done: AtomicU64,
@@ -447,12 +489,13 @@ struct Counts {
 impl Counts {
     fn copy(&self, st: &ScanState) {
         let n = |len: usize| len as u64;
-        self.running.store(st.running, Ordering::Relaxed);
+        self.running.store(st.public_running(), Ordering::Relaxed);
+        self.paused.store(st.paused(), Ordering::Relaxed);
+        self.started_ms.store(st.started_ms, Ordering::Relaxed);
         self.active.store(n(st.active.len()), Ordering::Relaxed);
         self.queued.store(n(st.queue.len()), Ordering::Relaxed);
         self.done.store(st.done, Ordering::Relaxed);
-        self.full
-            .store(st.full_started.is_some(), Ordering::Relaxed);
+        self.full.store(st.owed(), Ordering::Relaxed);
         self.unresolved
             .store(n(st.unresolved.len()), Ordering::Relaxed);
     }
@@ -486,6 +529,40 @@ impl std::ops::DerefMut for ScanGuard<'_> {
 }
 
 impl ScanState {
+    /// A full sweep is owed: one is under way (`full_started`) or a refresh
+    /// waits for its turn (`follow_up`, e.g. behind a drain). Codex r3 #7.
+    fn owed(&self) -> bool {
+        self.full_started.is_some() || self.follow_up.is_some()
+    }
+
+    /// Public `running`: "a sweep is owed or a pass runs". A caller that
+    /// asked for a refresh polls until this is false; it stays true through
+    /// a drain that holds the sweep back (then `paused` is true).
+    fn public_running(&self) -> bool {
+        self.running || self.owed()
+    }
+
+    /// Public `paused`: no pass runs (a drain stopped it or holds it back),
+    /// yet a sweep is owed or units wait in the queue.
+    fn paused(&self) -> bool {
+        !self.running && (self.owed() || !self.queue.is_empty())
+    }
+
+    /// Queue a pending full refresh as a new sweep starting now.
+    fn start_follow_up(&mut self) {
+        let Some(keys) = self.follow_up.take() else {
+            return;
+        };
+        self.full_started = Some(now_ms());
+        self.started_ms = now_ms();
+        self.done = 0;
+        for k in keys {
+            if !self.held(&k) && self.queued.insert(k.clone()) {
+                self.queue.push_back(k);
+            }
+        }
+    }
+
     fn held(&self, key: &str) -> bool {
         session_of(key).is_some_and(|sid| self.holds.contains_key(sid))
     }
@@ -552,6 +629,17 @@ pub struct Du {
     /// Units `checkout/<repo>` resolve through it, not through `root`.
     checkouts: Mutex<BTreeMap<String, PathBuf>>,
     stop: AtomicBool,
+    /// Test only: runs in `report` after the figures are read, before the
+    /// scan state is (Codex l2r1 #10).
+    #[cfg(test)]
+    after_figures: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test only: added to the wall clock this `Du` reads (a walk that
+    /// takes minutes without waiting for them, Codex l2r3 #6).
+    #[cfg(test)]
+    skew_ms: Arc<AtomicU64>,
+    /// Test only: the sizing function background passes use.
+    #[cfg(test)]
+    walk: Mutex<Option<Arc<PassWalk>>>,
 }
 
 /// Owns the [`Du`]; stops its scan when dropped (the daemon going away).
@@ -611,6 +699,12 @@ impl Du {
             recorded: Mutex::new(None),
             checkouts: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
+            #[cfg(test)]
+            after_figures: Mutex::new(None),
+            #[cfg(test)]
+            skew_ms: Arc::default(),
+            #[cfg(test)]
+            walk: Mutex::new(None),
         }))
     }
 
@@ -658,19 +752,75 @@ impl Du {
         }
     }
 
-    /// `daemon_status.scan`: `{running, active, queued, done, full,
+    /// `daemon_status.scan`: `{running, paused, active, queued, done, full,
     /// unresolved_n}` from the copied counters (no lock; the fields may be
-    /// a moment apart).
+    /// a moment apart). `running` means a sweep is owed or a pass runs;
+    /// `paused` (added in 0.3.7; absent reads as false) that none runs now.
     pub fn counts(&self) -> Value {
         let c = &self.counts;
         json!({
             "running": c.running.load(Ordering::Relaxed),
+            "paused": c.paused.load(Ordering::Relaxed),
             "active": c.active.load(Ordering::Relaxed),
             "queued": c.queued.load(Ordering::Relaxed),
             "done": c.done.load(Ordering::Relaxed),
             "full": c.full.load(Ordering::Relaxed),
             "unresolved_n": c.unresolved.load(Ordering::Relaxed),
         })
+    }
+
+    /// `daemon_status.progress` row for the scan, from the copied counters:
+    /// units done of units known (done + queued + active), and the time
+    /// since the pass started. `paused: true` while a drain holds the scan
+    /// back. `None` when the scan is neither running nor paused.
+    pub fn progress_row(&self) -> Option<Value> {
+        let c = &self.counts;
+        let paused = c.paused.load(Ordering::Relaxed);
+        if !c.running.load(Ordering::Relaxed) && !paused {
+            return None;
+        }
+        let done = c.done.load(Ordering::Relaxed);
+        let total = done + c.queued.load(Ordering::Relaxed) + c.active.load(Ordering::Relaxed);
+        let started = c.started_ms.load(Ordering::Relaxed);
+        Some(json!({
+            "id": "du_scan",
+            "source": "daemon",
+            "kind": "du_scan",
+            "done": done,
+            "total": total,
+            "unit": "units",
+            "elapsed_ms": now_ms().saturating_sub(started),
+            "cancel": "cancel",
+            "paused": paused,
+        }))
+    }
+
+    /// A user's cancel (`du{cancel:true}`): the queue is emptied, running
+    /// unit scans are given up (they write nothing, so the cache keeps its
+    /// last figures) and the pass ends. Reads queue nothing for
+    /// [`MUTABLE_TTL`] unless they ask for a refresh.
+    pub fn cancel_scan(&self) -> Value {
+        let mut st = self.scan_state();
+        let ScanState {
+            running,
+            queue,
+            queued,
+            active,
+            full_started,
+            quiet_until_ms,
+            follow_up,
+            ..
+        } = &mut *st;
+        let dropped = queue.len();
+        queue.clear();
+        *follow_up = None;
+        queued.retain(|k| active.contains_key(k));
+        *full_started = None;
+        for token in active.values() {
+            token.store(true, Ordering::SeqCst);
+        }
+        *quiet_until_ms = Some(now_ms() + MUTABLE_TTL.as_millis() as u64);
+        json!({"cancelled": *running, "dropped": dropped})
     }
 
     pub fn cache_path(&self) -> PathBuf {
@@ -685,7 +835,13 @@ impl Du {
     /// (every unit when `refresh`).
     pub fn report(self: &Arc<Self>, refresh: bool) -> Value {
         let t0 = Instant::now();
-        let now = now_ms();
+        // Codex l2r1 #10: the completion state the figures below are at
+        // least as new as. `scan_since` reports nothing newer as complete.
+        let (sweeps, last_full) = {
+            let st = self.scan_state();
+            (st.sweeps, lock(&self.cache).last_full)
+        };
+        let now = self.clock_ms();
         let listing = list_units(&self.root);
         let checkouts = lock(&self.checkouts).clone();
         let mut units = listing.units.clone();
@@ -698,6 +854,7 @@ impl Du {
         }
         let units = &units;
         let mut due = Vec::new();
+        let mut stale_due = HashSet::new();
         let mut groups: BTreeMap<Group, Agg> = BTreeMap::new();
         let (mut eligible, mut young) = (Agg::default(), Agg::default());
         let (mut eligible_n, mut young_n, mut purge_n) = (0u64, 0u64, 0u64);
@@ -710,13 +867,21 @@ impl Du {
         // Review P1-4: lock order is `recorded` → `scan` → `cache`; the
         // queue is read before the cache lock, never inside it. A unit gone
         // is no longer unresolved.
-        let queued = {
+        let (queued, retry_later, idle) = {
             let mut st = self.scan_state();
+            let idle = st.idle_until_ms.is_some_and(|t| now < t);
             let ScanState {
                 unresolved, queued, ..
             } = &mut *st;
             unresolved.retain(|k, _| keep(k, queued));
-            queued.clone()
+            // Codex l2r2 #10: failed recently, retried on a refresh or
+            // after FAILED_RETRY, not by every ordinary read.
+            let retry_later: HashSet<String> = unresolved
+                .iter()
+                .filter(|(_, (_, at))| now.saturating_sub(*at) < FAILED_RETRY.as_millis() as u64)
+                .map(|(k, _)| k.clone())
+                .collect();
+            (queued.clone(), retry_later, idle)
         };
         {
             let mut cache = lock(&self.cache);
@@ -752,8 +917,18 @@ impl Du {
                 } else {
                     let e = cache.units.get(&u.key).copied();
                     let s = status(e.as_ref(), u.kind, ino, mtime, now);
-                    if refresh || s != Status::Fresh {
+                    // Codex l3r1 #7: right after a sweep only never-measured
+                    // units go; stale ones wait for the idle window's end.
+                    let wanted = match s {
+                        Status::Fresh => false,
+                        Status::Stale => !idle,
+                        Status::Pending => true,
+                    };
+                    if refresh || (wanted && !retry_later.contains(&u.key)) {
                         due.push(u.key.clone());
+                        if s == Status::Stale {
+                            stale_due.insert(u.key.clone());
+                        }
                     }
                     (e, s)
                 };
@@ -775,7 +950,18 @@ impl Du {
                 }
             }
         }
-        self.enqueue(due, refresh);
+        // Between the figures and the scan state (Codex l3r1 §3): a sweep
+        // ending here is what `scan_since`'s generation check guards.
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.after_figures).take() {
+            hook();
+        }
+        // Codex l2r3 #6: an ordinary poll reports the scan as it was before
+        // this read queued anything, so a sweep that ended is observed as
+        // complete before the next partial pass (stale units) starts. A
+        // refresh reports after queueing: its sweep is owed from now.
+        let observed = (!refresh).then(|| self.scan_since(sweeps, last_full));
+        self.enqueue_selected(due, &stale_due, refresh);
 
         let get = |g: &Group| groups.get(g).cloned().unwrap_or_default();
         let mut store = Agg::default();
@@ -823,11 +1009,14 @@ impl Du {
         let mut projects_all = Agg::default();
         for repo in checkouts.keys() {
             // A configured repo always has an entry, measured or not.
-            let a = groups.get(&Group::Checkout(repo.clone())).cloned().unwrap_or_else(|| {
-                let mut a = Agg::default();
-                a.add(None, Status::Pending);
-                a
-            });
+            let a = groups
+                .get(&Group::Checkout(repo.clone()))
+                .cloned()
+                .unwrap_or_else(|| {
+                    let mut a = Agg::default();
+                    a.add(None, Status::Pending);
+                    a
+                });
             let mut j = a.json();
             j["path"] = json!(checkouts[repo].to_string_lossy());
             projects.insert(repo.clone(), j);
@@ -882,24 +1071,55 @@ impl Du {
                 },
                 "cumulative": self.cumulative(),
             },
-            "scan": self.scan_json(),
+            "scan": observed.unwrap_or_else(|| self.scan_since(sweeps, last_full)),
             "took_ms": t0.elapsed().as_millis() as u64,
         })
     }
 
+    /// [`Du::scan_json`] for figures read at `sweeps`: when a full sweep
+    /// ended since, those figures may predate it, so the reply still says
+    /// `running` with the earlier `last_full`; the next read reports the
+    /// completion with figures that include it. A partial pass ending in
+    /// between (an incidental retry) does not hold the completion back
+    /// (Codex l2r2 #10); a pass stopped by a drain with a sweep owed still
+    /// reads `running` (`full`/`paused`).
+    fn scan_since(&self, sweeps: u64, last_full: Option<FullPass>) -> Value {
+        let st = self.scan_state();
+        let mut scan = Self::scan_json_locked(&st, lock(&self.cache).last_full);
+        if st.sweeps != sweeps {
+            scan["running"] = json!(true);
+            scan["started"] = ts(st.started_ms);
+            scan["last_full"] = Self::last_full_json(last_full);
+        }
+        scan
+    }
+
+    fn last_full_json(last_full: Option<FullPass>) -> Value {
+        last_full
+            .map(|f| json!({ "started": ts(f.started_ms), "ended": ts(f.ended_ms) }))
+            .unwrap_or(Value::Null)
+    }
+
+    /// The scan state alone (tests; `report` uses [`Du::scan_since`]).
+    #[cfg(test)]
     fn scan_json(&self) -> Value {
-        let st = lock(&self.scan);
-        let last_full = lock(&self.cache).last_full;
+        let st = self.scan_state();
+        Self::scan_json_locked(&st, lock(&self.cache).last_full)
+    }
+
+    fn scan_json_locked(st: &ScanState, last_full: Option<FullPass>) -> Value {
+        let running = st.public_running();
         json!({
-            "running": st.running,
-            "started": if st.running { ts(st.started_ms) } else { Value::Null },
+            "running": running,
+            "paused": st.paused(),
+            "started": if running { ts(st.started_ms) } else { Value::Null },
             "done": st.done,
             "queued": st.queue.len(),
             "active": st.active.len(),
-            "full": st.full_started.is_some(),
+            "full": st.owed(),
             "failed": st.failed.iter().map(|(k, e)| json!({ "unit": k, "error": e })).collect::<Vec<_>>(),
             "unresolved": st.unresolved.iter().map(|(k, (e, at))| json!({ "unit": k, "error": e, "at": ts(*at) })).collect::<Vec<_>>(),
-            "last_full": last_full.map(|f| json!({ "started": ts(f.started_ms), "ended": ts(f.ended_ms) })).unwrap_or(Value::Null),
+            "last_full": Self::last_full_json(last_full),
         })
     }
 
@@ -1151,20 +1371,78 @@ impl Du {
         self.scan_done.notify_all();
     }
 
+    /// Tests queue keys directly; no key is held back as stale.
+    #[cfg(test)]
     fn enqueue(self: &Arc<Self>, keys: Vec<String>, full: bool) {
+        self.enqueue_selected(keys, &HashSet::new(), full);
+    }
+
+    /// [`Du::enqueue`] for a read's selection. Codex l3r2 #5: `stale` (keys
+    /// selected only for being past their TTL) are dropped at insertion,
+    /// under the scan lock, when a full sweep ended after the selection and
+    /// its [`SWEEP_IDLE`] window is open; never-measured keys still go,
+    /// unless that sweep measured them after the selection.
+    fn enqueue_selected(self: &Arc<Self>, keys: Vec<String>, stale: &HashSet<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
+        {
+            let mut st = self.scan_state();
+            if st.pass_closed {
+                if full {
+                    st.follow_up = Some(keys);
+                }
+                return;
+            }
+            if full {
+                st.quiet_until_ms = None;
+                st.idle_until_ms = None;
+                // Recorded before the drain is consulted (Codex r3 #7): a
+                // refresh that arrives while a drain holds the scan back is
+                // kept, reported as owed (`running`, `paused`), and
+                // `resume_if_queued` runs it after the drain.
+                st.follow_up = Some(keys.clone());
+                if !st.running {
+                    // Owed but possibly paused before any pass starts: its
+                    // progress counts from the request, not from 1970
+                    // (Codex l2r1). A pass restamps it when it starts.
+                    st.started_ms = now_ms();
+                }
+            } else if st.quiet_until_ms.is_some_and(|t| now_ms() < t) {
+                return;
+            }
+        }
         let Some(pass) = self.drain.background("du_scan") else {
             return;
         };
         {
             let mut st = self.scan_state();
-            if full && st.full_started.is_none() {
-                st.full_started = Some(now_ms());
+            if st.pass_closed {
+                if full {
+                    st.follow_up = Some(keys);
+                }
+                return;
             }
-            for k in keys {
-                if !st.held(&k) && st.queued.insert(k.clone()) {
-                    st.queue.push_back(k);
+            if full {
+                // The recorded refresh becomes this sweep (it restamps
+                // `full_started`, so `last_full.started` is at or after the
+                // request). A racing pass may already have taken it.
+                st.start_follow_up();
+            } else {
+                let idle = st.idle_until_ms.is_some_and(|t| self.clock_ms() < t);
+                // Codex l3r3 #7: a key selected never-measured that a sweep
+                // measured since (its write is under this same lock) is not
+                // walked again inside that sweep's idle window.
+                let cache = idle.then(|| lock(&self.cache));
+                for k in keys {
+                    if idle && stale.contains(&k) {
+                        continue;
+                    }
+                    if cache.as_ref().is_some_and(|c| c.units.contains_key(&k)) {
+                        continue;
+                    }
+                    if !st.held(&k) && st.queued.insert(k.clone()) {
+                        st.queue.push_back(k);
+                    }
                 }
             }
             if st.queue.is_empty() && st.full_started.is_none() {
@@ -1180,7 +1458,9 @@ impl Du {
     pub fn resume_if_queued(self: &Arc<Self>) {
         {
             let st = self.scan_state();
-            if st.running || (st.queue.is_empty() && st.full_started.is_none()) {
+            if st.running
+                || (st.queue.is_empty() && st.full_started.is_none() && st.follow_up.is_none())
+            {
                 return;
             }
         }
@@ -1197,8 +1477,11 @@ impl Du {
                 return;
             }
             st.running = true;
+            st.pass_closed = true;
             st.started_ms = now_ms();
             st.done = 0;
+            // A refresh a stopped pass left pending becomes this pass's sweep.
+            st.start_follow_up();
         }
         let me = Arc::clone(self);
         let spawned = std::thread::Builder::new()
@@ -1208,7 +1491,9 @@ impl Du {
                 me.pass();
             });
         if spawned.is_err() {
-            self.scan_state().running = false;
+            let mut st = self.scan_state();
+            st.running = false;
+            st.pass_closed = false;
         }
     }
 
@@ -1226,16 +1511,25 @@ impl Du {
                 }
             });
             let mut st = self.scan_state();
+            if st.queue.is_empty() && !self.stop.load(Ordering::SeqCst) && st.follow_up.is_some() {
+                // The sweep ended with a refresh pending. Queue it as a new
+                // full sweep before anything can report the scan idle: if a
+                // drain arrived meanwhile, the pass stops below with the
+                // follow-up queued (`full` stays true) and
+                // `resume_if_queued` runs it, so `running == false` never
+                // stands for a refresh that has not run.
+                self.end_sweep(&mut st);
+                st.start_follow_up();
+                if !self.drain.drain_requested() {
+                    continue;
+                }
+            }
             if st.queue.is_empty() || self.stop.load(Ordering::SeqCst) {
-                if let Some(started) = st.full_started.take()
-                    && !self.stop.load(Ordering::SeqCst)
-                {
-                    lock(&self.cache).last_full = Some(FullPass {
-                        started_ms: started,
-                        ended_ms: now_ms(),
-                    });
+                if !self.stop.load(Ordering::SeqCst) {
+                    self.end_sweep(&mut st);
                 }
                 st.running = false;
+                st.pass_closed = false;
                 drop(st);
                 self.save();
                 return;
@@ -1244,11 +1538,28 @@ impl Du {
             // full pass stays open, so `last_full` is not set) until
             // `resume_if_queued` starts it again.
             if self.drain.drain_requested() {
+                // A pending refresh joins the queue, so the resumed pass
+                // sweeps it too.
+                st.start_follow_up();
                 st.running = false;
+                st.pass_closed = false;
                 drop(st);
                 self.save();
                 return;
             }
+        }
+    }
+
+    /// Close the open full sweep: its `last_full` (scan lock held, then the
+    /// cache lock, the documented order).
+    fn end_sweep(&self, st: &mut ScanState) {
+        if let Some(started) = st.full_started.take() {
+            st.sweeps += 1;
+            st.idle_until_ms = Some(self.clock_ms() + SWEEP_IDLE.as_millis() as u64);
+            lock(&self.cache).last_full = Some(FullPass {
+                started_ms: started,
+                ended_ms: now_ms(),
+            });
         }
     }
 
@@ -1276,7 +1587,7 @@ impl Du {
                 st.active.insert(key.clone(), token.clone());
                 (key, token)
             };
-            let finished = self.scan_unit_inner(&key, &token, true, &|p, stop| usage_with(p, stop));
+            let finished = self.pass_walk(&key, &token);
             let save = {
                 let mut st = self.scan_state();
                 st.active.remove(&key);
@@ -1299,6 +1610,25 @@ impl Du {
                 self.save();
             }
         }
+    }
+
+    /// One unit of a background pass ([`Du::scan_unit_inner`] yielding to
+    /// a drain).
+    fn pass_walk(&self, key: &str, token: &AtomicBool) -> bool {
+        #[cfg(test)]
+        if let Some(walk) = lock(&self.walk).clone() {
+            return self.scan_unit_inner(key, token, true, &*walk);
+        }
+        self.scan_unit_inner(key, token, true, &|p, stop| usage_with(p, stop))
+    }
+
+    /// Wall time (ms) as this `Du` reads it (tests skew it).
+    fn clock_ms(&self) -> u64 {
+        #[cfg(test)]
+        let skew = self.skew_ms.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let skew = 0;
+        now_ms() + skew
     }
 
     /// Size one unit now (the pass calls this; tests call it directly).
@@ -1358,15 +1688,19 @@ impl Du {
                 return !yielded.load(Ordering::SeqCst);
             }
         };
-        let started = now_ms();
         let t = Instant::now();
         match size(&path, &stopped) {
             Ok(u) => {
+                // Codex l2r3 #6: a unit is fresh for its TTL from when its
+                // walk ended. Stamped at the start, a walk longer than
+                // MUTABLE_TTL produced figures already stale, so every poll
+                // after a refresh queued it again and `scan.running` never
+                // read false.
                 let e = Entry {
                     fig: u.into(),
                     ino,
                     mtime_ns: mtime,
-                    as_of_ms: started,
+                    as_of_ms: self.clock_ms(),
                     took_ms: t.elapsed().as_millis() as u64,
                 };
                 // The last cancel check and the write are one `scan`
@@ -1501,15 +1835,21 @@ unsafe extern "C" {
 }
 
 /// This thread's disk I/O at utility priority (sys/resource.h:
-/// IOPOL_TYPE_DISK 0, IOPOL_SCOPE_THREAD 1, IOPOL_UTILITY 4).
+/// IOPOL_TYPE_DISK 0, IOPOL_SCOPE_THREAD 1, IOPOL_UTILITY 4), and its CPU at
+/// the utility QoS class, so a long walk gives way to interactive work.
 pub(crate) fn utility_io() {
     unsafe {
         setiopolicy_np(0, 1, 4);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
 }
 
 /// How a unit is sized: [`usage_with`] outside tests.
 type SizeFn = dyn Fn(&Path, &dyn Fn() -> bool) -> crate::Result<Usage>;
+
+/// Test only: a [`SizeFn`] a background pass can share ([`Du::walk`]).
+#[cfg(test)]
+type PassWalk = dyn Fn(&Path, &dyn Fn() -> bool) -> crate::Result<Usage> + Send + Sync;
 
 #[cfg(test)]
 mod tests {
@@ -1577,11 +1917,26 @@ mod tests {
     fn purge_queue_is_listed_and_sized_apart_from_trash() {
         let (_td, root) = tmp();
         layout(&root);
-        file(&root.join(format!("store/trash-purge/1000-{}/a", "3".repeat(32))), 7_000);
-        file(&root.join(format!("store/trash-purge/1000-{}/b", "4".repeat(32))), 1_000);
+        file(
+            &root.join(format!("store/trash-purge/1000-{}/a", "3".repeat(32))),
+            7_000,
+        );
+        file(
+            &root.join(format!("store/trash-purge/1000-{}/b", "4".repeat(32))),
+            1_000,
+        );
         let keys: Vec<Unit> = list_units(&root).units;
-        assert_eq!(keys.iter().filter(|u| u.key.starts_with("store/trash-purge/") && u.group == Group::Purge).count(), 2);
-        assert_eq!(keys.iter().filter(|u| u.group == Group::Trash).count(), 2, "the queue is not trash");
+        assert_eq!(
+            keys.iter()
+                .filter(|u| u.key.starts_with("store/trash-purge/") && u.group == Group::Purge)
+                .count(),
+            2
+        );
+        assert_eq!(
+            keys.iter().filter(|u| u.group == Group::Trash).count(),
+            2,
+            "the queue is not trash"
+        );
         let du = Du::open(&root);
         du.report(false);
         assert!(du.wait_idle(Duration::from_secs(30)));
@@ -1733,6 +2088,151 @@ mod tests {
         du.enqueue(vec!["sessions/s-aaaaaaaa".into()], false);
         assert!(lock(&du.scan).queued.contains("sessions/s-aaaaaaaa"));
         lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn a_read_never_extends_a_pass_in_flight() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        // A pass thread is working on what it was started with.
+        {
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+        }
+        du.enqueue(vec!["bases/app/t1".into(), "store/tmp".into()], true);
+        {
+            let st = lock(&du.scan);
+            assert!(
+                st.queue.is_empty() && st.queued.is_empty(),
+                "nothing appended"
+            );
+            assert!(
+                st.full_started.is_none(),
+                "a refresh does not reopen the pass"
+            );
+            assert_eq!(
+                st.follow_up.as_deref(),
+                Some(&["bases/app/t1".to_owned(), "store/tmp".to_owned()][..]),
+                "but it is kept for one follow-up sweep"
+            );
+        }
+        // The pass's own sweep ends: the follow-up starts as a new full sweep.
+        {
+            let mut st = du.scan_state();
+            st.start_follow_up();
+            assert!(st.follow_up.is_none());
+            assert!(st.full_started.is_some());
+            assert_eq!(st.queue.len(), 2);
+            st.queue.clear();
+            st.queued.clear();
+            st.full_started = None;
+        }
+        // Once it ends, the next read starts a new pass with the due units.
+        {
+            let mut st = du.scan_state();
+            st.pass_closed = false;
+        }
+        du.enqueue(vec!["store/tmp".into()], false);
+        assert!(lock(&du.scan).queued.contains("store/tmp"));
+        lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn cancel_drops_a_pending_refresh() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.scan_state().follow_up = Some(vec!["store/tmp".into()]);
+        du.cancel_scan();
+        assert!(lock(&du.scan).follow_up.is_none());
+    }
+
+    #[test]
+    fn cancel_empties_the_queue_keeps_the_figures_and_quiets_reads() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        let token = Arc::new(AtomicBool::new(false));
+        {
+            let mut st = du.scan_state();
+            st.running = true;
+            st.started_ms = now_ms() - 5_000;
+            st.done = 2;
+            st.full_started = Some(1);
+            for k in ["store/tmp", "bases/app/t1"] {
+                st.queued.insert(k.to_owned());
+                st.queue.push_back(k.to_owned());
+            }
+            st.queued.insert("sessions/s-aaaaaaaa".into());
+            st.active
+                .insert("sessions/s-aaaaaaaa".into(), token.clone());
+        }
+        let row = du.progress_row().expect("a pass runs");
+        assert_eq!(
+            (row["done"].as_u64(), row["total"].as_u64()),
+            (Some(2), Some(5))
+        );
+        assert!(row["elapsed_ms"].as_u64().unwrap() >= 5_000);
+        assert_eq!(row["cancel"], "cancel");
+        let reply = du.cancel_scan();
+        assert_eq!(reply, json!({"cancelled": true, "dropped": 2}));
+        assert!(
+            token.load(Ordering::SeqCst),
+            "the running unit scan is given up"
+        );
+        {
+            let st = lock(&du.scan);
+            assert!(st.queue.is_empty() && st.full_started.is_none());
+            assert_eq!(
+                st.queued.len(),
+                1,
+                "the active unit stays until its worker ends"
+            );
+        }
+        // Reads queue nothing for a while; an explicit refresh still does.
+        {
+            let mut st = du.scan_state();
+            st.running = false;
+            st.active.clear();
+            st.queued.clear();
+        }
+        du.enqueue(vec!["store/tmp".into()], false);
+        assert!(lock(&du.scan).queue.is_empty(), "quiet after a cancel");
+        assert!(du.progress_row().is_none());
+        lock(&du.scan).running = true;
+        du.enqueue(vec!["store/tmp".into()], true);
+        assert!(
+            lock(&du.scan).queued.contains("store/tmp"),
+            "a refresh ends the quiet"
+        );
+        assert!(lock(&du.scan).quiet_until_ms.is_none());
+        lock(&du.scan).running = false;
+    }
+
+    #[test]
+    fn a_pass_ends_after_one_sweep_and_the_next_read_starts_another() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.enqueue(vec!["store/tmp".into()], false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while du.scan_state().running {
+            assert!(Instant::now() < deadline, "the pass ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = lock(&du.scan);
+        assert!(!st.pass_closed && st.queue.is_empty());
+        drop(st);
+        lock(&du.cache).units.clear();
+        du.enqueue(vec!["store/tmp".into()], false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while du.scan_state().running {
+            assert!(Instant::now() < deadline, "the second pass ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
     }
 
     #[test]
@@ -2046,7 +2546,7 @@ mod tests {
         let (_td, root) = tmp();
         layout(&root);
         let du = Du::open(&root);
-        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "active": active, "queued": queued, "done": done, "full": full, "unresolved_n": 0 });
+        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "paused": false, "active": active, "queued": queued, "done": done, "full": full, "unresolved_n": 0 });
         assert_eq!(du.counts(), counts(false, 0, 0, 0, false));
         // No pass thread: the test runs the workers itself.
         du.scan_state().running = true;
@@ -2214,7 +2714,11 @@ mod tests {
         layout(&root);
         let drain = crate::drain::Drain::default();
         let du = Du::open_guarded(&root, drain.clone());
-        let keys = ["sessions/s-aaaaaaaa", "sessions/.repos/s-aaaaaaaa", "bases/app/t1"];
+        let keys = [
+            "sessions/s-aaaaaaaa",
+            "sessions/.repos/s-aaaaaaaa",
+            "bases/app/t1",
+        ];
         {
             let mut st = du.scan_state();
             for k in keys {
@@ -2244,6 +2748,191 @@ mod tests {
         assert!(du.scan_state().queue.is_empty());
         assert!(lock(&du.cache).last_full.is_some());
         assert!(keys.iter().all(|k| lock(&du.cache).units.contains_key(*k)));
+    }
+
+    /// Codex r2 #7: a drain that lands as the last unit finishes, with a
+    /// refresh pending, leaves that refresh queued as an open full sweep
+    /// (never an idle scan with the refresh lost), and resume runs it.
+    #[test]
+    fn a_drain_at_sweep_end_keeps_the_pending_refresh_and_resume_runs_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        {
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+            st.follow_up = Some(vec!["store/tmp".into(), "bases/app/t1".into()]);
+        }
+        let id = lease_on(&drain);
+        du.pass();
+        {
+            let st = du.scan_state();
+            assert!(!st.running);
+            assert!(st.follow_up.is_none());
+            assert_eq!(st.queue.len(), 2, "the refresh is queued, not dropped");
+            assert!(
+                st.full_started.is_some(),
+                "and reported as an open full sweep"
+            );
+        }
+        assert!(du.scan_json()["full"].as_bool().unwrap());
+        // Codex r3 #7: the public reply says the sweep is still owed, and
+        // paused, while the lease holds it back.
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], true, "{scan}");
+            assert_eq!(scan["paused"], true, "{scan}");
+            assert_eq!(scan["full"], true, "{scan}");
+        }
+        let row = du.progress_row().expect("a paused scan keeps its row");
+        assert_eq!(row["paused"], true);
+        assert_eq!(row["cancel"], "cancel");
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
+        assert!(lock(&du.cache).last_full.is_some());
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], false, "{scan}");
+            assert_eq!(scan["paused"], false, "{scan}");
+        }
+        assert!(du.progress_row().is_none());
+    }
+
+    /// Codex r3 #7: a refresh that arrives during a drain with no pass in
+    /// flight is recorded (reported as owed and paused), not dropped, and
+    /// runs after the drain; `last_full.started` is at or after the request.
+    #[test]
+    fn a_refresh_requested_during_a_drain_is_kept_and_runs_after_it() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let id = lease_on(&drain);
+        let asked = now_ms();
+        du.enqueue(vec!["store/tmp".into(), "bases/app/t1".into()], true);
+        assert!(!du.scan_state().running, "the lease keeps the pass down");
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], true, "{scan}");
+            assert_eq!(scan["paused"], true, "{scan}");
+            assert_eq!(scan["full"], true, "{scan}");
+        }
+        assert_eq!(du.progress_row().expect("paused row")["paused"], true);
+        du.resume_if_queued();
+        assert!(!du.scan_state().running, "still held by the lease");
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
+        assert!(lock(&du.cache).units.contains_key("bases/app/t1"));
+        let last = lock(&du.cache).last_full.expect("the sweep ran");
+        assert!(last.started_ms >= asked);
+        assert_eq!(du.scan_json()["running"], false);
+        assert_eq!(du.counts()["running"], false);
+    }
+
+    /// Codex l2r1 #10: a sweep that completes after `report` read its
+    /// figures but before it read the scan state must not be reported
+    /// complete with those older figures.
+    #[test]
+    fn a_sweep_ending_after_the_figures_are_read_is_not_reported_complete() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        {
+            // A refresh's sweep runs (its pass thread is simulated).
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+            st.full_started = Some(now_ms());
+        }
+        let ending = Arc::clone(&*du);
+        *lock(&du.after_figures) = Some(Box::new(move || {
+            // The sweep measures `store/tmp` and ends, exactly as the pass
+            // does: figures first, then `last_full` and `running`.
+            ending.scan_unit("store/tmp");
+            let mut st = ending.scan_state();
+            ending.end_sweep(&mut st);
+            st.running = false;
+            st.pass_closed = false;
+        }));
+        let reply = du.report(false);
+        assert_eq!(
+            reply["store"]["tmp"]["pending"], 1,
+            "these figures predate the sweep's measurement: {reply}"
+        );
+        assert_eq!(reply["scan"]["running"], true, "{}", reply["scan"]);
+        assert_eq!(reply["scan"]["last_full"], Value::Null, "{}", reply["scan"]);
+        // The next read reports the completion, with figures that include
+        // the measurement (it may start a new pass for the other units).
+        let next = du.report(false);
+        assert_eq!(next["store"]["tmp"]["pending"], 0, "{next}");
+        assert!(next["scan"]["last_full"].is_object(), "{}", next["scan"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+    }
+
+    /// Codex l2r1 (non-blocker): the first refresh on a fresh daemon that
+    /// is already draining is paused before any pass started; its progress
+    /// row counts from the request, not from 1970.
+    #[test]
+    fn a_paused_first_refresh_counts_its_elapsed_time_from_the_request() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let id = lease_on(&drain);
+        du.enqueue(vec!["store/tmp".into()], true);
+        let row = du.progress_row().expect("a paused row");
+        assert_eq!(row["paused"], true);
+        let elapsed = row["elapsed_ms"].as_u64().unwrap();
+        assert!(elapsed < 60_000, "elapsed since the request: {elapsed} ms");
+        let started = du.scan_json()["started"].clone();
+        assert!(
+            started.as_str().is_some_and(|at| !at.starts_with("1970")),
+            "{started}"
+        );
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+    }
+
+    /// A cancel drops a refresh that waits behind a drain: nothing is owed.
+    #[test]
+    fn a_cancel_drops_a_refresh_pending_behind_a_drain() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        let id = lease_on(&drain);
+        du.enqueue(vec!["store/tmp".into()], true);
+        assert_eq!(du.counts()["running"], true);
+        let reply = du.cancel_scan();
+        assert_eq!(reply["cancelled"], false, "no pass was running");
+        for scan in [du.scan_json(), du.counts()] {
+            assert_eq!(scan["running"], false, "{scan}");
+            assert_eq!(scan["paused"], false, "{scan}");
+            assert_eq!(scan["full"], false, "{scan}");
+        }
+        assert!(du.progress_row().is_none());
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(lock(&du.cache).last_full.is_none(), "the refresh is gone");
+    }
+
+    /// A refresh pending alone (older state) is still resumed.
+    #[test]
+    fn resume_runs_a_pending_refresh_with_nothing_else_queued() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.scan_state().follow_up = Some(vec!["store/tmp".into()]);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(du.scan_state().follow_up.is_none());
+        assert!(lock(&du.cache).units.contains_key("store/tmp"));
+        assert!(lock(&du.cache).last_full.is_some());
     }
 
     /// A lease also stops the walk of one big unit: nothing is written or
@@ -2313,10 +3002,16 @@ mod tests {
         let first = du.report(false);
         let app = &first["projects"]["repos"]["app"];
         assert_eq!(app["path"], outside.join("app").to_string_lossy().as_ref());
-        assert_eq!((app["complete"].clone(), app["pending"].clone()), (json!(false), json!(1)));
+        assert_eq!(
+            (app["complete"].clone(), app["pending"].clone()),
+            (json!(false), json!(1))
+        );
         assert!(app["as_of"].is_null(), "{first}");
         assert_eq!(app["allocated"], 0);
-        assert_eq!(first["projects"]["repos"]["gone"]["pending"], 1, "an unreadable path is listed too");
+        assert_eq!(
+            first["projects"]["repos"]["gone"]["pending"], 1,
+            "an unreadable path is listed too"
+        );
         assert!(du.wait_idle(Duration::from_secs(30)));
         let second = du.report(false);
         let app = &second["projects"]["repos"]["app"];
@@ -2348,13 +3043,19 @@ mod tests {
         assert!(du.wait_idle(Duration::from_secs(30)));
         assert!(lock(&du.cache).units.contains_key("checkout/app"));
         du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("b"))]));
-        assert!(!lock(&du.cache).units.contains_key("checkout/app"), "a moved path starts over");
+        assert!(
+            !lock(&du.cache).units.contains_key("checkout/app"),
+            "a moved path starts over"
+        );
         let r = du.report(false);
         assert_eq!(r["projects"]["repos"]["app"]["pending"], 1);
         assert!(du.wait_idle(Duration::from_secs(30)));
         du.set_checkouts(BTreeMap::new());
         let r = du.report(false);
-        assert!(r["projects"]["repos"].as_object().unwrap().is_empty(), "{r}");
+        assert!(
+            r["projects"]["repos"].as_object().unwrap().is_empty(),
+            "{r}"
+        );
         assert!(!lock(&du.cache).units.contains_key("checkout/app"));
     }
 
@@ -2383,5 +3084,312 @@ mod tests {
         du.resume_if_queued();
         assert!(du.wait_idle(Duration::from_secs(30)));
         assert!(lock(&du.cache).units.contains_key("checkout/app"));
+    }
+
+    /// Codex l2r2 #10: a checkout whose root stats but whose walk always
+    /// fails. The requested sweep counts it as done with an error
+    /// (`unresolved`); successive ordinary polls do not restart it, so the
+    /// documented completion test (`running` false, then `last_full.started`
+    /// at or after the request) succeeds and stays true.
+    #[test]
+    fn a_persistently_unreadable_checkout_does_not_keep_a_refresh_running() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("app"))]));
+        let _locked = Locked::new(&outside.join("app"));
+        let requested = now_ms();
+        du.report(true);
+        let mut finished = None;
+        for _ in 0..200 {
+            let r = du.report(false);
+            let scan = &r["scan"];
+            if scan["running"] == false
+                && scan["last_full"]["started"]
+                    .as_str()
+                    .and_then(|at| strata_types::serde_rfc3339::parse(at).ok())
+                    .is_some_and(|at| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            >= requested / 1000 * 1000
+                    })
+            {
+                finished = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let r = finished.expect("the refresh's sweep never read as complete");
+        assert_eq!(
+            units_of(&r["scan"]["unresolved"]),
+            ["checkout/app"],
+            "{}",
+            r["scan"]
+        );
+        for _ in 0..3 {
+            let again = du.report(false);
+            assert_eq!(again["scan"]["running"], false, "{}", again["scan"]);
+        }
+    }
+
+    /// Codex l2r3 #6: a configured checkout whose walk succeeds but takes
+    /// longer than [`MUTABLE_TTL`] (12 minutes here, on a skewed clock).
+    /// After the refresh's sweep ends, a poll reports the completion; an
+    /// ordinary poll never keeps `scan.running` true by queueing the next
+    /// partial pass before it answers.
+    #[test]
+    fn a_slow_successful_checkout_does_not_keep_a_refresh_running() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("app"))]));
+        let skewed = du.skew_ms.clone();
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            let measured = usage_with(p, stop);
+            if p.ends_with("app") {
+                std::thread::sleep(Duration::from_millis(150));
+                skewed.fetch_add(12 * 60 * 1000, Ordering::SeqCst);
+            }
+            measured
+        });
+        *lock(&du.walk) = Some(walk);
+        let requested = now_ms();
+        du.report(true);
+        let mut finished = None;
+        for _ in 0..400 {
+            let r = du.report(false);
+            let scan = &r["scan"];
+            if scan["running"] == false
+                && scan["last_full"]["started"]
+                    .as_str()
+                    .and_then(|at| strata_types::serde_rfc3339::parse(at).ok())
+                    .is_some_and(|at| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            >= requested / 1000 * 1000
+                    })
+            {
+                finished = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let r = finished.expect("the refresh's sweep never read as complete");
+        assert_eq!(r["scan"]["unresolved"], json!([]), "{}", r["scan"]);
+        assert!(lock(&du.cache).units.contains_key("checkout/app"));
+    }
+
+    /// Codex l3r1 #7: two checkouts whose concurrent walks take 11m55s and
+    /// 23m55s (skewed clock). When the refresh's sweep ends the first is
+    /// already past [`MUTABLE_TTL`]; a desktop poll that queued it before
+    /// each CLI poll kept the CLI seeing `running:true` pass after pass.
+    /// After a sweep, ordinary reads re-queue no stale unit for
+    /// [`SWEEP_IDLE`], so a client that polls for `running:false` (the
+    /// shipped 0.3.6 contract) sees it; past the window they do again.
+    #[test]
+    fn two_staggered_slow_checkouts_leave_a_refresh_an_idle_window() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("alpha/f"), 9_000);
+        file(&outside.join("beta/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([
+            ("alpha".to_owned(), outside.join("alpha")),
+            ("beta".to_owned(), outside.join("beta")),
+        ]));
+        let skewed = du.skew_ms.clone();
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            let measured = usage_with(p, stop);
+            let (real, took) = if p.ends_with("alpha") {
+                (80, (11 * 60 + 55) * 1000)
+            } else if p.ends_with("beta") {
+                (200, (23 * 60 + 55) * 1000)
+            } else {
+                return measured;
+            };
+            let from = skewed.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(real));
+            skewed.fetch_max(from + took, Ordering::SeqCst);
+            measured
+        });
+        *lock(&du.walk) = Some(walk);
+        let requested = now_ms();
+        let complete = |scan: &Value| {
+            scan["running"] == false
+                && scan["last_full"]["started"]
+                    .as_str()
+                    .and_then(|at| strata_types::serde_rfc3339::parse(at).ok())
+                    .is_some_and(|at| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            >= requested / 1000 * 1000
+                    })
+        };
+        du.report(true);
+        let mut seen = None;
+        for _ in 0..300 {
+            // The desktop's minute poll, then the CLI's half-minute poll.
+            du.report(false);
+            let cli = du.report(false);
+            if complete(&cli["scan"]) {
+                seen = Some(cli);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cli = seen.expect("the polling CLI never saw the sweep complete");
+        // A checkout is past its TTL (alpha when the walks overlap, beta
+        // when the pool ran them one after the other), yet nothing runs.
+        assert!(
+            cli["projects"]["all"]["stale"].as_u64() >= Some(1),
+            "{}",
+            cli["projects"]
+        );
+        // The window holds for every reader while it lasts.
+        for _ in 0..3 {
+            du.report(false);
+            let again = du.report(false);
+            assert!(complete(&again["scan"]), "{}", again["scan"]);
+        }
+        // Past it, stale units are measured again.
+        du.skew_ms
+            .fetch_add(SWEEP_IDLE.as_millis() as u64 + 1, Ordering::SeqCst);
+        du.report(false);
+        let after = du.report(false);
+        assert_eq!(after["scan"]["running"], true, "{}", after["scan"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+    }
+
+    /// Codex l3r2 #5: a desktop poll selects a checkout already past its
+    /// TTL while the full sweep runs; the sweep ends before that poll
+    /// queues it. Queue insertion rechecks the idle window, so the stale
+    /// checkout is not walked again inside [`SWEEP_IDLE`] and the next CLI
+    /// poll sees `running:false`, while a never-measured unit selected by
+    /// the same poll is still admitted and measured.
+    #[test]
+    fn a_stale_unit_selected_before_a_sweep_ends_is_not_queued_in_its_idle_window() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("alpha/f"), 9_000);
+        file(&outside.join("beta/f"), 9_000);
+        let du = Du::open(&root);
+        let alpha = checkout_key("alpha");
+        let beta = checkout_key("beta");
+        du.set_checkouts(BTreeMap::from([(
+            "alpha".to_owned(),
+            outside.join("alpha"),
+        )]));
+        du.report(true);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let measured = |key: &str| lock(&du.cache).units.get(key).map(|e| e.as_of_ms);
+        let first = measured(&alpha).expect("the refresh measured alpha");
+        // Past the refresh's idle window and alpha's TTL.
+        du.skew_ms.fetch_add(
+            (MUTABLE_TTL + SWEEP_IDLE).as_millis() as u64 + 1,
+            Ordering::SeqCst,
+        );
+        for with_beta in [false, true] {
+            if with_beta {
+                du.set_checkouts(BTreeMap::from([
+                    ("alpha".to_owned(), outside.join("alpha")),
+                    ("beta".to_owned(), outside.join("beta")),
+                ]));
+                // The idle window of the previous round's sweep is over.
+                du.skew_ms
+                    .fetch_add(SWEEP_IDLE.as_millis() as u64 + 1, Ordering::SeqCst);
+            }
+            {
+                // A refresh's sweep runs (its pass thread is simulated).
+                let mut st = du.scan_state();
+                st.running = true;
+                st.pass_closed = true;
+                st.full_started = Some(now_ms());
+            }
+            let ending = Arc::clone(&*du);
+            *lock(&du.after_figures) = Some(Box::new(move || {
+                let mut st = ending.scan_state();
+                ending.end_sweep(&mut st);
+                st.running = false;
+                st.pass_closed = false;
+            }));
+            let desktop = du.report(false);
+            assert_eq!(
+                desktop["projects"]["all"]["stale"], 1,
+                "alpha was selected as stale: {}",
+                desktop["projects"]
+            );
+            if with_beta {
+                assert!(du.wait_idle(Duration::from_secs(30)));
+                assert!(measured(&beta).is_some(), "beta is admitted and measured");
+            }
+            let cli = du.report(false);
+            assert_eq!(cli["scan"]["running"], false, "{}", cli["scan"]);
+            assert!(cli["scan"]["last_full"].is_object(), "{}", cli["scan"]);
+            assert!(du.wait_idle(Duration::from_secs(30)));
+            assert_eq!(measured(&alpha), Some(first), "alpha was not walked again");
+        }
+    }
+
+    /// Codex l3r3 #7: a plain poll selects two never-measured checkouts;
+    /// before it queues them, the running sweep measures one and ends,
+    /// opening its idle window. That checkout is not walked again; the one
+    /// still unmeasured is.
+    #[test]
+    fn a_pending_checkout_measured_before_insertion_is_walked_once() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("alpha/f"), 9_000);
+        file(&outside.join("gamma/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([
+            ("alpha".to_owned(), outside.join("alpha")),
+            ("gamma".to_owned(), outside.join("gamma")),
+        ]));
+        let walks: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
+        let counted = Arc::clone(&walks);
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                *lock(&counted).entry(name.to_owned()).or_default() += 1;
+            }
+            usage_with(p, stop)
+        });
+        *lock(&du.walk) = Some(walk);
+        {
+            // A refresh's sweep runs (its pass thread is simulated).
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+            st.full_started = Some(now_ms());
+        }
+        let ending = Arc::clone(&*du);
+        let alpha = checkout_key("alpha");
+        *lock(&du.after_figures) = Some(Box::new(move || {
+            // The sweep measures alpha, then ends: figures, then the state.
+            assert!(ending.pass_walk(&alpha, &AtomicBool::new(false)));
+            let mut st = ending.scan_state();
+            ending.end_sweep(&mut st);
+            st.running = false;
+            st.pass_closed = false;
+        }));
+        let reply = du.report(false);
+        assert_eq!(
+            reply["projects"]["all"]["pending"], 2,
+            "both were selected unmeasured: {}",
+            reply["projects"]
+        );
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let walks = lock(&walks).clone();
+        assert_eq!(walks.get("alpha"), Some(&1), "{walks:?}");
+        assert_eq!(walks.get("gamma"), Some(&1), "{walks:?}");
     }
 }

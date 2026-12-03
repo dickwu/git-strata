@@ -30,8 +30,10 @@ export interface VersionContentProps extends VersionDetails {
   status?: DaemonStatus;
   now: number;
   restarting: boolean;
-  /** Present only when the app and the daemon differ and a restart is allowed. */
+  /** Present only when the app and the daemon differ and a restart is allowed, or a restart waits for its Finish click. */
   onRestart?: () => void;
+  /** The action's label: `Restart daemon` unless a permission-pending restart is finished. */
+  restartLabel?: string;
   onSettings: () => void;
   /** Whether an upgrade is available; omitted by callers that only show the facts. */
   update?: VersionUpdate;
@@ -154,6 +156,7 @@ export function VersionContent({
   program,
   cli,
   onRestart,
+  restartLabel = 'Restart daemon',
   onSettings,
   update,
   onUpdate,
@@ -237,7 +240,7 @@ export function VersionContent({
       />
       {onRestart && !restarting && (
         <div className={css.actions}>
-          <Button onClick={onRestart}>Restart daemon</Button>
+          <Button onClick={onRestart}>{restartLabel}</Button>
         </div>
       )}
       <div>

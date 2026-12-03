@@ -1269,6 +1269,18 @@ describe('P-b contract sources', () => {
     });
   });
 
+  test('the scan chip says paused while a drain holds the scan', () => {
+    const i = pbi();
+    i.daemon.data!.scan = { ...i.daemon.data!.scan!, active: 0, full: true, paused: true };
+    expect(allChips(i).find((c) => c.id === 'scan')?.text).toBe(
+      'Measuring storage · paused · 412 done · 136 queued'
+    );
+    i.daemon.data!.scan!.paused = false;
+    expect(allChips(i).find((c) => c.id === 'scan')?.text).toBe(
+      'Measuring storage · 412 done · 0 in progress · 136 queued'
+    );
+  });
+
   test('atomic scan counts work without du; unresolved failures do not come from failed history', () => {
     const i = pbi();
     expect(allChips(i).find((c) => c.id === 'scan')?.text).toBe(

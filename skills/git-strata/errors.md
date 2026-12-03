@@ -131,7 +131,10 @@ the [0.1.2 release notes](https://github.com/dickwu/git-strata/blob/main/docs/re
   running `new` again.
 - Unexpected command error: `git-strata <cmd> --help` shows the real flags.
 - Disk space questions: `git-strata du` (read-only, cached, each figure has
-  `as_of`); `du --refresh` re-sizes in the background. `store.trash.eligible`
+  `as_of`); `du --refresh` re-sizes in the background: poll `du` until
+  `scan.running` is false, then `scan.last_full.started` at or after the
+  request confirms the sweep (`scan.paused` means an update, restart or move
+  holds it back; a cancel or daemon restart ends it). `store.trash.eligible`
   is what `git-strata gc` could reclaim; run `gc` only when the human asks.
   `gc --store` also deletes checkpoints of sessions removed over 30 days
   ago: run `gc --store --dry-run` first and only run `--store` when asked.

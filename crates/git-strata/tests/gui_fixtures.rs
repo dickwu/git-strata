@@ -86,7 +86,7 @@ fn app_version() -> String {
 
 /// The keys `write` adds (fixture, path, value), all from the status-bar
 /// work (feature `daemon_status.activity`; the `volume.*` names from
-/// `daemon_status.volume_name`). The values are fixed so an
+/// `daemon_status.volume_name`; `progress` from `daemon_status.progress`). The values are fixed so an
 /// update is the same on every machine and run: machine-specific ones
 /// (`pid`, `started`, `volume`; `version` is the app's, so the pair reads
 /// as matched) and timing-specific ones (work in flight, Busy replies, scan
@@ -133,6 +133,7 @@ fn added() -> Vec<(&'static str, &'static str, Value)> {
             "scan",
             json!({ "running": false, "active": 0, "queued": 0, "done": 0, "full": false, "unresolved_n": 0 }),
         ),
+        ("daemon_status", "progress", json!([])),
         ("du", "scan.active", json!(4)),
         ("du", "scan.unresolved", json!([])),
     ]

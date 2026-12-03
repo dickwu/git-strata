@@ -5,13 +5,22 @@ import {
   drainRefusal,
   drainingText,
   errorBlockers,
+  formatWaited,
   passName,
 } from './drainBlockers';
 import type { Blocker, GuiError, UpdateState } from './types';
 
 const NOW = Date.parse('2026-11-27T12:10:00Z');
-const scan: Blocker = { kind: 'background_pass', name: 'du_scan', started_at: '2026-11-27T12:07:00Z' };
-const sweep: Blocker = { kind: 'background_pass', name: 'old_tree_sweep', started_at: '2026-11-27T12:09:30Z' };
+const scan: Blocker = {
+  kind: 'background_pass',
+  name: 'du_scan',
+  started_at: '2026-11-27T12:07:00Z',
+};
+const sweep: Blocker = {
+  kind: 'background_pass',
+  name: 'old_tree_sweep',
+  started_at: '2026-11-27T12:09:30Z',
+};
 const lock: Blocker = {
   kind: 'repo_lock',
   repo: 'tool',
@@ -19,7 +28,12 @@ const lock: Blocker = {
   since: '2026-11-27T12:08:00Z',
   configured: true,
 };
-const queue: Blocker = { kind: 'session_queue', session: 's-abc', method: 'gc_trash', since: '2026-11-27T12:09:00Z' };
+const queue: Blocker = {
+  kind: 'session_queue',
+  session: 's-abc',
+  method: 'gc_trash',
+  since: '2026-11-27T12:09:00Z',
+};
 
 const draining = (extra: object): Extract<UpdateState, { phase: 'draining' }> => ({
   phase: 'draining',
@@ -53,13 +67,32 @@ test('a request blocker names its method and repo and takes the serde time shape
   expect(describeBlockers([held as unknown as Blocker], NOW)).toBe('fetch on tool (5 min)');
 });
 
-test('the draining line lists blockers, then the hidden-work note, else falls back', () => {
+test('the draining line lists blockers and the time waited, then the hidden-work note, else falls back', () => {
   expect(drainingText(draining({ blockers: [scan] }), NOW)).toBe('Waiting for: size scan (3 min).');
+  expect(drainingText(draining({ blockers: [scan], waited_s: 250 }), NOW)).toBe(
+    'Waiting for: size scan (3 min). Waited 4 min 10 s.'
+  );
+  const touch: Blocker = {
+    kind: 'request',
+    method: 'rm',
+    session: 's-a',
+    phase: 'confirming',
+    started_at: '2026-11-27T12:09:00Z',
+  };
+  expect(drainingText(draining({ blockers: [touch] }), NOW)).toBe(
+    'Waiting for: rm s-a (1 min). rm s-a is waiting for a Touch ID prompt.'
+  );
   expect(drainingText(draining({ blockers: [], hidden: true }), NOW)).toBe(
     "The daemon reports work this version can't list."
   );
   expect(drainingText(draining({}), NOW)).toBeNull();
   expect(drainingText(draining({ blockers: [] }), NOW)).toBeNull();
+});
+
+test('waited times read in seconds, then minutes', () => {
+  expect(formatWaited(45)).toBe('45 s');
+  expect(formatWaited(240)).toBe('4 min');
+  expect(formatWaited(250)).toBe('4 min 10 s');
 });
 
 const refusal = (reason: string, rest: object = {}): GuiError => ({
@@ -79,16 +112,30 @@ test('drain refusals are recognised by reason, on the error or inside a restored
   expect(drainRefusal(null)).toBeNull();
 });
 
-test('error copy appends what blocked, from the error or from detail.drain', () => {
+test('error copy says why, that nothing changed, how long it waited and what still runs', () => {
   const timeout = refusal('drain_timeout', { blockers: [scan], waited_s: 180 });
   expect(errorBlockers(timeout)).toEqual([scan]);
   expect(drainErrorCopy(timeout, NOW)).toBe(
-    'The daemon did not become idle in time. No changes were made. Blocked by: size scan (3 min).'
+    'The daemon stayed busy for 3 min after new writes were paused, so the restart was called off. Nothing was changed and writes are open again. Still running: size scan (3 min).'
   );
-  const moved = refusal('move_restored', { drain: { reason: 'move_daemon_busy', blockers: [sweep] } });
-  expect(drainErrorCopy(moved, NOW)).toContain('Blocked by: old-tree sweep.');
+  const moved = refusal('move_restored', {
+    drain: { reason: 'move_daemon_busy', blockers: [sweep] },
+  });
+  expect(drainErrorCopy(moved, NOW)).toBe(
+    'The daemon can’t move yet: this daemon can’t pause its work first. Nothing was changed and writes stayed open. Still running: old-tree sweep.'
+  );
+  const touch: Blocker = {
+    kind: 'request',
+    method: 'rm',
+    session: 's-a',
+    phase: 'confirming',
+    started_at: '2026-11-27T12:09:00Z',
+  };
+  expect(drainErrorCopy(refusal('daemon_busy', { blockers: [touch] }), NOW)).toBe(
+    'The daemon can’t restart while a request is waiting for you: rm s-a is waiting for a Touch ID prompt. Answer or cancel that prompt, then try again. Nothing was changed.'
+  );
   expect(drainErrorCopy(refusal('drain_timeout'), NOW)).toBe(
-    'The daemon did not become idle in time. No changes were made.'
+    'The daemon stayed busy for 3 min after new writes were paused, so the restart was called off. Nothing was changed and writes are open again.'
   );
   expect(drainErrorCopy(refusal('store_unavailable'), NOW)).toBeNull();
 });

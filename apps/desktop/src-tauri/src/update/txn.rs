@@ -51,6 +51,25 @@ pub(super) struct InstallDetails {
     pub(super) kept_bundle: Option<PathBuf>,
     /// Plugin destinations that were vacant before the swap began.
     pub(super) kept_candidates: Vec<PathBuf>,
+    /// Codex l2r1 #3: this transaction's start landed (its bootstrap
+    /// returned, or its wait saw the job loaded). From here an unloaded job
+    /// is someone else's stop (a 0.3.4–0.3.6 CLI records no intent): the
+    /// start is not repeated until the user asks (recovery Start).
+    pub(super) loaded_seen: bool,
+    /// Codex l2r2 #4: this transaction's start was dispatched (written
+    /// before the launchctl call) and is not known to have failed: it may
+    /// have landed, so an unloaded job is handled like `loaded_seen`.
+    pub(super) launch_dispatched: bool,
+    /// The shutdown record's identity read before the first dispatch (`""`
+    /// when there was none): a SIGTERM since is someone's stop, also for a
+    /// relaunched app.
+    pub(super) launch_baseline: Option<String>,
+    /// Codex l3r2 #3b: the old job's restart by interrupted-Install or
+    /// cancel recovery (`resume_old`, `resume_cancel`) saw it loaded or
+    /// was dispatched (written before the launchctl call, cleared when it
+    /// is known not to have landed). A later recovery that finds the job
+    /// unloaded treats it as someone's stop and does not start it again.
+    pub(super) resume_landed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +161,12 @@ pub(super) struct RollbackAttempt {
     pub(super) unloaded: bool,
     pub(super) exchange: Option<ExchangeEvidence>,
     pub(super) target_recovery: Option<TargetRecovery>,
+    /// Codex l2r2 #4: the admitted bootstrap was dispatched (saved with
+    /// the admission, before the launchctl call) and is not known to have
+    /// failed. Startup reconciliation then leaves an unloaded job down;
+    /// the explicit Roll Back starts it.
+    #[serde(default)]
+    pub(super) launch_dispatched: bool,
 }
 
 impl RollbackAttempt {
@@ -169,6 +194,7 @@ impl RollbackAttempt {
             unloaded: false,
             exchange: None,
             target_recovery: None,
+            launch_dispatched: false,
         }
     }
 
@@ -203,6 +229,12 @@ impl TxnStore {
             #[cfg(test)]
             fail_cancel_sync: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The `update.json` this store edits (the registration stamp lives
+    /// beside it).
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     pub fn load(&self) -> Result<Option<Txn>, GuiError> {
@@ -462,6 +494,10 @@ impl TxnStore {
     fn read_document(&self) -> Result<Map<String, Value>, GuiError> {
         super::cache::read_document(&self.path).map_err(map_document_error)
     }
+
+    pub(crate) fn document(&self) -> Result<Map<String, Value>, GuiError> {
+        self.read_document()
+    }
 }
 
 fn read_txn(document: &Map<String, Value>) -> Result<Option<Txn>, GuiError> {
@@ -482,6 +518,16 @@ fn require_idle(document: &Map<String, Value>) -> Result<(), GuiError> {
             Code::Busy,
             "Finish moving the daemon before installing an update",
             json!({"reason": "update_move_pending"}),
+        ));
+    }
+    if document
+        .get(super::reregister_journal::KEY)
+        .is_some_and(|value| !value.is_null())
+    {
+        return Err(GuiError::new(
+            Code::Busy,
+            "A daemon re-registration has not finished",
+            json!({"reason": "reregister_pending"}),
         ));
     }
     Ok(())

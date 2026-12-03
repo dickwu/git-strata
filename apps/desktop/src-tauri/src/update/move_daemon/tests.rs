@@ -72,10 +72,54 @@ struct Sim {
     disable_times_out: bool,
     bundle_pid_quits_at: Option<u64>,
     tcc_for: u64,
+    /// After its prompt, the bundle daemon answers `Busy starting` until
+    /// this time (the post-grant startup).
+    starting_until: u64,
+    /// The restored legacy daemon (after Move's rollback bootstrap) waits on
+    /// the prompt until `.0`, then answers `Busy starting` until `.1`.
+    legacy_after_rollback: Option<(u64, u64)>,
     print_failed: bool,
     bundle_print_failures: u32,
     enable_count: u32,
     events: Vec<String>,
+    /// A label mutation from an earlier owner is still running.
+    outstanding: bool,
+    /// A CLI `daemon stop` completes right after this job's bootout (it
+    /// finds the job unloaded, records its intent and returns `already`).
+    stop_on_bootout: Option<Loaded>,
+    /// An earlier owner's timed-out `enable` lands (lifting the disable)
+    /// and exits just as the outstanding-mutation probe runs.
+    late_enable_on_probe: bool,
+    /// Codex l2r2 #5: the installed plist is rewritten inside the launch
+    /// gate, at the settle probe right before a bootstrap.
+    swap_plist_before_bootstrap: bool,
+    /// Codex l2r2 #8: launchd respawns this job right after the first job
+    /// read of a verification (`Verify`/`VerifyLegacy`), before the socket
+    /// read: the reply comes from the new PID.
+    respawn_after_verify_print: Option<Loaded>,
+    /// Codex l3r1 #6: that respawn happens only from this time on.
+    respawn_at: u64,
+    /// Codex l3r1 #6: a frozen CLI stop boots the job out right after the
+    /// respawn, so the verification's PID re-read finds it unloaded.
+    quit_after_respawn: bool,
+    /// Codex l3r1 #6: the restored legacy job leaves launchd at this time.
+    legacy_pid_quits_at: Option<u64>,
+    /// Codex l3r1 regression: during a verification, a job read right after
+    /// a socket read (the PID re-read) fails.
+    fail_print_after_status: bool,
+    /// Codex l3r1 follow-up: during a verification, every job read after
+    /// one that found the job unloaded fails (launchctl itself fails on the
+    /// confirming read).
+    fail_print_after_absent: bool,
+    /// Set by a verification job read that found the job unloaded.
+    absent_read: bool,
+    /// Codex l3r2 #4: a frozen CLI stop boots this job out inside a socket
+    /// read from this time on; that status call fails (`daemon_down`).
+    stop_in_status: Option<(Loaded, u64)>,
+    /// Codex l3r2 non-blocker: during a verification, a job read right
+    /// after a socket read (the PID re-read) finds the job loaded but
+    /// without a PID.
+    pidless_recheck: bool,
 }
 
 impl Default for Sim {
@@ -112,10 +156,25 @@ impl Default for Sim {
             disable_times_out: false,
             bundle_pid_quits_at: None,
             tcc_for: 0,
+            starting_until: 0,
+            legacy_after_rollback: None,
             print_failed: false,
             bundle_print_failures: 0,
             enable_count: 0,
             events: Vec::new(),
+            outstanding: false,
+            stop_on_bootout: None,
+            late_enable_on_probe: false,
+            swap_plist_before_bootstrap: false,
+            respawn_after_verify_print: None,
+            respawn_at: 0,
+            quit_after_respawn: false,
+            legacy_pid_quits_at: None,
+            fail_print_after_status: false,
+            fail_print_after_absent: false,
+            absent_read: false,
+            stop_in_status: None,
+            pidless_recheck: false,
         }
     }
 }
@@ -150,6 +209,10 @@ impl Fake {
             sim.pid = None;
             sim.sealed = false;
             sim.lease = None;
+        }
+        if sim.loaded == Loaded::Legacy && sim.legacy_pid_quits_at.is_some_and(|at| now >= at) {
+            sim.loaded = Loaded::None;
+            sim.pid = None;
         }
     }
 
@@ -194,11 +257,30 @@ impl Clock for Fake {
 impl ServiceManager for Fake {
     fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
         assert_eq!(label, AGENT_LABEL);
+        let verifying = fs::read(self.home.join(APP_SUPPORT).join("update.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|doc| serde_json::from_value::<MoveRecord>(doc["move"].clone()).ok())
+            .is_some_and(|record| matches!(record.phase, Phase::Verify | Phase::VerifyLegacy));
         let mut sim = self.sim.lock().unwrap();
         self.tick(&mut sim);
+        if sim.quit_after_respawn && sim.events.iter().any(|event| event == "respawn") {
+            sim.quit_after_respawn = false;
+            sim.loaded = Loaded::None;
+            sim.pid = None;
+            sim.events.push("frozen_stop".into());
+        }
+        let recheck = verifying
+            && sim
+                .events
+                .last()
+                .is_some_and(|event| event.starts_with("status:"));
         let event = self.record_lifecycle(sim.loaded, "print");
         sim.events.push(event);
-        if sim.print_failed {
+        if sim.print_failed
+            || (recheck && sim.fail_print_after_status)
+            || (verifying && sim.fail_print_after_absent && sim.absent_read)
+        {
             return Err(GuiError::launchctl_failed("print", Some(1), "probe failed"));
         }
         if sim.loaded == Loaded::Bundle && sim.bundle_print_failures > 0 {
@@ -208,11 +290,26 @@ impl ServiceManager for Fake {
         let program = match sim.loaded {
             Loaded::Legacy => Path::new(FORMULA),
             Loaded::Bundle => &self.program,
-            Loaded::None => return Ok(None),
+            Loaded::None => {
+                sim.absent_read |= verifying;
+                return Ok(None);
+            }
         };
         let pid = sim
             .pid
+            .filter(|_| !(recheck && sim.pidless_recheck))
             .map_or(String::new(), |pid| format!("  pid = {pid}\n"));
+        let now = self.time.load(Ordering::Relaxed);
+        if verifying
+            && sim.pid.is_some()
+            && sim.respawn_after_verify_print == Some(sim.loaded)
+            && now >= sim.respawn_at
+        {
+            sim.respawn_after_verify_print = None;
+            sim.pid = sim.pid.map(|pid| pid + 100);
+            sim.started += 1;
+            sim.events.push("respawn".into());
+        }
         Ok(Some(format!(
             "gui/501/{AGENT_LABEL} = {{\n  path = {}\n  program = {}\n  exit timeout = {TIMEOUT} seconds\n{pid}}}",
             self.plist().display(),
@@ -223,6 +320,27 @@ impl ServiceManager for Fake {
     fn print_disabled(&self, label: &str) -> Result<bool, GuiError> {
         assert_eq!(label, AGENT_LABEL);
         Ok(self.sim.lock().unwrap().disabled)
+    }
+
+    fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+        let bootstrapping = self
+            .saved()
+            .is_some_and(|record| record.service_attempt == Some(ServiceAttempt::Bootstrap));
+        let mut sim = self.sim.lock().unwrap();
+        if sim.swap_plist_before_bootstrap && bootstrapping && sim.loaded == Loaded::None {
+            sim.swap_plist_before_bootstrap = false;
+            let mut bytes = fs::read(self.plist()).unwrap();
+            bytes.push(b' ');
+            fs::write(self.plist(), bytes).unwrap();
+            sim.events.push("plist-replaced".into());
+        }
+        if sim.late_enable_on_probe && sim.disabled {
+            sim.late_enable_on_probe = false;
+            sim.disabled = false;
+            sim.events.push("late-enable".into());
+            return Ok(false);
+        }
+        Ok(sim.outstanding)
     }
 
     fn kickstart(&self, _: &str) -> Result<(), GuiError> {
@@ -289,6 +407,14 @@ impl ServiceManager for Fake {
         } else {
             sim.rollback_bootout
         };
+        if sim
+            .stop_on_bootout
+            .is_some_and(|loaded| loaded == sim.loaded)
+        {
+            let dir = crate::update::registration::config_dir_for_home(&self.home);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(crate::update::registration::STOP_INTENT), b"{}").unwrap();
+        }
         match reply {
             BootoutReply::Done => {
                 sim.loaded = Loaded::None;
@@ -386,20 +512,50 @@ impl MoveDrain for Fake {
             self.tick(&mut sim);
             let event = self.record_lifecycle(sim.loaded, "status");
             sim.events.push(event);
+            if let Some((loaded, at)) = sim.stop_in_status
+                && sim.loaded == loaded
+                && self.time.load(Ordering::Relaxed) >= at
+            {
+                sim.stop_in_status = None;
+                sim.loaded = Loaded::None;
+                sim.pid = None;
+                sim.sealed = false;
+                sim.lease = None;
+                sim.events.push("frozen_stop".into());
+                return Err(move_error(Code::Busy, "daemon_down", "connection refused"));
+            }
             if sim.loaded == Loaded::Legacy
                 && let Some(status) = &sim.legacy_status
             {
                 return Ok(status.clone());
             }
             let now = self.time.load(Ordering::Relaxed);
-            if sim.loaded == Loaded::Bundle && now < sim.tcc_for {
-                return Err(GuiError::new(
+            let asking = || {
+                GuiError::new(
                     Code::Busy,
                     "waiting for access",
                     json!({
                         "reason": "store_unavailable", "last_error": { "detail": { "errno": 13 } },
                     }),
-                ));
+                )
+            };
+            let starting = || move_error(Code::Busy, "starting", "the daemon is starting");
+            if sim.loaded == Loaded::Bundle && now < sim.tcc_for {
+                return Err(asking());
+            }
+            if sim.loaded == Loaded::Bundle && now < sim.starting_until {
+                return Err(starting());
+            }
+            if sim.loaded == Loaded::Legacy
+                && let Some((asks, starts)) = sim.legacy_after_rollback
+                && sim.events.iter().any(|event| event == "bootstrap:old")
+            {
+                if now < asks {
+                    return Err(asking());
+                }
+                if now < starts {
+                    return Err(starting());
+                }
             }
             let pid = match (sim.loaded, sim.new_start) {
                 (Loaded::Legacy, _) => sim.init_socket_pid.or(sim.pid),
@@ -471,7 +627,8 @@ impl MoveDrain for Fake {
                 // The soft phase never runs with a lease.
                 assert!(sim.lease.is_none());
                 sim.prepared = on;
-                sim.events.push(if on { "soft_on" } else { "soft_off" }.into());
+                sim.events
+                    .push(if on { "soft_on" } else { "soft_off" }.into());
                 return Ok(json!({ "preparing": on }));
             }
             if from_bundle && params["on"] != false {
@@ -747,6 +904,124 @@ async fn moves_formula_in_order_with_renewal_and_a_hold_longer_than_any_ttl() {
         json!({ "enabled": true })
     );
     assert!(test.fake.saved().is_none());
+}
+
+fn stop_intent(test: &Test) -> PathBuf {
+    crate::update::registration::config_dir_for_home(&test.fake.home)
+        .join(crate::update::registration::STOP_INTENT)
+}
+
+// Codex l2r1 #1: a CLI stop while Move has the job unloaded holds. The
+// bootstrap goes through the launch gate, is refused before dispatch, and
+// the record stays in Start (retryable, no rollback) until the stop is
+// lifted; the next click then finishes the move.
+#[tokio::test]
+async fn a_cli_stop_while_the_move_has_the_job_unloaded_holds() {
+    let test = Test::new(Sim {
+        stop_on_bootout: Some(Loaded::Legacy),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(
+        test.actions(),
+        [
+            "drain:old",
+            "seal:old",
+            "disable:old",
+            "bootout:old",
+            "enable:bundle",
+        ]
+    );
+    assert_eq!(test.recorded(Phase::Start).service_attempt, None);
+    assert!(test.fake.sim.lock().unwrap().loaded == Loaded::None);
+    // Still stopped on a retry while the intent stands.
+    assert_eq!(test.run().await.unwrap_err().reason(), Some("cli_stopped"));
+    assert_eq!(test.recorded(Phase::Start).service_attempt, None);
+    fs::remove_file(stop_intent(&test)).unwrap();
+    test.run().await.unwrap();
+    assert_eq!(
+        test.actions().last().map(String::as_str),
+        Some("bootstrap:bundle")
+    );
+    assert!(test.fake.saved().is_none());
+}
+
+// Codex l2r2 #5: the installed plist is replaced after Move compared it,
+// while its bootstrap waits inside the launch gate. Compared again right
+// before bootstrap, it is refused: nothing loads, and the move stops for
+// the user (the replaced plist is theirs to compare).
+#[tokio::test]
+async fn a_plist_replaced_inside_the_gate_is_never_bootstrapped() {
+    let test = Test::new(Sim {
+        swap_plist_before_bootstrap: true,
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"));
+    assert_eq!(
+        error.detail["cause"],
+        "The installed LaunchAgent no longer matches the plist saved by the move."
+    );
+    assert!(
+        !test.fake.sim.lock().unwrap().swap_plist_before_bootstrap,
+        "replaced in the gate"
+    );
+    assert!(
+        !test.actions().iter().any(|a| a.starts_with("bootstrap")),
+        "{:?}",
+        test.actions()
+    );
+}
+
+// The same for the rollback's legacy bootstrap: a stop during its unloaded
+// interval holds, and the record stays in StartLegacy (never incomplete).
+#[tokio::test]
+async fn a_cli_stop_during_the_rollbacks_unloaded_interval_holds() {
+    let test = Test::new(Sim {
+        new_start: StartReply::NoPid,
+        stop_on_bootout: Some(Loaded::Bundle),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(
+        &test.actions()[6..],
+        ["disable:bundle", "bootout:bundle", "enable:old"]
+    );
+    assert_eq!(test.recorded(Phase::StartLegacy).service_attempt, None);
+    fs::remove_file(stop_intent(&test)).unwrap();
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert_eq!(
+        test.actions().last().map(String::as_str),
+        Some("bootstrap:old")
+    );
+    assert_eq!(test.fake.plist_program(), Path::new(FORMULA));
+    assert!(test.fake.saved().is_none());
+}
+
+// Codex l2r1 #4: the fence is read only after earlier label changes
+// settled. An `enable` that lands and exits during the settle check is
+// then seen (the label reads enabled) and nothing is booted out.
+#[tokio::test]
+async fn a_late_enable_landing_during_the_settle_check_is_seen_before_bootout() {
+    let test = Test::new(Sim {
+        late_enable_on_probe: true,
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    let actions = test.actions();
+    assert!(test.events().contains(&"late-enable".into()));
+    // The old daemon keeps serving: unsealed, nothing unloaded, no record.
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert_eq!(actions, ["drain:old", "seal:old", "disable:old", "unseal"]);
+    assert!(test.fake.saved().is_none());
+    assert!(
+        !actions.iter().any(|a| a.starts_with("bootout:")),
+        "booted out under a lifted fence: {actions:?} ({:?})",
+        error.reason()
+    );
 }
 
 #[tokio::test]
@@ -1358,7 +1633,7 @@ async fn failed_restore_keeps_the_fence_and_does_not_start_any_daemon() {
 }
 
 #[tokio::test]
-async fn verify_rejects_wrong_answering_pid_and_pauses_the_budget_for_tcc() {
+async fn verify_rejects_wrong_answering_pid() {
     let wrong = Test::new(Sim {
         new_start: StartReply::WrongSocketPid,
         ..Sim::default()
@@ -1373,18 +1648,60 @@ async fn verify_rejects_wrong_answering_pid_and_pauses_the_budget_for_tcc() {
             .unwrap()
             .contains("answering daemon")
     );
-    let waiting = Test::new(Sim {
-        tcc_for: 200,
+}
+
+/// mythos 14b: the permission prompt spends the verify budget. At its end
+/// the Move is pending (record kept in `Verify`, no rollback); while the
+/// prompt is open another click says so again; once access is allowed the
+/// next click only re-verifies and finishes.
+#[tokio::test]
+async fn a_permission_wait_ends_the_move_as_pending_and_the_next_click_finishes() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
         ..Sim::default()
     });
     let mut progress = Vec::new();
-    waiting
-        .mover
+    test.mover
         .run(None, None, &mut |p| progress.push(p))
         .await
         .unwrap();
     assert!(progress.contains(&UpdateState::WaitingPermission));
-    assert!(waiting.fake.time.load(Ordering::Relaxed) > VERIFY_TIMEOUT.as_secs());
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    assert!(
+        test.fake.time.load(Ordering::Relaxed) < 1_000,
+        "never suspended"
+    );
+    let record = test.recorded(Phase::Verify);
+    assert!(record.failure.is_none());
+    let actions = test.actions();
+    assert!(
+        !actions
+            .iter()
+            .any(|a| a.contains("old") && a.starts_with("bootstrap"))
+    );
+
+    let mut again = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| again.push(p))
+        .await
+        .unwrap();
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::Verify);
+    assert_eq!(test.actions(), actions, "re-verify changes nothing");
+
+    test.fake.time.fetch_add(1_000, Ordering::Relaxed);
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert_eq!(
+        test.actions(),
+        actions,
+        "finishing changes nothing in launchd"
+    );
 }
 
 #[tokio::test]
@@ -2133,26 +2450,39 @@ async fn move_soft_phase_waits_without_a_lease_then_holds() {
     let drain = at("drain:old").expect("lease taken");
     assert!(soft < drain, "{events:?}");
     assert!(at("soft_off").is_none(), "the hold ends it: {events:?}");
-    assert!(progress.iter().any(|p| matches!(p, UpdateState::Draining { .. })));
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { .. }))
+    );
 }
 
 #[tokio::test]
-async fn move_soft_phase_timeout_restores_without_a_lease() {
+async fn move_soft_phase_has_no_ceiling_and_takes_the_lease_once_quiet() {
     let test = Test::new(Sim {
-        busy_until: 10_000,
+        busy_until: 400,
         busy_started: None,
         seal_check: true,
         prepare_feature: true,
         ..Sim::default()
     });
-    let error = test.mover.run(None, None, &mut |_| {}).await.unwrap_err();
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::Done));
     let events = test.fake.sim.lock().unwrap().events.clone();
-    assert!(events.iter().any(|e| e == "soft_on"), "{events:?}");
-    assert!(events.iter().any(|e| e == "soft_off"), "{events:?}");
-    assert!(!events.iter().any(|e| e == "drain:old"), "no lease: {events:?}");
-    assert!(!test.fake.sim.lock().unwrap().prepared);
-    let text = format!("{:?}", error);
-    assert!(text.contains("move_drain_timeout"), "{text}");
+    let at = |e: &str| events.iter().position(|x| x == e);
+    let soft = at("soft_on").expect("soft phase");
+    let drain = at("drain:old").expect("lease taken once quiet");
+    assert!(soft < drain, "{events:?}");
+    assert!(
+        progress
+            .iter()
+            .any(|p| matches!(p, UpdateState::Draining { waited_s, .. } if *waited_s >= 300)),
+        "the wait ran past 3 minutes: {progress:?}"
+    );
 }
 
 #[tokio::test]
@@ -2452,9 +2782,804 @@ async fn move_then_update_uses_the_same_plist_and_journal() {
     )
     .await;
     writer.join().unwrap();
-    let document = super::super::cache::read_document(&journal).unwrap();
+    let document = crate::update::cache::read_document(&journal).unwrap();
     assert_eq!(document.get("future_check"), Some(&json!({"enabled":true})));
     assert_eq!(document.get("check").unwrap()["automatic"], false);
     assert!(document.get("txn").is_none());
     assert!(document.get("move").is_none());
+}
+
+/// Codex r3 #3: a late `enable` from an earlier owner (an older re-register
+/// whose child outlived its deadline) must not lift the Move's fence after
+/// it was checked: the Move stops before any bootout and restores.
+#[tokio::test]
+async fn a_late_label_mutation_from_an_earlier_owner_holds_the_move_before_bootout() {
+    let test = Test::new(Sim {
+        outstanding: true,
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    // Refused at the fence check, then the formula daemon is restored.
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert!(error.message.contains("still running"), "{error:?}");
+    assert!(
+        !test.actions().iter().any(|a| a.starts_with("bootout")),
+        "{:?}",
+        test.actions()
+    );
+}
+
+/// Codex r2 #2: an older build left a Move and a re-register record side by
+/// side. Re-register recovery yields to the Move, so the Move must still
+/// resume and close its own record; the re-register record is left for its
+/// own recovery afterwards.
+#[tokio::test]
+async fn a_recorded_move_resumes_past_an_older_reregister_record() {
+    let test = Test::new(Sim::default());
+    test.interrupted(Phase::Bootout, attempted(10)).await;
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.disabled = true;
+        sim.loaded = Loaded::None;
+        sim.pid = None;
+    }
+    crate::update::txn::TxnStore::new(test.mover.journal())
+        .edit_document(|doc| {
+            doc.insert(
+                crate::update::reregister_journal::KEY.into(),
+                serde_json::json!({"phase": "disabling", "was_enabled": true}),
+            );
+            Ok(())
+        })
+        .unwrap();
+    test.run().await.unwrap();
+    assert_eq!(test.actions(), ["enable:bundle", "bootstrap:bundle"]);
+    let doc = crate::update::cache::read_document(&test.mover.journal()).unwrap();
+    assert!(doc.get("move").is_none(), "the Move closed its record");
+    assert!(doc.get(crate::update::reregister_journal::KEY).is_some());
+    // A new Move is still refused while that record is open.
+    assert_eq!(
+        test.run().await.unwrap_err().reason(),
+        Some("reregister_pending")
+    );
+}
+
+/// Codex l2r1 #9: once the prompt was seen, a `Busy starting` last poll
+/// (access was just allowed) is inconclusive: the Move ends pending in
+/// `Verify`, never `move_verify_timeout` and a rollback.
+#[tokio::test]
+async fn a_starting_reply_on_the_last_poll_keeps_the_move_pending() {
+    let test = Test::new(Sim {
+        tcc_for: 20,
+        starting_until: 10_000,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert!(progress.contains(&UpdateState::WaitingPermission));
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::Verify);
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootout:bundle".into()), "no rollback");
+
+    test.fake.time.store(10_000, Ordering::Relaxed);
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert_eq!(test.actions(), actions, "finishing changes nothing");
+}
+
+/// Codex l2r1 #9: a Finish move click whose reads are all inconclusive
+/// (`Busy starting`, never the prompt again) keeps the saved verification;
+/// launchd state changes only on positive evidence.
+#[tokio::test]
+async fn a_finish_move_click_with_inconclusive_reads_stays_pending() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
+        starting_until: 10_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    test.recorded(Phase::Verify);
+    let actions = test.actions();
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    let mut again = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| again.push(p))
+        .await
+        .unwrap();
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::Verify);
+    assert_eq!(test.actions(), actions, "no rollback, no launchctl change");
+
+    test.fake.time.store(10_000, Ordering::Relaxed);
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert_eq!(test.actions(), actions);
+}
+
+/// Codex l2r1 #9, rollback side (`VerifyLegacy`): the restored legacy
+/// daemon waits on the prompt, then answers `Busy starting`. The Move ends
+/// pending (never `move_incomplete`); a Finish move click with inconclusive
+/// reads stays pending; once it serves, the next click restores.
+#[tokio::test]
+async fn a_rollback_permission_wait_stays_pending_through_inconclusive_reads() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::VerifyLegacy);
+    let actions = test.actions();
+    assert!(actions.contains(&"bootstrap:old".into()));
+
+    let now = test.fake.time.load(Ordering::Relaxed);
+    test.fake.sim.lock().unwrap().legacy_after_rollback = Some((now, now + 10_000));
+    let mut again = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| again.push(p))
+        .await
+        .unwrap();
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::VerifyLegacy);
+    assert_eq!(test.actions(), actions, "no launchctl change");
+
+    test.fake.time.store(now + 10_000, Ordering::Relaxed);
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert_eq!(test.actions(), actions);
+}
+
+/// Codex l2r2 #8, forward: launchd respawns the new daemon between the job
+/// read and the socket read, so the reply comes from a PID the first read
+/// did not show. Verification re-reads the job against the answering PID
+/// and finishes; a healthy daemon is never rolled back.
+#[tokio::test]
+async fn a_respawn_between_the_job_and_socket_reads_does_not_roll_back_the_move() {
+    let test = Test::new(Sim {
+        respawn_after_verify_print: Some(Loaded::Bundle),
+        ..Sim::default()
+    });
+    test.run().await.unwrap();
+    assert!(test.events().contains(&"respawn".to_owned()));
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert!(
+        !test.actions().contains(&"bootstrap:old".into()),
+        "no rollback"
+    );
+}
+
+/// Codex l2r2 #8, rollback: the same interleaving while verifying the
+/// restored legacy daemon ends restored, not `move_incomplete`.
+#[tokio::test]
+async fn a_respawn_between_the_job_and_socket_reads_does_not_fail_the_rollback() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongVersion,
+        respawn_after_verify_print: Some(Loaded::Legacy),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert!(test.events().contains(&"respawn".to_owned()));
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert!(!test.mover.has_pending_move().unwrap());
+}
+
+/// Codex l2r3 #3 (Move): a 0.3.4-0.3.6 CLI boots out the newly registered
+/// bundled daemon while forward verification waits for volume permission.
+/// The saved `Verify` phase says the forward bootstrap landed, so the job
+/// leaving launchd is a stop: no rollback, no legacy start, the formula
+/// plist is not restored. The record goes back to `Start`; the next Finish
+/// move click starts the bundled daemon again and finishes.
+#[tokio::test]
+async fn a_frozen_stop_during_forward_verification_leaves_the_move_retryable() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
+        bundle_pid_quits_at: Some(20),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_daemon_stopped"), "{error:?}");
+    // Codex l3r1: the record is back in Start without pending, so the
+    // visible button is Resume move; a current CLI's stop needs a start.
+    assert!(error.message.contains("Click Resume move"), "{error:?}");
+    assert!(error.message.contains("`git-strata daemon start`"));
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootstrap:old".into()), "{actions:?}");
+    assert_ne!(test.fake.plist_program(), Path::new(FORMULA));
+    let record = test.recorded(Phase::Start);
+    assert!(!record.permission_pending);
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.bundle_pid_quits_at = None;
+        sim.tcc_for = 0;
+    }
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(!test.mover.has_pending_move().unwrap());
+    let again = test.actions();
+    assert_eq!(
+        again
+            .iter()
+            .filter(|a| a.starts_with("bootstrap:bundle"))
+            .count(),
+        2,
+        "{again:?}"
+    );
+}
+
+/// Codex l2r3 #5, foreign responder: the Move was left pending on the
+/// prompt; on the Finish move click the socket answers from a PID that
+/// stays different from launchd's job on every read (re-read included). A
+/// persistent, corroborated mismatch is positive evidence at the deadline:
+/// the click acts on it as an identity failure instead of returning
+/// `permission_pending` on every click forever.
+#[tokio::test]
+async fn a_persistent_foreign_responder_after_a_pending_move_is_not_pending() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongSocketPid,
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    let error = test.run().await.unwrap_err();
+    assert_ne!(error.reason(), Some("move_permission_pending"), "{error:?}");
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
+    assert!(
+        test.recorded(Phase::RollbackHold)
+            .failure
+            .unwrap()
+            .contains("answering daemon")
+    );
+}
+
+/// Codex l2r3 #5, healthy transition (forward): the Move was left pending
+/// on the prompt; on the Finish move click launchd's job is between PIDs
+/// while the socket still answers with the prompt. A sample without a PID
+/// is inconclusive, so the established pending survives: no rollback, no
+/// `move_verify_timeout`; once access is allowed the next click finishes.
+#[tokio::test]
+async fn a_pidless_sample_with_the_prompt_keeps_a_pending_move_pending() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    let actions = test.actions();
+    let pid = {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.tcc_for = u64::MAX;
+        sim.pid.take()
+    };
+
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    assert_eq!(test.actions(), actions, "no rollback");
+
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.tcc_for = 0;
+        sim.pid = pid.map(|pid| pid + 100);
+        sim.started += 1;
+    }
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert_eq!(test.actions(), actions);
+}
+
+/// Codex l2r3 #5, healthy transition (rollback, `VerifyLegacy`): the same
+/// pidless sample while the restored legacy daemon waits on the prompt
+/// keeps the pending restore; never `move_incomplete`.
+#[tokio::test]
+async fn a_pidless_sample_with_the_prompt_keeps_a_pending_restore_pending() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::VerifyLegacy).permission_pending);
+    let actions = test.actions();
+    let pid = test.fake.sim.lock().unwrap().pid.take();
+
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::VerifyLegacy).permission_pending);
+    assert_eq!(test.actions(), actions, "no launchctl change");
+
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.legacy_after_rollback = Some((0, 0));
+        sim.pid = pid;
+    }
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"), "{error:?}");
+    assert!(!test.mover.has_pending_move().unwrap());
+}
+
+/// The fake time at which a verification of `sim` left pending on the
+/// prompt reaches its deadline: the time of its final poll. Every Move whose
+/// steps before verification match `sim`'s polls for the last time then.
+async fn verify_deadline(sim: Sim) -> u64 {
+    let test = Test::new(sim);
+    let _ = test.mover.run(None, None, &mut |_| {}).await;
+    assert!(test.mover.has_pending_move().unwrap());
+    test.fake.time.load(Ordering::Relaxed)
+}
+
+/// Codex l3r1 #6: a frozen CLI stop lands on the verification's final poll,
+/// either as the poll's job read or as its PID re-read after a respawn.
+/// One absent read is not resolved until a second read confirms it, so the
+/// deadline neither times out nor fails identity on it: the Move is left to
+/// start the stopped job again, and the formula daemon is never started.
+#[tokio::test]
+async fn a_frozen_stop_on_the_final_forward_verification_poll_is_not_rolled_back() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    for (name, base) in [
+        (
+            "prompt",
+            (|| Sim {
+                tcc_for: 1_000,
+                ..Sim::default()
+            }) as fn() -> Sim,
+        ),
+        ("starting", || Sim {
+            starting_until: 1_000,
+            ..Sim::default()
+        }),
+    ] {
+        let stop_on_poll = Sim {
+            bundle_pid_quits_at: Some(end),
+            ..base()
+        };
+        // The PID re-read needs an answer on the final poll, so each history
+        // runs up to the deadline: the prompt until then, or `Busy starting`
+        // until then with no prompt.
+        let (tcc_for, starting_until) = if name == "prompt" { (end, 0) } else { (0, end) };
+        let stop_on_recheck = Sim {
+            tcc_for,
+            starting_until,
+            respawn_after_verify_print: Some(Loaded::Bundle),
+            respawn_at: end,
+            quit_after_respawn: true,
+            ..base()
+        };
+        for (case, sim) in [("poll", stop_on_poll), ("recheck", stop_on_recheck)] {
+            let test = Test::new(sim);
+            let error = test.run().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("move_daemon_stopped"),
+                "{name}/{case}: {error:?} {:?}",
+                test.events()
+            );
+            assert_eq!(test.fake.time.load(Ordering::Relaxed), end, "{name}/{case}");
+            if case == "recheck" {
+                assert!(test.events().contains(&"frozen_stop".to_owned()));
+            }
+            let actions = test.actions();
+            assert!(
+                !actions.contains(&"bootstrap:old".into()),
+                "{name}/{case}: {actions:?}"
+            );
+            assert_ne!(test.fake.plist_program(), Path::new(FORMULA));
+            assert!(!test.recorded(Phase::Start).permission_pending);
+        }
+    }
+}
+
+/// Codex l3r1 follow-up: the confirming read of a frozen stop on the final
+/// poll fails (launchctl itself). One absent read that no second read
+/// confirmed is inconclusive: no timeout, no identity error and no rollback
+/// to the formula daemon; the record stays in `Verify` for the next click.
+#[tokio::test]
+async fn an_unconfirmed_absence_at_the_forward_deadline_keeps_the_move_retryable() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    for (name, base) in [
+        (
+            "prompt",
+            (|| Sim {
+                tcc_for: 1_000,
+                ..Sim::default()
+            }) as fn() -> Sim,
+        ),
+        ("starting", || Sim {
+            starting_until: 1_000,
+            ..Sim::default()
+        }),
+    ] {
+        let stop_on_poll = Sim {
+            bundle_pid_quits_at: Some(end),
+            fail_print_after_absent: true,
+            ..base()
+        };
+        // The PID re-read needs an answer on the final poll, so each history
+        // runs up to the deadline: the prompt until then, or `Busy starting`
+        // until then with no prompt.
+        let (tcc_for, starting_until) = if name == "prompt" { (end, 0) } else { (0, end) };
+        let stop_on_recheck = Sim {
+            tcc_for,
+            starting_until,
+            respawn_after_verify_print: Some(Loaded::Bundle),
+            respawn_at: end,
+            quit_after_respawn: true,
+            fail_print_after_absent: true,
+            ..base()
+        };
+        for (case, sim) in [("poll", stop_on_poll), ("recheck", stop_on_recheck)] {
+            let test = Test::new(sim);
+            let error = test.run().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("move_verify_inconclusive"),
+                "{name}/{case}: {error:?} {:?}",
+                test.events()
+            );
+            assert_eq!(test.fake.time.load(Ordering::Relaxed), end, "{name}/{case}");
+            let actions = test.actions();
+            assert!(
+                !actions.contains(&"bootstrap:old".into()),
+                "{name}/{case}: {actions:?}"
+            );
+            assert_ne!(test.fake.plist_program(), Path::new(FORMULA));
+            test.recorded(Phase::Verify);
+            assert!(test.mover.has_pending_move().unwrap(), "{name}/{case}");
+        }
+    }
+}
+
+/// The same unconfirmed absence on the restored legacy daemon's final
+/// poll: the record stays in `VerifyLegacy`, never `move_incomplete` or a
+/// second legacy bootstrap.
+#[tokio::test]
+async fn an_unconfirmed_absence_at_the_restore_deadline_keeps_the_move_retryable() {
+    let end = verify_deadline(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    })
+    .await;
+    for (name, asks) in [("prompt", u64::MAX), ("starting", 0)] {
+        let base = || Sim {
+            new_start: StartReply::WrongVersion,
+            legacy_after_rollback: Some((asks, u64::MAX)),
+            fail_print_after_absent: true,
+            ..Sim::default()
+        };
+        let stop_on_poll = Sim {
+            legacy_pid_quits_at: Some(end),
+            ..base()
+        };
+        // As above: the prompt until the deadline, or `Busy starting` until
+        // then with no prompt.
+        let stop_on_recheck = Sim {
+            legacy_after_rollback: Some((if name == "prompt" { end } else { 0 }, end)),
+            respawn_after_verify_print: Some(Loaded::Legacy),
+            respawn_at: end,
+            quit_after_respawn: true,
+            ..base()
+        };
+        for (case, sim) in [("poll", stop_on_poll), ("recheck", stop_on_recheck)] {
+            let test = Test::new(sim);
+            let error = test.run().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("move_verify_inconclusive"),
+                "{name}/{case}: {error:?} {:?}",
+                test.events()
+            );
+            assert_eq!(test.fake.time.load(Ordering::Relaxed), end, "{name}/{case}");
+            let actions = test.actions();
+            assert_eq!(
+                actions.iter().filter(|a| *a == "bootstrap:old").count(),
+                1,
+                "{name}/{case}: {actions:?}"
+            );
+            test.recorded(Phase::VerifyLegacy);
+        }
+    }
+}
+
+/// Codex l3r1 #6, rollback (`VerifyLegacy`): the same stop on the final
+/// poll of the restored legacy daemon's verification leaves the restore to
+/// start it again (`StartLegacy`), never `move_incomplete` or a second
+/// legacy bootstrap.
+#[tokio::test]
+async fn a_frozen_stop_on_the_final_restore_verification_poll_is_not_a_failure() {
+    let end = verify_deadline(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    })
+    .await;
+    for (name, asks) in [("prompt", u64::MAX), ("starting", 0)] {
+        let base = || Sim {
+            new_start: StartReply::WrongVersion,
+            legacy_after_rollback: Some((asks, u64::MAX)),
+            ..Sim::default()
+        };
+        let stop_on_poll = Sim {
+            legacy_pid_quits_at: Some(end),
+            ..base()
+        };
+        // As above: the prompt until the deadline, or `Busy starting` until
+        // then with no prompt.
+        let stop_on_recheck = Sim {
+            legacy_after_rollback: Some((if name == "prompt" { end } else { 0 }, end)),
+            respawn_after_verify_print: Some(Loaded::Legacy),
+            respawn_at: end,
+            quit_after_respawn: true,
+            ..base()
+        };
+        for (case, sim) in [("poll", stop_on_poll), ("recheck", stop_on_recheck)] {
+            let test = Test::new(sim);
+            let error = test.run().await.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("move_daemon_stopped"),
+                "{name}/{case}: {error:?} {:?}",
+                test.events()
+            );
+            assert_eq!(test.fake.time.load(Ordering::Relaxed), end, "{name}/{case}");
+            if case == "recheck" {
+                assert!(test.events().contains(&"frozen_stop".to_owned()));
+            }
+            let actions = test.actions();
+            assert_eq!(
+                actions.iter().filter(|a| *a == "bootstrap:old").count(),
+                1,
+                "{name}/{case}: {actions:?}"
+            );
+            assert!(!test.recorded(Phase::StartLegacy).permission_pending);
+        }
+    }
+}
+
+/// Codex l3r1 regression (section 3): only a re-read that observed a PID
+/// still different from the reply corroborates a mismatch. A failed re-read
+/// on every poll is inconclusive, so a pending Move stays pending; once the
+/// re-read does observe the other PID, the mismatch is acted on.
+#[tokio::test]
+async fn a_failed_pid_reread_does_not_corroborate_a_mismatch() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongSocketPid,
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    let actions = test.actions();
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    test.fake.sim.lock().unwrap().fail_print_after_status = true;
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    assert_eq!(test.actions(), actions, "no rollback");
+
+    test.fake.sim.lock().unwrap().fail_print_after_status = false;
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
+}
+
+/// Codex l3r2 #4: the final poll's job read sees the started job, and a
+/// frozen CLI stop boots it out while that poll's status RPC is in flight.
+/// The deadline then has no absent read, but the failure is confirmed
+/// against launchd before it is acted on: two reads without the job are the
+/// stop. The forward Move stays in `Start` with the bundled plist and no
+/// formula bootstrap; the restore stays in `StartLegacy` with its one
+/// legacy bootstrap, never `move_incomplete`.
+#[tokio::test]
+async fn a_frozen_stop_inside_the_final_status_rpc_is_not_rolled_back() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    let test = Test::new(Sim {
+        starting_until: 1_000,
+        stop_in_status: Some((Loaded::Bundle, end)),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    assert_eq!(test.fake.time.load(Ordering::Relaxed), end);
+    assert!(test.events().contains(&"frozen_stop".to_owned()));
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootstrap:old".into()), "{actions:?}");
+    assert_eq!(test.fake.plist_program(), test.fake.program);
+    assert!(!test.recorded(Phase::Start).permission_pending);
+
+    let legacy = || Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((0, u64::MAX)),
+        ..Sim::default()
+    };
+    let end = verify_deadline(Sim {
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..legacy()
+    })
+    .await;
+    let test = Test::new(Sim {
+        stop_in_status: Some((Loaded::Legacy, end)),
+        ..legacy()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    assert_eq!(test.fake.time.load(Ordering::Relaxed), end);
+    assert!(test.events().contains(&"frozen_stop".to_owned()));
+    let actions = test.actions();
+    assert_eq!(
+        actions.iter().filter(|a| *a == "bootstrap:old").count(),
+        1,
+        "{actions:?}"
+    );
+    assert!(!test.recorded(Phase::StartLegacy).permission_pending);
+}
+
+/// Codex l3r3 #6: the bundled daemon answers `Busy starting` through the
+/// verification deadline, so the job is confirmed registered and Move rolls
+/// back. One poll later, inside rollback's wait for that PID to serve and
+/// before Move's own bootout, a frozen CLI stop boots it out. The verified
+/// registration is carried into rollback: the absence is confirmed and the
+/// Move returns to `Start` with the bundled plist, never restoring and
+/// starting the formula daemon.
+#[tokio::test]
+async fn a_frozen_stop_during_the_rollback_wait_is_not_rolled_back() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    let test = Test::new(Sim {
+        starting_until: 1_000,
+        stop_in_status: Some((Loaded::Bundle, end + POLL.as_secs())),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert!(
+        test.events().contains(&"frozen_stop".to_owned()),
+        "{:?}",
+        test.events()
+    );
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootstrap:old".into()), "{actions:?}");
+    assert_eq!(test.fake.plist_program(), test.fake.program);
+    test.recorded(Phase::Start);
+}
+
+/// Codex l3r3 #6, restore half: the formula daemon Move's rollback started
+/// answers `Busy starting` through its verification deadline and a frozen
+/// CLI stop lands one poll later. A restore has no rollback wait (its
+/// failed verification leaves the Move incomplete in `VerifyLegacy`, nothing
+/// is booted out or started), so no poll sees the stop; the next click's
+/// verification confirms the absence and returns to `StartLegacy`, still
+/// with the rollback's one formula bootstrap.
+#[tokio::test]
+async fn a_frozen_stop_after_the_restore_verification_deadline_is_kept() {
+    let legacy = || Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((0, u64::MAX)),
+        ..Sim::default()
+    };
+    let end = verify_deadline(Sim {
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..legacy()
+    })
+    .await;
+    let test = Test::new(Sim {
+        stop_in_status: Some((Loaded::Legacy, end + POLL.as_secs())),
+        ..legacy()
+    });
+    let old_bootstraps = |test: &Test| {
+        test.actions()
+            .iter()
+            .filter(|a| *a == "bootstrap:old")
+            .count()
+    };
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
+    assert!(!test.events().contains(&"frozen_stop".to_owned()));
+    assert_eq!(old_bootstraps(&test), 1, "{:?}", test.actions());
+    test.recorded(Phase::VerifyLegacy);
+
+    let error = test.run().await.unwrap_err();
+    assert!(test.events().contains(&"frozen_stop".to_owned()));
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    assert_eq!(old_bootstraps(&test), 1, "{:?}", test.actions());
+    test.recorded(Phase::StartLegacy);
+}
+
+/// Codex l3r2 non-blocker: a re-read that finds the job loaded without a
+/// PID observed no different PID, so it does not corroborate a mismatch:
+/// a pending Move stays pending on every such poll. Once the re-read
+/// observes the other PID, the mismatch is acted on.
+#[tokio::test]
+async fn a_pidless_pid_reread_does_not_corroborate_a_mismatch() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongSocketPid,
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    let actions = test.actions();
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    test.fake.sim.lock().unwrap().pidless_recheck = true;
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?} {:?}", test.events());
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    assert_eq!(test.actions(), actions, "no rollback");
+
+    test.fake.sim.lock().unwrap().pidless_recheck = false;
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
 }

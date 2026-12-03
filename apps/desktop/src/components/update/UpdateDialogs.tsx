@@ -17,7 +17,15 @@ import {
   type UpdateOperation,
 } from '@/lib/update';
 import { describeBlockers } from '@/lib/drainBlockers';
-import { DAEMON_LOG, operationErrorCopy, SKILL_COMMAND, updateCopy } from '@/lib/updateCopy';
+import {
+  BREW_UPGRADE_COMMAND,
+  DAEMON_LOG,
+  manualUpdateIntro,
+  operationErrorCopy,
+  SKILL_COMMAND,
+  permissionPendingCopy,
+  updateCopy,
+} from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
 import css from './UpdateDialog.module.css';
 
@@ -206,21 +214,15 @@ export function ConfirmUpdateContent({
   const [acknowledged, setAcknowledged] = useState(false);
   const manual = manualDownloadUrl(target);
   const checked = eligibility?.version === target.version ? eligibility : undefined;
-  if (manual || missingDrain || checked?.kind !== 'eligible') {
+  if (manual) {
+    return <ManualUpdate appVersion={appVersion} target={target} url={manual} onClose={onLater} />;
+  }
+  if (missingDrain || checked?.kind !== 'eligible') {
     const needsMove = !missingDrain && checked?.kind === 'move';
     const needsSetup = !missingDrain && checked?.kind === 'setup';
     let message: ReactNode =
       'GIT STRATA couldn’t verify that this update can be installed from the app.';
-    if (manual) {
-      message = (
-        <>
-          Update by hand.{' '}
-          <ReleaseLink url={manual}>
-            {manual === RELEASES_URL ? 'Find the disk image on GitHub' : 'Download the disk image'}
-          </ReleaseLink>
-        </>
-      );
-    } else if (missingDrain) {
+    if (missingDrain) {
       message = 'This daemon can’t be updated safely from the app.';
     } else if (needsMove) {
       message = 'Move the daemon into the app first.';
@@ -244,7 +246,7 @@ export function ConfirmUpdateContent({
         <p>{message}</p>
         <div className={css.actions}>
           <Button onClick={onLater}>Close</Button>
-          {!manual && (needsMove || needsSetup) && onOpenSetup && (
+          {(needsMove || needsSetup) && onOpenSetup && (
             <Button type="primary" onClick={onOpenSetup}>
               Open Daemon panel
             </Button>
@@ -291,6 +293,58 @@ export function ConfirmUpdateContent({
         >
           Update
         </Button>
+      </div>
+    </div>
+  );
+}
+
+/** The by-hand update: why, then the steps, with Homebrew and the disk image. */
+function ManualUpdate({
+  appVersion,
+  target,
+  url,
+  onClose,
+}: {
+  appVersion?: string;
+  target: UpdateTarget;
+  url: string;
+  onClose: () => void;
+}) {
+  const notesUrl = releaseNotesUrl(target);
+  const reason = target.manual_reason?.trim() || undefined;
+  return (
+    <div className={css.stack} data-testid="manual-update">
+      <p>
+        {manualUpdateIntro({
+          appVersion,
+          minUpdatableFrom: target.min_updatable_from,
+          reason,
+        })}
+      </p>
+      <ol>
+        <li>Quit GIT STRATA from its menu-bar icon. Leave the daemon running.</li>
+        <li>
+          Install {target.version} one of two ways:
+          <ul>
+            <li>
+              Homebrew: <CopyCommand command={BREW_UPGRADE_COMMAND} />
+            </li>
+            <li>
+              Disk image: download it and drag GIT STRATA into Applications, replacing the old copy.
+            </li>
+          </ul>
+        </li>
+        <li>
+          Open GIT STRATA and choose <strong>Restart daemon</strong> when it asks, so the new daemon
+          takes over.
+        </li>
+      </ol>
+      <div className={css.actions}>
+        <Button onClick={onClose}>Close</Button>
+        {notesUrl && <ReleaseLink url={notesUrl}>Release notes</ReleaseLink>}
+        <ReleaseLink url={url}>
+          {url === RELEASES_URL ? 'Find the disk image on GitHub' : 'Download the disk image'}
+        </ReleaseLink>
       </div>
     </div>
   );
@@ -369,6 +423,8 @@ type ProgressProps = {
   onKeepWaiting: () => void;
   onCancel?: () => void;
   onRetry?: () => void;
+  /** The retry button's text; "Retry" by default. */
+  retryLabel?: string;
   onClose?: () => void;
   /** Supplied only when native code verified the job and rollback eligibility. */
   recovery?: RecoveryActions;
@@ -386,6 +442,7 @@ export function UpdateProgressContent({
   onKeepWaiting,
   onCancel,
   onRetry,
+  retryLabel,
   onClose,
   recovery,
   updateSkill,
@@ -460,6 +517,7 @@ export function UpdateProgressContent({
       {state.phase === 'waiting_permission' && (
         <p>Allow access in System Settings → Privacy &amp; Security → Files and Folders.</p>
       )}
+      {state.phase === 'permission_pending' && <p>{permissionPendingCopy('restart').hint}</p>}
       {state.phase === 'daemon_failed' && (
         <>
           <p>{state.reason}</p>
@@ -559,7 +617,7 @@ export function UpdateProgressContent({
         {onClose && <Button onClick={onClose}>Close</Button>}
         {onRetry && (
           <Button type="primary" onClick={onRetry}>
-            Retry
+            {retryLabel ?? 'Retry'}
           </Button>
         )}
       </div>
@@ -575,7 +633,8 @@ export function canDismissUpdateProgress(
   if (
     restartStatus === 'expired' ||
     restartStatus === 'unknown' ||
-    state.phase === 'waiting_permission'
+    state.phase === 'waiting_permission' ||
+    state.phase === 'permission_pending'
   ) {
     return true;
   }
@@ -593,6 +652,7 @@ export function UpdateProgressDialog({
   onDismiss,
   onCancel,
   onRetry,
+  retryLabel,
   recovery,
   updateSkill,
 }: {
@@ -606,6 +666,7 @@ export function UpdateProgressDialog({
   onDismiss: () => void;
   onCancel: () => void;
   onRetry?: () => void;
+  retryLabel?: string;
   recovery?: RecoveryActions;
   updateSkill?: () => Promise<string>;
 }) {
@@ -638,6 +699,7 @@ export function UpdateProgressDialog({
         onKeepWaiting={() => setWaitedUntil(Date.now() + 120_000)}
         onCancel={onCancel}
         onRetry={canClose ? onRetry : undefined}
+        retryLabel={retryLabel}
         onClose={canClose ? onDismiss : undefined}
         recovery={canClose ? recovery : undefined}
         updateSkill={canClose ? updateSkill : undefined}

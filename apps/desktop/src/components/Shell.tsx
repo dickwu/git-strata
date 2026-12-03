@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { Space } from 'antd';
 import { answerSchema, updateSkillFromApp, useUpdates } from '@/lib/update';
 import { useNow } from '@/hooks/useNow';
@@ -11,7 +11,7 @@ import { usePlan, useSessions, useDeps } from '@/lib/queries';
 import { OPEN_EVENT, inTauri } from '@/lib/tauri';
 import { refreshAfter } from '@/lib/refresh';
 import { openTarget, waitingGroups, unavailableUpstream } from '@/lib/view';
-import type { DaemonStatus, DepsList, StatusReply } from '@/lib/types';
+import type { DaemonStatus, DepsList, StatusReply, UpdateState } from '@/lib/types';
 import { Titlebar } from './Titlebar';
 import { StatusBar } from './StatusBar';
 import { CommandPalette } from './CommandPalette';
@@ -40,6 +40,29 @@ export function showWaiting(go: (screen: 'sessions') => void): void {
   });
 }
 
+/** Setup, Move and CLI-link controls for the Versions panel. */
+export function setupActions(
+  update: UpdateState,
+  onChanged: () => void,
+  onLinked: () => void
+): ReactNode {
+  const versions = update.version_details;
+  // Codex l2r2 #9: saved Move work and native Setup are published apart from
+  // the optional Versions probe, so a failed probe keeps their controls.
+  const moveMode = versions?.move_mode ?? (update.move_pending ? 'resume' : undefined);
+  const canSetup = versions?.can_setup || update.setup_active;
+  const setupPending = versions?.setup_pending || update.setup_pending;
+  const canLinkCli = versions?.can_link_cli;
+  if (!moveMode && !canSetup && !canLinkCli) return null;
+  return (
+    <Space wrap>
+      {moveMode && <MoveDaemon mode={moveMode} onMoved={onChanged} />}
+      {canSetup && <SetupDaemon onReady={onChanged} pending={setupPending} />}
+      {canLinkCli && <CliLink labels={versions?.cli} onInstalled={onLinked} />}
+    </Space>
+  );
+}
+
 export function Shell() {
   const { screen, session, setPalette, openSession, go } = useNav();
   const setTheme = useTheme((s) => s.setChoice);
@@ -60,13 +83,7 @@ export function Shell() {
     void refreshUpdate();
   };
   const versionDetails = versions && { program: versions.program, cli: versions.cli };
-  const setupActions = versions && (versions.move_mode || versions.can_setup || versions.can_link_cli) && (
-    <Space wrap>
-      {versions.move_mode && <MoveDaemon mode={versions.move_mode} onMoved={refreshDaemon} />}
-      {versions.can_setup && <SetupDaemon onReady={refreshDaemon} />}
-      {versions.can_link_cli && <CliLink labels={versions.cli} onInstalled={() => void refreshUpdate()} />}
-    </Space>
-  );
+  const controls = setupActions(update, refreshDaemon, () => void refreshUpdate());
 
   // ⌘K / Ctrl+K opens the palette.
   useEffect(() => {
@@ -161,7 +178,7 @@ export function Shell() {
         onSession={openSession}
         installEligibility={update.install_eligibility}
         versionDetails={versionDetails}
-        setupActions={setupActions || undefined}
+        setupActions={controls ?? undefined}
         recovery={update.recovery && {
           start: update.recovery.start ? () => void recovery(true) : undefined,
           rollback: update.recovery.rollback_version ? {

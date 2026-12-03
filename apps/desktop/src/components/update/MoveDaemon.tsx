@@ -2,9 +2,10 @@
 
 import { Alert, Button, Checkbox, Modal } from 'antd';
 import { useRef, useState } from 'react';
-import { describeBlockers, drainErrorCopy, drainingText, errorBlockers } from '@/lib/drainBlockers';
+import { drainErrorCopy, drainingText } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
+import { permissionPendingCopy } from '@/lib/updateCopy';
 
 export type MoveDaemonMode = 'formula' | 'program_missing' | 'resume' | 'unavailable';
 
@@ -45,6 +46,32 @@ function progressText(state: UpdateState | null): string {
   }
 }
 
+/**
+ * Whether the dialog offers Cancel saved move. The backend refuses it once
+ * the bundled or restored daemon was started (`move_cancel_blocked`): a
+ * verification left inconclusive stays in `Verify`/`VerifyLegacy`, and a
+ * stop during verification goes back to `Start`/`StartLegacy`, so neither
+ * offers it; Resume move continues those.
+ */
+export function offersCancelSavedMove({
+  resume,
+  finished,
+  pending,
+  kind,
+}: {
+  resume: boolean;
+  finished: boolean;
+  pending: boolean;
+  kind: string | null | undefined;
+}): boolean {
+  return resume && !finished && !pending
+    && kind !== 'move_plist_decision'
+    && kind !== 'move_incomplete'
+    && kind !== 'move_cancel_blocked'
+    && kind !== 'move_verify_inconclusive'
+    && kind !== 'move_daemon_stopped';
+}
+
 function names(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
 }
@@ -82,6 +109,8 @@ export function MoveDaemon({
   const repair = incomplete && detail.retry_move !== true;
   const needsServiceExit = repair && detail.confirm_service_exit === true;
   const done = state?.phase === 'done';
+  // The budget ended on the permission prompt; the record stays at its verify phase.
+  const pending = state?.phase === 'permission_pending';
   const cancelled = state?.phase === 'cancelled';
   const restored = state?.phase === 'restored';
   const finished = done || cancelled || restored;
@@ -152,7 +181,8 @@ export function MoveDaemon({
     }
   }
 
-  const buttonText = repair ? 'Check repair'
+  const buttonText = pending ? permissionPendingCopy('move').action
+    : repair ? 'Check repair'
     : review ? 'Recheck and move'
     : incomplete ? 'Try the move again'
     : resume ? 'Resume move'
@@ -186,7 +216,7 @@ export function MoveDaemon({
           ) : (
             <>
               <Button onClick={() => setOpen(false)}>Close</Button>
-              {resume && !review && !incomplete && !finished && kind !== 'move_cancel_blocked' && (
+              {offersCancelSavedMove({ resume, finished, pending, kind }) && (
                 <Button onClick={() => move('cancel')}>Cancel saved move</Button>
               )}
               {repair && detail.can_resume === true && (
@@ -208,10 +238,18 @@ export function MoveDaemon({
         {running && <p aria-live="polite">{cancelling ? 'Checking whether the move can be cancelled…' : progressText(state)}</p>}
         {done && <Alert type="success" showIcon title="The app’s daemon is running." />}
         {cancelled && <Alert type="info" showIcon title="The daemon move was cancelled." />}
+        {pending && !running && (
+          <Alert
+            type="info"
+            showIcon
+            title="The daemon is waiting for macOS permission."
+            description={permissionPendingCopy('move').hint}
+          />
+        )}
         {restored && (
           <Alert type="info" showIcon title={error?.message ?? 'The formula daemon is running again.'} />
         )}
-        {!running && !error && !finished && (
+        {!running && !error && !finished && !pending && (
           <p>
             {resume
               ? 'GIT STRATA will check the saved move and continue from the recorded phase.'
@@ -243,12 +281,7 @@ export function MoveDaemon({
             title={error.message}
             description={
               drainErrorCopy(error) !== null ? (
-                <>
-                  {errorBlockers(error).length > 0 && (
-                    <p>Blocked by: {describeBlockers(errorBlockers(error))}.</p>
-                  )}
-                  <p>No changes were made and writes are open again. Try again when it finishes.</p>
-                </>
+                <p>{drainErrorCopy(error)}</p>
               ) : review ? (
                 <>
                   {names(detail.carry_over).length > 0 && <p>Settings that can be kept include {names(detail.carry_over).join(', ')}.</p>}

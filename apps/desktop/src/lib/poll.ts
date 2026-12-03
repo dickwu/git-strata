@@ -11,6 +11,11 @@ export interface PollInput {
   up: boolean;
   /** daemon_status had no `api` key (or none has answered yet). */
   legacy: boolean;
+  /**
+   * A daemon progress row with a figure shows in the status bar (src/lib/progressRows.ts
+   * `wantsFastPoll`): daemon_status every second while it does, so the bar moves.
+   */
+  progress?: boolean;
 }
 
 export interface PollPlan {
@@ -23,7 +28,7 @@ export interface PollPlan {
 
 const S = 1000;
 
-export function pollPlan({ visible, up, legacy }: PollInput): PollPlan {
+export function pollPlan({ visible, up, legacy, progress }: PollInput): PollPlan {
   if (!up) {
     // Only look for the daemon coming back.
     return {
@@ -36,7 +41,7 @@ export function pollPlan({ visible, up, legacy }: PollInput): PollPlan {
   }
   if (visible) {
     return {
-      daemonStatus: legacy ? 5 * S : 2 * S,
+      daemonStatus: progress ? 1 * S : legacy ? 5 * S : 2 * S,
       sessions: legacy ? 30 * S : 5 * S,
       session: legacy ? 30 * S : 10 * S,
       deps: 10 * S,

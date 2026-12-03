@@ -63,13 +63,31 @@ export function describeBlockers(blockers: Blocker[], nowMs: number = Date.now()
   return blockers.map((blocker) => `${label(blocker)}${age(blocker, nowMs)}`).join(', ');
 }
 
+/** "45 s", "4 min", "4 min 10 s". */
+export function formatWaited(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s} s`;
+  const rest = s % 60;
+  return rest ? `${Math.floor(s / 60)} min ${rest} s` : `${Math.floor(s / 60)} min`;
+}
+
+function confirming(blockers: Blocker[]): Blocker | undefined {
+  return blockers.find((b) => b.kind === 'request' && b.phase === 'confirming');
+}
+
 /** The "Draining" line of the restart, update and move dialogs. `null` falls back to each dialog's older sentence. */
 export function drainingText(
   state: Extract<UpdateState, { phase: 'draining' }>,
   nowMs: number = Date.now()
 ): string | null {
-  if (state.blockers?.length) return `Waiting for: ${describeBlockers(state.blockers, nowMs)}.`;
-  if (state.hidden) return "The daemon reports work this version can't list.";
+  const waited =
+    state.waited_s && state.waited_s >= 5 ? ` Waited ${formatWaited(state.waited_s)}.` : '';
+  if (state.blockers?.length) {
+    const person = confirming(state.blockers);
+    const prompt = person ? ` ${label(person)} is waiting for a Touch ID prompt.` : '';
+    return `Waiting for: ${describeBlockers(state.blockers, nowMs)}.${waited}${prompt}`;
+  }
+  if (state.hidden) return `The daemon reports work this version can't list.${waited}`;
   return null;
 }
 
@@ -83,22 +101,45 @@ export function errorBlockers(error: GuiError | null | undefined): Blocker[] {
   return list as Blocker[];
 }
 
-const DRAIN_REASONS = new Set(['drain_timeout', 'daemon_busy', 'move_drain_timeout', 'move_daemon_busy']);
+const DRAIN_REASONS = new Set([
+  'drain_timeout',
+  'daemon_busy',
+  'move_drain_timeout',
+  'move_daemon_busy',
+]);
 
 /** Reasons that mean "work blocked the drain, nothing was changed". For `move_restored` the cause is in `detail.drain`. */
 export function drainRefusal(error: GuiError | null | undefined): string | null {
-  const detail = error?.detail as { reason?: unknown; drain?: { reason?: unknown } | null } | undefined;
+  const detail = error?.detail as
+    { reason?: unknown; drain?: { reason?: unknown } | null } | undefined;
   const why = typeof detail?.reason === 'string' ? detail.reason : null;
   if (why && DRAIN_REASONS.has(why)) return why;
   const inner = detail?.drain?.reason;
   return typeof inner === 'string' && DRAIN_REASONS.has(inner) ? inner : null;
 }
 
-/** The error message plus what blocked, e.g. "...writes are open again. Waiting on: size scan (3 min)". */
+/**
+ * What a refused or timed-out drain means, in full: why, what changed
+ * (nothing), and what is still running. `null` for any other error.
+ */
 export function drainErrorCopy(error: GuiError, nowMs: number = Date.now()): string | null {
-  if (!drainRefusal(error)) return null;
+  const why = drainRefusal(error);
+  if (!why) return null;
+  const move = why.startsWith('move_');
   const blockers = errorBlockers(error);
-  return blockers.length
-    ? `${error.message} Blocked by: ${describeBlockers(blockers, nowMs)}.`
-    : error.message;
+  const still = blockers.length ? ` Still running: ${describeBlockers(blockers, nowMs)}.` : '';
+  const person = confirming(blockers);
+  if (person) {
+    return `The daemon can’t ${move ? 'move' : 'restart'} while a request is waiting for you: ${label(person)} is waiting for a Touch ID prompt. Answer or cancel that prompt, then try again. Nothing was changed.`;
+  }
+  if (why === 'drain_timeout' || why === 'move_drain_timeout') {
+    const detail = (error.detail ?? {}) as {
+      waited_s?: unknown;
+      drain?: { waited_s?: unknown } | null;
+    };
+    const raw = typeof detail.waited_s === 'number' ? detail.waited_s : detail.drain?.waited_s;
+    const waited = typeof raw === 'number' ? formatWaited(raw) : '3 min';
+    return `The daemon stayed busy for ${waited} after new writes were paused, so the ${move ? 'move' : 'restart'} was called off. Nothing was changed and writes are open again.${still}`;
+  }
+  return `The daemon can’t ${move ? 'move' : 'restart'} yet: this daemon can’t pause its work first. Nothing was changed and writes stayed open.${still}`;
 }

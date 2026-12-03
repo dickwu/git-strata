@@ -5,6 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import { call, isDaemonDown } from './tauri';
 import { pollPlan, type PollPlan } from './poll';
 import { daemonView } from './view';
+import { wantsFastPoll } from './progressRows';
 import type { DaemonStatus, DepsList, DuReply, StatusReply } from './types';
 
 function useVisible(): boolean {
@@ -41,9 +42,10 @@ export function usePlan(): { plan: PollPlan; status: ReturnType<typeof useDaemon
   // Only "daemon_down" counts as down; busy or timed-out replies keep the normal plan.
   const up = !(status.isError && isDaemonDown(status.error));
   const legacy = status.data ? daemonView(status.data).legacy : true;
+  const progress = up && wantsFastPoll(status.data, status.dataUpdatedAt);
   useEffect(() => {
-    setPlan(pollPlan({ visible, up, legacy }));
-  }, [visible, up, legacy]);
+    setPlan(pollPlan({ visible, up, legacy, progress }));
+  }, [visible, up, legacy, progress]);
   return { plan, status };
 }
 

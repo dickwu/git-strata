@@ -20,12 +20,12 @@ use super::bundle::{BundleInfo, BundleOps, ExchangeError, ExchangeEvidence};
 use super::source::VerifiedUpdate;
 use super::state::{RollbackPhase, TxnPhase as Phase, UpdateState};
 use super::txn::{
-    DaemonIdentity, InstallDetails, RollbackAction, RollbackAttempt, RollbackScope,
+    Admission, DaemonIdentity, InstallDetails, RollbackAction, RollbackAttempt, RollbackScope,
     RollbackSubject, TargetRecovery, Txn, TxnStore, not_cancellable, stale_rollback,
 };
 use super::{Clock, UpdateFuture};
 use crate::error::GuiError;
-use crate::service::{AGENT_LABEL, ServiceManager, scope};
+use crate::service::{AGENT_LABEL, Landing, ServiceManager, scope};
 
 const POLL: Duration = Duration::from_secs(1);
 const NO_PID_GAP: Duration = Duration::from_secs(5);
@@ -34,6 +34,16 @@ const STOP_BUDGET: Duration = Duration::from_secs(120);
 const START_BUDGET: Duration = Duration::from_secs(150);
 const LEASE_TTL_S: u32 = 120;
 const RENEW_INTERVAL: Duration = Duration::from_secs(30);
+/// How long the install keeps a lease while the daemon is still busy (a
+/// request admitted just before it, say) before it lets go and goes back to
+/// the soft phase. A lease fences new writes; long work must not keep them
+/// waiting behind it. Only with `daemon.drain_prepare`: without a soft phase
+/// the lease is the only way to wait.
+const LEASE_PATIENCE: Duration = Duration::from_secs(10);
+/// The first release whose restored App waits out a rollback handoff and
+/// keeps a stop it observes there (Codex l2r3 #3). Older restored Apps get
+/// the handoff closed by the outgoing App (Codex l3r1 #4).
+const STOP_AWARE_HANDOFF: &str = "0.3.7";
 /// How long a hot swap retries a `not_idle` restart seal after the swap.
 const RESTART_SEAL_BUDGET: Duration = Duration::from_secs(60);
 
@@ -85,6 +95,11 @@ pub trait InstallDaemon: Send + Sync {
     fn close_error(&self, after: SystemTime) -> Option<Value>;
     /// The last verified schema for the current config's store root, if known.
     fn retained_store_schema(&self) -> Option<u32>;
+    /// The daemon's config dir (launch gate, stop intent). `None` skips the
+    /// gate (adapters without a CLI to race).
+    fn config_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// Inspect the two files in the daemon's config directory. A stale Unix
@@ -225,6 +240,11 @@ pub trait InstallHost: Send + Sync {
     fn hot_swap_ready(&self, _plist: &Path) -> Result<bool, GuiError> {
         Ok(false)
     }
+    /// Codex l2r1 #7: the installed bundle's daemon CDHash (`codesign`),
+    /// the forward start's target; `None` when it cannot be read.
+    fn daemon_cdhash(&self) -> Option<String> {
+        None
+    }
     fn check_preconditions(&self, _running: Option<&str>, _bundled: &str) -> Result<(), GuiError> {
         Ok(())
     }
@@ -255,13 +275,67 @@ pub struct InstallAdapters {
 
 /// Managed once in Tauri. The lifecycle lock can also be shared by the
 /// Move, Restart, Set up and Roll back coordinators when wiring the App.
+/// Codex l3r1 #1: the recorded CLI stop as the recovery Start click saw it,
+/// sampled at the native command boundary before any preflight (rollback
+/// scope discovery, the update document read). Only this observation may
+/// be lifted; a stop recorded during the preflight holds.
+pub(crate) struct StopAtClick(Option<Vec<u8>>);
+
 pub struct InstallCoordinator {
     paths: InstallPaths,
     program: PathBuf,
     adapters: InstallAdapters,
     store: TxnStore,
     lifecycle: Arc<tokio::sync::Mutex<()>>,
+    /// The lifecycle guard an install or reconciliation holds, kept here so
+    /// a passive wait (the soft drain phase, the volume-permission wait) can
+    /// let go of it while the `update.json` transaction owns the daemon, and
+    /// take it back before the next step. See [`Self::let_go`].
+    held: Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
     cancel: Mutex<Cancel>,
+}
+
+/// Who owns the daemon while a passive wait has let go of the lifecycle lock
+/// (Codex r3 #4, mythos slice 13): the open transaction's ID and phase, and
+/// its rollback attempt's ID, phase and pending admission. Read just before
+/// [`InstallCoordinator::let_go`]; [`InstallCoordinator::take_back`] returns
+/// the lock to the flow only while it is unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Owner {
+    id: String,
+    phase: String,
+    rollback: Option<(String, RollbackPhase, Option<Admission>)>,
+}
+
+impl Owner {
+    /// `now` still belongs to the flow that let go of the lock. The one
+    /// change allowed is this App's own Cancel moving a phase to
+    /// `cancel_after_stop` (it persists that while the lock is free).
+    fn continues(&self, now: &Owner, cancel_requested: bool) -> bool {
+        let cancelled = |before: &str, after: &str| {
+            before == after || (cancel_requested && after == Phase::CancelAfterStop.name())
+        };
+        let rollback = match (&self.rollback, &now.rollback) {
+            (None, None) => true,
+            (Some((id, phase, pending)), Some((id_now, phase_now, pending_now))) => {
+                id == id_now
+                    && pending == pending_now
+                    && (phase == phase_now
+                        || (cancel_requested && *phase_now == RollbackPhase::CancelAfterStop))
+            }
+            _ => false,
+        };
+        self.id == now.id && cancelled(&self.phase, &now.phase) && rollback
+    }
+}
+
+/// Clears [`InstallCoordinator::held`] when the flow that took it ends.
+struct HoldScope<'a>(&'a InstallCoordinator);
+
+impl Drop for HoldScope<'_> {
+    fn drop(&mut self) {
+        drop(self.0.held.lock().unwrap_or_else(|p| p.into_inner()).take());
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -448,8 +522,85 @@ impl InstallCoordinator {
             adapters,
             store,
             lifecycle,
+            held: Mutex::new(None),
             cancel: Mutex::new(Cancel::default()),
         }
+    }
+
+    /// Take the lifecycle lock for this flow (refused while another holds it).
+    fn hold(&self) -> Result<HoldScope<'_>, GuiError> {
+        let guard = self
+            .lifecycle
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| lifecycle_busy())?;
+        *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
+        Ok(HoldScope(self))
+    }
+
+    /// Let go of the lifecycle lock for a passive wait. Only while an open
+    /// `update.json` transaction owns the daemon: every other lifecycle
+    /// command that takes the lock meanwhile finds it (`require_idle`,
+    /// reconcile's owner check, Move's journal check) and refuses without
+    /// touching anything, so Restart, Move or Start answer at once instead of
+    /// "busy" for hours. Returns whether it let go.
+    ///
+    /// Returns the ticket [`Self::take_back`] needs: the [`Owner`] read just
+    /// before letting go, or `None` when it kept the lock (no open
+    /// transaction, or this flow does not hold it).
+    fn let_go(&self) -> Result<Option<Owner>, GuiError> {
+        let Some(owner) = self.owner()? else {
+            return Ok(None);
+        };
+        let guard = self.held.lock().unwrap_or_else(|p| p.into_inner()).take();
+        Ok(guard.map(|_| owner))
+    }
+
+    /// The open transaction's [`Owner`], if any.
+    fn owner(&self) -> Result<Option<Owner>, GuiError> {
+        let Some(txn) = self.store.load()? else {
+            return Ok(None);
+        };
+        let id = self.store.id(&txn)?;
+        let rollback = self
+            .store
+            .rollback(&txn)?
+            .map(|attempt| (attempt.id, attempt.phase, attempt.pending));
+        Ok(Some(Owner {
+            id,
+            phase: txn.phase,
+            rollback,
+        }))
+    }
+
+    /// Take the lock back after [`Self::let_go`] and revalidate before the
+    /// next step: the lock returns only to the same owner (Codex r3 #4). The
+    /// transaction must still be open with the same ID and phase, and the
+    /// same rollback attempt (ID, phase, pending admission); otherwise Busy
+    /// `update_owner_changed` (a closed transaction stays
+    /// `update_txn_unexpected`) and the flow touches nothing more. The
+    /// daemon's identity is checked again by the caller's next status read.
+    async fn take_back(&self, ticket: Option<Owner>) -> Result<(), GuiError> {
+        let Some(ticket) = ticket else {
+            return Ok(());
+        };
+        let guard = self.lifecycle.clone().lock_owned().await;
+        *self.held.lock().unwrap_or_else(|p| p.into_inner()) = Some(guard);
+        let Some(now) = self.owner()? else {
+            return Err(unexpected());
+        };
+        if !ticket.continues(&now, self.cancel_state().requested) {
+            return Err(GuiError::new(
+                Code::Busy,
+                "The update changed hands while this step waited",
+                json!({
+                    "reason": "update_owner_changed",
+                    "expected": {"id": ticket.id, "phase": ticket.phase},
+                    "found": {"id": now.id, "phase": now.phase},
+                }),
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) fn pending(&self) -> Result<Option<Txn>, GuiError> {
@@ -460,15 +611,15 @@ impl InstallCoordinator {
         self.store.require_idle()
     }
 
+    /// Read before reconciliation: this (target) App is resuming a rollback,
+    /// so a `Restored` outcome means the previous bundle is in place and the
+    /// App relaunches it. The outgoing App closes the verified handoff
+    /// itself (Codex l3r1 #4), so the journal is gone by then.
     pub(crate) fn rollback_relaunch_pending(&self) -> Result<bool, GuiError> {
         let Some(txn) = self.store.load()? else {
             return Ok(false);
         };
-        Ok(self.paths.app_version == txn.to
-            && self
-                .store
-                .rollback(&txn)?
-                .is_some_and(|attempt| attempt.phase == RollbackPhase::Relaunching))
+        Ok(self.paths.app_version == txn.to && self.store.rollback(&txn)?.is_some())
     }
 
     pub(crate) async fn eligibility(&self) -> Result<(), GuiError> {
@@ -509,7 +660,7 @@ impl InstallCoordinator {
         schema_acknowledgement: Option<u32>,
         progress: &mut Progress<'_>,
     ) -> Result<InstallOutcome, GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        let _guard = self.hold()?;
         let _cancel = CancelScope(self);
         self.store.require_idle()?;
         self.validate().await?;
@@ -717,43 +868,132 @@ impl InstallCoordinator {
         if self.installed(txn).await? != Installed::Target {
             return Err(unexpected());
         }
-        let eligible = self.eligible().await?;
-        let (start, evidence) = match eligible {
-            Eligible::Serving(_, schema) => (false, super::rollback::StoreEvidence::Live(schema)),
-            Eligible::NotServing => (
-                true,
-                super::rollback::StoreEvidence::Down {
-                    config_dir: config,
-                    data_root: root,
-                },
-            ),
+        let down = super::rollback::StoreEvidence::Down {
+            config_dir: config,
+            data_root: root,
+        };
+        // Codex l2r1 #7: a stop that won during the relaunch or the wait
+        // leaves the verified target unloaded; Start is offered for it too.
+        let (start, evidence) = if self.unloaded_target(txn).await? {
+            (true, down)
+        } else {
+            match self.eligible().await? {
+                Eligible::Serving(_, schema) => {
+                    (false, super::rollback::StoreEvidence::Live(schema))
+                }
+                Eligible::NotServing => (true, down),
+            }
         };
         let rollback = super::rollback::check(txn, evidence).is_ok()
             && fs::symlink_metadata(&txn.rollback_zip).is_ok_and(|meta| meta.is_file());
         Ok(json!({"start":start, "rollback_version":rollback.then_some(&txn.from)}))
     }
 
+    /// Codex l3r1 #1: sample the recorded CLI stop first, then run the
+    /// click's preflight. The command calls this before anything that can
+    /// wait, so a stop issued during the preflight is newer than the click.
+    pub(crate) async fn after_click<T>(
+        &self,
+        preflight: impl std::future::Future<Output = Result<T, GuiError>>,
+    ) -> Result<(StopAtClick, T), GuiError> {
+        let at_click = match self.adapters.daemon.config_dir() {
+            Some(dir) => {
+                blocking(move || crate::update::registration::read_stop_intent(&dir)).await?
+            }
+            None => None,
+        };
+        Ok((StopAtClick(at_click), preflight.await?))
+    }
+
     pub(crate) async fn start_recovery(
         &self,
+        at_click: StopAtClick,
         config: &Path,
         root: &Path,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        // Codex l2r3 #1 / l3r1 #1: the click's view of a recorded CLI stop,
+        // taken at the command boundary before its preflight and the two
+        // unloaded samples; only this observation is lifted below, so a stop
+        // issued after the click holds.
+        let stop_at_click = at_click.0;
+        // Through `hold()` so its permission wait can let go (Codex r3 #4).
+        let _guard = self.hold()?;
         let mut txn = self.store.load()?.ok_or_else(unexpected)?;
+        let unloaded = self.unloaded_target(&txn).await?;
         if self.recovery(&txn, config, root).await?["start"] != true
-            || !self.can_offer_not_serving().await
+            || !if unloaded {
+                self.stays_unloaded(&txn).await
+            } else {
+                self.can_offer_not_serving().await
+            }
         {
             return Err(not_quiescent());
         }
-        self.require_enabled().await?;
+        if !unloaded {
+            self.require_enabled().await?;
+        }
+        // The user asked to start: the CLI stop recorded when they clicked
+        // no longer holds; one recorded since does (Codex l2r3 #1). The
+        // kickstart or bootstrap below still re-reads it under the gate.
+        if let Some(dir) = self.adapters.daemon.config_dir() {
+            blocking(move || {
+                crate::update::registration::supersede_stop_intent(&dir, stop_at_click.as_deref())
+                    .map(drop)
+            })
+            .await?;
+        }
+        // The user asked to start: an earlier landed start that was stopped
+        // no longer holds (Codex l2r1 #3/#7).
         self.install_phase(&mut txn, Phase::WaitingDaemon, |details| {
             details.start_requested_ms = Some(unix_millis(self.adapters.clock.now()));
             details.permission_wait_elapsed_ms = None;
+            details.loaded_seen = false;
+            details.launch_dispatched = false;
+            details.launch_baseline = None;
         })?;
-        self.kickstart().await?;
+        // An unloaded target is bootstrapped by start_new (under the launch
+        // gate, after the label is restored); a loaded one is kickstarted.
+        if !unloaded {
+            self.kickstart().await?;
+        }
         self.start_new(&mut txn, false, progress).await?;
         Ok(())
+    }
+
+    /// Codex l2r1 #7: the installed target's job is unloaded (a stop won
+    /// during the relaunch or the wait), this transaction recorded the label
+    /// enabled, the store is quiescent and the bundled daemon is this app's
+    /// version: an explicit recovery Start may bootstrap it.
+    async fn unloaded_target(&self, txn: &Txn) -> Result<bool, GuiError> {
+        if self.job().await?.is_some() {
+            return Ok(false);
+        }
+        if txn.was_enabled != Some(true) {
+            return Err(unexpected());
+        }
+        if !self.adapters.daemon.quiescent()? {
+            return Err(not_quiescent());
+        }
+        let bundled = self.daemon_version().await?;
+        self.check_preconditions(None, &bundled).await?;
+        if bundled != self.paths.app_version {
+            return Err(unexpected());
+        }
+        Ok(true)
+    }
+
+    /// Two unloaded, quiescent samples [`NO_PID_GAP`] apart.
+    async fn stays_unloaded(&self, txn: &Txn) -> bool {
+        for sample in 0..2 {
+            if sample != 0 {
+                self.adapters.clock.sleep(NO_PID_GAP).await;
+            }
+            if !matches!(self.unloaded_target(txn).await, Ok(true)) {
+                return false;
+            }
+        }
+        true
     }
 
     pub(crate) async fn rollback_to_previous(
@@ -762,7 +1002,8 @@ impl InstallCoordinator {
         root: &Path,
         progress: &mut Progress<'_>,
     ) -> Result<bool, GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        // Through `hold()` so its permission wait can let go (Codex r3 #4).
+        let _guard = self.hold()?;
         let txn = self.store.load()?.ok_or_else(unexpected)?;
         let scope = self.rollback_scope(config, root);
         if self.store.rollback(&txn)?.is_none() {
@@ -793,7 +1034,7 @@ impl InstallCoordinator {
             self.store
                 .begin_rollback(&txn, &parent_id, subject, scope.clone())?;
         }
-        let outcome = self.resume_rollback(&txn, &scope, progress).await?;
+        let outcome = self.resume_rollback(&txn, &scope, true, progress).await?;
         Ok(outcome == InstallOutcome::Restored && self.paths.app_version != txn.from)
     }
 
@@ -824,10 +1065,13 @@ impl InstallCoordinator {
         )
     }
 
+    /// `explicit`: the user's Roll Back (not startup reconciliation); it
+    /// may start a launch that was stopped (Codex l2r2 #4).
     async fn resume_rollback(
         &self,
         txn: &Txn,
         scope: &RollbackScope,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<InstallOutcome, GuiError> {
         self.validate().await?;
@@ -901,15 +1145,16 @@ impl InstallCoordinator {
                     self.rollback_exchange(txn, &attempt, progress).await?;
                 }
                 RollbackPhase::StartingTarget => {
-                    if let Some(outcome) =
-                        self.rollback_start_target(txn, &attempt, progress).await?
+                    if let Some(outcome) = self
+                        .rollback_start_target(txn, &attempt, explicit, progress)
+                        .await?
                     {
                         return Ok(outcome);
                     }
                 }
                 RollbackPhase::StartingPrevious | RollbackPhase::Relaunching => {
                     if let Some(outcome) = self
-                        .rollback_start_previous(txn, &attempt, progress)
+                        .rollback_start_previous(txn, &attempt, explicit, progress)
                         .await?
                     {
                         return Ok(outcome);
@@ -1018,7 +1263,7 @@ impl InstallCoordinator {
             return Ok(());
         }
 
-        let idle = report_draining(&status, progress);
+        let idle = report_draining(&status, Duration::ZERO, progress);
         if let Some(action) = attempt.action() {
             match action {
                 // A status on a second connection can overtake a fully sent
@@ -1581,6 +1826,7 @@ impl InstallCoordinator {
         &self,
         txn: &Txn,
         attempt: &RollbackAttempt,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<Option<InstallOutcome>, GuiError> {
         self.require_rollback_target(txn).await?;
@@ -1606,7 +1852,7 @@ impl InstallCoordinator {
             self.require_enabled().await?;
         } else {
             if !self
-                .rollback_start_job(txn, attempt, &txn.to, progress)
+                .rollback_start_job(txn, attempt, &txn.to, explicit, progress)
                 .await?
             {
                 return Ok(None);
@@ -1627,6 +1873,7 @@ impl InstallCoordinator {
         &self,
         txn: &Txn,
         attempt: &RollbackAttempt,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<Option<InstallOutcome>, GuiError> {
         let evidence = attempt.exchange.as_ref().ok_or_else(unexpected)?;
@@ -1639,11 +1886,37 @@ impl InstallCoordinator {
             if self.job().await?.is_none() {
                 self.check_rollback_snapshot(txn, &attempt.scope)?;
             }
-            if !self
-                .rollback_start_job(txn, attempt, &txn.from, progress)
-                .await?
+            match self
+                .rollback_start_job(txn, attempt, &txn.from, explicit, progress)
+                .await
             {
-                return Ok(None);
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                // Codex l3r2 #2a: the previous bundle is installed and this
+                // attempt's launch was stopped (a frozen CLI's bootout)
+                // before readiness. A shipped restored app bootstraps an
+                // absent job at `StartingPrevious` (v0.3.6 install.rs:1728,
+                // v0.3.4/v0.3.5 install.rs:1709), so the outgoing app
+                // closes the attempt with the stop kept, as for a verified
+                // handoff.
+                Err(error)
+                    if error.reason() == Some("cli_stopped")
+                        && self.paths.app_version != txn.from
+                        && self.hands_off_to_shipped(txn) =>
+                {
+                    self.require_app_version(&txn.to)?;
+                    self.verify_exchanged_bundle(&evidence.previous).await?;
+                    let current = self.store.rollback(txn)?.ok_or_else(unexpected)?;
+                    self.note_external_stop().await;
+                    if !self.close_shipped_handoff(txn, &current).await? {
+                        return Ok(None);
+                    }
+                    progress(UpdateState::Restored {
+                        from: txn.from.clone(),
+                    });
+                    return Ok(Some(InstallOutcome::Restored));
+                }
+                Err(error) => return Err(error),
             }
             self.verify_exchanged_bundle(&evidence.previous).await?;
             self.store
@@ -1651,16 +1924,48 @@ impl InstallCoordinator {
             return Ok(None);
         }
 
-        // The target App leaves the verified handoff in place even if the
-        // relaunch dispatch fails or the process exits before dispatch.
         if self.paths.app_version != txn.from {
             self.require_app_version(&txn.to)?;
+            // Codex l3r1 #4: a restored app released before
+            // STOP_AWARE_HANDOFF restarts an unloaded job it finds at
+            // `Relaunching` (v0.3.6 install.rs:3650) or waits it out
+            // (v0.3.4/v0.3.5 install.rs:3606). For those, close the verified
+            // handoff here, with the previous bundle's stamp in the format
+            // they honor: with no transaction they leave a stopped daemon
+            // stopped (v0.3.6 registration.rs:70-83; v0.3.5 has no
+            // recovery). A later app keeps `Relaunching` and its own
+            // stop-aware wait. Codex l3r2 #2b: a stamp v0.3.6 needs and
+            // cannot get fails the rollback here, before any relaunch.
+            if self.hands_off_to_shipped(txn) && !self.close_shipped_handoff(txn, attempt).await? {
+                return Ok(None);
+            }
             progress(UpdateState::Relaunching);
         } else {
             self.require_enabled().await?;
             let predecessor = attempt.subject.daemon().or(txn.from_daemon.as_ref());
-            self.wait_ready(&txn.from, predecessor, None, true, progress)
-                .await?;
+            // Codex l2r3 #3: the handoff was recorded once the previous
+            // daemon was verified running; an unloaded job now is a stop
+            // (a frozen CLI's), never healed. The restored bundle stands:
+            // the rollback closes with the stop kept for the supervisor,
+            // and Start restarts it.
+            match self
+                .wait_ready_seen(&txn.from, predecessor, None, true, None, true, progress)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if error.reason() == Some("cli_stopped") => {
+                    self.verify_exchanged_bundle(&evidence.previous).await?;
+                    self.note_external_stop().await;
+                    if !self.store.finish_rollback(txn, attempt, true)? {
+                        return Ok(None);
+                    }
+                    progress(UpdateState::Restored {
+                        from: txn.from.clone(),
+                    });
+                    return Ok(Some(InstallOutcome::Restored));
+                }
+                Err(error) => return Err(error),
+            }
             self.verify_exchanged_bundle(&evidence.previous).await?;
             if !self.store.finish_rollback(txn, attempt, true)? {
                 return Ok(None);
@@ -1672,6 +1977,51 @@ impl InstallCoordinator {
         Ok(Some(InstallOutcome::Restored))
     }
 
+    /// The restored app is a release before `STOP_AWARE_HANDOFF`, so the
+    /// outgoing app closes the rollback for it (Codex l3r1 #4, l3r2 #2).
+    fn hands_off_to_shipped(&self, txn: &Txn) -> bool {
+        #[cfg(test)]
+        if HOLD_HANDOFF.with(std::cell::Cell::get) {
+            return false;
+        }
+        !matches!(
+            release_cmp(&txn.from, STOP_AWARE_HANDOFF),
+            Some(Ordering::Equal | Ordering::Greater)
+        )
+    }
+
+    /// Close `attempt` and its transaction for a shipped restored app, with
+    /// the previous bundle's registration stamp in the format v0.3.6 reads
+    /// (format 0; this version's reader ignores it). With no transaction
+    /// v0.3.6 leaves a stopped daemon stopped when the stamp matches
+    /// (v0.3.6 registration.rs:70-83) and v0.3.4/v0.3.5 do nothing
+    /// (v0.3.5 update/mod.rs:730-735). `Ok(false)`: the attempt changed.
+    ///
+    /// Codex l3r2 #2b: v0.3.4/v0.3.5 never read the stamp, so their
+    /// transaction closes without one. For a stamp reader (v0.3.6) no stamp
+    /// means it reverses a frozen stop whether the transaction is left
+    /// (`Relaunching`: v0.3.6 install.rs:3650) or closed (no stamp:
+    /// v0.3.6 registration.rs:219), so the attempt stays and the rollback
+    /// fails here with an error the user can act on: nothing is relaunched.
+    async fn close_shipped_handoff(
+        &self,
+        txn: &Txn,
+        attempt: &RollbackAttempt,
+    ) -> Result<bool, GuiError> {
+        let cdhash = {
+            let host = self.adapters.host.clone();
+            blocking(move || Ok(host.daemon_cdhash())).await?
+        };
+        let update_json = self.paths.app_support.join("update.json");
+        if let Err(error) =
+            super::registration::write_handoff_stamp(&update_json, &txn.from, cdhash)
+            && reads_handoff_stamp(&txn.from)
+        {
+            return Err(handoff_unrecorded(&txn.from, &error));
+        }
+        self.store.finish_rollback(txn, attempt, true)
+    }
+
     /// Select the same plain kickstart or bootstrap used by forward recovery.
     /// Keep the admission until there is verified readiness on the saved bundle.
     async fn rollback_start_job(
@@ -1679,6 +2029,7 @@ impl InstallCoordinator {
         txn: &Txn,
         attempt: &RollbackAttempt,
         version: &str,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<bool, GuiError> {
         if !self.rollback_enable(txn, attempt).await? {
@@ -1687,6 +2038,22 @@ impl InstallCoordinator {
         self.require_enabled().await?;
         let job = self.verify_start_job(attempt).await?;
         let prior_launch = attempt.action();
+        // Codex l2r2 #4: this attempt's bootstrap may have landed (it was
+        // dispatched and not known to have failed) and the job is gone:
+        // someone stopped it (a 0.3.4–0.3.6 CLI records no intent).
+        // Startup reconciliation leaves it down; the user's Roll Back
+        // starts it. Codex l3r1 #5a: a settled bootstrap (no admission
+        // left) keeps the saved launch too, and is honored on its own.
+        if !explicit
+            && job.is_none()
+            && matches!(prior_launch, None | Some(RollbackAction::Bootstrap))
+            && attempt.launch_dispatched
+        {
+            progress(UpdateState::DaemonFailed {
+                reason: "cli_stopped".into(),
+            });
+            return Err(super::registration::cli_stopped());
+        }
         let action = match &job {
             Some(job) if job.pid.is_some() => None,
             // The prior bootstrap registered the job. Wait for the daemon
@@ -1710,9 +2077,11 @@ impl InstallCoordinator {
                 return Err(not_quiescent());
             }
             progress(UpdateState::StartingDaemon);
+            // The dispatch is saved with the admission, before the call.
             let Some(admitted) = self.store.advance_rollback(txn, attempt, |next| {
                 next.start_requested_ms = Some(unix_millis(self.adapters.clock.now()));
                 next.admit(action);
+                next.launch_dispatched = action == RollbackAction::Bootstrap;
             })?
             else {
                 return Ok(false);
@@ -1725,7 +2094,16 @@ impl InstallCoordinator {
                     self.kickstart().await?
                 }
                 (RollbackAction::Bootstrap, None) if self.adapters.daemon.quiescent()? => {
-                    self.bootstrap().await?
+                    if let Err((error, landing)) = self.bootstrap_landing().await {
+                        // Known not to have landed: a later reconcile may
+                        // start it again.
+                        if landing == Landing::NotLanded {
+                            let _ = self.store.advance_rollback(txn, &admitted, |next| {
+                                next.launch_dispatched = false;
+                            });
+                        }
+                        return Err(error);
+                    }
                 }
                 _ => return Err(not_quiescent()),
             }
@@ -1742,10 +2120,25 @@ impl InstallCoordinator {
         } else {
             None
         };
-        self.wait_ready(version, predecessor, None, true, progress)
+        // Codex l2r3 #3: the job was verified loaded above or this attempt
+        // dispatched its start: unloaded from the first read on is a stop.
+        self.wait_ready_seen(version, predecessor, None, true, None, true, progress)
             .await?;
         if let Some(admitted) = admitted {
-            self.settle_rollback(txn, &admitted, |_| {})?;
+            // Codex l3r1 #5a: the verified previous daemon's settlement
+            // records the handoff in the same write, so no state with the
+            // launch settled is left at `StartingPrevious` for a later
+            // pass to bootstrap again.
+            let handoff = admitted.phase == RollbackPhase::StartingPrevious;
+            if handoff {
+                let evidence = admitted.exchange.as_ref().ok_or_else(unexpected)?;
+                self.verify_exchanged_bundle(&evidence.previous).await?;
+            }
+            self.settle_rollback(txn, &admitted, |next| {
+                if handoff {
+                    next.phase = RollbackPhase::Relaunching;
+                }
+            })?;
             return Ok(false);
         }
         Ok(true)
@@ -1756,7 +2149,7 @@ impl InstallCoordinator {
         &self,
         progress: &mut Progress<'_>,
     ) -> Result<Option<InstallOutcome>, GuiError> {
-        let _guard = self.lifecycle.try_lock().map_err(|_| lifecycle_busy())?;
+        let _guard = self.hold()?;
         let _cancel = CancelScope(self);
         let Some(mut txn) = self.store.load()? else {
             return Ok(None);
@@ -1765,7 +2158,7 @@ impl InstallCoordinator {
             let host = self.adapters.host.clone();
             let (config, root) = blocking(move || host.rollback_scope()).await?;
             return self
-                .resume_rollback(&txn, &self.rollback_scope(&config, &root), progress)
+                .resume_rollback(&txn, &self.rollback_scope(&config, &root), false, progress)
                 .await
                 .map(Some);
         }
@@ -2088,13 +2481,25 @@ impl InstallCoordinator {
         progress: &mut Progress<'_>,
     ) -> Result<Seal, GuiError> {
         let mut prepared = false;
+        let ours = self.store.id(txn).ok();
         let result = self
             .drain_and_seal_inner(txn, hot, progress, &mut prepared)
             .await;
         // A sealed daemon ends the soft phase itself (stop exits; a hold
         // keeps a lease that yields anyway); an uncertain seal is left alone.
-        // Otherwise end it now; its 120 s TTL covers a crash.
-        if prepared && matches!(result, Ok(Seal::Cancelled) | Err(_)) {
+        // Otherwise end it now; its 120 s TTL covers a crash. Codex l2r1 #8:
+        // only while this flow still owns the update. `prepare:false` carries
+        // no owner, so after a take-back refusal (another transaction, or
+        // none) it would end a successor's soft phase; the TTL covers ours.
+        let still_ours = || {
+            result
+                .as_ref()
+                .err()
+                .is_none_or(|e| e.reason() != Some("update_owner_changed"))
+                && ours.is_some()
+                && self.store.id(txn).ok() == ours
+        };
+        if prepared && matches!(result, Ok(Seal::Cancelled) | Err(_)) && still_ours() {
             let _ = self
                 .adapters
                 .daemon
@@ -2104,30 +2509,34 @@ impl InstallCoordinator {
         result
     }
 
-    /// Slice 10d soft phase: with `daemon.drain_prepare`, ask background
-    /// passes to yield while writes still run, and wait (no lease, nothing
-    /// fenced) for the daemon's seal check to go idle, up to `DRAIN_WAIT`.
-    /// Then the lease and seal below run as before; they normally seal at
-    /// once. A cancel is handled by the loop below (no lease to release).
+    /// Soft phase: with `daemon.drain_prepare`, ask background passes to
+    /// yield while writes still run, and wait (no lease, nothing fenced)
+    /// for the daemon's seal check to go idle. There is no time limit: a
+    /// push or a Touch ID prompt is waited for as long as it takes, and the
+    /// dialog shows what it is and how long the wait has been (`waited`
+    /// counts from `since`, the start of the whole drain). Cancel ends it.
+    /// Then the lease and seal below run; they normally seal at once.
+    /// Returns whether the daemon has the soft phase at all.
     async fn soft_phase(
         &self,
         predecessor: &DaemonIdentity,
+        since: std::time::Instant,
         progress: &mut Progress<'_>,
         prepared: &mut bool,
-    ) -> Result<(), GuiError> {
+    ) -> Result<bool, GuiError> {
         let daemon = &self.adapters.daemon;
         let clock = &self.adapters.clock;
         let (_, status) = self.verified_drain_status().await?;
-        if !strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE)
-            || drain_observation(&status) != Some(DrainObservation::Absent)
-        {
-            return Ok(());
+        if !strata_client::has_feature(&status, strata_client::DRAIN_PREPARE_FEATURE) {
+            return Ok(false);
         }
-        let started = clock.monotonic();
-        let mut renew_at = started;
+        if drain_observation(&status) != Some(DrainObservation::Absent) {
+            return Ok(true);
+        }
+        let mut renew_at = clock.monotonic();
         loop {
             if self.cancel_state().requested {
-                return Ok(());
+                return Ok(true);
             }
             let now = clock.monotonic();
             if now >= renew_at {
@@ -2139,12 +2548,14 @@ impl InstallCoordinator {
             if peer != *predecessor {
                 return Err(daemon_identity());
             }
-            if report_draining(&status, progress)
-                || now.duration_since(started) >= super::drain_wait::DRAIN_WAIT
-            {
-                return Ok(());
+            if report_draining(&status, now.duration_since(since), progress) {
+                return Ok(true);
             }
+            // The wait has no limit: hold the lifecycle lock only around
+            // steps, never across the sleep (the Draining txn owns the daemon).
+            let ticket = self.let_go()?;
             clock.sleep(POLL).await;
+            self.take_back(ticket).await?;
         }
     }
 
@@ -2160,8 +2571,13 @@ impl InstallCoordinator {
         let predecessor = txn.from_daemon.as_ref().ok_or_else(unexpected)?.clone();
         self.phase(txn, Phase::Draining)?;
         self.set_cancel(CancelMode::Drain, false);
-        self.soft_phase(&predecessor, progress, prepared).await?;
+        let since = clock.monotonic();
+        let soft = self
+            .soft_phase(&predecessor, since, progress, prepared)
+            .await?;
         let mut lease: Option<LiveLease> = None;
+        // When this install took the lease it holds now (not a renewal).
+        let mut taken_at: Option<std::time::Instant> = None;
         loop {
             if self.cancel_state().requested {
                 self.close_cancel();
@@ -2185,8 +2601,34 @@ impl InstallCoordinator {
             if observation == DrainObservation::Absent {
                 lease = None;
             }
-            let idle = lease.is_some() && report_draining(&status, progress);
-            let step = next_drain_step(observation, lease.as_ref(), idle, clock.monotonic())?;
+            let now = clock.monotonic();
+            let idle =
+                lease.is_some() && report_draining(&status, now.duration_since(since), progress);
+            // Work that outlasts a short lease (admitted just before it) is
+            // waited for without the fence: let go and go back to the soft phase.
+            if soft
+                && !idle
+                && let (Some(live), Some(at)) = (lease.as_ref(), taken_at)
+                && now.duration_since(at) >= LEASE_PATIENCE
+            {
+                if self.cancel_state().requested {
+                    continue;
+                }
+                match daemon
+                    .drain(DrainAction::Release { lease_id: &live.id })
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) if error.reason() == Some("lease_lost") => {}
+                    Err(error) => return Err(error),
+                }
+                lease = None;
+                taken_at = None;
+                self.soft_phase(&predecessor, since, progress, prepared)
+                    .await?;
+                continue;
+            }
+            let step = next_drain_step(observation, lease.as_ref(), idle, now)?;
             let id = lease.as_ref().map(|live| live.id.as_str());
             let Some(action) = step.action(&predecessor, id)? else {
                 clock.sleep(POLL).await;
@@ -2254,6 +2696,9 @@ impl InstallCoordinator {
             };
             match daemon.drain(action).await {
                 Ok(Some(id)) if valid_lease_grant(Some(&id), renew) => {
+                    if renew.is_none() {
+                        taken_at = Some(clock.monotonic());
+                    }
                     lease = Some(LiveLease {
                         id,
                         peer: peer.clone(),
@@ -2549,6 +2994,10 @@ impl InstallCoordinator {
     }
 
     async fn unload(&self, job: &Job) -> Unload {
+        super::registration::drop_stamp_before(
+            &self.paths.app_support.join("update.json"),
+            super::registration::RegistrationChange::InstallBootout,
+        );
         let error = self
             .service(|service| {
                 service.bootout_targeted(
@@ -2911,7 +3360,20 @@ impl InstallCoordinator {
         }
         let details = self.store.install_details(txn)?;
         progress(UpdateState::StartingDaemon);
-        let bootstrap = self.needs_bootstrap(txn).await?;
+        let bootstrap = match self.needs_bootstrap(txn).await? {
+            StartNeed::Loaded => false,
+            StartNeed::Unloaded => true,
+            StartNeed::StoppedSinceRead { .. } => {
+                // Codex l3r2 #3a: as a start that landed and is gone again
+                // (below), and a retry refuses the same way.
+                self.store
+                    .edit_install(txn, None, |details| details.loaded_seen = true)?;
+                progress(UpdateState::DaemonFailed {
+                    reason: "cli_stopped".into(),
+                });
+                return Err(super::registration::cli_stopped());
+            }
+        };
         if details.start_requested_ms.is_none()
             || (bootstrap
                 && (txn.phase == Phase::StartingDaemon.name()
@@ -2933,53 +3395,86 @@ impl InstallCoordinator {
             return Ok(InstallOutcome::Relaunch);
         }
         if bootstrap {
+            // Codex l2r1 #3: this start already landed and the job is gone
+            // again: someone stopped it (a 0.3.4–0.3.6 CLI records no
+            // intent). It stays down until recovery Start. Codex l2r2 #4:
+            // so does a start that was dispatched and may have landed (a
+            // child past its deadline, or an app that died after dispatch).
+            if details.loaded_seen || details.launch_dispatched {
+                progress(UpdateState::DaemonFailed {
+                    reason: "cli_stopped".into(),
+                });
+                return Err(super::registration::cli_stopped());
+            }
             let host = self.adapters.host.clone();
             let plist = self.paths.plist.clone();
             blocking(move || host.refresh_plist(&plist)).await?;
-            self.bootstrap().await?;
+            if let Err(error) = self.launch_journaled(txn).await {
+                // A recorded CLI stop: the dialog shows it, and recovery
+                // offers Start for the unloaded target (Codex l2r1 #7).
+                if error.reason() == Some("cli_stopped") {
+                    progress(UpdateState::DaemonFailed {
+                        reason: "cli_stopped".into(),
+                    });
+                }
+                return Err(error);
+            }
         }
 
         if details.permission_wait_elapsed_ms.is_none() {
             self.phase(txn, Phase::WaitingDaemon)?;
         }
+        // Codex l2r1 #7: the installed target's hash, when readable. A
+        // daemon that reports another running image is never `Updated`.
+        let target_cdhash = {
+            let host = self.adapters.host.clone();
+            blocking(move || Ok(host.daemon_cdhash())).await?
+        };
         self.wait_ready(
             &self.paths.app_version,
             txn.from_daemon.as_ref(),
             Some(txn.clone()),
             false,
+            target_cdhash.as_deref(),
             progress,
         )
         .await?;
         if self.inspect_for_recovery(txn, progress).await? != Installed::Target {
             return Err(unexpected());
         }
-        if let Some(home) = self.paths.plist.parent().and_then(Path::parent).and_then(Path::parent)
+        if let Some(home) = self
+            .paths
+            .plist
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
         {
-            let cdhash = crate::update::exec::bundled_daemon_cdhash(home)
-                .ok()
-                .flatten();
-            let _ = crate::update::registration::write_stamp(
+            crate::update::registration::record_serving(
                 home,
                 &crate::update::registration::RegistrationStamp::from_bundle(
                     &self.paths.app_version,
-                    cdhash,
+                    target_cdhash,
                 ),
+                &self.program,
+                self.adapters.service.as_ref(),
             );
         }
         self.finish(txn, InstallOutcome::Updated, progress)
     }
 
-    async fn needs_bootstrap(&self, txn: &Txn) -> Result<bool, GuiError> {
+    async fn needs_bootstrap(&self, txn: &Txn) -> Result<StartNeed, GuiError> {
         if txn.was_enabled == Some(false) {
             return Err(agent_disabled());
         }
         let interrupted = txn.phase == Phase::Interrupted.name();
+        // Codex l3r2 #3a: the shutdown record seen with the first read, so
+        // a stop between the two reads is kept whether or not a running
+        // daemon records its exit.
+        let baseline = self.shutdown_identity().await;
+        let first_loaded = self.job().await?.is_some();
         // An earlier App may have crashed after recording Interrupted. Its
         // earlier lock and socket probes cannot authorize this enable.
-        if self.job().await?.is_none()
-            && interrupted
-            && !matches!(self.adapters.daemon.quiescent(), Ok(true))
-        {
+        if !first_loaded && interrupted && !matches!(self.adapters.daemon.quiescent(), Ok(true)) {
             return Err(not_quiescent());
         }
         self.restore_enabled(txn).await?;
@@ -2988,16 +3483,99 @@ impl InstallCoordinator {
         if unloaded && txn.was_enabled != Some(true) {
             return Err(unexpected());
         }
-        Ok(unloaded)
+        Ok(match (first_loaded, unloaded) {
+            (_, false) => StartNeed::Loaded,
+            // Codex l3r2 #3a: nothing between the reads unloads the job
+            // (they only enable it), so the job seen loaded and now gone
+            // was stopped by someone else (a 0.3.4-0.3.6 CLI records no
+            // intent). It is not bootstrapped again.
+            (true, true) => StartNeed::StoppedSinceRead { baseline },
+            (false, true) => StartNeed::Unloaded,
+        })
     }
 
+    /// Slice 1b: every Install and rollback launch runs under the launch
+    /// gate (registration::gated_launch) when the adapter names the config
+    /// dir. A recorded CLI stop refuses before dispatch (`cli_stopped`, a
+    /// pre-dispatch error) and the txn waits for Start or `daemon start`.
     async fn bootstrap(&self) -> Result<(), GuiError> {
+        self.bootstrap_landing().await.map_err(|(error, _)| error)
+    }
+
+    /// [`Self::bootstrap`], and on error what it left behind (Codex l2r2
+    /// #4). An app task that died during it counts as uncertain. Codex
+    /// l2r2 #5: the bundle, plist and program are validated again inside
+    /// the gate, right before the call (the plist may have changed while
+    /// this waited for the gate).
+    async fn bootstrap_landing(&self) -> Result<(), (GuiError, Landing)> {
         let plist = self.paths.plist.clone();
-        self.service(move |service| service.bootstrap(&plist)).await
+        let dir = self.adapters.daemon.config_dir();
+        let service = self.adapters.service.clone();
+        let host = self.adapters.host.clone();
+        let bundle = self.paths.bundle.clone();
+        let program = self.program.clone();
+        super::registration::drop_stamp_before(
+            &self.paths.app_support.join("update.json"),
+            super::registration::RegistrationChange::InstallBootstrap,
+        );
+        let launch = tokio::task::spawn_blocking(move || {
+            let service = service.as_ref();
+            let dispatched = std::cell::Cell::new(false);
+            gate(dir.as_deref(), service, || {
+                host.validate(&bundle, &plist, &program)?;
+                dispatched.set(true);
+                service.bootstrap(&plist)
+            })
+            .map_err(|error| {
+                let landing =
+                    crate::service::landing_after_error(service, dispatched.get(), &error);
+                (error, landing)
+            })
+        });
+        launch.await.unwrap_or_else(|e| {
+            Err((
+                GuiError::internal(format!("Update operation failed: {e}")),
+                Landing::Uncertain,
+            ))
+        })
+    }
+
+    /// Codex l2r2 #4: the forward start's launch, journaled. The dispatch
+    /// and the shutdown baseline are saved before the call; a launch known
+    /// not to have landed clears the dispatch, one that landed records
+    /// `loaded_seen`, and an uncertain one keeps the dispatch (an unloaded
+    /// job then waits for recovery Start).
+    async fn launch_journaled(&self, txn: &Txn) -> Result<(), GuiError> {
+        let baseline = self.shutdown_identity().await.unwrap_or_default();
+        self.store.edit_install(txn, None, |details| {
+            details.launch_dispatched = true;
+            details.launch_baseline.get_or_insert(baseline);
+        })?;
+        match self.bootstrap_landing().await {
+            Ok(()) => self
+                .store
+                .edit_install(txn, None, |details| details.loaded_seen = true),
+            Err((error, landing)) => {
+                let _ = match landing {
+                    Landing::NotLanded => self.store.edit_install(txn, None, |details| {
+                        details.launch_dispatched = false;
+                    }),
+                    Landing::Landed => self
+                        .store
+                        .edit_install(txn, None, |details| details.loaded_seen = true),
+                    Landing::Uncertain => Ok(()),
+                };
+                Err(error)
+            }
+        }
     }
 
     async fn kickstart(&self) -> Result<(), GuiError> {
-        self.service(|service| service.kickstart(AGENT_LABEL)).await
+        let dir = self.adapters.daemon.config_dir();
+        self.service(move |service| {
+            gate(dir.as_deref(), service, || service.kickstart(AGENT_LABEL))
+        })
+        .await
     }
 
     async fn require_enabled(&self) -> Result<(), GuiError> {
@@ -3149,28 +3727,70 @@ impl InstallCoordinator {
         if self.daemon_version().await? != txn.from {
             return Err(unexpected());
         }
-        let starts = self.start_without_fence().await?;
+        let starts = match self.start_without_fence(txn).await? {
+            Resume::Serving => false,
+            Resume::Started => true,
+            // Codex l3r2 #3b: an earlier recovery's start landed and the
+            // job is gone: a stop, kept.
+            Resume::StoppedAfterLanding => {
+                return self.finish_stopped(txn, outcome, progress).await;
+            }
+        };
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
-        self.wait_ready(&txn.from, predecessor, None, true, progress)
-            .await?;
+        // Codex l3r1 #5c: `start_without_fence` saw the job loaded or
+        // loaded it itself: unloaded from the first read on is a stop.
+        match self
+            .wait_ready_seen(&txn.from, predecessor, None, true, None, true, progress)
+            .await
+        {
+            Ok(()) => {}
+            Err(error) if error.reason() == Some("cli_stopped") => {
+                return self.finish_stopped(txn, outcome, progress).await;
+            }
+            Err(error) => return Err(error),
+        }
         self.require_previous(txn).await?;
         self.finish(txn, outcome, progress)
     }
 
     /// This path had no successful bootout. A loaded job needs kickstart;
-    /// an already serving job stays in place.
-    async fn start_without_fence(&self) -> Result<bool, GuiError> {
+    /// an already serving job stays in place. Codex l3r2 #3b: a loaded job,
+    /// and a bootstrap from here on its dispatch, is journaled
+    /// (`resume_landed`) so a later recovery that finds the job unloaded
+    /// keeps that stop instead of starting it again.
+    async fn start_without_fence(&self, txn: &Txn) -> Result<Resume, GuiError> {
         self.require_enabled().await?;
+        let landed = self.store.install_details(txn)?.resume_landed;
+        let mark = |landed: bool| {
+            self.store
+                .edit_install(txn, None, |details| details.resume_landed = landed)
+        };
         match self.job().await? {
-            Some(job) if job.pid.is_some() => Ok(false),
-            Some(_) if self.adapters.daemon.quiescent()? => {
-                self.kickstart().await?;
-                Ok(true)
+            Some(job) if job.pid.is_some() => {
+                mark(true)?;
+                Ok(Resume::Serving)
             }
-            Some(_) => Err(not_quiescent()),
+            // Codex l3r3 #5: the registration is journaled before the
+            // fallible quiescence check, so a refused resume keeps it: a
+            // later recovery that finds the job unloaded keeps that stop.
+            Some(_) => {
+                mark(true)?;
+                if !self.adapters.daemon.quiescent()? {
+                    return Err(not_quiescent());
+                }
+                self.kickstart().await?;
+                Ok(Resume::Started)
+            }
+            None if landed => Ok(Resume::StoppedAfterLanding),
             None if self.adapters.daemon.quiescent()? => {
-                self.bootstrap().await?;
-                Ok(true)
+                mark(true)?;
+                if let Err((error, landing)) = self.bootstrap_landing().await {
+                    if landing == Landing::NotLanded {
+                        let _ = mark(false);
+                    }
+                    return Err(error);
+                }
+                Ok(Resume::Started)
             }
             None => Err(not_quiescent()),
         }
@@ -3413,16 +4033,34 @@ impl InstallCoordinator {
         if self.daemon_version().await? != txn.from {
             return Err(unexpected());
         }
+        // Codex l2r3 #3: an earlier pass of this recovery dispatched its
+        // start (journaled below) and the job is gone again: a stop (a
+        // frozen CLI's) after that start. It is not repeated.
+        let (launched, launch_baseline) = {
+            let details = self.store.install_details(txn)?;
+            let baseline = details.launch_baseline.filter(|saved| !saved.is_empty());
+            (details.launch_dispatched || details.loaded_seen, baseline)
+        };
         match self.needs_bootstrap(txn).await {
-            Ok(true) => {
+            Ok(StartNeed::StoppedSinceRead { baseline }) => {
+                // Codex l3r2 #3a: the job this recovery read loaded was
+                // stopped before its second read: closed, the stop kept.
+                self.require_previous(txn).await?;
+                self.note_external_stop_since(baseline).await;
+                return self.finish(txn, outcome, progress);
+            }
+            Ok(StartNeed::Unloaded) if launched => {
+                return self.finish_stopped(txn, outcome, progress).await;
+            }
+            Ok(StartNeed::Unloaded) => {
                 if txn.phase == Phase::Interrupted.name()
                     && !matches!(self.adapters.daemon.quiescent(), Ok(true))
                 {
                     return Ok(fence_uncertain(progress));
                 }
-                self.bootstrap().await?;
+                self.launch_journaled(txn).await?;
             }
-            Ok(false) => {}
+            Ok(StartNeed::Loaded) => {}
             Err(error) if error.reason() == Some("update_not_quiescent") => {
                 return Ok(fence_uncertain(progress));
             }
@@ -3432,12 +4070,78 @@ impl InstallCoordinator {
             // There was no healthy predecessor. The verified old bundle
             // and its registered job are enough for step 8(b).
             self.loaded().await?;
+            // Codex l3r1 #5b: that job has no process to record a SIGTERM,
+            // so the landing (and its baseline) must outlive the
+            // transaction: a later frozen CLI stop is then kept by the
+            // supervisor instead of restarted.
+            self.note_external_stop_since(launch_baseline).await;
         } else {
-            self.wait_ready(&txn.from, txn.from_daemon.as_ref(), None, false, progress)
-                .await?;
+            // Codex l2r3 #3: the job is loaded (by this bootstrap or
+            // before): unloaded from the first read on is a stop.
+            match self
+                .wait_ready_seen(
+                    &txn.from,
+                    txn.from_daemon.as_ref(),
+                    None,
+                    false,
+                    None,
+                    true,
+                    progress,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if error.reason() == Some("cli_stopped") => {
+                    return self.finish_stopped(txn, outcome, progress).await;
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.require_previous(txn).await?;
         self.finish(txn, outcome, progress)
+    }
+
+    /// Codex l2r3 #3: the old bundle is back and verified, and its job was
+    /// stopped after this recovery loaded it. The transaction closes with
+    /// the stop kept for the supervisor ([`Self::note_external_stop`]);
+    /// Start restarts it.
+    async fn finish_stopped(
+        &self,
+        txn: &Txn,
+        outcome: InstallOutcome,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        self.require_previous(txn).await?;
+        self.note_external_stop().await;
+        self.finish(txn, outcome, progress)
+    }
+
+    /// Record a stop the app saw of a job it loaded, for the supervisor
+    /// (best effort: without a config dir there is no shutdown record).
+    async fn note_external_stop(&self) {
+        if let Some(dir) = self.adapters.daemon.config_dir() {
+            let store = TxnStore::new(self.store.path().to_path_buf());
+            let _ = blocking(move || {
+                crate::update::reregister_journal::note_external_stop(&store, &dir)
+            })
+            .await;
+        }
+    }
+
+    /// [`Self::note_external_stop`] with the shutdown record seen before
+    /// this flow's launch (`baseline`) also counting as "none since".
+    async fn note_external_stop_since(&self, baseline: Option<String>) {
+        if let Some(dir) = self.adapters.daemon.config_dir() {
+            let store = TxnStore::new(self.store.path().to_path_buf());
+            let _ = blocking(move || {
+                crate::update::reregister_journal::note_external_stop_since(
+                    &store,
+                    &dir,
+                    baseline.as_deref(),
+                )
+            })
+            .await;
+        }
     }
 
     async fn bootout_failed(
@@ -3479,12 +4183,30 @@ impl InstallCoordinator {
             progress(UpdateState::CancelBlocked);
             return Ok(InstallOutcome::CancelBlocked);
         };
-        let starts = self.start_without_fence().await?;
+        let (starts, stopped) = match self.start_without_fence(txn).await? {
+            Resume::Serving => (false, false),
+            Resume::Started => (true, false),
+            // Codex l3r2 #3b: an earlier recovery's start landed and the
+            // job is gone: a stop, kept.
+            Resume::StoppedAfterLanding => (false, true),
+        };
         let predecessor = starts.then_some(txn.from_daemon.as_ref()).flatten();
-        self.wait_ready(&version, predecessor, None, true, progress)
-            .await?;
+        // Codex l3r1 #5c: as in `resume_old`, the job was seen loaded or
+        // loaded here; a stop before the first read is kept, not healed.
+        let stopped = stopped
+            || match self
+                .wait_ready_seen(&version, predecessor, None, true, None, true, progress)
+                .await
+            {
+                Ok(()) => false,
+                Err(error) if error.reason() == Some("cli_stopped") => true,
+                Err(error) => return Err(error),
+            };
         if self.bundle_info_at(&self.paths.bundle).await?.version != version {
             return Err(unexpected());
+        }
+        if stopped {
+            self.note_external_stop().await;
         }
         self.finish(txn, outcome, progress)
     }
@@ -3535,8 +4257,37 @@ impl InstallCoordinator {
         &self,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
+        journal: Option<Txn>,
+        require_unsealed: bool,
+        expected_cdhash: Option<&str>,
+        progress: &mut Progress<'_>,
+    ) -> Result<(), GuiError> {
+        self.wait_ready_seen(
+            version,
+            predecessor,
+            journal,
+            require_unsealed,
+            expected_cdhash,
+            false,
+            progress,
+        )
+        .await
+    }
+
+    /// [`Self::wait_ready`]; `loaded_before`: this flow already verified
+    /// the job running or loaded it itself (Codex l2r3 #3: a rollback's
+    /// verified handoff, its own bootstrap, `finish_old`'s bootstrap), so
+    /// the job unloaded from the first read on is someone's stop, never
+    /// healed.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_ready_seen(
+        &self,
+        version: &str,
+        predecessor: Option<&DaemonIdentity>,
         mut journal: Option<Txn>,
         require_unsealed: bool,
+        expected_cdhash: Option<&str>,
+        loaded_before: bool,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
@@ -3555,9 +4306,22 @@ impl InstallCoordinator {
             .unwrap_or_else(|| clock.now().duration_since(since).unwrap_or_default());
         let mut mark = clock.monotonic();
         let mut paused = paused_at.is_some();
+        // A permission prompt shown during a bounded (transaction-less) wait.
+        let mut permission_shown = false;
         let mut reason = "start_timeout";
         let mut unloaded = 0_u8;
         let mut healed = false;
+        // Codex l2r1 #3: nothing in this wait unloads the job or SIGTERMs a
+        // daemon, so once the job was seen loaded (or a run ended on SIGTERM
+        // after `baseline`), an unloaded job is someone's stop.
+        // Codex l2r2 #4: a dispatched start may have landed, and the
+        // baseline is the one saved before its dispatch (a relaunched app
+        // still sees a SIGTERM since then).
+        let mut seen_loaded = details.loaded_seen || details.launch_dispatched || loaded_before;
+        let baseline = match details.launch_baseline.clone() {
+            Some(saved) => (!saved.is_empty()).then_some(saved),
+            None => self.shutdown_identity().await,
+        };
         progress(if paused {
             UpdateState::WaitingPermission
         } else {
@@ -3565,6 +4329,13 @@ impl InstallCoordinator {
         });
         loop {
             let job = self.job().await;
+            if matches!(&job, Ok(Some(_))) && !seen_loaded {
+                seen_loaded = true;
+                if let Some(txn) = &journal {
+                    self.store
+                        .edit_install(txn, None, |details| details.loaded_seen = true)?;
+                }
+            }
             let status = self.adapters.daemon.status().await;
             let now = clock.monotonic();
             if !paused {
@@ -3575,6 +4346,7 @@ impl InstallCoordinator {
             let looks_not_serving =
                 matches!(&job, Ok(Some(job)) if job.pid.is_none()) && status.is_err();
             let mut rollback_path = None;
+            let mut asking = false;
             match (job, status) {
                 (Ok(Some(job)), Ok(status)) => {
                     unloaded = 0;
@@ -3584,9 +4356,19 @@ impl InstallCoordinator {
                             .is_ok_and(|new| new.pid != old.pid && new.started > old.started)
                     });
                     let drain = drain_observation(&status);
+                    // Codex l2r1 #7: a known running-image hash that is not
+                    // the target's is never ready (a missing one proves
+                    // nothing either way: older daemons, unreadable hash).
+                    let other_image = expected_cdhash.is_some_and(|expected| {
+                        super::registration::reports_running_hash(&status)
+                            && status["cdhash"]
+                                .as_str()
+                                .is_some_and(|found| !found.eq_ignore_ascii_case(expected))
+                    });
                     if reply_matches
                         && status["version"] == version
                         && new_process
+                        && !other_image
                         && (!require_unsealed
                             || (drain == Some(DrainObservation::Absent)
                                 && identity(&status).is_ok()))
@@ -3608,11 +4390,17 @@ impl InstallCoordinator {
                         "daemon_identity"
                     } else if status["version"] != version {
                         "daemon_version"
+                    } else if other_image {
+                        "daemon_cdhash"
                     } else {
                         "draining"
                     };
                 }
-                (Ok(Some(job)), Err(e)) if job.pid.is_some() && waiting_permission(&e) => {
+                (Ok(Some(job)), Err(e))
+                    if job.pid.is_some()
+                        && waiting_permission(&e)
+                        && (journal.is_some() || self.store.load()?.is_some()) =>
+                {
                     if !paused {
                         if let Some(txn) = &mut journal {
                             self.install_phase(txn, Phase::WaitingPermission, |details| {
@@ -3622,8 +4410,26 @@ impl InstallCoordinator {
                         progress(UpdateState::WaitingPermission);
                     }
                     paused = true;
+                    // An unanswered macOS prompt can wait for ever: let go
+                    // of the lifecycle lock across the sleep whenever an
+                    // open transaction owns the daemon (Codex r3 #4: not only
+                    // when this caller journals the phase). `journal` decides
+                    // only the `WaitingPermission` phase write.
+                    let ticket = self.let_go()?;
                     clock.sleep(POLL).await;
+                    self.take_back(ticket).await?;
                     continue;
+                }
+                (Ok(Some(job)), Err(e)) if job.pid.is_some() && waiting_permission(&e) => {
+                    // No open transaction owns the daemon, so nothing may
+                    // let go of the lock: the wait is not paused and the
+                    // start budget bounds it (Codex r3 #4).
+                    if !permission_shown {
+                        progress(UpdateState::WaitingPermission);
+                        permission_shown = true;
+                    }
+                    reason = "waiting_permission";
+                    asking = true;
                 }
                 (_, Err(e)) if e.reason() == Some("store_unavailable") => {
                     reason = "store_unavailable";
@@ -3647,7 +4453,30 @@ impl InstallCoordinator {
                                 json!({ "reason": "agent_removed" }),
                             ));
                         }
-                        self.bootstrap().await?;
+                        // Codex l2r1 #3: a stop by a CLI that records no
+                        // intent is not healed either.
+                        if seen_loaded || self.sigterm_since(baseline.clone()).await {
+                            progress(UpdateState::DaemonFailed {
+                                reason: "cli_stopped".into(),
+                            });
+                            return Err(super::registration::cli_stopped());
+                        }
+                        // Codex r3 #1: two unloaded reads may be a CLI
+                        // stop; the heal runs under the launch gate and
+                        // honors a recorded stop. Codex l2r2 #4: journaled
+                        // like the start itself when this wait owns a txn.
+                        let healing = match &journal {
+                            Some(txn) => self.launch_journaled(txn).await,
+                            None => self.bootstrap().await,
+                        };
+                        if let Err(error) = healing {
+                            if error.reason() == Some("cli_stopped") {
+                                progress(UpdateState::DaemonFailed {
+                                    reason: "cli_stopped".into(),
+                                });
+                            }
+                            return Err(error);
+                        }
                         healed = true;
                         unloaded = 0;
                     }
@@ -3655,6 +4484,10 @@ impl InstallCoordinator {
                 _ => {
                     unloaded = 0;
                 }
+            }
+            if permission_shown && !asking {
+                permission_shown = false;
+                progress(UpdateState::WaitingDaemon { since });
             }
             if paused {
                 paused = false;
@@ -3668,6 +4501,22 @@ impl InstallCoordinator {
                 progress(UpdateState::WaitingDaemon { since });
             }
             if elapsed >= START_BUDGET {
+                // Codex l3r3 #3: a frozen CLI stop can land inside the final
+                // status RPC (the poll's job read saw the job, the call
+                // failed), leaving the deadline with no absent read. Confirm
+                // the registration first: absent on two reads after the job
+                // was seen loaded (or a SIGTERM since the baseline) is that
+                // stop, never a timeout a shipped restored app restarts.
+                if !healed
+                    && matches!(self.job().await, Ok(None))
+                    && matches!(self.job().await, Ok(None))
+                    && (seen_loaded || self.sigterm_since(baseline.clone()).await)
+                {
+                    progress(UpdateState::DaemonFailed {
+                        reason: "cli_stopped".into(),
+                    });
+                    return Err(super::registration::cli_stopped());
+                }
                 progress(UpdateState::DaemonFailed {
                     reason: reason.into(),
                 });
@@ -3684,6 +4533,31 @@ impl InstallCoordinator {
             }
             clock.sleep(POLL.min(START_BUDGET - elapsed)).await;
         }
+    }
+
+    /// The shutdown record's identity now, when the daemon names its
+    /// config dir.
+    async fn shutdown_identity(&self) -> Option<String> {
+        let dir = self.adapters.daemon.config_dir()?;
+        blocking(move || Ok(super::registration::last_shutdown_identity(&dir)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Codex l2r1 #3: a daemon run ended on SIGTERM after `baseline` was
+    /// read (its early-SIGTERM record). A failed read counts as one.
+    async fn sigterm_since(&self, baseline: Option<String>) -> bool {
+        let Some(dir) = self.adapters.daemon.config_dir() else {
+            return false;
+        };
+        blocking(move || {
+            use super::registration::{last_shutdown_identity, last_shutdown_mode};
+            Ok(last_shutdown_mode(&dir).as_deref() == Some("sigterm")
+                && last_shutdown_identity(&dir) != baseline)
+        })
+        .await
+        .unwrap_or(true)
     }
 
     async fn can_offer_not_serving(&self) -> bool {
@@ -4014,10 +4888,10 @@ fn retain_target(attempt: &mut RollbackAttempt, reason: TargetRecovery) {
     attempt.target_recovery = Some(reason);
 }
 
-fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
+fn report_draining(status: &Value, waited: Duration, progress: &mut Progress<'_>) -> bool {
     // The daemon's own seal check, or the legacy view for an older daemon.
     if let Ok(view) = strata_client::drain_idle(status) {
-        progress(super::drain_wait::draining(&view, Duration::ZERO, false));
+        progress(super::drain_wait::draining(&view, waited, false));
         return view.idle;
     }
     let inflight = list(status, "inflight");
@@ -4030,7 +4904,7 @@ fn report_draining(status: &Value, progress: &mut Progress<'_>) -> bool {
         inflight,
         background,
         blockers: Vec::new(),
-        waited_s: 0,
+        waited_s: waited.as_secs() / 5 * 5,
         hidden: false,
     });
     idle
@@ -4115,6 +4989,17 @@ fn unexpected() -> GuiError {
     )
 }
 
+fn gate(
+    dir: Option<&Path>,
+    service: &dyn ServiceManager,
+    dispatch: impl FnOnce() -> Result<(), GuiError>,
+) -> Result<(), GuiError> {
+    match dir {
+        Some(dir) => crate::update::registration::gated_launch(dir, service, dispatch),
+        None => dispatch(),
+    }
+}
+
 fn agent_disabled() -> GuiError {
     problem(
         Code::Unsupported,
@@ -4131,12 +5016,73 @@ fn daemon_identity() -> GuiError {
     )
 }
 
+/// The first release whose startup reads the registration stamp (v0.3.6
+/// update/registration.rs; v0.3.5 has no such file). An unreadable version
+/// counts as a reader.
+const HANDOFF_STAMP_READER: &str = "0.3.6";
+
+fn reads_handoff_stamp(version: &str) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FROM_READS_STAMP.with(std::cell::Cell::get) {
+        return forced;
+    }
+    !matches!(
+        release_cmp(version, HANDOFF_STAMP_READER),
+        Some(Ordering::Less)
+    )
+}
+
+fn handoff_unrecorded(from: &str, error: &GuiError) -> GuiError {
+    GuiError::new(
+        Code::Unknown,
+        format!(
+            "GIT STRATA {from} is restored, but the rollback could not be finished for it: \
+             {} Fix that, then choose Roll Back again.",
+            error.message
+        ),
+        json!({"reason": "update_handoff_unrecorded", "from": from}),
+    )
+}
+
 fn not_quiescent() -> GuiError {
     problem(
         Code::Busy,
         "update_not_quiescent",
         "Cannot verify that the bundled daemon is stopped",
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests of the restored App's own handoff wait: an outgoing App left
+    /// the journal at `Relaunching` (a restored App at or after
+    /// `STOP_AWARE_HANDOFF`).
+    static HOLD_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the transaction's `from` release reads the registration
+    /// stamp, overriding its version (the harness restores "0.3.0").
+    static FROM_READS_STAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`InstallCoordinator::start_without_fence`] did.
+enum Resume {
+    /// The job already serves.
+    Serving,
+    /// It kickstarted the loaded job or bootstrapped the unloaded one.
+    Started,
+    /// The job is unloaded after an earlier recovery's start landed
+    /// (`resume_landed`, Codex l3r2 #3b): someone stopped it.
+    StoppedAfterLanding,
+}
+
+/// What [`InstallCoordinator::needs_bootstrap`] found on its second read.
+enum StartNeed {
+    /// The job is registered.
+    Loaded,
+    /// The job is not registered, and was not on the first read either.
+    Unloaded,
+    /// The first read saw the job and the second did not (Codex l3r2 #3a):
+    /// a stop, with the shutdown record seen before the first read.
+    StoppedSinceRead { baseline: Option<String> },
 }
 
 #[cfg(test)]

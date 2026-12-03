@@ -76,11 +76,18 @@ struct FakeState {
     /// Advertise `daemon.drain_prepare` (slice 10d soft phase).
     prepare_feature: bool,
     prepared: bool,
+    /// A successor replaces the open transaction (same content, new ID)
+    /// during the first sleep of the soft phase, while the flow has let go
+    /// of the lifecycle lock.
+    replace_txn_in_soft_wait: bool,
     hot_ready: bool,
     lease_expires: Option<u64>,
     drain_status_override: Option<Option<Value>>,
     drain_status_override_until: Option<u64>,
     drain_busy_until: u64,
+    /// The first `acquire` makes the daemon busy for this many more seconds
+    /// (a request admitted just before the lease).
+    busy_on_acquire: Option<u64>,
     seal_race: Option<&'static str>,
     seals: u32,
     seal_at: Option<u64>,
@@ -104,6 +111,48 @@ struct FakeState {
     replace_during_confirmation: Option<&'static str>,
     close_error: Option<Value>,
     calls: Vec<(&'static str, u64)>,
+    /// The daemon's config dir: launches run under its launch gate.
+    config_dir: Option<PathBuf>,
+    /// At this fake second a 0.3.4–0.3.6 CLI boots the job out (no intent).
+    frozen_bootout_at: Option<u64>,
+    /// The installed bundle's daemon CDHash (`InstallHost::daemon_cdhash`).
+    bundled_cdhash: Option<&'static str>,
+    /// The running image's CDHash the daemon reports
+    /// (`daemon.cdhash_running`).
+    running_cdhash: Option<&'static str>,
+    /// Codex l2r2 #4: `bootstrap`'s child outlives its deadline: the call
+    /// fails with nothing loaded yet and the child still running.
+    bootstrap_times_out: bool,
+    /// Codex l2r3 #2: as `bootstrap_times_out`, but the child landed, was
+    /// booted out by a frozen CLI and exited before the error is classified.
+    bootstrap_times_out_settled: bool,
+    /// Codex l2r3 #3: right after a bootstrap lands, before anything else
+    /// reads launchd, a 0.3.4-0.3.6 CLI boots the job out (no intent, no
+    /// shutdown record: the daemon never ran).
+    frozen_bootout_after_bootstrap: bool,
+    /// `bootstrap` fails outright: its child exited, nothing loaded.
+    bootstrap_fails: bool,
+    /// The app dies right after its bootstrap landed (the call panics with
+    /// the job loaded).
+    crash_after_bootstrap: bool,
+    /// A launchctl child of ours is still running (`mutation_outstanding`).
+    outstanding: bool,
+    /// Codex l2r2 #5: inside the launch gate, at the settle check right
+    /// before dispatch, the plist is replaced (`validate` then fails).
+    replace_plist_on_settle: bool,
+    plist_replaced: bool,
+    /// Codex l2r3 #1: at the next clock sleep (recovery Start's gap between
+    /// its two unloaded samples), a current CLI's `daemon stop` records a
+    /// new intent in `config_dir`.
+    stop_on_sleep: bool,
+    /// Codex l3r2 #3a: at the next enabled-state read while the job is
+    /// loaded (between `needs_bootstrap`'s two job reads), a 0.3.4-0.3.6
+    /// CLI boots the job out (no intent, no shutdown record).
+    frozen_bootout_on_enabled_check: bool,
+    /// Codex l3r3 #3: this many fake seconds after the last bootstrap, a
+    /// 0.3.4-0.3.6 CLI boots the job out inside a status RPC: the poll's
+    /// job read before it saw the job, the RPC fails.
+    frozen_bootout_in_status_after: Option<u64>,
 }
 
 impl Default for FakeState {
@@ -134,11 +183,18 @@ impl Default for FakeState {
             hot_feature: false,
             prepare_feature: false,
             prepared: false,
+            replace_txn_in_soft_wait: false,
+            stop_on_sleep: false,
+            frozen_bootout_on_enabled_check: false,
+            frozen_bootout_in_status_after: None,
+            bootstrap_times_out_settled: false,
+            frozen_bootout_after_bootstrap: false,
             hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
             drain_status_override_until: None,
             drain_busy_until: 0,
+            busy_on_acquire: None,
             seal_race: None,
             seals: 0,
             seal_at: None,
@@ -162,9 +218,22 @@ impl Default for FakeState {
             replace_during_confirmation: None,
             close_error: None,
             calls: Vec::new(),
+            config_dir: None,
+            frozen_bootout_at: None,
+            bundled_cdhash: None,
+            running_cdhash: None,
+            bootstrap_times_out: false,
+            bootstrap_fails: false,
+            crash_after_bootstrap: false,
+            outstanding: false,
+            replace_plist_on_settle: false,
+            plist_replaced: false,
         }
     }
 }
+
+/// The lifecycle lock a [`Fake`] sleep checks, and what each check saw.
+type SleepProbe = (Arc<tokio::sync::Mutex<()>>, Vec<bool>);
 
 struct Fake {
     epoch: Instant,
@@ -176,6 +245,8 @@ struct Fake {
     state: Mutex<FakeState>,
     /// `refresh_plist` calls: once per cold start, before its bootstrap.
     refreshes: AtomicU64,
+    /// When set, each sleep records whether this lifecycle lock was free.
+    sleep_probe: Mutex<Option<SleepProbe>>,
 }
 
 impl Fake {
@@ -201,6 +272,13 @@ impl Fake {
             state.disable_at = None;
             state.disabled = true;
             self.record(&mut state, "disable_effect");
+        }
+        if state.frozen_bootout_at.is_some_and(|at| now >= at) {
+            state.frozen_bootout_at = None;
+            state.loaded = false;
+            state.pid = None;
+            state.boot_at = None;
+            self.record(&mut state, "frozen_bootout");
         }
         if let Some(sealed_at) = state.seal_at {
             match state.stop {
@@ -270,6 +348,13 @@ impl Fake {
         state.last_exit = i32::from(matches!(state.boot, Boot::Codesign(_)));
         state.pid = matches!(state.boot, Boot::Permission(_)).then_some(PID + 10);
         state.boot_at = Some(self.seconds());
+        if op == "bootstrap" && state.frozen_bootout_after_bootstrap {
+            state.frozen_bootout_after_bootstrap = false;
+            state.loaded = false;
+            state.pid = None;
+            state.boot_at = None;
+            self.record(state, "frozen_bootout");
+        }
     }
 
     fn assert_target_recovery(&self, state: &FakeState) {
@@ -344,6 +429,7 @@ impl Harness {
             update_lock: paths.app_support.join("update.lock"),
             state: Mutex::new(FakeState::default()),
             refreshes: AtomicU64::new(0),
+            sleep_probe: Mutex::new(None),
         });
         let adapters = InstallAdapters {
             service: fake.clone(),
@@ -460,6 +546,29 @@ impl Clock for Fake {
     }
 
     fn sleep(&self, duration: Duration) -> UpdateFuture<'_, ()> {
+        if let Some((lock, free)) = self.sleep_probe.lock().unwrap().as_mut() {
+            free.push(lock.try_lock().is_ok());
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.stop_on_sleep
+                && let Some(config) = state.config_dir.clone()
+            {
+                state.stop_on_sleep = false;
+                fs::write(
+                    config.join(crate::update::registration::STOP_INTENT),
+                    b"{\"pid\":9}\n",
+                )
+                .unwrap();
+            }
+            if state.replace_txn_in_soft_wait && state.prepared {
+                state.replace_txn_in_soft_wait = false;
+                let store = TxnStore::new(self.update_lock.with_file_name("update.json"));
+                let txn = store.load().unwrap().unwrap();
+                store.clear(&txn).unwrap();
+                store.begin(&txn).unwrap();
+            }
+        }
         Box::pin(async move {
             let at = self
                 .elapsed
@@ -510,6 +619,13 @@ impl ServiceManager for Fake {
 
     fn print_disabled(&self, _: &str) -> Result<bool, GuiError> {
         let mut state = self.data();
+        if state.frozen_bootout_on_enabled_check && state.loaded {
+            state.frozen_bootout_on_enabled_check = false;
+            state.loaded = false;
+            state.pid = None;
+            state.boot_at = None;
+            self.record(&mut state, "frozen_bootout");
+        }
         let failures = if state.disabled {
             &mut state.transient_fence_failures
         } else {
@@ -618,8 +734,40 @@ impl ServiceManager for Fake {
         let mut state = self.data();
         self.assert_target_recovery(&state);
         assert!(!state.loaded);
+        if state.bootstrap_times_out || state.bootstrap_times_out_settled {
+            // Past its deadline: launchctl reports the child's pid. With
+            // `_settled`, the child has landed, a frozen CLI booted the job
+            // out and the child exited before the error is classified.
+            self.record(&mut state, "bootstrap");
+            state.outstanding = state.bootstrap_times_out;
+            let mut error = GuiError::launchctl_failed("bootstrap", None, "no answer within 15 s");
+            error.detail["pid"] = json!(4343);
+            return Err(error);
+        }
+        if state.bootstrap_fails {
+            // The child exited with a failure status: nothing registered.
+            self.record(&mut state, "bootstrap");
+            return Err(GuiError::launchctl_failed(
+                "bootstrap",
+                Some(5),
+                "Input/output error",
+            ));
+        }
         self.boot(&mut state, "bootstrap");
+        if state.crash_after_bootstrap {
+            drop(state);
+            panic!("the app dies right after its bootstrap landed");
+        }
         Ok(())
+    }
+
+    fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+        let mut state = self.data();
+        if state.replace_plist_on_settle && !state.loaded {
+            state.replace_plist_on_settle = false;
+            state.plist_replaced = true;
+        }
+        Ok(state.outstanding)
     }
 }
 
@@ -627,6 +775,22 @@ impl InstallDaemon for Fake {
     fn status(&self) -> UpdateFuture<'_, Result<Value, GuiError>> {
         Box::pin(async {
             let mut state = self.data();
+            if let Some(after) = state.frozen_bootout_in_status_after {
+                let booted = state
+                    .calls
+                    .iter()
+                    .rev()
+                    .find(|(op, _)| *op == "bootstrap")
+                    .map(|(_, at)| *at);
+                if booted.is_some_and(|at| self.seconds() >= at + after) {
+                    state.frozen_bootout_in_status_after = None;
+                    state.loaded = false;
+                    state.pid = None;
+                    state.boot_at = None;
+                    self.record(&mut state, "frozen_bootout");
+                    return Err(problem(Code::Busy, "daemon_down", "no reply"));
+                }
+            }
             if state.boot_at.is_some() && matches!(state.boot, Boot::Permission(_)) {
                 return Err(GuiError::new(
                     Code::Busy,
@@ -654,6 +818,9 @@ impl InstallDaemon for Fake {
             if state.prepare_feature {
                 features.push(strata_client::DRAIN_PREPARE_FEATURE);
             }
+            if state.running_cdhash.is_some() {
+                features.push(crate::update::registration::CDHASH_RUNNING_FEATURE);
+            }
             let mut status = json!({
                 "pid": state.answering_pid.unwrap_or(pid),
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
@@ -670,6 +837,9 @@ impl InstallDaemon for Fake {
                         "expires_at": (!sealed).then_some("2030-01-01T00:00:00Z")})
                 } else {Value::Null}
             });
+            if let Some(cdhash) = state.running_cdhash {
+                status["cdhash"] = json!(cdhash);
+            }
             match &state.drain_status_override {
                 Some(Some(value)) => status["draining"] = value.clone(),
                 Some(None) => {
@@ -698,6 +868,9 @@ impl InstallDaemon for Fake {
                 DrainAction::Acquire { ttl_s, .. } => {
                     assert_eq!(ttl_s, 120);
                     self.record(&mut state, "acquire");
+                    if let Some(more) = state.busy_on_acquire.take() {
+                        state.drain_busy_until = self.seconds() + more;
+                    }
                     state.lease = true;
                     Ok(Some("lease".into()))
                 }
@@ -792,6 +965,10 @@ impl InstallDaemon for Fake {
     fn retained_store_schema(&self) -> Option<u32> {
         self.data().retained_schema
     }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.data().config_dir.clone()
+    }
 }
 
 impl InstallHost for Fake {
@@ -799,9 +976,16 @@ impl InstallHost for Fake {
         Ok(self.data().hot_ready)
     }
 
+    fn daemon_cdhash(&self) -> Option<String> {
+        self.data().bundled_cdhash.map(str::to_owned)
+    }
+
     fn refresh_plist(&self, plist: &Path) -> Result<bool, GuiError> {
         assert_eq!(plist, self.plist);
-        assert!(!self.data().loaded, "the plist is only rewritten while unloaded");
+        assert!(
+            !self.data().loaded,
+            "the plist is only rewritten while unloaded"
+        );
         self.refreshes.fetch_add(1, AtomicOrdering::SeqCst);
         Ok(false)
     }
@@ -809,6 +993,13 @@ impl InstallHost for Fake {
     fn validate(&self, _: &Path, plist: &Path, program: &Path) -> Result<(), GuiError> {
         assert_eq!(plist, self.plist);
         assert_eq!(program, self.program);
+        if self.data().plist_replaced {
+            return Err(problem(
+                Code::InvalidInput,
+                "test_plist_replaced",
+                "The LaunchAgent no longer names the bundled daemon",
+            ));
+        }
         Ok(())
     }
 
@@ -1054,6 +1245,394 @@ impl BundleOps for Fake {
     }
 }
 
+/// Codex l2r1 #3: a 0.3.4–0.3.6 CLI boots out the new daemon while it waits
+/// on the volume prompt (no intent; the daemon records an early SIGTERM).
+/// The wait saw the job loaded, so two unloaded reads are a stop: no heal,
+/// and the transaction remembers it for a relaunched app.
+#[tokio::test]
+async fn a_frozen_stop_during_the_installs_permission_wait_is_not_healed() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingDaemon, false, Some(true));
+    h.boot_behind_permission(400);
+    h.fake.data().frozen_bootout_at = Some(h.fake.seconds() + 30);
+    let scope = h.coordinator.hold().unwrap();
+    let mut states = Vec::new();
+    let error = h
+        .coordinator
+        .wait_ready(TO, None, Some(txn), false, None, &mut |s| states.push(s))
+        .await
+        .unwrap_err();
+    drop(scope);
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert!(h.fake.trace().contains(&"frozen_bootout"));
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    let txn = h.txn().expect("the txn waits for recovery Start");
+    assert!(
+        h.coordinator
+            .store
+            .install_details(&txn)
+            .unwrap()
+            .loaded_seen
+    );
+}
+
+/// Codex l2r1 #3: the same stop seen by a relaunched app (the earlier one
+/// quit during the wait): the recorded start is not repeated.
+#[tokio::test]
+async fn a_relaunched_app_does_not_restart_a_landed_start_that_was_stopped() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingPermission, false, Some(true));
+    h.coordinator
+        .store
+        .edit_install(&txn, None, |details| {
+            details.start_requested_ms = Some(unix_millis(h.fake.now()));
+            details.loaded_seen = true;
+        })
+        .unwrap();
+    {
+        let mut f = h.fake.data();
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.loaded = false;
+        f.pid = None;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(h.txn().is_some());
+}
+
+fn bootstraps(h: &Harness) -> usize {
+    h.fake
+        .trace()
+        .iter()
+        .filter(|op| **op == "bootstrap")
+        .count()
+}
+
+/// The verified target is installed and its job is not loaded: the next
+/// reconcile bootstraps it.
+fn unloaded_target(h: &Harness) {
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    let mut f = h.fake.data();
+    f.bundle = Some(TO);
+    f.daemon_version = TO;
+    f.loaded = false;
+    f.pid = None;
+}
+
+/// Codex l2r2 #4: the forward bootstrap's child outlives its deadline (the
+/// call fails, nothing loaded yet), lands later, and a 0.3.4–0.3.6 CLI boots
+/// the job out before the daemon ran. The relaunched app does not start it
+/// again: the dispatch was journaled before it ran, and its outcome is
+/// uncertain. Recovery Start still starts it.
+#[tokio::test]
+async fn a_late_landing_forward_bootstrap_that_was_stopped_is_not_repeated() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().bootstrap_times_out = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        // The child lands, then the frozen CLI's bootout unloads the job.
+        let mut f = h.fake.data();
+        f.bootstrap_times_out = false;
+        f.outstanding = false;
+        f.loaded = false;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+}
+
+/// Codex l2r3 #2: as above, but the late landing and the frozen CLI's
+/// bootout both happen before the app classifies the timed-out call (no
+/// child outstanding, no job). The timeout's outcome stays uncertain: the
+/// dispatch evidence is kept and the relaunched app does not start it.
+#[tokio::test]
+async fn a_timed_out_forward_bootstrap_stopped_before_classification_is_not_repeated() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().bootstrap_times_out_settled = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    let txn = h.txn().unwrap();
+    assert!(
+        h.coordinator
+            .store
+            .install_details(&txn)
+            .unwrap()
+            .launch_dispatched
+    );
+    h.fake.data().bootstrap_times_out_settled = false;
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+}
+
+/// Codex l2r2 #4 crash point: the app dies right after the forward
+/// bootstrap landed, before it recorded the outcome; a frozen CLI then
+/// boots the job out. The relaunched app does not start it again.
+#[tokio::test]
+async fn a_crash_right_after_the_forward_bootstrap_landed_keeps_a_frozen_stop() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().crash_after_bootstrap = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        let mut f = h.fake.data();
+        f.crash_after_bootstrap = false;
+        f.loaded = false;
+        f.pid = None;
+        f.boot_at = None;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+}
+
+/// A forward bootstrap that failed outright (its child exited, nothing
+/// loaded) landed nothing: the next reconcile bootstraps again.
+#[tokio::test]
+async fn a_forward_bootstrap_that_failed_outright_is_retried() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().bootstrap_fails = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    h.fake.data().bootstrap_fails = false;
+    let _ = h.app(TO).reconcile(&mut |_| {}).await;
+    assert_eq!(bootstraps(&h), 2);
+}
+
+/// Codex l2r2 #5: the plist is replaced after Install validated it, while
+/// its start waits inside the launch gate. Validated again right before
+/// bootstrap, it is refused: nothing loads, the txn stays.
+#[tokio::test]
+async fn a_plist_replaced_inside_the_gate_is_never_bootstrapped_by_install() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.config_dir = Some(config);
+        f.replace_plist_on_settle = true;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("test_plist_replaced"));
+    assert!(h.fake.data().plist_replaced, "replaced inside the gate");
+    assert_eq!(bootstraps(&h), 0);
+    assert!(h.txn().is_some());
+}
+
+/// Codex l2r1 #7: the started daemon reports its running image's hash and
+/// it is not the installed target's: the update is never `Updated` (the
+/// txn stays for recovery). The same hash in another case is.
+#[tokio::test]
+async fn a_daemon_running_another_image_is_never_updated() {
+    for (running, updated) in [("bbbbbbbb", false), ("AAAAAAAA", true)] {
+        let h = Harness::new();
+        h.record(Phase::WaitingDaemon, false, Some(true));
+        {
+            let mut f = h.fake.data();
+            f.bundle = Some(TO);
+            f.daemon_version = TO;
+            f.bundled_cdhash = Some("aaaaaaaa");
+            f.running_cdhash = Some(running);
+        }
+        let result = h.app(TO).reconcile(&mut |_| {}).await;
+        if updated {
+            assert_eq!(result.unwrap(), Some(InstallOutcome::Updated));
+            assert!(h.txn().is_none());
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.detail["reason"], "daemon_cdhash", "{error:?}");
+            assert!(h.txn().is_some());
+        }
+    }
+}
+
+/// Slice 1b: Install's own start runs under the launch gate. A CLI stop
+/// recorded while the swapped app relaunches is honored: no bootstrap, the
+/// txn stays open, and it completes once the stop is withdrawn.
+#[tokio::test]
+async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
+    let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    assert_eq!(
+        h.coordinator
+            .install(TO, Some(8), &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    fs::write(config.join(crate::update::registration::STOP_INTENT), b"{}").unwrap();
+    let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
+    let mut states = Vec::new();
+    let error = app.reconcile(&mut |s| states.push(s)).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    // The dialog shows the failure, with recovery Start beside it.
+    assert!(matches!(
+        states.last(),
+        Some(UpdateState::DaemonFailed { reason }) if reason == "cli_stopped"
+    ));
+    assert!(h.txn().is_some(), "the txn waits for Start");
+    // Codex l2r1 #7: the target is verified and unloaded, so recovery
+    // offers Start; that user action clears the intent under the gate and
+    // bootstraps (no kickstart of an unloaded job), completing the update.
+    let txn = h.txn().unwrap();
+    let root = h.fake.bundle.clone();
+    assert_eq!(
+        app.recovery(&txn, &config, &root).await.unwrap()["start"],
+        true
+    );
+    app.start_recovery(at_click(&app).await, &config, &root, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(h.txn().is_none(), "Updated");
+    assert!(
+        !config
+            .join(crate::update::registration::STOP_INTENT)
+            .exists()
+    );
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"bootstrap"), "{trace:?}");
+    assert!(!trace.contains(&"kickstart"), "{trace:?}");
+}
+
+/// Codex l2r3 #1: the CLI stop is issued after the recovery Start click,
+/// in its gap between the two unloaded samples. Only the stop observed at
+/// the click is lifted: this one holds, nothing is bootstrapped.
+#[tokio::test]
+async fn a_cli_stop_after_the_recovery_start_click_holds() {
+    let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    assert_eq!(
+        h.coordinator
+            .install(TO, Some(8), &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    let intent = config.join(crate::update::registration::STOP_INTENT);
+    fs::write(&intent, b"{}").unwrap();
+    let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
+    let error = app.reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    let root = h.fake.bundle.clone();
+    h.fake.data().stop_on_sleep = true;
+    let error = app
+        .start_recovery(at_click(&app).await, &config, &root, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(!h.fake.data().stop_on_sleep, "the stop ran in the gap");
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(fs::read(&intent).unwrap(), b"{\"pid\":9}\n");
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(h.txn().is_some(), "the txn still waits for Start");
+}
+
+/// Codex l3r1 #1: the click's stop sample with no preflight.
+async fn at_click(c: &InstallCoordinator) -> StopAtClick {
+    c.after_click(async { Ok(()) }).await.unwrap().0
+}
+
+/// Codex l3r1 #1: the CLI stop is issued while the recovery Start command
+/// discovers its rollback scope, before the coordinator runs. That stop is
+/// newer than the click: it holds, nothing is bootstrapped.
+#[tokio::test]
+async fn a_cli_stop_during_the_recovery_start_preflight_holds() {
+    let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    assert_eq!(
+        h.coordinator
+            .install(TO, Some(8), &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    let intent = config.join(crate::update::registration::STOP_INTENT);
+    fs::write(&intent, b"{}").unwrap();
+    let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
+    let error = app.reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    let root = h.fake.bundle.clone();
+    // The barrier is scope discovery itself: the coordinator polls the
+    // preflight only after its stop sample, and the current CLI stops the
+    // unloaded target (`already:true`) and records a new intent inside it.
+    let preflight = async {
+        fs::write(&intent, b"{\"pid\":9}\n").unwrap();
+        Ok((config.clone(), root.clone()))
+    };
+    let (at_click, (config, root)) = app.after_click(preflight).await.unwrap();
+    let error = app
+        .start_recovery(at_click, &config, &root, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(
+        fs::read(&intent).unwrap(),
+        b"{\"pid\":9}\n",
+        "the marker survives"
+    );
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(!h.fake.trace().contains(&"kickstart"));
+    assert!(h.txn().is_some(), "the txn still waits for Start");
+}
+
+/// Codex l2r1 #7: a frozen CLI's stop of the landed start (no intent):
+/// recovery Start restarts it once the user asks.
+#[tokio::test]
+async fn recovery_start_restarts_a_landed_start_that_was_stopped() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingPermission, false, Some(true));
+    h.coordinator
+        .store
+        .edit_install(&txn, None, |details| {
+            details.start_requested_ms = Some(unix_millis(h.fake.now()));
+            details.loaded_seen = true;
+        })
+        .unwrap();
+    {
+        let mut f = h.fake.data();
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.loaded = false;
+        f.pid = None;
+    }
+    let app = h.app(TO);
+    assert_eq!(
+        app.reconcile(&mut |_| {}).await.unwrap_err().reason(),
+        Some("cli_stopped")
+    );
+    let txn = h.txn().unwrap();
+    let dir = h.fake.bundle.clone();
+    assert_eq!(app.recovery(&txn, &dir, &dir).await.unwrap()["start"], true);
+    app.start_recovery(at_click(&app).await, &dir, &dir, &mut |_| {})
+        .await
+        .unwrap();
+    assert!(h.txn().is_none(), "Updated");
+    assert_eq!(
+        h.fake
+            .trace()
+            .iter()
+            .filter(|op| **op == "bootstrap")
+            .count(),
+        1
+    );
+}
+
 #[tokio::test]
 async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
     let h = Harness::new();
@@ -1069,13 +1648,7 @@ async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
     assert_eq!(
         h.fake.trace(),
         [
-            "prepare",
-            "acquire",
-            "seal",
-            "disable",
-            "bootout",
-            "install",
-            "enable",
+            "prepare", "acquire", "seal", "disable", "bootout", "install", "enable",
         ]
     );
     assert!(states.iter().any(|state| matches!(
@@ -1235,6 +1808,202 @@ async fn soft_phase_waits_without_a_lease_until_quiet_then_seals() {
 }
 
 #[tokio::test]
+async fn soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    // Far past the restart's 180 s DRAIN_WAIT: a long push is waited for.
+    h.fake.data().drain_busy_until = 600;
+    let mut waited = 0;
+    let outcome = h
+        .coordinator
+        .install(TO, Some(8), &mut |state| {
+            if let UpdateState::Draining { waited_s, .. } = state {
+                waited = waited.max(waited_s);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, InstallOutcome::Relaunch);
+    let calls = h.fake.data().calls.clone();
+    let acquire = calls.iter().find(|(o, _)| *o == "acquire").unwrap().1;
+    assert!(acquire >= 600, "no lease while the work runs: {calls:?}");
+    assert!(waited >= 595, "the dialog shows the wait: {waited}");
+    let renewals = calls.iter().filter(|(o, _)| *o == "soft_on").count();
+    assert!(
+        renewals >= 20,
+        "the soft phase is renewed every 30 s: {renewals}"
+    );
+    assert!(!h.fake.trace().contains(&"release"));
+}
+
+/// Codex r2 #4: a passive wait lets go of the lifecycle lock while the
+/// transaction owns the daemon, and takes it back (revalidated) before the
+/// next step; with no open transaction it never lets go.
+#[tokio::test]
+async fn a_passive_wait_lets_go_of_the_lifecycle_lock_only_while_a_txn_owns_it() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let txn = h.record(Phase::Draining, true, Some(true));
+    let scope = c.hold().unwrap();
+    assert!(c.lifecycle.try_lock().is_err(), "held for steps");
+    let ticket = c.let_go().unwrap();
+    assert!(ticket.is_some());
+    assert!(c.lifecycle.try_lock().is_ok(), "free across the wait");
+    c.take_back(ticket).await.unwrap();
+    assert!(
+        c.lifecycle.try_lock().is_err(),
+        "held again before the next step"
+    );
+    // The transaction went away during the wait: the flow stops.
+    let ticket = c.let_go().unwrap();
+    c.store.clear(&txn).unwrap();
+    assert_eq!(
+        c.take_back(ticket).await.unwrap_err().reason(),
+        Some("update_txn_unexpected")
+    );
+    drop(scope);
+    assert!(c.lifecycle.try_lock().is_ok(), "the flow's end frees it");
+    // No open transaction: it keeps the lock (nothing owns the daemon).
+    let scope = c.hold().unwrap();
+    assert!(c.let_go().unwrap().is_none());
+    assert!(c.lifecycle.try_lock().is_err());
+    drop(scope);
+    // Not holding: nothing to let go of.
+    h.record(Phase::Draining, true, Some(true));
+    assert!(c.let_go().unwrap().is_none());
+}
+
+/// Codex r3 #4 (mythos slice 13): the lock returns only to the flow that
+/// let go of it. Another transaction ID, a changed phase or a new rollback
+/// attempt is refused with `update_owner_changed`; this App's own Cancel
+/// moving the phase to `cancel_after_stop` is not.
+#[tokio::test]
+async fn take_back_refuses_another_transaction_id() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let txn = h.record(Phase::Draining, true, Some(true));
+    let _scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    c.store.clear(&txn).unwrap();
+    h.record(Phase::Draining, true, Some(true));
+    let error = c.take_back(ticket).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    assert!(c.lifecycle.try_lock().is_err(), "held until the flow ends");
+}
+
+#[tokio::test]
+async fn take_back_refuses_a_changed_phase() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let mut txn = h.record(Phase::WaitingPermission, false, Some(true));
+    let _scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    txn.phase = Phase::WaitingDaemon.name().into();
+    c.store.save(&txn).unwrap();
+    let error = c.take_back(ticket).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    assert_eq!(error.detail["expected"]["phase"], "waiting_permission");
+    assert_eq!(error.detail["found"]["phase"], "waiting_daemon");
+}
+
+#[tokio::test]
+async fn take_back_accepts_this_apps_own_cancel_after_stop() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let mut txn = h.record(Phase::Stopping, true, Some(true));
+    let _scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    txn.phase = Phase::CancelAfterStop.name().into();
+    c.store.save(&txn).unwrap();
+    // Not requested by this App: someone else changed it.
+    assert_eq!(
+        c.take_back(ticket.clone()).await.unwrap_err().reason(),
+        Some("update_owner_changed")
+    );
+    c.set_cancel(CancelMode::SealedStop, true);
+    c.let_go().unwrap();
+    c.take_back(ticket).await.unwrap();
+}
+
+#[tokio::test]
+async fn take_back_refuses_a_new_rollback_attempt() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    let txn = h.record(Phase::WaitingDaemon, true, Some(true));
+    let (config, root) = prepare_explicit_rollback(&h, &txn);
+    let scope = c.hold().unwrap();
+    let ticket = c.let_go().unwrap();
+    assert!(ticket.as_ref().unwrap().rollback.is_none());
+    // A rollback attempt appears while the lock is free.
+    let parent_id = c.store.id(&txn).unwrap();
+    c.store
+        .begin_rollback(
+            &txn,
+            &parent_id,
+            RollbackSubject::NoPid,
+            c.rollback_scope(&config, &root),
+        )
+        .unwrap();
+    let error = c.take_back(ticket).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    drop(scope);
+}
+
+#[tokio::test]
+async fn work_admitted_just_before_the_lease_does_not_keep_writes_fenced() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 5;
+    h.fake.data().busy_on_acquire = Some(120);
+    assert_eq!(h.install().await, InstallOutcome::Relaunch);
+    let calls = h.fake.data().calls.clone();
+    let at = |op: &str| -> Vec<u64> {
+        calls
+            .iter()
+            .filter(|(o, _)| *o == op)
+            .map(|(_, t)| *t)
+            .collect()
+    };
+    let (acquires, releases) = (at("acquire"), at("release"));
+    assert_eq!(acquires.len(), 2, "{calls:?}");
+    assert_eq!(releases.len(), 1, "{calls:?}");
+    // The lease lets go after LEASE_PATIENCE, long before the work ends...
+    assert!(releases[0] - acquires[0] <= 12, "{calls:?}");
+    // ...the soft phase carries the wait, and the lease comes back once quiet.
+    assert!(at("soft_on").iter().any(|t| *t > releases[0]), "{calls:?}");
+    assert!(acquires[1] >= acquires[0] + 120, "{calls:?}");
+    let seals = at("seal");
+    assert!(
+        !seals.is_empty() && seals.iter().all(|t| *t >= acquires[1]),
+        "{calls:?}"
+    );
+}
+
+/// Codex l2r1 #8: an Install that loses ownership during the soft phase's
+/// wait (another transaction took over while the lock was let go) stops
+/// without ending the soft phase: `prepare:false` carries no owner and would
+/// clear the successor's. The whole install call path.
+#[tokio::test]
+async fn an_install_that_loses_ownership_leaves_the_successors_soft_phase_alone() {
+    let h = Harness::new();
+    h.fake.data().prepare_feature = true;
+    h.fake.data().drain_busy_until = 90;
+    h.fake.data().replace_txn_in_soft_wait = true;
+    let error = h
+        .coordinator
+        .install(TO, Some(8), &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(!h.fake.data().replace_txn_in_soft_wait, "replaced");
+    assert_eq!(error.reason(), Some("update_owner_changed"));
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"soft_on"), "{trace:?}");
+    assert!(!trace.contains(&"soft_off"), "{trace:?}");
+    assert!(h.fake.data().prepared, "the successor's preparation stays");
+    assert!(h.txn().is_some(), "the successor's transaction stays");
+}
+
+#[tokio::test]
 async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
     let h = Harness::new();
     h.fake.data().prepare_feature = true;
@@ -1243,9 +2012,7 @@ async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
     let outcome = h
         .coordinator
         .install(TO, Some(8), &mut |state| {
-            if matches!(state, UpdateState::Draining { .. })
-                && h.fake.seconds() >= 3
-                && !requested
+            if matches!(state, UpdateState::Draining { .. }) && h.fake.seconds() >= 3 && !requested
             {
                 h.coordinator.cancel().unwrap();
                 requested = true;
@@ -1255,7 +2022,10 @@ async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
         .unwrap();
     assert_eq!(outcome, InstallOutcome::Cancelled);
     let trace = h.fake.trace();
-    assert!(trace.contains(&"soft_on") && trace.contains(&"soft_off"), "{trace:?}");
+    assert!(
+        trace.contains(&"soft_on") && trace.contains(&"soft_off"),
+        "{trace:?}"
+    );
     assert!(!trace.contains(&"acquire"), "{trace:?}");
     assert!(!h.fake.data().prepared);
     assert!(h.txn().is_none());
@@ -1335,11 +2105,7 @@ async fn retries_a_transient_stop_read_without_abandoning_the_sealed_daemon() {
         .await
         .unwrap();
     assert_eq!(outcome, InstallOutcome::Relaunch);
-    assert!(
-        h.fake
-            .trace()
-            .ends_with(&["bootout", "install", "enable"])
-    );
+    assert!(h.fake.trace().ends_with(&["bootout", "install", "enable"]));
     // The relaunched app refreshes the plist and bootstraps.
     assert_eq!(h.fake.refreshes.load(AtomicOrdering::SeqCst), 0);
     assert_eq!(h.reconcile().await, InstallOutcome::Updated);
@@ -1514,14 +2280,7 @@ async fn pid_appearing_after_disable_is_drained_before_any_bootout() {
     assert_eq!(
         h.fake.trace(),
         [
-            "prepare",
-            "disable",
-            "enable",
-            "acquire",
-            "seal",
-            "disable",
-            "bootout",
-            "install",
+            "prepare", "disable", "enable", "acquire", "seal", "disable", "bootout", "install",
             "enable",
         ]
     );
@@ -1576,15 +2335,8 @@ async fn step_seven_never_boots_out_an_unsealed_respawn() {
             assert_eq!(
                 h.fake.trace(),
                 [
-                    "prepare",
-                    "acquire",
-                    "seal",
-                    "acquire",
-                    "seal",
-                    "disable",
-                    "bootout",
-                    "install",
-                    "enable",
+                    "prepare", "acquire", "seal", "acquire", "seal", "disable", "bootout",
+                    "install", "enable",
                 ]
             );
         }
@@ -1723,6 +2475,121 @@ async fn cancel_refuses_to_start_a_bundle_replaced_during_schema_confirmation() 
     assert_eq!(h.fake.trace(), ["confirm_schema"]);
     assert_eq!(result.unwrap(), Some(InstallOutcome::CancelBlocked));
     assert_eq!(h.txn(), Some(txn));
+}
+
+/// Codex l3r1 #5c: interrupted Install (`resume_old`) and the cancel
+/// path (`resume_cancel`, here through a bootout failure's recovery; a
+/// sealed cancel finds the job loaded and kickstarts it) start the
+/// unloaded job themselves; a frozen CLI boots it out before the wait's
+/// first read. The wait knows the registration: a stop, not healed with a
+/// second bootstrap, and kept for the supervisor after the close.
+#[tokio::test]
+async fn a_frozen_stop_after_resume_starts_the_job_is_not_healed() {
+    for (phase, outcome, was_enabled) in [
+        (
+            Phase::Draining,
+            InstallOutcome::Interrupted { from: FROM.into() },
+            None,
+        ),
+        (
+            Phase::BootoutFailed,
+            InstallOutcome::BootoutFailed,
+            Some(true),
+        ),
+    ] {
+        let h = Harness::new();
+        h.record(phase, true, was_enabled);
+        let config = h._dir.path().join("cfg");
+        fs::create_dir_all(&config).unwrap();
+        {
+            let mut f = h.fake.data();
+            f.pid = None;
+            f.disabled = false;
+            f.loaded = false;
+            f.config_dir = Some(config.clone());
+            f.frozen_bootout_after_bootstrap = true;
+        }
+        assert_eq!(h.reconcile().await, outcome, "phase {}", phase.name());
+        assert_eq!(bootstraps(&h), 1, "{} {:?}", phase.name(), h.fake.trace());
+        assert!(h.txn().is_none());
+        assert!(
+            crate::update::reregister_journal::external_unload(&h.coordinator.store, &config),
+            "phase {}",
+            phase.name()
+        );
+    }
+}
+
+/// Codex l3r2 #3b: interrupted Install (`resume_old`) and the cancel path
+/// (`resume_cancel`) start the job (bootstrap, or kickstart of a loaded
+/// pidless job), and it never serves: the wait times out with the job still
+/// registered and the transaction kept. A frozen CLI then stops it. The
+/// next app's recovery knows that start landed: it closes with the stop
+/// kept instead of bootstrapping again.
+#[tokio::test]
+async fn a_frozen_stop_after_a_timed_out_resume_is_not_restarted_by_the_next_app() {
+    for loaded in [false, true] {
+        for (phase, outcome, was_enabled) in [
+            (
+                Phase::Draining,
+                InstallOutcome::Interrupted { from: FROM.into() },
+                None,
+            ),
+            (
+                Phase::BootoutFailed,
+                InstallOutcome::BootoutFailed,
+                Some(true),
+            ),
+        ] {
+            let case = format!("{} loaded={loaded}", phase.name());
+            let h = Harness::new();
+            h.record(phase, true, was_enabled);
+            let config = h._dir.path().join("cfg");
+            fs::create_dir_all(&config).unwrap();
+            {
+                let mut f = h.fake.data();
+                f.pid = None;
+                f.disabled = false;
+                f.loaded = loaded;
+                f.boot = Boot::Never;
+                f.config_dir = Some(config.clone());
+            }
+            let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+            assert_eq!(error.reason(), Some("start_timeout"), "{case}");
+            assert_eq!(h.txn().unwrap().phase, phase.name(), "{case}");
+            assert!(h.fake.data().loaded, "{case}");
+            let first = h.fake.trace();
+            assert_eq!(bootstraps(&h), usize::from(!loaded), "{case} {first:?}");
+            assert_eq!(first.contains(&"kickstart"), loaded, "{case} {first:?}");
+
+            // A 0.3.4-0.3.6 CLI stops the registered, never-serving job.
+            {
+                let mut f = h.fake.data();
+                f.loaded = false;
+                f.pid = None;
+                f.boot_at = None;
+            }
+            assert_eq!(h.reconcile().await, outcome, "{case}");
+            assert_eq!(
+                bootstraps(&h),
+                usize::from(!loaded),
+                "{case} {:?}",
+                h.fake.trace()
+            );
+            assert_eq!(
+                h.fake.trace().len(),
+                first.len(),
+                "{case} {:?}",
+                h.fake.trace()
+            );
+            assert!(!h.fake.data().loaded, "{case}");
+            assert!(h.txn().is_none(), "{case}");
+            assert!(
+                crate::update::reregister_journal::external_unload(&h.coordinator.store, &config),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -1907,15 +2774,22 @@ async fn crash_recovery_uses_the_verified_kept_bundle_without_a_zip() {
     }
 }
 
+/// Codex l3r1 #5b: after the close, a frozen CLI stop unloads the
+/// registered (never running) job: no daemon records a SIGTERM, so the
+/// landing evidence must outlive the transaction for the supervisor's
+/// pass to leave it stopped.
 #[tokio::test]
 async fn unchanged_not_serving_finishes_after_verified_bootstrap() {
     let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
     {
         let mut f = h.fake.data();
         f.pid = None;
         f.last_exit = 12;
         f.swap = Swap::Unchanged;
         f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
     }
     assert_eq!(h.install().await, InstallOutcome::Unchanged);
     assert!(
@@ -1924,6 +2798,247 @@ async fn unchanged_not_serving_finishes_after_verified_bootstrap() {
             .ends_with(&["install", "enable", "bootstrap"])
     );
     assert!(h.txn().is_none());
+    assert_frozen_stop_stays_stopped(&h, &config);
+}
+
+/// Codex l3r1 #5b: `finish_old` confirms an already registered job with no
+/// PID (nothing to bootstrap) and closes `Unchanged`.
+#[tokio::test]
+async fn unchanged_with_a_registered_pidless_job_keeps_its_landing_evidence() {
+    let h = Harness::new();
+    h.record(Phase::Unchanged, false, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.loaded = true;
+        f.disabled = false;
+        f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
+    }
+    assert_eq!(h.reconcile().await, InstallOutcome::Unchanged);
+    assert_eq!(bootstraps(&h), 0, "{:?}", h.fake.trace());
+    assert!(h.txn().is_none());
+    assert_frozen_stop_stays_stopped(&h, &config);
+}
+
+/// Codex l3r2 #3a: `needs_bootstrap` reads the registered pidless job,
+/// then checks the enabled state, then reads the job again. A frozen CLI
+/// stop between those reads is a stop of a job this recovery saw loaded:
+/// it closes `Unchanged` without a bootstrap and keeps the stop for the
+/// supervisor.
+#[tokio::test]
+async fn a_frozen_stop_between_the_recovery_reads_is_not_bootstrapped() {
+    let h = Harness::new();
+    h.record(Phase::Unchanged, false, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.loaded = true;
+        f.disabled = false;
+        f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
+        f.frozen_bootout_on_enabled_check = true;
+    }
+    assert_eq!(h.reconcile().await, InstallOutcome::Unchanged);
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"frozen_bootout"), "{trace:?}");
+    assert_eq!(bootstraps(&h), 0, "{trace:?}");
+    assert!(!h.fake.data().loaded);
+    assert!(h.txn().is_none());
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// Codex l3r3 #5: interrupted Install (`resume_old`) and the cancel path
+/// (`resume_cancel`, through a bootout failure's recovery) read the owned,
+/// registered pidless job, but the daemon lock is held, so the resume is
+/// refused `update_not_quiescent` before it starts anything. A frozen CLI
+/// then stops that registration and the lock is released. The next app's
+/// recovery knows the job was registered: it closes with the stop kept,
+/// with no bootstrap or kickstart.
+#[tokio::test]
+async fn a_frozen_stop_after_a_refused_resume_is_not_started_by_the_next_app() {
+    for (phase, outcome, was_enabled) in [
+        (
+            Phase::Draining,
+            InstallOutcome::Interrupted { from: FROM.into() },
+            None,
+        ),
+        (
+            Phase::BootoutFailed,
+            InstallOutcome::BootoutFailed,
+            Some(true),
+        ),
+    ] {
+        let case = phase.name();
+        let h = Harness::new();
+        h.record(phase, true, was_enabled);
+        let config = h._dir.path().join("cfg");
+        fs::create_dir_all(&config).unwrap();
+        {
+            let mut f = h.fake.data();
+            f.pid = None;
+            f.disabled = false;
+            f.loaded = true;
+            f.lock_busy = true;
+            f.boot = Boot::Never;
+            f.config_dir = Some(config.clone());
+        }
+        let first = h.app(FROM).reconcile(&mut |_| {}).await;
+        assert!(
+            matches!(&first, Err(e) if e.reason() == Some("update_not_quiescent")),
+            "{case}: {first:?}"
+        );
+        assert_eq!(h.txn().unwrap().phase, phase.name(), "{case}");
+        let before = h.fake.trace();
+
+        // A 0.3.4-0.3.6 CLI stops the registered job; the lock is free again.
+        {
+            let mut f = h.fake.data();
+            f.loaded = false;
+            f.pid = None;
+            f.lock_busy = false;
+        }
+        assert_eq!(h.reconcile().await, outcome, "{case}");
+        let trace = h.fake.trace();
+        assert_eq!(bootstraps(&h), 0, "{case} {trace:?}");
+        assert!(!trace.contains(&"kickstart"), "{case} {trace:?}");
+        assert_eq!(trace.len(), before.len(), "{case} {trace:?}");
+        assert!(!h.fake.data().loaded, "{case}");
+        assert!(h.txn().is_none(), "{case}");
+        assert!(
+            crate::update::reregister_journal::external_unload(&h.coordinator.store, &config),
+            "{case}"
+        );
+    }
+}
+
+/// Codex l3r2 #3b, sealed cancel (`CancelAfterStop` -> `cancel_stopped`
+/// -> `resume_cancel`): the recovery kickstarts the loaded, stopped job
+/// and the wait times out with the transaction kept. A frozen CLI then
+/// boots the job out. The next app's recovery never starts it again (no
+/// bootstrap, no second kickstart); the sealed wait refuses an unloaded
+/// job before `resume_cancel` runs, so the transaction stays open.
+#[tokio::test]
+async fn a_frozen_stop_after_a_timed_out_sealed_cancel_is_not_restarted() {
+    let h = Harness::new();
+    h.record(Phase::CancelAfterStop, true, None);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.disabled = false;
+        f.loaded = true;
+        f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
+    }
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("start_timeout"));
+    assert_eq!(h.txn().unwrap().phase, Phase::CancelAfterStop.name());
+    let first = h.fake.trace();
+    assert_eq!(bootstraps(&h), 0, "{first:?}");
+    assert_eq!(
+        first.iter().filter(|op| **op == "kickstart").count(),
+        1,
+        "{first:?}"
+    );
+
+    {
+        let mut f = h.fake.data();
+        f.loaded = false;
+        f.pid = None;
+        f.boot_at = None;
+    }
+    let again = h.app(FROM).reconcile(&mut |_| {}).await;
+    let trace = h.fake.trace();
+    assert_eq!(bootstraps(&h), 0, "{again:?} {trace:?}");
+    assert_eq!(
+        trace.iter().filter(|op| **op == "kickstart").count(),
+        1,
+        "{again:?} {trace:?}"
+    );
+    assert!(!h.fake.data().loaded, "{again:?}");
+    assert_eq!(
+        again.unwrap_err().reason(),
+        Some("update_agent_unloaded"),
+        "{trace:?}"
+    );
+    assert!(h.txn().is_some());
+}
+
+/// Codex l3r2 #3a, forward start (`start_new`): the same frozen stop
+/// between `needs_bootstrap`'s reads of the installed target's registered
+/// job. The start refuses `cli_stopped` without a bootstrap and journals
+/// `loaded_seen`, so the next recovery keeps the stop too.
+#[tokio::test]
+async fn a_frozen_stop_between_the_start_reads_is_not_bootstrapped() {
+    let h = Harness::new();
+    let txn = h.record(Phase::StartingDaemon, true, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.loaded = true;
+        f.disabled = false;
+        f.boot = Boot::Never;
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.config_dir = Some(config.clone());
+        f.frozen_bootout_on_enabled_check = true;
+    }
+    let mut states = Vec::new();
+    let error = h
+        .app(TO)
+        .reconcile(&mut |state| states.push(state))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    let first = h.fake.trace();
+    assert!(first.contains(&"frozen_bootout"), "{first:?}");
+    assert_eq!(bootstraps(&h), 0, "{first:?}");
+    assert!(!h.fake.data().loaded);
+    assert!(
+        states.contains(&UpdateState::DaemonFailed {
+            reason: "cli_stopped".into()
+        }),
+        "{states:?}"
+    );
+    assert!(
+        h.coordinator
+            .store
+            .install_details(&txn)
+            .unwrap()
+            .loaded_seen
+    );
+
+    // The next app's recovery finds the job unloaded: still no bootstrap.
+    let _ = h.app(TO).reconcile(&mut |_| {}).await;
+    assert_eq!(bootstraps(&h), 0, "{:?}", h.fake.trace());
+    assert!(!h.fake.data().loaded);
+}
+
+/// A frozen CLI stop unloads the job after the transaction closed; the
+/// supervisor's pass ([`crate::update::registration`]: an unloaded job with
+/// `external_unload` is `StayStopped`) must not start it again.
+fn assert_frozen_stop_stays_stopped(h: &Harness, config: &Path) {
+    {
+        let mut f = h.fake.data();
+        f.loaded = false;
+        f.pid = None;
+        f.boot_at = None;
+    }
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        config
+    ));
 }
 
 #[tokio::test]
@@ -2318,10 +3433,7 @@ async fn expired_budget_on_first_relaunch_still_checks_the_not_serving_path() {
     // Bootstrap runs after relaunch, so the start budget is re-anchored
     // even when the previous process's clock already expired.
     assert_eq!(failed_at, Some(at + START_BUDGET.as_secs()));
-    assert_eq!(
-        h.fake.seconds(),
-        failed_at.unwrap() + NO_PID_GAP.as_secs()
-    );
+    assert_eq!(h.fake.seconds(), failed_at.unwrap() + NO_PID_GAP.as_secs());
     assert_eq!(error.detail["rollback_path"], "not_serving");
     assert!(h.txn().is_some());
 }
@@ -2673,21 +3785,21 @@ impl Harness {
 }
 
 async fn assert_restored_handoff(h: &Harness, txn: &Txn) {
-    assert_eq!(h.txn().as_ref(), Some(txn));
-    assert_eq!(h.rollback(txn).phase, RollbackPhase::Relaunching);
+    // Codex l3r1 #4: the outgoing App closed the verified handoff and left
+    // the previous bundle's stamp in the shipped app's format.
+    assert!(h.txn().is_none(), "{txn:?}");
+    let stamp = fs::read(
+        h.coordinator
+            .paths
+            .app_support
+            .join("daemon-registration.json"),
+    )
+    .unwrap();
+    let stamp: Value = serde_json::from_slice(&stamp).unwrap();
+    assert_eq!(stamp["version"], FROM);
+    assert_eq!(stamp["format"], 0);
     let trace = h.fake.trace();
-    let source = h.app(TO);
-    assert_eq!(
-        source.reconcile(&mut |_| {}).await.unwrap(),
-        Some(InstallOutcome::Restored)
-    );
-    assert!(source.rollback_relaunch_pending().unwrap());
-    assert_eq!(h.txn().as_ref(), Some(txn));
-    assert_eq!(
-        h.app(FROM).reconcile(&mut |_| {}).await.unwrap(),
-        Some(InstallOutcome::Restored)
-    );
-    assert!(h.txn().is_none());
+    assert_eq!(h.app(FROM).reconcile(&mut |_| {}).await.unwrap(), None);
     assert_eq!(h.fake.trace(), trace);
 }
 
@@ -3607,6 +4719,80 @@ async fn rollback_fence_and_exchange_relaunch_respect_saved_results() {
     }
 }
 
+/// Codex l2r2 #4: the rollback's bootstrap of the previous daemon outlives
+/// its deadline, lands later, and a 0.3.4–0.3.6 CLI boots it out. Startup
+/// reconciliation keeps it down (the dispatch was journaled with the
+/// admission); the explicit Roll Back resumes and starts it.
+#[tokio::test]
+async fn a_rollback_launch_that_was_stopped_is_resumed_only_on_request() {
+    let h = Harness::new();
+    let (txn, config, root) = persist_draining_rollback(&h);
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+    }
+    seed_exchange(&h, &txn, TO);
+    h.fake.data().bootstrap_times_out = true;
+    assert!(h.app(FROM).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        // The child lands, then the frozen CLI's bootout unloads the job.
+        let mut f = h.fake.data();
+        f.bootstrap_times_out = false;
+        f.outstanding = false;
+        f.loaded = false;
+    }
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+    // The user asks: Roll Back resumes the saved attempt and starts it.
+    h.app(FROM)
+        .rollback_to_previous(&config, &root, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(bootstraps(&h), 2);
+}
+
+/// Codex l3r1 #5a: the rollback verified its bootstrap of the previous
+/// daemon and settled the admission, then the app exited before the phase
+/// left `StartingPrevious`, and a frozen CLI unloaded the job. The saved
+/// launch alone (no pending admission) is a stop: startup reconciliation
+/// keeps it down for the explicit Roll Back.
+#[tokio::test]
+async fn a_settled_rollback_launch_that_was_stopped_is_not_bootstrapped_again() {
+    let h = Harness::new();
+    let (txn, _, _) = persist_draining_rollback(&h);
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+    }
+    seed_exchange(&h, &txn, TO);
+    h.fake.data().bootstrap_times_out = true;
+    assert!(h.app(FROM).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        let mut f = h.fake.data();
+        f.bootstrap_times_out = false;
+        f.outstanding = false;
+        f.loaded = false;
+        f.pid = None;
+    }
+    // The settlement as it was saved: no admission, the launch kept.
+    h.edit_rollback(&txn, |attempt| attempt.pending = None);
+    let attempt = h.rollback(&txn);
+    assert_eq!(attempt.phase, RollbackPhase::StartingPrevious);
+    assert!(attempt.launch_dispatched && attempt.pending.is_none());
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(h.txn().is_some());
+}
+
 // Hot swap (hold, swap, restart): crash recovery of a held daemon. A held
 // lease has no TTL, so recovery must release or restart it.
 
@@ -3692,11 +4878,7 @@ async fn a_missing_bundle_releases_the_hold_and_reports_it() {
 async fn holding_without_the_hot_flag_is_not_a_phase_this_app_wrote() {
     let h = Harness::new();
     h.record(Phase::Holding, true, Some(true));
-    let error = h
-        .app(FROM)
-        .reconcile(&mut |_| {})
-        .await
-        .unwrap_err();
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
     assert_eq!(error.reason(), Some("update_txn_unexpected"));
 }
 
@@ -3739,7 +4921,10 @@ async fn a_refused_hold_seal_returns_to_draining_without_the_hot_flag() {
     assert!(seal == Seal::Held);
     // The refusal went back to draining (not hot) and the lease was renewed;
     // the retry journaled `holding` with the hot flag again.
-    assert_eq!(h.fake.trace(), ["acquire", "seal_hold", "renew", "seal_hold"]);
+    assert_eq!(
+        h.fake.trace(),
+        ["acquire", "seal_hold", "renew", "seal_hold"]
+    );
     assert!(h.coordinator.store.install_details(&txn).unwrap().hot);
     // A cold seal never sets the flag.
     let h = Harness::new();
@@ -3764,7 +4949,10 @@ impl Harness {
             .await?;
         let mut txn = self.record(Phase::Draining, true, None);
         assert!(
-            coordinator.drain_and_seal(&mut txn, true, &mut |_| {}).await? == Seal::Held
+            coordinator
+                .drain_and_seal(&mut txn, true, &mut |_| {})
+                .await?
+                == Seal::Held
         );
         coordinator
             .hot_swap(&mut txn, prepared.update, &mut |_| {})
@@ -3781,11 +4969,18 @@ async fn a_hot_swap_replaces_the_bundle_under_a_hold_and_restarts_without_bootou
         trace.ends_with(&["acquire", "seal_hold", "install", "seal_restart"]),
         "{trace:?}"
     );
-    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "disable", "enable"].contains(op)));
+    assert!(
+        !trace
+            .iter()
+            .any(|op| ["bootout", "bootstrap", "disable", "enable"].contains(op))
+    );
     {
         let f = h.fake.data();
         assert!(f.loaded && !f.disabled && !f.hold && !f.lease);
-        assert_eq!((f.bundle, f.daemon_version, f.pid), (Some(TO), TO, Some(PID + 1)));
+        assert_eq!(
+            (f.bundle, f.daemon_version, f.pid),
+            (Some(TO), TO, Some(PID + 1))
+        );
     }
     assert_eq!(
         h.txn().map(|t| t.phase),
@@ -3837,8 +5032,15 @@ async fn a_refused_hot_swap_releases_the_hold_and_ends_unchanged() {
     h.fake.data().swap = Swap::Unchanged;
     assert_eq!(h.hot_install().await.unwrap(), InstallOutcome::Unchanged);
     let trace = h.fake.trace();
-    assert!(trace.ends_with(&["seal_hold", "install", "release"]), "{trace:?}");
-    assert!(!trace.iter().any(|op| ["bootout", "bootstrap", "seal_restart"].contains(op)));
+    assert!(
+        trace.ends_with(&["seal_hold", "install", "release"]),
+        "{trace:?}"
+    );
+    assert!(
+        !trace
+            .iter()
+            .any(|op| ["bootout", "bootstrap", "seal_restart"].contains(op))
+    );
     let f = h.fake.data();
     assert!(!f.hold && !f.lease && f.loaded && f.pid == Some(PID));
     drop(f);
@@ -3861,7 +5063,11 @@ async fn a_hot_swap_that_loses_the_bundle_never_leaves_the_daemon_held() {
 
 #[tokio::test]
 async fn install_takes_the_hot_path_only_when_daemon_and_host_both_allow_it() {
-    for (feature, ready, hot) in [(true, true, true), (true, false, false), (false, true, false)] {
+    for (feature, ready, hot) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
         let h = Harness::new();
         {
             let mut f = h.fake.data();
@@ -3881,4 +5087,616 @@ async fn install_takes_the_hot_path_only_when_daemon_and_host_both_allow_it() {
         );
         assert!(h.txn().is_none());
     }
+}
+
+impl Harness {
+    /// Record, at every fake sleep from now on, whether the lifecycle lock
+    /// was free.
+    fn probe_sleeps(&self) {
+        *self.fake.sleep_probe.lock().unwrap() =
+            Some((self.coordinator.lifecycle.clone(), Vec::new()));
+    }
+
+    fn sleeps(&self) -> Vec<bool> {
+        self.fake
+            .sleep_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, free)| free.clone())
+            .unwrap_or_default()
+    }
+
+    /// A loaded job whose daemon process waits on the volume-permission
+    /// prompt for `seconds`, then serves `TO`.
+    fn boot_behind_permission(&self, seconds: u64) {
+        let mut f = self.fake.data();
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.loaded = true;
+        f.boot = Boot::Permission(seconds);
+        f.pid = Some(PID + 10);
+        f.boot_at = Some(self.fake.seconds());
+    }
+}
+
+/// Codex r3 #4 (mythos slice 12): the permission wait lets go of the
+/// lifecycle lock whenever an open transaction owns the daemon, also for the
+/// callers that do not journal the phase (recovery start, rollback start,
+/// resume of a cancel, finish of the old daemon). The wait itself is not
+/// limited.
+#[tokio::test]
+async fn a_permission_wait_lets_go_whenever_a_transaction_is_open_even_without_a_journal() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    h.boot_behind_permission(400);
+    let scope = c.hold().unwrap();
+    h.probe_sleeps();
+    let mut states = Vec::new();
+    c.wait_ready(TO, None, None, false, None, &mut |s| states.push(s))
+        .await
+        .unwrap();
+    let sleeps = h.sleeps();
+    assert!(
+        sleeps.len() >= 300,
+        "longer than the start budget: {}",
+        sleeps.len()
+    );
+    assert!(
+        sleeps.iter().all(|free| *free),
+        "the lock is free across every permission sleep"
+    );
+    assert!(
+        c.lifecycle.try_lock().is_err(),
+        "held again for the next step"
+    );
+    assert!(states.contains(&UpdateState::WaitingPermission));
+    drop(scope);
+}
+
+/// Without an open transaction nothing may let go of the lock, so the
+/// permission wait is not paused: the start budget bounds it.
+#[tokio::test]
+async fn a_permission_wait_without_an_open_transaction_is_bounded() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.boot_behind_permission(900);
+    let scope = c.hold().unwrap();
+    h.probe_sleeps();
+    let start = h.fake.seconds();
+    let mut states = Vec::new();
+    let error = c
+        .wait_ready(TO, None, None, false, None, &mut |s| states.push(s))
+        .await
+        .unwrap_err();
+    assert_eq!(error.detail["reason"], "waiting_permission");
+    assert_eq!(h.fake.seconds() - start, START_BUDGET.as_secs());
+    assert!(h.sleeps().iter().all(|free| !free), "never let go");
+    assert!(states.contains(&UpdateState::WaitingPermission));
+    assert!(matches!(
+        states.last(),
+        Some(UpdateState::DaemonFailed { reason }) if reason == "waiting_permission"
+    ));
+    drop(scope);
+}
+
+/// Recovery start and rollback take the lock through `hold()`, so their
+/// waits can let go of it; and while either runs, another flow is refused.
+#[tokio::test]
+async fn recovery_start_and_rollback_take_the_lifecycle_lock_through_hold() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    let scope = c.hold().unwrap();
+    let (config, root) = (h.fake.bundle.clone(), h.fake.bundle.clone());
+    for error in [
+        c.start_recovery(at_click(c).await, &config, &root, &mut |_| {})
+            .await
+            .unwrap_err(),
+        c.rollback_to_previous(&config, &root, &mut |_| {})
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(error.reason(), lifecycle_busy().reason());
+    }
+    drop(scope);
+    let source = include_str!("../install.rs");
+    let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+    let direct: Vec<&str> = code
+        .lines()
+        .filter(|l| l.contains("lifecycle.try_lock") || l.contains("lifecycle.lock"))
+        .collect();
+    assert!(
+        direct.is_empty(),
+        "take the lock only through hold(): {direct:#?}"
+    );
+}
+
+/// The rollback of the 4160 test, up to its verified handoff: the previous
+/// daemon serves and the attempt is `Relaunching`.
+async fn rollback_to_handoff(h: &Harness) -> Txn {
+    let (txn, _, _) = persist_draining_rollback(h);
+    h.edit_rollback(&txn, |attempt| {
+        attempt.phase = RollbackPhase::Bootout;
+        attempt.was_enabled = true;
+        attempt.owns_fence = true;
+        attempt.bootout_admitted = true;
+        attempt.admit(RollbackAction::Bootout);
+    });
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+    }
+    // An outgoing App that could not close the handoff (Codex l3r1 #4).
+    HOLD_HANDOFF.with(|hold| hold.set(true));
+    let outcome = h.app(TO).reconcile(&mut |_| {}).await;
+    HOLD_HANDOFF.with(|hold| hold.set(false));
+    assert_eq!(outcome.unwrap(), Some(InstallOutcome::Restored));
+    assert_eq!(h.rollback(&txn).phase, RollbackPhase::Relaunching);
+    txn
+}
+
+/// Codex l2r3 #3 (rollback handoff): after the rollback verified the
+/// previous daemon and recorded `Relaunching`, a frozen CLI unloads it
+/// before the previous app opens. That app's wait knows the job was
+/// verified running: two unloaded reads are a stop, never healed. The
+/// rollback closes with the stop recorded for the supervisor; Start
+/// restarts it.
+#[tokio::test]
+async fn a_frozen_stop_during_the_rollback_handoff_is_not_restarted() {
+    let h = Harness::new();
+    let txn = rollback_to_handoff(&h).await;
+    let before = bootstraps(&h);
+    {
+        let mut state = h.fake.data();
+        state.loaded = false;
+        state.pid = None;
+        state.boot_at = None;
+    }
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    let outcome = h.app(FROM).reconcile(&mut |_| {}).await;
+    assert_eq!(bootstraps(&h), before, "{:?}", h.fake.trace());
+    assert_eq!(outcome.unwrap(), Some(InstallOutcome::Restored));
+    assert!(h.txn().is_none());
+    let _ = txn;
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// The rollback up to the previous bundle's installation, with a frozen
+/// CLI booting out the rollback's own bootstrap of the previous daemon
+/// before the wait's first read.
+fn rollback_with_frozen_stop_at_start(h: &Harness, cdhash: &'static str) -> Txn {
+    let (txn, _, _) = persist_draining_rollback(h);
+    h.edit_rollback(&txn, |attempt| {
+        attempt.phase = RollbackPhase::Bootout;
+        attempt.was_enabled = true;
+        attempt.owns_fence = true;
+        attempt.bootout_admitted = true;
+        attempt.admit(RollbackAction::Bootout);
+    });
+    let mut state = h.fake.data();
+    state.pid = None;
+    state.disabled = true;
+    state.loaded = false;
+    state.frozen_bootout_after_bootstrap = true;
+    state.bundled_cdhash = Some(cdhash);
+    txn
+}
+
+/// The update journal and registration stamp a restored app finds.
+fn handoff_on_disk(h: &Harness) -> (Value, Option<String>) {
+    let update_json = h.coordinator.paths.app_support.join("update.json");
+    let document: Value = fs::read(&update_json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| json!({}));
+    let stamp = fs::read_to_string(update_json.with_file_name("daemon-registration.json")).ok();
+    (document, stamp)
+}
+
+/// Codex l2r3 #3 (rollback live wait): the rollback's own bootstrap of the
+/// previous daemon lands and a frozen CLI boots it out before the wait's
+/// first read. The admission is the evidence: no heal. A stop-aware
+/// restored app (held handoff) waits for Roll Back.
+#[tokio::test]
+async fn a_frozen_stop_right_after_the_rollback_bootstrap_is_not_healed() {
+    let h = Harness::new();
+    rollback_with_frozen_stop_at_start(&h, "1A554A3D");
+    HOLD_HANDOFF.with(|hold| hold.set(true));
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(h.txn().is_some());
+    // The relaunched app leaves it stopped too.
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    HOLD_HANDOFF.with(|hold| hold.set(false));
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+}
+
+/// Codex l3r2 #2a: the same stop before readiness, with a shipped release
+/// to restore. The user quits the outgoing app and opens the restored one:
+/// the journal and stamp it finds make no shipped release launch again.
+#[tokio::test]
+async fn a_frozen_stop_before_rollback_readiness_is_kept_by_shipped_apps() {
+    const CDHASH: &str = "1A554A3D";
+    let h = Harness::new();
+    rollback_with_frozen_stop_at_start(&h, CDHASH);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    let outgoing = h.app(TO);
+    assert!(outgoing.rollback_relaunch_pending().unwrap());
+    assert_eq!(
+        outgoing.reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Restored)
+    );
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(!h.fake.data().loaded);
+    let (document, stamp) = handoff_on_disk(&h);
+    let lower = CDHASH.to_ascii_lowercase();
+    assert_eq!(
+        shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+        ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+        "{document:#} {stamp:?}"
+    );
+    assert_eq!(
+        shipped_v035_startup(&document),
+        ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+        "{document:#}"
+    );
+    // The stop is kept for this version's supervisor too.
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// Codex l3r3 #3: the rollback's bootstrap of the previous daemon lands
+/// but never serves; on the readiness wait's final poll the job read sees
+/// it and a frozen CLI boots it out inside the status RPC, so the deadline
+/// comes with no absent read. The wait confirms the registration (two
+/// absent reads) and the outgoing app closes the handoff with the stop
+/// kept: no shipped release launches it again.
+#[tokio::test]
+async fn a_frozen_stop_inside_the_final_rollback_readiness_rpc_is_kept_by_shipped_apps() {
+    const CDHASH: &str = "1A554A3D";
+    let h = Harness::new();
+    rollback_with_frozen_stop_at_start(&h, CDHASH);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut state = h.fake.data();
+        state.frozen_bootout_after_bootstrap = false;
+        state.boot = Boot::Never;
+        state.frozen_bootout_in_status_after = Some(START_BUDGET.as_secs());
+        state.config_dir = Some(config.clone());
+    }
+    let outgoing = h.app(TO);
+    assert!(outgoing.rollback_relaunch_pending().unwrap());
+    let outcome = outgoing.reconcile(&mut |_| {}).await;
+    assert!(
+        h.fake.trace().contains(&"frozen_bootout"),
+        "{:?}",
+        h.fake.trace()
+    );
+    assert_eq!(
+        outcome.unwrap(),
+        Some(InstallOutcome::Restored),
+        "{:?}",
+        h.fake.trace()
+    );
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(!h.fake.data().loaded);
+    let (document, stamp) = handoff_on_disk(&h);
+    let lower = CDHASH.to_ascii_lowercase();
+    assert_eq!(
+        shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+        ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+        "{document:#} {stamp:?}"
+    );
+    assert_eq!(
+        shipped_v035_startup(&document),
+        ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+        "{document:#}"
+    );
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// Codex l3r2 #2b: the outgoing app cannot write the registration stamp
+/// (a directory at its path; `update.json` stays writable), both at the
+/// verified handoff and after a stop before readiness. v0.3.4/v0.3.5 never
+/// read the stamp: their transaction closes and the app relaunches them. A
+/// v0.3.6 restore fails before any relaunch (startup: update/mod.rs needs
+/// `Ok(Restored)`; Roll Back: update_cmds.rs returns the error first) with
+/// the attempt kept, and Roll Back after the fix closes it with the stamp.
+#[tokio::test]
+async fn a_handoff_stamp_that_cannot_be_written_is_never_relaunched_into() {
+    const CDHASH: &str = "1A554A3D";
+    let lower = CDHASH.to_ascii_lowercase();
+    for before_readiness in [false, true] {
+        for reader in [false, true] {
+            let case = format!("before_readiness={before_readiness} reader={reader}");
+            let h = Harness::new();
+            let txn = rollback_with_frozen_stop_at_start(&h, CDHASH);
+            h.fake.data().frozen_bootout_after_bootstrap = before_readiness;
+            let stamp_path = h
+                .coordinator
+                .paths
+                .app_support
+                .join("daemon-registration.json");
+            fs::create_dir_all(&stamp_path).unwrap();
+            FROM_READS_STAMP.with(|forced| forced.set(Some(reader)));
+            let outgoing = h.app(TO);
+            let pending = outgoing.rollback_relaunch_pending().unwrap();
+            let result = outgoing.reconcile(&mut |_| {}).await;
+            FROM_READS_STAMP.with(|forced| forced.set(None));
+            let relaunch = pending && matches!(result, Ok(Some(InstallOutcome::Restored)));
+            assert_eq!(bootstraps(&h), 1, "{case} {:?}", h.fake.trace());
+            if before_readiness {
+                assert!(!h.fake.data().loaded, "{case}");
+            }
+            let (document, stamp) = handoff_on_disk(&h);
+            assert!(stamp.is_none() && stamp_path.is_dir(), "{case}");
+            if !reader {
+                assert_eq!(result.unwrap(), Some(InstallOutcome::Restored), "{case}");
+                assert!(relaunch, "{case}");
+                assert_eq!(
+                    shipped_v035_startup(&document),
+                    ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+                    "{case} {document:#}"
+                );
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("update_handoff_unrecorded"),
+                "{case} {error:?}"
+            );
+            assert!(!relaunch, "{case}");
+            let phase = if before_readiness {
+                RollbackPhase::StartingPrevious
+            } else {
+                RollbackPhase::Relaunching
+            };
+            assert_eq!(h.rollback(&txn).phase, phase, "{case}");
+            // Only a hand-opened v0.3.6, with the daemon stopped by a
+            // frozen CLI, still finds the open attempt (DEFERRED).
+            {
+                let mut state = h.fake.data();
+                state.loaded = false;
+                state.pid = None;
+                state.boot_at = None;
+            }
+            assert!(matches!(
+                shipped_v036_startup(&document, None, FROM, Some(&lower)),
+                ShippedStartup::Bootstraps(_)
+            ));
+            // The user fixes the path. The app's next automatic recovery
+            // (reconcile) finishes the handoff; the Roll Back button's
+            // explicit path is not exercised here.
+            fs::remove_dir(&stamp_path).unwrap();
+            FROM_READS_STAMP.with(|forced| forced.set(Some(true)));
+            let again = h.app(TO).reconcile(&mut |_| {}).await;
+            FROM_READS_STAMP.with(|forced| forced.set(None));
+            assert_eq!(again.unwrap(), Some(InstallOutcome::Restored), "{case}");
+            assert_eq!(bootstraps(&h), 1, "{case} {:?}", h.fake.trace());
+            let (document, stamp) = handoff_on_disk(&h);
+            assert_eq!(
+                shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+                ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+                "{case} {document:#} {stamp:?}"
+            );
+        }
+    }
+}
+
+/// Codex l2r3 #3 (finish_old): the old app restores its own unloaded job
+/// (`Restored`), and a frozen CLI boots the new registration out before the
+/// wait reads launchd. The dispatch is journaled and the wait knows its own
+/// bootstrap loaded the job: no heal. The txn closes with the stop
+/// recorded for the supervisor; a relaunch starts nothing.
+#[tokio::test]
+async fn a_frozen_stop_after_finish_olds_bootstrap_is_not_healed() {
+    let h = Harness::new();
+    h.record(Phase::Restored, true, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.disabled = true;
+        f.loaded = false;
+        f.config_dir = Some(config.clone());
+        f.frozen_bootout_after_bootstrap = true;
+    }
+    assert_eq!(h.reconcile().await, InstallOutcome::Restored);
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(h.txn().is_none());
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// What a shipped app does at startup with the journal and stamp left on
+/// disk, while the job is unloaded (a frozen CLI's bootout), no daemon
+/// answers, the plist exists and the label is enabled. Encoded from the
+/// tagged sources, not from today's coordinator (Codex l3r1 #4).
+#[derive(Debug, PartialEq, Eq)]
+enum ShippedStartup {
+    /// It bootstraps the stopped job.
+    Bootstraps(&'static str),
+    /// It leaves the job unloaded.
+    LeavesStopped(&'static str),
+    /// It waits out its start budget and leaves the transaction open.
+    TimesOutTxnOpen(&'static str),
+}
+
+/// v0.3.6's `RegistrationStamp` (v0.3.6 update/registration.rs:21-26):
+/// no `deny_unknown_fields`, so a `format` field is ignored.
+#[derive(serde::Deserialize)]
+struct V036Stamp {
+    version: String,
+    #[serde(default)]
+    cdhash: Option<String>,
+}
+
+/// Shipped v0.3.6 (b096ba2).
+/// - No `txn` (update/mod.rs:751-752 `matches!(pending, Ok(None))`):
+///   `registration::recover_sync` (registration.rs:189-222). With the
+///   daemon down, the plist present, the label enabled and no PID it
+///   starts unless `read_stamp` (registration.rs:45-48, `from_str`)
+///   `matches` the bundle (registration.rs:36-38: version and cdhash
+///   equal, two `None`s included) — should_start (registration.rs:70-83).
+/// - A `txn` with `rollback` (install.rs:1764): `resume_rollback`;
+///   `StartingPrevious` bootstraps an absent job (install.rs:1638-1650 via
+///   `rollback_start_job`, `None => Bootstrap`, install.rs:1728), `Relaunching` in the
+///   previous app waits (install.rs:1662) and bootstraps after two absent
+///   reads (install.rs:3636-3650).
+fn shipped_v036_startup(
+    document: &Value,
+    stamp: Option<&str>,
+    bundle_version: &str,
+    bundle_cdhash: Option<&str>,
+) -> ShippedStartup {
+    let Some(txn) = document.get("txn") else {
+        let matches = stamp
+            .and_then(|text| serde_json::from_str::<V036Stamp>(text).ok())
+            .is_some_and(|stamp| {
+                stamp.version == bundle_version
+                    && stamp.cdhash.as_deref() == bundle_cdhash.map(str::to_owned).as_deref()
+            });
+        return if matches {
+            ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches")
+        } else {
+            ShippedStartup::Bootstraps("v0.3.6 registration.rs:219 reregister_down_daemon")
+        };
+    };
+    match txn.get("rollback").map(|attempt| attempt["phase"].clone()) {
+        Some(phase) if phase == "relaunching" => {
+            ShippedStartup::Bootstraps("v0.3.6 install.rs:3650 after two absent reads")
+        }
+        Some(phase) if phase == "starting_previous" => {
+            ShippedStartup::Bootstraps("v0.3.6 install.rs:1728 rollback_start_job")
+        }
+        other => panic!("not encoded: rollback phase {other:?}"),
+    }
+}
+
+/// Shipped v0.3.5 (and v0.3.4, whose install.rs has the same lines).
+/// - No `txn`: update/mod.rs:730-735 returns before reconciliation; v0.3.5
+///   has no registration recovery (no update/registration.rs).
+/// - `StartingPrevious`: `rollback_start_job` bootstraps an absent job
+///   (install.rs:1709; also with this attempt's own admitted Bootstrap).
+/// - `Relaunching` in the previous app: `wait_ready` (install.rs:1643)
+///   never heals an unloaded job and fails at the budget
+///   (install.rs:3606), leaving the transaction.
+fn shipped_v035_startup(document: &Value) -> ShippedStartup {
+    let Some(txn) = document.get("txn") else {
+        return ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735");
+    };
+    match txn.get("rollback").map(|attempt| attempt["phase"].clone()) {
+        Some(phase) if phase == "relaunching" => {
+            ShippedStartup::TimesOutTxnOpen("v0.3.5 install.rs:3606")
+        }
+        Some(phase) if phase == "starting_previous" => {
+            ShippedStartup::Bootstraps("v0.3.5 install.rs:1709 rollback_start_job")
+        }
+        other => panic!("not encoded: rollback phase {other:?}"),
+    }
+}
+
+/// Codex l3r1 #4: the rollback verified the previous daemon; a frozen CLI
+/// then unloads it before the restored (shipped) app opens. The outgoing
+/// app closes the verified handoff itself, with the previous bundle's
+/// registration stamp in the format the shipped app reads, so neither the
+/// shipped 0.3.6 nor 0.3.5 app restarts the stopped daemon.
+#[tokio::test]
+async fn a_frozen_stop_before_the_shipped_app_opens_is_not_restarted() {
+    const CDHASH: &str = "1A554A3D";
+    let h = Harness::new();
+    let (txn, _, _) = persist_draining_rollback(&h);
+    h.edit_rollback(&txn, |attempt| {
+        attempt.phase = RollbackPhase::Bootout;
+        attempt.was_enabled = true;
+        attempt.owns_fence = true;
+        attempt.bootout_admitted = true;
+        attempt.admit(RollbackAction::Bootout);
+    });
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+        state.bundled_cdhash = Some(CDHASH);
+    }
+    let outgoing = h.app(TO);
+    assert!(outgoing.rollback_relaunch_pending().unwrap());
+    assert_eq!(
+        outgoing.reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Restored)
+    );
+    // The frozen CLI's bootout, after the outgoing app is done.
+    {
+        let mut state = h.fake.data();
+        state.loaded = false;
+        state.pid = None;
+        state.boot_at = None;
+    }
+    let update_json = h.coordinator.paths.app_support.join("update.json");
+    let document: Value = fs::read(&update_json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| json!({}));
+    let stamp = fs::read_to_string(update_json.with_file_name("daemon-registration.json")).ok();
+    // The shipped app computes the bundle's hash itself (lowercase,
+    // v0.3.6 registration.rs:29-34).
+    let lower = CDHASH.to_ascii_lowercase();
+    assert_eq!(
+        shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+        ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+        "{document:#} {stamp:?}"
+    );
+    assert_eq!(
+        shipped_v035_startup(&document),
+        ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+    );
+    // The stamp is never evidence for this version's reader.
+    assert!(
+        stamp
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(
+                |value| value["format"] != json!(crate::update::registration::STAMP_FORMAT)
+            )
+    );
+}
+
+/// Codex l3r1 #4: every shipped release closes the handoff on the outgoing
+/// side; the first stop-aware release and later keep `Relaunching`.
+#[test]
+fn shipped_releases_get_the_handoff_closed_by_the_outgoing_app() {
+    for shipped in ["0.3.4", "0.3.5", "0.3.6", FROM] {
+        assert_eq!(
+            release_cmp(shipped, STOP_AWARE_HANDOFF),
+            Some(Ordering::Less)
+        );
+    }
+    assert_eq!(
+        release_cmp(STOP_AWARE_HANDOFF, "0.3.7"),
+        Some(Ordering::Equal)
+    );
 }

@@ -13,6 +13,8 @@ use strata_types::{Code, StrataError};
 mod deadline;
 pub mod deps;
 mod drain_idle;
+pub mod launch_gate;
+pub mod safe_file;
 pub use drain_idle::{DrainIdle, drain_idle, not_idle_blockers};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -522,6 +524,18 @@ fn call_on_stream(
     if !sent && kind == Kind::Write {
         return Err(broken(false));
     }
+    read_reply(stream, until, sent, &timeout, &broken)
+        .and_then(|reply| parse_reply(method, &id, &reply))
+}
+
+/// The reply line after the request (`sent`: its final newline went out).
+fn read_reply(
+    stream: &mut UnixStream,
+    until: Option<Instant>,
+    sent: bool,
+    timeout: &dyn Fn(&'static str, bool) -> CallError,
+    broken: &dyn Fn(bool) -> CallError,
+) -> Result<String, CallError> {
     // The shed path replies before reading, then closes. A read may hit EPIPE
     // with a reply already queued; consume that line without resending.
     let mut reply = Vec::new();
@@ -531,9 +545,12 @@ fn call_on_stream(
         if let Some(until) = until {
             let left = deadline::remaining(until).map_err(|_| timeout("reply", sent))?;
             if !nonblocking && stream.set_read_timeout(Some(left)).is_err() {
-                // macOS can reject SO_RCVTIMEO after EPIPE while queued bytes
-                // remain readable. Never wait under an old, longer timeout.
-                if sent || stream.set_nonblocking(true).is_err() {
+                // macOS rejects SO_RCVTIMEO once the peer has closed (after
+                // EPIPE, or a daemon that replied and closed before this
+                // side armed its timeout) while queued bytes remain
+                // readable. Read them without blocking; never wait under an
+                // old, longer timeout.
+                if stream.set_nonblocking(true).is_err() {
                     return Err(broken(sent));
                 }
                 nonblocking = true;
@@ -559,8 +576,7 @@ fn call_on_stream(
             Err(_) => return Err(broken(sent)),
         }
     }
-    let reply = String::from_utf8(reply).map_err(|_| broken(sent))?;
-    parse_reply(method, &id, &reply)
+    String::from_utf8(reply).map_err(|_| broken(sent))
 }
 
 /// One reply line (without or with its newline) checked against the
@@ -703,6 +719,34 @@ mod shed_tests {
         .into_error();
         assert_eq!(error.code, Code::Busy);
         assert_eq!(error.detail.unwrap()["reason"], "too_many_open_files");
+    }
+
+    /// The daemon answered the sent request and closed before this side
+    /// armed its read timeout: macOS then rejects SO_RCVTIMEO (EINVAL) while
+    /// the reply is still queued. The reply is read, not reported as a down
+    /// daemon (the desktop tray's du-cancel test hit this under load).
+    #[test]
+    fn a_reply_queued_before_the_peer_closed_is_read_after_the_request_was_sent() {
+        let reply = b"{\"id\":\"1\",\"ok\":true,\"data\":{}}\n";
+        for kind in [Kind::Read, Kind::Write] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            server.write_all(reply).unwrap();
+            drop(server);
+            let started = Instant::now();
+            let until = Some(started + Duration::from_secs(1));
+            let timeout = |phase, sent| CallError::Timeout {
+                method: "du".into(),
+                waited: started.elapsed(),
+                phase,
+                kind,
+                sent,
+            };
+            let broken =
+                |_| CallError::Failed(daemon_down(Path::new("fixture.sock")));
+            let read = read_reply(&mut client, until, true, &timeout, &broken);
+            assert_eq!(read.unwrap().as_bytes(), reply, "{kind:?}");
+            assert!(started.elapsed() < Duration::from_millis(500));
+        }
     }
 
     #[test]

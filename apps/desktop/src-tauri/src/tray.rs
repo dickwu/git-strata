@@ -8,7 +8,6 @@ use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
-use crate::lifecycle;
 use crate::tray_model::{Icon, Snapshot, TrayModel, model};
 use crate::update::check;
 
@@ -199,9 +198,9 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             let id = ev.id().as_ref().to_string();
             match id.as_str() {
                 "quit" => app.exit(0),
-                "open" => lifecycle::bring_to_front(&crate::TauriShell(app.clone())),
+                "open" => crate::open_window(app),
                 "check_updates" => {
-                    lifecycle::bring_to_front(&crate::TauriShell(app.clone()));
+                    crate::open_window(app);
                     let handle = app.clone();
                     tauri::async_runtime::spawn(async move {
                         let result = check::manual().await;
@@ -209,7 +208,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     });
                 }
                 w if w.starts_with("waiting:") => {
-                    lifecycle::bring_to_front(&crate::TauriShell(app.clone()));
+                    crate::open_window(app);
                     let _ = app.emit(OPEN_EVENT, w.to_string());
                 }
                 _ => {}

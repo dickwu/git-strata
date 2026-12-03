@@ -16,6 +16,7 @@
     "allow-sessions-list",
     "allow-session-status",
     "allow-du",
+    "allow-du-cancel",
     "allow-deps-list",
     "allow-deps-approve",
     "allow-legacy-agent",

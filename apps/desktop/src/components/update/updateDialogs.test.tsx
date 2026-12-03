@@ -3,9 +3,15 @@ import { QueryClient, QueryClientProvider, type UseQueryResult } from '@tanstack
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DaemonStatus, DuReply, UpdateState, UpdateTarget } from '@/lib/types';
 import { releaseNotesUrl, schemaWarning, type UpdateOperation } from '@/lib/update';
-import { DAEMON_LOG, operationErrorCopy, updateCopy } from '@/lib/updateCopy';
+import {
+  DAEMON_LOG,
+  operationErrorCopy,
+  permissionPendingCopy,
+  updateCopy,
+} from '@/lib/updateCopy';
 import { DaemonStatusContent } from '../DaemonStatusModal';
 import {
+  canDismissUpdateProgress,
   ConfirmUpdateContent,
   retryableDownload,
   SchemaAcknowledgementContent,
@@ -88,6 +94,10 @@ const phases = {
   waiting_permission: [
     { phase: 'waiting_permission' },
     'Waiting for macOS permission (Files and Folders)',
+  ],
+  permission_pending: [
+    { phase: 'permission_pending' },
+    'The daemon is waiting for macOS permission (Files and Folders)',
   ],
   cancelled: [{ phase: 'cancelled' }, 'Update cancelled'],
   not_starting: [{ phase: 'not_starting' }, 'Nothing installed; the daemon is not starting'],
@@ -246,6 +256,70 @@ describe('update progress', () => {
     expect(eligible).toContain('Roll back to 0.3.0');
   });
 
+  test('a refused restart says what still runs, how long it waited, and offers Try again', () => {
+    const operation: UpdateOperation = {
+      kind: 'restart',
+      state: { phase: 'idle' },
+      since: 0,
+      running: false,
+      error: {
+        code: 'Busy',
+        message: 'native text',
+        detail: {
+          reason: 'drain_timeout',
+          waited_s: 185,
+          blockers: [{ kind: 'request', method: 'push', repo: 'staff-api', phase: 'locked', started_at: '2026-12-02T12:19:11Z' }],
+        },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={operation.state}
+        operation={operation}
+        onRetry={noop}
+        retryLabel="Try again"
+      />
+    );
+    expect(html).toContain('stayed busy for 3 min 5 s');
+    expect(html).toContain('Still running: push staff-api');
+    expect(html).toContain('>Try again<');
+  });
+
+  test('a restart that ends waiting for permission is a closable terminal state', () => {
+    const state: UpdateState = { phase: 'permission_pending' };
+    const operation: UpdateOperation = { kind: 'restart', state, since: 0, running: false };
+    expect(canDismissUpdateProgress(state, operation, null)).toBe(true);
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={state}
+        operation={operation}
+        onClose={noop}
+        onRetry={noop}
+        retryLabel="Finish restart"
+      />
+    );
+    expect(html).toContain('Privacy &amp; Security → Files and Folders');
+    expect(html).toContain('It does not restart the daemon again.');
+    expect(html).toContain('>Close<');
+    expect(html).toContain('>Finish restart<');
+  });
+
+  test('restart, Move and Setup each finish a permission wait with their own click', () => {
+    for (const [kind, action, again] of [
+      ['restart', 'Finish restart', 'It does not restart the daemon again.'],
+      ['move', 'Finish move', 'It only checks the daemon again.'],
+      ['setup', 'Finish setup', 'It does not set up the daemon again.'],
+    ] as const) {
+      const copy = permissionPendingCopy(kind);
+      expect(copy.action).toBe(action);
+      expect(copy.hint).toContain('Privacy & Security → Files and Folders');
+      expect(copy.hint).toContain(`then click ${action}.`);
+      expect(copy.hint).toContain(again);
+    }
+  });
+
   test('a failed download includes the target and can be retried', () => {
     const operation: UpdateOperation = {
       kind: 'install',
@@ -281,7 +355,7 @@ describe('update progress', () => {
     const manualHtml = renderToStaticMarkup(
       <UpdateProgressContent {...progress} state={manual.state} operation={manual} />
     );
-    expect(manualHtml).toContain('Update by hand');
+    expect(manualHtml).toContain('Install it by hand');
     expect(manualHtml).toContain('Download the disk image');
     expect(manualHtml).not.toContain('>Retry<');
   });
@@ -356,18 +430,28 @@ describe('update confirmation and settings', () => {
   test('a native below-minimum offer shows only a verified disk-image link', () => {
     const url =
       'https://github.com/dickwu/git-strata/releases/download/v0.3.1/Git-Strata_0.3.1_arm64.dmg';
-    const manual = { ...target, min_updatable_from: '0.3.0', manual_download_url: url };
+    const manual = {
+      ...target,
+      min_updatable_from: '0.3.0',
+      manual_download_url: url,
+      manual_reason: 'Its updater <b>stops</b> early.',
+    };
     const html = renderToStaticMarkup(
       <ConfirmUpdateContent {...confirm} appVersion="0.2.3" target={manual} />
     );
-    expect(html).toContain('Update by hand');
+    expect(html).toContain('GIT STRATA 0.2.3 can’t install this update from inside the app.');
+    expect(html).toContain('Its updater &lt;b&gt;stops&lt;/b&gt; early.');
+    expect(html).toContain('In-app updates start at 0.3.0');
+    expect(html).toContain('brew upgrade --cask dickwu/tap/git-strata-desktop'.split(' ')[0]);
+    expect(html).toContain('aria-label="Copy brew upgrade --cask dickwu/tap/git-strata-desktop"');
+    expect(html).toContain('Restart daemon');
     expect(html).toContain(`href="${url}"`);
     expect(html).not.toContain('>Update<');
     expect(html).not.toContain('I understand');
 
     const untrusted = { ...manual, manual_download_url: 'https://example.test/installer.dmg' };
     const refused = renderToStaticMarkup(<ConfirmUpdateContent {...confirm} target={untrusted} />);
-    expect(refused).toContain('Update by hand');
+    expect(refused).toContain('install this update from inside the app');
     expect(refused).not.toContain(untrusted.manual_download_url);
     expect(refused).not.toContain('>Update<');
   });
@@ -593,4 +677,29 @@ describe('update confirmation and settings', () => {
     expect(restarting).not.toContain('Restart daemon');
     expect(restarting).toContain('Restarting…');
   });
+});
+
+test('an unrecorded rollback handoff reads as a next step, not the raw error', () => {
+  const operation: UpdateOperation = {
+    kind: 'install',
+    target,
+    state: { phase: 'restore_failed' },
+    since: 0,
+    running: false,
+    error: {
+      code: 'Unknown',
+      message: 'GIT STRATA 0.3.6 is restored, but the rollback could not be finished for it: EACCES',
+      detail: { reason: 'update_handoff_unrecorded', from: '0.3.6' },
+    },
+  };
+  const copy = operationErrorCopy(operation);
+  expect(copy).toContain('The rollback to GIT STRATA 0.3.6 is not finished');
+  expect(copy).toContain('was not reopened');
+  expect(copy).toContain('roll back again');
+  expect(copy).not.toContain('EACCES');
+  const unnamed = operationErrorCopy({
+    ...operation,
+    error: { ...operation.error!, detail: { reason: 'update_handoff_unrecorded' } },
+  });
+  expect(unnamed).toContain('The rollback to the earlier version is not finished');
 });
