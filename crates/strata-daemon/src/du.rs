@@ -854,6 +854,7 @@ impl Du {
         }
         let units = &units;
         let mut due = Vec::new();
+        let mut stale_due = HashSet::new();
         let mut groups: BTreeMap<Group, Agg> = BTreeMap::new();
         let (mut eligible, mut young) = (Agg::default(), Agg::default());
         let (mut eligible_n, mut young_n, mut purge_n) = (0u64, 0u64, 0u64);
@@ -925,6 +926,9 @@ impl Du {
                     };
                     if refresh || (wanted && !retry_later.contains(&u.key)) {
                         due.push(u.key.clone());
+                        if s == Status::Stale {
+                            stale_due.insert(u.key.clone());
+                        }
                     }
                     (e, s)
                 };
@@ -957,7 +961,7 @@ impl Du {
         // complete before the next partial pass (stale units) starts. A
         // refresh reports after queueing: its sweep is owed from now.
         let observed = (!refresh).then(|| self.scan_since(sweeps, last_full));
-        self.enqueue(due, refresh);
+        self.enqueue_selected(due, &stale_due, refresh);
 
         let get = |g: &Group| groups.get(g).cloned().unwrap_or_default();
         let mut store = Agg::default();
@@ -1367,7 +1371,17 @@ impl Du {
         self.scan_done.notify_all();
     }
 
+    /// Tests queue keys directly; no key is held back as stale.
+    #[cfg(test)]
     fn enqueue(self: &Arc<Self>, keys: Vec<String>, full: bool) {
+        self.enqueue_selected(keys, &HashSet::new(), full);
+    }
+
+    /// [`Du::enqueue`] for a read's selection. Codex l3r2 #5: `stale` (keys
+    /// selected only for being past their TTL) are dropped at insertion,
+    /// under the scan lock, when a full sweep ended after the selection and
+    /// its [`SWEEP_IDLE`] window is open; never-measured keys still go.
+    fn enqueue_selected(self: &Arc<Self>, keys: Vec<String>, stale: &HashSet<String>, full: bool) {
         // Cached du replies remain available while draining. They cannot
         // extend an already running pass with newly requested work.
         {
@@ -1413,7 +1427,11 @@ impl Du {
                 // request). A racing pass may already have taken it.
                 st.start_follow_up();
             } else {
+                let idle = st.idle_until_ms.is_some_and(|t| self.clock_ms() < t);
                 for k in keys {
+                    if idle && stale.contains(&k) {
+                        continue;
+                    }
                     if !st.held(&k) && st.queued.insert(k.clone()) {
                         st.queue.push_back(k);
                     }
@@ -3240,5 +3258,76 @@ mod tests {
         let after = du.report(false);
         assert_eq!(after["scan"]["running"], true, "{}", after["scan"]);
         assert!(du.wait_idle(Duration::from_secs(30)));
+    }
+
+    /// Codex l3r2 #5: a desktop poll selects a checkout already past its
+    /// TTL while the full sweep runs; the sweep ends before that poll
+    /// queues it. Queue insertion rechecks the idle window, so the stale
+    /// checkout is not walked again inside [`SWEEP_IDLE`] and the next CLI
+    /// poll sees `running:false`, while a never-measured unit selected by
+    /// the same poll is still admitted and measured.
+    #[test]
+    fn a_stale_unit_selected_before_a_sweep_ends_is_not_queued_in_its_idle_window() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("alpha/f"), 9_000);
+        file(&outside.join("beta/f"), 9_000);
+        let du = Du::open(&root);
+        let alpha = checkout_key("alpha");
+        let beta = checkout_key("beta");
+        du.set_checkouts(BTreeMap::from([(
+            "alpha".to_owned(),
+            outside.join("alpha"),
+        )]));
+        du.report(true);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let measured = |key: &str| lock(&du.cache).units.get(key).map(|e| e.as_of_ms);
+        let first = measured(&alpha).expect("the refresh measured alpha");
+        // Past the refresh's idle window and alpha's TTL.
+        du.skew_ms.fetch_add(
+            (MUTABLE_TTL + SWEEP_IDLE).as_millis() as u64 + 1,
+            Ordering::SeqCst,
+        );
+        for with_beta in [false, true] {
+            if with_beta {
+                du.set_checkouts(BTreeMap::from([
+                    ("alpha".to_owned(), outside.join("alpha")),
+                    ("beta".to_owned(), outside.join("beta")),
+                ]));
+                // The idle window of the previous round's sweep is over.
+                du.skew_ms
+                    .fetch_add(SWEEP_IDLE.as_millis() as u64 + 1, Ordering::SeqCst);
+            }
+            {
+                // A refresh's sweep runs (its pass thread is simulated).
+                let mut st = du.scan_state();
+                st.running = true;
+                st.pass_closed = true;
+                st.full_started = Some(now_ms());
+            }
+            let ending = Arc::clone(&*du);
+            *lock(&du.after_figures) = Some(Box::new(move || {
+                let mut st = ending.scan_state();
+                ending.end_sweep(&mut st);
+                st.running = false;
+                st.pass_closed = false;
+            }));
+            let desktop = du.report(false);
+            assert_eq!(
+                desktop["projects"]["all"]["stale"], 1,
+                "alpha was selected as stale: {}",
+                desktop["projects"]
+            );
+            if with_beta {
+                assert!(du.wait_idle(Duration::from_secs(30)));
+                assert!(measured(&beta).is_some(), "beta is admitted and measured");
+            }
+            let cli = du.report(false);
+            assert_eq!(cli["scan"]["running"], false, "{}", cli["scan"]);
+            assert!(cli["scan"]["last_full"].is_object(), "{}", cli["scan"]);
+            assert!(du.wait_idle(Duration::from_secs(30)));
+            assert_eq!(measured(&alpha), Some(first), "alpha was not walked again");
+        }
     }
 }
