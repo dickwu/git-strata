@@ -783,6 +783,31 @@ re-bootstrapped it (an app crash in between) writes nothing, so the next
 launch starts the daemon once. A second `daemon stop` holds. The 0.3.7 CLI
 records the stop intent before checking the job and closes the window.
 
+Launch evidence (Codex l2r2 #4). Every launch the app makes on its own
+journals that it was dispatched before the launchctl call, with the
+shutdown record's identity at that point: the supervisor's first bootstrap
+of a job that was not loaded (`update.json.app_unload`, `kind: bootstrap`,
+`launch: dispatched`), a re-register or Restart (`launch: dispatched` on the
+app's own unload evidence), the forward Install start
+(`txn.launch_dispatched`, `txn.launch_baseline`) and a rollback's bootstrap
+(saved with its admission, `rollback.launch_dispatched`). A launch that
+returns an error is cleared only when it cannot have landed (nothing was
+dispatched, or its launchctl child exited and launchd has no job). So an
+app that dies at any point after dispatch, or a child that outlives its
+deadline, leaves an uncertain launch, and an unloaded job with no new
+shutdown record is then someone's bootout (a 0.3.4 to 0.3.6 CLI records
+nothing): the supervisor and Install recovery leave it down until Start,
+and startup reconciliation leaves a rollback's stopped launch down until
+Roll Back. The cost is the rare crash between the record and the call: that
+launch also waits for Start.
+
+Revalidation right before dispatch (Codex l2r2 #5). Start reads the build
+check and the plist's program after it holds the lifecycle lock and the
+launch gate, so a daemon replaced while it waited is re-registered, never
+kickstarted, and its bootstrap refuses a plist that names another program.
+Move compares the saved plist bytes, and Install validates the bundle and
+plist, inside the gated dispatch.
+
 ## 7. 测试清单
 
 | 测试名 | 断言 | 来源（矩阵行 或 新增） |
