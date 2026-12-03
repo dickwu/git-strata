@@ -134,6 +134,10 @@ struct FakeState {
     /// before dispatch, the plist is replaced (`validate` then fails).
     replace_plist_on_settle: bool,
     plist_replaced: bool,
+    /// Codex l2r3 #1: at the next clock sleep (recovery Start's gap between
+    /// its two unloaded samples), a current CLI's `daemon stop` records a
+    /// new intent in `config_dir`.
+    stop_on_sleep: bool,
 }
 
 impl Default for FakeState {
@@ -165,6 +169,7 @@ impl Default for FakeState {
             prepare_feature: false,
             prepared: false,
             replace_txn_in_soft_wait: false,
+            stop_on_sleep: false,
             hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
@@ -520,6 +525,16 @@ impl Clock for Fake {
         }
         {
             let mut state = self.state.lock().unwrap();
+            if state.stop_on_sleep
+                && let Some(config) = state.config_dir.clone()
+            {
+                state.stop_on_sleep = false;
+                fs::write(
+                    config.join(crate::update::registration::STOP_INTENT),
+                    b"{\"pid\":9}\n",
+                )
+                .unwrap();
+            }
             if state.replace_txn_in_soft_wait && state.prepared {
                 state.replace_txn_in_soft_wait = false;
                 let store = TxnStore::new(self.update_lock.with_file_name("update.json"));
@@ -1401,6 +1416,40 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
     let trace = h.fake.trace();
     assert!(trace.contains(&"bootstrap"), "{trace:?}");
     assert!(!trace.contains(&"kickstart"), "{trace:?}");
+}
+
+/// Codex l2r3 #1: the CLI stop is issued after the recovery Start click,
+/// in its gap between the two unloaded samples. Only the stop observed at
+/// the click is lifted: this one holds, nothing is bootstrapped.
+#[tokio::test]
+async fn a_cli_stop_after_the_recovery_start_click_holds() {
+    let h = Harness::new();
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    assert_eq!(
+        h.coordinator
+            .install(TO, Some(8), &mut |_| {})
+            .await
+            .unwrap(),
+        InstallOutcome::Relaunch
+    );
+    let intent = config.join(crate::update::registration::STOP_INTENT);
+    fs::write(&intent, b"{}").unwrap();
+    let app = h.app(h.fake.data().bundle.unwrap_or(FROM));
+    let error = app.reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    let root = h.fake.bundle.clone();
+    h.fake.data().stop_on_sleep = true;
+    let error = app
+        .start_recovery(&config, &root, &mut |_| {})
+        .await
+        .unwrap_err();
+    assert!(!h.fake.data().stop_on_sleep, "the stop ran in the gap");
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(fs::read(&intent).unwrap(), b"{\"pid\":9}\n");
+    assert!(!h.fake.trace().contains(&"bootstrap"));
+    assert!(h.txn().is_some(), "the txn still waits for Start");
 }
 
 /// Codex l2r1 #7: a frozen CLI's stop of the landed start (no intent):

@@ -885,6 +885,15 @@ impl InstallCoordinator {
         root: &Path,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
+        // Codex l2r3 #1: the click's view of a recorded CLI stop, taken on
+        // entry, before the two unloaded samples; only this observation is
+        // lifted below, so a stop issued during that gap holds.
+        let stop_at_click = match self.adapters.daemon.config_dir() {
+            Some(dir) => {
+                blocking(move || crate::update::registration::read_stop_intent(&dir)).await?
+            }
+            None => None,
+        };
         // Through `hold()` so its permission wait can let go (Codex r3 #4).
         let _guard = self.hold()?;
         let mut txn = self.store.load()?.ok_or_else(unexpected)?;
@@ -901,11 +910,15 @@ impl InstallCoordinator {
         if !unloaded {
             self.require_enabled().await?;
         }
-        // The user asked to start: a recorded CLI stop no longer holds (the
-        // kickstart below still re-reads it under the launch gate).
+        // The user asked to start: the CLI stop recorded when they clicked
+        // no longer holds; one recorded since does (Codex l2r3 #1). The
+        // kickstart or bootstrap below still re-reads it under the gate.
         if let Some(dir) = self.adapters.daemon.config_dir() {
-            blocking(move || crate::update::registration::clear_stop_intent(&dir).map(drop))
-                .await?;
+            blocking(move || {
+                crate::update::registration::supersede_stop_intent(&dir, stop_at_click.as_deref())
+                    .map(drop)
+            })
+            .await?;
         }
         // The user asked to start: an earlier landed start that was stopped
         // no longer holds (Codex l2r1 #3/#7).

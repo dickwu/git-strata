@@ -590,6 +590,18 @@ impl Starter {
                 .try_lock()
                 .map_err(|_| GuiError::start_in_flight())?;
             let home = scope::lifecycle_scope(self.home()?, self.login.as_deref())?;
+            let dir = crate::update::registration::config_dir_for_home(&home);
+            // Codex l2r3 #1: the click's view of a recorded CLI stop, before
+            // the journal reconciliation (which can wait); only this
+            // observation is lifted below.
+            let stop_at_click = {
+                let dir = dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::update::registration::read_stop_intent(&dir)
+                })
+                .await
+                .map_err(|e| GuiError::internal(format!("intent read panicked: {e}")))??
+            };
             let document = crate::update::cache::path(&home);
             let store = crate::update::txn::TxnStore::new(document.clone());
             {
@@ -602,14 +614,19 @@ impl Starter {
                 .map_err(|e| GuiError::internal(format!("reconcile panicked: {e}")))??;
             }
             store.require_idle()?;
-            // The user asked to start: a recorded CLI stop no longer holds,
-            // nor does earlier unload evidence. The launch gate stays held
-            // until this Start dispatched, so a CLI stop issued meanwhile
-            // runs after it (Codex r3 #1).
-            let dir = crate::update::registration::config_dir_for_home(&home);
+            // The user asked to start: the CLI stop recorded when they
+            // clicked no longer holds, nor does earlier unload evidence; a
+            // stop recorded since does (Codex l2r3 #1). The launch gate
+            // stays held until this Start dispatched, so a CLI stop issued
+            // meanwhile runs after it (Codex r3 #1).
             let gate = tokio::task::spawn_blocking({
                 let dir = dir.clone();
-                move || crate::update::registration::clear_stop_intent(&dir)
+                move || {
+                    crate::update::registration::supersede_stop_intent(
+                        &dir,
+                        stop_at_click.as_deref(),
+                    )
+                }
             })
             .await
             .map_err(|e| GuiError::internal(format!("launch gate panicked: {e}")))??;

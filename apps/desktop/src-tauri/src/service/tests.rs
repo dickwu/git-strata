@@ -1480,6 +1480,13 @@ struct OldProcess {
     /// Codex l2r2 #5: inside the launch gate, right before dispatch (its
     /// settle check), the plist is rewritten to name this other program.
     swap_on_settle: Mutex<Option<(PathBuf, PathBuf)>>,
+    /// Codex l2r3 #1: at the first `mutation_outstanding` (the journal
+    /// reconciliation Start runs after the click), a current CLI's
+    /// `daemon stop` records its intent at this path.
+    stop_on_outstanding: Mutex<Option<PathBuf>>,
+    /// Codex l2r3 #1: `enable` outlasts the CLI stop's gate wait; the stop
+    /// goes ahead without the gate and records its intent at this path.
+    stop_on_enable: Mutex<Option<PathBuf>>,
 }
 
 impl OldProcess {
@@ -1489,6 +1496,8 @@ impl OldProcess {
             loaded: Mutex::new(true),
             calls: Mutex::new(Vec::new()),
             swap_on_settle: Mutex::new(None),
+            stop_on_outstanding: Mutex::new(None),
+            stop_on_enable: Mutex::new(None),
         })
     }
     fn calls(&self) -> Vec<Verb> {
@@ -1534,6 +1543,10 @@ impl ServiceManager for OldProcess {
     }
     fn enable(&self, _label: &str) -> Result<(), GuiError> {
         self.record(Verb::Enable);
+        if let Some(intent) = self.stop_on_enable.lock().unwrap().take() {
+            std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+            std::fs::write(intent, b"{\"pid\":8}\n").unwrap();
+        }
         Ok(())
     }
     fn print_disabled(&self, _label: &str) -> Result<bool, GuiError> {
@@ -1543,6 +1556,10 @@ impl ServiceManager for OldProcess {
     fn mutation_outstanding(&self, _label: &str) -> Result<bool, GuiError> {
         if let Some((plist, other)) = self.swap_on_settle.lock().unwrap().take() {
             crate::update::registration::write_test_plist(&plist, &other);
+        }
+        if let Some(intent) = self.stop_on_outstanding.lock().unwrap().take() {
+            std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+            std::fs::write(intent, b"{\"pid\":7}\n").unwrap();
         }
         Ok(false)
     }
@@ -1714,4 +1731,93 @@ fn a_build_replaced_while_start_waits_for_the_gate_is_never_kickstarted() {
     rt().block_on(starter.start(probe, &mut on)).unwrap();
     assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
     assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
+}
+
+/// Codex l2r3 #1: a current CLI's `daemon stop` lands after the Start
+/// click, while Start reconciles an earlier bootstrap record. Only the stop
+/// observed at the click is lifted: this one holds (`cli_stopped`), its
+/// intent stays, nothing is dispatched.
+#[test]
+fn a_cli_stop_after_the_start_click_holds() {
+    let h = home(true);
+    let plist = plist_for_home(h.path());
+    let dir = crate::update::registration::config_dir_for_home(h.path());
+    let intent = dir.join(crate::update::registration::STOP_INTENT);
+    let store = crate::update::txn::TxnStore::new(crate::update::cache::path(h.path()));
+    std::fs::create_dir_all(crate::update::cache::path(h.path()).parent().unwrap()).unwrap();
+    crate::update::reregister_journal::begin_bootstrap(&store, &plist, &dir).unwrap();
+    let old = OldProcess::new(0);
+    *old.loaded.lock().unwrap() = false;
+    *old.stop_on_outstanding.lock().unwrap() = Some(intent.clone());
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    let error = rt()
+        .block_on(starter.start(|| std::future::ready(down()), &mut on))
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert!(intent.exists(), "the stop issued after the click stands");
+    assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
+}
+
+/// The stop recorded before the click is the one Start lifts.
+#[test]
+fn a_cli_stop_before_the_start_click_is_lifted() {
+    let h = home(true);
+    let dir = crate::update::registration::config_dir_for_home(h.path());
+    let intent = dir.join(crate::update::registration::STOP_INTENT);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(&intent, b"{\"pid\":6}\n").unwrap();
+    let old = OldProcess::new(0);
+    *old.loaded.lock().unwrap() = false;
+    let watched = old.clone();
+    let probe = move || {
+        std::future::ready(if watched.count(Verb::Bootstrap) > 0 {
+            Ok(json!({}))
+        } else {
+            down()
+        })
+    };
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    rt().block_on(starter.start(probe, &mut on)).unwrap();
+    assert!(!intent.exists());
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
+}
+
+/// Codex l2r3 #1: a changed build is re-registered (disable, bootout,
+/// enable, bootstrap under the gate). The `enable` is slow enough for a
+/// CLI stop to go ahead without the gate: its intent is re-read right
+/// before `bootstrap`, which is never sent.
+#[test]
+fn a_cli_stop_during_a_slow_enable_holds_the_reregister() {
+    let h = home(true);
+    let dir = crate::update::registration::config_dir_for_home(h.path());
+    let intent = dir.join(crate::update::registration::STOP_INTENT);
+    let old = OldProcess::new(0);
+    *old.stop_on_enable.lock().unwrap() = Some(intent.clone());
+    let mut on = |_p: Progress| {};
+    let error = rt()
+        .block_on(
+            changed_build_starter(h.path(), old.clone())
+                .start(|| std::future::ready(down()), &mut on),
+        )
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    // The re-register's enable, then the unwind's (the label stays enabled).
+    assert!(old.count(Verb::Enable) >= 1, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
+    assert!(intent.exists());
 }

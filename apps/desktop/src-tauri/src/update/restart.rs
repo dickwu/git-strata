@@ -1020,6 +1020,7 @@ impl RestartTarget {
             let result =
                 crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
                     service.enable(AGENT_LABEL)?;
+                    crate::update::registration::recheck_stop(&gate_dir)?;
                     service::journaled_bootstrap(
                         service.as_ref(),
                         &plist_for_bootstrap,

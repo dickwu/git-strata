@@ -576,18 +576,65 @@ fn marker_unwritable(error: std::io::Error) -> GuiError {
     )
 }
 
-/// The user asked the app to start the daemon: a CLI stop no longer holds.
-/// The caller keeps the gate until its own launch was dispatched.
-pub fn clear_stop_intent(config_dir: &Path) -> Result<LaunchGate, GuiError> {
-    let gate = acquire_gate(config_dir)?;
-    gate.clear_stop_intent().map_err(|e| {
-        GuiError::new(
+/// The recorded CLI stop's bytes (`None`: none), as a Start, recovery Start
+/// or Setup click sees it on entry. Strict: an unreadable intent is an
+/// error, never "no stop".
+pub fn read_stop_intent(config_dir: &Path) -> Result<Option<Vec<u8>>, GuiError> {
+    let path = config_dir.join(STOP_INTENT);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(GuiError::new(
             Code::Unknown,
-            "The recorded `git-strata daemon stop` could not be removed",
-            json!({"reason": "stop_intent_unwritable", "error": e.to_string()}),
-        )
-    })?;
+            "The recorded `git-strata daemon stop` could not be read",
+            json!({"reason": "stop_intent_unreadable", "error": e.to_string()}),
+        )),
+    }
+}
+
+/// Codex l2r2 #2 / l2r3 #1: under a gate the caller holds, lift only the
+/// CLI stop the click observed at entry (`at_entry`, from
+/// [`read_stop_intent`]). A stop recorded since (a new one, or one that
+/// replaced the observed one) holds: `cli_stopped`, nothing removed.
+pub fn lift_observed_stop(
+    gate: &LaunchGate,
+    config_dir: &Path,
+    at_entry: Option<&[u8]>,
+) -> Result<(), GuiError> {
+    match read_stop_intent(config_dir)? {
+        None => Ok(()),
+        Some(now) if at_entry == Some(now.as_slice()) => gate.clear_stop_intent().map_err(|e| {
+            GuiError::new(
+                Code::Unknown,
+                "The recorded `git-strata daemon stop` could not be removed",
+                json!({"reason": "stop_intent_unwritable", "error": e.to_string()}),
+            )
+        }),
+        Some(_) => Err(cli_stopped()),
+    }
+}
+
+/// The user asked the app to start the daemon: the CLI stop observed when
+/// they clicked no longer holds ([`lift_observed_stop`]). The caller keeps
+/// the gate until its own launch was dispatched.
+pub fn supersede_stop_intent(
+    config_dir: &Path,
+    at_entry: Option<&[u8]>,
+) -> Result<LaunchGate, GuiError> {
+    let gate = acquire_gate(config_dir)?;
+    lift_observed_stop(&gate, config_dir, at_entry)?;
     Ok(gate)
+}
+
+/// Codex l2r3 #1: inside a gated dispatch, after a label `enable` and right
+/// before `bootstrap`. A slow `enable` can outlast the CLI stop's gate
+/// wait, so the stop goes ahead without the gate; its intent is then on
+/// disk and the bootstrap is not sent.
+pub fn recheck_stop(config_dir: &Path) -> Result<(), GuiError> {
+    if stop_intended(config_dir) {
+        return Err(cli_stopped());
+    }
+    Ok(())
 }
 
 /// The config dir (socket's parent) for a login home.
@@ -687,6 +734,7 @@ pub fn reregister_down_daemon_gated(
                     let _ = reregister_journal::advance_unloaded(journal, config_dir);
                     launch(&|| {
                         service.enable(AGENT_LABEL)?;
+                        recheck_stop(config_dir)?;
                         journaled_bootstrap(service, plist, program, journal, &dispatched)
                     })
                 });
