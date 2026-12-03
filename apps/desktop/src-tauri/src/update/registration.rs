@@ -740,7 +740,14 @@ pub fn reregister_down_daemon_gated(
                     launch(&|| {
                         service.enable(AGENT_LABEL)?;
                         recheck_stop(config_dir)?;
-                        journaled_bootstrap(service, plist, program, journal, &dispatched)
+                        journaled_bootstrap(
+                            service,
+                            plist,
+                            program,
+                            config_dir,
+                            journal,
+                            &dispatched,
+                        )
                     })
                 });
             // Every exit after the disable must leave the label enabled:
@@ -813,7 +820,8 @@ pub fn bootstrap_journaled(
     reregister_journal::begin_bootstrap(journal, plist, config_dir)?;
     drop_stamp_before(journal.path(), change);
     let dispatched = Cell::new(false);
-    let dispatch = || journaled_bootstrap(service, plist, program, journal, &dispatched);
+    let dispatch =
+        || journaled_bootstrap(service, plist, program, config_dir, journal, &dispatched);
     let result = match held {
         Some(gate) => launch_under(gate, service, dispatch),
         None => gated_launch(config_dir, service, dispatch),

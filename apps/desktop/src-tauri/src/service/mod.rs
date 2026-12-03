@@ -997,17 +997,30 @@ pub fn landing_after_error(
 /// point after it leaves an uncertain launch, never none. A failed write
 /// dispatches nothing. `dispatched` tells the caller's failure path
 /// whether the call was made.
+///
+/// Codex l3r1 #2: the evidence write takes a blocking lock and syncs, so
+/// the plist's program and the recorded CLI stop are checked again after
+/// it, immediately before the service call. A failed final check is
+/// undispatched (`dispatched` stays false).
 pub fn journaled_bootstrap(
     service: &dyn ServiceManager,
     plist: &Path,
     program: Option<&Path>,
+    config_dir: &Path,
     journal: &crate::update::txn::TxnStore,
     dispatched: &std::cell::Cell<bool>,
 ) -> Result<(), GuiError> {
-    if let Some(program) = program {
-        crate::update::registration::check_plist_program(plist, program)?;
-    }
+    let check = || {
+        if let Some(program) = program {
+            crate::update::registration::check_plist_program(plist, program)?;
+        }
+        crate::update::registration::recheck_stop(config_dir)
+    };
+    check()?;
+    #[cfg(test)]
+    tests::after_first_check();
     crate::update::reregister_journal::mark_dispatched(journal)?;
+    check()?;
     dispatched.set(true);
     service.bootstrap(plist)
 }

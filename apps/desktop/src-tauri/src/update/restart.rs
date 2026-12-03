@@ -1025,6 +1025,7 @@ impl RestartTarget {
                         service.as_ref(),
                         &plist_for_bootstrap,
                         Some(&program),
+                        &gate_dir,
                         &launch_journal,
                         &dispatched,
                     )

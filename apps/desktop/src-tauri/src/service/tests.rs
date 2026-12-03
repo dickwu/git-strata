@@ -1980,3 +1980,85 @@ fn a_build_replaced_during_settlement_is_never_kickstarted() {
     assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
     assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
 }
+
+thread_local! {
+    /// Codex l3r1 #2: runs in [`journaled_bootstrap`] after its first
+    /// check, before the journal's evidence write.
+    static AFTER_FIRST_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+pub(super) fn after_first_check() {
+    if let Some(hook) = AFTER_FIRST_CHECK.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
+/// Codex l3r1 #2: the journal's evidence write waits on its interprocess
+/// lock (held here) after the first program and stop check. The plist is
+/// replaced, or a CLI stop recorded, during that wait: the final check
+/// right before the service call refuses, nothing is bootstrapped, and the
+/// launch counts as undispatched.
+#[test]
+fn a_change_during_the_journal_write_is_never_bootstrapped() {
+    for (change, reason) in [("plist", "agent_program_mismatch"), ("stop", "cli_stopped")] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("cfg");
+        std::fs::create_dir_all(&config).unwrap();
+        let plist = dir.path().join("agent.plist");
+        let ours = dir.path().join("git-stratad");
+        let other = dir.path().join("other-daemon");
+        std::fs::write(&ours, b"ours").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        crate::update::registration::write_test_plist(&plist, &ours);
+        let update_json = dir.path().join("update.json");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(update_json.with_extension("lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let old = OldProcess::new(0);
+        let (checked, first_check) = std::sync::mpsc::channel::<()>();
+        let dispatch = {
+            let (old, plist, ours, config) =
+                (old.clone(), plist.clone(), ours.clone(), config.clone());
+            let journal = crate::update::txn::TxnStore::new(update_json.clone());
+            std::thread::spawn(move || {
+                AFTER_FIRST_CHECK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || checked.send(()).unwrap()));
+                });
+                let dispatched = std::cell::Cell::new(false);
+                let result = journaled_bootstrap(
+                    old.as_ref(),
+                    &plist,
+                    Some(&ours),
+                    &config,
+                    &journal,
+                    &dispatched,
+                );
+                (result, dispatched.get())
+            })
+        };
+        first_check.recv().unwrap();
+        match change {
+            "plist" => crate::update::registration::write_test_plist(&plist, &other),
+            _ => std::fs::write(
+                config.join(crate::update::registration::STOP_INTENT),
+                b"{\"pid\":9}\n",
+            )
+            .unwrap(),
+        }
+        lock.unlock().unwrap();
+        let (result, dispatched) = dispatch.join().unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.reason(), Some(reason), "{change}: {error:?}");
+        assert!(
+            !dispatched,
+            "{change}: a failed final check is undispatched"
+        );
+        assert_eq!(old.count(Verb::Bootstrap), 0, "{change}: {:?}", old.calls());
+    }
+}
