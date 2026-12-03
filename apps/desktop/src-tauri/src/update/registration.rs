@@ -69,29 +69,40 @@ fn untrusted() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Path
     UNTRUSTED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Codex l2r1 #6: invalidation never fails open. Unlink; if that fails
-/// (a read-only directory), empty the file, which then reads as no stamp;
-/// if that fails too, this process stops trusting the path and records
-/// that file's identity in a marker outside its directory, so a relaunched
-/// app does not trust it either.
+/// The stamp's permission bits, set by [`write_stamp`]. [`read_stamp`]
+/// accepts no other: a revoked (`chmod 0`) stamp, or one whose mode anyone
+/// changed, is never evidence.
+const STAMP_MODE: u32 = 0o600;
+
+/// Codex l2r1 #6 / l2r2 #1: invalidation never fails open and never
+/// changes another file. Unlink; else replace the path with an empty file
+/// (temp + rename, which never follows a symlink); else empty it in place,
+/// only through a no-follow descriptor of a singly linked regular file we
+/// own. Each of these reads as no stamp. If all three are refused, this
+/// process stops trusting the path, clears the file's permission bits
+/// (same checks; a chmod needs no directory or file write access) and
+/// replaces a marker outside its directory with the file's identity, so a
+/// relaunched app does not trust it either. A stamp none of this could
+/// reach (not ours, linked, a read-only file system) is never read anyway
+/// ([`read_stamp`] trusts only a file it could revoke).
 fn invalidate(path: &Path) {
+    use strata_client::safe_file;
     let gone = match fs::remove_file(path) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => fs::OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .is_ok(),
+        Err(_) => {
+            safe_file::write_atomic(path, b"", STAMP_MODE, false).is_ok()
+                || safe_file::truncate_sole(path).is_ok()
+        }
     };
     if gone {
         untrusted().remove(path);
-    } else {
-        untrusted().insert(path.to_path_buf());
-        if let (Some(marker), Some(identity)) = (untrusted_marker(path), file_identity(path)) {
-            // Best effort: when even this fails, only this process knows.
-            let _ = fs::write(marker, identity);
-        }
+        return;
+    }
+    untrusted().insert(path.to_path_buf());
+    let _ = safe_file::revoke_mode(path);
+    if let (Some(marker), Some(identity)) = (untrusted_marker(path), file_identity(path)) {
+        let _ = safe_file::write_atomic(&marker, identity.as_bytes(), 0o600, false);
     }
 }
 
@@ -111,7 +122,7 @@ fn untrusted_marker(path: &Path) -> Option<PathBuf> {
 /// is a new file, so the marker never matches it.
 fn file_identity(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
     Some(format!(
         "{} {} {} {}.{}",
         meta.dev(),
@@ -133,7 +144,7 @@ pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
     if untrusted().contains(&path) || marked_untrusted(&path) {
         return None;
     }
-    let text = fs::read_to_string(path).ok()?;
+    let text = strata_client::safe_file::read_revocable(&path, STAMP_MODE).ok()?;
     serde_json::from_str(&text)
         .ok()
         .filter(|stamp: &RegistrationStamp| stamp.format == STAMP_FORMAT)
@@ -142,29 +153,19 @@ pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
 /// Atomic: a torn stamp would read as "missing" and is harmless, but a
 /// partial write must never read as another build.
 pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiError> {
-    use std::io::Write;
     let path = stamp_path(home);
     let parent = path
         .parent()
         .ok_or_else(|| io_error("the stamp path has no parent"))?;
     fs::create_dir_all(parent).map_err(io_error)?;
-    let tmp = parent.join(format!(".{STAMP_NAME}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(stamp)?)?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    } else {
-        untrusted().remove(&path);
-        if let Some(marker) = untrusted_marker(&path) {
-            // Tidy only: the renamed stamp no longer matches the marker.
-            let _ = fs::remove_file(marker);
-        }
+    let body = serde_json::to_vec_pretty(stamp).map_err(io_error)?;
+    strata_client::safe_file::write_atomic(&path, &body, STAMP_MODE, false).map_err(io_error)?;
+    untrusted().remove(&path);
+    if let Some(marker) = untrusted_marker(&path) {
+        // Tidy only: the renamed stamp no longer matches the marker.
+        let _ = fs::remove_file(marker);
     }
-    result.map_err(io_error)
+    Ok(())
 }
 
 /// The daemon's `cdhash` is its running image's (Codex r3 #6, slice 7). A
@@ -1805,6 +1806,102 @@ mod tests {
         // A relaunched app: nothing in memory.
         untrusted().remove(&path);
         assert_eq!(read_stamp(dir.path()), None, "still not trusted");
+        write_stamp(dir.path(), &bundle()).unwrap();
+        assert_eq!(read_stamp(dir.path()), Some(bundle()));
+    }
+
+    /// Codex l2r2 #1: a stamp path that is a symlink, in a directory that
+    /// refuses the unlink, is never emptied through the link.
+    #[test]
+    fn invalidating_a_symlinked_stamp_leaves_its_target_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "precious\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        set_mode(&parent, 0o555);
+        forget_stamp(dir.path());
+        let after = read_stamp(dir.path());
+        set_mode(&parent, 0o755);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious\n");
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        assert_eq!(after, None);
+    }
+
+    /// Codex l2r2 #1: a stamp with a second hard link is neither emptied
+    /// nor chmodded in place (that would change the other name too), and
+    /// is never read as evidence.
+    #[test]
+    fn invalidating_a_hard_linked_stamp_leaves_the_other_name_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        let other = dir.path().join("other.json");
+        fs::hard_link(&path, &other).unwrap();
+        let bytes = fs::read(&other).unwrap();
+        let mode = fs::metadata(&other).unwrap().permissions().mode();
+        assert_eq!(
+            read_stamp(dir.path()),
+            None,
+            "a linked stamp is no evidence"
+        );
+        set_mode(&parent, 0o555);
+        forget_stamp(dir.path());
+        set_mode(&parent, 0o755);
+        assert_eq!(fs::read(&other).unwrap(), bytes);
+        assert_eq!(fs::metadata(&other).unwrap().permissions().mode(), mode);
+    }
+
+    /// Codex l2r2 #1: the distrust marker is replaced, never written
+    /// through a symlink at its path.
+    #[test]
+    fn the_distrust_marker_never_writes_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        let victim = dir.path().join("victim.txt");
+        fs::write(&victim, "precious\n").unwrap();
+        let marker = untrusted_marker(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &marker).unwrap();
+        set_mode(&path, 0o444);
+        set_mode(&parent, 0o555);
+        forget_stamp(dir.path());
+        set_mode(&parent, 0o755);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious\n");
+        assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_file());
+        untrusted().remove(&path);
+        assert_eq!(read_stamp(dir.path()), None);
+    }
+
+    /// Codex l2r2 #1: fail safe. Unlink, replace, truncation and the
+    /// marker all refused (neither the stamp's directory nor the one above
+    /// it is writable, the stamp is read-only): a relaunched app still
+    /// does not trust the stamp.
+    #[test]
+    fn a_stamp_no_invalidation_could_reach_stays_untrusted_after_a_relaunch() {
+        let dir = tempfile::tempdir().unwrap();
+        write_stamp(dir.path(), &bundle()).unwrap();
+        let path = stamp_path(dir.path());
+        let parent = path.parent().unwrap().to_path_buf();
+        let grand = parent.parent().unwrap().to_path_buf();
+        set_mode(&path, 0o444);
+        set_mode(&parent, 0o555);
+        set_mode(&grand, 0o555);
+        forget_stamp(dir.path());
+        untrusted().remove(&path);
+        let after_relaunch = read_stamp(dir.path());
+        set_mode(&grand, 0o755);
+        set_mode(&parent, 0o755);
+        assert_eq!(after_relaunch, None, "still not trusted");
         write_stamp(dir.path(), &bundle()).unwrap();
         assert_eq!(read_stamp(dir.path()), Some(bundle()));
     }
