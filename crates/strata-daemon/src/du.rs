@@ -432,6 +432,11 @@ struct ScanState {
     /// After a user's cancel (`du{cancel}`), reads queue nothing before this
     /// wall time (ms) unless they ask for a refresh; the cached figures stay.
     quiet_until_ms: Option<u64>,
+    /// Bumped (under this lock) whenever a sweep ends or a pass stops: a
+    /// `report` compares it before its figures and with its scan state, so
+    /// a completion in between is never paired with older figures (Codex
+    /// l2r1 #10).
+    generation: u64,
     started_ms: u64,
     queue: VecDeque<String>,
     queued: HashSet<String>,
@@ -612,6 +617,10 @@ pub struct Du {
     /// Units `checkout/<repo>` resolve through it, not through `root`.
     checkouts: Mutex<BTreeMap<String, PathBuf>>,
     stop: AtomicBool,
+    /// Test only: runs in `report` after the figures are read, before the
+    /// scan state is (Codex l2r1 #10).
+    #[cfg(test)]
+    after_figures: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Owns the [`Du`]; stops its scan when dropped (the daemon going away).
@@ -671,6 +680,8 @@ impl Du {
             recorded: Mutex::new(None),
             checkouts: Mutex::new(BTreeMap::new()),
             stop: AtomicBool::new(false),
+            #[cfg(test)]
+            after_figures: Mutex::new(None),
         }))
     }
 
@@ -801,6 +812,12 @@ impl Du {
     /// (every unit when `refresh`).
     pub fn report(self: &Arc<Self>, refresh: bool) -> Value {
         let t0 = Instant::now();
+        // Codex l2r1 #10: the completion state the figures below are at
+        // least as new as. `scan_since` reports nothing newer as complete.
+        let (generation, last_full) = {
+            let st = self.scan_state();
+            (st.generation, lock(&self.cache).last_full)
+        };
         let now = now_ms();
         let listing = list_units(&self.root);
         let checkouts = lock(&self.checkouts).clone();
@@ -892,6 +909,10 @@ impl Du {
             }
         }
         self.enqueue(due, refresh);
+        #[cfg(test)]
+        if let Some(hook) = lock(&self.after_figures).take() {
+            hook();
+        }
 
         let get = |g: &Group| groups.get(g).cloned().unwrap_or_default();
         let mut store = Agg::default();
@@ -1001,14 +1022,38 @@ impl Du {
                 },
                 "cumulative": self.cumulative(),
             },
-            "scan": self.scan_json(),
+            "scan": self.scan_since(generation, last_full),
             "took_ms": t0.elapsed().as_millis() as u64,
         })
     }
 
+    /// [`Du::scan_json`] for figures read after `generation`: when a sweep
+    /// ended or a pass stopped since, those figures may predate it, so the
+    /// reply still says `running` with the earlier `last_full`; the next
+    /// read reports the completion with figures that include it.
+    fn scan_since(&self, generation: u64, last_full: Option<FullPass>) -> Value {
+        let st = self.scan_state();
+        let mut scan = Self::scan_json_locked(&st, lock(&self.cache).last_full);
+        if st.generation != generation {
+            scan["running"] = json!(true);
+            scan["started"] = ts(st.started_ms);
+            scan["last_full"] = Self::last_full_json(last_full);
+        }
+        scan
+    }
+
+    fn last_full_json(last_full: Option<FullPass>) -> Value {
+        last_full
+            .map(|f| json!({ "started": ts(f.started_ms), "ended": ts(f.ended_ms) }))
+            .unwrap_or(Value::Null)
+    }
+
     fn scan_json(&self) -> Value {
-        let st = lock(&self.scan);
-        let last_full = lock(&self.cache).last_full;
+        let st = self.scan_state();
+        Self::scan_json_locked(&st, lock(&self.cache).last_full)
+    }
+
+    fn scan_json_locked(st: &ScanState, last_full: Option<FullPass>) -> Value {
         let running = st.public_running();
         json!({
             "running": running,
@@ -1020,7 +1065,7 @@ impl Du {
             "full": st.owed(),
             "failed": st.failed.iter().map(|(k, e)| json!({ "unit": k, "error": e })).collect::<Vec<_>>(),
             "unresolved": st.unresolved.iter().map(|(k, (e, at))| json!({ "unit": k, "error": e, "at": ts(*at) })).collect::<Vec<_>>(),
-            "last_full": last_full.map(|f| json!({ "started": ts(f.started_ms), "ended": ts(f.ended_ms) })).unwrap_or(Value::Null),
+            "last_full": Self::last_full_json(last_full),
         })
     }
 
@@ -1390,28 +1435,19 @@ impl Du {
                 // follow-up queued (`full` stays true) and
                 // `resume_if_queued` runs it, so `running == false` never
                 // stands for a refresh that has not run.
-                if let Some(started) = st.full_started.take() {
-                    lock(&self.cache).last_full = Some(FullPass {
-                        started_ms: started,
-                        ended_ms: now_ms(),
-                    });
-                }
+                self.end_sweep(&mut st);
                 st.start_follow_up();
                 if !self.drain.drain_requested() {
                     continue;
                 }
             }
             if st.queue.is_empty() || self.stop.load(Ordering::SeqCst) {
-                if let Some(started) = st.full_started.take()
-                    && !self.stop.load(Ordering::SeqCst)
-                {
-                    lock(&self.cache).last_full = Some(FullPass {
-                        started_ms: started,
-                        ended_ms: now_ms(),
-                    });
+                if !self.stop.load(Ordering::SeqCst) {
+                    self.end_sweep(&mut st);
                 }
                 st.running = false;
                 st.pass_closed = false;
+                st.generation += 1;
                 drop(st);
                 self.save();
                 return;
@@ -1425,10 +1461,23 @@ impl Du {
                 st.start_follow_up();
                 st.running = false;
                 st.pass_closed = false;
+                st.generation += 1;
                 drop(st);
                 self.save();
                 return;
             }
+        }
+    }
+
+    /// Close the open full sweep: its `last_full` (scan lock held, then the
+    /// cache lock, the documented order).
+    fn end_sweep(&self, st: &mut ScanState) {
+        st.generation += 1;
+        if let Some(started) = st.full_started.take() {
+            lock(&self.cache).last_full = Some(FullPass {
+                started_ms: started,
+                ended_ms: now_ms(),
+            });
         }
     }
 
@@ -2672,6 +2721,46 @@ mod tests {
         assert!(last.started_ms >= asked);
         assert_eq!(du.scan_json()["running"], false);
         assert_eq!(du.counts()["running"], false);
+    }
+
+    /// Codex l2r1 #10: a sweep that completes after `report` read its
+    /// figures but before it read the scan state must not be reported
+    /// complete with those older figures.
+    #[test]
+    fn a_sweep_ending_after_the_figures_are_read_is_not_reported_complete() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        {
+            // A refresh's sweep runs (its pass thread is simulated).
+            let mut st = du.scan_state();
+            st.running = true;
+            st.pass_closed = true;
+            st.full_started = Some(now_ms());
+        }
+        let ending = Arc::clone(&*du);
+        *lock(&du.after_figures) = Some(Box::new(move || {
+            // The sweep measures `store/tmp` and ends, exactly as the pass
+            // does: figures first, then `last_full` and `running`.
+            ending.scan_unit("store/tmp");
+            let mut st = ending.scan_state();
+            ending.end_sweep(&mut st);
+            st.running = false;
+            st.pass_closed = false;
+        }));
+        let reply = du.report(false);
+        assert_eq!(
+            reply["store"]["tmp"]["pending"], 1,
+            "these figures predate the sweep's measurement: {reply}"
+        );
+        assert_eq!(reply["scan"]["running"], true, "{}", reply["scan"]);
+        assert_eq!(reply["scan"]["last_full"], Value::Null, "{}", reply["scan"]);
+        // The next read reports the completion, with figures that include
+        // the measurement (it may start a new pass for the other units).
+        let next = du.report(false);
+        assert_eq!(next["store"]["tmp"]["pending"], 0, "{next}");
+        assert!(next["scan"]["last_full"].is_object(), "{}", next["scan"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
     }
 
     /// A cancel drops a refresh that waits behind a drain: nothing is owed.
