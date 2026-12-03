@@ -200,6 +200,11 @@ struct MoveRecord {
     /// #9): a Finish move click keeps it pending through inconclusive reads.
     #[serde(default)]
     permission_pending: bool,
+    /// Codex l3r3 #6: in memory only. The failed verification this
+    /// rollback follows confirmed launchd's job for the bundled program, so
+    /// until Move's own bootout an absent job is someone's stop.
+    #[serde(skip)]
+    rollback_registered: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -755,10 +760,7 @@ impl MoveDaemon {
             // bootstrap: nothing was dispatched and the record stays in
             // Start, so the next click retries once the stop is lifted. A
             // rollback would only be refused the same way.
-            Err(e)
-                if record.service_attempt.is_none()
-                    && super::registration::gate_refused(&e) =>
-            {
+            Err(e) if record.service_attempt.is_none() && super::registration::gate_refused(&e) => {
                 Err(stopped_during_move(e))
             }
             Err(e) if record.service_attempt.is_some() => {
@@ -975,6 +977,7 @@ impl MoveDaemon {
                 schema_block: None,
                 retry_after_restore: false,
                 permission_pending: false,
+                rollback_registered: false,
             },
             original,
             review,
@@ -1683,6 +1686,7 @@ impl MoveDaemon {
             &record.bundle_version,
             record.predecessor.as_ref(),
             record.permission_pending,
+            &mut record.rollback_registered,
             progress,
         )
         .await
@@ -1746,6 +1750,9 @@ impl MoveDaemon {
             record.bootout = None;
             self.phase(record, Phase::RollbackHold)?;
         }
+        if record.bootout.is_some() {
+            record.rollback_registered = false;
+        }
         if record.retry_enable_pending {
             self.finish_rollback_retry_enable(record).await?;
         }
@@ -1774,6 +1781,17 @@ impl MoveDaemon {
         loop {
             let result = self.fence_rollback_job(record, observed, progress).await;
             match result {
+                // Codex l3r3 #6: the job the failed verification confirmed
+                // left launchd before Move's own bootout (a frozen CLI's
+                // stop): never a formula restore. The bundled plist stands
+                // and the next click starts it again (under the launch gate).
+                Err(e) if is_daemon_stopped(&e) => {
+                    record.rollback_registered = false;
+                    record.failure = None;
+                    record.permission_pending = false;
+                    self.phase(record, Phase::Start)?;
+                    return Err(e);
+                }
                 Ok(false) => return self.restore_legacy(record, progress).await,
                 Ok(true) => {
                     return self
@@ -1843,6 +1861,15 @@ impl MoveDaemon {
     ) -> Result<bool, GuiError> {
         let program = self.program();
         let observed = self.wait_for_loaded_pid(observed?, &program).await?;
+        // Codex l3r3 #6: Move has issued no bootout yet, so the confirmed
+        // registration gone on two reads is a stop.
+        if observed.is_none()
+            && record.rollback_registered
+            && record.bootout.is_none()
+            && self.job().await?.is_none()
+        {
+            return Err(daemon_stopped_during_move());
+        }
         let Some(job) = observed else {
             self.disable(record).await?;
             self.confirm_unloaded_fence().await?;
@@ -2059,11 +2086,13 @@ impl MoveDaemon {
         if record.phase == Phase::StartLegacy {
             self.start_agent(record, Target::Legacy, progress).await?;
         }
+        let mut confirmed = false;
         self.verify(
             &record.old_program,
             &record.bundle_version,
             None,
             record.permission_pending,
+            &mut confirmed,
             progress,
         )
         .await
@@ -2235,14 +2264,19 @@ impl MoveDaemon {
     /// (`move_daemon_stopped`: the caller returns to its start phase, never
     /// a rollback that restores and starts the formula daemon); one absent
     /// read whose confirming read fails is `move_verify_inconclusive`.
+    ///
+    /// `confirmed`: set when a failure stands because the confirming read
+    /// found launchd's job for `program` (Codex l3r3 #6).
     async fn verify(
         &self,
         program: &Path,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
         already_pending: bool,
+        confirmed: &mut bool,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
+        *confirmed = false;
         let mut registered = false;
         let result = self
             .poll_verify(
@@ -2261,22 +2295,27 @@ impl MoveDaemon {
                     && !is_daemon_stopped(&e)
                     && !is_verify_inconclusive(&e) =>
             {
-                Err(self.confirm_registration(e).await)
+                let (error, found) = self.confirm_registration(e, program).await;
+                *confirmed = found;
+                Err(error)
             }
             result => result,
         }
     }
 
     /// The registration check behind a failed verification: `error` stands
-    /// unless launchd no longer has the job.
-    async fn confirm_registration(&self, error: GuiError) -> GuiError {
+    /// unless launchd no longer has the job; `true` when a read found the
+    /// job for `program`.
+    async fn confirm_registration(&self, error: GuiError, program: &Path) -> (GuiError, bool) {
+        let ours = |job: &Job| same_program(&job.program, program);
         match self.job().await {
             Ok(None) => match self.job().await {
-                Ok(None) => daemon_stopped_during_move(),
-                Ok(Some(_)) => error,
-                Err(_) => verify_inconclusive(),
+                Ok(None) => (daemon_stopped_during_move(), false),
+                Ok(Some(job)) => (error, ours(&job)),
+                Err(_) => (verify_inconclusive(), false),
             },
-            _ => error,
+            Ok(Some(job)) => (error, ours(&job)),
+            Err(_) => (error, false),
         }
     }
 

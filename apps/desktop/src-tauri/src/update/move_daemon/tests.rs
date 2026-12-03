@@ -3471,6 +3471,90 @@ async fn a_frozen_stop_inside_the_final_status_rpc_is_not_rolled_back() {
     assert!(!test.recorded(Phase::StartLegacy).permission_pending);
 }
 
+/// Codex l3r3 #6: the bundled daemon answers `Busy starting` through the
+/// verification deadline, so the job is confirmed registered and Move rolls
+/// back. One poll later, inside rollback's wait for that PID to serve and
+/// before Move's own bootout, a frozen CLI stop boots it out. The verified
+/// registration is carried into rollback: the absence is confirmed and the
+/// Move returns to `Start` with the bundled plist, never restoring and
+/// starting the formula daemon.
+#[tokio::test]
+async fn a_frozen_stop_during_the_rollback_wait_is_not_rolled_back() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    let test = Test::new(Sim {
+        starting_until: 1_000,
+        stop_in_status: Some((Loaded::Bundle, end + POLL.as_secs())),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert!(
+        test.events().contains(&"frozen_stop".to_owned()),
+        "{:?}",
+        test.events()
+    );
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootstrap:old".into()), "{actions:?}");
+    assert_eq!(test.fake.plist_program(), test.fake.program);
+    test.recorded(Phase::Start);
+}
+
+/// Codex l3r3 #6, restore half: the formula daemon Move's rollback started
+/// answers `Busy starting` through its verification deadline and a frozen
+/// CLI stop lands one poll later. A restore has no rollback wait (its
+/// failed verification leaves the Move incomplete in `VerifyLegacy`, nothing
+/// is booted out or started), so no poll sees the stop; the next click's
+/// verification confirms the absence and returns to `StartLegacy`, still
+/// with the rollback's one formula bootstrap.
+#[tokio::test]
+async fn a_frozen_stop_after_the_restore_verification_deadline_is_kept() {
+    let legacy = || Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((0, u64::MAX)),
+        ..Sim::default()
+    };
+    let end = verify_deadline(Sim {
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..legacy()
+    })
+    .await;
+    let test = Test::new(Sim {
+        stop_in_status: Some((Loaded::Legacy, end + POLL.as_secs())),
+        ..legacy()
+    });
+    let old_bootstraps = |test: &Test| {
+        test.actions()
+            .iter()
+            .filter(|a| *a == "bootstrap:old")
+            .count()
+    };
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
+    assert!(!test.events().contains(&"frozen_stop".to_owned()));
+    assert_eq!(old_bootstraps(&test), 1, "{:?}", test.actions());
+    test.recorded(Phase::VerifyLegacy);
+
+    let error = test.run().await.unwrap_err();
+    assert!(test.events().contains(&"frozen_stop".to_owned()));
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    assert_eq!(old_bootstraps(&test), 1, "{:?}", test.actions());
+    test.recorded(Phase::StartLegacy);
+}
+
 /// Codex l3r2 non-blocker: a re-read that finds the job loaded without a
 /// PID observed no different PID, so it does not corroborate a mismatch:
 /// a pending Move stays pending on every such poll. Once the re-read
