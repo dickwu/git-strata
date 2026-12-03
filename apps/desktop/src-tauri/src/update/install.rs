@@ -1886,11 +1886,39 @@ impl InstallCoordinator {
             if self.job().await?.is_none() {
                 self.check_rollback_snapshot(txn, &attempt.scope)?;
             }
-            if !self
+            match self
                 .rollback_start_job(txn, attempt, &txn.from, explicit, progress)
-                .await?
+                .await
             {
-                return Ok(None);
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                // Codex l3r2 #2a: the previous bundle is installed and this
+                // attempt's launch was stopped (a frozen CLI's bootout)
+                // before readiness. A shipped restored app bootstraps an
+                // absent job at `StartingPrevious` (v0.3.6 install.rs:1728,
+                // v0.3.4/v0.3.5 install.rs:1709), so the outgoing app
+                // closes the attempt with the stop kept, as for a verified
+                // handoff.
+                Err(error)
+                    if error.reason() == Some("cli_stopped")
+                        && self.paths.app_version != txn.from
+                        && self.hands_off_to_shipped(txn) =>
+                {
+                    self.require_app_version(&txn.to)?;
+                    self.verify_exchanged_bundle(&evidence.previous).await?;
+                    let current = self.store.rollback(txn)?.ok_or_else(unexpected)?;
+                    self.note_external_stop().await;
+                    match self.close_shipped_handoff(txn, &current).await? {
+                        Some(true) => {}
+                        Some(false) => return Ok(None),
+                        None => return Err(error),
+                    }
+                    progress(UpdateState::Restored {
+                        from: txn.from.clone(),
+                    });
+                    return Ok(Some(InstallOutcome::Restored));
+                }
+                Err(error) => return Err(error),
             }
             self.verify_exchanged_bundle(&evidence.previous).await?;
             self.store
@@ -1910,25 +1938,10 @@ impl InstallCoordinator {
             // recovery). A later app keeps `Relaunching` and its own
             // stop-aware wait. If the stamp cannot be written, the handoff
             // stays for the restored app to verify, as before.
-            #[cfg(test)]
-            let hold = HOLD_HANDOFF.with(std::cell::Cell::get);
-            #[cfg(not(test))]
-            let hold = false;
-            let shipped = !matches!(
-                release_cmp(&txn.from, STOP_AWARE_HANDOFF),
-                Some(Ordering::Equal | Ordering::Greater)
-            );
-            if shipped && !hold {
-                let cdhash = {
-                    let host = self.adapters.host.clone();
-                    blocking(move || Ok(host.daemon_cdhash())).await?
-                };
-                let update_json = self.paths.app_support.join("update.json");
-                if super::registration::write_handoff_stamp(&update_json, &txn.from, cdhash).is_ok()
-                    && !self.store.finish_rollback(txn, attempt, true)?
-                {
-                    return Ok(None);
-                }
+            if self.hands_off_to_shipped(txn)
+                && self.close_shipped_handoff(txn, attempt).await? == Some(false)
+            {
+                return Ok(None);
             }
             progress(UpdateState::Relaunching);
         } else {
@@ -1966,6 +1979,42 @@ impl InstallCoordinator {
             });
         }
         Ok(Some(InstallOutcome::Restored))
+    }
+
+    /// The restored app is a release before `STOP_AWARE_HANDOFF`, so the
+    /// outgoing app closes the rollback for it (Codex l3r1 #4, l3r2 #2).
+    fn hands_off_to_shipped(&self, txn: &Txn) -> bool {
+        #[cfg(test)]
+        if HOLD_HANDOFF.with(std::cell::Cell::get) {
+            return false;
+        }
+        !matches!(
+            release_cmp(&txn.from, STOP_AWARE_HANDOFF),
+            Some(Ordering::Equal | Ordering::Greater)
+        )
+    }
+
+    /// Close `attempt` and its transaction for a shipped restored app, with
+    /// the previous bundle's registration stamp in the format v0.3.6 reads
+    /// (format 0; this version's reader ignores it). With no transaction
+    /// v0.3.6 leaves a stopped daemon stopped when the stamp matches
+    /// (v0.3.6 registration.rs:70-83) and v0.3.4/v0.3.5 do nothing
+    /// (v0.3.5 update/mod.rs:730-735). `None`: the stamp could not be
+    /// written and the attempt stays open; `Some(false)`: it changed.
+    async fn close_shipped_handoff(
+        &self,
+        txn: &Txn,
+        attempt: &RollbackAttempt,
+    ) -> Result<Option<bool>, GuiError> {
+        let cdhash = {
+            let host = self.adapters.host.clone();
+            blocking(move || Ok(host.daemon_cdhash())).await?
+        };
+        let update_json = self.paths.app_support.join("update.json");
+        if super::registration::write_handoff_stamp(&update_json, &txn.from, cdhash).is_err() {
+            return Ok(None);
+        }
+        self.store.finish_rollback(txn, attempt, true).map(Some)
     }
 
     /// Select the same plain kickstart or bootstrap used by forward recovery.

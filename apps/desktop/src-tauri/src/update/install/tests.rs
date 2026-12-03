@@ -4963,14 +4963,11 @@ async fn a_frozen_stop_during_the_rollback_handoff_is_not_restarted() {
     ));
 }
 
-/// Codex l2r3 #3 (rollback live wait): the rollback's own bootstrap of the
-/// previous daemon lands and a frozen CLI boots it out before the wait's
-/// first read. The admission is the evidence: no heal, the attempt waits
-/// for Roll Back.
-#[tokio::test]
-async fn a_frozen_stop_right_after_the_rollback_bootstrap_is_not_healed() {
-    let h = Harness::new();
-    let (txn, _, _) = persist_draining_rollback(&h);
+/// The rollback up to the previous bundle's installation, with a frozen
+/// CLI booting out the rollback's own bootstrap of the previous daemon
+/// before the wait's first read.
+fn rollback_with_frozen_stop_at_start(h: &Harness, cdhash: &'static str) -> Txn {
+    let (txn, _, _) = persist_draining_rollback(h);
     h.edit_rollback(&txn, |attempt| {
         attempt.phase = RollbackPhase::Bootout;
         attempt.was_enabled = true;
@@ -4978,21 +4975,82 @@ async fn a_frozen_stop_right_after_the_rollback_bootstrap_is_not_healed() {
         attempt.bootout_admitted = true;
         attempt.admit(RollbackAction::Bootout);
     });
-    {
-        let mut state = h.fake.data();
-        state.pid = None;
-        state.disabled = true;
-        state.loaded = false;
-        state.frozen_bootout_after_bootstrap = true;
-    }
+    let mut state = h.fake.data();
+    state.pid = None;
+    state.disabled = true;
+    state.loaded = false;
+    state.frozen_bootout_after_bootstrap = true;
+    state.bundled_cdhash = Some(cdhash);
+    txn
+}
+
+/// The update journal and registration stamp a restored app finds.
+fn handoff_on_disk(h: &Harness) -> (Value, Option<String>) {
+    let update_json = h.coordinator.paths.app_support.join("update.json");
+    let document: Value = fs::read(&update_json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| json!({}));
+    let stamp = fs::read_to_string(update_json.with_file_name("daemon-registration.json")).ok();
+    (document, stamp)
+}
+
+/// Codex l2r3 #3 (rollback live wait): the rollback's own bootstrap of the
+/// previous daemon lands and a frozen CLI boots it out before the wait's
+/// first read. The admission is the evidence: no heal. A stop-aware
+/// restored app (held handoff) waits for Roll Back.
+#[tokio::test]
+async fn a_frozen_stop_right_after_the_rollback_bootstrap_is_not_healed() {
+    let h = Harness::new();
+    rollback_with_frozen_stop_at_start(&h, "1A554A3D");
+    HOLD_HANDOFF.with(|hold| hold.set(true));
     let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
     assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
     assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
     assert!(h.txn().is_some());
     // The relaunched app leaves it stopped too.
     let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    HOLD_HANDOFF.with(|hold| hold.set(false));
     assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
     assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+}
+
+/// Codex l3r2 #2a: the same stop before readiness, with a shipped release
+/// to restore. The user quits the outgoing app and opens the restored one:
+/// the journal and stamp it finds make no shipped release launch again.
+#[tokio::test]
+async fn a_frozen_stop_before_rollback_readiness_is_kept_by_shipped_apps() {
+    const CDHASH: &str = "1A554A3D";
+    let h = Harness::new();
+    rollback_with_frozen_stop_at_start(&h, CDHASH);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    let outgoing = h.app(TO);
+    assert!(outgoing.rollback_relaunch_pending().unwrap());
+    assert_eq!(
+        outgoing.reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Restored)
+    );
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(!h.fake.data().loaded);
+    let (document, stamp) = handoff_on_disk(&h);
+    let lower = CDHASH.to_ascii_lowercase();
+    assert_eq!(
+        shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+        ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+        "{document:#} {stamp:?}"
+    );
+    assert_eq!(
+        shipped_v035_startup(&document),
+        ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+        "{document:#}"
+    );
+    // The stop is kept for this version's supervisor too.
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
 }
 
 /// Codex l2r3 #3 (finish_old): the old app restores its own unloaded job
@@ -5055,7 +5113,7 @@ struct V036Stamp {
 ///   equal, two `None`s included) — should_start (registration.rs:70-83).
 /// - A `txn` with `rollback` (install.rs:1764): `resume_rollback`;
 ///   `StartingPrevious` bootstraps an absent job (install.rs:1638-1650 via
-///   `rollback_start_job`, `None => Bootstrap`), `Relaunching` in the
+///   `rollback_start_job`, `None => Bootstrap`, install.rs:1728), `Relaunching` in the
 ///   previous app waits (install.rs:1662) and bootstraps after two absent
 ///   reads (install.rs:3636-3650).
 fn shipped_v036_startup(
@@ -5082,7 +5140,7 @@ fn shipped_v036_startup(
             ShippedStartup::Bootstraps("v0.3.6 install.rs:3650 after two absent reads")
         }
         Some(phase) if phase == "starting_previous" => {
-            ShippedStartup::Bootstraps("v0.3.6 install.rs:1642 rollback_start_job")
+            ShippedStartup::Bootstraps("v0.3.6 install.rs:1728 rollback_start_job")
         }
         other => panic!("not encoded: rollback phase {other:?}"),
     }
@@ -5091,6 +5149,8 @@ fn shipped_v036_startup(
 /// Shipped v0.3.5 (and v0.3.4, whose install.rs has the same lines).
 /// - No `txn`: update/mod.rs:730-735 returns before reconciliation; v0.3.5
 ///   has no registration recovery (no update/registration.rs).
+/// - `StartingPrevious`: `rollback_start_job` bootstraps an absent job
+///   (install.rs:1709; also with this attempt's own admitted Bootstrap).
 /// - `Relaunching` in the previous app: `wait_ready` (install.rs:1643)
 ///   never heals an unloaded job and fails at the budget
 ///   (install.rs:3606), leaving the transaction.
@@ -5101,6 +5161,9 @@ fn shipped_v035_startup(document: &Value) -> ShippedStartup {
     match txn.get("rollback").map(|attempt| attempt["phase"].clone()) {
         Some(phase) if phase == "relaunching" => {
             ShippedStartup::TimesOutTxnOpen("v0.3.5 install.rs:3606")
+        }
+        Some(phase) if phase == "starting_previous" => {
+            ShippedStartup::Bootstraps("v0.3.5 install.rs:1709 rollback_start_job")
         }
         other => panic!("not encoded: rollback phase {other:?}"),
     }
