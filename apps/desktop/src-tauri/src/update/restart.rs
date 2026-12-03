@@ -1477,6 +1477,9 @@ mod tests {
         outstanding: AtomicBool,
         /// After this verb, the plist on disk names this other program.
         swap_plist: Mutex<Option<(&'static str, PathBuf)>>,
+        /// On the next outstanding-label-change probe (inside the launch
+        /// gate, before dispatch), the plist names this other program.
+        swap_on_probe: Mutex<Option<PathBuf>>,
     }
 
     impl FakeService {
@@ -1493,6 +1496,9 @@ mod tests {
     impl ServiceManager for FakeService {
         fn mutation_outstanding(&self, label: &str) -> Result<bool, GuiError> {
             assert_eq!(label, AGENT_LABEL);
+            if let Some(other) = self.swap_on_probe.lock().unwrap().take() {
+                crate::update::registration::write_test_plist(&self.plist, &other);
+            }
             Ok(self.outstanding.load(Ordering::Relaxed))
         }
 
@@ -1712,6 +1718,7 @@ mod tests {
                 trace: Mutex::new(Vec::new()),
                 outstanding: AtomicBool::new(false),
                 swap_plist: Mutex::new(None),
+                swap_on_probe: Mutex::new(None),
             });
             let target = RestartTarget {
                 socket: self.socket.clone(),
@@ -1984,6 +1991,39 @@ mod tests {
         socket.finish(&service);
         assert_eq!(error.reason(), Some("agent_program_mismatch"));
         assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    /// Codex l2r1 #5 (residual from slice B): the heal's program check is
+    /// repeated inside the gated dispatch. The plist is replaced after the
+    /// heal's early check, while the launch gate waits for label changes to
+    /// settle: nothing is bootstrapped.
+    #[tokio::test]
+    async fn the_heal_checks_the_program_again_inside_the_gate() {
+        let socket = FakeSocket::new(vec![
+            Exchange::status(same_binary_status(OLD_PID, None)),
+            Exchange::status(same_binary_status(OLD_PID, None)).followed_by(Exchange::drain(
+                json!({"on":true,"ttl_s":120}),
+                Some(ok(json!({"lease_id":"gated-heal"}))),
+            )),
+            Exchange::status(same_binary_status(OLD_PID, Some("gated-heal"))),
+            seal_restart("gated-heal", Some(ok(json!({})))),
+            Exchange::disconnected_status(),
+            Exchange::disconnected_status(),
+        ]);
+        // Two drain probes, two unloaded reads.
+        let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0], &[false; 2]);
+        *service.swap_on_probe.lock().unwrap() = Some(other_program(&target));
+        let error = same_binary_bundle()
+            .run(&target, None, &FakeClock::new(), &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("agent_program_mismatch"));
+        assert!(
+            service.swap_on_probe.lock().unwrap().is_none(),
+            "the plist was replaced inside the gate"
+        );
+        assert!(service.trace.lock().unwrap().is_empty(), "no bootstrap");
     }
 
     /// Codex l2r1 #3: a 0.3.4–0.3.6 CLI boots out the job Restart just
