@@ -119,6 +119,7 @@ export function operationErrorCopy(operation: UpdateOperation): string | undefin
   if (!error) return undefined;
   const why = reason(error);
   if (why === 'below_min_updatable_from') return MANUAL_UPDATE_SHORT;
+  if (why === 'update_handoff_unrecorded') return handoffUnrecordedCopy(error.detail);
   const drained = drainErrorCopy(error);
   if (drained !== null) return drained;
   if (
@@ -130,6 +131,23 @@ export function operationErrorCopy(operation: UpdateOperation): string | undefin
   return (
     error.message ||
     (operation.kind === 'restart' ? "Couldn't restart the daemon" : "Couldn't install the update")
+  );
+}
+
+/**
+ * A rollback whose daemon handoff could not be saved: the earlier app is not
+ * reopened, since without that record it would start a stopped daemon again.
+ */
+function handoffUnrecordedCopy(detail: unknown): string {
+  const from =
+    detail && typeof detail === 'object' && typeof (detail as { from?: unknown }).from === 'string'
+      ? (detail as { from: string }).from
+      : undefined;
+  const app = from ? `GIT STRATA ${from}` : 'the earlier version';
+  return (
+    `The rollback to ${app} is not finished: GIT STRATA couldn’t save the daemon handoff, ` +
+    `so ${app} was not reopened. Check that ~/Library/Application Support has free space ` +
+    `and can be written to, then roll back again.`
   );
 }
 

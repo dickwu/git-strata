@@ -678,3 +678,28 @@ describe('update confirmation and settings', () => {
     expect(restarting).toContain('Restarting…');
   });
 });
+
+test('an unrecorded rollback handoff reads as a next step, not the raw error', () => {
+  const operation: UpdateOperation = {
+    kind: 'install',
+    target,
+    state: { phase: 'restore_failed' },
+    since: 0,
+    running: false,
+    error: {
+      code: 'Unknown',
+      message: 'GIT STRATA 0.3.6 is restored, but the rollback could not be finished for it: EACCES',
+      detail: { reason: 'update_handoff_unrecorded', from: '0.3.6' },
+    },
+  };
+  const copy = operationErrorCopy(operation);
+  expect(copy).toContain('The rollback to GIT STRATA 0.3.6 is not finished');
+  expect(copy).toContain('was not reopened');
+  expect(copy).toContain('roll back again');
+  expect(copy).not.toContain('EACCES');
+  const unnamed = operationErrorCopy({
+    ...operation,
+    error: { ...operation.error!, detail: { reason: 'update_handoff_unrecorded' } },
+  });
+  expect(unnamed).toContain('The rollback to the earlier version is not finished');
+});
