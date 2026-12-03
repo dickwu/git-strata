@@ -857,14 +857,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// The program the plist would run (`Program` or `ProgramArguments[0]`).
 #[cfg(target_os = "macos")]
-fn plist_program(plist: &Path) -> Option<PathBuf> {
+pub(crate) fn plist_program(plist: &Path) -> Option<PathBuf> {
     let bytes = fs::read(plist).ok()?;
     let plist = crate::update::bundle::decode_move_plist(&bytes).ok()?;
     crate::update::move_daemon::effective_program(&plist).map(Path::to_path_buf)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn plist_program(_plist: &Path) -> Option<PathBuf> {
+pub(crate) fn plist_program(_plist: &Path) -> Option<PathBuf> {
     None
 }
 

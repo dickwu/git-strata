@@ -581,16 +581,6 @@ impl Starter {
             return Err(GuiError::start_in_flight());
         }
         let _slot = Slot(&self.busy);
-        // Probes run before the lifecycle lock (they are bounded but slow).
-        // Codex l2r1 #5: no check means no build identity (a release app
-        // opened outside /Applications): unconfirmed counts as changed, so
-        // a stopped job is re-registered rather than kickstarted.
-        let changed = match self.build_changed.clone() {
-            Some(check) => tokio::task::spawn_blocking(move || check())
-                .await
-                .unwrap_or(true),
-            None => true,
-        };
         let mut journal = None;
         let mut stamp_home = None;
         let mut config_dir = None;
@@ -641,6 +631,32 @@ impl Starter {
                 .map_err(|e| GuiError::internal(format!("agent check panicked: {e}")))??
         };
         let mut action = choose(state, &plist)?;
+        // Codex l2r2 #5: the build check runs here, under the lifecycle
+        // lock and the launch gate, right before dispatch: a same-version
+        // daemon replaced while Start waited for either is seen. Codex l2r1
+        // #5: no check means no build identity (a release app opened
+        // outside /Applications): unconfirmed counts as changed, so a
+        // stopped job is re-registered rather than kickstarted.
+        let changed = match self.build_changed.clone() {
+            Some(check) if action == Action::Kickstart => {
+                tokio::task::spawn_blocking(move || check())
+                    .await
+                    .unwrap_or(true)
+            }
+            Some(_) => false,
+            None => true,
+        };
+        // The program the plist names now: the bootstrap below must still
+        // find it there (a plist replaced meanwhile is never loaded).
+        let program = {
+            let p = plist.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::update::registration::plist_program(&p).filter(|program| program.exists())
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         // A changed build is never kickstarted: re-register it (journaled)
         // when the loaded job has no process.
         let reregister = action == Action::Kickstart && changed && journal.is_some();
@@ -660,7 +676,7 @@ impl Starter {
         let dir = config_dir.unwrap_or_default();
         let update_json = stamp_home.as_deref().map(crate::update::cache::path);
         let observing = {
-            let (sm, dir) = (sm.clone(), dir.clone());
+            let (sm, dir, program) = (sm.clone(), dir.clone(), program.clone());
             tokio::task::spawn_blocking(move || {
                 let held = launch_gate;
                 // Start's own launch settles under the gate too (slice 1b).
@@ -673,13 +689,21 @@ impl Starter {
                             crate::update::registration::RegistrationChange::StartBootstrap,
                         );
                     }
+                    // Codex l2r2 #5: right before a bootstrap reads it, the
+                    // plist must still name the program it named above.
+                    let checked = || {
+                        if action == Action::Bootstrap
+                            && let Some(program) = &program
+                        {
+                            crate::update::registration::check_plist_program(&p, program)?;
+                        }
+                        run(sm.as_ref(), action, &p)
+                    };
                     match held.as_ref() {
                         Some(gate) => {
-                            crate::update::registration::launch_under(gate, sm.as_ref(), || {
-                                run(sm.as_ref(), action, &p)
-                            })
+                            crate::update::registration::launch_under(gate, sm.as_ref(), checked)
                         }
-                        None => run(sm.as_ref(), action, &p),
+                        None => checked(),
                     }
                 };
                 match journal.filter(|_| reregister) {
@@ -689,7 +713,7 @@ impl Starter {
                         &store,
                         &dir,
                         held.as_ref(),
-                        None,
+                        program.as_deref(),
                     ) {
                         // A changed build is never kickstarted (Codex r3
                         // #5): the old process may exit at any moment and
@@ -713,7 +737,16 @@ impl Starter {
         let mut probe = probe;
         if let Some(store) = observing {
             action = Action::Observed;
-            observe_running(&mut probe, self.policy, sm, plist.clone(), store, dir).await?;
+            observe_running(
+                &mut probe,
+                self.policy,
+                sm,
+                plist.clone(),
+                program,
+                store,
+                dir,
+            )
+            .await?;
         }
         let waited = wait_ready(probe, self.policy, progress).await?;
         Ok(Started {
@@ -733,6 +766,7 @@ async fn observe_running<F, Fut>(
     policy: WaitPolicy,
     sm: Arc<dyn ServiceManager>,
     plist: PathBuf,
+    program: Option<PathBuf>,
     store: crate::update::txn::TxnStore,
     dir: PathBuf,
 ) -> Result<(), GuiError>
@@ -747,7 +781,7 @@ where
             return Ok(());
         }
         let journal = store.take().expect("observing journal");
-        let (sm2, p, d) = (sm.clone(), plist.clone(), dir.clone());
+        let (sm2, p, d, program) = (sm.clone(), plist.clone(), dir.clone(), program.clone());
         let (result, journal) = tokio::task::spawn_blocking(move || {
             // Takes the gate itself: a CLI stop since this Start holds.
             let result = crate::update::registration::reregister_down_daemon_gated(
@@ -756,7 +790,7 @@ where
                 &journal,
                 &d,
                 None,
-                None,
+                program.as_deref(),
             );
             (result, journal)
         })

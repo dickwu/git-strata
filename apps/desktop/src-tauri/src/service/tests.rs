@@ -1477,6 +1477,9 @@ struct OldProcess {
     running_prints: Mutex<u32>,
     loaded: Mutex<bool>,
     calls: Mutex<Vec<Verb>>,
+    /// Codex l2r2 #5: inside the launch gate, right before dispatch (its
+    /// settle check), the plist is rewritten to name this other program.
+    swap_on_settle: Mutex<Option<(PathBuf, PathBuf)>>,
 }
 
 impl OldProcess {
@@ -1485,6 +1488,7 @@ impl OldProcess {
             running_prints: Mutex::new(running_prints),
             loaded: Mutex::new(true),
             calls: Mutex::new(Vec::new()),
+            swap_on_settle: Mutex::new(None),
         })
     }
     fn calls(&self) -> Vec<Verb> {
@@ -1536,6 +1540,41 @@ impl ServiceManager for OldProcess {
         self.record(Verb::PrintDisabled);
         Ok(false)
     }
+    fn mutation_outstanding(&self, _label: &str) -> Result<bool, GuiError> {
+        if let Some((plist, other)) = self.swap_on_settle.lock().unwrap().take() {
+            crate::update::registration::write_test_plist(&plist, &other);
+        }
+        Ok(false)
+    }
+}
+
+/// Codex l2r2 #5: the plist is replaced after Start read it, inside the
+/// gate right before dispatch: the bootstrap is refused, nothing loads.
+#[test]
+fn start_never_bootstraps_a_plist_replaced_before_dispatch() {
+    let h = home(true);
+    let plist = plist_for_home(h.path());
+    let ours = h.path().join("git-stratad");
+    let other = h.path().join("other-daemon");
+    std::fs::write(&ours, b"daemon").unwrap();
+    std::fs::write(&other, b"other").unwrap();
+    crate::update::registration::write_test_plist(&plist, &ours);
+    let old = OldProcess::new(0);
+    *old.loaded.lock().unwrap() = false;
+    *old.swap_on_settle.lock().unwrap() = Some((plist.clone(), other));
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    let error = rt()
+        .block_on(starter.start(|| std::future::ready(down()), &mut on))
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("agent_program_mismatch"));
+    assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
 }
 
 /// A Start with the lifecycle lock and a build check reporting a change.
@@ -1641,4 +1680,38 @@ fn start_times_out_without_dispatching_when_the_process_never_serves() {
     ] {
         assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
     }
+}
+
+/// Codex l2r2 #5: the bundled daemon is replaced by a same-version build
+/// while Start waits for the launch gate. The build check runs once Start
+/// holds the gate (right before dispatch), so the stopped job is
+/// re-registered, never kickstarted on the old registration. The check
+/// here sees the replacement only when the gate is held.
+#[test]
+fn a_build_replaced_while_start_waits_for_the_gate_is_never_kickstarted() {
+    let h = home(true);
+    let old = OldProcess::new(0);
+    let watched = old.clone();
+    let probe = move || {
+        std::future::ready(if watched.count(Verb::Bootstrap) > 0 {
+            Ok(json!({}))
+        } else {
+            down()
+        })
+    };
+    let dir = crate::update::registration::config_dir_for_home(h.path());
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())))
+    .with_build_check(Arc::new(move || {
+        crate::update::registration::LaunchGate::acquire(&dir, Duration::ZERO).is_err()
+    }));
+    let mut on = |_p: Progress| {};
+    rt().block_on(starter.start(probe, &mut on)).unwrap();
+    assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
 }
