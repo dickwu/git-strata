@@ -2219,6 +2219,9 @@ impl MoveDaemon {
         // failure) never turns a pending verification into a timeout, a
         // rollback or `move_incomplete`.
         let mut pending = already_pending;
+        // Codex l2r2 #8: a reply whose PID still differs from launchd's
+        // after a re-read; at the deadline it is the verification's error.
+        let mut raced: Option<GuiError> = None;
         // Bounded (mythos 14b): the permission prompt spends the same budget,
         // so the command's lifecycle lock is never held without a limit.
         loop {
@@ -2237,14 +2240,22 @@ impl MoveDaemon {
                                 ));
                             }
                             Ok(false) => {
-                                verify_daemon(
-                                    job.as_ref(),
-                                    &status,
-                                    program,
-                                    Some(version),
-                                    predecessor,
-                                )?;
-                                return Ok(());
+                                match self
+                                    .check_answer(
+                                        job.as_ref(),
+                                        &status,
+                                        program,
+                                        version,
+                                        predecessor,
+                                    )
+                                    .await?
+                                {
+                                    None => return Ok(()),
+                                    Some(race) => {
+                                        raced = Some(race);
+                                        UpdateState::WaitingDaemon { since }
+                                    }
+                                }
                             }
                             Err(_) if pending => UpdateState::WaitingDaemon { since },
                             Err(e) => return Err(e),
@@ -2273,6 +2284,9 @@ impl MoveDaemon {
                 if pending {
                     return Err(permission_pending());
                 }
+                if let Some(e) = raced {
+                    return Err(e);
+                }
                 return Err(refuse(
                     "move_verify_timeout",
                     "The daemon did not answer within 150 seconds.",
@@ -2280,6 +2294,37 @@ impl MoveDaemon {
             }
             clock.sleep(budget.min(POLL)).await;
             budget = budget.saturating_sub(clock.monotonic().saturating_duration_since(start));
+        }
+    }
+
+    /// Checks the answering daemon against launchd's job for `program`.
+    /// `Ok(None)`: verified. `Ok(Some(error))` (Codex l2r2 #8): a respawn
+    /// between the job read and the socket read paired an old (or no) PID
+    /// with the new PID's reply, and a re-read of the job against the
+    /// answering PID is still only that race: inconclusive, so the
+    /// verification keeps polling (a pending one stays pending) instead of
+    /// rolling back a healthy daemon. `Err`: positive evidence.
+    async fn check_answer(
+        &self,
+        job: Option<&Job>,
+        status: &Value,
+        program: &Path,
+        version: &str,
+        predecessor: Option<&DaemonIdentity>,
+    ) -> Result<Option<GuiError>, GuiError> {
+        let check = |job: Option<&Job>| {
+            verify_daemon(job, status, program, Some(version), predecessor).map(|_| ())
+        };
+        match check(job) {
+            Err(e) if pid_race(job, status, program) => match self.job().await {
+                Ok(again) => match check(again.as_ref()) {
+                    Ok(()) => Ok(None),
+                    Err(e) if pid_race(again.as_ref(), status, program) => Ok(Some(e)),
+                    Err(e) => Err(e),
+                },
+                Err(_) => Ok(Some(e)),
+            },
+            result => result.map(|()| None),
         }
     }
 
@@ -2673,6 +2718,15 @@ fn status_identity(status: &Value) -> Result<DaemonIdentity, GuiError> {
                 Ok(identity)
             }
         })
+}
+
+/// Codex l2r2 #8: the reply's PID differs from launchd's PID for this
+/// program's job (none yet, or the one before a respawn): the two reads
+/// straddled a respawn. Not positive evidence that another daemon serves.
+fn pid_race(job: Option<&Job>, status: &Value, program: &Path) -> bool {
+    status_identity(status).is_ok_and(|daemon| {
+        job.is_some_and(|job| same_program(&job.program, program) && job.pid != Some(daemon.pid))
+    })
 }
 
 fn verify_daemon(

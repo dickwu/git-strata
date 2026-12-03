@@ -93,6 +93,10 @@ struct Sim {
     /// Codex l2r2 #5: the installed plist is rewritten inside the launch
     /// gate, at the settle probe right before a bootstrap.
     swap_plist_before_bootstrap: bool,
+    /// Codex l2r2 #8: launchd respawns this job right after the first job
+    /// read of a verification (`Verify`/`VerifyLegacy`), before the socket
+    /// read: the reply comes from the new PID.
+    respawn_after_verify_print: Option<Loaded>,
 }
 
 impl Default for Sim {
@@ -139,6 +143,7 @@ impl Default for Sim {
             stop_on_bootout: None,
             late_enable_on_probe: false,
             swap_plist_before_bootstrap: false,
+            respawn_after_verify_print: None,
         }
     }
 }
@@ -217,6 +222,11 @@ impl Clock for Fake {
 impl ServiceManager for Fake {
     fn print(&self, label: &str) -> Result<Option<String>, GuiError> {
         assert_eq!(label, AGENT_LABEL);
+        let verifying = fs::read(self.home.join(APP_SUPPORT).join("update.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|doc| serde_json::from_value::<MoveRecord>(doc["move"].clone()).ok())
+            .is_some_and(|record| matches!(record.phase, Phase::Verify | Phase::VerifyLegacy));
         let mut sim = self.sim.lock().unwrap();
         self.tick(&mut sim);
         let event = self.record_lifecycle(sim.loaded, "print");
@@ -236,6 +246,12 @@ impl ServiceManager for Fake {
         let pid = sim
             .pid
             .map_or(String::new(), |pid| format!("  pid = {pid}\n"));
+        if verifying && sim.pid.is_some() && sim.respawn_after_verify_print == Some(sim.loaded) {
+            sim.respawn_after_verify_print = None;
+            sim.pid = sim.pid.map(|pid| pid + 100);
+            sim.started += 1;
+            sim.events.push("respawn".into());
+        }
         Ok(Some(format!(
             "gui/501/{AGENT_LABEL} = {{\n  path = {}\n  program = {}\n  exit timeout = {TIMEOUT} seconds\n{pid}}}",
             self.plist().display(),
@@ -2860,4 +2876,38 @@ async fn a_rollback_permission_wait_stays_pending_through_inconclusive_reads() {
     assert_eq!(error.reason(), Some("move_restored"));
     assert!(!test.mover.has_pending_move().unwrap());
     assert_eq!(test.actions(), actions);
+}
+
+/// Codex l2r2 #8, forward: launchd respawns the new daemon between the job
+/// read and the socket read, so the reply comes from a PID the first read
+/// did not show. Verification re-reads the job against the answering PID
+/// and finishes; a healthy daemon is never rolled back.
+#[tokio::test]
+async fn a_respawn_between_the_job_and_socket_reads_does_not_roll_back_the_move() {
+    let test = Test::new(Sim {
+        respawn_after_verify_print: Some(Loaded::Bundle),
+        ..Sim::default()
+    });
+    test.run().await.unwrap();
+    assert!(test.events().contains(&"respawn".to_owned()));
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert!(
+        !test.actions().contains(&"bootstrap:old".into()),
+        "no rollback"
+    );
+}
+
+/// Codex l2r2 #8, rollback: the same interleaving while verifying the
+/// restored legacy daemon ends restored, not `move_incomplete`.
+#[tokio::test]
+async fn a_respawn_between_the_job_and_socket_reads_does_not_fail_the_rollback() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongVersion,
+        respawn_after_verify_print: Some(Loaded::Legacy),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert!(test.events().contains(&"respawn".to_owned()));
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert!(!test.mover.has_pending_move().unwrap());
 }
