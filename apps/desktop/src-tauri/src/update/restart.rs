@@ -973,6 +973,7 @@ impl RestartTarget {
         let program = self.program.clone();
         let gate_dir = config_dir.clone();
         let update_json = journal.path().to_path_buf();
+        let launch_journal = Arc::clone(&journal);
         // Codex r3 #1: a CLI stop that lands while the job is unloaded wins.
         // Codex r3 #5: a plist replaced after the unload is not bootstrapped
         // (the unwind re-enables the label; the job stays down).
@@ -985,13 +986,28 @@ impl RestartTarget {
             // Codex l2r1 #5: checked again inside the gated dispatch, after
             // `enable` and right before `bootstrap` (the plist can change
             // while this flow waits for the gate).
-            crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
-                service::enable_and_bootstrap_checked(
+            // Codex l2r2 #4: the launch evidence is journaled right before
+            // the bootstrap; a failure that may still land keeps it.
+            let dispatched = std::cell::Cell::new(false);
+            let result =
+                crate::update::registration::gated_launch(&gate_dir, service.as_ref(), || {
+                    service.enable(AGENT_LABEL)?;
+                    service::journaled_bootstrap(
+                        service.as_ref(),
+                        &plist_for_bootstrap,
+                        Some(&program),
+                        &launch_journal,
+                        &dispatched,
+                    )
+                });
+            if result.is_err() {
+                crate::update::reregister_journal::launch_failed(
+                    &launch_journal,
                     service.as_ref(),
-                    &plist_for_bootstrap,
-                    Some(&program),
-                )
-            })
+                    dispatched.get(),
+                );
+            }
+            result
         })
         .await
         {

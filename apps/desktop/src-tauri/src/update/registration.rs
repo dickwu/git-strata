@@ -4,6 +4,7 @@
 //! launchd keeps login, crashes and same-build respawns. It never stops
 //! anything.
 
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -15,8 +16,8 @@ use strata_types::Code;
 use crate::error::GuiError;
 use crate::service::launchctl::{printed_failed_exit, printed_path, printed_pid, printed_program};
 use crate::service::{
-    AGENT_LABEL, AgentState, ServiceManager, agent_state, bootstrap_checked,
-    disable_and_bootout_stopped, enable_and_bootstrap_checked, plist_for_home,
+    AGENT_LABEL, AgentState, ServiceManager, agent_state, disable_and_bootout_stopped,
+    journaled_bootstrap, plist_for_home,
 };
 use crate::update::reregister_journal;
 use crate::update::txn::TxnStore;
@@ -679,11 +680,15 @@ pub fn reregister_down_daemon_gated(
             }
             reregister_journal::begin_known(journal, true, plist, config_dir)?;
             drop_stamp_before(journal.path(), RegistrationChange::Reregister);
+            let dispatched = Cell::new(false);
             let result = disable_and_bootout_stopped(service)
                 .and_then(|()| wait_unloaded(service, UNLOAD_WAIT))
                 .and_then(|()| {
                     let _ = reregister_journal::advance_unloaded(journal, config_dir);
-                    launch(&|| enable_and_bootstrap_checked(service, plist, program))
+                    launch(&|| {
+                        service.enable(AGENT_LABEL)?;
+                        journaled_bootstrap(service, plist, program, journal, &dispatched)
+                    })
                 });
             // Every exit after the disable must leave the label enabled:
             // recovery and Start both treat a disabled label as a fence. A
@@ -694,6 +699,7 @@ pub fn reregister_down_daemon_gated(
                     reregister_journal::settle(journal, service);
                 }
                 Err(error) => {
+                    reregister_journal::launch_failed(journal, service, dispatched.get());
                     reregister_journal::unwind(journal, service);
                     return Err(error);
                 }
@@ -710,11 +716,18 @@ pub fn reregister_down_daemon_gated(
                     json!({"reason": "agent_disabled"}),
                 ));
             }
-            reregister_journal::begin_bootstrap(journal, plist)?;
+            // Codex l2r2 #4: with launch evidence and its shutdown baseline,
+            // so a frozen CLI's bootout of the job this loads holds.
+            reregister_journal::begin_bootstrap(journal, plist, config_dir)?;
             drop_stamp_before(journal.path(), RegistrationChange::BootstrapUnloaded);
-            let result = launch(&|| bootstrap_checked(service, plist, program));
-            if result.is_ok() {
-                let _ = reregister_journal::mark_bootstrapped(journal);
+            let dispatched = Cell::new(false);
+            let result =
+                launch(&|| journaled_bootstrap(service, plist, program, journal, &dispatched));
+            match &result {
+                Ok(()) => {
+                    let _ = reregister_journal::mark_bootstrapped(journal);
+                }
+                Err(_) => reregister_journal::launch_failed(journal, service, dispatched.get()),
             }
             reregister_journal::settle(journal, service);
             result?;
@@ -1152,6 +1165,11 @@ mod tests {
         outstanding_after_bootstrap: bool,
         /// `enable` leaves the plist naming this other program.
         swap_on_enable: Mutex<Option<PathBuf>>,
+        /// The app dies right after its bootstrap landed (Codex l2r2 #4
+        /// crash point): the call panics with the job loaded.
+        crash_after_bootstrap: bool,
+        /// `bootstrap` fails and loads nothing.
+        fail_bootstrap: bool,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -1175,6 +1193,8 @@ mod tests {
                 intent_on_bootout: None,
                 outstanding_after_bootstrap: false,
                 swap_on_enable: Mutex::new(None),
+                crash_after_bootstrap: false,
+                fail_bootstrap: false,
             }
         }
     }
@@ -1266,9 +1286,19 @@ mod tests {
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
             assert_eq!(plist, self.plist);
             self.trace.lock().unwrap().push("bootstrap");
+            if self.fail_bootstrap {
+                return Err(GuiError::launchctl_failed(
+                    "bootstrap",
+                    Some(5),
+                    "Input/output error",
+                ));
+            }
             *self.state.lock().unwrap() = AgentState::Loaded;
             if self.outstanding_after_bootstrap {
                 *self.outstanding.lock().unwrap() = true;
+            }
+            if self.crash_after_bootstrap {
+                panic!("the app dies right after its bootstrap landed");
             }
             Ok(())
         }
@@ -2222,6 +2252,146 @@ mod tests {
         assert!(!reregister_journal::external_unload(&journal, config));
     }
 
+    fn last_mode(d: &Down, mode: Option<&str>) {
+        let path = d.socket.parent().unwrap().join("last_shutdown.json");
+        match mode {
+            Some(mode) => fs::write(path, format!(r#"{{"mode":"{mode}","epoch":"e1"}}"#)).unwrap(),
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+
+    // Codex l2r2 #4: the supervisor's first bootstrap of a job that was not
+    // loaded (no unload by the app) records its landing too. A frozen CLI's
+    // bootout of that freshly loaded job, before the daemon ran, holds
+    // whatever the earlier shutdown's mode was.
+    #[test]
+    fn a_frozen_bootout_after_the_supervisors_first_bootstrap_holds() {
+        for mode in [Some("restart"), Some("hold"), None] {
+            let d = down_home(None);
+            last_mode(&d, mode);
+            let service = d.service(AgentState::Installed);
+            assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
+            assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"], "{mode:?}");
+            // The old CLI's bootout: unloaded, no new shutdown record.
+            *service.state.lock().unwrap() = AgentState::Installed;
+            service.trace.lock().unwrap().clear();
+            assert_eq!(
+                d.recover(&service).unwrap(),
+                Supervise::StayStopped,
+                "{mode:?}"
+            );
+            assert!(service.trace.lock().unwrap().is_empty(), "{mode:?}");
+        }
+    }
+
+    // Codex l2r2 #4 crash point: the app dies right after the first
+    // bootstrap landed, before it recorded the outcome. The journal already
+    // says a launch was dispatched, so a frozen bootout still holds.
+    #[test]
+    fn a_crash_right_after_the_first_bootstrap_landed_keeps_a_frozen_bootout_down() {
+        for mode in [Some("restart"), None] {
+            let d = down_home(None);
+            last_mode(&d, mode);
+            let mut service = d.service(AgentState::Installed);
+            service.crash_after_bootstrap = true;
+            let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = d.recover(&service);
+            }));
+            assert!(crashed.is_err(), "{mode:?}");
+            service.crash_after_bootstrap = false;
+            *service.state.lock().unwrap() = AgentState::Installed;
+            service.trace.lock().unwrap().clear();
+            // The relaunched app reconciles the open record first.
+            let journal = journal(&d.home);
+            assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+            assert_eq!(
+                d.recover(&service).unwrap(),
+                Supervise::StayStopped,
+                "{mode:?}"
+            );
+            assert!(service.trace.lock().unwrap().is_empty(), "{mode:?}");
+        }
+    }
+
+    // Codex l2r2 #4 crash point, re-register path: the app unloaded the
+    // stopped job itself, then died right after its bootstrap landed. Its
+    // own unload no longer explains an unloaded job: a frozen bootout holds.
+    #[test]
+    fn a_crash_right_after_the_reregister_bootstrap_landed_keeps_a_frozen_bootout_down() {
+        let d = down_home(None);
+        last_mode(&d, Some("sigterm"));
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap().to_path_buf();
+        let mut service = d.service(AgentState::Loaded);
+        service.crash_after_bootstrap = true;
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = reregister_down_daemon(&service, &plist_for_home(&d.home), &journal, &config);
+        }));
+        assert!(crashed.is_err());
+        service.crash_after_bootstrap = false;
+        *service.state.lock().unwrap() = AgentState::Installed;
+        service.trace.lock().unwrap().clear();
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        service.trace.lock().unwrap().clear();
+        assert!(!reregister_journal::app_unloaded(&journal, &config));
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    // Codex l2r2 #4 crash point: the app dies after journaling the
+    // bootstrap and before dispatching it. Nothing can have landed: the
+    // supervisor still starts the job.
+    #[test]
+    fn a_crash_before_the_first_bootstrap_was_dispatched_still_starts() {
+        let d = down_home(Some("restart"));
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap().to_path_buf();
+        reregister_journal::begin_bootstrap(&journal, &plist_for_home(&d.home), &config).unwrap();
+        let service = d.service(AgentState::Installed);
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        assert!(!reregister_journal::external_unload(&journal, &config));
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
+    }
+
+    // A bootstrap that failed outright (its child exited, nothing loaded)
+    // landed nothing: the next pass starts the job again.
+    #[test]
+    fn a_first_bootstrap_that_failed_outright_is_retried() {
+        let d = down_home(Some("restart"));
+        let mut service = d.service(AgentState::Installed);
+        service.fail_bootstrap = true;
+        assert!(d.recover(&service).is_err());
+        service.fail_bootstrap = false;
+        service.trace.lock().unwrap().clear();
+        assert_eq!(d.recover(&service).unwrap(), Supervise::Reregister);
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
+    }
+
+    // A bootstrap whose child outlived its deadline may still land: its
+    // outcome is uncertain, so an unloaded job then holds until Start.
+    #[test]
+    fn a_first_bootstrap_whose_outcome_is_uncertain_holds() {
+        let d = down_home(Some("restart"));
+        let mut service = d.service(AgentState::Installed);
+        service.fail_bootstrap = true;
+        *service.outstanding.lock().unwrap() = false;
+        // The child is still running when the error returns.
+        let journal = journal(&d.home);
+        let config = d.socket.parent().unwrap().to_path_buf();
+        reregister_journal::begin_bootstrap(&journal, &plist_for_home(&d.home), &config).unwrap();
+        reregister_journal::mark_dispatched(&journal).unwrap();
+        *service.outstanding.lock().unwrap() = true;
+        reregister_journal::launch_failed(&journal, &service, true);
+        *service.outstanding.lock().unwrap() = false;
+        assert!(reregister_journal::reconcile(&journal, &service).unwrap());
+        service.fail_bootstrap = false;
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
     // Codex r3 #2: a 0.3.4/0.3.5 CLI (no intent, no gate) stops the daemon
     // after the app's bootstrap and before its record closed: the new
     // SIGTERM is not the app's, so it holds.
@@ -2515,7 +2685,7 @@ mod tests {
         fs::write(&plist, b"plist").unwrap();
         let service = FakeService::new(AgentState::Installed, plist.clone());
         let journal = store(&dir);
-        reregister_journal::begin_bootstrap(&journal, &plist).unwrap();
+        reregister_journal::begin_bootstrap(&journal, &plist, dir.path()).unwrap();
         *service.disabled.lock().unwrap() = true;
         *service.outstanding.lock().unwrap() = true;
         assert_eq!(
@@ -2530,7 +2700,7 @@ mod tests {
         assert!(service.trace.lock().unwrap().is_empty(), "no enable");
         assert!(*service.disabled.lock().unwrap());
         // Unwind of such a record does not enable either.
-        reregister_journal::begin_bootstrap(&journal, &plist).unwrap();
+        reregister_journal::begin_bootstrap(&journal, &plist, dir.path()).unwrap();
         reregister_journal::unwind(&journal, &service);
         assert!(service.trace.lock().unwrap().is_empty(), "no enable");
         assert_eq!(reregister_journal::pending(&journal).unwrap(), None);
@@ -2592,6 +2762,7 @@ mod stamp_drop_enumeration {
         "bootout_targeted(",
         "enable_and_bootstrap(",
         "bootstrap_checked(",
+        "journaled_bootstrap(",
         "disable_and_bootout_stopped(",
         "reregister_stopped_job(",
         "run(sm.as_ref(), action",
@@ -2603,6 +2774,7 @@ mod stamp_drop_enumeration {
         "enable_and_bootstrap",
         "enable_and_bootstrap_checked",
         "bootstrap_checked",
+        "journaled_bootstrap",
         "reregister_stopped_job",
         "bootout_targeted",
     ];

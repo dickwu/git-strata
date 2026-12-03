@@ -76,14 +76,23 @@ pub fn begin_known(
     plist: &Path,
     config_dir: &Path,
 ) -> Result<(), GuiError> {
-    open_record(store, "disabling", was_enabled, plist, Some(config_dir))
+    open_record(
+        store,
+        "disabling",
+        was_enabled,
+        plist,
+        Some(config_dir),
+        false,
+    )
 }
 
 /// Codex r3 #3: a bootstrap of an already-unloaded job is journaled too
-/// (a timed-out child can land late). The app did not unload this job, so
-/// no unload evidence is written.
-pub fn begin_bootstrap(store: &TxnStore, plist: &Path) -> Result<(), GuiError> {
-    open_record(store, BOOTSTRAPPING, true, plist, None)
+/// (a timed-out child can land late). Codex l2r2 #4: it records launch
+/// evidence with the shutdown baseline as well (`kind: bootstrap`): the
+/// app did not unload this job, but once its launch may have landed, a
+/// later unload with no new shutdown is someone else's bootout.
+pub fn begin_bootstrap(store: &TxnStore, plist: &Path, config_dir: &Path) -> Result<(), GuiError> {
+    open_record(store, BOOTSTRAPPING, true, plist, Some(config_dir), true)
 }
 
 /// The phase of a [`begin_bootstrap`] record: this flow never disabled the
@@ -100,6 +109,7 @@ fn open_record(
     was_enabled: bool,
     plist: &Path,
     unload_evidence: Option<&Path>,
+    bootstrap_kind: bool,
 ) -> Result<(), GuiError> {
     let prior = unload_evidence.map(super::registration::last_shutdown_identity);
     store.edit_document(|document| {
@@ -121,15 +131,16 @@ fn open_record(
             }),
         );
         if let Some(prior) = prior {
-            document.insert(
-                UNLOAD_KEY.into(),
-                json!({
-                    "prior_shutdown": prior,
-                    "after_unload": null,
-                    "plist": plist.display().to_string(),
-                    "at_ms": now_ms(),
-                }),
-            );
+            let mut evidence = json!({
+                "prior_shutdown": prior,
+                "after_unload": null,
+                "plist": plist.display().to_string(),
+                "at_ms": now_ms(),
+            });
+            if bootstrap_kind {
+                evidence["kind"] = json!(BOOTSTRAP_KIND);
+            }
+            document.insert(UNLOAD_KEY.into(), evidence);
         }
         Ok(())
     })
@@ -181,7 +192,11 @@ pub fn app_unloaded(store: &TxnStore, config_dir: &Path) -> bool {
     let Some(evidence) = document.get(UNLOAD_KEY).filter(|v| v.is_object()) else {
         return false;
     };
+    // Codex l2r2 #4: a bootstrap-only record never unloaded anything, and
+    // a launch that may have landed means the app loaded the job since.
     evidence["bootstrapped"] != json!(true)
+        && evidence["kind"] != json!(BOOTSTRAP_KIND)
+        && evidence["launch"] != json!(DISPATCHED)
         && ["prior_shutdown", "after_unload"]
             .iter()
             .any(|key| evidence[*key].as_str() == Some(current.as_str()))
@@ -193,7 +208,10 @@ pub fn app_unloaded(store: &TxnStore, config_dir: &Path) -> bool {
 /// (none on both sides counts as the same). A job unloaded now was booted
 /// out by someone else before its process ran or recorded anything (a
 /// 0.3.4–0.3.6 CLI), whatever the earlier shutdown's mode (`restart`,
-/// `hold` or absent), so it stays down until Start.
+/// `hold` or absent), so it stays down until Start. Codex l2r2 #4: the
+/// same holds for the supervisor's first bootstrap of a job that was not
+/// loaded, and for a launch whose outcome is uncertain (dispatched, then
+/// the app died or the child outlived its deadline): it may have landed.
 pub fn external_unload(store: &TxnStore, config_dir: &Path) -> bool {
     let Ok(document) = store.document() else {
         return false;
@@ -201,13 +219,68 @@ pub fn external_unload(store: &TxnStore, config_dir: &Path) -> bool {
     let Some(evidence) = document.get(UNLOAD_KEY).filter(|v| v.is_object()) else {
         return false;
     };
-    if evidence["bootstrapped"] != json!(true) {
+    if evidence["bootstrapped"] != json!(true) && evidence["launch"] != json!(DISPATCHED) {
         return false;
     }
     let current = super::registration::last_shutdown_identity(config_dir);
     let after = evidence["after_unload"].as_str();
     current.as_deref() == evidence["prior_shutdown"].as_str()
         || (after.is_some() && current.as_deref() == after)
+}
+
+/// Evidence `kind` of a [`begin_bootstrap`] record: no unload by the app.
+const BOOTSTRAP_KIND: &str = "bootstrap";
+
+/// Evidence `launch` once the launch was dispatched and its outcome is not
+/// known yet (Codex l2r2 #4): written inside the gated dispatch, right
+/// before the launchctl call, so an app that dies at any later point
+/// leaves it.
+const DISPATCHED: &str = "dispatched";
+
+/// Evidence `launch` once the launch is known not to have landed.
+const NOT_LANDED: &str = "failed";
+
+/// Record that the journaled launch is being dispatched now. Called inside
+/// the gated dispatch, right before `bootstrap`; a failed write dispatches
+/// nothing (the caller returns the error).
+pub fn mark_dispatched(store: &TxnStore) -> Result<(), GuiError> {
+    set_launch(store, DISPATCHED)
+}
+
+fn set_launch(store: &TxnStore, launch: &str) -> Result<(), GuiError> {
+    store.edit_document(|document| {
+        if let Some(Value::Object(evidence)) = document.get_mut(UNLOAD_KEY) {
+            evidence.insert("launch".into(), json!(launch));
+        }
+        Ok(())
+    })
+}
+
+/// The journaled launch returned an error. A job launchd has now was
+/// loaded by it (`bootstrapped`). It did not land when nothing was
+/// dispatched, or when no launchctl child can still land it and launchd
+/// has no job: the evidence then stops claiming a launch, and the next
+/// supervisor pass may start the job. Otherwise (a child past its deadline,
+/// a failed read) the outcome stays uncertain and an unloaded job holds
+/// until Start, like a landed one.
+pub fn launch_failed(store: &TxnStore, service: &dyn ServiceManager, dispatched: bool) {
+    if !dispatched {
+        let _ = set_launch(store, NOT_LANDED);
+        return;
+    }
+    match service.print(AGENT_LABEL) {
+        Ok(Some(_)) => {
+            let _ = mark_bootstrapped(store);
+        }
+        Ok(None) if matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) => {
+            // Read again after the child check: a child that landed just
+            // before it exited shows up here.
+            if matches!(service.print(AGENT_LABEL), Ok(None)) {
+                let _ = set_launch(store, NOT_LANDED);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The app's bootstrap after its own unload succeeded: from here the job is

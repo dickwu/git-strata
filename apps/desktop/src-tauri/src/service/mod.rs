@@ -825,6 +825,26 @@ pub fn bootstrap_checked(
     service.bootstrap(plist)
 }
 
+/// [`bootstrap_checked`], with the journal's launch evidence written right
+/// before the launchctl call (Codex l2r2 #4): an app that dies at any
+/// point after it leaves an uncertain launch, never none. A failed write
+/// dispatches nothing. `dispatched` tells the caller's failure path
+/// whether the call was made.
+pub fn journaled_bootstrap(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+    journal: &crate::update::txn::TxnStore,
+    dispatched: &std::cell::Cell<bool>,
+) -> Result<(), GuiError> {
+    if let Some(program) = program {
+        crate::update::registration::check_plist_program(plist, program)?;
+    }
+    crate::update::reregister_journal::mark_dispatched(journal)?;
+    dispatched.set(true);
+    service.bootstrap(plist)
+}
+
 /// Re-register a stopped job: disable, targeted bootout, enable, bootstrap.
 /// Re-enables the label if any step after disable fails.
 pub fn reregister_stopped_job(service: &dyn ServiceManager, plist: &Path) -> Result<(), GuiError> {
