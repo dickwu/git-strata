@@ -825,6 +825,38 @@ pub fn bootstrap_checked(
     service.bootstrap(plist)
 }
 
+/// What a launch that returned an error left behind (Codex l2r2 #4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    /// Nothing was dispatched, or its child exited and launchd has no job.
+    NotLanded,
+    /// launchd has the job: the launch loaded it.
+    Landed,
+    /// A child past its deadline may still land it, or a read failed.
+    Uncertain,
+}
+
+/// After a launch returned an error: see [`Landing`]. `dispatched`: the
+/// launchctl call was made.
+pub fn landing_after_error(service: &dyn ServiceManager, dispatched: bool) -> Landing {
+    if !dispatched {
+        return Landing::NotLanded;
+    }
+    match service.print(AGENT_LABEL) {
+        Ok(Some(_)) => Landing::Landed,
+        Ok(None) if matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) => {
+            // Read again after the child check: a child that landed just
+            // before it exited shows up here.
+            match service.print(AGENT_LABEL) {
+                Ok(None) => Landing::NotLanded,
+                Ok(Some(_)) => Landing::Landed,
+                Err(_) => Landing::Uncertain,
+            }
+        }
+        _ => Landing::Uncertain,
+    }
+}
+
 /// [`bootstrap_checked`], with the journal's launch evidence written right
 /// before the launchctl call (Codex l2r2 #4): an app that dies at any
 /// point after it leaves an uncertain launch, never none. A failed write

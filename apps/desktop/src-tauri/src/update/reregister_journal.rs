@@ -13,7 +13,7 @@ use strata_types::Code;
 
 use super::txn::TxnStore;
 use crate::error::GuiError;
-use crate::service::{AGENT_LABEL, ServiceManager};
+use crate::service::{AGENT_LABEL, Landing, ServiceManager};
 
 pub const KEY: &str = "reregister";
 
@@ -264,22 +264,14 @@ fn set_launch(store: &TxnStore, launch: &str) -> Result<(), GuiError> {
 /// a failed read) the outcome stays uncertain and an unloaded job holds
 /// until Start, like a landed one.
 pub fn launch_failed(store: &TxnStore, service: &dyn ServiceManager, dispatched: bool) {
-    if !dispatched {
-        let _ = set_launch(store, NOT_LANDED);
-        return;
-    }
-    match service.print(AGENT_LABEL) {
-        Ok(Some(_)) => {
+    match crate::service::landing_after_error(service, dispatched) {
+        Landing::NotLanded => {
+            let _ = set_launch(store, NOT_LANDED);
+        }
+        Landing::Landed => {
             let _ = mark_bootstrapped(store);
         }
-        Ok(None) if matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) => {
-            // Read again after the child check: a child that landed just
-            // before it exited shows up here.
-            if matches!(service.print(AGENT_LABEL), Ok(None)) {
-                let _ = set_launch(store, NOT_LANDED);
-            }
-        }
-        _ => {}
+        Landing::Uncertain => {}
     }
 }
 

@@ -120,6 +120,16 @@ struct FakeState {
     /// The running image's CDHash the daemon reports
     /// (`daemon.cdhash_running`).
     running_cdhash: Option<&'static str>,
+    /// Codex l2r2 #4: `bootstrap`'s child outlives its deadline: the call
+    /// fails with nothing loaded yet and the child still running.
+    bootstrap_times_out: bool,
+    /// `bootstrap` fails outright: its child exited, nothing loaded.
+    bootstrap_fails: bool,
+    /// The app dies right after its bootstrap landed (the call panics with
+    /// the job loaded).
+    crash_after_bootstrap: bool,
+    /// A launchctl child of ours is still running (`mutation_outstanding`).
+    outstanding: bool,
 }
 
 impl Default for FakeState {
@@ -184,6 +194,10 @@ impl Default for FakeState {
             frozen_bootout_at: None,
             bundled_cdhash: None,
             running_cdhash: None,
+            bootstrap_times_out: false,
+            bootstrap_fails: false,
+            crash_after_bootstrap: false,
+            outstanding: false,
         }
     }
 }
@@ -666,8 +680,21 @@ impl ServiceManager for Fake {
         let mut state = self.data();
         self.assert_target_recovery(&state);
         assert!(!state.loaded);
+        if state.bootstrap_times_out || state.bootstrap_fails {
+            self.record(&mut state, "bootstrap");
+            state.outstanding = state.bootstrap_times_out;
+            return Err(GuiError::launchctl_failed("bootstrap", None, "no reply"));
+        }
         self.boot(&mut state, "bootstrap");
+        if state.crash_after_bootstrap {
+            drop(state);
+            panic!("the app dies right after its bootstrap landed");
+        }
         Ok(())
+    }
+
+    fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+        Ok(self.data().outstanding)
     }
 }
 
@@ -1177,6 +1204,86 @@ async fn a_relaunched_app_does_not_restart_a_landed_start_that_was_stopped() {
     assert_eq!(error.reason(), Some("cli_stopped"));
     assert!(!h.fake.trace().contains(&"bootstrap"));
     assert!(h.txn().is_some());
+}
+
+fn bootstraps(h: &Harness) -> usize {
+    h.fake
+        .trace()
+        .iter()
+        .filter(|op| **op == "bootstrap")
+        .count()
+}
+
+/// The verified target is installed and its job is not loaded: the next
+/// reconcile bootstraps it.
+fn unloaded_target(h: &Harness) {
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    let mut f = h.fake.data();
+    f.bundle = Some(TO);
+    f.daemon_version = TO;
+    f.loaded = false;
+    f.pid = None;
+}
+
+/// Codex l2r2 #4: the forward bootstrap's child outlives its deadline (the
+/// call fails, nothing loaded yet), lands later, and a 0.3.4–0.3.6 CLI boots
+/// the job out before the daemon ran. The relaunched app does not start it
+/// again: the dispatch was journaled before it ran, and its outcome is
+/// uncertain. Recovery Start still starts it.
+#[tokio::test]
+async fn a_late_landing_forward_bootstrap_that_was_stopped_is_not_repeated() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().bootstrap_times_out = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        // The child lands, then the frozen CLI's bootout unloads the job.
+        let mut f = h.fake.data();
+        f.bootstrap_times_out = false;
+        f.outstanding = false;
+        f.loaded = false;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+}
+
+/// Codex l2r2 #4 crash point: the app dies right after the forward
+/// bootstrap landed, before it recorded the outcome; a frozen CLI then
+/// boots the job out. The relaunched app does not start it again.
+#[tokio::test]
+async fn a_crash_right_after_the_forward_bootstrap_landed_keeps_a_frozen_stop() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().crash_after_bootstrap = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        let mut f = h.fake.data();
+        f.crash_after_bootstrap = false;
+        f.loaded = false;
+        f.pid = None;
+        f.boot_at = None;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+}
+
+/// A forward bootstrap that failed outright (its child exited, nothing
+/// loaded) landed nothing: the next reconcile bootstraps again.
+#[tokio::test]
+async fn a_forward_bootstrap_that_failed_outright_is_retried() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().bootstrap_fails = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    h.fake.data().bootstrap_fails = false;
+    let _ = h.app(TO).reconcile(&mut |_| {}).await;
+    assert_eq!(bootstraps(&h), 2);
 }
 
 /// Codex l2r1 #7: the started daemon reports its running image's hash and
@@ -4018,6 +4125,43 @@ async fn rollback_fence_and_exchange_relaunch_respect_saved_results() {
             assert!(h.fake.trace().is_empty());
         }
     }
+}
+
+/// Codex l2r2 #4: the rollback's bootstrap of the previous daemon outlives
+/// its deadline, lands later, and a 0.3.4–0.3.6 CLI boots it out. Startup
+/// reconciliation keeps it down (the dispatch was journaled with the
+/// admission); the explicit Roll Back resumes and starts it.
+#[tokio::test]
+async fn a_rollback_launch_that_was_stopped_is_resumed_only_on_request() {
+    let h = Harness::new();
+    let (txn, config, root) = persist_draining_rollback(&h);
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+    }
+    seed_exchange(&h, &txn, TO);
+    h.fake.data().bootstrap_times_out = true;
+    assert!(h.app(FROM).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        // The child lands, then the frozen CLI's bootout unloads the job.
+        let mut f = h.fake.data();
+        f.bootstrap_times_out = false;
+        f.outstanding = false;
+        f.loaded = false;
+    }
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+    // The user asks: Roll Back resumes the saved attempt and starts it.
+    h.app(FROM)
+        .rollback_to_previous(&config, &root, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(bootstraps(&h), 2);
 }
 
 // Hot swap (hold, swap, restart): crash recovery of a held daemon. A held

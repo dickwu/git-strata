@@ -25,7 +25,7 @@ use super::txn::{
 };
 use super::{Clock, UpdateFuture};
 use crate::error::GuiError;
-use crate::service::{AGENT_LABEL, ServiceManager, scope};
+use crate::service::{AGENT_LABEL, Landing, ServiceManager, scope};
 
 const POLL: Duration = Duration::from_secs(1);
 const NO_PID_GAP: Duration = Duration::from_secs(5);
@@ -913,6 +913,8 @@ impl InstallCoordinator {
             details.start_requested_ms = Some(unix_millis(self.adapters.clock.now()));
             details.permission_wait_elapsed_ms = None;
             details.loaded_seen = false;
+            details.launch_dispatched = false;
+            details.launch_baseline = None;
         })?;
         // An unloaded target is bootstrapped by start_new (under the launch
         // gate, after the label is restored); a loaded one is kickstarted.
@@ -996,7 +998,7 @@ impl InstallCoordinator {
             self.store
                 .begin_rollback(&txn, &parent_id, subject, scope.clone())?;
         }
-        let outcome = self.resume_rollback(&txn, &scope, progress).await?;
+        let outcome = self.resume_rollback(&txn, &scope, true, progress).await?;
         Ok(outcome == InstallOutcome::Restored && self.paths.app_version != txn.from)
     }
 
@@ -1027,10 +1029,13 @@ impl InstallCoordinator {
         )
     }
 
+    /// `explicit`: the user's Roll Back (not startup reconciliation); it
+    /// may start a launch that was stopped (Codex l2r2 #4).
     async fn resume_rollback(
         &self,
         txn: &Txn,
         scope: &RollbackScope,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<InstallOutcome, GuiError> {
         self.validate().await?;
@@ -1104,15 +1109,16 @@ impl InstallCoordinator {
                     self.rollback_exchange(txn, &attempt, progress).await?;
                 }
                 RollbackPhase::StartingTarget => {
-                    if let Some(outcome) =
-                        self.rollback_start_target(txn, &attempt, progress).await?
+                    if let Some(outcome) = self
+                        .rollback_start_target(txn, &attempt, explicit, progress)
+                        .await?
                     {
                         return Ok(outcome);
                     }
                 }
                 RollbackPhase::StartingPrevious | RollbackPhase::Relaunching => {
                     if let Some(outcome) = self
-                        .rollback_start_previous(txn, &attempt, progress)
+                        .rollback_start_previous(txn, &attempt, explicit, progress)
                         .await?
                     {
                         return Ok(outcome);
@@ -1784,6 +1790,7 @@ impl InstallCoordinator {
         &self,
         txn: &Txn,
         attempt: &RollbackAttempt,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<Option<InstallOutcome>, GuiError> {
         self.require_rollback_target(txn).await?;
@@ -1809,7 +1816,7 @@ impl InstallCoordinator {
             self.require_enabled().await?;
         } else {
             if !self
-                .rollback_start_job(txn, attempt, &txn.to, progress)
+                .rollback_start_job(txn, attempt, &txn.to, explicit, progress)
                 .await?
             {
                 return Ok(None);
@@ -1830,6 +1837,7 @@ impl InstallCoordinator {
         &self,
         txn: &Txn,
         attempt: &RollbackAttempt,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<Option<InstallOutcome>, GuiError> {
         let evidence = attempt.exchange.as_ref().ok_or_else(unexpected)?;
@@ -1843,7 +1851,7 @@ impl InstallCoordinator {
                 self.check_rollback_snapshot(txn, &attempt.scope)?;
             }
             if !self
-                .rollback_start_job(txn, attempt, &txn.from, progress)
+                .rollback_start_job(txn, attempt, &txn.from, explicit, progress)
                 .await?
             {
                 return Ok(None);
@@ -1882,6 +1890,7 @@ impl InstallCoordinator {
         txn: &Txn,
         attempt: &RollbackAttempt,
         version: &str,
+        explicit: bool,
         progress: &mut Progress<'_>,
     ) -> Result<bool, GuiError> {
         if !self.rollback_enable(txn, attempt).await? {
@@ -1890,6 +1899,21 @@ impl InstallCoordinator {
         self.require_enabled().await?;
         let job = self.verify_start_job(attempt).await?;
         let prior_launch = attempt.action();
+        // Codex l2r2 #4: this attempt's bootstrap may have landed (it was
+        // dispatched and not known to have failed) and the job is gone:
+        // someone stopped it (a 0.3.4–0.3.6 CLI records no intent).
+        // Startup reconciliation leaves it down; the user's Roll Back
+        // starts it.
+        if !explicit
+            && job.is_none()
+            && prior_launch == Some(RollbackAction::Bootstrap)
+            && attempt.launch_dispatched
+        {
+            progress(UpdateState::DaemonFailed {
+                reason: "cli_stopped".into(),
+            });
+            return Err(super::registration::cli_stopped());
+        }
         let action = match &job {
             Some(job) if job.pid.is_some() => None,
             // The prior bootstrap registered the job. Wait for the daemon
@@ -1913,9 +1937,11 @@ impl InstallCoordinator {
                 return Err(not_quiescent());
             }
             progress(UpdateState::StartingDaemon);
+            // The dispatch is saved with the admission, before the call.
             let Some(admitted) = self.store.advance_rollback(txn, attempt, |next| {
                 next.start_requested_ms = Some(unix_millis(self.adapters.clock.now()));
                 next.admit(action);
+                next.launch_dispatched = action == RollbackAction::Bootstrap;
             })?
             else {
                 return Ok(false);
@@ -1928,7 +1954,16 @@ impl InstallCoordinator {
                     self.kickstart().await?
                 }
                 (RollbackAction::Bootstrap, None) if self.adapters.daemon.quiescent()? => {
-                    self.bootstrap().await?
+                    if let Err((error, landing)) = self.bootstrap_landing().await {
+                        // Known not to have landed: a later reconcile may
+                        // start it again.
+                        if landing == Landing::NotLanded {
+                            let _ = self.store.advance_rollback(txn, &admitted, |next| {
+                                next.launch_dispatched = false;
+                            });
+                        }
+                        return Err(error);
+                    }
                 }
                 _ => return Err(not_quiescent()),
             }
@@ -1968,7 +2003,7 @@ impl InstallCoordinator {
             let host = self.adapters.host.clone();
             let (config, root) = blocking(move || host.rollback_scope()).await?;
             return self
-                .resume_rollback(&txn, &self.rollback_scope(&config, &root), progress)
+                .resume_rollback(&txn, &self.rollback_scope(&config, &root), false, progress)
                 .await
                 .map(Some);
         }
@@ -3194,8 +3229,10 @@ impl InstallCoordinator {
         if bootstrap {
             // Codex l2r1 #3: this start already landed and the job is gone
             // again: someone stopped it (a 0.3.4–0.3.6 CLI records no
-            // intent). It stays down until recovery Start.
-            if details.loaded_seen {
+            // intent). It stays down until recovery Start. Codex l2r2 #4:
+            // so does a start that was dispatched and may have landed (a
+            // child past its deadline, or an app that died after dispatch).
+            if details.loaded_seen || details.launch_dispatched {
                 progress(UpdateState::DaemonFailed {
                     reason: "cli_stopped".into(),
                 });
@@ -3204,7 +3241,7 @@ impl InstallCoordinator {
             let host = self.adapters.host.clone();
             let plist = self.paths.plist.clone();
             blocking(move || host.refresh_plist(&plist)).await?;
-            if let Err(error) = self.bootstrap().await {
+            if let Err(error) = self.launch_journaled(txn).await {
                 // A recorded CLI stop: the dialog shows it, and recovery
                 // offers Start for the unloaded target (Codex l2r1 #7).
                 if error.reason() == Some("cli_stopped") {
@@ -3214,8 +3251,6 @@ impl InstallCoordinator {
                 }
                 return Err(error);
             }
-            self.store
-                .edit_install(txn, None, |details| details.loaded_seen = true)?;
         }
 
         if details.permission_wait_elapsed_ms.is_none() {
@@ -3286,14 +3321,67 @@ impl InstallCoordinator {
     /// dir. A recorded CLI stop refuses before dispatch (`cli_stopped`, a
     /// pre-dispatch error) and the txn waits for Start or `daemon start`.
     async fn bootstrap(&self) -> Result<(), GuiError> {
+        self.bootstrap_landing().await.map_err(|(error, _)| error)
+    }
+
+    /// [`Self::bootstrap`], and on error what it left behind (Codex l2r2
+    /// #4). An app task that died during it counts as uncertain.
+    async fn bootstrap_landing(&self) -> Result<(), (GuiError, Landing)> {
         let plist = self.paths.plist.clone();
         let dir = self.adapters.daemon.config_dir();
+        let service = self.adapters.service.clone();
         super::registration::drop_stamp_before(
             &self.paths.app_support.join("update.json"),
             super::registration::RegistrationChange::InstallBootstrap,
         );
-        self.service(move |service| gate(dir.as_deref(), service, || service.bootstrap(&plist)))
-            .await
+        let launch = tokio::task::spawn_blocking(move || {
+            let service = service.as_ref();
+            let dispatched = std::cell::Cell::new(false);
+            gate(dir.as_deref(), service, || {
+                dispatched.set(true);
+                service.bootstrap(&plist)
+            })
+            .map_err(|error| {
+                let landing = crate::service::landing_after_error(service, dispatched.get());
+                (error, landing)
+            })
+        });
+        launch.await.unwrap_or_else(|e| {
+            Err((
+                GuiError::internal(format!("Update operation failed: {e}")),
+                Landing::Uncertain,
+            ))
+        })
+    }
+
+    /// Codex l2r2 #4: the forward start's launch, journaled. The dispatch
+    /// and the shutdown baseline are saved before the call; a launch known
+    /// not to have landed clears the dispatch, one that landed records
+    /// `loaded_seen`, and an uncertain one keeps the dispatch (an unloaded
+    /// job then waits for recovery Start).
+    async fn launch_journaled(&self, txn: &Txn) -> Result<(), GuiError> {
+        let baseline = self.shutdown_identity().await.unwrap_or_default();
+        self.store.edit_install(txn, None, |details| {
+            details.launch_dispatched = true;
+            details.launch_baseline.get_or_insert(baseline);
+        })?;
+        match self.bootstrap_landing().await {
+            Ok(()) => self
+                .store
+                .edit_install(txn, None, |details| details.loaded_seen = true),
+            Err((error, landing)) => {
+                let _ = match landing {
+                    Landing::NotLanded => self.store.edit_install(txn, None, |details| {
+                        details.launch_dispatched = false;
+                    }),
+                    Landing::Landed => self
+                        .store
+                        .edit_install(txn, None, |details| details.loaded_seen = true),
+                    Landing::Uncertain => Ok(()),
+                };
+                Err(error)
+            }
+        }
     }
 
     async fn kickstart(&self) -> Result<(), GuiError> {
@@ -3875,8 +3963,14 @@ impl InstallCoordinator {
         // Codex l2r1 #3: nothing in this wait unloads the job or SIGTERMs a
         // daemon, so once the job was seen loaded (or a run ended on SIGTERM
         // after `baseline`), an unloaded job is someone's stop.
-        let mut seen_loaded = details.loaded_seen;
-        let baseline = self.shutdown_identity().await;
+        // Codex l2r2 #4: a dispatched start may have landed, and the
+        // baseline is the one saved before its dispatch (a relaunched app
+        // still sees a SIGTERM since then).
+        let mut seen_loaded = details.loaded_seen || details.launch_dispatched;
+        let baseline = match details.launch_baseline.clone() {
+            Some(saved) => (!saved.is_empty()).then_some(saved),
+            None => self.shutdown_identity().await,
+        };
         progress(if paused {
             UpdateState::WaitingPermission
         } else {
@@ -4018,8 +4112,13 @@ impl InstallCoordinator {
                         }
                         // Codex r3 #1: two unloaded reads may be a CLI
                         // stop; the heal runs under the launch gate and
-                        // honors a recorded stop.
-                        if let Err(error) = self.bootstrap().await {
+                        // honors a recorded stop. Codex l2r2 #4: journaled
+                        // like the start itself when this wait owns a txn.
+                        let healing = match &journal {
+                            Some(txn) => self.launch_journaled(txn).await,
+                            None => self.bootstrap().await,
+                        };
+                        if let Err(error) = healing {
                             if error.reason() == Some("cli_stopped") {
                                 progress(UpdateState::DaemonFailed {
                                     reason: "cli_stopped".into(),
