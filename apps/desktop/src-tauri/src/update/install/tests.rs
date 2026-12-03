@@ -126,6 +126,10 @@ struct FakeState {
     /// Codex l2r3 #2: as `bootstrap_times_out`, but the child landed, was
     /// booted out by a frozen CLI and exited before the error is classified.
     bootstrap_times_out_settled: bool,
+    /// Codex l2r3 #3: right after a bootstrap lands, before anything else
+    /// reads launchd, a 0.3.4-0.3.6 CLI boots the job out (no intent, no
+    /// shutdown record: the daemon never ran).
+    frozen_bootout_after_bootstrap: bool,
     /// `bootstrap` fails outright: its child exited, nothing loaded.
     bootstrap_fails: bool,
     /// The app dies right after its bootstrap landed (the call panics with
@@ -174,6 +178,7 @@ impl Default for FakeState {
             replace_txn_in_soft_wait: false,
             stop_on_sleep: false,
             bootstrap_times_out_settled: false,
+            frozen_bootout_after_bootstrap: false,
             hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
@@ -333,6 +338,13 @@ impl Fake {
         state.last_exit = i32::from(matches!(state.boot, Boot::Codesign(_)));
         state.pid = matches!(state.boot, Boot::Permission(_)).then_some(PID + 10);
         state.boot_at = Some(self.seconds());
+        if op == "bootstrap" && state.frozen_bootout_after_bootstrap {
+            state.frozen_bootout_after_bootstrap = false;
+            state.loaded = false;
+            state.pid = None;
+            state.boot_at = None;
+            self.record(state, "frozen_bootout");
+        }
     }
 
     fn assert_target_recovery(&self, state: &FakeState) {
@@ -4714,4 +4726,120 @@ async fn recovery_start_and_rollback_take_the_lifecycle_lock_through_hold() {
         direct.is_empty(),
         "take the lock only through hold(): {direct:#?}"
     );
+}
+
+/// The rollback of the 4160 test, up to its verified handoff: the previous
+/// daemon serves and the attempt is `Relaunching`.
+async fn rollback_to_handoff(h: &Harness) -> Txn {
+    let (txn, _, _) = persist_draining_rollback(h);
+    h.edit_rollback(&txn, |attempt| {
+        attempt.phase = RollbackPhase::Bootout;
+        attempt.was_enabled = true;
+        attempt.owns_fence = true;
+        attempt.bootout_admitted = true;
+        attempt.admit(RollbackAction::Bootout);
+    });
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+    }
+    assert_eq!(
+        h.app(TO).reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Restored)
+    );
+    assert_eq!(h.rollback(&txn).phase, RollbackPhase::Relaunching);
+    txn
+}
+
+/// Codex l2r3 #3 (rollback handoff): after the rollback verified the
+/// previous daemon and recorded `Relaunching`, a frozen CLI unloads it
+/// before the previous app opens. That app's wait knows the job was
+/// verified running: two unloaded reads are a stop, never healed. The
+/// rollback closes with the stop recorded for the supervisor; Start
+/// restarts it.
+#[tokio::test]
+async fn a_frozen_stop_during_the_rollback_handoff_is_not_restarted() {
+    let h = Harness::new();
+    let txn = rollback_to_handoff(&h).await;
+    let before = bootstraps(&h);
+    {
+        let mut state = h.fake.data();
+        state.loaded = false;
+        state.pid = None;
+        state.boot_at = None;
+    }
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    h.fake.data().config_dir = Some(config.clone());
+    let outcome = h.app(FROM).reconcile(&mut |_| {}).await;
+    assert_eq!(bootstraps(&h), before, "{:?}", h.fake.trace());
+    assert_eq!(outcome.unwrap(), Some(InstallOutcome::Restored));
+    assert!(h.txn().is_none());
+    let _ = txn;
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
+}
+
+/// Codex l2r3 #3 (rollback live wait): the rollback's own bootstrap of the
+/// previous daemon lands and a frozen CLI boots it out before the wait's
+/// first read. The admission is the evidence: no heal, the attempt waits
+/// for Roll Back.
+#[tokio::test]
+async fn a_frozen_stop_right_after_the_rollback_bootstrap_is_not_healed() {
+    let h = Harness::new();
+    let (txn, _, _) = persist_draining_rollback(&h);
+    h.edit_rollback(&txn, |attempt| {
+        attempt.phase = RollbackPhase::Bootout;
+        attempt.was_enabled = true;
+        attempt.owns_fence = true;
+        attempt.bootout_admitted = true;
+        attempt.admit(RollbackAction::Bootout);
+    });
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+        state.frozen_bootout_after_bootstrap = true;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(h.txn().is_some());
+    // The relaunched app leaves it stopped too.
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+}
+
+/// Codex l2r3 #3 (finish_old): the old app restores its own unloaded job
+/// (`Restored`), and a frozen CLI boots the new registration out before the
+/// wait reads launchd. The dispatch is journaled and the wait knows its own
+/// bootstrap loaded the job: no heal. The txn closes with the stop
+/// recorded for the supervisor; a relaunch starts nothing.
+#[tokio::test]
+async fn a_frozen_stop_after_finish_olds_bootstrap_is_not_healed() {
+    let h = Harness::new();
+    h.record(Phase::Restored, true, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.disabled = true;
+        f.loaded = false;
+        f.config_dir = Some(config.clone());
+        f.frozen_bootout_after_bootstrap = true;
+    }
+    assert_eq!(h.reconcile().await, InstallOutcome::Restored);
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(h.txn().is_none());
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
 }

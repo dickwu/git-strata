@@ -291,6 +291,29 @@ pub fn mark_bootstrapped(store: &TxnStore) -> Result<(), GuiError> {
     })
 }
 
+/// Codex l2r3 #3: a job the app itself loaded (and verified, or saw
+/// loaded) is gone from launchd, unloaded by someone else before its daemon
+/// recorded anything (a 0.3.4-0.3.6 CLI stop records no intent). The flow
+/// that saw it closes; this evidence keeps the supervisor from starting the
+/// job again ([`external_unload`]: the app's launch landed and no daemon
+/// has shut down since) until the user's Start forgets it.
+pub fn note_external_stop(store: &TxnStore, config_dir: &Path) -> Result<(), GuiError> {
+    let prior = super::registration::last_shutdown_identity(config_dir);
+    store.edit_document(|document| {
+        document.insert(
+            UNLOAD_KEY.into(),
+            json!({
+                "prior_shutdown": prior,
+                "after_unload": null,
+                "kind": BOOTSTRAP_KIND,
+                "bootstrapped": true,
+                "at_ms": now_ms(),
+            }),
+        );
+        Ok(())
+    })
+}
+
 /// The user asked to start: earlier unload evidence no longer matters.
 pub fn forget_unload(store: &TxnStore) -> Result<(), GuiError> {
     store.edit_document(|document| {

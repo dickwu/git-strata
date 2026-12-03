@@ -1883,8 +1883,29 @@ impl InstallCoordinator {
         } else {
             self.require_enabled().await?;
             let predecessor = attempt.subject.daemon().or(txn.from_daemon.as_ref());
-            self.wait_ready(&txn.from, predecessor, None, true, None, progress)
-                .await?;
+            // Codex l2r3 #3: the handoff was recorded once the previous
+            // daemon was verified running; an unloaded job now is a stop
+            // (a frozen CLI's), never healed. The restored bundle stands:
+            // the rollback closes with the stop kept for the supervisor,
+            // and Start restarts it.
+            match self
+                .wait_ready_seen(&txn.from, predecessor, None, true, None, true, progress)
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if error.reason() == Some("cli_stopped") => {
+                    self.verify_exchanged_bundle(&evidence.previous).await?;
+                    self.note_external_stop().await;
+                    if !self.store.finish_rollback(txn, attempt, true)? {
+                        return Ok(None);
+                    }
+                    progress(UpdateState::Restored {
+                        from: txn.from.clone(),
+                    });
+                    return Ok(Some(InstallOutcome::Restored));
+                }
+                Err(error) => return Err(error),
+            }
             self.verify_exchanged_bundle(&evidence.previous).await?;
             if !self.store.finish_rollback(txn, attempt, true)? {
                 return Ok(None);
@@ -1993,7 +2014,9 @@ impl InstallCoordinator {
         } else {
             None
         };
-        self.wait_ready(version, predecessor, None, true, None, progress)
+        // Codex l2r3 #3: the job was verified loaded above or this attempt
+        // dispatched its start: unloaded from the first read on is a stop.
+        self.wait_ready_seen(version, predecessor, None, true, None, true, progress)
             .await?;
         if let Some(admitted) = admitted {
             self.settle_rollback(txn, &admitted, |_| {})?;
@@ -3826,14 +3849,22 @@ impl InstallCoordinator {
         if self.daemon_version().await? != txn.from {
             return Err(unexpected());
         }
+        // Codex l2r3 #3: an earlier pass of this recovery dispatched its
+        // start (journaled below) and the job is gone again: a stop (a
+        // frozen CLI's) after that start. It is not repeated.
+        let launched = {
+            let details = self.store.install_details(txn)?;
+            details.launch_dispatched || details.loaded_seen
+        };
         match self.needs_bootstrap(txn).await {
+            Ok(true) if launched => return self.finish_stopped(txn, outcome, progress).await,
             Ok(true) => {
                 if txn.phase == Phase::Interrupted.name()
                     && !matches!(self.adapters.daemon.quiescent(), Ok(true))
                 {
                     return Ok(fence_uncertain(progress));
                 }
-                self.bootstrap().await?;
+                self.launch_journaled(txn).await?;
             }
             Ok(false) => {}
             Err(error) if error.reason() == Some("update_not_quiescent") => {
@@ -3846,18 +3877,56 @@ impl InstallCoordinator {
             // and its registered job are enough for step 8(b).
             self.loaded().await?;
         } else {
-            self.wait_ready(
-                &txn.from,
-                txn.from_daemon.as_ref(),
-                None,
-                false,
-                None,
-                progress,
-            )
-            .await?;
+            // Codex l2r3 #3: the job is loaded (by this bootstrap or
+            // before): unloaded from the first read on is a stop.
+            match self
+                .wait_ready_seen(
+                    &txn.from,
+                    txn.from_daemon.as_ref(),
+                    None,
+                    false,
+                    None,
+                    true,
+                    progress,
+                )
+                .await
+            {
+                Ok(()) => {}
+                Err(error) if error.reason() == Some("cli_stopped") => {
+                    return self.finish_stopped(txn, outcome, progress).await;
+                }
+                Err(error) => return Err(error),
+            }
         }
         self.require_previous(txn).await?;
         self.finish(txn, outcome, progress)
+    }
+
+    /// Codex l2r3 #3: the old bundle is back and verified, and its job was
+    /// stopped after this recovery loaded it. The transaction closes with
+    /// the stop kept for the supervisor ([`Self::note_external_stop`]);
+    /// Start restarts it.
+    async fn finish_stopped(
+        &self,
+        txn: &Txn,
+        outcome: InstallOutcome,
+        progress: &mut Progress<'_>,
+    ) -> Result<InstallOutcome, GuiError> {
+        self.require_previous(txn).await?;
+        self.note_external_stop().await;
+        self.finish(txn, outcome, progress)
+    }
+
+    /// Record a stop the app saw of a job it loaded, for the supervisor
+    /// (best effort: without a config dir there is no shutdown record).
+    async fn note_external_stop(&self) {
+        if let Some(dir) = self.adapters.daemon.config_dir() {
+            let store = TxnStore::new(self.store.path().to_path_buf());
+            let _ = blocking(move || {
+                crate::update::reregister_journal::note_external_stop(&store, &dir)
+            })
+            .await;
+        }
     }
 
     async fn bootout_failed(
@@ -3955,9 +4024,37 @@ impl InstallCoordinator {
         &self,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
+        journal: Option<Txn>,
+        require_unsealed: bool,
+        expected_cdhash: Option<&str>,
+        progress: &mut Progress<'_>,
+    ) -> Result<(), GuiError> {
+        self.wait_ready_seen(
+            version,
+            predecessor,
+            journal,
+            require_unsealed,
+            expected_cdhash,
+            false,
+            progress,
+        )
+        .await
+    }
+
+    /// [`Self::wait_ready`]; `loaded_before`: this flow already verified
+    /// the job running or loaded it itself (Codex l2r3 #3: a rollback's
+    /// verified handoff, its own bootstrap, `finish_old`'s bootstrap), so
+    /// the job unloaded from the first read on is someone's stop, never
+    /// healed.
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_ready_seen(
+        &self,
+        version: &str,
+        predecessor: Option<&DaemonIdentity>,
         mut journal: Option<Txn>,
         require_unsealed: bool,
         expected_cdhash: Option<&str>,
+        loaded_before: bool,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
@@ -3987,7 +4084,7 @@ impl InstallCoordinator {
         // Codex l2r2 #4: a dispatched start may have landed, and the
         // baseline is the one saved before its dispatch (a relaunched app
         // still sees a SIGTERM since then).
-        let mut seen_loaded = details.loaded_seen || details.launch_dispatched;
+        let mut seen_loaded = details.loaded_seen || details.launch_dispatched || loaded_before;
         let baseline = match details.launch_baseline.clone() {
             Some(saved) => (!saved.is_empty()).then_some(saved),
             None => self.shutdown_identity().await,
