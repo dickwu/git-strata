@@ -683,10 +683,13 @@ while an update, restart or move holds the scan back (scan.paused is true
 then). A cancel or a daemon restart ends the scan without that sweep. Needs
 the daemon (Busy daemon_down otherwise). A plain poll reports scan as it
 was before that poll queued stale units, so a finished sweep reads complete.
-For 2 min after a sweep ends plain polls queue no stale unit (never-measured
-ones still go), so scan.running reads false then. scan.last_full.started at
-or after your request alone also confirms the sweep, whatever scan.running
-says: that reply's figures include it.
+With daemon 0.3.7 or later (`git-strata daemon status` shows its version):
+for 2 min after a sweep ends plain polls queue no stale unit (never-measured
+ones still go), so scan.running reads false then, and scan.last_full.started
+at or after your request alone also confirms the sweep, whatever
+scan.running says: that reply's figures include it. Daemons before 0.3.7
+read the figures before scan, so a sweep can finish in between: once a reply
+shows the sweep complete, run `du` once more for figures that include it.
 
 FIGURES (bytes)
   logical    sum of file lengths (what `ls -l` adds up)
