@@ -851,7 +851,8 @@ unloaded job is a stop, never healed; the handoff and `finish_old` close the
 transaction and record the stop for the supervisor (`app_unload` with
 `bootstrapped`), so it stays down until Start. Move's verification treats
 the job leaving launchd as a stop (`move_daemon_stopped`): no rollback, the
-record goes back to its start phase, and Finish move starts it again.
+record goes back to its start phase, and Resume move starts it again (after
+`git-strata daemon start` when a current CLI recorded the stop).
 
 The stop sampled at the command boundary (Codex l3r1 #1). Recovery Start
 reads the recorded CLI stop in the native command itself, before it
@@ -880,6 +881,17 @@ daemon whose stamp matches its bundle stopped, and 0.3.4 / 0.3.5 do nothing.
 If the stamp cannot be written, the handoff stays at `Relaunching` as
 before. A 0.3.7 or later restored app keeps the handoff and its own
 stop-aware wait.
+
+Absence is resolved on two reads (Codex l3r1 #6). A single read of Move's
+verification that finds no job, whether a poll's first read or the PID
+re-read after a respawn, is unresolved: it keeps a pending verification
+pending and is never an identity failure. The next read confirms it; at the
+deadline, verification takes that confirming read before it returns
+`move_verify_timeout`, the identity error or `permission_pending`. Confirmed
+absence is `move_daemon_stopped`, so a frozen stop on the final poll neither
+rolls a forward Move back to the formula daemon nor fails a restore. Only a
+re-read that observed a PID still different from the reply counts toward the
+corroborated mismatch (`race_streak`); a failed re-read does not.
 
 ## 7. 测试清单
 

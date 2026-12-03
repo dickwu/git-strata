@@ -2241,12 +2241,16 @@ impl MoveDaemon {
         // after the re-read. Two or more ending at the deadline are a
         // persistent, corroborated foreign responder: positive evidence
         // that outranks a pending prompt (a process that answers is not
-        // waiting on one).
+        // waiting on one). Codex l3r1: only a re-read that observed a PID
+        // still different from the reply counts; a failed re-read does not.
         let mut race_streak = 0_u32;
         // Codex l2r3 #3: verification runs only once this Move's start
         // landed (`Verify`/`VerifyLegacy`), and nothing here unloads the
         // job. Two consecutive reads without it are someone's bootout (a
         // 0.3.4-0.3.6 CLI stop records no intent), never a failed start.
+        // Codex l3r1 #6: one absent read (a poll's or the PID re-read's)
+        // is unresolved: it keeps pending as it was, and the deadline takes
+        // the confirming read before any timeout or identity error.
         let mut absent = 0_u8;
         // Bounded (mythos 14b): the permission prompt spends the same budget,
         // so the command's lifecycle lock is never held without a limit.
@@ -2263,6 +2267,7 @@ impl MoveDaemon {
                 absent = 0;
             }
             let state = match job_read {
+                Ok(None) => UpdateState::WaitingDaemon { since },
                 Ok(job) => {
                     let ours = job
                         .as_ref()
@@ -2286,10 +2291,20 @@ impl MoveDaemon {
                                     )
                                     .await?
                                 {
-                                    None => return Ok(()),
-                                    Some(race) => {
-                                        raced = Some(race);
-                                        sample_raced = true;
+                                    Answer::Verified => return Ok(()),
+                                    Answer::Raced {
+                                        error,
+                                        corroborated,
+                                    } => {
+                                        raced = Some(error);
+                                        sample_raced = corroborated;
+                                        UpdateState::WaitingDaemon { since }
+                                    }
+                                    Answer::Absent => {
+                                        absent += 1;
+                                        if absent >= 2 {
+                                            return Err(daemon_stopped_during_move());
+                                        }
                                         UpdateState::WaitingDaemon { since }
                                     }
                                 }
@@ -2324,6 +2339,9 @@ impl MoveDaemon {
                 last_progress = Some(state);
             }
             if budget.is_zero() {
+                if absent > 0 && matches!(self.job().await, Ok(None)) {
+                    return Err(daemon_stopped_during_move());
+                }
                 if race_streak >= 2
                     && let Some(e) = raced
                 {
@@ -2346,12 +2364,15 @@ impl MoveDaemon {
     }
 
     /// Checks the answering daemon against launchd's job for `program`.
-    /// `Ok(None)`: verified. `Ok(Some(error))` (Codex l2r2 #8): a respawn
-    /// between the job read and the socket read paired an old (or no) PID
-    /// with the new PID's reply, and a re-read of the job against the
-    /// answering PID is still only that race: inconclusive, so the
-    /// verification keeps polling (a pending one stays pending) instead of
-    /// rolling back a healthy daemon. `Err`: positive evidence.
+    /// `Raced` (Codex l2r2 #8): a respawn between the job read and the
+    /// socket read paired an old (or no) PID with the new PID's reply, and a
+    /// re-read of the job against the answering PID is still only that
+    /// race: inconclusive, so the verification keeps polling (a pending one
+    /// stays pending) instead of rolling back a healthy daemon. It is
+    /// `corroborated` only when the re-read observed a PID still different
+    /// from the reply (Codex l3r1). `Absent` (Codex l3r1 #6): the re-read
+    /// found no job, unresolved until a second read confirms it. `Err`:
+    /// positive evidence.
     async fn check_answer(
         &self,
         job: Option<&Job>,
@@ -2359,20 +2380,27 @@ impl MoveDaemon {
         program: &Path,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
-    ) -> Result<Option<GuiError>, GuiError> {
+    ) -> Result<Answer, GuiError> {
         let check = |job: Option<&Job>| {
             verify_daemon(job, status, program, Some(version), predecessor).map(|_| ())
         };
         match check(job) {
             Err(e) if pid_race(job, status, program) => match self.job().await {
+                Ok(None) => Ok(Answer::Absent),
                 Ok(again) => match check(again.as_ref()) {
-                    Ok(()) => Ok(None),
-                    Err(e) if pid_race(again.as_ref(), status, program) => Ok(Some(e)),
+                    Ok(()) => Ok(Answer::Verified),
+                    Err(error) if pid_race(again.as_ref(), status, program) => Ok(Answer::Raced {
+                        error,
+                        corroborated: true,
+                    }),
                     Err(e) => Err(e),
                 },
-                Err(_) => Ok(Some(e)),
+                Err(_) => Ok(Answer::Raced {
+                    error: e,
+                    corroborated: false,
+                }),
             },
-            result => result.map(|()| None),
+            result => result.map(|()| Answer::Verified),
         }
     }
 
@@ -2768,6 +2796,13 @@ fn status_identity(status: &Value) -> Result<DaemonIdentity, GuiError> {
         })
 }
 
+/// One verification sample's answer (`check_answer`).
+enum Answer {
+    Verified,
+    Raced { error: GuiError, corroborated: bool },
+    Absent,
+}
+
 /// Codex l2r2 #8: the reply's PID differs from launchd's PID for this
 /// program's job (none yet, or the one before a respawn): the two reads
 /// straddled a respawn. Not positive evidence that another daemon serves.
@@ -2910,7 +2945,7 @@ fn daemon_stopped_during_move() -> GuiError {
     move_error(
         Code::Busy,
         "move_daemon_stopped",
-        "The daemon was stopped (`git-strata daemon stop`) before it answered. Click Finish move to start it again.",
+        "The daemon was stopped (`git-strata daemon stop`) before it answered. Click Resume move to start it again. If the stop came from a current CLI, run `git-strata daemon start` first.",
     )
 }
 
