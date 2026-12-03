@@ -699,7 +699,9 @@ DATA
    queued, full, failed, unresolved, last_full}, took_ms}
   scan.active: units being measured now. scan.failed: every failed
   measurement; scan.unresolved: one {unit, error, at} per unit whose last
-  measurement failed, until it is measured or confirmed gone.
+  measurement failed, until it is measured or confirmed gone. A --refresh
+  sweep counts such a unit as done with that error; plain reads retry it
+  10 min after the failure, so they never keep scan.running true.
   savings.live: logical - private of live sessions. savings.cumulative: from
   sessions created/removed since `since`; earlier sessions are unknown.
   trash.eligible is what `git-strata gc` would try to delete (it may still

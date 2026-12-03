@@ -1205,7 +1205,10 @@ absent from daemons before 0.3.7, read it as false), `started`, `active` (units
 being measured now), `done`, `queued`, `full`, `last_full`, `failed` (every
 failed measurement) and `unresolved` (one `{unit, error, at}` per unit whose
 last measurement failed, dropped once that unit is measured or confirmed gone;
-a directory that cannot be read keeps the entries of the units under it).
+a directory that cannot be read keeps the entries of the units under it). A
+`--refresh` sweep counts a unit whose measurement fails as done with that error;
+plain reads retry it 10 minutes after the failure, so a unit that always fails
+never keeps `running` true.
 `daemon status` carries `running`, `paused`, `active`, `queued`, `done`, `full` and
 `unresolved_n` (the length of `unresolved`) as `data.scan`.
 
