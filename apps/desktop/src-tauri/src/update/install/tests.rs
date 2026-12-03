@@ -3389,21 +3389,21 @@ impl Harness {
 }
 
 async fn assert_restored_handoff(h: &Harness, txn: &Txn) {
-    assert_eq!(h.txn().as_ref(), Some(txn));
-    assert_eq!(h.rollback(txn).phase, RollbackPhase::Relaunching);
+    // Codex l3r1 #4: the outgoing App closed the verified handoff and left
+    // the previous bundle's stamp in the shipped app's format.
+    assert!(h.txn().is_none(), "{txn:?}");
+    let stamp = fs::read(
+        h.coordinator
+            .paths
+            .app_support
+            .join("daemon-registration.json"),
+    )
+    .unwrap();
+    let stamp: Value = serde_json::from_slice(&stamp).unwrap();
+    assert_eq!(stamp["version"], FROM);
+    assert_eq!(stamp["format"], 0);
     let trace = h.fake.trace();
-    let source = h.app(TO);
-    assert_eq!(
-        source.reconcile(&mut |_| {}).await.unwrap(),
-        Some(InstallOutcome::Restored)
-    );
-    assert!(source.rollback_relaunch_pending().unwrap());
-    assert_eq!(h.txn().as_ref(), Some(txn));
-    assert_eq!(
-        h.app(FROM).reconcile(&mut |_| {}).await.unwrap(),
-        Some(InstallOutcome::Restored)
-    );
-    assert!(h.txn().is_none());
+    assert_eq!(h.app(FROM).reconcile(&mut |_| {}).await.unwrap(), None);
     assert_eq!(h.fake.trace(), trace);
 }
 
@@ -4797,10 +4797,11 @@ async fn rollback_to_handoff(h: &Harness) -> Txn {
         state.disabled = true;
         state.loaded = false;
     }
-    assert_eq!(
-        h.app(TO).reconcile(&mut |_| {}).await.unwrap(),
-        Some(InstallOutcome::Restored)
-    );
+    // An outgoing App that could not close the handoff (Codex l3r1 #4).
+    HOLD_HANDOFF.with(|hold| hold.set(true));
+    let outcome = h.app(TO).reconcile(&mut |_| {}).await;
+    HOLD_HANDOFF.with(|hold| hold.set(false));
+    assert_eq!(outcome.unwrap(), Some(InstallOutcome::Restored));
     assert_eq!(h.rollback(&txn).phase, RollbackPhase::Relaunching);
     txn
 }
@@ -4894,4 +4895,169 @@ async fn a_frozen_stop_after_finish_olds_bootstrap_is_not_healed() {
         &h.coordinator.store,
         &config
     ));
+}
+
+/// What a shipped app does at startup with the journal and stamp left on
+/// disk, while the job is unloaded (a frozen CLI's bootout), no daemon
+/// answers, the plist exists and the label is enabled. Encoded from the
+/// tagged sources, not from today's coordinator (Codex l3r1 #4).
+#[derive(Debug, PartialEq, Eq)]
+enum ShippedStartup {
+    /// It bootstraps the stopped job.
+    Bootstraps(&'static str),
+    /// It leaves the job unloaded.
+    LeavesStopped(&'static str),
+    /// It waits out its start budget and leaves the transaction open.
+    TimesOutTxnOpen(&'static str),
+}
+
+/// v0.3.6's `RegistrationStamp` (v0.3.6 update/registration.rs:21-26):
+/// no `deny_unknown_fields`, so a `format` field is ignored.
+#[derive(serde::Deserialize)]
+struct V036Stamp {
+    version: String,
+    #[serde(default)]
+    cdhash: Option<String>,
+}
+
+/// Shipped v0.3.6 (b096ba2).
+/// - No `txn` (update/mod.rs:751-752 `matches!(pending, Ok(None))`):
+///   `registration::recover_sync` (registration.rs:189-222). With the
+///   daemon down, the plist present, the label enabled and no PID it
+///   starts unless `read_stamp` (registration.rs:45-48, `from_str`)
+///   `matches` the bundle (registration.rs:36-38: version and cdhash
+///   equal, two `None`s included) — should_start (registration.rs:70-83).
+/// - A `txn` with `rollback` (install.rs:1764): `resume_rollback`;
+///   `StartingPrevious` bootstraps an absent job (install.rs:1638-1650 via
+///   `rollback_start_job`, `None => Bootstrap`), `Relaunching` in the
+///   previous app waits (install.rs:1662) and bootstraps after two absent
+///   reads (install.rs:3636-3650).
+fn shipped_v036_startup(
+    document: &Value,
+    stamp: Option<&str>,
+    bundle_version: &str,
+    bundle_cdhash: Option<&str>,
+) -> ShippedStartup {
+    let Some(txn) = document.get("txn") else {
+        let matches = stamp
+            .and_then(|text| serde_json::from_str::<V036Stamp>(text).ok())
+            .is_some_and(|stamp| {
+                stamp.version == bundle_version
+                    && stamp.cdhash.as_deref() == bundle_cdhash.map(str::to_owned).as_deref()
+            });
+        return if matches {
+            ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches")
+        } else {
+            ShippedStartup::Bootstraps("v0.3.6 registration.rs:219 reregister_down_daemon")
+        };
+    };
+    match txn.get("rollback").map(|attempt| attempt["phase"].clone()) {
+        Some(phase) if phase == "relaunching" => {
+            ShippedStartup::Bootstraps("v0.3.6 install.rs:3650 after two absent reads")
+        }
+        Some(phase) if phase == "starting_previous" => {
+            ShippedStartup::Bootstraps("v0.3.6 install.rs:1642 rollback_start_job")
+        }
+        other => panic!("not encoded: rollback phase {other:?}"),
+    }
+}
+
+/// Shipped v0.3.5 (and v0.3.4, whose install.rs has the same lines).
+/// - No `txn`: update/mod.rs:730-735 returns before reconciliation; v0.3.5
+///   has no registration recovery (no update/registration.rs).
+/// - `Relaunching` in the previous app: `wait_ready` (install.rs:1643)
+///   never heals an unloaded job and fails at the budget
+///   (install.rs:3606), leaving the transaction.
+fn shipped_v035_startup(document: &Value) -> ShippedStartup {
+    let Some(txn) = document.get("txn") else {
+        return ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735");
+    };
+    match txn.get("rollback").map(|attempt| attempt["phase"].clone()) {
+        Some(phase) if phase == "relaunching" => {
+            ShippedStartup::TimesOutTxnOpen("v0.3.5 install.rs:3606")
+        }
+        other => panic!("not encoded: rollback phase {other:?}"),
+    }
+}
+
+/// Codex l3r1 #4: the rollback verified the previous daemon; a frozen CLI
+/// then unloads it before the restored (shipped) app opens. The outgoing
+/// app closes the verified handoff itself, with the previous bundle's
+/// registration stamp in the format the shipped app reads, so neither the
+/// shipped 0.3.6 nor 0.3.5 app restarts the stopped daemon.
+#[tokio::test]
+async fn a_frozen_stop_before_the_shipped_app_opens_is_not_restarted() {
+    const CDHASH: &str = "1A554A3D";
+    let h = Harness::new();
+    let (txn, _, _) = persist_draining_rollback(&h);
+    h.edit_rollback(&txn, |attempt| {
+        attempt.phase = RollbackPhase::Bootout;
+        attempt.was_enabled = true;
+        attempt.owns_fence = true;
+        attempt.bootout_admitted = true;
+        attempt.admit(RollbackAction::Bootout);
+    });
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+        state.bundled_cdhash = Some(CDHASH);
+    }
+    let outgoing = h.app(TO);
+    assert!(outgoing.rollback_relaunch_pending().unwrap());
+    assert_eq!(
+        outgoing.reconcile(&mut |_| {}).await.unwrap(),
+        Some(InstallOutcome::Restored)
+    );
+    // The frozen CLI's bootout, after the outgoing app is done.
+    {
+        let mut state = h.fake.data();
+        state.loaded = false;
+        state.pid = None;
+        state.boot_at = None;
+    }
+    let update_json = h.coordinator.paths.app_support.join("update.json");
+    let document: Value = fs::read(&update_json)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_else(|| json!({}));
+    let stamp = fs::read_to_string(update_json.with_file_name("daemon-registration.json")).ok();
+    // The shipped app computes the bundle's hash itself (lowercase,
+    // v0.3.6 registration.rs:29-34).
+    let lower = CDHASH.to_ascii_lowercase();
+    assert_eq!(
+        shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+        ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+        "{document:#} {stamp:?}"
+    );
+    assert_eq!(
+        shipped_v035_startup(&document),
+        ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+    );
+    // The stamp is never evidence for this version's reader.
+    assert!(
+        stamp
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<Value>(text).ok())
+            .is_some_and(
+                |value| value["format"] != json!(crate::update::registration::STAMP_FORMAT)
+            )
+    );
+}
+
+/// Codex l3r1 #4: every shipped release closes the handoff on the outgoing
+/// side; the first stop-aware release and later keep `Relaunching`.
+#[test]
+fn shipped_releases_get_the_handoff_closed_by_the_outgoing_app() {
+    for shipped in ["0.3.4", "0.3.5", "0.3.6", FROM] {
+        assert_eq!(
+            release_cmp(shipped, STOP_AWARE_HANDOFF),
+            Some(Ordering::Less)
+        );
+    }
+    assert_eq!(
+        release_cmp(STOP_AWARE_HANDOFF, "0.3.7"),
+        Some(Ordering::Equal)
+    );
 }

@@ -40,6 +40,10 @@ const RENEW_INTERVAL: Duration = Duration::from_secs(30);
 /// waiting behind it. Only with `daemon.drain_prepare`: without a soft phase
 /// the lease is the only way to wait.
 const LEASE_PATIENCE: Duration = Duration::from_secs(10);
+/// The first release whose restored App waits out a rollback handoff and
+/// keeps a stop it observes there (Codex l2r3 #3). Older restored Apps get
+/// the handoff closed by the outgoing App (Codex l3r1 #4).
+const STOP_AWARE_HANDOFF: &str = "0.3.7";
 /// How long a hot swap retries a `not_idle` restart seal after the swap.
 const RESTART_SEAL_BUDGET: Duration = Duration::from_secs(60);
 
@@ -607,15 +611,15 @@ impl InstallCoordinator {
         self.store.require_idle()
     }
 
+    /// Read before reconciliation: this (target) App is resuming a rollback,
+    /// so a `Restored` outcome means the previous bundle is in place and the
+    /// App relaunches it. The outgoing App closes the verified handoff
+    /// itself (Codex l3r1 #4), so the journal is gone by then.
     pub(crate) fn rollback_relaunch_pending(&self) -> Result<bool, GuiError> {
         let Some(txn) = self.store.load()? else {
             return Ok(false);
         };
-        Ok(self.paths.app_version == txn.to
-            && self
-                .store
-                .rollback(&txn)?
-                .is_some_and(|attempt| attempt.phase == RollbackPhase::Relaunching))
+        Ok(self.paths.app_version == txn.to && self.store.rollback(&txn)?.is_some())
     }
 
     pub(crate) async fn eligibility(&self) -> Result<(), GuiError> {
@@ -1894,10 +1898,38 @@ impl InstallCoordinator {
             return Ok(None);
         }
 
-        // The target App leaves the verified handoff in place even if the
-        // relaunch dispatch fails or the process exits before dispatch.
         if self.paths.app_version != txn.from {
             self.require_app_version(&txn.to)?;
+            // Codex l3r1 #4: a restored app released before
+            // STOP_AWARE_HANDOFF restarts an unloaded job it finds at
+            // `Relaunching` (v0.3.6 install.rs:3650) or waits it out
+            // (v0.3.4/v0.3.5 install.rs:3606). For those, close the verified
+            // handoff here, with the previous bundle's stamp in the format
+            // they honor: with no transaction they leave a stopped daemon
+            // stopped (v0.3.6 registration.rs:70-83; v0.3.5 has no
+            // recovery). A later app keeps `Relaunching` and its own
+            // stop-aware wait. If the stamp cannot be written, the handoff
+            // stays for the restored app to verify, as before.
+            #[cfg(test)]
+            let hold = HOLD_HANDOFF.with(std::cell::Cell::get);
+            #[cfg(not(test))]
+            let hold = false;
+            let shipped = !matches!(
+                release_cmp(&txn.from, STOP_AWARE_HANDOFF),
+                Some(Ordering::Equal | Ordering::Greater)
+            );
+            if shipped && !hold {
+                let cdhash = {
+                    let host = self.adapters.host.clone();
+                    blocking(move || Ok(host.daemon_cdhash())).await?
+                };
+                let update_json = self.paths.app_support.join("update.json");
+                if super::registration::write_handoff_stamp(&update_json, &txn.from, cdhash).is_ok()
+                    && !self.store.finish_rollback(txn, attempt, true)?
+                {
+                    return Ok(None);
+                }
+            }
             progress(UpdateState::Relaunching);
         } else {
             self.require_enabled().await?;
@@ -4792,6 +4824,14 @@ fn not_quiescent() -> GuiError {
         "update_not_quiescent",
         "Cannot verify that the bundled daemon is stopped",
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests of the restored App's own handoff wait: an outgoing App left
+    /// the journal at `Relaunching` (a restored App at or after
+    /// `STOP_AWARE_HANDOFF`, or a failed stamp write).
+    static HOLD_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]

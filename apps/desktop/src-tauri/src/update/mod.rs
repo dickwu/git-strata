@@ -984,10 +984,11 @@ pub(crate) fn start(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let installer = app_handle.state::<install::InstallCoordinator>();
         let view = app_handle.state::<state::Presentation>();
+        let relaunch = installer.rollback_relaunch_pending().unwrap_or(false);
         let result = installer.reconcile(&mut |state| view.progress(state)).await;
         view.finish(result.as_ref().err().cloned());
         if matches!(result, Ok(Some(install::InstallOutcome::Restored)))
-            && installer.rollback_relaunch_pending().unwrap_or(false)
+            && relaunch
             && let Some(window) = app_handle.get_webview_window("main")
         {
             let handle = app_handle.clone();

@@ -154,7 +154,33 @@ pub fn read_stamp(home: &Path) -> Option<RegistrationStamp> {
 /// Atomic: a torn stamp would read as "missing" and is harmless, but a
 /// partial write must never read as another build.
 pub fn write_stamp(home: &Path, stamp: &RegistrationStamp) -> Result<(), GuiError> {
-    let path = stamp_path(home);
+    write_stamp_at(&stamp_path(home), stamp)
+}
+
+/// Codex l3r1 #4: the stamp a restored shipped app reads after a verified
+/// rollback handoff. A v0.3.6 app with no transaction leaves a down daemon
+/// stopped only when the stamp's `{version, cdhash}` equals its bundle's
+/// (v0.3.6 registration.rs:36-38, 70-83). Written as format 0, which this
+/// version's [`read_stamp`] never reads as evidence.
+pub fn write_handoff_stamp(
+    update_json: &Path,
+    version: &str,
+    cdhash: Option<String>,
+) -> Result<(), GuiError> {
+    #[cfg(test)]
+    if let Some(home) = std::env::var_os("HOME") {
+        // A test must never reach the live install's stamp.
+        assert!(!update_json.starts_with(Path::new(&home).join("Library")));
+    }
+    let stamp = RegistrationStamp {
+        format: 0,
+        ..RegistrationStamp::from_bundle(version, cdhash)
+    };
+    write_stamp_at(&update_json.with_file_name(STAMP_NAME), &stamp)
+}
+
+fn write_stamp_at(path: &Path, stamp: &RegistrationStamp) -> Result<(), GuiError> {
+    let path = path.to_path_buf();
     let parent = path
         .parent()
         .ok_or_else(|| io_error("the stamp path has no parent"))?;
