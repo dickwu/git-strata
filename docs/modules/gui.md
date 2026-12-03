@@ -777,6 +777,24 @@ memory; Finish setup re-verifies while launchd still runs that job from this
 login's plist, and otherwise runs a normal setup (a repeated bootstrap used
 to fail with `setup_agent_loaded`).
 
+Between processes (Codex l2r2 #7). Right after access is allowed launchd
+can show the job loaded from this app's plist and program without a pid
+before it respawns. Restart and Setup read that as "awaiting its pid", not
+as gone: Finish restart keeps the pending restart (no new drain) and Finish
+setup keeps its token (no `setup_agent_loaded`); a wait that ends there, or
+on a transient status error after the prompt, is still `permission_pending`.
+Only an unloaded job or another registration forgets them. Finish move
+(Codex l2r2 #8) re-reads the job when the answering daemon's pid differs
+from launchd's first read (a respawn between the two reads); a mismatch
+that is still only that race keeps verifying (and a pending verification
+pending) until the budget ends, never a rollback of a healthy daemon.
+
+Saved work outside the Versions probe (Codex l2r2 #9). `update_state`
+publishes `move_pending` (a saved Move record) and `setup_active` /
+`setup_pending` (native Setup) on the snapshot itself, so a failed launchctl
+Versions probe, which drops `version_details`, never unmounts Resume move or
+Finish setup.
+
 Known limitation (mythos §3, item 7, deferred): a 0.3.4 to 0.3.6 CLI
 `daemon stop` that runs while the app has unloaded the job but not yet
 re-bootstrapped it (an app crash in between) writes nothing, so the next
