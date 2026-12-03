@@ -614,6 +614,12 @@ interface UpdatePresentation {
   };
   /** A Restart ended waiting for macOS permission: Finish restart stays offered after dismissal. */
   restart_pending?: boolean;
+  /** A saved Move record (published even when the Versions probe failed). */
+  move_pending?: boolean;
+  /** Native Setup is running or waits for Finish setup (independent of version_details). */
+  setup_active?: boolean;
+  /** That Setup ended waiting for macOS permission: its next click is Finish setup. */
+  setup_pending?: boolean;
   recovery?: { start?: boolean; rollback_version?: string | null };
 }
 
