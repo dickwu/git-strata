@@ -64,8 +64,8 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
     let mut eligibility = None;
     let mut recovery = None;
     let mut latest_offer = None;
+    let move_pending = document.get("move").is_some_and(|record| !record.is_null());
     if !presentation.active() {
-        let move_pending = document.get("move").is_some_and(|record| !record.is_null());
         if saved.is_none() {
             versions = installed.versions(move_pending).await.ok();
         }
@@ -106,10 +106,13 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
     }
     let mut snapshot = presentation.snapshot(ready, txid);
     if !presentation.active() {
+        let setup_presence = setup::presence();
+        // Codex l2r2 #9: independent of the optional Versions probe.
+        publish_saved_work(&mut snapshot, move_pending, setup_presence);
         if let Some(mut versions) = versions {
             // Codex l2r1 #9: a running or permission-pending Setup keeps its
             // panel (and Finish setup) mounted once the job has loaded.
-            if let Some(pending) = setup::presence() {
+            if let Some(pending) = setup_presence {
                 versions["can_setup"] = json!(true);
                 if pending {
                     versions["setup_pending"] = json!(true);
@@ -134,6 +137,22 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
         }
     }
     Ok(snapshot)
+}
+
+/// Codex l2r2 #9: a saved Move record and native Setup presence, published
+/// whether or not the optional Versions probe (launchctl) answered. A
+/// failed probe drops `version_details`; these keep the only controls that
+/// can finish the saved work (Resume move, Finish setup) mounted.
+fn publish_saved_work(snapshot: &mut Value, move_pending: bool, setup: Option<bool>) {
+    if move_pending {
+        snapshot["move_pending"] = json!(true);
+    }
+    if let Some(pending) = setup {
+        snapshot["setup_active"] = json!(true);
+        if pending {
+            snapshot["setup_pending"] = json!(true);
+        }
+    }
 }
 
 #[tauri::command]
@@ -405,4 +424,27 @@ pub async fn update_rollback(
             .map_err(|e| GuiError::internal(format!("Cannot relaunch GIT STRATA: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codex l2r2 #9: a snapshot whose Versions probe failed (no
+    /// `version_details`) still carries the saved Move and native Setup.
+    #[test]
+    fn saved_work_is_published_without_version_details() {
+        let mut snapshot = json!({"phase": "idle"});
+        publish_saved_work(&mut snapshot, true, Some(true));
+        assert_eq!(
+            snapshot,
+            json!({"phase": "idle", "move_pending": true, "setup_active": true, "setup_pending": true})
+        );
+        let mut snapshot = json!({"phase": "idle"});
+        publish_saved_work(&mut snapshot, false, Some(false));
+        assert_eq!(snapshot, json!({"phase": "idle", "setup_active": true}));
+        let mut snapshot = json!({"phase": "idle"});
+        publish_saved_work(&mut snapshot, false, None);
+        assert_eq!(snapshot, json!({"phase": "idle"}));
+    }
 }
