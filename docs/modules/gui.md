@@ -891,7 +891,8 @@ deadline, verification takes that confirming read before it returns
 absence is `move_daemon_stopped`, so a frozen stop on the final poll neither
 rolls a forward Move back to the formula daemon nor fails a restore. Only a
 re-read that observed a PID still different from the reply counts toward the
-corroborated mismatch (`race_streak`); a failed re-read does not. When
+corroborated mismatch (`race_streak`); a failed re-read, or one that finds
+the job loaded without a PID, does not. When
 launchctl itself fails on the deadline's confirming read, the absence is
 unconfirmed: verification returns `move_verify_inconclusive`, never a
 timeout, identity error or `permission_pending`, so nothing rolls back or

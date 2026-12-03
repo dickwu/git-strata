@@ -2446,7 +2446,8 @@ impl MoveDaemon {
     /// race: inconclusive, so the verification keeps polling (a pending one
     /// stays pending) instead of rolling back a healthy daemon. It is
     /// `corroborated` only when the re-read observed a PID still different
-    /// from the reply (Codex l3r1). `Absent` (Codex l3r1 #6): the re-read
+    /// from the reply (Codex l3r1); a pidless re-read does not (Codex
+    /// l3r2). `Absent` (Codex l3r1 #6): the re-read
     /// found no job, unresolved until a second read confirms it. `Err`:
     /// positive evidence.
     async fn check_answer(
@@ -2465,9 +2466,11 @@ impl MoveDaemon {
                 Ok(None) => Ok(Answer::Absent),
                 Ok(again) => match check(again.as_ref()) {
                     Ok(()) => Ok(Answer::Verified),
+                    // Codex l3r2: a pidless re-read observed no different
+                    // PID, so it is still the race but corroborates nothing.
                     Err(error) if pid_race(again.as_ref(), status, program) => Ok(Answer::Raced {
                         error,
-                        corroborated: true,
+                        corroborated: again.as_ref().is_some_and(|job| job.pid.is_some()),
                     }),
                     Err(e) => Err(e),
                 },

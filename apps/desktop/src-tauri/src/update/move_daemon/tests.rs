@@ -116,6 +116,10 @@ struct Sim {
     /// Codex l3r2 #4: a frozen CLI stop boots this job out inside a socket
     /// read from this time on; that status call fails (`daemon_down`).
     stop_in_status: Option<(Loaded, u64)>,
+    /// Codex l3r2 non-blocker: during a verification, a job read right
+    /// after a socket read (the PID re-read) finds the job loaded but
+    /// without a PID.
+    pidless_recheck: bool,
 }
 
 impl Default for Sim {
@@ -170,6 +174,7 @@ impl Default for Sim {
             fail_print_after_absent: false,
             absent_read: false,
             stop_in_status: None,
+            pidless_recheck: false,
         }
     }
 }
@@ -292,6 +297,7 @@ impl ServiceManager for Fake {
         };
         let pid = sim
             .pid
+            .filter(|_| !(recheck && sim.pidless_recheck))
             .map_or(String::new(), |pid| format!("  pid = {pid}\n"));
         let now = self.time.load(Ordering::Relaxed);
         if verifying
@@ -3164,9 +3170,13 @@ async fn a_frozen_stop_on_the_final_forward_verification_poll_is_not_rolled_back
             bundle_pid_quits_at: Some(end),
             ..base()
         };
+        // The PID re-read needs an answer on the final poll, so each history
+        // runs up to the deadline: the prompt until then, or `Busy starting`
+        // until then with no prompt.
+        let (tcc_for, starting_until) = if name == "prompt" { (end, 0) } else { (0, end) };
         let stop_on_recheck = Sim {
-            tcc_for: end,
-            starting_until: 0,
+            tcc_for,
+            starting_until,
             respawn_after_verify_print: Some(Loaded::Bundle),
             respawn_at: end,
             quit_after_respawn: true,
@@ -3225,9 +3235,13 @@ async fn an_unconfirmed_absence_at_the_forward_deadline_keeps_the_move_retryable
             fail_print_after_absent: true,
             ..base()
         };
+        // The PID re-read needs an answer on the final poll, so each history
+        // runs up to the deadline: the prompt until then, or `Busy starting`
+        // until then with no prompt.
+        let (tcc_for, starting_until) = if name == "prompt" { (end, 0) } else { (0, end) };
         let stop_on_recheck = Sim {
-            tcc_for: end,
-            starting_until: 0,
+            tcc_for,
+            starting_until,
             respawn_after_verify_print: Some(Loaded::Bundle),
             respawn_at: end,
             quit_after_respawn: true,
@@ -3278,8 +3292,10 @@ async fn an_unconfirmed_absence_at_the_restore_deadline_keeps_the_move_retryable
             legacy_pid_quits_at: Some(end),
             ..base()
         };
+        // As above: the prompt until the deadline, or `Busy starting` until
+        // then with no prompt.
         let stop_on_recheck = Sim {
-            legacy_after_rollback: Some((end, end)),
+            legacy_after_rollback: Some((if name == "prompt" { end } else { 0 }, end)),
             respawn_after_verify_print: Some(Loaded::Legacy),
             respawn_at: end,
             quit_after_respawn: true,
@@ -3328,8 +3344,10 @@ async fn a_frozen_stop_on_the_final_restore_verification_poll_is_not_a_failure()
             legacy_pid_quits_at: Some(end),
             ..base()
         };
+        // As above: the prompt until the deadline, or `Busy starting` until
+        // then with no prompt.
         let stop_on_recheck = Sim {
-            legacy_after_rollback: Some((end, end)),
+            legacy_after_rollback: Some((if name == "prompt" { end } else { 0 }, end)),
             respawn_after_verify_print: Some(Loaded::Legacy),
             respawn_at: end,
             quit_after_respawn: true,
@@ -3451,4 +3469,33 @@ async fn a_frozen_stop_inside_the_final_status_rpc_is_not_rolled_back() {
         "{actions:?}"
     );
     assert!(!test.recorded(Phase::StartLegacy).permission_pending);
+}
+
+/// Codex l3r2 non-blocker: a re-read that finds the job loaded without a
+/// PID observed no different PID, so it does not corroborate a mismatch:
+/// a pending Move stays pending on every such poll. Once the re-read
+/// observes the other PID, the mismatch is acted on.
+#[tokio::test]
+async fn a_pidless_pid_reread_does_not_corroborate_a_mismatch() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongSocketPid,
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    let actions = test.actions();
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    test.fake.sim.lock().unwrap().pidless_recheck = true;
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?} {:?}", test.events());
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    assert_eq!(test.actions(), actions, "no rollback");
+
+    test.fake.sim.lock().unwrap().pidless_recheck = false;
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
 }
