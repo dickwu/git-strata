@@ -3325,11 +3325,17 @@ impl InstallCoordinator {
     }
 
     /// [`Self::bootstrap`], and on error what it left behind (Codex l2r2
-    /// #4). An app task that died during it counts as uncertain.
+    /// #4). An app task that died during it counts as uncertain. Codex
+    /// l2r2 #5: the bundle, plist and program are validated again inside
+    /// the gate, right before the call (the plist may have changed while
+    /// this waited for the gate).
     async fn bootstrap_landing(&self) -> Result<(), (GuiError, Landing)> {
         let plist = self.paths.plist.clone();
         let dir = self.adapters.daemon.config_dir();
         let service = self.adapters.service.clone();
+        let host = self.adapters.host.clone();
+        let bundle = self.paths.bundle.clone();
+        let program = self.program.clone();
         super::registration::drop_stamp_before(
             &self.paths.app_support.join("update.json"),
             super::registration::RegistrationChange::InstallBootstrap,
@@ -3338,6 +3344,7 @@ impl InstallCoordinator {
             let service = service.as_ref();
             let dispatched = std::cell::Cell::new(false);
             gate(dir.as_deref(), service, || {
+                host.validate(&bundle, &plist, &program)?;
                 dispatched.set(true);
                 service.bootstrap(&plist)
             })

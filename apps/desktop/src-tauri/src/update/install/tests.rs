@@ -130,6 +130,10 @@ struct FakeState {
     crash_after_bootstrap: bool,
     /// A launchctl child of ours is still running (`mutation_outstanding`).
     outstanding: bool,
+    /// Codex l2r2 #5: inside the launch gate, at the settle check right
+    /// before dispatch, the plist is replaced (`validate` then fails).
+    replace_plist_on_settle: bool,
+    plist_replaced: bool,
 }
 
 impl Default for FakeState {
@@ -198,6 +202,8 @@ impl Default for FakeState {
             bootstrap_fails: false,
             crash_after_bootstrap: false,
             outstanding: false,
+            replace_plist_on_settle: false,
+            plist_replaced: false,
         }
     }
 }
@@ -694,7 +700,12 @@ impl ServiceManager for Fake {
     }
 
     fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
-        Ok(self.data().outstanding)
+        let mut state = self.data();
+        if state.replace_plist_on_settle && !state.loaded {
+            state.replace_plist_on_settle = false;
+            state.plist_replaced = true;
+        }
+        Ok(state.outstanding)
     }
 }
 
@@ -904,6 +915,13 @@ impl InstallHost for Fake {
     fn validate(&self, _: &Path, plist: &Path, program: &Path) -> Result<(), GuiError> {
         assert_eq!(plist, self.plist);
         assert_eq!(program, self.program);
+        if self.data().plist_replaced {
+            return Err(problem(
+                Code::InvalidInput,
+                "test_plist_replaced",
+                "The LaunchAgent no longer names the bundled daemon",
+            ));
+        }
         Ok(())
     }
 
@@ -1284,6 +1302,27 @@ async fn a_forward_bootstrap_that_failed_outright_is_retried() {
     h.fake.data().bootstrap_fails = false;
     let _ = h.app(TO).reconcile(&mut |_| {}).await;
     assert_eq!(bootstraps(&h), 2);
+}
+
+/// Codex l2r2 #5: the plist is replaced after Install validated it, while
+/// its start waits inside the launch gate. Validated again right before
+/// bootstrap, it is refused: nothing loads, the txn stays.
+#[tokio::test]
+async fn a_plist_replaced_inside_the_gate_is_never_bootstrapped_by_install() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.config_dir = Some(config);
+        f.replace_plist_on_settle = true;
+    }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("test_plist_replaced"));
+    assert!(h.fake.data().plist_replaced, "replaced inside the gate");
+    assert_eq!(bootstraps(&h), 0);
+    assert!(h.txn().is_some());
 }
 
 /// Codex l2r1 #7: the started daemon reports its running image's hash and
