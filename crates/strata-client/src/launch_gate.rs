@@ -8,7 +8,7 @@
 //! and does not launch) or wholly after it (its bootout unloads the job).
 
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -146,11 +146,10 @@ impl LaunchGate {
 
     /// Leave the in-flight marker (see [`INFLIGHT`]).
     pub fn mark_inflight(&self) -> io::Result<()> {
-        let path = self.dir.join(INFLIGHT);
+        // Codex l2r2 #1: replaced, never written through a symlink or a
+        // hard link at the path; durable before the launch it stands for.
         let body = format!("{{\"pid\":{}}}\n", std::process::id());
-        let mut file = File::create(&path)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()
+        crate::safe_file::write_atomic(&self.dir.join(INFLIGHT), body.as_bytes(), 0o600, true)
     }
 
     pub fn clear_inflight(&self) -> io::Result<()> {
@@ -205,19 +204,8 @@ fn inflight_at(
 /// ahead of an app that held the gate past stop's wait (Codex l2r1 #2;
 /// peilin: stop always proceeds). The write is atomic either way.
 pub fn record_stop_intent(config_dir: &Path, body: &str) -> io::Result<()> {
-    let path = config_dir.join(STOP_INTENT);
-    let tmp = config_dir.join(format!(".{STOP_INTENT}.{}.tmp", std::process::id()));
-    let result = (|| {
-        let mut file = File::create(&tmp)?;
-        file.write_all(body.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        File::open(config_dir)?.sync_all()
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    // The temp file is created O_EXCL|O_NOFOLLOW (Codex l2r2 #1).
+    crate::safe_file::write_atomic(&config_dir.join(STOP_INTENT), body.as_bytes(), 0o600, true)
 }
 
 /// [`LaunchGate::stop_intended`] without the gate (a read for display).
@@ -327,6 +315,34 @@ mod tests {
     fn no_label_change_runs_during_tests() {
         // Read-only pgrep; nothing changes the agent's label while tests run.
         assert_eq!(agent_mutation_running(Duration::from_secs(5)), Some(false));
+    }
+
+    /// Codex l2r2 #1: the in-flight marker and the stop intent are
+    /// replaced (temp file + rename), never written through whatever sits
+    /// at their path: a symlink or a second hard link keeps its target's
+    /// bytes.
+    #[test]
+    fn markers_never_write_through_a_symlink_or_a_hard_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim.txt");
+        let other = dir.path().join("other.txt");
+        fs::write(&victim, "precious\n").unwrap();
+        fs::write(&other, "also precious\n").unwrap();
+        let gate = LaunchGate::acquire(dir.path(), Duration::ZERO).unwrap();
+        std::os::unix::fs::symlink(&victim, dir.path().join(INFLIGHT)).unwrap();
+        fs::hard_link(&other, dir.path().join(STOP_INTENT)).unwrap();
+        gate.mark_inflight().unwrap();
+        gate.record_stop_intent("{}\n").unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "also precious\n");
+        let inflight = fs::symlink_metadata(dir.path().join(INFLIGHT)).unwrap();
+        assert!(inflight.file_type().is_file(), "the symlink was replaced");
+        assert!(gate.inflight_live());
+        assert!(gate.stop_intended().unwrap());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(STOP_INTENT)).unwrap(),
+            "{}\n"
+        );
     }
 
     #[test]
