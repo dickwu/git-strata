@@ -79,8 +79,11 @@ fn home(with_plist: bool) -> tempfile::TempDir {
     let d = tempfile::tempdir().unwrap();
     if with_plist {
         let p = plist_for_home(d.path());
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(&p, "<plist/>").unwrap();
+        // Codex l2r3 #4: Start bootstraps only a plist naming a program it
+        // can verify at dispatch.
+        let program = d.path().join("git-stratad");
+        std::fs::write(&program, b"daemon").unwrap();
+        crate::update::registration::write_test_plist(&p, &program);
     }
     d
 }
@@ -1487,6 +1490,9 @@ struct OldProcess {
     /// Codex l2r3 #1: `enable` outlasts the CLI stop's gate wait; the stop
     /// goes ahead without the gate and records its intent at this path.
     stop_on_enable: Mutex<Option<PathBuf>>,
+    /// Codex l2r3 #4: set at the first `mutation_outstanding` (the settle
+    /// probe inside the launch gate): the bundled build is replaced then.
+    replaced_on_settle: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OldProcess {
@@ -1498,6 +1504,7 @@ impl OldProcess {
             swap_on_settle: Mutex::new(None),
             stop_on_outstanding: Mutex::new(None),
             stop_on_enable: Mutex::new(None),
+            replaced_on_settle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
     fn calls(&self) -> Vec<Verb> {
@@ -1557,6 +1564,8 @@ impl ServiceManager for OldProcess {
         if let Some((plist, other)) = self.swap_on_settle.lock().unwrap().take() {
             crate::update::registration::write_test_plist(&plist, &other);
         }
+        self.replaced_on_settle
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(intent) = self.stop_on_outstanding.lock().unwrap().take() {
             std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
             std::fs::write(intent, b"{\"pid\":7}\n").unwrap();
@@ -1884,4 +1893,90 @@ fn start_never_reregisters_a_job_booted_out_while_it_observed() {
     for verb in [Verb::Kickstart, Verb::Bootstrap, Verb::Enable] {
         assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
     }
+}
+
+/// Codex l2r3 #4: the plist names an executable that is missing when Start
+/// reads it, and is replaced (naming another, existing program) while the
+/// launch settles. The program Start read is kept as the identity: the
+/// bootstrap is refused, never sent unverified.
+#[test]
+fn start_never_bootstraps_a_replacement_of_a_plist_whose_program_was_missing() {
+    let h = home(true);
+    let plist = plist_for_home(h.path());
+    let ours = h.path().join("missing-daemon");
+    let other = h.path().join("other-daemon");
+    std::fs::write(&other, b"other").unwrap();
+    crate::update::registration::write_test_plist(&plist, &ours);
+    let old = OldProcess::new(0);
+    *old.loaded.lock().unwrap() = false;
+    *old.swap_on_settle.lock().unwrap() = Some((plist.clone(), other));
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    let error = rt()
+        .block_on(starter.start(|| std::future::ready(down()), &mut on))
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("agent_program_mismatch"), "{error:?}");
+    assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
+}
+
+/// Codex l2r3 #4: a plist Start cannot read a program from is never
+/// bootstrapped (no identity to verify at dispatch).
+#[test]
+fn start_never_bootstraps_a_plist_without_a_readable_program() {
+    let h = home(true);
+    std::fs::write(plist_for_home(h.path()), "<plist/>").unwrap();
+    let old = OldProcess::new(0);
+    *old.loaded.lock().unwrap() = false;
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    let error = rt()
+        .block_on(starter.start(|| std::future::ready(down()), &mut on))
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("agent_program_mismatch"), "{error:?}");
+    assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
+}
+
+/// Codex l2r3 #4: the bundled build is replaced while Start's kickstart
+/// waits for an earlier label change to settle (inside the gate, after the
+/// first build check). The final decision is made after settlement: the
+/// stopped job is re-registered, never kickstarted.
+#[test]
+fn a_build_replaced_during_settlement_is_never_kickstarted() {
+    let h = home(true);
+    let old = OldProcess::new(0);
+    let watched = old.clone();
+    let probe = move || {
+        std::future::ready(if watched.count(Verb::Bootstrap) > 0 {
+            Ok(json!({}))
+        } else {
+            down()
+        })
+    };
+    let replaced = old.replaced_on_settle.clone();
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())))
+    .with_build_check(Arc::new(move || {
+        replaced.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let mut on = |_p: Progress| {};
+    rt().block_on(starter.start(probe, &mut on)).unwrap();
+    assert_eq!(old.count(Verb::Kickstart), 0, "{:?}", old.calls());
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
 }

@@ -972,6 +972,20 @@ pub(crate) fn check_plist_program(plist: &Path, program: &Path) -> Result<(), Gu
     }
 }
 
+/// Codex l2r3 #4: the plist names no program the app can read, so there
+/// is no identity to verify at dispatch: it is never bootstrapped.
+pub(crate) fn program_unreadable(plist: &Path) -> GuiError {
+    GuiError::new(
+        Code::Unsupported,
+        "The launch agent's program could not be read, so the app did not start it",
+        json!({
+            "reason": "agent_program_mismatch",
+            "found": null,
+            "plist": plist.display().to_string(),
+        }),
+    )
+}
+
 /// A LaunchAgent plist that runs `program` (tests of the flows above).
 #[cfg(test)]
 pub(crate) fn write_test_plist(plist: &Path, program: &Path) {

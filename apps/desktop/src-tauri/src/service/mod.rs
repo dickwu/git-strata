@@ -664,15 +664,17 @@ impl Starter {
             None => true,
         };
         // The program the plist names now: the bootstrap below must still
-        // find it there (a plist replaced meanwhile is never loaded).
+        // find it there (a plist replaced meanwhile is never loaded). Codex
+        // l2r3 #4: kept as the identity even when the executable is missing
+        // now (the check at dispatch then refuses unless it is there and the
+        // plist still names it); a plist with no readable program is never
+        // bootstrapped.
         let program = {
             let p = plist.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::update::registration::plist_program(&p).filter(|program| program.exists())
-            })
-            .await
-            .ok()
-            .flatten()
+            tokio::task::spawn_blocking(move || crate::update::registration::plist_program(&p))
+                .await
+                .ok()
+                .flatten()
         };
         // A changed build is never kickstarted: re-register it (journaled)
         // when the loaded job has no process.
@@ -686,45 +688,68 @@ impl Starter {
                 crate::update::registration::forget_stamp(home);
             }
         }
+        if action == Action::Bootstrap && program.is_none() && cfg!(target_os = "macos") {
+            return Err(crate::update::registration::program_unreadable(&plist));
+        }
         progress(Progress::Launching { action });
         let p = plist.clone();
         // Start holds the gate itself (taken above): its re-register
         // dispatches under that gate instead of taking it again.
         let dir = config_dir.unwrap_or_default();
         let update_json = stamp_home.as_deref().map(crate::update::cache::path);
-        let observing = {
+        // Codex l2r3 #4: a kickstart's final build check runs inside the
+        // gated dispatch, after the earlier label change settled; a build
+        // replaced during that wait is re-registered instead.
+        let late_check = self
+            .build_changed
+            .clone()
+            .filter(|_| action == Action::Kickstart);
+        let (observing, launched) = {
             let (sm, dir, program) = (sm.clone(), dir.clone(), program.clone());
             tokio::task::spawn_blocking(move || {
                 let held = launch_gate;
                 // Start's own launch settles under the gate too (slice 1b).
-                let go = |action: Action| {
-                    if action == Action::Bootstrap
-                        && let Some(update_json) = &update_json
-                    {
-                        crate::update::registration::drop_stamp_before(
-                            update_json,
-                            crate::update::registration::RegistrationChange::StartBootstrap,
-                        );
-                    }
-                    // Codex l2r2 #5: right before a bootstrap reads it, the
-                    // plist must still name the program it named above.
-                    let checked = || {
-                        if action == Action::Bootstrap
-                            && let Some(program) = &program
-                        {
-                            crate::update::registration::check_plist_program(&p, program)?;
+                let go =
+                    |action: Action, held: Option<&crate::update::registration::LaunchGate>| {
+                        // Codex l2r2 #5: right before a bootstrap reads it, the
+                        // plist must still name the program it named above.
+                        let checked = || {
+                            if action == Action::Bootstrap
+                                && let Some(program) = &program
+                            {
+                                crate::update::registration::check_plist_program(&p, program)?;
+                            }
+                            if action == Action::Kickstart
+                                && let Some(check) = &late_check
+                                && check()
+                            {
+                                return Err(build_changed_at_dispatch());
+                            }
+                            if action == Action::Bootstrap
+                                && let Some(update_json) = &update_json
+                            {
+                                crate::update::registration::drop_stamp_before(
+                                    update_json,
+                                    crate::update::registration::RegistrationChange::StartBootstrap,
+                                );
+                            }
+                            run(sm.as_ref(), action, &p)
+                        };
+                        match held {
+                            Some(gate) => crate::update::registration::launch_under(
+                                gate,
+                                sm.as_ref(),
+                                checked,
+                            ),
+                            None => checked(),
                         }
-                        run(sm.as_ref(), action, &p)
                     };
-                    match held.as_ref() {
-                        Some(gate) => {
-                            crate::update::registration::launch_under(gate, sm.as_ref(), checked)
+                let rereg =
+                    |store: crate::update::txn::TxnStore,
+                     held: Option<crate::update::registration::LaunchGate>| {
+                        if program.is_none() && cfg!(target_os = "macos") {
+                            return Err(crate::update::registration::program_unreadable(&p));
                         }
-                        None => checked(),
-                    }
-                };
-                match journal {
-                    Some(store) if reregister => {
                         match crate::update::registration::reregister_down_daemon_gated(
                             sm.as_ref(),
                             &p,
@@ -743,11 +768,13 @@ impl Starter {
                             // its intent).
                             Err(e) if e.reason() == Some("daemon_still_running") => {
                                 drop(held);
-                                Ok(Some(store))
+                                Ok((Some(store), Action::Bootstrap))
                             }
-                            other => other.map(|()| None),
+                            other => other.map(|()| (None, Action::Bootstrap)),
                         }
-                    }
+                    };
+                match journal {
+                    Some(store) if reregister => rereg(store, held),
                     // Codex l2r3 #3: an unloaded job is bootstrapped with
                     // launch evidence, like the supervisor's first bootstrap.
                     Some(store) if action == Action::Bootstrap => {
@@ -760,14 +787,21 @@ impl Starter {
                             held.as_ref(),
                             crate::update::registration::RegistrationChange::StartBootstrap,
                         )
-                        .map(|()| None)
+                        .map(|()| (None, action))
                     }
-                    _ => go(action).map(|()| None),
+                    Some(store) => match go(action, held.as_ref()) {
+                        Err(e) if e.reason() == Some("build_changed_at_dispatch") => {
+                            rereg(store, held)
+                        }
+                        other => other.map(|()| (None, action)),
+                    },
+                    None => go(action, held.as_ref()).map(|()| (None, action)),
                 }
             })
             .await
             .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??
         };
+        action = launched;
         let mut probe = probe;
         if let Some(store) = observing {
             action = Action::Observed;
@@ -892,6 +926,17 @@ pub fn bootstrap_checked(
         crate::update::registration::check_plist_program(plist, program)?;
     }
     service.bootstrap(plist)
+}
+
+/// Codex l2r3 #4: a kickstart's final build check, inside the gated
+/// dispatch, found the bundled build replaced: nothing was sent; Start
+/// re-registers it instead.
+fn build_changed_at_dispatch() -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        "The bundled daemon changed while Start waited",
+        json!({"reason": "build_changed_at_dispatch", "dispatched": false}),
+    )
 }
 
 /// What a launch that returned an error left behind (Codex l2r2 #4).
