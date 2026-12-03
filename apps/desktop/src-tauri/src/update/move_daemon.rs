@@ -2237,6 +2237,12 @@ impl MoveDaemon {
         // Codex l2r2 #8: a reply whose PID still differs from launchd's
         // after a re-read; at the deadline it is the verification's error.
         let mut raced: Option<GuiError> = None;
+        // Codex l2r3 #5: consecutive polls whose reply stayed a mismatch
+        // after the re-read. Two or more ending at the deadline are a
+        // persistent, corroborated foreign responder: positive evidence
+        // that outranks a pending prompt (a process that answers is not
+        // waiting on one).
+        let mut race_streak = 0_u32;
         // Codex l2r3 #3: verification runs only once this Move's start
         // landed (`Verify`/`VerifyLegacy`), and nothing here unloads the
         // job. Two consecutive reads without it are someone's bootout (a
@@ -2246,6 +2252,7 @@ impl MoveDaemon {
         // so the command's lifecycle lock is never held without a limit.
         loop {
             let start = clock.monotonic();
+            let mut sample_raced = false;
             let job_read = self.job().await;
             if matches!(job_read, Ok(None)) {
                 absent += 1;
@@ -2282,6 +2289,7 @@ impl MoveDaemon {
                                     None => return Ok(()),
                                     Some(race) => {
                                         raced = Some(race);
+                                        sample_raced = true;
                                         UpdateState::WaitingDaemon { since }
                                     }
                                 }
@@ -2290,8 +2298,13 @@ impl MoveDaemon {
                             Err(e) => return Err(e),
                         },
                         Err(e) if tcc_pending(&e) => {
-                            // Only launchd's process for this program may end pending.
-                            pending = ours && job.as_ref().is_some_and(|job| job.pid.is_some());
+                            // Only launchd's process for this program may set
+                            // pending. Codex l2r3 #5: a sample of that job
+                            // without a PID (between PIDs) is inconclusive
+                            // and keeps an established pending; only the job
+                            // unloaded or running another program clears it.
+                            pending = ours
+                                && (pending || job.as_ref().is_some_and(|job| job.pid.is_some()));
                             UpdateState::WaitingPermission
                         }
                         Err(_) => {
@@ -2305,11 +2318,17 @@ impl MoveDaemon {
                 }
                 Err(e) => return Err(e),
             };
+            race_streak = if sample_raced { race_streak + 1 } else { 0 };
             if last_progress.as_ref() != Some(&state) {
                 progress(state.clone());
                 last_progress = Some(state);
             }
             if budget.is_zero() {
+                if race_streak >= 2
+                    && let Some(e) = raced
+                {
+                    return Err(e);
+                }
                 if pending {
                     return Err(permission_pending());
                 }

@@ -2949,3 +2949,110 @@ async fn a_frozen_stop_during_forward_verification_leaves_the_move_retryable() {
         "{again:?}"
     );
 }
+
+/// Codex l2r3 #5, foreign responder: the Move was left pending on the
+/// prompt; on the Finish move click the socket answers from a PID that
+/// stays different from launchd's job on every read (re-read included). A
+/// persistent, corroborated mismatch is positive evidence at the deadline:
+/// the click acts on it as an identity failure instead of returning
+/// `permission_pending` on every click forever.
+#[tokio::test]
+async fn a_persistent_foreign_responder_after_a_pending_move_is_not_pending() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongSocketPid,
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    let error = test.run().await.unwrap_err();
+    assert_ne!(error.reason(), Some("move_permission_pending"), "{error:?}");
+    assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
+    assert!(
+        test.recorded(Phase::RollbackHold)
+            .failure
+            .unwrap()
+            .contains("answering daemon")
+    );
+}
+
+/// Codex l2r3 #5, healthy transition (forward): the Move was left pending
+/// on the prompt; on the Finish move click launchd's job is between PIDs
+/// while the socket still answers with the prompt. A sample without a PID
+/// is inconclusive, so the established pending survives: no rollback, no
+/// `move_verify_timeout`; once access is allowed the next click finishes.
+#[tokio::test]
+async fn a_pidless_sample_with_the_prompt_keeps_a_pending_move_pending() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    let actions = test.actions();
+    let pid = {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.tcc_for = u64::MAX;
+        sim.pid.take()
+    };
+
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::Verify).permission_pending);
+    assert_eq!(test.actions(), actions, "no rollback");
+
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.tcc_for = 0;
+        sim.pid = pid.map(|pid| pid + 100);
+        sim.started += 1;
+    }
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert_eq!(test.actions(), actions);
+}
+
+/// Codex l2r3 #5, healthy transition (rollback, `VerifyLegacy`): the same
+/// pidless sample while the restored legacy daemon waits on the prompt
+/// keeps the pending restore; never `move_incomplete`.
+#[tokio::test]
+async fn a_pidless_sample_with_the_prompt_keeps_a_pending_restore_pending() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    assert!(test.recorded(Phase::VerifyLegacy).permission_pending);
+    let actions = test.actions();
+    let pid = test.fake.sim.lock().unwrap().pid.take();
+
+    let mut again = Vec::new();
+    let result = test.mover.run(None, None, &mut |p| again.push(p)).await;
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    assert!(test.recorded(Phase::VerifyLegacy).permission_pending);
+    assert_eq!(test.actions(), actions, "no launchctl change");
+
+    {
+        let mut sim = test.fake.sim.lock().unwrap();
+        sim.legacy_after_rollback = Some((0, 0));
+        sim.pid = pid;
+    }
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"), "{error:?}");
+    assert!(!test.mover.has_pending_move().unwrap());
+}
