@@ -1988,10 +1988,11 @@ impl InstallCoordinator {
         // dispatched and not known to have failed) and the job is gone:
         // someone stopped it (a 0.3.4–0.3.6 CLI records no intent).
         // Startup reconciliation leaves it down; the user's Roll Back
-        // starts it.
+        // starts it. Codex l3r1 #5a: a settled bootstrap (no admission
+        // left) keeps the saved launch too, and is honored on its own.
         if !explicit
             && job.is_none()
-            && prior_launch == Some(RollbackAction::Bootstrap)
+            && matches!(prior_launch, None | Some(RollbackAction::Bootstrap))
             && attempt.launch_dispatched
         {
             progress(UpdateState::DaemonFailed {
@@ -2070,7 +2071,20 @@ impl InstallCoordinator {
         self.wait_ready_seen(version, predecessor, None, true, None, true, progress)
             .await?;
         if let Some(admitted) = admitted {
-            self.settle_rollback(txn, &admitted, |_| {})?;
+            // Codex l3r1 #5a: the verified previous daemon's settlement
+            // records the handoff in the same write, so no state with the
+            // launch settled is left at `StartingPrevious` for a later
+            // pass to bootstrap again.
+            let handoff = admitted.phase == RollbackPhase::StartingPrevious;
+            if handoff {
+                let evidence = admitted.exchange.as_ref().ok_or_else(unexpected)?;
+                self.verify_exchanged_bundle(&evidence.previous).await?;
+            }
+            self.settle_rollback(txn, &admitted, |next| {
+                if handoff {
+                    next.phase = RollbackPhase::Relaunching;
+                }
+            })?;
             return Ok(false);
         }
         Ok(true)

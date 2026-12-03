@@ -4360,6 +4360,43 @@ async fn a_rollback_launch_that_was_stopped_is_resumed_only_on_request() {
     assert_eq!(bootstraps(&h), 2);
 }
 
+/// Codex l3r1 #5a: the rollback verified its bootstrap of the previous
+/// daemon and settled the admission, then the app exited before the phase
+/// left `StartingPrevious`, and a frozen CLI unloaded the job. The saved
+/// launch alone (no pending admission) is a stop: startup reconciliation
+/// keeps it down for the explicit Roll Back.
+#[tokio::test]
+async fn a_settled_rollback_launch_that_was_stopped_is_not_bootstrapped_again() {
+    let h = Harness::new();
+    let (txn, _, _) = persist_draining_rollback(&h);
+    {
+        let mut state = h.fake.data();
+        state.pid = None;
+        state.disabled = true;
+        state.loaded = false;
+    }
+    seed_exchange(&h, &txn, TO);
+    h.fake.data().bootstrap_times_out = true;
+    assert!(h.app(FROM).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    {
+        let mut f = h.fake.data();
+        f.bootstrap_times_out = false;
+        f.outstanding = false;
+        f.loaded = false;
+        f.pid = None;
+    }
+    // The settlement as it was saved: no admission, the launch kept.
+    h.edit_rollback(&txn, |attempt| attempt.pending = None);
+    let attempt = h.rollback(&txn);
+    assert_eq!(attempt.phase, RollbackPhase::StartingPrevious);
+    assert!(attempt.launch_dispatched && attempt.pending.is_none());
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1, "{:?}", h.fake.trace());
+    assert!(h.txn().is_some());
+}
+
 // Hot swap (hold, swap, restart): crash recovery of a held daemon. A held
 // lease has no TTL, so recovery must release or restart it.
 
