@@ -313,11 +313,16 @@ pub fn forget_stamp(home: &Path) {
 /// the job's PID, and record the bundle only when launchd's process proves
 /// it serves that build; otherwise forget the previous stamp, which
 /// described the registration before the change.
-pub fn record_serving(home: &Path, bundle: &RegistrationStamp, service: &dyn ServiceManager) {
+pub fn record_serving(
+    home: &Path,
+    bundle: &RegistrationStamp,
+    program: &Path,
+    service: &dyn ServiceManager,
+) {
     let socket = crate::socket::socket_for_home(home);
     match daemon_status(&socket) {
         Some(status) => {
-            let owned = owned_pid_for(&status, bundle, service);
+            let owned = owned_pid_for(&status, bundle, service, home, program);
             apply_evidence(home, Some(&status), bundle, owned)
         }
         // Called right after a registration change: the old stamp is stale
@@ -718,17 +723,27 @@ pub fn reregister_down_daemon_gated(
     Ok(())
 }
 
-/// launchd's PID for the job, read after `status` and only when that reply
-/// would otherwise prove the bundle (no launchctl call for other replies).
+/// launchd's PID for this home's registration, read after `status` and
+/// only when that reply would otherwise prove the bundle (no launchctl call
+/// for other replies). Codex l2r2 #6: from one dump, the job must name this
+/// login's plist (the ownership-aware parser) and run `program`; a foreign
+/// same-label job, or one running another copy of the build, has no PID
+/// that can vouch for the stamp.
 fn owned_pid_for(
     status: &serde_json::Value,
     bundle: &RegistrationStamp,
     service: &dyn ServiceManager,
+    home: &Path,
+    program: &Path,
 ) -> Option<u32> {
     if serving_verdict(status, bundle) != Serving::Match {
         return None;
     }
-    loaded_pid(service).ok().flatten()
+    let dump = service.print(AGENT_LABEL).ok()??;
+    let pid = crate::service::launchctl::printed_owned_pid(&dump, &plist_for_home(home))??;
+    let expected = program.canonicalize().ok()?;
+    let loaded = Path::new(printed_program(&dump)?).canonicalize().ok()?;
+    (loaded == expected).then_some(pid)
 }
 
 fn loaded_pid(service: &dyn ServiceManager) -> Result<Option<u32>, GuiError> {
@@ -890,13 +905,14 @@ fn stamp_when_serving(
     home: &Path,
     socket: &Path,
     bundle: &RegistrationStamp,
+    program: &Path,
     wait: Duration,
     service: &dyn ServiceManager,
 ) {
     let began = Instant::now();
     loop {
         if let Some(status) = daemon_status(socket) {
-            let owned = owned_pid_for(&status, bundle, service);
+            let owned = owned_pid_for(&status, bundle, service, home, program);
             apply_evidence(home, Some(&status), bundle, owned);
             return;
         }
@@ -932,7 +948,7 @@ pub fn recover_sync(
             // for the job (Codex l2r1 #6).
             let owned = status
                 .as_ref()
-                .and_then(|status| owned_pid_for(status, &bundle, service));
+                .and_then(|status| owned_pid_for(status, &bundle, service, home, program));
             apply_evidence(home, status.as_ref(), &bundle, owned);
             return Ok(Supervise::Leave);
         }
@@ -1006,7 +1022,7 @@ pub fn recover_sync(
             )?;
         }
     }
-    stamp_when_serving(home, socket, &bundle, serve_wait, service);
+    stamp_when_serving(home, socket, &bundle, program, serve_wait, service);
     Ok(decision)
 }
 
@@ -2026,6 +2042,38 @@ mod tests {
         assert_eq!(read_stamp(&d.home), Some(bundle()));
     }
 
+    // Codex l2r2 #6: the PID vouches only from a dump of this home's
+    // registration: launchd's job must name this login's plist and run the
+    // expected program. A foreign same-label job (another plist, or one
+    // running another copy of the build) never writes a positive stamp.
+    #[test]
+    fn a_foreign_registration_never_vouches_for_the_stamp() {
+        let mut status = running("0.3.6", "1a554a3d");
+        status["pid"] = json!(777);
+        let d = down_home(None);
+        let other = d.home.join("copy-of-stratad");
+        fs::write(&other, b"daemon").unwrap();
+        let foreign_plist = d.home.join("Elsewhere/com.gwd.git-stratad.plist");
+        // (plist, program) per case: a foreign plist, a foreign program, no
+        // program line at all.
+        let cases: [(PathBuf, Option<PathBuf>); 3] = [
+            (foreign_plist, Some(d.program.clone())),
+            (plist_for_home(&d.home), Some(other)),
+            (plist_for_home(&d.home), None),
+        ];
+        for (plist, program) in cases {
+            write_stamp(&d.home, &bundle()).unwrap();
+            let _daemon = Answering::new(&d.socket, status.clone());
+            let service = FakeService::new(AgentState::Loaded, plist.clone());
+            *service.program.lock().unwrap() = program.clone();
+            *service.pid.lock().unwrap() = Some(777);
+            assert_eq!(d.recover(&service).unwrap(), Supervise::Leave);
+            assert_eq!(read_stamp(&d.home), None, "{plist:?} {program:?}");
+            drop(_daemon);
+            let _ = fs::remove_file(&d.socket);
+        }
+    }
+
     #[test]
     fn a_recorded_cli_stop_holds_in_every_job_state() {
         for job in [
@@ -2230,7 +2278,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_stamp(dir.path(), &old()).unwrap();
         let service = FakeService::new(AgentState::Installed, plist_for_home(dir.path()));
-        record_serving(dir.path(), &bundle(), &service);
+        record_serving(
+            dir.path(),
+            &bundle(),
+            &dir.path().join("git-stratad"),
+            &service,
+        );
         assert_eq!(read_stamp(dir.path()), None);
     }
 

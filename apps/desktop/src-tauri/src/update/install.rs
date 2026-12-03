@@ -3252,6 +3252,7 @@ impl InstallCoordinator {
                     &self.paths.app_version,
                     target_cdhash,
                 ),
+                &self.program,
                 self.adapters.service.as_ref(),
             );
         }

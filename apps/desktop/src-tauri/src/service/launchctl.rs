@@ -245,7 +245,7 @@ pub fn printed_failed_exit(dump: &str) -> Option<bool> {
 }
 
 /// The pid of a loaded job whose dump names the expected plist.
-pub(super) fn printed_owned_pid(dump: &str, expected_plist: &Path) -> Option<Option<u32>> {
+pub(crate) fn printed_owned_pid(dump: &str, expected_plist: &Path) -> Option<Option<u32>> {
     let fields = printed_job_fields(dump)?;
     scope::owned_path(fields.path?, expected_plist).ok()?;
     Some(fields.pid)
