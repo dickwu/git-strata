@@ -1048,6 +1048,8 @@ impl Du {
             .unwrap_or(Value::Null)
     }
 
+    /// The scan state alone (tests; `report` uses [`Du::scan_since`]).
+    #[cfg(test)]
     fn scan_json(&self) -> Value {
         let st = self.scan_state();
         Self::scan_json_locked(&st, lock(&self.cache).last_full)
