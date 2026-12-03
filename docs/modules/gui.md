@@ -898,6 +898,17 @@ timeout, identity error or `permission_pending`, so nothing rolls back or
 fails, and the record stays in `Verify`/`VerifyLegacy` for Resume move to
 check again.
 
+A verification that saw launchd's job for its program and still fails
+(timeout, identity or schema error) confirms the registration before the
+caller acts on the failure (Codex l3r2 #4). A frozen stop can land inside
+the final poll's status RPC, after that poll's job read saw the job, so the
+deadline has no absent read to resolve. Two reads without the job then
+return `move_daemon_stopped` (the forward Move goes back to `Start` and keeps
+the bundled plist; the restore goes back to `StartLegacy`), and an absent
+read whose confirming read fails returns `move_verify_inconclusive`. When
+launchctl fails on the first of those reads, the original error stands and
+the rollback's own fenced reads decide.
+
 ## 7. 测试清单
 
 | 测试名 | 断言 | 来源（矩阵行 或 新增） |

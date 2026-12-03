@@ -2226,12 +2226,67 @@ impl MoveDaemon {
         Ok(())
     }
 
+    /// Codex l3r2 #4: a verification that saw launchd's job for `program`
+    /// and still failed (a timeout, an identity or schema error) confirms
+    /// the registration before the caller acts on the failure. A frozen CLI
+    /// stop can land inside the final status RPC: the poll's job read saw
+    /// the job, the socket call failed, and the deadline came with no absent
+    /// read. Two reads without the job are that stop
+    /// (`move_daemon_stopped`: the caller returns to its start phase, never
+    /// a rollback that restores and starts the formula daemon); one absent
+    /// read whose confirming read fails is `move_verify_inconclusive`.
     async fn verify(
         &self,
         program: &Path,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
         already_pending: bool,
+        progress: &mut Progress<'_>,
+    ) -> Result<(), GuiError> {
+        let mut registered = false;
+        let result = self
+            .poll_verify(
+                program,
+                version,
+                predecessor,
+                already_pending,
+                &mut registered,
+                progress,
+            )
+            .await;
+        match result {
+            Err(e)
+                if registered
+                    && !is_permission_pending(&e)
+                    && !is_daemon_stopped(&e)
+                    && !is_verify_inconclusive(&e) =>
+            {
+                Err(self.confirm_registration(e).await)
+            }
+            result => result,
+        }
+    }
+
+    /// The registration check behind a failed verification: `error` stands
+    /// unless launchd no longer has the job.
+    async fn confirm_registration(&self, error: GuiError) -> GuiError {
+        match self.job().await {
+            Ok(None) => match self.job().await {
+                Ok(None) => daemon_stopped_during_move(),
+                Ok(Some(_)) => error,
+                Err(_) => verify_inconclusive(),
+            },
+            _ => error,
+        }
+    }
+
+    async fn poll_verify(
+        &self,
+        program: &Path,
+        version: &str,
+        predecessor: Option<&DaemonIdentity>,
+        already_pending: bool,
+        registered: &mut bool,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
@@ -2284,6 +2339,7 @@ impl MoveDaemon {
                     let ours = job
                         .as_ref()
                         .is_some_and(|job| same_program(&job.program, program));
+                    *registered |= ours;
                     match self.adapters.daemon.status().await {
                         Ok(status) => match self.disabled().await {
                             Ok(true) => {

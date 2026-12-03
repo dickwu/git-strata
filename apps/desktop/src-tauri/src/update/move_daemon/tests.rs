@@ -113,6 +113,9 @@ struct Sim {
     fail_print_after_absent: bool,
     /// Set by a verification job read that found the job unloaded.
     absent_read: bool,
+    /// Codex l3r2 #4: a frozen CLI stop boots this job out inside a socket
+    /// read from this time on; that status call fails (`daemon_down`).
+    stop_in_status: Option<(Loaded, u64)>,
 }
 
 impl Default for Sim {
@@ -166,6 +169,7 @@ impl Default for Sim {
             fail_print_after_status: false,
             fail_print_after_absent: false,
             absent_read: false,
+            stop_in_status: None,
         }
     }
 }
@@ -502,6 +506,18 @@ impl MoveDrain for Fake {
             self.tick(&mut sim);
             let event = self.record_lifecycle(sim.loaded, "status");
             sim.events.push(event);
+            if let Some((loaded, at)) = sim.stop_in_status
+                && sim.loaded == loaded
+                && self.time.load(Ordering::Relaxed) >= at
+            {
+                sim.stop_in_status = None;
+                sim.loaded = Loaded::None;
+                sim.pid = None;
+                sim.sealed = false;
+                sim.lease = None;
+                sim.events.push("frozen_stop".into());
+                return Err(move_error(Code::Busy, "daemon_down", "connection refused"));
+            }
             if sim.loaded == Loaded::Legacy
                 && let Some(status) = &sim.legacy_status
             {
@@ -3370,4 +3386,69 @@ async fn a_failed_pid_reread_does_not_corroborate_a_mismatch() {
     test.fake.sim.lock().unwrap().fail_print_after_status = false;
     let error = test.run().await.unwrap_err();
     assert_eq!(error.reason(), Some("move_incomplete"), "{error:?}");
+}
+
+/// Codex l3r2 #4: the final poll's job read sees the started job, and a
+/// frozen CLI stop boots it out while that poll's status RPC is in flight.
+/// The deadline then has no absent read, but the failure is confirmed
+/// against launchd before it is acted on: two reads without the job are the
+/// stop. The forward Move stays in `Start` with the bundled plist and no
+/// formula bootstrap; the restore stays in `StartLegacy` with its one
+/// legacy bootstrap, never `move_incomplete`.
+#[tokio::test]
+async fn a_frozen_stop_inside_the_final_status_rpc_is_not_rolled_back() {
+    let end = verify_deadline(Sim {
+        tcc_for: 1_000,
+        ..Sim::default()
+    })
+    .await;
+    let test = Test::new(Sim {
+        starting_until: 1_000,
+        stop_in_status: Some((Loaded::Bundle, end)),
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    assert_eq!(test.fake.time.load(Ordering::Relaxed), end);
+    assert!(test.events().contains(&"frozen_stop".to_owned()));
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootstrap:old".into()), "{actions:?}");
+    assert_eq!(test.fake.plist_program(), test.fake.program);
+    assert!(!test.recorded(Phase::Start).permission_pending);
+
+    let legacy = || Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((0, u64::MAX)),
+        ..Sim::default()
+    };
+    let end = verify_deadline(Sim {
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..legacy()
+    })
+    .await;
+    let test = Test::new(Sim {
+        stop_in_status: Some((Loaded::Legacy, end)),
+        ..legacy()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(
+        error.reason(),
+        Some("move_daemon_stopped"),
+        "{error:?} {:?}",
+        test.events()
+    );
+    assert_eq!(test.fake.time.load(Ordering::Relaxed), end);
+    assert!(test.events().contains(&"frozen_stop".to_owned()));
+    let actions = test.actions();
+    assert_eq!(
+        actions.iter().filter(|a| *a == "bootstrap:old").count(),
+        1,
+        "{actions:?}"
+    );
+    assert!(!test.recorded(Phase::StartLegacy).permission_pending);
 }
