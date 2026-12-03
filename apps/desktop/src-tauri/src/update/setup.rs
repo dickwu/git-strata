@@ -393,6 +393,14 @@ fn lock_daemon_instance(paths: &SetupPaths) -> Result<File, GuiError> {
     }
 }
 
+/// Codex l2r2 #2: the recorded CLI stop as the Setup command sees it on
+/// entry. Only this observation is lifted by the click; a stop recorded
+/// later (while the folder picker is open, during the bundle checks)
+/// holds.
+fn stop_at_entry(home: &Path) -> Result<Option<Vec<u8>>, GuiError> {
+    read_stop_intent(&crate::update::registration::config_dir_for_home(home))
+}
+
 /// The recorded CLI stop's bytes (`None`: none). Strict: an unreadable
 /// intent is an error, never "no stop".
 fn read_stop_intent(config_dir: &Path) -> Result<Option<Vec<u8>>, GuiError> {
@@ -453,8 +461,34 @@ struct Setup<'a> {
 }
 
 impl Setup<'_> {
+    /// [`Setup::bootstrap_from`] with the click observed now (tests that
+    /// do not model the folder picker).
+    #[cfg(test)]
     fn bootstrap(
         &self,
+        picks: Option<FolderPicks>,
+        target_schema: u32,
+        pending: &mut Option<PendingSetup>,
+        socket_free: impl FnOnce() -> Result<(), GuiError>,
+        starting: impl FnOnce(),
+    ) -> Result<(), GuiError> {
+        let stop_at_click = stop_at_entry(&self.paths.home)?;
+        self.bootstrap_from(
+            stop_at_click,
+            picks,
+            target_schema,
+            pending,
+            socket_free,
+            starting,
+        )
+    }
+
+    /// `stop_at_click`: the recorded CLI stop as the Setup command saw it
+    /// on entry ([`stop_at_entry`]), before the folder picker and the
+    /// bundle checks.
+    fn bootstrap_from(
+        &self,
+        stop_at_click: Option<Vec<u8>>,
         picks: Option<FolderPicks>,
         target_schema: u32,
         pending: &mut Option<PendingSetup>,
@@ -465,7 +499,8 @@ impl Setup<'_> {
         // Codex l2r1 #1: a CLI stop recorded before this click is lifted by
         // it (as Start does); one recorded during setup holds.
         let gate_dir = crate::update::registration::config_dir_for_home(&self.paths.home);
-        let stop_at_click = read_stop_intent(&gate_dir)?;
+        // The click is the command's entry (Codex l2r2 #2), not this point,
+        // which comes after the folder picker and the bundle checks.
         let config_path = self.paths.config();
         let (text, staged_config) = match (read_optional(&config_path)?, &picks) {
             (Some(text), None) => (text, None),
@@ -608,16 +643,23 @@ pub(crate) async fn run(
     let version = window.package_info().version.to_string();
     // A setup that ended waiting for permission: this click only re-verifies
     // (setup already bootstrapped; `require_fresh` would refuse the loaded job).
-    let (paths, resume) = tokio::task::spawn_blocking({
+    // Codex l2r2 #2: the click's view of a recorded CLI stop, taken at
+    // entry, before the folder picker; only this observation is lifted.
+    let (paths, resume, stop_at_click) = tokio::task::spawn_blocking({
         let service = service.clone();
         let version = version.clone();
-        move || resume_pending(service.as_ref(), &paths, &version).map(|resume| (paths, resume))
+        move || {
+            let stop_at_click = stop_at_entry(&paths.home);
+            resume_pending(service.as_ref(), &paths, &version)
+                .map(|resume| (paths, resume, stop_at_click))
+        }
     })
     .await
     .map_err(|e| GuiError::internal(e.to_string()))??;
     if resume {
         return verify(window, service, &paths, &version, true, &progress).await;
     }
+    let stop_at_click = stop_at_click?;
     let mut pending = PendingSetup::take_acknowledged(&mut setup, acknowledgement, review_id)?;
     let (paths, kept) = tokio::task::spawn_blocking({
         let service = service.clone();
@@ -658,7 +700,8 @@ pub(crate) async fn run(
                 service: service.as_ref(),
                 exec: runtime.exec.as_ref(),
             }
-            .bootstrap(
+            .bootstrap_from(
+                stop_at_click,
                 picks,
                 bundle.store_schema,
                 &mut pending,
@@ -1305,6 +1348,58 @@ mod tests {
         .unwrap();
         assert!(fake.calls.lock().unwrap().contains(&"bootstrap"));
         assert!(!intent.exists());
+    }
+
+    // Codex l2r2 #2: a Stop issued while the folder picker is open (after
+    // the command's entry, before bootstrap starts) holds: the CLI returned
+    // `already` because nothing was registered yet, so lifting it would
+    // reverse a successful Stop.
+    #[test]
+    fn a_stop_issued_while_the_folder_picker_is_open_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, picks) = fixture(temp.path());
+        let entry = stop_at_entry(&paths.home).unwrap();
+        assert_eq!(entry, None);
+        // The picker is open; the user runs `git-strata daemon stop`.
+        let intent = stop_intent(&paths);
+        fs::create_dir_all(intent.parent().unwrap()).unwrap();
+        fs::write(&intent, b"{}").unwrap();
+        let fake = Fake::default();
+        let error = Setup {
+            paths: &paths,
+            service: &fake,
+            exec: &fake,
+        }
+        .bootstrap_from(entry, Some(picks), 8, &mut None, || Ok(()), || {})
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert!(intent.exists(), "the stop holds");
+        assert!(!fake.calls.lock().unwrap().contains(&"bootstrap"));
+        assert!(!plist_for_home(&paths.home).exists(), "nothing published");
+        assert!(!paths.config().exists());
+    }
+
+    // The same, with a stop already recorded at entry and replaced by a
+    // newer one while the picker is open: the newer one holds.
+    #[test]
+    fn a_stop_rewritten_while_the_folder_picker_is_open_holds() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, picks) = fixture(temp.path());
+        let intent = stop_intent(&paths);
+        fs::create_dir_all(intent.parent().unwrap()).unwrap();
+        fs::write(&intent, b"{\"at\":1}").unwrap();
+        let entry = stop_at_entry(&paths.home).unwrap();
+        fs::write(&intent, b"{\"at\":2}").unwrap();
+        let fake = Fake::default();
+        let error = Setup {
+            paths: &paths,
+            service: &fake,
+            exec: &fake,
+        }
+        .bootstrap_from(entry, Some(picks), 8, &mut None, || Ok(()), || {})
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("cli_stopped"));
+        assert_eq!(fs::read(&intent).unwrap(), b"{\"at\":2}");
     }
 
     #[test]
