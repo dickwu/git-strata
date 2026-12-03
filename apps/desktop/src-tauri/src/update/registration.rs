@@ -747,7 +747,7 @@ pub fn reregister_down_daemon_gated(
                     reregister_journal::settle(journal, service);
                 }
                 Err(error) => {
-                    reregister_journal::launch_failed(journal, service, dispatched.get());
+                    reregister_journal::launch_failed(journal, service, dispatched.get(), &error);
                     reregister_journal::unwind(journal, service);
                     return Err(error);
                 }
@@ -775,7 +775,9 @@ pub fn reregister_down_daemon_gated(
                 Ok(()) => {
                     let _ = reregister_journal::mark_bootstrapped(journal);
                 }
-                Err(_) => reregister_journal::launch_failed(journal, service, dispatched.get()),
+                Err(error) => {
+                    reregister_journal::launch_failed(journal, service, dispatched.get(), error)
+                }
             }
             reregister_journal::settle(journal, service);
             result?;
@@ -1218,6 +1220,10 @@ mod tests {
         crash_after_bootstrap: bool,
         /// `bootstrap` fails and loads nothing.
         fail_bootstrap: bool,
+        /// Codex l2r3 #2: `bootstrap`'s child outlives its deadline; by the
+        /// time the error is classified it has landed the job, a frozen CLI
+        /// has booted it out, and the child has exited.
+        timeout_bootstrap: bool,
     }
 
     fn store(dir: &tempfile::TempDir) -> TxnStore {
@@ -1243,6 +1249,7 @@ mod tests {
                 swap_on_enable: Mutex::new(None),
                 crash_after_bootstrap: false,
                 fail_bootstrap: false,
+                timeout_bootstrap: false,
             }
         }
     }
@@ -1334,6 +1341,12 @@ mod tests {
         fn bootstrap(&self, plist: &Path) -> Result<(), GuiError> {
             assert_eq!(plist, self.plist);
             self.trace.lock().unwrap().push("bootstrap");
+            if self.timeout_bootstrap {
+                let mut error =
+                    GuiError::launchctl_failed("bootstrap", None, "no answer within 15 s");
+                error.detail["pid"] = json!(4343);
+                return Err(error);
+            }
             if self.fail_bootstrap {
                 return Err(GuiError::launchctl_failed(
                     "bootstrap",
@@ -2432,10 +2445,29 @@ mod tests {
         reregister_journal::begin_bootstrap(&journal, &plist_for_home(&d.home), &config).unwrap();
         reregister_journal::mark_dispatched(&journal).unwrap();
         *service.outstanding.lock().unwrap() = true;
-        reregister_journal::launch_failed(&journal, &service, true);
+        let mut timed_out = GuiError::launchctl_failed("bootstrap", None, "no answer within 15 s");
+        timed_out.detail["pid"] = json!(4343);
+        reregister_journal::launch_failed(&journal, &service, true, &timed_out);
         *service.outstanding.lock().unwrap() = false;
         assert!(reregister_journal::reconcile(&journal, &service).unwrap());
         service.fail_bootstrap = false;
+        assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
+        assert!(service.trace.lock().unwrap().is_empty());
+    }
+
+    // Codex l2r3 #2: the first bootstrap's child outlived its deadline,
+    // landed late, and a frozen CLI booted the job out before the app
+    // classified the error (the child has exited, launchd has no job). The
+    // outcome is uncertain, not "not landed": the next pass holds.
+    #[test]
+    fn a_timed_out_bootstrap_stopped_before_classification_holds() {
+        let d = down_home(Some("restart"));
+        let mut service = d.service(AgentState::Installed);
+        service.timeout_bootstrap = true;
+        assert!(d.recover(&service).is_err());
+        assert_eq!(*service.trace.lock().unwrap(), ["bootstrap"]);
+        service.timeout_bootstrap = false;
+        service.trace.lock().unwrap().clear();
         assert_eq!(d.recover(&service).unwrap(), Supervise::StayStopped);
         assert!(service.trace.lock().unwrap().is_empty());
     }

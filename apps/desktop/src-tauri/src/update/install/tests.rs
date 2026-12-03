@@ -123,6 +123,9 @@ struct FakeState {
     /// Codex l2r2 #4: `bootstrap`'s child outlives its deadline: the call
     /// fails with nothing loaded yet and the child still running.
     bootstrap_times_out: bool,
+    /// Codex l2r3 #2: as `bootstrap_times_out`, but the child landed, was
+    /// booted out by a frozen CLI and exited before the error is classified.
+    bootstrap_times_out_settled: bool,
     /// `bootstrap` fails outright: its child exited, nothing loaded.
     bootstrap_fails: bool,
     /// The app dies right after its bootstrap landed (the call panics with
@@ -170,6 +173,7 @@ impl Default for FakeState {
             prepared: false,
             replace_txn_in_soft_wait: false,
             stop_on_sleep: false,
+            bootstrap_times_out_settled: false,
             hot_ready: false,
             lease_expires: None,
             drain_status_override: None,
@@ -701,10 +705,24 @@ impl ServiceManager for Fake {
         let mut state = self.data();
         self.assert_target_recovery(&state);
         assert!(!state.loaded);
-        if state.bootstrap_times_out || state.bootstrap_fails {
+        if state.bootstrap_times_out || state.bootstrap_times_out_settled {
+            // Past its deadline: launchctl reports the child's pid. With
+            // `_settled`, the child has landed, a frozen CLI booted the job
+            // out and the child exited before the error is classified.
             self.record(&mut state, "bootstrap");
             state.outstanding = state.bootstrap_times_out;
-            return Err(GuiError::launchctl_failed("bootstrap", None, "no reply"));
+            let mut error = GuiError::launchctl_failed("bootstrap", None, "no answer within 15 s");
+            error.detail["pid"] = json!(4343);
+            return Err(error);
+        }
+        if state.bootstrap_fails {
+            // The child exited with a failure status: nothing registered.
+            self.record(&mut state, "bootstrap");
+            return Err(GuiError::launchctl_failed(
+                "bootstrap",
+                Some(5),
+                "Input/output error",
+            ));
         }
         self.boot(&mut state, "bootstrap");
         if state.crash_after_bootstrap {
@@ -1277,6 +1295,32 @@ async fn a_late_landing_forward_bootstrap_that_was_stopped_is_not_repeated() {
         f.outstanding = false;
         f.loaded = false;
     }
+    let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"));
+    assert_eq!(bootstraps(&h), 1);
+    assert!(h.txn().is_some());
+}
+
+/// Codex l2r3 #2: as above, but the late landing and the frozen CLI's
+/// bootout both happen before the app classifies the timed-out call (no
+/// child outstanding, no job). The timeout's outcome stays uncertain: the
+/// dispatch evidence is kept and the relaunched app does not start it.
+#[tokio::test]
+async fn a_timed_out_forward_bootstrap_stopped_before_classification_is_not_repeated() {
+    let h = Harness::new();
+    unloaded_target(&h);
+    h.fake.data().bootstrap_times_out_settled = true;
+    assert!(h.app(TO).reconcile(&mut |_| {}).await.is_err());
+    assert_eq!(bootstraps(&h), 1);
+    let txn = h.txn().unwrap();
+    assert!(
+        h.coordinator
+            .store
+            .install_details(&txn)
+            .unwrap()
+            .launch_dispatched
+    );
+    h.fake.data().bootstrap_times_out_settled = false;
     let error = h.app(TO).reconcile(&mut |_| {}).await.unwrap_err();
     assert_eq!(error.reason(), Some("cli_stopped"));
     assert_eq!(bootstraps(&h), 1);

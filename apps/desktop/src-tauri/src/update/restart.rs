@@ -1029,11 +1029,12 @@ impl RestartTarget {
                         &dispatched,
                     )
                 });
-            if result.is_err() {
+            if let Err(error) = &result {
                 crate::update::reregister_journal::launch_failed(
                     &launch_journal,
                     service.as_ref(),
                     dispatched.get(),
+                    error,
                 );
             }
             result

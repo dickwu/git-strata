@@ -263,8 +263,13 @@ fn set_launch(store: &TxnStore, launch: &str) -> Result<(), GuiError> {
 /// supervisor pass may start the job. Otherwise (a child past its deadline,
 /// a failed read) the outcome stays uncertain and an unloaded job holds
 /// until Start, like a landed one.
-pub fn launch_failed(store: &TxnStore, service: &dyn ServiceManager, dispatched: bool) {
-    match crate::service::landing_after_error(service, dispatched) {
+pub fn launch_failed(
+    store: &TxnStore,
+    service: &dyn ServiceManager,
+    dispatched: bool,
+    error: &GuiError,
+) {
+    match crate::service::landing_after_error(service, dispatched, error) {
         Landing::NotLanded => {
             let _ = set_launch(store, NOT_LANDED);
         }

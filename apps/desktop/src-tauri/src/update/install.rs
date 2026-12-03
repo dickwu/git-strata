@@ -3362,7 +3362,8 @@ impl InstallCoordinator {
                 service.bootstrap(&plist)
             })
             .map_err(|error| {
-                let landing = crate::service::landing_after_error(service, dispatched.get());
+                let landing =
+                    crate::service::landing_after_error(service, dispatched.get(), &error);
                 (error, landing)
             })
         });

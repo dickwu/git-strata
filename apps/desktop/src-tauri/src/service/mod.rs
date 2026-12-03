@@ -879,23 +879,44 @@ pub fn bootstrap_checked(
 /// What a launch that returned an error left behind (Codex l2r2 #4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Landing {
-    /// Nothing was dispatched, or its child exited and launchd has no job.
+    /// Nothing was dispatched, or its child exited with a failure status
+    /// and launchd has no job.
     NotLanded,
     /// launchd has the job: the launch loaded it.
     Landed,
-    /// A child past its deadline may still land it, or a read failed.
+    /// A child past its deadline may still land it (or already landed it
+    /// and someone else unloaded it since), or a read failed.
     Uncertain,
 }
 
-/// After a launch returned an error: see [`Landing`]. `dispatched`: the
+/// Codex l2r3 #2: the launchctl child exited with a failure status before
+/// its deadline. Only that (or a refusal before any child ran) is known not
+/// to have registered the job; a child that outlived its deadline (its
+/// error carries the child's `pid`), an unreadable reply or an error from
+/// elsewhere may have landed it, even when launchd shows no job now (a
+/// frozen CLI can boot a late landing out before the error is classified).
+fn exited_with_failure(error: &GuiError) -> bool {
+    error.reason() == Some("launchctl_failed")
+        && error.detail["status"].is_i64()
+        && error.detail.get("pid").is_none()
+}
+
+/// After a launch returned `error`: see [`Landing`]. `dispatched`: the
 /// launchctl call was made.
-pub fn landing_after_error(service: &dyn ServiceManager, dispatched: bool) -> Landing {
-    if !dispatched {
+pub fn landing_after_error(
+    service: &dyn ServiceManager,
+    dispatched: bool,
+    error: &GuiError,
+) -> Landing {
+    if !dispatched || error.detail["dispatched"] == serde_json::json!(false) {
         return Landing::NotLanded;
     }
     match service.print(AGENT_LABEL) {
         Ok(Some(_)) => Landing::Landed,
-        Ok(None) if matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) => {
+        Ok(None)
+            if exited_with_failure(error)
+                && matches!(service.mutation_outstanding(AGENT_LABEL), Ok(false)) =>
+        {
             // Read again after the child check: a child that landed just
             // before it exited shows up here.
             match service.print(AGENT_LABEL) {
