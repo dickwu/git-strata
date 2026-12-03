@@ -41,6 +41,10 @@ pub enum Inflight {
     /// Past [`LAUNCH_CEILING`] and a label-changing launchctl for this login
     /// is still running: nothing will stop it in a bounded time.
     Overdue,
+    /// Past [`LAUNCH_CEILING`] and the probe for such a launchctl failed
+    /// (Codex l2r2 #3): not waited on, but not "settled" either, so `daemon
+    /// stop` still runs its bounded recheck.
+    Unknown,
 }
 
 /// A label change the app runs, as `pgrep -f` sees it, for this login's
@@ -167,7 +171,8 @@ impl LaunchGate {
 
     /// The marker's state. `child_running` (a bounded probe such as
     /// [`agent_mutation_running`]) is asked only for a marker past
-    /// [`LAUNCH_CEILING`]; a failed probe (`None`) never extends it.
+    /// [`LAUNCH_CEILING`]; a failed probe (`None`) never extends it
+    /// ([`Inflight::Unknown`]).
     pub fn inflight(&self, child_running: impl FnOnce() -> Option<bool>) -> Inflight {
         inflight_at(&self.dir, std::time::SystemTime::now(), child_running)
     }
@@ -192,11 +197,12 @@ fn inflight_at(
         Ok(meta) => meta.modified().map_or(true, |at| at + LAUNCH_CEILING > now),
     };
     if fresh {
-        Inflight::Fresh
-    } else if child_running() == Some(true) {
-        Inflight::Overdue
-    } else {
-        Inflight::Settled
+        return Inflight::Fresh;
+    }
+    match child_running() {
+        Some(true) => Inflight::Overdue,
+        Some(false) => Inflight::Settled,
+        None => Inflight::Unknown,
     }
 }
 
@@ -298,7 +304,7 @@ mod tests {
         gate.mark_inflight().unwrap();
         assert_eq!(
             inflight_at(dir.path(), past_the_ceiling(), || None),
-            Inflight::Settled
+            Inflight::Unknown
         );
     }
 
