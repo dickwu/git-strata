@@ -1908,10 +1908,8 @@ impl InstallCoordinator {
                     self.verify_exchanged_bundle(&evidence.previous).await?;
                     let current = self.store.rollback(txn)?.ok_or_else(unexpected)?;
                     self.note_external_stop().await;
-                    match self.close_shipped_handoff(txn, &current).await? {
-                        Some(true) => {}
-                        Some(false) => return Ok(None),
-                        None => return Err(error),
+                    if !self.close_shipped_handoff(txn, &current).await? {
+                        return Ok(None);
                     }
                     progress(UpdateState::Restored {
                         from: txn.from.clone(),
@@ -1936,11 +1934,9 @@ impl InstallCoordinator {
             // they honor: with no transaction they leave a stopped daemon
             // stopped (v0.3.6 registration.rs:70-83; v0.3.5 has no
             // recovery). A later app keeps `Relaunching` and its own
-            // stop-aware wait. If the stamp cannot be written, the handoff
-            // stays for the restored app to verify, as before.
-            if self.hands_off_to_shipped(txn)
-                && self.close_shipped_handoff(txn, attempt).await? == Some(false)
-            {
+            // stop-aware wait. Codex l3r2 #2b: a stamp v0.3.6 needs and
+            // cannot get fails the rollback here, before any relaunch.
+            if self.hands_off_to_shipped(txn) && !self.close_shipped_handoff(txn, attempt).await? {
                 return Ok(None);
             }
             progress(UpdateState::Relaunching);
@@ -1999,22 +1995,31 @@ impl InstallCoordinator {
     /// (format 0; this version's reader ignores it). With no transaction
     /// v0.3.6 leaves a stopped daemon stopped when the stamp matches
     /// (v0.3.6 registration.rs:70-83) and v0.3.4/v0.3.5 do nothing
-    /// (v0.3.5 update/mod.rs:730-735). `None`: the stamp could not be
-    /// written and the attempt stays open; `Some(false)`: it changed.
+    /// (v0.3.5 update/mod.rs:730-735). `Ok(false)`: the attempt changed.
+    ///
+    /// Codex l3r2 #2b: v0.3.4/v0.3.5 never read the stamp, so their
+    /// transaction closes without one. For a stamp reader (v0.3.6) no stamp
+    /// means it reverses a frozen stop whether the transaction is left
+    /// (`Relaunching`: v0.3.6 install.rs:3650) or closed (no stamp:
+    /// v0.3.6 registration.rs:219), so the attempt stays and the rollback
+    /// fails here with an error the user can act on: nothing is relaunched.
     async fn close_shipped_handoff(
         &self,
         txn: &Txn,
         attempt: &RollbackAttempt,
-    ) -> Result<Option<bool>, GuiError> {
+    ) -> Result<bool, GuiError> {
         let cdhash = {
             let host = self.adapters.host.clone();
             blocking(move || Ok(host.daemon_cdhash())).await?
         };
         let update_json = self.paths.app_support.join("update.json");
-        if super::registration::write_handoff_stamp(&update_json, &txn.from, cdhash).is_err() {
-            return Ok(None);
+        if let Err(error) =
+            super::registration::write_handoff_stamp(&update_json, &txn.from, cdhash)
+            && reads_handoff_stamp(&txn.from)
+        {
+            return Err(handoff_unrecorded(&txn.from, &error));
         }
-        self.store.finish_rollback(txn, attempt, true).map(Some)
+        self.store.finish_rollback(txn, attempt, true)
     }
 
     /// Select the same plain kickstart or bootstrap used by forward recovery.
@@ -4924,6 +4929,34 @@ fn daemon_identity() -> GuiError {
     )
 }
 
+/// The first release whose startup reads the registration stamp (v0.3.6
+/// update/registration.rs; v0.3.5 has no such file). An unreadable version
+/// counts as a reader.
+const HANDOFF_STAMP_READER: &str = "0.3.6";
+
+fn reads_handoff_stamp(version: &str) -> bool {
+    #[cfg(test)]
+    if let Some(forced) = FROM_READS_STAMP.with(std::cell::Cell::get) {
+        return forced;
+    }
+    !matches!(
+        release_cmp(version, HANDOFF_STAMP_READER),
+        Some(Ordering::Less)
+    )
+}
+
+fn handoff_unrecorded(from: &str, error: &GuiError) -> GuiError {
+    GuiError::new(
+        Code::Unknown,
+        format!(
+            "GIT STRATA {from} is restored, but the rollback could not be finished for it: \
+             {} Fix that, then choose Roll Back again.",
+            error.message
+        ),
+        json!({"reason": "update_handoff_unrecorded", "from": from}),
+    )
+}
+
 fn not_quiescent() -> GuiError {
     problem(
         Code::Busy,
@@ -4936,8 +4969,11 @@ fn not_quiescent() -> GuiError {
 thread_local! {
     /// Tests of the restored App's own handoff wait: an outgoing App left
     /// the journal at `Relaunching` (a restored App at or after
-    /// `STOP_AWARE_HANDOFF`, or a failed stamp write).
+    /// `STOP_AWARE_HANDOFF`).
     static HOLD_HANDOFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the transaction's `from` release reads the registration
+    /// stamp, overriding its version (the harness restores "0.3.0").
+    static FROM_READS_STAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]

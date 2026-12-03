@@ -5053,6 +5053,93 @@ async fn a_frozen_stop_before_rollback_readiness_is_kept_by_shipped_apps() {
     ));
 }
 
+/// Codex l3r2 #2b: the outgoing app cannot write the registration stamp
+/// (a directory at its path; `update.json` stays writable), both at the
+/// verified handoff and after a stop before readiness. v0.3.4/v0.3.5 never
+/// read the stamp: their transaction closes and the app relaunches them. A
+/// v0.3.6 restore fails before any relaunch (startup: update/mod.rs needs
+/// `Ok(Restored)`; Roll Back: update_cmds.rs returns the error first) with
+/// the attempt kept, and Roll Back after the fix closes it with the stamp.
+#[tokio::test]
+async fn a_handoff_stamp_that_cannot_be_written_is_never_relaunched_into() {
+    const CDHASH: &str = "1A554A3D";
+    let lower = CDHASH.to_ascii_lowercase();
+    for before_readiness in [false, true] {
+        for reader in [false, true] {
+            let case = format!("before_readiness={before_readiness} reader={reader}");
+            let h = Harness::new();
+            let txn = rollback_with_frozen_stop_at_start(&h, CDHASH);
+            h.fake.data().frozen_bootout_after_bootstrap = before_readiness;
+            let stamp_path = h
+                .coordinator
+                .paths
+                .app_support
+                .join("daemon-registration.json");
+            fs::create_dir_all(&stamp_path).unwrap();
+            FROM_READS_STAMP.with(|forced| forced.set(Some(reader)));
+            let outgoing = h.app(TO);
+            let pending = outgoing.rollback_relaunch_pending().unwrap();
+            let result = outgoing.reconcile(&mut |_| {}).await;
+            FROM_READS_STAMP.with(|forced| forced.set(None));
+            let relaunch = pending && matches!(result, Ok(Some(InstallOutcome::Restored)));
+            assert_eq!(bootstraps(&h), 1, "{case} {:?}", h.fake.trace());
+            if before_readiness {
+                assert!(!h.fake.data().loaded, "{case}");
+            }
+            let (document, stamp) = handoff_on_disk(&h);
+            assert!(stamp.is_none() && stamp_path.is_dir(), "{case}");
+            if !reader {
+                assert_eq!(result.unwrap(), Some(InstallOutcome::Restored), "{case}");
+                assert!(relaunch, "{case}");
+                assert_eq!(
+                    shipped_v035_startup(&document),
+                    ShippedStartup::LeavesStopped("v0.3.5 update/mod.rs:730-735"),
+                    "{case} {document:#}"
+                );
+                continue;
+            }
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.reason(),
+                Some("update_handoff_unrecorded"),
+                "{case} {error:?}"
+            );
+            assert!(!relaunch, "{case}");
+            let phase = if before_readiness {
+                RollbackPhase::StartingPrevious
+            } else {
+                RollbackPhase::Relaunching
+            };
+            assert_eq!(h.rollback(&txn).phase, phase, "{case}");
+            // Only a hand-opened v0.3.6, with the daemon stopped by a
+            // frozen CLI, still finds the open attempt (DEFERRED).
+            {
+                let mut state = h.fake.data();
+                state.loaded = false;
+                state.pid = None;
+                state.boot_at = None;
+            }
+            assert!(matches!(
+                shipped_v036_startup(&document, None, FROM, Some(&lower)),
+                ShippedStartup::Bootstraps(_)
+            ));
+            // The user fixes the path and chooses Roll Back again.
+            fs::remove_dir(&stamp_path).unwrap();
+            FROM_READS_STAMP.with(|forced| forced.set(Some(true)));
+            let again = h.app(TO).reconcile(&mut |_| {}).await;
+            FROM_READS_STAMP.with(|forced| forced.set(None));
+            assert_eq!(again.unwrap(), Some(InstallOutcome::Restored), "{case}");
+            assert_eq!(bootstraps(&h), 1, "{case} {:?}", h.fake.trace());
+            let (document, stamp) = handoff_on_disk(&h);
+            assert_eq!(
+                shipped_v036_startup(&document, stamp.as_deref(), FROM, Some(&lower)),
+                ShippedStartup::LeavesStopped("v0.3.6 registration.rs:70-83 stamp matches"),
+                "{case} {document:#} {stamp:?}"
+            );
+        }
+    }
+}
+
 /// Codex l2r3 #3 (finish_old): the old app restores its own unloaded job
 /// (`Restored`), and a frozen CLI boots the new registration out before the
 /// wait reads launchd. The dispatch is journaled and the wait knows its own
