@@ -46,6 +46,32 @@ function progressText(state: UpdateState | null): string {
   }
 }
 
+/**
+ * Whether the dialog offers Cancel saved move. The backend refuses it once
+ * the bundled or restored daemon was started (`move_cancel_blocked`): a
+ * verification left inconclusive stays in `Verify`/`VerifyLegacy`, and a
+ * stop during verification goes back to `Start`/`StartLegacy`, so neither
+ * offers it; Resume move continues those.
+ */
+export function offersCancelSavedMove({
+  resume,
+  finished,
+  pending,
+  kind,
+}: {
+  resume: boolean;
+  finished: boolean;
+  pending: boolean;
+  kind: string | null | undefined;
+}): boolean {
+  return resume && !finished && !pending
+    && kind !== 'move_plist_decision'
+    && kind !== 'move_incomplete'
+    && kind !== 'move_cancel_blocked'
+    && kind !== 'move_verify_inconclusive'
+    && kind !== 'move_daemon_stopped';
+}
+
 function names(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item) => typeof item === 'string') : [];
 }
@@ -190,7 +216,7 @@ export function MoveDaemon({
           ) : (
             <>
               <Button onClick={() => setOpen(false)}>Close</Button>
-              {resume && !review && !incomplete && !finished && !pending && kind !== 'move_cancel_blocked' && (
+              {offersCancelSavedMove({ resume, finished, pending, kind }) && (
                 <Button onClick={() => move('cancel')}>Cancel saved move</Button>
               )}
               {repair && detail.can_resume === true && (
