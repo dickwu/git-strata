@@ -196,6 +196,10 @@ struct MoveRecord {
     schema_block: Option<GuiError>,
     #[serde(default)]
     retry_after_restore: bool,
+    /// The last verification ended on the permission prompt (Codex l2r1
+    /// #9): a Finish move click keeps it pending through inconclusive reads.
+    #[serde(default)]
+    permission_pending: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -722,6 +726,8 @@ impl MoveDaemon {
             // The record stays in `Verify`: the next click only re-verifies.
             // Never a rollback: the new daemon is ours and waits on the prompt.
             Err(e) if is_permission_pending(&e) => {
+                record.permission_pending = true;
+                self.save(Some(&record))?;
                 progress(UpdateState::PermissionPending);
                 Ok(())
             }
@@ -948,6 +954,7 @@ impl MoveDaemon {
                 service_attempt: None,
                 schema_block: None,
                 retry_after_restore: false,
+                permission_pending: false,
             },
             original,
             review,
@@ -1655,6 +1662,7 @@ impl MoveDaemon {
             &program,
             &record.bundle_version,
             record.predecessor.as_ref(),
+            record.permission_pending,
             progress,
         )
         .await
@@ -1952,6 +1960,8 @@ impl MoveDaemon {
         if let Err(e) = result {
             if is_permission_pending(&e) {
                 // The record stays in `VerifyLegacy`: the next click re-verifies.
+                record.permission_pending = true;
+                self.save(Some(record))?;
                 progress(UpdateState::PermissionPending);
                 return Ok(());
             }
@@ -2016,8 +2026,14 @@ impl MoveDaemon {
         if record.phase == Phase::StartLegacy {
             self.start_agent(record, Target::Legacy, progress).await?;
         }
-        self.verify(&record.old_program, &record.bundle_version, None, progress)
-            .await
+        self.verify(
+            &record.old_program,
+            &record.bundle_version,
+            None,
+            record.permission_pending,
+            progress,
+        )
+        .await
     }
 
     async fn release_rollback_hold(&self, record: &MoveRecord) -> Result<(), GuiError> {
@@ -2182,43 +2198,63 @@ impl MoveDaemon {
         program: &Path,
         version: &str,
         predecessor: Option<&DaemonIdentity>,
+        already_pending: bool,
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
         let since = clock.now();
         let mut budget = VERIFY_TIMEOUT;
         let mut last_progress = None;
+        // Codex l2r1 #9: pending is sticky. It starts set on a Finish move
+        // click and is set by the prompt from launchd's process for this
+        // program; only positive evidence (the job unloaded or running
+        // another program) clears it. An inconclusive read (`Busy starting`
+        // right after access was allowed, a transient launchctl or status
+        // failure) never turns a pending verification into a timeout, a
+        // rollback or `move_incomplete`.
+        let mut pending = already_pending;
         // Bounded (mythos 14b): the permission prompt spends the same budget,
         // so the command's lifecycle lock is never held without a limit.
         loop {
             let start = clock.monotonic();
-            let pending;
             let state = match self.job().await {
-                Ok(job) => match self.adapters.daemon.status().await {
-                    Ok(status) => {
-                        if self.disabled().await? {
-                            return Err(refuse(
-                                "agent_disabled",
-                                "The LaunchAgent is still disabled.",
-                            ));
+                Ok(job) => {
+                    let ours = job
+                        .as_ref()
+                        .is_some_and(|job| same_program(&job.program, program));
+                    match self.adapters.daemon.status().await {
+                        Ok(status) => match self.disabled().await {
+                            Ok(true) => {
+                                return Err(refuse(
+                                    "agent_disabled",
+                                    "The LaunchAgent is still disabled.",
+                                ));
+                            }
+                            Ok(false) => {
+                                verify_daemon(
+                                    job.as_ref(),
+                                    &status,
+                                    program,
+                                    Some(version),
+                                    predecessor,
+                                )?;
+                                return Ok(());
+                            }
+                            Err(_) if pending => UpdateState::WaitingDaemon { since },
+                            Err(e) => return Err(e),
+                        },
+                        Err(e) if tcc_pending(&e) => {
+                            // Only launchd's process for this program may end pending.
+                            pending = ours && job.as_ref().is_some_and(|job| job.pid.is_some());
+                            UpdateState::WaitingPermission
                         }
-                        verify_daemon(job.as_ref(), &status, program, Some(version), predecessor)?;
-                        return Ok(());
+                        Err(_) => {
+                            pending &= ours;
+                            UpdateState::WaitingDaemon { since }
+                        }
                     }
-                    Err(e) if tcc_pending(&e) => {
-                        // Only launchd's process for this program may end pending.
-                        pending = job.as_ref().is_some_and(|job| {
-                            job.pid.is_some() && same_program(&job.program, program)
-                        });
-                        UpdateState::WaitingPermission
-                    }
-                    Err(_) => {
-                        pending = false;
-                        UpdateState::WaitingDaemon { since }
-                    }
-                },
+                }
                 Err(e) if e.reason() == Some("launchctl_failed") => {
-                    pending = false;
                     UpdateState::WaitingDaemon { since }
                 }
                 Err(e) => return Err(e),

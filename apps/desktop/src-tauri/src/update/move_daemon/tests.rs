@@ -72,6 +72,12 @@ struct Sim {
     disable_times_out: bool,
     bundle_pid_quits_at: Option<u64>,
     tcc_for: u64,
+    /// After its prompt, the bundle daemon answers `Busy starting` until
+    /// this time (the post-grant startup).
+    starting_until: u64,
+    /// The restored legacy daemon (after Move's rollback bootstrap) waits on
+    /// the prompt until `.0`, then answers `Busy starting` until `.1`.
+    legacy_after_rollback: Option<(u64, u64)>,
     print_failed: bool,
     bundle_print_failures: u32,
     enable_count: u32,
@@ -120,6 +126,8 @@ impl Default for Sim {
             disable_times_out: false,
             bundle_pid_quits_at: None,
             tcc_for: 0,
+            starting_until: 0,
+            legacy_after_rollback: None,
             print_failed: false,
             bundle_print_failures: 0,
             enable_count: 0,
@@ -422,14 +430,32 @@ impl MoveDrain for Fake {
                 return Ok(status.clone());
             }
             let now = self.time.load(Ordering::Relaxed);
-            if sim.loaded == Loaded::Bundle && now < sim.tcc_for {
-                return Err(GuiError::new(
+            let asking = || {
+                GuiError::new(
                     Code::Busy,
                     "waiting for access",
                     json!({
                         "reason": "store_unavailable", "last_error": { "detail": { "errno": 13 } },
                     }),
-                ));
+                )
+            };
+            let starting = || move_error(Code::Busy, "starting", "the daemon is starting");
+            if sim.loaded == Loaded::Bundle && now < sim.tcc_for {
+                return Err(asking());
+            }
+            if sim.loaded == Loaded::Bundle && now < sim.starting_until {
+                return Err(starting());
+            }
+            if sim.loaded == Loaded::Legacy
+                && let Some((asks, starts)) = sim.legacy_after_rollback
+                && sim.events.iter().any(|event| event == "bootstrap:old")
+            {
+                if now < asks {
+                    return Err(asking());
+                }
+                if now < starts {
+                    return Err(starting());
+                }
             }
             let pid = match (sim.loaded, sim.new_start) {
                 (Loaded::Legacy, _) => sim.init_socket_pid.or(sim.pid),
@@ -2689,4 +2715,108 @@ async fn a_recorded_move_resumes_past_an_older_reregister_record() {
         test.run().await.unwrap_err().reason(),
         Some("reregister_pending")
     );
+}
+
+/// Codex l2r1 #9: once the prompt was seen, a `Busy starting` last poll
+/// (access was just allowed) is inconclusive: the Move ends pending in
+/// `Verify`, never `move_verify_timeout` and a rollback.
+#[tokio::test]
+async fn a_starting_reply_on_the_last_poll_keeps_the_move_pending() {
+    let test = Test::new(Sim {
+        tcc_for: 20,
+        starting_until: 10_000,
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert!(progress.contains(&UpdateState::WaitingPermission));
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::Verify);
+    let actions = test.actions();
+    assert!(!actions.contains(&"bootout:bundle".into()), "no rollback");
+
+    test.fake.time.store(10_000, Ordering::Relaxed);
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert_eq!(test.actions(), actions, "finishing changes nothing");
+}
+
+/// Codex l2r1 #9: a Finish move click whose reads are all inconclusive
+/// (`Busy starting`, never the prompt again) keeps the saved verification;
+/// launchd state changes only on positive evidence.
+#[tokio::test]
+async fn a_finish_move_click_with_inconclusive_reads_stays_pending() {
+    let test = Test::new(Sim {
+        tcc_for: 1_000,
+        starting_until: 10_000,
+        ..Sim::default()
+    });
+    test.mover.run(None, None, &mut |_| {}).await.unwrap();
+    test.recorded(Phase::Verify);
+    let actions = test.actions();
+
+    test.fake.time.store(1_000, Ordering::Relaxed);
+    let mut again = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| again.push(p))
+        .await
+        .unwrap();
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::Verify);
+    assert_eq!(test.actions(), actions, "no rollback, no launchctl change");
+
+    test.fake.time.store(10_000, Ordering::Relaxed);
+    let mut last = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| last.push(p))
+        .await
+        .unwrap();
+    assert_eq!(last.last(), Some(&UpdateState::Done));
+    assert_eq!(test.actions(), actions);
+}
+
+/// Codex l2r1 #9, rollback side (`VerifyLegacy`): the restored legacy
+/// daemon waits on the prompt, then answers `Busy starting`. The Move ends
+/// pending (never `move_incomplete`); a Finish move click with inconclusive
+/// reads stays pending; once it serves, the next click restores.
+#[tokio::test]
+async fn a_rollback_permission_wait_stays_pending_through_inconclusive_reads() {
+    let test = Test::new(Sim {
+        new_start: StartReply::WrongVersion,
+        legacy_after_rollback: Some((u64::MAX, u64::MAX)),
+        ..Sim::default()
+    });
+    let mut progress = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| progress.push(p))
+        .await
+        .unwrap();
+    assert_eq!(progress.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::VerifyLegacy);
+    let actions = test.actions();
+    assert!(actions.contains(&"bootstrap:old".into()));
+
+    let now = test.fake.time.load(Ordering::Relaxed);
+    test.fake.sim.lock().unwrap().legacy_after_rollback = Some((now, now + 10_000));
+    let mut again = Vec::new();
+    test.mover
+        .run(None, None, &mut |p| again.push(p))
+        .await
+        .unwrap();
+    assert_eq!(again.last(), Some(&UpdateState::PermissionPending));
+    test.recorded(Phase::VerifyLegacy);
+    assert_eq!(test.actions(), actions, "no launchctl change");
+
+    test.fake.time.store(now + 10_000, Ordering::Relaxed);
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_restored"));
+    assert!(!test.mover.has_pending_move().unwrap());
+    assert_eq!(test.actions(), actions);
 }
