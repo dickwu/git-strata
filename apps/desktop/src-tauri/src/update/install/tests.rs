@@ -145,6 +145,10 @@ struct FakeState {
     /// its two unloaded samples), a current CLI's `daemon stop` records a
     /// new intent in `config_dir`.
     stop_on_sleep: bool,
+    /// Codex l3r2 #3a: at the next enabled-state read while the job is
+    /// loaded (between `needs_bootstrap`'s two job reads), a 0.3.4-0.3.6
+    /// CLI boots the job out (no intent, no shutdown record).
+    frozen_bootout_on_enabled_check: bool,
 }
 
 impl Default for FakeState {
@@ -177,6 +181,7 @@ impl Default for FakeState {
             prepared: false,
             replace_txn_in_soft_wait: false,
             stop_on_sleep: false,
+            frozen_bootout_on_enabled_check: false,
             bootstrap_times_out_settled: false,
             frozen_bootout_after_bootstrap: false,
             hot_ready: false,
@@ -609,6 +614,13 @@ impl ServiceManager for Fake {
 
     fn print_disabled(&self, _: &str) -> Result<bool, GuiError> {
         let mut state = self.data();
+        if state.frozen_bootout_on_enabled_check && state.loaded {
+            state.frozen_bootout_on_enabled_check = false;
+            state.loaded = false;
+            state.pid = None;
+            state.boot_at = None;
+            self.record(&mut state, "frozen_bootout");
+        }
         let failures = if state.disabled {
             &mut state.transient_fence_failures
         } else {
@@ -2716,6 +2728,38 @@ async fn unchanged_with_a_registered_pidless_job_keeps_its_landing_evidence() {
     assert_eq!(bootstraps(&h), 0, "{:?}", h.fake.trace());
     assert!(h.txn().is_none());
     assert_frozen_stop_stays_stopped(&h, &config);
+}
+
+/// Codex l3r2 #3a: `needs_bootstrap` reads the registered pidless job,
+/// then checks the enabled state, then reads the job again. A frozen CLI
+/// stop between those reads is a stop of a job this recovery saw loaded:
+/// it closes `Unchanged` without a bootstrap and keeps the stop for the
+/// supervisor.
+#[tokio::test]
+async fn a_frozen_stop_between_the_recovery_reads_is_not_bootstrapped() {
+    let h = Harness::new();
+    h.record(Phase::Unchanged, false, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.loaded = true;
+        f.disabled = false;
+        f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
+        f.frozen_bootout_on_enabled_check = true;
+    }
+    assert_eq!(h.reconcile().await, InstallOutcome::Unchanged);
+    let trace = h.fake.trace();
+    assert!(trace.contains(&"frozen_bootout"), "{trace:?}");
+    assert_eq!(bootstraps(&h), 0, "{trace:?}");
+    assert!(!h.fake.data().loaded);
+    assert!(h.txn().is_none());
+    assert!(crate::update::reregister_journal::external_unload(
+        &h.coordinator.store,
+        &config
+    ));
 }
 
 /// A frozen CLI stop unloads the job after the transaction closed; the

@@ -3360,7 +3360,20 @@ impl InstallCoordinator {
         }
         let details = self.store.install_details(txn)?;
         progress(UpdateState::StartingDaemon);
-        let bootstrap = self.needs_bootstrap(txn).await?;
+        let bootstrap = match self.needs_bootstrap(txn).await? {
+            StartNeed::Loaded => false,
+            StartNeed::Unloaded => true,
+            StartNeed::StoppedSinceRead { .. } => {
+                // Codex l3r2 #3a: as a start that landed and is gone again
+                // (below), and a retry refuses the same way.
+                self.store
+                    .edit_install(txn, None, |details| details.loaded_seen = true)?;
+                progress(UpdateState::DaemonFailed {
+                    reason: "cli_stopped".into(),
+                });
+                return Err(super::registration::cli_stopped());
+            }
+        };
         if details.start_requested_ms.is_none()
             || (bootstrap
                 && (txn.phase == Phase::StartingDaemon.name()
@@ -3449,17 +3462,19 @@ impl InstallCoordinator {
         self.finish(txn, InstallOutcome::Updated, progress)
     }
 
-    async fn needs_bootstrap(&self, txn: &Txn) -> Result<bool, GuiError> {
+    async fn needs_bootstrap(&self, txn: &Txn) -> Result<StartNeed, GuiError> {
         if txn.was_enabled == Some(false) {
             return Err(agent_disabled());
         }
         let interrupted = txn.phase == Phase::Interrupted.name();
+        // Codex l3r2 #3a: the shutdown record seen with the first read, so
+        // a stop between the two reads is kept whether or not a running
+        // daemon records its exit.
+        let baseline = self.shutdown_identity().await;
+        let first_loaded = self.job().await?.is_some();
         // An earlier App may have crashed after recording Interrupted. Its
         // earlier lock and socket probes cannot authorize this enable.
-        if self.job().await?.is_none()
-            && interrupted
-            && !matches!(self.adapters.daemon.quiescent(), Ok(true))
-        {
+        if !first_loaded && interrupted && !matches!(self.adapters.daemon.quiescent(), Ok(true)) {
             return Err(not_quiescent());
         }
         self.restore_enabled(txn).await?;
@@ -3468,7 +3483,15 @@ impl InstallCoordinator {
         if unloaded && txn.was_enabled != Some(true) {
             return Err(unexpected());
         }
-        Ok(unloaded)
+        Ok(match (first_loaded, unloaded) {
+            (_, false) => StartNeed::Loaded,
+            // Codex l3r2 #3a: nothing between the reads unloads the job
+            // (they only enable it), so the job seen loaded and now gone
+            // was stopped by someone else (a 0.3.4-0.3.6 CLI records no
+            // intent). It is not bootstrapped again.
+            (true, true) => StartNeed::StoppedSinceRead { baseline },
+            (false, true) => StartNeed::Unloaded,
+        })
     }
 
     /// Slice 1b: every Install and rollback launch runs under the launch
@@ -3987,8 +4010,17 @@ impl InstallCoordinator {
             (details.launch_dispatched || details.loaded_seen, baseline)
         };
         match self.needs_bootstrap(txn).await {
-            Ok(true) if launched => return self.finish_stopped(txn, outcome, progress).await,
-            Ok(true) => {
+            Ok(StartNeed::StoppedSinceRead { baseline }) => {
+                // Codex l3r2 #3a: the job this recovery read loaded was
+                // stopped before its second read: closed, the stop kept.
+                self.require_previous(txn).await?;
+                self.note_external_stop_since(baseline).await;
+                return self.finish(txn, outcome, progress);
+            }
+            Ok(StartNeed::Unloaded) if launched => {
+                return self.finish_stopped(txn, outcome, progress).await;
+            }
+            Ok(StartNeed::Unloaded) => {
                 if txn.phase == Phase::Interrupted.name()
                     && !matches!(self.adapters.daemon.quiescent(), Ok(true))
                 {
@@ -3996,7 +4028,7 @@ impl InstallCoordinator {
                 }
                 self.launch_journaled(txn).await?;
             }
-            Ok(false) => {}
+            Ok(StartNeed::Loaded) => {}
             Err(error) if error.reason() == Some("update_not_quiescent") => {
                 return Ok(fence_uncertain(progress));
             }
@@ -4974,6 +5006,17 @@ thread_local! {
     /// Whether the transaction's `from` release reads the registration
     /// stamp, overriding its version (the harness restores "0.3.0").
     static FROM_READS_STAMP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// What [`InstallCoordinator::needs_bootstrap`] found on its second read.
+enum StartNeed {
+    /// The job is registered.
+    Loaded,
+    /// The job is not registered, and was not on the first read either.
+    Unloaded,
+    /// The first read saw the job and the second did not (Codex l3r2 #3a):
+    /// a stop, with the shutdown record seen before the first read.
+    StoppedSinceRead { baseline: Option<String> },
 }
 
 #[cfg(test)]
