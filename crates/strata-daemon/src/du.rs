@@ -625,6 +625,13 @@ pub struct Du {
     /// scan state is (Codex l2r1 #10).
     #[cfg(test)]
     after_figures: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Test only: added to the wall clock this `Du` reads (a walk that
+    /// takes minutes without waiting for them, Codex l2r3 #6).
+    #[cfg(test)]
+    skew_ms: Arc<AtomicU64>,
+    /// Test only: the sizing function background passes use.
+    #[cfg(test)]
+    walk: Mutex<Option<Arc<PassWalk>>>,
 }
 
 /// Owns the [`Du`]; stops its scan when dropped (the daemon going away).
@@ -686,6 +693,10 @@ impl Du {
             stop: AtomicBool::new(false),
             #[cfg(test)]
             after_figures: Mutex::new(None),
+            #[cfg(test)]
+            skew_ms: Arc::default(),
+            #[cfg(test)]
+            walk: Mutex::new(None),
         }))
     }
 
@@ -822,7 +833,7 @@ impl Du {
             let st = self.scan_state();
             (st.sweeps, lock(&self.cache).last_full)
         };
-        let now = now_ms();
+        let now = self.clock_ms();
         let listing = list_units(&self.root);
         let checkouts = lock(&self.checkouts).clone();
         let mut units = listing.units.clone();
@@ -919,6 +930,11 @@ impl Du {
                 }
             }
         }
+        // Codex l2r3 #6: an ordinary poll reports the scan as it was before
+        // this read queued anything, so a sweep that ended is observed as
+        // complete before the next partial pass (stale units) starts. A
+        // refresh reports after queueing: its sweep is owed from now.
+        let observed = (!refresh).then(|| self.scan_since(sweeps, last_full));
         self.enqueue(due, refresh);
         #[cfg(test)]
         if let Some(hook) = lock(&self.after_figures).take() {
@@ -1033,7 +1049,7 @@ impl Du {
                 },
                 "cumulative": self.cumulative(),
             },
-            "scan": self.scan_since(sweeps, last_full),
+            "scan": observed.unwrap_or_else(|| self.scan_since(sweeps, last_full)),
             "took_ms": t0.elapsed().as_millis() as u64,
         })
     }
@@ -1525,7 +1541,7 @@ impl Du {
                 st.active.insert(key.clone(), token.clone());
                 (key, token)
             };
-            let finished = self.scan_unit_inner(&key, &token, true, &|p, stop| usage_with(p, stop));
+            let finished = self.pass_walk(&key, &token);
             let save = {
                 let mut st = self.scan_state();
                 st.active.remove(&key);
@@ -1548,6 +1564,25 @@ impl Du {
                 self.save();
             }
         }
+    }
+
+    /// One unit of a background pass ([`Du::scan_unit_inner`] yielding to
+    /// a drain).
+    fn pass_walk(&self, key: &str, token: &AtomicBool) -> bool {
+        #[cfg(test)]
+        if let Some(walk) = lock(&self.walk).clone() {
+            return self.scan_unit_inner(key, token, true, &*walk);
+        }
+        self.scan_unit_inner(key, token, true, &|p, stop| usage_with(p, stop))
+    }
+
+    /// Wall time (ms) as this `Du` reads it (tests skew it).
+    fn clock_ms(&self) -> u64 {
+        #[cfg(test)]
+        let skew = self.skew_ms.load(Ordering::SeqCst);
+        #[cfg(not(test))]
+        let skew = 0;
+        now_ms() + skew
     }
 
     /// Size one unit now (the pass calls this; tests call it directly).
@@ -1607,15 +1642,19 @@ impl Du {
                 return !yielded.load(Ordering::SeqCst);
             }
         };
-        let started = now_ms();
         let t = Instant::now();
         match size(&path, &stopped) {
             Ok(u) => {
+                // Codex l2r3 #6: a unit is fresh for its TTL from when its
+                // walk ended. Stamped at the start, a walk longer than
+                // MUTABLE_TTL produced figures already stale, so every poll
+                // after a refresh queued it again and `scan.running` never
+                // read false.
                 let e = Entry {
                     fig: u.into(),
                     ino,
                     mtime_ns: mtime,
-                    as_of_ms: started,
+                    as_of_ms: self.clock_ms(),
                     took_ms: t.elapsed().as_millis() as u64,
                 };
                 // The last cancel check and the write are one `scan`
@@ -1761,6 +1800,10 @@ pub(crate) fn utility_io() {
 
 /// How a unit is sized: [`usage_with`] outside tests.
 type SizeFn = dyn Fn(&Path, &dyn Fn() -> bool) -> crate::Result<Usage>;
+
+/// Test only: a [`SizeFn`] a background pass can share ([`Du::walk`]).
+#[cfg(test)]
+type PassWalk = dyn Fn(&Path, &dyn Fn() -> bool) -> crate::Result<Usage> + Send + Sync;
 
 #[cfg(test)]
 mod tests {
@@ -3044,5 +3087,55 @@ mod tests {
             let again = du.report(false);
             assert_eq!(again["scan"]["running"], false, "{}", again["scan"]);
         }
+    }
+
+    /// Codex l2r3 #6: a configured checkout whose walk succeeds but takes
+    /// longer than [`MUTABLE_TTL`] (12 minutes here, on a skewed clock).
+    /// After the refresh's sweep ends, a poll reports the completion; an
+    /// ordinary poll never keeps `scan.running` true by queueing the next
+    /// partial pass before it answers.
+    #[test]
+    fn a_slow_successful_checkout_does_not_keep_a_refresh_running() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let (_pd, outside) = tmp();
+        file(&outside.join("app/f"), 9_000);
+        let du = Du::open(&root);
+        du.set_checkouts(BTreeMap::from([("app".to_owned(), outside.join("app"))]));
+        let skewed = du.skew_ms.clone();
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            let measured = usage_with(p, stop);
+            if p.ends_with("app") {
+                std::thread::sleep(Duration::from_millis(150));
+                skewed.fetch_add(12 * 60 * 1000, Ordering::SeqCst);
+            }
+            measured
+        });
+        *lock(&du.walk) = Some(walk);
+        let requested = now_ms();
+        du.report(true);
+        let mut finished = None;
+        for _ in 0..400 {
+            let r = du.report(false);
+            let scan = &r["scan"];
+            if scan["running"] == false
+                && scan["last_full"]["started"]
+                    .as_str()
+                    .and_then(|at| strata_types::serde_rfc3339::parse(at).ok())
+                    .is_some_and(|at| {
+                        at.duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis() as u64
+                            >= requested / 1000 * 1000
+                    })
+            {
+                finished = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let r = finished.expect("the refresh's sweep never read as complete");
+        assert_eq!(r["scan"]["unresolved"], json!([]), "{}", r["scan"]);
+        assert!(lock(&du.cache).units.contains_key("checkout/app"));
     }
 }

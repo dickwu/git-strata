@@ -1196,7 +1196,7 @@ at or after your request confirms the sweep. `running` stays true while a
 refresh is owed, also while an update, restart or move holds the scan back
 (`data.scan.paused` is true then). A cancel or a daemon restart ends the scan
 without that sweep. Every figure carries `as_of`
-(when it was measured) plus `stale` / `pending` unit counts. Read-only; needs
+(when its measurement finished) plus `stale` / `pending` unit counts. Read-only; needs
 the daemon.
 
 `data.scan` reports the background pass: `running` (a pass runs or a full
