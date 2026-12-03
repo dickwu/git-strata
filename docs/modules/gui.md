@@ -878,8 +878,10 @@ the previous bundle's registration stamp (`{version, cdhash}` in format 0,
 which 0.3.6 matches and this version never reads as evidence) and removes
 the transaction before relaunching. With no transaction, 0.3.6 leaves a down
 daemon whose stamp matches its bundle stopped, and 0.3.4 / 0.3.5 do nothing.
-If the stamp cannot be written, the handoff stays at `Relaunching` as
-before. A 0.3.7 or later restored app keeps the handoff and its own
+If the stamp cannot be written for a 0.3.6 restore, the rollback fails with
+`update_handoff_unrecorded` and nothing is relaunched (Codex l3r2 #2b); for
+0.3.4 / 0.3.5, which never read the stamp, the transaction is closed without
+it. A 0.3.7 or later restored app keeps the handoff and its own
 stop-aware wait.
 
 Absence is resolved on two reads (Codex l3r1 #6). A single read of Move's
