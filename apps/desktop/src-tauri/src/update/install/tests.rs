@@ -2834,6 +2834,112 @@ async fn a_frozen_stop_between_the_recovery_reads_is_not_bootstrapped() {
     ));
 }
 
+/// Codex l3r2 #3b, sealed cancel (`CancelAfterStop` -> `cancel_stopped`
+/// -> `resume_cancel`): the recovery kickstarts the loaded, stopped job
+/// and the wait times out with the transaction kept. A frozen CLI then
+/// boots the job out. The next app's recovery never starts it again (no
+/// bootstrap, no second kickstart); the sealed wait refuses an unloaded
+/// job before `resume_cancel` runs, so the transaction stays open.
+#[tokio::test]
+async fn a_frozen_stop_after_a_timed_out_sealed_cancel_is_not_restarted() {
+    let h = Harness::new();
+    h.record(Phase::CancelAfterStop, true, None);
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.disabled = false;
+        f.loaded = true;
+        f.boot = Boot::Never;
+        f.config_dir = Some(config.clone());
+    }
+    let error = h.app(FROM).reconcile(&mut |_| {}).await.unwrap_err();
+    assert_eq!(error.reason(), Some("start_timeout"));
+    assert_eq!(h.txn().unwrap().phase, Phase::CancelAfterStop.name());
+    let first = h.fake.trace();
+    assert_eq!(bootstraps(&h), 0, "{first:?}");
+    assert_eq!(
+        first.iter().filter(|op| **op == "kickstart").count(),
+        1,
+        "{first:?}"
+    );
+
+    {
+        let mut f = h.fake.data();
+        f.loaded = false;
+        f.pid = None;
+        f.boot_at = None;
+    }
+    let again = h.app(FROM).reconcile(&mut |_| {}).await;
+    let trace = h.fake.trace();
+    assert_eq!(bootstraps(&h), 0, "{again:?} {trace:?}");
+    assert_eq!(
+        trace.iter().filter(|op| **op == "kickstart").count(),
+        1,
+        "{again:?} {trace:?}"
+    );
+    assert!(!h.fake.data().loaded, "{again:?}");
+    assert_eq!(
+        again.unwrap_err().reason(),
+        Some("update_agent_unloaded"),
+        "{trace:?}"
+    );
+    assert!(h.txn().is_some());
+}
+
+/// Codex l3r2 #3a, forward start (`start_new`): the same frozen stop
+/// between `needs_bootstrap`'s reads of the installed target's registered
+/// job. The start refuses `cli_stopped` without a bootstrap and journals
+/// `loaded_seen`, so the next recovery keeps the stop too.
+#[tokio::test]
+async fn a_frozen_stop_between_the_start_reads_is_not_bootstrapped() {
+    let h = Harness::new();
+    let txn = h.record(Phase::StartingDaemon, true, Some(true));
+    let config = h._dir.path().join("cfg");
+    fs::create_dir_all(&config).unwrap();
+    {
+        let mut f = h.fake.data();
+        f.pid = None;
+        f.loaded = true;
+        f.disabled = false;
+        f.boot = Boot::Never;
+        f.bundle = Some(TO);
+        f.daemon_version = TO;
+        f.config_dir = Some(config.clone());
+        f.frozen_bootout_on_enabled_check = true;
+    }
+    let mut states = Vec::new();
+    let error = h
+        .app(TO)
+        .reconcile(&mut |state| states.push(state))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    let first = h.fake.trace();
+    assert!(first.contains(&"frozen_bootout"), "{first:?}");
+    assert_eq!(bootstraps(&h), 0, "{first:?}");
+    assert!(!h.fake.data().loaded);
+    assert!(
+        states.contains(&UpdateState::DaemonFailed {
+            reason: "cli_stopped".into()
+        }),
+        "{states:?}"
+    );
+    assert!(
+        h.coordinator
+            .store
+            .install_details(&txn)
+            .unwrap()
+            .loaded_seen
+    );
+
+    // The next app's recovery finds the job unloaded: still no bootstrap.
+    let _ = h.app(TO).reconcile(&mut |_| {}).await;
+    assert_eq!(bootstraps(&h), 0, "{:?}", h.fake.trace());
+    assert!(!h.fake.data().loaded);
+}
+
 /// A frozen CLI stop unloads the job after the transaction closed; the
 /// supervisor's pass ([`crate::update::registration`]: an unloaded job with
 /// `external_unload` is `StayStopped`) must not start it again.
