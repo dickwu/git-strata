@@ -90,6 +90,9 @@ struct Sim {
     /// An earlier owner's timed-out `enable` lands (lifting the disable)
     /// and exits just as the outstanding-mutation probe runs.
     late_enable_on_probe: bool,
+    /// Codex l2r2 #5: the installed plist is rewritten inside the launch
+    /// gate, at the settle probe right before a bootstrap.
+    swap_plist_before_bootstrap: bool,
 }
 
 impl Default for Sim {
@@ -135,6 +138,7 @@ impl Default for Sim {
             outstanding: false,
             stop_on_bootout: None,
             late_enable_on_probe: false,
+            swap_plist_before_bootstrap: false,
         }
     }
 }
@@ -245,7 +249,17 @@ impl ServiceManager for Fake {
     }
 
     fn mutation_outstanding(&self, _: &str) -> Result<bool, GuiError> {
+        let bootstrapping = self
+            .saved()
+            .is_some_and(|record| record.service_attempt == Some(ServiceAttempt::Bootstrap));
         let mut sim = self.sim.lock().unwrap();
+        if sim.swap_plist_before_bootstrap && bootstrapping && sim.loaded == Loaded::None {
+            sim.swap_plist_before_bootstrap = false;
+            let mut bytes = fs::read(self.plist()).unwrap();
+            bytes.push(b' ');
+            fs::write(self.plist(), bytes).unwrap();
+            sim.events.push("plist-replaced".into());
+        }
         if sim.late_enable_on_probe && sim.disabled {
             sim.late_enable_on_probe = false;
             sim.disabled = false;
@@ -845,6 +859,33 @@ async fn a_cli_stop_while_the_move_has_the_job_unloaded_holds() {
         Some("bootstrap:bundle")
     );
     assert!(test.fake.saved().is_none());
+}
+
+// Codex l2r2 #5: the installed plist is replaced after Move compared it,
+// while its bootstrap waits inside the launch gate. Compared again right
+// before bootstrap, it is refused: nothing loads, and the move stops for
+// the user (the replaced plist is theirs to compare).
+#[tokio::test]
+async fn a_plist_replaced_inside_the_gate_is_never_bootstrapped() {
+    let test = Test::new(Sim {
+        swap_plist_before_bootstrap: true,
+        ..Sim::default()
+    });
+    let error = test.run().await.unwrap_err();
+    assert_eq!(error.reason(), Some("move_incomplete"));
+    assert_eq!(
+        error.detail["cause"],
+        "The installed LaunchAgent no longer matches the plist saved by the move."
+    );
+    assert!(
+        !test.fake.sim.lock().unwrap().swap_plist_before_bootstrap,
+        "replaced in the gate"
+    );
+    assert!(
+        !test.actions().iter().any(|a| a.starts_with("bootstrap")),
+        "{:?}",
+        test.actions()
+    );
 }
 
 // The same for the rollback's legacy bootstrap: a stop during its unloaded

@@ -435,19 +435,25 @@ impl MoveDaemon {
         let config_dir = super::registration::config_dir_for_home(&self.home);
         let result = self
             .service(move |s| {
-                if let Some(expected) = expected
-                    && read_optional(&plist)?.as_deref() != Some(expected.as_slice())
-                {
-                    return Err(plist_changed());
-                }
+                let unchanged = || {
+                    if let Some(expected) = &expected
+                        && read_optional(&plist)?.as_deref() != Some(expected.as_slice())
+                    {
+                        return Err(plist_changed());
+                    }
+                    Ok(())
+                };
                 match attempt {
-                    ServiceAttempt::Disable => s.disable(AGENT_LABEL),
-                    ServiceAttempt::Enable => s.enable(AGENT_LABEL),
+                    ServiceAttempt::Disable => unchanged().and_then(|()| s.disable(AGENT_LABEL)),
+                    ServiceAttempt::Enable => unchanged().and_then(|()| s.enable(AGENT_LABEL)),
                     // Codex l2r1 #1: under the launch gate, like every launch
                     // the app dispatches on its own, so a CLI stop recorded
-                    // while Move had the job unloaded holds.
+                    // while Move had the job unloaded holds. Codex l2r2 #5:
+                    // the saved bytes are compared inside the gate, right
+                    // before bootstrap reads the pathname.
                     ServiceAttempt::Bootstrap => {
                         super::registration::gated_launch(&config_dir, s, || {
+                            unchanged()?;
                             super::registration::drop_stamp_before(
                                 &update_json,
                                 super::registration::RegistrationChange::MoveBootstrap,
