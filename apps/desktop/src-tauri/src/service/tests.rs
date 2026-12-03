@@ -1821,3 +1821,67 @@ fn a_cli_stop_during_a_slow_enable_holds_the_reregister() {
     assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
     assert!(intent.exists());
 }
+
+/// Codex l2r3 #3: Start bootstraps an installed, unloaded plist with launch
+/// evidence and its shutdown baseline, like the supervisor's own first
+/// bootstrap. A 0.3.4-0.3.6 CLI that boots the new job out before the
+/// daemon records anything is then recognised (`external_unload`), so the
+/// supervisor leaves it stopped.
+#[test]
+fn start_journals_its_bootstrap_of_an_unloaded_job() {
+    let h = home(true);
+    let dir = crate::update::registration::config_dir_for_home(h.path());
+    std::fs::create_dir_all(crate::update::cache::path(h.path()).parent().unwrap()).unwrap();
+    let old = OldProcess::new(0);
+    *old.loaded.lock().unwrap() = false;
+    let watched = old.clone();
+    let probe = move || {
+        std::future::ready(if watched.count(Verb::Bootstrap) > 0 {
+            Ok(json!({}))
+        } else {
+            down()
+        })
+    };
+    let starter = Starter::new(
+        Some(h.path().to_path_buf()),
+        Some(h.path().to_path_buf()),
+        old.clone(),
+        FAST,
+    )
+    .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())));
+    let mut on = |_p: Progress| {};
+    let started = rt().block_on(starter.start(probe, &mut on)).unwrap();
+    assert_eq!(started.action, Action::Bootstrap);
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
+    let store = crate::update::txn::TxnStore::new(crate::update::cache::path(h.path()));
+    assert!(crate::update::reregister_journal::external_unload(
+        &store, &dir
+    ));
+    assert_eq!(
+        crate::update::reregister_journal::pending(&store).unwrap(),
+        None,
+        "the record closed once the child settled"
+    );
+}
+
+/// Codex l2r3 #3: Start watches a changed build's old process. A frozen
+/// CLI boots the whole job out meanwhile: that is a stop, not a process
+/// exit (which leaves the registration loaded), so nothing is re-registered.
+#[test]
+fn start_never_reregisters_a_job_booted_out_while_it_observed() {
+    let h = home(true);
+    let old = OldProcess::new(u32::MAX);
+    let watched = old.clone();
+    let probe = move || {
+        *watched.loaded.lock().unwrap() = false;
+        std::future::ready(down())
+    };
+    let mut on = |_p: Progress| {};
+    let error = rt()
+        .block_on(changed_build_starter(h.path(), old.clone()).start(probe, &mut on))
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("cli_stopped"), "{error:?}");
+    for verb in [Verb::Kickstart, Verb::Bootstrap, Verb::Enable] {
+        assert_eq!(old.count(verb), 0, "{verb:?} in {:?}", old.calls());
+    }
+}

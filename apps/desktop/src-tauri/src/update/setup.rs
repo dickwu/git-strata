@@ -603,13 +603,22 @@ impl Setup<'_> {
         let config_dir = self.paths.config_dir();
         fs::create_dir_all(&config_dir).map_err(|e| file_error(&config_dir, e))?;
         starting();
-        crate::update::registration::launch_under(&gate, self.service, || {
-            crate::update::registration::drop_stamp_before(
-                &crate::update::cache::path(&self.paths.home),
-                crate::update::registration::RegistrationChange::SetupBootstrap,
-            );
-            self.service.bootstrap(&plist_path)
-        })
+        // Codex l2r3 #3: journaled with launch evidence and its shutdown
+        // baseline (like the supervisor's first bootstrap), so a frozen
+        // CLI's bootout of the new job before its daemon records anything
+        // holds instead of being started again by the supervisor.
+        let journal =
+            crate::update::txn::TxnStore::new(crate::update::cache::path(&self.paths.home));
+        crate::update::registration::bootstrap_journaled(
+            self.service,
+            &plist_path,
+            // The plist is the one rendered and published above, under this gate.
+            None,
+            &journal,
+            &gate_dir,
+            Some(&gate),
+            crate::update::registration::RegistrationChange::SetupBootstrap,
+        )
     }
 }
 
@@ -1350,6 +1359,34 @@ mod tests {
         .unwrap();
         assert!(fake.calls.lock().unwrap().contains(&"bootstrap"));
         assert!(!intent.exists());
+    }
+
+    // Codex l2r3 #3: first Setup's bootstrap is journaled with launch
+    // evidence and its shutdown baseline, so a frozen CLI that boots the new
+    // job out before the daemon records anything is recognised and the
+    // supervisor leaves it stopped.
+    #[test]
+    fn setup_journals_its_bootstrap() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, picks) = fixture(temp.path());
+        let fake = Fake::default();
+        Setup {
+            paths: &paths,
+            service: &fake,
+            exec: &fake,
+        }
+        .bootstrap(Some(picks), 8, &mut None, || Ok(()), || {})
+        .unwrap();
+        assert!(fake.calls.lock().unwrap().contains(&"bootstrap"));
+        let store = crate::update::txn::TxnStore::new(crate::update::cache::path(&paths.home));
+        let dir = crate::update::registration::config_dir_for_home(&paths.home);
+        assert!(crate::update::reregister_journal::external_unload(
+            &store, &dir
+        ));
+        assert_eq!(
+            crate::update::reregister_journal::pending(&store).unwrap(),
+            None
+        );
     }
 
     // Codex l2r2 #2: a Stop issued while the folder picker is open (after

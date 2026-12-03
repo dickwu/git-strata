@@ -682,13 +682,17 @@ pub fn reregister_down_daemon(
     journal: &TxnStore,
     config_dir: &Path,
 ) -> Result<(), GuiError> {
-    reregister_down_daemon_gated(service, plist, journal, config_dir, None, None)
+    reregister_down_daemon_gated(service, plist, journal, config_dir, None, None, true)
 }
 
 /// [`reregister_down_daemon`] for a caller that already holds the launch
 /// gate (`held`, Start); otherwise the launch takes it. With `program`
 /// (the supervisor), the plist must still name it inside the gated
-/// dispatch, right before `bootstrap` (Codex l2r1 #5).
+/// dispatch, right before `bootstrap` (Codex l2r1 #5). With
+/// `bootstrap_unloaded` false (Start, which saw the job loaded), a job that
+/// is no longer loaded at all was booted out by someone else (a 0.3.4-0.3.6
+/// CLI stop, Codex l2r3 #3): it is left unloaded (`cli_stopped`), never
+/// bootstrapped.
 pub fn reregister_down_daemon_gated(
     service: &dyn ServiceManager,
     plist: &Path,
@@ -696,6 +700,7 @@ pub fn reregister_down_daemon_gated(
     config_dir: &Path,
     held: Option<&LaunchGate>,
     program: Option<&Path>,
+    bootstrap_unloaded: bool,
 ) -> Result<(), GuiError> {
     let launch = |dispatch: &dyn Fn() -> Result<(), GuiError>| match held {
         Some(gate) => launch_under(gate, service, dispatch),
@@ -753,6 +758,9 @@ pub fn reregister_down_daemon_gated(
                 }
             }
         }
+        AgentState::Installed if !bootstrap_unloaded => {
+            return Err(unloaded_elsewhere());
+        }
         AgentState::Installed => {
             // Codex r3 #3: never enable here (a disabled label is a fence
             // someone owns), and journal the bootstrap: a timed-out child
@@ -764,26 +772,60 @@ pub fn reregister_down_daemon_gated(
                     json!({"reason": "agent_disabled"}),
                 ));
             }
-            // Codex l2r2 #4: with launch evidence and its shutdown baseline,
-            // so a frozen CLI's bootout of the job this loads holds.
-            reregister_journal::begin_bootstrap(journal, plist, config_dir)?;
-            drop_stamp_before(journal.path(), RegistrationChange::BootstrapUnloaded);
-            let dispatched = Cell::new(false);
-            let result =
-                launch(&|| journaled_bootstrap(service, plist, program, journal, &dispatched));
-            match &result {
-                Ok(()) => {
-                    let _ = reregister_journal::mark_bootstrapped(journal);
-                }
-                Err(error) => {
-                    reregister_journal::launch_failed(journal, service, dispatched.get(), error)
-                }
-            }
-            reregister_journal::settle(journal, service);
-            result?;
+            bootstrap_journaled(
+                service,
+                plist,
+                program,
+                journal,
+                config_dir,
+                held,
+                RegistrationChange::BootstrapUnloaded,
+            )?;
         }
     }
     Ok(())
+}
+
+/// Codex l2r3 #3: the job the app watched (or verified) was loaded and is
+/// now absent from launchd: someone else booted it out (a 0.3.4-0.3.6 CLI
+/// `daemon stop` records no intent). It stays stopped until Start.
+pub fn unloaded_elsewhere() -> GuiError {
+    let mut error = cli_stopped();
+    error.detail["observed"] = json!("unloaded");
+    error
+}
+
+/// Codex l2r2 #4 / l2r3 #3: bootstrap an installed, unloaded job (the
+/// supervisor's first bootstrap, Start, first Setup) with launch evidence
+/// and its shutdown baseline, so a frozen CLI's bootout of the job this
+/// loads, before its daemon records anything, holds
+/// ([`reregister_journal::external_unload`]). Under `held`, else the gate is
+/// taken here. A record of another flow refuses before anything changes.
+pub fn bootstrap_journaled(
+    service: &dyn ServiceManager,
+    plist: &Path,
+    program: Option<&Path>,
+    journal: &TxnStore,
+    config_dir: &Path,
+    held: Option<&LaunchGate>,
+    change: RegistrationChange,
+) -> Result<(), GuiError> {
+    reregister_journal::begin_bootstrap(journal, plist, config_dir)?;
+    drop_stamp_before(journal.path(), change);
+    let dispatched = Cell::new(false);
+    let dispatch = || journaled_bootstrap(service, plist, program, journal, &dispatched);
+    let result = match held {
+        Some(gate) => launch_under(gate, service, dispatch),
+        None => gated_launch(config_dir, service, dispatch),
+    };
+    match &result {
+        Ok(()) => {
+            let _ = reregister_journal::mark_bootstrapped(journal);
+        }
+        Err(error) => reregister_journal::launch_failed(journal, service, dispatched.get(), error),
+    }
+    reregister_journal::settle(journal, service);
+    result
 }
 
 /// launchd's PID for this home's registration, read after `status` and
@@ -1082,6 +1124,7 @@ pub fn recover_sync(
                 config_dir,
                 None,
                 Some(program),
+                true,
             )?;
         }
     }
@@ -2938,16 +2981,26 @@ mod stamp_drop_enumeration {
                 .into_owned();
             let lines = code_lines(&fs::read_to_string(file).unwrap());
             let mut current = None;
+            // Codex l2r3 #3: `bootstrap_journaled` drops the stamp for the
+            // change its caller passes (an argument a few lines below).
+            let mut journaled_call = None;
             for (i, line) in lines.iter().enumerate() {
                 if let Some(name) = fn_name(line) {
                     current = Some(name.to_owned());
+                }
+                if line.contains("bootstrap_journaled(") && fn_name(line).is_none() {
+                    journaled_call = Some(i);
                 }
                 if let Some(at) = line.find("RegistrationChange::") {
                     let rest = &line[at + "RegistrationChange::".len()..];
                     let end = rest
                         .find(|c: char| !(c.is_alphanumeric() || c == '_'))
                         .unwrap_or(rest.len());
-                    if rel != "update/registration.rs" || line.contains("drop_stamp_before") {
+                    let journaled = journaled_call.is_some_and(|at| i - at <= LOOKBACK);
+                    if rel != "update/registration.rs"
+                        || line.contains("drop_stamp_before")
+                        || journaled
+                    {
                         used.insert(rest[..end].to_owned());
                     }
                 }

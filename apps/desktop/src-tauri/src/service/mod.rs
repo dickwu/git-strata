@@ -723,29 +723,46 @@ impl Starter {
                         None => checked(),
                     }
                 };
-                match journal.filter(|_| reregister) {
-                    Some(store) => match crate::update::registration::reregister_down_daemon_gated(
-                        sm.as_ref(),
-                        &p,
-                        &store,
-                        &dir,
-                        held.as_ref(),
-                        program.as_deref(),
-                    ) {
-                        // A changed build is never kickstarted (Codex r3
-                        // #5): the old process may exit at any moment and
-                        // a kickstart would then launch the new binary on
-                        // the old registration. Send nothing; watch it. The
-                        // gate is let go while watching (a CLI stop may run;
-                        // the later re-register takes the gate and honours
-                        // its intent).
-                        Err(e) if e.reason() == Some("daemon_still_running") => {
-                            drop(held);
-                            Ok(Some(store))
+                match journal {
+                    Some(store) if reregister => {
+                        match crate::update::registration::reregister_down_daemon_gated(
+                            sm.as_ref(),
+                            &p,
+                            &store,
+                            &dir,
+                            held.as_ref(),
+                            program.as_deref(),
+                            false,
+                        ) {
+                            // A changed build is never kickstarted (Codex r3
+                            // #5): the old process may exit at any moment and
+                            // a kickstart would then launch the new binary on
+                            // the old registration. Send nothing; watch it. The
+                            // gate is let go while watching (a CLI stop may run;
+                            // the later re-register takes the gate and honours
+                            // its intent).
+                            Err(e) if e.reason() == Some("daemon_still_running") => {
+                                drop(held);
+                                Ok(Some(store))
+                            }
+                            other => other.map(|()| None),
                         }
-                        other => other.map(|()| None),
-                    },
-                    None => go(action).map(|()| None),
+                    }
+                    // Codex l2r3 #3: an unloaded job is bootstrapped with
+                    // launch evidence, like the supervisor's first bootstrap.
+                    Some(store) if action == Action::Bootstrap => {
+                        crate::update::registration::bootstrap_journaled(
+                            sm.as_ref(),
+                            &p,
+                            program.as_deref(),
+                            &store,
+                            &dir,
+                            held.as_ref(),
+                            crate::update::registration::RegistrationChange::StartBootstrap,
+                        )
+                        .map(|()| None)
+                    }
+                    _ => go(action).map(|()| None),
                 }
             })
             .await
@@ -808,6 +825,7 @@ where
                 &d,
                 None,
                 program.as_deref(),
+                false,
             );
             (result, journal)
         })
