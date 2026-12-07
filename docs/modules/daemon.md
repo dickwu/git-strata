@@ -1438,6 +1438,11 @@ activity registry), never from the file system or the store, and none waits for
   checkouts first, then the small store units and `.name` staging trees, then
   bases and deps, and `store/trash` / `store/trash-purge` last; within a rank
   a never-measured unit goes before a stale one. Only the order changed.
+- Trash purger (`purge::run`, feature `gc.purge`; 0.3.8): `PURGE_THREADS` = 3
+  threads at the default I/O and QoS priority (`du::worker_io`; 0.3.7 had one
+  thread at utility priority, which on a busy volume left staged entries
+  undeleted for hours). Each drain-bounded step takes only entries no other
+  thread has claimed.
 
 `du`'s `scan` gains `active` and `unresolved` (§5.12). `unresolved` holds one
 `{unit, error, at}` per unit whose last measurement failed and drops it when the
