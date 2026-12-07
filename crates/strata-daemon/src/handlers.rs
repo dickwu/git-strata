@@ -936,7 +936,8 @@ fn old_tree_loop_with_retry(
     retry_delay: std::time::Duration,
     after_admit: impl Fn(),
 ) {
-    // Background work: this thread's disk I/O at utility priority, like du.
+    // Background work: this thread's disk I/O at utility priority (du's
+    // workers no longer are: see `du::worker_io`).
     crate::du::utility_io();
     let flag = Arc::new(AtomicBool::new(false));
     // What the claims and the sweep stop on: shutdown (`flag`, sticky) or a

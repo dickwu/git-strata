@@ -14,8 +14,8 @@
 //! `report` lists the units (one readdir per directory level, one lstat per
 //! unit), answers from the cache with an as-of time per figure and queues
 //! every missing or stale unit for the background pass; `refresh` queues
-//! all of them. One pass at a time, [`WORKERS`] threads, I/O at utility
-//! priority, cancelled when the daemon stops.
+//! all of them. One pass at a time, [`WORKERS`] threads at the default I/O
+//! and QoS priority ([`worker_io`]), cancelled when the daemon stops.
 //!
 //! Session savings: what full copies would occupy (logical) minus what the
 //! session owns alone (private). `sessions.jsonl` gets one line per session
@@ -49,8 +49,10 @@ use strata_apfs::{Usage, usage_of, usage_with};
 pub const MUTABLE_TTL: Duration = Duration::from_secs(600);
 /// Immutable units are re-sized after this even when their root looks unchanged.
 pub const IMMUTABLE_TTL: Duration = Duration::from_secs(24 * 3600);
-/// Scan threads of one pass.
-pub const WORKERS: usize = 4;
+/// Scan threads of one pass. 0.3.8: three, at the default I/O priority (a
+/// utility-priority walk of a cold tree was measured at least 7-12 times
+/// slower than a default one while the volume was busy; peilin 2026-12-07).
+pub const WORKERS: usize = 3;
 /// How long a hold waits for a running scan of its session to stop
 /// (status-perf D8); past it the caller gets `Busy du_cancel_timeout`.
 pub const HOLD_WAIT: Duration = Duration::from_secs(5);
@@ -1500,12 +1502,12 @@ impl Du {
     /// One pass: workers drain the queue; then save and stop (or go again
     /// if keys arrived meanwhile).
     fn pass(&self) {
-        utility_io();
+        worker_io();
         loop {
             std::thread::scope(|s| {
                 for _ in 0..WORKERS {
                     s.spawn(|| {
-                        utility_io();
+                        worker_io();
                         self.work();
                     });
                 }
@@ -1616,8 +1618,13 @@ impl Du {
     /// a drain).
     fn pass_walk(&self, key: &str, token: &AtomicBool) -> bool {
         #[cfg(test)]
-        if let Some(walk) = lock(&self.walk).clone() {
-            return self.scan_unit_inner(key, token, true, &*walk);
+        {
+            // Cloned out first: the guard must not stay held for the walk,
+            // or the workers of a test pass would run one at a time.
+            let walk = lock(&self.walk).clone();
+            if let Some(walk) = walk {
+                return self.scan_unit_inner(key, token, true, &*walk);
+            }
         }
         self.scan_unit_inner(key, token, true, &|p, stop| usage_with(p, stop))
     }
@@ -1832,6 +1839,8 @@ impl Du {
 
 unsafe extern "C" {
     fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+    #[cfg(test)]
+    fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
 }
 
 /// This thread's disk I/O at utility priority (sys/resource.h:
@@ -1841,6 +1850,19 @@ pub(crate) fn utility_io() {
     unsafe {
         setiopolicy_np(0, 1, 4);
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
+    }
+}
+
+/// This thread's disk I/O and CPU at the default priority (IOPOL_DEFAULT 0,
+/// QOS_CLASS_DEFAULT). The du workers use it: under utility priority the
+/// kernel delays their metadata reads behind every other job on the volume
+/// (backups, catch-up clones, agents' builds), so a sweep of a few thousand
+/// units took hours. Set explicitly, because a thread inherits the policy of
+/// the thread that spawned it. A drain still stops the pass between units.
+pub(crate) fn worker_io() {
+    unsafe {
+        setiopolicy_np(0, 1, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
     }
 }
 
@@ -2937,6 +2959,55 @@ mod tests {
 
     /// A lease also stops the walk of one big unit: nothing is written or
     /// recorded as failed, and the caller is told to queue the unit again.
+    /// 0.3.8: a pass sizes units on [`WORKERS`] (three) threads at the
+    /// default disk and CPU priority, not utility, whatever priority the
+    /// thread that kicked the pass had.
+    #[test]
+    fn pass_workers_run_three_wide_at_default_priority() {
+        assert_eq!(WORKERS, 3);
+        let (_td, root) = tmp();
+        layout(&root);
+        for n in 0..12 {
+            file(&root.join(format!("sessions/s-w{n:07}/app/f")), 100);
+        }
+        let seen: Arc<Mutex<Vec<(i32, u32)>>> = Arc::default();
+        let live = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let du = Du::open(&root);
+        let (s2, l2, p2) = (seen.clone(), live.clone(), peak.clone());
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            let io = unsafe { getiopolicy_np(0, 1) };
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut rel = 0;
+            unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel) };
+            lock(&s2).push((io, qos as u32));
+            let now = l2.fetch_add(1, Ordering::SeqCst) + 1;
+            p2.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            l2.fetch_sub(1, Ordering::SeqCst);
+            usage_with(p, stop)
+        });
+        *lock(&du.walk) = Some(walk);
+        // The thread that kicks the pass is a utility one, as a background
+        // request thread may be: the workers must not inherit it.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                utility_io();
+                du.report(true);
+            });
+        });
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let seen = lock(&seen);
+        assert!(seen.len() >= 12, "{} walks", seen.len());
+        assert!(
+            seen.iter()
+                .all(|(io, qos)| *io == 0 && *qos == libc::qos_class_t::QOS_CLASS_DEFAULT as u32),
+            "{seen:?}"
+        );
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=3).contains(&peak), "peak {peak} walks at once");
+    }
+
     #[test]
     fn a_drain_stops_a_walk_in_progress_and_records_nothing() {
         let (_td, root) = tmp();
