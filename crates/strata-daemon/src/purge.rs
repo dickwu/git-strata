@@ -104,6 +104,11 @@ fn work(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
         core.purger.steps.fetch_add(1, Ordering::Relaxed);
         match step {
             Ok(Ok(s)) if s.halted => std::thread::sleep(BETWEEN_STEPS),
+            // Everything left is claimed by the other threads: stay available
+            // (entries gc stages meanwhile are listed on the next step)
+            // instead of leaving the round, which the coordinator only ends
+            // when every thread has (Codex du-speed r1 #3).
+            Ok(Ok(s)) if s.remaining > 0 => std::thread::sleep(Duration::from_millis(100)),
             Ok(Ok(_)) => break,
             Ok(Err(e)) if e.code == Code::Busy => std::thread::sleep(Duration::from_millis(100)),
             Ok(Err(e)) => {

@@ -354,7 +354,7 @@ down or older). They are read from memory, so they never slow the reply:
   the store, sessions and every repo checkout share it, so an external-disk root
   reports the external disk, not the startup disk.
 - `scan`: the size scan's counts `{running, active, queued, done, full,
-  unresolved_n}` (see [Disk usage](#disk-usage-du)).
+  unresolved_n, measured_bytes, measured_files}` (see [Disk usage](#disk-usage-du)).
 - `holders[]` items gain `origin` (`request` or `background`) and
   `elapsed_ms` (how long the lock has been held). Their `session` is the session
   the holder works on when it names one (a catch-up move names the session it
@@ -1210,7 +1210,10 @@ a directory that cannot be read keeps the entries of the units under it). A
 plain reads retry it 10 minutes after the failure, so a unit that always fails
 never keeps `running` true.
 `daemon status` carries `running`, `paused`, `active`, `queued`, `done`, `full` and
-`unresolved_n` (the length of `unresolved`) as `data.scan`.
+`unresolved_n` (the length of `unresolved`) as `data.scan`; both also carry
+`measured_bytes` and `measured_files` (0.3.8+; absent from older daemons): the bytes and
+files measured so far in the current progress interval, so a long first sweep shows a
+rising total before any unit is done.
 
 Groups: `store` (`db` = store.db + -wal/-shm, sized every call; `blobs`, `tmp`,
 `trash`, `other`), `bases.repos.<repo>`, `deps.repos.<repo>`,

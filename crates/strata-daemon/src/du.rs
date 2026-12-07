@@ -573,12 +573,21 @@ impl ScanState {
         };
         self.full_started = Some(now_ms());
         self.started_ms = now_ms();
-        self.done = 0;
+        self.reset_progress();
         for k in keys {
             if !self.held(&k) && self.queued.insert(k.clone()) {
                 self.queue.push_back(k);
             }
         }
+    }
+
+    /// A new progress interval (a pass or a follow-up sweep starts, or a
+    /// refresh is owed): units done and the partial totals count from zero
+    /// together (Codex du-speed r1 #1).
+    fn reset_progress(&mut self) {
+        self.done = 0;
+        self.measured_bytes = 0;
+        self.measured_files = 0;
     }
 
     fn held(&self, key: &str) -> bool {
@@ -1430,6 +1439,7 @@ impl Du {
                     // progress counts from the request, not from 1970
                     // (Codex l2r1). A pass restamps it when it starts.
                     st.started_ms = now_ms();
+                    st.reset_progress();
                 }
             } else if st.quiet_until_ms.is_some_and(|t| now_ms() < t) {
                 return;
@@ -1503,9 +1513,7 @@ impl Du {
             st.running = true;
             st.pass_closed = true;
             st.started_ms = now_ms();
-            st.done = 0;
-            st.measured_bytes = 0;
-            st.measured_files = 0;
+            st.reset_progress();
             // A refresh a stopped pass left pending becomes this pass's sweep.
             st.start_follow_up();
         }
@@ -3080,6 +3088,50 @@ mod tests {
         lease_off(&drain, &id);
         du.resume_if_queued();
         assert!(du.wait_idle(Duration::from_secs(30)));
+    }
+
+    /// Codex du-speed r1 #1: the partial totals count from zero together with
+    /// `done` whenever a new progress interval starts: a follow-up sweep, and
+    /// a refresh owed behind a drain after an earlier pass left its totals.
+    #[test]
+    fn partial_totals_restart_with_each_progress_interval() {
+        let (_td, root) = tmp();
+        layout(&root);
+        // A follow-up sweep starting where the previous one ended.
+        let mut st = ScanState {
+            done: 7,
+            measured_bytes: 5_000_000,
+            measured_files: 300,
+            follow_up: Some(vec!["store/tmp".into()]),
+            ..ScanState::default()
+        };
+        st.start_follow_up();
+        assert_eq!((st.done, st.measured_bytes, st.measured_files), (0, 0, 0));
+        // A refresh requested while a drain holds the scan back, after a
+        // pass that left its totals behind.
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        {
+            let mut st = du.scan_state();
+            st.done = 4;
+            st.measured_bytes = 9_000_000;
+            st.measured_files = 40;
+        }
+        let id = lease_on(&drain);
+        du.enqueue(vec!["store/tmp".into()], true);
+        let c = du.counts();
+        assert_eq!(c["paused"], true, "{c}");
+        assert_eq!(
+            (c["done"].clone(), c["measured_bytes"].clone(), c["measured_files"].clone()),
+            (json!(0), json!(0), json!(0)),
+            "{c}"
+        );
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        // The resumed sweep measured something, counted once.
+        let c = du.counts();
+        assert!(c["measured_files"].as_u64().unwrap() >= 1, "{c}");
     }
 
     /// A cancel drops a refresh that waits behind a drain: nothing is owed.

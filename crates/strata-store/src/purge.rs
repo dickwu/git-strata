@@ -129,6 +129,14 @@ impl Store {
                 continue;
             }
             let _claim = Claim(&self.purge, name.clone());
+            // Another step may have marked it stuck since this one took its
+            // snapshot and released the claim: look again now that the claim
+            // is ours, or a transient failure would be retried at once by a
+            // second purger thread (Codex du-speed r1 #2).
+            if !limit.retry_stuck && lock(&self.purge.stats).stuck.contains(&name) {
+                step.stuck.push(self.root.join(rel.as_str()));
+                continue;
+            }
             let fails = self.seams.take(|s| match s {
                 Seam::GcUnlinkFails { errno } => Some(*errno),
                 _ => None,
