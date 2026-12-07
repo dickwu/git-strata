@@ -50,7 +50,9 @@ describe('daemon rows', () => {
       progress: [scanRow({ measured_bytes: 3_500_000_000_000 })],
       features: ['daemon_status.progress', 'du.cancel'],
     });
-    expect(progressView(s, undefined, NOW)!.detail).toBe('120 of 300 · 3.2 TB measured · 2 min 10 s');
+    expect(progressView(s, undefined, NOW)!.detail).toBe(
+      '120 of 300 · 3.2 TB measured · 2 min 10 s'
+    );
     // Zero or junk is left out; an older daemon never sends it.
     const none = status({ progress: [scanRow({ measured_bytes: 0 })] });
     expect(progressView(none, undefined, NOW)!.detail).toBe('120 of 300 · 2 min 10 s');
