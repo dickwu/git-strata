@@ -8,7 +8,7 @@
 //! | unit | kind |
 //! |---|---|
 //! | `store/store.db*`, `store/LOCK` | live: sized on every call (a few files) |
-//! | `store/blobs/<shard>`, `store/trash/<entry>`, `bases/<repo>/<tree>`, `deps/<repo>/<set>` | immutable: valid while the unit root's inode and mtime are unchanged, for at most a day |
+//! | `store/blobs/<shard>`, `store/trash/<entry>`, `bases/<repo>/<tree>`, `deps/<repo>/<set>` | immutable: valid while the unit root's inode and mtime are unchanged, for at most a week ([`IMMUTABLE_TTL`]; only `private` can drift) |
 //! | `store/tmp`, `bases|deps/<repo>/.<name>`, `sessions/<sid>`, `sessions/.repos/<sid>` | mutable: also stale after ten minutes |
 //!
 //! `report` lists the units (one readdir per directory level, one lstat per
@@ -47,8 +47,14 @@ use strata_apfs::{Usage, usage_of, usage_with};
 
 /// Mutable units are re-sized after this.
 pub const MUTABLE_TTL: Duration = Duration::from_secs(600);
-/// Immutable units are re-sized after this even when their root looks unchanged.
-pub const IMMUTABLE_TTL: Duration = Duration::from_secs(24 * 3600);
+/// Immutable units (bases, deps, trash, blobs) are re-sized after this even
+/// when their root looks unchanged. Their logical size, allocated size and
+/// file count cannot change without the root's inode or mtime changing, so
+/// only `private` drifts (when clones elsewhere are removed or written):
+/// 0.3.8 refreshes it lazily, weekly (peilin 2026-12-07; it was a day, and a
+/// sweep of a few thousand units took longer than that, so the scan never
+/// ended).
+pub const IMMUTABLE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Scan threads of one pass. 0.3.8: three, at the default I/O priority (a
 /// utility-priority walk of a cold tree was measured at least 7-12 times
 /// slower than a default one while the volume was busy; peilin 2026-12-07).
@@ -2054,6 +2060,62 @@ mod tests {
             Status::Stale,
             "immutable TTL"
         );
+    }
+
+    /// 0.3.8: an immutable unit whose root is unchanged stays fresh for a
+    /// week (it was a day), so a sweep longer than a day no longer starts
+    /// over; mutable units keep their ten minutes, and a changed root is
+    /// stale at once.
+    #[test]
+    fn immutable_units_stay_fresh_for_a_week_mutable_ones_do_not() {
+        let e = Entry {
+            fig: Figures::zero(),
+            ino: 5,
+            mtime_ns: 100,
+            as_of_ms: 1_000_000,
+            took_ms: 0,
+        };
+        let day = 24 * 3600 * 1000;
+        let at = |d: u64, extra: u64| 1_000_000 + d * day + extra;
+        assert_eq!(IMMUTABLE_TTL, Duration::from_secs(7 * 24 * 3600));
+        for d in [1, 3, 6] {
+            assert_eq!(status(Some(&e), Kind::Immutable, 5, 100, at(d, 0)), Status::Fresh, "{d} days");
+        }
+        assert_eq!(status(Some(&e), Kind::Immutable, 5, 100, at(7, 1)), Status::Stale);
+        assert_eq!(status(Some(&e), Kind::Immutable, 5, 101, at(0, 1)), Status::Stale, "mtime moved");
+        assert_eq!(status(Some(&e), Kind::Mutable, 5, 100, at(0, 601_000)), Status::Stale);
+    }
+
+    /// The same through `report`: after three days only the mutable units
+    /// (sessions, `store/tmp`) are queued again; after eight days the bases,
+    /// deps and trash are too, behind them (queue order).
+    #[test]
+    fn a_read_requeues_immutable_units_only_after_a_week() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.report(true);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let day = 24 * 3600 * 1000u64;
+        let stale_of = |r: &Value, group: &str, name: &str| r[group]["repos"][name]["stale"].as_u64().unwrap_or(0);
+        // Three days on, past the sweep's idle window.
+        du.skew_ms.fetch_add(3 * day, Ordering::SeqCst);
+        let r = du.report(false);
+        assert_eq!(stale_of(&r, "bases", "app"), 0, "{}", r["bases"]);
+        assert_eq!(stale_of(&r, "deps", "app"), 0, "{}", r["deps"]);
+        assert!(r["sessions"]["all"]["stale"].as_u64().unwrap_or(0) > 0, "{}", r["sessions"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        // Eight days on: the immutable ones are due too, after the mutable.
+        du.skew_ms.fetch_add(5 * day, Ordering::SeqCst);
+        du.scan_state().running = true; // no pass thread: read the queue
+        let r = du.report(false);
+        assert_eq!(stale_of(&r, "bases", "app"), 1, "{}", r["bases"]);
+        assert_eq!(stale_of(&r, "deps", "app"), 1, "{}", r["deps"]);
+        let st = du.scan_state();
+        let keys: Vec<&String> = st.queue.iter().collect();
+        let pos = |p: &str| keys.iter().position(|k| k.starts_with(p));
+        assert!(pos("sessions/").unwrap() < pos("bases/").unwrap(), "{keys:?}");
+        assert!(pos("bases/").unwrap() < pos("store/trash/").unwrap(), "{keys:?}");
     }
 
     #[test]
