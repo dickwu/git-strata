@@ -240,7 +240,7 @@ fn daemon_status_scan_follows_the_du_pass() {
     let d = Daemon::start(&core).unwrap();
     let trackers = Trackers::new(&core);
     let server = Server::new(&d, &trackers);
-    let idle = json!({ "running": false, "paused": false, "active": 0, "queued": 0, "done": 0, "full": false, "unresolved_n": 0 });
+    let idle = json!({ "running": false, "paused": false, "active": 0, "queued": 0, "done": 0, "measured_bytes": 0, "measured_files": 0, "full": false, "unresolved_n": 0 });
     assert_eq!(status(&server)["scan"], idle);
     let du = ok(call(&server, "du", json!({ "refresh": true })));
     assert!(du["scan"]["active"].is_u64(), "{du}");
@@ -259,6 +259,7 @@ fn daemon_status_scan_follows_the_du_pass() {
         "{scan}"
     );
     assert!(scan["done"].as_u64().unwrap() > 0, "{scan}");
+    assert!(scan["measured_files"].as_u64().unwrap() > 0, "{scan}");
     assert_eq!(scan["full"], false, "the full pass ended: {scan}");
     assert_eq!(scan["unresolved_n"], 0, "{scan}");
     let du = ok(call(&server, "du", json!({ "refresh": false })));

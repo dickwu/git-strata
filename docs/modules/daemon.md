@@ -1429,6 +1429,15 @@ activity registry), never from the file system or the store, and none waits for
   of §5.12, from counters the scan updates each time it changes its state.
   `active` is the units being measured, `unresolved_n` the length of `du`'s
   `scan.unresolved`.
+  0.3.8 adds `measured_bytes` and `measured_files` (absent from older daemons):
+  the allocated bytes and files of the units measured since the pass started, a
+  running total (units are uneven, so no percentage). `du`'s `scan` and the
+  `du_scan` progress row (`measured_bytes` only) carry them too; the status bar
+  shows "3.2 TB measured" beside the unit count.
+- Queue order (0.3.8): a read queues its due units sessions and project
+  checkouts first, then the small store units and `.name` staging trees, then
+  bases and deps, and `store/trash` / `store/trash-purge` last; within a rank
+  a never-measured unit goes before a stale one. Only the order changed.
 
 `du`'s `scan` gains `active` and `unresolved` (§5.12). `unresolved` holds one
 `{unit, error, at}` per unit whose last measurement failed and drops it when the

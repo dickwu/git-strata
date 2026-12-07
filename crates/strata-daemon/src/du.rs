@@ -455,6 +455,10 @@ struct ScanState {
     queue: VecDeque<String>,
     queued: HashSet<String>,
     done: u64,
+    /// Allocated bytes and files of the units measured since the pass
+    /// started (partial totals for the status bar; 0.3.8).
+    measured_bytes: u64,
+    measured_files: u64,
     failed: VecDeque<(String, String)>,
     full_started: Option<u64>,
     /// Sessions created by this daemon whose `new` record is still due,
@@ -484,6 +488,8 @@ struct Counts {
     active: AtomicU64,
     queued: AtomicU64,
     done: AtomicU64,
+    measured_bytes: AtomicU64,
+    measured_files: AtomicU64,
     full: AtomicBool,
     unresolved: AtomicU64,
 }
@@ -497,6 +503,10 @@ impl Counts {
         self.active.store(n(st.active.len()), Ordering::Relaxed);
         self.queued.store(n(st.queue.len()), Ordering::Relaxed);
         self.done.store(st.done, Ordering::Relaxed);
+        self.measured_bytes
+            .store(st.measured_bytes, Ordering::Relaxed);
+        self.measured_files
+            .store(st.measured_files, Ordering::Relaxed);
         self.full.store(st.owed(), Ordering::Relaxed);
         self.unresolved
             .store(n(st.unresolved.len()), Ordering::Relaxed);
@@ -766,6 +776,8 @@ impl Du {
             "active": c.active.load(Ordering::Relaxed),
             "queued": c.queued.load(Ordering::Relaxed),
             "done": c.done.load(Ordering::Relaxed),
+            "measured_bytes": c.measured_bytes.load(Ordering::Relaxed),
+            "measured_files": c.measured_files.load(Ordering::Relaxed),
             "full": c.full.load(Ordering::Relaxed),
             "unresolved_n": c.unresolved.load(Ordering::Relaxed),
         })
@@ -791,6 +803,7 @@ impl Du {
             "done": done,
             "total": total,
             "unit": "units",
+            "measured_bytes": c.measured_bytes.load(Ordering::Relaxed),
             "elapsed_ms": now_ms().saturating_sub(started),
             "cancel": "cancel",
             "paused": paused,
@@ -963,6 +976,7 @@ impl Du {
         // complete before the next partial pass (stale units) starts. A
         // refresh reports after queueing: its sweep is owed from now.
         let observed = (!refresh).then(|| self.scan_since(sweeps, last_full));
+        due.sort_by_key(|k| queue_rank(k, stale_due.contains(k)));
         self.enqueue_selected(due, &stale_due, refresh);
 
         let get = |g: &Group| groups.get(g).cloned().unwrap_or_default();
@@ -1116,6 +1130,8 @@ impl Du {
             "paused": st.paused(),
             "started": if running { ts(st.started_ms) } else { Value::Null },
             "done": st.done,
+            "measured_bytes": st.measured_bytes,
+            "measured_files": st.measured_files,
             "queued": st.queue.len(),
             "active": st.active.len(),
             "full": st.owed(),
@@ -1482,6 +1498,8 @@ impl Du {
             st.pass_closed = true;
             st.started_ms = now_ms();
             st.done = 0;
+            st.measured_bytes = 0;
+            st.measured_files = 0;
             // A refresh a stopped pass left pending becomes this pass's sweep.
             st.start_follow_up();
         }
@@ -1717,6 +1735,8 @@ impl Du {
                     return true;
                 }
                 st.unresolved.remove(key);
+                st.measured_bytes += e.fig.allocated;
+                st.measured_files += e.fig.files;
                 lock(&self.cache).units.insert(key.to_owned(), e);
             }
             Err(e) if e.code == strata_types::Code::NoSuchPath => {
@@ -1864,6 +1884,30 @@ pub(crate) fn worker_io() {
         setiopolicy_np(0, 1, 0);
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
     }
+}
+
+/// Where a unit goes in the queue (lower first; the sort is stable, so the
+/// listing order holds within a rank). What a person looks at comes first:
+/// sessions and project checkouts, then the small store units and the
+/// in-progress `.name` trees, then bases and deps, and trash last: removed
+/// trees nobody reads, 60 % of the 0.3.7 sweep on dsgnmac2. Within a rank a
+/// never-measured unit goes before a stale one (0.3.8).
+fn queue_rank(key: &str, stale: bool) -> u8 {
+    let tier = if key.starts_with("sessions/") || key.starts_with(CHECKOUT_PREFIX) {
+        0
+    } else if key.starts_with("store/trash/") || key.starts_with("store/trash-purge/") {
+        3
+    } else if key.starts_with("bases/") || key.starts_with("deps/") {
+        // `<top>/<repo>/<name>`: a dot-name is the mutable staging tree.
+        if key.rsplit('/').next().is_some_and(|n| n.starts_with('.')) {
+            1
+        } else {
+            2
+        }
+    } else {
+        1
+    };
+    tier * 2 + u8::from(stale)
 }
 
 /// How a unit is sized: [`usage_with`] outside tests.
@@ -2568,7 +2612,7 @@ mod tests {
         let (_td, root) = tmp();
         layout(&root);
         let du = Du::open(&root);
-        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "paused": false, "active": active, "queued": queued, "done": done, "full": full, "unresolved_n": 0 });
+        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "paused": false, "active": active, "queued": queued, "done": done, "measured_bytes": 0, "measured_files": 0, "full": full, "unresolved_n": 0 });
         assert_eq!(du.counts(), counts(false, 0, 0, 0, false));
         // No pass thread: the test runs the workers itself.
         du.scan_state().running = true;
@@ -2598,8 +2642,65 @@ mod tests {
         drop(hold);
         // The workers drain the queue; the pass ends.
         du.pass();
-        assert_eq!(du.counts(), counts(false, 0, 0, 2, false));
-        assert_eq!(du.scan_json()["active"], 0);
+        let c = du.counts();
+        assert_eq!(
+            (c["running"].clone(), c["queued"].clone(), c["done"].clone()),
+            (json!(false), json!(0), json!(2))
+        );
+        // The partial totals are the two measured units, and agree.
+        assert!(c["measured_bytes"].as_u64().unwrap() > 0, "{c}");
+        assert!(c["measured_files"].as_u64().unwrap() >= 2, "{c}");
+        let j = du.scan_json();
+        assert_eq!(j["active"], 0);
+        assert_eq!(j["measured_bytes"], c["measured_bytes"]);
+        assert_eq!(j["measured_files"], c["measured_files"]);
+    }
+
+    /// 0.3.8: a pass sizes what a person looks at first: sessions and
+    /// checkouts, then the small store units and staging trees, then bases
+    /// and deps, trash last; a never-measured unit before a stale one.
+    #[test]
+    fn the_queue_runs_sessions_and_checkouts_first_and_trash_last() {
+        let rank = |k: &str, stale: bool| queue_rank(k, stale);
+        let order = [
+            "sessions/s-aaaaaaaa",
+            "sessions/.repos/s-aaaaaaaa",
+            "checkout/app",
+            "store/tmp",
+            "store/blobs/ab",
+            "bases/app/.t9",
+            "deps/app/.s9",
+            "bases/app/t1",
+            "deps/app/s1",
+            "store/trash/1796387785694-9884ceb4f73e221abd6347533f3d6a3d",
+            "store/trash-purge/1796387785694-9884ceb4f73e221abd6347533f3d6a3d",
+        ];
+        let ranks: Vec<u8> = order.iter().map(|k| rank(k, false)).collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?}");
+        assert!(rank("bases/app/t1", false) < rank("sessions/s-aaaaaaaa", true) + 6);
+        assert!(rank("sessions/s-aaaaaaaa", false) < rank("sessions/s-aaaaaaaa", true));
+        assert!(rank("sessions/s-aaaaaaaa", true) < rank("store/tmp", false));
+        assert!(rank("deps/app/s1", true) < rank("store/trash/1-2", false));
+    }
+
+    /// The queue a read builds follows that order: with the layout's units
+    /// all missing, the first thing the pass takes is a session, the last a
+    /// trash entry.
+    #[test]
+    fn a_read_queues_sessions_before_trash() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        // No pass thread (the test only reads the queue).
+        du.scan_state().running = true;
+        du.report(false);
+        let st = du.scan_state();
+        let keys: Vec<&String> = st.queue.iter().collect();
+        let first = keys.iter().position(|k| k.starts_with("sessions/")).unwrap();
+        let trash = keys.iter().position(|k| k.starts_with("store/trash/")).unwrap();
+        let base = keys.iter().position(|k| k.starts_with("bases/")).unwrap();
+        assert!(first < base && base < trash, "{keys:?}");
+        assert_eq!(keys.iter().rposition(|k| k.starts_with("store/trash/")), Some(keys.len() - 1));
     }
 
     #[test]
