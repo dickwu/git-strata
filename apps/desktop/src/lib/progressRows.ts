@@ -184,9 +184,10 @@ export function progressDetail(row: ProgressRow): string {
   // A paused scan (a drain holds it back) says so; it keeps its figure and Cancel.
   const parts = [row.paused ? 'Paused' : '', figure(row)];
   // 0.3.8: the size scan also says how much it has measured so far (units are uneven, so this
-  // is a running total, not a percentage).
+  // is a running total, not a percentage). The bytes are the private size (APFS private size),
+  // not the allocated size, which counts shared clone extents once per file.
   if (row.kind === 'du_scan' && row.measured_bytes)
-    parts.push(`${bytes(row.measured_bytes)} measured`);
+    parts.push(`${bytes(row.measured_bytes)} private`);
   if (row.elapsed_ms !== null) parts.push(formatWaited(row.elapsed_ms / 1000));
   return parts.filter(Boolean).join(' · ');
 }

@@ -1211,9 +1211,12 @@ plain reads retry it 10 minutes after the failure, so a unit that always fails
 never keeps `running` true.
 `daemon status` carries `running`, `paused`, `active`, `queued`, `done`, `full` and
 `unresolved_n` (the length of `unresolved`) as `data.scan`; both also carry
-`measured_bytes` and `measured_files` (0.3.8+; absent from older daemons): the bytes and
-files measured so far in the current progress interval, so a long first sweep shows a
-rising total before any unit is done.
+`measured_bytes` and `measured_files` (0.3.8+; absent from older daemons): the private
+bytes (APFS private size: blocks only that unit's files own, so a clone shared with
+another unit is not counted) and files measured so far in the current progress interval,
+so a long first sweep shows a rising total before any unit is done. 0.3.8 sent the
+allocated size in `measured_bytes`; later versions send the private size under the same
+name.
 
 Groups: `store` (`db` = store.db + -wal/-shm, sized every call; `blobs`, `tmp`,
 `trash`, `other`), `bases.repos.<repo>`, `deps.repos.<repo>`,
