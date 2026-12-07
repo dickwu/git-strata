@@ -3206,6 +3206,37 @@ fn purger_resumes_a_queue_left_by_the_last_daemon() {
     core.close().unwrap();
 }
 
+/// 0.3.8: a queue of many entries is emptied by the purger's threads (each
+/// step takes only entries no other thread has claimed), none left stuck.
+#[test]
+fn purger_empties_a_queue_of_many_entries() {
+    assert_eq!(strata_daemon::purge::PURGE_THREADS, 3);
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    let root = fx.config.paths.root.clone();
+    let queue = root.join("store/trash-purge");
+    for n in 0..24u32 {
+        let entry = queue.join(format!("{}-{:032}", 1000 + n, n));
+        for dir in 0..4 {
+            fs::create_dir_all(entry.join(format!("d{dir}"))).unwrap();
+            for f in 0..20 {
+                fs::write(entry.join(format!("d{dir}/f{f}")), b"x").unwrap();
+            }
+        }
+    }
+    serving(&d, || {
+        wait_for("the queue is purged", || fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true));
+        let s = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
+        assert_eq!(s["purge"]["entries_removed"], json!(24), "{}", s["purge"]);
+        assert_eq!(s["purge"]["stuck"], json!([]), "{}", s["purge"]);
+    });
+    drop(d);
+    core.close().unwrap();
+}
+
 /// next-gc: `gc` with `purge_now` skips the age floor (a young entry goes
 /// to the purger) and keeps the reference checks; it is the plain global gc
 /// only; `rm --no-trash` goes with `--discard`.

@@ -4,6 +4,7 @@
  * without it, and the app's own long work (an update download, a drain wait) from the update
  * store. The bar shows one row, by priority, plus "+N" for the rest.
  */
+import { bytes } from './copy';
 import { formatWaited } from './drainBlockers';
 import type { Blocker, DaemonStatus, ProgressRow, UpdateState } from './types';
 
@@ -54,6 +55,7 @@ function normal(r: ProgressRow): ProgressRow {
     elapsed_ms: num(r.elapsed_ms),
     cancel: typeof r.cancel === 'string' ? r.cancel : null,
     ...(r.paused === true ? { paused: true } : {}),
+    ...(num(r.measured_bytes) ? { measured_bytes: num(r.measured_bytes) as number } : {}),
   };
 }
 
@@ -181,6 +183,10 @@ function figure(row: ProgressRow): string {
 export function progressDetail(row: ProgressRow): string {
   // A paused scan (a drain holds it back) says so; it keeps its figure and Cancel.
   const parts = [row.paused ? 'Paused' : '', figure(row)];
+  // 0.3.8: the size scan also says how much it has measured so far (units are uneven, so this
+  // is a running total, not a percentage).
+  if (row.kind === 'du_scan' && row.measured_bytes)
+    parts.push(`${bytes(row.measured_bytes)} measured`);
   if (row.elapsed_ms !== null) parts.push(formatWaited(row.elapsed_ms / 1000));
   return parts.filter(Boolean).join(' · ');
 }

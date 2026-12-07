@@ -25,10 +25,10 @@ use crate::startup::Core;
 
 /// Filesystem entries removed per step (one drain-bounded, lock-free slice).
 pub const STEP_ENTRIES: u64 = 2_000;
-/// Purger threads. One until peilin decides: removal scaled 1.6x with 2 and
-/// 2.0x with 4 threads (release, 200k small files), at the cost of more
-/// disk contention for foreground work. A one-line change.
-pub const PURGE_THREADS: usize = 1;
+/// Purger threads. 0.3.8: three, like du (peilin 2026-12-07). Removal
+/// scaled 1.6x with 2 and 2.0x with 4 threads (release, 200k small files);
+/// each step still takes only entries no other thread has claimed.
+pub const PURGE_THREADS: usize = 3;
 /// The queue is looked at least this often even when nobody kicked.
 const RESCAN: Duration = Duration::from_secs(60);
 /// Pause between steps of one backlog: other disk users get a turn.
@@ -78,7 +78,10 @@ pub fn status(core: &Core) -> Value {
 /// One worker: steps until the queue is empty (or only claimed or stuck
 /// entries are left) or `stop`. Each step is its own background pass.
 fn work(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
-    crate::du::utility_io();
+    // Default I/O and QoS priority, set per thread (0.3.8): at utility
+    // priority 1,789 staged entries made no visible progress for an hour on
+    // a busy volume.
+    crate::du::worker_io();
     loop {
         if stop() {
             return;
@@ -101,6 +104,11 @@ fn work(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
         core.purger.steps.fetch_add(1, Ordering::Relaxed);
         match step {
             Ok(Ok(s)) if s.halted => std::thread::sleep(BETWEEN_STEPS),
+            // Everything left is claimed by the other threads: stay available
+            // (entries gc stages meanwhile are listed on the next step)
+            // instead of leaving the round, which the coordinator only ends
+            // when every thread has (Codex du-speed r1 #3).
+            Ok(Ok(s)) if s.remaining > 0 => std::thread::sleep(Duration::from_millis(100)),
             Ok(Ok(_)) => break,
             Ok(Err(e)) if e.code == Code::Busy => std::thread::sleep(Duration::from_millis(100)),
             Ok(Err(e)) => {
@@ -118,7 +126,7 @@ fn work(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
 /// The thread body; returns when `stop` says so. Never panics out: a
 /// panicking step is logged and the thread carries on.
 pub fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
-    crate::du::utility_io();
+    crate::du::worker_io();
     // The first pass is the resume of whatever the last daemon left.
     let mut due = true;
     let mut last = Instant::now();
@@ -133,8 +141,7 @@ pub fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
             }
         }
         std::thread::scope(|s| {
-            // Empty while PURGE_THREADS is 1; raising the constant is the whole change.
-            #[allow(clippy::reversed_empty_ranges)]
+            // The calling thread is one of the PURGE_THREADS.
             for _ in 1..PURGE_THREADS {
                 s.spawn(|| work(core, stop));
             }

@@ -8,14 +8,14 @@
 //! | unit | kind |
 //! |---|---|
 //! | `store/store.db*`, `store/LOCK` | live: sized on every call (a few files) |
-//! | `store/blobs/<shard>`, `store/trash/<entry>`, `bases/<repo>/<tree>`, `deps/<repo>/<set>` | immutable: valid while the unit root's inode and mtime are unchanged, for at most a day |
+//! | `store/blobs/<shard>`, `store/trash/<entry>`, `bases/<repo>/<tree>`, `deps/<repo>/<set>` | immutable: valid while the unit root's inode and mtime are unchanged, for at most a week ([`IMMUTABLE_TTL`]; only `private` can drift) |
 //! | `store/tmp`, `bases|deps/<repo>/.<name>`, `sessions/<sid>`, `sessions/.repos/<sid>` | mutable: also stale after ten minutes |
 //!
 //! `report` lists the units (one readdir per directory level, one lstat per
 //! unit), answers from the cache with an as-of time per figure and queues
 //! every missing or stale unit for the background pass; `refresh` queues
-//! all of them. One pass at a time, [`WORKERS`] threads, I/O at utility
-//! priority, cancelled when the daemon stops.
+//! all of them. One pass at a time, [`WORKERS`] threads at the default I/O
+//! and QoS priority ([`worker_io`]), cancelled when the daemon stops.
 //!
 //! Session savings: what full copies would occupy (logical) minus what the
 //! session owns alone (private). `sessions.jsonl` gets one line per session
@@ -47,10 +47,18 @@ use strata_apfs::{Usage, usage_of, usage_with};
 
 /// Mutable units are re-sized after this.
 pub const MUTABLE_TTL: Duration = Duration::from_secs(600);
-/// Immutable units are re-sized after this even when their root looks unchanged.
-pub const IMMUTABLE_TTL: Duration = Duration::from_secs(24 * 3600);
-/// Scan threads of one pass.
-pub const WORKERS: usize = 4;
+/// Immutable units (bases, deps, trash, blobs) are re-sized after this even
+/// when their root looks unchanged. Their logical size, allocated size and
+/// file count cannot change without the root's inode or mtime changing, so
+/// only `private` drifts (when clones elsewhere are removed or written):
+/// 0.3.8 refreshes it lazily, weekly (peilin 2026-12-07; it was a day, and a
+/// sweep of a few thousand units took longer than that, so the scan never
+/// ended).
+pub const IMMUTABLE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Scan threads of one pass. 0.3.8: three, at the default I/O priority (a
+/// utility-priority walk of a cold tree was measured at least 7-12 times
+/// slower than a default one while the volume was busy; peilin 2026-12-07).
+pub const WORKERS: usize = 3;
 /// How long a hold waits for a running scan of its session to stop
 /// (status-perf D8); past it the caller gets `Busy du_cancel_timeout`.
 pub const HOLD_WAIT: Duration = Duration::from_secs(5);
@@ -453,6 +461,10 @@ struct ScanState {
     queue: VecDeque<String>,
     queued: HashSet<String>,
     done: u64,
+    /// Allocated bytes and files of the units measured since the pass
+    /// started (partial totals for the status bar; 0.3.8).
+    measured_bytes: u64,
+    measured_files: u64,
     failed: VecDeque<(String, String)>,
     full_started: Option<u64>,
     /// Sessions created by this daemon whose `new` record is still due,
@@ -482,6 +494,8 @@ struct Counts {
     active: AtomicU64,
     queued: AtomicU64,
     done: AtomicU64,
+    measured_bytes: AtomicU64,
+    measured_files: AtomicU64,
     full: AtomicBool,
     unresolved: AtomicU64,
 }
@@ -495,6 +509,10 @@ impl Counts {
         self.active.store(n(st.active.len()), Ordering::Relaxed);
         self.queued.store(n(st.queue.len()), Ordering::Relaxed);
         self.done.store(st.done, Ordering::Relaxed);
+        self.measured_bytes
+            .store(st.measured_bytes, Ordering::Relaxed);
+        self.measured_files
+            .store(st.measured_files, Ordering::Relaxed);
         self.full.store(st.owed(), Ordering::Relaxed);
         self.unresolved
             .store(n(st.unresolved.len()), Ordering::Relaxed);
@@ -555,12 +573,21 @@ impl ScanState {
         };
         self.full_started = Some(now_ms());
         self.started_ms = now_ms();
-        self.done = 0;
+        self.reset_progress();
         for k in keys {
             if !self.held(&k) && self.queued.insert(k.clone()) {
                 self.queue.push_back(k);
             }
         }
+    }
+
+    /// A new progress interval (a pass or a follow-up sweep starts, or a
+    /// refresh is owed): units done and the partial totals count from zero
+    /// together (Codex du-speed r1 #1).
+    fn reset_progress(&mut self) {
+        self.done = 0;
+        self.measured_bytes = 0;
+        self.measured_files = 0;
     }
 
     fn held(&self, key: &str) -> bool {
@@ -764,6 +791,8 @@ impl Du {
             "active": c.active.load(Ordering::Relaxed),
             "queued": c.queued.load(Ordering::Relaxed),
             "done": c.done.load(Ordering::Relaxed),
+            "measured_bytes": c.measured_bytes.load(Ordering::Relaxed),
+            "measured_files": c.measured_files.load(Ordering::Relaxed),
             "full": c.full.load(Ordering::Relaxed),
             "unresolved_n": c.unresolved.load(Ordering::Relaxed),
         })
@@ -789,6 +818,7 @@ impl Du {
             "done": done,
             "total": total,
             "unit": "units",
+            "measured_bytes": c.measured_bytes.load(Ordering::Relaxed),
             "elapsed_ms": now_ms().saturating_sub(started),
             "cancel": "cancel",
             "paused": paused,
@@ -961,6 +991,7 @@ impl Du {
         // complete before the next partial pass (stale units) starts. A
         // refresh reports after queueing: its sweep is owed from now.
         let observed = (!refresh).then(|| self.scan_since(sweeps, last_full));
+        due.sort_by_key(|k| queue_rank(k, stale_due.contains(k)));
         self.enqueue_selected(due, &stale_due, refresh);
 
         let get = |g: &Group| groups.get(g).cloned().unwrap_or_default();
@@ -1114,6 +1145,8 @@ impl Du {
             "paused": st.paused(),
             "started": if running { ts(st.started_ms) } else { Value::Null },
             "done": st.done,
+            "measured_bytes": st.measured_bytes,
+            "measured_files": st.measured_files,
             "queued": st.queue.len(),
             "active": st.active.len(),
             "full": st.owed(),
@@ -1406,6 +1439,7 @@ impl Du {
                     // progress counts from the request, not from 1970
                     // (Codex l2r1). A pass restamps it when it starts.
                     st.started_ms = now_ms();
+                    st.reset_progress();
                 }
             } else if st.quiet_until_ms.is_some_and(|t| now_ms() < t) {
                 return;
@@ -1479,7 +1513,7 @@ impl Du {
             st.running = true;
             st.pass_closed = true;
             st.started_ms = now_ms();
-            st.done = 0;
+            st.reset_progress();
             // A refresh a stopped pass left pending becomes this pass's sweep.
             st.start_follow_up();
         }
@@ -1500,12 +1534,12 @@ impl Du {
     /// One pass: workers drain the queue; then save and stop (or go again
     /// if keys arrived meanwhile).
     fn pass(&self) {
-        utility_io();
+        worker_io();
         loop {
             std::thread::scope(|s| {
                 for _ in 0..WORKERS {
                     s.spawn(|| {
-                        utility_io();
+                        worker_io();
                         self.work();
                     });
                 }
@@ -1616,8 +1650,13 @@ impl Du {
     /// a drain).
     fn pass_walk(&self, key: &str, token: &AtomicBool) -> bool {
         #[cfg(test)]
-        if let Some(walk) = lock(&self.walk).clone() {
-            return self.scan_unit_inner(key, token, true, &*walk);
+        {
+            // Cloned out first: the guard must not stay held for the walk,
+            // or the workers of a test pass would run one at a time.
+            let walk = lock(&self.walk).clone();
+            if let Some(walk) = walk {
+                return self.scan_unit_inner(key, token, true, &*walk);
+            }
         }
         self.scan_unit_inner(key, token, true, &|p, stop| usage_with(p, stop))
     }
@@ -1710,6 +1749,8 @@ impl Du {
                     return true;
                 }
                 st.unresolved.remove(key);
+                st.measured_bytes += e.fig.allocated;
+                st.measured_files += e.fig.files;
                 lock(&self.cache).units.insert(key.to_owned(), e);
             }
             Err(e) if e.code == strata_types::Code::NoSuchPath => {
@@ -1832,6 +1873,8 @@ impl Du {
 
 unsafe extern "C" {
     fn setiopolicy_np(iotype: libc::c_int, scope: libc::c_int, policy: libc::c_int) -> libc::c_int;
+    #[cfg(test)]
+    fn getiopolicy_np(iotype: libc::c_int, scope: libc::c_int) -> libc::c_int;
 }
 
 /// This thread's disk I/O at utility priority (sys/resource.h:
@@ -1842,6 +1885,43 @@ pub(crate) fn utility_io() {
         setiopolicy_np(0, 1, 4);
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
     }
+}
+
+/// This thread's disk I/O and CPU at the default priority (IOPOL_DEFAULT 0,
+/// QOS_CLASS_DEFAULT). The du workers use it: under utility priority the
+/// kernel delays their metadata reads behind every other job on the volume
+/// (backups, catch-up clones, agents' builds), so a sweep of a few thousand
+/// units took hours. Set explicitly, because a thread inherits the policy of
+/// the thread that spawned it. A drain still stops the pass between units.
+pub(crate) fn worker_io() {
+    unsafe {
+        setiopolicy_np(0, 1, 0);
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_DEFAULT, 0);
+    }
+}
+
+/// Where a unit goes in the queue (lower first; the sort is stable, so the
+/// listing order holds within a rank). What a person looks at comes first:
+/// sessions and project checkouts, then the small store units and the
+/// in-progress `.name` trees, then bases and deps, and trash last: removed
+/// trees nobody reads, 60 % of the 0.3.7 sweep on dsgnmac2. Within a rank a
+/// never-measured unit goes before a stale one (0.3.8).
+fn queue_rank(key: &str, stale: bool) -> u8 {
+    let tier = if key.starts_with("sessions/") || key.starts_with(CHECKOUT_PREFIX) {
+        0
+    } else if key.starts_with("store/trash/") || key.starts_with("store/trash-purge/") {
+        3
+    } else if key.starts_with("bases/") || key.starts_with("deps/") {
+        // `<top>/<repo>/<name>`: a dot-name is the mutable staging tree.
+        if key.rsplit('/').next().is_some_and(|n| n.starts_with('.')) {
+            1
+        } else {
+            2
+        }
+    } else {
+        1
+    };
+    tier * 2 + u8::from(stale)
 }
 
 /// How a unit is sized: [`usage_with`] outside tests.
@@ -1988,6 +2068,62 @@ mod tests {
             Status::Stale,
             "immutable TTL"
         );
+    }
+
+    /// 0.3.8: an immutable unit whose root is unchanged stays fresh for a
+    /// week (it was a day), so a sweep longer than a day no longer starts
+    /// over; mutable units keep their ten minutes, and a changed root is
+    /// stale at once.
+    #[test]
+    fn immutable_units_stay_fresh_for_a_week_mutable_ones_do_not() {
+        let e = Entry {
+            fig: Figures::zero(),
+            ino: 5,
+            mtime_ns: 100,
+            as_of_ms: 1_000_000,
+            took_ms: 0,
+        };
+        let day = 24 * 3600 * 1000;
+        let at = |d: u64, extra: u64| 1_000_000 + d * day + extra;
+        assert_eq!(IMMUTABLE_TTL, Duration::from_secs(7 * 24 * 3600));
+        for d in [1, 3, 6] {
+            assert_eq!(status(Some(&e), Kind::Immutable, 5, 100, at(d, 0)), Status::Fresh, "{d} days");
+        }
+        assert_eq!(status(Some(&e), Kind::Immutable, 5, 100, at(7, 1)), Status::Stale);
+        assert_eq!(status(Some(&e), Kind::Immutable, 5, 101, at(0, 1)), Status::Stale, "mtime moved");
+        assert_eq!(status(Some(&e), Kind::Mutable, 5, 100, at(0, 601_000)), Status::Stale);
+    }
+
+    /// The same through `report`: after three days only the mutable units
+    /// (sessions, `store/tmp`) are queued again; after eight days the bases,
+    /// deps and trash are too, behind them (queue order).
+    #[test]
+    fn a_read_requeues_immutable_units_only_after_a_week() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.report(true);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let day = 24 * 3600 * 1000u64;
+        let stale_of = |r: &Value, group: &str, name: &str| r[group]["repos"][name]["stale"].as_u64().unwrap_or(0);
+        // Three days on, past the sweep's idle window.
+        du.skew_ms.fetch_add(3 * day, Ordering::SeqCst);
+        let r = du.report(false);
+        assert_eq!(stale_of(&r, "bases", "app"), 0, "{}", r["bases"]);
+        assert_eq!(stale_of(&r, "deps", "app"), 0, "{}", r["deps"]);
+        assert!(r["sessions"]["all"]["stale"].as_u64().unwrap_or(0) > 0, "{}", r["sessions"]);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        // Eight days on: the immutable ones are due too, after the mutable.
+        du.skew_ms.fetch_add(5 * day, Ordering::SeqCst);
+        du.scan_state().running = true; // no pass thread: read the queue
+        let r = du.report(false);
+        assert_eq!(stale_of(&r, "bases", "app"), 1, "{}", r["bases"]);
+        assert_eq!(stale_of(&r, "deps", "app"), 1, "{}", r["deps"]);
+        let st = du.scan_state();
+        let keys: Vec<&String> = st.queue.iter().collect();
+        let pos = |p: &str| keys.iter().position(|k| k.starts_with(p));
+        assert!(pos("sessions/").unwrap() < pos("bases/").unwrap(), "{keys:?}");
+        assert!(pos("bases/").unwrap() < pos("store/trash/").unwrap(), "{keys:?}");
     }
 
     #[test]
@@ -2546,7 +2682,7 @@ mod tests {
         let (_td, root) = tmp();
         layout(&root);
         let du = Du::open(&root);
-        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "paused": false, "active": active, "queued": queued, "done": done, "full": full, "unresolved_n": 0 });
+        let counts = |running: bool, active: u64, queued: u64, done: u64, full: bool| json!({ "running": running, "paused": false, "active": active, "queued": queued, "done": done, "measured_bytes": 0, "measured_files": 0, "full": full, "unresolved_n": 0 });
         assert_eq!(du.counts(), counts(false, 0, 0, 0, false));
         // No pass thread: the test runs the workers itself.
         du.scan_state().running = true;
@@ -2576,8 +2712,65 @@ mod tests {
         drop(hold);
         // The workers drain the queue; the pass ends.
         du.pass();
-        assert_eq!(du.counts(), counts(false, 0, 0, 2, false));
-        assert_eq!(du.scan_json()["active"], 0);
+        let c = du.counts();
+        assert_eq!(
+            (c["running"].clone(), c["queued"].clone(), c["done"].clone()),
+            (json!(false), json!(0), json!(2))
+        );
+        // The partial totals are the two measured units, and agree.
+        assert!(c["measured_bytes"].as_u64().unwrap() > 0, "{c}");
+        assert!(c["measured_files"].as_u64().unwrap() >= 2, "{c}");
+        let j = du.scan_json();
+        assert_eq!(j["active"], 0);
+        assert_eq!(j["measured_bytes"], c["measured_bytes"]);
+        assert_eq!(j["measured_files"], c["measured_files"]);
+    }
+
+    /// 0.3.8: a pass sizes what a person looks at first: sessions and
+    /// checkouts, then the small store units and staging trees, then bases
+    /// and deps, trash last; a never-measured unit before a stale one.
+    #[test]
+    fn the_queue_runs_sessions_and_checkouts_first_and_trash_last() {
+        let rank = |k: &str, stale: bool| queue_rank(k, stale);
+        let order = [
+            "sessions/s-aaaaaaaa",
+            "sessions/.repos/s-aaaaaaaa",
+            "checkout/app",
+            "store/tmp",
+            "store/blobs/ab",
+            "bases/app/.t9",
+            "deps/app/.s9",
+            "bases/app/t1",
+            "deps/app/s1",
+            "store/trash/1796387785694-9884ceb4f73e221abd6347533f3d6a3d",
+            "store/trash-purge/1796387785694-9884ceb4f73e221abd6347533f3d6a3d",
+        ];
+        let ranks: Vec<u8> = order.iter().map(|k| rank(k, false)).collect();
+        assert!(ranks.windows(2).all(|w| w[0] <= w[1]), "{ranks:?}");
+        assert!(rank("bases/app/t1", false) < rank("sessions/s-aaaaaaaa", true) + 6);
+        assert!(rank("sessions/s-aaaaaaaa", false) < rank("sessions/s-aaaaaaaa", true));
+        assert!(rank("sessions/s-aaaaaaaa", true) < rank("store/tmp", false));
+        assert!(rank("deps/app/s1", true) < rank("store/trash/1-2", false));
+    }
+
+    /// The queue a read builds follows that order: with the layout's units
+    /// all missing, the first thing the pass takes is a session, the last a
+    /// trash entry.
+    #[test]
+    fn a_read_queues_sessions_before_trash() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        // No pass thread (the test only reads the queue).
+        du.scan_state().running = true;
+        du.report(false);
+        let st = du.scan_state();
+        let keys: Vec<&String> = st.queue.iter().collect();
+        let first = keys.iter().position(|k| k.starts_with("sessions/")).unwrap();
+        let trash = keys.iter().position(|k| k.starts_with("store/trash/")).unwrap();
+        let base = keys.iter().position(|k| k.starts_with("bases/")).unwrap();
+        assert!(first < base && base < trash, "{keys:?}");
+        assert_eq!(keys.iter().rposition(|k| k.starts_with("store/trash/")), Some(keys.len() - 1));
     }
 
     #[test]
@@ -2897,6 +3090,50 @@ mod tests {
         assert!(du.wait_idle(Duration::from_secs(30)));
     }
 
+    /// Codex du-speed r1 #1: the partial totals count from zero together with
+    /// `done` whenever a new progress interval starts: a follow-up sweep, and
+    /// a refresh owed behind a drain after an earlier pass left its totals.
+    #[test]
+    fn partial_totals_restart_with_each_progress_interval() {
+        let (_td, root) = tmp();
+        layout(&root);
+        // A follow-up sweep starting where the previous one ended.
+        let mut st = ScanState {
+            done: 7,
+            measured_bytes: 5_000_000,
+            measured_files: 300,
+            follow_up: Some(vec!["store/tmp".into()]),
+            ..ScanState::default()
+        };
+        st.start_follow_up();
+        assert_eq!((st.done, st.measured_bytes, st.measured_files), (0, 0, 0));
+        // A refresh requested while a drain holds the scan back, after a
+        // pass that left its totals behind.
+        let drain = crate::drain::Drain::default();
+        let du = Du::open_guarded(&root, drain.clone());
+        {
+            let mut st = du.scan_state();
+            st.done = 4;
+            st.measured_bytes = 9_000_000;
+            st.measured_files = 40;
+        }
+        let id = lease_on(&drain);
+        du.enqueue(vec!["store/tmp".into()], true);
+        let c = du.counts();
+        assert_eq!(c["paused"], true, "{c}");
+        assert_eq!(
+            (c["done"].clone(), c["measured_bytes"].clone(), c["measured_files"].clone()),
+            (json!(0), json!(0), json!(0)),
+            "{c}"
+        );
+        lease_off(&drain, &id);
+        du.resume_if_queued();
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        // The resumed sweep measured something, counted once.
+        let c = du.counts();
+        assert!(c["measured_files"].as_u64().unwrap() >= 1, "{c}");
+    }
+
     /// A cancel drops a refresh that waits behind a drain: nothing is owed.
     #[test]
     fn a_cancel_drops_a_refresh_pending_behind_a_drain() {
@@ -2937,6 +3174,55 @@ mod tests {
 
     /// A lease also stops the walk of one big unit: nothing is written or
     /// recorded as failed, and the caller is told to queue the unit again.
+    /// 0.3.8: a pass sizes units on [`WORKERS`] (three) threads at the
+    /// default disk and CPU priority, not utility, whatever priority the
+    /// thread that kicked the pass had.
+    #[test]
+    fn pass_workers_run_three_wide_at_default_priority() {
+        assert_eq!(WORKERS, 3);
+        let (_td, root) = tmp();
+        layout(&root);
+        for n in 0..12 {
+            file(&root.join(format!("sessions/s-w{n:07}/app/f")), 100);
+        }
+        let seen: Arc<Mutex<Vec<(i32, u32)>>> = Arc::default();
+        let live = Arc::new(AtomicU64::new(0));
+        let peak = Arc::new(AtomicU64::new(0));
+        let du = Du::open(&root);
+        let (s2, l2, p2) = (seen.clone(), live.clone(), peak.clone());
+        let walk: Arc<PassWalk> = Arc::new(move |p: &Path, stop: &dyn Fn() -> bool| {
+            let io = unsafe { getiopolicy_np(0, 1) };
+            let mut qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
+            let mut rel = 0;
+            unsafe { libc::pthread_get_qos_class_np(libc::pthread_self(), &mut qos, &mut rel) };
+            lock(&s2).push((io, qos as u32));
+            let now = l2.fetch_add(1, Ordering::SeqCst) + 1;
+            p2.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(40));
+            l2.fetch_sub(1, Ordering::SeqCst);
+            usage_with(p, stop)
+        });
+        *lock(&du.walk) = Some(walk);
+        // The thread that kicks the pass is a utility one, as a background
+        // request thread may be: the workers must not inherit it.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                utility_io();
+                du.report(true);
+            });
+        });
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let seen = lock(&seen);
+        assert!(seen.len() >= 12, "{} walks", seen.len());
+        assert!(
+            seen.iter()
+                .all(|(io, qos)| *io == 0 && *qos == libc::qos_class_t::QOS_CLASS_DEFAULT as u32),
+            "{seen:?}"
+        );
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=3).contains(&peak), "peak {peak} walks at once");
+    }
+
     #[test]
     fn a_drain_stops_a_walk_in_progress_and_records_nothing() {
         let (_td, root) = tmp();

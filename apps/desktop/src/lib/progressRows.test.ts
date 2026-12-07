@@ -45,6 +45,19 @@ describe('daemon rows', () => {
     expect(canCancel(scanRow(), status({ features: ['daemon_status.progress'] }))).toBe(false);
   });
 
+  test('0.3.8 scan row: the bytes measured so far show beside the unit count', () => {
+    const s = status({
+      progress: [scanRow({ measured_bytes: 3_500_000_000_000 })],
+      features: ['daemon_status.progress', 'du.cancel'],
+    });
+    expect(progressView(s, undefined, NOW)!.detail).toBe(
+      '120 of 300 · 3.2 TB measured · 2 min 10 s'
+    );
+    // Zero or junk is left out; an older daemon never sends it.
+    const none = status({ progress: [scanRow({ measured_bytes: 0 })] });
+    expect(progressView(none, undefined, NOW)!.detail).toBe('120 of 300 · 2 min 10 s');
+  });
+
   test('an old daemon (no progress key) gets the scan row from scan and seal_check, without Cancel', () => {
     const s = status({
       features: ['daemon.seal_check'],

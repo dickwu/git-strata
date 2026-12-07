@@ -226,6 +226,8 @@ export interface ProgressRow {
   cancel: string | null;
   /** The size scan's row while a drain holds it back (0.3.7). Absent = false. */
   paused?: boolean;
+  /** The size scan's row (0.3.8): allocated bytes of the units measured so far in this pass. */
+  measured_bytes?: number;
 }
 
 export interface BaseRef {
