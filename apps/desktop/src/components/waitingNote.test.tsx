@@ -63,4 +63,26 @@ describe('Waiting for you panel layout', () => {
       'aria-label="Copy cd ~ &amp;&amp; git-strata sync --session s-jntjynfp --repo admin"'
     );
   });
+
+  test('CopyCommand is the command plus one labelled icon button on a sunken row', () => {
+    const command = 'cd ~ && git-strata sync --session s-jntjynfp --repo admin';
+    const html = renderToStaticMarkup(<CopyCommand command={command} />);
+    expect(html.match(/<button /g)?.length).toBe(1);
+    expect(html).toContain('<output class="sr-only"></output>');
+    expect(html).not.toContain('role="status"');
+    expect(html).toContain('<code class="mono">');
+    // The visible tokens, joined, are the command exactly (nothing added or lost by splitting).
+    const code = html.slice(html.indexOf('<code'), html.indexOf('</code>'));
+    const text = code
+      .replace(/<[^>]*>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&gt;/g, '>');
+    expect(text).toBe(command);
+    // The surface: a row with the button beside the command, not under it.
+    const surface = rule('.copy-command');
+    expect(surface).toContain('display: flex');
+    expect(surface).not.toContain('flex-direction: column');
+    expect(surface).toContain('var(--bg-sunken)');
+    expect(surface).toContain('border: 1px solid var(--border)');
+  });
 });
