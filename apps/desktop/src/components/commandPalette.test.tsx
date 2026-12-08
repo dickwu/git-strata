@@ -5,15 +5,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { Entry } from '@/lib/palette';
 import { copy } from '@/lib/copy';
 import { PaletteList } from './CommandPalette';
+import { rule as sharedRule } from './testHelpers';
 import { Titlebar } from './Titlebar';
 
 const globals = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
-const rule = (selector: string) => {
-  const head = `\n${selector} {`;
-  expect(globals.split(head).length).toBe(2);
-  const from = globals.indexOf(head) + head.length;
-  return globals.slice(from, globals.indexOf('}', from));
-};
+const rule = (selector: string) => sharedRule(globals, selector);
 
 const entry = (key: string, label: string, hint?: string): Entry => ({
   key,

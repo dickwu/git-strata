@@ -3,7 +3,7 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
 import { Modal, Table, Tag, Tooltip } from 'antd';
 import type { UseQueryResult } from '@tanstack/react-query';
-import { ago, bytes } from '@/lib/copy';
+import { ago, bytes, copy } from '@/lib/copy';
 import { daemonCopy as t } from '@/lib/daemonCopy';
 import {
   activityView,
@@ -57,7 +57,7 @@ type Trigger = StatusBarModel['daemon'];
 /** Use the restart window and last poll when the bar has no trigger. */
 const triggerOf = (daemon: Trigger | undefined, live: boolean, restarting: boolean): Trigger => {
   if (daemon) return daemon;
-  if (restarting) return { state: 'pending', label: 'Daemon restarting…', detail: null };
+  if (restarting) return { state: 'pending', label: copy.daemon.restarting, detail: null };
   return {
     state: live ? 'up' : 'down',
     label: live ? t.modal.state.up : t.modal.state.down,

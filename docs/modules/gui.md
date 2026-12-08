@@ -1537,6 +1537,35 @@ The first daemon the App sees, such as one started at login just before it, is n
 Display `activity[]` remains distinct from the admitted-write `inflight[]` list used for
 safe drain (§5.9); display activity is not an admission or quiescence proof.
 
+### Copy feedback, selection and wording (UI polish)
+
+- **Copy buttons are one component** (`CopyButton` in `components/Facts.tsx`, also inside
+  `Copyable` and the `CopyCommand` boxes): a 20 px icon button right after the value. Its
+  `aria-label` names what it copies (`Copy PID`, `Copy /opt/homebrew/bin/git-strata`). A click
+  writes the exact text to the clipboard. The icon turns into a check and the tooltip says
+  **Copied**; a refused write says **Couldn't copy**. Both answers also go to a visually hidden
+  live region and reset 1.6 s after the clipboard settles, not after the click. The value
+  beside the button stays selectable, so a refused write never blocks a manual copy.
+- **A labelled button that copies** (`Copy diagnostics` in the update progress dialog) keeps its
+  text and answers with a toast (`Diagnostics copied`); it is the only place that does.
+- **Selection.** The app is not a page: chrome and prose are unselectable. Values opt back in
+  (`.mono`, `.inline-code`, `<code>`, `<pre>`, `.selectable`, alerts, form fields) and a clickable
+  control or code inside one never is. Put `.mono` on an inner span, never on an antd `Button`
+  itself. `src/components/selection.test.ts` reads every stylesheet.
+- **Wording.**
+  - An action that goes on to open something further ends with an ellipsis; a button that
+    acts at once does not (**Check for updates** has none). An in-progress line always ends with one
+    (`Waiting for the daemon to answer…`); the macOS Files and Folders wait is one string
+    (`PERMISSION_WAIT` in `lib/updateCopy.ts`) in the update, Move and Setup dialogs.
+  - Full sentences end with a period; status labels do not.
+  - A store upgrade reads **from schema 7 to schema 8** (never `v7`, which reads like an app
+    version) in every dialog, including Versions.
+  - A Settings location is written with arrows: `System Settings → Privacy & Security → Files and Folders`.
+  - No em dash joins two sentences. A planned restart says `Daemon restarting…`
+    (`copy.daemon.restarting`) in the status bar, the Daemon modal and the Daemon screen.
+  - The free-space figure in the status bar opens the Storage panel (**Show storage**); the
+    saved-space chip opens the Storage section of the Daemon modal.
+
 ## Release worker check
 
 Before copying or signing the app, `pack/assemble.sh` checks the CLI, daemon

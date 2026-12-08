@@ -872,7 +872,9 @@ export function UpdateSettingsContent({
             role={state.phase === 'check_failed' ? 'alert' : 'status'}
             className={state.phase === 'check_failed' ? css.error : undefined}
           >
-            {updateCopy(state)}
+            {state.phase === 'available'
+              ? `Update ${state.target.version} is available.`
+              : updateCopy(state)}
           </p>
         )}
       </Section>

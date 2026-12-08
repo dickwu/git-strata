@@ -261,8 +261,6 @@ interface Versions {
   independentError?: boolean;
 }
 
-const RESTARTING_LABEL = 'Daemon restarting…';
-
 /** Replace the drift chip with a restart action and refill the visible slots when it is suppressed. */
 export function versionedStatusBar(model: StatusBarModel, versions: Versions): StatusBarModel {
   const chips = [...model.chips, ...model.overflow];
@@ -291,7 +289,7 @@ export function versionedStatusBar(model: StatusBarModel, versions: Versions): S
     ...capChips(remaining),
     daemon:
       versions.restarting && !versions.independentError
-        ? { state: 'pending', label: RESTARTING_LABEL, detail: null }
+        ? { state: 'pending', label: copy.daemon.restarting, detail: null }
         : model.daemon,
   };
 }
@@ -334,7 +332,7 @@ export function StatusBarView({
   const app = versions?.app ?? '?';
   const daemonVersion = versions?.daemon ?? '?';
   const restarting = versions?.restarting === true;
-  const plannedOutage = restarting && daemon.label === RESTARTING_LABEL;
+  const plannedOutage = restarting && daemon.label === copy.daemon.restarting;
   const drift = Boolean(versions?.app && versions.daemon && versions.app !== versions.daemon);
   const pair = `App ${app} · daemon ${restarting ? 'restarting…' : daemonVersion}`;
   const update = offer && `Update to ${offer.version}`;
@@ -469,7 +467,7 @@ export function StatusBarView({
               className={`${css.trigger} ${css.free}`}
               data-sev={right.free.sev}
               aria-haspopup="dialog"
-              aria-label={s.label(right.free.text, s.show.storage)}
+              aria-label={s.label(right.free.text, s.show.volume)}
               onClick={h.onStorage}
               data-testid="status-free"
             >

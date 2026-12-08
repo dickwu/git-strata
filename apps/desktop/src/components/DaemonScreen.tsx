@@ -73,7 +73,7 @@ export function DaemonScreen({
         />
         <h1 className="screen-title">{copy.daemon.title}</h1>
         {v && !status.isError && !restarting && <Tag color="success">{copy.daemon.running}</Tag>}
-        {expectedRestart && <Tag color="processing">Daemon restarting…</Tag>}
+        {expectedRestart && <Tag color="processing">{copy.daemon.restarting}</Tag>}
         {v?.version && <span className="mono muted">{v.version}</span>}
       </div>
       <div className="content narrow">

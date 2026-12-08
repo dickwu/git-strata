@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { DaemonStatus, DuReply } from '@/lib/types';
 import css from '../DaemonStatusModal.module.css';
 import facts from '../Facts.module.css';
+import { joined, rule } from '../testHelpers';
 import { StoragePanelContent } from './StoragePanel';
 
 const fixture = <T,>(name: string): T =>
@@ -35,22 +36,6 @@ const failed = <T,>() =>
     dataUpdatedAt: 0,
   }) as unknown as UseQueryResult<T>;
 
-/** Markup with each path's wrap pieces joined again (PathText renders one span per component). */
-const joined = (html: string) =>
-  html
-    .split(`<span class="${facts.seg}">`)
-    .map((part, i) => (i === 0 ? part : part.replace('</span>', '')))
-    .join('');
-
-/** The declarations of the rule with exactly this selector in a sheet. */
-const rule = (sheet: string, selector: string) => {
-  const flat = sheet.replace(/\/\*[\s\S]*?\*\//g, '');
-  const hit = [...flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
-    (m) => m[1]!.replace(/\s+/g, ' ').trim() === selector
-  );
-  expect(hit.length).toBe(1);
-  return hit[0]![2]!;
-};
 const sheetOf = (name: string) => readFileSync(join(import.meta.dir, '..', name), 'utf8');
 
 const agg = (o: object = {}) => ({

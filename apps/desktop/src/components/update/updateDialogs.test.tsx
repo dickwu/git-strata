@@ -25,6 +25,7 @@ import {
 import { formatCheckedAt, type VersionUpdate } from '@/lib/versionView';
 import { VersionContent } from './VersionModal';
 import facts from '../Facts.module.css';
+import { joined } from '../testHelpers';
 import css from './UpdateDialog.module.css';
 
 const target: UpdateTarget = { version: '0.3.1', store_schema: 8 };
@@ -33,11 +34,6 @@ const idle = { phase: 'idle' } as const;
 const noop = () => {};
 
 /** Markup with each path's wrap pieces joined again (PathText renders one span per component). */
-const joined = (html: string) =>
-  html
-    .split(`<span class="${facts.seg}">`)
-    .map((part, i) => (i === 0 ? part : part.replace('</span>', '')))
-    .join('');
 const confirm = {
   appVersion: '0.3.0',
   daemonVersion: '0.3.0',
@@ -800,6 +796,26 @@ describe('update confirmation and settings', () => {
     expect(footer.indexOf('Check for updates<')).toBeGreaterThan(0);
     expect(footer.indexOf('Check for updates<')).toBeLessThan(footer.indexOf('Update to 0.3.1'));
     expect(html.slice(0, html.indexOf(`class="${css.footer}"`))).not.toContain('<button');
+  });
+
+  test('an offer reads as a sentence in the status line, so the footer button is the only "Update to X"', () => {
+    const html = renderToStaticMarkup(
+      <UpdateSettingsContent
+        state={{ phase: 'available', target }}
+        onCheck={noop}
+        onUpdate={noop}
+      />
+    );
+    expect(html).toContain('Update 0.3.1 is available.');
+    expect(html.match(/Update to 0\.3\.1/g)?.length).toBe(1);
+    const body = html.slice(0, html.indexOf(`class="${css.footer}"`));
+    expect(body).not.toContain('Update to 0.3.1');
+    // Without an update action the offer still reads the same.
+    expect(
+      renderToStaticMarkup(
+        <UpdateSettingsContent state={{ phase: 'available', target }} onCheck={noop} />
+      )
+    ).toContain('Update 0.3.1 is available.');
   });
 
   test('the Settings dialog wraps its sections in one stack and has a plain title span', () => {

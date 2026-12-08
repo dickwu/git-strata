@@ -342,7 +342,7 @@ describe('StatusBarView', () => {
       expect(tip!.props.trigger).toEqual(['hover', 'focus']);
       // The button keeps its name and popup hint under the Tooltip.
       const button = tip!.props.children as El;
-      expect(button.props['aria-label']).toBe(`${text}. Show storage in daemon status`);
+      expect(button.props['aria-label']).toBe(`${text}. Show storage`);
       expect(button.props['aria-haspopup']).toBe('dialog');
     });
 

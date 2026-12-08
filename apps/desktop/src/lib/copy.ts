@@ -196,6 +196,8 @@ export const copy = {
       'This daemon predates the API version field, so the app reads it gently: session status is fetched less often.',
     /** A failed poll keeps the last good reply on show for up to 60 s (as the status bar). */
     lastAnswer: (ago: string) => `Showing the daemon's last answer (${ago}).`,
+    /** The planned outage while an update or restart replaces the daemon (status bar, modal, screen). */
+    restarting: 'Daemon restarting…',
     reconcile: 'Reconcile runs',
     reconcileNone: 'None yet',
     holds: 'Holds',
@@ -346,6 +348,8 @@ export const copy = {
       warnings: 'Show warnings in daemon status',
       activity: 'Show activity in daemon status',
       storage: 'Show storage in daemon status',
+      /** The free-space figure opens the Storage panel, a window of its own. */
+      volume: 'Show storage',
       scan: 'Show the size scan in daemon status',
       trash: 'Show trash in daemon status',
       waiting: 'Show what is waiting for you',
