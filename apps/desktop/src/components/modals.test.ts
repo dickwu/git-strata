@@ -730,10 +730,13 @@ describe('warning list', () => {
 });
 
 describe('daemon screen', () => {
-  const screen = (status: UseQueryResult<DaemonStatus>) => {
+  const screen = (
+    status: UseQueryResult<DaemonStatus>,
+    more: { unavailable?: string[]; socket?: string | null } = {}
+  ) => {
     const client = new QueryClient();
     client.setQueryData(['du'], incidentDu());
-    client.setQueryData(['socket'], '/tmp/daemon.sock');
+    if (more.socket !== null) client.setQueryData(['socket'], more.socket ?? '/tmp/daemon.sock');
     return renderToStaticMarkup(
       createElement(
         QueryClientProvider,
@@ -742,6 +745,7 @@ describe('daemon screen', () => {
           status,
           plan: { ...pollPlan({ visible: true, up: true, legacy: true }), du: false },
           onBack: () => {},
+          unavailable: more.unavailable,
         })
       )
     );
@@ -765,10 +769,16 @@ describe('daemon screen', () => {
       expect(html).toContain(`>${label}</dt>`);
     }
     // The label is not repeated inside its value.
-    expect(html).not.toMatch(/<dd[^>]*>[^<]*Reconcile runs/);
-    expect(html).not.toMatch(/<dd[^>]*>[^<]*holds?\b/);
-    expect(html).toContain('>None yet</span>');
-    expect(html).toContain(`<span class="${facts.figure}">1</span>`); // the one hold
+    expect(html).toContain(
+      `>Reconcile runs</dt><dd class="${facts.value}"><span class="muted">None yet</span></dd>`
+    );
+    expect(html).toContain(
+      `>Holds</dt><dd class="${facts.value}"><span class="${facts.figure}">1</span></dd>`
+    );
+    const idle = screen(answered({ ...incidentStatus(), holds: [] }));
+    expect(idle).toContain(
+      `>Holds</dt><dd class="${facts.value}"><span class="muted">None</span></dd>`
+    );
     expect(html).toContain('aria-label="Copy socket path"');
     expect(html.split(`<span class="${facts.seg}">`).join('').split('</span>').join('')).toContain(
       '/tmp/daemon.sock'
@@ -783,6 +793,14 @@ describe('daemon screen', () => {
       '<dl class="repo-queue"><dt><span class="mono">tool</span></dt><dd>2</dd></dl>'
     );
     expect(html).not.toContain('ant-list');
+    expect(screen(answered(incidentStatus()), { socket: null })).toContain(
+      `>Socket</dt><dd class="${facts.value}"><span class="muted">—</span></dd>`
+    );
+    const ids = screen(answered(incidentStatus()), { unavailable: ['s-eqyyt2k7'] });
+    expect(ids.match(/<h2 class="panel-title">/g)?.length).toBe(3);
+    expect(ids).toContain('<div class="unavailable">');
+    expect(ids).toContain('<span class="mono">s-eqyyt2k7</span>');
+    expect(ids).not.toMatch(/<button[^>]*class="[^"]*\bmono\b/);
     const src = readFileSync(join(dir, 'DaemonScreen.tsx'), 'utf8');
     expect(src).toMatch(/<span className="mono">\{id\}<\/span>/);
     expect(src).not.toMatch(/style=\{\{/);
@@ -803,7 +821,7 @@ describe('daemon screen', () => {
       dataUpdatedAt: 0,
     } as unknown as UseQueryResult<DaemonStatus>;
     const html = screen(pending);
-    expect(html).toContain('screen-loading');
+    expect(html).toContain('<output class="muted screen-loading">');
     expect(html).toContain('ant-spin');
     expect(html).not.toContain('ant-empty');
   });

@@ -6,7 +6,8 @@ import { ArrowLeftOutlined } from '@ant-design/icons';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { useNow } from '@/hooks/useNow';
 import { ago, copy } from '@/lib/copy';
-import { isLive, storageView } from '@/lib/daemonPanel';
+import { daemonCopy } from '@/lib/daemonCopy';
+import { count, isLive, storageView } from '@/lib/daemonPanel';
 import { useDu, useSocket } from '@/lib/queries';
 import type { PollPlan } from '@/lib/poll';
 import { retainsReply } from '@/lib/statusBar';
@@ -24,7 +25,7 @@ function Figure({ n, none }: { n: number; none: string }) {
   return n === 0 ? (
     <span className="muted">{none}</span>
   ) : (
-    <span className={facts.figure}>{n}</span>
+    <span className={facts.figure}>{count(n)}</span>
   );
 }
 
@@ -96,7 +97,7 @@ export function DaemonScreen({
             <Facts wide>
               <Row label={copy.daemon.socket}>
                 {socket.data ? (
-                  <Copyable copy={socket.data} label="Copy socket path">
+                  <Copyable copy={socket.data} label={daemonCopy.status.copySocket}>
                     <PathText path={socket.data} />
                   </Copyable>
                 ) : (
