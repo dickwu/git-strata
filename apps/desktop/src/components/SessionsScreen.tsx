@@ -30,7 +30,7 @@ export function healthTag(h: string) {
 }
 
 /** A count in a numeric column: zero is the quiet case, so it is muted. */
-function count(n: number) {
+export function count(n: number) {
   return n === 0 ? <span className="muted">0</span> : n;
 }
 
@@ -93,10 +93,10 @@ export function SessionsScreen({
                 key={id}
                 type="link"
                 size="small"
-                className="mono unavailable-id"
+                className="unavailable-id"
                 onClick={() => openSession(id)}
               >
-                {id}
+                <span className="mono">{id}</span>
               </Button>
             ))}
           </div>

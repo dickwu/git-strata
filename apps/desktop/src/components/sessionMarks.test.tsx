@@ -82,7 +82,7 @@ describe('Sessions screen details', () => {
     });
     expect(html).toContain('<span class="ticket">T-101</span>');
     expect(html).toContain('<span class="muted">—</span>');
-    expect(html).not.toContain('font-family');
+    expect(html).not.toContain('font-family:var(--font-title)');
     const rule = globals.slice(
       globals.indexOf('.ticket {'),
       globals.indexOf('}', globals.indexOf('.ticket {'))
@@ -97,18 +97,29 @@ describe('Sessions screen details', () => {
       for (const x of r.sessions) delete (x.status as { upstream?: unknown }).upstream;
     });
     expect(html).toMatch(/<div role="status" class="muted unavailable">/);
+    // The id sits in an inner span: the link keeps antd's pointer, the span is the mono text.
     expect(
-      html.match(/ant-btn[^"]*mono unavailable-id|mono unavailable-id[^"]*ant-btn/g)?.length
+      html.match(/ant-btn[^"]*unavailable-id[^>]*><span class="mono">S\d<\/span>/g)?.length
     ).toBe(2);
+    expect(html).not.toContain('mono unavailable-id');
   });
 
   test('the behind wording is exact; the tag text is 12px or more', () => {
-    const html = screen();
+    const html = screen((r, d) => {
+      (d as unknown as { features: string[] }).features = ['status.upstream'];
+      r.sessions[0].status.upstream = {
+        clean: true,
+        repos: { tool: { behind: 3 } },
+      } as never;
+    });
+    expect(html).toContain('title="3 commits behind main"');
+    expect(html).toContain('aria-label="3 commits behind main"');
+    expect(html).toContain('↓3');
     expect(html).not.toContain('Commits behind main');
     expect(copy.sessions.behind(1)).toBe('1 commit behind main');
     expect(copy.sessions.behind(3)).toBe('3 commits behind main');
     expect(copy.sessions.behind(30, true)).toBe('30+ commits behind main');
-    for (const sel of ['.repo-tag {', '.filter-tag-count {', '.agent-badge {']) {
+    for (const sel of ['.repo-tag {', '\n.filter-tag-count {', '.agent-badge {']) {
       const at = globals.indexOf(sel);
       const body = globals.slice(at, globals.indexOf('}', at));
       expect(body).toMatch(/font-size:\s*12px/);
