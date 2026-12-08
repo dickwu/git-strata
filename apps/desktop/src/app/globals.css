@@ -503,6 +503,16 @@ kbd,
   background: color-mix(in srgb, currentColor 8%, transparent);
 }
 
+/* The Setup section: one column of controls, each as wide as its content; alerts fill the row. */
+.setup-actions {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+.setup-actions > .ant-alert {
+  justify-self: stretch;
+}
+
 .waiting-note {
   display: inline-flex;
   align-items: center;

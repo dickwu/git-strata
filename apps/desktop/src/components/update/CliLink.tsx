@@ -1,9 +1,11 @@
 'use client';
 
-import { Alert, Button, Descriptions, Popconfirm, Space } from 'antd';
+import { Alert, Button, Popconfirm } from 'antd';
 import { useState } from 'react';
 import { asGuiError, inTauri } from '@/lib/tauri';
 import type { UpdateCommandResults } from '@/lib/types';
+import { Copyable, Entries, PathText } from '../Facts';
+import { Inline } from '../Inline';
 
 interface CliLabel {
   path: string;
@@ -47,13 +49,15 @@ export function CliLink({
   }
 
   return (
-    <Space orientation="vertical" align="start">
+    <div className="setup-actions">
       {labels && labels.length > 0 && (
-        <Descriptions
-          size="small"
-          column={1}
-          items={labels.map(({ path, label }) => ({ key: path, label: path, children: label }))}
-        />
+        <Entries>
+          {labels.map(({ path, label }) => (
+            <Copyable key={path} copy={path} label={`Copy ${path}`}>
+              <PathText path={path} /> · {label}
+            </Copyable>
+          ))}
+        </Entries>
       )}
       {formula ? (
         <>
@@ -65,7 +69,9 @@ export function CliLink({
           />
           <Popconfirm
             title="Replace the Homebrew command links?"
-            description="Keep agents idle. This runs `brew uninstall dickwu/tap/git-strata`, then links this app's git-strata and git-stratad."
+            description={
+              <Inline text="Keep agents idle. This runs `brew uninstall dickwu/tap/git-strata`, then links this app's git-strata and git-stratad." />
+            }
             okText="Replace"
             onConfirm={() => void run('cli_link_replace_formula')}
           >
@@ -79,6 +85,6 @@ export function CliLink({
       )}
       {installed && <output>git-strata and git-stratad are linked to this app.</output>}
       {error && <Alert type="error" showIcon title={error} />}
-    </Space>
+    </div>
   );
 }

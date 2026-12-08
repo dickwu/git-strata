@@ -41,7 +41,7 @@ import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
 import { isExpectedDaemonRestartError } from '@/lib/update';
 import { daemonView } from '@/lib/view';
 import { ErrorNote } from './ErrorNote';
-import { Copyable, Facts, PathText, Row } from './Facts';
+import { Copyable, Facts, Figure, PathText, Row } from './Facts';
 import css from './DaemonStatusModal.module.css';
 
 /** Where a status-bar chip opens the modal (statusBar.ts `ChipTarget`). */
@@ -93,11 +93,6 @@ function Missing({ live }: { live: boolean }) {
 /** A value that does not exist: a quiet dash. */
 function Dash() {
   return <span className="muted">—</span>;
-}
-
-/** A count with tabular figures; zero is the quiet case. */
-function Num({ n }: { n: number }) {
-  return <span className={css.num}>{n === 0 ? <span className="muted">0</span> : count(n)}</span>;
 }
 
 /** A session by its ticket when it has one, else its id; the id stays in the tooltip. */
@@ -821,7 +816,7 @@ export function DaemonStatusContent({
               <h3 className={`${css.h3} ${css.first}`}>{st.groupCounts}</h3>
               <Facts wide>
                 <Row label={st.sessions}>
-                  {sessions ? <Num n={sessions.sessions.length} /> : <Dash />}
+                  {sessions ? <Figure n={sessions.sessions.length} /> : <Dash />}
                 </Row>
                 <Row
                   label={
@@ -832,12 +827,12 @@ export function DaemonStatusContent({
                     </Tooltip>
                   }
                 >
-                  {leftovers != null ? <Num n={leftovers} /> : <Dash />}
+                  {leftovers != null ? <Figure n={leftovers} /> : <Dash />}
                 </Row>
-                <Row label={st.reconcile}>{f ? <Num n={f.reconcileRuns} /> : <Dash />}</Row>
-                <Row label={st.holds}>{f ? <Num n={f.holds} /> : <Dash />}</Row>
-                <Row label={st.waiting}>{f ? <Num n={f.waiting} /> : <Dash />}</Row>
-                <Row label={st.warnings}>{f ? <Num n={f.warnings} /> : <Dash />}</Row>
+                <Row label={st.reconcile}>{f ? <Figure n={f.reconcileRuns} /> : <Dash />}</Row>
+                <Row label={st.holds}>{f ? <Figure n={f.holds} /> : <Dash />}</Row>
+                <Row label={st.waiting}>{f ? <Figure n={f.waiting} /> : <Dash />}</Row>
+                <Row label={st.warnings}>{f ? <Figure n={f.warnings} /> : <Dash />}</Row>
               </Facts>
             </div>
           </div>

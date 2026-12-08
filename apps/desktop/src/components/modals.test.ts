@@ -517,7 +517,7 @@ describe('daemon modal content', () => {
 
     test('counts are tabular, zeros and missing values are muted', () => {
       const html = daemonSection(content({ status: status(), sessions: undefined }));
-      expect(html).toContain(`<span class="${css.num}"><span class="muted">0</span></span>`);
+      expect(html).toContain(`<span class="${facts.figure}"><span class="muted">0</span></span>`);
       expect(html).toContain('<span class="muted">—</span>');
     });
 
@@ -770,14 +770,14 @@ describe('daemon screen', () => {
     }
     // The label is not repeated inside its value.
     expect(html).toContain(
-      `>Reconcile runs</dt><dd class="${facts.value}"><span class="muted">None yet</span></dd>`
+      `>Reconcile runs</dt><dd class="${facts.value}"><span class="${facts.figure}"><span class="muted">None yet</span></span></dd>`
     );
     expect(html).toContain(
       `>Holds</dt><dd class="${facts.value}"><span class="${facts.figure}">1</span></dd>`
     );
     const idle = screen(answered({ ...incidentStatus(), holds: [] }));
     expect(idle).toContain(
-      `>Holds</dt><dd class="${facts.value}"><span class="muted">None</span></dd>`
+      `>Holds</dt><dd class="${facts.value}"><span class="${facts.figure}"><span class="muted">None</span></span></dd>`
     );
     expect(html).toContain('aria-label="Copy socket path"');
     expect(html.split(`<span class="${facts.seg}">`).join('').split('</span>').join('')).toContain(

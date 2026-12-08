@@ -11,7 +11,7 @@ import {
   upToDateLabel,
   type VersionUpdate,
 } from '@/lib/versionView';
-import { Copyable, Facts, PathText, Row, Section } from '../Facts';
+import { Copyable, Entries, Facts, PathText, Row, Section } from '../Facts';
 import { ReleaseLink } from './UpdateDialogs';
 import shared from '../Facts.module.css';
 import css from './UpdateDialog.module.css';
@@ -186,13 +186,13 @@ export function VersionContent({
           </Row>
           <Row label="CLI on PATH">
             {cli?.length ? (
-              <div className={shared.entries}>
+              <Entries>
                 {cli.map(({ path, label }) => (
                   <Copyable key={path} copy={path} label={`Copy ${path}`}>
                     <PathText path={path} /> · {label}
                   </Copyable>
                 ))}
-              </div>
+              </Entries>
             ) : (
               missing
             )}

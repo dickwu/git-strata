@@ -7,7 +7,7 @@ import type { UseQueryResult } from '@tanstack/react-query';
 import { useNow } from '@/hooks/useNow';
 import { ago, copy } from '@/lib/copy';
 import { daemonCopy } from '@/lib/daemonCopy';
-import { count, isLive, storageView } from '@/lib/daemonPanel';
+import { isLive, storageView } from '@/lib/daemonPanel';
 import { useDu, useSocket } from '@/lib/queries';
 import type { PollPlan } from '@/lib/poll';
 import { retainsReply } from '@/lib/statusBar';
@@ -17,17 +17,7 @@ import { daemonView } from '@/lib/view';
 import { useNav } from '@/stores/nav';
 import { StorageHeadline, WarningList } from './DaemonStatusModal';
 import { ErrorNote } from './ErrorNote';
-import { Copyable, Facts, PathText, Row } from './Facts';
-import facts from './Facts.module.css';
-
-/** A count in tabular figures, or a muted word for none. */
-function Figure({ n, none }: { n: number; none: string }) {
-  return n === 0 ? (
-    <span className="muted">{none}</span>
-  ) : (
-    <span className={facts.figure}>{count(n)}</span>
-  );
-}
+import { Copyable, Facts, Figure, PathText, Row } from './Facts';
 
 export function DaemonScreen({
   status,

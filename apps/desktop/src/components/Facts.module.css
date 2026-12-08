@@ -59,10 +59,14 @@
   align-items: center;
 }
 
+/* One per line. A list of its own (the Setup section) has no value cell, so it opts in to selection. */
 .entries {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   gap: 4px;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
 }
 
 /* "path · origin": the origin is the quieter half. */

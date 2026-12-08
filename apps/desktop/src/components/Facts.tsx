@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
+import { count } from '@/lib/daemonPanel';
 import css from './Facts.module.css';
 
 /** How long "Copied" shows before the button offers Copy again. */
@@ -151,4 +152,20 @@ export function Copyable({
 /** The `<dl>` of a group's rows; `wide` widens the label column for longer labels. */
 export function Facts({ wide, children }: { wide?: boolean; children: ReactNode }) {
   return <dl className={wide ? `${css.grid} ${css.wide}` : css.grid}>{children}</dl>;
+}
+
+/** A short list of values (each usually a Copyable), one per line, in a value cell or on its own. */
+export function Entries({ children }: { children: ReactNode }) {
+  return <div className={css.entries}>{children}</div>;
+}
+
+/** A count in tabular figures; zero is the quiet case: a muted `none` word ("0" unless given). */
+export function Figure({ n, none = '0' }: { n: number; none?: string }) {
+  return n === 0 ? (
+    <span className={css.figure}>
+      <span className="muted">{none}</span>
+    </span>
+  ) : (
+    <span className={css.figure}>{count(n)}</span>
+  );
 }

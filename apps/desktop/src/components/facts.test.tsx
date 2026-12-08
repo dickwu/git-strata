@@ -2,7 +2,17 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Copyable, CopyButton, Facts, PathMiddle, PathText, Row, Section } from './Facts';
+import {
+  Copyable,
+  CopyButton,
+  Entries,
+  Facts,
+  Figure,
+  PathMiddle,
+  PathText,
+  Row,
+  Section,
+} from './Facts';
 import css from './Facts.module.css';
 
 const sheet = readFileSync(join(import.meta.dir, 'Facts.module.css'), 'utf8');
@@ -89,6 +99,30 @@ describe('shared fact primitives', () => {
     );
     expect(wide).toContain(`<dl class="${css.grid} ${css.wide}">`);
     expect(sheet).toMatch(/\.wide \{\s*grid-template-columns:\s*152px minmax\(0, 1fr\);/);
+  });
+
+  test('Entries lists its values one per line and is selectable on its own', () => {
+    const html = renderToStaticMarkup(
+      <Entries>
+        <Copyable copy="/a" label="Copy /a">
+          <PathText path="/a" /> · this app
+        </Copyable>
+      </Entries>
+    );
+    expect(html).toContain(`<div class="${css.entries}"><div class="${css.copyable}">`);
+    expect(sheet).toMatch(/\.entries \{[^}]*user-select: text;[^}]*-webkit-user-select: text;/);
+  });
+
+  test('Figure is tabular; zero is a muted word, "0" unless given one', () => {
+    expect(renderToStaticMarkup(<Figure n={1234} />)).toBe(
+      `<span class="${css.figure}">${renderToStaticMarkup(<>{'1,234'}</>)}</span>`
+    );
+    expect(renderToStaticMarkup(<Figure n={0} />)).toBe(
+      `<span class="${css.figure}"><span class="muted">0</span></span>`
+    );
+    expect(renderToStaticMarkup(<Figure n={0} none="None yet" />)).toContain(
+      '<span class="muted">None yet</span>'
+    );
   });
 
   test('every user-select in the sheet has its -webkit- twin', () => {
