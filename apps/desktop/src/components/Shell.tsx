@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, type ReactNode } from 'react';
-import { Space } from 'antd';
 import { answerSchema, updateSkillFromApp, useUpdates } from '@/lib/update';
 import { useNow } from '@/hooks/useNow';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
@@ -40,7 +39,7 @@ export function showWaiting(go: (screen: 'sessions') => void): void {
   });
 }
 
-/** Setup, Move and CLI-link controls for the Versions panel. */
+/** Setup, Move and CLI-link controls: the Setup section of the daemon modal. */
 export function setupActions(
   update: UpdateState,
   onChanged: () => void,
@@ -55,11 +54,11 @@ export function setupActions(
   const canLinkCli = versions?.can_link_cli;
   if (!moveMode && !canSetup && !canLinkCli) return null;
   return (
-    <Space wrap>
+    <div className="setup-actions">
       {moveMode && <MoveDaemon mode={moveMode} onMoved={onChanged} />}
       {canSetup && <SetupDaemon onReady={onChanged} pending={setupPending} />}
       {canLinkCli && <CliLink labels={versions?.cli} onInstalled={onLinked} />}
-    </Space>
+    </div>
   );
 }
 
@@ -179,20 +178,26 @@ export function Shell() {
         installEligibility={update.install_eligibility}
         versionDetails={versionDetails}
         setupActions={controls ?? undefined}
-        recovery={update.recovery && {
-          start: update.recovery.start ? () => void recovery(true) : undefined,
-          rollback: update.recovery.rollback_version ? {
-            version: update.recovery.rollback_version,
-            run: () => void recovery(false),
-          } : undefined,
-        }}
-        cancelConsent={schema && {
-          id: schema.request_id,
-          from: schema.from_schema ?? undefined,
-          to: schema.to_schema,
-          previousVersion: status.data?.version,
-          decide: (acknowledgement) => void answerSchema(schema.request_id, acknowledgement),
-        }}
+        recovery={
+          update.recovery && {
+            start: update.recovery.start ? () => void recovery(true) : undefined,
+            rollback: update.recovery.rollback_version
+              ? {
+                  version: update.recovery.rollback_version,
+                  run: () => void recovery(false),
+                }
+              : undefined,
+          }
+        }
+        cancelConsent={
+          schema && {
+            id: schema.request_id,
+            from: schema.from_schema ?? undefined,
+            to: schema.to_schema,
+            previousVersion: status.data?.version,
+            decide: (acknowledgement) => void answerSchema(schema.request_id, acknowledgement),
+          }
+        }
         updateSkill={inTauri() ? updateSkillFromApp : undefined}
       />
       <CommandPalette

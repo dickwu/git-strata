@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { Button, Descriptions, Modal } from 'antd';
+import { Button, Modal } from 'antd';
 import { duration, statusFacts } from '@/lib/daemonPanel';
 import type { DaemonStatus } from '@/lib/types';
 import { releaseNotesUrl } from '@/lib/update';
@@ -11,7 +11,9 @@ import {
   upToDateLabel,
   type VersionUpdate,
 } from '@/lib/versionView';
+import { Copyable, Entries, Facts, PathText, Row, Section } from '../Facts';
 import { ReleaseLink } from './UpdateDialogs';
+import shared from '../Facts.module.css';
 import css from './UpdateDialog.module.css';
 
 interface CliLink {
@@ -42,7 +44,7 @@ export interface VersionContentProps extends VersionDetails {
   onCheck?: () => void;
 }
 
-/** The manual check already used for "not checked" and "failed"; also shown when up to date or an offer is present. */
+/** The manual check, in the footer: every state but an update in progress has it. */
 function CheckButton({ update, onCheck }: { update: VersionUpdate; onCheck?: () => void }) {
   if (!onCheck || update.kind === 'in_progress') return null;
   const checking = update.kind === 'checking';
@@ -53,71 +55,40 @@ function CheckButton({ update, onCheck }: { update: VersionUpdate; onCheck?: () 
         ? 'Check now'
         : 'Check for updates';
   return (
-    <div className={css.actions}>
-      <Button loading={checking} disabled={checking} onClick={onCheck} data-testid="version-check">
-        {label}
-      </Button>
-    </div>
+    <Button loading={checking} disabled={checking} onClick={onCheck} data-testid="version-check">
+      {label}
+    </Button>
   );
 }
 
-/** One line (and, for an offer, a link and the Update button) for the upgrade state. */
-function UpdateStatus({
-  update,
-  liveSchema,
-  onUpdate,
-  onCheck,
-}: {
-  update: VersionUpdate;
-  liveSchema?: number;
-  onUpdate?: () => void;
-  onCheck?: () => void;
-}) {
-  const check = <CheckButton update={update} onCheck={onCheck} />;
+/** The upgrade state in words; for an offer, also its notes, link and schema change. */
+function UpdateStatus({ update, liveSchema }: { update: VersionUpdate; liveSchema?: number }) {
   switch (update.kind) {
     case 'checking':
-      return (
-        <div className={css.stack}>
-          <output>Checking for updates…</output>
-          {check}
-        </div>
-      );
+      return <output>Checking for updates…</output>;
     case 'in_progress':
       return <output>An update is in progress. Its window shows the steps.</output>;
     case 'up_to_date':
-      return (
-        <div className={css.stack}>
-          <span>{upToDateLabel(update)}</span>
-          {check}
-        </div>
-      );
+      return <span>{upToDateLabel(update)}</span>;
     case 'skipped':
-      return (
-        <div className={css.stack}>
-          <span>Update {update.version} is available, and you skipped it.</span>
-          {check}
-        </div>
-      );
+      return <span>Update {update.version} is available, and you skipped it.</span>;
     case 'unchecked':
     case 'failed':
       return (
-        <div className={css.stack}>
-          <p role={update.kind === 'failed' ? 'alert' : undefined}>
-            {update.kind === 'failed'
-              ? update.error
-                ? `Couldn't check for updates. ${update.error}`
-                : "Couldn't check for updates."
-              : 'Not checked yet.'}
-          </p>
-          {check}
-        </div>
+        <p role={update.kind === 'failed' ? 'alert' : undefined}>
+          {update.kind === 'failed'
+            ? update.error
+              ? `Couldn't check for updates. ${update.error}`
+              : "Couldn't check for updates."
+            : 'Not checked yet.'}
+        </p>
       );
     case 'available': {
       const { target } = update;
       const notes = releaseNotesUrl(target);
       const { upgradeTo } = schemaRow(liveSchema, target);
       return (
-        <div className={css.stack}>
+        <>
           <p>
             <strong>Update {target.version} is available.</strong>
           </p>
@@ -126,27 +97,20 @@ function UpdateStatus({
           {upgradeTo !== undefined && (
             <p>
               {liveSchema === undefined
-                ? `This update upgrades the data store to schema ${upgradeTo}.`
-                : `This update upgrades the data store from schema ${liveSchema} to ${upgradeTo}.`}
+                ? `This update upgrades the store to schema ${upgradeTo}.`
+                : `This update upgrades the store from schema ${liveSchema} to schema ${upgradeTo}.`}
             </p>
           )}
-          <div className={css.actions}>
-            {onUpdate && (
-              <Button type="primary" onClick={onUpdate} data-testid="version-update">
-                Update to {target.version}
-              </Button>
-            )}
-          </div>
-          {check}
-        </div>
+        </>
       );
     }
   }
 }
 
 /**
- * The version modal's body: App, Daemon, PID, uptime, daemon program and the CLI on PATH. Nothing
- * else of the daemon status (no warnings, storage or setup actions); those stay in the daemon modal.
+ * The version modal's body: the facts in groups (Components, Running daemon, Install), the
+ * update status, and one footer row with every action. Nothing else of the daemon status (no
+ * warnings, storage or setup actions); those stay in the daemon modal.
  */
 export function VersionContent({
   appVersion,
@@ -163,90 +127,104 @@ export function VersionContent({
   onCheck,
 }: VersionContentProps) {
   const facts = status ? statusFacts(status, now) : null;
-  const daemon = restarting ? 'Restarting…' : (facts?.version ?? '?');
-  const uptime = facts?.uptimeMs;
+  const pid = restarting ? null : (facts?.pid ?? null);
+  const uptime = restarting ? null : (facts?.uptimeMs ?? null);
+  const dash = <span className="muted">—</span>;
+  const missing = <span className="muted">Not reported</span>;
   return (
-    <div className={css.stack}>
-      <Descriptions
-        size="small"
-        column={1}
-        items={[
-          { key: 'app', label: 'App', children: <span className="mono">{appVersion ?? '?'}</span> },
-          {
-            key: 'daemon',
-            label: 'Daemon',
-            children: (
+    <div className={css.versions}>
+      <Section title="Components">
+        <Facts>
+          <Row label="App">
+            <span className="mono">{appVersion ?? '?'}</span>
+          </Row>
+          <Row label="Daemon">
+            {restarting ? (
+              'Restarting…'
+            ) : (
               <span className="mono">
-                {daemon}
-                {!restarting && facts?.version && facts.api !== null && ` (api ${facts.api})`}
+                {facts?.version ?? '?'}
+                {facts?.version && facts.api !== null && ` (api ${facts.api})`}
               </span>
-            ),
-          },
-          { key: 'pid', label: 'PID', children: restarting ? '—' : (facts?.pid ?? '—') },
-          {
-            key: 'uptime',
-            label: 'Uptime',
-            children: !restarting && uptime != null ? duration(uptime) : '—',
-          },
-          {
-            key: 'program',
-            label: 'Daemon program',
-            children: program ? (
-              <span className="mono">{program}</span>
+            )}
+          </Row>
+          <Row label="Store schema">
+            {status?.store_schema !== undefined ? (
+              <span className="mono">{status.store_schema}</span>
             ) : (
-              <span className="muted">Not reported</span>
-            ),
-          },
-          {
-            key: 'cli',
-            label: 'CLI on PATH',
-            children: cli?.length ? (
-              cli.map(({ path, label }) => (
-                <div key={path}>
-                  <code>{path}</code> · {label}
-                </div>
-              ))
+              missing
+            )}
+          </Row>
+        </Facts>
+      </Section>
+      <Section title="Running daemon">
+        <Facts>
+          <Row label="PID">
+            {pid !== null ? (
+              <Copyable copy={String(pid)} label="Copy PID">
+                <span className="mono">{pid}</span>
+              </Copyable>
             ) : (
-              <span className="muted">Not reported</span>
-            ),
-          },
-          {
-            key: 'schema',
-            label: 'Store schema',
-            children:
-              status?.store_schema !== undefined ? (
-                <span className="mono">{status.store_schema}</span>
-              ) : (
-                <span className="muted">Not reported</span>
-              ),
-          },
-          ...(update
-            ? [
-                {
-                  key: 'update',
-                  label: 'Update',
-                  children: (
-                    <UpdateStatus
-                      update={update}
-                      liveSchema={status?.store_schema}
-                      onUpdate={onUpdate}
-                      onCheck={onCheck}
-                    />
-                  ),
-                },
-              ]
-            : []),
-        ]}
-      />
-      {onRestart && !restarting && (
-        <div className={css.actions}>
-          <Button onClick={onRestart}>{restartLabel}</Button>
-        </div>
+              dash
+            )}
+          </Row>
+          <Row label="Uptime">
+            {uptime !== null ? <span className={shared.figure}>{duration(uptime)}</span> : dash}
+          </Row>
+        </Facts>
+      </Section>
+      <Section title="Install">
+        <Facts>
+          <Row label="Daemon program">
+            {program ? (
+              <Copyable copy={program} label="Copy daemon program path">
+                <PathText path={program} />
+              </Copyable>
+            ) : (
+              missing
+            )}
+          </Row>
+          <Row label="CLI on PATH">
+            {cli?.length ? (
+              <Entries>
+                {cli.map(({ path, label }) => (
+                  <Copyable key={path} copy={path} label={`Copy ${path}`}>
+                    <PathText path={path} /> · {label}
+                  </Copyable>
+                ))}
+              </Entries>
+            ) : (
+              missing
+            )}
+          </Row>
+        </Facts>
+      </Section>
+      {update && (
+        <Section title="Update">
+          <div className={css.status}>
+            <UpdateStatus update={update} liveSchema={status?.store_schema} />
+          </div>
+        </Section>
       )}
-      <div>
-        <Button type="link" size="small" onClick={onSettings} data-testid="version-settings">
+      <div className={css.footer}>
+        <Button
+          type="link"
+          size="small"
+          className={css.settings}
+          onClick={onSettings}
+          data-testid="version-settings"
+        >
           Settings
         </Button>
+        <div className={css.actions}>
+          {onRestart && !restarting && <Button onClick={onRestart}>{restartLabel}</Button>}
+          {update && <CheckButton update={update} onCheck={onCheck} />}
+          {update?.kind === 'available' && onUpdate && (
+            <Button type="primary" onClick={onUpdate} data-testid="version-update">
+              Update to {update.target.version}
+            </Button>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -273,7 +251,14 @@ export function VersionModal({
     onCheck();
   }, [open, onCheck, update?.kind, checkedAt]);
   return (
-    <Modal title="Versions" open={open} onCancel={onClose} footer={null} destroyOnHidden>
+    <Modal
+      title={<span className={css.title}>Versions</span>}
+      open={open}
+      onCancel={onClose}
+      footer={null}
+      width={620}
+      destroyOnHidden
+    >
       <VersionContent {...content} />
     </Modal>
   );

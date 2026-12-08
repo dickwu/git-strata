@@ -73,6 +73,48 @@ body {
   overflow: hidden;
 }
 
+/*
+ * Selection policy. This is an app, not a page: chrome and prose are not selectable, so a drag
+ * or a double-click never paints a stray highlight over a label. What a user might need to take
+ * away is opted back in: form fields, code and identifiers (.mono, .inline-code, <code>, <pre>),
+ * alerts, and anything marked .selectable. Inputs and textareas must opt in explicitly: in
+ * WKWebView an inherited "none" on the prefixed property can stop them taking typing.
+ * A clickable control is never selectable, even inside an opted-in block, and neither is code
+ * inside one: a click is always a click, and the place it leads to shows the value with a Copy
+ * button. The control rules come after the opt-in rule, so they win ties. Every unprefixed
+ * rule here is written with its prefixed twin (selection.test.ts checks every sheet).
+ */
+html,
+body {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+input,
+textarea,
+[contenteditable='true'],
+code,
+pre,
+kbd,
+.mono,
+.inline-code,
+.selectable,
+[role='alert'] {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+:is(button, a, summary, label, [role='option'], [role='button']) {
+  user-select: none;
+  -webkit-user-select: none;
+}
+:is(button, a, summary, label, [role='option'], [role='button'], .sessions-table .ant-table-row)
+  :is(code, pre, kbd, .mono, .inline-code) {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: inherit;
+}
+
 /* Shell grid (§5.1): titlebar 36, content, status bar 30. No sidebar (t87u). */
 .shell {
   display: grid;
@@ -106,10 +148,6 @@ body {
   letter-spacing: 0.08em;
 }
 
-.nav-item {
-  white-space: nowrap;
-}
-
 .main {
   grid-area: main;
   display: flex;
@@ -133,8 +171,17 @@ body {
   overflow: auto;
   padding: 20px;
   /* One column that may shrink below its content, so a wide table scrolls inside itself. */
+  display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-content: start;
   min-width: 0;
+}
+
+/* A screen of panels at a readable width (the Daemon screen). */
+.content.narrow {
+  gap: 16px;
+  max-width: 880px;
 }
 
 .statusbar {
@@ -180,6 +227,7 @@ body {
   width: 100%;
   height: 32px;
   padding: 0 10px;
+  white-space: nowrap;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -203,6 +251,41 @@ body {
   font-weight: 600;
 }
 
+/* The title bar's search button: the same row, shrunk to its icon and shortcut. It comes after
+   .nav-item, and the two have equal specificity. */
+.titlebar-search {
+  width: auto;
+  height: 24px;
+  gap: 6px;
+}
+.titlebar-spacer {
+  flex: 1;
+  align-self: stretch;
+}
+
+/* The ⌘K list: it scrolls down only; a long label gives way with an ellipsis, the hint stays whole. */
+.palette-list {
+  margin-top: 8px;
+  max-height: 320px;
+  overflow: hidden auto;
+}
+.palette-empty {
+  padding: 8px;
+}
+.palette-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.palette-hint {
+  flex: none;
+  margin-left: auto;
+}
+/* On the active row the hint takes the row's text colour: muted on the tint is about 4.1:1 in dark. */
+.nav-item[data-active='true'] .palette-hint {
+  color: inherit;
+}
+
 .dot {
   display: inline-block;
   width: 8px;
@@ -215,6 +298,10 @@ body {
 }
 .dot[data-state='down'] {
   background: var(--danger);
+}
+/* Something waits for the user: amber, like the status bar chip and the tray badge. */
+.dot[data-state='waiting'] {
+  background: var(--sev-amber);
 }
 
 /* Focus is always visible (§8.2). */
@@ -251,7 +338,7 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 16px;
   cursor: pointer;
 }
@@ -347,34 +434,63 @@ body {
   border-radius: 3px;
   background: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+/* A text tint, not an on-accent one: white over 20% white on the light accent was 3.7:1. */
 .filter-tag[aria-pressed='true'] .filter-tag-count {
-  background: color-mix(in srgb, var(--on-accent) 20%, transparent);
+  background: color-mix(in srgb, var(--text) 20%, transparent);
   color: inherit;
 }
 /* State over phase, like ticket over agent: two short lines instead of one wide one. */
-.stacked-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
+.stacked-cell,
 .ticket-cell {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+/* The ticket is the row's name: title face, and it clips with an ellipsis, not mid-letter. */
+.ticket {
+  max-width: 100%;
+  overflow: hidden;
+  font-family: var(--font-title);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sessions-table .num,
+.detail-table .num {
+  font-variant-numeric: tabular-nums;
+}
+/* Sessions whose upstream detail is unavailable: ids as inline links on a wrapping line. */
+.unavailable {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.unavailable-id {
+  height: auto;
+  padding: 0;
+}
+.filter-input {
+  width: 280px;
+}
+.filter-clear {
+  margin-left: auto;
+  padding-inline: 0;
 }
 .agent-badge {
   padding: 0 5px;
   border: 1px solid var(--border-strong);
   border-radius: 3px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
 }
 
@@ -418,6 +534,17 @@ body {
   padding: 1px 5px;
   border-radius: 4px;
   background: color-mix(in srgb, currentColor 8%, transparent);
+}
+
+/* The Setup section: one column of controls, each as wide as its content; alerts fill the row. */
+.setup-actions {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+.setup-actions > .ant-alert,
+.setup-actions > .setup-actions {
+  justify-self: stretch;
 }
 
 .waiting-note {
@@ -538,9 +665,14 @@ body {
   height: auto;
   font-size: 12px;
 }
+/* Review, Open Daemon and Open oldest session sit at the end of their line; their labels never wrap. */
+.waiting-action {
+  margin-left: auto;
+  flex: none;
+}
 .waiting-stale {
   margin: 0 0 8px;
-  color: var(--danger);
+  color: var(--sev-red);
   font-size: 12px;
 }
 
@@ -573,11 +705,42 @@ body {
   min-width: 0;
   max-width: 100%;
 }
-.waiting-group h3,
-.upstream-section h2 {
+.waiting-group h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: break-word;
+}
+/* A panel's heading: preflight strips weight, so it is set here (Session detail, Daemon). */
+.panel-title {
   margin: 0 0 8px;
   font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
   overflow-wrap: break-word;
+}
+/* Requests waiting per repo: the repo, then its count beside it in tabular figures. */
+.repo-queue {
+  display: grid;
+  grid-template-columns: fit-content(70%) max-content;
+  justify-content: start;
+  align-items: baseline;
+  column-gap: 16px;
+  row-gap: 4px;
+  margin: 0;
+}
+.repo-queue dt {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.repo-queue dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.screen-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .waiting-group + .waiting-group {
   margin-top: 16px;
@@ -593,12 +756,37 @@ body {
   font-size: 12px;
   position: relative;
 }
+/* The summary reads like the waiting chip: same size, padding and hover; its own marker. */
 .applying-note summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: -8px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  list-style: none;
   cursor: pointer;
+}
+.applying-note summary::-webkit-details-marker {
+  display: none;
+}
+.applying-note summary::before {
+  content: '▸';
+  content: '▸' / '';
+}
+.applying-note[open] summary::before {
+  content: '▾';
+  content: '▾' / '';
+}
+.applying-note summary:hover,
+.applying-note[open] summary {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .applying-list {
   position: absolute;
-  top: 24px;
+  top: calc(100% + 4px);
   left: 0;
   box-sizing: border-box;
   width: min(520px, 80vw);
@@ -618,18 +806,26 @@ body {
 .applying-list li + li {
   margin-top: 12px;
 }
+/* A command on a sunken surface with its Copy icon beside it (the Versions dialog's button). */
 .copy-command {
   display: flex;
-  flex-direction: column;
   align-items: flex-start;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
+  /* Only as wide as the command, so the icon sits right after it in every dialog. */
+  width: fit-content;
   max-width: 100%;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-sunken);
 }
 .copy-command code {
+  flex: 1;
   min-width: 0;
   white-space: pre-wrap;
   user-select: text;
+  -webkit-user-select: text;
 }
 /* Each argv stays together. Hyphens in flags such as --repo are otherwise
  * soft wrap points, which hid "--" at the line end (t347u). A token longer
@@ -650,4 +846,12 @@ body {
 }
 .upstream-repo ul {
   padding-left: 20px;
+  list-style: disc;
+}
+
+/* antd 6 draws the checkbox tick as the .ant-checkbox span's own ::after (no -inner
+   element), in colorWhite: about 2.3:1 on the dark accent. Use the on-accent colour like
+   primary buttons (white in light, so light is unchanged). */
+.ant-checkbox-checked:not(.ant-checkbox-disabled)::after {
+  border-color: var(--on-accent);
 }

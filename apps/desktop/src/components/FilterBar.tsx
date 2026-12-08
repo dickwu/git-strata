@@ -99,7 +99,7 @@ export function FilterBar({
           aria-label={f.label}
           value={textFilter}
           onChange={(e) => setTextFilter(e.target.value)}
-          style={{ width: 280 }}
+          className="filter-input"
         />
         <span className="muted filter-count" aria-live="polite">
           {active ? f.count(shown, total) : null}
@@ -109,7 +109,7 @@ export function FilterBar({
           size="small"
           onClick={clearFilters}
           disabled={!active}
-          style={{ marginLeft: 'auto' }}
+          className="filter-clear"
         >
           {f.clear}
         </Button>

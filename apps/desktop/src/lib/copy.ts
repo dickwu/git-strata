@@ -63,6 +63,7 @@ export const copy = {
     conflictTitle: (repo: string) => `Conflicts in ${repo}`,
     fromMain: 'From the main branch',
     fromSession: (s: string) => `From session ${s}`,
+    pending: 'Pending',
     proposed: 'proposed',
     mainAt: 'Main at',
     deps: 'Dependencies',
@@ -79,10 +80,6 @@ export const copy = {
     promptCheck: "If the number is different, or you didn't click Approve, cancel it.",
     terminal: 'Or approve it in a terminal:',
     command: (id: number) => `git-strata deps approve ${id}`,
-    copyCommand: 'Copy terminal command',
-    copyPath: 'Copy path',
-    copied: 'Copied',
-    copyFailed: 'Could not copy',
     close: 'Close',
     approve: 'Approve',
     reviewAgain: 'Review again',
@@ -193,15 +190,18 @@ export const copy = {
     running: 'Running',
     down: "Daemon isn't running. Start it to see live sessions.",
     stuck: (secs: number) =>
-      `The daemon did not answer within ${secs} seconds — it may have run out of file descriptors or be stuck.`,
+      `The daemon did not answer within ${secs} seconds. It may have run out of file descriptors or be stuck.`,
     busy: 'The daemon is busy. Retrying.',
     legacy:
       'This daemon predates the API version field, so the app reads it gently: session status is fetched less often.',
     /** A failed poll keeps the last good reply on show for up to 60 s (as the status bar). */
     lastAnswer: (ago: string) => `Showing the daemon's last answer (${ago}).`,
-    reconcile: (runs: number) =>
-      runs === 0 ? 'No reconcile has run since the daemon started.' : `Reconcile runs: ${runs}`,
-    holds: (n: number) => (n === 0 ? 'No holds' : n === 1 ? '1 hold' : `${n} holds`),
+    /** The planned outage while an update or restart replaces the daemon (status bar, modal, screen). */
+    restarting: 'Daemon restarting…',
+    reconcile: 'Reconcile runs',
+    reconcileNone: 'None yet',
+    holds: 'Holds',
+    holdsNone: 'None',
     waiting: 'Requests waiting per repo',
     noneWaiting: 'Nothing is queued.',
     warnings: 'Warnings',
@@ -216,12 +216,12 @@ export const copy = {
     done: 'Daemon started',
     fallback: 'Or run `git-strata daemon start` in a terminal.',
     phase: {
-      kickstart: 'Asking launchd to start the daemon',
-      bootstrap: 'Loading the launch agent into launchd',
-      waiting: 'Waiting for the daemon to answer',
-      store: 'Waiting for the daemon to open its store',
+      kickstart: 'Asking launchd to start the daemon…',
+      bootstrap: 'Loading the launch agent into launchd…',
+      waiting: 'Waiting for the daemon to answer…',
+      store: 'Waiting for the daemon to open its store…',
       tcc: 'Waiting for macOS. Approve the removable-volume prompt if one is showing.',
-      recovering: 'The daemon is recovering its sessions',
+      recovering: 'The daemon is recovering its sessions…',
       ready: 'Daemon started',
     },
     setup: {
@@ -250,7 +250,7 @@ export const copy = {
         'Its output is below. Running `git-strata daemon start` in a terminal shows the same.',
       tcc: 'macOS is still asking whether the daemon may use its removable volume.',
       tccHint:
-        'Approve the removable-volume prompt, or allow it in System Settings, Privacy & Security, then try again.',
+        'Approve the removable-volume prompt, or allow it in System Settings → Privacy & Security, then try again.',
       store: 'The daemon started but cannot open its store.',
       storeHint: 'Check that the volume is mounted, then try again.',
       timeout: (secs: number) =>
@@ -271,8 +271,11 @@ export const copy = {
       repos: 'Repos',
       changes: 'Pending',
       conflicts: 'Conflicts',
+      health: 'Health',
       time: 'Time',
     },
+    behind: (n: number, capped?: boolean) =>
+      `${n}${capped ? '+' : ''} ${n === 1 && !capped ? 'commit' : 'commits'} behind main`,
     time: {
       created: (t: string) => `Created ${t}`,
       running: (d: string) => `Running for ${d}`,
@@ -316,6 +319,17 @@ export const copy = {
     conflicts: 'Conflicts',
     chain: 'Published chain',
     notFound: 'This session no longer exists.',
+    root: 'Root',
+    repo: 'Repo',
+    fromMain: 'From main',
+    checkpointId: '#',
+    when: 'When',
+    reason: 'Reason',
+    entries: 'Entries',
+    copyId: 'Copy session ID',
+    copyRoot: 'Copy session root',
+    copyPath: (repo: string) => `Copy ${repo} path`,
+    behindUnchecked: 'Behind not checked yet',
   },
   status: {
     live: (ago: string) => `Updated ${ago}`,
@@ -334,6 +348,8 @@ export const copy = {
       warnings: 'Show warnings in daemon status',
       activity: 'Show activity in daemon status',
       storage: 'Show storage in daemon status',
+      /** The free-space figure opens the Storage panel, a window of its own. */
+      volume: 'Show storage',
       scan: 'Show the size scan in daemon status',
       trash: 'Show trash in daemon status',
       waiting: 'Show what is waiting for you',

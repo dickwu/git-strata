@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CopyCommand } from './CopyCommand';
+import { WaitingList, WaitingNote } from './WaitingNote';
+import type { WaitingGroup } from '@/lib/view';
 
 const css = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
 
@@ -62,5 +64,117 @@ describe('Waiting for you panel layout', () => {
     expect(html).toContain(
       'aria-label="Copy cd ~ &amp;&amp; git-strata sync --session s-jntjynfp --repo admin"'
     );
+  });
+
+  test('CopyCommand is the command plus one labelled icon button on a sunken row', () => {
+    const command = 'cd ~ && git-strata sync --session s-jntjynfp --repo admin';
+    const html = renderToStaticMarkup(<CopyCommand command={command} />);
+    expect(html.match(/<button /g)?.length).toBe(1);
+    expect(html).toContain('<output class="sr-only"></output>');
+    expect(html).not.toContain('role="status"');
+    expect(html).toContain('<code class="mono">');
+    // The visible tokens, joined, are the command exactly (nothing added or lost by splitting).
+    const code = html.slice(html.indexOf('<code'), html.indexOf('</code>'));
+    const text = code
+      .replace(/<[^>]*>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&gt;/g, '>');
+    expect(text).toBe(command);
+    // The surface: a row with the button beside the command, not under it.
+    const surface = rule('.copy-command');
+    expect(surface).toContain('display: flex');
+    expect(surface).not.toContain('flex-direction: column');
+    expect(surface).toContain('width: fit-content');
+    expect(surface).toContain('var(--bg-sunken)');
+    expect(surface).toContain('border: 1px solid var(--border)');
+  });
+});
+
+describe('Waiting list rendering', () => {
+  const groups: WaitingGroup[] = [
+    {
+      repo: 'admin',
+      applying: [],
+      items: [
+        {
+          key: 'deps:7',
+          kind: 'deps',
+          number: 7,
+          repo: 'admin',
+          session: 's-abc',
+          since: null,
+          summary: '3 packages changed',
+          summarySince: 'session_base',
+          mode: 'confirm',
+          affected: [{ id: 's-def', ticket: null }],
+        },
+        { key: 'relax', kind: 'relax', number: 0, repo: 'admin', session: null, since: null },
+        {
+          key: 'deferred:2',
+          kind: 'deferred',
+          number: 2,
+          repo: 'admin',
+          session: 's-old',
+          since: null,
+        },
+      ],
+    },
+  ];
+  const html = renderToStaticMarkup(<WaitingList groups={groups} stale />);
+
+  test('session ids are mono, with a ticket fallback; the base note joins the summary line', () => {
+    expect(html).toContain('<span class="mono">s-abc</span>');
+    expect(html).toContain('No ticket · <span class="mono">s-def</span>');
+    expect(html).toMatch(
+      /3 packages changed<span class="muted"> · since session base<\/span><\/p>/
+    );
+  });
+
+  test('Review, Open Daemon and Open oldest session share one end-of-line action class', () => {
+    expect(html.match(/waiting-action/g)?.length).toBe(3);
+    expect(html).toContain('waiting-action waiting-review');
+    const action = rule('.waiting-action');
+    expect(action).toContain('margin-left: auto');
+    expect(action).toContain('flex: none');
+  });
+
+  test('stale text is the red severity token; repo headings are 13px semibold; the dot is amber', () => {
+    expect(html).toContain('class="waiting-stale"');
+    expect(rule('.waiting-stale')).toContain('color: var(--sev-red)');
+    expect(rule('.waiting-group h3')).toMatch(/font-size: 13px;\s+font-weight: 600/);
+    expect(rule(".dot[data-state='waiting']")).toContain('var(--sev-amber)');
+  });
+
+  test('the trigger dot is amber in markup; a summary-less base note keeps its words', () => {
+    const trigger = renderToStaticMarkup(<WaitingNote groups={groups} />);
+    expect(trigger).toContain('class="dot" data-state="waiting"');
+    expect(trigger).not.toContain('data-state="down"');
+    const bare = renderToStaticMarkup(
+      <WaitingList
+        groups={[
+          {
+            repo: 'admin',
+            applying: [],
+            items: [
+              {
+                key: 'deps:9',
+                kind: 'deps',
+                number: 9,
+                repo: 'admin',
+                session: null,
+                since: null,
+                summarySince: 'session_base',
+                mode: 'apply',
+              },
+            ],
+          },
+        ]}
+      />
+    );
+    expect(bare).toContain('<span class="muted">since session base</span>');
+  });
+
+  test('the applying list clears the summary by a gap, not a fixed offset', () => {
+    expect(rule('.applying-list')).toContain('top: calc(100% + 4px)');
   });
 });

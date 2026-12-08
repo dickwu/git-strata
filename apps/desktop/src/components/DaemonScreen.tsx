@@ -1,10 +1,12 @@
 'use client';
 
-import { Button, Descriptions, Empty, List, Tag } from 'antd';
+import { Fragment } from 'react';
+import { Button, Spin, Tag } from 'antd';
 import { ArrowLeftOutlined } from '@ant-design/icons';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { useNow } from '@/hooks/useNow';
 import { ago, copy } from '@/lib/copy';
+import { daemonCopy } from '@/lib/daemonCopy';
 import { isLive, storageView } from '@/lib/daemonPanel';
 import { useDu, useSocket } from '@/lib/queries';
 import type { PollPlan } from '@/lib/poll';
@@ -15,6 +17,7 @@ import { daemonView } from '@/lib/view';
 import { useNav } from '@/stores/nav';
 import { StorageHeadline, WarningList } from './DaemonStatusModal';
 import { ErrorNote } from './ErrorNote';
+import { Copyable, Facts, Figure, PathText, Row } from './Facts';
 
 export function DaemonScreen({
   status,
@@ -70,13 +73,10 @@ export function DaemonScreen({
         />
         <h1 className="screen-title">{copy.daemon.title}</h1>
         {v && !status.isError && !restarting && <Tag color="success">{copy.daemon.running}</Tag>}
-        {expectedRestart && <Tag color="processing">Daemon restarting…</Tag>}
+        {expectedRestart && <Tag color="processing">{copy.daemon.restarting}</Tag>}
         {v?.version && <span className="mono muted">{v.version}</span>}
       </div>
-      <div
-        className="content"
-        style={{ display: 'grid', gap: 16, alignContent: 'start', maxWidth: 880 }}
-      >
+      <div className="content narrow">
         {status.isError && !expectedRestart && <ErrorNote error={status.error} />}
         {retained && v && (
           <div className="muted">{copy.daemon.lastAnswer(ago(now - status.dataUpdatedAt))}</div>
@@ -84,43 +84,52 @@ export function DaemonScreen({
         {v?.legacy && !status.isError && <div className="muted">{copy.daemon.legacy}</div>}
         {v && (
           <section className="panel">
-            <Descriptions column={1} size="small">
-              <Descriptions.Item label={copy.daemon.socket}>
-                <span className="mono">{socket.data ?? '—'}</span>
-              </Descriptions.Item>
-              <Descriptions.Item label="Reconcile">
-                {copy.daemon.reconcile(v.reconcileRuns)}
-              </Descriptions.Item>
-              <Descriptions.Item label="Holds">{copy.daemon.holds(v.holds)}</Descriptions.Item>
+            <Facts wide>
+              <Row label={copy.daemon.socket}>
+                {socket.data ? (
+                  <Copyable copy={socket.data} label={daemonCopy.status.copySocket}>
+                    <PathText path={socket.data} />
+                  </Copyable>
+                ) : (
+                  <span className="muted">—</span>
+                )}
+              </Row>
+              <Row label={copy.daemon.reconcile}>
+                <Figure n={v.reconcileRuns} none={copy.daemon.reconcileNone} />
+              </Row>
+              <Row label={copy.daemon.holds}>
+                <Figure n={v.holds} none={copy.daemon.holdsNone} />
+              </Row>
               {storage && (
-                <Descriptions.Item label={copy.daemon.storage}>
+                <Row label={copy.daemon.storage}>
                   <StorageHeadline v={storage} />
-                </Descriptions.Item>
+                </Row>
               )}
-            </Descriptions>
+            </Facts>
           </section>
         )}
         {v && (
           <section className="panel">
-            <h2 style={{ margin: '0 0 8px', fontSize: 14 }}>{copy.daemon.waiting}</h2>
+            <h2 className="panel-title">{copy.daemon.waiting}</h2>
             {v.waiting.length === 0 ? (
               <span className="muted">{copy.daemon.noneWaiting}</span>
             ) : (
-              <List
-                size="small"
-                dataSource={v.waiting}
-                renderItem={(w) => (
-                  <List.Item extra={w.n}>
-                    <span className="mono">{w.repo}</span>
-                  </List.Item>
-                )}
-              />
+              <dl className="repo-queue">
+                {v.waiting.map((w) => (
+                  <Fragment key={w.repo}>
+                    <dt>
+                      <span className="mono">{w.repo}</span>
+                    </dt>
+                    <dd>{w.n}</dd>
+                  </Fragment>
+                ))}
+              </dl>
             )}
           </section>
         )}
         {v && (
           <section className="panel">
-            <h2 style={{ margin: '0 0 8px', fontSize: 14 }}>{copy.daemon.warnings}</h2>
+            <h2 className="panel-title">{copy.daemon.warnings}</h2>
             {v.warnings.length === 0 ? (
               <span className="muted">{copy.daemon.noWarnings}</span>
             ) : (
@@ -130,16 +139,29 @@ export function DaemonScreen({
         )}
         {unavailable.length > 0 && (
           <section className="panel">
-            <h2 style={{ margin: '0 0 8px', fontSize: 14 }}>{copy.tray.upstreamUnavailable}</h2>
+            <h2 className="panel-title">{copy.tray.upstreamUnavailable}</h2>
             <p className="muted">{copy.tray.upstreamCause}</p>
-            {unavailable.map((id) => (
-              <Button key={id} type="link" onClick={() => openSession(id)}>
-                {id}
-              </Button>
-            ))}
+            <div className="unavailable">
+              {unavailable.map((id) => (
+                <Button
+                  key={id}
+                  type="link"
+                  size="small"
+                  className="unavailable-id"
+                  onClick={() => openSession(id)}
+                >
+                  <span className="mono">{id}</span>
+                </Button>
+              ))}
+            </div>
           </section>
         )}
-        {!v && !status.isError && !expectedRestart && <Empty description={copy.status.loading} />}
+        {!v && !status.isError && !expectedRestart && (
+          <output className="muted screen-loading">
+            <Spin size="small" />
+            {copy.status.loading}
+          </output>
+        )}
       </div>
     </>
   );

@@ -1,0 +1,156 @@
+/*
+ * Shared fact primitives (Facts.tsx): titled groups on one fixed label/value grid, mono and
+ * slash-wrapping paths, and Copy buttons. Moved unchanged from the Versions dialog.
+ */
+.section {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+.heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 20px;
+}
+
+/* The label column is fixed, so every group's values start on the same edge. */
+.grid {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  column-gap: 16px;
+  row-gap: 4px;
+  align-items: baseline;
+  margin: 0;
+}
+
+.label {
+  color: var(--text-muted);
+}
+
+.value {
+  min-width: 0;
+  margin: 0;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+
+/* Uptime ticks: tabular figures keep it from shifting. */
+.figure {
+  font-variant-numeric: tabular-nums;
+}
+
+/* A value and its Copy button: the button stays on the first line, right after the text. */
+.copyable {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.text {
+  min-width: 0;
+}
+
+/* In the Session detail title the row is one 22px line: centre the 20px icon on it. */
+:global(.session-modal-title) .copyable {
+  align-items: center;
+}
+
+/* One per line. A list of its own (the Setup section) has no value cell, so it opts in to selection. */
+.entries {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+
+/* "path · origin": the origin is the quieter half. */
+.entries .text {
+  color: var(--text-muted);
+}
+
+.path {
+  color: var(--text);
+  white-space: normal;
+}
+
+/* A path that is not the point of the row. Two classes, so it beats .path whatever the load order. */
+.path.quiet {
+  color: var(--text-muted);
+}
+
+/*
+ * One path component. Inline blocks break only between each other, so a path wraps after a
+ * slash and never at the space in "GIT STRATA.app" or the hyphen in "git-stratad" (the same
+ * device as .copy-command-token in globals.css). A component longer than the line can still
+ * break as a last resort.
+ */
+.seg {
+  display: inline-block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  vertical-align: baseline;
+}
+
+/*
+ * PathMiddle: one line; the head gives way first and the last component is kept. No flex:
+ * block boxes would split a selection (and its copy) in two.
+ */
+.middle {
+  display: block;
+  min-width: 0;
+  max-width: 320px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.head {
+  display: inline-block;
+  max-width: calc(100% - var(--tail, 0ch));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
+}
+
+/* As tall as one line, so it centres on the value's first line. */
+.copy {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.copy:hover,
+.copy[data-state='copied'] {
+  color: var(--text);
+}
+
+.copy:hover {
+  background: color-mix(in srgb, var(--text) 8%, transparent);
+}
+
+.copy:focus-visible {
+  outline: 1.5px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* A wider label column for longer labels. */
+.wide {
+  grid-template-columns: 152px minmax(0, 1fr);
+}

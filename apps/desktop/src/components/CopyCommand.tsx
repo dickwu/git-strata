@@ -1,14 +1,12 @@
 'use client';
 
-import { useState } from 'react';
-import { Button } from 'antd';
+import { CopyButton } from './Facts';
 
 /** Copies a suggested command; never executes it. */
 export function CopyCommand({ command }: { command: string }) {
-  const [result, setResult] = useState('Copy');
   return (
     <span className="copy-command">
-      <code>
+      <code className="mono">
         {command.split(/(\s+)/).map((part, i) =>
           part === '' ? null : /\s/.test(part) ? (
             part
@@ -19,23 +17,7 @@ export function CopyCommand({ command }: { command: string }) {
           )
         )}
       </code>
-      <Button
-        size="small"
-        onClick={async () => {
-          try {
-            await navigator.clipboard.writeText(command);
-            setResult('Copied');
-          } catch {
-            setResult('Select command to copy');
-          }
-        }}
-        aria-label={`Copy ${command}`}
-      >
-        {result}
-      </Button>
-      <span className="sr-only" role="status">
-        {result === 'Copy' ? '' : result}
-      </span>
+      <CopyButton text={command} label={`Copy ${command}`} />
     </span>
   );
 }

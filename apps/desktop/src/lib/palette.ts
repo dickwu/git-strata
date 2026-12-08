@@ -69,7 +69,7 @@ export function buildEntries(sessions: StatusReply | undefined): Entry[] {
     },
     {
       key: 'check-updates',
-      label: 'Check for updates…',
+      label: 'Check for updates',
       keywords: ['upgrade', 'version', 'release'],
       action: { kind: 'check_updates' },
     },

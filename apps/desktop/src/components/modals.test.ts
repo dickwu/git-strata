@@ -11,6 +11,8 @@ import { pollPlan } from '@/lib/poll';
 import type { Chip, WarningView } from '@/lib/statusBar';
 import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
 import { DaemonScreen } from './DaemonScreen';
+import facts from './Facts.module.css';
+import css from './DaemonStatusModal.module.css';
 import {
   DaemonModalTitle,
   DaemonStatusContent,
@@ -472,7 +474,7 @@ describe('daemon modal content', () => {
   test('leftover directories: the count from status{all}, a dash before it answers', () => {
     const cell = (html: string) =>
       html
-        .match(/Leftover directories<\/span>[\s\S]*?<td[^>]*>([\s\S]*?)<\/td>/)?.[1]
+        .match(/Leftover directories<\/button><\/dt><dd[^>]*>([\s\S]*?)<\/dd>/)?.[1]
         .replace(/<[^>]+>/g, '');
     const all = fixture<StatusReply>('status_all');
     const leftovers = [
@@ -482,6 +484,146 @@ describe('daemon modal content', () => {
     expect(cell(content({ sessions: { ...all, leftovers } }))).toBe('2');
     expect(cell(content({ sessions: all }))).toBe('0');
     expect(cell(content())).toBe('—');
+  });
+
+  describe('Status section as a facts grid', () => {
+    const status = (config?: DaemonStatus['config']) =>
+      answered({ ...incidentStatus(), pid: 357, config });
+    const daemonSection = (html: string) => html.slice(html.indexOf('data-section="daemon"'));
+
+    test('no antd Descriptions, no label colons; Process beside Counts', () => {
+      const html = daemonSection(content({ status: status() }));
+      expect(html).not.toContain('ant-descriptions');
+      expect(html).not.toMatch(/<dt[^>]*>[^<]*[:：]/);
+      expect(html).toContain('>Process</h3>');
+      expect(html).toContain('>Counts</h3>');
+      for (const label of ['State', 'Version', 'Process ID', 'Uptime', 'Sessions', 'Holds'])
+        expect(html).toMatch(new RegExp(`<dt[^>]*>(<[^>]+>)*${label}`));
+    });
+
+    test('the process id and socket path are copyable with their own labels', () => {
+      const html = daemonSection(content({ status: status() }));
+      expect(html).toContain('aria-label="Copy PID"');
+      expect(html).toContain('aria-label="Copy socket path"');
+      expect(html).toContain('<span class="mono">357</span>');
+      expect(html).toContain(`<code class="mono ${facts.path}">`);
+    });
+
+    test('the version is plain mono, not muted', () => {
+      const html = daemonSection(content({ status: status() }));
+      expect(html).toMatch(/<dt[^>]*>Version<\/dt><dd[^>]*><span class="mono">\d+\.\d+/);
+      expect(html).not.toMatch(/mono muted/);
+    });
+
+    test('counts are tabular, zeros and missing values are muted', () => {
+      const html = daemonSection(content({ status: status(), sessions: undefined }));
+      expect(html).toContain(`<span class="${facts.figure}"><span class="muted">0</span></span>`);
+      expect(html).toContain('<span class="muted">—</span>');
+    });
+
+    test('the configuration shows generation and hash, and its JSON stays in a closed <details>', () => {
+      const config = {
+        generation: 4,
+        hash: 'f'.repeat(64),
+        loaded_at: '2026-11-13T15:00:00Z',
+        last_attempt: null,
+        restart_required: null,
+      };
+      const html = content({ status: status(config) });
+      expect(shown(html)).not.toContain('loaded_at');
+      expect(html).toContain('loaded_at');
+      expect(html).toMatch(
+        /<details class="[^"]*"><summary>Configuration details<\/summary><pre[^>]*>[^<]*loaded_at/
+      );
+      expect(html).toContain('>Configuration details</summary>');
+      expect(shown(html)).toContain('f'.repeat(64));
+      expect(html).toContain('aria-label="Copy config hash"');
+      expect(shown(content({ status: status() }))).not.toContain('Config hash');
+    });
+  });
+});
+
+describe('daemon modal: sections other than Status', () => {
+  const sheet = readFileSync(join(dir, 'DaemonStatusModal.module.css'), 'utf8').replace(
+    /\/\*[\s\S]*?\*\//g,
+    ''
+  );
+  /** The declarations of the rule with exactly this selector (whitespace folded). */
+  const rule = (selector: string) => {
+    const hit = [...sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+      (m) => m[1]!.replace(/\s+/g, ' ').trim() === selector
+    );
+    expect(hit.length).toBe(1);
+    return hit[0]![2]!;
+  };
+
+  const pbContent = () =>
+    content({
+      status: answered(structuredClone(pbFixture.daemon) as DaemonStatus),
+      now: Date.parse(pbFixture.now),
+    });
+
+  test('headings are 14px/600 in the body face; the h4 is styled', () => {
+    const h = rule('.h');
+    expect(h).toMatch(/font-size:\s*14px/);
+    expect(h).toMatch(/font-weight:\s*600/);
+    expect(h).not.toContain('--font-title');
+    expect(rule('.h4')).toMatch(/font-size:\s*12px/);
+    const html = pbContent();
+    expect(html).toContain('Recent replies (last 10 minutes)');
+    expect(html).not.toMatch(/<h4>/);
+    expect(html).toContain(`<h4 class="${css.h4}">Recent replies (last 10 minutes)</h4>`);
+  });
+
+  test('bulleted lists say so; the dotted item lists do not', () => {
+    expect(rule('.facts')).toMatch(/list-style:\s*disc/);
+    expect(rule('.failed')).toMatch(/list-style:\s*disc/);
+    expect(rule('.list')).toMatch(/list-style:\s*none/);
+  });
+
+  test('red words use --sev-red, the red dot keeps --danger', () => {
+    expect(rule(".dot[data-sev='red']")).toContain('var(--danger)');
+    expect(rule(".sev[data-sev='red']")).toContain('var(--sev-red)');
+    expect(rule(".sev[data-sev='red']")).not.toContain('--danger');
+  });
+
+  test('figures: lock-table elapsed cells and headers, and the savings table, are tabular', () => {
+    expect(rule('.table :global(.ant-table-cell)')).toMatch(/tabular-nums/);
+    expect(rule('.num')).toMatch(/tabular-nums/);
+    expect(rule('.lockTable th.num, .lockTable td.num, .groupTable td.num')).toMatch(
+      /text-align:\s*right/
+    );
+    const html = content();
+    expect(html).toMatch(new RegExp(`<th scope="col" class="${css.num}">For</th>`));
+    expect(html).toMatch(new RegExp(`<td class="${css.num}">2\\.5 min</td>`));
+  });
+
+  test('warning text and measuring errors can be selected', () => {
+    const html = content();
+    expect(html).toMatch(new RegExp(`class="${css.sev} selectable" data-sev="\\w+"`));
+    expect(html).toMatch(
+      /<li class="selectable"><span class="mono">store\/trash\/1794511000000-ab/
+    );
+    // The newer daemon's list of units it still cannot measure.
+    const du = incidentDu();
+    du.scan = structuredClone(pbFixture.duScan);
+    const unit = pbFixture.duScan.unresolved![0]!.unit;
+    const pb = content({
+      status: answered(structuredClone(pbFixture.daemon) as DaemonStatus),
+      du: answered(du),
+      now: Date.parse(pbFixture.now),
+    });
+    expect(pb).toContain(`<li class="selectable"><span class="mono">${unit}</span>`);
+  });
+
+  test('the Leftover directories label takes focus and shows its tip on focus too', () => {
+    const html = content();
+    expect(html).toContain(
+      `<button type="button" class="${css.hint}">Leftover directories</button>`
+    );
+    expect(rule('.hint')).toMatch(/cursor:\s*help/);
+    const src = readFileSync(join(dir, 'DaemonStatusModal.tsx'), 'utf8');
+    expect(src).toContain("title={st.leftoversTip} trigger={['hover', 'focus']}");
   });
 });
 
@@ -588,10 +730,13 @@ describe('warning list', () => {
 });
 
 describe('daemon screen', () => {
-  const screen = (status: UseQueryResult<DaemonStatus>) => {
+  const screen = (
+    status: UseQueryResult<DaemonStatus>,
+    more: { unavailable?: string[]; socket?: string | null } = {}
+  ) => {
     const client = new QueryClient();
     client.setQueryData(['du'], incidentDu());
-    client.setQueryData(['socket'], '/tmp/daemon.sock');
+    if (more.socket !== null) client.setQueryData(['socket'], more.socket ?? '/tmp/daemon.sock');
     return renderToStaticMarkup(
       createElement(
         QueryClientProvider,
@@ -600,6 +745,7 @@ describe('daemon screen', () => {
           status,
           plan: { ...pollPlan({ visible: true, up: true, legacy: true }), du: false },
           onBack: () => {},
+          unavailable: more.unavailable,
         })
       )
     );
@@ -613,6 +759,71 @@ describe('daemon screen', () => {
     expect(html).toContain('data-kind="LongHold"');
     expect(html).not.toContain('data-sev="red"');
     expect(shown(html)).not.toContain('secs_since_epoch');
+  });
+
+  test('facts grid: labels once, no Descriptions, the socket path with its own Copy', () => {
+    const html = screen(answered(incidentStatus()));
+    expect(html).not.toContain('ant-descriptions');
+    expect(html).toContain('<div class="content narrow">');
+    for (const label of ['Socket', 'Reconcile runs', 'Holds', 'Storage']) {
+      expect(html).toContain(`>${label}</dt>`);
+    }
+    // The label is not repeated inside its value.
+    expect(html).toContain(
+      `>Reconcile runs</dt><dd class="${facts.value}"><span class="${facts.figure}"><span class="muted">None yet</span></span></dd>`
+    );
+    expect(html).toContain(
+      `>Holds</dt><dd class="${facts.value}"><span class="${facts.figure}">1</span></dd>`
+    );
+    const idle = screen(answered({ ...incidentStatus(), holds: [] }));
+    expect(idle).toContain(
+      `>Holds</dt><dd class="${facts.value}"><span class="${facts.figure}"><span class="muted">None</span></span></dd>`
+    );
+    expect(html).toContain('aria-label="Copy socket path"');
+    expect(html.split(`<span class="${facts.seg}">`).join('').split('</span>').join('')).toContain(
+      '/tmp/daemon.sock'
+    );
+  });
+
+  test('headings use panel-title, requests waiting are a two-column list, ids are inline mono links', () => {
+    const html = screen(answered(incidentStatus()));
+    expect(html).not.toMatch(/<h2 style=/);
+    expect(html.match(/<h2 class="panel-title">/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(html).toContain(
+      '<dl class="repo-queue"><dt><span class="mono">tool</span></dt><dd>2</dd></dl>'
+    );
+    expect(html).not.toContain('ant-list');
+    expect(screen(answered(incidentStatus()), { socket: null })).toContain(
+      `>Socket</dt><dd class="${facts.value}"><span class="muted">—</span></dd>`
+    );
+    const ids = screen(answered(incidentStatus()), { unavailable: ['s-eqyyt2k7'] });
+    expect(ids.match(/<h2 class="panel-title">/g)?.length).toBe(3);
+    expect(ids).toContain('<div class="unavailable">');
+    expect(ids).toContain('<span class="mono">s-eqyyt2k7</span>');
+    expect(ids).not.toMatch(/<button[^>]*class="[^"]*\bmono\b/);
+    const src = readFileSync(join(dir, 'DaemonScreen.tsx'), 'utf8');
+    expect(src).toMatch(/<span className="mono">\{id\}<\/span>/);
+    expect(src).not.toMatch(/style=\{\{/);
+    const globals = readFileSync(join(dir, '../app/globals.css'), 'utf8');
+    const decls = (selector: string) =>
+      globals.match(new RegExp(`(?:^|\\n)${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`))?.[1] ??
+      '';
+    expect(decls('.repo-queue dd')).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(decls('.content.narrow')).toMatch(/max-width:\s*880px/);
+  });
+
+  test('loading is a small spinner and a muted line, not an Empty', () => {
+    const pending = {
+      ...answered(undefined),
+      data: undefined,
+      isSuccess: false,
+      isPending: true,
+      dataUpdatedAt: 0,
+    } as unknown as UseQueryResult<DaemonStatus>;
+    const html = screen(pending);
+    expect(html).toContain('<output class="muted screen-loading">');
+    expect(html).toContain('ant-spin');
+    expect(html).not.toContain('ant-empty');
   });
 
   // Claude impl-r1 NB7: classified from the cached reply, the hold would keep aging and turn

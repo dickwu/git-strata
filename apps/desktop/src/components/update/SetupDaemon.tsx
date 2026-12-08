@@ -1,11 +1,13 @@
 'use client';
 
-import { Alert, Button, Checkbox, Modal, Space } from 'antd';
+import { Alert, Button, Checkbox, Modal } from 'antd';
 import { useState } from 'react';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateCommandResults, UpdateState } from '@/lib/types';
-import { permissionPendingCopy } from '@/lib/updateCopy';
+import { PERMISSION_WAIT, permissionPendingCopy } from '@/lib/updateCopy';
+import { BusyLine } from './BusyLine';
 import { CliLink } from './CliLink';
+import css from './UpdateDialog.module.css';
 
 interface SchemaWarning {
   reviewId: string;
@@ -41,7 +43,7 @@ function progressText(phase: UpdateState['phase']): string {
     case 'waiting_daemon':
       return 'Waiting for the bundled daemon to answer…';
     case 'waiting_permission':
-      return 'Waiting for macOS permission (Files and Folders).';
+      return PERMISSION_WAIT;
     default:
       return 'Preparing daemon setup…';
   }
@@ -110,18 +112,18 @@ export function SetupDaemon({
   }
 
   return (
-    <Space orientation="vertical" align="start">
+    <div className="setup-actions">
       {done ? (
         <>
           <output>The bundled daemon is running.</output>
           <CliLink />
         </>
       ) : (
-        <Button type="primary" loading={busy} onClick={() => void setup()}>
+        <Button loading={busy} onClick={() => void setup()}>
           {pending ? permissionPendingCopy('setup').action : 'Set up daemon'}
         </Button>
       )}
-      {busy && <output>{progressText(phase)}</output>}
+      {busy && <BusyLine>{progressText(phase)}</BusyLine>}
       {pending && !busy && !done && (
         <Alert
           type="info"
@@ -132,7 +134,7 @@ export function SetupDaemon({
       )}
       {error && <Alert type="error" showIcon title={error} />}
       <Modal
-        title="Confirm store migration"
+        title={<span className={css.title}>Confirm store upgrade</span>}
         open={warning !== null}
         destroyOnHidden
         okText="Set up daemon"
@@ -147,12 +149,16 @@ export function SetupDaemon({
         }}
       >
         {warning && (
-          <>
+          <div className={css.stack}>
             <p>
               {warning.from === null
-                ? `The current store version could not be verified. The daemon may upgrade the store to v${warning.target}.`
-                : `The daemon will upgrade the store from v${warning.from} to v${warning.target}.`}
-              {' The daemon writes a verified backup in store/backups/ before migrating. To use a version that cannot open the upgraded store, restore that backup by hand.'}
+                ? `The current store schema could not be verified. The daemon may upgrade the store to schema ${warning.target}.`
+                : `The daemon will upgrade the store from schema ${warning.from} to schema ${warning.target}.`}
+              {' The daemon writes a verified backup in '}
+              <code className="inline-code">store/backups/</code>
+              {
+                ' before migrating. To use a version that cannot open the upgraded store, restore that backup by hand.'
+              }
             </p>
             <Checkbox
               checked={acknowledged}
@@ -161,9 +167,9 @@ export function SetupDaemon({
             >
               I understand
             </Checkbox>
-          </>
+          </div>
         )}
       </Modal>
-    </Space>
+    </div>
   );
 }

@@ -1,5 +1,6 @@
 .stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding-block: 6px;
 }
@@ -21,8 +22,69 @@
   padding: 10px 12px;
 }
 
-.warning {
-  color: var(--sev-amber);
+/* One setting: its checkbox, its help and the line under it sit close together. */
+.setting {
+  display: grid;
+  gap: 4px;
+}
+
+/* A checkbox ticks only on its own label, not anywhere along the row. */
+.setting :global(.ant-checkbox-wrapper) {
+  justify-self: start;
+}
+
+/* Under a checkbox, in line with its label (a 16px box and 8px of space). */
+.caption {
+  margin: 0;
+  padding-left: 24px;
+}
+
+.help {
+  color: var(--text-muted);
+}
+
+/* The store-upgrade consent: the Review banner's look (left rule, faint wash), body-colour text. */
+.consent {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-left: 2px solid var(--sev-amber);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--sev-amber) 8%, transparent);
+}
+
+/* The checkbox ticks only on its own label, not anywhere along the banner. */
+.consent :global(.ant-checkbox-wrapper) {
+  justify-self: start;
+}
+
+/* A release link reads as text: no button height or padding, so it lines up with its neighbours. */
+.link {
+  height: auto;
+  padding: 0;
+  justify-self: start;
+}
+
+/* A step's command sits below the step's words. */
+.command {
+  margin-top: 4px;
+}
+
+/* Numbered steps; Tailwind's preflight strips the markers. */
+.steps {
+  margin: 0;
+  padding-left: 20px;
+  list-style: decimal;
+}
+
+.steps li + li {
+  margin-top: 6px;
+}
+
+.steps ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  list-style: disc;
 }
 
 .error {
@@ -38,6 +100,159 @@
   gap: 8px;
 }
 
-.code {
+/* The status line while the update is moving: a slow breathing dot, then the words. */
+.line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   overflow-wrap: anywhere;
+}
+
+/* The dot centres on the first line (13px text on a 20px line), so a wrapped line does not move it. */
+.pulse {
+  flex: none;
+  margin-top: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: breathe 1.4s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* The body of an Alert's description: its paragraphs and lists sit 8px apart. */
+.alertBody {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.alertBody p {
+  margin: 0;
+}
+
+/* A checkbox ticks only on its own label, not anywhere along the row. */
+.stack > :global(.ant-checkbox-wrapper),
+.alertBody > :global(.ant-checkbox-wrapper) {
+  justify-self: start;
+}
+
+/* What the daemon is still doing while it drains: a heading, then its jobs, quieter. */
+.work {
+  display: grid;
+  gap: 8px;
+}
+
+.work dl {
+  margin: 0;
+}
+
+.work dt {
+  margin-top: 8px;
+  font-weight: 600;
+}
+
+.work dt:first-child {
+  margin-top: 0;
+}
+
+.work dd {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+/* A labelled action and the command that does the same by hand. */
+.group {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+}
+
+/* The skill command's output keeps the full width. */
+.group .notes {
+  justify-self: stretch;
+}
+
+/*
+ * The Versions dialog (VersionModal.tsx) and the footer row the other update dialogs share. The
+ * facts grid, paths and Copy buttons live in Facts.module.css; this sheet keeps the title, the
+ * update status (a sentence, and for an offer its notes, link and schema change) and the footer.
+ * Only values and the status text can be selected.
+ */
+.title {
+  font-family: var(--font-title);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.versions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 20px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.versions p,
+.versions pre {
+  margin: 0;
+}
+
+/* The update status: words, and for an offer its notes, link and schema change. */
+.status {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  justify-items: start;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+
+.status .notes {
+  justify-self: stretch;
+}
+
+/* The Release notes link lines up with the text above it. */
+.status :global(.ant-btn-link) {
+  height: auto;
+  padding: 0;
+}
+
+/*
+ * One link or button on the left (Settings, Release notes, Skip this version); the actions on the
+ * right, the primary one last.
+ */
+.footer {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.footer .settings {
+  flex: none;
+  padding-inline: 0;
+}
+
+.footer .lead {
+  flex: none;
+}
+
+.footer .actions {
+  flex: 1 1 auto;
+  min-width: 0;
 }

@@ -21,14 +21,20 @@
 }
 .h {
   margin: 0 0 6px;
-  font-family: var(--font-title);
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
 }
 .h3 {
   margin: 18px 0 8px;
   font-size: 13px;
   font-weight: 600;
+}
+/* A sub-heading under an h3 (Busy: Recent replies). */
+.h4 {
+  margin: 12px 0 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 .intro,
 .note,
@@ -86,6 +92,7 @@
 .facts {
   margin: 0;
   padding-left: 18px;
+  list-style: disc;
   line-height: 1.7;
 }
 .race {
@@ -113,8 +120,22 @@
 .table {
   margin: 10px 0 8px;
 }
-.desc :global(.ant-descriptions-item-label) {
-  width: 140px;
+/* The savings figures line up on their digits (the headers too, they sit over them). */
+.table :global(.ant-table-cell) {
+  font-variant-numeric: tabular-nums;
+}
+/* Status: Process beside Counts, then the full-width rows. */
+.statusGrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0 24px;
+  margin-bottom: 8px;
+}
+.first {
+  margin-top: 0;
+}
+.hash {
+  overflow-wrap: anywhere;
 }
 .state {
   display: inline-flex;
@@ -168,9 +189,12 @@
   color: var(--sev, var(--text));
   overflow-wrap: anywhere;
 }
-.dot[data-sev='red'],
-.sev[data-sev='red'] {
+/* The dot is a shape, so the brand red; words use the --sev-red text red (4.5:1 or better). */
+.dot[data-sev='red'] {
   --sev: var(--danger);
+}
+.sev[data-sev='red'] {
+  --sev: var(--sev-red);
 }
 .dot[data-sev='amber'],
 .sev[data-sev='amber'] {
@@ -211,7 +235,7 @@
   background: var(--bg-sunken);
   color: var(--text);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -233,12 +257,18 @@
   border-collapse: collapse;
   margin: 0 0 8px;
 }
-/* A project's folder under its name in the Storage panel. */
-.path {
-  display: block;
-  max-width: 420px;
-  font-size: 12px;
-  overflow-wrap: anywhere;
+/* The Storage panel's project list: full width, its figure column a fixed width. */
+.projects {
+  width: 100%;
+}
+.projects .num {
+  width: 96px;
+  white-space: nowrap;
+}
+/* The "measuring" column is fixed too, so the name column alone gives way. */
+.projects td:last-child {
+  width: 88px;
+  white-space: nowrap;
 }
 .lockTable {
   width: 100%;
@@ -261,6 +291,12 @@
 .lockTable td {
   overflow-wrap: anywhere;
 }
+/* Figures: right-aligned on their digits (these rules out-rank the cell rules above). */
+.lockTable th.num,
+.lockTable td.num,
+.groupTable td.num {
+  text-align: right;
+}
 
 /* Storage: private bytes by group. */
 .headline {
@@ -275,8 +311,23 @@
 .failed {
   margin: 0 0 6px;
   padding-left: 18px;
+  list-style: disc;
   line-height: 1.6;
   overflow-wrap: anywhere;
+}
+
+/* A label with a tooltip, a button so it takes focus: the dotted underline and help cursor say so. */
+.hint {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  text-align: inherit;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  cursor: help;
 }
 
 /* "Created in" for a session made before the daemon timed sessions: a dash with a tooltip. */

@@ -232,7 +232,11 @@ export function ProgressItem({
         </button>
       </Tooltip>
       {cancel && onCancel && (
-        <Tooltip title="Stop this size scan. Figures already measured stay." placement="top">
+        <Tooltip
+          title="Stop this size scan. Figures already measured stay."
+          placement="top"
+          mouseEnterDelay={0.35}
+        >
           <button
             type="button"
             className={css.progressCancel}
@@ -256,8 +260,6 @@ interface Versions {
   restarting: boolean;
   independentError?: boolean;
 }
-
-const RESTARTING_LABEL = 'Daemon restarting…';
 
 /** Replace the drift chip with a restart action and refill the visible slots when it is suppressed. */
 export function versionedStatusBar(model: StatusBarModel, versions: Versions): StatusBarModel {
@@ -287,7 +289,7 @@ export function versionedStatusBar(model: StatusBarModel, versions: Versions): S
     ...capChips(remaining),
     daemon:
       versions.restarting && !versions.independentError
-        ? { state: 'pending', label: RESTARTING_LABEL, detail: null }
+        ? { state: 'pending', label: copy.daemon.restarting, detail: null }
         : model.daemon,
   };
 }
@@ -330,7 +332,7 @@ export function StatusBarView({
   const app = versions?.app ?? '?';
   const daemonVersion = versions?.daemon ?? '?';
   const restarting = versions?.restarting === true;
-  const plannedOutage = restarting && daemon.label === RESTARTING_LABEL;
+  const plannedOutage = restarting && daemon.label === copy.daemon.restarting;
   const drift = Boolean(versions?.app && versions.daemon && versions.app !== versions.daemon);
   const pair = `App ${app} · daemon ${restarting ? 'restarting…' : daemonVersion}`;
   const update = offer && `Update to ${offer.version}`;
@@ -454,17 +456,24 @@ export function StatusBarView({
           </Tooltip>
         )}
         {right.free && (
-          <button
-            type="button"
-            className={`${css.trigger} ${css.free}`}
-            data-sev={right.free.sev}
-            aria-haspopup="dialog"
-            aria-label={s.label(right.free.text, s.show.storage)}
-            onClick={h.onStorage}
-            data-testid="status-free"
+          <Tooltip
+            title={right.free.text}
+            placement="top"
+            mouseEnterDelay={0.35}
+            trigger={['hover', 'focus']}
           >
-            <span className={css.freeText}>{right.free.text}</span>
-          </button>
+            <button
+              type="button"
+              className={`${css.trigger} ${css.free}`}
+              data-sev={right.free.sev}
+              aria-haspopup="dialog"
+              aria-label={s.label(right.free.text, s.show.volume)}
+              onClick={h.onStorage}
+              data-testid="status-free"
+            >
+              <span className={css.freeText}>{right.free.text}</span>
+            </button>
+          </Tooltip>
         )}
         {right.saved && (
           <Tooltip title={right.saved.tooltip} placement="top" mouseEnterDelay={0.35}>
@@ -483,11 +492,13 @@ export function StatusBarView({
         {sessionCount !== null && (
           <>
             <span className={css.sessionsFull}>{sessionCount}</span>
-            <span className={css.sessionsShort} title={sessionCount}>
-              <UnorderedListOutlined aria-hidden="true" />
-              <span aria-hidden="true">{right.sessions}</span>
-              <span className="sr-only">{sessionCount}</span>
-            </span>
+            <Tooltip title={sessionCount} placement="top" mouseEnterDelay={0.35}>
+              <span className={css.sessionsShort}>
+                <UnorderedListOutlined aria-hidden="true" />
+                <span aria-hidden="true">{right.sessions}</span>
+                <span className="sr-only">{sessionCount}</span>
+              </span>
+            </Tooltip>
           </>
         )}
         <ThemeSwitch />

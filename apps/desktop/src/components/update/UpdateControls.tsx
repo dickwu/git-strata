@@ -9,6 +9,7 @@ import { useLoginItem } from '@/lib/loginItem';
 import { drainRefusal } from '@/lib/drainBlockers';
 import { permissionPendingCopy } from '@/lib/updateCopy';
 import { useUpdateSettings } from '@/lib/updateSettings';
+import css from './UpdateDialog.module.css';
 import {
   CancelAfterStopDialog,
   ConfirmUpdateDialog,
@@ -269,26 +270,33 @@ export function UpdateControls({
           ? ({ phase: 'idle' } as const)
           : snapshot;
     return (
-      <Modal title="Settings" open footer={null} onCancel={() => onDialog(null)}>
-        <OpenAtLoginContent
-          enabled={loginEnabled}
-          saving={loginSaving}
-          error={loginError}
-          onEnabledChange={
-            loginEnabled === undefined ? undefined : (enabled) => void setLoginEnabled(enabled)
-          }
-        />
-        <UpdateSettingsContent
-          state={checkState}
-          automatic={automatic}
-          saving={saving}
-          error={settingsError ?? checkError?.message}
-          onAutomaticChange={
-            automatic === undefined ? undefined : (enabled) => void setAutomatic(enabled)
-          }
-          onCheck={() => void check()}
-          onUpdate={offer ? () => onDialog('confirm') : undefined}
-        />
+      <Modal
+        title={<span className={css.title}>Settings</span>}
+        open
+        footer={null}
+        onCancel={() => onDialog(null)}
+      >
+        <div className={css.stack}>
+          <OpenAtLoginContent
+            enabled={loginEnabled}
+            saving={loginSaving}
+            error={loginError}
+            onEnabledChange={
+              loginEnabled === undefined ? undefined : (enabled) => void setLoginEnabled(enabled)
+            }
+          />
+          <UpdateSettingsContent
+            state={checkState}
+            automatic={automatic}
+            saving={saving}
+            error={settingsError ?? checkError?.message}
+            onAutomaticChange={
+              automatic === undefined ? undefined : (enabled) => void setAutomatic(enabled)
+            }
+            onCheck={() => void check()}
+            onUpdate={offer ? () => onDialog('confirm') : undefined}
+          />
+        </div>
       </Modal>
     );
   }

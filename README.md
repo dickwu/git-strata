@@ -74,7 +74,7 @@ These desktop instructions apply to GIT STRATA 0.3.0 and later in
 To use in-app updates, first [move your existing daemon](#move-the-daemon-into-the-app)
 or [set it up from the app](#set-up-daemon).
 
-Choose **Check for updates…** from the menu bar or the **⌘K** command menu.
+Choose **Check for updates** from the menu bar or the **⌘K** command menu.
 **Check for updates automatically** is on by default in Settings. **Open at login**
 is off by default there: when it is on, GIT STRATA starts in the menu bar after you
 log in and does not open the window until you choose **Open GIT STRATA**, click the

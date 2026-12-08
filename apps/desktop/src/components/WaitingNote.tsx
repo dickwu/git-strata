@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Button, Popover } from 'antd';
 import { compactTime, copy, fullTime } from '@/lib/copy';
 import type { WaitingGroup, WaitingItem } from '@/lib/view';
@@ -8,6 +8,160 @@ import { useNav } from '@/stores/nav';
 import { targetOf, useReview } from '@/stores/review';
 import { Inline } from './Inline';
 import { CopyCommand } from './CopyCommand';
+
+/** One card in the list: what waits, since when, who acts, and the way to act. */
+function WaitingEntry({ it, close }: { it: WaitingItem; close: () => void }) {
+  const openSession = useNav((s) => s.openSession);
+  const openReview = useReview((s) => s.open);
+  const go = useNav((s) => s.go);
+  const w = copy.waiting;
+  const now = new Date();
+  const sessionLink = (id: string, label: ReactNode, className?: string) => (
+    <Button
+      type="link"
+      size="small"
+      key={id}
+      className={className}
+      onClick={() => {
+        close();
+        openSession(id);
+      }}
+    >
+      {label}
+    </Button>
+  );
+  if (it.kind === 'deferred' || it.kind === 'relax')
+    return (
+      <li>
+        <div className="waiting-head">
+          <span className="waiting-label">
+            {it.kind === 'deferred' ? copy.tray.deferred(it.number) : copy.tray.relax}
+          </span>
+        </div>
+        <div className="waiting-origin">
+          {it.kind === 'deferred' && it.session ? (
+            sessionLink(it.session, copy.tray.openOldest, 'waiting-action')
+          ) : (
+            <Button
+              size="small"
+              className="waiting-action"
+              onClick={() => {
+                close();
+                go('daemon');
+              }}
+            >
+              {copy.tray.openDaemon}
+            </Button>
+          )}
+        </div>
+      </li>
+    );
+  return (
+    <li>
+      <div className="waiting-head">
+        <span className="waiting-label">
+          {it.kind === 'deps' ? (
+            <>
+              {`Deps #${it.number} · `}
+              {it.session
+                ? sessionLink(it.session, <span className="mono">{it.session}</span>)
+                : 'from main'}
+            </>
+          ) : (
+            // What is wrong; who acts is the line under it (`it.reason`).
+            it.title
+          )}
+        </span>
+        {it.since && (
+          <time className="muted" dateTime={it.since} title={fullTime(new Date(it.since))}>
+            {compactTime(new Date(it.since), now)}
+          </time>
+        )}
+      </div>
+      {it.summary && (
+        <p className="waiting-summary" title={it.summary}>
+          {it.summary}
+          {it.summarySince === 'session_base' && (
+            <span className="muted"> · since session base</span>
+          )}
+        </p>
+      )}
+      {!it.summary && it.summarySince === 'session_base' && (
+        <span className="muted">since session base</span>
+      )}
+      <div className="waiting-how muted">
+        {it.reason ??
+          (it.kind === 'deps' && it.mode !== 'apply' ? (
+            <Inline text={w.approve(it.number)} />
+          ) : (
+            it.progress
+          ))}
+      </div>
+      <div className="waiting-origin">
+        {it.affected?.map((s) =>
+          sessionLink(
+            s.id,
+            <>
+              {s.ticket ?? 'No ticket'} · <span className="mono">{s.id}</span>
+            </>
+          )
+        )}
+        {it.command ? (
+          <CopyCommand command={it.command} />
+        ) : (
+          (it.kind === 'conflict' || it.mode !== 'apply' || it.reason === 'install failed') &&
+          targetOf(it) && (
+            <Button
+              size="small"
+              className="waiting-action waiting-review"
+              aria-label={w.reviewLabel(
+                it.kind === 'deps' ? w.deps(it.number, it.repo) : w.conflict(it.number, it.repo)
+              )}
+              onClick={() => {
+                const t = targetOf(it);
+                close();
+                if (t) openReview(t);
+              }}
+            >
+              {w.review}
+            </Button>
+          )
+        )}
+      </div>
+    </li>
+  );
+}
+
+/** The popover body: a title, the stale note, and every repo's cards. Static-renderable. */
+export function WaitingList({
+  groups,
+  stale = false,
+  close = () => {},
+}: {
+  groups: WaitingGroup[];
+  stale?: boolean;
+  close?: () => void;
+}) {
+  const w = copy.waiting;
+  return (
+    <div className="waiting-list">
+      <h2 className="waiting-list-title">{w.title}</h2>
+      {stale && <p className="waiting-stale">{w.stale}</p>}
+      {groups
+        .filter((g) => g.items.length > 0)
+        .map((g) => (
+          <section className="waiting-group" key={g.repo}>
+            <h3>{g.repo}</h3>
+            <ul>
+              {g.items.map((it) => (
+                <WaitingEntry key={it.key} it={it} close={close} />
+              ))}
+            </ul>
+          </section>
+        ))}
+    </div>
+  );
+}
 
 /** Repository attribution and quiet auto-apply progress share the same cached replies. */
 export function WaitingNote({
@@ -17,131 +171,16 @@ export function WaitingNote({
   groups: WaitingGroup[];
   stale?: boolean;
 }) {
-  const openSession = useNav((s) => s.openSession);
-  const openReview = useReview((s) => s.open);
-  const go = useNav((s) => s.go);
   const [open, setOpen] = useState(false);
   const count = groups.reduce((n, g) => n + g.items.filter((i) => i.kind !== 'conflict').length, 0);
   const conflicts = groups.filter((g) => g.items.some((i) => i.kind === 'conflict')).length;
   const applying = groups.filter((g) => g.applying.length > 0);
   const w = copy.waiting;
-  const now = new Date();
-  const sessionLink = (id: string, label: string) => (
-    <Button
-      type="link"
-      size="small"
-      key={id}
-      onClick={() => {
-        setOpen(false);
-        openSession(id);
-      }}
-    >
-      {label}
-    </Button>
-  );
-  const item = (it: WaitingItem) =>
-    it.kind === 'deferred' || it.kind === 'relax' ? (
-      <li key={it.key}>
-        <div className="waiting-head">
-          <span className="waiting-label">
-            {it.kind === 'deferred' ? copy.tray.deferred(it.number) : copy.tray.relax}
-          </span>
-        </div>
-        <div className="waiting-origin">
-          {it.kind === 'deferred' && it.session ? (
-            sessionLink(it.session, copy.tray.openOldest)
-          ) : (
-            <Button
-              size="small"
-              onClick={() => {
-                setOpen(false);
-                go('daemon');
-              }}
-            >
-              {copy.tray.openDaemon}
-            </Button>
-          )}
-        </div>
-      </li>
-    ) : (
-      <li key={it.key}>
-        <div className="waiting-head">
-          <span className="waiting-label">
-            {it.kind === 'deps' ? (
-              <>
-                {`Deps #${it.number} · `}
-                {it.session ? sessionLink(it.session, it.session) : 'from main'}
-              </>
-            ) : (
-              // What is wrong; who acts is the line under it (`it.reason`).
-              it.title
-            )}
-          </span>
-          {it.since && (
-            <time className="muted" dateTime={it.since} title={fullTime(new Date(it.since))}>
-              {compactTime(new Date(it.since), now)}
-            </time>
-          )}
-        </div>
-        {it.summary && (
-          <p className="waiting-summary" title={it.summary}>
-            {it.summary}
-          </p>
-        )}
-        {it.summarySince === 'session_base' && <span className="muted">since session base</span>}
-        <div className="waiting-how muted">
-          {it.reason ??
-            (it.kind === 'deps' && it.mode !== 'apply' ? (
-              <Inline text={w.approve(it.number)} />
-            ) : (
-              it.progress
-            ))}
-        </div>
-        <div className="waiting-origin">
-          {it.affected?.map((s) => sessionLink(s.id, `${s.ticket ?? 'No ticket'} · ${s.id}`))}
-          {it.command ? (
-            <CopyCommand command={it.command} />
-          ) : (
-            (it.kind === 'conflict' || it.mode !== 'apply' || it.reason === 'install failed') &&
-            targetOf(it) && (
-              <Button
-                size="small"
-                className="waiting-review"
-                aria-label={w.reviewLabel(
-                  it.kind === 'deps' ? w.deps(it.number, it.repo) : w.conflict(it.number, it.repo)
-                )}
-                onClick={() => {
-                  const t = targetOf(it);
-                  setOpen(false);
-                  if (t) openReview(t);
-                }}
-              >
-                {w.review}
-              </Button>
-            )
-          )}
-        </div>
-      </li>
-    );
-  const list = (
-    <div className="waiting-list">
-      <h2 className="waiting-list-title">{w.title}</h2>
-      {stale && <p className="waiting-stale">{w.stale}</p>}
-      {groups
-        .filter((g) => g.items.length > 0)
-        .map((g) => (
-          <section className="waiting-group" key={g.repo}>
-            <h3>{g.repo}</h3>
-            <ul>{g.items.map(item)}</ul>
-          </section>
-        ))}
-    </div>
-  );
   return (
     <>
       {(count > 0 || conflicts > 0) && (
         <Popover
-          content={list}
+          content={<WaitingList groups={groups} stale={stale} close={() => setOpen(false)} />}
           trigger="click"
           placement="bottomLeft"
           open={open}
@@ -149,7 +188,7 @@ export function WaitingNote({
           classNames={{ container: 'waiting-popover' }}
         >
           <button type="button" className="waiting-note" aria-label={w.show(count, conflicts)}>
-            <span className="dot" data-state="down" aria-hidden />
+            <span className="dot" data-state="waiting" aria-hidden />
             {count > 0 && copy.nav.waiting(count)}
             {count > 0 && conflicts > 0 && ' · '}
             {conflicts > 0 && copy.tray.conflicts(conflicts)}
@@ -166,7 +205,11 @@ export function WaitingNote({
             {applying.map((g) => (
               <section className="waiting-group" key={g.repo}>
                 <h3>{g.repo}</h3>
-                <ul>{g.applying.map(item)}</ul>
+                <ul>
+                  {g.applying.map((it) => (
+                    <WaitingEntry key={it.key} it={it} close={() => {}} />
+                  ))}
+                </ul>
               </section>
             ))}
           </div>

@@ -10,20 +10,26 @@ import type { DaemonStatus, DuReply } from '@/lib/types';
 import { isExpectedDaemonRestartError } from '@/lib/update';
 import { ErrorNote } from '../ErrorNote';
 import { StorageBlock, VolumeBlock } from '../DaemonStatusModal';
+import { Copyable, PathText } from '../Facts';
+import facts from '../Facts.module.css';
 import css from '../DaemonStatusModal.module.css';
 
 const s = t.storagePanel;
 
-/** One row per configured project, biggest first. The path is the tooltip of the name. */
+/** One row per configured project, biggest first. Its folder sits under the name, with Copy. */
 export function ProjectsTable({ v }: { v: ProjectsView }) {
   return (
-    <table className={css.groupTable} data-testid="storage-projects">
+    <table className={`${css.groupTable} ${css.projects}`} data-testid="storage-projects">
       <tbody>
         {v.rows.map(({ name, path, fig }) => (
           <tr key={name}>
-            <th scope="row" title={path}>
+            <th scope="row">
               {name}
-              {path && <span className={`muted mono ${css.path}`}>{path}</span>}
+              {path && (
+                <Copyable copy={path} label={`Copy ${name} path`}>
+                  <PathText path={path} className={facts.quiet} />
+                </Copyable>
+              )}
             </th>
             <td className={css.num}>
               {fig.bytes !== null
@@ -74,7 +80,14 @@ export function StoragePanelContent({
         <ErrorNote error={status.error} />
       )}
       {duError !== null && <ErrorNote error={duError} />}
-      {volume && <VolumeBlock v={volume} />}
+      {volume && (
+        <section aria-labelledby="storage-volume-h">
+          <h2 id="storage-volume-h" className={css.h}>
+            {s.volume}
+          </h2>
+          <VolumeBlock v={volume} />
+        </section>
+      )}
       {projects && (
         <section aria-labelledby="storage-projects-h">
           <h2 id="storage-projects-h" className={css.h}>
@@ -120,7 +133,14 @@ export function StoragePanel({
   ...content
 }: StoragePanelContentProps & { open: boolean; onClose: () => void }) {
   return (
-    <Modal title={s.title} open={open} onCancel={onClose} footer={null} width={640} destroyOnHidden>
+    <Modal
+      title={<span className={css.title}>{s.title}</span>}
+      open={open}
+      onCancel={onClose}
+      footer={null}
+      width={640}
+      destroyOnHidden
+    >
       <StoragePanelContent {...content} />
     </Modal>
   );

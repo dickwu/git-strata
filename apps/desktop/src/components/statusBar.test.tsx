@@ -311,6 +311,63 @@ describe('StatusBarView', () => {
     expect(src).not.toMatch(/\.(update|version)\s*\{[^}]*display: none/);
   });
 
+  describe('tooltips and cursors', () => {
+    const sheet = readFileSync(join(import.meta.dir, 'StatusBar.module.css'), 'utf8').replace(
+      /\/\*[\s\S]*?\*\//g,
+      ''
+    );
+    const decls = (selector: string) => {
+      const hit = [...sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+        (m) => m[1]!.replace(/\s+/g, ' ').trim() === selector
+      );
+      expect(hit.length, selector).toBeGreaterThan(0);
+      return hit.map((m) => m[2]!).join('');
+    };
+    /** The Tooltip element whose only child has this test id, as written (not rendered). */
+    const tipAround = (tree: ReactNode, testid: string) =>
+      elements(tree).find((e) => {
+        const c = e.props.children;
+        return isValidElement(c) && (c as El).props['data-testid'] === testid;
+      });
+
+    test('the free-space button has a tooltip with its full text, on hover and focus', () => {
+      const text = 'A very long externa… · 30 GB free';
+      const tree = StatusBarView({
+        model: { ...calm, right: { free: { text, sev: 'amber' }, saved: null, sessions: 7 } },
+        ...recorder().h,
+      });
+      const tip = tipAround(tree, 'status-free');
+      expect(tip).toBeDefined();
+      expect(tip!.props.title).toBe(text);
+      expect(tip!.props.trigger).toEqual(['hover', 'focus']);
+      // The button keeps its name and popup hint under the Tooltip.
+      const button = tip!.props.children as El;
+      expect(button.props['aria-label']).toBe(`${text}. Show storage`);
+      expect(button.props['aria-haspopup']).toBe('dialog');
+    });
+
+    test('the compact session count is a Tooltip, not a native title', () => {
+      const tree = StatusBarView({
+        model: { ...calm, right: { ...right, sessions: 7 } },
+        ...recorder().h,
+      });
+      const tip = elements(tree).find(
+        (e) =>
+          isValidElement(e.props.children) &&
+          (e.props.children as El).props.className === css.sessionsShort
+      );
+      expect(tip).toBeDefined();
+      expect(tip!.props.title).toBe('7 sessions');
+      expect(render({ ...calm, right: { ...right, sessions: 7 } })).not.toMatch(/ title=/);
+    });
+
+    test('the "+N" list has bullets; no control in the bar uses a pointer cursor', () => {
+      expect(decls('.tipList')).toMatch(/list-style:\s*disc/);
+      expect(decls('.update')).toMatch(/cursor:\s*default/);
+      expect(sheet).not.toMatch(/cursor:\s*pointer/);
+    });
+  });
+
   test('the offered update stays visible and disabled during another operation', () => {
     const html = renderToStaticMarkup(
       <StatusBarView model={calm} offer={{ version: '0.3.1' }} updateDisabled {...recorder().h} />

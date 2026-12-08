@@ -54,3 +54,9 @@ export const CSS_VAR: Record<keyof ThemeTokens, string> = {
   accentText: '--accent-text',
   onAccent: '--on-accent',
 };
+
+/** antd's modal and popover surface (colorBgElevated); app/antdTheme.test.tsx pins it. */
+export const MODAL_BG: Record<ThemeName, string> = {
+  light: '#ffffff',
+  dark: '#1f1f1f',
+};

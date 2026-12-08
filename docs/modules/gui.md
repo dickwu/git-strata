@@ -705,7 +705,7 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
   signature and attaches the archive, signature and manifest to the draft
   release.
 - **D-U3 (no opt-out toggle) is superseded.** **Check for updates automatically**
-  in Settings defaults to on and can be turned off. **Check for updates…** is
+  in Settings defaults to on and can be turned off. **Check for updates** is
   available in the menu bar and the ⌘K command palette. A release app checks
   after 15 seconds, every six hours, and on wake when a check is due. GitHub
   receives an IP and updater User-Agent for the feed check and the archive
@@ -1017,7 +1017,7 @@ the rollback's own fenced reads decide.
 - **strata 柱推迟到 P2**：会话详情先用表格列出每个仓库的 head / base tree / deps 集短哈希、健康、pending、冲突与已发布链状态，checkpoint 按新到旧排；分层柱与 Home、Allocations、Diff 一起在 P2 做。
 - **CSP 的例外**：antd 6 的 CSS-in-JS 在运行时插 `<style>`，所以 `style-src` 保留 `'unsafe-inline'`，并用 `dangerousDisableAssetCspModification: ["style-src"]` 阻止 Tauri 往 style-src 加 hash（加了 hash 后 `'unsafe-inline'` 会被浏览器忽略）。`script-src` 仍只有 `'self'`，Next 静态导出的内联脚本由 Tauri 构建时自动加 hash。
 - **窗口拖动**：标题栏用 `data-tauri-drag-region`，需要 capability `core:window:allow-start-dragging`（已加进 `capabilities/default.json`）。
-- **antd 主色固定**：antd 的暗色算法会把种子色 #6FB3D2 改成 #619bb6；providers 在算法之后再把 `colorPrimary` 与 `colorTextLightSolid` 钉回 §8.2 的 accent / on-accent，让 `ui_accent_contrast` 测的就是画出来的颜色。另有测试核对 `globals.css` 与 `src/lib/tokens.ts` 的取值一致。
+- **antd 主色固定**：antd 的暗色算法会把种子色 #6FB3D2 改成 #619bb6；`src/app/antdTheme.ts` 在算法之后再把 `colorPrimary` 钉回 §8.2 的 accent，并把全局的 `colorPrimaryHover` / `colorPrimaryActive` 钉成 light `#285f7a` / `#1c4e69`、dark `#8cc4de` / `#5d9fbf`（antd 自己算出的 light 悬停 `#4b859c` 和 dark 按下 `#4f7b90` 上，主按钮文字不到 4.5:1；light 按下就是 antd 自己的值，钉住只为和悬停拉开）。这两个 token 也决定默认按钮悬停 / 按下时的文字与边框、输入框悬停边框和已勾选复选框的悬停底色。主按钮文字用 `components.Button.primaryColor` 设成 on-accent：antd 在算法之后总会把 `colorTextLightSolid` 重置成 `colorWhite`，算法里设它不起作用，暗色主按钮原来是白字对 `#6FB3D2`，约 2.3:1；Tooltip 也用 `colorTextLightSolid`，所以全局仍保持白色。`antdTheme.test.tsx` 渲染一个主按钮，核对生成的 CSS 里按钮文字是 on-accent，以及它在常态、悬停、按下三种底色上都 ≥ 4.5:1，并钉住弹窗底色（`MODAL_BG`：`#ffffff` / `#1f1f1f`），`ui_accent_contrast` 的着色检查也覆盖这块底色。复选框的勾也由 antd 画成 `colorWhite`，`globals.css` 把已勾选（未禁用）的勾改成 `--on-accent`；按下的筛选标签上的计数底色用 20% 的 `--text`（原来 20% 的 `--on-accent` 在 light 里只有 3.7:1）。另有测试核对 `globals.css` 与 `src/lib/tokens.ts` 的取值一致。
 - **字体**：Inter、Inter Tight、JetBrains Mono 的 woff2 与 OFL 文本从 R2 原样复制到 `public/fonts/`，不用 `next/font/google`（构建时要联网，CSP 也只放行 `'self'`）。
 - **格式化**：`.prettierrc` 去掉了 `prettier-plugin-tailwindcss`（没装，本期不许安装）；需要时再加回并装依赖。
 - **检查**：`bun run typecheck`、`bun test src`（31 个：对比度与 token 一致、P1 fixture 上的视图映射、轮询表、⌘K 过滤）、`bun run build`（静态导出到 `dist/`）、`src-tauri` 的 `cargo test` 全过。headless Chrome 打开静态导出（非 Tauri 环境）能渲染壳并显示「Open this inside the GIT STRATA app.」；真窗口里连 daemon 的界面还没人看过，要在 peilin 本机 `bun run tauri dev` 时确认。
@@ -1524,8 +1524,12 @@ menu bar and Settings. Opening Versions also runs that check when the last resul
 previous launch or is older than an hour. Automatic checks (after 15 seconds, every six hours,
 and on wake when a check is due) still run in the background; a cached “Up to date” from an
 earlier session is not treated as a check in this one.
+The facts sit in titled groups (Components, Running daemon, Install, then Update) on one
+label/value grid with no colons; versions, schema, PID and paths are monospace. The PID and
+each path have a `Copy` button, and a path wraps only after a slash. `Restart daemon`,
+the check button and `Update to X` share one bottom row with `Settings`.
 `Restart daemon` appears only when App and daemon versions differ. `Settings` is a
-link at the bottom; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
+link at the bottom left; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
 present only when one applies; the confirm dialog's `Open Daemon panel` opens it there.
 Version drift offers a safe daemon restart. The expected restart
 window suppresses disconnect notices while independent errors stay visible.
@@ -1534,6 +1538,39 @@ or `started` differs from an earlier reply's, while that start is less than ten 
 The first daemon the App sees, such as one started at login just before it, is no restart.
 Display `activity[]` remains distinct from the admitted-write `inflight[]` list used for
 safe drain (§5.9); display activity is not an admission or quiescence proof.
+
+### Copy feedback, selection and wording (UI polish)
+
+- **Copy buttons are one component** (`CopyButton` in `components/Facts.tsx`, also inside
+  `Copyable` and the `CopyCommand` boxes): a 20 px icon button right after the value. Its
+  `aria-label` names what it copies (`Copy PID`, `Copy /opt/homebrew/bin/git-strata`). A click
+  writes the exact text to the clipboard. The icon turns into a check and the tooltip says
+  **Copied**; a refused write says **Couldn't copy**. Both answers also go to a visually hidden
+  live region and reset 1.6 s after the clipboard settles, not after the click. The value
+  beside the button stays selectable, so a refused write never blocks a manual copy.
+- **A labelled button that copies** (`Copy diagnostics` in the update progress dialog) keeps its
+  text and answers with a toast (`Diagnostics copied`); it is the only place that does.
+- **Selection.** The app is not a page: chrome and prose are unselectable. Values opt back in
+  (`.mono`, `.inline-code`, `<code>`, `<pre>`, `.selectable`, alerts, form fields) and a clickable
+  control or code inside one never is. Put `.mono` on an inner span, never on an antd `Button`
+  itself. `src/components/selection.test.ts` reads every stylesheet.
+- **Wording.**
+  - An action that goes on to open something further ends with an ellipsis; a button that
+    acts at once does not (**Check for updates** has none, in Settings, the menu bar and ⌘K). A bare
+    in-progress label ends with an ellipsis (`Waiting for the daemon to answer…`); one that also
+    gives an instruction is a sentence and ends with a period. Status-bar labels take no period,
+    and no ellipsis except `Checking the daemon…` and the planned restart (`Daemon restarting…`).
+    The macOS Files and Folders wait is one string
+    (`PERMISSION_WAIT` in `lib/updateCopy.ts`) in the update, Move and Setup dialogs.
+  - Full sentences end with a period; status labels do not.
+  - A store upgrade reads **from schema 7 to schema 8** (never `v7`, which reads like an app
+    version) in every dialog, including Versions.
+  - A Settings location is written with arrows: `System Settings → Privacy & Security → Files and Folders`.
+  - App copy has no em dash joining two sentences (the quoted migration messages in §5.7 and §6
+    predate this rule). A planned restart says `Daemon restarting…`
+    (`copy.daemon.restarting`) in the status bar, the Daemon modal and the Daemon screen.
+  - The free-space figure in the status bar opens the Storage panel (**Show storage**); the
+    saved-space chip opens the Storage section of the Daemon modal.
 
 ## Release worker check
 

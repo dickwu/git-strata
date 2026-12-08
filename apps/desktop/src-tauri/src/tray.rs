@@ -170,7 +170,7 @@ fn menu<R: Runtime>(app: &AppHandle<R>, m: &TrayModel) -> tauri::Result<Menu<R>>
     items.push(Box::new(MenuItem::with_id(
         app,
         "check_updates",
-        "Check for updates…",
+        "Check for updates",
         check::checked_source().is_some(),
         None::<&str>,
     )?));
