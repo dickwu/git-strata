@@ -54,6 +54,11 @@
   min-width: 0;
 }
 
+/* In the Session detail title the row is one 22px line: centre the 20px icon on it. */
+:global(.session-modal-title) .copyable {
+  align-items: center;
+}
+
 .entries {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
