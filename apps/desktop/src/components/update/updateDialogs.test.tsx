@@ -739,6 +739,74 @@ describe('update confirmation and settings', () => {
     expect(on).not.toContain('disabled=""');
   });
 
+  test('Settings has two titled sections; each help is a muted caption under its checkbox', () => {
+    const general = renderToStaticMarkup(<OpenAtLoginContent enabled onEnabledChange={noop} />);
+    expect(general).toMatch(/<section[^>]*aria-labelledby[^>]*><h2[^>]*>General<\/h2>/);
+    const updates = renderToStaticMarkup(
+      <UpdateSettingsContent state={idle} automatic onAutomaticChange={noop} onCheck={noop} />
+    );
+    expect(updates).toMatch(/<section[^>]*aria-labelledby[^>]*><h2[^>]*>Updates<\/h2>/);
+    const caption = `<p class="${css.caption} ${css.help}">`;
+    expect(general).toContain(`${caption}Start GIT STRATA in the menu bar`);
+    expect(updates).toContain(`${caption}Update checks make one HTTPS request`);
+    expect(rule('.caption')).toMatch(/padding-left:\s*24px/);
+    expect(rule('.help')).toMatch(/color:\s*var\(--text-muted\)/);
+  });
+
+  test('the saving or error line follows the help, under the checkbox', () => {
+    const at = (html: string, text: string) => html.indexOf(text);
+    const saving = renderToStaticMarkup(
+      <OpenAtLoginContent enabled onEnabledChange={noop} saving />
+    );
+    expect(saving).toContain(
+      `<output class="${css.caption} ${css.help}">Saving preference…</output>`
+    );
+    expect(at(saving, 'Start GIT STRATA')).toBeLessThan(at(saving, 'Saving preference'));
+    const failed = renderToStaticMarkup(
+      <UpdateSettingsContent
+        state={idle}
+        onAutomaticChange={noop}
+        error="Disk full"
+        onCheck={noop}
+      />
+    );
+    expect(failed).toContain(`<p role="alert" class="${css.caption} ${css.error}">Disk full</p>`);
+    expect(at(failed, 'Update checks make')).toBeLessThan(at(failed, 'Disk full'));
+    // An error replaces the saving line.
+    const both = renderToStaticMarkup(
+      <UpdateSettingsContent
+        state={idle}
+        onAutomaticChange={noop}
+        saving
+        error="Nope"
+        onCheck={noop}
+      />
+    );
+    expect(both).not.toContain('Saving preference');
+  });
+
+  test('Check for updates and the primary Update sit in the Settings footer', () => {
+    const html = renderToStaticMarkup(
+      <UpdateSettingsContent
+        state={{ phase: 'available', target }}
+        onCheck={noop}
+        onUpdate={noop}
+      />
+    );
+    const footer = html.slice(html.indexOf(`class="${css.footer}"`));
+    expect(footer.indexOf('Check for updates…')).toBeGreaterThan(0);
+    expect(footer.indexOf('Check for updates…')).toBeLessThan(footer.indexOf('Update to 0.3.1'));
+    expect(html.slice(0, html.indexOf(`class="${css.footer}"`))).not.toContain('<button');
+  });
+
+  test('the Settings dialog wraps its sections in one stack and has a plain title span', () => {
+    const src = readFileSync(join(import.meta.dir, 'UpdateControls.tsx'), 'utf8');
+    expect(src).toMatch(/title=\{<span className=\{css\.title\}>Settings<\/span>\}/);
+    expect(src).toMatch(
+      /<div className=\{css\.stack\}>\s*<OpenAtLoginContent[\s\S]*<UpdateSettingsContent/
+    );
+  });
+
   test('Versions shows the app, daemon, PID and uptime from its real fields', () => {
     const html = renderToStaticMarkup(
       <VersionContent

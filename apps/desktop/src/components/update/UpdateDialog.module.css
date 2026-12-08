@@ -21,6 +21,22 @@
   padding: 10px 12px;
 }
 
+/* One setting: its checkbox, its help and the line under it sit close together. */
+.setting {
+  display: grid;
+  gap: 4px;
+}
+
+/* Under a checkbox, in line with its label (a 16px box and 8px of space). */
+.caption {
+  margin: 0;
+  padding-left: 24px;
+}
+
+.help {
+  color: var(--text-muted);
+}
+
 /* The store-upgrade consent: the Review banner's look (left rule, faint wash), body-colour text. */
 .consent {
   display: grid;

@@ -27,7 +27,7 @@ import {
   updateCopy,
 } from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
-import { Copyable, Facts, PathText, Row } from '../Facts';
+import { Copyable, Facts, PathText, Row, Section } from '../Facts';
 import facts from '../Facts.module.css';
 import css from './UpdateDialog.module.css';
 
@@ -798,22 +798,38 @@ export function OpenAtLoginContent({
   onEnabledChange?: (enabled: boolean) => void;
 }) {
   return (
-    <div className={css.stack}>
-      <Checkbox
-        checked={enabled ?? false}
-        disabled={!onEnabledChange || saving}
-        onChange={(e) => onEnabledChange?.(e.target.checked)}
-        data-testid="open-at-login"
-      >
-        Open at login
-      </Checkbox>
-      {error ? <p role="alert">{error}</p> : saving && <output>Saving preference…</output>}
-      <p>
-        Start GIT STRATA in the menu bar when you log in, without opening the window. The daemon
-        stays available after a restart.
-      </p>
-    </div>
+    <Section title="General">
+      <div className={css.setting}>
+        <Checkbox
+          checked={enabled ?? false}
+          disabled={!onEnabledChange || saving}
+          onChange={(e) => onEnabledChange?.(e.target.checked)}
+          data-testid="open-at-login"
+        >
+          Open at login
+        </Checkbox>
+        <p className={`${css.caption} ${css.help}`}>
+          Start GIT STRATA in the menu bar when you log in, without opening the window. The daemon
+          stays available after a restart.
+        </p>
+        <SavingLine saving={saving} error={error} />
+      </div>
+    </Section>
   );
+}
+
+/** The line under a setting's help: why a save failed, or that it is under way. */
+function SavingLine({ saving, error }: { saving?: boolean; error?: string }) {
+  if (error) {
+    return (
+      <p role="alert" className={`${css.caption} ${css.error}`}>
+        {error}
+      </p>
+    );
+  }
+  return saving ? (
+    <output className={`${css.caption} ${css.help}`}>Saving preference…</output>
+  ) : null;
 }
 
 export function UpdateSettingsContent({
@@ -834,33 +850,39 @@ export function UpdateSettingsContent({
   onUpdate?: () => void;
 }) {
   return (
-    <div className={css.stack}>
-      <Checkbox
-        checked={automatic ?? true}
-        disabled={!onAutomaticChange || saving}
-        onChange={(e) => onAutomaticChange?.(e.target.checked)}
-      >
-        Check for updates automatically
-      </Checkbox>
-      {error ? <p role="alert">{error}</p> : saving && <output>Saving preference…</output>}
-      <p>
-        Update checks make one HTTPS request to GitHub. GitHub receives your IP address and the
-        updater’s User-Agent. GIT STRATA collects no telemetry.
-      </p>
-      {state.phase !== 'idle' && (
-        <p role={state.phase === 'check_failed' ? 'alert' : 'status'}>{updateCopy(state)}</p>
-      )}
-      <div className={css.actions}>
-        <Button loading={state.phase === 'checking'} onClick={onCheck}>
-          Check for updates…
-        </Button>
-        {state.phase === 'available' && onUpdate && (
-          <Button type="primary" onClick={onUpdate}>
-            {updateCopy(state)}
-          </Button>
+    <>
+      <Section title="Updates">
+        <div className={css.setting}>
+          <Checkbox
+            checked={automatic ?? true}
+            disabled={!onAutomaticChange || saving}
+            onChange={(e) => onAutomaticChange?.(e.target.checked)}
+          >
+            Check for updates automatically
+          </Checkbox>
+          <p className={`${css.caption} ${css.help}`}>
+            Update checks make one HTTPS request to GitHub. GitHub receives your IP address and the
+            updater’s User-Agent. GIT STRATA collects no telemetry.
+          </p>
+          <SavingLine saving={saving} error={error} />
+        </div>
+        {state.phase !== 'idle' && (
+          <p role={state.phase === 'check_failed' ? 'alert' : 'status'}>{updateCopy(state)}</p>
         )}
+      </Section>
+      <div className={css.footer}>
+        <div className={css.actions}>
+          <Button loading={state.phase === 'checking'} onClick={onCheck}>
+            Check for updates…
+          </Button>
+          {state.phase === 'available' && onUpdate && (
+            <Button type="primary" onClick={onUpdate}>
+              {updateCopy(state)}
+            </Button>
+          )}
+        </div>
       </div>
-    </div>
+    </>
   );
 }
 
