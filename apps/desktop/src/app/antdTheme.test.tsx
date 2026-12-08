@@ -61,9 +61,14 @@ describe('antd theme', () => {
     // classes on that same span. If antd moves the tick again, this fails.
     const { html, css } = rendered('dark', <Checkbox checked>x</Checkbox>);
     expect(html).toMatch(/<span class="ant-checkbox [^"]*ant-checkbox-checked"/);
-    expect(rendered('dark', <Checkbox checked disabled>x</Checkbox>).html).toMatch(
-      /<span class="ant-checkbox [^"]*ant-checkbox-disabled"/
-    );
+    expect(
+      rendered(
+        'dark',
+        <Checkbox checked disabled>
+          x
+        </Checkbox>
+      ).html
+    ).toMatch(/<span class="ant-checkbox [^"]*ant-checkbox-disabled"/);
     expect(css).toMatch(/\.ant-checkbox:after\{[^}]*solid var\(--ant-color-white\)/);
     const sheet = readFileSync(join(import.meta.dir, 'globals.css'), 'utf8');
     expect(rule(sheet, '.ant-checkbox-checked:not(.ant-checkbox-disabled)::after')).toMatch(
