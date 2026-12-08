@@ -27,13 +27,28 @@ import {
   updateCopy,
 } from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
+import { Facts, Row } from '../Facts';
+import facts from '../Facts.module.css';
 import css from './UpdateDialog.module.css';
 
-export function ReleaseLink({ url, children }: { url: string; children: ReactNode }) {
+/** A release page link; `primary` draws it as the dialog's main button instead of a text link. */
+export function ReleaseLink({
+  url,
+  children,
+  primary,
+  lead,
+}: {
+  url: string;
+  children: ReactNode;
+  primary?: boolean;
+  /** The footer's left-hand link: it lines up with the text above it. */
+  lead?: boolean;
+}) {
   const { message } = App.useApp();
   return (
     <Button
-      type="link"
+      type={primary ? 'primary' : 'link'}
+      className={primary ? undefined : lead ? `${css.link} ${css.lead}` : css.link}
       href={url}
       onClick={(e) => {
         e.preventDefault();
@@ -101,20 +116,20 @@ function MigrationWarning({
 }) {
   const action = restart ? 'Restarting the daemon' : 'This update';
   return (
-    <>
-      <p className={css.warning}>
+    <div className={css.consent}>
+      <p>
         {from === undefined
           ? `The current store schema is unknown. ${restart ? 'The daemon restart' : action} may upgrade it to v${to}.`
           : `${action} upgrades the store from v${from} to v${to}.`}{' '}
         Before upgrading the store, the daemon writes a verified backup to{' '}
-        <code>store/backups/</code>. After a store upgrade,{' '}
+        <code className="inline-code">store/backups/</code>. After a store upgrade,{' '}
         {previousVersion ?? 'the previous version'} cannot open the store. Going back means
         restoring the backup by hand.
       </p>
       <Checkbox checked={acknowledged} onChange={(e) => onChange(e.target.checked)}>
         I understand
       </Checkbox>
-    </>
+    </div>
   );
 }
 
@@ -148,19 +163,21 @@ export function SchemaAcknowledgementContent({
         acknowledged={acknowledged}
         onChange={setAcknowledged}
       />
-      <div className={css.actions}>
-        <Button onClick={onLater}>{laterText}</Button>
-        <Button
-          type="primary"
-          disabled={!acknowledged}
-          onClick={() => {
-            if (!acknowledged) return;
-            setAcknowledged(false);
-            onConfirm(to);
-          }}
-        >
-          {action}
-        </Button>
+      <div className={css.footer}>
+        <div className={css.actions}>
+          <Button onClick={onLater}>{laterText}</Button>
+          <Button
+            type="primary"
+            disabled={!acknowledged}
+            onClick={() => {
+              if (!acknowledged) return;
+              setAcknowledged(false);
+              onConfirm(to);
+            }}
+          >
+            {action}
+          </Button>
+        </div>
       </div>
     </div>
   );
@@ -168,7 +185,12 @@ export function SchemaAcknowledgementContent({
 
 export function SchemaAcknowledgementDialog(props: SchemaAcknowledgementProps) {
   return (
-    <Modal title="Confirm store upgrade" open footer={null} onCancel={props.onLater}>
+    <Modal
+      title={<span className={css.title}>Confirm store upgrade</span>}
+      open
+      footer={null}
+      onCancel={props.onLater}
+    >
       <SchemaAcknowledgementContent {...props} />
     </Modal>
   );
@@ -244,13 +266,15 @@ export function ConfirmUpdateContent({
     return (
       <div className={css.stack}>
         <p>{message}</p>
-        <div className={css.actions}>
-          <Button onClick={onLater}>Close</Button>
-          {(needsMove || needsSetup) && onOpenSetup && (
-            <Button type="primary" onClick={onOpenSetup}>
-              Open Daemon panel
-            </Button>
-          )}
+        <div className={css.footer}>
+          <div className={css.actions}>
+            <Button onClick={onLater}>Close</Button>
+            {(needsMove || needsSetup) && onOpenSetup && (
+              <Button type="primary" onClick={onOpenSetup}>
+                Open Daemon panel
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     );
@@ -260,18 +284,29 @@ export function ConfirmUpdateContent({
   const notesUrl = releaseNotesUrl(target);
   return (
     <div className={css.stack}>
-      <p>
-        App {appVersion ?? '?'} → {target.version} · daemon {daemonVersion ?? '?'} →{' '}
-        {target.version} · CLI follows the app
-      </p>
+      <Facts wide>
+        <Row label="App">
+          <span className="mono">
+            {appVersion ?? '?'} → {target.version}
+          </span>
+        </Row>
+        <Row label="Daemon">
+          <span className="mono">
+            {daemonVersion ?? '?'} → {target.version}
+          </span>
+        </Row>
+        <Row label="Command-line tools">Follow the app</Row>
+        <Row label="Active sessions">
+          {activeSessions === undefined ? (
+            <span className="muted">Unavailable</span>
+          ) : (
+            <span className={facts.figure}>{activeSessions}</span>
+          )}
+        </Row>
+      </Facts>
       {target.notes && <pre className={css.notes}>{target.notes}</pre>}
       {notesUrl && <ReleaseLink url={notesUrl}>Release notes</ReleaseLink>}
       <DaemonRestartNotice />
-      <p>
-        {activeSessions === undefined
-          ? 'Active session count unavailable'
-          : `${activeSessions} active ${activeSessions === 1 ? 'session' : 'sessions'}`}
-      </p>
       {warn && (
         <MigrationWarning
           from={liveSchema}
@@ -281,18 +316,20 @@ export function ConfirmUpdateContent({
           onChange={setAcknowledged}
         />
       )}
-      <div className={css.actions}>
-        <Button type="text" onClick={onSkip}>
+      <div className={css.footer}>
+        <Button type="text" className={css.lead} onClick={onSkip}>
           Skip this version
         </Button>
-        <Button onClick={onLater}>Later</Button>
-        <Button
-          type="primary"
-          disabled={warn && !acknowledged}
-          onClick={() => onUpdate(warn && acknowledged ? schema : undefined)}
-        >
-          Update
-        </Button>
+        <div className={css.actions}>
+          <Button onClick={onLater}>Later</Button>
+          <Button
+            type="primary"
+            disabled={warn && !acknowledged}
+            onClick={() => onUpdate(warn && acknowledged ? schema : undefined)}
+          >
+            Update
+          </Button>
+        </div>
       </div>
     </div>
   );
@@ -321,13 +358,16 @@ function ManualUpdate({
           reason,
         })}
       </p>
-      <ol>
+      <ol className={css.steps}>
         <li>Quit GIT STRATA from its menu-bar icon. Leave the daemon running.</li>
         <li>
           Install {target.version} one of two ways:
           <ul>
             <li>
-              Homebrew: <CopyCommand command={BREW_UPGRADE_COMMAND} />
+              Homebrew:
+              <div className={css.command}>
+                <CopyCommand command={BREW_UPGRADE_COMMAND} />
+              </div>
             </li>
             <li>
               Disk image: download it and drag GIT STRATA into Applications, replacing the old copy.
@@ -339,12 +379,18 @@ function ManualUpdate({
           takes over.
         </li>
       </ol>
-      <div className={css.actions}>
-        <Button onClick={onClose}>Close</Button>
-        {notesUrl && <ReleaseLink url={notesUrl}>Release notes</ReleaseLink>}
-        <ReleaseLink url={url}>
-          {url === RELEASES_URL ? 'Find the disk image on GitHub' : 'Download the disk image'}
-        </ReleaseLink>
+      <div className={css.footer}>
+        {notesUrl && (
+          <ReleaseLink url={notesUrl} lead>
+            Release notes
+          </ReleaseLink>
+        )}
+        <div className={css.actions}>
+          <Button onClick={onClose}>Close</Button>
+          <ReleaseLink url={url} primary>
+            {url === RELEASES_URL ? 'Find the disk image on GitHub' : 'Download the disk image'}
+          </ReleaseLink>
+        </div>
       </div>
     </div>
   );
@@ -353,7 +399,7 @@ function ManualUpdate({
 export function ConfirmUpdateDialog(props: ConfirmProps) {
   return (
     <Modal
-      title={`Update GIT STRATA to ${props.target.version}`}
+      title={<span className={css.title}>Update GIT STRATA to {props.target.version}</span>}
       open
       destroyOnHidden
       footer={null}

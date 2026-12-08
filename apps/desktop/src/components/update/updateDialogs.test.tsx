@@ -415,13 +415,73 @@ describe('update confirmation and settings', () => {
     expect(html).not.toContain('<b>hello</b>');
     expect(html).not.toContain('href="javascript:');
     expect(html).toContain(`href="${notes_url}"`);
-    expect(html).toContain('2 active sessions');
-    expect(html).toContain('CLI follows the app');
+    expect(html).toContain('>Active sessions</dt>');
+    expect(html).toContain('>Follow the app<');
     expect(html).toContain('>Later<');
     expect(html).toContain('Skip this version');
     expect(
       releaseNotesUrl({ ...target, notes_url: 'https://example.test/releases/tag/v0.3.1' })
     ).toBeUndefined();
+  });
+
+  test('the confirmation is a facts grid with the Skip link first in the footer', () => {
+    const html = renderToStaticMarkup(
+      <ConfirmUpdateContent {...confirm} liveSchema={8} target={target} />
+    );
+    expect(html).not.toContain('ant-descriptions');
+    const row = (label: string) =>
+      html.match(new RegExp(`>${label}</dt><dd[^>]*>(.*?)</dd>`))?.[1] ?? '';
+    expect(row('App')).toBe('<span class="mono">0.3.0 → 0.3.1</span>');
+    expect(row('Daemon')).toBe('<span class="mono">0.3.0 → 0.3.1</span>');
+    expect(row('Command-line tools')).toBe('Follow the app');
+    expect(row('Active sessions')).toBe(`<span class="${facts.figure}">2</span>`);
+    const unknown = renderToStaticMarkup(
+      <ConfirmUpdateContent {...confirm} activeSessions={undefined} target={target} />
+    );
+    expect(unknown).toContain('<span class="muted">Unavailable</span>');
+    const footer = html.slice(html.indexOf(`class="${css.footer}"`));
+    expect(footer.indexOf('Skip this version')).toBeGreaterThan(0);
+    expect(footer.indexOf('Skip this version')).toBeLessThan(footer.indexOf('>Later<'));
+    expect(footer.indexOf('>Later<')).toBeLessThan(footer.indexOf('>Update<'));
+  });
+
+  test('the consent reads as a banner: body-colour text, inline code, no amber words', () => {
+    const html = renderToStaticMarkup(
+      <ConfirmUpdateContent {...confirm} liveSchema={7} target={target} />
+    );
+    expect(html).toContain(`<div class="${css.consent}"><p>`);
+    expect(html).toContain('<code class="inline-code">store/backups/</code>');
+    expect(rule('.consent')).toMatch(/border-left:\s*2px solid var\(--sev-amber\)/);
+    expect(moduleCss).not.toMatch(/^\.warning\b/m);
+  });
+
+  test('the manual steps are numbered and the Homebrew command sits below its words', () => {
+    const url =
+      'https://github.com/dickwu/git-strata/releases/download/v0.3.1/Git-Strata_0.3.1_arm64.dmg';
+    const notes_url = 'https://github.com/dickwu/git-strata/releases/tag/v0.3.1';
+    const html = renderToStaticMarkup(
+      <ConfirmUpdateContent
+        {...confirm}
+        appVersion="0.2.3"
+        target={{
+          ...target,
+          min_updatable_from: '0.3.0',
+          manual_download_url: url,
+          notes_url,
+        }}
+      />
+    );
+    expect(html).toContain(`<ol class="${css.steps}">`);
+    expect(html).toContain(`Homebrew:<div class="${css.command}"><span class="copy-command">`);
+    expect(rule('.steps')).toMatch(/list-style:\s*decimal/);
+    expect(rule('.steps ul')).toMatch(/list-style:\s*disc/);
+    // Release notes on the left; Close, then the primary download last.
+    const footer = html.slice(html.indexOf(`class="${css.footer}"`));
+    const at = (text: string) => footer.indexOf(text);
+    expect(at('Release notes')).toBeGreaterThan(0);
+    expect(at('Release notes')).toBeLessThan(at('>Close<'));
+    expect(at('>Close<')).toBeLessThan(at('Download the disk image'));
+    expect(footer).toMatch(/<a href="[^"]*\.dmg"[^>]*ant-btn-primary/);
   });
 
   test('a rising or unknown live schema requires acknowledgement', () => {

@@ -21,8 +21,43 @@
   padding: 10px 12px;
 }
 
-.warning {
-  color: var(--sev-amber);
+/* The store-upgrade consent: the Review banner's look (left rule, faint wash), body-colour text. */
+.consent {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-left: 2px solid var(--sev-amber);
+  border-radius: 0 6px 6px 0;
+  background: color-mix(in srgb, var(--sev-amber) 8%, transparent);
+}
+
+/* A release link reads as text: no button height or padding, so it lines up with its neighbours. */
+.link {
+  height: auto;
+  padding: 0;
+  justify-self: start;
+}
+
+/* A step's command sits below the step's words. */
+.command {
+  margin-top: 4px;
+}
+
+/* Numbered steps; Tailwind's preflight strips the markers. */
+.steps {
+  margin: 0;
+  padding-left: 20px;
+  list-style: decimal;
+}
+
+.steps li + li {
+  margin-top: 6px;
+}
+
+.steps ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  list-style: disc;
 }
 
 .error {
@@ -43,9 +78,10 @@
 }
 
 /*
- * The Versions dialog (VersionModal.tsx). Facts sit in titled groups on one two-column grid,
- * the update status is a sentence, and every action shares the footer row. Only values and
- * the status text can be selected; a value's Copy button copies it exactly.
+ * The Versions dialog (VersionModal.tsx) and the footer row the other update dialogs share. The
+ * facts grid, paths and Copy buttons live in Facts.module.css; this sheet keeps the title, the
+ * update status (a sentence, and for an offer its notes, link and schema change) and the footer.
+ * Only values and the status text can be selected.
  */
 .title {
   font-family: var(--font-title);
@@ -90,7 +126,10 @@
   padding: 0;
 }
 
-/* Settings on the left; Restart, the check and Update on the right, the primary one last. */
+/*
+ * One link or button on the left (Settings, Release notes, Skip this version); the actions on the
+ * right, the primary one last.
+ */
 .footer {
   display: flex;
   align-items: center;
@@ -102,6 +141,10 @@
 .footer .settings {
   flex: none;
   padding-inline: 0;
+}
+
+.footer .lead {
+  flex: none;
 }
 
 .footer .actions {
