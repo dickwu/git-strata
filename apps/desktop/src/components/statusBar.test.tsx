@@ -311,6 +311,59 @@ describe('StatusBarView', () => {
     expect(src).not.toMatch(/\.(update|version)\s*\{[^}]*display: none/);
   });
 
+  describe('tooltips and cursors', () => {
+    const sheet = readFileSync(join(import.meta.dir, 'StatusBar.module.css'), 'utf8').replace(
+      /\/\*[\s\S]*?\*\//g,
+      ''
+    );
+    const decls = (selector: string) => {
+      const hit = [...sheet.matchAll(/(^|\})\s*([^{}]+)\{([^{}]*)\}/g)].filter(
+        (m) => m[2]!.replace(/\s+/g, ' ').trim() === selector
+      );
+      expect(hit.length, selector).toBeGreaterThan(0);
+      return hit.map((m) => m[3]!).join('');
+    };
+    /** The Tooltip element whose only child has this test id, as written (not rendered). */
+    const tipAround = (tree: ReactNode, testid: string) =>
+      elements(tree).find((e) => {
+        const c = e.props.children;
+        return isValidElement(c) && (c as El).props['data-testid'] === testid;
+      });
+
+    test('the free-space button has a tooltip with its full text, on hover and focus', () => {
+      const text = 'GWD: 48 GB free of 1.0 TB at a very long volume name';
+      const tree = StatusBarView({
+        model: { ...calm, right: { free: { text, sev: 'amber' }, saved: null, sessions: 7 } },
+        ...recorder().h,
+      });
+      const tip = tipAround(tree, 'status-free');
+      expect(tip).toBeDefined();
+      expect(tip!.props.title).toBe(text);
+      expect(tip!.props.trigger).toEqual(['hover', 'focus']);
+    });
+
+    test('the compact session count is a Tooltip, not a native title', () => {
+      const tree = StatusBarView({
+        model: { ...calm, right: { ...right, sessions: 7 } },
+        ...recorder().h,
+      });
+      const tip = elements(tree).find(
+        (e) =>
+          isValidElement(e.props.children) &&
+          (e.props.children as El).props.className === css.sessionsShort
+      );
+      expect(tip).toBeDefined();
+      expect(tip!.props.title).toBe('7 sessions');
+      expect(render({ ...calm, right: { ...right, sessions: 7 } })).not.toMatch(/ title=/);
+    });
+
+    test('the "+N" list has bullets; the update button is not the only pointer cursor', () => {
+      expect(decls('.tipList')).toMatch(/list-style:\s*disc/);
+      expect(decls('.update')).toMatch(/cursor:\s*default/);
+      expect(sheet).not.toMatch(/cursor:\s*pointer/);
+    });
+  });
+
   test('the offered update stays visible and disabled during another operation', () => {
     const html = renderToStaticMarkup(
       <StatusBarView model={calm} offer={{ version: '0.3.1' }} updateDisabled {...recorder().h} />

@@ -207,14 +207,11 @@
   color: var(--sev-blue);
   font: inherit;
   font-weight: 600;
-  cursor: pointer;
+  cursor: default;
 }
 .update:enabled:hover {
   border-color: currentColor;
   background: color-mix(in srgb, var(--sev-blue) 20%, transparent);
-}
-.update:disabled {
-  cursor: default;
 }
 .saved {
   margin-left: 0;
@@ -305,6 +302,7 @@
 .tipList {
   margin: 0;
   padding-left: 16px;
+  list-style: disc;
 }
 
 /*

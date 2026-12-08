@@ -454,17 +454,24 @@ export function StatusBarView({
           </Tooltip>
         )}
         {right.free && (
-          <button
-            type="button"
-            className={`${css.trigger} ${css.free}`}
-            data-sev={right.free.sev}
-            aria-haspopup="dialog"
-            aria-label={s.label(right.free.text, s.show.storage)}
-            onClick={h.onStorage}
-            data-testid="status-free"
+          <Tooltip
+            title={right.free.text}
+            placement="top"
+            mouseEnterDelay={0.35}
+            trigger={['hover', 'focus']}
           >
-            <span className={css.freeText}>{right.free.text}</span>
-          </button>
+            <button
+              type="button"
+              className={`${css.trigger} ${css.free}`}
+              data-sev={right.free.sev}
+              aria-haspopup="dialog"
+              aria-label={s.label(right.free.text, s.show.storage)}
+              onClick={h.onStorage}
+              data-testid="status-free"
+            >
+              <span className={css.freeText}>{right.free.text}</span>
+            </button>
+          </Tooltip>
         )}
         {right.saved && (
           <Tooltip title={right.saved.tooltip} placement="top" mouseEnterDelay={0.35}>
@@ -483,11 +490,13 @@ export function StatusBarView({
         {sessionCount !== null && (
           <>
             <span className={css.sessionsFull}>{sessionCount}</span>
-            <span className={css.sessionsShort} title={sessionCount}>
-              <UnorderedListOutlined aria-hidden="true" />
-              <span aria-hidden="true">{right.sessions}</span>
-              <span className="sr-only">{sessionCount}</span>
-            </span>
+            <Tooltip title={sessionCount} placement="top" mouseEnterDelay={0.35}>
+              <span className={css.sessionsShort}>
+                <UnorderedListOutlined aria-hidden="true" />
+                <span aria-hidden="true">{right.sessions}</span>
+                <span className="sr-only">{sessionCount}</span>
+              </span>
+            </Tooltip>
           </>
         )}
         <ThemeSwitch />
