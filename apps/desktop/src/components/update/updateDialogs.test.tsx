@@ -24,6 +24,7 @@ import {
 } from './UpdateDialogs';
 import { formatCheckedAt, type VersionUpdate } from '@/lib/versionView';
 import { VersionContent } from './VersionModal';
+import facts from '../Facts.module.css';
 import css from './UpdateDialog.module.css';
 
 const target: UpdateTarget = { version: '0.3.1', store_schema: 8 };
@@ -34,7 +35,7 @@ const noop = () => {};
 /** Markup with each path's wrap pieces joined again (PathText renders one span per component). */
 const joined = (html: string) =>
   html
-    .split(`<span class="${css.seg}">`)
+    .split(`<span class="${facts.seg}">`)
     .map((part, i) => (i === 0 ? part : part.replace('</span>', '')))
     .join('');
 const confirm = {
@@ -716,10 +717,13 @@ test('an unrecorded rollback handoff reads as a next step, not the raw error', (
 });
 
 const moduleCss = readFileSync(join(import.meta.dir, 'UpdateDialog.module.css'), 'utf8');
-/** Declarations of the rule whose selector is exactly `selector`. */
+const factsCss = readFileSync(join(import.meta.dir, '..', 'Facts.module.css'), 'utf8');
+/** Declarations of the rule whose selector is exactly `selector` (in the Facts sheet for the shared ones). */
+const SHARED = ['.grid', '.seg', '.copy', '.value', '.figure'];
 function rule(selector: string): string {
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const m = moduleCss.match(new RegExp(`(?:^|\\n)${esc} \\{([^}]*)\\}`));
+  const sheet = SHARED.includes(selector) ? factsCss : moduleCss;
+  const m = sheet.match(new RegExp(`(?:^|\\n)${esc} \\{([^}]*)\\}`));
   if (!m) throw new Error(`rule ${selector} not found`);
   return m[1];
 }
@@ -780,7 +784,7 @@ test('Versions sets identifiers in mono and words in the text face', () => {
   for (const id of ['0.3.1', '0.3.0 (api 2)', '7', '357']) {
     expect(html).toContain(`<span class="mono">${id}</span>`);
   }
-  expect(html).toContain(`<span class="${css.figure}">2.0 min</span>`);
+  expect(html).toContain(`<span class="${facts.figure}">2.0 min</span>`);
   const restarting = renderToStaticMarkup(
     <VersionContent
       now={0}
@@ -800,7 +804,7 @@ test('Versions sets identifiers in mono and words in the text face', () => {
 });
 
 test('a path wraps only after a slash and still reads as one string', () => {
-  const piece = (text: string) => `<span class="${css.seg}">${text}</span>`;
+  const piece = (text: string) => `<span class="${facts.seg}">${text}</span>`;
   const html = versions();
   expect(html).toContain(
     `${['/Applications/', 'GIT STRATA.app/', 'Contents/', 'MacOS/', 'git-stratad'].map(piece).join('')}</code>`

@@ -1,0 +1,67 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { Copyable, CopyButton, Facts, PathText, Row, Section } from './Facts';
+import css from './Facts.module.css';
+
+const sheet = readFileSync(join(import.meta.dir, 'Facts.module.css'), 'utf8');
+
+describe('shared fact primitives', () => {
+  test('PathText wraps only after a slash and adds no characters', () => {
+    const html = renderToStaticMarkup(<PathText path="/Applications/GIT STRATA.app/git-stratad" />);
+    const pieces = [...html.matchAll(new RegExp(`<span class="${css.seg}">([^<]*)</span>`, 'g'))];
+    expect(pieces.map((m) => m[1])).toEqual(['/Applications/', 'GIT STRATA.app/', 'git-stratad']);
+    expect(pieces.map((m) => m[1]).join('')).toBe('/Applications/GIT STRATA.app/git-stratad');
+    expect(html).toContain(`<code class="mono ${css.path}">`);
+  });
+
+  test('PathText takes an extra class after its own', () => {
+    const html = renderToStaticMarkup(<PathText path="/a/b" className="muted" />);
+    expect(html).toContain(`<code class="mono ${css.path} muted">`);
+  });
+
+  test('CopyButton has one label and one empty live region', () => {
+    const html = renderToStaticMarkup(<CopyButton text="357" label="Copy PID" />);
+    expect(html.match(/<button /g)?.length).toBe(1);
+    expect(html).toContain('aria-label="Copy PID"');
+    expect(html).toContain('<output class="sr-only"></output>');
+  });
+
+  test('Copyable keeps the text beside, not inside, its button', () => {
+    const html = renderToStaticMarkup(
+      <Copyable copy="357" label="Copy PID">
+        <span className="mono">357</span>
+      </Copyable>
+    );
+    expect(html).toContain('<span class="mono">357</span></span><button type="button"');
+  });
+
+  test('Row has no colon and Facts widens only on request', () => {
+    const grid = renderToStaticMarkup(
+      <Section title="Group">
+        <Facts>
+          <Row label="Label">Value</Row>
+        </Facts>
+      </Section>
+    );
+    expect(grid).toContain('>Group</h2>');
+    expect(grid).toContain('<dt class="' + css.label + '">Label</dt>');
+    expect(grid).not.toMatch(/<dt[^>]*>[^<]*[:：]/);
+    expect(grid).toContain(`<dl class="${css.grid}">`);
+    const wide = renderToStaticMarkup(
+      <Facts wide>
+        <Row label="Label">Value</Row>
+      </Facts>
+    );
+    expect(wide).toContain(`<dl class="${css.grid} ${css.wide}">`);
+    expect(sheet).toMatch(/\.wide \{\s*grid-template-columns:\s*152px minmax\(0, 1fr\);/);
+  });
+
+  test('every user-select in the sheet has its -webkit- twin', () => {
+    const plain = sheet.match(/(?<!-)user-select:\s*\w+/g) ?? [];
+    const prefixed = sheet.match(/-webkit-user-select:\s*\w+/g) ?? [];
+    expect(plain.length).toBeGreaterThan(0);
+    expect(prefixed.length).toBe(plain.length);
+  });
+});

@@ -1,0 +1,124 @@
+'use client';
+
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
+import { Tooltip } from 'antd';
+import css from './Facts.module.css';
+
+/** How long "Copied" shows before the button offers Copy again (ReviewModal waits the same). */
+const COPIED_MS = 1600;
+
+type CopyState = 'idle' | 'copied' | 'failed';
+
+/** A titled group, labelled by its heading (as DaemonStatusModal's Section). */
+export function Section({ title, children }: { title: string; children: ReactNode }) {
+  const id = useId();
+  return (
+    <section className={css.section} aria-labelledby={id}>
+      <h2 id={id} className={css.heading}>
+        {title}
+      </h2>
+      {children}
+    </section>
+  );
+}
+
+/** One label and its value on the group's two-column grid. */
+export function Row({ label, children }: { label: ReactNode; children: ReactNode }) {
+  return (
+    <>
+      <dt className={css.label}>{label}</dt>
+      <dd className={css.value}>{children}</dd>
+    </>
+  );
+}
+
+/**
+ * A path that wraps only after a slash: each component is one unbreakable piece (`.seg`), so
+ * the space in "GIT STRATA.app" and the hyphen in "git-stratad" are not wrap points. The
+ * pieces add no characters, so a selection copies the path exactly.
+ */
+export function PathText({ path, className }: { path: string; className?: string }) {
+  const segments = path.match(/\/*[^/]+\/*/g) ?? [path];
+  return (
+    <code className={`mono ${css.path}${className ? ` ${className}` : ''}`}>
+      {segments.map((segment, i) => (
+        <span key={i} className={css.seg}>
+          {segment}
+        </span>
+      ))}
+    </code>
+  );
+}
+
+/**
+ * Copies `text` exactly. The value beside it stays selectable, so a refused clipboard write
+ * only says so (tooltip and live region).
+ */
+export function CopyButton({ text, label }: { text: string; label: string }) {
+  const [state, setState] = useState<CopyState>('idle');
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    []
+  );
+  const run = () => {
+    try {
+      void navigator.clipboard.writeText(text).then(
+        () => setState('copied'),
+        () => setState('failed')
+      );
+    } catch {
+      setState('failed');
+    }
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setState('idle'), COPIED_MS);
+  };
+  const said = state === 'copied' ? 'Copied' : state === 'failed' ? "Couldn't copy" : '';
+  return (
+    <>
+      <Tooltip
+        title={said || 'Copy'}
+        placement="top"
+        mouseEnterDelay={0.35}
+        trigger={['hover', 'focus']}
+      >
+        <button
+          type="button"
+          className={css.copy}
+          data-state={state}
+          aria-label={label}
+          onClick={run}
+        >
+          {state === 'copied' ? <CheckOutlined /> : <CopyOutlined />}
+        </button>
+      </Tooltip>
+      <output className="sr-only">{said}</output>
+    </>
+  );
+}
+
+/** A value with its Copy button: the text stays selectable, the button copies `copy`. */
+export function Copyable({
+  copy,
+  label,
+  children,
+}: {
+  copy: string;
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className={css.copyable}>
+      <span className={css.text}>{children}</span>
+      <CopyButton text={copy} label={label} />
+    </div>
+  );
+}
+
+/** The `<dl>` of a group's rows; `wide` widens the label column for longer labels. */
+export function Facts({ wide, children }: { wide?: boolean; children: ReactNode }) {
+  return <dl className={wide ? `${css.grid} ${css.wide}` : css.grid}>{children}</dl>;
+}
