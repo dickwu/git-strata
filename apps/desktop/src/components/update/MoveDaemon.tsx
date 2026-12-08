@@ -5,7 +5,7 @@ import { useRef, useState } from 'react';
 import { drainErrorCopy, drainingText } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
-import { permissionPendingCopy } from '@/lib/updateCopy';
+import { PERMISSION_WAIT, permissionPendingCopy } from '@/lib/updateCopy';
 import { BusyLine } from './BusyLine';
 import css from './UpdateDialog.module.css';
 
@@ -44,7 +44,7 @@ function progressText(state: UpdateState | null): string {
     case 'waiting_daemon':
       return 'Waiting for the daemon to answer…';
     case 'waiting_permission':
-      return 'Waiting for macOS Files and Folders permission…';
+      return PERMISSION_WAIT;
     default:
       return 'Checking the current LaunchAgent…';
   }

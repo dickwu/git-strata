@@ -59,7 +59,7 @@ export function updateCopy(
         ? "Daemon didn't come back after the restart"
         : "Daemon didn't come back after the update";
     case 'waiting_permission':
-      return 'Waiting for macOS permission (Files and Folders)';
+      return PERMISSION_WAIT;
     case 'permission_pending':
       return 'The daemon is waiting for macOS permission (Files and Folders)';
     case 'cancelled':
@@ -159,6 +159,9 @@ function downloadSizes(received?: number | null, total?: number | null): string 
 function formatMb(bytes: number): string {
   return (bytes / 1_000_000).toFixed(1);
 }
+
+/** The wait for the macOS Files and Folders prompt: one line for the update, Move and Setup. */
+export const PERMISSION_WAIT = 'Waiting for macOS permission (Files and Folders)…';
 
 export type PermissionPendingKind = 'restart' | 'move' | 'setup';
 

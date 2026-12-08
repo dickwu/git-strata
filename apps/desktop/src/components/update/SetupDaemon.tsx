@@ -4,7 +4,7 @@ import { Alert, Button, Checkbox, Modal } from 'antd';
 import { useState } from 'react';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateCommandResults, UpdateState } from '@/lib/types';
-import { permissionPendingCopy } from '@/lib/updateCopy';
+import { PERMISSION_WAIT, permissionPendingCopy } from '@/lib/updateCopy';
 import { BusyLine } from './BusyLine';
 import { CliLink } from './CliLink';
 import css from './UpdateDialog.module.css';
@@ -43,7 +43,7 @@ function progressText(phase: UpdateState['phase']): string {
     case 'waiting_daemon':
       return 'Waiting for the bundled daemon to answer…';
     case 'waiting_permission':
-      return 'Waiting for macOS permission (Files and Folders).';
+      return PERMISSION_WAIT;
     default:
       return 'Preparing daemon setup…';
   }

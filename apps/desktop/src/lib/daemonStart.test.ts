@@ -22,9 +22,11 @@ describe('Start daemon copy', () => {
     expect(copy.start.fallback).toContain('`git-strata daemon start`');
     expect('downHint' in copy.daemon).toBe(false);
   });
-  test('sentence case, no arrows, no all-caps labels', () => {
+  test('sentence case, arrows only in the Settings path, no all-caps labels', () => {
     const all = JSON.stringify(copy.start);
-    expect(all).not.toContain('→');
+    // A Settings path is written with arrows everywhere (updateCopy.ts, statusBarCopy.ts).
+    expect(all.replaceAll('System Settings → Privacy & Security', '')).not.toContain('→');
+    expect(all).not.toContain('Privacy & Security,');
     for (const w of all.match(/\b[A-Z]{4,}\b/g) ?? []) expect(['README']).toContain(w);
   });
 });

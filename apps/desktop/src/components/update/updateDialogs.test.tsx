@@ -104,7 +104,7 @@ const phases = {
   ],
   waiting_permission: [
     { phase: 'waiting_permission' },
-    'Waiting for macOS permission (Files and Folders)',
+    'Waiting for macOS permission (Files and Folders)…',
   ],
   permission_pending: [
     { phase: 'permission_pending' },

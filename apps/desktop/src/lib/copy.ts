@@ -190,7 +190,7 @@ export const copy = {
     running: 'Running',
     down: "Daemon isn't running. Start it to see live sessions.",
     stuck: (secs: number) =>
-      `The daemon did not answer within ${secs} seconds — it may have run out of file descriptors or be stuck.`,
+      `The daemon did not answer within ${secs} seconds. It may have run out of file descriptors or be stuck.`,
     busy: 'The daemon is busy. Retrying.',
     legacy:
       'This daemon predates the API version field, so the app reads it gently: session status is fetched less often.',
@@ -214,12 +214,12 @@ export const copy = {
     done: 'Daemon started',
     fallback: 'Or run `git-strata daemon start` in a terminal.',
     phase: {
-      kickstart: 'Asking launchd to start the daemon',
-      bootstrap: 'Loading the launch agent into launchd',
-      waiting: 'Waiting for the daemon to answer',
-      store: 'Waiting for the daemon to open its store',
+      kickstart: 'Asking launchd to start the daemon…',
+      bootstrap: 'Loading the launch agent into launchd…',
+      waiting: 'Waiting for the daemon to answer…',
+      store: 'Waiting for the daemon to open its store…',
       tcc: 'Waiting for macOS. Approve the removable-volume prompt if one is showing.',
-      recovering: 'The daemon is recovering its sessions',
+      recovering: 'The daemon is recovering its sessions…',
       ready: 'Daemon started',
     },
     setup: {
@@ -248,7 +248,7 @@ export const copy = {
         'Its output is below. Running `git-strata daemon start` in a terminal shows the same.',
       tcc: 'macOS is still asking whether the daemon may use its removable volume.',
       tccHint:
-        'Approve the removable-volume prompt, or allow it in System Settings, Privacy & Security, then try again.',
+        'Approve the removable-volume prompt, or allow it in System Settings → Privacy & Security, then try again.',
       store: 'The daemon started but cannot open its store.',
       storeHint: 'Check that the volume is mounted, then try again.',
       timeout: (secs: number) =>
