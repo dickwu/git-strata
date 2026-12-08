@@ -705,7 +705,7 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
   signature and attaches the archive, signature and manifest to the draft
   release.
 - **D-U3 (no opt-out toggle) is superseded.** **Check for updates automatically**
-  in Settings defaults to on and can be turned off. **Check for updates…** is
+  in Settings defaults to on and can be turned off. **Check for updates** is
   available in the menu bar and the ⌘K command palette. A release app checks
   after 15 seconds, every six hours, and on wake when a check is due. GitHub
   receives an IP and updater User-Agent for the feed check and the archive

@@ -714,7 +714,7 @@ describe('update confirmation and settings', () => {
     expect(html).toContain('Check for updates automatically');
     expect(html).toContain('checked=""');
     expect(html).toContain('GitHub receives your IP address');
-    expect(html).toContain('Check for updates…');
+    expect(html).toContain('Check for updates<');
     const controlled = renderToStaticMarkup(
       <UpdateSettingsContent
         state={{ phase: 'check_failed' }}
@@ -797,8 +797,8 @@ describe('update confirmation and settings', () => {
       />
     );
     const footer = html.slice(html.indexOf(`class="${css.footer}"`));
-    expect(footer.indexOf('Check for updates…')).toBeGreaterThan(0);
-    expect(footer.indexOf('Check for updates…')).toBeLessThan(footer.indexOf('Update to 0.3.1'));
+    expect(footer.indexOf('Check for updates<')).toBeGreaterThan(0);
+    expect(footer.indexOf('Check for updates<')).toBeLessThan(footer.indexOf('Update to 0.3.1'));
     expect(html.slice(0, html.indexOf(`class="${css.footer}"`))).not.toContain('<button');
   });
 

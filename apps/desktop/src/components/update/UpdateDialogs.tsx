@@ -879,7 +879,7 @@ export function UpdateSettingsContent({
       <div className={css.footer}>
         <div className={css.actions}>
           <Button loading={state.phase === 'checking'} onClick={onCheck}>
-            Check for updates…
+            Check for updates
           </Button>
           {state.phase === 'available' && onUpdate && (
             <Button type="primary" onClick={onUpdate}>
