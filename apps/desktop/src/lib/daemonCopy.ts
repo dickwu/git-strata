@@ -26,6 +26,7 @@ export const daemonCopy = {
   /** The window the status bar's disk-free item opens. */
   storagePanel: {
     title: 'Storage',
+    volume: 'Volume',
     projects: 'Projects',
     /** A daemon without feature `du.checkouts`. */
     fallbackNote:

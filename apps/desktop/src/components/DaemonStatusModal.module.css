@@ -257,12 +257,13 @@
   border-collapse: collapse;
   margin: 0 0 8px;
 }
-/* A project's folder under its name in the Storage panel. */
-.path {
-  display: block;
-  max-width: 420px;
-  font-size: 12px;
-  overflow-wrap: anywhere;
+/* The Storage panel's project list: full width, its figure column a fixed width. */
+.projects {
+  width: 100%;
+}
+.projects .num {
+  width: 96px;
+  white-space: nowrap;
 }
 .lockTable {
   width: 100%;

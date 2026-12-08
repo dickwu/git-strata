@@ -21,6 +21,12 @@ describe('shared fact primitives', () => {
     expect(html).toContain(`<code class="mono ${css.path} muted">`);
   });
 
+  test('the quiet modifier is a two-class rule, so it out-ranks .path whatever the load order', () => {
+    expect(sheet).toMatch(/\.path\.quiet \{[^}]*color: var\(--text-muted\);/);
+    const html = renderToStaticMarkup(<PathText path="/a/b" className={css.quiet} />);
+    expect(html).toContain(`<code class="mono ${css.path} ${css.quiet}">`);
+  });
+
   test('PathMiddle keeps the last component whole and adds no characters', () => {
     const text = (html: string) => html.replace(/<[^>]*>/g, '');
     const html = renderToStaticMarkup(<PathMiddle path="/a/b/c d/" className="muted" />);

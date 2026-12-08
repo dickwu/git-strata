@@ -75,6 +75,11 @@
   white-space: normal;
 }
 
+/* A path that is not the point of the row. Two classes, so it beats .path whatever the load order. */
+.path.quiet {
+  color: var(--text-muted);
+}
+
 /*
  * One path component. Inline blocks break only between each other, so a path wraps after a
  * slash and never at the space in "GIT STRATA.app" or the hyphen in "git-stratad" (the same
