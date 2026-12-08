@@ -800,7 +800,11 @@ export function DaemonStatusContent({
                   )}
                 </Row>
                 <Row label={st.uptime}>
-                  {f?.uptimeMs != null ? duration(f.uptimeMs) : <Missing live={live} />}
+                  {f?.uptimeMs != null ? (
+                    <span className={css.num}>{duration(f.uptimeMs)}</span>
+                  ) : (
+                    <Missing live={live} />
+                  )}
                 </Row>
                 {pb && (
                   <Row label={st.started}>
@@ -831,7 +835,7 @@ export function DaemonStatusContent({
               </Facts>
             </div>
           </div>
-          <Facts wide>
+          <Facts>
             <Row label={st.fds}>
               {f?.fds ? (
                 <span>

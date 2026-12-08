@@ -123,9 +123,6 @@
 .first {
   margin-top: 0;
 }
-.num {
-  font-variant-numeric: tabular-nums;
-}
 .hash {
   overflow-wrap: anywhere;
 }

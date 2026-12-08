@@ -55,6 +55,15 @@ describe('shared fact primitives', () => {
     expect(html).toContain('<span class="mono">357</span></span><button type="button"');
   });
 
+  test('Row takes an element as its label', () => {
+    const html = renderToStaticMarkup(
+      <Facts>
+        <Row label={<span title="why">Label</span>}>Value</Row>
+      </Facts>
+    );
+    expect(html).toContain(`<dt class="${css.label}"><span title="why">Label</span></dt>`);
+  });
+
   test('Row has no colon and Facts widens only on request', () => {
     const grid = renderToStaticMarkup(
       <Section title="Group">

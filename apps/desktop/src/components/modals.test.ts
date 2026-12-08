@@ -11,6 +11,8 @@ import { pollPlan } from '@/lib/poll';
 import type { Chip, WarningView } from '@/lib/statusBar';
 import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
 import { DaemonScreen } from './DaemonScreen';
+import facts from './Facts.module.css';
+import css from './DaemonStatusModal.module.css';
 import {
   DaemonModalTitle,
   DaemonStatusContent,
@@ -504,16 +506,18 @@ describe('daemon modal content', () => {
       expect(html).toContain('aria-label="Copy PID"');
       expect(html).toContain('aria-label="Copy socket path"');
       expect(html).toContain('<span class="mono">357</span>');
-      expect(html).toMatch(/<code class="mono path_[^"]*">/);
+      expect(html).toContain(`<code class="mono ${facts.path}">`);
     });
 
     test('the version is plain mono, not muted', () => {
-      expect(daemonSection(content({ status: status() }))).not.toMatch(/mono muted/);
+      const html = daemonSection(content({ status: status() }));
+      expect(html).toMatch(/<dt[^>]*>Version<\/dt><dd[^>]*><span class="mono">\d+\.\d+/);
+      expect(html).not.toMatch(/mono muted/);
     });
 
     test('counts are tabular, zeros and missing values are muted', () => {
       const html = daemonSection(content({ status: status(), sessions: undefined }));
-      expect(html).toMatch(/<span class="num_[^"]*"><span class="muted">0<\/span><\/span>/);
+      expect(html).toContain(`<span class="${css.num}"><span class="muted">0</span></span>`);
       expect(html).toContain('<span class="muted">—</span>');
     });
 
@@ -528,7 +532,9 @@ describe('daemon modal content', () => {
       const html = content({ status: status(config) });
       expect(shown(html)).not.toContain('loaded_at');
       expect(html).toContain('loaded_at');
-      expect(html).toContain('<details');
+      expect(html).toMatch(
+        /<details class="[^"]*"><summary>Configuration details<\/summary><pre[^>]*>[^<]*loaded_at/
+      );
       expect(html).toContain('>Configuration details</summary>');
       expect(shown(html)).toContain('f'.repeat(64));
       expect(html).toContain('aria-label="Copy config hash"');
