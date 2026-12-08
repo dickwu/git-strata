@@ -248,6 +248,7 @@ describe('update progress', () => {
     );
     expect(html).toContain('role="alert"');
     expect(html).toContain(DAEMON_LOG);
+    expect(html).toMatch(/GitHub releases<\/span><\/a> and reinstall/);
     expect(html).toContain('Copy diagnostics');
     expect(html).toContain('store_unavailable');
     expect(html).toContain('store/backups/');
@@ -424,7 +425,7 @@ describe('update confirmation and settings', () => {
     ).toBeUndefined();
   });
 
-  test('the confirmation is a facts grid with the Skip link first in the footer', () => {
+  test('the confirmation is a facts grid with Skip this version first in the footer', () => {
     const html = renderToStaticMarkup(
       <ConfirmUpdateContent {...confirm} liveSchema={8} target={target} />
     );
@@ -453,6 +454,8 @@ describe('update confirmation and settings', () => {
     expect(html).toContain('<code class="inline-code">store/backups/</code>');
     expect(rule('.consent')).toMatch(/border-left:\s*2px solid var\(--sev-amber\)/);
     expect(moduleCss).not.toMatch(/^\.warning\b/m);
+    expect(rule('.consent')).not.toMatch(/(^|[;\s])color:/);
+    expect(rule('.link')).toMatch(/justify-self:\s*start/);
   });
 
   test('the manual steps are numbered and the Homebrew command sits below its words', () => {
@@ -481,7 +484,9 @@ describe('update confirmation and settings', () => {
     expect(at('Release notes')).toBeGreaterThan(0);
     expect(at('Release notes')).toBeLessThan(at('>Close<'));
     expect(at('>Close<')).toBeLessThan(at('Download the disk image'));
-    expect(footer).toMatch(/<a href="[^"]*\.dmg"[^>]*ant-btn-primary/);
+    const download = footer.match(/<a [^>]*\.dmg"[^>]*>/)?.[0] ?? '';
+    expect(download).toContain('ant-btn-primary');
+    expect(footer.match(/<a [^>]*releases\/tag[^>]*>/)?.[0]).toContain(css.lead);
   });
 
   test('a rising or unknown live schema requires acknowledgement', () => {

@@ -607,8 +607,7 @@ export function UpdateProgressContent({
       {manualDmg && (
         <p>
           Download a matching or newer disk image from{' '}
-          <ReleaseLink url={RELEASES_URL}>GitHub releases</ReleaseLink>
-          and reinstall GIT STRATA.
+          <ReleaseLink url={RELEASES_URL}>GitHub releases</ReleaseLink> and reinstall GIT STRATA.
         </p>
       )}
       {manualUrl && (

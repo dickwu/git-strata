@@ -31,6 +31,11 @@
   background: color-mix(in srgb, var(--sev-amber) 8%, transparent);
 }
 
+/* The checkbox ticks only on its own label, not anywhere along the banner. */
+.consent :global(.ant-checkbox-wrapper) {
+  justify-self: start;
+}
+
 /* A release link reads as text: no button height or padding, so it lines up with its neighbours. */
 .link {
   height: auto;
