@@ -247,7 +247,7 @@ describe('update progress', () => {
       <UpdateProgressContent {...progress} state={phases.daemon_failed[0]} />
     );
     expect(html).toContain('role="alert"');
-    expect(html).toContain(DAEMON_LOG);
+    expect(joined(html)).toContain(DAEMON_LOG);
     expect(html).toMatch(/GitHub releases<\/span><\/a> and reinstall/);
     expect(html).toContain('Copy diagnostics');
     expect(html).toContain('store_unavailable');
@@ -380,6 +380,113 @@ describe('update progress', () => {
     expect(manualHtml).not.toContain('>Retry<');
   });
 
+  test('the log path is a row with its own Copy; Copy diagnostics is the first footer button', () => {
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={phases.daemon_failed[0]}
+        recovery={{ start: noop }}
+        onClose={noop}
+      />
+    );
+    expect(html).toContain('>Daemon log</dt>');
+    expect(html).toContain('aria-label="Copy daemon log path"');
+    expect(html).not.toContain(`<code class="${css.code}"`);
+    const footer = html.slice(html.indexOf(`class="${css.footer}"`));
+    expect(html.indexOf('Copy diagnostics')).toBe(
+      html.indexOf('Copy diagnostics', html.indexOf(`class="${css.footer}"`))
+    );
+    expect(footer.indexOf('Copy diagnostics')).toBeGreaterThan(0);
+    expect(footer.indexOf('Copy diagnostics')).toBeLessThan(footer.indexOf('Start daemon'));
+    expect(footer.indexOf('Start daemon')).toBeLessThan(footer.indexOf('>Close<'));
+    expect(html).toContain('<code class="inline-code">store/backups/</code>');
+  });
+
+  test('no footer when there is nothing to press', () => {
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={phases.stopping[0]} />
+    );
+    expect(html).not.toContain(`class="${css.footer}"`);
+  });
+
+  test('a busy update shows the breathing dot; a failed or finished one does not', () => {
+    const dot = `<span class="${css.pulse}" aria-hidden="true"></span>`;
+    const busy = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={phases.installing[0]} />
+    );
+    expect(busy).toContain(`<p role="status" class="${css.line}">${dot}Installing the update…</p>`);
+    for (const state of [phases.done[0], phases.daemon_failed[0], phases.cancelled[0]]) {
+      expect(
+        renderToStaticMarkup(<UpdateProgressContent {...progress} state={state} />)
+      ).not.toContain(css.pulse);
+    }
+    const errored = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={phases.installing[0]}
+        operation={{
+          kind: 'install',
+          state: phases.installing[0],
+          since: 0,
+          running: false,
+          error: { code: 'Io', message: 'Disk full', detail: null },
+        }}
+      />
+    );
+    expect(errored).not.toContain(css.pulse);
+    expect(rule('.pulse')).toMatch(/animation:\s*breathe/);
+  });
+
+  test('drain work is a styled list and an unlisted-work note is a paragraph, not an orphan dd', () => {
+    const hidden = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={{ phase: 'draining', inflight: [], background: [], hidden: true }}
+      />
+    );
+    expect(hidden).toContain(
+      `<div class="${css.work}"><p>The daemon reports work this version can&#x27;t list.</p></div>`
+    );
+    expect(hidden).not.toContain('<dd');
+    const listed = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={{
+          phase: 'draining',
+          inflight: [{ method: 'publish', repo: 'r', phase: 'running', started_at: since }],
+          background: [],
+          hidden: true,
+        }}
+      />
+    );
+    expect(listed).toMatch(
+      new RegExp(
+        `<div class="${css.work}"><dl><dt>Requests in progress</dt><dd>publish · r</dd></dl><p>`
+      )
+    );
+    expect(rule('.work dt')).toMatch(/font-weight:\s*600/);
+    expect(rule('.work dd')).toMatch(/margin:\s*0/);
+    expect(rule('.work dd')).toMatch(/color:\s*var\(--text-muted\)/);
+  });
+
+  test('the skill action and its command are one grouped block', () => {
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={phases.done[0]}
+        updateSkill={() => Promise.resolve('')}
+      />
+    );
+    expect(html).toContain(`<div class="${css.group}">`);
+    expect(rule('.group')).toMatch(/gap:\s*8px/);
+    expect(rule('.group')).toMatch(/justify-items:\s*start/);
+  });
+
+  test('the progress dialog title is a plain title span', () => {
+    const src = readFileSync(join(import.meta.dir, 'UpdateDialogs.tsx'), 'utf8');
+    expect(src).toMatch(/<span className=\{css\.title\}>\s*\{operation\?\.kind === 'restart'/);
+  });
+
   test('an uncertain fence keeps diagnostics without suggesting a disk image reinstall', () => {
     const html = renderToStaticMarkup(
       <UpdateProgressContent {...progress} state={phases.fence_uncertain[0]} />
@@ -416,6 +523,7 @@ describe('update confirmation and settings', () => {
     expect(html).not.toContain('<b>hello</b>');
     expect(html).not.toContain('href="javascript:');
     expect(html).toContain(`href="${notes_url}"`);
+    expect(html.match(/<a [^>]*releases\/tag[^>]*>/)?.[0]).toContain(css.link);
     expect(html).toContain('>Active sessions</dt>');
     expect(html).toContain('>Follow the app<');
     expect(html).toContain('>Later<');
@@ -456,6 +564,7 @@ describe('update confirmation and settings', () => {
     expect(moduleCss).not.toMatch(/^\.warning\b/m);
     expect(rule('.consent')).not.toMatch(/(^|[;\s])color:/);
     expect(rule('.link')).toMatch(/justify-self:\s*start/);
+    expect(rule('.consent :global(.ant-checkbox-wrapper)')).toMatch(/justify-self:\s*start/);
   });
 
   test('the manual steps are numbered and the Homebrew command sits below its words', () => {

@@ -27,7 +27,7 @@ import {
   updateCopy,
 } from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
-import { Facts, Row } from '../Facts';
+import { Copyable, Facts, PathText, Row } from '../Facts';
 import facts from '../Facts.module.css';
 import css from './UpdateDialog.module.css';
 
@@ -418,38 +418,42 @@ function DrainWork({ state }: { state: Extract<UpdateState, { phase: 'draining' 
   const tasks = (state.blockers ?? []).filter(
     (b) => b.kind === 'background_pass' || b.kind === 'session_queue'
   );
-  if (!state.inflight.length && !state.background.length && !tasks.length && !state.hidden) {
-    return null;
-  }
+  const listed = state.inflight.length > 0 || state.background.length > 0 || tasks.length > 0;
+  if (!listed && !state.hidden) return null;
   return (
-    <dl>
-      {state.inflight.length > 0 && (
-        <>
-          <dt>Requests in progress</dt>
-          {state.inflight.map((job, i) => (
-            <dd key={i}>
-              {[job.method, job.repo, job.session].filter(Boolean).join(' · ')}
-              {job.phase === 'confirming' && ' · Waiting for someone to answer a Touch ID prompt'}
-            </dd>
-          ))}
-        </>
+    <div className={css.work}>
+      {listed && (
+        <dl>
+          {state.inflight.length > 0 && (
+            <>
+              <dt>Requests in progress</dt>
+              {state.inflight.map((job, i) => (
+                <dd key={i}>
+                  {[job.method, job.repo, job.session].filter(Boolean).join(' · ')}
+                  {job.phase === 'confirming' &&
+                    ' · Waiting for someone to answer a Touch ID prompt'}
+                </dd>
+              ))}
+            </>
+          )}
+          {state.background.length > 0 && (
+            <>
+              <dt>Background work</dt>
+              {state.background.map((job, i) => (
+                <dd key={i}>{[job.method, job.repo, job.session].filter(Boolean).join(' · ')}</dd>
+              ))}
+            </>
+          )}
+          {tasks.length > 0 && (
+            <>
+              <dt>Daemon tasks</dt>
+              <dd>{describeBlockers(tasks)}</dd>
+            </>
+          )}
+        </dl>
       )}
-      {state.background.length > 0 && (
-        <>
-          <dt>Background work</dt>
-          {state.background.map((job, i) => (
-            <dd key={i}>{[job.method, job.repo, job.session].filter(Boolean).join(' · ')}</dd>
-          ))}
-        </>
-      )}
-      {tasks.length > 0 && (
-        <>
-          <dt>Daemon tasks</dt>
-          <dd>{describeBlockers(tasks)}</dd>
-        </>
-      )}
-      {state.hidden && <dd>The daemon reports work this version can&apos;t list.</dd>}
-    </dl>
+      {state.hidden && <p>The daemon reports work this version can&apos;t list.</p>}
+    </div>
   );
 }
 
@@ -533,9 +537,23 @@ export function UpdateProgressContent({
     onCancel &&
     canCancelUpdate(state) &&
     (state.phase === 'draining' || state.phase === 'downloading' || slowStop);
+  // A slow breathing dot while the update is moving and nothing has failed.
+  const working = !failed && isActive(state);
+  const hasActions = Boolean(
+    (state.phase === 'daemon_failed' && (recovery?.start || recovery?.rollback)) ||
+    diagnostics ||
+    (slowStop && !cancelPending) ||
+    canCancel ||
+    onClose ||
+    onRetry
+  );
   return (
     <div className={css.stack} data-phase={state.phase}>
-      <p role={failed ? 'alert' : 'status'} className={failed ? css.error : undefined}>
+      <p
+        role={failed ? 'alert' : 'status'}
+        className={failed ? css.error : working ? css.line : undefined}
+      >
+        {working && <span className={css.pulse} aria-hidden />}
         {error ??
           (expired
             ? 'The daemon didn’t respond within the restart window'
@@ -569,7 +587,7 @@ export function UpdateProgressContent({
           <p>{state.reason}</p>
           <p>
             Store migration errors are shown in the Daemon panel. Verified backups are in{' '}
-            <code>store/backups/</code>.
+            <code className="inline-code">store/backups/</code>.
           </p>
         </>
       )}
@@ -580,29 +598,13 @@ export function UpdateProgressContent({
         </p>
       )}
       {diagnostics && (
-        <div>
-          <code className={css.code}>{DAEMON_LOG}</code>{' '}
-          <Button
-            onClick={async () => {
-              const failure = state.phase === 'daemon_failed' ? state.reason : state.phase;
-              try {
-                await navigator.clipboard.writeText(
-                  [
-                    updateCopy(state, appVersion, operation?.target?.version, operation?.kind),
-                    `App ${appVersion ?? '?'}`,
-                    failure,
-                    DAEMON_LOG,
-                  ].join('\n')
-                );
-                message.success('Diagnostics copied');
-              } catch {
-                message.error("Couldn't copy diagnostics");
-              }
-            }}
-          >
-            Copy diagnostics
-          </Button>
-        </div>
+        <Facts>
+          <Row label="Daemon log">
+            <Copyable copy={DAEMON_LOG} label="Copy daemon log path">
+              <PathText path={DAEMON_LOG} />
+            </Copyable>
+          </Row>
+        </Facts>
       )}
       {manualDmg && (
         <p>
@@ -616,7 +618,7 @@ export function UpdateProgressContent({
         </ReleaseLink>
       )}
       {state.phase === 'done' && operation?.kind !== 'restart' && (
-        <div>
+        <div className={css.group}>
           {updateSkill ? (
             <Button
               loading={skillRunning}
@@ -646,26 +648,54 @@ export function UpdateProgressContent({
           )}
         </div>
       )}
-      <div className={css.actions}>
-        {state.phase === 'daemon_failed' && recovery?.start && (
-          <Button onClick={recovery.start}>Start daemon</Button>
-        )}
-        {state.phase === 'daemon_failed' && recovery?.rollback && (
-          <Button onClick={recovery.rollback.run}>Roll back to {recovery.rollback.version}</Button>
-        )}
-        {slowStop && !cancelPending && <Button onClick={onKeepWaiting}>Keep waiting</Button>}
-        {canCancel && (
-          <Button onClick={onCancel} disabled={cancelPending}>
-            Cancel
-          </Button>
-        )}
-        {onClose && <Button onClick={onClose}>Close</Button>}
-        {onRetry && (
-          <Button type="primary" onClick={onRetry}>
-            {retryLabel ?? 'Retry'}
-          </Button>
-        )}
-      </div>
+      {hasActions && (
+        <div className={css.footer}>
+          <div className={css.actions}>
+            {diagnostics && (
+              <Button
+                onClick={async () => {
+                  const failure = state.phase === 'daemon_failed' ? state.reason : state.phase;
+                  try {
+                    await navigator.clipboard.writeText(
+                      [
+                        updateCopy(state, appVersion, operation?.target?.version, operation?.kind),
+                        `App ${appVersion ?? '?'}`,
+                        failure,
+                        DAEMON_LOG,
+                      ].join('\n')
+                    );
+                    message.success('Diagnostics copied');
+                  } catch {
+                    message.error("Couldn't copy diagnostics");
+                  }
+                }}
+              >
+                Copy diagnostics
+              </Button>
+            )}
+            {state.phase === 'daemon_failed' && recovery?.start && (
+              <Button onClick={recovery.start}>Start daemon</Button>
+            )}
+            {state.phase === 'daemon_failed' && recovery?.rollback && (
+              <Button onClick={recovery.rollback.run}>
+                Roll back to {recovery.rollback.version}
+              </Button>
+            )}
+            {slowStop && !cancelPending && <Button onClick={onKeepWaiting}>Keep waiting</Button>}
+            {canCancel && (
+              <Button onClick={onCancel} disabled={cancelPending}>
+                Cancel
+              </Button>
+            )}
+            {onClose && <Button onClick={onClose}>Close</Button>}
+            {onRetry && (
+              <Button type="primary" onClick={onRetry}>
+                {retryLabel ?? 'Retry'}
+              </Button>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -726,7 +756,11 @@ export function UpdateProgressDialog({
   return (
     <Modal
       open
-      title={operation?.kind === 'restart' ? 'Restart daemon' : 'GIT STRATA update'}
+      title={
+        <span className={css.title}>
+          {operation?.kind === 'restart' ? 'Restart daemon' : 'GIT STRATA update'}
+        </span>
+      }
       closable={canClose}
       keyboard={canClose}
       mask={{ closable: false }}

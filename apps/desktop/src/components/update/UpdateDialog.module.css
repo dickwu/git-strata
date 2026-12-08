@@ -78,8 +78,61 @@
   gap: 8px;
 }
 
-.code {
-  overflow-wrap: anywhere;
+/* The status line while the update is moving: a slow breathing dot, then the words. */
+.line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pulse {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: breathe 1.4s ease-in-out infinite;
+}
+
+@keyframes breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* What the daemon is still doing while it drains: a heading, then its jobs, quieter. */
+.work {
+  display: grid;
+  gap: 8px;
+}
+
+.work dl {
+  margin: 0;
+}
+
+.work dt {
+  margin-top: 8px;
+  font-weight: 600;
+}
+
+.work dt:first-child {
+  margin-top: 0;
+}
+
+.work dd {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+/* A labelled action and the command that does the same by hand. */
+.group {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
 }
 
 /*

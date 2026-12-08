@@ -81,23 +81,30 @@ export function PathMiddle({ path, className }: { path: string; className?: stri
 export function CopyButton({ text, label }: { text: string; label: string }) {
   const [state, setState] = useState<CopyState>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
       if (timer.current) clearTimeout(timer.current);
-    },
-    []
-  );
+    };
+  }, []);
+  // The answer shows for COPIED_MS from when the clipboard settles, not from the click.
+  const settle = (next: CopyState) => {
+    if (gone.current) return;
+    setState(next);
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => setState('idle'), COPIED_MS);
+  };
   const run = () => {
     try {
       void navigator.clipboard.writeText(text).then(
-        () => setState('copied'),
-        () => setState('failed')
+        () => settle('copied'),
+        () => settle('failed')
       );
     } catch {
-      setState('failed');
+      settle('failed');
     }
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setState('idle'), COPIED_MS);
   };
   const said = state === 'copied' ? 'Copied' : state === 'failed' ? "Couldn't copy" : '';
   return (
