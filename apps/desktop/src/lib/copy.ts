@@ -328,7 +328,7 @@ export const copy = {
     entries: 'Entries',
     copyId: 'Copy session ID',
     copyRoot: 'Copy session root',
-    copyPath: 'Copy path',
+    copyPath: (repo: string) => `Copy ${repo} path`,
     behindUnchecked: 'Behind not checked yet',
   },
   status: {

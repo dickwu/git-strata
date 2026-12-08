@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 import css from './Facts.module.css';
@@ -53,17 +53,23 @@ export function PathText({ path, className }: { path: string; className?: string
 
 /**
  * A path on one line for a table cell: the head shortens with an ellipsis and the last
- * component stays whole, so "…/git-strata-wt/apps/desktop" still ends in "desktop". `title`
- * carries the full path; selecting the text copies it exactly (the ellipsis is only paint).
+ * component stays whole, so ".../apps/desktop" still ends in "desktop". `title` carries the
+ * full path. Everything is inline (the head is an inline-block, as PathText's pieces are), so
+ * a selection copies the path exactly: flex items would be block boxes and add a line break.
+ * The tail's width in `ch` (the face is monospaced) is what the head leaves free.
  */
 export function PathMiddle({ path, className }: { path: string; className?: string }) {
   const cut = path.replace(/\/+$/, '').lastIndexOf('/') + 1;
   const head = path.slice(0, cut);
   const tail = path.slice(cut);
   return (
-    <code className={`mono ${css.middle}${className ? ` ${className}` : ''}`} title={path}>
+    <code
+      className={`mono ${css.middle}${className ? ` ${className}` : ''}`}
+      style={{ '--tail': `${tail.length}ch` } as CSSProperties}
+      title={path}
+    >
       {head && <span className={css.head}>{head}</span>}
-      <span className={css.tail}>{tail}</span>
+      {tail}
     </code>
   );
 }

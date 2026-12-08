@@ -83,26 +83,25 @@
   vertical-align: baseline;
 }
 
-/* PathMiddle: one line, the head gives way first and the last component is kept. */
+/*
+ * PathMiddle: one line; the head gives way first and the last component is kept. No flex:
+ * block boxes would split a selection (and its copy) in two.
+ */
 .middle {
-  display: flex;
+  display: block;
   min-width: 0;
   max-width: 320px;
+  overflow: hidden;
   white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 .head {
-  flex: 0 1 auto;
-  min-width: 0;
+  display: inline-block;
+  max-width: calc(100% - var(--tail, 0ch));
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.tail {
-  flex: 0 0 auto;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  vertical-align: top;
 }
 
 /* As tall as one line, so it centres on the value's first line. */

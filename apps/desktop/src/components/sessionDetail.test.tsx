@@ -7,6 +7,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { DaemonStatus, StatusReply, UpstreamRepo } from '../lib/types';
 import { DetailBody, DetailTitle, UpstreamDetails } from './SessionDetail';
 import facts from './Facts.module.css';
+import { fullTime } from '../lib/copy';
 import { short } from '../lib/view';
 
 const fixture = <T,>(name: string): T =>
@@ -87,7 +88,7 @@ describe('session detail', () => {
 
   test('the title has a Copy session ID button beside the id', () => {
     const { title, id } = body();
-    expect(title).toContain(`<span class="mono muted">${id}</span>`);
+    expect(title).toContain(`<span class="mono muted">${id}</span></span><button`);
     expect(title).toContain('aria-label="Copy session ID"');
   });
 
@@ -103,15 +104,20 @@ describe('session detail', () => {
       /\.panel-title \{\s*margin: 0 0 8px;\s*font-size: 14px;\s*font-weight: 600;\s*line-height: 22px;/
     );
     expect(globals).not.toContain('.upstream-section h2');
+    expect(globals).toMatch(/\.detail-table \.num \{\s*font-variant-numeric: tabular-nums;/);
   });
 
   test('oids carry their full value; the path column keeps the last component and copies', () => {
     const { html, reply } = body();
     const first = Object.values(reply.sessions[0].status.manifest.repos)[0];
     expect(html).toContain(`<span class="mono" title="${first.head}">${short(first.head)}`);
-    expect(html).toContain(`<code class="mono ${facts.middle} muted" title="${first.path}">`);
-    expect(html).toContain('aria-label="Copy path"');
-    expect(html).toContain(`<span class="${facts.tail}">${first.path.split('/').pop()}</span>`);
+    const tail = first.path.split('/').pop()!;
+    expect(html).toContain(
+      `<code class="mono ${facts.middle} muted" style="--tail:${tail.length}ch" title="${first.path}">`
+    );
+    expect(html).toContain(`</span>${tail}</code>`);
+    for (const repo of Object.keys(reply.sessions[0].status.manifest.repos))
+      expect(html).toContain(`aria-label="Copy ${repo} path"`);
   });
 
   test('a repo without a chain shows a muted dash; zero counts are muted', () => {
@@ -125,7 +131,7 @@ describe('session detail', () => {
   test('checkpoint times are <time> elements with the full time as a title', () => {
     const { html } = body();
     const times = html.match(/<time [^>]*>/g) ?? [];
-    expect(times.length).toBeGreaterThan(0);
+    expect(times.length).toBe(2);
     for (const t of times) {
       expect(t).toMatch(/dateTime="\d{4}-\d\d-\d\dT[\d:.]+Z"/);
       expect(t).toMatch(/title="[A-Z][a-z]{2} \d+, \d{4}, /);
@@ -158,7 +164,9 @@ describe('upstream details', () => {
 
   test('the auto-sync time is a <time> with its full time; a bad timestamp stays quiet', () => {
     const html = upHtml(upstream());
-    expect(html).toMatch(/since <time dateTime="2026-12-08T17:05:00.000Z" title="Dec 8, 2026, /);
+    expect(html).toContain(
+      `since <time dateTime="2026-12-08T17:05:00.000Z" title="${fullTime(new Date('2026-12-08T17:05:00Z'))}">`
+    );
     const bad = upHtml(
       upstream({ auto: { source: 's', state: 'waiting', since: 'nope', attempts: 1 } })
     );

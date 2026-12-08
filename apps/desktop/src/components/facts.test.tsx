@@ -24,14 +24,19 @@ describe('shared fact primitives', () => {
   test('PathMiddle keeps the last component whole and adds no characters', () => {
     const text = (html: string) => html.replace(/<[^>]*>/g, '');
     const html = renderToStaticMarkup(<PathMiddle path="/a/b/c d/" className="muted" />);
-    expect(html).toContain(`<code class="mono ${css.middle} muted" title="/a/b/c d/">`);
-    expect(html).toContain(`<span class="${css.head}">/a/b/</span>`);
-    expect(html).toContain(`<span class="${css.tail}">c d/</span>`);
+    expect(html).toContain(
+      `<code class="mono ${css.middle} muted" style="--tail:4ch" title="/a/b/c d/">`
+    );
+    expect(html).toContain(`<span class="${css.head}">/a/b/</span>c d/</code>`);
     expect(text(html)).toBe('/a/b/c d/');
     const bare = renderToStaticMarkup(<PathMiddle path="name" />);
     expect(bare).not.toContain(css.head);
     expect(text(bare)).toBe('name');
     expect(sheet).toMatch(/\.head \{[^}]*text-overflow: ellipsis;/);
+    // Flex items are block boxes: a selection across them copies with a line break.
+    const middle = sheet.match(/\.middle \{[^}]*\}/)![0];
+    expect(middle).not.toMatch(/display:\s*(flex|inline-flex|grid)/);
+    expect(sheet.match(/\.head \{[^}]*\}/)![0]).toContain('display: inline-block');
   });
 
   test('CopyButton has one label and one empty live region', () => {

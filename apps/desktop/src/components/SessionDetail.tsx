@@ -7,7 +7,7 @@ import { CopyCommand } from './CopyCommand';
 import { syncCommand } from '@/lib/view';
 import { useSession } from '@/lib/queries';
 import { sessionDetail, short, type RepoView } from '@/lib/view';
-import { Copyable, CopyButton, Facts, PathMiddle, PathText, Row } from './Facts';
+import { Copyable, Facts, PathMiddle, PathText, Row } from './Facts';
 import { useNav } from '@/stores/nav';
 import { ErrorNote } from './ErrorNote';
 import { count, healthTag } from './SessionsScreen';
@@ -54,8 +54,11 @@ export function DetailTitle({ id, interval }: { id: string; interval: number | f
     <div className="session-modal-title">
       <span className="screen-title">{d?.row.ticket ?? id}</span>
       {d && <AgentBadge agent={d.row.agent} />}
-      {d && <span className="mono muted">{d.row.id}</span>}
-      {d && <CopyButton text={d.row.id} label={copy.detail.copyId} />}
+      {d && (
+        <Copyable copy={d.row.id} label={copy.detail.copyId}>
+          <span className="mono muted">{d.row.id}</span>
+        </Copyable>
+      )}
       {d && (
         <span>
           {d.row.state} <span className="muted">{d.row.phase}</span>
@@ -161,8 +164,8 @@ export function DetailBody({
                 {
                   title: t.path,
                   dataIndex: 'path',
-                  render: (v: string) => (
-                    <Copyable copy={v} label={t.copyPath}>
+                  render: (v: string, r) => (
+                    <Copyable copy={v} label={t.copyPath(r.repo)}>
                       <PathMiddle path={v} className="muted" />
                     </Copyable>
                   ),
@@ -223,7 +226,7 @@ export function DetailBody({
   );
 }
 
-/** A short object id; the full one is its tooltip and what a selection copies from the title. */
+/** A short object id; the full one is its tooltip. */
 function Oid({ oid }: { oid: string }) {
   return (
     <span className="mono" title={oid}>
