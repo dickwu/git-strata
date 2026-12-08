@@ -472,7 +472,7 @@ describe('daemon modal content', () => {
   test('leftover directories: the count from status{all}, a dash before it answers', () => {
     const cell = (html: string) =>
       html
-        .match(/Leftover directories<\/span>[\s\S]*?<td[^>]*>([\s\S]*?)<\/td>/)?.[1]
+        .match(/Leftover directories<\/span><\/dt><dd[^>]*>([\s\S]*?)<\/dd>/)?.[1]
         .replace(/<[^>]+>/g, '');
     const all = fixture<StatusReply>('status_all');
     const leftovers = [
@@ -482,6 +482,58 @@ describe('daemon modal content', () => {
     expect(cell(content({ sessions: { ...all, leftovers } }))).toBe('2');
     expect(cell(content({ sessions: all }))).toBe('0');
     expect(cell(content())).toBe('—');
+  });
+
+  describe('Status section as a facts grid', () => {
+    const status = (config?: DaemonStatus['config']) =>
+      answered({ ...incidentStatus(), pid: 357, config });
+    const daemonSection = (html: string) => html.slice(html.indexOf('data-section="daemon"'));
+
+    test('no antd Descriptions, no label colons; Process beside Counts', () => {
+      const html = daemonSection(content({ status: status() }));
+      expect(html).not.toContain('ant-descriptions');
+      expect(html).not.toMatch(/<dt[^>]*>[^<]*[:：]/);
+      expect(html).toContain('>Process</h3>');
+      expect(html).toContain('>Counts</h3>');
+      for (const label of ['State', 'Version', 'Process ID', 'Uptime', 'Sessions', 'Holds'])
+        expect(html).toMatch(new RegExp(`<dt[^>]*>(<[^>]+>)*${label}`));
+    });
+
+    test('the process id and socket path are copyable with their own labels', () => {
+      const html = daemonSection(content({ status: status() }));
+      expect(html).toContain('aria-label="Copy PID"');
+      expect(html).toContain('aria-label="Copy socket path"');
+      expect(html).toContain('<span class="mono">357</span>');
+      expect(html).toMatch(/<code class="mono path_[^"]*">/);
+    });
+
+    test('the version is plain mono, not muted', () => {
+      expect(daemonSection(content({ status: status() }))).not.toMatch(/mono muted/);
+    });
+
+    test('counts are tabular, zeros and missing values are muted', () => {
+      const html = daemonSection(content({ status: status(), sessions: undefined }));
+      expect(html).toMatch(/<span class="num_[^"]*"><span class="muted">0<\/span><\/span>/);
+      expect(html).toContain('<span class="muted">—</span>');
+    });
+
+    test('the configuration shows generation and hash, and its JSON stays in a closed <details>', () => {
+      const config = {
+        generation: 4,
+        hash: 'f'.repeat(64),
+        loaded_at: '2026-11-13T15:00:00Z',
+        last_attempt: null,
+        restart_required: null,
+      };
+      const html = content({ status: status(config) });
+      expect(shown(html)).not.toContain('loaded_at');
+      expect(html).toContain('loaded_at');
+      expect(html).toContain('<details');
+      expect(html).toContain('>Configuration details</summary>');
+      expect(shown(html)).toContain('f'.repeat(64));
+      expect(html).toContain('aria-label="Copy config hash"');
+      expect(shown(content({ status: status() }))).not.toContain('Config hash');
+    });
   });
 });
 

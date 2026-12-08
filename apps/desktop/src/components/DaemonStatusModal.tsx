@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useId, useRef, type ReactNode } from 'react';
-import { Descriptions, Modal, Table, Tag, Tooltip } from 'antd';
+import { Modal, Table, Tag, Tooltip } from 'antd';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { ago, bytes } from '@/lib/copy';
 import { daemonCopy as t } from '@/lib/daemonCopy';
@@ -41,6 +41,7 @@ import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
 import { isExpectedDaemonRestartError } from '@/lib/update';
 import { daemonView } from '@/lib/view';
 import { ErrorNote } from './ErrorNote';
+import { Copyable, Facts, PathText, Row } from './Facts';
 import css from './DaemonStatusModal.module.css';
 
 /** Where a status-bar chip opens the modal (statusBar.ts `ChipTarget`). */
@@ -87,6 +88,16 @@ const ticketsOf = (sessions: StatusReply | undefined): Tickets =>
 /** A field this daemon did not send; while it is unreachable nothing was sent, so just a dash. */
 function Missing({ live }: { live: boolean }) {
   return <span className="muted">{live ? t.status.notReported : '—'}</span>;
+}
+
+/** A value that does not exist: a quiet dash. */
+function Dash() {
+  return <span className="muted">—</span>;
+}
+
+/** A count with tabular figures; zero is the quiet case. */
+function Num({ n }: { n: number }) {
+  return <span className={css.num}>{n === 0 ? <span className="muted">0</span> : count(n)}</span>;
 }
 
 /** A session by its ticket when it has one, else its id; the id stays in the tooltip. */
@@ -654,6 +665,7 @@ export function DaemonStatusContent({
   // Warnings and activity only from a live answer: a stale hold would keep "running".
   const data = live ? status.data : undefined;
   const f = status.data ? statusFacts(status.data, now) : null;
+  const config = status.data?.config;
   const warnings = data ? daemonView(data, now, sessions).warnings : [];
   const activity = data ? activityView(data, now) : null;
   const pb = hasActivityStatus(data);
@@ -755,50 +767,72 @@ export function DaemonStatusContent({
       )}
       <Target name="daemon">
         <Section title={st.heading}>
-          <Descriptions column={2} size="small" bordered className={css.desc}>
-            <Descriptions.Item label={st.state}>
-              <span className={css.state}>
-                <span className="dot" data-state={trigger.state} />
-                {trigger.label}
-                {trigger.state !== 'up' && trigger.detail && (
-                  <span className="muted">· {trigger.detail}</span>
+          <div className={css.statusGrid}>
+            <div>
+              <h3 className={`${css.h3} ${css.first}`}>{st.groupProcess}</h3>
+              <Facts>
+                <Row label={st.state}>
+                  <span className={css.state}>
+                    <span className="dot" data-state={trigger.state} />
+                    {trigger.label}
+                    {trigger.state !== 'up' && trigger.detail && (
+                      <span className="muted">· {trigger.detail}</span>
+                    )}
+                  </span>
+                </Row>
+                <Row label={st.version}>
+                  {f?.version ? (
+                    <span className="mono">
+                      {pb ? `daemon ${f.version}` : f.version}
+                      {f.api !== null && ` (api ${f.api})`}
+                    </span>
+                  ) : (
+                    <Missing live={live} />
+                  )}
+                </Row>
+                <Row label={st.pid}>
+                  {f?.pid != null ? (
+                    <Copyable copy={String(f.pid)} label={st.copyPid}>
+                      <span className="mono">{f.pid}</span>
+                    </Copyable>
+                  ) : (
+                    <Missing live={live} />
+                  )}
+                </Row>
+                <Row label={st.uptime}>
+                  {f?.uptimeMs != null ? duration(f.uptimeMs) : <Missing live={live} />}
+                </Row>
+                {pb && (
+                  <Row label={st.started}>
+                    {data?.started ? when(data.started) : <Missing live={live} />}
+                  </Row>
                 )}
-              </span>
-            </Descriptions.Item>
-            <Descriptions.Item label={st.version}>
-              {f?.version ? (
-                <span className="mono muted">
-                  {pb ? `daemon ${f.version}` : f.version}
-                  {f.api !== null && ` (api ${f.api})`}
-                </span>
-              ) : (
-                <Missing live={live} />
-              )}
-            </Descriptions.Item>
-            <Descriptions.Item label={st.pid}>
-              {f?.pid != null ? <span className="mono">{f.pid}</span> : <Missing live={live} />}
-            </Descriptions.Item>
-            <Descriptions.Item label={st.uptime}>
-              {f?.uptimeMs != null ? duration(f.uptimeMs) : <Missing live={live} />}
-            </Descriptions.Item>
-            {pb && (
-              <Descriptions.Item label={st.started}>
-                {data?.started ? when(data.started) : <Missing live={live} />}
-              </Descriptions.Item>
-            )}
-            <Descriptions.Item label={st.sessions}>
-              {sessions ? sessions.sessions.length : '—'}
-            </Descriptions.Item>
-            <Descriptions.Item
-              label={
-                <Tooltip title={st.leftoversTip}>
-                  <span>{st.leftovers}</span>
-                </Tooltip>
-              }
-            >
-              {leftovers ?? '—'}
-            </Descriptions.Item>
-            <Descriptions.Item label={st.fds} span={2}>
+              </Facts>
+            </div>
+            <div>
+              <h3 className={`${css.h3} ${css.first}`}>{st.groupCounts}</h3>
+              <Facts wide>
+                <Row label={st.sessions}>
+                  {sessions ? <Num n={sessions.sessions.length} /> : <Dash />}
+                </Row>
+                <Row
+                  label={
+                    <Tooltip title={st.leftoversTip}>
+                      <span>{st.leftovers}</span>
+                    </Tooltip>
+                  }
+                >
+                  {leftovers != null ? <Num n={leftovers} /> : <Dash />}
+                </Row>
+                <Row label={st.reconcile}>{f ? <Num n={f.reconcileRuns} /> : <Dash />}</Row>
+                <Row label={st.holds}>{f ? <Num n={f.holds} /> : <Dash />}</Row>
+                <Row label={st.waiting}>{f ? <Num n={f.waiting} /> : <Dash />}</Row>
+                <Row label={st.warnings}>{f ? <Num n={f.warnings} /> : <Dash />}</Row>
+              </Facts>
+            </div>
+          </div>
+          <Facts wide>
+            <Row label={st.fds}>
               {f?.fds ? (
                 <span>
                   {st.fdsValue(count(f.fds.open), f.fds.limit === null ? null : count(f.fds.limit))}
@@ -807,32 +841,41 @@ export function DaemonStatusContent({
               ) : (
                 <Missing live={live} />
               )}
-            </Descriptions.Item>
-            {status.data?.config && (
-              <Descriptions.Item label="Configuration" span={2}>
-                <div>Generation {status.data.config.generation}</div>
-                <div className="mono">{status.data.config.hash}</div>
-                <pre>
-                  {JSON.stringify(
-                    {
-                      loaded_at: status.data.config.loaded_at,
-                      last_attempt: status.data.config.last_attempt,
-                      restart_required: status.data.config.restart_required,
-                    },
-                    null,
-                    2
-                  )}
-                </pre>
-              </Descriptions.Item>
+            </Row>
+            <Row label={st.socket}>
+              {socket ? (
+                <Copyable copy={socket} label={st.copySocket}>
+                  <PathText path={socket} />
+                </Copyable>
+              ) : (
+                <Dash />
+              )}
+            </Row>
+            {config && (
+              <>
+                <Row label={st.configGeneration}>
+                  <span className={css.num}>{config.generation}</span>
+                </Row>
+                <Row label={st.configHash}>
+                  <Copyable copy={config.hash} label={st.copyHash}>
+                    <span className={`mono ${css.hash}`}>{config.hash}</span>
+                  </Copyable>
+                </Row>
+              </>
             )}
-            <Descriptions.Item label={st.reconcile}>{f ? f.reconcileRuns : '—'}</Descriptions.Item>
-            <Descriptions.Item label={st.holds}>{f ? f.holds : '—'}</Descriptions.Item>
-            <Descriptions.Item label={st.waiting}>{f ? f.waiting : '—'}</Descriptions.Item>
-            <Descriptions.Item label={st.warnings}>{f ? f.warnings : '—'}</Descriptions.Item>
-            <Descriptions.Item label={st.socket} span={2}>
-              <span className="mono">{socket ?? '—'}</span>
-            </Descriptions.Item>
-          </Descriptions>
+          </Facts>
+          {config && (
+            <details className={css.details}>
+              <summary>{st.configDetails}</summary>
+              <pre className={css.raw}>
+                {rawJson({
+                  loaded_at: config.loaded_at,
+                  last_attempt: config.last_attempt,
+                  restart_required: config.restart_required,
+                })}
+              </pre>
+            </details>
+          )}
         </Section>
       </Target>
     </div>

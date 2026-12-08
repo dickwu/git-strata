@@ -231,6 +231,8 @@ export const daemonCopy = {
   },
   status: {
     heading: 'Status',
+    groupProcess: 'Process',
+    groupCounts: 'Counts',
     state: 'State',
     version: 'Version',
     pid: 'Process ID',
@@ -249,6 +251,12 @@ export const daemonCopy = {
     waiting: 'Requests waiting',
     warnings: 'Warnings',
     socket: 'Socket',
+    configGeneration: 'Config generation',
+    configHash: 'Config hash',
+    configDetails: 'Configuration details',
+    copyPid: 'Copy PID',
+    copySocket: 'Copy socket path',
+    copyHash: 'Copy config hash',
     notReported: 'Not reported by this daemon',
   },
 } as const;
