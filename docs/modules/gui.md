@@ -1366,7 +1366,9 @@ The rows come from `daemon_status.progress` (feature `daemon_status.progress`, d
 from `daemon_status.scan` (`done` of `done + queued + active`) and takes its age from the
 `du_scan` blocker in `seal_check`. The size scan shows once it has run 10 s, or at once for a
 full pass, so the short passes the 60 s `du` read starts do not flash the bar. Other passes
-have no figure: they show a moving stripe and their age, and only after a minute. While a row
+have no figure: they show a moving stripe and their age, and only after a minute. The size-scan row also shows the private bytes measured so far in this progress
+interval ("3.2 TB private"), only when the daemon lists `du.measured_private` (a 0.3.8 daemon
+sends the allocated size as `measured_bytes`), and not while that total is zero. While a row
 with a figure shows (and the window is visible and the daemon up), `daemon_status` is polled
 every second (`pollPlan` `progress`); otherwise the usual plan applies. While the bar shows
 the scan, the scan chip is dropped so the two do not repeat each other.

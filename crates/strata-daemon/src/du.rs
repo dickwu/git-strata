@@ -461,8 +461,13 @@ struct ScanState {
     queue: VecDeque<String>,
     queued: HashSet<String>,
     done: u64,
-    /// Allocated bytes and files of the units measured since the pass
-    /// started (partial totals for the status bar; 0.3.8).
+    /// Private bytes (APFS private size, summed per file: blocks only one
+    /// file owns, so an extent shared by clones counts nowhere, whether the
+    /// other clone is in the same unit or another) and files of the
+    /// units measured since the pass started (partial totals for the status
+    /// bar; 0.3.8). 0.3.8 summed `allocated`, which counts a shared clone
+    /// extent once per file and read 9.1 TB on a volume holding 1.3 TB. The
+    /// field name stays for wire compatibility.
     measured_bytes: u64,
     measured_files: u64,
     failed: VecDeque<(String, String)>,
@@ -1749,7 +1754,7 @@ impl Du {
                     return true;
                 }
                 st.unresolved.remove(key);
-                st.measured_bytes += e.fig.allocated;
+                st.measured_bytes += e.fig.private;
                 st.measured_files += e.fig.files;
                 lock(&self.cache).units.insert(key.to_owned(), e);
             }
@@ -3132,6 +3137,31 @@ mod tests {
         // The resumed sweep measured something, counted once.
         let c = du.counts();
         assert!(c["measured_files"].as_u64().unwrap() >= 1, "{c}");
+    }
+
+    /// The partial byte total is the private size: two cloned trees map the
+    /// same blocks, so summing `allocated` would count them twice, while
+    /// `private` counts what neither shares.
+    #[test]
+    fn partial_byte_total_is_the_private_size_not_allocated() {
+        let (_td, root) = tmp();
+        file(&root.join("bases/app/t1/f"), 4_000_000);
+        strata_apfs::clone_tree(&root.join("bases/app/t1"), &root.join("bases/app/t2")).unwrap();
+        let du = Du::open(&root);
+        du.report(true);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let units = lock(&du.cache).units.clone();
+        let a = &units["bases/app/t1"].fig;
+        let b = &units["bases/app/t2"].fig;
+        assert!(a.exact && b.exact, "{a:?} {b:?}");
+        assert!(
+            a.private + b.private < a.allocated + b.allocated,
+            "{a:?} {b:?}"
+        );
+        let want: u64 = units.values().map(|e| e.fig.private).sum();
+        let c = du.counts();
+        assert_eq!(c["measured_bytes"], json!(want), "{c}");
+        assert_eq!(du.scan_json()["measured_bytes"], json!(want));
     }
 
     /// A cancel drops a refresh that waits behind a drain: nothing is owed.

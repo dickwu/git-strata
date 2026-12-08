@@ -155,6 +155,9 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `du.cancel`: `du` takes `cancel` (stop the size scan, keep the figures).
 /// `daemon.cdhash_running`: `daemon_status.cdhash` is the running image's
 /// CDHash (Security.framework, then the kernel), never the pathname's.
+/// `du.measured_private`: the size scan's partial total `measured_bytes`
+/// (`daemon_status.scan`, `du.scan`, the `du_scan` progress row) is the
+/// private size. 0.3.8 sent the allocated size under that name.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -187,6 +190,7 @@ pub const FEATURES: &[&str] = &[
     "daemon_status.progress",
     "du.cancel",
     "daemon.cdhash_running",
+    "du.measured_private",
 ];
 
 /// The launchd label of the agent.
