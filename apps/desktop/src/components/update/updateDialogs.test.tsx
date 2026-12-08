@@ -1,4 +1,6 @@
 import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { QueryClient, QueryClientProvider, type UseQueryResult } from '@tanstack/react-query';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DaemonStatus, DuReply, UpdateState, UpdateTarget } from '@/lib/types';
@@ -22,11 +24,19 @@ import {
 } from './UpdateDialogs';
 import { formatCheckedAt, type VersionUpdate } from '@/lib/versionView';
 import { VersionContent } from './VersionModal';
+import css from './UpdateDialog.module.css';
 
 const target: UpdateTarget = { version: '0.3.1', store_schema: 8 };
 const since = '2026-11-17T20:00:00Z';
 const idle = { phase: 'idle' } as const;
 const noop = () => {};
+
+/** Markup with each path's wrap pieces joined again (PathText renders one span per component). */
+const joined = (html: string) =>
+  html
+    .split(`<span class="${css.seg}">`)
+    .map((part, i) => (i === 0 ? part : part.replace('</span>', '')))
+    .join('');
 const confirm = {
   appVersion: '0.3.0',
   daemonVersion: '0.3.0',
@@ -589,9 +599,10 @@ describe('update confirmation and settings', () => {
         onSettings={noop}
       />
     );
-    expect(html).toContain(program);
-    expect(html).toContain('/opt/homebrew/bin/git-strata</code> · this app');
-    expect(html).toContain('/usr/local/bin/git-strata</code> · Homebrew formula 0.3.0');
+    const shown = joined(html);
+    expect(shown).toContain(program);
+    expect(shown).toContain('/opt/homebrew/bin/git-strata</code> · this app');
+    expect(shown).toContain('/usr/local/bin/git-strata</code> · Homebrew formula 0.3.0');
   });
 
   test('the version modal states the update status once, with Update only for an offer', () => {
@@ -702,4 +713,190 @@ test('an unrecorded rollback handoff reads as a next step, not the raw error', (
     error: { ...operation.error!, detail: { reason: 'update_handoff_unrecorded' } },
   });
   expect(unnamed).toContain('The rollback to the earlier version is not finished');
+});
+
+const moduleCss = readFileSync(join(import.meta.dir, 'UpdateDialog.module.css'), 'utf8');
+/** Declarations of the rule whose selector is exactly `selector`. */
+function rule(selector: string): string {
+  const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = moduleCss.match(new RegExp(`(?:^|\\n)${esc} \\{([^}]*)\\}`));
+  if (!m) throw new Error(`rule ${selector} not found`);
+  return m[1];
+}
+
+const versions = () =>
+  renderToStaticMarkup(
+    <VersionContent
+      appVersion="0.3.1"
+      now={Date.parse(since) + 120_000}
+      status={
+        { version: '0.3.0', api: 2, pid: 357, started: since, store_schema: 7 } as DaemonStatus
+      }
+      program="/Applications/GIT STRATA.app/Contents/MacOS/git-stratad"
+      cli={[
+        { path: '/opt/homebrew/bin/git-strata', label: 'this app' },
+        { path: '/usr/local/bin/git-strata', label: 'Homebrew formula 0.3.0' },
+      ]}
+      restarting={false}
+      onRestart={noop}
+      onSettings={noop}
+      update={{ kind: 'available', target: { version: '0.3.2', store_schema: 8 } }}
+      onUpdate={noop}
+      onCheck={noop}
+    />
+  );
+
+test('Versions groups its facts under headings on one label/value grid', () => {
+  const html = versions();
+  const order = [
+    '>Versions</h2>',
+    '>App</dt>',
+    '>Daemon</dt>',
+    '>Store schema</dt>',
+    '>Running daemon</h2>',
+    '>PID</dt>',
+    '>Uptime</dt>',
+    '>Install</h2>',
+    '>Daemon program</dt>',
+    '>CLI on PATH</dt>',
+    '>Update</h2>',
+    `class="${css.footer}"`,
+  ].map((mark) => html.indexOf(mark));
+  expect(order.every((i) => i >= 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+  // The grid is ours: no antd Descriptions, so no label colons.
+  expect(html).not.toContain('ant-descriptions');
+  expect(html).not.toMatch(/<dt[^>]*>[^<]*[:：]/);
+  expect(html.match(/<dl /g)?.length).toBe(3);
+  // The update status is a sentence under its heading, with no row and no button.
+  const update = html.slice(html.indexOf('>Update</h2>'), html.indexOf(`class="${css.footer}"`));
+  expect(update).toContain('Update 0.3.2 is available.');
+  expect(update).not.toContain('<dt');
+  expect(update).not.toContain('<button');
+});
+
+test('Versions sets identifiers in mono and words in the text face', () => {
+  const html = versions();
+  for (const id of ['0.3.1', '0.3.0 (api 2)', '7', '357']) {
+    expect(html).toContain(`<span class="mono">${id}</span>`);
+  }
+  expect(html).toContain(`<span class="${css.figure}">2.0 min</span>`);
+  const restarting = renderToStaticMarkup(
+    <VersionContent
+      now={0}
+      restarting
+      onSettings={noop}
+      status={{ version: '0.3.0', pid: 357, started: since } as DaemonStatus}
+    />
+  );
+  expect(restarting).toContain('>Restarting…</dd>');
+  expect(restarting.match(/<span class="muted">—<\/span>/g)?.length).toBe(2);
+  expect(restarting).not.toContain('aria-label="Copy');
+  const bare = renderToStaticMarkup(
+    <VersionContent now={0} restarting={false} onSettings={noop} />
+  );
+  expect(bare.match(/<span class="muted">Not reported<\/span>/g)?.length).toBe(3);
+  expect(bare).not.toContain('aria-label="Copy');
+});
+
+test('a path wraps only after a slash and still reads as one string', () => {
+  const piece = (text: string) => `<span class="${css.seg}">${text}</span>`;
+  const html = versions();
+  expect(html).toContain(
+    `${['/Applications/', 'GIT STRATA.app/', 'Contents/', 'MacOS/', 'git-stratad'].map(piece).join('')}</code>`
+  );
+  expect(html).toContain(
+    `${['/opt/', 'homebrew/', 'bin/', 'git-strata'].map(piece).join('')}</code> · this app`
+  );
+  for (const [program, pieces] of [
+    ['/', ['/']],
+    ['git-stratad', ['git-stratad']],
+    ['~/bin/git-stratad', ['~/', 'bin/', 'git-stratad']],
+    ['/usr//local/bin/', ['/usr//', 'local/', 'bin/']],
+  ] as const) {
+    const out = renderToStaticMarkup(
+      <VersionContent now={0} restarting={false} onSettings={noop} program={program} />
+    );
+    expect(out).toContain(`>${pieces.map(piece).join('')}</code>`);
+    expect(joined(out)).toContain(`>${program}</code>`);
+  }
+  // The pieces stop a break at the space and the hyphen; one longer than the line may break.
+  expect(rule('.seg')).toMatch(/display:\s*inline-block/);
+  expect(rule('.seg')).toMatch(/max-width:\s*100%/);
+  expect(rule('.seg')).toMatch(/overflow-wrap:\s*anywhere/);
+});
+
+test('the PID and every path have a labelled Copy button beside selectable text', () => {
+  const html = versions();
+  for (const name of [
+    'Copy PID',
+    'Copy daemon program path',
+    'Copy /opt/homebrew/bin/git-strata',
+    'Copy /usr/local/bin/git-strata',
+  ]) {
+    expect(html).toContain(`aria-label="${name}"`);
+  }
+  expect(html.match(/<button type="button"[^>]*aria-label="Copy /g)?.length).toBe(4);
+  // One live region per button, empty until a copy.
+  expect(html.match(/<output class="sr-only"><\/output>/g)?.length).toBe(4);
+  // The value is text next to its button, not inside it.
+  expect(html).toContain('<span class="mono">357</span></span><button type="button"');
+});
+
+test('every action sits in the footer row with Settings, the primary one last', () => {
+  const html = versions();
+  const at = html.indexOf(`class="${css.footer}"`);
+  const body = html.slice(0, at);
+  const footer = html.slice(at);
+  const order = [
+    'data-testid="version-settings"',
+    '>Restart daemon<',
+    'data-testid="version-check"',
+    'data-testid="version-update"',
+  ].map((mark) => footer.indexOf(mark));
+  expect(order.every((i) => i > 0)).toBe(true);
+  expect([...order].sort((a, b) => a - b)).toEqual(order);
+  for (const mark of ['version-settings', 'Restart daemon', 'version-check', 'version-update']) {
+    expect(body).not.toContain(mark);
+  }
+  const button = (id: string) =>
+    footer.match(new RegExp(`<button[^>]*data-testid="${id}"[^>]*>`))?.[0] ?? '';
+  expect(button('version-update')).toContain('ant-btn-primary');
+  expect(button('version-check')).not.toContain('ant-btn-primary');
+  expect(button('version-settings')).toContain('ant-btn-link');
+});
+
+test('the footer check button is disabled while a check runs', () => {
+  const html = renderToStaticMarkup(
+    <VersionContent
+      now={0}
+      restarting={false}
+      onSettings={noop}
+      onCheck={noop}
+      update={{ kind: 'checking' }}
+    />
+  );
+  expect(html.match(/<button[^>]*data-testid="version-check"[^>]*>/)?.[0]).toContain('disabled=""');
+  expect(html).toContain('<output>Checking for updates…</output>');
+});
+
+test('Versions layout: fixed label column, baseline rows, only values selectable', () => {
+  expect(rule('.grid')).toMatch(/grid-template-columns:\s*120px minmax\(0, 1fr\)/);
+  expect(rule('.grid')).toMatch(/align-items:\s*baseline/);
+  for (const sel of ['.versions', '.title', '.copy']) {
+    expect(rule(sel)).toMatch(/(?<!-)user-select:\s*none/);
+    expect(rule(sel)).toMatch(/-webkit-user-select:\s*none/);
+  }
+  for (const sel of ['.value', '.status']) {
+    expect(rule(sel)).toMatch(/(?<!-)user-select:\s*text/);
+    expect(rule(sel)).toMatch(/-webkit-user-select:\s*text/);
+  }
+  // The rules the other update dialogs share are untouched.
+  expect(rule('.stack')).toMatch(/padding-block:\s*6px/);
+  expect(rule('.actions')).toMatch(/justify-content:\s*flex-end/);
+});
+
+test('the Versions modal unmounts its content when closed, its Copy tooltips with it', () => {
+  const src = readFileSync(join(import.meta.dir, 'VersionModal.tsx'), 'utf8');
+  expect(src.match(/<Modal\b[\s\S]*?\n\s*\/?>\n/)?.[0]).toMatch(/\bdestroyOnHidden\b/);
 });

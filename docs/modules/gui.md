@@ -1522,8 +1522,12 @@ menu bar and Settings. Opening Versions also runs that check when the last resul
 previous launch or is older than an hour. Automatic checks (after 15 seconds, every six hours,
 and on wake when a check is due) still run in the background; a cached “Up to date” from an
 earlier session is not treated as a check in this one.
+The facts sit in titled groups (Versions, Running daemon, Install, then Update) on one
+label/value grid with no colons; versions, schema, PID and paths are monospace. The PID and
+each path have a `Copy` button, and a path wraps only after a slash. `Restart daemon`,
+the check button and `Update to X` share one bottom row with `Settings`.
 `Restart daemon` appears only when App and daemon versions differ. `Settings` is a
-link at the bottom; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
+link at the bottom left; it holds **Open at login** (off by default) and **Check for updates automatically**. Move / Set up / Install CLI are a `Setup` section of the daemon modal,
 present only when one applies; the confirm dialog's `Open Daemon panel` opens it there.
 Version drift offers a safe daemon restart. The expected restart
 window suppresses disconnect notices while independent errors stay visible.
