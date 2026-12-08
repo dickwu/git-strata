@@ -117,6 +117,7 @@ export function ProposalFacts({ p }: { p: Proposal }) {
           <span className="mono" title={p.to}>
             {short(p.to, 8)}
           </span>
+          {changed !== null && ' '}
           {changed !== null && (
             <span className={css.inputs}>{changed ? t.inputsChanged : t.inputsSame}</span>
           )}

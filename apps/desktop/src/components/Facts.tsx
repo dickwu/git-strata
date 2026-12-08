@@ -5,7 +5,7 @@ import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 import css from './Facts.module.css';
 
-/** How long "Copied" shows before the button offers Copy again (ReviewModal waits the same). */
+/** How long "Copied" shows before the button offers Copy again. */
 const COPIED_MS = 1600;
 
 type CopyState = 'idle' | 'copied' | 'failed';

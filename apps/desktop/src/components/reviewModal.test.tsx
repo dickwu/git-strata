@@ -4,15 +4,17 @@ import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { Verdict } from '../lib/approve';
 import type { Proposal } from '../lib/types';
+import facts from './Facts.module.css';
+import css from './ReviewModal.module.css';
 import { ConflictFacts, ConflictPaths, ProposalFacts, ResultView } from './ReviewModal';
 
 const here = import.meta.dir;
-const css = readFileSync(join(here, 'ReviewModal.module.css'), 'utf8');
+const sheet = readFileSync(join(here, 'ReviewModal.module.css'), 'utf8');
 const source = readFileSync(join(here, 'ReviewModal.tsx'), 'utf8');
 
 function rule(selector: string): string {
   const esc = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const m = css.match(new RegExp(`(?:^|\\n)${esc} \\{([^}]*)\\}`));
+  const m = sheet.match(new RegExp(`(?:^|\\n)${esc} \\{([^}]*)\\}`));
   if (!m) throw new Error(`rule ${selector} not found`);
   return m[1].replace(/\/\*[\s\S]*?\*\//g, '');
 }
@@ -79,8 +81,8 @@ describe('review modal conflict paths', () => {
 
   test('the path wraps after slashes and the full path is its tooltip', () => {
     expect(html).toContain('title="/sandbox/web/src/a.rs"');
-    expect(html).toContain('<span class="seg_');
-    expect(html).toMatch(/<code class="mono path_/);
+    expect(html).toContain(`<span class="${facts.seg}">`);
+    expect(html).toContain(`<code class="mono ${facts.path}">`);
   });
 });
 
@@ -105,8 +107,8 @@ describe('review modal result rows', () => {
   const html = renderToStaticMarkup(<ResultView v={v} onOpen={() => {}} />);
 
   test('the error detail is selectable and stays escaped', () => {
-    expect(html).toMatch(
-      /<span class="[^"]*rowDetail[^"]* selectable">disk &lt;b&gt;full&lt;\/b&gt;</
+    expect(html).toContain(
+      `<span class="${css.rowDetail} selectable">disk &lt;b&gt;full&lt;/b&gt;</span>`
     );
   });
 
@@ -122,10 +124,11 @@ describe('review modal styles and flow pins', () => {
       rule(".rows li[data-state='failed'] .rowState,\n.rows li[data-state='unknown'] .rowState")
     ).toContain('var(--sev-red)');
     expect(rule('.rowConflicts')).toContain('var(--sev-red)');
-    const uses = css
+    const uses = sheet
       .split('}')
       .filter((block) => block.includes('var(--danger)'))
       .map((block) => block.trim().split('{')[0]);
+    expect(uses.length).toBeGreaterThan(0);
     for (const selector of uses) expect(selector).toMatch(/^\.banner\[data-tone=/);
   });
 
@@ -147,17 +150,31 @@ describe('review modal styles and flow pins', () => {
   });
 
   test('no local grid, chip style or copy implementation is left', () => {
-    expect(css).not.toMatch(/\.facts dt|\.facts dd|\.terminal code|\.paths \.mono/);
+    expect(sheet).not.toMatch(/\.facts dt|\.facts dd|\.terminal code|\.paths \.mono/);
     expect(rule('.facts')).not.toMatch(/grid-template-columns/);
     expect(source).not.toMatch(/useCopy|copyLabel|setTimeout\(\(\) => setDone/);
     expect(source).not.toMatch(/<dl\b|<dt\b|<dd\b/);
   });
 
   test('the terminal command sits in a CopyCommand under its sentence; the footer has no copy button', () => {
-    expect(
-      source.match(/<CopyCommand command=\{t\.command\((target\.id|p\.id)\)\} \/>/g)?.length
-    ).toBe(2);
+    const pair =
+      /<p className=\{css\.terminal\}>\{t\.terminal\}<\/p>\s*<CopyCommand command=\{t\.command\((?:target|p)\.id\)\} \/>/g;
+    expect(source.match(pair)?.length).toBe(2);
     expect(source).not.toContain('commandButton');
     expect(source).not.toMatch(/<code className="mono">\{t\.command/);
+    for (const m of source.matchAll(/footer = (?:phase\.slow \?)?[\s\S]*?;\n/g))
+      expect(m[0]).not.toMatch(/CopyCommand|CopyButton|Copyable/);
+  });
+
+  test('the shared pieces the modal renders have no key handlers, autofocus or Enter (§4.7)', () => {
+    for (const file of ['Facts.tsx', 'CopyCommand.tsx']) {
+      const c = readFileSync(join(here, file), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/.*$/gm, '');
+      expect([
+        file,
+        /autoFocus|onKey(Down|Up|Press)|['"]Enter['"]|htmlType="submit"/.test(c),
+      ]).toEqual([file, false]);
+    }
   });
 });
