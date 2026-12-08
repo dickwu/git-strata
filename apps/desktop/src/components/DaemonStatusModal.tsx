@@ -163,7 +163,7 @@ export function WarningList({ items }: { items: readonly WarningView[] }) {
           <li key={i} className={css.item} data-kind={w.kind}>
             <span className={css.dot} data-sev={sev} aria-hidden />
             <div className={css.itemBody}>
-              <div className={css.sev} data-sev={sev}>
+              <div className={`${css.sev} selectable`} data-sev={sev}>
                 {w.text}
               </div>
               <details className={css.details}>
@@ -238,7 +238,9 @@ export function ActivityBlock({
                 <th scope="col">{c.repo}</th>
                 <th scope="col">{c.heldBy}</th>
                 <th scope="col">{c.session}</th>
-                <th scope="col">{c.elapsed}</th>
+                <th scope="col" className={css.num}>
+                  {c.elapsed}
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -247,7 +249,7 @@ export function ActivityBlock({
                   <td className="mono">{h.repo}</td>
                   <td title={h.method}>{a.holder(h.method, h.background)}</td>
                   <td>{session(h.session)}</td>
-                  <td>{elapsed(h.elapsedMs)}</td>
+                  <td className={css.num}>{elapsed(h.elapsedMs)}</td>
                 </tr>
               ))}
             </tbody>
@@ -263,7 +265,9 @@ export function ActivityBlock({
                 <th scope="col">{c.session}</th>
                 <th scope="col">{c.heldBy}</th>
                 <th scope="col">{c.waiting}</th>
-                <th scope="col">{c.elapsed}</th>
+                <th scope="col" className={css.num}>
+                  {c.elapsed}
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -274,7 +278,7 @@ export function ActivityBlock({
                     {q.holder === null ? a.none : a.holder(q.holder, q.background)}
                   </td>
                   <td>{q.queued.length > 0 ? q.queued.join(', ') : a.none}</td>
-                  <td>{elapsed(q.elapsedMs)}</td>
+                  <td className={css.num}>{elapsed(q.elapsedMs)}</td>
                 </tr>
               ))}
             </tbody>
@@ -415,7 +419,7 @@ function BusyBlock({
       {v.truncated && <p className={css.note}>{t.busy.truncated}</p>}
       {v.recent.length > 0 && (
         <>
-          <h4>{t.busy.recent}</h4>
+          <h4 className={css.h4}>{t.busy.recent}</h4>
           <ul className={css.list}>
             {[...v.recent].reverse().map((event, i) => (
               <li key={i}>
@@ -466,7 +470,7 @@ export function ScanBlock({ v }: { v: ScanView }) {
           <h3 className={css.h3}>{s.unresolvedCount(v.unresolvedN)}</h3>
           <ul className={css.failed}>
             {v.unresolved?.map((f) => (
-              <li key={f.unit}>
+              <li key={f.unit} className="selectable">
                 <span className="mono">{f.unit}</span>: {f.error}{' '}
                 <span className="muted">{when(f.at)}</span>
               </li>
@@ -479,7 +483,7 @@ export function ScanBlock({ v }: { v: ScanView }) {
           <h3 className={css.h3}>{s.failed}</h3>
           <ul className={css.failed}>
             {v.failed.map((f) => (
-              <li key={`${f.unit}\n${f.error}`}>
+              <li key={`${f.unit}\n${f.error}`} className="selectable">
                 <span className="mono">{f.unit}</span>: {f.error}
                 {f.times > 1 && <span className="muted"> {s.times(f.times)}</span>}
               </li>
@@ -821,8 +825,10 @@ export function DaemonStatusContent({
                 </Row>
                 <Row
                   label={
-                    <Tooltip title={st.leftoversTip}>
-                      <span>{st.leftovers}</span>
+                    <Tooltip title={st.leftoversTip} trigger={['hover', 'focus']}>
+                      <button type="button" className={css.hint}>
+                        {st.leftovers}
+                      </button>
                     </Tooltip>
                   }
                 >

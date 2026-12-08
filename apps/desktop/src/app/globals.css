@@ -108,7 +108,7 @@ kbd,
   user-select: none;
   -webkit-user-select: none;
 }
-:is(button, a, summary, label, [role='option'], .sessions-table .ant-table-row)
+:is(button, a, summary, label, [role='option'], [role='button'], .sessions-table .ant-table-row)
   :is(code, pre, kbd, .mono, .inline-code) {
   user-select: none;
   -webkit-user-select: none;

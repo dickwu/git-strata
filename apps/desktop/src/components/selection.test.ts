@@ -72,9 +72,9 @@ describe('selection policy (globals.css)', () => {
     expect(sets(own!.body, 'none')).toBe(true);
     const inner = rules(globals).find((r) => r.selector.includes(':is(code, pre, kbd, .mono'));
     expect(inner).toBeDefined();
-    expect(inner!.selector).toContain("[role='option']");
-    expect(inner!.selector).toContain('.sessions-table .ant-table-row');
-    expect(inner!.selector).toContain(':is(code, pre, kbd, .mono, .inline-code)');
+    expect(inner!.selector).toBe(
+      ":is(button, a, summary, label, [role='option'], [role='button'], .sessions-table .ant-table-row) :is(code, pre, kbd, .mono, .inline-code)"
+    );
     expect(sets(inner!.body, 'none')).toBe(true);
   });
 
