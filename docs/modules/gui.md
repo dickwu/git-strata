@@ -1554,14 +1554,17 @@ safe drain (§5.9); display activity is not an admission or quiescence proof.
   itself. `src/components/selection.test.ts` reads every stylesheet.
 - **Wording.**
   - An action that goes on to open something further ends with an ellipsis; a button that
-    acts at once does not (**Check for updates** has none). An in-progress line always ends with one
-    (`Waiting for the daemon to answer…`); the macOS Files and Folders wait is one string
+    acts at once does not (**Check for updates** has none, in Settings, the menu bar and ⌘K). A bare
+    in-progress label ends with an ellipsis (`Waiting for the daemon to answer…`); one that also
+    gives an instruction is a sentence and ends with a period; status-bar labels have neither.
+    The macOS Files and Folders wait is one string
     (`PERMISSION_WAIT` in `lib/updateCopy.ts`) in the update, Move and Setup dialogs.
   - Full sentences end with a period; status labels do not.
   - A store upgrade reads **from schema 7 to schema 8** (never `v7`, which reads like an app
     version) in every dialog, including Versions.
   - A Settings location is written with arrows: `System Settings → Privacy & Security → Files and Folders`.
-  - No em dash joins two sentences. A planned restart says `Daemon restarting…`
+  - App copy has no em dash joining two sentences (the quoted migration messages in §5.7 and §6
+    predate this rule). A planned restart says `Daemon restarting…`
     (`copy.daemon.restarting`) in the status bar, the Daemon modal and the Daemon screen.
   - The free-space figure in the status bar opens the Storage panel (**Show storage**); the
     saved-space chip opens the Storage section of the Daemon modal.

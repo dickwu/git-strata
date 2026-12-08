@@ -156,7 +156,7 @@ async function exercise() {
   await updateStore.getState().refresh();
   window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', metaKey: true }));
   const option = await find(() => Array.from(document.querySelectorAll<HTMLElement>('[role=option]'))
-    .find((row) => row.textContent?.trim() === 'Check for updates…'), 'check command');
+    .find((row) => row.textContent?.trim() === 'Check for updates'), 'check command');
   option.click();
   await find(() => checks === 1 ? true : undefined, 'manual check');
   assert(checks === 1, 'The command palette invoked the check more than once');

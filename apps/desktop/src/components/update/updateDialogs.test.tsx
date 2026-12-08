@@ -33,7 +33,6 @@ const since = '2026-11-17T20:00:00Z';
 const idle = { phase: 'idle' } as const;
 const noop = () => {};
 
-/** Markup with each path's wrap pieces joined again (PathText renders one span per component). */
 const confirm = {
   appVersion: '0.3.0',
   daemonVersion: '0.3.0',

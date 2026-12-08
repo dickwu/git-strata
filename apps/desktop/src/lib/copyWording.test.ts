@@ -13,6 +13,8 @@ const sources = (dir = root): string[] =>
     return /\.tsx?$/.test(name) && !/\.test\./.test(name) ? [path] : [];
   });
 const files = sources().map((path) => ({ path, text: readFileSync(path, 'utf8') }));
+const read = (rel: string) => readFileSync(join(root, rel), 'utf8');
+const tauri = (rel: string) => readFileSync(join(root, '../src-tauri/src', rel), 'utf8');
 const using = (needle: string) =>
   files.filter((f) => f.text.includes(needle)).map((f) => f.path.slice(root.length + 1));
 
@@ -26,18 +28,15 @@ describe('copy wording', () => {
     expect(PERMISSION_WAIT.endsWith('…')).toBe(true);
     expect(updateCopy({ phase: 'waiting_permission' })).toBe(PERMISSION_WAIT);
     expect(using('Files and Folders)')).toEqual(['lib/updateCopy.ts']);
-    expect(using('PERMISSION_WAIT').sort()).toEqual([
-      'components/update/MoveDaemon.tsx',
-      'components/update/SetupDaemon.tsx',
-      'lib/updateCopy.ts',
-    ]);
+    for (const f of ['MoveDaemon', 'SetupDaemon'])
+      expect(read(`components/update/${f}.tsx`)).toMatch(
+        /case 'waiting_permission':\s*return PERMISSION_WAIT;/
+      );
   });
 
   test('store upgrades say "schema N", never "vN"', () => {
     for (const f of files) {
-      expect(f.text, f.path).not.toMatch(
-        /store (from )?v\$\{|store v\{|to v\$\{(to|target|warning)/
-      );
+      expect(f.text, f.path).not.toMatch(/\b(store|schema)\b[^\n]*\bv\$?\{/);
     }
   });
 
@@ -59,7 +58,12 @@ describe('copy wording', () => {
     const stuck = copy.daemon.stuck(5);
     expect(stuck).not.toContain('—');
     expect(stuck).toContain('5 seconds. It may');
-    expect(JSON.stringify(copy.start.errors)).not.toContain('System Settings, ');
+    for (const f of files) expect(f.text, f.path).not.toMatch(/System Settings(,| >)/);
+  });
+
+  test('the menu bar says what the app says: no ellipsis on Check for updates, the same restart label', () => {
+    expect(tauri('tray.rs')).toContain('"Check for updates",');
+    expect(tauri('tray_model.rs')).toContain('"Daemon restarting…"');
   });
 
   test('the free-space figure names the Storage panel, the saved chip the daemon modal section', () => {
