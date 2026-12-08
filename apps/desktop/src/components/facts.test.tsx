@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Copyable, CopyButton, Facts, PathText, Row, Section } from './Facts';
+import { Copyable, CopyButton, Facts, PathMiddle, PathText, Row, Section } from './Facts';
 import css from './Facts.module.css';
 
 const sheet = readFileSync(join(import.meta.dir, 'Facts.module.css'), 'utf8');
@@ -19,6 +19,19 @@ describe('shared fact primitives', () => {
   test('PathText takes an extra class after its own', () => {
     const html = renderToStaticMarkup(<PathText path="/a/b" className="muted" />);
     expect(html).toContain(`<code class="mono ${css.path} muted">`);
+  });
+
+  test('PathMiddle keeps the last component whole and adds no characters', () => {
+    const text = (html: string) => html.replace(/<[^>]*>/g, '');
+    const html = renderToStaticMarkup(<PathMiddle path="/a/b/c d/" className="muted" />);
+    expect(html).toContain(`<code class="mono ${css.middle} muted" title="/a/b/c d/">`);
+    expect(html).toContain(`<span class="${css.head}">/a/b/</span>`);
+    expect(html).toContain(`<span class="${css.tail}">c d/</span>`);
+    expect(text(html)).toBe('/a/b/c d/');
+    const bare = renderToStaticMarkup(<PathMiddle path="name" />);
+    expect(bare).not.toContain(css.head);
+    expect(text(bare)).toBe('name');
+    expect(sheet).toMatch(/\.head \{[^}]*text-overflow: ellipsis;/);
   });
 
   test('CopyButton has one label and one empty live region', () => {

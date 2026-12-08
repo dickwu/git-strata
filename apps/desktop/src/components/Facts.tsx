@@ -52,6 +52,23 @@ export function PathText({ path, className }: { path: string; className?: string
 }
 
 /**
+ * A path on one line for a table cell: the head shortens with an ellipsis and the last
+ * component stays whole, so "…/git-strata-wt/apps/desktop" still ends in "desktop". `title`
+ * carries the full path; selecting the text copies it exactly (the ellipsis is only paint).
+ */
+export function PathMiddle({ path, className }: { path: string; className?: string }) {
+  const cut = path.replace(/\/+$/, '').lastIndexOf('/') + 1;
+  const head = path.slice(0, cut);
+  const tail = path.slice(cut);
+  return (
+    <code className={`mono ${css.middle}${className ? ` ${className}` : ''}`} title={path}>
+      {head && <span className={css.head}>{head}</span>}
+      <span className={css.tail}>{tail}</span>
+    </code>
+  );
+}
+
+/**
  * Copies `text` exactly. The value beside it stays selectable, so a refused clipboard write
  * only says so (tooltip and live region).
  */

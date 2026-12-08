@@ -84,6 +84,7 @@ describe('Waiting for you panel layout', () => {
     const surface = rule('.copy-command');
     expect(surface).toContain('display: flex');
     expect(surface).not.toContain('flex-direction: column');
+    expect(surface).toContain('width: fit-content');
     expect(surface).toContain('var(--bg-sunken)');
     expect(surface).toContain('border: 1px solid var(--border)');
   });

@@ -1,15 +1,16 @@
 'use client';
 
 import { Empty, Modal, Spin, Table, Tag } from 'antd';
-import { copy } from '@/lib/copy';
+import { compactTime, copy, fullTime } from '@/lib/copy';
 import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
 import { syncCommand } from '@/lib/view';
 import { useSession } from '@/lib/queries';
 import { sessionDetail, short, type RepoView } from '@/lib/view';
+import { Copyable, CopyButton, Facts, PathMiddle, PathText, Row } from './Facts';
 import { useNav } from '@/stores/nav';
 import { ErrorNote } from './ErrorNote';
-import { healthTag } from './SessionsScreen';
+import { count, healthTag } from './SessionsScreen';
 import { SessionTime } from './SessionTime';
 import { AgentBadge } from './AgentBadge';
 import { useNow } from '@/hooks/useNow';
@@ -45,7 +46,7 @@ export function SessionDetailModal({
   );
 }
 
-function DetailTitle({ id, interval }: { id: string; interval: number | false }) {
+export function DetailTitle({ id, interval }: { id: string; interval: number | false }) {
   const q = useSession(id, interval);
   const d = sessionDetail(q.data, id);
   const now = useNow();
@@ -54,6 +55,7 @@ function DetailTitle({ id, interval }: { id: string; interval: number | false })
       <span className="screen-title">{d?.row.ticket ?? id}</span>
       {d && <AgentBadge agent={d.row.agent} />}
       {d && <span className="mono muted">{d.row.id}</span>}
+      {d && <CopyButton text={d.row.id} label={copy.detail.copyId} />}
       {d && (
         <span>
           {d.row.state} <span className="muted">{d.row.phase}</span>
@@ -68,7 +70,7 @@ function DetailTitle({ id, interval }: { id: string; interval: number | false })
   );
 }
 
-function DetailBody({
+export function DetailBody({
   id,
   interval,
   daemon,
@@ -80,6 +82,7 @@ function DetailBody({
   const q = useSession(id, interval);
   const d = sessionDetail(q.data, id, daemon);
   const t = copy.detail;
+  const now = new Date(useNow());
   return (
     // minmax(0, 1fr): the wide Repos table scrolls inside its panel instead of widening it.
     <div
@@ -95,39 +98,53 @@ function DetailBody({
       {q.isSuccess && !d && <Empty description={t.notFound} />}
       {d && (
         <>
-          <div className="mono muted">{d.root}</div>
+          <Facts>
+            <Row label={t.root}>
+              <Copyable copy={d.root} label={t.copyRoot}>
+                <PathText path={d.root} />
+              </Copyable>
+            </Row>
+          </Facts>
           <section className="panel">
-            <h2 style={{ margin: '0 0 8px', fontSize: 14 }}>{t.repos}</h2>
+            <h2 className="panel-title">{t.repos}</h2>
             <Table<RepoView>
+              className="detail-table"
               size="small"
               scroll={{ x: 'max-content' }}
               rowKey="repo"
               pagination={false}
               dataSource={d.repos}
               columns={[
-                { title: 'Repo', dataIndex: 'repo', render: (v: string) => <strong>{v}</strong> },
+                { title: t.repo, dataIndex: 'repo', render: (v: string) => <strong>{v}</strong> },
                 {
                   title: t.head,
                   dataIndex: 'head',
-                  render: (v: string) => <span className="mono">{short(v)}</span>,
+                  render: (v: string) => <Oid oid={v} />,
                 },
                 {
                   title: t.baseTree,
                   dataIndex: 'baseTree',
-                  render: (v: string) => <span className="mono">{short(v)}</span>,
+                  render: (v: string) => <Oid oid={v} />,
                 },
                 {
                   title: t.depsSet,
                   dataIndex: 'depsSet',
-                  render: (v: string) => <span className="mono">{short(v)}</span>,
+                  render: (v: string) => <Oid oid={v} />,
                 },
                 { title: t.health, dataIndex: 'health', render: healthTag },
-                { title: t.pending, dataIndex: 'pending', align: 'right' },
+                {
+                  title: t.pending,
+                  dataIndex: 'pending',
+                  align: 'right',
+                  className: 'num',
+                  render: count,
+                },
                 {
                   title: t.conflicts,
                   dataIndex: 'conflicts',
                   align: 'right',
-                  render: (n: number) => (n > 0 ? <Tag color="error">{n}</Tag> : n),
+                  className: 'num',
+                  render: (n: number) => (n > 0 ? <Tag color="error">{n}</Tag> : count(n)),
                 },
                 {
                   title: t.chain,
@@ -138,43 +155,64 @@ function DetailBody({
                         {r.chain.branch} <span className="muted">({r.chain.state})</span>
                       </span>
                     ) : (
-                      '—'
+                      <span className="muted">—</span>
                     ),
                 },
                 {
                   title: t.path,
                   dataIndex: 'path',
-                  render: (v: string) => <span className="mono muted">{v}</span>,
+                  render: (v: string) => (
+                    <Copyable copy={v} label={t.copyPath}>
+                      <PathMiddle path={v} className="muted" />
+                    </Copyable>
+                  ),
                 },
               ]}
             />
           </section>
           {d.repos.some((r) => r.upstream) && (
             <section className="panel upstream-section">
-              <h2>From main</h2>
+              <h2 className="panel-title">{t.fromMain}</h2>
               {d.repos
                 .filter((r) => r.upstream)
                 .map((r) => (
-                  <UpstreamDetails key={r.repo} repo={r.repo} session={id} upstream={r.upstream!} />
+                  <UpstreamDetails
+                    key={r.repo}
+                    repo={r.repo}
+                    session={id}
+                    upstream={r.upstream!}
+                    now={now}
+                  />
                 ))}
             </section>
           )}
           <section className="panel">
-            <h2 style={{ margin: '0 0 8px', fontSize: 14 }}>{t.checkpoints}</h2>
+            <h2 className="panel-title">{t.checkpoints}</h2>
             {d.checkpoints.length === 0 ? (
               <span className="muted">{t.noCheckpoints}</span>
             ) : (
               <Table
+                className="detail-table"
                 size="small"
                 rowKey="id"
                 pagination={false}
                 dataSource={d.checkpoints}
                 columns={[
-                  { title: '#', dataIndex: 'id', align: 'right' },
-                  { title: 'Repo', dataIndex: 'repo' },
-                  { title: 'When', dataIndex: 'at', render: (v: Date) => v.toLocaleString() },
-                  { title: 'Reason', dataIndex: 'reason' },
-                  { title: 'Entries', dataIndex: 'entries', align: 'right' },
+                  { title: t.checkpointId, dataIndex: 'id', align: 'right', className: 'num' },
+                  { title: t.repo, dataIndex: 'repo' },
+                  {
+                    title: t.when,
+                    dataIndex: 'at',
+                    render: (v: Date) => <Stamp at={v} now={now} />,
+                  },
+                  { title: t.reason, dataIndex: 'reason' },
+                  {
+                    title: t.entries,
+                    dataIndex: 'entries',
+                    align: 'right',
+                    className: 'num',
+                    render: count,
+                  },
                 ]}
               />
             )}
@@ -185,14 +223,35 @@ function DetailBody({
   );
 }
 
-function UpstreamDetails({
+/** A short object id; the full one is its tooltip and what a selection copies from the title. */
+function Oid({ oid }: { oid: string }) {
+  return (
+    <span className="mono" title={oid}>
+      {short(oid)}
+    </span>
+  );
+}
+
+/** A moment as compactTime, with the full local time (and zone) as its tooltip. */
+function Stamp({ at, now }: { at: Date; now: Date }) {
+  if (Number.isNaN(at.getTime())) return <span className="muted">—</span>;
+  return (
+    <time dateTime={at.toISOString()} title={fullTime(at)}>
+      {compactTime(at, now)}
+    </time>
+  );
+}
+
+export function UpstreamDetails({
   repo,
   session,
   upstream: u,
+  now,
 }: {
   repo: string;
   session: string;
   upstream: UpstreamRepo;
+  now: Date;
 }) {
   const conflicts = [
     ...new Set([
@@ -206,8 +265,8 @@ function UpstreamDetails({
         <strong>{repo}</strong>
         <span className="muted">
           {u.unchecked || u.behind == null
-            ? 'Behind not checked yet'
-            : `${u.behind}${u.capped ? '+' : ''} commits behind`}
+            ? copy.detail.behindUnchecked
+            : copy.sessions.behind(u.behind, u.capped)}
         </span>
       </div>
       {u.following === false && <p className="muted">Not following main</p>}
@@ -216,7 +275,10 @@ function UpstreamDetails({
         <ul>
           {u.commits!.slice(0, 20).map((c) => (
             <li key={c.oid}>
-              <code>{short(c.oid)}</code> {c.subject}{' '}
+              <code className="mono" title={c.oid}>
+                {short(c.oid)}
+              </code>{' '}
+              {c.subject}{' '}
               <span className="muted">
                 {c.author}
                 {c.own ? ' · this session' : ''}
@@ -231,7 +293,9 @@ function UpstreamDetails({
           <ul>
             {u.base_only!.slice(0, 20).map((oid) => (
               <li key={oid}>
-                <code>{short(oid)}</code>
+                <code className="mono" title={oid}>
+                  {short(oid)}
+                </code>
               </li>
             ))}
           </ul>
@@ -247,27 +311,25 @@ function UpstreamDetails({
         </p>
       )}
       {u.deps?.state === 'install_failed' && (
-        <p className="muted">
+        <p className="muted selectable">
           {u.deps.error?.message ?? 'The dependency install failed.'}{' '}
           {typeof u.deps.error?.detail?.staging === 'string' ? (
             <>
-              Inspect the kept staging <code>{u.deps.error.detail.staging}</code>, remove it, then
+              Inspect the kept staging{' '}
+              <code className="inline-code">{u.deps.error.detail.staging}</code>, remove it, then
               run{' '}
             </>
           ) : (
             'Then run '
           )}
-          <code>git-strata deps approve {u.deps.proposal}</code>.
+          <code className="inline-code">git-strata deps approve {u.deps.proposal}</code>.
         </p>
       )}
       {u.auto && (
         <p className="muted">
           {u.auto.state}
           {u.auto.reason ? `: ${u.auto.reason.replace(/_/g, ' ')}` : ''} since{' '}
-          <time dateTime={u.auto.since} title={u.auto.since}>
-            {new Date(u.auto.since).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-          </time>
-          , attempt {u.auto.attempts}
+          <Stamp at={new Date(u.auto.since)} now={now} />, attempt {u.auto.attempts}
         </p>
       )}
       {(conflicts.length > 0 || u.auto?.reason === 'conflicts') && (

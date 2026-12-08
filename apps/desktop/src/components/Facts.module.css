@@ -83,6 +83,28 @@
   vertical-align: baseline;
 }
 
+/* PathMiddle: one line, the head gives way first and the last component is kept. */
+.middle {
+  display: flex;
+  min-width: 0;
+  max-width: 320px;
+  white-space: nowrap;
+}
+
+.head {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tail {
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* As tall as one line, so it centres on the value's first line. */
 .copy {
   display: inline-grid;

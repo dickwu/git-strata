@@ -424,7 +424,8 @@ kbd,
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sessions-table .num {
+.sessions-table .num,
+.detail-table .num {
   font-variant-numeric: tabular-nums;
 }
 /* Sessions whose upstream detail is unavailable: ids as inline links on a wrapping line. */
@@ -654,15 +655,19 @@ kbd,
   min-width: 0;
   max-width: 100%;
 }
-.waiting-group h3,
-.upstream-section h2 {
-  margin: 0 0 8px;
-  font-size: 14px;
-  overflow-wrap: break-word;
-}
 .waiting-group h3 {
+  margin: 0 0 8px;
   font-size: 13px;
   font-weight: 600;
+  overflow-wrap: break-word;
+}
+/* A panel's heading: preflight strips weight, so it is set here (Session detail, Daemon). */
+.panel-title {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 22px;
+  overflow-wrap: break-word;
 }
 .waiting-group + .waiting-group {
   margin-top: 16px;
@@ -734,6 +739,8 @@ kbd,
   align-items: flex-start;
   gap: 6px;
   min-width: 0;
+  /* Only as wide as the command, so the icon sits right after it in every dialog. */
+  width: fit-content;
   max-width: 100%;
   padding: 6px 6px 6px 10px;
   border: 1px solid var(--border);
@@ -766,4 +773,5 @@ kbd,
 }
 .upstream-repo ul {
   padding-left: 20px;
+  list-style: disc;
 }
