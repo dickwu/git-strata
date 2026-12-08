@@ -317,11 +317,11 @@ describe('StatusBarView', () => {
       ''
     );
     const decls = (selector: string) => {
-      const hit = [...sheet.matchAll(/(^|\})\s*([^{}]+)\{([^{}]*)\}/g)].filter(
-        (m) => m[2]!.replace(/\s+/g, ' ').trim() === selector
+      const hit = [...sheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(
+        (m) => m[1]!.replace(/\s+/g, ' ').trim() === selector
       );
       expect(hit.length, selector).toBeGreaterThan(0);
-      return hit.map((m) => m[3]!).join('');
+      return hit.map((m) => m[2]!).join('');
     };
     /** The Tooltip element whose only child has this test id, as written (not rendered). */
     const tipAround = (tree: ReactNode, testid: string) =>
@@ -331,7 +331,7 @@ describe('StatusBarView', () => {
       });
 
     test('the free-space button has a tooltip with its full text, on hover and focus', () => {
-      const text = 'GWD: 48 GB free of 1.0 TB at a very long volume name';
+      const text = 'A very long externa… · 30 GB free';
       const tree = StatusBarView({
         model: { ...calm, right: { free: { text, sev: 'amber' }, saved: null, sessions: 7 } },
         ...recorder().h,
@@ -340,6 +340,10 @@ describe('StatusBarView', () => {
       expect(tip).toBeDefined();
       expect(tip!.props.title).toBe(text);
       expect(tip!.props.trigger).toEqual(['hover', 'focus']);
+      // The button keeps its name and popup hint under the Tooltip.
+      const button = tip!.props.children as El;
+      expect(button.props['aria-label']).toBe(`${text}. Show storage in daemon status`);
+      expect(button.props['aria-haspopup']).toBe('dialog');
     });
 
     test('the compact session count is a Tooltip, not a native title', () => {
@@ -357,7 +361,7 @@ describe('StatusBarView', () => {
       expect(render({ ...calm, right: { ...right, sessions: 7 } })).not.toMatch(/ title=/);
     });
 
-    test('the "+N" list has bullets; the update button is not the only pointer cursor', () => {
+    test('the "+N" list has bullets; no control in the bar uses a pointer cursor', () => {
       expect(decls('.tipList')).toMatch(/list-style:\s*disc/);
       expect(decls('.update')).toMatch(/cursor:\s*default/);
       expect(sheet).not.toMatch(/cursor:\s*pointer/);

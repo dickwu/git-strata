@@ -232,7 +232,11 @@ export function ProgressItem({
         </button>
       </Tooltip>
       {cancel && onCancel && (
-        <Tooltip title="Stop this size scan. Figures already measured stay." placement="top">
+        <Tooltip
+          title="Stop this size scan. Figures already measured stay."
+          placement="top"
+          mouseEnterDelay={0.35}
+        >
           <button
             type="button"
             className={css.progressCancel}
