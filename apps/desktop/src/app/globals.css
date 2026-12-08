@@ -849,8 +849,9 @@ kbd,
   list-style: disc;
 }
 
-/* antd draws the checkbox tick in colorWhite, about 2.3:1 on the dark accent; use the
-   on-accent colour like primary buttons (white in light, so light is unchanged). */
-.ant-checkbox-checked:not(.ant-checkbox-disabled) .ant-checkbox-inner::after {
+/* antd 6 draws the checkbox tick as the .ant-checkbox span's own ::after (no -inner
+   element), in colorWhite: about 2.3:1 on the dark accent. Use the on-accent colour like
+   primary buttons (white in light, so light is unchanged). */
+.ant-checkbox-checked:not(.ant-checkbox-disabled)::after {
   border-color: var(--on-accent);
 }

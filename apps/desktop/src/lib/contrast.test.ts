@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { contrast, mix } from './contrast';
+import { rule } from '../components/testHelpers';
 import { CSS_VAR, MODAL_BG, TOKENS, type ThemeName } from './tokens';
 
 // gui.md §8.2: ui_accent_contrast.
@@ -31,6 +32,10 @@ describe('ui_accent_contrast', () => {
     // 20% text tint over the accent.
     test(`${name}: pressed filter chip count >= 4.5:1`, () => {
       expect(contrast(t.onAccent, mix(t.text, 20, t.accent))).toBeGreaterThanOrEqual(4.5);
+      const css = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
+      expect(rule(css, ".filter-tag[aria-pressed='true'] .filter-tag-count")).toMatch(
+        /background:\s*color-mix\(in srgb, var\(--text\) 20%, transparent\)/
+      );
     });
     test(`${name}: text and muted text on app background >= 4.5:1`, () => {
       expect(contrast(t.text, t.bgApp)).toBeGreaterThanOrEqual(4.5);

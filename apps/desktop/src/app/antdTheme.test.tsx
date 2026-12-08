@@ -2,24 +2,27 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createCache, extractStyle, StyleProvider } from '@ant-design/cssinjs';
-import { Button, ConfigProvider, theme } from 'antd';
+import { Button, Checkbox, ConfigProvider, theme } from 'antd';
+import type { ReactElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { antdThemeConfig } from './antdTheme';
+import { rule } from '@/components/testHelpers';
 import { contrast } from '@/lib/contrast';
 import { MODAL_BG, TOKENS, type ThemeName } from '@/lib/tokens';
 
-/** The CSS antd generates for one primary button under the app theme. */
-function primaryButtonCss(name: ThemeName): string {
+/** The markup and the CSS antd generates for `node` under the app theme. */
+function rendered(name: ThemeName, node: ReactElement): { html: string; css: string } {
   const cache = createCache();
-  renderToStaticMarkup(
+  const html = renderToStaticMarkup(
     <StyleProvider cache={cache}>
-      <ConfigProvider theme={antdThemeConfig(name)}>
-        <Button type="primary">Save</Button>
-      </ConfigProvider>
+      <ConfigProvider theme={antdThemeConfig(name)}>{node}</ConfigProvider>
     </StyleProvider>
   );
-  return extractStyle(cache, true).toLowerCase();
+  return { html, css: extractStyle(cache, true).toLowerCase() };
 }
+
+const primaryButtonCss = (name: ThemeName) =>
+  rendered(name, <Button type="primary">Save</Button>).css;
 
 describe('antd theme', () => {
   for (const name of ['light', 'dark'] as ThemeName[]) {
@@ -36,8 +39,10 @@ describe('antd theme', () => {
     test(`${name}: primary button label is on-accent, >= 4.5:1 on rest, hover and press`, () => {
       const css = primaryButtonCss(name);
       expect(css).toContain(`--ant-button-primary-color:${t.onAccent.toLowerCase()}`);
-      // The solid primary variant takes its label from that variable.
+      // The solid primary variant takes its label and its hover and press fills from these.
       expect(css).toContain('--ant-btn-text-color:var(--ant-button-primary-color)');
+      expect(css).toContain('--ant-btn-color-hover:var(--ant-color-primary-hover)');
+      expect(css).toContain('--ant-btn-color-active:var(--ant-color-primary-active)');
       // Fills as emitted, not as getDesignToken reports them.
       const fill = (v: string) => new RegExp(`--ant-${v}:(#[0-9a-f]{6})`).exec(css)?.[1];
       const fills = ['color-primary', 'color-primary-hover', 'color-primary-active'].map(fill);
@@ -52,9 +57,14 @@ describe('antd theme', () => {
   }
 
   test('the checkbox tick uses on-accent (antd draws it in colorWhite)', () => {
-    const css = readFileSync(join(import.meta.dir, 'globals.css'), 'utf8');
-    expect(css).toMatch(
-      /\.ant-checkbox-checked:not\(\.ant-checkbox-disabled\) \.ant-checkbox-inner::after \{\s*border-color: var\(--on-accent\);/
+    // antd 6: the tick is the .ant-checkbox span's own ::after, and checked / disabled are
+    // classes on that same span. If antd moves the tick again, this fails.
+    const { html, css } = rendered('dark', <Checkbox checked>x</Checkbox>);
+    expect(html).toMatch(/<span class="ant-checkbox [^"]*ant-checkbox-checked"/);
+    expect(css).toMatch(/\.ant-checkbox:after\{[^}]*solid var\(--ant-color-white\)/);
+    const sheet = readFileSync(join(import.meta.dir, 'globals.css'), 'utf8');
+    expect(rule(sheet, '.ant-checkbox-checked:not(.ant-checkbox-disabled)::after')).toMatch(
+      /border-color:\s*var\(--on-accent\)/
     );
   });
 });
