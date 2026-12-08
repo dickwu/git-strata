@@ -175,7 +175,10 @@ kbd,
   overflow: auto;
   padding: 20px;
   /* One column that may shrink below its content, so a wide table scrolls inside itself. */
+  display: grid;
   grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-content: start;
   min-width: 0;
 }
 
@@ -293,7 +296,7 @@ kbd,
   text-overflow: ellipsis;
   white-space: nowrap;
   font: inherit;
-  font-size: 11.5px;
+  font-size: 12px;
   line-height: 16px;
   cursor: pointer;
 }
@@ -389,7 +392,7 @@ kbd,
   border-radius: 3px;
   background: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
   text-align: center;
   font-variant-numeric: tabular-nums;
@@ -399,24 +402,51 @@ kbd,
   color: inherit;
 }
 /* State over phase, like ticket over agent: two short lines instead of one wide one. */
-.stacked-cell {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
+.stacked-cell,
 .ticket-cell {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+/* The ticket is the row's name: title face, and it clips with an ellipsis, not mid-letter. */
+.ticket {
+  max-width: 100%;
+  overflow: hidden;
+  font-family: var(--font-title);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sessions-table .num {
+  font-variant-numeric: tabular-nums;
+}
+/* Sessions whose upstream detail is unavailable: ids as inline links on a wrapping line. */
+.unavailable {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+}
+.unavailable-id {
+  height: auto;
+  padding: 0;
+}
+.filter-input {
+  width: 280px;
+}
+.filter-clear {
+  margin-left: auto;
+  padding-inline: 0;
 }
 .agent-badge {
   padding: 0 5px;
   border: 1px solid var(--border-strong);
   border-radius: 3px;
   color: var(--text-muted);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
 }
 

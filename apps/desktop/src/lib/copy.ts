@@ -271,8 +271,11 @@ export const copy = {
       repos: 'Repos',
       changes: 'Pending',
       conflicts: 'Conflicts',
+      health: 'Health',
       time: 'Time',
     },
+    behind: (n: number, capped?: boolean) =>
+      `${n}${capped ? '+' : ''} ${n === 1 && !capped ? 'commit' : 'commits'} behind main`,
     time: {
       created: (t: string) => `Created ${t}`,
       running: (d: string) => `Running for ${d}`,

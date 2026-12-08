@@ -3,6 +3,7 @@
 import { Button, Empty, Table, Tag } from 'antd';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { copy } from '@/lib/copy';
+import { Inline } from './Inline';
 import type { DaemonStatus, StatusReply } from '@/lib/types';
 import {
   filterRows,
@@ -26,6 +27,11 @@ import { WaitingNote } from './WaitingNote';
 /** "Ok" is the normal case and stays quiet; anything else is a red tag. */
 export function healthTag(h: string) {
   return h === 'Ok' ? <span className="muted">Ok</span> : <Tag color="error">{h}</Tag>;
+}
+
+/** A count in a numeric column: zero is the quiet case, so it is muted. */
+function count(n: number) {
+  return n === 0 ? <span className="muted">0</span> : n;
 }
 
 export function SessionsScreen({
@@ -77,13 +83,19 @@ export function SessionsScreen({
         <WaitingNote groups={waiting} stale={waitingStale} />
         {legacy && sessions.data && <span className="muted">{copy.sessions.slow}</span>}
       </div>
-      <div className="content" style={{ display: 'grid', gap: 12, alignContent: 'start' }}>
+      <div className="content">
         {error ? <ErrorNote error={error} /> : null}
         {unavailable.length > 0 && (
-          <div role="status" className="muted">
-            {copy.tray.upstreamUnavailable}{' '}
+          <div role="status" className="muted unavailable">
+            <span>{copy.tray.upstreamUnavailable}</span>
             {unavailable.map((id) => (
-              <Button key={id} type="link" size="small" onClick={() => openSession(id)}>
+              <Button
+                key={id}
+                type="link"
+                size="small"
+                className="mono unavailable-id"
+                onClick={() => openSession(id)}
+              >
                 {id}
               </Button>
             ))}
@@ -121,7 +133,7 @@ export function SessionsScreen({
                     <Button onClick={clearFilters}>{copy.sessions.filter.clear}</Button>
                   </Empty>
                 ) : (
-                  <Empty description={copy.sessions.empty} />
+                  <Empty description={<Inline text={copy.sessions.empty} />} />
                 ),
             }}
             // A row opens its detail modal: click, or Enter / Space when the row has focus.
@@ -146,9 +158,11 @@ export function SessionsScreen({
                 ellipsis: true,
                 render: (_, r) => (
                   <div className="ticket-cell" title={r.note ?? undefined}>
-                    <span style={{ fontFamily: 'var(--font-title)', fontWeight: 600 }}>
-                      {r.ticket ?? '—'}
-                    </span>
+                    {r.ticket ? (
+                      <span className="ticket">{r.ticket}</span>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
                     <AgentBadge agent={r.agent} />
                   </div>
                 ),
@@ -168,7 +182,10 @@ export function SessionsScreen({
                     <span>{r.state}</span>
                     {r.mark === 'done' && <Tag>Done</Tag>}
                     {r.behind != null && r.behind > 0 && (
-                      <Tag title="Commits behind main">
+                      <Tag
+                        title={copy.sessions.behind(r.behind, r.behindCapped)}
+                        aria-label={copy.sessions.behind(r.behind, r.behindCapped)}
+                      >
                         ↓{r.behind}
                         {r.behindCapped ? '+' : ''}
                       </Tag>
@@ -184,16 +201,24 @@ export function SessionsScreen({
                   <RepoTags repos={r.repoList} selected={repoSel} onToggle={toggleRepoFilter} />
                 ),
               },
-              { title: c.changes, dataIndex: 'pending', align: 'right', width: 68 },
+              {
+                title: c.changes,
+                dataIndex: 'pending',
+                align: 'right',
+                width: 68,
+                className: 'num',
+                render: count,
+              },
               {
                 title: c.conflicts,
                 dataIndex: 'conflicts',
                 align: 'right',
                 width: 78,
-                render: (n: number) => (n > 0 ? <Tag color="error">{n}</Tag> : n),
+                className: 'num',
+                render: (n: number) => (n > 0 ? <Tag color="error">{n}</Tag> : count(n)),
               },
               // 80px: room for an "Unknown" or "Missing" tag, not just "Ok".
-              { title: 'Health', dataIndex: 'health', width: 80, render: healthTag },
+              { title: c.health, dataIndex: 'health', width: 80, render: healthTag },
               {
                 title: c.time,
                 key: 'time',
