@@ -60,8 +60,11 @@ describe('daemon rows', () => {
       features: ['daemon_status.progress', 'du.cancel'],
     });
     expect(progressView(old, undefined, NOW)!.detail).toBe('120 of 300 · 2 min 10 s');
-    // Zero or junk is left out; an older daemon never sends it.
-    const none = status({ progress: [scanRow({ measured_bytes: 0 })] });
+    // Zero or junk is left out, even when the daemon lists the feature.
+    const none = status({
+      progress: [scanRow({ measured_bytes: 0 })],
+      features: ['du.measured_private'],
+    });
     expect(progressView(none, undefined, NOW)!.detail).toBe('120 of 300 · 2 min 10 s');
   });
 
