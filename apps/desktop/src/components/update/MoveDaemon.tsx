@@ -293,15 +293,15 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
               showIcon
               title={
                 from === null
-                  ? 'The store version could not be verified.'
-                  : `Upgrade the store from v${from} to v${target}`
+                  ? 'The store schema could not be verified.'
+                  : `Upgrade the store from schema ${from} to schema ${target}`
               }
               description={
                 <div className={css.alertBody}>
                   <p>
-                    The bundled daemon uses store v{target}. If the store is upgraded, the daemon
-                    saves a verified backup first. Going back to an older format means restoring
-                    that backup by hand.
+                    The bundled daemon uses store schema {target}. If the store is upgraded, the
+                    daemon saves a verified backup first. Going back to an older format means
+                    restoring that backup by hand.
                   </p>
                   <Checkbox
                     checked={schemaAck === target}

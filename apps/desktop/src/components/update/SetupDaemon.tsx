@@ -152,8 +152,8 @@ export function SetupDaemon({
           <div className={css.stack}>
             <p>
               {warning.from === null
-                ? `The current store version could not be verified. The daemon may upgrade the store to v${warning.target}.`
-                : `The daemon will upgrade the store from v${warning.from} to v${warning.target}.`}
+                ? `The current store schema could not be verified. The daemon may upgrade the store to schema ${warning.target}.`
+                : `The daemon will upgrade the store from schema ${warning.from} to schema ${warning.target}.`}
               {' The daemon writes a verified backup in '}
               <code className="inline-code">store/backups/</code>
               {

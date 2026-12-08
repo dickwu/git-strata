@@ -97,8 +97,8 @@ function UpdateStatus({ update, liveSchema }: { update: VersionUpdate; liveSchem
           {upgradeTo !== undefined && (
             <p>
               {liveSchema === undefined
-                ? `This update upgrades the data store to schema ${upgradeTo}.`
-                : `This update upgrades the data store from schema ${liveSchema} to ${upgradeTo}.`}
+                ? `This update upgrades the store to schema ${upgradeTo}.`
+                : `This update upgrades the store from schema ${liveSchema} to schema ${upgradeTo}.`}
             </p>
           )}
         </>

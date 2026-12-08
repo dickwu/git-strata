@@ -611,7 +611,7 @@ describe('update confirmation and settings', () => {
     const known = renderToStaticMarkup(
       <ConfirmUpdateContent {...confirm} liveSchema={7} target={target} />
     );
-    expect(known).toContain('This update upgrades the store from v7 to v8');
+    expect(known).toContain('This update upgrades the store from schema 7 to schema 8');
     expect(known).toContain('store/backups/');
     expect(known).toContain('I understand');
     expect(known).toMatch(/<button[^>]+disabled=""[^>]*><span>Update<\/span>/);
@@ -703,7 +703,7 @@ describe('update confirmation and settings', () => {
         onConfirm={noop}
       />
     );
-    expect(html).toContain('This update upgrades the store from v7 to v8');
+    expect(html).toContain('This update upgrades the store from schema 7 to schema 8');
     expect(html).toContain('I understand');
     expect(html).toContain('>Later<');
     expect(html).toMatch(/<button[^>]+disabled=""[^>]*><span>Update<\/span>/);
@@ -873,12 +873,12 @@ describe('update confirmation and settings', () => {
     expect(available).toContain('Update 0.3.2 is available.');
     expect(available).toContain('Fixes things');
     expect(available).toContain('data-testid="version-update"');
-    expect(available).toContain('from schema 7 to 8');
+    expect(available).toContain('from schema 7 to schema 8');
     expect(available).not.toContain('Up to date');
     expect(available).toContain('data-testid="version-check"');
     expect(available).toContain('Check for updates');
     const sameSchema = html({ kind: 'available', target: offer }, { status: { store_schema: 8 } });
-    expect(sameSchema).not.toContain('upgrades the data store');
+    expect(sameSchema).not.toContain('upgrades the store');
     const checkedAt = Date.parse('2026-12-01T15:05:00-06:00');
     const current = html({ kind: 'up_to_date', version: '0.3.5', checkedAt });
     expect(current).toContain(`Up to date (0.3.5, checked ${formatCheckedAt(checkedAt)})`);

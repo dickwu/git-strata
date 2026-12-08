@@ -119,8 +119,8 @@ function MigrationWarning({
     <div className={css.consent}>
       <p>
         {from === undefined
-          ? `The current store schema is unknown. ${restart ? 'The daemon restart' : action} may upgrade it to v${to}.`
-          : `${action} upgrades the store from v${from} to v${to}.`}{' '}
+          ? `The current store schema is unknown. ${restart ? 'The daemon restart' : action} may upgrade it to schema ${to}.`
+          : `${action} upgrades the store from schema ${from} to schema ${to}.`}{' '}
         Before upgrading the store, the daemon writes a verified backup to{' '}
         <code className="inline-code">store/backups/</code>. After a store upgrade,{' '}
         {previousVersion ?? 'the previous version'} cannot open the store. Going back means
@@ -637,7 +637,7 @@ export function UpdateProgressContent({
               Update git-strata skill
             </Button>
           ) : (
-            <p>Update the git-strata skill from Terminal</p>
+            <p>Update the git-strata skill from Terminal.</p>
           )}
           <CopyCommand command={SKILL_COMMAND} />
           {skillResult && (
