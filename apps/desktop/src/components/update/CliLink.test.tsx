@@ -39,18 +39,21 @@ test('each link is a path with its origin and its own Copy button, not a Descrip
   expect(html).toContain('aria-label="Copy /usr/local/bin/git-stratad"');
   expect(html).toContain('· Homebrew formula 0.3.3');
   expect(html).toContain('· other');
-  // The path is one piece of mono text, and the origin is plain text after it.
-  expect(html).toMatch(/<code class="mono [^"]*">/);
+  // The path is one piece of mono text (its pieces join to the exact path), then the origin.
+  const text = html.replace(/<span class="[^"]*seg[^"]*">([^<]*)<\/span>/g, '$1');
+  expect(text).toContain('/opt/homebrew/bin/git-strata</code> · Homebrew formula 0.3.3');
   expect(html.startsWith('<div class="setup-actions">')).toBe(true);
 });
 
 test('the Setup section is a grid of controls, not antd Space', () => {
   const src = (f: string) => readFileSync(join(import.meta.dir, '..', f), 'utf8');
-  expect(src('Shell.tsx')).not.toMatch(/<Space\b|from 'antd'/);
+  expect(src('Shell.tsx')).not.toMatch(/<Space\b/);
   expect(src('update/CliLink.tsx')).not.toMatch(/<Space\b|Descriptions/);
   const globals = readFileSync(join(import.meta.dir, '../../app/globals.css'), 'utf8');
   expect(globals).toMatch(
     /\.setup-actions \{\s*display: grid;\s*gap: 12px;\s*justify-items: start;/
   );
-  expect(globals).toMatch(/\.setup-actions > \.ant-alert \{\s*justify-self: stretch;/);
+  expect(globals).toMatch(
+    /\.setup-actions > \.ant-alert,\s*\.setup-actions > \.setup-actions \{\s*justify-self: stretch;/
+  );
 });

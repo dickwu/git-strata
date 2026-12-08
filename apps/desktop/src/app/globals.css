@@ -509,7 +509,8 @@ kbd,
   gap: 12px;
   justify-items: start;
 }
-.setup-actions > .ant-alert {
+.setup-actions > .ant-alert,
+.setup-actions > .setup-actions {
   justify-self: stretch;
 }
 

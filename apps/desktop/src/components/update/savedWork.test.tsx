@@ -15,7 +15,15 @@ function client(states: UpdateState[]): UpdateClient {
 }
 
 function panel(update: UpdateState): string {
-  return renderToStaticMarkup(<div>{setupActions(update, () => {}, () => {})}</div>);
+  return renderToStaticMarkup(
+    <div>
+      {setupActions(
+        update,
+        () => {},
+        () => {}
+      )}
+    </div>
+  );
 }
 
 // Codex l2r2 #9: a failed Versions/launchd probe drops `version_details`; the
@@ -43,5 +51,8 @@ test('a native Setup stays mounted (and pending) without version_details', () =>
   const html = panel({ phase: 'idle', setup_active: true, setup_pending: true });
   expect(html).not.toContain('Set up daemon<');
   expect(panel({ phase: 'idle', setup_active: true })).toContain('Set up daemon');
+  expect(
+    panel({ phase: 'idle', setup_active: true }).startsWith('<div><div class="setup-actions">')
+  ).toBe(true);
   expect(panel({ phase: 'idle' })).toBe('<div></div>');
 });

@@ -39,7 +39,7 @@ export function showWaiting(go: (screen: 'sessions') => void): void {
   });
 }
 
-/** Setup, Move and CLI-link controls for the Versions panel. */
+/** Setup, Move and CLI-link controls: the Setup section of the daemon modal. */
 export function setupActions(
   update: UpdateState,
   onChanged: () => void,

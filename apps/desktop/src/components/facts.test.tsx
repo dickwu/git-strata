@@ -110,12 +110,14 @@ describe('shared fact primitives', () => {
       </Entries>
     );
     expect(html).toContain(`<div class="${css.entries}"><div class="${css.copyable}">`);
-    expect(sheet).toMatch(/\.entries \{[^}]*user-select: text;[^}]*-webkit-user-select: text;/);
+    expect(sheet).toMatch(
+      /\.entries \{[^}]*user-select: text;[^}]*-webkit-user-select: text;[^}]*cursor: auto;/
+    );
   });
 
   test('Figure is tabular; zero is a muted word, "0" unless given one', () => {
     expect(renderToStaticMarkup(<Figure n={1234} />)).toBe(
-      `<span class="${css.figure}">${renderToStaticMarkup(<>{'1,234'}</>)}</span>`
+      `<span class="${css.figure}">1,234</span>`
     );
     expect(renderToStaticMarkup(<Figure n={0} />)).toBe(
       `<span class="${css.figure}"><span class="muted">0</span></span>`
