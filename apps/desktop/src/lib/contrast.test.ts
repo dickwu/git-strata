@@ -27,6 +27,11 @@ describe('ui_accent_contrast', () => {
         expect(contrast(t.textMuted, bg)).toBeGreaterThanOrEqual(4.5);
       }
     });
+    // Session count on a pressed filter chip (globals.css .filter-tag-count): on-accent on a
+    // 20% text tint over the accent.
+    test(`${name}: pressed filter chip count >= 4.5:1`, () => {
+      expect(contrast(t.onAccent, mix(t.text, 20, t.accent))).toBeGreaterThanOrEqual(4.5);
+    });
     test(`${name}: text and muted text on app background >= 4.5:1`, () => {
       expect(contrast(t.text, t.bgApp)).toBeGreaterThanOrEqual(4.5);
       expect(contrast(t.textMuted, t.bgApp)).toBeGreaterThanOrEqual(4.5);

@@ -439,8 +439,9 @@ kbd,
   text-align: center;
   font-variant-numeric: tabular-nums;
 }
+/* A text tint, not an on-accent one: white over 20% white on the light accent was 3.7:1. */
 .filter-tag[aria-pressed='true'] .filter-tag-count {
-  background: color-mix(in srgb, var(--on-accent) 20%, transparent);
+  background: color-mix(in srgb, var(--text) 20%, transparent);
   color: inherit;
 }
 /* State over phase, like ticket over agent: two short lines instead of one wide one. */
@@ -846,4 +847,10 @@ kbd,
 .upstream-repo ul {
   padding-left: 20px;
   list-style: disc;
+}
+
+/* antd draws the checkbox tick in colorWhite, about 2.3:1 on the dark accent; use the
+   on-accent colour like primary buttons (white in light, so light is unchanged). */
+.ant-checkbox-checked:not(.ant-checkbox-disabled) .ant-checkbox-inner::after {
+  border-color: var(--on-accent);
 }

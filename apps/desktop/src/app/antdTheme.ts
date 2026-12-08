@@ -5,14 +5,17 @@ import { TOKENS, type ThemeName } from '@/lib/tokens';
 /**
  * Primary hover and press fills. antd derives them from the seed (light hover #4b859c, dark
  * press #4f7b90), which leaves the on-accent label under 4.5:1; these keep it above 6.5:1.
+ * Light press is antd's own value, pinned so hover and press stay apart. They are the global
+ * colorPrimaryHover / colorPrimaryActive, so default-button hover text and borders, the input
+ * hover border and the checked-checkbox hover fill follow them too.
  */
 const PRIMARY_STATES: Record<ThemeName, { hover: string; active: string }> = {
-  light: { hover: '#285f7a', active: '#245a74' },
+  light: { hover: '#285f7a', active: '#1c4e69' },
   dark: { hover: '#8cc4de', active: '#5d9fbf' },
 };
 
 /**
- * The antd theme for one colour scheme. Kept out of providers.tsx so antdTheme.test.ts can
+ * The antd theme for one colour scheme. Kept out of providers.tsx so antdTheme.test.tsx can
  * resolve the tokens antd actually draws with.
  */
 export function antdThemeConfig(name: ThemeName): ThemeConfig {
