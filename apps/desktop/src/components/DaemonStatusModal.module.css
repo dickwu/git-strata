@@ -29,7 +29,7 @@
   font-size: 13px;
   font-weight: 600;
 }
-/* A sub-heading under an h3 (Busy: Recent events). */
+/* A sub-heading under an h3 (Busy: Recent replies). */
 .h4 {
   margin: 12px 0 6px;
   font-size: 12px;
@@ -317,7 +317,9 @@
   background: none;
   font: inherit;
   color: inherit;
-  text-decoration: underline dotted;
+  text-align: inherit;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
   text-underline-offset: 3px;
   cursor: help;
 }

@@ -604,6 +604,16 @@ describe('daemon modal: sections other than Status', () => {
     expect(html).toMatch(
       /<li class="selectable"><span class="mono">store\/trash\/1794511000000-ab/
     );
+    // The newer daemon's list of units it still cannot measure.
+    const du = incidentDu();
+    du.scan = structuredClone(pbFixture.duScan);
+    const unit = pbFixture.duScan.unresolved![0]!.unit;
+    const pb = content({
+      status: answered(structuredClone(pbFixture.daemon) as DaemonStatus),
+      du: answered(du),
+      now: Date.parse(pbFixture.now),
+    });
+    expect(pb).toContain(`<li class="selectable"><span class="mono">${unit}</span>`);
   });
 
   test('the Leftover directories label takes focus and shows its tip on focus too', () => {
@@ -613,7 +623,7 @@ describe('daemon modal: sections other than Status', () => {
     );
     expect(rule('.hint')).toMatch(/cursor:\s*help/);
     const src = readFileSync(join(dir, 'DaemonStatusModal.tsx'), 'utf8');
-    expect(src).toContain("trigger={['hover', 'focus']}");
+    expect(src).toContain("title={st.leftoversTip} trigger={['hover', 'focus']}");
   });
 });
 
