@@ -27,6 +27,11 @@
   gap: 4px;
 }
 
+/* A checkbox ticks only on its own label, not anywhere along the row. */
+.setting :global(.ant-checkbox-wrapper) {
+  justify-self: start;
+}
+
 /* Under a checkbox, in line with its label (a 16px box and 8px of space). */
 .caption {
   margin: 0;

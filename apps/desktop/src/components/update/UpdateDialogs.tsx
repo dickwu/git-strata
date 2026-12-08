@@ -832,6 +832,7 @@ function SavingLine({ saving, error }: { saving?: boolean; error?: string }) {
   ) : null;
 }
 
+/** The Updates section and the footer, side by side: the parent `.stack` spaces them. */
 export function UpdateSettingsContent({
   state,
   automatic,
@@ -867,7 +868,12 @@ export function UpdateSettingsContent({
           <SavingLine saving={saving} error={error} />
         </div>
         {state.phase !== 'idle' && (
-          <p role={state.phase === 'check_failed' ? 'alert' : 'status'}>{updateCopy(state)}</p>
+          <p
+            role={state.phase === 'check_failed' ? 'alert' : 'status'}
+            className={state.phase === 'check_failed' ? css.error : undefined}
+          >
+            {updateCopy(state)}
+          </p>
         )}
       </Section>
       <div className={css.footer}>

@@ -726,6 +726,7 @@ describe('update confirmation and settings', () => {
     expect(controlled).not.toContain('disabled=""');
     expect(controlled).not.toContain('checked=""');
     expect(controlled).toContain('Couldn&#x27;t check for updates');
+    expect(controlled).toMatch(new RegExp(`<p role="alert" class="${css.error}">Couldn`));
   });
 
   test('Open at login is default-off and follows the OS state when a handler is given', () => {
@@ -749,6 +750,8 @@ describe('update confirmation and settings', () => {
     const caption = `<p class="${css.caption} ${css.help}">`;
     expect(general).toContain(`${caption}Start GIT STRATA in the menu bar`);
     expect(updates).toContain(`${caption}Update checks make one HTTPS request`);
+    expect(rule('.setting :global(.ant-checkbox-wrapper)')).toMatch(/justify-self:\s*start/);
+    expect(rule('.error')).toMatch(/color:\s*var\(--sev-red\)/);
     expect(rule('.caption')).toMatch(/padding-left:\s*24px/);
     expect(rule('.help')).toMatch(/color:\s*var\(--text-muted\)/);
   });
