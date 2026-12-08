@@ -757,6 +757,57 @@ describe('daemon screen', () => {
     expect(shown(html)).not.toContain('secs_since_epoch');
   });
 
+  test('facts grid: labels once, no Descriptions, the socket path with its own Copy', () => {
+    const html = screen(answered(incidentStatus()));
+    expect(html).not.toContain('ant-descriptions');
+    expect(html).toContain('<div class="content narrow">');
+    for (const label of ['Socket', 'Reconcile runs', 'Holds', 'Storage']) {
+      expect(html).toContain(`>${label}</dt>`);
+    }
+    // The label is not repeated inside its value.
+    expect(html).not.toMatch(/<dd[^>]*>[^<]*Reconcile runs/);
+    expect(html).not.toMatch(/<dd[^>]*>[^<]*holds?\b/);
+    expect(html).toContain('>None yet</span>');
+    expect(html).toContain(`<span class="${facts.figure}">1</span>`); // the one hold
+    expect(html).toContain('aria-label="Copy socket path"');
+    expect(html.split(`<span class="${facts.seg}">`).join('').split('</span>').join('')).toContain(
+      '/tmp/daemon.sock'
+    );
+  });
+
+  test('headings use panel-title, requests waiting are a two-column list, ids are inline mono links', () => {
+    const html = screen(answered(incidentStatus()));
+    expect(html).not.toMatch(/<h2 style=/);
+    expect(html.match(/<h2 class="panel-title">/g)?.length).toBeGreaterThanOrEqual(2);
+    expect(html).toContain(
+      '<dl class="repo-queue"><dt><span class="mono">tool</span></dt><dd>2</dd></dl>'
+    );
+    expect(html).not.toContain('ant-list');
+    const src = readFileSync(join(dir, 'DaemonScreen.tsx'), 'utf8');
+    expect(src).toMatch(/<span className="mono">\{id\}<\/span>/);
+    expect(src).not.toMatch(/style=\{\{/);
+    const globals = readFileSync(join(dir, '../app/globals.css'), 'utf8');
+    const decls = (selector: string) =>
+      globals.match(new RegExp(`(?:^|\\n)${selector.replace(/[.]/g, '\\.')} \\{([^}]*)\\}`))?.[1] ??
+      '';
+    expect(decls('.repo-queue dd')).toMatch(/font-variant-numeric:\s*tabular-nums/);
+    expect(decls('.content.narrow')).toMatch(/max-width:\s*880px/);
+  });
+
+  test('loading is a small spinner and a muted line, not an Empty', () => {
+    const pending = {
+      ...answered(undefined),
+      data: undefined,
+      isSuccess: false,
+      isPending: true,
+      dataUpdatedAt: 0,
+    } as unknown as UseQueryResult<DaemonStatus>;
+    const html = screen(pending);
+    expect(html).toContain('screen-loading');
+    expect(html).toContain('ant-spin');
+    expect(html).not.toContain('ant-empty');
+  });
+
   // Claude impl-r1 NB7: classified from the cached reply, the hold would keep aging and turn
   // amber at 30 min while the daemon is not answering (the modal already guarded this).
   test('daemon not answering: nothing classified or aged from the cached reply', () => {

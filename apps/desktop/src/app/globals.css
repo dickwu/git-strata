@@ -182,6 +182,12 @@ kbd,
   min-width: 0;
 }
 
+/* A screen of panels at a readable width (the Daemon screen). */
+.content.narrow {
+  gap: 16px;
+  max-width: 880px;
+}
+
 .statusbar {
   grid-area: status;
   display: flex;
@@ -668,6 +674,29 @@ kbd,
   font-weight: 600;
   line-height: 22px;
   overflow-wrap: break-word;
+}
+/* Requests waiting per repo: the repo, then its count beside it in tabular figures. */
+.repo-queue {
+  display: grid;
+  grid-template-columns: fit-content(70%) max-content;
+  justify-content: start;
+  align-items: baseline;
+  column-gap: 16px;
+  row-gap: 4px;
+  margin: 0;
+}
+.repo-queue dt {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.repo-queue dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.screen-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 .waiting-group + .waiting-group {
   margin-top: 16px;

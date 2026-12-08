@@ -196,9 +196,10 @@ export const copy = {
       'This daemon predates the API version field, so the app reads it gently: session status is fetched less often.',
     /** A failed poll keeps the last good reply on show for up to 60 s (as the status bar). */
     lastAnswer: (ago: string) => `Showing the daemon's last answer (${ago}).`,
-    reconcile: (runs: number) =>
-      runs === 0 ? 'No reconcile has run since the daemon started.' : `Reconcile runs: ${runs}`,
-    holds: (n: number) => (n === 0 ? 'No holds' : n === 1 ? '1 hold' : `${n} holds`),
+    reconcile: 'Reconcile runs',
+    reconcileNone: 'None yet',
+    holds: 'Holds',
+    holdsNone: 'None',
     waiting: 'Requests waiting per repo',
     noneWaiting: 'Nothing is queued.',
     warnings: 'Warnings',
