@@ -81,12 +81,14 @@
 /* The status line while the update is moving: a slow breathing dot, then the words. */
 .line {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
 }
 
+/* The dot centres on the first line (13px text on a 20px line), so a wrapped line does not move it. */
 .pulse {
   flex: none;
+  margin-top: 6px;
   width: 8px;
   height: 8px;
   border-radius: 50%;
@@ -133,6 +135,11 @@
   display: grid;
   gap: 8px;
   justify-items: start;
+}
+
+/* The skill command's output keeps the full width. */
+.group .notes {
+  justify-self: stretch;
 }
 
 /*

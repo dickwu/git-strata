@@ -391,11 +391,12 @@ describe('update progress', () => {
     );
     expect(html).toContain('>Daemon log</dt>');
     expect(html).toContain('aria-label="Copy daemon log path"');
-    expect(html).not.toContain(`<code class="${css.code}"`);
-    const footer = html.slice(html.indexOf(`class="${css.footer}"`));
-    expect(html.indexOf('Copy diagnostics')).toBe(
-      html.indexOf('Copy diagnostics', html.indexOf(`class="${css.footer}"`))
-    );
+    expect(moduleCss).not.toMatch(/^\.code\b/m);
+    expect(html).toContain(`<code class="mono ${facts.path}">`);
+    const footerAt = html.indexOf(`class="${css.footer}"`);
+    expect(footerAt).toBeGreaterThan(0);
+    expect(html.slice(0, footerAt)).not.toContain('Copy diagnostics');
+    const footer = html.slice(footerAt);
     expect(footer.indexOf('Copy diagnostics')).toBeGreaterThan(0);
     expect(footer.indexOf('Copy diagnostics')).toBeLessThan(footer.indexOf('Start daemon'));
     expect(footer.indexOf('Start daemon')).toBeLessThan(footer.indexOf('>Close<'));
@@ -435,6 +436,9 @@ describe('update progress', () => {
     );
     expect(errored).not.toContain(css.pulse);
     expect(rule('.pulse')).toMatch(/animation:\s*breathe/);
+    expect(rule('.pulse')).toMatch(/margin-top:\s*6px/);
+    expect(rule('.line')).toMatch(/align-items:\s*flex-start/);
+    expect(moduleCss).toMatch(/@keyframes breathe\b/);
   });
 
   test('drain work is a styled list and an unlisted-work note is a paragraph, not an orphan dd', () => {
@@ -480,6 +484,7 @@ describe('update progress', () => {
     expect(html).toContain(`<div class="${css.group}">`);
     expect(rule('.group')).toMatch(/gap:\s*8px/);
     expect(rule('.group')).toMatch(/justify-items:\s*start/);
+    expect(rule('.group .notes')).toMatch(/justify-self:\s*stretch/);
   });
 
   test('the progress dialog title is a plain title span', () => {

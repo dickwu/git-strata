@@ -540,8 +540,7 @@ export function UpdateProgressContent({
   // A slow breathing dot while the update is moving and nothing has failed.
   const working = !failed && isActive(state);
   const hasActions = Boolean(
-    (state.phase === 'daemon_failed' && (recovery?.start || recovery?.rollback)) ||
-    diagnostics ||
+    diagnostics || // covers daemon_failed, where the recovery buttons show
     (slowStop && !cancelPending) ||
     canCancel ||
     onClose ||
