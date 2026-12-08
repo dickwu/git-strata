@@ -251,7 +251,8 @@ kbd,
   font-weight: 600;
 }
 
-/* The title bar's search button: the same row, shrunk to its icon and shortcut (after .nav-item, equal specificity). */
+/* The title bar's search button: the same row, shrunk to its icon and shortcut. It comes after
+   .nav-item, and the two have equal specificity. */
 .titlebar-search {
   width: auto;
   height: 24px;
@@ -279,6 +280,10 @@ kbd,
 .palette-hint {
   flex: none;
   margin-left: auto;
+}
+/* On the active row the hint takes the row's text colour: muted on the tint is about 4.1:1 in dark. */
+.nav-item[data-active='true'] .palette-hint {
+  color: inherit;
 }
 
 .dot {

@@ -37,7 +37,9 @@ export function PaletteList({
           <span className="palette-label" title={e.label}>
             {e.label}
           </span>
-          {e.hint && <span className="mono muted palette-hint">{e.hint}</span>}
+          {e.hint && e.hint !== e.label && (
+            <span className="mono muted palette-hint">{e.hint}</span>
+          )}
         </div>
       ))}
     </div>
