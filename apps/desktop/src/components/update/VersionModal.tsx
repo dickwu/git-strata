@@ -108,7 +108,7 @@ function UpdateStatus({ update, liveSchema }: { update: VersionUpdate; liveSchem
 }
 
 /**
- * The version modal's body: the facts in groups (Versions, Running daemon, Install), the
+ * The version modal's body: the facts in groups (Components, Running daemon, Install), the
  * update status, and one footer row with every action. Nothing else of the daemon status (no
  * warnings, storage or setup actions); those stay in the daemon modal.
  */

@@ -13,66 +13,92 @@ function sheets(dir: string): string[] {
   });
 }
 
-/** The declaration block of the first rule whose selector list starts with `start`. */
-function block(css: string, start: string): string {
-  const at = css.indexOf(start);
-  expect(at).toBeGreaterThanOrEqual(0);
-  const open = css.indexOf('{', at);
-  return css.slice(open + 1, css.indexOf('}', open));
+/** Every `selector { declarations }` pair in a sheet with no nesting or at-rules inside. */
+function rules(css: string): { selector: string; body: string }[] {
+  const flat = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  return [...flat.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({
+    selector: m[1]!.replace(/\s+/g, ' ').trim(),
+    body: m[2]!,
+  }));
 }
+
+/** The rule whose selector list contains `member` as one whole entry, in order of appearance. */
+function ruleWith(member: string) {
+  const hit = rules(globals).filter(
+    (r) =>
+      r.selector.split(/,\s*(?![^()]*\))/).some((s) => s.trim() === member) &&
+      /user-select/.test(r.body)
+  );
+  expect(hit.length).toBeGreaterThan(0);
+  return hit[0]!;
+}
+
+const sets = (body: string, value: string) =>
+  new RegExp(`(?<!-)user-select:\\s*${value}`).test(body) &&
+  new RegExp(`-webkit-user-select:\\s*${value}`).test(body);
 
 describe('selection policy (globals.css)', () => {
   test('the page is unselectable, in both spellings', () => {
-    const rule = block(globals, 'html,\nbody {\n  user-select: none');
-    expect(rule).toMatch(/(?<!-)user-select:\s*none/);
-    expect(rule).toMatch(/-webkit-user-select:\s*none/);
-    expect(rule).toMatch(/cursor:\s*default/);
+    const rule = ruleWith('body');
+    expect(rule.selector).toBe('html, body');
+    expect(sets(rule.body, 'none')).toBe(true);
+    expect(rule.body).toMatch(/cursor:\s*default/);
   });
 
-  test('form fields, code and identifiers opt back in, in both spellings', () => {
-    const at = globals.indexOf('input,\ntextarea,');
-    expect(at).toBeGreaterThan(0);
-    const open = globals.indexOf('{', at);
-    const selectors = globals.slice(at, open);
+  test('form fields, code and identifiers opt back in, one whole selector each', () => {
+    const rule = ruleWith('input');
+    const members = rule.selector.split(/,\s*/);
     for (const s of [
       'input',
       'textarea',
       "[contenteditable='true']",
       'code',
       'pre',
+      'kbd',
       '.mono',
       '.inline-code',
       '.selectable',
       "[role='alert']",
     ]) {
-      expect(selectors).toContain(s);
+      expect(members).toContain(s);
     }
-    const rule = globals.slice(open + 1, globals.indexOf('}', open));
-    expect(rule).toMatch(/(?<!-)user-select:\s*text/);
-    expect(rule).toMatch(/-webkit-user-select:\s*text/);
+    expect(sets(rule.body, 'text')).toBe(true);
   });
 
-  test('text inside a clickable control stays unselectable', () => {
-    const at = globals.indexOf(':is(button, a, summary, label');
-    expect(at).toBeGreaterThan(0);
-    const rule = block(globals, ':is(button, a, summary, label');
-    expect(rule).toMatch(/(?<!-)user-select:\s*none/);
-    expect(rule).toMatch(/-webkit-user-select:\s*none/);
-    expect(globals.slice(at, globals.indexOf('{', at))).toContain(':is(code, .mono, .inline-code)');
+  test('a clickable control, and code inside one, is never selectable', () => {
+    const ownSelector = ":is(button, a, summary, label, [role='option'], [role='button'])";
+    const own = rules(globals).find((r) => r.selector === ownSelector);
+    expect(own).toBeDefined();
+    expect(sets(own!.body, 'none')).toBe(true);
+    const inner = rules(globals).find((r) => r.selector.includes(':is(code, pre, kbd, .mono'));
+    expect(inner).toBeDefined();
+    expect(inner!.selector).toContain("[role='option']");
+    expect(inner!.selector).toContain('.sessions-table .ant-table-row');
+    expect(inner!.selector).toContain(':is(code, pre, kbd, .mono, .inline-code)');
+    expect(sets(inner!.body, 'none')).toBe(true);
   });
 
-  test('the clickable-control rule comes after the opt-in rule, so it wins', () => {
-    expect(globals.indexOf(':is(button, a, summary, label')).toBeGreaterThan(
-      globals.indexOf('input,\ntextarea,')
+  test('the control rules follow the opt-in rule, so they win equal specificity', () => {
+    const at = (needle: string) => globals.indexOf(needle);
+    expect(at(":is(button, a, summary, label, [role='option'], [role='button'])")).toBeGreaterThan(
+      at('input,\ntextarea,')
     );
   });
 
-  test('every user-select in any sheet has its -webkit- twin', () => {
+  test('every rule that sets user-select sets its -webkit- twin with the same value', () => {
+    let seen = 0;
     for (const file of sheets(src)) {
-      const css = readFileSync(file, 'utf8');
-      const plain = css.match(/(?<!-)user-select:\s*[\w-]+/g) ?? [];
-      const prefixed = css.match(/-webkit-user-select:\s*[\w-]+/g) ?? [];
-      expect({ file, n: prefixed.length }).toEqual({ file, n: plain.length });
+      for (const r of rules(readFileSync(file, 'utf8'))) {
+        const plain = [...r.body.matchAll(/(?<!-)user-select:\s*([\w-]+)/g)].map((m) => m[1]);
+        const prefixed = [...r.body.matchAll(/-webkit-user-select:\s*([\w-]+)/g)].map((m) => m[1]);
+        seen += plain.length;
+        expect({ file, selector: r.selector, prefixed }).toEqual({
+          file,
+          selector: r.selector,
+          prefixed: plain,
+        });
+      }
     }
+    expect(seen).toBeGreaterThan(8);
   });
 });

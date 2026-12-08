@@ -79,9 +79,10 @@ body {
  * away is opted back in: form fields, code and identifiers (.mono, .inline-code, <code>, <pre>),
  * alerts, and anything marked .selectable. Inputs and textareas must opt in explicitly: in
  * WKWebView an inherited "none" on the prefixed property can stop them taking typing.
- * Text inside a clickable control stays unselectable, so a click is always a click; the place
- * it leads to shows the value with a Copy button. Every unprefixed rule here is written with its
- * prefixed twin (selection.test.ts checks every sheet).
+ * A clickable control is never selectable, even inside an opted-in block, and neither is code
+ * inside one: a click is always a click, and the place it leads to shows the value with a Copy
+ * button. The control rules come after the opt-in rule, so they win ties. Every unprefixed
+ * rule here is written with its prefixed twin (selection.test.ts checks every sheet).
  */
 html,
 body {
@@ -103,8 +104,12 @@ kbd,
   -webkit-user-select: text;
   cursor: auto;
 }
+:is(button, a, summary, label, [role='option'], [role='button']) {
+  user-select: none;
+  -webkit-user-select: none;
+}
 :is(button, a, summary, label, [role='option'], .sessions-table .ant-table-row)
-  :is(code, .mono, .inline-code) {
+  :is(code, pre, kbd, .mono, .inline-code) {
   user-select: none;
   -webkit-user-select: none;
   cursor: inherit;

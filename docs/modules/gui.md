@@ -1522,7 +1522,7 @@ menu bar and Settings. Opening Versions also runs that check when the last resul
 previous launch or is older than an hour. Automatic checks (after 15 seconds, every six hours,
 and on wake when a check is due) still run in the background; a cached “Up to date” from an
 earlier session is not treated as a check in this one.
-The facts sit in titled groups (Versions, Running daemon, Install, then Update) on one
+The facts sit in titled groups (Components, Running daemon, Install, then Update) on one
 label/value grid with no colons; versions, schema, PID and paths are monospace. The PID and
 each path have a `Copy` button, and a path wraps only after a slash. `Restart daemon`,
 the check button and `Update to X` share one bottom row with `Settings`.
