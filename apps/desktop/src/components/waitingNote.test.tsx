@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CopyCommand } from './CopyCommand';
+import { WaitingList } from './WaitingNote';
+import type { WaitingGroup } from '@/lib/view';
 
 const css = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
 
@@ -84,5 +86,61 @@ describe('Waiting for you panel layout', () => {
     expect(surface).not.toContain('flex-direction: column');
     expect(surface).toContain('var(--bg-sunken)');
     expect(surface).toContain('border: 1px solid var(--border)');
+  });
+});
+
+describe('Waiting list rendering', () => {
+  const groups: WaitingGroup[] = [
+    {
+      repo: 'admin',
+      applying: [],
+      items: [
+        {
+          key: 'deps:7',
+          kind: 'deps',
+          number: 7,
+          repo: 'admin',
+          session: 's-abc',
+          since: null,
+          summary: '3 packages changed',
+          summarySince: 'session_base',
+          mode: 'confirm',
+          affected: [{ id: 's-def', ticket: null }],
+        },
+        { key: 'relax', kind: 'relax', number: 0, repo: 'admin', session: null, since: null },
+        {
+          key: 'deferred:2',
+          kind: 'deferred',
+          number: 2,
+          repo: 'admin',
+          session: 's-old',
+          since: null,
+        },
+      ],
+    },
+  ];
+  const html = renderToStaticMarkup(<WaitingList groups={groups} stale />);
+
+  test('session ids are mono, with a ticket fallback; the base note joins the summary line', () => {
+    expect(html).toContain('<span class="mono">s-abc</span>');
+    expect(html).toContain('No ticket · <span class="mono">s-def</span>');
+    expect(html).toMatch(
+      /3 packages changed<span class="muted"> · since session base<\/span><\/p>/
+    );
+  });
+
+  test('Review, Open Daemon and Open oldest session share one end-of-line action class', () => {
+    expect(html.match(/waiting-action/g)?.length).toBe(3);
+    expect(html).toContain('waiting-action waiting-review');
+    const action = rule('.waiting-action');
+    expect(action).toContain('margin-left: auto');
+    expect(action).toContain('flex: none');
+  });
+
+  test('stale text is the red severity token; repo headings are 13px semibold; the dot is amber', () => {
+    expect(html).toContain('class="waiting-stale"');
+    expect(rule('.waiting-stale')).toContain('color: var(--sev-red)');
+    expect(rule('.waiting-group h3')).toMatch(/font-size: 13px;\s+font-weight: 600/);
+    expect(rule(".dot[data-state='waiting']")).toContain('var(--sev-amber)');
   });
 });

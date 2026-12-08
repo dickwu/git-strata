@@ -261,6 +261,10 @@ kbd,
 .dot[data-state='down'] {
   background: var(--danger);
 }
+/* Something waits for the user: amber, like the status bar chip and the tray badge. */
+.dot[data-state='waiting'] {
+  background: var(--sev-amber);
+}
 
 /* Focus is always visible (§8.2). */
 :focus-visible {
@@ -610,9 +614,14 @@ kbd,
   height: auto;
   font-size: 12px;
 }
+/* Review, Open Daemon and Open oldest session sit at the end of the line, never wrapping alone. */
+.waiting-action {
+  margin-left: auto;
+  flex: none;
+}
 .waiting-stale {
   margin: 0 0 8px;
-  color: var(--danger);
+  color: var(--sev-red);
   font-size: 12px;
 }
 
@@ -651,6 +660,10 @@ kbd,
   font-size: 14px;
   overflow-wrap: break-word;
 }
+.waiting-group h3 {
+  font-size: 13px;
+  font-weight: 600;
+}
 .waiting-group + .waiting-group {
   margin-top: 16px;
 }
@@ -665,8 +678,31 @@ kbd,
   font-size: 12px;
   position: relative;
 }
+/* The summary reads like the waiting chip: same size, padding and hover; its own marker. */
 .applying-note summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: -8px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  list-style: none;
   cursor: pointer;
+}
+.applying-note summary::-webkit-details-marker {
+  display: none;
+}
+.applying-note summary::before {
+  content: '▸';
+}
+.applying-note[open] summary::before {
+  content: '▾';
+}
+.applying-note summary:hover,
+.applying-note[open] summary {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .applying-list {
   position: absolute;
