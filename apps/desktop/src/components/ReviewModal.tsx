@@ -19,7 +19,9 @@ import { short } from '@/lib/view';
 import type { Proposal } from '@/lib/types';
 import { useNav } from '@/stores/nav';
 import { targetKey, useReview, type ReviewTarget } from '@/stores/review';
+import { CopyCommand } from './CopyCommand';
 import { errorText } from './ErrorNote';
+import { Copyable, Facts, PathText, Row } from './Facts';
 import css from './ReviewModal.module.css';
 
 const t = copy.review;
@@ -52,35 +54,6 @@ function useFreshSince(keys: QueryKey[]): [number, () => void] {
     };
   }, [reread]);
   return [since, reread];
-}
-
-function useCopy(): [string | null, (text: string, key: string) => void] {
-  const [done, setDone] = useState<string | null>(null);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(
-    () => () => {
-      if (timer.current) clearTimeout(timer.current);
-    },
-    []
-  );
-  const run = useCallback((text: string, key: string) => {
-    const ok = () => setDone(key);
-    const fail = () => setDone(`!${key}`);
-    try {
-      void navigator.clipboard.writeText(text).then(ok, fail);
-    } catch {
-      fail();
-    }
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setDone(null), 1600);
-  }, []);
-  return [done, run];
-}
-
-function copyLabel(done: string | null, key: string, idle: string): string {
-  if (done === key) return t.copied;
-  if (done === `!${key}`) return t.copyFailed;
-  return idle;
 }
 
 /** A read failure as plain text: no Start daemon button inside a review (that acts on the service). */
@@ -121,36 +94,68 @@ function Origin({ p }: { p: Proposal }) {
   );
 }
 
-function Facts({ p }: { p: Proposal }) {
+/** What the proposal is about: the main commit it was made at and the dependency change. */
+export function ProposalFacts({ p }: { p: Proposal }) {
   const changed = inputsChanged(p);
   return (
-    <dl className={css.facts}>
-      {p.head && (
-        <>
-          <dt>{t.mainAt}</dt>
-          <dd>
+    <div className={css.facts}>
+      <Facts>
+        {p.head && (
+          <Row label={t.mainAt}>
             <span className="mono" title={p.head}>
               {short(p.head)}
             </span>
-          </dd>
-        </>
-      )}
-      <dt>{t.deps}</dt>
-      <dd>
-        <span className="mono" title={p.from}>
-          {short(p.from, 8)}
-        </span>
-        <span className={css.arrow} aria-hidden>
-          {' → '}
-        </span>
-        <span className="mono" title={p.to}>
-          {short(p.to, 8)}
-        </span>
-        {changed !== null && (
-          <span className={css.inputs}>{changed ? t.inputsChanged : t.inputsSame}</span>
+          </Row>
         )}
-      </dd>
-    </dl>
+        <Row label={t.deps}>
+          <span className="mono" title={p.from}>
+            {short(p.from, 8)}
+          </span>
+          <span className={css.arrow} aria-hidden>
+            {' → '}
+          </span>
+          <span className="mono" title={p.to}>
+            {short(p.to, 8)}
+          </span>
+          {changed !== null && (
+            <span className={css.inputs}>{changed ? t.inputsChanged : t.inputsSame}</span>
+          )}
+        </Row>
+      </Facts>
+    </div>
+  );
+}
+
+/** The session and repo a conflict list belongs to. */
+export function ConflictFacts({ session, repo }: { session: string; repo: string }) {
+  return (
+    <div className={css.facts}>
+      <Facts>
+        <Row label={t.conflictSession}>
+          <span className="mono">{session}</span>
+        </Row>
+        <Row label={t.conflictRepo}>
+          <span className="mono">{repo}</span>
+        </Row>
+      </Facts>
+    </div>
+  );
+}
+
+/** One row per conflicted path: shown as the session reports it, copied as the full path. */
+export function ConflictPaths({ paths, full }: { paths: string[]; full: (rel: string) => string }) {
+  return (
+    <ul className={css.paths}>
+      {paths.map((path) => (
+        <li key={path}>
+          <Copyable copy={full(path)} label={`Copy ${full(path)}`}>
+            <span title={full(path)}>
+              <PathText path={path} />
+            </span>
+          </Copyable>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -172,7 +177,7 @@ function Rows({ v, onOpen }: { v: Verdict; onOpen: (s: string) => void }) {
           {row.conflicts > 0 && (
             <span className={css.rowConflicts}>{t.result.conflicts(row.conflicts)}</span>
           )}
-          {row.detail && <span className={css.rowDetail}>{row.detail}</span>}
+          {row.detail && <span className={`${css.rowDetail} selectable`}>{row.detail}</span>}
         </li>
       ))}
     </ul>
@@ -205,7 +210,6 @@ function DepsReview({
   const { open, close, approving, unseen: unseenAll, readyAt, start, markSeen } = useReview();
   const openSession = useNav((s) => s.openSession);
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
-  const [done, copyText] = useCopy();
   const slow = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -276,12 +280,6 @@ function DepsReview({
     openSession(s);
   };
 
-  const commandButton = (
-    <Button onClick={() => copyText(t.command(target.id), 'cmd')}>
-      {copyLabel(done, 'cmd', t.copyCommand)}
-    </Button>
-  );
-
   let body: React.ReactNode;
   let footer: React.ReactNode;
   if (phase.kind === 'confirming') {
@@ -315,17 +313,11 @@ function DepsReview({
       <>
         <ReadError error={readError} />
         <p className={css.note}>{t.readFailed}</p>
-        <p className={css.terminal}>
-          {t.terminal} <code className="mono">{t.command(target.id)}</code>
-        </p>
+        <p className={css.terminal}>{t.terminal}</p>
+        <CopyCommand command={t.command(target.id)} />
       </>
     );
-    footer = (
-      <>
-        {commandButton}
-        <Button onClick={close}>{t.close}</Button>
-      </>
-    );
+    footer = <Button onClick={close}>{t.close}</Button>;
   } else if (!fresh) {
     body = (
       <div className={css.loading}>
@@ -354,10 +346,10 @@ function DepsReview({
     body = (
       <>
         <div className={css.stateLine}>
-          <Tag className={css.tag}>Pending</Tag>
+          <Tag className={css.tag}>{t.pending}</Tag>
+          <Origin p={p} />
         </div>
-        <Origin p={p} />
-        <Facts p={p} />
+        <ProposalFacts p={p} />
         <section className={css.section} aria-labelledby="review-scope">
           <h3 id="review-scope" className={css.h}>
             {t.scopeHeading}
@@ -371,15 +363,13 @@ function DepsReview({
           <p>{t.prompt(p.id)}</p>
           <p className={css.strong}>{t.promptCheck}</p>
         </section>
-        <p className={css.terminal}>
-          {t.terminal} <code className="mono">{t.command(p.id)}</code>
-        </p>
+        <p className={css.terminal}>{t.terminal}</p>
+        <CopyCommand command={t.command(p.id)} />
         {approving !== null && <Banner tone="warning" title={t.result.inFlight} />}
       </>
     );
     footer = (
       <>
-        {commandButton}
         <Button onClick={close}>{t.close}</Button>
         <Button type="primary" htmlType="button" disabled={!canApprove} onClick={onApprove}>
           {t.approve}
@@ -406,7 +396,6 @@ function ConflictReview({ target }: { target: Extract<ReviewTarget, { kind: 'con
   const [since] = useFreshSince(keys);
   const { close } = useReview();
   const openSession = useNav((s) => s.openSession);
-  const [done, copyText] = useCopy();
   // The newest successful read wins: a failed detail refresh must not hide a fresher list.
   const source = [one, list]
     .filter((q) => q.data !== undefined && q.dataUpdatedAt > 0)
@@ -424,12 +413,7 @@ function ConflictReview({ target }: { target: Extract<ReviewTarget, { kind: 'con
   const error = !fresh && readError(one) && readError(list) ? one.error : null;
   return (
     <div className={css.body}>
-      <dl className={css.facts}>
-        <dt>{t.conflictSession}</dt>
-        <dd className="mono">{target.session}</dd>
-        <dt>{t.conflictRepo}</dt>
-        <dd className="mono">{target.repo}</dd>
-      </dl>
+      <ConflictFacts session={target.session} repo={target.repo} />
       {error ? (
         <ReadError error={error} />
       ) : !fresh ? (
@@ -442,18 +426,7 @@ function ConflictReview({ target }: { target: Extract<ReviewTarget, { kind: 'con
         <>
           <p>{t.conflictNote}</p>
           <h3 className={css.h}>{t.conflictPaths(paths.length)}</h3>
-          <ul className={css.paths}>
-            {paths.map((path) => (
-              <li key={path}>
-                <span className="mono" title={full(path)}>
-                  {path}
-                </span>
-                <Button size="small" type="text" onClick={() => copyText(full(path), path)}>
-                  {copyLabel(done, path, t.copyPath)}
-                </Button>
-              </li>
-            ))}
-          </ul>
+          <ConflictPaths paths={paths} full={full} />
         </>
       )}
       <div className={css.footer}>
