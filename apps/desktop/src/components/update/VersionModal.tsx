@@ -133,7 +133,7 @@ export function VersionContent({
   const missing = <span className="muted">Not reported</span>;
   return (
     <div className={css.versions}>
-      <Section title="Versions">
+      <Section title="Components">
         <Facts>
           <Row label="App">
             <span className="mono">{appVersion ?? '?'}</span>

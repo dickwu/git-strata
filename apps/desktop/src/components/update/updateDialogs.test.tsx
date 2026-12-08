@@ -279,7 +279,15 @@ describe('update progress', () => {
         detail: {
           reason: 'drain_timeout',
           waited_s: 185,
-          blockers: [{ kind: 'request', method: 'push', repo: 'staff-api', phase: 'locked', started_at: '2026-12-02T12:19:11Z' }],
+          blockers: [
+            {
+              kind: 'request',
+              method: 'push',
+              repo: 'staff-api',
+              phase: 'locked',
+              started_at: '2026-12-02T12:19:11Z',
+            },
+          ],
         },
       },
     };
@@ -700,7 +708,8 @@ test('an unrecorded rollback handoff reads as a next step, not the raw error', (
     running: false,
     error: {
       code: 'Unknown',
-      message: 'GIT STRATA 0.3.6 is restored, but the rollback could not be finished for it: EACCES',
+      message:
+        'GIT STRATA 0.3.6 is restored, but the rollback could not be finished for it: EACCES',
       detail: { reason: 'update_handoff_unrecorded', from: '0.3.6' },
     },
   };
@@ -753,7 +762,7 @@ const versions = () =>
 test('Versions groups its facts under headings on one label/value grid', () => {
   const html = versions();
   const order = [
-    '>Versions</h2>',
+    '>Components</h2>',
     '>App</dt>',
     '>Daemon</dt>',
     '>Store schema</dt>',

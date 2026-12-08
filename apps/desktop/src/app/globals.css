@@ -73,6 +73,43 @@ body {
   overflow: hidden;
 }
 
+/*
+ * Selection policy. This is an app, not a page: chrome and prose are not selectable, so a drag
+ * or a double-click never paints a stray highlight over a label. What a user might need to take
+ * away is opted back in: form fields, code and identifiers (.mono, .inline-code, <code>, <pre>),
+ * alerts, and anything marked .selectable. Inputs and textareas must opt in explicitly: in
+ * WKWebView an inherited "none" on the prefixed property can stop them taking typing.
+ * Text inside a clickable control stays unselectable, so a click is always a click; the place
+ * it leads to shows the value with a Copy button. Every unprefixed rule here is written with its
+ * prefixed twin (selection.test.ts checks every sheet).
+ */
+html,
+body {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+input,
+textarea,
+[contenteditable='true'],
+code,
+pre,
+kbd,
+.mono,
+.inline-code,
+.selectable,
+[role='alert'] {
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: auto;
+}
+:is(button, a, summary, label, [role='option'], .sessions-table .ant-table-row)
+  :is(code, .mono, .inline-code) {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: inherit;
+}
+
 /* Shell grid (§5.1): titlebar 36, content, status bar 30. No sidebar (t87u). */
 .shell {
   display: grid;
@@ -630,6 +667,7 @@ body {
   min-width: 0;
   white-space: pre-wrap;
   user-select: text;
+  -webkit-user-select: text;
 }
 /* Each argv stays together. Hyphens in flags such as --repo are otherwise
  * soft wrap points, which hid "--" at the line end (t347u). A token longer
