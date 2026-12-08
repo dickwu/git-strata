@@ -1,5 +1,6 @@
 .stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
   padding-block: 6px;
 }
@@ -104,6 +105,7 @@
   display: flex;
   align-items: flex-start;
   gap: 8px;
+  overflow-wrap: anywhere;
 }
 
 /* The dot centres on the first line (13px text on a 20px line), so a wrapped line does not move it. */
@@ -135,6 +137,12 @@
 
 .alertBody p {
   margin: 0;
+}
+
+/* A checkbox ticks only on its own label, not anywhere along the row. */
+.stack > :global(.ant-checkbox-wrapper),
+.alertBody > :global(.ant-checkbox-wrapper) {
+  justify-self: start;
 }
 
 /* What the daemon is still doing while it drains: a heading, then its jobs, quieter. */

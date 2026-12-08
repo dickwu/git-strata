@@ -220,7 +220,7 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
       <Modal
         open={open}
         destroyOnHidden
-        title={resume ? 'Resume daemon move' : title}
+        title={<span className={css.title}>{resume ? 'Resume daemon move' : title}</span>}
         onCancel={() => setOpen(false)}
         keyboard={!running}
         closable={!running}
@@ -258,7 +258,7 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
         }
       >
         <div className={css.stack}>
-          {running && (
+          {running && !finished && (
             <BusyLine>
               {cancelling ? 'Checking whether the move can be cancelled…' : progressText(state)}
             </BusyLine>

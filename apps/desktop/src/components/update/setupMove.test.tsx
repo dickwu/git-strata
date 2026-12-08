@@ -24,8 +24,8 @@ describe('Move and Setup dialogs', () => {
   });
 
   test('each modal body sits in the stack, and the progress lines are BusyLines', () => {
-    expect(move).toContain('<div className={css.stack}>');
-    expect(setup).toContain('<div className={css.stack}>');
+    expect(move).toMatch(/<div className=\{css\.stack\}>[\s\S]*<\/div>\s*<\/Modal>/);
+    expect(setup).toMatch(/\{warning && \(\s*<div className=\{css\.stack\}>/);
     expect(move).toMatch(/<BusyLine>\s*\{cancelling/);
     expect(setup).toContain('<BusyLine>{progressText(phase)}</BusyLine>');
     // No bare progress paragraph or <output> is left for a running state.
@@ -34,17 +34,31 @@ describe('Move and Setup dialogs', () => {
   });
 
   test('code is inline-code and the manual steps are a numbered list', () => {
-    for (const src of [move, setup]) {
-      expect(src).not.toMatch(/<code>/);
-      expect(src.match(/<code\b/g)?.length).toBe(
-        src.match(/<code className="inline-code">/g)?.length
-      );
-    }
+    for (const src of [move, setup]) expect(src).not.toMatch(/<code>/);
+    expect(move.match(/<code className="inline-code">/g)?.length).toBe(2);
+    expect(setup.match(/<code className="inline-code">/g)?.length).toBe(1);
+    expect(move.match(/<code\b/g)?.length).toBe(2);
+    expect(setup.match(/<code\b/g)?.length).toBe(1);
     expect(move).toContain('<ol className={css.steps}>');
     expect(move).not.toMatch(/<ol>/);
     expect(move.match(/<div className=\{css\.alertBody\}>/g)?.length).toBe(3);
-    expect(move).not.toContain('<>\n                  <p>');
+    expect(move).not.toMatch(/description=\{\s*<>|\?\s*\(\s*<>/);
     expect(sheet).toMatch(/\.alertBody \{\s*display: grid;\s*gap: 8px;/);
+  });
+
+  test('the stack cannot outgrow the dialog, and a consent checkbox ticks only on its label', () => {
+    expect(sheet).toMatch(/\.stack \{[^}]*grid-template-columns: minmax\(0, 1fr\);/);
+    expect(sheet).toMatch(/\.line \{[^}]*overflow-wrap: anywhere;/);
+    expect(sheet).toMatch(
+      /\.stack > :global\(\.ant-checkbox-wrapper\),\s*\.alertBody > :global\(\.ant-checkbox-wrapper\) \{\s*justify-self: start;/
+    );
+  });
+
+  test('both dialog titles are the plain title span; the busy line hides once the move is finished', () => {
+    expect(move).toContain(
+      "<span className={css.title}>{resume ? 'Resume daemon move' : title}</span>"
+    );
+    expect(move).toMatch(/\{running && !finished && \(\s*<BusyLine>/);
   });
 
   test('the Setup consent is "Confirm store upgrade", titled as the other consent dialogs', () => {
@@ -65,6 +79,6 @@ describe('Move and Setup dialogs', () => {
   test('a closed Move dialog is its button only', () => {
     const html = renderToStaticMarkup(<MoveDaemon mode="resume" />);
     expect(html).toContain('Resume daemon move');
-    expect(html).not.toContain('ant-modal');
+    expect(html).not.toContain(css.stack);
   });
 });
