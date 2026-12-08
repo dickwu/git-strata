@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CopyCommand } from './CopyCommand';
-import { WaitingList } from './WaitingNote';
+import { WaitingList, WaitingNote } from './WaitingNote';
 import type { WaitingGroup } from '@/lib/view';
 
 const css = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
@@ -142,5 +142,38 @@ describe('Waiting list rendering', () => {
     expect(rule('.waiting-stale')).toContain('color: var(--sev-red)');
     expect(rule('.waiting-group h3')).toMatch(/font-size: 13px;\s+font-weight: 600/);
     expect(rule(".dot[data-state='waiting']")).toContain('var(--sev-amber)');
+  });
+
+  test('the trigger dot is amber in markup; a summary-less base note keeps its words', () => {
+    const trigger = renderToStaticMarkup(<WaitingNote groups={groups} />);
+    expect(trigger).toContain('class="dot" data-state="waiting"');
+    expect(trigger).not.toContain('data-state="down"');
+    const bare = renderToStaticMarkup(
+      <WaitingList
+        groups={[
+          {
+            repo: 'admin',
+            applying: [],
+            items: [
+              {
+                key: 'deps:9',
+                kind: 'deps',
+                number: 9,
+                repo: 'admin',
+                session: null,
+                since: null,
+                summarySince: 'session_base',
+                mode: 'apply',
+              },
+            ],
+          },
+        ]}
+      />
+    );
+    expect(bare).toContain('<span class="muted">since session base</span>');
+  });
+
+  test('the applying list clears the summary by a gap, not a fixed offset', () => {
+    expect(rule('.applying-list')).toContain('top: calc(100% + 4px)');
   });
 });

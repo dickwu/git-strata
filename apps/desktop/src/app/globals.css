@@ -614,7 +614,7 @@ kbd,
   height: auto;
   font-size: 12px;
 }
-/* Review, Open Daemon and Open oldest session sit at the end of the line, never wrapping alone. */
+/* Review, Open Daemon and Open oldest session sit at the end of their line; their labels never wrap. */
 .waiting-action {
   margin-left: auto;
   flex: none;
@@ -695,9 +695,11 @@ kbd,
 }
 .applying-note summary::before {
   content: '▸';
+  content: '▸' / '';
 }
 .applying-note[open] summary::before {
   content: '▾';
+  content: '▾' / '';
 }
 .applying-note summary:hover,
 .applying-note[open] summary {
@@ -706,7 +708,7 @@ kbd,
 }
 .applying-list {
   position: absolute;
-  top: 24px;
+  top: calc(100% + 4px);
   left: 0;
   box-sizing: border-box;
   width: min(520px, 80vw);
