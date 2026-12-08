@@ -265,6 +265,11 @@
   width: 96px;
   white-space: nowrap;
 }
+/* The "measuring" column is fixed too, so the name column alone gives way. */
+.projects td:last-child {
+  width: 88px;
+  white-space: nowrap;
+}
 .lockTable {
   width: 100%;
   color: var(--text-muted);

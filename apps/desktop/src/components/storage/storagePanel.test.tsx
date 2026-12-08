@@ -53,6 +53,20 @@ const rule = (sheet: string, selector: string) => {
 };
 const sheetOf = (name: string) => readFileSync(join(import.meta.dir, '..', name), 'utf8');
 
+const agg = (o: object = {}) => ({
+  allocated: 0,
+  logical: 0,
+  private: 0,
+  shared: 0,
+  as_of: '2026-11-27T20:00:00Z',
+  complete: true,
+  pending: 0,
+  stale: 0,
+  exact: true,
+  units: 1,
+  ...o,
+});
+
 const NOW = Date.parse('2026-11-27T20:00:00Z');
 const status = (): DaemonStatus => ({
   ...fixture<DaemonStatus>('daemon_status'),
@@ -99,19 +113,6 @@ describe('StoragePanelContent', () => {
 
   describe('a daemon with du.checkouts', () => {
     const features = ['daemon_status.activity', 'daemon_status.volume_name', 'du.checkouts'];
-    const agg = (o: object = {}) => ({
-      allocated: 0,
-      logical: 0,
-      private: 0,
-      shared: 0,
-      as_of: '2026-11-27T20:00:00Z',
-      complete: true,
-      pending: 0,
-      stale: 0,
-      exact: true,
-      units: 1,
-      ...o,
-    });
     const du = (): DuReply =>
       ({
         ...fixture<DuReply>('du'),
@@ -139,6 +140,8 @@ describe('StoragePanelContent', () => {
       expect(out).toContain('9.0 GB');
       expect(out).toContain('Measuring…');
       expect(out).toContain('Bases and dependencies by project');
+      // Three folders have a Copy button; the "by project" table has rows but no folders.
+      expect(out.match(/aria-label="Copy /g)).toHaveLength(3);
     });
 
     test('the feature without a projects field shows an empty-state note, not the old-daemon note', () => {
@@ -153,8 +156,9 @@ describe('StoragePanelContent', () => {
 
   test('the volume has its own heading; the panel title is a plain span', () => {
     const html = render();
-    expect(html).toContain('<h2 id="storage-volume-h"');
-    expect(html).toMatch(/<h2 id="storage-volume-h"[^>]*>Volume<\/h2><p/);
+    expect(html).toMatch(
+      /<section aria-labelledby="storage-volume-h"><h2 id="storage-volume-h"[^>]*>Volume<\/h2><p/
+    );
     expect(readFileSync(join(import.meta.dir, 'StoragePanel.tsx'), 'utf8')).toContain(
       'title={<span className={css.title}>{s.title}</span>}'
     );
@@ -166,26 +170,22 @@ describe('StoragePanelContent', () => {
       ({
         ...fixture<DuReply>('du'),
         projects: {
-          all: {},
+          all: agg(),
           repos: {
             tool: {
               path: '/Volumes/GWD/code/git strata/tool',
-              private: 9 * 1024 ** 3,
-              complete: true,
-              pending: 0,
-              exact: true,
-              as_of: '2026-11-27T20:00:00Z',
+              ...agg({ private: 9 * 1024 ** 3 }),
             },
           },
         },
-      }) as unknown as DuReply;
+      }) as DuReply;
     const out = () => render({ status: answered({ ...status(), features }), du: answered(du()) });
 
     test('a folder is a quiet path with a Copy button, in the row under its name; no tooltip', () => {
       const html = out();
       expect(html).toContain(`<code class="mono ${facts.path} ${facts.quiet}">`);
       expect(html).toContain('aria-label="Copy tool path"');
-      expect(html).toMatch(/<th scope="row">tool<div class="[^"]*">/);
+      expect(html).toMatch(new RegExp(`<th scope="row">tool<div class="${facts.copyable}">`));
       expect(html).not.toMatch(/<th[^>]*title=/);
       // The space in "git strata" is not a wrap point.
       expect(html).toContain(`<span class="${facts.seg}">git strata/</span>`);
@@ -197,6 +197,7 @@ describe('StoragePanelContent', () => {
       expect(rule(sheet, '.projects')).toMatch(/width:\s*100%/);
       expect(rule(sheet, '.projects .num')).toMatch(/width:\s*96px/);
       expect(rule(sheet, '.projects .num')).toMatch(/white-space:\s*nowrap/);
+      expect(rule(sheet, '.projects td:last-child')).toMatch(/width:\s*88px/);
     });
   });
 

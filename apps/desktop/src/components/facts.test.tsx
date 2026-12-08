@@ -17,8 +17,8 @@ describe('shared fact primitives', () => {
   });
 
   test('PathText takes an extra class after its own', () => {
-    const html = renderToStaticMarkup(<PathText path="/a/b" className="muted" />);
-    expect(html).toContain(`<code class="mono ${css.path} muted">`);
+    const html = renderToStaticMarkup(<PathText path="/a/b" className="extra" />);
+    expect(html).toContain(`<code class="mono ${css.path} extra">`);
   });
 
   test('the quiet modifier is a two-class rule, so it out-ranks .path whatever the load order', () => {
