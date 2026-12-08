@@ -12,11 +12,10 @@ export function Titlebar() {
       <span data-tauri-drag-region className="wordmark">
         {copy.app}
       </span>
-      <span data-tauri-drag-region style={{ flex: 1, alignSelf: 'stretch' }} />
+      <span data-tauri-drag-region className="titlebar-spacer" />
       <button
         type="button"
-        className="nav-item"
-        style={{ width: 'auto', height: 24, gap: 6 }}
+        className="nav-item titlebar-search"
         onClick={() => setPalette(true)}
         aria-label={copy.palette.open}
       >

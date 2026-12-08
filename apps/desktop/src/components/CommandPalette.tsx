@@ -8,6 +8,42 @@ import type { StatusReply } from '@/lib/types';
 import { useNav } from '@/stores/nav';
 import type { ThemeChoice } from '@/stores/theme';
 
+/** The matching entries as a listbox; the active row is the one Enter runs. */
+export function PaletteList({
+  entries,
+  active,
+  onActive,
+  onRun,
+}: {
+  entries: readonly Entry[];
+  active: number;
+  onActive: (index: number) => void;
+  onRun: (entry: Entry) => void;
+}) {
+  return (
+    <div id="palette-list" role="listbox" className="palette-list">
+      {entries.length === 0 && <div className="muted palette-empty">{copy.palette.empty}</div>}
+      {entries.map((e, i) => (
+        <div
+          key={e.key}
+          id={`palette-${e.key}`}
+          role="option"
+          aria-selected={i === active}
+          className="nav-item"
+          data-active={i === active}
+          onMouseEnter={() => onActive(i)}
+          onClick={() => onRun(e)}
+        >
+          <span className="palette-label" title={e.label}>
+            {e.label}
+          </span>
+          {e.hint && <span className="mono muted palette-hint">{e.hint}</span>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function CommandPalette({
   sessions,
   onRefresh,
@@ -86,36 +122,7 @@ export function CommandPalette({
         aria-controls="palette-list"
         aria-activedescendant={entries[active] ? `palette-${entries[active].key}` : undefined}
       />
-      <div
-        id="palette-list"
-        role="listbox"
-        style={{ marginTop: 8, maxHeight: 320, overflowY: 'auto' }}
-      >
-        {entries.length === 0 && (
-          <div className="muted" style={{ padding: 8 }}>
-            {copy.palette.empty}
-          </div>
-        )}
-        {entries.map((e, i) => (
-          <div
-            key={e.key}
-            id={`palette-${e.key}`}
-            role="option"
-            aria-selected={i === active}
-            className="nav-item"
-            data-active={i === active}
-            onMouseEnter={() => setActive(i)}
-            onClick={() => run(e)}
-          >
-            <span>{e.label}</span>
-            {e.hint && (
-              <span className="mono" style={{ marginLeft: 'auto', opacity: 0.7 }}>
-                {e.hint}
-              </span>
-            )}
-          </div>
-        ))}
-      </div>
+      <PaletteList entries={entries} active={active} onActive={setActive} onRun={run} />
     </Modal>
   );
 }
