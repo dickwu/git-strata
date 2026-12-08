@@ -1556,7 +1556,8 @@ safe drain (§5.9); display activity is not an admission or quiescence proof.
   - An action that goes on to open something further ends with an ellipsis; a button that
     acts at once does not (**Check for updates** has none, in Settings, the menu bar and ⌘K). A bare
     in-progress label ends with an ellipsis (`Waiting for the daemon to answer…`); one that also
-    gives an instruction is a sentence and ends with a period; status-bar labels have neither.
+    gives an instruction is a sentence and ends with a period. Status-bar labels take no period,
+    and no ellipsis except `Checking the daemon…` and the planned restart (`Daemon restarting…`).
     The macOS Files and Folders wait is one string
     (`PERMISSION_WAIT` in `lib/updateCopy.ts`) in the update, Move and Setup dialogs.
   - Full sentences end with a period; status labels do not.

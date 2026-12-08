@@ -40,6 +40,11 @@ describe('copy wording', () => {
     }
   });
 
+  test('the Rust side words a store schema as "schema N" too (the Setup downgrade refusal)', () => {
+    expect(tauri('update/setup.rs')).not.toMatch(/store version[^\n]*\bv\{/);
+    expect(tauri('update/setup.rs')).toContain("newer than this app's schema {target}");
+  });
+
   test('every in-progress start phase ends with an ellipsis; the finished one does not', () => {
     const { ready, tcc, ...running } = copy.start.phase;
     for (const [phase, text] of Object.entries(running))

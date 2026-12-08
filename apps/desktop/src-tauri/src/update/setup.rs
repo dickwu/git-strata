@@ -336,7 +336,7 @@ fn schema_confirmation_needed(
         return Err(GuiError::new(
             Code::Unsupported,
             format!(
-                "The last recorded store version for this folder is v{schema}. Update GIT STRATA before starting its daemon."
+                "The store in this folder was last recorded at schema {schema}, newer than this app's schema {target}. Update GIT STRATA before starting its daemon."
             ),
             json!({ "reason": "setup_schema_downgrade", "from_schema": schema, "target_schema": target }),
         ));
