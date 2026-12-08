@@ -26,7 +26,7 @@ describe('Start daemon copy', () => {
     const all = JSON.stringify(copy.start);
     // A Settings path is written with arrows everywhere (updateCopy.ts, statusBarCopy.ts).
     expect(all.replaceAll('System Settings → Privacy & Security', '')).not.toContain('→');
-    expect(all).not.toContain('Privacy & Security,');
+    expect(all).not.toContain('System Settings, Privacy');
     for (const w of all.match(/\b[A-Z]{4,}\b/g) ?? []) expect(['README']).toContain(w);
   });
 });
