@@ -127,6 +127,16 @@
   }
 }
 
+/* The body of an Alert's description: its paragraphs and lists sit 8px apart. */
+.alertBody {
+  display: grid;
+  gap: 8px;
+}
+
+.alertBody p {
+  margin: 0;
+}
+
 /* What the daemon is still doing while it drains: a heading, then its jobs, quieter. */
 .work {
   display: grid;

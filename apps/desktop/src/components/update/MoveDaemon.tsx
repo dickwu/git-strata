@@ -6,6 +6,8 @@ import { drainErrorCopy, drainingText } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
 import { permissionPendingCopy } from '@/lib/updateCopy';
+import { BusyLine } from './BusyLine';
+import css from './UpdateDialog.module.css';
 
 export type MoveDaemonMode = 'formula' | 'program_missing' | 'resume' | 'unavailable';
 
@@ -30,7 +32,9 @@ function progressText(state: UpdateState | null): string {
       return [
         `Waiting for ${pending} requests and ${background} background tasks.`,
         confirmation && 'A request is waiting for a Touch ID or password confirmation.',
-      ].filter(Boolean).join(' ');
+      ]
+        .filter(Boolean)
+        .join(' ');
     }
     case 'stopping':
       return 'Waiting for launchd to unload the daemon…';
@@ -64,12 +68,16 @@ export function offersCancelSavedMove({
   pending: boolean;
   kind: string | null | undefined;
 }): boolean {
-  return resume && !finished && !pending
-    && kind !== 'move_plist_decision'
-    && kind !== 'move_incomplete'
-    && kind !== 'move_cancel_blocked'
-    && kind !== 'move_verify_inconclusive'
-    && kind !== 'move_daemon_stopped';
+  return (
+    resume &&
+    !finished &&
+    !pending &&
+    kind !== 'move_plist_decision' &&
+    kind !== 'move_incomplete' &&
+    kind !== 'move_cancel_blocked' &&
+    kind !== 'move_verify_inconclusive' &&
+    kind !== 'move_daemon_stopped'
+  );
 }
 
 function names(value: unknown): string[] {
@@ -82,13 +90,7 @@ function detailOf(error: GuiError | null): Record<string, unknown> {
 }
 
 /** The Daemon panel supplies the launch-agent eligibility and any saved Move phase. */
-export function MoveDaemon({
-  mode,
-  onMoved,
-}: {
-  mode: MoveDaemonMode;
-  onMoved?: () => void;
-}) {
+export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: () => void }) {
   const [open, setOpen] = useState(false);
   const [activeAction, setActiveAction] = useState<MoveAction | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -100,9 +102,10 @@ export function MoveDaemon({
   const kind = error && reason(error);
   const detail = detailOf(error);
   const from = typeof detail.from_schema === 'number' ? detail.from_schema : null;
-  const target = kind === 'move_schema_ack_required' && typeof detail.to_schema === 'number'
-    ? detail.to_schema
-    : null;
+  const target =
+    kind === 'move_schema_ack_required' && typeof detail.to_schema === 'number'
+      ? detail.to_schema
+      : null;
   const review = kind === 'move_plist_decision';
   const incomplete = kind === 'move_incomplete';
   const resume = mode === 'resume';
@@ -115,15 +118,20 @@ export function MoveDaemon({
   const restored = state?.phase === 'restored';
   const finished = done || cancelled || restored;
   const running = activeAction !== null;
-  const canCancel = activeAction === 'continue'
-    && (state?.phase === 'checking' || state?.phase === 'reconciling' || state?.phase === 'draining');
+  const canCancel =
+    activeAction === 'continue' &&
+    (state?.phase === 'checking' || state?.phase === 'reconciling' || state?.phase === 'draining');
 
   if (mode === 'unavailable' && !open) return null;
 
   async function move(action: MoveAction) {
-    if (inFlight.current || finished
-      || (action === 'continue' && target !== null && schemaAck !== target)
-      || (action === 'check_repair' && needsServiceExit && !confirmedServiceExit)) return;
+    if (
+      inFlight.current ||
+      finished ||
+      (action === 'continue' && target !== null && schemaAck !== target) ||
+      (action === 'check_repair' && needsServiceExit && !confirmedServiceExit)
+    )
+      return;
     const active: ActiveMove = { cancelRequested: action === 'cancel', sendCancel: null };
     inFlight.current = active;
     setActiveAction(action);
@@ -137,11 +145,12 @@ export function MoveDaemon({
         import('@tauri-apps/api/event'),
       ]);
       const channel = new Channel<UpdateState>();
-      const send = (choice: MoveAction) => emitTo(
-        { kind: 'WebviewWindow', label: 'main' },
-        `git-strata-move-action-${channel.id}`,
-        choice,
-      );
+      const send = (choice: MoveAction) =>
+        emitTo(
+          { kind: 'WebviewWindow', label: 'main' },
+          `git-strata-move-action-${channel.id}`,
+          choice
+        );
       channel.onmessage = (update) => {
         setState(update);
         if (update.phase === 'done') onMoved?.();
@@ -181,23 +190,31 @@ export function MoveDaemon({
     }
   }
 
-  const buttonText = pending ? permissionPendingCopy('move').action
-    : repair ? 'Check repair'
-    : review ? 'Recheck and move'
-    : incomplete ? 'Try the move again'
-    : resume ? 'Resume move'
-    : 'Move daemon';
+  const buttonText = pending
+    ? permissionPendingCopy('move').action
+    : repair
+      ? 'Check repair'
+      : review
+        ? 'Recheck and move'
+        : incomplete
+          ? 'Try the move again'
+          : resume
+            ? 'Resume move'
+            : 'Move daemon';
 
   return (
     <>
-      <Button disabled={running || !inTauri()} onClick={() => {
-        if (finished) {
-          setState(null);
-          setError(null);
-          setSchemaAck(null);
-        }
-        setOpen(true);
-      }}>
+      <Button
+        disabled={running || !inTauri()}
+        onClick={() => {
+          if (finished) {
+            setState(null);
+            setError(null);
+            setSchemaAck(null);
+          }
+          setOpen(true);
+        }}
+      >
         {resume ? 'Resume daemon move' : title}
       </Button>
       <Modal
@@ -211,7 +228,9 @@ export function MoveDaemon({
         footer={
           running ? (
             canCancel && (
-              <Button onClick={cancelActive} loading={cancelling}>Cancel move</Button>
+              <Button onClick={cancelActive} loading={cancelling}>
+                Cancel move
+              </Button>
             )
           ) : (
             <>
@@ -225,7 +244,10 @@ export function MoveDaemon({
               {!finished && (
                 <Button
                   type="primary"
-                  disabled={(target !== null && schemaAck !== target) || (needsServiceExit && !confirmedServiceExit)}
+                  disabled={
+                    (target !== null && schemaAck !== target) ||
+                    (needsServiceExit && !confirmedServiceExit)
+                  }
                   onClick={() => move(repair ? 'check_repair' : 'continue')}
                 >
                   {buttonText}
@@ -235,87 +257,121 @@ export function MoveDaemon({
           )
         }
       >
-        {running && <p aria-live="polite">{cancelling ? 'Checking whether the move can be cancelled…' : progressText(state)}</p>}
-        {done && <Alert type="success" showIcon title="The app’s daemon is running." />}
-        {cancelled && <Alert type="info" showIcon title="The daemon move was cancelled." />}
-        {pending && !running && (
-          <Alert
-            type="info"
-            showIcon
-            title="The daemon is waiting for macOS permission."
-            description={permissionPendingCopy('move').hint}
-          />
-        )}
-        {restored && (
-          <Alert type="info" showIcon title={error?.message ?? 'The formula daemon is running again.'} />
-        )}
-        {!running && !error && !finished && !pending && (
-          <p>
-            {resume
-              ? 'GIT STRATA will check the saved move and continue from the recorded phase.'
-              : 'GIT STRATA will save a copy of the current LaunchAgent, then start the daemon from the app. Daemon writes pause while the service moves.'}
-          </p>
-        )}
-        {target !== null && (
-          <Alert
-            type="warning"
-            showIcon
-            title={from === null ? 'The store version could not be verified.' : `Upgrade the store from v${from} to v${target}`}
-            description={
-              <>
-                <p>
-                  The bundled daemon uses store v{target}. If the store is upgraded, the daemon saves a
-                  verified backup first. Going back to an older format means restoring that backup by hand.
-                </p>
-                <Checkbox checked={schemaAck === target} onChange={(event) => setSchemaAck(event.target.checked ? target : null)}>
-                  I understand
-                </Checkbox>
-              </>
-            }
-          />
-        )}
-        {error && target === null && !restored && (
-          <Alert
-            type={review ? 'warning' : 'error'}
-            showIcon
-            title={error.message}
-            description={
-              drainErrorCopy(error) !== null ? (
-                <p>{drainErrorCopy(error)}</p>
-              ) : review ? (
-                <>
-                  {names(detail.carry_over).length > 0 && <p>Settings that can be kept include {names(detail.carry_over).join(', ')}.</p>}
-                  {names(detail.requires_review).length > 0 && (
-                    <p>Review {names(detail.requires_review).join(', ')} before replacing these settings.</p>
-                  )}
-                  {typeof detail.print_defaults === 'string' && (
-                    <p>To compare with the default settings, run <code>{detail.print_defaults}</code> in Terminal.</p>
-                  )}
+        <div className={css.stack}>
+          {running && (
+            <BusyLine>
+              {cancelling ? 'Checking whether the move can be cancelled…' : progressText(state)}
+            </BusyLine>
+          )}
+          {done && <Alert type="success" showIcon title="The app’s daemon is running." />}
+          {cancelled && <Alert type="info" showIcon title="The daemon move was cancelled." />}
+          {pending && !running && (
+            <Alert
+              type="info"
+              showIcon
+              title="The daemon is waiting for macOS permission."
+              description={permissionPendingCopy('move').hint}
+            />
+          )}
+          {restored && (
+            <Alert
+              type="info"
+              showIcon
+              title={error?.message ?? 'The formula daemon is running again.'}
+            />
+          )}
+          {!running && !error && !finished && !pending && (
+            <p>
+              {resume
+                ? 'GIT STRATA will check the saved move and continue from the recorded phase.'
+                : 'GIT STRATA will save a copy of the current LaunchAgent, then start the daemon from the app. Daemon writes pause while the service moves.'}
+            </p>
+          )}
+          {target !== null && (
+            <Alert
+              type="warning"
+              showIcon
+              title={
+                from === null
+                  ? 'The store version could not be verified.'
+                  : `Upgrade the store from v${from} to v${target}`
+              }
+              description={
+                <div className={css.alertBody}>
                   <p>
-                    To continue, back up the custom settings and revert them in
-                    {' '}{typeof detail.plist === 'string' ? <code>{detail.plist}</code> : 'the LaunchAgent plist'}.
-                    Then choose Recheck and move.
+                    The bundled daemon uses store v{target}. If the store is upgraded, the daemon
+                    saves a verified backup first. Going back to an older format means restoring
+                    that backup by hand.
                   </p>
-                </>
-              ) : incomplete ? (
-                <>
-                  {typeof detail.cause === 'string' && <p>{detail.cause}</p>}
-                  <ol>
-                    {names(detail.manual_steps).map((step) => <li key={step}>{step}</li>)}
-                  </ol>
-                  {needsServiceExit && (
-                    <Checkbox
-                      checked={confirmedServiceExit}
-                      onChange={(event) => setConfirmedServiceExit(event.target.checked)}
-                    >
-                      I verified that no earlier launchctl command is still running
-                    </Checkbox>
-                  )}
-                </>
-              ) : undefined
-            }
-          />
-        )}
+                  <Checkbox
+                    checked={schemaAck === target}
+                    onChange={(event) => setSchemaAck(event.target.checked ? target : null)}
+                  >
+                    I understand
+                  </Checkbox>
+                </div>
+              }
+            />
+          )}
+          {error && target === null && !restored && (
+            <Alert
+              type={review ? 'warning' : 'error'}
+              showIcon
+              title={error.message}
+              description={
+                drainErrorCopy(error) !== null ? (
+                  <p>{drainErrorCopy(error)}</p>
+                ) : review ? (
+                  <div className={css.alertBody}>
+                    {names(detail.carry_over).length > 0 && (
+                      <p>
+                        Settings that can be kept include {names(detail.carry_over).join(', ')}.
+                      </p>
+                    )}
+                    {names(detail.requires_review).length > 0 && (
+                      <p>
+                        Review {names(detail.requires_review).join(', ')} before replacing these
+                        settings.
+                      </p>
+                    )}
+                    {typeof detail.print_defaults === 'string' && (
+                      <p>
+                        To compare with the default settings, run{' '}
+                        <code className="inline-code">{detail.print_defaults}</code> in Terminal.
+                      </p>
+                    )}
+                    <p>
+                      To continue, back up the custom settings and revert them in{' '}
+                      {typeof detail.plist === 'string' ? (
+                        <code className="inline-code">{detail.plist}</code>
+                      ) : (
+                        'the LaunchAgent plist'
+                      )}
+                      . Then choose Recheck and move.
+                    </p>
+                  </div>
+                ) : incomplete ? (
+                  <div className={css.alertBody}>
+                    {typeof detail.cause === 'string' && <p>{detail.cause}</p>}
+                    <ol className={css.steps}>
+                      {names(detail.manual_steps).map((step) => (
+                        <li key={step}>{step}</li>
+                      ))}
+                    </ol>
+                    {needsServiceExit && (
+                      <Checkbox
+                        checked={confirmedServiceExit}
+                        onChange={(event) => setConfirmedServiceExit(event.target.checked)}
+                      >
+                        I verified that no earlier launchctl command is still running
+                      </Checkbox>
+                    )}
+                  </div>
+                ) : undefined
+              }
+            />
+          )}
+        </div>
       </Modal>
     </>
   );
