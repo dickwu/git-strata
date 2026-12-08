@@ -54,6 +54,10 @@ describe('Move and Setup dialogs', () => {
     );
   });
 
+  test('an Alert body cannot outgrow its alert (a long plist path wraps)', () => {
+    expect(sheet).toMatch(/\.alertBody \{[^}]*grid-template-columns: minmax\(0, 1fr\);/);
+  });
+
   test('both dialog titles are the plain title span; the busy line hides once the move is finished', () => {
     expect(move).toContain(
       "<span className={css.title}>{resume ? 'Resume daemon move' : title}</span>"

@@ -133,6 +133,7 @@
 .alertBody {
   display: grid;
   gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .alertBody p {
