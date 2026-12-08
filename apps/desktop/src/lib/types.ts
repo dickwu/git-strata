@@ -228,7 +228,8 @@ export interface ProgressRow {
   paused?: boolean;
   /**
    * The size scan's row (0.3.8): private bytes (APFS private size) of the units measured so far
-   * in this pass. 0.3.8 daemons sent the allocated size under the same name.
+   * in this pass. 0.3.8 daemons sent the allocated size under the same name; feature
+   * `du.measured_private` says the private size is sent.
    */
   measured_bytes?: number;
 }

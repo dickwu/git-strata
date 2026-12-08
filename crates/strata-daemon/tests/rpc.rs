@@ -712,6 +712,8 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"daemon.hold_exit"),
         "{features:?}"
     );
+    // Appended after 0.3.8: `measured_bytes` is the private size.
+    assert_eq!(features.last(), Some(&"du.measured_private"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

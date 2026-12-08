@@ -461,8 +461,9 @@ struct ScanState {
     queue: VecDeque<String>,
     queued: HashSet<String>,
     done: u64,
-    /// Private bytes (APFS private size: blocks only that unit's files own,
-    /// so a clone shared with another unit is not counted) and files of the
+    /// Private bytes (APFS private size, summed per file: blocks only one
+    /// file owns, so an extent shared by clones counts nowhere, whether the
+    /// other clone is in the same unit or another) and files of the
     /// units measured since the pass started (partial totals for the status
     /// bar; 0.3.8). 0.3.8 summed `allocated`, which counts a shared clone
     /// extent once per file and read 9.1 TB on a volume holding 1.3 TB. The

@@ -180,13 +180,18 @@ function figure(row: ProgressRow): string {
   return `${row.done} of ${row.total}`;
 }
 
-export function progressDetail(row: ProgressRow): string {
+/**
+ * `privateBytes`: the daemon lists `du.measured_private`, so the scan row's `measured_bytes` is
+ * the private size. A 0.3.8 daemon sends the allocated size under that name, which counts a
+ * shared clone extent once per file, so without the feature the bytes are left out.
+ */
+export function progressDetail(row: ProgressRow, privateBytes = false): string {
   // A paused scan (a drain holds it back) says so; it keeps its figure and Cancel.
   const parts = [row.paused ? 'Paused' : '', figure(row)];
   // 0.3.8: the size scan also says how much it has measured so far (units are uneven, so this
   // is a running total, not a percentage). The bytes are the private size (APFS private size),
   // not the allocated size, which counts shared clone extents once per file.
-  if (row.kind === 'du_scan' && row.measured_bytes)
+  if (row.kind === 'du_scan' && privateBytes && row.measured_bytes)
     parts.push(`${bytes(row.measured_bytes)} private`);
   if (row.elapsed_ms !== null) parts.push(formatWaited(row.elapsed_ms / 1000));
   return parts.filter(Boolean).join(' · ');
@@ -207,7 +212,7 @@ export function progressView(
   return {
     row,
     label: progressLabel(row),
-    detail: progressDetail(row),
+    detail: progressDetail(row, (status?.features ?? []).includes('du.measured_private')),
     percent: percent(row),
     more: rest.length,
     others: rest.map(progressLabel),
