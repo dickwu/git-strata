@@ -5833,13 +5833,25 @@ async fn an_outside_swap_keeps_the_txn_when_a_waited_lease_turns_sealed() {
         );
         // The old app's own path takes over from here; a stopped daemon in
         // cancel_after_stop is started again by the ordinary cancel recovery.
-        if phase != Phase::CancelAfterStop {
+        if phase == Phase::CancelAfterStop {
+            let trace = h.fake.trace();
+            for op in ["seal", "release", "disable", "bootout"] {
+                assert!(!trace.contains(&op), "{phase:?}: {op} in {trace:?}");
+            }
+        } else {
+            // Handed off to resume_old, which needs the previous app.
+            assert_eq!(
+                result.unwrap_err().reason(),
+                Some("update_app_version"),
+                "{phase:?}"
+            );
             assert!(h.txn().is_some(), "{phase:?}");
+            no_daemon_side_effects(&h);
         }
         assert!(h.fake.seconds() >= 30, "{phase:?}");
-        let trace = h.fake.trace();
-        for op in ["seal", "release", "disable", "bootout"] {
-            assert!(!trace.contains(&op), "{phase:?}: {op} in {trace:?}");
+        if phase == Phase::Draining {
+            // The first sealed sample ends the wait.
+            assert!(h.fake.seconds() < 60, "{phase:?}");
         }
     }
 }

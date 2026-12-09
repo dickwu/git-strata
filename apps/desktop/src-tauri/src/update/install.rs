@@ -2306,7 +2306,8 @@ impl InstallCoordinator {
 
     /// A transaction left behind by an app that was replaced from outside
     /// (for example `brew upgrade --cask`, whose `uninstall quit:` ends the
-    /// old app mid-drain) before it sealed, disabled or booted out anything.
+    /// old app mid-drain) while nothing of the transaction was still in
+    /// flight.
     /// Only the old app could resume it (`require_previous_app`), so it
     /// would block every later update and restart. Closed here when all of
     /// the following hold; any probe error means "not provably a swap" and
