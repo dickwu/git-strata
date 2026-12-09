@@ -816,3 +816,145 @@ fn handover_parking_asks_passes_to_yield() {
     assert!(!drain.drain_requested());
     assert!(!flag.load(Ordering::SeqCst));
 }
+
+// daemon.request_stop
+
+use crate::drain::peer_gone;
+
+fn files_request(id: u64) -> Request {
+    let frame = frame(
+        json!(id),
+        "files",
+        json!({ "session": "s-abcdefgh", "repo": "tool", "glob": "**" }),
+    );
+    rpc::parse_request(&frame[..frame.len() - 1]).unwrap()
+}
+
+/// Admits a `files` request on connection `conn` the way `route` does.
+fn admit_files(drain: &Drain, conn: u64) -> Write {
+    drain
+        .admit_request_locked(&mut drain.state(), &files_request(conn), Some(conn))
+        .unwrap()
+        .expect("files is admitted")
+}
+
+fn rows(drain: &Drain) -> Value {
+    drain.status().1
+}
+
+fn prepare(drain: &Drain) {
+    let on: DrainParams = serde_json::from_value(json!({ "prepare": true })).unwrap();
+    drain.command(&on, Vec::new, |_| true).unwrap();
+}
+
+#[test]
+fn peer_gone_is_true_only_once_the_client_closed_its_socket() {
+    let (client, server) = UnixStream::pair().unwrap();
+    assert!(!peer_gone(&server), "an open client");
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(
+        !peer_gone(&server),
+        "a client that only stopped writing still reads"
+    );
+    drop(client);
+    assert!(peer_gone(&server), "a closed client");
+
+    let (client, server) = UnixStream::pair().unwrap();
+    drop(client);
+    assert!(peer_gone(&server), "closed without a half-close first");
+}
+
+#[test]
+fn an_orphaned_search_is_marked_and_stopped_only_once_a_drain_waits() {
+    let drain = Drain::default();
+    let (client, server) = UnixStream::pair().unwrap();
+    drain.register(7, server);
+    let write = admit_files(&drain, 7);
+    let cancel = write.cancel().cloned().expect("files can be stopped");
+
+    let row = &rows(&drain)[0];
+    assert_eq!(row["method"], "files");
+    assert!(row.get("orphaned").is_none() && row.get("stopping").is_none());
+
+    drop(client);
+    let row = &rows(&drain)[0];
+    assert_eq!(row["orphaned"], true);
+    assert!(row.get("stopping").is_none(), "no drain is waiting yet");
+    assert!(!cancel.is_cancelled());
+
+    prepare(&drain);
+    assert!(cancel.is_cancelled());
+    let check = serde_json::to_value(drain.seal_check(Vec::new, |_| true)).unwrap();
+    assert_eq!(
+        check["idle"], false,
+        "a stopping row blocks until it returns"
+    );
+    assert_eq!(check["blockers"][0]["kind"], "request");
+    assert_eq!(check["blockers"][0]["orphaned"], true);
+    assert_eq!(check["blockers"][0]["stopping"], true);
+
+    drop(write);
+    assert!(drain.seal_check(Vec::new, |_| true).idle);
+}
+
+#[test]
+fn an_orphan_found_after_the_drain_began_is_stopped_on_the_next_probe() {
+    let drain = Drain::default();
+    let (client, server) = UnixStream::pair().unwrap();
+    drain.register(3, server);
+    let write = admit_files(&drain, 3);
+    let lease: DrainParams = serde_json::from_value(json!({ "on": true })).unwrap();
+    drain.command(&lease, Vec::new, |_| true).unwrap();
+    assert!(
+        !write.cancel().unwrap().is_cancelled(),
+        "the client is alive"
+    );
+    drop(client);
+    assert!(!drain.seal_check(Vec::new, |_| true).idle);
+    assert!(write.cancel().unwrap().is_cancelled());
+}
+
+#[test]
+fn a_search_with_a_live_client_is_never_stopped() {
+    let drain = Drain::default();
+    let (client, server) = UnixStream::pair().unwrap();
+    drain.register(9, server);
+    let write = admit_files(&drain, 9);
+    client.shutdown(std::net::Shutdown::Write).unwrap();
+    prepare(&drain);
+    assert!(drain.begin_parking(ID, TARGET));
+    let row = &rows(&drain)[0];
+    assert!(row.get("orphaned").is_none());
+    assert!(!write.cancel().unwrap().is_cancelled());
+    assert!(drain.abort_parking(ID));
+    drop(client);
+}
+
+#[test]
+fn writes_and_direct_callers_are_never_marked_or_stopped() {
+    let drain = Drain::default();
+    let (client, server) = UnixStream::pair().unwrap();
+    drain.register(5, server);
+    let write = drain.admit("sync", None, None).unwrap();
+    assert!(write.cancel().is_none());
+    // A direct caller (no connection) gets a flag nothing probes.
+    let direct = drain.admit_request(&files_request(1)).unwrap().unwrap();
+    drop(client);
+    prepare(&drain);
+    let rows = rows(&drain);
+    assert!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r.get("orphaned").is_none())
+    );
+    assert!(!direct.cancel().unwrap().is_cancelled());
+    drop((write, direct));
+}
+
+#[test]
+fn only_searches_can_be_stopped() {
+    let cancelable: Vec<_> = Method::ALL.iter().filter(|m| m.cancelable()).collect();
+    assert_eq!(cancelable, [&Method::Grep, &Method::Files]);
+    assert!(cancelable.iter().all(|m| m.is_read_only() && m.may_admit()));
+}

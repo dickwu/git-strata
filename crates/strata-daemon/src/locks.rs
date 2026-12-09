@@ -132,6 +132,13 @@ fn with_write<T>(f: impl FnOnce(&Arc<Write>) -> T) -> Option<T> {
     })
 }
 
+/// The stop flag of the current request; a never-set flag when it has none.
+pub(crate) fn request_cancel() -> strata_search::Cancel {
+    with_write(|write| write.cancel().cloned())
+        .flatten()
+        .unwrap_or_default()
+}
+
 /// Keep the same inflight row alive for work delegated beyond the RPC.
 pub(crate) fn retain_request_write() -> Option<Arc<Write>> {
     with_write(Arc::clone)

@@ -85,6 +85,11 @@ data root (`[paths] root`, default `~/.strata`) as
 Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
 a seal refuse).
 
+Workers with `daemon.request_stop` mark a `grep` or `files` row (in `inflight` and in a `request`
+blocker) `orphaned: true` once its client has closed the connection, and `stopping: true` once a
+drain told that orphaned request to stop. Such a row stays until its handler returns. A request
+whose client is still connected is never stopped.
+
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
 requests, and `waiting_on` lists inflight work and counts background passes.

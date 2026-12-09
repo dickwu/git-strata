@@ -43,6 +43,20 @@ pub(crate) struct Inflight {
     // Handover still counts these methods from dispatch to return.
     #[serde(skip)]
     blocks_lease: bool,
+    /// The connection the request came in on (`None` for direct callers and
+    /// replayed parked frames).
+    #[serde(skip)]
+    conn: Option<u64>,
+    /// The stop flag of a cancelable request (`Method::cancelable`).
+    #[serde(skip)]
+    cancel: Option<strata_search::Cancel>,
+    /// `daemon.request_stop`: the client of a cancelable request is gone.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    orphaned: bool,
+    /// `daemon.request_stop`: an orphaned request was told to stop because
+    /// a drain or shutdown waits on it. It stays a blocker until it returns.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stopping: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -229,6 +243,31 @@ impl State {
             || self.parking.as_ref().is_some_and(|p| p.holding())
     }
 
+    /// `daemon.request_stop`: mark cancelable requests whose client has
+    /// closed its connection as orphaned, and tell an orphaned one to stop
+    /// once a drain or shutdown waits for the daemon to be idle. Requests
+    /// with a live (or half-closed) client and every write are left alone,
+    /// and a stopped row stays until its thread returns.
+    fn probe_orphans(&mut self) {
+        let stop = self.drain_requested() || self.closing;
+        let connections = &self.connections;
+        for row in self.inflight.values_mut() {
+            let Some(cancel) = &row.cancel else { continue };
+            if !row.orphaned
+                && row
+                    .conn
+                    .and_then(|id| connections.get(&id))
+                    .is_some_and(peer_gone)
+            {
+                row.orphaned = true;
+            }
+            if row.orphaned && stop && !row.stopping {
+                cancel.cancel();
+                row.stopping = true;
+            }
+        }
+    }
+
     /// Brings every live yield flag in line with [`State::drain_requested`]
     /// and forgets the flags of finished passes. Called wherever a lease or
     /// the parking state changes.
@@ -275,7 +314,7 @@ impl Drain {
         if let Some(parking) = state.parking.as_ref().filter(|p| p.holding()) {
             return Err(parking.refusal());
         }
-        self.admit_locked(&mut state, method, session, repo, true)
+        self.admit_locked(&mut state, method, session, repo, true, Stop::default())
     }
 
     fn admit_locked(
@@ -285,6 +324,7 @@ impl Drain {
         session: Option<SessionId>,
         repo: Option<RepoName>,
         blocks_lease: bool,
+        stop: Stop,
     ) -> Result<Write> {
         if blocks_lease && let Some(lease) = &state.lease {
             return Err(lease_refusal(lease));
@@ -294,6 +334,7 @@ impl Drain {
         }
         let id = state.next;
         state.next += 1;
+        let cancel = stop.cancelable.then(strata_search::Cancel::new);
         state.inflight.insert(
             id,
             Inflight {
@@ -303,19 +344,29 @@ impl Drain {
                 phase: Phase::Running,
                 started_at: SystemTime::now(),
                 blocks_lease,
+                conn: stop.conn,
+                cancel: cancel.clone(),
+                orphaned: false,
+                stopping: false,
             },
         );
         Ok(Write {
             drain: self.clone(),
             id,
             blocks_lease,
+            cancel,
         })
     }
 
     // The connection dispatcher calls this while still holding the mutex
     // that decided whether to park. Direct handler callers have no stream
     // to retain and receive the same pre-dispatch refusal as overflow.
-    fn admit_request_locked(&self, state: &mut State, req: &Request) -> Result<Option<Write>> {
+    fn admit_request_locked(
+        &self,
+        state: &mut State,
+        req: &Request,
+        conn: Option<u64>,
+    ) -> Result<Option<Write>> {
         if !req.method.may_admit() {
             return Ok(None);
         }
@@ -339,12 +390,16 @@ impl Drain {
             crate::handlers::session_of(&req.params),
             crate::handlers::repo_of(&req.params),
             blocks_lease,
+            Stop {
+                conn,
+                cancelable: req.method.cancelable(),
+            },
         )
         .map(Some)
     }
 
     pub(crate) fn admit_request(&self, req: &Request) -> Result<Option<Write>> {
-        self.admit_request_locked(&mut self.state(), req)
+        self.admit_request_locked(&mut self.state(), req, None)
     }
 
     /// Admits one background pass named `name` (a stable snake_case label).
@@ -423,6 +478,7 @@ impl Drain {
     ) -> SealCheck {
         let mut state = self.state();
         state.expire();
+        state.probe_orphans();
         Self::seal_check_locked(&state, holders, configured)
     }
 
@@ -434,6 +490,7 @@ impl Drain {
     ) -> Result<(Value, bool)> {
         let mut state = self.state();
         state.expire();
+        state.probe_orphans();
         match params {
             DrainParams::Prepare { prepare, ttl_s } => {
                 if !prepare {
@@ -452,8 +509,10 @@ impl Drain {
                     expires_at: SystemTime::now() + ttl,
                 });
                 let expires_at = serde_rfc3339::format(&prepare.expires_at).ok();
-                // Every running pass is asked to stop at its next safe boundary.
+                // Every running pass is asked to stop at its next safe boundary,
+                // and every orphaned search request to stop now.
                 state.sync_yield();
+                state.probe_orphans();
                 let check = Self::seal_check_locked(&state, holders, configured);
                 Ok((
                     json!({ "preparing": true, "expires_at": expires_at, "seal_check": check }),
@@ -507,8 +566,10 @@ impl Drain {
                     ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
                 )));
                 let reply = json!({ "lease_id": lease.id });
-                // Every running pass is asked to stop at its next safe boundary.
+                // Every running pass is asked to stop at its next safe boundary,
+                // and every orphaned search request to stop now.
                 state.sync_yield();
+                state.probe_orphans();
                 Ok((reply, false))
             }
             DrainParams::Seal { lease_id, then, .. } => {
@@ -554,6 +615,7 @@ impl Drain {
     pub(crate) fn status(&self) -> (Value, Value, Value) {
         let mut state = self.state();
         state.expire();
+        state.probe_orphans();
         let inflight: Vec<_> = state
             .inflight
             .values()
@@ -594,13 +656,26 @@ impl Drain {
     }
 }
 
+/// How an admitted request can be stopped (`daemon.request_stop`).
+#[derive(Clone, Copy, Default)]
+struct Stop {
+    conn: Option<u64>,
+    cancelable: bool,
+}
+
 pub(crate) struct Write {
     drain: Drain,
     id: u64,
     blocks_lease: bool,
+    cancel: Option<strata_search::Cancel>,
 }
 
 impl Write {
+    /// The stop flag of a cancelable request.
+    pub(crate) fn cancel(&self) -> Option<&strata_search::Cancel> {
+        self.cancel.as_ref()
+    }
+
     /// A preview admitted during a cold lease can still use cached refs.
     /// Its permission is fixed at dispatch for the whole preview.
     pub(crate) fn check_ref_refresh(&self) -> Result<()> {
@@ -739,4 +814,19 @@ pub(crate) fn random_id() -> String {
     // SAFETY: arc4random_buf writes exactly the length of this buffer.
     unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
     format!("{:032x}", u128::from_be_bytes(bytes))
+}
+
+/// `daemon.request_stop`: the client end of `stream` is closed. A non-blocking
+/// `poll` for writability reports `POLLHUP` (or an error) only once the peer
+/// is gone; a client that only shut down its write side still reads.
+fn peer_gone(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut fd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd and a zero timeout.
+    let n = unsafe { libc::poll(&mut fd, 1, 0) };
+    n > 0 && fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
 }

@@ -1486,7 +1486,8 @@ impl<'d, 'a> Server<'d, 'a> {
             Params::Grep(p) => self.grep(&p.pattern, p.session.as_ref(), p.all, p.ignore_case),
             Params::Files(p) => {
                 writing(); // Attaching a cold base publishes its search index.
-                let view = self.search.attach(&p.session, &p.repo)?;
+                let cancel = locks::request_cancel();
+                let view = self.search.attach_with(&p.session, &p.repo, &cancel)?;
                 let r = self.search.files(view.clone(), &p.glob);
                 let _ = self.search.detach(view);
                 Ok(json!({ "paths": json_of(&r?) }))
@@ -2169,11 +2170,14 @@ impl<'d, 'a> Server<'d, 'a> {
         };
         let mut hits: Vec<Hit> = Vec::new();
         let mut skipped = Vec::new();
+        let cancel = locks::request_cancel();
         for (s, repo) in targets {
+            cancel.check()?;
             writing();
-            let view = match self.search.attach(&s, &repo) {
+            let view = match self.search.attach_with(&s, &repo, &cancel) {
                 Ok(v) => v,
-                Err(e) if all => {
+                // A stop is never a skipped target.
+                Err(e) if all && !cancel.is_cancelled() => {
                     skipped.push(json!({ "session": s.as_str(), "repo": repo.as_str(), "error": json_of(&e) }));
                     continue;
                 }

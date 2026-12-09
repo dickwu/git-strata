@@ -158,6 +158,11 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `du.measured_private`: the size scan's partial total `measured_bytes`
 /// (`daemon_status.scan`, `du.scan`, the `du_scan` progress row) is the
 /// private size. 0.3.8 sent the allocated size under that name.
+/// `daemon.request_stop`: `daemon_status.inflight[]` and `request` blockers
+/// carry `orphaned` (the client of a `grep`/`files` request closed its
+/// connection) and `stopping` (a drain or shutdown told that orphaned request
+/// to stop); both are omitted when false. Such a request answers `Busy`,
+/// reason `cancelled`.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -191,6 +196,7 @@ pub const FEATURES: &[&str] = &[
     "du.cancel",
     "daemon.cdhash_running",
     "du.measured_private",
+    "daemon.request_stop",
 ];
 
 /// The launchd label of the agent.
