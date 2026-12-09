@@ -5700,3 +5700,471 @@ fn shipped_releases_get_the_handoff_closed_by_the_outgoing_app() {
         Some(Ordering::Equal)
     );
 }
+
+// Stale transaction after an outside swap (2026-12-09 incident on
+// dsgnmac2): `brew upgrade --cask` quit the old app mid-drain and replaced
+// the bundle; the daemon kept serving the old build.
+
+/// The bundle (and its daemon) is `version`; the running daemon is still
+/// the old build.
+fn swap_outside(h: &Harness, version: &'static str) {
+    let mut state = h.fake.data();
+    state.bundle = Some(version);
+    state.daemon_version = version;
+    state.answering_version = Some(FROM);
+}
+
+fn no_daemon_side_effects(h: &Harness) {
+    // Any traced call (acquire, renew, soft_off, seal_*, launchctl writes…)
+    // would be a side effect; reads are filtered out of the trace.
+    let trace = h.fake.trace();
+    assert!(trace.is_empty(), "unexpected daemon calls: {trace:?}");
+}
+
+async fn reconcile_as(h: &Harness, version: &str) -> Result<InstallOutcome, GuiError> {
+    h.app(version)
+        .reconcile(&mut |_| {})
+        .await
+        .map(|outcome| outcome.unwrap())
+}
+
+#[tokio::test]
+async fn a_draining_txn_after_an_outside_swap_to_the_target_is_cleared() {
+    let h = Harness::new();
+    let txn = h.record(Phase::Draining, true, None);
+    fs::create_dir_all(txn.rollback_zip.parent().unwrap()).unwrap();
+    fs::write(&txn.rollback_zip, b"zip").unwrap();
+    swap_outside(&h, TO);
+    let mut states = Vec::new();
+    let outcome = h
+        .app(TO)
+        .reconcile(&mut |s| states.push(s))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        outcome,
+        InstallOutcome::ExternallyUpdated {
+            from: FROM.into(),
+            to: TO.into()
+        }
+    );
+    assert!(h.txn().is_none());
+    assert!(h.fake.trace().is_empty(), "{:?}", h.fake.trace());
+    assert_eq!(states.last(), Some(&UpdateState::Idle));
+    assert!(txn.rollback_zip.exists());
+    let state = h.fake.data();
+    assert!(state.loaded && !state.disabled && state.pid == Some(PID));
+    drop(state);
+    h.app(TO).require_idle().unwrap();
+}
+
+#[tokio::test]
+async fn a_draining_txn_after_an_outside_swap_past_the_target_is_cleared() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, "0.3.2");
+    assert_eq!(
+        reconcile_as(&h, "0.3.2").await.unwrap(),
+        InstallOutcome::ExternallyUpdated {
+            from: FROM.into(),
+            to: "0.3.2".into()
+        }
+    );
+    assert!(h.txn().is_none());
+    assert!(h.fake.trace().is_empty());
+}
+
+#[tokio::test]
+async fn an_outside_swap_waits_out_an_unsealed_lease_without_releasing_it() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    {
+        let mut state = h.fake.data();
+        state.lease = true;
+        state.lease_expires = Some(90);
+    }
+    assert!(matches!(
+        reconcile_as(&h, TO).await.unwrap(),
+        InstallOutcome::ExternallyUpdated { .. }
+    ));
+    assert!(h.txn().is_none());
+    assert!(h.fake.seconds() >= 90);
+    no_daemon_side_effects(&h);
+}
+
+#[tokio::test]
+async fn an_outside_swap_gives_up_on_a_lease_that_never_lapses() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    h.fake.data().lease = true;
+    let error = reconcile_as(&h, TO).await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_app_version"));
+    assert!(h.txn().is_some());
+    assert!(h.fake.seconds() >= u64::from(LEASE_TTL_S));
+    no_daemon_side_effects(&h);
+}
+
+#[tokio::test]
+async fn an_outside_swap_keeps_the_txn_when_a_waited_lease_turns_sealed() {
+    for phase in [Phase::Draining, Phase::Stopping, Phase::CancelAfterStop] {
+        let h = Harness::new();
+        h.record(phase, true, None);
+        swap_outside(&h, TO);
+        {
+            // Unsealed for the first 30 s, then a sealed stop; the daemon
+            // exits at 60 s.
+            let mut state = h.fake.data();
+            state.lease = true;
+            state.seal_at = Some(0);
+            state.stop = Stop::Clean(60);
+            state.drain_status_override = Some(Some(json!({
+                "sealed": false, "lease_id": "lease", "then": null,
+                "expires_at": "2030-01-01T00:00:00Z"
+            })));
+            state.drain_status_override_until = Some(30);
+        }
+        let result = reconcile_as(&h, TO).await;
+        assert!(
+            !matches!(result, Ok(InstallOutcome::ExternallyUpdated { .. })),
+            "{phase:?}: {result:?}"
+        );
+        // The old app's own path takes over from here; a stopped daemon in
+        // cancel_after_stop is started again by the ordinary cancel recovery.
+        if phase == Phase::CancelAfterStop {
+            let trace = h.fake.trace();
+            for op in ["seal", "release", "disable", "bootout"] {
+                assert!(!trace.contains(&op), "{phase:?}: {op} in {trace:?}");
+            }
+        } else {
+            // Handed off to resume_old, which needs the previous app.
+            assert_eq!(
+                result.unwrap_err().reason(),
+                Some("update_app_version"),
+                "{phase:?}"
+            );
+            assert!(h.txn().is_some(), "{phase:?}");
+            no_daemon_side_effects(&h);
+        }
+        assert!(h.fake.seconds() >= 30, "{phase:?}");
+        if phase == Phase::Draining {
+            // The first sealed sample ends the wait.
+            assert!(h.fake.seconds() < 60, "{phase:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_draining_outside_swap_accepts_a_daemon_already_on_the_new_build() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    {
+        let mut state = h.fake.data();
+        state.answering_version = None;
+        state.pid = Some(PID + 1);
+    }
+    assert!(matches!(
+        reconcile_as(&h, TO).await.unwrap(),
+        InstallOutcome::ExternallyUpdated { .. }
+    ));
+    assert!(h.txn().is_none());
+    no_daemon_side_effects(&h);
+}
+
+#[tokio::test]
+async fn stopping_phases_after_an_outside_swap_clear_with_the_old_daemon_serving() {
+    for phase in [Phase::Stopping, Phase::CancelAfterStop] {
+        let h = Harness::new();
+        h.record(phase, true, None);
+        swap_outside(&h, TO);
+        assert!(
+            matches!(
+                reconcile_as(&h, TO).await.unwrap(),
+                InstallOutcome::ExternallyUpdated { .. }
+            ),
+            "{phase:?}"
+        );
+        assert!(h.txn().is_none());
+        no_daemon_side_effects(&h);
+    }
+}
+
+#[tokio::test]
+async fn a_fencing_txn_after_an_outside_swap_restores_the_label_first() {
+    let h = Harness::new();
+    h.record(Phase::Fencing, true, Some(true));
+    swap_outside(&h, TO);
+    h.fake.data().disabled = true;
+    assert!(matches!(
+        reconcile_as(&h, TO).await.unwrap(),
+        InstallOutcome::ExternallyUpdated { .. }
+    ));
+    assert!(h.txn().is_none());
+    assert_eq!(h.fake.trace(), ["enable"]);
+    assert!(!h.fake.data().disabled);
+}
+
+#[tokio::test]
+async fn an_outside_swap_is_not_assumed_when_the_daemon_side_is_not_clear() {
+    // (label, setup, phase): each keeps the transaction and touches nothing.
+    type Case = (&'static str, fn(&mut FakeState), Phase);
+    let cases: [Case; 7] = [
+        (
+            "sealed hold",
+            |s| {
+                s.lease = true;
+                s.hold = true;
+            },
+            Phase::Draining,
+        ),
+        (
+            "daemon down",
+            |s| {
+                s.pid = None;
+            },
+            Phase::Draining,
+        ),
+        (
+            "reply from a pid launchd does not run",
+            |s| s.answering_pid = Some(999),
+            Phase::Draining,
+        ),
+        ("label disabled", |s| s.disabled = true, Phase::Draining),
+        (
+            "fencing, label disabled but not by this txn",
+            |s| s.disabled = true,
+            Phase::Fencing,
+        ),
+        (
+            "stopping, new build respawned",
+            |s| {
+                s.answering_version = None;
+                s.pid = Some(PID + 1);
+            },
+            Phase::Stopping,
+        ),
+        ("no daemon.drain", |s| s.feature = false, Phase::Draining),
+    ];
+    for (label, setup, phase) in cases {
+        let h = Harness::new();
+        h.record(phase, true, None);
+        swap_outside(&h, TO);
+        setup(&mut h.fake.data());
+        let result = reconcile_as(&h, TO).await;
+        assert!(
+            !matches!(result, Ok(InstallOutcome::ExternallyUpdated { .. })),
+            "{label}: {result:?}"
+        );
+        assert!(h.txn().is_some(), "{label}");
+        let trace = h.fake.trace();
+        for op in ["seal", "release", "disable", "bootout", "kickstart"] {
+            assert!(!trace.contains(&op), "{label}: {op} in {trace:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_outside_swap_needs_the_bundle_to_match_the_running_app() {
+    // The running app is newer than the bundle it was launched from.
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    let error = reconcile_as(&h, "0.3.2").await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_app_version"));
+    assert!(h.txn().is_some());
+
+    // The bundle's daemon reports another version.
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    h.fake.data().daemon_version = FROM;
+    assert!(reconcile_as(&h, TO).await.is_err());
+    assert!(h.txn().is_some());
+
+    // codesign could not inspect the bundle.
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    h.fake.data().bundle_probe_error = Some("codesign");
+    assert!(reconcile_as(&h, TO).await.is_err());
+    assert!(h.txn().is_some());
+}
+
+#[tokio::test]
+async fn an_outside_swap_waits_for_a_journaled_move_or_reregister() {
+    for key in ["move", crate::update::reregister_journal::KEY] {
+        let h = Harness::new();
+        h.record(Phase::Draining, true, None);
+        swap_outside(&h, TO);
+        h.coordinator
+            .store
+            .edit_document(|document| {
+                document.insert(key.into(), json!({"phase": "drain"}));
+                Ok(())
+            })
+            .unwrap();
+        let result = reconcile_as(&h, TO).await;
+        assert!(
+            !matches!(result, Ok(InstallOutcome::ExternallyUpdated { .. })),
+            "{key}"
+        );
+        assert!(h.txn().is_some(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn an_unswapped_draining_txn_still_resumes_the_old_daemon() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    assert_eq!(
+        h.reconcile().await,
+        InstallOutcome::Interrupted { from: FROM.into() }
+    );
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn later_phases_are_left_to_their_own_recovery_after_an_outside_swap() {
+    for phase in [Phase::Disabling, Phase::Bootout, Phase::Installing] {
+        let h = Harness::new();
+        h.record(phase, true, Some(true));
+        swap_outside(&h, "0.3.2");
+        let result = reconcile_as(&h, "0.3.2").await;
+        assert!(
+            !matches!(result, Ok(InstallOutcome::ExternallyUpdated { .. })),
+            "{phase:?}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn discard_clears_a_stale_txn_when_nothing_is_in_flight() {
+    let h = Harness::new();
+    let txn = h.record(Phase::Draining, true, None);
+    fs::create_dir_all(txn.rollback_zip.parent().unwrap()).unwrap();
+    fs::write(&txn.rollback_zip, b"zip").unwrap();
+    swap_outside(&h, TO);
+    let app = h.app(TO);
+    let offer = app.discard_offer(&txn).await.unwrap();
+    assert_eq!(offer, json!({"from": FROM, "to": TO, "running": TO}));
+    app.discard_stale().await.unwrap();
+    assert!(h.txn().is_none());
+    assert!(txn.rollback_zip.exists());
+    assert!(h.fake.trace().is_empty(), "{:?}", h.fake.trace());
+    // Nothing left: a second discard is a no-op.
+    app.discard_stale().await.unwrap();
+}
+
+#[tokio::test]
+async fn discard_accepts_a_daemon_already_on_the_new_build() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    {
+        let mut state = h.fake.data();
+        state.answering_version = None;
+        state.pid = Some(PID + 1);
+    }
+    h.app(TO).discard_stale().await.unwrap();
+    assert!(h.txn().is_none());
+}
+
+#[tokio::test]
+async fn discard_refuses_while_anything_is_in_flight() {
+    type Setup = fn(&Harness);
+    let cases: [(&str, Phase, &str, Setup); 9] = [
+        ("daemon_down", Phase::Draining, TO, |h| {
+            h.fake.data().pid = None
+        }),
+        ("draining", Phase::Draining, TO, |h| {
+            h.fake.data().lease = true
+        }),
+        ("draining", Phase::Draining, TO, |h| {
+            let mut state = h.fake.data();
+            state.lease = true;
+            state.hold = true;
+        }),
+        ("label_disabled", Phase::Draining, TO, |h| {
+            h.fake.data().disabled = true
+        }),
+        ("job_unloaded", Phase::Draining, TO, |h| {
+            let mut state = h.fake.data();
+            state.loaded = false;
+            state.pid = None;
+        }),
+        ("phase", Phase::Disabling, TO, |_| {}),
+        ("phase", Phase::Bootout, TO, |_| {}),
+        ("not_stale", Phase::WaitingDaemon, TO, |_| {}),
+        ("move", Phase::Draining, TO, |h| {
+            h.coordinator
+                .store
+                .edit_document(|document| {
+                    document.insert("move".into(), json!({"phase": "drain"}));
+                    Ok(())
+                })
+                .unwrap();
+        }),
+    ];
+    for (blocker, phase, app, setup) in cases {
+        let h = Harness::new();
+        let txn = h.record(phase, true, None);
+        swap_outside(&h, TO);
+        setup(&h);
+        let coordinator = h.app(app);
+        assert!(coordinator.discard_offer(&txn).await.is_none(), "{blocker}");
+        let error = coordinator.discard_stale().await.unwrap_err();
+        assert_eq!(error.reason(), Some("update_discard_blocked"), "{blocker}");
+        assert_eq!(error.detail["blocker"], blocker, "{blocker}: {error:?}");
+        assert!(h.txn().is_some(), "{blocker}");
+        let trace = h.fake.trace();
+        for op in [
+            "seal",
+            "release",
+            "disable",
+            "bootout",
+            "kickstart",
+            "enable",
+        ] {
+            assert!(!trace.contains(&op), "{blocker}: {op} in {trace:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn discard_refuses_for_the_app_that_started_the_update() {
+    let h = Harness::new();
+    let txn = h.record(Phase::Draining, true, None);
+    // Same app, bundle unchanged: its own flow may be draining right now.
+    let error = h.app(FROM).discard_stale().await.unwrap_err();
+    assert_eq!(error.detail["blocker"], "not_stale");
+    assert!(h.app(FROM).discard_offer(&txn).await.is_none());
+    assert!(h.txn().is_some());
+}
+
+#[tokio::test]
+async fn discard_checks_the_bundle_under_the_lock() {
+    let h = Harness::new();
+    let txn = h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    // The running app is not the installed bundle (replaced again).
+    let app = h.app("0.3.2");
+    assert!(app.discard_offer(&txn).await.is_some());
+    let error = app.discard_stale().await.unwrap_err();
+    assert_eq!(error.detail["blocker"], "bundle");
+    assert!(h.txn().is_some());
+}
+
+#[tokio::test]
+async fn discard_refuses_while_another_lifecycle_operation_runs() {
+    let h = Harness::new();
+    h.record(Phase::Draining, true, None);
+    swap_outside(&h, TO);
+    let app = h.app(TO);
+    let _held = app.lifecycle.clone().try_lock_owned().unwrap();
+    let error = app.discard_stale().await.unwrap_err();
+    assert_eq!(error.reason(), Some("update_in_flight"));
+    assert!(h.txn().is_some());
+}

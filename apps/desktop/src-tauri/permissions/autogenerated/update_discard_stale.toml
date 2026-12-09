@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-update-discard-stale"
+description = "Enables the update_discard_stale command without any pre-configured scope."
+commands.allow = ["update_discard_stale"]
+
+[[permission]]
+identifier = "deny-update-discard-stale"
+description = "Denies the update_discard_stale command without any pre-configured scope."
+commands.deny = ["update_discard_stale"]

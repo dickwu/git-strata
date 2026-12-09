@@ -31,6 +31,7 @@
     "allow-cli-link-install",
     "allow-cli-link-replace-formula",
     "allow-update-rollback",
+    "allow-update-discard-stale",
     "allow-login-item-status",
     "allow-login-item-set"
   ]

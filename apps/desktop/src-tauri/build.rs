@@ -23,6 +23,7 @@ const APP_COMMANDS: &[&str] = &[
     "cli_link_install",
     "cli_link_replace_formula",
     "update_rollback",
+    "update_discard_stale",
     "login_item_status",
     "login_item_set",
 ];

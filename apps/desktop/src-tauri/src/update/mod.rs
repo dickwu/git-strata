@@ -993,6 +993,17 @@ pub(crate) fn start(app: &AppHandle) {
         {
             let handle = app_handle.clone();
             let _ = window.run_on_main_thread(move || handle.restart());
+            return;
+        }
+        if matches!(
+            result,
+            Ok(Some(install::InstallOutcome::ExternallyUpdated { .. }))
+        ) {
+            // Nothing to report: the checker's state and the version
+            // mismatch (Restart daemon) take over. This launch skipped the
+            // supervisor for the pending transaction; run its first pass.
+            view.clear_completed();
+            supervise(&app_handle);
         }
     });
 }

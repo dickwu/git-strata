@@ -1178,3 +1178,86 @@ test('the Versions modal unmounts its content when closed, its Copy tooltips wit
   const src = readFileSync(join(import.meta.dir, 'VersionModal.tsx'), 'utf8');
   expect(src.match(/<Modal\b[\s\S]*?\n\s*\/?>\n/)?.[0]).toMatch(/\bdestroyOnHidden\b/);
 });
+
+describe('Discard stale update', () => {
+  const stale = { from: '0.3.8', to: '0.3.9', running: '0.3.9', run: noop };
+  const appVersion: UpdateState = {
+    phase: 'daemon_failed',
+    reason: 'update_app_version',
+    transaction_id: 'tx',
+    operation_error: {
+      code: 'InvalidInput',
+      message: 'Open the installed GIT STRATA 0.3.8 to finish the update',
+      detail: { reason: 'update_app_version', expected: '0.3.8', running: '0.3.9' },
+    },
+  };
+
+  test('a reconcile that wants the old app offers the discard instead of a reinstall', () => {
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={appVersion} recovery={{ discard: stale }} />
+    );
+    expect(html).toContain('Discard stale update');
+    expect(html).toContain(
+      'The update from 0.3.8 to 0.3.9 was interrupted, and GIT STRATA is now 0.3.9.'
+    );
+    expect(html).toContain('The daemon keeps running and no files are deleted.');
+    expect(html).not.toContain('Open the installed GIT STRATA 0.3.8');
+    expect(html).not.toContain('reinstall GIT STRATA');
+    expect(html).not.toContain('store/backups/');
+    expect(html).toContain('Copy diagnostics');
+  });
+
+  test('a restart refused for the pending record offers the discard', () => {
+    const operation: UpdateOperation = {
+      kind: 'restart',
+      state: { phase: 'idle' },
+      since: 0,
+      running: false,
+      error: {
+        code: 'Busy',
+        message: 'Finish or roll back the previous update first',
+        detail: { reason: 'update_txn_pending' },
+      },
+    };
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={{ phase: 'idle' }}
+        operation={operation}
+        recovery={{ discard: stale }}
+      />
+    );
+    expect(html).toContain('Discard stale update');
+  });
+
+  test('no discard without the native offer or for other failures', () => {
+    const without = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={appVersion} />
+    );
+    expect(without).not.toContain('Discard stale update');
+    expect(without).toContain('Open the installed GIT STRATA 0.3.8');
+    const other = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={phases.daemon_failed[0]}
+        recovery={{ discard: stale }}
+      />
+    );
+    expect(other).not.toContain('Discard stale update');
+  });
+
+  test('Versions keeps the discard after the dialog is dismissed', () => {
+    const html = renderToStaticMarkup(
+      <VersionContent
+        appVersion="0.3.9"
+        now={Date.parse(since)}
+        onSettings={noop}
+        restarting={false}
+        staleUpdate={{ ...stale, error: { code: 'Busy', message: 'Still draining', detail: null } }}
+      />
+    );
+    expect(html).toContain('Discard stale update');
+    expect(html).toContain('was interrupted');
+    expect(html).toContain('Still draining');
+  });
+});

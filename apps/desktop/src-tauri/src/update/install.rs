@@ -498,7 +498,9 @@ pub enum InstallOutcome {
     Relaunch,
     Updated,
     Cancelled,
-    Interrupted { from: String },
+    Interrupted {
+        from: String,
+    },
     NotStarting,
     Unchanged,
     Restored,
@@ -506,6 +508,37 @@ pub enum InstallOutcome {
     CancelBlocked,
     BootoutFailed,
     FenceUncertain,
+    /// Something outside this app (a Homebrew cask upgrade, a DMG copy)
+    /// replaced the bundle while nothing of this transaction was still in
+    /// flight. The transaction was cleared; the daemon still runs `from`
+    /// until the user restarts it.
+    ExternallyUpdated {
+        from: String,
+        to: String,
+    },
+}
+
+/// One sample of the daemon side for [`InstallCoordinator::outside_swap`].
+enum SwapSample {
+    /// Nothing of the transaction can still reach the daemon.
+    Clear,
+    /// An unsealed drain lease is still live: it lapses by its TTL.
+    LeasePending,
+    /// Not provably an outside swap.
+    No,
+}
+
+/// Why a stale transaction cannot be discarded (`update_discard_blocked`).
+fn discard_blocked(blocker: &str) -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        "This unfinished update can't be discarded right now",
+        json!({"reason": "update_discard_blocked", "blocker": blocker}),
+    )
+}
+
+fn journal_present(document: &serde_json::Map<String, Value>, key: &str) -> bool {
+    document.get(key).is_some_and(|value| !value.is_null())
 }
 
 impl InstallCoordinator {
@@ -2177,6 +2210,9 @@ impl InstallCoordinator {
         }
         self.validate().await?;
         progress(UpdateState::Reconciling);
+        if let Some(outcome) = self.outside_swap(&txn, phase, progress).await? {
+            return Ok(Some(outcome));
+        }
 
         let outcome = match phase {
             Phase::Holding | Phase::Installing if self.store.install_details(&txn)?.hot => {
@@ -2266,6 +2302,214 @@ impl InstallCoordinator {
             Phase::BootoutFailed => self.finish_bootout_failure(&txn, progress).await?,
         };
         Ok(Some(outcome))
+    }
+
+    /// A transaction left behind by an app that was replaced from outside
+    /// (for example `brew upgrade --cask`, whose `uninstall quit:` ends the
+    /// old app mid-drain) while nothing of the transaction was still in
+    /// flight.
+    /// Only the old app could resume it (`require_previous_app`), so it
+    /// would block every later update and restart. Closed here when all of
+    /// the following hold; any probe error means "not provably a swap" and
+    /// the normal dispatch runs:
+    ///
+    /// - the phase is pre-install: `draining`, `stopping`,
+    ///   `cancel_after_stop` or `fencing` (journaled before every seal,
+    ///   disable and bootout, so `draining` means no unanswered seal);
+    /// - the running app is newer than `txn.from`, and the installed bundle
+    ///   (codesign valid) and its daemon report the running app's version
+    ///   (also when that is newer than `txn.to`);
+    /// - no daemon move or re-registration is journaled;
+    /// - the label is enabled (in `fencing`: disabled by this transaction
+    ///   is restored first);
+    /// - launchd's job answers from its own pid with no drain lease. In
+    ///   `stopping`, `cancel_after_stop` and `fencing` it must still be the
+    ///   `from` build. An unsealed lease is waited out (its TTL), never
+    ///   released: the transaction does not journal its lease ID.
+    ///
+    /// Nothing is stopped, started or released: the daemon keeps serving
+    /// and the usual Restart daemon prompt moves it to the new build.
+    async fn outside_swap(
+        &self,
+        txn: &Txn,
+        phase: Phase,
+        progress: &mut Progress<'_>,
+    ) -> Result<Option<InstallOutcome>, GuiError> {
+        let strict = match phase {
+            Phase::Draining => false,
+            Phase::Stopping | Phase::CancelAfterStop | Phase::Fencing => true,
+            _ => return Ok(None),
+        };
+        let Some(running) = self.swapped_version(txn).await else {
+            return Ok(None);
+        };
+        let clock = &self.adapters.clock;
+        let began = clock.monotonic();
+        let budget = Duration::from_secs(LEASE_TTL_S.into()) + NO_PID_GAP;
+        loop {
+            match self.swap_sample(txn, phase, strict).await {
+                SwapSample::Clear => break,
+                SwapSample::LeasePending if clock.monotonic() - began < budget => {
+                    clock.sleep(POLL).await;
+                }
+                SwapSample::LeasePending | SwapSample::No => return Ok(None),
+            }
+        }
+        if phase == Phase::Fencing {
+            self.restore_enabled(txn).await?;
+        }
+        self.finish(
+            txn,
+            InstallOutcome::ExternallyUpdated {
+                from: txn.from.clone(),
+                to: running,
+            },
+            progress,
+        )
+        .map(Some)
+    }
+
+    /// The running app's version when it is newer than `txn.from` and the
+    /// installed bundle and its daemon agree with it, with no daemon move or
+    /// re-registration journaled.
+    async fn swapped_version(&self, txn: &Txn) -> Option<String> {
+        let running = self.paths.app_version.clone();
+        if txn.program != self.program
+            || release_cmp(&running, &txn.from) != Some(Ordering::Greater)
+        {
+            return None;
+        }
+        let document = self.store.document().ok()?;
+        if journal_present(&document, "move")
+            || journal_present(&document, super::reregister_journal::KEY)
+        {
+            return None;
+        }
+        let path = self.paths.bundle.clone();
+        let bundles = self.adapters.bundles.clone();
+        let info = blocking(move || inspect_bundle(bundles.as_ref(), &path))
+            .await
+            .ok()
+            .flatten()?;
+        if info.version != running || self.daemon_version().await.ok()? != running {
+            return None;
+        }
+        Some(running)
+    }
+
+    async fn swap_sample(&self, txn: &Txn, phase: Phase, strict: bool) -> SwapSample {
+        match self.disabled().await {
+            Ok(false) => {}
+            Ok(true) if phase == Phase::Fencing && txn.was_enabled == Some(true) => {}
+            _ => return SwapSample::No,
+        }
+        let Ok(Some(job)) = self.job().await else {
+            return SwapSample::No;
+        };
+        let Ok(status) = self.adapters.daemon.status().await else {
+            return SwapSample::No;
+        };
+        let Ok(peer) = identity(&status) else {
+            return SwapSample::No;
+        };
+        if job.pid != Some(peer.pid)
+            || require_drain(&status).is_err()
+            || (strict && peer.version != txn.from)
+        {
+            return SwapSample::No;
+        }
+        match drain_observation(&status) {
+            Some(DrainObservation::Absent) => SwapSample::Clear,
+            Some(DrainObservation::Unsealed(_)) => SwapSample::LeasePending,
+            _ => SwapSample::No,
+        }
+    }
+
+    /// The Discard stale update offer for `update_state`: present when
+    /// [`Self::discard_check`] passes without the lock-only checks.
+    pub(crate) async fn discard_offer(&self, txn: &Txn) -> Option<Value> {
+        self.discard_check(txn, false).await.ok()?;
+        Some(json!({"from": txn.from, "to": txn.to, "running": self.paths.app_version}))
+    }
+
+    /// Discard stale update: clear a transaction this app can neither
+    /// finish nor roll back, when nothing of it is in flight on the daemon
+    /// side. Removes only the `txn` record; the daemon, its job, the label
+    /// and the rollback zip are left alone.
+    pub(crate) async fn discard_stale(&self) -> Result<(), GuiError> {
+        let _guard = self.hold()?;
+        let Some(txn) = self.store.load()? else {
+            return Ok(());
+        };
+        self.discard_check(&txn, true).await?;
+        self.store.clear(&txn)
+    }
+
+    async fn discard_check(&self, txn: &Txn, under_lock: bool) -> Result<(), GuiError> {
+        let app = &self.paths.app_version;
+        let Some(phase) = Phase::parse(&txn.phase) else {
+            return Err(discard_blocked("phase"));
+        };
+        // This app can still finish (or roll back) its own update.
+        let finishable = app == &txn.to
+            && matches!(
+                phase,
+                Phase::Holding
+                    | Phase::Installing
+                    | Phase::Restoring
+                    | Phase::StartingDaemon
+                    | Phase::Relaunching
+                    | Phase::WaitingDaemon
+                    | Phase::WaitingPermission
+            );
+        if txn.program != self.program
+            || release_cmp(app, &txn.from) != Some(Ordering::Greater)
+            || finishable
+        {
+            return Err(discard_blocked("not_stale"));
+        }
+        if matches!(phase, Phase::Disabling | Phase::Bootout) {
+            return Err(discard_blocked("phase"));
+        }
+        self.validate().await?;
+        if self.store.rollback(txn)?.is_some() {
+            return Err(discard_blocked("rollback"));
+        }
+        let document = self.store.document()?;
+        if journal_present(&document, "move") {
+            return Err(discard_blocked("move"));
+        }
+        if journal_present(&document, super::reregister_journal::KEY) {
+            return Err(discard_blocked("reregister"));
+        }
+        if self.disabled().await? {
+            return Err(discard_blocked("label_disabled"));
+        }
+        let Some(job) = self.job().await? else {
+            return Err(discard_blocked("job_unloaded"));
+        };
+        let status = match self.adapters.daemon.status().await {
+            Ok(status) => status,
+            Err(_) => return Err(discard_blocked("daemon_down")),
+        };
+        let Some(pid) = job.pid else {
+            return Err(discard_blocked("daemon_down"));
+        };
+        if identity(&status).ok().map(|peer| peer.pid) != Some(pid) {
+            return Err(discard_blocked("daemon_identity"));
+        }
+        if !matches!(drain_observation(&status), Some(DrainObservation::Absent)) {
+            return Err(discard_blocked("draining"));
+        }
+        if under_lock {
+            let path = self.paths.bundle.clone();
+            let bundles = self.adapters.bundles.clone();
+            let info = blocking(move || inspect_bundle(bundles.as_ref(), &path)).await?;
+            if info.is_none_or(|info| &info.version != app) {
+                return Err(discard_blocked("bundle"));
+            }
+        }
+        Ok(())
     }
 
     fn cancel_state(&self) -> MutexGuard<'_, Cancel> {
@@ -4589,6 +4833,7 @@ impl InstallCoordinator {
                 from: txn.from.clone(),
             },
             InstallOutcome::BootoutFailed => UpdateState::BootoutFailed,
+            InstallOutcome::ExternallyUpdated { .. } => UpdateState::Idle,
             _ => return Err(unexpected()),
         };
         self.store.clear(txn)?;
