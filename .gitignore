@@ -12,3 +12,6 @@ node_modules/
 /apps/desktop/src-tauri/target/
 /apps/desktop/src-tauri/gen/
 *.tsbuildinfo
+
+# Vendored tgrep-core tests run from its own manifest with a copy of the root lock
+/vendor/tgrep/tgrep-core/Cargo.lock

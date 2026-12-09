@@ -1207,9 +1207,7 @@ impl GenerationManager {
                                     if let Some(prefetch) = prefetched.take() {
                                         prefetch.join(&mut readers);
                                     }
-                                    for reader in readers.drain(1..).flatten() {
-                                        reader.finish()?;
-                                    }
+                                    git::finish_all(readers.drain(1..).flatten())?;
                                 }
                                 source.extract(&mut readers[0], oid, *size, false)?
                             }
@@ -1246,9 +1244,7 @@ impl GenerationManager {
             }
             applied
         })?;
-        for reader in readers.into_iter().flatten() {
-            reader.finish()?;
-        }
+        git::finish_all(readers.into_iter().flatten())?;
         if !reuse.is_empty()
             && let Some(previous) = predecessor
         {

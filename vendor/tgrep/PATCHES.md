@@ -29,3 +29,18 @@ Patches:
 
 The root git-strata workspace lists `vendor` in `exclude`, so these crates are
 path dependencies only: `cargo test --workspace` does not run their tests.
+
+4. `tgrep-core/src/generations/{git,mod}.rs`, `src/managed/process.rs`: batch
+   readers are finished as a group (`git::finish_all`): every reader's stdin is
+   closed before any is waited for, and a legacy reader still alive after
+   `READER_EXIT_GRACE` (2 s) is killed and reaped (every response it gave was
+   already read and checked in full). tgrep's own Git spawns (`LegacyBlobs::new`,
+   `OwnedChild::spawn`, `git::output`) are serialized by one lock. Reason: on
+   macOS std makes a child's pipes with `pipe()` + `FD_CLOEXEC`, so a spawn in
+   another thread could inherit a sibling reader's stdin writer, and finishing
+   readers one by one then waited forever (dsgnmac2, 2026-12-08: a `files`
+   request stuck for 22 h, blocking every daemon drain). Tests in
+   `generations/git.rs` reproduce the inherited writer with `dup`. Run the
+   vendored tests with
+   `cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib`
+   after copying the root `Cargo.lock` beside that manifest (it is ignored).
