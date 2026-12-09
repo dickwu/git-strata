@@ -509,9 +509,9 @@ pub enum InstallOutcome {
     BootoutFailed,
     FenceUncertain,
     /// Something outside this app (a Homebrew cask upgrade, a DMG copy)
-    /// replaced the bundle before this transaction touched the daemon. The
-    /// transaction was cleared; the daemon still runs `from` until the user
-    /// restarts it.
+    /// replaced the bundle while nothing of this transaction was still in
+    /// flight. The transaction was cleared; the daemon still runs `from`
+    /// until the user restarts it.
     ExternallyUpdated {
         from: String,
         to: String,

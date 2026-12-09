@@ -452,7 +452,9 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
           dismissedNativeId = undefined;
           dismissedLegacyPhase = undefined;
           timing = undefined;
-          set({ operation: null, discardPending: false, snapshotDismissed: false });
+          // Drop the old failure snapshot (it still carries stale_update) so a
+          // dismissed dialog does not come back while a poll is in flight.
+          set({ operation: null, discardPending: false, snapshot: { phase: 'idle' } });
           await get().refresh();
         } catch (error) {
           set({ discardPending: false, discardError: asGuiError(error) });

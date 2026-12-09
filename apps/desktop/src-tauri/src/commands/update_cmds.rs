@@ -148,7 +148,7 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
 
 /// Discard stale update: clear an unfinished update record that this app
 /// can neither finish nor roll back (another installer replaced the app
-/// before the update touched the daemon). Refused unless the daemon serves
+/// while nothing of the update was still in flight). Refused unless the daemon serves
 /// with no drain in flight; the daemon itself is left alone.
 #[tauri::command]
 pub async fn update_discard_stale(window: WebviewWindow) -> Result<(), GuiError> {

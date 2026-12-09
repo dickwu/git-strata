@@ -5715,19 +5715,10 @@ fn swap_outside(h: &Harness, version: &'static str) {
 }
 
 fn no_daemon_side_effects(h: &Harness) {
+    // Any traced call (acquire, renew, soft_off, seal_*, launchctl writes…)
+    // would be a side effect; reads are filtered out of the trace.
     let trace = h.fake.trace();
-    for op in [
-        "acquire",
-        "seal",
-        "release",
-        "disable",
-        "bootout",
-        "kickstart",
-        "bootstrap",
-        "enable",
-    ] {
-        assert!(!trace.contains(&op), "unexpected {op} in {trace:?}");
-    }
+    assert!(trace.is_empty(), "unexpected daemon calls: {trace:?}");
 }
 
 async fn reconcile_as(h: &Harness, version: &str) -> Result<InstallOutcome, GuiError> {
@@ -5814,6 +5805,43 @@ async fn an_outside_swap_gives_up_on_a_lease_that_never_lapses() {
     assert!(h.txn().is_some());
     assert!(h.fake.seconds() >= u64::from(LEASE_TTL_S));
     no_daemon_side_effects(&h);
+}
+
+#[tokio::test]
+async fn an_outside_swap_keeps_the_txn_when_a_waited_lease_turns_sealed() {
+    for phase in [Phase::Draining, Phase::Stopping, Phase::CancelAfterStop] {
+        let h = Harness::new();
+        h.record(phase, true, None);
+        swap_outside(&h, TO);
+        {
+            // Unsealed for the first 30 s, then a sealed stop; the daemon
+            // exits at 60 s.
+            let mut state = h.fake.data();
+            state.lease = true;
+            state.seal_at = Some(0);
+            state.stop = Stop::Clean(60);
+            state.drain_status_override = Some(Some(json!({
+                "sealed": false, "lease_id": "lease", "then": null,
+                "expires_at": "2030-01-01T00:00:00Z"
+            })));
+            state.drain_status_override_until = Some(30);
+        }
+        let result = reconcile_as(&h, TO).await;
+        assert!(
+            !matches!(result, Ok(InstallOutcome::ExternallyUpdated { .. })),
+            "{phase:?}: {result:?}"
+        );
+        // The old app's own path takes over from here; a stopped daemon in
+        // cancel_after_stop is started again by the ordinary cancel recovery.
+        if phase != Phase::CancelAfterStop {
+            assert!(h.txn().is_some(), "{phase:?}");
+        }
+        assert!(h.fake.seconds() >= 30, "{phase:?}");
+        let trace = h.fake.trace();
+        for op in ["seal", "release", "disable", "bootout"] {
+            assert!(!trace.contains(&op), "{phase:?}: {op} in {trace:?}");
+        }
+    }
 }
 
 #[tokio::test]
