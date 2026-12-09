@@ -205,6 +205,7 @@ pub fn run() {
             commands::update_cmds::cli_link_install,
             commands::update_cmds::cli_link_replace_formula,
             commands::update_cmds::update_rollback,
+            commands::update_cmds::update_discard_stale,
             commands::autostart::login_item_status,
             commands::autostart::login_item_set,
         ])
@@ -296,7 +297,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(','))
             .filter_map(|l| l.rsplit("::").next())
             .collect();
-        assert_eq!(registered.len(), 22);
+        assert_eq!(registered.len(), 23);
         let build = include_str!("../build.rs");
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
@@ -331,6 +332,7 @@ mod tests {
             "allow-cli-link-install",
             "allow-cli-link-replace-formula",
             "allow-update-rollback",
+            "allow-update-discard-stale",
             "allow-login-item-status",
             "allow-login-item-set",
         ] {

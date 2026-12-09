@@ -39,6 +39,7 @@ export interface UpdateClient {
   restart: (schemaAcknowledgement: number | undefined, progress: Progress) => Promise<void>;
   cancel: () => Promise<void>;
   recover?: (startOnly: boolean, progress: Progress) => Promise<void>;
+  discard?: () => Promise<void>;
 }
 
 const client: UpdateClient = {
@@ -55,6 +56,7 @@ const client: UpdateClient = {
   cancel: () => invokeUpdate('update_cancel', undefined),
   recover: async (startOnly, progress) =>
     invokeUpdate('update_rollback', { startOnly, onProgress: await channel(progress) }),
+  discard: () => invokeUpdate('update_discard_stale', undefined),
 };
 
 export function useAppVersion() {
@@ -160,6 +162,8 @@ interface Updates {
   restartStatus: RestartStatus;
   cancelPending: boolean;
   cancelError?: GuiError;
+  discardPending: boolean;
+  discardError?: GuiError;
   refresh: () => Promise<void>;
   check: () => Promise<void>;
   fromTray: (result: { Ok: UpdateState } | { Err: GuiError }) => void;
@@ -168,6 +172,8 @@ interface Updates {
   restart: (schemaAcknowledgement?: number) => Promise<void>;
   confirmSchema: (acknowledgement: number) => Promise<void>;
   cancel: () => Promise<void>;
+  /** Discard stale update: clear an update record this app can no longer finish. */
+  discard: () => Promise<void>;
   dismiss: () => void;
 }
 
@@ -355,6 +361,7 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
       operation: null,
       restartStatus: null,
       cancelPending: false,
+      discardPending: false,
       refresh: async () => {
         const { lastCheck } = get();
         if (reading || lastCheck?.phase === 'checking') return;
@@ -433,6 +440,22 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
           if (get().cancelPending && revision === runRevision && attempt === cancelAttempt) {
             set({ cancelPending: false, cancelError: asGuiError(error) });
           }
+        }
+      },
+      discard: async () => {
+        const { operation, discardPending } = get();
+        if (operation?.running || discardPending || !ipc.discard) return;
+        set({ discardPending: true, discardError: undefined });
+        try {
+          await ipc.discard();
+          revision++;
+          dismissedNativeId = undefined;
+          dismissedLegacyPhase = undefined;
+          timing = undefined;
+          set({ operation: null, discardPending: false, snapshotDismissed: false });
+          await get().refresh();
+        } catch (error) {
+          set({ discardPending: false, discardError: asGuiError(error) });
         }
       },
       dismiss: () => {

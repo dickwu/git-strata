@@ -185,3 +185,16 @@ export function permissionPendingCopy(kind: PermissionPendingKind): {
     hint: `Allow access in System Settings → Privacy & Security → Files and Folders, then click ${action}. ${again}`,
   };
 }
+
+export const DISCARD_STALE_UPDATE = 'Discard stale update';
+
+/** The update record left by an app that was replaced from outside (for example by Homebrew). */
+export function staleUpdateCopy(stale: { from: string; to: string; running: string }): string {
+  return `The update from ${stale.from} to ${stale.to} was interrupted, and GIT STRATA is now ${stale.running}. That update can no longer be finished.`;
+}
+
+export const STALE_UPDATE_HINT =
+  'Discarding it only removes the unfinished update record. The daemon keeps running and no files are deleted. If the daemon is older than the app afterwards, use Restart daemon.';
+
+/** Errors a stale update record causes: the native recovery wants the old app, or the record blocks the next step. */
+export const STALE_UPDATE_REASONS: readonly string[] = ['update_app_version', 'update_txn_pending'];

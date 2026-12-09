@@ -178,7 +178,11 @@ export function UpdateControls({
         cancelError={cancelError}
         onDismiss={close}
         onCancel={() => void cancel()}
-        recovery={operation?.kind !== 'restart' ? recovery : undefined}
+        recovery={
+          operation?.kind !== 'restart'
+            ? recovery
+            : recovery?.discard && { discard: recovery.discard }
+        }
         updateSkill={updateSkill}
         onRetry={
           drainRetry || permissionRetry

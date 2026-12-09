@@ -75,6 +75,9 @@ export function Shell() {
   const refreshUpdate = useUpdates((state) => state.refresh);
   const checkUpdate = useUpdates((state) => state.check);
   const recovery = useUpdates((state) => state.recover);
+  const discard = useUpdates((state) => state.discard);
+  const discardPending = useUpdates((state) => state.discardPending);
+  const discardError = useUpdates((state) => state.discardError);
   const versions = update.version_details;
   const schema = update.schema_consent;
   const refreshDaemon = () => {
@@ -179,15 +182,23 @@ export function Shell() {
         versionDetails={versionDetails}
         setupActions={controls ?? undefined}
         recovery={
-          update.recovery && {
-            start: update.recovery.start ? () => void recovery(true) : undefined,
-            rollback: update.recovery.rollback_version
-              ? {
-                  version: update.recovery.rollback_version,
-                  run: () => void recovery(false),
-                }
-              : undefined,
-          }
+          update.recovery || update.stale_update
+            ? {
+                start: update.recovery?.start ? () => void recovery(true) : undefined,
+                rollback: update.recovery?.rollback_version
+                  ? {
+                      version: update.recovery.rollback_version,
+                      run: () => void recovery(false),
+                    }
+                  : undefined,
+                discard: update.stale_update && {
+                  ...update.stale_update,
+                  run: () => void discard(),
+                  pending: discardPending,
+                  error: discardError,
+                },
+              }
+            : undefined
         }
         cancelConsent={
           schema && {

@@ -63,6 +63,7 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
     let mut versions = None;
     let mut eligibility = None;
     let mut recovery = None;
+    let mut stale_update = None;
     let mut latest_offer = None;
     let move_pending = document.get("move").is_some_and(|record| !record.is_null());
     if !presentation.active() {
@@ -74,6 +75,9 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
             if let Ok(Some(txn)) = pending {
                 if let Ok((config, root)) = installed.rollback_scope().await {
                     recovery = installer.recovery(&txn, &config, &root).await.ok();
+                }
+                if recovery.is_none() {
+                    stale_update = installer.discard_offer(&txn).await;
                 }
             } else if pending.is_ok()
                 && let UpdateState::Available { target } = &ready
@@ -135,8 +139,37 @@ pub async fn update_state(window: WebviewWindow) -> Result<serde_json::Value, Gu
         if let Some(recovery) = recovery {
             snapshot["recovery"] = recovery;
         }
+        if let Some(stale) = stale_update {
+            snapshot["stale_update"] = stale;
+        }
     }
     Ok(snapshot)
+}
+
+/// Discard stale update: clear an unfinished update record that this app
+/// can neither finish nor roll back (another installer replaced the app
+/// before the update touched the daemon). Refused unless the daemon serves
+/// with no drain in flight; the daemon itself is left alone.
+#[tauri::command]
+pub async fn update_discard_stale(window: WebviewWindow) -> Result<(), GuiError> {
+    main_only(window.label())?;
+    use crate::update::install::InstallCoordinator;
+    let installer = window
+        .try_state::<InstallCoordinator>()
+        .ok_or_else(|| unavailable("update_disabled"))?;
+    let view = window.state::<crate::update::state::Presentation>();
+    if view.active() {
+        return Err(GuiError::new(
+            Code::Busy,
+            "An update operation is already in progress",
+            json!({"reason":"update_in_flight"}),
+        ));
+    }
+    // Takes the lifecycle lock itself (the same mutex as lock_lifecycle).
+    installer.discard_stale().await?;
+    view.clear_completed();
+    crate::update::supervise(window.app_handle());
+    Ok(())
 }
 
 /// Codex l2r2 #9: a saved Move record and native Setup presence, published

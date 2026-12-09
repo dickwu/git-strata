@@ -627,6 +627,14 @@ interface UpdatePresentation {
   /** That Setup ended waiting for macOS permission: its next click is Finish setup. */
   setup_pending?: boolean;
   recovery?: { start?: boolean; rollback_version?: string | null };
+  /** An unfinished update this app can neither finish nor roll back (the app was replaced from outside), with nothing in flight on the daemon side. */
+  stale_update?: StaleUpdate;
+}
+
+export interface StaleUpdate {
+  from: string;
+  to: string;
+  running: string;
 }
 
 /** Version-upgrade design §4.3. */
@@ -712,6 +720,7 @@ export interface UpdateCommandArgs {
   /** Uninstalls the deprecated Homebrew formula, then links the app's commands. */
   cli_link_replace_formula: undefined;
   update_rollback: UpdateProgressArgs & { startOnly?: boolean };
+  update_discard_stale: undefined;
 }
 
 export interface UpdateCommandResults {
@@ -725,4 +734,5 @@ export interface UpdateCommandResults {
   cli_link_install: void;
   cli_link_replace_formula: void;
   update_rollback: void;
+  update_discard_stale: void;
 }

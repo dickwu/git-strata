@@ -5,6 +5,8 @@ import { Button, Modal } from 'antd';
 import { duration, statusFacts } from '@/lib/daemonPanel';
 import type { DaemonStatus } from '@/lib/types';
 import { releaseNotesUrl } from '@/lib/update';
+import { DISCARD_STALE_UPDATE, STALE_UPDATE_HINT, staleUpdateCopy } from '@/lib/updateCopy';
+import type { RecoveryActions } from './UpdateDialogs';
 import {
   schemaRow,
   shouldRecheckOnOpen,
@@ -42,6 +44,8 @@ export interface VersionContentProps extends VersionDetails {
   /** Start the existing confirm flow for the offered version. */
   onUpdate?: () => void;
   onCheck?: () => void;
+  /** An unfinished update this app can no longer finish, with Discard stale update. */
+  staleUpdate?: RecoveryActions['discard'];
 }
 
 /** The manual check, in the footer: every state but an update in progress has it. */
@@ -125,6 +129,7 @@ export function VersionContent({
   update,
   onUpdate,
   onCheck,
+  staleUpdate,
 }: VersionContentProps) {
   const facts = status ? statusFacts(status, now) : null;
   const pid = restarting ? null : (facts?.pid ?? null);
@@ -199,10 +204,18 @@ export function VersionContent({
           </Row>
         </Facts>
       </Section>
-      {update && (
+      {(update || staleUpdate) && (
         <Section title="Update">
           <div className={css.status}>
-            <UpdateStatus update={update} liveSchema={status?.store_schema} />
+            {staleUpdate ? (
+              <>
+                <p role="alert">{staleUpdateCopy(staleUpdate)}</p>
+                <p>{STALE_UPDATE_HINT}</p>
+                {staleUpdate.error && <p role="alert">{staleUpdate.error.message}</p>}
+              </>
+            ) : (
+              update && <UpdateStatus update={update} liveSchema={status?.store_schema} />
+            )}
           </div>
         </Section>
       )}
@@ -217,6 +230,15 @@ export function VersionContent({
           Settings
         </Button>
         <div className={css.actions}>
+          {staleUpdate && (
+            <Button
+              loading={staleUpdate.pending}
+              onClick={staleUpdate.run}
+              data-testid="version-discard-stale"
+            >
+              {DISCARD_STALE_UPDATE}
+            </Button>
+          )}
           {onRestart && !restarting && <Button onClick={onRestart}>{restartLabel}</Button>}
           {update && <CheckButton update={update} onCheck={onCheck} />}
           {update?.kind === 'available' && onUpdate && (

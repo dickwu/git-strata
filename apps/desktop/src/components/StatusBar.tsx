@@ -692,6 +692,7 @@ export function StatusBar({
         />
         <VersionModal
           {...versionDetails}
+          staleUpdate={recovery?.discard}
           open={versionOpen}
           onClose={() => setVersionOpen(false)}
           appVersion={appVersion}

@@ -697,3 +697,45 @@ test('a new failure first observed after the window was hidden has its own recov
   expect(store.getState().snapshotDismissed).toBe(false);
   expect(store.getState().snapshot.recovery).toEqual({ start: false, rollback_version: '0.3.2' });
 });
+
+test('discard clears the operation and refreshes; a failure is kept for the dialog', async () => {
+  const discard = mock(async () => {});
+  const state = mock(async (): Promise<UpdateState> => ({ phase: 'idle' }));
+  const store = createUpdateStore(fake({ discard, state }), fakeClock());
+  await store.getState().discard();
+  expect(discard).toHaveBeenCalledTimes(1);
+  expect(state).toHaveBeenCalled();
+  expect(store.getState().discardPending).toBe(false);
+  expect(store.getState().operation).toBeNull();
+
+  const refused: GuiError = {
+    code: 'Busy',
+    message: "This unfinished update can't be discarded right now",
+    detail: { reason: 'update_discard_blocked', blocker: 'draining' },
+  };
+  const failing = createUpdateStore(
+    fake({
+      discard: async () => {
+        throw refused;
+      },
+    }),
+    fakeClock()
+  );
+  await failing.getState().discard();
+  expect(failing.getState().discardError?.message).toBe(refused.message);
+  expect(failing.getState().discardPending).toBe(false);
+});
+
+test('discard is ignored while an operation runs', async () => {
+  const discard = mock(async () => {});
+  let finish!: () => void;
+  const store = createUpdateStore(
+    fake({ discard, restart: () => new Promise<void>((resolve) => (finish = resolve)) }),
+    fakeClock()
+  );
+  const restart = store.getState().restart();
+  await store.getState().discard();
+  expect(discard).not.toHaveBeenCalled();
+  finish();
+  await restart;
+});

@@ -4,7 +4,13 @@ import { useState, type ReactNode } from 'react';
 import { App, Button, Checkbox, Modal, Progress } from 'antd';
 import { useNow } from '@/hooks/useNow';
 import { asGuiError, reason } from '@/lib/tauri';
-import type { GuiError, InstallEligibility, UpdateState, UpdateTarget } from '@/lib/types';
+import type {
+  GuiError,
+  InstallEligibility,
+  StaleUpdate,
+  UpdateState,
+  UpdateTarget,
+} from '@/lib/types';
 import {
   canCancelUpdate,
   isActive,
@@ -20,10 +26,14 @@ import { describeBlockers } from '@/lib/drainBlockers';
 import {
   BREW_UPGRADE_COMMAND,
   DAEMON_LOG,
+  DISCARD_STALE_UPDATE,
   manualUpdateIntro,
   operationErrorCopy,
   SKILL_COMMAND,
   permissionPendingCopy,
+  STALE_UPDATE_HINT,
+  STALE_UPDATE_REASONS,
+  staleUpdateCopy,
   updateCopy,
 } from '@/lib/updateCopy';
 import { CopyCommand } from '../CopyCommand';
@@ -460,6 +470,8 @@ function DrainWork({ state }: { state: Extract<UpdateState, { phase: 'draining' 
 export interface RecoveryActions {
   start?: () => void;
   rollback?: { version: string; run: () => void };
+  /** Discard stale update: offered by native code only when nothing is in flight on the daemon side. */
+  discard?: StaleUpdate & { run: () => void; pending?: boolean; error?: GuiError };
 }
 
 type ProgressProps = {
@@ -500,8 +512,17 @@ export function UpdateProgressContent({
   const { message } = App.useApp();
   const [skillRunning, setSkillRunning] = useState(false);
   const [skillResult, setSkillResult] = useState<{ output: string; error?: boolean }>();
-  const error =
-    (operation ? operationErrorCopy(operation) : undefined) ?? state.operation_error?.message;
+  const failure = operation?.error ?? state.operation_error;
+  const reasons = [
+    state.phase === 'daemon_failed' ? state.reason : null,
+    failure ? reason(failure) : null,
+  ];
+  const stale = reasons.some((r) => r !== null && STALE_UPDATE_REASONS.includes(r))
+    ? recovery?.discard
+    : undefined;
+  const error = stale
+    ? staleUpdateCopy(stale)
+    : ((operation ? operationErrorCopy(operation) : undefined) ?? state.operation_error?.message);
   const manualUrl =
     operation?.target && operation.error && reason(operation.error) === 'below_min_updatable_from'
       ? diskImageUrl(
@@ -529,9 +550,10 @@ export function UpdateProgressContent({
     state.phase === 'restore_failed' ||
     state.phase === 'fence_uncertain';
   const manualDmg =
-    state.phase === 'daemon_failed' ||
-    state.phase === 'restore_failed' ||
-    state.phase === 'cancel_blocked';
+    !stale &&
+    (state.phase === 'daemon_failed' ||
+      state.phase === 'restore_failed' ||
+      state.phase === 'cancel_blocked');
   const canCancel =
     !error &&
     onCancel &&
@@ -541,6 +563,7 @@ export function UpdateProgressContent({
   const working = !failed && isActive(state);
   const hasActions = Boolean(
     diagnostics || // covers daemon_failed, where the recovery buttons show
+    stale ||
     (slowStop && !cancelPending) ||
     canCancel ||
     onClose ||
@@ -560,6 +583,12 @@ export function UpdateProgressContent({
               ? 'The daemon is taking long to stop'
               : updateCopy(state, appVersion, operation?.target?.version, operation?.kind))}
       </p>
+      {stale && <p>{STALE_UPDATE_HINT}</p>}
+      {stale?.error && (
+        <p role="alert" className={css.error}>
+          {stale.error.message}
+        </p>
+      )}
       {operation?.stopDetail?.close_error != null && (
         <pre className={css.notes}>{JSON.stringify(operation.stopDetail.close_error, null, 2)}</pre>
       )}
@@ -581,7 +610,7 @@ export function UpdateProgressContent({
         <p>Allow access in System Settings → Privacy &amp; Security → Files and Folders.</p>
       )}
       {state.phase === 'permission_pending' && <p>{permissionPendingCopy('restart').hint}</p>}
-      {state.phase === 'daemon_failed' && (
+      {state.phase === 'daemon_failed' && !stale && (
         <>
           <p>{state.reason}</p>
           <p>
@@ -678,6 +707,15 @@ export function UpdateProgressContent({
             {state.phase === 'daemon_failed' && recovery?.rollback && (
               <Button onClick={recovery.rollback.run}>
                 Roll back to {recovery.rollback.version}
+              </Button>
+            )}
+            {stale && (
+              <Button
+                loading={stale.pending}
+                onClick={stale.run}
+                data-testid="discard-stale-update"
+              >
+                {DISCARD_STALE_UPDATE}
               </Button>
             )}
             {slowStop && !cancelPending && <Button onClick={onKeepWaiting}>Keep waiting</Button>}
