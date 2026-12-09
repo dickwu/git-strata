@@ -120,7 +120,7 @@ jobs:
           set -o pipefail
           export PATH="/usr/bin:$PATH"; unset TMPDIR LC_ALL LANG
           cp Cargo.lock vendor/tgrep/tgrep-core/Cargo.lock
-          CARGO_TARGET_DIR="$PWD/target/vendor-tgrep" cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib --no-run --message-format=json \
+          CARGO_TARGET_DIR="$PWD/target/vendor-tgrep" cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib --no-run --message-format=json-render-diagnostics \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' > "$RUNNER_TEMP/vendor-tests.txt"
           test "$(wc -l < "$RUNNER_TEMP/vendor-tests.txt")" -eq 1
           exe=$(cat "$RUNNER_TEMP/vendor-tests.txt")

@@ -1693,6 +1693,8 @@ fn an_orphaned_files_request_is_stopped_once_a_drain_waits_on_it() {
 
         let soft = data(call(&server, "drain", json!({ "prepare": true })));
         assert_eq!(soft["seal_check"]["idle"], false, "{soft}");
+        // The prepare probes again once it is stored, under the same lock.
+        assert_eq!(soft["seal_check"]["blockers"][0]["stopping"], true, "{soft}");
         until(|| (status(&server)["seal_check"]["idle"] == true).then_some(()));
         assert!(files_row(&server).is_none());
         data(call(&server, "drain", json!({ "prepare": false })));
