@@ -691,7 +691,21 @@ impl GenerationManager {
         profile: IndexingProfile,
         predecessor: Option<&Arc<Generation>>,
     ) -> Result<EnsureResult> {
-        self.ensure_inner(revision, profile, predecessor, None)
+        self.ensure_inner(revision, profile, predecessor, None, None)
+    }
+
+    /// strata patch (PATCHES.md item 5): `ensure` that stops with a
+    /// `Cancelled` error once `cancel` is set: while waiting for the
+    /// publication lock and at the build's existing check points. A stopped
+    /// build leaves no stage directory behind.
+    pub fn ensure_cancellable(
+        &self,
+        revision: &str,
+        profile: IndexingProfile,
+        predecessor: Option<&Arc<Generation>>,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<EnsureResult> {
+        self.ensure_inner(revision, profile, predecessor, None, Some(cancel))
     }
 
     pub(crate) fn ensure_controlled(
@@ -702,7 +716,7 @@ impl GenerationManager {
         permit: &Arc<crate::managed::WorkPermit>,
     ) -> Result<EnsureResult> {
         self.validate_compatibility_permit(permit)?;
-        self.ensure_inner(revision, profile, predecessor, Some(permit))
+        self.ensure_inner(revision, profile, predecessor, Some(permit), None)
     }
 
     fn validate_compatibility_permit(
@@ -727,6 +741,7 @@ impl GenerationManager {
         profile: IndexingProfile,
         predecessor: Option<&Arc<Generation>>,
         permit: Option<&Arc<crate::managed::WorkPermit>>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<EnsureResult> {
         let control = permit.map(crate::managed::process::Control::work);
         let (commit, tree) =
@@ -741,7 +756,10 @@ impl GenerationManager {
                 ));
             }
         }
-        let _lock = self.lock_controlled(permit)?;
+        let _lock = match cancel {
+            Some(cancel) => self.lock_cancellable(cancel)?,
+            None => self.lock_controlled(permit)?,
+        };
         let directory = self.directory.join(key.storage_name());
         if directory.try_exists()? {
             let generation = self.open_locked_controlled(&key, permit)?;
@@ -756,7 +774,7 @@ impl GenerationManager {
                 requested_commit: commit,
             });
         }
-        let mut stats = self.build(&key, &commit, predecessor, permit)?;
+        let mut stats = self.build(&key, &commit, predecessor, permit, cancel)?;
         let generation = self.open_locked_controlled(&key, permit)?;
         stats.published = true;
         Ok(EnsureResult {
@@ -828,6 +846,39 @@ impl GenerationManager {
 
     fn lock(&self) -> Result<File> {
         self.lock_controlled(None)
+    }
+
+    /// strata patch (PATCHES.md item 5): the publication lock, polled so a
+    /// set `cancel` ends the wait.
+    fn lock_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<File> {
+        let file = self.lock_file()?;
+        loop {
+            crate::output::check_cancel(cancel)?;
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(file),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::Interrupted
+                        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
+    fn lock_file(&self) -> Result<File> {
+        check_plain(&self.directory, true)?;
+        let path = self.directory.join("publication.lock");
+        if path.try_exists()? {
+            check_plain(&path, false)?;
+        }
+        Ok(OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?)
     }
 
     fn lock_controlled(&self, permit: Option<&Arc<crate::managed::WorkPermit>>) -> Result<File> {
@@ -959,13 +1010,14 @@ impl GenerationManager {
         commit: &str,
         predecessor: Option<&Arc<Generation>>,
         permit: Option<&Arc<crate::managed::WorkPermit>>,
+        cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<BuildStats> {
         let stage = tempfile::Builder::new()
             .prefix(".stage-")
             .tempdir_in(&self.directory)?;
         let output = match permit {
             Some(permit) => crate::output::Output::compatibility(stage.path(), permit),
-            None => crate::output::Output::legacy(stage.path()),
+            None => crate::output::Output::legacy_cancellable(stage.path(), cancel),
         };
         let stats = Self::build_into(&self.repository, key, commit, predecessor, &output)?;
         drop(output);
@@ -2323,5 +2375,71 @@ mod tests {
                 assert!(permit.check().is_err(), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn cancellable_ensure_stops_waiting_for_the_publication_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let fixture = build_fixture(&[("a.txt".into(), b"hello world\n".to_vec())]);
+        let storage = tempfile::tempdir().unwrap();
+        let manager =
+            GenerationManager::with_storage(fixture.repository.clone(), storage.path()).unwrap();
+        let held = manager.lock().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                manager.ensure_cancellable(
+                    &fixture.commit,
+                    IndexingProfile::default(),
+                    None,
+                    &cancel,
+                )
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(!waiter.is_finished(), "ensure did not wait for the lock");
+            cancel.store(true, Ordering::Release);
+            let Err(error) = waiter.join().unwrap() else {
+                panic!("a cancelled ensure succeeded");
+            };
+            assert!(error.to_string().contains("cancelled"), "{error}");
+        });
+        drop(held);
+        let stages = fs::read_dir(manager.directory())
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".stage-")
+            })
+            .count();
+        assert_eq!(stages, 0);
+        // An unset flag builds as `ensure` does.
+        let fresh = Arc::new(AtomicBool::new(false));
+        manager
+            .ensure_cancellable(&fixture.commit, IndexingProfile::default(), None, &fresh)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_set_cancel_flag_fails_the_build_check_points() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let directory = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let output = crate::output::Output::legacy_cancellable(directory.path(), Some(&cancel));
+        output.check().unwrap();
+        cancel.store(true, Ordering::Release);
+        assert!(
+            output
+                .check()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        crate::output::Output::legacy(directory.path())
+            .check()
+            .unwrap();
     }
 }

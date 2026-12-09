@@ -44,3 +44,11 @@ path dependencies only: `cargo test --workspace` does not run their tests.
    vendored tests with
    `cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib`
    after copying the root `Cargo.lock` beside that manifest (it is ignored).
+
+5. `tgrep-core/src/output.rs`, `src/generations/mod.rs`: a legacy build can be
+   stopped. `Output::Legacy` carries an optional stop flag that `check()` turns
+   into a `Cancelled` error at the build's existing check points, and the new
+   `GenerationManager::ensure_cancellable` polls the publication lock (20 ms)
+   instead of blocking on it. `ensure` is unchanged. A stopped build drops its
+   stage directory. git-strata uses it to stop a search request whose client
+   is gone when a drain needs the daemon idle.

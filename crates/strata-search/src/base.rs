@@ -139,6 +139,7 @@ impl Bases {
         repo: &RepoName,
         head: &CommitOid,
         tree: &TreeOid,
+        cancel: &crate::Cancel,
     ) -> Result<Arc<Generation>> {
         let rb = self.repo(config, repo)?;
         let repository = rb.manager.repository();
@@ -197,7 +198,9 @@ impl Bases {
             .iter()
             .find(|(t, _)| **t != resolved)
             .map(|(_, g)| g.clone());
-        let res = rb.manager.ensure(head.as_str(), profile(), predecessor.as_ref()).map_err(|e| match e {
+        let res = rb.manager.ensure_cancellable(head.as_str(), profile(), predecessor.as_ref(), cancel.flag()).map_err(|e| match e {
+            // A stop can surface as any error (a killed reader, a lock wait).
+            _ if cancel.is_cancelled() => crate::cancelled(),
             GenerationError::Io(io) if io.kind() == ErrorKind::NotFound && !published_before => git_missing(&io),
             GenerationError::Git { stderr, .. } if !published_before => {
                 StrataError::new(Code::NoSuchCommit, format!("commit {head}: {}", stderr.trim()))

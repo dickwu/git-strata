@@ -179,7 +179,20 @@ impl Fill<'_> {
 
     /// Apply `compute` to `paths` over `ops`.
     pub(crate) fn update(&self, ops: &mut BTreeMap<String, Op>, paths: &BTreeSet<String>) -> Result<()> {
-        for p in paths {
+        self.update_with(ops, paths, &crate::Cancel::default())
+    }
+
+    /// `update` that stops every 64 paths once `cancel` is set.
+    pub(crate) fn update_with(
+        &self,
+        ops: &mut BTreeMap<String, Op>,
+        paths: &BTreeSet<String>,
+        cancel: &crate::Cancel,
+    ) -> Result<()> {
+        for (i, p) in paths.iter().enumerate() {
+            if i % 64 == 0 {
+                cancel.check()?;
+            }
             match self.compute(p)? {
                 Some(op) => {
                     ops.insert(p.clone(), op);

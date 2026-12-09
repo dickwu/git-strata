@@ -285,3 +285,51 @@ fn ensure_failure_after_stage_is_unknown() {
     assert!(all_below(&fx.root().join("search"), "gen-").is_empty());
     assert!(all_below(&fx.root().join("search"), ".stage-").is_empty());
 }
+
+#[test]
+fn attach_stops_while_waiting_for_the_publication_lock() {
+    let fx = Fx::with(&["front"]);
+    let a = fx.new_session(&["front"]);
+    fx.sb.commit(&fx.main("front"), &[("new.txt", b"new tree\n")], "another tree");
+    push(&fx, "front");
+    let b = fx.new_session(&["front"]);
+    assert_ne!(tree(&a, "front"), tree(&b, "front"));
+
+    let ov = overlays(&fx, &[(&a, "front"), (&b, "front")]);
+    let ss = fx.sessions();
+    let s = Search::open(&fx.config, &ss, &ov);
+    s.attach(&id(&a), &fx.rn("front")).unwrap();
+    let dir = s.storage_dir(&fx.rn("front")).unwrap();
+    // Another builder holds the lock; b's tree needs a build.
+    let held = fs::OpenOptions::new().read(true).write(true).open(dir.join("publication.lock")).unwrap();
+    held.lock().unwrap();
+    let cancel = strata_search::Cancel::new();
+    std::thread::scope(|sc| {
+        let waiter = sc.spawn(|| s.attach_with(&id(&b), &fx.rn("front"), &cancel));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!waiter.is_finished(), "attach did not wait for the lock");
+        cancel.cancel();
+        let e = waiter.join().unwrap().unwrap_err();
+        assert_eq!(e.code, Code::Busy, "{e:?}");
+        assert_eq!(e.detail.as_ref().unwrap()["reason"], "cancelled", "{e:?}");
+    });
+    held.unlock().unwrap();
+    assert!(all_below(&dir, ".stage-").is_empty());
+    // A later attach builds as usual.
+    s.attach(&id(&b), &fx.rn("front")).unwrap();
+    assert_eq!(gen_dirs(&dir).len(), 2);
+}
+
+#[test]
+fn a_cancelled_attach_issues_no_view() {
+    let fx = Fx::with(&["front"]);
+    let a = fx.new_session(&["front"]);
+    let ov = overlays(&fx, &[(&a, "front")]);
+    let ss = fx.sessions();
+    let s = Search::open(&fx.config, &ss, &ov);
+    let cancel = strata_search::Cancel::new();
+    cancel.cancel();
+    let e = s.attach_with(&id(&a), &fx.rn("front"), &cancel).unwrap_err();
+    assert_eq!(e.code, Code::Busy);
+    assert_eq!(s.storage_dir(&fx.rn("front")), None, "nothing was built");
+}

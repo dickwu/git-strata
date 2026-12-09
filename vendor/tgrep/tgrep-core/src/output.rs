@@ -8,11 +8,27 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// strata patch (PATCHES.md item 5): `Cancelled` once `cancel` is set.
+pub(crate) fn check_cancel(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(crate::managed::Error::new(
+            crate::managed::ErrorCategory::Cancelled,
+            "build-cancelled",
+            "the index build was cancelled",
+        )
+        .into());
+    }
+    Ok(())
+}
 
 /// One writer implementation, with a capability rather than a mutable managed path.
 #[derive(Clone)]
 pub(crate) enum Output {
-    Legacy(PathBuf),
+    /// strata patch (PATCHES.md item 5): an optional stop flag; `check`
+    /// fails with `Cancelled` once it is set.
+    Legacy(PathBuf, Option<Arc<AtomicBool>>),
     Compatibility {
         path: PathBuf,
         permit: Arc<WorkPermit>,
@@ -25,7 +41,10 @@ pub(crate) enum Output {
 
 impl Output {
     pub(crate) fn legacy(path: &Path) -> Self {
-        Self::Legacy(path.to_path_buf())
+        Self::Legacy(path.to_path_buf(), None)
+    }
+    pub(crate) fn legacy_cancellable(path: &Path, cancel: Option<&Arc<AtomicBool>>) -> Self {
+        Self::Legacy(path.to_path_buf(), cancel.cloned())
     }
     pub(crate) fn managed(pin: Arc<ObjectGuard>, permit: Arc<WorkPermit>) -> Self {
         Self::Managed { pin, permit }
@@ -38,13 +57,13 @@ impl Output {
     }
     pub(crate) fn path(&self) -> &Path {
         match self {
-            Self::Legacy(path) | Self::Compatibility { path, .. } => path,
+            Self::Legacy(path, _) | Self::Compatibility { path, .. } => path,
             Self::Managed { pin, .. } => pin.directory.path(),
         }
     }
     pub(crate) fn layout(&self) -> IndexLayout {
         match self {
-            Self::Legacy(_) | Self::Compatibility { .. } => IndexLayout::Legacy,
+            Self::Legacy(..) | Self::Compatibility { .. } => IndexLayout::Legacy,
             Self::Managed { .. } => IndexLayout::Managed,
         }
     }
@@ -58,11 +77,14 @@ impl Output {
         if let Some(permit) = self.control() {
             permit.check()?;
         }
+        if let Self::Legacy(_, Some(cancel)) = self {
+            check_cancel(cancel)?;
+        }
         Ok(())
     }
     pub(crate) fn create(&self, name: &str) -> Result<OutputFile> {
         Ok(match self {
-            Self::Legacy(path) => {
+            Self::Legacy(path, _) => {
                 crate::managed::reject_unguarded(path)?;
                 std::fs::create_dir_all(path)?;
                 OutputFile::Legacy(File::create(path.join(name))?)
@@ -87,7 +109,7 @@ impl Output {
     pub(crate) fn open_file(&self, name: &str) -> Result<File> {
         match self {
             Self::Managed { pin, .. } => Ok(pin.directory.open_file(name, false)?),
-            Self::Legacy(path) => Ok(File::open(path.join(name))?),
+            Self::Legacy(path, _) => Ok(File::open(path.join(name))?),
             Self::Compatibility { path, permit } => {
                 permit.check()?;
                 Ok(crate::managed::storage::Directory::open(path)?.open_file(name, false)?)
@@ -125,7 +147,7 @@ impl Output {
             crate::reader::SnapshotLimits::measure(self.layout(), |name| self.open_file(name))?;
         let memory = permit.memory(limits.private_estimate()?)?;
         let mut base = match self {
-            Self::Legacy(path) => crate::shared::SharedBase::open(path)?,
+            Self::Legacy(path, _) => crate::shared::SharedBase::open(path)?,
             Self::Compatibility { path, permit } => {
                 crate::shared::SharedBase::open_controlled(path, permit, &limits)?
             }
@@ -138,7 +160,7 @@ impl Output {
     }
     pub(crate) fn spill(&self) -> Result<Option<Self>> {
         match self {
-            Self::Legacy(_) => Ok(None),
+            Self::Legacy(..) => Ok(None),
             Self::Managed { permit, .. } | Self::Compatibility { permit, .. } => {
                 permit.check()?;
                 let (_, pin) = permit.namespace.create_object(
