@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "git-strata-desktop"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "block2",
  "libc",
@@ -4166,7 +4166,7 @@ checksum = "ff7589a1859b09232522bb9edf076ca7fcf14ded96685d3fa629db73023ffbb7"
 
 [[package]]
 name = "strata-client"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "libc",
  "serde",
@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "strata-types"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "serde",
  "serde_json",
