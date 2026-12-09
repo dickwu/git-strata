@@ -39,7 +39,7 @@ Patches:
    request stuck for 22 h, blocking every daemon drain). Tests in
    `generations/git.rs` reproduce the inherited writer with `dup`. Run the
    vendored tests with
-   `cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib`
+   `CARGO_TARGET_DIR=target/vendor-tgrep cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib`
    after copying the root `Cargo.lock` beside that manifest (it is ignored).
 
 5. `tgrep-core/src/output.rs`, `src/generations/mod.rs`: a legacy build can be

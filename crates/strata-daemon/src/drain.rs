@@ -822,12 +822,14 @@ pub(crate) fn random_id() -> String {
 impl Inflight {
     fn log(&self, what: &str) {
         let age_s = self.started_at.elapsed().map_or(0, |d| d.as_secs());
-        tracing::warn!(
-            method = self.method,
-            session = self.session.as_ref().map(|s| s.as_str()),
-            repo = self.repo.as_ref().map(|r| r.as_str()),
-            age_s,
-            "inflight request: {what}"
+        // git-stratad installs no tracing subscriber, so a tracing event would
+        // be dropped. stderr is what launchd writes to daemon.err.log, in the
+        // same `git-stratad: ` form as the other alerts (`Options::alert`).
+        eprintln!(
+            "git-stratad: inflight {} (session {}, repo {}, {age_s}s): {what}",
+            self.method,
+            self.session.as_ref().map_or("-", |s| s.as_str()),
+            self.repo.as_ref().map_or("-", |r| r.as_str()),
         );
     }
 }

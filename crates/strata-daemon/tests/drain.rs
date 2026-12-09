@@ -1675,6 +1675,10 @@ fn an_orphaned_files_request_is_stopped_once_a_drain_waits_on_it() {
     let files = json!({ "session": id, "repo": "tool", "glob": "package.json" });
     let held = hold_publication_lock(&core, &server, &files);
     serve(&daemon, |socket, _, _| {
+        // Moved in, so a failed assertion unwinds through this frame and
+        // releases the lock before `serve` joins the request thread (which
+        // would otherwise poll a lock the test still holds, forever).
+        let held = held;
         let mut client = UnixStream::connect(socket).unwrap();
         client
             .write_all(request("files", files.clone()).as_bytes())
@@ -1710,6 +1714,10 @@ fn a_files_request_whose_client_only_half_closed_is_never_stopped() {
     let files = json!({ "session": id, "repo": "tool", "glob": "package.json" });
     let held = hold_publication_lock(&core, &server, &files);
     serve(&daemon, |socket, _, _| {
+        // Moved in, so a failed assertion unwinds through this frame and
+        // releases the lock before `serve` joins the request thread (which
+        // would otherwise poll a lock the test still holds, forever).
+        let held = held;
         let mut client = UnixStream::connect(socket).unwrap();
         client.set_read_timeout(Some(WAIT)).unwrap();
         client

@@ -869,6 +869,16 @@ fn peer_gone_is_true_only_once_the_client_closed_its_socket() {
     assert!(!peer_gone(&server), "daemon-side read shutdown");
     drop(client);
 
+    // The daemon's own write shutdown reads as gone (the hazard noted at
+    // `drain::peer_gone`): nothing may probe after `finish_connections`.
+    let (client, server) = UnixStream::pair().unwrap();
+    server.shutdown(std::net::Shutdown::Write).unwrap();
+    assert!(
+        peer_gone(&server),
+        "the daemon's own write shutdown reads as gone"
+    );
+    drop(client);
+
     // A client that closes with pipelined bytes the daemon never read.
     let (mut client, server) = UnixStream::pair().unwrap();
     client.write_all(b"{\"id\":2}\n{\"id\":3}\n").unwrap();
