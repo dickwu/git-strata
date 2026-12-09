@@ -92,6 +92,13 @@ impl Method {
     pub(crate) fn may_admit(self) -> bool {
         !self.is_read_only() || MAY_ADMIT.contains(&self)
     }
+
+    /// Requests a drain may stop once their client is gone: read-only
+    /// searches whose only write is a shared base index that is published
+    /// whole or not at all (`daemon.request_stop`).
+    pub(crate) fn cancelable(self) -> bool {
+        matches!(self, Method::Grep | Method::Files)
+    }
 }
 
 /// A field that must be present but may be `null` (a missing one is

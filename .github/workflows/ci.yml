@@ -107,6 +107,30 @@ jobs:
           cargo test --locked --workspace --doc || failed+=("doctests")
           if (( ${#failed[@]} )); then printf 'failed: %s\n' "${failed[@]}"; exit 1; fi
 
+      - name: Vendored tgrep-core (patches 3-5)
+        # The workspace excludes vendor/, so `cargo test --workspace` does not
+        # run these. They include the reproduction of the inherited-writer
+        # deadlock (vendor/tgrep/PATCHES.md item 4). No --locked: cargo adds
+        # the vendored root package to the copied lock. Runs after Test and
+        # even when it failed, so one job reports both; the 15-minute alarm is
+        # on the test binary itself (an alarm on cargo would not reach it).
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -o pipefail
+          export PATH="/usr/bin:$PATH"; unset TMPDIR LC_ALL LANG
+          cp Cargo.lock vendor/tgrep/tgrep-core/Cargo.lock
+          CARGO_TARGET_DIR="$PWD/target/vendor-tgrep" cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib --no-run --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' > "$RUNNER_TEMP/vendor-tests.txt"
+          test "$(wc -l < "$RUNNER_TEMP/vendor-tests.txt")" -eq 1
+          exe=$(cat "$RUNNER_TEMP/vendor-tests.txt")
+          rc=0
+          ( cd vendor/tgrep/tgrep-core && perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 900 "$exe" generations:: ) || rc=$?
+          if [[ $rc -eq 142 ]]; then
+            echo "::error::vendored tgrep-core tests hung (15-minute watchdog)"
+          fi
+          exit $rc
+
   desktop:
     runs-on: macos-15
     timeout-minutes: 90

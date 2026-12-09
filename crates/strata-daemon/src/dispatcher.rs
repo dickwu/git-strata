@@ -260,6 +260,7 @@ impl Drain {
         });
         // Handover parking asks running background work to yield too.
         state.sync_yield();
+        state.probe_orphans();
         true
     }
 
@@ -286,6 +287,7 @@ impl Drain {
     pub(super) fn stop_parking(&self, poisoned: bool) -> MutexGuard<'_, State> {
         let mut state = self.state();
         state.closing = true;
+        state.probe_orphans();
         if let Some(refusal) = state.parking.as_ref().map(Parking::refusal) {
             state.terminal_upgrade = Some(refusal);
             self.release_parked(&mut state, Disposition::Stop);
@@ -339,7 +341,7 @@ impl Drain {
     ) -> Route {
         let mut state = self.state();
         let Some(p) = state.parking.as_ref().filter(|p| p.holding()) else {
-            return Route::Serve(reader, self.admit_request_locked(&mut state, req));
+            return Route::Serve(reader, self.admit_request_locked(&mut state, req, Some(id)));
         };
         if bound {
             let mut error = p.refusal();
@@ -490,7 +492,7 @@ impl Drain {
                             drop(state);
                             return refuse_parked(r, &request.id, &error, log);
                         }
-                        let admission = self.admit_request_locked(&mut state, &request);
+                        let admission = self.admit_request_locked(&mut state, &request, Some(id));
                         reader = r;
                         req = request;
                         turn = Some(replay);

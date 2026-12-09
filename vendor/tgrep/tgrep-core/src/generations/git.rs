@@ -2,10 +2,31 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use super::{GenerationError, Repository, Result, TrackedEntry};
 use crate::managed::process::{Control, PipedProcess};
+
+/// strata patch (PATCHES.md item 4): every Git child tgrep spawns is
+/// spawned under this lock. On macOS std makes a child's pipes with
+/// `pipe()` + `FD_CLOEXEC`, so a spawn running at the same time in another
+/// thread can inherit a sibling's stdin writer; with the lock no tgrep child
+/// inherits another tgrep child's pipe end.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
+    SPAWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// strata patch: how long batch readers may take to exit once every one of
+/// them has had its stdin closed. A reader still alive after that has its
+/// stdin writer held by another process and is killed; every response it
+/// gave was already read and checked in full.
+pub(crate) const READER_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) fn command() -> Command {
     let mut command = Command::new("git");
@@ -29,7 +50,14 @@ pub(crate) fn command() -> Command {
 }
 
 fn output(command: &mut Command, operation: &'static str) -> Result<Vec<u8>> {
-    let output = command.output()?;
+    let child = {
+        let _spawn = spawn_lock();
+        command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?
+    };
+    let output = child.wait_with_output()?;
     if !output.status.success() {
         return Err(GenerationError::Git {
             operation,
@@ -400,12 +428,16 @@ pub(crate) struct LegacyBlobs {
 impl LegacyBlobs {
     pub(super) fn new(repository: &Repository) -> Result<Self> {
         let stderr = tempfile::NamedTempFile::new()?;
-        let mut child = repository_command(repository)
+        let mut command = repository_command(repository);
+        command
             .args(["cat-file", "--batch"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::from(stderr.reopen()?))
-            .spawn()?;
+            .stderr(Stdio::from(stderr.reopen()?));
+        let mut child = {
+            let _spawn = spawn_lock();
+            command.spawn()?
+        };
         let input = child.stdin.take();
         let output = BufReader::new(child.stdout.take().expect("piped stdout"));
         Ok(Self {
@@ -449,6 +481,33 @@ impl LegacyBlobs {
         self.input.take();
         let status = self.child.as_mut().expect("active batch process").wait()?;
         self.child.take();
+        self.exit_result(status)
+    }
+
+    /// `Some` once the reader has exited (it is then reaped).
+    fn try_finish(&mut self) -> Result<Option<Result<()>>> {
+        let child = self.child.as_mut().expect("active batch process");
+        let Some(status) = child.try_wait()? else {
+            return Ok(None);
+        };
+        self.child.take();
+        Ok(Some(self.exit_result(status)))
+    }
+
+    /// Kill and reap a reader that did not exit after its stdin closed.
+    fn force_finish(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            eprintln!(
+                "tgrep: git cat-file reader {} did not exit after its stdin closed \
+                 (stdin writer held elsewhere); killed",
+                child.id()
+            );
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn exit_result(&mut self, status: ExitStatus) -> Result<()> {
         if !status.success() {
             let mut stderr = String::new();
             let file: &mut File = self.stderr.as_file_mut();
@@ -478,7 +537,84 @@ pub(crate) enum Blobs {
     Controlled(PipedProcess),
 }
 
+/// strata patch (PATCHES.md item 4): finish a group of batch readers.
+/// Every reader's stdin is closed before any is waited for, so a reader
+/// whose stdin writer a sibling inherited still sees EOF once that sibling
+/// has its own stdin closed. Legacy readers get `READER_EXIT_GRACE` to exit
+/// and are killed after it. The first failure is returned after every reader
+/// was finished.
+pub(crate) fn finish_all(readers: impl IntoIterator<Item = Blobs>) -> Result<()> {
+    finish_all_within(readers, READER_EXIT_GRACE)
+}
+
+pub(crate) fn finish_all_within(
+    readers: impl IntoIterator<Item = Blobs>,
+    grace: Duration,
+) -> Result<()> {
+    let mut readers: Vec<Blobs> = readers.into_iter().collect();
+    for reader in &mut readers {
+        reader.close_input();
+    }
+    let mut legacy = Vec::new();
+    let mut controlled = Vec::new();
+    for reader in readers {
+        match reader {
+            Blobs::Legacy(process) => legacy.push(process),
+            Blobs::Controlled(process) => controlled.push(process),
+        }
+    }
+    let mut first: Option<GenerationError> = None;
+    let mut keep = |result: Result<()>| {
+        if let Err(error) = result
+            && first.is_none()
+        {
+            first = Some(error);
+        }
+    };
+    let deadline = Instant::now() + grace;
+    loop {
+        let mut running = Vec::new();
+        for mut process in legacy {
+            match process.try_finish() {
+                Ok(Some(result)) => keep(result),
+                Ok(None) => running.push(process),
+                Err(error) => {
+                    process.force_finish();
+                    keep(Err(error));
+                }
+            }
+        }
+        legacy = running;
+        if legacy.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for mut process in legacy {
+        process.force_finish();
+    }
+    for process in controlled {
+        keep(Blobs::Controlled(process).finish());
+    }
+    match first {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 impl Blobs {
+    /// Close this reader's stdin; it exits once it has seen EOF.
+    pub(crate) fn close_input(&mut self) {
+        match self {
+            Self::Legacy(process) => {
+                process.input.take();
+            }
+            Self::Controlled(process) => {
+                process.input.take();
+            }
+        }
+    }
+
     pub(crate) fn new(repository: &Repository) -> Result<Self> {
         Ok(Self::Legacy(LegacyBlobs::new(repository)?))
     }
@@ -548,5 +684,112 @@ impl Blobs {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::{Blobs, LegacyBlobs, finish_all, finish_all_within};
+
+    /// A batch reader stand-in: `cat` exits 0 once its stdin reaches EOF.
+    /// With `leak`, the child also inherits that fd (a copy without
+    /// `FD_CLOEXEC`), as a concurrent spawn can on macOS.
+    fn reader(program: &str, args: &[&str], leak: Option<i32>) -> LegacyBlobs {
+        // Hold the spawn lock across the copy, the spawn and the close, so a
+        // child spawned by a parallel test cannot inherit the copy too.
+        let spawning = super::spawn_lock();
+        let copy = leak.map(|fd| {
+            // SAFETY: `fd` is an open pipe writer owned by another reader.
+            let copy = unsafe { libc::dup(fd) };
+            assert!(copy >= 0);
+            copy
+        });
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr.reopen().unwrap()))
+            .spawn()
+            .unwrap();
+        if let Some(copy) = copy {
+            // SAFETY: the copy was made above and is closed once.
+            unsafe { libc::close(copy) };
+        }
+        drop(spawning);
+        let input = child.stdin.take();
+        let output = std::io::BufReader::new(child.stdout.take().unwrap());
+        LegacyBlobs {
+            child: Some(child),
+            input,
+            output,
+            stderr,
+        }
+    }
+
+    fn writer(reader: &LegacyBlobs) -> i32 {
+        reader.input.as_ref().unwrap().as_raw_fd()
+    }
+
+    #[test]
+    fn sibling_holding_stdin_does_not_block_finish() {
+        for reversed in [false, true] {
+            let mut a = reader("cat", &[], None);
+            let b = reader("cat", &[], Some(writer(&a)));
+            // The hazard: A's stdin closed, but B holds a copy of its writer.
+            a.input.take();
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                assert!(a.child.as_mut().unwrap().try_wait().unwrap().is_none());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let readers = if reversed {
+                vec![Blobs::Legacy(b), Blobs::Legacy(a)]
+            } else {
+                vec![Blobs::Legacy(a), Blobs::Legacy(b)]
+            };
+            let start = Instant::now();
+            finish_all(readers).unwrap();
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn outsider_holding_stdin_is_bounded() {
+        let a = reader("cat", &[], None);
+        let mut outsider = reader("sleep", &["30"], Some(writer(&a)));
+        let pid = a.child.as_ref().unwrap().id();
+        let start = Instant::now();
+        finish_all_within([Blobs::Legacy(a)], Duration::from_millis(200)).unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        // Reaped: the pid no longer names the test's child.
+        // SAFETY: signal 0 only checks the pid.
+        let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+        assert!(!alive, "reader {pid} was not reaped");
+        outsider.force_finish();
+    }
+
+    #[test]
+    fn a_failing_reader_still_lets_the_others_finish() {
+        let ok = reader("cat", &[], None);
+        let bad = reader(
+            "sh",
+            &["-c", "cat >/dev/null; echo broken >&2; exit 3"],
+            None,
+        );
+        let error = finish_all([Blobs::Legacy(bad), Blobs::Legacy(ok)]).unwrap_err();
+        assert!(error.to_string().contains("broken"), "{error}");
     }
 }

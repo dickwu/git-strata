@@ -53,6 +53,11 @@ impl Default for DownloadLimits {
 /// in reqwest (`No rustls crypto provider is configured`) before opening a socket.
 pub(crate) fn ensure_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // rustls 0.23.48 deprecates ring's provider (no post-quantum key
+        // exchange) to steer users to aws-lc-rs. The updater only fetches a
+        // signed manifest and signed bundles, so ring stays; moving providers
+        // is its own change (DEFERRED).
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }

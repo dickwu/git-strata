@@ -873,6 +873,8 @@ impl<'a> Daemon<'a> {
             None => false,
         };
         if settled {
+            // After the write shutdown below every client reads as gone to
+            // `drain::peer_gone`; nothing cancelable is in flight by now.
             let deadline = Instant::now() + SEALED_REPLY_GRACE;
             while self.open_connections() != 0 && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));

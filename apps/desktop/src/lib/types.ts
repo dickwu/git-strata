@@ -105,7 +105,18 @@ export interface DaemonScan {
 
 /** What blocks a drain seal (daemon `Blocker`, `daemon_status.seal_check.blockers`). A newer daemon may add kinds. */
 export type Blocker =
-  | { kind: 'request'; method: string; session?: string; repo?: string; phase: Inflight['phase']; started_at: string }
+  | {
+      kind: 'request';
+      method: string;
+      session?: string;
+      repo?: string;
+      phase: Inflight['phase'];
+      started_at: string;
+      /** `daemon.request_stop`: the client of this `grep`/`files` request is gone. */
+      orphaned?: boolean;
+      /** `daemon.request_stop`: a drain told this orphaned request to stop. */
+      stopping?: boolean;
+    }
   | { kind: 'background_pass'; name: string; started_at: string }
   | { kind: 'repo_lock'; repo: string; method: string; session?: string; since: string; configured: boolean }
   | { kind: 'session_queue'; session: string; method: string; since: string };
@@ -158,6 +169,10 @@ export interface Inflight {
   phase: 'queued' | 'confirming' | 'locked' | 'running';
   /** RFC 3339. */
   started_at: string;
+  /** `daemon.request_stop`: the client of this `grep`/`files` request is gone. */
+  orphaned?: boolean;
+  /** `daemon.request_stop`: a drain told this orphaned request to stop. */
+  stopping?: boolean;
 }
 
 export interface DaemonStatus {

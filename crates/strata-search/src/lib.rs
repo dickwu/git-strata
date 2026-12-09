@@ -39,6 +39,48 @@ pub trait OverlaySource: Send + Sync {
     fn needs_full(&self, session: &SessionId, repo: &RepoName) -> bool;
 }
 
+/// A request's stop flag. `cancel` makes a running `attach_with` stop at its
+/// next check point (the base index build, the publication lock wait, the
+/// workspace fill) with `Busy`, reason `cancelled`.
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn flag(&self) -> &Arc<std::sync::atomic::AtomicBool> {
+        &self.0
+    }
+
+    /// `Busy cancelled` once the flag is set.
+    pub fn check(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(cancelled());
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn cancelled() -> StrataError {
+    err(Code::Busy, "the search request was stopped", "cancelled")
+}
+
+/// [`cancelled`], keeping what the stopped step reported as `detail.cause`.
+pub(crate) fn cancelled_after(cause: &dyn std::fmt::Display) -> StrataError {
+    StrataError::new(Code::Busy, "the search request was stopped")
+        .with_detail(json!({ "reason": "cancelled", "cause": cause.to_string() }))
+}
+
 /// `One` queries this view; `All` every attached view, by session then repo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Which {
@@ -223,6 +265,17 @@ impl<'a> Search<'a> {
 
     /// §5.1. Only a fully built view gets an id.
     pub fn attach(&self, session: &SessionId, repo: &RepoName) -> Result<ViewId> {
+        self.attach_with(session, repo, &Cancel::default())
+    }
+
+    /// `attach` that stops once `cancel` is set (see [`Cancel`]).
+    pub fn attach_with(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        cancel: &Cancel,
+    ) -> Result<ViewId> {
+        cancel.check()?;
         // 1–2: the session must be Active.
         let st = self.sessions.status(session)?;
         match st.state {
@@ -305,7 +358,9 @@ impl<'a> Search<'a> {
             repo,
             &ws.head,
             &ws.base.tree,
+            cancel,
         )?;
+        cancel.check()?;
         // 13: fill the private live (§5.4). A failure issues no id.
         let fold = !strata_apfs::volume_caps(&ws.path)?.case_sensitive;
         let excl = view::Excl::new(&self.sessions.configuration()?.repos[repo], fold);
@@ -326,7 +381,7 @@ impl<'a> Search<'a> {
         };
         let mut ops = BTreeMap::new();
         let f = v.fill();
-        f.update(&mut ops, &f.all_paths())?;
+        f.update_with(&mut ops, &f.all_paths(), cancel)?;
         if root_identity(&v.path).ok() != Some(v.root) {
             return Err(root_changed(&format!("{session}/{repo}")));
         }

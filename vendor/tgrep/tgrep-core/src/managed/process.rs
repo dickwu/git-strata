@@ -283,9 +283,11 @@ impl OwnedChild {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
-            Ok(Self {
-                child: Some(command.spawn()?),
-            })
+            let child = {
+                let _spawn = crate::generations::git::spawn_lock();
+                command.spawn()?
+            };
+            Ok(Self { child: Some(child) })
         }
         #[cfg(windows)]
         {

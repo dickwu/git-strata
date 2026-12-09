@@ -713,7 +713,17 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         "{features:?}"
     );
     // Appended after 0.3.8: `measured_bytes` is the private size.
-    assert_eq!(features.last(), Some(&"du.measured_private"), "{features:?}");
+    let measured = features
+        .iter()
+        .position(|f| *f == "du.measured_private")
+        .expect("du.measured_private");
+    // Appended after 0.3.10: orphaned searches are stopped under a drain.
+    assert_eq!(
+        features.get(measured + 1),
+        Some(&"daemon.request_stop"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"daemon.request_stop"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),
