@@ -199,8 +199,9 @@ impl Bases {
             .find(|(t, _)| **t != resolved)
             .map(|(_, g)| g.clone());
         let res = rb.manager.ensure_cancellable(head.as_str(), profile(), predecessor.as_ref(), cancel.flag()).map_err(|e| match e {
-            // A stop can surface as any error (a killed reader, a lock wait).
-            _ if cancel.is_cancelled() => crate::cancelled(),
+            // A stop surfaces as tgrep's own error (a build check point, the
+            // lock wait); a real failure at the same moment stays as the cause.
+            e if cancel.is_cancelled() => crate::cancelled_after(&e),
             GenerationError::Io(io) if io.kind() == ErrorKind::NotFound && !published_before => git_missing(&io),
             GenerationError::Git { stderr, .. } if !published_before => {
                 StrataError::new(Code::NoSuchCommit, format!("commit {head}: {}", stderr.trim()))

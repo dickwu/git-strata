@@ -43,8 +43,9 @@ pub(crate) struct Inflight {
     // Handover still counts these methods from dispatch to return.
     #[serde(skip)]
     blocks_lease: bool,
-    /// The connection the request came in on (`None` for direct callers and
-    /// replayed parked frames).
+    /// The connection the request came in on (`None` for direct callers; a
+    /// replayed parked frame keeps its connection, which `take_parked`
+    /// re-registers).
     #[serde(skip)]
     conn: Option<u64>,
     /// The stop flag of a cancelable request (`Method::cancelable`).
@@ -260,10 +261,12 @@ impl State {
                     .is_some_and(peer_gone)
             {
                 row.orphaned = true;
+                row.log("client gone; the request runs on until a drain waits");
             }
             if row.orphaned && stop && !row.stopping {
                 cancel.cancel();
                 row.stopping = true;
+                row.log("stopping: a drain or shutdown waits and its client is gone");
             }
         }
     }
@@ -816,9 +819,26 @@ pub(crate) fn random_id() -> String {
     format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
+impl Inflight {
+    fn log(&self, what: &str) {
+        let age_s = self.started_at.elapsed().map_or(0, |d| d.as_secs());
+        tracing::warn!(
+            method = self.method,
+            session = self.session.as_ref().map(|s| s.as_str()),
+            repo = self.repo.as_ref().map(|r| r.as_str()),
+            age_s,
+            "inflight request: {what}"
+        );
+    }
+}
+
 /// `daemon.request_stop`: the client end of `stream` is closed. A non-blocking
-/// `poll` for writability reports `POLLHUP` (or an error) only once the peer
-/// is gone; a client that only shut down its write side still reads.
+/// `poll` for writability reports `POLLHUP` (or an error) once this end can no
+/// longer send; a client that only shut down its write side still reads.
+/// The daemon's own `shutdown(Write)` (`Server::finish_connections`) also
+/// reads as gone, so never probe after it while a cancelable row can exist.
+/// Today that holds: it runs only after a seal or a handover stop emptied
+/// `inflight`, and `stop_parking` probes before any shutdown.
 fn peer_gone(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut fd = libc::pollfd {

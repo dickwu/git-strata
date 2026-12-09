@@ -75,6 +75,12 @@ pub(crate) fn cancelled() -> StrataError {
     err(Code::Busy, "the search request was stopped", "cancelled")
 }
 
+/// [`cancelled`], keeping what the stopped step reported as `detail.cause`.
+pub(crate) fn cancelled_after(cause: &dyn std::fmt::Display) -> StrataError {
+    StrataError::new(Code::Busy, "the search request was stopped")
+        .with_detail(json!({ "reason": "cancelled", "cause": cause.to_string() }))
+}
+
 /// `One` queries this view; `All` every attached view, by session then repo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Which {

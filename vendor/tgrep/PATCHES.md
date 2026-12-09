@@ -4,7 +4,7 @@ Why: `strata-search` needs `HybridIndex::from_reader(Arc<IndexReader>, &Path)`
 (docs/modules/search.md §2 upstream request 1). At d25ade6 it is `pub(crate)`,
 and tgrep-core is not on crates.io. design.md §5 says "tgrep-core 作为库依赖
 [不可行则 vendor 所需模块]", so the needed crates are vendored here, unchanged
-except for the patch below. Nothing in strata-search re-implements the merge.
+except for the patches below. Nothing in strata-search re-implements the merge.
 
 Contents (from `git archive d25ade6`):
 
@@ -26,9 +26,6 @@ Patches:
    `src/generations/{mod,git}.rs` passes a test worker's HOME to repository
    discovery and generation Git commands, including parallel blob readers.
    Fixture children use that HOME's XDG config and file-only Git transport.
-
-The root git-strata workspace lists `vendor` in `exclude`, so these crates are
-path dependencies only: `cargo test --workspace` does not run their tests.
 
 4. `tgrep-core/src/generations/{git,mod}.rs`, `src/managed/process.rs`: batch
    readers are finished as a group (`git::finish_all`): every reader's stdin is
@@ -52,3 +49,7 @@ path dependencies only: `cargo test --workspace` does not run their tests.
    instead of blocking on it. `ensure` is unchanged. A stopped build drops its
    stage directory. git-strata uses it to stop a search request whose client
    is gone when a drain needs the daemon idle.
+
+The root git-strata workspace lists `vendor` in `exclude`, so these crates are
+path dependencies only: `cargo test --workspace` does not run their tests. CI
+runs the vendored `generations::` tests (patches 3 to 5) in a separate step.

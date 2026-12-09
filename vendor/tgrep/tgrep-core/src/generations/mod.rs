@@ -2396,8 +2396,11 @@ mod tests {
                 )
             });
             std::thread::sleep(std::time::Duration::from_millis(200));
-            assert!(!waiter.is_finished(), "ensure did not wait for the lock");
+            // Set the flag before asserting, so a failure cannot leave the
+            // waiter polling forever.
+            let early = waiter.is_finished();
             cancel.store(true, Ordering::Release);
+            assert!(!early, "ensure did not wait for the lock");
             let Err(error) = waiter.join().unwrap() else {
                 panic!("a cancelled ensure succeeded");
             };
@@ -2424,7 +2427,39 @@ mod tests {
     }
 
     #[test]
-    fn a_set_cancel_flag_fails_the_build_check_points() {
+    fn a_build_stopped_after_staging_drops_its_stage_and_a_later_ensure_publishes() {
+        use std::sync::atomic::AtomicBool;
+        let fixture = build_fixture(&[
+            ("a.txt".into(), b"hello world\n".to_vec()),
+            ("b.txt".into(), b"second file\n".to_vec()),
+        ]);
+        let storage = tempfile::tempdir().unwrap();
+        let manager =
+            GenerationManager::with_storage(fixture.repository.clone(), storage.path()).unwrap();
+        let (commit, tree) =
+            git::commit_tree_controlled(&manager.repository, &fixture.commit, None).unwrap();
+        let key = GenerationKey::legacy(&manager.repository, tree, IndexingProfile::default());
+        let stopped = Arc::new(AtomicBool::new(true));
+        let held = manager.lock().unwrap();
+        let Err(error) = manager.build(&key, &commit, None, None, Some(&stopped)) else {
+            panic!("a stopped build succeeded");
+        };
+        drop(held);
+        assert!(error.to_string().contains("cancelled"), "{error}");
+        let leftovers: Vec<_> = fs::read_dir(manager.directory())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".stage-") || name.starts_with("gen-"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let clear = Arc::new(AtomicBool::new(false));
+        manager
+            .ensure_cancellable(&fixture.commit, IndexingProfile::default(), None, &clear)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_set_cancel_flag_fails_output_check() {
         use std::sync::atomic::{AtomicBool, Ordering};
         let directory = tempfile::tempdir().unwrap();
         let cancel = Arc::new(AtomicBool::new(false));

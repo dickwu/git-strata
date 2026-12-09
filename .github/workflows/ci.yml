@@ -49,6 +49,17 @@ jobs:
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Clippy (library and binaries)
         run: cargo clippy --locked --workspace -- -D warnings
+      - name: Vendored tgrep-core (patches 3-5)
+        # The workspace excludes vendor/, so `cargo test --workspace` does not
+        # run these. They include the reproduction of the inherited-writer
+        # deadlock (vendor/tgrep/PATCHES.md item 4). No --locked: cargo adds
+        # the vendored root package to the copied lock.
+        shell: bash
+        run: |
+          export PATH="/usr/bin:$PATH"; unset TMPDIR LC_ALL LANG
+          cp Cargo.lock vendor/tgrep/tgrep-core/Cargo.lock
+          CARGO_TARGET_DIR=target/vendor-tgrep perl -e 'alarm shift; exec @ARGV or die "exec: $!"' 900 \
+            cargo test --manifest-path vendor/tgrep/tgrep-core/Cargo.toml --features strata-fixture --lib generations::
       - name: Test
         # Same shape as a developer shell: Apple git first and no runner locale
         # overrides (tests assert the child git environment). Each test binary

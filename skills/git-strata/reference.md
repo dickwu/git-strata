@@ -87,7 +87,7 @@ a seal refuse).
 
 Workers with `daemon.request_stop` mark a `grep` or `files` row (in `inflight` and in a `request`
 blocker) `orphaned: true` once its client has closed the connection, and `stopping: true` once a
-drain told that orphaned request to stop. Such a row stays until its handler returns. A request
+drain, handover or daemon shutdown told that orphaned request to stop. Such a row stays until its handler returns. A request
 whose client is still connected is never stopped.
 
 Workers with `daemon.handover` also return `data.handover`. It is null when

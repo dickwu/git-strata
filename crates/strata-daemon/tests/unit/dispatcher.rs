@@ -862,6 +862,26 @@ fn peer_gone_is_true_only_once_the_client_closed_its_socket() {
     let (client, server) = UnixStream::pair().unwrap();
     drop(client);
     assert!(peer_gone(&server), "closed without a half-close first");
+
+    // The daemon's own read shutdown (the SIGTERM join) is not a gone peer.
+    let (client, server) = UnixStream::pair().unwrap();
+    server.shutdown(std::net::Shutdown::Read).unwrap();
+    assert!(!peer_gone(&server), "daemon-side read shutdown");
+    drop(client);
+
+    // A client that closes with pipelined bytes the daemon never read.
+    let (mut client, server) = UnixStream::pair().unwrap();
+    client.write_all(b"{\"id\":2}\n{\"id\":3}\n").unwrap();
+    drop(client);
+    assert!(peer_gone(&server), "closed with unread bytes");
+
+    // A live client that stopped reading: the daemon's send buffer is full.
+    let (client, server) = UnixStream::pair().unwrap();
+    server.set_nonblocking(true).unwrap();
+    let chunk = [0u8; 4096];
+    while (&server).write(&chunk).is_ok() {}
+    assert!(!peer_gone(&server), "a live client that is not reading");
+    drop(client);
 }
 
 #[test]
@@ -928,6 +948,32 @@ fn a_search_with_a_live_client_is_never_stopped() {
     assert!(!write.cancel().unwrap().is_cancelled());
     assert!(drain.abort_parking(ID));
     drop(client);
+}
+
+#[test]
+fn a_write_on_a_closed_connection_is_never_marked_or_stopped() {
+    let drain = Drain::default();
+    let (client, server) = UnixStream::pair().unwrap();
+    drain.register(5, server);
+    let frame = frame(json!(5), "sync", json!({ "session": "s-abcdefgh" }));
+    let sync = rpc::parse_request(&frame[..frame.len() - 1]).unwrap();
+    assert!(!sync.method.is_read_only());
+    let write = drain
+        .admit_request_locked(&mut drain.state(), &sync, Some(5))
+        .unwrap()
+        .expect("a write is admitted");
+    assert!(write.cancel().is_none());
+    drop(client);
+    prepare(&drain);
+    let on: DrainParams = serde_json::from_value(json!({ "on": true })).unwrap();
+    drain.command(&on, Vec::new, |_| true).unwrap();
+    assert!(drain.begin_parking(ID, TARGET));
+    let row = &rows(&drain)[0];
+    assert!(row.get("orphaned").is_none() && row.get("stopping").is_none());
+    let check = serde_json::to_value(drain.seal_check(Vec::new, |_| true)).unwrap();
+    assert_eq!(check["blockers"][0]["kind"], "request");
+    assert!(drain.abort_parking(ID));
+    drop(write);
 }
 
 #[test]

@@ -23,9 +23,9 @@ pub(crate) fn spawn_lock() -> MutexGuard<'static, ()> {
 }
 
 /// strata patch: how long batch readers may take to exit once every one of
-/// them has had its stdin closed. A reader still alive after it has its
-/// stdin writer held by some other process; it is killed (every response it
-/// gave was already read and checked in full).
+/// them has had its stdin closed. A reader still alive after that has its
+/// stdin writer held by another process and is killed; every response it
+/// gave was already read and checked in full.
 pub(crate) const READER_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 pub(crate) fn command() -> Command {
@@ -699,6 +699,9 @@ mod tests {
     /// With `leak`, the child also inherits that fd (a copy without
     /// `FD_CLOEXEC`), as a concurrent spawn can on macOS.
     fn reader(program: &str, args: &[&str], leak: Option<i32>) -> LegacyBlobs {
+        // Hold the spawn lock across the copy, the spawn and the close, so a
+        // child spawned by a parallel test cannot inherit the copy too.
+        let spawning = super::spawn_lock();
         let copy = leak.map(|fd| {
             // SAFETY: `fd` is an open pipe writer owned by another reader.
             let copy = unsafe { libc::dup(fd) };
@@ -717,6 +720,7 @@ mod tests {
             // SAFETY: the copy was made above and is closed once.
             unsafe { libc::close(copy) };
         }
+        drop(spawning);
         let input = child.stdin.take();
         let output = std::io::BufReader::new(child.stdout.take().unwrap());
         LegacyBlobs {
@@ -770,7 +774,7 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
-        // Reaped: the pid no longer names our child.
+        // Reaped: the pid no longer names the test's child.
         // SAFETY: signal 0 only checks the pid.
         let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
         assert!(!alive, "reader {pid} was not reaped");

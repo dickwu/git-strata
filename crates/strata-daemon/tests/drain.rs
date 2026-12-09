@@ -1631,3 +1631,105 @@ fn idle_daemon_reports_an_idle_seal_check() {
         json!({ "idle": true, "blockers": [], "more": 0 })
     );
 }
+
+// daemon.request_stop, end to end: route -> Write -> locks::request_cancel ->
+// attach_with -> the tgrep publication-lock wait.
+
+/// Publishes `tool`'s base index through a direct server, then holds its
+/// `publication.lock`, so the socket server's own (empty) search state has to
+/// wait on it for the same tree.
+fn hold_publication_lock(core: &Core, server: &Server<'_, '_>, files: &Value) -> fs::File {
+    data(call(server, "files", files.clone()));
+    let storage = core.config.paths.root.join("search/tool");
+    let identity = fs::read_dir(&storage)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.join("publication.lock").is_file())
+        .expect("a published index for tool");
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(identity.join("publication.lock"))
+        .unwrap();
+    held.lock().unwrap();
+    held
+}
+
+fn files_row(server: &Server<'_, '_>) -> Option<Value> {
+    status(server)["inflight"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["method"] == "files")
+        .cloned()
+}
+
+#[test]
+fn an_orphaned_files_request_is_stopped_once_a_drain_waits_on_it() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let id = new_session(&server);
+    let files = json!({ "session": id, "repo": "tool", "glob": "package.json" });
+    let held = hold_publication_lock(&core, &server, &files);
+    serve(&daemon, |socket, _, _| {
+        let mut client = UnixStream::connect(socket).unwrap();
+        client
+            .write_all(request("files", files.clone()).as_bytes())
+            .unwrap();
+        until(|| files_row(&server));
+        drop(client);
+        let row = until(|| files_row(&server).filter(|row| row["orphaned"] == true));
+        assert!(row.get("stopping").is_none(), "no drain waits yet: {row}");
+        // Still running: nothing stops it without a drain.
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(files_row(&server).is_some());
+
+        let soft = data(call(&server, "drain", json!({ "prepare": true })));
+        assert_eq!(soft["seal_check"]["idle"], false, "{soft}");
+        until(|| (status(&server)["seal_check"]["idle"] == true).then_some(()));
+        assert!(files_row(&server).is_none());
+        data(call(&server, "drain", json!({ "prepare": false })));
+
+        held.unlock().unwrap();
+        let paths = data(rpc(socket, "files", files.clone()))["paths"].clone();
+        assert_eq!(paths, json!(["package.json"]), "a later files still works");
+    });
+}
+
+#[test]
+fn a_files_request_whose_client_only_half_closed_is_never_stopped() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let id = new_session(&server);
+    let files = json!({ "session": id, "repo": "tool", "glob": "package.json" });
+    let held = hold_publication_lock(&core, &server, &files);
+    serve(&daemon, |socket, _, _| {
+        let mut client = UnixStream::connect(socket).unwrap();
+        client.set_read_timeout(Some(WAIT)).unwrap();
+        client
+            .write_all(request("files", files.clone()).as_bytes())
+            .unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        until(|| files_row(&server));
+        data(call(&server, "drain", json!({ "prepare": true })));
+        std::thread::sleep(Duration::from_millis(300));
+        let state = status(&server);
+        assert_eq!(state["seal_check"]["idle"], false, "{state}");
+        let row = files_row(&server).expect("still running");
+        assert!(row.get("orphaned").is_none(), "{row}");
+
+        held.unlock().unwrap();
+        let mut line = String::new();
+        BufReader::new(client).read_line(&mut line).unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(data(reply)["paths"], json!(["package.json"]));
+        until(|| (status(&server)["seal_check"]["idle"] == true).then_some(()));
+        data(call(&server, "drain", json!({ "prepare": false })));
+    });
+}

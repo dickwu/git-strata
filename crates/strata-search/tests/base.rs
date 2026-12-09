@@ -307,8 +307,10 @@ fn attach_stops_while_waiting_for_the_publication_lock() {
     std::thread::scope(|sc| {
         let waiter = sc.spawn(|| s.attach_with(&id(&b), &fx.rn("front"), &cancel));
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(!waiter.is_finished(), "attach did not wait for the lock");
+        // Stop before asserting, so a failure cannot leave the waiter polling.
+        let early = waiter.is_finished();
         cancel.cancel();
+        assert!(!early, "attach did not wait for the lock");
         let e = waiter.join().unwrap().unwrap_err();
         assert_eq!(e.code, Code::Busy, "{e:?}");
         assert_eq!(e.detail.as_ref().unwrap()["reason"], "cancelled", "{e:?}");
