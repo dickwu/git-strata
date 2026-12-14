@@ -42,7 +42,10 @@ Enable this only after the deployed daemon advertises both `sync` and
 
 The hook resolves its input cwd and checks cached upstream. It alerts the
 session agent when main or dependencies changed and unpublished work needs
-attention. It also reports the first blocked auto-sync or kept workspace
+attention. An early warning names files changed on both sides. A later
+preview can confirm overlapping text edits. Repeated checks stay quiet
+until the affected paths or main target change. Review the incoming edits
+and use plain sync when ready. The hook also reports the first blocked auto-sync or kept workspace
 conflict, even with a cold history cache or zero commits behind. Read the
 repo, paths and target. For a blocked move, run sync and follow its report.
 For a kept file, review or regenerate it and verify the result before using

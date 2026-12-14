@@ -325,6 +325,45 @@ fn retained_conflict_blocks_at_zero_even_with_a_clean_tracker_and_an_old_fix() {
 }
 
 #[test]
+fn hook_distinguishes_shared_files_from_confirmed_overlaps_and_respects_the_latch() {
+    let mut v = data(Some(2), true)["upstream"].clone();
+    let reason = |v: &Value| reason_of(v, false);
+    // Before preview fields existed, the ordinary behind warning still applied.
+    assert!(reason(&v).unwrap().contains("main moved 2 commits"));
+    let target = "2".repeat(40);
+    let u = &mut v["repos"]["tool"];
+    u["main"] = json!({"head":target,"tree":"3".repeat(40)});
+    u["shared_paths"] = json!(["src/a", "src/b"]);
+    u["shared_count"] = json!(3);
+    u["overlap_escalation_new"] = json!(true);
+    let shared = reason(&v).unwrap();
+    assert!(shared.contains(&target) && shared.contains("src/a, src/b (+1 more)"));
+    assert!(shared.contains("also changed") && shared.contains("in tool"));
+    assert!(!shared.contains("Overlapping"));
+    assert!(!shared.contains("blocked") && !shared.contains("--resolved"));
+    v["repos"]["tool"]["overlap_escalation_new"] = json!(false);
+    assert_eq!(reason(&v), None, "no repeated generic behind warning");
+    v["repos"]["tool"]["overlap_paths"] = json!(["src/b"]);
+    v["repos"]["tool"]["overlap_escalation_new"] = json!(true);
+    let confirmed = reason_of(&v, true).unwrap();
+    assert!(confirmed.contains("Overlapping edits in src/b"));
+    assert!(confirmed.contains("--repo tool") && confirmed.contains("active before editing"));
+    assert!(!confirmed.contains("blocked") && !confirmed.contains("--resolved"));
+    v["repos"]["tool"]["overlap_escalation_new"] = json!(false);
+    assert_eq!(reason(&v), None);
+    v["repos"]["tool"]["auto"] = escalated_auto();
+    assert!(reason(&v).unwrap().contains("open_files"));
+    v["repos"]["tool"]["auto"]["reason"] = json!("conflicts");
+    v["repos"]["tool"]["overlap_escalation_new"] = json!(true);
+    let blocked = reason(&v).unwrap();
+    assert!(blocked.contains("Auto-sync blocked") && blocked.contains("Overlapping edits in src/b"));
+    assert_eq!(blocked.matches("git-strata sync").count(), 1);
+    v["repos"]["tool"]["auto"]["escalation_new"] = json!(false);
+    v["repos"]["tool"]["overlap_escalation_new"] = json!(false);
+    assert_eq!(reason(&v), None);
+}
+
+#[test]
 fn conflict_hook_names_target_and_paths_once_even_with_unpublished_work() {
     let home = Home::new();
     let calls = std::sync::atomic::AtomicUsize::new(0);

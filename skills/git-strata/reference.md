@@ -165,6 +165,12 @@ CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
 ## Behaviour notes
 
+- In `upstream.repos.R`, optional `shared_paths` lists files changed on
+  both sides. `overlap_paths` names confirmed text overlaps. Each list
+  shows up to 20 paths. `shared_count` and `overlap_count` include any
+  additional paths. An absent overlap count leaves the result unknown.
+  The Stop hook uses `overlap_escalation_new` to avoid repeating a notice.
+
 - In `upstream.repos.R`, `conflicts` lists files kept on a move.
   `conflicts_since` gives the move time when known. If
   `conflicts_regenerable` is true, regenerate and check the files before

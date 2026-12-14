@@ -163,6 +163,11 @@ instead name the kept paths and workspace head even when behind is zero or
 unknown. Check the files, regenerate derived output and use the suggested
 `--resolved` command. A conflict deferral names the blocking paths and target
 on the first check and asks the agent to run sync for the report.
+Before a move, a fresh `overlap_escalation_new` notice names the main head
+and shared files. Only `overlap_paths` prompts the agent to plan a merge.
+The hook suggests plain sync and leaves resolution flags to the actual
+report. A consumed notice suppresses the generic behind reminder for that
+repo. Independent activity and recorded conflict notices still apply.
 The daemon deduplicates each kind by repo, session, target and path set.
 Older daemons lack the conflict latches and may repeat a reminder.
 A clean workspace waiting for background movement is not blocked. The block is a plain `{decision:"block",reason:"…"}` line, with sync/resolve/check/publish instructions; deps-only reasons say main's dependencies changed. A session marked done is told to run the sync from outside and to stay out of the workspace (a shell inside it holds the session open); run `git-strata mark --session S active` first if you mean to keep working. A session closed by the daemon after a publish that landed everything is gone, so the hook never names it. `stop_hook_active:true` is always silent, preventing a second block. A five-second process timer covers stdin, setup, socket connect/send/read and output; `call_within` gets the remaining budget. Every error, timeout, unknown method or non-workspace is silent and exits zero. This mode is an exception to the ordinary JSON envelope.

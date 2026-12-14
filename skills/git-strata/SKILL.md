@@ -313,7 +313,9 @@ excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
 
-The Stop hook reports a blocked auto-sync on the first conflict deferral.
+The Stop hook can name files that main and the session both changed.
+Review those files early. If it reports overlapping edits, plan to merge
+both versions. The hook reports a blocked auto-sync on the first conflict deferral.
 Run sync for the report and merge the changes. For a kept generated file,
 regenerate and verify it before acknowledgement. Changed paths or targets
 trigger a fresh notice. For named holders, ask the user about the processes.

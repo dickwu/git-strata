@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use strata_session::cwd::sync_command;
-use strata_types::{Code, RepoName, RepoUpstream, StrataError, Upstream, UpstreamAuto};
+use strata_types::{Code, RepoName, RepoPath, RepoUpstream, StrataError, Upstream, UpstreamAuto};
 
 use crate::Result;
 use crate::args::SyncArgs;
@@ -182,6 +182,36 @@ fn retained_reason(repo: &RepoName, u: &RepoUpstream, done: bool) -> String {
     )
 }
 
+fn edit_paths(paths: &[RepoPath], count: Option<u64>) -> String {
+    let mut files = paths
+        .iter()
+        .map(RepoPath::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if let Some(n) = count
+        .and_then(|n| n.checked_sub(paths.len() as u64))
+        .filter(|n| *n > 0)
+    {
+        files.push_str(&format!(" (+{n} more)"));
+    }
+    files
+}
+
+fn edit_notice(repo: &RepoName, u: &RepoUpstream) -> Option<String> {
+    if u.overlap_escalation_new != Some(true) || !u.following || u.shared_paths.is_empty() {
+        return None;
+    }
+    let target = &u.main.as_ref()?.head;
+    let shared = edit_paths(&u.shared_paths, u.shared_count);
+    let warning = if u.overlap_paths.is_empty() {
+        "Review the incoming changes before continuing.".into()
+    } else {
+        let files = edit_paths(&u.overlap_paths, u.overlap_count);
+        format!("Overlapping edits in {files}. Plan to merge both changes.")
+    };
+    Some(format!("Main at {target} also changed {shared} in {repo}. {warning}"))
+}
+
 fn blocked_reason(repo: &RepoName, u: &RepoUpstream, auto: &UpstreamAuto, done: bool) -> String {
     let target = auto
         .target
@@ -254,6 +284,7 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
         if !u.conflicts.is_empty() && u.conflicts_escalation_new.unwrap_or(u.following) {
             reasons.push(retained_reason(repo, u, done));
         }
+        let preview = edit_notice(repo, u);
         if let Some(auto) = &u.auto
             && auto.reason.as_deref() == Some("conflicts")
         {
@@ -261,9 +292,26 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
             // without turning a consumed latch into an ordinary behind warning.
             let legacy = u.conflicts_escalation_new.is_none() && auto.escalated_at.is_none();
             if auto.state == "deferred" && (auto.escalation_new || (legacy && u.following)) {
-                reasons.push(blocked_reason(repo, u, auto, done));
+                let mut reason = blocked_reason(repo, u, auto, done);
+                if let Some(notice) = preview {
+                    reason.push(' ');
+                    reason.push_str(&notice);
+                }
+                reasons.push(reason);
+            } else if let Some(notice) = preview {
+                reasons.push(notice);
             }
             continue;
+        }
+        if let Some(mut notice) = preview {
+            if done {
+                notice.push_str(" Mark this session active before editing.");
+            }
+            if u.conflicts.is_empty() && !u.auto.as_ref().is_some_and(|a| a.escalation_new) {
+                let command = sync_command("<session-id>", repo, &[]);
+                notice.push_str(&format!(" When ready, run `{command}`."));
+            }
+            reasons.push(notice);
         }
         if let Some(auto) = &u.auto
             && auto.escalation_new
@@ -303,6 +351,7 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
         };
         if !u.following
             || (behind == 0 && u.deps.is_none())
+            || u.overlap_escalation_new.is_some()
             || !u.conflicts.is_empty()
             || !u.unpublished.unwrap_or(true)
         {

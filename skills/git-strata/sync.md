@@ -21,6 +21,10 @@ It returns `{session, upstream}` and exits 0 even when unclean. When
   Plain sync can return `up_to_date` and leave these conflicts recorded.
 - For a following repo with `auto.reason = "conflicts"`, the move is blocked.
   Read `auto.detail.paths` and `auto.target.head`, then run sync for its report.
+- Review `shared_paths` against `main.head` before continuing work. Separate
+  edits in the same file can merge cleanly. For `overlap_paths`, plan to
+  preserve both versions' changes. Wait for the actual sync report before
+  using any resolution flags.
 - For other pending changes with `following: true`, run `cd ~ && git-strata sync --session S --repo R`, resolve any reported
   conflicts (below), re-run your checks, checkpoint, publish.
 - `following: false`: ignore `behind`; only acknowledge named workspace
