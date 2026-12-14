@@ -21,6 +21,9 @@ It returns `{session, upstream}` and exits 0 even when unclean. When
   and the files themselves even if plain sync returned `up_to_date`.
 - For a following repo with `auto.reason = "conflicts"`, the move is blocked.
   Read `auto.detail.paths` and `auto.target.head`, then run sync for its report.
+  If you or main change a blocking file, automatic sync can retry early
+  once the workspace is idle. Unrelated commits leave the retry timer
+  alone. A retained generated file still needs explicit acknowledgement.
 - Review `shared_paths` against `main.head` before continuing work. Separate
   edits in the same file can merge cleanly. For `overlap_paths`, plan to
   preserve both versions' changes. Wait for the actual sync report before

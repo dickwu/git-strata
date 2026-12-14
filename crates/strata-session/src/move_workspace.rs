@@ -581,7 +581,12 @@ impl Sessions<'_> {
                 }
             }
             if auto.is_some() && !blocking.is_empty() {
-                return Err(auto_defer("conflicts", conflict_detail(blocking)));
+                let detail = if agent.is_some() {
+                    conflict_detail(blocking)
+                } else {
+                    crate::conflict_retry::detail(blocking, &overlay, &old, &new)
+                };
+                return Err(auto_defer("conflicts", detail));
             }
             // O7: a later move is not an acknowledgement. A fresh conflict
             // on the same path takes precedence over the previous decision.

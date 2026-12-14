@@ -1539,6 +1539,13 @@ For a move that reaches Preparing, decisions are written to `sync_move_history`;
 the associated move state shows whether they landed. Late writes after the
 last check keep the old tree and its durable G4 notice.
 
+G3 and G4 capture each blocking path's session blob and mode (or absence)
+from the projection, along with the immutable target tree. Automatic
+deferrals store this optional `conflict_retry` snapshot in the existing
+`rebase_pending.detail_json`. It covers paths beyond the 20 displayed.
+On retarget, literal Git tree entries identify changes on main. Older
+rows acquire a snapshot on their next conflict.
+
 `rebase_stuck` escalates a committed, pushed conflict on its first deferred
 attempt. Activity deferrals keep their existing threshold. Status can check
 stored paths against the pinned regenerable rules with `matches_path`.

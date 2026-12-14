@@ -53,6 +53,7 @@ pub enum RebaseReport {
     /// `open_files`, `recent_writes`, `conflicts`, `busy` or `state`.
     Deferred {
         reason: String,
+        #[serde(serialize_with = "serialize_detail")]
         detail: Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         proposal: Option<Proposal>,
@@ -63,6 +64,13 @@ pub enum RebaseReport {
     /// `move_workspace` found open files in the deps directories; the
     /// session did not move. The publish still succeeded.
     OpenFiles { detail: Value },
+}
+
+fn serialize_detail<S: serde::Serializer>(
+    detail: &Value,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    strata_session::conflict_retry::public_detail(detail).serialize(serializer)
 }
 
 /// `diff_between`'s answer (§3).
@@ -503,7 +511,7 @@ fn policy_gates(
     if !blocking.is_empty() {
         return Ok(Err(deferred(
             "conflicts",
-            strata_session::conflict_detail(&blocking),
+            strata_session::conflict_retry::detail(&blocking, &overlay, &old_base, new),
         )));
     }
     Ok(Ok((kept, strata_session::baseline_of(&activity))))

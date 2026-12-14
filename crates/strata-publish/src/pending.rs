@@ -462,7 +462,8 @@ fn attempt_t2(
 /// the repo write lock taken without waiting, every row is reconstructed
 /// (rule 4; `Busy` → the whole repo is skipped this pass, `Err`); the lock
 /// is released before any session queue is taken. Then each row with a
-/// committed target, one session at a time: not before its backoff;
+/// committed target, one session at a time: after backoff or a change
+/// to a blocking conflict in an idle workspace;
 /// `publish_unfinished` only once pushed (a repo that does not push:
 /// at once); dropped when stale; else attempted under `Auto`.
 /// `ctx.locks` must not wait ([`PublishLocks::waits`](crate::PublishLocks::waits)
@@ -500,13 +501,30 @@ pub fn catch_up_with_preview(
     Ok(out)
 }
 
+/// Do not spend an early attempt on a busy workspace. The saved inputs
+/// stay in place until a new projection, so the first idle pass can retry.
+/// This is just a scheduling hint. The attempt still runs all move gates.
+fn early_retry(ctx: &Ctx, row: &RebasePending, tree: &TreeOid) -> Result<bool> {
+    let Some(inputs) = strata_session::conflict_retry::Inputs::for_pending(row) else {
+        return Ok(false);
+    };
+    let ws = crate::rebase::workspace(ctx, &row.session)?;
+    if !inputs.changed(ctx.git, &ws.path, tree)? {
+        return Ok(false);
+    }
+    let scope = strata_session::activity_scope(ctx.cfg, ctx.git, ctx.store, &ws)?;
+    let quiet = Duration::from_secs(ctx.cfg.rebase.quiet_secs);
+    let skip = &ctx.cfg.rebase.quiet_skip;
+    Ok(strata_session::idle_activity_scoped(&ws.path, quiet, &scope, skip)?.is_ok())
+}
+
 fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<CatchUp> {
     let (Some(head), Some(tree)) = (row.head.as_deref().and_then(oid), row.tree.as_deref()) else {
         return Ok(CatchUp::NotDue);
     };
     let Ok(tree) = TreeOid::try_from(tree.to_string()) else { return Ok(CatchUp::NotDue) };
     let wait = backoff(ctx.cfg.rebase.quiet_secs, row.attempts);
-    if now < row.last_at + wait {
+    if now < row.last_at + wait && !early_retry(ctx, row, &tree).unwrap_or(false) {
         return Ok(CatchUp::NotDue);
     }
     if needs_push(ctx, row, &head) {
@@ -538,6 +556,9 @@ pub(crate) fn note_outcome(ctx: &Ctx, row: &RebasePending, r: &RebaseReport) {
     };
     if !detail.is_object() {
         detail = json!({ "detail": detail });
+    }
+    if matches!(reason.as_str(), "recent_writes" | "open_files") {
+        strata_session::conflict_retry::carry(row, &mut detail);
     }
     detail["publish"] = publish;
     if let Err(e) = ctx.store.defer_pending(&row.session, ctx.repo, row.rev, &reason, &detail, SystemTime::now()) {

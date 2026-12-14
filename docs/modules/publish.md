@@ -892,6 +892,15 @@ with the current toolchain/install identity on the next pass. Exports and keys
 are prepared outside the repo lock; the locked reconcile rechecks the tip and
 uses `observe_main_locked`. No locked helper acquires the repo lock again.
 
+For a blocking conflict, T2 compares the last projection's inputs outside
+the locks. A new target alone leaves the timer intact. A change to a
+blocking path in the session or on main allows a retry on the first idle
+pass. Open files and the quiet window still apply. A timed attempt deferred
+by either activity check carries the previous conflict inputs forward.
+Each new conflict replaces those inputs and increments the attempt count.
+Missing or unreadable inputs leave the normal schedule in effect. Every
+attempt still checks the pending revision, reachability and move gates.
+
 In an effective `sync.deps=apply` repo, T4 also enrolls `(main tree, old deps)`
 residue with `to_deps=key(tree)`, even after a proposal settled or an earlier
 observation failed. Changed identities get a new owning Pending proposal.

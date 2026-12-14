@@ -434,7 +434,10 @@ impl Cache {
                 }),
                 _ => None,
             },
-            detail: p.detail.clone(),
+            detail: p
+                .detail
+                .as_ref()
+                .map(strata_session::conflict_retry::public_detail),
         })
     }
 

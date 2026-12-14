@@ -20,6 +20,7 @@ mod activity;
 mod base;
 mod carry;
 pub mod catalog;
+pub mod conflict_retry;
 pub mod cwd;
 mod dispatch;
 mod failed_move;

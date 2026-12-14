@@ -669,8 +669,13 @@ has a file or cwd open anywhere under it, nothing in it was written within
 new tree without conflict (`rm.regenerable` paths excepted). Otherwise the
 move is **deferred**, never forced: `status` shows
 `behind publish N of REPO: auto-rebase deferred (open_files|recent_writes|conflicts|busy, since HH:MM, attempts k)`
-and the catch-up retries with backoff (capped at 30 min). When the publish
-changed install inputs (`package.json`, `bun.lock`), the repo's effective
+and the catch-up retries with backoff (capped at 30 min). If a blocking file
+changes in the session or on main, the next idle catch-up pass can retry
+early. An unrelated commit or a rewrite with identical content and mode
+keeps the original wait. Retained generated files still need review and
+acknowledgement even when the session is up to date.
+
+When the publish changed install inputs (`package.json`, `bun.lock`), the repo's effective
 `sync.deps` policy controls dependency replacement. In `apply` mode, an eligible
 Auto move can use the new sealed set. While dependencies are unavailable, or
 the workspace has its own dependency changes/drift, source can move with the old
