@@ -90,6 +90,7 @@ function WaitingEntry({ it, close, now }: { it: WaitingItem; close: () => void; 
           {it.paths?.map((path) => (
             <div className="waiting-how mono selectable" key={path}>
               {path}
+              {it.pathNotes?.has(path) && <div className="muted">{it.pathNotes.get(path)}</div>}
             </div>
           ))}
           {it.paths && it.number > it.paths.length && (

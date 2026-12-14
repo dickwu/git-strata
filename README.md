@@ -706,13 +706,21 @@ time when available. The optional Stop hook names the repo, paths and target on
 the first check after a conflict appears. It repeats when the paths or target
 change, or after a daemon restart.
 
-- **Up to date · generated file needs review** means the base advanced and
-  the workspace kept its copy. Regenerate and verify the output. A plain
-  sync can return `up_to_date` and leave the path recorded. Acknowledge it
-  with `cd ~ && git-strata sync --session S --repo R --resolved PATH`.
+- **Up to date · regenerate 1 file** means the base advanced and the
+  workspace kept its copy. Plain sync reports `retained_generated` with
+  each path, the matching `rm.regenerable` pattern, target commit and time.
+  Regenerate against the current workspace base with all required inputs
+  present. Verify the output, then run the supplied `fix`, for example
+  `cd ~ && git-strata sync --session S --repo R --resolved PATH`.
+  A new checkpoint alone leaves the path blocked for publish. Older moves
+  without recorded details can return `review_required`.
 - **Auto-sync blocked** means a conflict stopped the move. Check the number
   of commits behind and the attempt count, then run the repo's sync for a
   conflict report. Merge the changes and use the report's target and generation.
+
+Regeneration stays manual. A generator can exit successfully even when a
+missing input left stale output in place. Automatic execution is deferred
+until a repo can specify trusted commands, required inputs and output checks.
 
 **Syncing main explicitly.** `git-strata sync --check` inspects local upstream;
 `cd ~ && git-strata sync --session S --repo R` fetches and attempts a move. A non-following upstream

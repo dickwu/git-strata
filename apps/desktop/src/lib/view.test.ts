@@ -728,6 +728,34 @@ describe('main-sync waiting groups', () => {
       command: undefined,
     });
   });
+  test('retained files use the recorded rule and time even after another move', () => {
+    const { s, d } = pending();
+    const ws = s.sessions[0].status.workspaces.web;
+    const path = 'gen/map.json';
+    const at = '2026-11-02T10:12:00Z';
+    const retained = { path, pattern: 'gen/**', target: 'a'.repeat(40), retained_at: at };
+    ws.conflicts = [path];
+    ws.upstream = {
+      behind: 0,
+      conflicts: [path],
+      conflicts_regenerable: false,
+      conflicts_since: '2026-11-02T11:12:00Z',
+      retained_generated: [retained],
+    };
+    const card = () => waitingGroups(s, d, capable, now)[0].items[0];
+    expect(card().title).toBe('Up to date · regenerate 1 file');
+    expect(card().since).toBe(at);
+    expect(card().pathNotes?.get(path)).toBe('Matched gen/** · kept at aaaaaaaa');
+    expect(card().reason).toContain('against the new base');
+    expect(card().command).toContain('--repo web --resolved gen/map.json');
+    ws.conflicts.push('other.ts');
+    expect(card().reason).toContain('Review the other kept files');
+    expect(card().pathNotes?.has('other.ts')).toBe(false);
+    ws.retained_generated = [retained];
+    delete ws.upstream.retained_generated;
+    expect(card().since).toBe(at);
+    expect(waitingCount(s, d, capable, now)).toBe(0);
+  });
   test('a blocked auto-sync shows the pending age, attempts, owner and blocking paths', () => {
     const { s, d } = pending();
     const e = s.sessions[0];

@@ -287,10 +287,14 @@ The waiting list and session detail show separate entries when a repo has
 both stored paths and a blocked auto-sync. Each names the session agent when
 known and lists the affected paths. “Auto-sync blocked · 3 commits behind”
 uses `auto.detail.paths`, `auto.since` and `auto.attempts`. Its sync command
-requests the conflict report. “Up to date · generated file needs review”
-uses a checked zero behind, the pinned path classification and the completed
-move's time. The agent regenerates and verifies the output before using
-`--resolved PATH`. A missing classification gives neutral kept-file guidance.
+requests the conflict report. “Up to date · regenerate 1 file” uses a
+checked zero behind and the recorded `retained_generated` entries.
+Each generated path shows its pattern and retention commit. The wait
+starts at the oldest retention time. For mixed lists, the agent also
+reviews the other kept files. The agent regenerates against the current
+base and verifies the output before using `--resolved PATH`. Older replies
+fall back to the pinned path classification and completed move time.
+A missing classification gives neutral kept-file guidance.
 The app ignores a plain sync suggestion for kept paths from older daemons.
 Without upstream enrichment, stored paths still offer Review. Copy never runs a command.
 

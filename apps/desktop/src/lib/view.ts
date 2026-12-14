@@ -5,6 +5,7 @@ import type {
   Checkpoint,
   DaemonStatus,
   DepsList,
+  RetainedGenerated,
   StatusReply,
   SessionEntry,
   UpstreamRepo,
@@ -184,6 +185,7 @@ export interface WaitingItem {
   agent?: string | null;
   attempts?: number;
   paths?: string[];
+  pathNotes?: Map<string, string>;
   reason?: string;
   command?: string;
   progress?: string;
@@ -246,7 +248,8 @@ export function conflictItems(
   repo: string,
   agent: string | null,
   u: UpstreamRepo | undefined,
-  stored: unknown[] = []
+  stored: unknown[] = [],
+  storedGenerated: RetainedGenerated[] = []
 ): WaitingItem[] {
   const items: WaitingItem[] = [];
   const key = `conflict:${session}:${repo}`;
@@ -268,27 +271,45 @@ export function conflictItems(
       command: u?.following === false ? undefined : syncCommand(session, repo),
     });
   }
-  const paths = [...new Set([...(u?.conflicts ?? []), ...storedPaths(stored)])];
+  const retained = u?.retained_generated ?? storedGenerated;
+  const paths = [
+    ...new Set([...(u?.conflicts ?? []), ...storedPaths(stored), ...retained.map((r) => r.path)]),
+  ];
   const n = Math.max(paths.length, stored.length);
   if (n > 0) {
-    const generated = u?.conflicts_regenerable === true;
+    const current = behind === 0 && u?.following !== false;
+    const allGenerated = retained.length === n;
+    const legacyGenerated = !retained.length && u?.conflicts_regenerable === true;
     // Old daemons may still suggest a plain sync, which leaves these paths in place.
     const fix = u?.fix?.includes(' --resolved') ? u.fix : undefined;
     const command =
       u && paths.length === n ? (fix ?? syncCommand(session, repo, paths)) : undefined;
+    let reason: string = command ? w.checkKept : w.reviewKept;
+    if (retained.length) reason = allGenerated ? w.regenerate : w.mixed;
+    else if (legacyGenerated && command) reason = w.regenerate;
     items.push({
       ...common,
       key,
       number: n,
-      title: w.kept(n, behind === 0 && u?.following !== false, generated),
-      reason: !command ? w.reviewKept : generated ? w.regenerate : w.checkKept,
+      title: allGenerated ? w.retained(n, current) : w.kept(n, current, legacyGenerated),
+      reason,
       paths,
-      since: u?.conflicts_since ?? null,
+      pathNotes: new Map(retained.map((r) => [r.path, w.keptBy(r.pattern, short(r.target, 8))])),
+      since: oldestRetention(retained) ?? u?.conflicts_since ?? null,
       command,
     });
   }
   return items;
 }
+
+function oldestRetention(files: RetainedGenerated[]): string | undefined {
+  let oldest: string | undefined;
+  for (const { retained_at: at } of files) {
+    if (Date.parse(at) < (oldest ? Date.parse(oldest) : Infinity)) oldest = at;
+  }
+  return oldest;
+}
+
 function pendingIncludes(s: SessionEntry, repo: string, id: number): boolean {
   return (s.status.workspaces?.[repo]?.pending ?? []).some(
     (p) => p === id || (typeof p === 'object' && p !== null && 'id' in p && p.id === id)
@@ -408,7 +429,7 @@ export function waitingGroups(
       const agent = agentOf(s);
       const warning = mainEditWarning(u);
       const blocked = u?.auto?.reason === 'conflicts';
-      for (const item of conflictItems(id, repo, agent, u, w.conflicts)) {
+      for (const item of conflictItems(id, repo, agent, u, w.conflicts, w.retained_generated)) {
         if (blocked && item.attempts != null && warning)
           item.summary = [warning.title, warning.summary].filter(Boolean).join('. ');
         group(repo).items.push({ ...item, affected });
@@ -576,8 +597,12 @@ export function sessionDetail(
     return {
       repo,
       upstream:
-        u && !u.conflicts?.length && w?.conflicts?.length
-          ? { ...u, conflicts: storedPaths(w.conflicts) }
+        u && w?.conflicts?.length
+          ? {
+              ...u,
+              conflicts: u.conflicts?.length ? u.conflicts : storedPaths(w.conflicts),
+              retained_generated: u.retained_generated ?? w.retained_generated,
+            }
           : u,
       head: m.head,
       baseTree: m.base.tree,

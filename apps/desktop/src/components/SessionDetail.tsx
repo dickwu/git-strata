@@ -361,6 +361,7 @@ export function UpstreamDetails({
             {item.paths?.map((p) => (
               <li className="mono" key={p}>
                 {p}
+                {item.pathNotes?.has(p) && <div className="muted">{item.pathNotes.get(p)}</div>}
               </li>
             ))}
           </ul>

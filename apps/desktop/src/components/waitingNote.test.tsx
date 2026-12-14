@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { CopyCommand } from './CopyCommand';
 import { WaitingList, WaitingNote } from './WaitingNote';
-import type { WaitingGroup } from '@/lib/view';
+import { conflictItems, type WaitingGroup } from '@/lib/view';
 
 const css = readFileSync(join(import.meta.dir, '../app/globals.css'), 'utf8');
 
@@ -91,6 +91,28 @@ describe('Waiting for you panel layout', () => {
 });
 
 describe('Waiting list rendering', () => {
+  test('a retained file gives the rule and verification step before the command', () => {
+    const items = conflictItems('S1', 'web', 'owner', {
+      behind: 0,
+      conflicts: ['gen/map.json'],
+      retained_generated: [
+        {
+          path: 'gen/map.json',
+          pattern: 'gen/**',
+          target: 'b'.repeat(40),
+          retained_at: '2026-12-08T17:05:00Z',
+        },
+      ],
+    });
+    const html = renderToStaticMarkup(
+      <WaitingList groups={[{ repo: 'web', applying: [], items }]} />
+    );
+    expect(html).toContain('Matched gen/** · kept at bbbbbbbb');
+    expect(html).toContain('Verify the output');
+    expect(html).toContain('--repo web --resolved gen/map.json');
+    expect(html.indexOf('Verify the output')).toBeLessThan(html.indexOf('--resolved'));
+  });
+
   test('a preview alone opens the list without counting as a human task or a conflict', () => {
     const groups: WaitingGroup[] = [
       {

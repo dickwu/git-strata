@@ -47,7 +47,13 @@ export const copy = {
       return current ? `Up to date · ${title}` : title[0].toUpperCase() + title.slice(1);
     },
     merge: 'Run sync for the conflict report, then merge the changes in the session workspace.',
-    regenerate: 'Regenerate the kept files and verify the output before acknowledging them.',
+    retained: (n: number, current: boolean) =>
+      `${current ? 'Up to date · regenerate' : 'Regenerate'} ${n} ${n === 1 ? 'file' : 'files'}`,
+    keptBy: (pattern: string, target: string) => `Matched ${pattern} · kept at ${target}`,
+    regenerate:
+      'Regenerate against the new base with all inputs present. Verify the output before acknowledging.',
+    mixed:
+      'Regenerate the files with a matching pattern against the new base and verify the output. Review the other kept files before acknowledging.',
     checkKept: 'Review the kept files. Regenerate any generated files before acknowledging them.',
     reviewKept: 'Review the kept files in the session workspace.',
     owner: (agent?: string | null) => (agent ? `Agent · ${agent}` : 'Session agent'),

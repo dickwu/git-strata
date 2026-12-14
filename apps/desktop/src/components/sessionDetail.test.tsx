@@ -164,6 +164,26 @@ describe('upstream details', () => {
     expect(html).not.toContain('--repo web"');
   });
 
+  test('retained generated paths show the matched rule, retention commit and acknowledgement', () => {
+    const html = upHtml({
+      behind: 0,
+      conflicts: ['src/map.json'],
+      retained_generated: [
+        {
+          path: 'src/map.json',
+          pattern: 'src/*.json',
+          target: 'a'.repeat(40),
+          retained_at: '2026-12-08T17:05:00Z',
+        },
+      ],
+    });
+    expect(html).toContain('Matched src/*.json · kept at aaaaaaaa');
+    expect(html).toContain('dateTime="2026-12-08T17:05:00.000Z"');
+    expect(html).toContain('Regenerate against the new base');
+    expect(html).toContain('--repo web --resolved src/map.json');
+    expect(html).not.toContain('Auto-sync blocked');
+  });
+
   test('behind uses the shared wording: singular, plural, capped, unchecked', () => {
     expect(upHtml(upstream({ behind: 1 }))).toContain('1 commit behind main');
     expect(upHtml(upstream({ behind: 2 }))).toContain('2 commits behind main');
