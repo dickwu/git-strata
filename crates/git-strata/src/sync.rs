@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strata_types::{Code, StrataError, Upstream};
+use strata_session::cwd::sync_command;
+use strata_types::{Code, RepoName, RepoUpstream, StrataError, Upstream, UpstreamAuto};
 
 use crate::Result;
 use crate::args::SyncArgs;
@@ -152,12 +153,118 @@ pub(crate) fn hook(args: &SyncArgs, started: Instant) -> i32 {
     0
 }
 
+fn retained_reason(repo: &RepoName, u: &RepoUpstream, done: bool) -> String {
+    let paths = u
+        .conflicts
+        .iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let review = match u.conflicts_regenerable {
+        Some(true) => "Regenerate the kept files and verify the output",
+        Some(false) => "Review the kept files and merge any missing changes",
+        None => "Review the kept files, regenerate any generated files and verify the result",
+    };
+    let command = u
+        .fix
+        .as_deref()
+        .filter(|fix| fix.contains(" --resolved"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| sync_command("<session-id>", repo, &u.conflicts));
+    let resume = if done {
+        " Mark this session active before editing."
+    } else {
+        ""
+    };
+    format!(
+        "{repo} kept the session version of {paths} at {}.{resume} {review}, then acknowledge with `{command}`. For paths in a saved sync report, use that report's --target HEAD --generation N.",
+        u.base_head
+    )
+}
+
+fn blocked_reason(repo: &RepoName, u: &RepoUpstream, auto: &UpstreamAuto, done: bool) -> String {
+    let target = auto
+        .target
+        .as_ref()
+        .or(u.main.as_ref())
+        .map(|t| format!(" at {}", t.head))
+        .unwrap_or_default();
+    let paths = auto
+        .detail
+        .as_ref()
+        .and_then(|d| d["paths"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    let mut files = paths.join(", ");
+    if let Some(count) = auto.detail.as_ref().and_then(|d| d["count"].as_u64())
+        && count > paths.len() as u64
+    {
+        files.push_str(&format!(" (+{} more)", count - paths.len() as u64));
+    }
+    let behind = u
+        .behind
+        .filter(|&n| !u.unchecked && n > 0)
+        .map(|n| {
+            let cap = if u.capped { "+" } else { "" };
+            let unit = if n == 1 && !u.capped {
+                "commit"
+            } else {
+                "commits"
+            };
+            format!(" · {n}{cap} {unit} behind")
+        })
+        .unwrap_or_default();
+    let action = if u.following {
+        let command = sync_command("<session-id>", repo, &[]);
+        let resume = if done {
+            " Mark this session active before editing."
+        } else {
+            ""
+        };
+        format!(
+            "Run `{command}` for the conflict report.{resume} Merge the changes and rerun that command with --resolved PATH for each reported path and the report's --target HEAD --generation N."
+        )
+    } else {
+        "Review the rebase plan for this non-following repo.".into()
+    };
+    let unit = if auto.attempts == 1 {
+        "attempt"
+    } else {
+        "attempts"
+    };
+    let affected = if files.is_empty() {
+        "Conflict paths unavailable".to_owned()
+    } else {
+        format!("Conflicting paths include {files}")
+    };
+    format!(
+        "Auto-sync blocked in {repo}{target}{behind}. {affected}. Pending since {} ({} {unit}). {action}",
+        auto.since, auto.attempts
+    )
+}
+
 /// `done`: the session is marked done, so the sentences for a following repo
 /// stop at the sync. An agent that cds back is a cwd holder, and its later `rm`
 /// refuses `OpenFiles`.
 pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
     let mut reasons = Vec::new();
     for (repo, u) in &upstream.repos {
+        if !u.conflicts.is_empty() && u.conflicts_escalation_new.unwrap_or(u.following) {
+            reasons.push(retained_reason(repo, u, done));
+        }
+        if let Some(auto) = &u.auto
+            && auto.reason.as_deref() == Some("conflicts")
+        {
+            // Older daemons do not latch conflicts. Preserve their hand-back
+            // without turning a consumed latch into an ordinary behind warning.
+            let legacy = u.conflicts_escalation_new.is_none() && auto.escalated_at.is_none();
+            if auto.state == "deferred" && (auto.escalation_new || (legacy && u.following)) {
+                reasons.push(blocked_reason(repo, u, auto, done));
+            }
+            continue;
+        }
         if let Some(auto) = &u.auto
             && auto.escalation_new
             && auto.state == "deferred"
@@ -166,7 +273,9 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
                 auto.reason.as_deref().unwrap_or("busy"),
                 auto.detail.as_ref(),
             );
-            let action = if u.following {
+            let action = if !u.conflicts.is_empty() {
+                "ask the user to release the named holders or pause writes before reviewing the kept files".into()
+            } else if u.following {
                 format!(
                     "ask the user to release the named holders or wait for a stopping point, then run `{}`{}",
                     u.fix
@@ -194,9 +303,8 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
         };
         if !u.following
             || (behind == 0 && u.deps.is_none())
-            || !(u.unpublished.unwrap_or(true)
-                || u.auto.as_ref().and_then(|a| a.reason.as_deref()) == Some("conflicts")
-                || !u.conflicts.is_empty())
+            || !u.conflicts.is_empty()
+            || !u.unpublished.unwrap_or(true)
         {
             continue;
         }

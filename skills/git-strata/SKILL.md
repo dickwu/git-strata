@@ -221,6 +221,9 @@ Branch on `error.code`, then `error.detail.reason`; never parse `message`.
 When a reply carries a `fix` (in `detail`, `upstream`, `deps` or a warning),
 it is the command to run next, or the text to hand the human when it starts
 with "ask the human". Never run a human-only command (hard rule 1) yourself.
+Before running a `fix` with `--resolved`, review the named files, regenerate
+any generated output and verify the result. A current base can still have
+[kept workspace conflicts](sync.md#legacy-workspace-conflicts-move_conflict).
 Exception: an `upstream` with `as_of_rm: "before"` describes a session that
 is already closed (read before teardown); ignore its `fix` and run nothing
 against that session. Exceptions to the envelope: successful `help`, `--help`/`--version`, `ls --table`, a
@@ -310,6 +313,8 @@ excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
 
-A stuck auto-rebase can hand control back once through the Stop hook. Ask the
-user about named holder processes; stop only processes you own, or cd out of
-those shells. The returned command runs sync from outside the workspace.
+The Stop hook reports a blocked auto-sync on the first conflict deferral.
+Run sync for the report and merge the changes. For a kept generated file,
+regenerate and verify it before acknowledgement. Changed paths or targets
+trigger a fresh notice. For named holders, ask the user about the processes.
+Stop only processes you own, or cd out of those shells.

@@ -15,7 +15,13 @@ git-strata sync --check        # local refs and store only; never fetches or mov
 It returns `{session, upstream}` and exits 0 even when unclean. When
 `upstream.clean` is false, look at each repo:
 
-- `following: true`: run `cd ~ && git-strata sync --session S --repo R`, resolve any reported
+- If `conflicts` lists kept files, review them even at zero behind. When
+  `conflicts_regenerable` is true, regenerate and verify the output first.
+  Acknowledge the paths as described [below](#legacy-workspace-conflicts-move_conflict).
+  Plain sync can return `up_to_date` and leave these conflicts recorded.
+- For a following repo with `auto.reason = "conflicts"`, the move is blocked.
+  Read `auto.detail.paths` and `auto.target.head`, then run sync for its report.
+- For other pending changes with `following: true`, run `cd ~ && git-strata sync --session S --repo R`, resolve any reported
   conflicts (below), re-run your checks, checkpoint, publish.
 - `following: false`: ignore `behind`; only acknowledge named workspace
   conflicts (below). No sync fix is emitted, and a plain sync returns
@@ -77,6 +83,7 @@ check status; do not retry, gc, or rm. Timeout does not cancel daemon work.
 | Command | Purpose |
 | --- | --- |
 | `git-strata sync --session S [--check] [--repo R]` | Inspect upstream, or fetch and merge it into this session. |
+| `cd ~ && git-strata sync --session S --repo R --resolved PATH` | Acknowledge a verified kept file outside a saved report. |
 | `cd ~ && git-strata sync --session S --repo R --resolved PATH --target HEAD --generation N` | Finish the reported conflict after editing it. Repeat `--resolved` for each path. |
 | `cd ~ && git-strata sync --session S --repo R --keep PATH --target HEAD --generation N` | Explicitly acknowledge that your current side of the reported conflict is correct. |
 

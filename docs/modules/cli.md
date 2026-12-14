@@ -156,7 +156,16 @@ After deploying a daemon that advertises `sync` as well as `status.upstream`, th
 {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"git-strata sync --check --hook"}]}]}}
 ```
 
-This mode reads `{cwd, stop_hook_active}` on stdin and resolves the session from that cwd. It reads only cached upstream and store/Tracker state, flushing the Tracker without scanning. Cold behind is treated as zero. It blocks a following tracked repo with behind > 0 or pending deps, together with unpublished work, auto reason `conflicts`, or stored conflicts. An eligible deferred Auto row can also trigger a once-per-episode hand-back in the current daemon process regardless of behind/unpublished state, using its current snapshot and revalidated revision. A clean workspace waiting for background movement is not blocked. The block is a plain `{decision:"block",reason:"…"}` line, with sync/resolve/check/publish instructions; deps-only reasons say main's dependencies changed. A session marked done is told to run the sync from outside and to stay out of the workspace (a shell inside it holds the session open); run `git-strata mark --session S active` first if you mean to keep working. A session closed by the daemon after a publish that landed everything is gone, so the hook never names it. `stop_hook_active:true` is always silent, preventing a second block. A five-second process timer covers stdin, setup, socket connect/send/read and output; `call_within` gets the remaining budget. Every error, timeout, unknown method or non-workspace is silent and exits zero. This mode is an exception to the ordinary JSON envelope.
+This mode reads `{cwd, stop_hook_active}` on stdin and resolves the session from that cwd. It reads only cached upstream and store/Tracker state, flushing the Tracker without scanning. A cold history cache supplies no behind count.
+For a following repo, unpublished work together with a positive behind count
+or pending dependencies triggers the usual sync reminder. Stored conflicts
+instead name the kept paths and workspace head even when behind is zero or
+unknown. Check the files, regenerate derived output and use the suggested
+`--resolved` command. A conflict deferral names the blocking paths and target
+on the first check and asks the agent to run sync for the report.
+The daemon deduplicates each kind by repo, session, target and path set.
+Older daemons lack the conflict latches and may repeat a reminder.
+A clean workspace waiting for background movement is not blocked. The block is a plain `{decision:"block",reason:"…"}` line, with sync/resolve/check/publish instructions; deps-only reasons say main's dependencies changed. A session marked done is told to run the sync from outside and to stay out of the workspace (a shell inside it holds the session open); run `git-strata mark --session S active` first if you mean to keep working. A session closed by the daemon after a publish that landed everything is gone, so the hook never names it. `stop_hook_active:true` is always silent, preventing a second block. A five-second process timer covers stdin, setup, socket connect/send/read and output; `call_within` gets the remaining budget. Every error, timeout, unknown method or non-workspace is silent and exits zero. This mode is an exception to the ordinary JSON envelope.
 
 类型按 types.md §2.2 序列化：字段名 snake_case，`Option` 为 `None` 不输出，时间是 RFC 3339 UTC，带数据的枚举用 `kind`。cli 不重新定义 `SessionStatus`、`Proposal`、`Checkpoint`、`Hit`、`PushOutcome`、`NewReport`、`RemoveReport`、`ResolutionReport`。
 

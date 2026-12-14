@@ -40,16 +40,21 @@ Enable this only after the deployed daemon advertises both `sync` and
 {"hooks":{"Stop":[{"hooks":[{"type":"command","command":"git-strata sync --check --hook"}]}]}}
 ```
 
-The hook resolves its input cwd and checks cached upstream. It returns control
-once when a following repo has main/deps changes and your unpublished work or
-conflicts need attention. Follow its sync → resolve → checks → publish reason.
+The hook resolves its input cwd and checks cached upstream. It alerts the
+session agent when main or dependencies changed and unpublished work needs
+attention. It also reports the first blocked auto-sync or kept workspace
+conflict, even with a cold history cache or zero commits behind. Read the
+repo, paths and target. For a blocked move, run sync and follow its report.
+For a kept file, review or regenerate it and verify the result before using
+`--resolved`. See [sync.md](sync.md). The daemon repeats the conflict notice
+when the paths or target change. Restarting the daemon resets these notices.
 A session marked done is told to run the sync from outside and to stay out of
 the workspace (a shell inside it holds the session open); run
 `git-strata mark --session S active` first if you mean to keep working. A
 session closed by the daemon after a publish that landed everything is gone, so
 the hook never names it.
-An unchanged workspace behind main is left to the background mover. Cold
-cache, daemon errors, non-workspace cwd and the five-second deadline are silent.
+An unchanged workspace behind main is left to the background mover. A cold
+cache alone, daemon errors, non-workspace cwd and the five-second deadline are silent.
 `stop_hook_active:true` never blocks again. A block is `{decision,reason}` and
 the process always exits zero, rather than using the usual envelope.
 

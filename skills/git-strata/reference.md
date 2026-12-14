@@ -165,6 +165,13 @@ CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
 ## Behaviour notes
 
+- In `upstream.repos.R`, `conflicts` lists files kept on a move.
+  `conflicts_since` gives the move time when known. If
+  `conflicts_regenerable` is true, regenerate and check the files before
+  running the `--resolved` fix. A blocked auto-sync separately reports
+  `auto.reason = "conflicts"`, `auto.detail.paths`, `auto.target`,
+  `auto.since` and `auto.attempts`. See [sync.md](sync.md).
+
 - `checkpoint` may record more than one repo of the session: every path is
   mapped to the session repo whose workspace contains it; paths outside the
   session are skipped. With no paths, every tracked repo of the session is

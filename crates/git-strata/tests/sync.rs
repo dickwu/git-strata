@@ -300,6 +300,67 @@ fn hook_deps_conflicts_and_following_rules() {
 }
 
 #[test]
+fn retained_conflict_blocks_at_zero_even_with_a_clean_tracker_and_an_old_fix() {
+    let mut v = data(Some(0), false)["upstream"].clone();
+    let u = &mut v["repos"]["tool"];
+    u["conflicts"] = json!(["src/generated.json", "path with spaces", "-other"]);
+    u["fix"] = json!("cd ~ && git-strata sync --session s-abcdefgh --repo tool");
+    let legacy = reason_of(&v, false).unwrap();
+    assert!(legacy.contains("regenerate"), "{legacy}");
+    assert!(legacy.contains(
+        "--repo tool --resolved src/generated.json --resolved 'path with spaces' --resolved=-other"
+    ));
+    assert!(!legacy.contains("--repo tool`"));
+    assert!(!legacy.contains("dependencies changed"));
+    v["repos"]["tool"]["conflicts_regenerable"] = json!(true);
+    v["repos"]["tool"]["conflicts_escalation_new"] = json!(true);
+    let first = reason_of(&v, true).unwrap();
+    assert!(first.contains("Regenerate") && first.contains(&"1".repeat(40)));
+    assert!(first.contains("active before editing") && !first.contains("cd back"));
+    v["repos"]["tool"]["conflicts_escalation_new"] = json!(false);
+    assert_eq!(reason_of(&v, false), None);
+    v["repos"]["tool"]["behind"] = json!(2);
+    v["repos"]["tool"]["unpublished"] = json!(true);
+    assert_eq!(reason_of(&v, false), None, "no generic sync fallback");
+}
+
+#[test]
+fn conflict_hook_names_target_and_paths_once_even_with_unpublished_work() {
+    let home = Home::new();
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let _fake = FakeDaemon::start(&home.socket(), move |q| {
+        if q["method"] == "daemon_status" {
+            return json!({"id":q["id"],"ok":true,"data":{}});
+        }
+        let mut d = data(Some(3), true);
+        d["upstream"]["repos"]["tool"]["auto"] = json!({
+            "source":"main", "state":"deferred", "reason":"conflicts",
+            "since":"2026-12-14T15:51:00Z", "attempts":1,
+            "detail":{"paths":["src/a","src/b"],"count":2},
+            "target":{"head":"2".repeat(40),"tree":"3".repeat(40)},
+            "escalated_at":"2026-12-14T15:52:00Z",
+            "escalation_new": calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0
+        });
+        json!({"id":q["id"],"ok":true,"data":d})
+    });
+    let reason = hook_reason(&home);
+    for word in [
+        "tool",
+        "3 commits behind",
+        "src/a",
+        "src/b",
+        &"2".repeat(40),
+        "--session s-abcdefgh --repo tool",
+        "--resolved PATH",
+        "--target HEAD --generation N",
+    ] {
+        assert!(reason.contains(word), "{reason}");
+    }
+    assert!(!reason.contains("holders"));
+    silent(hook(&home, false));
+}
+
+#[test]
 fn hook_ignores_regular_timeout_flag_and_environment() {
     let home = Home::new();
     let _fake = FakeDaemon::start(&home.socket(), |q| {
