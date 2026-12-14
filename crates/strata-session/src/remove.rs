@@ -127,9 +127,15 @@ impl<'c> Regenerable<'c> {
         matches!(
             e.kind,
             EntryKind::Added { .. } | EntryKind::Modified { .. } | EntryKind::Untracked { .. }
-        ) && !self.rules.is_empty()
-            && strata_overlay::lww_matches(&self.rules, &e.path)
-            && !strata_deps::is_input_folded(self.cfg, &e.path)
+        ) && self.matches_path(&e.path)
+    }
+
+    /// Status has only the recorded paths. Moves and removal still need the
+    /// entry-kind check in `matches` before treating any edit as regenerable.
+    pub fn matches_path(&self, path: &RepoPath) -> bool {
+        !self.rules.is_empty()
+            && strata_overlay::lww_matches(&self.rules, path)
+            && !strata_deps::is_input_folded(self.cfg, path)
     }
 }
 

@@ -51,7 +51,7 @@ pub use activity::{
     idle_activity, idle_activity_scoped, walk_activity, walk_activity_scoped,
 };
 pub use failed_move::{MoveResolution, ResolutionReport};
-pub use move_workspace::{AUTO_DEFERRED, MoveReport, auto_deferral};
+pub use move_workspace::{AUTO_DEFERRED, MoveReport, auto_deferral, conflict_detail};
 pub use new::NewReport;
 pub use new::NewWarning;
 pub use new::add::{ADD_STAGING_PREFIX, AddReport};

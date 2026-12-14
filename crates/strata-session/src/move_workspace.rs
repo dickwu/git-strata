@@ -574,11 +574,7 @@ impl Sessions<'_> {
                 .filter(|p| !cp.entries.iter().any(|e| &e.path == *p && regen.matches(e)))
                 .collect();
             if !blocking.is_empty() {
-                let shown: Vec<&str> = blocking.iter().take(20).map(|p| p.as_str()).collect();
-                return Err(auto_defer(
-                    "conflicts",
-                    json!({ "paths": shown, "count": blocking.len() }),
-                ));
+                return Err(auto_defer("conflicts", conflict_detail(blocking)));
             }
             let mut rebased = rebased;
             if agent.is_some() {
@@ -1334,6 +1330,24 @@ fn held_dirs(dir: &Path, d: &[RepoPath], defer_cwd: bool) -> Result<Vec<strata_d
 
 /// `detail.reason` of an `Auto` move's deferral.
 pub const AUTO_DEFERRED: &str = "auto_deferred";
+
+/// Keep the existing display limit. A change beyond the first 20 paths
+/// must still make the next conflict hand-back eligible.
+pub fn conflict_detail<'a>(paths: impl IntoIterator<Item = &'a RepoPath>) -> Value {
+    let paths: BTreeSet<_> = paths.into_iter().collect();
+    let shown: Vec<_> = paths.iter().take(20).collect();
+    let mut detail = json!({ "paths": shown, "count": paths.len() });
+    if paths.len() > shown.len() {
+        let mut hash = blake3::Hasher::new();
+        for path in paths {
+            let bytes = path.as_str().as_bytes();
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        detail["paths_hash"] = json!(hash.finalize().to_hex().as_str());
+    }
+    detail
+}
 
 fn auto_defer(reason: &str, detail: Value) -> StrataError {
     StrataError::new(Code::Busy, format!("auto-rebase deferred: {reason}")).with_detail(

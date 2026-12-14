@@ -430,10 +430,9 @@ fn policy_gates(
                 .is_some_and(|e| ws.tracked && regen.matches(e))
         });
     if !blocking.is_empty() {
-        let shown: Vec<&str> = blocking.iter().take(20).map(|p| p.as_str()).collect();
         return Ok(Err(deferred(
             "conflicts",
-            json!({ "paths": shown, "count": blocking.len() }),
+            strata_session::conflict_detail(&blocking),
         )));
     }
     Ok(Ok((kept, strata_session::baseline_of(&activity))))

@@ -441,7 +441,55 @@ pub fn rebase_cause(reason: &str, detail: Option<&Value>) -> String {
     reason.to_string()
 }
 pub fn rebase_stuck(p: &RebasePending, now: SystemTime) -> bool {
-    p.head.is_some() && !p.unpushed && p.attempts > 0
-        && matches!(p.reason.as_str(), "open_files" | "recent_writes" | "changed_during_move")
-        && (p.attempts >= 3 || now.duration_since(p.first_at).unwrap_or_default().as_secs() >= 1800)
+    if p.head.is_none() || p.unpushed || p.attempts == 0 {
+        return false;
+    }
+    match p.reason.as_str() {
+        "conflicts" => true,
+        "open_files" | "recent_writes" | "changed_during_move" => {
+            p.attempts >= 3 || now.duration_since(p.first_at).unwrap_or_default().as_secs() >= 1800
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_committed_conflict_escalates_but_waiting_and_activity_do_not() {
+        let now = SystemTime::now();
+        let mut p = RebasePending {
+            session: SessionId::try_from("s-abcdefgh".to_owned()).unwrap(),
+            repo: RepoName::try_from("tool".to_owned()).unwrap(),
+            rev: 1,
+            source: strata_store::PendingSource::Main,
+            to_deps: None,
+            from_tree: "a".repeat(40),
+            from_deps: "b".repeat(64),
+            head: Some("c".repeat(40)),
+            tree: Some("d".repeat(40)),
+            planned_head: None,
+            planned_tree: None,
+            planned_publish: None,
+            reason: "conflicts".into(),
+            detail: None,
+            first_at: now,
+            last_at: now,
+            attempts: 0,
+            unpushed: false,
+        };
+        assert!(!rebase_stuck(&p, now));
+        p.attempts = 1;
+        assert!(rebase_stuck(&p, now));
+        p.unpushed = true;
+        assert!(!rebase_stuck(&p, now));
+        p.unpushed = false;
+        p.reason = "recent_writes".into();
+        assert!(!rebase_stuck(&p, now));
+        p.reason = "conflicts".into();
+        p.head = None;
+        assert!(!rebase_stuck(&p, now));
+    }
 }

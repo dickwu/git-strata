@@ -1532,6 +1532,12 @@ For a move that reaches Preparing, decisions are written to `sync_move_history`;
 the associated move state shows whether they landed. Late writes after the
 last check keep the old tree and its durable G4 notice.
 
+`rebase_stuck` escalates a committed, pushed conflict on its first deferred
+attempt. Activity deferrals keep their existing threshold. Status can check
+stored paths against the pinned regenerable rules with `matches_path`.
+Move and removal still use `matches` to enforce entry kind and exclude
+install inputs.
+
 ### R2 old-tree and cwd contract (amends earlier move/resolve examples)
 
 Explicit/Agent moves check cwd holders under the lock immediately before

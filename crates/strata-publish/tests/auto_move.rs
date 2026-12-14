@@ -124,6 +124,19 @@ fn auto_defers_a_conflict_outside_regenerable() {
 }
 
 #[test]
+fn truncated_conflict_detail_identifies_the_entire_set() {
+    let mut paths: Vec<_> = (0..21).map(|n| rp(&format!("file-{n:02}"))).collect();
+    let first = strata_session::conflict_detail(&paths);
+    assert_eq!(first["paths"].as_array().unwrap().len(), 20);
+    assert_eq!(first["count"], 21);
+    assert_eq!(first, strata_session::conflict_detail(paths.iter().rev()));
+    paths[20] = rp("other");
+    let changed = strata_session::conflict_detail(&paths);
+    assert_eq!(first["paths"], changed["paths"]);
+    assert_ne!(first["paths_hash"], changed["paths_hash"]);
+}
+
+#[test]
 fn regenerable_conflict_moves_and_keeps_session_bytes() {
     let fx = fx(0, &["shared.txt"]);
     let b = fx.new_session(&["tool"]);
