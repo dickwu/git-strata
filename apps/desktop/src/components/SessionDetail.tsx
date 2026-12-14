@@ -5,7 +5,14 @@ import { compactTime, copy, fullTime } from '@/lib/copy';
 import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
 import { useSession } from '@/lib/queries';
-import { conflictItems, sessionDetail, short, syncCommand, type RepoView } from '@/lib/view';
+import {
+  conflictItems,
+  mainEditWarning,
+  sessionDetail,
+  short,
+  syncCommand,
+  type RepoView,
+} from '@/lib/view';
 import { Copyable, Facts, PathMiddle, PathText, Row } from './Facts';
 import { useNav } from '@/stores/nav';
 import { ErrorNote } from './ErrorNote';
@@ -259,6 +266,7 @@ export function UpstreamDetails({
   now: Date;
 }) {
   const conflicts = conflictItems(session, repo, agent, u);
+  const warning = mainEditWarning(u);
   return (
     <article className="upstream-repo">
       <div className="waiting-head">
@@ -271,6 +279,12 @@ export function UpstreamDetails({
       </div>
       {u.following === false && <p className="muted">Not following main</p>}
       {u.diverged && <p>Needs the human: diverged from main</p>}
+      {warning && (
+        <p className="waiting-summary selectable" title={u.shared_paths?.join('\n')}>
+          {warning.title}
+          {warning.summary && <strong>{`. ${warning.summary}`}</strong>}
+        </p>
+      )}
       {(u.commits?.length ?? 0) > 0 && (
         <ul>
           {u.commits!.slice(0, 20).map((c) => (

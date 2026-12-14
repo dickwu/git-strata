@@ -170,7 +170,7 @@ export function sessionMarks(rows: SessionRow[]) {
 /** One repo's proposal or workspace that needs attention. */
 export interface WaitingItem {
   key: string;
-  kind: 'deps' | 'conflict' | 'deferred' | 'relax';
+  kind: 'deps' | 'conflict' | 'deferred' | 'relax' | 'edits';
   number: number;
   repo: string;
   session: string | null;
@@ -216,6 +216,27 @@ function storedPaths(stored: unknown[]): string[] {
     const path = typeof v === 'object' && v !== null && 'path' in v ? v.path : v;
     return typeof path === 'string' && path ? [path] : [];
   });
+}
+
+/** A file in common is advisory. Only a preview with text hunks predicts a merge. */
+export function mainEditWarning(u: UpstreamRepo | undefined) {
+  if (
+    !u?.shared_paths?.length ||
+    u.following === false ||
+    u.unchecked ||
+    u.diverged ||
+    u.behind === 0
+  )
+    return undefined;
+  const count = u.shared_count ?? u.shared_paths.length;
+  const overlaps = u.overlap_paths ?? [];
+  return {
+    number: count,
+    title: copy.waiting.shared(count),
+    summary: overlaps.length
+      ? copy.waiting.overlap(overlaps[0], (u.overlap_count ?? overlaps.length) - 1)
+      : undefined,
+  };
 }
 
 /** A later auto-sync may be blocked while earlier kept files still need review.
@@ -383,8 +404,26 @@ export function waitingGroups(
     for (const [repo, w] of Object.entries(s.status.workspaces ?? {})) {
       const u = knownUpstream(s, repo, upstream);
       const { id, ticket } = s.status.manifest;
-      for (const item of conflictItems(id, repo, agentOf(s), u, w.conflicts)) {
-        group(repo).items.push({ ...item, affected: [{ id, ticket: ticket ?? null }] });
+      const affected = [{ id, ticket: ticket ?? null }];
+      const agent = agentOf(s);
+      const warning = mainEditWarning(u);
+      const blocked = u?.auto?.reason === 'conflicts';
+      for (const item of conflictItems(id, repo, agent, u, w.conflicts)) {
+        if (blocked && item.attempts != null && warning)
+          item.summary = [warning.title, warning.summary].filter(Boolean).join('. ');
+        group(repo).items.push({ ...item, affected });
+      }
+      if (warning && !blocked) {
+        group(repo).items.push({
+          ...warning,
+          key: `edits:${id}:${repo}`,
+          kind: 'edits',
+          session: id,
+          repo,
+          agent,
+          affected,
+          since: null,
+        });
       }
     }
   }
@@ -453,7 +492,7 @@ export function waitingItems(
   return waitingGroups(sessions, deps, daemon, now)
     .flatMap((g) => g.items)
     .sort((a, b) => {
-      const rank = { deps: 0, deferred: 1, relax: 2, conflict: 3 };
+      const rank = { deps: 0, deferred: 1, relax: 2, conflict: 3, edits: 4 };
       return (
         rank[a.kind] - rank[b.kind] ||
         (a.kind === 'deps' ? a.number - b.number : a.key.localeCompare(b.key))
@@ -466,8 +505,11 @@ export function waitingCount(
   daemon?: DaemonStatus,
   now = Date.now()
 ): number {
-  return waitingGroups(sessions, deps, daemon, now).reduce(
-    (n, g) => n + g.items.filter((i) => i.kind !== 'conflict').length,
+  return humanWaitingCount(waitingGroups(sessions, deps, daemon, now));
+}
+export function humanWaitingCount(groups: WaitingGroup[]): number {
+  return groups.reduce(
+    (n, g) => n + g.items.filter((i) => i.kind !== 'conflict' && i.kind !== 'edits').length,
     0
   );
 }

@@ -14,6 +14,7 @@ import {
   filterRows,
   openTarget,
   knownAgents,
+  mainEditWarning,
   usedRepos,
   waitingCount,
   waitingItems,
@@ -629,6 +630,54 @@ describe('main-sync waiting groups', () => {
     expect(items[0].command).toBe(
       `cd ~ && git-strata sync --session ${e.status.manifest.id} --repo web`
     );
+  });
+  test('a shared file is an advisory, even before an idle preview or with a capped list', () => {
+    const { s, d } = pending();
+    const entry = s.sessions[0];
+    const u = entry.status.workspaces.web.upstream!;
+    const cards = () => waitingGroups(s, d, capable, now)[0].items;
+    expect(cards()).toHaveLength(0); // older daemon
+    expect(mainEditWarning(u)).toBeUndefined();
+    u.shared_paths = ['src/a'];
+    expect(cards()[0]).toMatchObject({
+      kind: 'edits',
+      title: 'Main changed 1 file you also changed',
+    });
+    u.shared_count = 23;
+    u.overlap_count = 0;
+    const item = cards()[0];
+    expect(item.title).toBe('Main changed 23 files you also changed');
+    expect(item.summary).toBeUndefined();
+    expect(item.command).toBeUndefined();
+    expect(item.affected?.[0].id).toBe(entry.status.manifest.id);
+    expect(waitingCount(s, d, capable, now)).toBe(0);
+    expect(waitingItems(s, d, daemon, now).some((i) => i.kind === 'edits')).toBe(false);
+    u.following = false;
+    expect(mainEditWarning(u)).toBeUndefined();
+  });
+  test('the confirmed subset names the overlapping path and does not duplicate a blocked card', () => {
+    const { s, d } = pending();
+    const e = s.sessions[0];
+    e.status.manifest.agent = 'grok-bot';
+    const u = e.status.workspaces.web.upstream!;
+    const path = 'src/utils/staffPermissions.test.ts';
+    u.shared_paths = ['src/utils/staffPermissions.ts', path];
+    u.overlap_paths = [path];
+    const cards = () => waitingGroups(s, d, capable, now)[0].items;
+    expect(cards()).toHaveLength(1);
+    expect(cards()[0]).toMatchObject({
+      kind: 'edits',
+      title: 'Main changed 2 files you also changed',
+      agent: 'grok-bot',
+      summary: `Overlapping edits in ${path} — plan to merge both versions.`,
+    });
+    u.overlap_count = 3;
+    expect(cards()[0].summary).toContain('(+2 more)');
+    u.auto!.reason = 'conflicts';
+    expect(cards()).toHaveLength(1);
+    expect(cards()[0].kind).toBe('conflict');
+    expect(cards()[0].summary).toContain(`Overlapping edits in ${path}`);
+    expect(waitingCount(s, d, capable, now)).toBe(0);
   });
   test('a kept generated file needs acknowledgement even at zero behind', () => {
     const { s, d } = pending();

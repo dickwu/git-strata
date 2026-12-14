@@ -91,6 +91,40 @@ describe('Waiting for you panel layout', () => {
 });
 
 describe('Waiting list rendering', () => {
+  test('a preview alone opens the list without counting as a human task or a conflict', () => {
+    const groups: WaitingGroup[] = [
+      {
+        repo: 'tool',
+        applying: [],
+        items: [
+          {
+            kind: 'edits',
+            key: 'edits:S1:tool',
+            session: 'S1',
+            repo: 'tool',
+            number: 2,
+            since: null,
+            agent: 'grok-bot',
+            affected: [{ id: 'S1', ticket: null }],
+            title: 'Main changed 2 files you also changed',
+            summary: 'Overlapping edits in src/a',
+          },
+        ],
+      },
+    ];
+    const trigger = renderToStaticMarkup(<WaitingNote groups={groups} />);
+    expect(trigger).toContain('1 repo with shared edits');
+    expect(trigger).not.toContain('waiting for you');
+    expect(trigger).not.toContain('needs an agent');
+    const list = renderToStaticMarkup(<WaitingList groups={groups} />);
+    expect(list).toContain('Shared edits');
+    expect(list).not.toContain('Waiting for you');
+    expect(list).toContain('Overlapping edits in src/a');
+    expect(list).toContain('grok-bot');
+    expect(list).toContain('S1');
+    expect(list).not.toContain('Review');
+  });
+
   test('a blocked repo shows the owner, elapsed wait, attempts and paths', () => {
     const since = new Date(Date.now() - 53 * 60_000).toISOString();
     const html = renderToStaticMarkup(

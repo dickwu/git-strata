@@ -695,6 +695,12 @@ it may still run; check status and do not retry, gc, or rm. Reads/incomplete
 frames are `Busy client_timeout`; back off. `--progress` enables stderr notes
 without a TTY. stdout remains one compact JSON line: never use `2>&1 | jq`.
 
+**Early warning when main advances.** The desktop and optional Stop hook
+flag tracked files changed by both main and the session. Edits to different
+lines can still merge cleanly. Once the workspace is idle, a background
+preview names files with overlapping text edits. Review both versions before
+syncing. The preview leaves your files and the automatic retry schedule alone.
+
 **Two kinds of conflict.** The desktop shows the paths, session agent and wait
 time when available. The optional Stop hook names the repo, paths and target on
 the first check after a conflict appears. It repeats when the paths or target

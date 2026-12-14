@@ -316,6 +316,11 @@ export interface UpstreamRepo {
   conflicts?: string[];
   conflicts_since?: string;
   conflicts_regenerable?: boolean;
+  shared_paths?: string[];
+  shared_count?: number;
+  overlap_paths?: string[];
+  overlap_count?: number;
+  overlap_escalation_new?: boolean;
   fix?: string;
 }
 export interface Upstream {

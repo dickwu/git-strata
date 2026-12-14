@@ -294,6 +294,13 @@ move's time. The agent regenerates and verifies the output before using
 The app ignores a plain sync suggestion for kept paths from older daemons.
 Without upstream enrichment, stored paths still offer Review. Copy never runs a command.
 
+For a pending main advance, the session and waiting list show the total
+number of shared files. A confirmed text overlap names the first path and
+counts any others. The waiting list links to the session and keeps these
+advisories out of the human and conflict counts. A blocked auto-sync carries
+the preview on its existing card. Older replies without preview fields keep
+the previous display.
+
 The `status.upstream` capability gates cached `↓N` list badges and the detail modal's per-repo “From main”
 sections (behind/unchecked/capped, up to 20 commit subjects, deps summary/state/mode, auto reason,
 since and attempts, conflict paths and the suggested command). `auto.target`, when present, is

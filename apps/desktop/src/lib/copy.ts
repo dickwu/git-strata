@@ -28,13 +28,12 @@ export const copy = {
   },
   waiting: {
     title: 'Waiting for you',
-    show: (n: number, conflicts: number) =>
-      `Show details: ${[
-        n > 0 ? `${n} waiting for you` : null,
-        conflicts > 0 ? reposNeedingAgent(conflicts) : null,
-      ]
-        .filter(Boolean)
-        .join(', ')}`,
+    show: (label: string) => `Show details for ${label}`,
+    sharedTitle: 'Shared edits',
+    sharedRepos: (n: number) => `${n} ${n === 1 ? 'repo' : 'repos'} with shared edits`,
+    shared: (n: number) => `Main changed ${n} ${n === 1 ? 'file' : 'files'} you also changed`,
+    overlap: (path: string, more: number) =>
+      `Overlapping edits in ${path}${more > 0 ? ` (+${more} more)` : ''} — plan to merge both versions.`,
     deps: (id: number, repo: string) => `Deps proposal ${id} in ${repo}`,
     conflict: (n: number, repo: string) =>
       n === 1 ? `1 conflict in ${repo}` : `${n} conflicts in ${repo}`,

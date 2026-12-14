@@ -140,6 +140,17 @@ describe('session detail', () => {
 });
 
 describe('upstream details', () => {
+  test('shared paths do not imply a blocked move or confirmed overlap', () => {
+    const u = { behind: 1, shared_paths: ['a.ts', 'b.ts'] };
+    expect(upHtml({ behind: 1 })).not.toContain('you also changed');
+    expect(upHtml(u)).toContain('Main changed 2 files you also changed');
+    expect(upHtml(u)).not.toContain('Overlapping edits');
+    const html = upHtml({ ...u, overlap_paths: ['b.ts'] });
+    expect(html).toContain('Overlapping edits in b.ts');
+    expect(html).not.toContain('Auto-sync blocked');
+    expect(html).not.toContain('--resolved');
+  });
+
   test('a current workspace with kept files never falls back to plain sync', () => {
     const html = upHtml({
       behind: 0,

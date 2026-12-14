@@ -4,7 +4,7 @@ import { useState, type ReactNode } from 'react';
 import { Button, Popover } from 'antd';
 import { useNow } from '@/hooks/useNow';
 import { compactTime, copy, duration, fullTime } from '@/lib/copy';
-import type { WaitingGroup, WaitingItem } from '@/lib/view';
+import { humanWaitingCount, type WaitingGroup, type WaitingItem } from '@/lib/view';
 import { useNav } from '@/stores/nav';
 import { targetOf, useReview } from '@/stores/review';
 import { Inline } from './Inline';
@@ -81,7 +81,7 @@ function WaitingEntry({ it, close, now }: { it: WaitingItem; close: () => void; 
           </time>
         )}
       </div>
-      {it.kind === 'conflict' && (
+      {(it.kind === 'conflict' || it.kind === 'edits') && (
         <>
           <div className="waiting-how muted">
             {w.owner(it.agent)}
@@ -108,14 +108,16 @@ function WaitingEntry({ it, close, now }: { it: WaitingItem; close: () => void; 
       {!it.summary && it.summarySince === 'session_base' && (
         <span className="muted">since session base</span>
       )}
-      <div className="waiting-how muted">
-        {it.reason ??
-          (it.kind === 'deps' && it.mode !== 'apply' ? (
-            <Inline text={w.approve(it.number)} />
-          ) : (
-            it.progress
-          ))}
-      </div>
+      {it.kind !== 'edits' && (
+        <div className="waiting-how muted">
+          {it.reason ??
+            (it.kind === 'deps' && it.mode !== 'apply' ? (
+              <Inline text={w.approve(it.number)} />
+            ) : (
+              it.progress
+            ))}
+        </div>
+      )}
       <div className="waiting-origin">
         {it.affected?.map((s) =>
           sessionLink(
@@ -163,9 +165,12 @@ export function WaitingList({
 }) {
   const w = copy.waiting;
   const now = new Date(useNow());
+  const advisoryOnly =
+    groups.some((g) => g.items.length > 0) &&
+    groups.every((g) => g.items.every((i) => i.kind === 'edits'));
   return (
     <div className="waiting-list">
-      <h2 className="waiting-list-title">{w.title}</h2>
+      <h2 className="waiting-list-title">{advisoryOnly ? w.sharedTitle : w.title}</h2>
       {stale && <p className="waiting-stale">{w.stale}</p>}
       {groups
         .filter((g) => g.items.length > 0)
@@ -193,13 +198,21 @@ export function WaitingNote({
 }) {
   const [open, setOpen] = useState(false);
   const now = new Date(useNow());
-  const count = groups.reduce((n, g) => n + g.items.filter((i) => i.kind !== 'conflict').length, 0);
+  const count = humanWaitingCount(groups);
   const conflicts = groups.filter((g) => g.items.some((i) => i.kind === 'conflict')).length;
+  const edits = groups.filter((g) => g.items.some((i) => i.kind === 'edits')).length;
   const applying = groups.filter((g) => g.applying.length > 0);
   const w = copy.waiting;
+  const label = [
+    count > 0 && copy.nav.waiting(count),
+    conflicts > 0 && copy.tray.conflicts(conflicts),
+    edits > 0 && w.sharedRepos(edits),
+  ]
+    .filter(Boolean)
+    .join(' · ');
   return (
     <>
-      {(count > 0 || conflicts > 0) && (
+      {label && (
         <Popover
           content={<WaitingList groups={groups} stale={stale} close={() => setOpen(false)} />}
           trigger="click"
@@ -208,11 +221,9 @@ export function WaitingNote({
           onOpenChange={setOpen}
           classNames={{ container: 'waiting-popover' }}
         >
-          <button type="button" className="waiting-note" aria-label={w.show(count, conflicts)}>
+          <button type="button" className="waiting-note" aria-label={w.show(label)}>
             <span className="dot" data-state="waiting" aria-hidden />
-            {count > 0 && copy.nav.waiting(count)}
-            {count > 0 && conflicts > 0 && ' · '}
-            {conflicts > 0 && copy.tray.conflicts(conflicts)}
+            {label}
           </button>
         </Popover>
       )}
