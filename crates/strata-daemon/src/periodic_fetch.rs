@@ -92,7 +92,7 @@ fn fetch_due_inner(
             {
                 prepared.push(main_follow::prepare_at(ctx, &top)?);
             }
-            core.locks.try_repo(repo, "periodic_fetch", || {
+            let observed = core.locks.try_repo(repo, "periodic_fetch", || {
                 if core.catalog.current().config.repos.get(repo) != Some(cfg) {
                     return Err(
                         StrataError::new(Code::Busy, "configuration changed during fetch")
@@ -109,9 +109,14 @@ fn fetch_due_inner(
                     // Observation is required even when source following is off.
                     strata_deps::observe_main_locked(ctx, &p.tree, &p.head, &p.inputs, &p.deps)?;
                     main_follow::reconcile_locked(ctx, p)?;
+                    return Ok(Some(p));
                 }
-                Ok(())
-            })
+                Ok(None)
+            })?;
+            if let Some(p) = observed {
+                core.upstream.warm_edits(core, ctx, p);
+            }
+            Ok(())
         })
     })();
     // §2.3: losing the lock or the CAS to a concurrent fetch skips the round;

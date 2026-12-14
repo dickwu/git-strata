@@ -23,6 +23,11 @@ fn upstream_optional_fields_omit_and_round_trip() {
         "conflicts_since",
         "conflicts_regenerable",
         "conflicts_escalation_new",
+        "shared_paths",
+        "shared_count",
+        "overlap_paths",
+        "overlap_count",
+        "overlap_escalation_new",
     ] {
         assert!(value.get(key).is_none(), "{key}");
     }
@@ -33,6 +38,13 @@ fn upstream_optional_fields_omit_and_round_trip() {
     row.conflicts_since = Some("2026-12-14T16:15:23Z".into());
     row.conflicts_regenerable = Some(true);
     row.conflicts_escalation_new = Some(false);
+    row.shared_paths = ["a", "b"]
+        .map(|p| RepoPath::try_from(p.to_string()).unwrap())
+        .into();
+    row.shared_count = Some(2);
+    row.overlap_paths = vec![row.shared_paths[1].clone()];
+    row.overlap_count = Some(1);
+    row.overlap_escalation_new = Some(false);
     row.deps = Some(UpstreamDeps {
         proposal: ProposalId::try_from(75u64).unwrap(),
         mode: SyncDeps::Apply,
@@ -55,6 +67,9 @@ fn upstream_optional_fields_omit_and_round_trip() {
     assert_eq!(value["repos"]["tool"]["behind"], 0);
     assert_eq!(value["repos"]["tool"]["unpublished"], false);
     assert_eq!(value["repos"]["tool"]["conflicts_escalation_new"], false);
+    assert_eq!(value["repos"]["tool"]["overlap_escalation_new"], false);
+    assert_eq!(value["repos"]["tool"]["shared_paths"], json!(["a", "b"]));
+    assert_eq!(value["repos"]["tool"]["overlap_paths"], json!(["b"]));
     assert_eq!(value["repos"]["tool"]["deps"]["mode"], "apply");
     assert_eq!(value["repos"]["tool"]["deps"]["proposal"], 75);
     assert!(value["repos"]["tool"]["deps"].get("summary").is_none());

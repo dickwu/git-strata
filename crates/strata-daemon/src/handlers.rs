@@ -877,7 +877,9 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
                 locks: &locks,
                 sessions: &d.sessions,
             };
-            strata_publish::pending::catch_up(&ctx, now)
+            strata_publish::pending::catch_up_with_preview(&ctx, now, |main| {
+                core.upstream.warm_edits(core, &deps, main);
+            })
         })();
         match &r {
             Err(e) if e.code == Code::Busy => {

@@ -945,6 +945,148 @@ fn add_runs_main_follow_for_added_repos() {
 }
 
 #[test]
+fn main_edits_are_cached_before_attempt_and_hook_notices_follow_the_set_and_target() {
+    let fx = Dfx::new();
+    let repo = repo_name("tool");
+    let main = fx.main("tool");
+    let file = "src/index.ts";
+    fx.sb
+        .commit(&main, &[(file, b"one\ntwo\nthree\nfour\n")], "base");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let id = new(&server);
+    let _catalog = core.admit();
+    let root = ws(&core, &id, "tool");
+    let git = &core.gits[&repo];
+    let before = core.store.session(&id).unwrap().unwrap();
+    let read = |hook| check(&server, &id, hook).repos[&repo].clone();
+    // Enrol and preview, but use a clock before the row's last_at so the
+    // catch-up worker will not actually attempt the move.
+    let warm = || {
+        strata_daemon::handlers::catch_up_pass(&d, SystemTime::UNIX_EPOCH);
+        assert_eq!(
+            core.store
+                .rebase_pending_of(&id, &repo)
+                .unwrap()
+                .unwrap()
+                .attempts,
+            0
+        );
+    };
+    fs::write(root.join(file), "ours\ntwo\nthree\nfour\n").unwrap();
+    fs::write(root.join("untracked"), "ours\n").unwrap();
+    fx.sb.commit(
+        &main,
+        &[(file, b"one\ntwo\nthree\nmain\n"), ("untracked", b"main\n")],
+        "different lines",
+    );
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    git.fetch("origin", "main").unwrap();
+    strata_daemon::main_sync::reconcile(&core, &repo).unwrap();
+    assert!(
+        read(false).shared_paths.is_empty(),
+        "requests cannot warm a preview"
+    );
+    warm();
+    let shared = read(false);
+    assert_eq!(shared.shared_paths, [rp(file)]);
+    assert_eq!(shared.shared_count, Some(1));
+    assert_eq!(shared.overlap_count, Some(0));
+    assert!(shared.overlap_paths.is_empty());
+    assert_eq!(shared.overlap_escalation_new, None);
+    git.take_git_calls();
+    assert_eq!(read(true).overlap_escalation_new, Some(true));
+    assert_eq!(read(true).overlap_escalation_new, Some(false));
+    assert!(git.take_git_calls().is_empty());
+    // An edit does not change the move generation. A new background scan
+    // can upgrade the existing warning without touching retry state.
+    fs::write(root.join(file), "one\ntwo\nthree\nours\n").unwrap();
+    warm();
+    let overlap = read(false);
+    assert_eq!(overlap.overlap_paths, [rp(file)]);
+    assert_eq!(overlap.overlap_count, Some(1));
+    assert_eq!(read(true).overlap_escalation_new, Some(true));
+    git.take_git_calls();
+    warm();
+    assert!(
+        !git.take_git_calls()
+            .iter()
+            .any(|c| c.args.iter().any(|a| a == "ls-tree") && c.args.iter().any(|a| a == file))
+    );
+    assert_eq!(read(true).overlap_escalation_new, Some(false));
+    let mut changed = before.clone();
+    changed.workspaces.get_mut(&repo).unwrap().generation += 1;
+    let cold = core
+        .upstream
+        .session(&core, &changed, ReadMode::Cached, |_, _, _| {
+            Default::default()
+        })
+        .unwrap();
+    assert!(cold.repos[&repo].shared_paths.is_empty());
+    let mut stale = check(&server, &id, false);
+    let next = advance(&fx, &core, "retarget");
+    strata_daemon::main_sync::reconcile(&core, &repo).unwrap();
+    core.upstream.hand_back(&core, &id, &mut stale).unwrap();
+    assert!(stale.repos[&repo].overlap_paths.is_empty());
+    assert!(read(false).shared_paths.is_empty());
+    warm();
+    let again = read(true);
+    assert_eq!(again.main.unwrap().head, next);
+    assert_eq!(again.overlap_escalation_new, Some(true));
+    assert_eq!(read(true).overlap_escalation_new, Some(false));
+    assert_eq!(
+        fs::read(root.join(file)).unwrap(),
+        b"one\ntwo\nthree\nours\n"
+    );
+    assert_eq!(core.store.session(&id).unwrap().unwrap(), before);
+    assert!(core.store.checkpoints(&id, Some(&repo)).unwrap().is_empty());
+    assert!(core.store.sync_report(&id, &repo).unwrap().is_empty());
+    assert!(core.store.move_intents(&id).unwrap().is_empty());
+}
+
+#[test]
+fn main_edits_skip_busy_sessions_and_postpone_confirmation_during_quiet_window() {
+    let mut fx = Dfx::new();
+    let repo = repo_name("tool");
+    fx.config.repos.get_mut(&repo).unwrap().rebase.quiet_secs = 3600;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let id = new(&server);
+    let file = "src/index.ts";
+    fs::write(ws(&core, &id, "tool").join(file), "ours\n").unwrap();
+    fx.sb
+        .commit(&fx.main("tool"), &[(file, b"main\n")], "same line");
+    advance(&fx, &core, "upstream");
+    let warm = || {
+        strata_daemon::handlers::catch_up_pass(&d, SystemTime::UNIX_EPOCH);
+    };
+    core.locks
+        .with_sessions(std::slice::from_ref(&id), || {
+            warm();
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        check(&server, &id, false).repos[&repo]
+            .shared_paths
+            .is_empty()
+    );
+    warm();
+    let cached = check(&server, &id, true);
+    let r = &cached.repos[&repo];
+    assert_eq!(r.shared_paths, [rp(file)]);
+    assert_eq!(r.overlap_count, None);
+    assert!(r.overlap_paths.is_empty());
+    assert_eq!(r.overlap_escalation_new, Some(true));
+}
+
+#[test]
 fn conflict_hand_back_tracks_paths_and_target_not_retries() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();

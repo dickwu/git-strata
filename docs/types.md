@@ -609,6 +609,16 @@ the pinned regenerable rules, excluding install inputs. On a conflict-aware
 hook reply, `conflicts_escalation_new` is true only for newly reported stored
 paths. A blocked move uses `auto.escalation_new` independently. Older replies
 can omit all three fields.
+
+For a pending main advance, optional `shared_paths` lists tracked paths
+changed on both sides. Optional `overlap_paths` lists paths with confirmed
+text merge conflicts. Each list shows at most 20 paths in sorted order.
+`shared_count` and `overlap_count` give the respective totals. With shared
+paths present, a missing overlap count means confirmation is pending or
+unavailable. Zero means the preview found no overlapping text hunks.
+Only a Stop-hook check can set `overlap_escalation_new`. All five fields
+can be absent on older daemons or when no preview is available.
+
 `UpstreamAuto.target`, when present, is an `UpstreamMain` object `{head, tree}`.
 Fetch freshness is `Upstream.as_of`; there is no per-repo `as_of`. Optional fields omit
 None; optional lists omit empty values. Dependency mode uses `SyncDeps` and ids

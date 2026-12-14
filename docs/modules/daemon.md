@@ -1242,11 +1242,26 @@ Activity deferrals keep their session, repo and row creation time identity.
 For conflicts, the target and path set determine whether to notify again.
 Stored workspace paths have an independent latch keyed by the workspace
 head and path set, rechecked against the active session even at zero behind.
-Status reads consume neither latch.
+Status reads never consume a latch.
 The latch is in memory: restarting the daemon permits one more hand-back for
 each still-stuck episode. Any `hook:true` caller consumes it, including an old
 CLI that ignores `escalation_new`; AutoRebaseStuck remains visible until the
 row stops qualifying or disappears.
+
+Periodic fetch and T2 warm main-edit warnings after releasing the repo lock.
+T2 does this before trying a move, including during backoff. A busy repo,
+session or drain skips the scan. Open files or recent writes allow a stable
+shared-path comparison but postpone the text merge preview. A racing write,
+move or retarget invalidates the result. No request starts this work.
+
+The cache holds at most 512 results keyed by session, repo, base generation
+and head, main target, workspace generation and config hash. The background
+pass checks activity before reusing a result. Both full and cached reads
+require a matching pending target. The hook rechecks the workspace and row
+before consuming a separate in-memory notice. It compares full path sets,
+including paths beyond the display limit. Confirmation can upgrade a shared
+file warning. Repeated reads and retries alone never trigger it. An actual
+conflict deferral still takes priority.
 
 Successful non-discard rm overrides upstream unpublished with false from its
 landed judgment, retaining regenerable details. Discard and Dirty refusals keep

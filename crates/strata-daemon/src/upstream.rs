@@ -15,6 +15,8 @@ use strata_types::{
 use crate::Result;
 use crate::startup::Core;
 
+mod edits;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReadMode {
     Full,
@@ -82,6 +84,7 @@ struct Escalations {
     activity: Option<(SystemTime, String)>,
     blocked: Option<(BlockingConflict, String)>,
     stored: Option<(CommitOid, BTreeSet<RepoPath>)>,
+    edits: Option<edits::Notice>,
 }
 
 impl Escalations {
@@ -185,6 +188,7 @@ struct Entries {
     tips: BTreeMap<(RepoName, String), (Option<CommitOid>, Option<CommitOid>)>,
     graphs: VecDeque<(Key, Graph)>,
     deps: VecDeque<(DepsKey, String)>,
+    edits: VecDeque<(edits::Key, edits::Snapshot)>,
 }
 
 #[derive(Default)]
@@ -316,10 +320,26 @@ impl Cache {
                 // AND eligibility fields (deferral itself need not bump rev).
                 let current = core.store.rebase_pending_of(id, repo)?;
                 let key = (id.clone(), repo.clone());
+                // Rejoin the current generation and target under the same
+                // mutex as the latch. Never consume a superseded preview.
+                let preview = if !returned.shared_paths.is_empty() {
+                    core.store.session(id)?.as_ref().and_then(|row| {
+                        if row.manifest.repos.get(repo)?.head != returned.base_head {
+                            return None;
+                        }
+                        cache.preview(core, row, current.as_ref(), returned.main.as_ref())
+                    })
+                } else {
+                    None
+                };
                 let latches = cache.escalations.entry(key.clone()).or_default();
                 if current.is_none() {
                     latches.activity = None;
                     latches.blocked = None;
+                    latches.edits = None;
+                }
+                if !returned.shared_paths.is_empty() {
+                    edits::Snapshot::hand_back(preview, returned, &mut latches.edits);
                 }
                 latches.check_stored(core, id, repo, returned)?;
                 let escalation = current
@@ -329,6 +349,7 @@ impl Cache {
                 if latches.activity.is_none()
                     && latches.blocked.is_none()
                     && latches.stored.is_none()
+                    && latches.edits.is_none()
                 {
                     cache.escalations.remove(&key);
                 }
@@ -485,10 +506,10 @@ impl Cache {
                 mode,
                 live.inputs.as_ref(),
             )?;
-            let auto = core
-                .store
-                .rebase_pending_of(&row.manifest.id, repo)?
-                .map(|p| self.auto_snapshot(&p, std::time::SystemTime::now()))
+            let pending = core.store.rebase_pending_of(&row.manifest.id, repo)?;
+            let auto = pending
+                .as_ref()
+                .map(|p| self.auto_snapshot(p, std::time::SystemTime::now()))
                 .transpose()?;
             let (conflicts_since, conflicts_regenerable) = if rec.conflicts.is_empty() {
                 (None, None)
@@ -511,6 +532,16 @@ impl Cache {
                 )
             };
             fetched.push(core.store.repo_fetch(repo)?.and_then(|f| f.ok_at));
+            let main = graph.as_ref().and_then(|g| g.main.clone());
+            let preview = if cfg.follow_main() && live.unpublished && pending.is_some() {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .preview(core, row, pending.as_ref(), main.as_ref())
+                    .unwrap_or_default()
+            } else {
+                edits::Snapshot::default()
+            };
             repos.insert(
                 repo.clone(),
                 RepoUpstream {
@@ -524,7 +555,7 @@ impl Cache {
                         .as_ref()
                         .map(|g| g.base_only.clone())
                         .unwrap_or_default(),
-                    main: graph.as_ref().and_then(|g| g.main.clone()),
+                    main,
                     base_head: ws.head.clone(),
                     commits: if mode == ReadMode::Full {
                         graph
@@ -553,6 +584,11 @@ impl Cache {
                     conflicts_since,
                     conflicts_regenerable,
                     conflicts_escalation_new: None,
+                    shared_paths: preview.shared,
+                    shared_count: preview.shared_count,
+                    overlap_paths: preview.overlaps,
+                    overlap_count: preview.overlap_count,
+                    overlap_escalation_new: None,
                     unpublished: Some(live.unpublished),
                     fix: cfg
                         .follow_main()

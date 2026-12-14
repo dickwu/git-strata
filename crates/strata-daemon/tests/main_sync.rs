@@ -257,6 +257,126 @@ fn due(core: &Core) -> SystemTime {
     at.unwrap_or_else(SystemTime::now) + Duration::from_secs(3600)
 }
 #[test]
+fn periodic_fetch_previews_same_point_insertions_but_not_binary_or_last_writer_conflicts() {
+    let f = Dfx::new();
+    let main = f.main("tool");
+    f.sb.commit(
+        &main,
+        &[
+            ("src/index.ts", b"start\nend\n"),
+            ("image.bin", b"base\0"),
+            ("generated.txt", b"base\n"),
+            ("original", b"base\n"),
+        ],
+        "base",
+    );
+    f.sb.git(&main, &["push", "-q", "origin", "main"]);
+    let core = f.prepare().unwrap();
+    let id = session(&core);
+    let repo = repo_name("tool");
+    let root = ws(&core, &id, "tool");
+    f.sb.write(&root, "src/index.ts", b"start\nours\nend\n");
+    f.sb.write(&root, "image.bin", b"ours\0");
+    f.sb.write(&root, "generated.txt", b"ours\n");
+    std::fs::rename(root.join("original"), root.join("renamed")).unwrap();
+    let head = CommitOid::try_from(f.sb.commit(
+        &main,
+        &[
+            ("src/index.ts", b"start\nmain\nend\n"),
+            ("image.bin", b"main\0"),
+            ("generated.txt", b"main\n"),
+            ("original", b"main\n"),
+            (".strata/lww", b"generated.txt\n"),
+        ],
+        "main",
+    ))
+    .unwrap();
+    let fetch = periodic_fetch::fetch_due_with(&core, &repo, due(&core), &mut |git, b| {
+        stage(git, b, &head)
+    })
+    .unwrap();
+    assert_eq!(fetch, FetchStep::Fetched);
+    let row = core.store.session(&id).unwrap().unwrap();
+    let cached = core
+        .upstream
+        .session(
+            &core,
+            &row,
+            strata_daemon::upstream::ReadMode::Cached,
+            |_, _, _| Default::default(),
+        )
+        .unwrap();
+    let r = &cached.repos[&repo];
+    assert_eq!(r.auto.as_ref().unwrap().attempts, 0);
+    assert_eq!(
+        r.shared_paths,
+        rps(&["generated.txt", "image.bin", "original", "src/index.ts"])
+    );
+    assert_eq!(r.overlap_paths, [rp("src/index.ts")]);
+    assert!(
+        !core
+            .store
+            .has_base_gen(&strata_types::BaseGen {
+                tree: r.main.as_ref().unwrap().tree.clone(),
+                ..row.manifest.repos[&repo].base.clone()
+            })
+            .unwrap()
+    );
+    exports_empty(&core);
+}
+
+#[test]
+fn a_racing_write_can_take_both_locks_and_invalidates_the_preview() {
+    let f = Dfx::new();
+    let core = f.prepare().unwrap();
+    let id = session(&core);
+    let repo = repo_name("tool");
+    let root = ws(&core, &id, "tool");
+    f.sb.write(&root, "src/index.ts", b"ours\n");
+    let head =
+        CommitOid::try_from(f.sb.commit(&f.main("tool"), &[("src/index.ts", b"main\n")], "main"))
+            .unwrap();
+    let fault = strata_overlay::OverlayFault::PauseAfterSnapshot;
+    strata_overlay::inject_fault(&root, fault.clone());
+    std::thread::scope(|scope| {
+        let fetch = scope.spawn(|| {
+            periodic_fetch::fetch_due_with(&core, &repo, due(&core), &mut |git, b| {
+                stage(git, b, &head)
+            })
+        });
+        let paused = strata_overlay::wait_fault(&root);
+        let write = core.locks.try_session(&id, "writer", || {
+            core.locks.try_repo(&repo, "writer", || {
+                Ok(std::fs::write(root.join("src/index.ts"), "new edit\n"))
+            })
+        });
+        strata_overlay::release_fault(&root);
+        assert_eq!(paused, Some(fault));
+        write
+            .expect("session lock free")
+            .expect("repo lock free")
+            .unwrap();
+        assert_eq!(fetch.join().unwrap().unwrap(), FetchStep::Fetched);
+    });
+    let row = core.store.session(&id).unwrap().unwrap();
+    let cached = core
+        .upstream
+        .session(
+            &core,
+            &row,
+            strata_daemon::upstream::ReadMode::Cached,
+            |_, _, _| Default::default(),
+        )
+        .unwrap();
+    assert!(cached.repos[&repo].shared_paths.is_empty());
+    assert_eq!(
+        std::fs::read(root.join("src/index.ts")).unwrap(),
+        b"new edit\n"
+    );
+    exports_empty(&core);
+}
+
+#[test]
 fn periodic_fetch_real_locks_observes_in_same_pass() {
     let f = Dfx::new();
     let core = f.prepare().unwrap();

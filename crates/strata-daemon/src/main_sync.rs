@@ -13,6 +13,7 @@ use strata_types::{Code, ProposalId, RepoName, StrataError, SyncDeps};
 #[derive(Default)]
 pub struct State {
     pub(crate) fetching: Mutex<BTreeSet<RepoName>>,
+    pub(crate) previewing: Mutex<BTreeSet<RepoName>>,
     installing: Mutex<BTreeSet<RepoName>>,
 }
 pub(crate) struct Job<'a> {

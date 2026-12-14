@@ -47,6 +47,20 @@ pub struct RepoUpstream {
     /// here. Auto deferrals use `auto.escalation_new` independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts_escalation_new: Option<bool>,
+    /// Tracked edits on both sides. Counts include paths past the display cap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_paths: Vec<RepoPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_count: Option<u64>,
+    /// Only text paths with conflicting merge regions. No count means the
+    /// background worker could not yet confirm or rule out overlaps.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlap_paths: Vec<RepoPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_count: Option<u64>,
+    /// Hook only. Independent of stored conflicts and actual move deferrals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_escalation_new: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpublished: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
