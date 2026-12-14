@@ -679,6 +679,71 @@ describe('main-sync waiting groups', () => {
     expect(cards()[0].summary).toContain(`Overlapping edits in ${path}`);
     expect(waitingCount(s, d, capable, now)).toBe(0);
   });
+  test('one session can need regeneration in admin and separate sync reports in two repos', () => {
+    const { s } = pending();
+    const { status } = s.sessions[0];
+    s.sessions.length = 1;
+    const id = 's-b6u45zgg';
+    const path = 'src/constants/permissionMap/generated.json';
+    const target = 'da636a77'.padEnd(40, '0');
+    const kept = { path, target, pattern: path, retained_at: '2026-12-14T16:15:23Z' };
+    const repo = status.manifest.repos.web;
+    status.upstream = { clean: false, repos: {} };
+    status.manifest.id = id;
+    status.manifest.agent = 'grok-bot';
+    status.manifest.repos = { admin: { ...repo, head: target }, 'staff-api': repo, tool: repo };
+    const ws = { ...status.workspaces.web, pending: [] };
+    const blocked = (file: string, behind: number, attempts: number, since: string): Workspace => ({
+      ...ws,
+      upstream: {
+        behind,
+        auto: {
+          source: 'main',
+          state: 'deferred',
+          reason: 'conflicts',
+          since,
+          attempts,
+          detail: { paths: [file], count: 1 },
+        },
+      },
+    });
+    const controller = 'app/Controller/Admin/ConfigController.php';
+    const tests = 'src/utils/staffPermissions.test.ts';
+    status.workspaces = {
+      admin: {
+        ...ws,
+        conflicts: [path],
+        upstream: {
+          behind: 0,
+          base_head: target,
+          main: { head: target, tree: 'a'.repeat(40) },
+          retained_generated: [kept],
+        },
+      },
+      'staff-api': blocked(controller, 3, 5, '2026-12-14T15:51:00Z'),
+      tool: blocked(tests, 5, 6, '2026-12-14T14:59:00Z'),
+    };
+    const cards = waitingItems(s, undefined, capable);
+    expect(cards).toHaveLength(3);
+    const command = `cd ~ && git-strata sync --session ${id} --repo`;
+    expect(cards.find((c) => c.repo === 'admin')).toMatchObject({
+      title: 'Up to date · regenerate 1 file',
+      paths: [path],
+      command: `${command} admin --resolved ${path}`,
+    });
+    for (const [name, file, count] of [
+      ['staff-api', controller, 3],
+      ['tool', tests, 5],
+    ] as const) {
+      expect(cards.find((c) => c.repo === name)).toMatchObject({
+        title: `Auto-sync blocked · ${count} commits behind`,
+        paths: [file],
+        command: `${command} ${name}`,
+      });
+    }
+    expect(cards.every((c) => c.agent === 'grok-bot')).toBe(true);
+    expect(waitingCount(s, undefined, capable)).toBe(0);
+  });
   test('a kept generated file needs acknowledgement even at zero behind', () => {
     const { s, d } = pending();
     const e = s.sessions[0];

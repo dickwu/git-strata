@@ -325,6 +325,41 @@ fn retained_conflict_blocks_at_zero_even_with_a_clean_tracker_and_an_old_fix() {
 }
 
 #[test]
+fn hook_hands_back_current_generated_and_blocked_repos_independently() {
+    let mut v = data(Some(5), true)["upstream"].clone();
+    let path = "src/constants/permissionMap/generated.json";
+    let base = "1".repeat(40);
+    v["repos"]["admin"] = data(Some(0), false)["upstream"]["repos"]["tool"].clone();
+    let admin = &mut v["repos"]["admin"];
+    admin["main"] = json!({"head":base, "tree":"3".repeat(40)});
+    admin["conflicts"] = json!([path]);
+    admin["retained_generated"] = json!([{
+        "path": path, "pattern": "src/constants/**",
+        "target": base, "retained_at": "2026-12-14T16:15:23Z"
+    }]);
+    admin["conflicts_escalation_new"] = json!(true);
+    v["repos"]["tool"]["auto"] = json!({
+        "source":"main", "state":"deferred", "reason":"conflicts",
+        "since":"2026-12-14T14:59:00Z", "attempts":6,
+        "detail":{"paths":["src/utils/staffPermissions.test.ts"],"count":1},
+        "target":{"head":"2".repeat(40),"tree":"4".repeat(40)},
+        "escalated_at":"2026-12-14T15:00:00Z", "escalation_new":true
+    });
+    let notice = reason_of(&v, false).unwrap();
+    assert!(notice.contains("Regenerate") && notice.contains("verify the output"));
+    assert!(notice.contains("rm.regenerable src/constants/**"));
+    assert!(notice.contains(&base));
+    assert!(notice.contains(&format!("--repo admin --resolved {path}")));
+    assert!(notice.contains("Auto-sync blocked in tool") && notice.contains("5 commits behind"));
+    assert!(notice.contains("--repo tool` for the conflict report"));
+    v["repos"]["tool"]["auto"]["escalation_new"] = json!(false);
+    let kept_only = reason_of(&v, false).unwrap();
+    assert!(kept_only.contains(path) && !kept_only.contains("Auto-sync blocked"));
+    v["repos"]["admin"]["conflicts_escalation_new"] = json!(false);
+    assert_eq!(reason_of(&v, false), None);
+}
+
+#[test]
 fn hook_uses_the_recorded_rule_even_with_other_kept_files_and_a_newer_base() {
     let mut v = data(Some(0), false)["upstream"].clone();
     let u = &mut v["repos"]["tool"];
