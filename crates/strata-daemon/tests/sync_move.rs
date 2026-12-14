@@ -98,6 +98,118 @@ fn resolve(s: &SessionId, e: &StrataError) -> SyncRequest {
 }
 
 #[test]
+fn auto_retention_survives_plain_sync_and_notifies_the_agent_once_at_zero_behind() {
+    use strata_daemon::upstream::{Live, ReadMode};
+
+    let mut fx = Dfx::new();
+    let repo = repo_name("tool");
+    let path = "src/constants/permissionMap/generated.json";
+    land(&fx, &[(path, b"base\n")]);
+    let cfg = fx.config.repos.get_mut(&repo).unwrap();
+    cfg.rm.regenerable = vec!["src/constants/**".into()];
+    cfg.rebase.quiet_secs = 0;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let _catalog = core.admit();
+    let s = d
+        .sessions
+        .new(None, std::slice::from_ref(&repo))
+        .unwrap()
+        .manifest
+        .id;
+    let file = ws(&core, &s, "tool").join(path);
+    fs::write(&file, b"ours\n").unwrap();
+    let target = land(&fx, &[(path, b"theirs\n")]);
+    core.gits[&repo].fetch("origin", "main").unwrap();
+    strata_daemon::handlers::catch_up_pass(
+        &d,
+        SystemTime::now() + std::time::Duration::from_secs(60),
+    );
+    let read = || {
+        let row = core.store.session(&s).unwrap().unwrap();
+        core.upstream
+            .session(&core, &row, ReadMode::Full, |_, _, _| Live {
+                unpublished: false,
+                inputs: None,
+            })
+            .unwrap()
+    };
+    let mut status = read();
+    let u = &status.repos[&repo];
+    assert_eq!(u.base_head, target);
+    assert_eq!(u.behind, Some(0));
+    assert!(u.auto.is_none() && !status.clean);
+    assert_eq!(u.conflicts, [rp(path)]);
+    assert_eq!(u.retained_generated[0].target, target);
+    let fix = format!("cd ~ && git-strata sync --session {s} --repo tool --resolved {path}");
+    assert_eq!(u.fix.as_ref(), Some(&fix));
+    core.upstream.hand_back(&core, &s, &mut status).unwrap();
+    assert_eq!(status.repos[&repo].conflicts_escalation_new, Some(true));
+
+    let plain = sync_move::run(&d, req(&s)).unwrap();
+    assert_eq!(plain["repos"]["tool"]["result"], "retained_generated");
+    assert_eq!(plain["repos"]["tool"]["fix"], fix);
+    assert_eq!(fs::read(&file).unwrap(), b"ours\n");
+    let mut again = read();
+    core.upstream.hand_back(&core, &s, &mut again).unwrap();
+    assert_eq!(again.repos[&repo].conflicts_escalation_new, Some(false));
+    fs::write(file, b"verified output\n").unwrap();
+    let mut ack = req(&s);
+    ack.resolved = vec![rp(path)];
+    sync_move::run(&d, ack).unwrap();
+    assert!(read().clean);
+}
+
+#[test]
+fn unrelated_retarget_skips_the_background_merge_preview_during_conflict_backoff() {
+    use strata_daemon::upstream::{Live, ReadMode};
+
+    with_session_quiet(Some(1), |fx, d, s| {
+        let repo = repo_name("tool");
+        let core = d.core;
+        let git = &core.gits[&repo];
+        let row = core.store.session(s).unwrap().unwrap();
+        let base = &row.manifest.repos[&repo].base.tree;
+        fs::write(ws(core, s, "tool").join("a"), lines(&[(2, "ours")])).unwrap();
+        land(fx, &[("a", &lines(&[(2, "theirs")]))]);
+        git.fetch("origin", "main").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        strata_daemon::handlers::catch_up_pass(
+            d,
+            SystemTime::now() + std::time::Duration::from_secs(60),
+        );
+        let before = core.store.rebase_pending_of(s, &repo).unwrap().unwrap();
+        assert_eq!(before.reason, "conflicts");
+        let next = land(fx, &[("VERSION", b"2\n")]);
+        git.fetch("origin", "main").unwrap();
+        git.take_git_calls();
+        strata_daemon::handlers::catch_up_pass(d, before.last_at);
+        // Retry probes compare the last target to the new target. A full
+        // preview would read the original session base for this path too.
+        assert!(!git.take_git_calls().iter().any(|call| {
+            call.args.iter().any(|a| a == "ls-tree")
+                && call.args.iter().any(|a| a == base.as_str())
+                && call.args.iter().any(|a| a == "a")
+        }));
+        let after = core.store.rebase_pending_of(s, &repo).unwrap().unwrap();
+        assert_eq!(after.head.as_deref(), Some(next.as_str()));
+        assert_eq!(
+            (after.attempts, after.last_at),
+            (before.attempts, before.last_at)
+        );
+        let up = core
+            .upstream
+            .session(core, &row, ReadMode::Full, |_, _, _| Live::default())
+            .unwrap();
+        let auto = up.repos[&repo].auto.as_ref().unwrap();
+        let detail = auto.detail.as_ref().unwrap();
+        assert_eq!(detail["paths"], serde_json::json!(["a"]));
+        assert!(detail.get("conflict_retry").is_none());
+    });
+}
+
+#[test]
 fn agent_sync_keeps_generated_paths_separate_from_bound_conflicts() {
     let mut fx = fixture();
     let repo = repo_name("tool");

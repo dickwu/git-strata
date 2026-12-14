@@ -253,6 +253,15 @@ impl Cache {
                 }
             }
         }
+        // A different target invalidates the advisory cache, but may have
+        // left every blocking path alone. Do not redo merge3 on a cache
+        // miss for an unchanged conflict, even on a periodic fetch.
+        match strata_session::conflict_retry::Inputs::for_pending(p) {
+            Some(inputs) if !inputs.changed(ctx.git, &ws.path, &main.tree)? => return Ok(()),
+            // Older rows only have the capped list. Let T2 refresh them.
+            None if p.reason == "conflicts" => return Ok(()),
+            _ => {}
+        }
         let edits = strata_publish::rebase::preview_main_edits(ctx, id, ws, main, idle)?;
         if busy(core, id, repo)
             || !strata_session::changed_since(&ws.path, &strata_session::baseline_of(&activity))?

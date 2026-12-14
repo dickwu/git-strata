@@ -1267,6 +1267,12 @@ session or drain skips the scan. Open files or recent writes allow a stable
 shared-path comparison but postpone the text merge preview. A racing write,
 move or retarget invalidates the result. No request starts this work.
 
+For a pending conflict with saved retry inputs, a cache miss first checks
+the blocking paths. If neither side changed, the worker skips the merge
+preview even when an unrelated commit changed the target. The blocking
+paths remain visible in `auto.detail`. Status and publish replies omit the
+private retry inputs.
+
 The cache holds at most 512 results keyed by session, repo, base generation
 and head, main target, workspace generation and config hash. The background
 pass checks activity before reusing a result. Both full and cached reads
