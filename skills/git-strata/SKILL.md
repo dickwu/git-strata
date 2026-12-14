@@ -221,8 +221,10 @@ Branch on `error.code`, then `error.detail.reason`; never parse `message`.
 When a reply carries a `fix` (in `detail`, `upstream`, `deps` or a warning),
 it is the command to run next, or the text to hand the human when it starts
 with "ask the human". Never run a human-only command (hard rule 1) yourself.
-Before running a `fix` with `--resolved`, review the named files, regenerate
-any generated output and verify the result. A current base can still have
+Before running a `fix` with `--resolved`, review the named files. For
+`retained_generated`, check that every generator input is available,
+regenerate against the current workspace base and verify the output.
+Leave the path pending if any input or check is missing. A current base can still have
 [kept workspace conflicts](sync.md#legacy-workspace-conflicts-move_conflict).
 Exception: an `upstream` with `as_of_rm: "before"` describes a session that
 is already closed (read before teardown); ignore its `fix` and run nothing

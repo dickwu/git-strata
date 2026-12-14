@@ -15,10 +15,10 @@ git-strata sync --check        # local refs and store only; never fetches or mov
 It returns `{session, upstream}` and exits 0 even when unclean. When
 `upstream.clean` is false, look at each repo:
 
-- If `conflicts` lists kept files, review them even at zero behind. When
-  `conflicts_regenerable` is true, regenerate and verify the output first.
-  Acknowledge the paths as described [below](#legacy-workspace-conflicts-move_conflict).
-  Plain sync can return `up_to_date` and leave these conflicts recorded.
+- If `conflicts` lists kept files, review them even at zero behind.
+  Follow the [regeneration steps](#retained-generated-files) for
+  `retained_generated`. On older daemons, check `conflicts_regenerable`
+  and the files themselves even if plain sync returned `up_to_date`.
 - For a following repo with `auto.reason = "conflicts"`, the move is blocked.
   Read `auto.detail.paths` and `auto.target.head`, then run sync for its report.
 - Review `shared_paths` against `main.head` before continuing work. Separate
@@ -27,9 +27,9 @@ It returns `{session, upstream}` and exits 0 even when unclean. When
   using any resolution flags.
 - For other pending changes with `following: true`, run `cd ~ && git-strata sync --session S --repo R`, resolve any reported
   conflicts (below), re-run your checks, checkpoint, publish.
-- `following: false`: ignore `behind`; only acknowledge named workspace
-  conflicts (below). No sync fix is emitted, and a plain sync returns
-  `result: not_following` without moving anything.
+- With `following: false`, ignore `behind` and only acknowledge named
+  workspace conflicts. Plain sync returns `result: not_following` without
+  moving anything. A retained file can still have an acknowledgement command.
 
 Read `data.upstream` in publish and rm replies too (publish is keyed by session
 id) and apply the same rule. For a `Dirty` rm, the order for following repos is
@@ -94,8 +94,8 @@ check status; do not retry, gc, or rm. Timeout does not cancel daemon work.
 Main's source follows automatically in eligible idle workspaces; dependency
 replacement uses the repo's effective `sync.deps` mode (`apply` or `confirm`).
 To merge now, run `cd ~ && git-strata sync --session S --repo R`. When upstream says `following: false`,
-ignore `behind` and only acknowledge named conflicts as below: no sync fix is
-emitted, and a plain sync returns `result: not_following` without moving anything.
+ignore `behind` and only acknowledge named conflicts as below. Upstream omits
+its sync fix, and plain sync returns `result: not_following` without moving anything.
 
 ## Resolving a sync conflict
 
@@ -135,6 +135,28 @@ with the new binding after checking that your resolution remains correct. A move
 to the originally reported target before the target changes also completes that
 resolution.
 
+## Retained generated files
+
+Plain sync returns `result: retained_generated` when the base is current
+and generated files need acknowledgement. A move can also return this
+list alongside `moved` or `source_only`. Each entry records the `path`,
+matching `pattern`, `target` commit and `retained_at` time. The current
+base may have advanced since then.
+
+1. In the live session workspace, regenerate against the current base with
+   all required inputs, including sibling repositories. Verify the actual
+   output. A successful exit alone may leave stale files in place.
+2. If inputs are missing or verification fails, leave the paths pending and
+   report what is missing. Otherwise run the repo's `fix` from outside the
+   workspace, for example `cd ~ && git-strata sync --session S --repo R --resolved gen/map.json`.
+   Repeat `--resolved` for each verified file. Use `--target` and `--generation`
+   only for a [saved sync report](#resolving-a-sync-conflict).
+3. Recheck `sync --check` for remaining paths, rerun checks and checkpoint
+   before publishing. A checkpoint alone cannot clear the publish block.
+
+For `review_required`, review older kept paths that lack recorded details.
+Regenerate any derived output and merge any other changes before acknowledging.
+
 ## After a move
 
 After `moved` or `source_only`, `cd` back to the workspace by its path and restart
@@ -144,7 +166,8 @@ checks, checkpoint, then publish. Read these per-repo reply fields:
 | Field | Meaning and action |
 | --- | --- |
 | `lww` | Paths resolved by the configured last-writer-wins rules; review the resulting files and rerun checks. This is separate from hunk-bound `--resolved`. |
-| `regenerable_kept` | Conflicting paths kept under the pinned `rm.regenerable` policy; review or regenerate them and rerun checks. |
+| `regenerable_kept` | Paths kept by this move under the pinned `rm.regenerable` policy. |
+| `retained_generated` | All outstanding generated files, including earlier moves. Regenerate and verify before using the repo's `fix`. |
 | `accepted_diverged` | Base-only commits (`head`, `subject`) accepted after the human's chain recovery; report them to the human. Never initiate that recovery or acceptance yourself. |
 | `old_tree` | Path of a retained previous workspace, or null. It can contain open handles, late writes or uncarried content. Re-enter the live workspace and restart only your processes; preserve the old tree and report any remaining work. |
 
@@ -238,7 +261,7 @@ a later repo fails. The move handler's reasons and related outcomes are:
 | `Corrupt manifest_missing` / `sync_report` | Missing base manifest or invalid saved report; preserve the workspace and stop for human recovery. |
 | `Unsupported daemon_too_old` | Ask the human to install matching CLI/daemon versions. |
 
-An ahead local base stays parked: sync keeps result=up_to_date and adds ahead.
+An ahead local base stays parked. Sync includes `ahead` and reports any retained files.
 Once main contains it, normal follow-main resumes; a divergent main still
 needs the existing human chain-recovery process. Stuck automatic rebases name
 commands, PIDs, holder kind and paths. The Stop hook can ask the user for help

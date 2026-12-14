@@ -48,8 +48,10 @@ until the affected paths or main target change. Review the incoming edits
 and use plain sync when ready. The hook also reports the first blocked auto-sync or kept workspace
 conflict, even with a cold history cache or zero commits behind. Read the
 repo, paths and target. For a blocked move, run sync and follow its report.
-For a kept file, review or regenerate it and verify the result before using
-`--resolved`. See [sync.md](sync.md). The daemon repeats the conflict notice
+For a retained generated file, the hook gives the matching pattern and the
+commit where it was kept. Regenerate against the current workspace base
+and verify the result before using `--resolved`. Review other kept files
+individually. See [sync.md](sync.md). The daemon repeats the conflict notice
 when the paths or target change. Restarting the daemon resets these notices.
 A session marked done is told to run the sync from outside and to stay out of
 the workspace (a shell inside it holds the session open); run

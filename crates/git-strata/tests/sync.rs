@@ -325,6 +325,27 @@ fn retained_conflict_blocks_at_zero_even_with_a_clean_tracker_and_an_old_fix() {
 }
 
 #[test]
+fn hook_uses_the_recorded_rule_even_with_other_kept_files_and_a_newer_base() {
+    let mut v = data(Some(0), false)["upstream"].clone();
+    let u = &mut v["repos"]["tool"];
+    let target = "a".repeat(40);
+    let fix = "cd ~ && git-strata sync --session s-abcdefgh --repo tool --resolved 'gen/map file.json' --resolved other";
+    u["conflicts"] = json!(["gen/map file.json", "other"]);
+    u["conflicts_regenerable"] = json!(false);
+    u["retained_generated"] = json!([{
+        "path": "gen/map file.json", "pattern": "gen/*.json",
+        "target": target, "retained_at": "2026-12-14T16:15:23Z"
+    }]);
+    u["fix"] = json!(fix);
+    let notice = reason_of(&v, false).unwrap();
+    assert!(notice.contains("gen/map file.json (rm.regenerable gen/*.json"));
+    assert!(notice.contains(&target) && notice.contains(&"1".repeat(40)));
+    assert!(notice.contains("against the new base") && notice.contains("verify the output"));
+    assert!(notice.contains("merge the other kept files"));
+    assert!(notice.contains(fix));
+}
+
+#[test]
 fn hook_distinguishes_shared_files_from_confirmed_overlaps_and_respects_the_latch() {
     let mut v = data(Some(2), true)["upstream"].clone();
     let reason = |v: &Value| reason_of(v, false);

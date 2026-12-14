@@ -136,6 +136,12 @@ not implement moves locally. `sync --check` returns `{session, upstream}` from l
 and exits zero even when upstream is not clean. An older daemon's `unknown_method` becomes
 `Unsupported reason=daemon_too_old`.
 
+For `retained_generated`, regenerate each listed file against the current
+base and verify it before running the repo's `fix`. A current base can
+still require this step. `review_required` asks the agent to inspect older
+kept paths without retention metadata. The Stop hook names each recorded
+pattern and retention commit, even when other paths need a manual merge.
+
 Partial `Conflict` replies make no move and list only remaining conflicts in `detail.conflicts`,
 with accepted names in `detail.resolved` / `detail.kept`. Choices are not persisted for automatic
 reuse: repeat those names with the same flags and accepted bytes, plus newly resolved names,

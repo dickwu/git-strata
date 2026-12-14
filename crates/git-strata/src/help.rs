@@ -170,6 +170,9 @@ const HEADLESS: &str = "HEADLESS FLOW (no human needed)
   # a full publish closes the session; otherwise read data.auto_close
 ";
 const SYNC_ACK: &str = "SYNC ACKNOWLEDGEMENT
+  retained_generated lists the path, matching pattern, target and time kept.
+  Regenerate against the new base with all required inputs, verify the output,
+  then run the repo's fix. For review_required, check older kept files first.
   Legacy-only: every named path is in ws.conflicts, none in the saved report.
   cd ~ && git-strata sync --session S --repo R --resolved PATH (or --keep PATH)
   clears only those markers,
@@ -324,6 +327,10 @@ Then cd back to the workspace path. --check and --hook may run inside.
 Caller cwd is refused even when up to date, non-following or acknowledging
 conflicts. --allow-cwd accepts your own stale cwd; --allow-cwd-holders accepts
 others. Neither bypasses dependency-file or mapped-file protections.
+
+If retained_generated is present, regenerate against the new base and verify
+the output, then run the repo's fix with --resolved PATH for each file.
+Plain sync leaves those files pending. See git-strata help sync-ack.
 
 Default total deadline: 600 s (client policy; a cold install can take longer).
 --timeout SECS overrides GIT_STRATA_TIMEOUT; 0 means unlimited. --hook keeps

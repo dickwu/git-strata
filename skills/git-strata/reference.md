@@ -55,7 +55,7 @@ data root (`[paths] root`, default `~/.strata`) as
 | `add` | `--repo <R>` (at least one; repeatable or comma separated), `--session <S>` (default: cwd's session); `--timeout SECS`, `--progress` (as `new`) | no | no | `{session,added:{<repo>:WorkspaceState},already:{<repo>:WorkspaceState},warnings:[]}` (`warnings` as `new`'s `FetchSkipped`); `Exists` `add_leftover`: an earlier failed add left `detail.path` (an `rm` of the session clears it) |
 | `ls` | `--table` (a table for people; errors stay envelopes) | no | yes (`data.source: "local"`) | `{sessions:[{id,ticket,state,created,repos,phase?}]}`; cache-only, never runs git |
 | `status` | `--session <S>` or `--all` (default: cwd's session); `--brief` (store only: no drift, seeds, mirrors, old trees), `--timeout SECS`, `--progress` | no | yes | `SessionStatus` (per repo `upstream`: behind/ahead, following, state, fix); `--all`: `{sessions:[...]}`; health `Unknown` with `choices` = the human's `resolve` |
-| `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?}` with per-repo `moved`, `source_only`, `up_to_date`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
+| `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?}` with per-repo `moved`, `source_only`, `up_to_date`, `retained_generated`, `review_required`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
 | `checkpoint` | exactly one of `--tool-call [ID]` (no ID: hook JSON `tool_use_id`) / `-m, --message <MSG>`; `--session <S>`; `--path <P>` (repeatable) | no | repeat of an existing `--tool-call` only | `{checkpoints:[Checkpoint,...]}` |
 | `restore <CHECKPOINT> [PATHS]...` | `--session <S>` | no | no | `{checkpoint,session}` |
 | `grep <PATTERN>` | regex; `--session <S>` or `--all` | no | yes | `{hits:[...],skipped?:[{session,repo,path,code}]}` |
@@ -172,9 +172,11 @@ CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
   The Stop hook uses `overlap_escalation_new` to avoid repeating a notice.
 
 - In `upstream.repos.R`, `conflicts` lists files kept on a move.
-  `conflicts_since` gives the move time when known. If
-  `conflicts_regenerable` is true, regenerate and check the files before
-  running the `--resolved` fix. A blocked auto-sync separately reports
+  `retained_generated` lists the generated subset as
+  `{path, pattern, target, retained_at}`. Regenerate it against the current
+  base, verify it and run the `--resolved` fix. Older replies can provide
+  only `conflicts_since` and the current policy hint `conflicts_regenerable`.
+  A blocked auto-sync separately reports
   `auto.reason = "conflicts"`, `auto.detail.paths`, `auto.target`,
   `auto.since` and `auto.attempts`. See [sync.md](sync.md).
 

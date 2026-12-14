@@ -157,13 +157,31 @@ fn retained_reason(repo: &RepoName, u: &RepoUpstream, done: bool) -> String {
     let paths = u
         .conflicts
         .iter()
-        .map(|p| p.as_str())
+        .map(
+            |p| match u.retained_generated.iter().find(|r| r.path == *p) {
+                Some(r) => format!(
+                    "{} (rm.regenerable {}, kept at {})",
+                    p.as_str(),
+                    r.pattern,
+                    r.target
+                ),
+                None => p.as_str().to_owned(),
+            },
+        )
         .collect::<Vec<_>>()
         .join(", ");
-    let review = match u.conflicts_regenerable {
-        Some(true) => "Regenerate the kept files and verify the output",
-        Some(false) => "Review the kept files and merge any missing changes",
-        None => "Review the kept files, regenerate any generated files and verify the result",
+    let review = if !u.retained_generated.is_empty() {
+        if u.retained_generated.len() == u.conflicts.len() {
+            "Regenerate the files against the new base with all inputs present and verify the output"
+        } else {
+            "Regenerate the files marked rm.regenerable against the new base and verify the output. Review and merge the other kept files"
+        }
+    } else {
+        match u.conflicts_regenerable {
+            Some(true) => "Regenerate the kept files against the new base and verify the output",
+            Some(false) => "Review the kept files and merge any missing changes",
+            None => "Review the kept files, regenerate any generated files and verify the result",
+        }
     };
     let command = u
         .fix
@@ -177,7 +195,7 @@ fn retained_reason(repo: &RepoName, u: &RepoUpstream, done: bool) -> String {
         ""
     };
     format!(
-        "{repo} kept the session version of {paths} at {}.{resume} {review}, then acknowledge with `{command}`. For paths in a saved sync report, use that report's --target HEAD --generation N.",
+        "{repo} kept the session version of {paths}. The current base is {}.{resume} {review}, then acknowledge with `{command}`. For paths in a saved sync report, use that report's --target HEAD --generation N.",
         u.base_head
     )
 }
