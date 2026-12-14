@@ -277,6 +277,21 @@ fn clear_conflicts_is_atomic_and_keeps_other_paths() {
         )
         .unwrap();
     let conflicts = vec![rp("a"), rp("b")];
+    let retained = strata_types::RetainedGenerated {
+        path: rp("a"),
+        pattern: "a".into(),
+        target: head(),
+        retained_at: t(20),
+    };
+    let history = json!({"retained_generated": [retained]});
+    s.record_sync_resolution(&sid(), &repo(), n, &history)
+        .unwrap();
+    let active = |s: &Store| {
+        s.session(&sid()).unwrap().unwrap().workspaces[&repo()]
+            .retained_generated
+            .clone()
+    };
+    assert!(active(&s).is_empty(), "preparing moves are not active");
     s.set_move_state(
         &sid(),
         &repo(),
@@ -289,6 +304,9 @@ fn clear_conflicts_is_atomic_and_keeps_other_paths() {
     .unwrap();
     s.finish_move(&sid(), &repo(), n, &conflicts, t(22))
         .unwrap();
+    s.close().unwrap();
+    let s = env.open();
+    assert_eq!(active(&s), [retained]);
     assert!(
         s.clear_conflicts(&sid(), &repo(), &[rp("a"), rp("unrelated")])
             .is_err()
@@ -301,6 +319,12 @@ fn clear_conflicts_is_atomic_and_keeps_other_paths() {
     let rec = s.session(&sid()).unwrap().unwrap();
     assert_eq!(rec.workspaces[&repo()].conflicts, vec![rp("b")]);
     assert_eq!(rec.workspaces[&repo()].generation, n);
+    assert!(active(&s).is_empty());
+    let saved = s.sync_move_history(&sid(), &repo()).unwrap();
+    assert_eq!(
+        saved[0]["retained_generated"],
+        history["retained_generated"]
+    );
 }
 
 #[test]

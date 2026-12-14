@@ -31,7 +31,8 @@ mod sync;
 pub mod upstream;
 pub use sync::SyncRequest;
 pub use upstream::{
-    RepoUpstream, Upstream, UpstreamAuto, UpstreamCommit, UpstreamDeps, UpstreamMain,
+    RepoUpstream, RetainedGenerated, Upstream, UpstreamAuto, UpstreamCommit, UpstreamDeps,
+    UpstreamMain,
 };
 
 pub use config::{

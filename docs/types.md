@@ -610,6 +610,13 @@ hook reply, `conflicts_escalation_new` is true only for newly reported stored
 paths. A blocked move uses `auto.escalation_new` independently. Older replies
 can omit all three fields.
 
+The optional `retained_generated` list on `RepoUpstream`, `WorkspaceStatus`
+and `MoveReport` describes a subset of the existing `conflicts` path strings.
+Each `RetainedGenerated` has `path: RepoPath`, `pattern: String` (the winning
+pinned rule), `target: CommitOid` and `retained_at` (RFC 3339 UTC). The last
+two identify the retention decision. The current `base_head` can be newer.
+Missing lists default to empty. No request fields changed.
+
 For a pending main advance, optional `shared_paths` lists tracked paths
 changed on both sides. Optional `overlap_paths` lists paths with confirmed
 text merge conflicts. Each list shows at most 20 paths in sorted order.

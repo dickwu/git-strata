@@ -381,13 +381,17 @@ fn load_session(c: &Connection, s: SessionRow) -> Result<SessionRecord> {
                 tracked: tracked == 1,
             },
         );
+        let conflicts = conflicts_of(&conflicts, "workspaces.conflicts")?;
+        let retained_generated =
+            crate::main_sync::retained_generated(c, &s.id, &repo, generation, &conflicts)?;
         workspaces.insert(
             name,
             WorkspaceRecord {
                 generation: seq(generation, "generation")?,
                 health,
                 scene,
-                conflicts: conflicts_of(&conflicts, "workspaces.conflicts")?,
+                conflicts,
+                retained_generated,
                 seeds: seeds.remove(&repo).unwrap_or_default(),
             },
         );

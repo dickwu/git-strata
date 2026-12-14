@@ -20,6 +20,7 @@ fn upstream_optional_fields_omit_and_round_trip() {
         "commits",
         "base_only",
         "conflicts",
+        "retained_generated",
         "conflicts_since",
         "conflicts_regenerable",
         "conflicts_escalation_new",
@@ -35,6 +36,12 @@ fn upstream_optional_fields_omit_and_round_trip() {
     row.behind = Some(0);
     row.unpublished = Some(false);
     row.conflicts = vec![RepoPath::try_from("generated.json".to_string()).unwrap()];
+    row.retained_generated = vec![RetainedGenerated {
+        path: row.conflicts[0].clone(),
+        pattern: "*.json".into(),
+        target: row.base_head.clone(),
+        retained_at: serde_rfc3339::parse("2026-12-14T16:15:22Z").unwrap(),
+    }];
     row.conflicts_since = Some("2026-12-14T16:15:23Z".into());
     row.conflicts_regenerable = Some(true);
     row.conflicts_escalation_new = Some(false);
@@ -66,6 +73,13 @@ fn upstream_optional_fields_omit_and_round_trip() {
     assert!(value.get("as_of").is_none());
     assert_eq!(value["repos"]["tool"]["behind"], 0);
     assert_eq!(value["repos"]["tool"]["unpublished"], false);
+    let kept = &value["repos"]["tool"]["retained_generated"][0];
+    assert_eq!(kept["pattern"], "*.json");
+    assert_eq!(kept["retained_at"], "2026-12-14T16:15:22Z");
+    assert_eq!(
+        value["repos"]["tool"]["conflicts"],
+        json!(["generated.json"])
+    );
     assert_eq!(value["repos"]["tool"]["conflicts_escalation_new"], false);
     assert_eq!(value["repos"]["tool"]["overlap_escalation_new"], false);
     assert_eq!(value["repos"]["tool"]["shared_paths"], json!(["a", "b"]));

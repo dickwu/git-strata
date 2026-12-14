@@ -2309,6 +2309,14 @@ whole-file paths while the intent is Preparing. It is immutable thereafter;
 move state. Readers of older schemas return an empty history. GC deletes
 history before move intents, under the existing GC gate.
 
+A move can include `retained_generated` in the same immutable JSON object.
+`WorkspaceRecord` reads only the current generation's entry and intersects
+it with the outstanding `workspaces.conflicts` paths. A preparing or
+abandoned move cannot expose a new decision. Accepting a recovered swap
+selects its recorded generation. Acknowledging a path hides its details
+without rewriting history. Missing rows and older objects yield an empty
+list. The schema stays at v7 and the downgrade floor is unchanged.
+
 Sync reports continue to use v4 `sync_report`: report BLAKE3 ours blobs are
 registered and protected by all GC predicates, including preview. Full hunk
 lengths are persisted even when displayed text is truncated. On a partial sync

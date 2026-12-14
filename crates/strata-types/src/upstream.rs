@@ -3,6 +3,18 @@ use crate::{CommitOid, DepsSetId, ProposalId, RepoName, RepoPath, SyncDeps, Tree
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
+
+/// A move kept the session's bytes under this pinned rm.regenerable rule.
+/// An unrelated later move does not change the original decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedGenerated {
+    pub path: RepoPath,
+    pub pattern: String,
+    pub target: CommitOid,
+    #[serde(with = "crate::serde_rfc3339")]
+    pub retained_at: SystemTime,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Upstream {
@@ -37,6 +49,9 @@ pub struct RepoUpstream {
     pub auto: Option<UpstreamAuto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<RepoPath>,
+    /// Subset of conflicts with a recorded regeneration decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_generated: Vec<RetainedGenerated>,
     /// Completion time of the move that recorded this workspace generation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflicts_since: Option<String>,

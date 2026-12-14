@@ -64,6 +64,41 @@ pub struct SyncReportRow {
     pub hunks: Value,
 }
 
+/// The workspace generation selects the move that actually landed, including
+/// after recovery. Partial acknowledgements shrink only the live path list.
+pub(crate) fn retained_generated(
+    c: &Connection,
+    session: &str,
+    repo: &str,
+    generation: i64,
+    conflicts: &[RepoPath],
+) -> Result<Vec<strata_types::RetainedGenerated>> {
+    if conflicts.is_empty() || user_version(c)? < 5 {
+        return Ok(Vec::new());
+    }
+    let body: Option<String> = c
+        .query_row(
+            "SELECT resolution_json FROM sync_move_history WHERE session = ?1 AND repo = ?2 AND n = ?3",
+            params![session, repo, generation],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_read)?;
+    let Some(body) = body else {
+        return Ok(Vec::new());
+    };
+    #[derive(Deserialize)]
+    struct History {
+        #[serde(default)]
+        retained_generated: Vec<strata_types::RetainedGenerated>,
+    }
+    let mut history: History = from_json(&body, "sync_move_history.resolution_json")?;
+    history
+        .retained_generated
+        .retain(|r| conflicts.contains(&r.path));
+    Ok(history.retained_generated)
+}
+
 fn auto_row(r: &Row) -> crate::sql::SqlResult<Result<DepsAuto>> {
     let (proposal, state, error, at): (i64, String, Option<String>, i64) =
         (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
@@ -360,7 +395,7 @@ impl Store {
             Ok(Tx::Commit(()))
         })
     }
-    /// Resolution choices associated with an Agent move, before it swaps.
+    /// Resolution choices and retained generated files, before a move swaps.
     /// The move's own state determines whether these choices landed.
     pub fn record_sync_resolution(
         &self,

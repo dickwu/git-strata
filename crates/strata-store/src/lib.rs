@@ -214,6 +214,8 @@ pub struct WorkspaceRecord {
     pub health: Health,
     pub scene: Option<serde_json::Value>,
     pub conflicts: Vec<RepoPath>,
+    /// Active subset of this generation's immutable move history.
+    pub retained_generated: Vec<strata_types::RetainedGenerated>,
     pub seeds: Vec<SeedRow>,
 }
 

@@ -157,13 +157,23 @@ fn sync_fix(
     repo: &RepoName,
     conflicts: &[RepoPath],
 ) -> Result<String> {
+    let report = if conflicts.is_empty() {
+        Vec::new()
+    } else {
+        core.store.sync_report(id, repo)?
+    };
+    Ok(ack_command(id, repo, conflicts, &report))
+}
+
+pub(crate) fn ack_command(
+    id: &SessionId,
+    repo: &RepoName,
+    conflicts: &[RepoPath],
+    report: &[strata_store::SyncReportRow],
+) -> String {
     let command = |paths| strata_session::cwd::sync_command(id.as_str(), repo, paths);
-    if conflicts.is_empty() {
-        return Ok(command(conflicts));
-    }
-    let report = core.store.sync_report(id, repo)?;
     let Some(binding) = report.first() else {
-        return Ok(command(conflicts));
+        return command(conflicts);
     };
     let reported: BTreeSet<_> = report.iter().map(|r| &r.path).collect();
     let legacy: Vec<_> = conflicts
@@ -172,14 +182,14 @@ fn sync_fix(
         .cloned()
         .collect();
     if !legacy.is_empty() {
-        return Ok(command(&legacy));
+        return command(&legacy);
     }
-    Ok(format!(
+    format!(
         "{} --target {} --generation {}",
         command(conflicts),
         binding.target,
         binding.generation
-    ))
+    )
 }
 
 #[derive(Default)]
@@ -581,6 +591,7 @@ impl Cache {
                     deps,
                     auto,
                     conflicts: rec.conflicts.clone(),
+                    retained_generated: rec.retained_generated.clone(),
                     conflicts_since,
                     conflicts_regenerable,
                     conflicts_escalation_new: None,
