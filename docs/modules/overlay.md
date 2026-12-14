@@ -1329,3 +1329,8 @@ bytes per side. `overlay_side` includes unchanged paths and rename sources,
 so restoring a reported path to its base state still participates in the
 projection. The same options are used in preview and the checkpoint-based
 move, before any swap.
+
+`workspace_side` checks one pending path against its saved `overlay_side`
+using the scan's rooted reads and Git modes. It hashes symlink targets as
+link text, treats an absent file as an absent side and refuses unstable
+reads. The check leaves the tracker, workspace and blob store untouched.

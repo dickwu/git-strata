@@ -150,6 +150,22 @@ fn reattr(root: &Path, path: &RepoPath) -> Result<Option<Attrs>> {
     }
 }
 
+/// Read just one side of a pending conflict, using the scan's rooted
+/// file/symlink reads and git modes. An unstable read cannot prove a change.
+pub fn workspace_side(root: &Path, path: &RepoPath) -> Result<Option<(BlobId, u32)>> {
+    let Some(attrs) = reattr(root, path)? else {
+        return Ok(None);
+    };
+    match read_path(root, path, attrs, None)? {
+        Got::File(file) if !file.unstable => Ok(Some((file.blob, file.mode))),
+        Got::Gone => Ok(None),
+        Got::File(_) | Got::Special => Err(StrataError::new(
+            Code::Busy,
+            "cannot determine a stable workspace file version",
+        )),
+    }
+}
+
 /// §5.2: read one candidate whose first attrs are `a1`.
 pub(crate) fn read_path(
     root: &Path,
@@ -269,6 +285,32 @@ pub fn read_candidate(root: &Path, path: &RepoPath) -> Result<ReadProbe> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn workspace_side_tracks_modes_and_link_text_without_following_links() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = root.join("file");
+        let path = crate::overlay::rp("file");
+        assert_eq!(workspace_side(&root, &path).unwrap(), None);
+        std::fs::write(&file, b"bytes").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            workspace_side(&root, &path).unwrap(),
+            Some((hash_bytes(b"bytes"), MODE_EXEC))
+        );
+        symlink(".", root.join("link")).unwrap();
+        assert_eq!(
+            workspace_side(&root, &crate::overlay::rp("link")).unwrap(),
+            Some((hash_bytes(b"."), MODE_LINK))
+        );
+        assert_eq!(
+            workspace_side(&root, &crate::overlay::rp("link/file")).unwrap(),
+            None
+        );
+    }
 
     fn big(dir: &Path, len: usize) -> (std::path::PathBuf, Vec<u8>) {
         let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();

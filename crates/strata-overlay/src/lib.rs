@@ -31,6 +31,7 @@ pub use compute::{Scan, compute, reconcile_full};
 pub use context::{Base, WorkspaceRef};
 #[cfg(feature = "test-seams")]
 pub use fault::{OverlayFault, inject_fault, release_fault, wait_fault};
+pub use hash::workspace_side;
 #[cfg(feature = "test-seams")]
 pub use hash::{ReadProbe, read_candidate};
 pub use inbox::Inbox;
