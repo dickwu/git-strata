@@ -870,6 +870,10 @@ That report is preserved and the acknowledgement does not move the workspace.
 Non-following repos also support named acknowledgements. A bound request mixing
 legacy-only and report paths returns `resolved_unrelated`; use two calls.
 
+This guard includes `retained_generated` paths even after the generator
+rewrites them. Verify the regenerated output against the current base and
+acknowledge it before publishing. A fresh checkpoint leaves the guard intact.
+
 ### Main-sync: T4 reconcile and C3 dependency moves
 
 `main_follow` runs after new/add, publish's group rebase, standalone push,

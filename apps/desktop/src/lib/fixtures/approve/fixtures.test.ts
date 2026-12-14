@@ -51,6 +51,7 @@ const HOLDS = new Set(variants(rs('strata-deps/src/open_files.rs'), 'Hold'));
 const OPEN_FILE = fields(rs('strata-deps/src/open_files.rs'), 'OpenFile');
 const BASE_GEN = fields(rs('strata-types/src/model.rs'), 'BaseGen');
 const MOVE_REPORT = fields(rs('strata-session/src/move_workspace.rs'), 'MoveReport');
+const RETAINED_GENERATED = fields(rs('strata-types/src/upstream.rs'), 'RetainedGenerated');
 const proposalSrc = rs('strata-deps/src/proposal.rs');
 const PROPOSAL = fields(proposalSrc, 'Proposal');
 const ORIGINS = new Set(variants(proposalSrc, 'ProposalOrigin'));
@@ -97,6 +98,8 @@ function typeOk(t: string, v: unknown, where: string): boolean {
       return HOLDS.has(String(v));
     case 'BaseGen':
       return shapeOk(v as J, BASE_GEN, where);
+    case 'RetainedGenerated':
+      return shapeOk(v as J, RETAINED_GENERATED, where);
     case 'ProposalOrigin': {
       const o = v as J;
       if (!ORIGINS.has(String(o?.kind))) return false;
@@ -151,7 +154,13 @@ describe('approve fixtures match the core wire (handlers.rs apply_step)', () => 
     );
     expect([...HOLDS].sort()).toEqual(['Cwd', 'Fd', 'Mapped']);
     expect(BASE_GEN.required).toEqual(['repo', 'tree', 'deps']);
-    expect(MOVE_REPORT.optional.sort()).toEqual(['checkpoint', 'old_tree', 'warnings']);
+    expect(MOVE_REPORT.optional.sort()).toEqual([
+      'checkpoint',
+      'old_tree',
+      'retained_generated',
+      'warnings',
+    ]);
+    expect(RETAINED_GENERATED.required).toEqual(['path', 'pattern', 'target', 'retained_at']);
     expect(HEX_LEN).toMatchObject({ TreeOid: 40, CommitOid: 40, DepsSetId: 64 });
     expect(NUM_IDS.has('ProposalId')).toBe(true);
     expect(PROPOSAL.required).toContain('created');

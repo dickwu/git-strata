@@ -567,6 +567,44 @@ fn move_workspace_rechecks_open_files_before_swap() {
 }
 
 #[test]
+fn retained_generated_survives_an_unrelated_move_and_never_includes_install_inputs() {
+    let fx = Fx::with(&["tool"]);
+    let s = fx.sessions();
+    let repo = fx.rn("tool");
+    s.set_regenerable(&repo, vec!["*.ts".into(), "*.lock".into()]);
+    let rep = new_tool(&fx, &s);
+    let id = id(&rep);
+    let w = ws(&rep, "tool");
+    fs::write(w.join("src/index.ts"), b"session output\n").unwrap();
+    fs::write(w.join("bun.lock"), b"session lock\n").unwrap();
+    let to = target(
+        &fx,
+        &s,
+        "tool",
+        &[
+            ("src/index.ts", b"main output\n"),
+            ("bun.lock", b"main lock\n"),
+        ],
+    );
+    let moved = mv(&fx, &s, &id, &to).unwrap();
+    assert_eq!(moved.conflicts, rps(&["bun.lock", "src/index.ts"]));
+    assert_eq!(moved.retained_generated.len(), 1);
+    assert_eq!(moved.retained_generated[0].path, rp("src/index.ts"));
+    assert_eq!(moved.retained_generated[0].pattern, "*.ts");
+    assert_eq!(moved.retained_generated[0].target, to.1);
+    s.set_regenerable(&repo, vec![]);
+    let later = target(&fx, &s, "tool", &[("unrelated", b"new\n")]);
+    let carried = mv(&fx, &s, &id, &later).unwrap();
+    assert_eq!(carried.retained_generated, moved.retained_generated);
+    let status = s.status(&id).unwrap();
+    assert_eq!(
+        status.workspaces[&repo].retained_generated,
+        moved.retained_generated
+    );
+    assert_eq!(status.workspaces[&repo].conflicts, moved.conflicts);
+}
+
+#[test]
 fn move_workspace_projects_overlay_and_marks_conflicts() {
     let fx = Fx::with(&["tool"]);
     let s = fx.sessions();

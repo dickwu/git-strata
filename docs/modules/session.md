@@ -1522,10 +1522,17 @@ outside dependencies keep the old tree and produce a warning.
 `move_workspace_agent_resolving(..., baseline, options, kept)` uses the same
 report-bound `RebaseOptions` for its checkpoint-based projection. A conflict
 outside pinned regenerable paths refuses before the intent. Successful
-Agent moves record no new conflicts (regenerable kept paths are reported
-separately); earlier workspace conflicts the move does not name in
-`--resolved`/`--keep` are kept, as they are on automatic moves, clear the saved sync report, and consume the selected pending
+Agent moves clear the saved sync report and consume the selected pending
 revision in the finish transaction. The activity row records policy `agent`.
+
+The checkpoint projection records each generated conflict's path,
+winning pinned pattern, target and decision time in `retained_generated`.
+Only added, modified or untracked files qualify. Install inputs, including
+configured lockfiles and folded aliases, remain excluded. Auto and Agent
+moves can proceed with these paths. Explicit moves also record any ordinary
+conflicts. Every unresolved path stays in `conflicts` for publish checks.
+Unrelated moves preserve the recorded decision even if patterns change.
+A new conflict replaces it, and acknowledgement clears only named paths.
 Partial conflicts returned by the daemon before a move do not write resolution
 decisions here; callers must repeat accepted names/flags with the same binding.
 For a move that reaches Preparing, decisions are written to `sync_move_history`;

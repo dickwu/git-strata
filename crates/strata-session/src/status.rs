@@ -122,6 +122,8 @@ pub struct WorkspaceStatus {
     pub drift: Option<DriftStatus>,
     pub pending: Vec<Proposal>,
     pub conflicts: Vec<RepoPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_generated: Vec<strata_types::RetainedGenerated>,
     pub seeds: Vec<SeedRecord>,
     pub warnings: Vec<StatusWarning>,
 }
@@ -582,6 +584,7 @@ impl Sessions<'_> {
             drift,
             pending,
             conflicts: row.conflicts.clone(),
+            retained_generated: row.retained_generated.clone(),
             seeds,
             warnings,
         })

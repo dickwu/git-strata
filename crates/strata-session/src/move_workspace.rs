@@ -9,11 +9,11 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strata_apfs::RenameMode;
-use strata_overlay::{Base, Overlay, RebaseOptions, Rebased, WorkspaceRef};
+use strata_overlay::{Base, Overlay, RebaseOptions, WorkspaceRef};
 use strata_store::{Health, Lifecycle, MoveIntent, MoveState};
 use strata_types::{
     BaseGen, CheckpointId, CheckpointReason, Code, CommitOid, OverlayEntry, RepoConfig, RepoId,
-    RepoName, RepoPath, SessionId, StrataError,
+    RepoName, RepoPath, RetainedGenerated, SessionId, StrataError,
 };
 
 use crate::carry::{Carried, Carry};
@@ -38,6 +38,8 @@ pub struct MoveReport {
     pub checkpoint: Option<CheckpointId>,
     pub dropped: Vec<RepoPath>,
     pub conflicts: Vec<RepoPath>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retained_generated: Vec<RetainedGenerated>,
     pub lww: Vec<RepoPath>,
     /// Ignored entries left in the old tree (§5.7.1).
     pub uncarried: Vec<RepoPath>,
@@ -419,7 +421,8 @@ impl Sessions<'_> {
                 head,
                 checkpoint: None,
                 dropped: vec![],
-                conflicts: vec![],
+                conflicts: row.conflicts.clone(),
+                retained_generated: row.retained_generated.clone(),
                 lww: vec![],
                 uncarried: vec![],
                 old_tree: None,
@@ -552,45 +555,52 @@ impl Sessions<'_> {
         // rm-followups §1.4 G4: the real rebase, from the checkpoint, before
         // the intent; a conflict outside `rm.regenerable` defers (the
         // checkpoint stays, nothing else is written).
-        let mut pre: Option<(Rebased, bool)> = None;
-        if auto.is_some() {
+        let rebase = || -> Result<_> {
             let ignorecase = git.read_index(&ws.path)?.ignorecase;
             let mut opts = RebaseOptions::for_move(&new, ignorecase)?;
             if let Some(a) = agent {
                 opts.resolutions = a.options.resolutions.clone();
             }
-            let rebased = strata_overlay::rebase(
-                &Overlay::from_checkpoint(&cp),
-                &old,
-                &new,
-                self.store,
-                &opts,
-            )?;
+            let overlay = Overlay::from_checkpoint(&cp);
+            let mut rebased = strata_overlay::rebase(&overlay, &old, &new, self.store, &opts)?;
             let patterns = self.regenerable(&name)?;
             let regen = crate::Regenerable::new(&patterns, cfg);
-            let blocking: Vec<&RepoPath> = rebased
-                .conflicts
-                .iter()
-                .filter(|p| !cp.entries.iter().any(|e| &e.path == *p && regen.matches(e)))
-                .collect();
-            if !blocking.is_empty() {
-                return Err(auto_defer("conflicts", conflict_detail(blocking)));
-            }
-            let mut rebased = rebased;
-            if agent.is_some() {
-                rebased.conflicts.clear();
-            }
-            // O7: kept-side conflicts left by an earlier Explicit move survive
-            // automatic and Agent moves; only an acknowledgement clears them.
-            for p in &row.conflicts {
-                let acked = agent
-                    .is_some_and(|a| a.options.resolutions.contains_key(p) || a.kept.contains(p));
-                if !acked && !rebased.conflicts.contains(p) {
-                    rebased.conflicts.push(p.clone());
+            let mut retained = Vec::new();
+            let mut blocking = Vec::new();
+            let retained_at = SystemTime::now();
+            for path in &rebased.conflicts {
+                if let Some(pattern) = overlay.get(path).and_then(|e| regen.matching_pattern(e)) {
+                    retained.push(RetainedGenerated {
+                        path: path.clone(),
+                        pattern: pattern.to_owned(),
+                        target: head.clone(),
+                        retained_at,
+                    });
+                } else {
+                    blocking.push(path);
                 }
             }
-            pre = Some((rebased, ignorecase));
-        }
+            if auto.is_some() && !blocking.is_empty() {
+                return Err(auto_defer("conflicts", conflict_detail(blocking)));
+            }
+            // O7: a later move is not an acknowledgement. A fresh conflict
+            // on the same path takes precedence over the previous decision.
+            for path in &row.conflicts {
+                if rebased.conflicts.contains(path)
+                    || agent.is_some_and(|a| {
+                        a.options.resolutions.contains_key(path) || a.kept.contains(path)
+                    })
+                {
+                    continue;
+                }
+                if let Some(previous) = row.retained_generated.iter().find(|r| r.path == *path) {
+                    retained.push(previous.clone());
+                }
+                rebased.conflicts.push(path.clone());
+            }
+            Ok((rebased, ignorecase, retained))
+        };
+        let pre = auto.map(|_| rebase()).transpose()?;
 
         // ---- Phase D: the intent and the staging.
         // 12.
@@ -625,10 +635,14 @@ impl Sessions<'_> {
         let old_admin = shadow_dir
             .join("worktrees")
             .join(row.generation.to_string());
-        let prepared = (|| -> Result<(Rebased, Vec<RepoPath>, Carried, bool)> {
+        let prepared = (|| -> Result<_> {
             observed.step("prepare");
             self.store.set_move_phase(session, &name, n, "prepare")?;
-            if let Some(a) = agent {
+            let (rebased, ignorecase, retained) = match pre {
+                Some(x) => x,
+                None => rebase()?,
+            };
+            let mut history = if let Some(a) = agent {
                 let resolved: Vec<_> = a
                     .options
                     .resolutions
@@ -642,12 +656,16 @@ impl Sessions<'_> {
                     .filter(|(_, r)| matches!(r, strata_overlay::Resolution::WholeFile))
                     .map(|(p, _)| p)
                     .collect();
-                self.store.record_sync_resolution(
-                    session,
-                    &name,
-                    n,
-                    &json!({"resolved":resolved,"kept":a.kept,"whole_file":whole_file}),
-                )?;
+                json!({"resolved":resolved,"kept":a.kept,"whole_file":whole_file})
+            } else {
+                json!({})
+            };
+            if !retained.is_empty() {
+                history["retained_generated"] = json!(retained);
+            }
+            if agent.is_some() || !retained.is_empty() {
+                self.store
+                    .record_sync_resolution(session, &name, n, &history)?;
             }
             self.seams.hit("move.prepare", Some(&name))?;
             strata_apfs::clone_tree_rooted(
@@ -655,26 +673,6 @@ impl Sessions<'_> {
                 &root,
                 &rp(sname.clone()),
             )?;
-            let (rebased, ignorecase) = match pre.take() {
-                Some(x) => x,
-                None => {
-                    let ignorecase = git.read_index(&ws.path)?.ignorecase;
-                    let mut opts = RebaseOptions::for_move(&new, ignorecase)?;
-                    if let Some(a) = agent {
-                        opts.resolutions = a.options.resolutions.clone();
-                    }
-                    (
-                        strata_overlay::rebase(
-                            &Overlay::from_checkpoint(&cp),
-                            &old,
-                            &new,
-                            self.store,
-                            &opts,
-                        )?,
-                        ignorecase,
-                    )
-                }
-            };
             strata_overlay::project(self.store, &rebased.overlay, &staging)?;
             let out = self.carry(
                 &ws.path,
@@ -692,9 +690,9 @@ impl Sessions<'_> {
             git.attach_worktree(&shadow, n, &head, &staging, &ws.path)?;
             strata_apfs::full_fsync(&strata_apfs::open_rooted(&root, &rp(sname.clone()))?)?;
             strata_apfs::full_fsync(&strata_apfs::open_root(&root)?)?;
-            Ok((rebased, out.uncarried, out.carried, ignorecase))
+            Ok((rebased, retained, out.uncarried, out.carried, ignorecase))
         })();
-        let (rebased, uncarried, carried, ignorecase) = match prepared {
+        let (rebased, retained_generated, uncarried, carried, ignorecase) = match prepared {
             Ok(x) => x,
             Err(e) => return Err(self.prepare_failed(&mv, "prepare", e)),
         };
@@ -939,6 +937,7 @@ impl Sessions<'_> {
             checkpoint: Some(cp.id),
             dropped: rebased.dropped,
             conflicts: rebased.conflicts,
+            retained_generated,
             lww: rebased.lww,
             uncarried,
             warnings: crate::cwd::held_warnings(old_tree.as_deref(), &old_holders),

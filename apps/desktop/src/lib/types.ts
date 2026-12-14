@@ -262,9 +262,17 @@ export interface RepoManifest {
   tracked: boolean;
 }
 
+export interface RetainedGenerated {
+  path: string;
+  pattern: string;
+  target: string;
+  retained_at: string;
+}
+
 export interface Workspace {
   checkpoint: number | null;
   conflicts: unknown[];
+  retained_generated?: RetainedGenerated[];
   generation: number;
   health: string;
   pending: unknown[];
@@ -314,6 +322,7 @@ export interface UpstreamRepo {
     detail?: { paths?: string[]; count?: number; [key: string]: unknown };
   } | null;
   conflicts?: string[];
+  retained_generated?: RetainedGenerated[];
   conflicts_since?: string;
   conflicts_regenerable?: boolean;
   shared_paths?: string[];
@@ -468,6 +477,7 @@ export interface Proposal {
 /** A session's move report (strata-session MoveReport); only what the modal reads is typed. */
 export interface MoveReport {
   conflicts: string[];
+  retained_generated?: RetainedGenerated[];
   dropped: string[];
   lww: string[];
   uncarried: string[];

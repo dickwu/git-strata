@@ -20,6 +20,14 @@
         "head": "ed8aac0100000000000000000000000000000000",
         "dropped": [],
         "conflicts": ["src/a.ts", "src/b.ts"],
+        "retained_generated": [
+          {
+            "path": "src/a.ts",
+            "pattern": "src/a.ts",
+            "target": "ed8aac0100000000000000000000000000000000",
+            "retained_at": "2026-10-28T15:47:00Z"
+          }
+        ],
         "lww": [],
         "uncarried": [],
         "checkpoint": 7
