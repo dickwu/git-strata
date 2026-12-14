@@ -1113,8 +1113,10 @@ fetch success/failure, runs fetch-after anchor maintenance and observes
 main. Failed fetches continue against local refs. It then runs the
 complete T4 (`main_sync::reconcile`: observe + enroll/retarget, including
 deps-only identity reconciliation), even when the fetch did not move the
-tip. Split/non-following repos return `{"result":"not_following","following":false}`;
-with `--resolved`/`--keep` they only acknowledge the named workspace conflicts
+tip. Split/non-following repos return `{"result":"not_following","following":false}`.
+If they have retained generated files, the per-repo reply includes only
+acknowledgement guidance for those files. With `--resolved`/`--keep` they
+only acknowledge the named workspace conflicts
 (O7, D-b) under the session
 queue and repo lock and return `conflicts_cleared` with `following: false`.
 
@@ -1126,6 +1128,17 @@ source only. The actual scan/preview/swap runs under
 input ownership and G0, and uses walk_activity for G2/G4. A running own
 publish returns waiting after the bounded wait. Successful repos precede
 any later error in `detail.done`.
+
+When the base is current and generated files still need acknowledgement,
+plain sync returns `result: "retained_generated"` with the recorded paths,
+patterns, target commits and times. The repo's `fix` names the paths with
+shell-safe `--resolved` arguments. Both `next` fields direct the agent to
+regenerate against the current base and verify the output first. A move
+keeps its `moved` or `source_only` result and adds the same details. A
+partial acknowledgement lists any remaining generated files. Existing
+dependency waits keep their own state. An older path-only conflict matching
+the current policy gets `review_required` on a no-op sync, without guessing
+the original rule or time. The daemon does not run a generator.
 
 Conflict reports are persisted before `Conflict sync_conflict`. Outside the
 acknowledgement cases below, `--resolved`/`--keep` require target/generation

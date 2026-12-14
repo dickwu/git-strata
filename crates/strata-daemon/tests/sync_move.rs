@@ -98,6 +98,78 @@ fn resolve(s: &SessionId, e: &StrataError) -> SyncRequest {
 }
 
 #[test]
+fn agent_sync_keeps_generated_paths_separate_from_bound_conflicts() {
+    let mut fx = fixture();
+    let repo = repo_name("tool");
+    let path = "gen/permission map.json";
+    land(&fx, &[(path, b"base\n")]);
+    fx.config.repos.get_mut(&repo).unwrap().rm.regenerable = vec![
+        "gen/**".into(),
+        "!gen/private/**".into(),
+        "gen/*.json".into(),
+    ];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let _catalog = core.admit();
+    let s = d
+        .sessions
+        .new(None, std::slice::from_ref(&repo))
+        .unwrap()
+        .manifest
+        .id;
+    let root = ws(&core, &s, "tool");
+    fs::write(root.join(path), b"ours\n").unwrap();
+    fs::write(root.join("a"), lines(&[(2, "ours")])).unwrap();
+    let target = land(&fx, &[(path, b"theirs\n"), ("a", &lines(&[(2, "theirs")]))]);
+    let error = sync_move::run(&d, req(&s)).unwrap_err();
+    assert_eq!(reason(&error), Some("sync_conflict"));
+    let report = core.store.sync_report(&s, &repo).unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0].path, rp("a"));
+    assert!(
+        core.store.session(&s).unwrap().unwrap().workspaces[&repo]
+            .retained_generated
+            .is_empty()
+    );
+
+    fs::write(root.join("a"), lines(&[(2, "merged")])).unwrap();
+    let reply = sync_move::run(&d, resolve(&s, &error)).unwrap();
+    let moved = &reply["repos"]["tool"];
+    assert_eq!(moved["result"], "moved");
+    assert_eq!(moved["regenerable_kept"], serde_json::json!([path]));
+    assert_eq!(moved["retained_generated"][0]["pattern"], "gen/*.json");
+    assert_eq!(moved["retained_generated"][0]["target"], target.as_str());
+    let fix = format!("cd ~ && git-strata sync --session {s} --repo tool --resolved '{path}'");
+    assert_eq!(moved["fix"], fix);
+    assert!(reply["next"].as_str().unwrap().contains(&fix));
+    assert_eq!(fs::read(root.join(path)).unwrap(), b"ours\n");
+    assert!(core.store.sync_report(&s, &repo).unwrap().is_empty());
+    let row = core.store.session(&s).unwrap().unwrap();
+    assert_eq!(row.workspaces[&repo].conflicts, [rp(path)]);
+    let status = d.sessions.status(&s).unwrap();
+    assert_eq!(
+        status.workspaces[&repo].retained_generated,
+        row.workspaces[&repo].retained_generated
+    );
+    let again = sync_move::run(&d, req(&s)).unwrap();
+    assert_eq!(again["repos"]["tool"]["result"], "retained_generated");
+    assert_eq!(
+        again["repos"]["tool"]["retained_generated"],
+        moved["retained_generated"]
+    );
+
+    fs::write(root.join(path), b"verified output\n").unwrap();
+    let mut ack = req(&s);
+    ack.resolved = vec![rp(path)];
+    let cleared = sync_move::run(&d, ack).unwrap();
+    assert_eq!(cleared["repos"]["tool"]["result"], "conflicts_cleared");
+    let row = core.store.session(&s).unwrap().unwrap();
+    assert!(row.workspaces[&repo].retained_generated.is_empty());
+    assert!(row.workspaces[&repo].conflicts.is_empty());
+}
+
+#[test]
 fn explicit_sync_accepts_a_quiet_glob_matching_tracked_files() {
     let mut fx = fixture();
     fx.config
@@ -437,6 +509,63 @@ fn sync_agent_policy_g0_refuses_open_move() {
         let e = sync_move::run(d, req(s)).unwrap_err();
         assert_eq!(e.detail.unwrap()["defer"]["reason"], "state");
     });
+}
+
+#[test]
+fn older_generated_conflict_gets_review_guidance_without_inventing_history() {
+    let mut fx = fixture();
+    let repo = repo_name("tool");
+    fx.config.repos.get_mut(&repo).unwrap().rm.regenerable = vec!["a".into()];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let _catalog = core.admit();
+    let s = d
+        .sessions
+        .new(None, std::slice::from_ref(&repo))
+        .unwrap()
+        .manifest
+        .id;
+    let row = core.store.session(&s).unwrap().unwrap();
+    let ws = &row.manifest.repos[&repo];
+    // Pre-upgrade rows have an ordinary conflict array and no sync_move_history entry.
+    let at = SystemTime::now();
+    let n = core
+        .store
+        .begin_move(
+            &s,
+            &repo,
+            &ws.base,
+            &ws.head,
+            &ws.path.with_file_name(".move"),
+            at,
+        )
+        .unwrap();
+    let conflicts = [rp("a")];
+    core.store
+        .set_move_state(
+            &s,
+            &repo,
+            n,
+            strata_store::MoveState::Preparing,
+            strata_store::MoveState::Swapping,
+            Some(&conflicts),
+            at,
+        )
+        .unwrap();
+    core.store
+        .finish_move(&s, &repo, n, &conflicts, at)
+        .unwrap();
+    let reply = sync_move::run(&d, req(&s)).unwrap();
+    let review = &reply["repos"]["tool"];
+    assert_eq!(review["result"], "review_required");
+    assert_eq!(review["conflicts"], serde_json::json!(["a"]));
+    assert!(review.get("retained_generated").is_none());
+    assert!(review["next"].as_str().unwrap().contains("Regenerate"));
+    assert_eq!(
+        review["fix"],
+        format!("cd ~ && git-strata sync --session {s} --repo tool --resolved a")
+    );
 }
 
 #[test]
@@ -1178,6 +1307,7 @@ fn legacy_conflicts_acknowledged_on_repo_not_following() {
     let mut fx = fixture();
     let cfg = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
     cfg.publish.branch = "work".into();
+    cfg.rm.regenerable = vec!["a".into()];
     cfg.deps_dirs.clear();
     cfg.seed_caches.clear();
     cfg.install_inputs.clear();
@@ -1194,6 +1324,14 @@ fn legacy_conflicts_acknowledged_on_repo_not_following() {
         .id;
     legacy_conflict(&fx, &d, &s);
     let rn = repo_name("tool");
+    let plain = sync_move::run(&d, req(&s)).unwrap();
+    let stored = &plain["repos"]["tool"];
+    assert_eq!(stored["result"], "not_following");
+    assert_eq!(stored["retained_generated"][0]["path"], "a");
+    assert_eq!(
+        stored["fix"],
+        format!("cd ~ && git-strata sync --session {s} --repo tool --resolved a")
+    );
     let mut r = req(&s);
     r.fetch = false;
     r.keep = vec![rp("b")];

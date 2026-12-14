@@ -1278,22 +1278,47 @@ fn kept_generated_conflict_has_move_time_and_its_own_hook_latch() {
         "sync",
         json!({"session":s,"repos":["tool"],"fetch":false}),
     ));
-    assert_eq!(plain["repos"]["tool"]["result"], "up_to_date");
+    let kept = &plain["repos"]["tool"];
+    assert_eq!(kept["result"], "retained_generated");
+    assert_eq!(kept["fix"], json!(status.fix));
+    assert!(kept["next"].as_str().unwrap().contains("Regenerate"));
+    assert!(plain["next"].as_str().unwrap().contains("--resolved"));
+    let retained = &kept["retained_generated"];
+    assert_eq!(retained[0]["path"], file);
+    assert_eq!(retained[0]["pattern"], "src/**");
+    assert_eq!(retained[0]["target"], target);
+    assert_eq!(retained[1]["path"], other);
+    let when =
+        strata_types::serde_rfc3339::parse(retained[0]["retained_at"].as_str().unwrap()).unwrap();
+    assert!(when <= at);
+    assert_eq!(json!(status)["retained_generated"], *retained);
     assert_eq!(read(true).conflicts_escalation_new, Some(false));
     fs::write(ws(&core, &s, "tool").join(other), "regenerated\n").unwrap();
-    ok(call(
+    let partial = ok(call(
         &server,
         "sync",
         json!({"session":s,"repos":["tool"],"resolved":[other],"fetch":false}),
     ));
+    let pending = &partial["repos"]["tool"];
+    assert_eq!(pending["result"], "conflicts_cleared");
+    assert_eq!(pending["retained_generated"], json!([retained[0]]));
+    assert_eq!(
+        pending["fix"],
+        format!("cd ~ && git-strata sync --session {s} --repo tool --resolved {file}")
+    );
     let remaining = read(true);
     assert_eq!(remaining.base_head, status.base_head);
     assert_eq!(remaining.conflicts, [rp(file)]);
+    assert_eq!(json!(remaining)["retained_generated"], json!([retained[0]]));
     assert_eq!(remaining.conflicts_escalation_new, Some(true));
     assert_eq!(read(true).conflicts_escalation_new, Some(false));
     let next = follow(&[("other", b"new\n")]);
     let retargeted = read(true);
     assert_eq!(retargeted.base_head.as_str(), next);
+    assert_eq!(
+        json!(retargeted)["retained_generated"],
+        json!([retained[0]])
+    );
     assert_eq!(retargeted.conflicts_escalation_new, Some(true));
     assert_eq!(read(true).conflicts_escalation_new, Some(false));
     let mut stale = check(&server, &s, false);
@@ -1310,6 +1335,14 @@ fn kept_generated_conflict_has_move_time_and_its_own_hook_latch() {
         .unwrap();
     assert_eq!(stale.repos[&repo].conflicts_escalation_new, Some(false));
     assert!(read(true).conflicts.is_empty());
+    let clear = ok(call(
+        &server,
+        "sync",
+        json!({"session":s,"repos":["tool"],"fetch":false}),
+    ));
+    assert_eq!(clear["repos"]["tool"]["result"], "up_to_date");
+    assert!(clear["repos"]["tool"].get("retained_generated").is_none());
+    assert!(json!(read(false)).get("retained_generated").is_none());
 }
 
 #[test]

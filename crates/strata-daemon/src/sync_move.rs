@@ -10,8 +10,8 @@ use strata_deps::{Ctx as DepsCtx, SkipReason};
 use strata_overlay::{Base, Overlay, PreviewBlobs, RebaseOptions, Resolution, WorkspaceRef};
 use strata_store::{DepsAutoState, Health, Lifecycle, MoveState, SessionRecord, SyncReportRow};
 use strata_types::{
-    BaseGen, Code, CommitOid, RepoName, RepoPath, SessionId, StrataError, SyncDeps, SyncRequest,
-    WorkspaceState,
+    BaseGen, Code, CommitOid, RepoName, RepoPath, RetainedGenerated, SessionId, StrataError,
+    SyncDeps, SyncRequest, WorkspaceState,
 };
 
 use crate::Result;
@@ -240,7 +240,16 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
                 || sync_one(d, &req, repo, &named),
             )
         } else {
-            Ok(json!({"result":"not_following","following":false}))
+            let mut out = json!({"result":"not_following","following":false});
+            regeneration_step(
+                &mut out,
+                &req.session,
+                repo,
+                &rec.manifest.repos[repo].head,
+                &rec.workspaces[repo].retained_generated,
+                &[],
+            );
+            Ok(out)
         };
         match r {
             Ok(v) => {
@@ -255,9 +264,37 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
         }
     }
     // The dispatcher adds `upstream` (best effort) after the tracker restart.
-    Ok(
-        json!({"session":req.session,"fetched":fetched,"repos":done,"next":"re-run your checks, checkpoint, then git-strata publish"}),
-    )
+    // Never point at publish while a repo still needs regeneration.
+    let steps: Vec<_> = done.values().filter_map(|v| v["next"].as_str()).collect();
+    let next = if steps.is_empty() {
+        "re-run your checks, checkpoint, then git-strata publish".to_owned()
+    } else {
+        steps.join(" ")
+    };
+    Ok(json!({"session":req.session,"fetched":fetched,"repos":done,"next":next}))
+}
+
+fn regeneration_step(
+    reply: &mut Value,
+    session: &SessionId,
+    repo: &RepoName,
+    head: &CommitOid,
+    retained: &[RetainedGenerated],
+    report: &[SyncReportRow],
+) {
+    if retained.is_empty() {
+        return;
+    }
+    let paths: Vec<_> = retained.iter().map(|r| r.path.clone()).collect();
+    let fix = crate::upstream::ack_command(session, repo, &paths, report);
+    if reply["result"] == "up_to_date" {
+        reply["result"] = json!("retained_generated");
+    }
+    reply["retained_generated"] = json!(retained);
+    reply["next"] = json!(format!(
+        "Regenerate the retained files in {repo} against the new base {head} with all inputs present. Verify the output, then acknowledge with `{fix}`."
+    ));
+    reply["fix"] = json!(fix);
 }
 
 struct Export(PathBuf);
@@ -358,17 +395,26 @@ fn acknowledge_legacy(
     crate::resolve::with_queue_not_publishing(core, &req.session, || {
         core.locks.with_repo(repo, || {
             let now = record(core, &req.session)?;
-            workspace(&now, repo)?;
+            let ws = workspace(&now, repo)?;
+            let report = if following {
+                core.store.sync_report(&req.session, repo)?
+            } else {
+                Vec::new()
+            };
             if following
                 && (!named.iter().all(|p| now.workspaces[repo].conflicts.contains(p))
-                    || core.store.sync_report(&req.session, repo)?.iter().any(|r| named.contains(&r.path)))
+                    || report.iter().any(|r| named.contains(&r.path)))
             {
                 return Ok(None);
             }
             g0(core, &req.session, repo, &now)?;
             core.store
                 .clear_conflicts(&req.session, repo, &named.iter().cloned().collect::<Vec<_>>())?;
-            Ok(Some(json!({"result":"conflicts_cleared","following":following,"resolved":req.resolved,"kept":req.keep})))
+            let mut reply = json!({"result":"conflicts_cleared","following":following,"resolved":req.resolved,"kept":req.keep});
+            let remaining: Vec<_> = now.workspaces[repo].retained_generated.iter()
+                .filter(|r| !named.contains(&r.path)).cloned().collect();
+            regeneration_step(&mut reply, &req.session, repo, &ws.head, &remaining, &report);
+            Ok(Some(reply))
         })
     })
 }
@@ -505,6 +551,19 @@ fn sync_one(
                 let (base_only, _) = git.base_only(&ws.head, &tip, &b, 1000)?;
                 let mut v = json!({"result":"up_to_date", "ahead":base_only.len()});
                 if let Some(r) = &deps_reply { v["result"] = json!("waiting"); v["deps"] = r.clone(); }
+                let row = &now.workspaces[repo];
+                regeneration_step(&mut v, &req.session, repo, &head, &row.retained_generated, &report);
+                // Older moves have path strings only. Give guidance for matching
+                // paths without inventing a historical pattern or timestamp.
+                if row.retained_generated.is_empty() && row.conflicts.iter().any(|p| regen.matches_path(p)) {
+                    let fix = crate::upstream::ack_command(&req.session, repo, &row.conflicts, &report);
+                    if v["result"] == "up_to_date" {
+                        v["result"] = json!("review_required");
+                    }
+                    v["conflicts"] = json!(row.conflicts);
+                    v["next"] = json!(format!("Review the kept files in {repo}. Regenerate any generated files against the new base {head}, verify the result, then acknowledge with `{fix}`."));
+                    v["fix"] = json!(fix);
+                }
                 return Ok(v);
             }
             let consume = core.store.rebase_pending_of(&req.session,repo)?.map(|r|r.rev);
@@ -514,6 +573,9 @@ fn sync_one(
                 "from":{"head":moved.from_head,"deps":moved.from.deps},"to":{"head":head,"deps":target.deps},
                 "resolved":req.resolved,"kept":req.keep,"whole_file":whole_file,"lww":moved.lww,"regenerable_kept":kept,
                 "old_tree":moved.old_tree,"warnings":moved.warnings});
+            // The move consumed its saved report. Acknowledgement now names
+            // just the retained generated paths, without the old binding.
+            regeneration_step(&mut out, &req.session, repo, &head, &moved.retained_generated, &[]);
             if !dropped.is_empty() { out["accepted_diverged"] = json!(dropped); }
             if let Some(state) = &deps_reply {
                 out["deps"] = state.clone();
