@@ -75,6 +75,11 @@ fn regenerable_does_not_block_rm_and_is_checkpointed() {
 fn regenerable_never_matches_deleted_or_install_inputs() {
     let fx = Fx::with(&["tool"]);
     let s = fx.sessions();
+    let rules =
+        strata_session::Regenerable::new(&["**".into()], &fx.config.repos[&repo_name("tool")]);
+    for path in ["bun.lock", "BUN.LOCK", "package.json", "Patches/a.patch"] {
+        assert!(!rules.matches_path(&rp(path)), "{path}");
+    }
     // Every file of the project matches; inputs and deletions still block.
     set(&s, "tool", &["**", "!nothing"]);
     let rep = s.new(None, &[repo_name("tool")]).unwrap();

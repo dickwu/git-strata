@@ -124,18 +124,30 @@ impl<'c> Regenerable<'c> {
     /// regenerable) and never an install input, whatever its case or
     /// normalization.
     pub fn matches(&self, e: &OverlayEntry) -> bool {
-        matches!(
+        self.matching_pattern(e).is_some()
+    }
+
+    /// Record the winning rule only for entries eligible for retention.
+    pub fn matching_pattern(&self, e: &OverlayEntry) -> Option<&str> {
+        if !matches!(
             e.kind,
             EntryKind::Added { .. } | EntryKind::Modified { .. } | EntryKind::Untracked { .. }
-        ) && self.matches_path(&e.path)
+        ) {
+            return None;
+        }
+        self.path_pattern(&e.path)
     }
 
     /// Status has only the recorded paths. Moves and removal still need the
     /// entry-kind check in `matches` before treating any edit as regenerable.
     pub fn matches_path(&self, path: &RepoPath) -> bool {
-        !self.rules.is_empty()
-            && strata_overlay::lww_matches(&self.rules, path)
-            && !strata_deps::is_input_folded(self.cfg, path)
+        self.path_pattern(path).is_some()
+    }
+
+    fn path_pattern(&self, path: &RepoPath) -> Option<&str> {
+        self.rules
+            .matching_pattern(path)
+            .filter(|_| !strata_deps::is_input_folded(self.cfg, path))
     }
 }
 

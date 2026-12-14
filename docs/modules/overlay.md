@@ -1309,6 +1309,10 @@ git commit -m "feat(overlay): restore scenes, verification and cross-base projec
 
 ### Main-sync resolution projection
 
+`LwwRules::matching_pattern` returns the original text of the last matching
+positive rule. A final exclusion or no match returns `None`. Both `lww_matches`
+and the session's regenerable policy use this decision.
+
 `RebaseOptions.resolutions` is a per-call map of `RepoPath` to
 `Resolution::Text(Vec<ConflictRegion>)` or `WholeFile`. It never changes
 `.lww`. Text resolution first computes the ordinary three-way conflict

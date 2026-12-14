@@ -15,6 +15,17 @@ fn m(rules: &str, path: &str) -> bool {
 }
 
 #[test]
+fn matching_pattern_reports_only_the_winning_positive_rule() {
+    let rules = LwwRules::parse("gen/**\n!gen/keep\ngen/keep/*.json");
+    assert_eq!(rules.matching_pattern(&p("gen/a")), Some("gen/**"));
+    assert_eq!(rules.matching_pattern(&p("gen/keep/a")), None);
+    assert_eq!(
+        rules.matching_pattern(&p("gen/keep/a.json")),
+        Some("gen/keep/*.json")
+    );
+}
+
+#[test]
 fn lww_glob_vectors() {
     // `a/**` covers direct children and deeper ones (leading `/` dropped too).
     for r in ["a/**", "/a/**"] {

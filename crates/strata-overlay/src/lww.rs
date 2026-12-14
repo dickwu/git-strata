@@ -29,6 +29,7 @@ enum Tok {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Rule {
+    pattern: String,
     negate: bool,
     /// The pattern held a `/`: matched against the path from the repo root.
     /// Otherwise it is matched against every single name.
@@ -78,6 +79,7 @@ fn parse_line(raw: &str) -> Line {
     }
     let anchored = leading || body.contains('/');
     Line::Rule(Rule {
+        pattern: line.to_owned(),
         negate,
         anchored,
         toks: tokenize(&body),
@@ -200,6 +202,16 @@ impl LwwRules {
     pub fn is_empty(&self) -> bool {
         self.rules.is_empty()
     }
+
+    /// The original winning pattern, unless the last match excludes the path.
+    pub fn matching_pattern(&self, path: &RepoPath) -> Option<&str> {
+        self.rules
+            .iter()
+            .rev()
+            .find(|r| r.matches(path.as_str()))
+            .filter(|r| !r.negate)
+            .map(|r| r.pattern.as_str())
+    }
 }
 
 fn load_into(tree: &Path, rel: &str, budget: &mut usize, out: &mut Vec<Rule>) -> Result<()> {
@@ -246,12 +258,5 @@ fn read_rules_file(tree: &Path, rel: &str) -> Result<Option<String>> {
 /// Whether `path` is matched by the rules: the last matching rule decides,
 /// a negated one clears the match (§5.10). Pure.
 pub fn lww_matches(patterns: &LwwRules, path: &RepoPath) -> bool {
-    let p = path.as_str();
-    let mut hit = false;
-    for r in &patterns.rules {
-        if r.matches(p) {
-            hit = !r.negate;
-        }
-    }
-    hit
+    patterns.matching_pattern(path).is_some()
 }
