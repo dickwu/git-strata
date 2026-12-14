@@ -5,7 +5,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use strata_deps::{Hold, OpenFile};
-use strata_types::{Code, StrataError};
+use strata_types::{Code, RepoName, RepoPath, StrataError};
 
 #[derive(Clone, Debug, Default)]
 pub struct MoveCwd {
@@ -111,6 +111,21 @@ pub fn refuse_caller(
             "cwd":std::fs::canonicalize(cwd).unwrap_or_else(|_|cwd.to_path_buf()),
             "fix":fix}),
     )
+}
+
+/// A copyable, repo-scoped sync or acknowledgement, also used by a new
+/// CLI with an older daemon that only supplies a plain sync command.
+pub fn sync_command(session: &str, repo: &RepoName, resolved: &[RepoPath]) -> String {
+    let mut command = format!("cd ~ && git-strata sync --session {session}");
+    let mut arg = |flag: &str, value: &str| {
+        let separator = if value.starts_with('-') { "=" } else { " " };
+        command.push_str(&format!(" {flag}{separator}{}", shell_word(value)));
+    };
+    arg("--repo", repo.as_str());
+    for path in resolved {
+        arg("--resolved", path.as_str());
+    }
+    command
 }
 
 fn shell_word(value: &str) -> String {

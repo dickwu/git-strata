@@ -1026,6 +1026,42 @@ fn legacy_conflict(fx: &Dfx, d: &Daemon<'_>, s: &SessionId) {
 }
 
 #[test]
+fn kept_path_in_a_saved_report_gets_the_reports_binding() {
+    use strata_daemon::upstream::{Live, ReadMode};
+
+    with_session(|fx, d, s| {
+        legacy_conflict(fx, d, s);
+        let repo = repo_name("tool");
+        let head = land(fx, &[("a", &lines(&[(2, "later")]))]);
+        let error = sync_move::run(d, req(s)).unwrap_err();
+        assert_eq!(reason(&error), Some("sync_conflict"));
+        let row = d.core.store.session(s).unwrap().unwrap();
+        let generation = row.workspaces[&repo].generation;
+        let up = d
+            .core
+            .upstream
+            .session(d.core, &row, ReadMode::Full, |_, _, _| Live::default())
+            .unwrap();
+        let u = &up.repos[&repo];
+        assert_eq!(u.conflicts_regenerable, Some(false));
+        assert_eq!(
+            u.fix,
+            Some(format!(
+                "cd ~ && git-strata sync --session {s} --repo tool --resolved a --target {head} --generation {generation}"
+            ))
+        );
+        fs::write(ws(d.core, s, "tool").join("a"), lines(&[(2, "merged")])).unwrap();
+        let result = sync_move::run(d, resolve(s, &error)).unwrap();
+        assert_eq!(result["repos"]["tool"]["result"], "moved");
+        assert!(
+            d.core.store.session(s).unwrap().unwrap().workspaces[&repo]
+                .conflicts
+                .is_empty()
+        );
+    });
+}
+
+#[test]
 fn legacy_conflicts_survive_automatic_follow() {
     // T2 runs the automatic move now; the walk's quiet window is wall-clock.
     with_session_quiet(Some(0), |fx, d, s| {

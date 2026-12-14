@@ -602,6 +602,13 @@ confirm 只被 daemon 用
 root). They implement serde and match main-sync design §5. `UpstreamDeps.error` is the stored install error for `install_failed`
 (`detail.staging` names the kept scene). `base_only` lists commit ids.
 `RepoUpstream.following` is false for non-following repos, whose `fix` is omitted.
+Stored `conflicts` can coexist with a deferred `auto` row. Optional
+`conflicts_since` is the RFC 3339 completion time of the recorded workspace
+move. Optional `conflicts_regenerable` says whether all stored paths match
+the pinned regenerable rules, excluding install inputs. On a conflict-aware
+hook reply, `conflicts_escalation_new` is true only for newly reported stored
+paths. A blocked move uses `auto.escalation_new` independently. Older replies
+can omit all three fields.
 `UpstreamAuto.target`, when present, is an `UpstreamMain` object `{head, tree}`.
 Fetch freshness is `Upstream.as_of`; there is no per-repo `as_of`. Optional fields omit
 None; optional lists omit empty values. Dependency mode uses `SyncDeps` and ids

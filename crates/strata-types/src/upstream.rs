@@ -37,6 +37,16 @@ pub struct RepoUpstream {
     pub auto: Option<UpstreamAuto>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<RepoPath>,
+    /// Completion time of the move that recorded this workspace generation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts_since: Option<String>,
+    /// Whether all stored paths match the pinned regenerable policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts_regenerable: Option<bool>,
+    /// Hook only. Stored conflicts have no pending row, so their latch lives
+    /// here. Auto deferrals use `auto.escalation_new` independently.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflicts_escalation_new: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpublished: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

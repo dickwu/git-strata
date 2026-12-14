@@ -1151,7 +1151,10 @@ base/head/generation stay unchanged, and an acknowledgement-only request has an
 empty `fetched` map. A bound request mixing legacy-only and report paths returns
 `resolved_unrelated`: acknowledge the legacy-only paths in one call, then resolve
 report paths with their binding in another. No-op sync otherwise leaves conflicts
-intact. An actual move from a diverged base requires explicit acceptance only after neither chain
+intact. For stored paths, upstream takes `conflicts_since` from the completed
+move matching the workspace generation. The following repo's `fix` names
+legacy-only paths first. When only report paths remain, it includes the saved
+target and generation. An actual move from a diverged base requires explicit acceptance only after neither chain
 nor tracking ref reaches the old head; read errors fail closed.
 
 Dependency `waiting` and `source_only` replies use the same decoration: `deps.state`, the
@@ -1230,12 +1233,16 @@ for a confirmed relaxation and startup for automatic tightening/new pins.
 carry the same warning plus raised_at; LongHold uses its hold start and LongWait
 uses its current or recorded attempt start, while
 synthesized VerifyFailed/StorePoisoned use first sighting in this daemon run.
-The CLI preserves alerts and adds alerts_at. Eligible committed deferred rows
-(open_files/recent_writes/changed_during_move) warn AutoRebaseStuck after three
-attempts or 30 minutes; waiting/unpushed/install/publish-unfinished rows never
-escalate. Holders remain blocking. The hook revalidates the full row snapshot,
-including its revision, before consuming a latch keyed by session/repo and row
-creation time. Retargeting the same episode does not re-fire the hand-back.
+The CLI preserves alerts and adds alerts_at. A committed conflict deferral warns
+`AutoRebaseStuck` on its first attempt. For open_files, recent_writes and
+changed_during_move the threshold remains three attempts or 30 minutes.
+Waiting, unpushed, installing and unfinished publish rows do not escalate.
+The hook revalidates the full pending snapshot under the latch lock.
+Activity deferrals keep their session, repo and row creation time identity.
+For conflicts, the target and path set determine whether to notify again.
+Stored workspace paths have an independent latch keyed by the workspace
+head and path set, rechecked against the active session even at zero behind.
+Status reads consume neither latch.
 The latch is in memory: restarting the daemon permits one more hand-back for
 each still-stuck episode. Any `hook:true` caller consumes it, including an old
 CLI that ignores `escalation_new`; AutoRebaseStuck remains visible until the

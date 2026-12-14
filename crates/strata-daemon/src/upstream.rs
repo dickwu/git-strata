@@ -1,14 +1,15 @@
 //! main-sync §5: local history cached off the request path; store-only
 //! metadata and a conservative live Tracker verdict are joined at read time.
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 use strata_deps::{ProposalOrigin, ProposalState};
 use strata_gitio::CommitSummary;
-use strata_store::{Health, SessionRecord};
+use strata_store::{Health, Lifecycle, MoveState, RebasePending, SessionRecord};
 use strata_types::{
-    BaseGen, Code, CommitOid, RepoName, RepoUpstream, SessionId, StrataError, SyncDeps, Upstream,
-    UpstreamAuto, UpstreamCommit, UpstreamDeps, UpstreamMain, WorkspaceState,
+    BaseGen, Code, CommitOid, RepoName, RepoPath, RepoUpstream, SessionId, StrataError, SyncDeps,
+    Upstream, UpstreamAuto, UpstreamCommit, UpstreamDeps, UpstreamMain, WorkspaceState,
 };
 
 use crate::Result;
@@ -47,9 +48,140 @@ struct Graph {
     base_only: Vec<CommitOid>,
     commits: Vec<CommitSummary>,
 }
+
+/// Retargeting may preserve both first_at and the previous attempt count.
+#[derive(PartialEq, Eq)]
+struct BlockingConflict {
+    target: Option<String>,
+    paths: BTreeSet<String>,
+    count: u64,
+    paths_hash: Option<String>,
+}
+
+impl BlockingConflict {
+    fn of(p: &RebasePending) -> Self {
+        let detail = p.detail.as_ref().unwrap_or(&serde_json::Value::Null);
+        let paths: BTreeSet<_> = detail["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        Self {
+            target: p.head.clone(),
+            count: detail["count"].as_u64().unwrap_or(paths.len() as u64),
+            paths,
+            paths_hash: detail["paths_hash"].as_str().map(str::to_owned),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Escalations {
+    // An intervening quiet-window deferral does not clear an earlier conflict.
+    activity: Option<(SystemTime, String)>,
+    blocked: Option<(BlockingConflict, String)>,
+    stored: Option<(CommitOid, BTreeSet<RepoPath>)>,
+}
+
+impl Escalations {
+    fn pending_at(&self, p: &RebasePending) -> Option<String> {
+        if p.reason == "conflicts" {
+            let (seen, at) = self.blocked.as_ref()?;
+            return (*seen == BlockingConflict::of(p)).then(|| at.clone());
+        }
+        let (first, at) = self.activity.as_ref()?;
+        (*first == p.first_at).then(|| at.clone())
+    }
+
+    fn check_pending(&mut self, p: &RebasePending, now: SystemTime) -> (String, bool) {
+        if let Some(at) = self.pending_at(p) {
+            return (at, false);
+        }
+        let at = timestamp(&now);
+        if p.reason == "conflicts" {
+            self.blocked = Some((BlockingConflict::of(p), at.clone()));
+        } else {
+            self.activity = Some((p.first_at, at.clone()));
+        }
+        (at, true)
+    }
+
+    fn check_stored(
+        &mut self,
+        core: &Core,
+        id: &SessionId,
+        repo: &RepoName,
+        returned: &mut RepoUpstream,
+    ) -> Result<()> {
+        if returned.conflicts.is_empty() && self.stored.is_none() {
+            return Ok(());
+        }
+        // An acknowledgement or move may have raced session(). A stale
+        // empty snapshot must not reset a latch consumed by a newer hook.
+        let row = core.store.session(id)?;
+        let current = row.as_ref().filter(|r| r.lifecycle == Lifecycle::Active);
+        let workspace = current.and_then(|r| r.workspaces.get(repo));
+        if workspace.is_none_or(|w| w.conflicts.is_empty()) {
+            self.stored = None;
+        }
+        if returned.conflicts.is_empty() {
+            return Ok(());
+        }
+        let valid = current
+            .and_then(|r| r.manifest.repos.get(repo))
+            .is_some_and(|w| w.tracked && w.head == returned.base_head)
+            && workspace
+                .is_some_and(|w| w.health == Health::Ok && w.conflicts == returned.conflicts);
+        let identity = (
+            returned.base_head.clone(),
+            returned.conflicts.iter().cloned().collect(),
+        );
+        let fresh = valid && self.stored.as_ref() != Some(&identity);
+        if fresh {
+            self.stored = Some(identity);
+        }
+        returned.conflicts_escalation_new = Some(fresh);
+        Ok(())
+    }
+}
+
+/// An unbound acknowledgement cannot mix in paths from a saved sync
+/// report. Offer the legacy-only paths first, then the report's binding.
+fn sync_fix(
+    core: &Core,
+    id: &SessionId,
+    repo: &RepoName,
+    conflicts: &[RepoPath],
+) -> Result<String> {
+    let command = |paths| strata_session::cwd::sync_command(id.as_str(), repo, paths);
+    if conflicts.is_empty() {
+        return Ok(command(conflicts));
+    }
+    let report = core.store.sync_report(id, repo)?;
+    let Some(binding) = report.first() else {
+        return Ok(command(conflicts));
+    };
+    let reported: BTreeSet<_> = report.iter().map(|r| &r.path).collect();
+    let legacy: Vec<_> = conflicts
+        .iter()
+        .filter(|p| !reported.contains(p))
+        .cloned()
+        .collect();
+    if !legacy.is_empty() {
+        return Ok(command(&legacy));
+    }
+    Ok(format!(
+        "{} --target {} --generation {}",
+        command(conflicts),
+        binding.target,
+        binding.generation
+    ))
+}
+
 #[derive(Default)]
 struct Entries {
-    escalations: BTreeMap<(SessionId, RepoName), (std::time::SystemTime, String)>,
+    escalations: BTreeMap<(SessionId, RepoName), Escalations>,
     tips: BTreeMap<(RepoName, String), (Option<CommitOid>, Option<CommitOid>)>,
     graphs: VecDeque<(Key, Graph)>,
     deps: VecDeque<(DepsKey, String)>,
@@ -173,40 +305,33 @@ impl Cache {
         upstream: &mut Upstream,
         before_recheck: impl FnOnce(),
     ) -> Result<()> {
-        let now = std::time::SystemTime::now();
-        let rows = {
-            let mut cache = self.0.lock().unwrap_or_else(|p| p.into_inner());
-            let rows = core.store.rebase_pending(None)?;
-            cache.escalations.retain(|(s, repo), (first, _)| {
-                rows.iter()
-                    .any(|p| &p.session == s && &p.repo == repo && p.first_at == *first)
-            });
-            rows
-        };
+        let now = SystemTime::now();
+        let rows = core.store.rebase_pending(Some(id))?;
         before_recheck();
         for (repo, returned) in &mut upstream.repos {
-            let snapshot = rows.iter().find(|p| &p.session == id && &p.repo == repo);
+            let snapshot = rows.iter().find(|p| &p.repo == repo);
             let (current, escalation) = {
                 let mut cache = self.0.lock().unwrap_or_else(|p| p.into_inner());
                 // Serialize latch checks across hooks and revalidate the revision
                 // AND eligibility fields (deferral itself need not bump rev).
                 let current = core.store.rebase_pending_of(id, repo)?;
+                let key = (id.clone(), repo.clone());
+                let latches = cache.escalations.entry(key.clone()).or_default();
+                if current.is_none() {
+                    latches.activity = None;
+                    latches.blocked = None;
+                }
+                latches.check_stored(core, id, repo, returned)?;
                 let escalation = current
                     .as_ref()
                     .filter(|p| snapshot == Some(*p) && strata_session::rebase_stuck(p, now))
-                    .map(|p| {
-                        let key = (id.clone(), repo.clone());
-                        let fresh = cache
-                            .escalations
-                            .get(&key)
-                            .is_none_or(|(first, _)| *first != p.first_at);
-                        if fresh {
-                            cache
-                                .escalations
-                                .insert(key.clone(), (p.first_at, timestamp(&now)));
-                        }
-                        (cache.escalations[&key].1.clone(), fresh)
-                    });
+                    .map(|p| latches.check_pending(p, now));
+                if latches.activity.is_none()
+                    && latches.blocked.is_none()
+                    && latches.stored.is_none()
+                {
+                    cache.escalations.remove(&key);
+                }
                 (current, escalation)
             };
             returned.auto = current
@@ -220,6 +345,11 @@ impl Cache {
                     .expect("eligible current row was rendered");
                 auto.escalated_at = Some(at);
                 auto.escalation_new = fresh;
+            }
+            if current.as_ref().is_some_and(|p| p.reason == "conflicts") {
+                // Signal a conflict-aware hook even on a lost recheck. Older
+                // daemons had neither latch for conflicts.
+                returned.conflicts_escalation_new.get_or_insert(false);
             }
         }
         upstream.clean = is_clean(&upstream.repos);
@@ -237,8 +367,7 @@ impl Cache {
                 .unwrap_or_else(|e| e.into_inner())
                 .escalations
                 .get(&(p.session.clone(), p.repo.clone()))
-                .filter(|(first, _)| *first == p.first_at)
-                .map(|(_, at)| at.clone())
+                .and_then(|latches| latches.pending_at(p))
         } else {
             None
         };
@@ -325,6 +454,7 @@ impl Cache {
         }
         let mut repos = BTreeMap::new();
         let mut fetched = Vec::new();
+        let mut moves = None;
         for (repo, ws) in &row.manifest.repos {
             let Some(rec) = row.workspaces.get(repo).filter(|r| r.health == Health::Ok) else {
                 continue;
@@ -360,6 +490,26 @@ impl Cache {
                 .rebase_pending_of(&row.manifest.id, repo)?
                 .map(|p| self.auto_snapshot(&p, std::time::SystemTime::now()))
                 .transpose()?;
+            let (conflicts_since, conflicts_regenerable) = if rec.conflicts.is_empty() {
+                (None, None)
+            } else {
+                if moves.is_none() {
+                    moves = Some(core.store.move_intents(&row.manifest.id)?);
+                }
+                let since = moves
+                    .iter()
+                    .flatten()
+                    .find(|m| {
+                        m.repo == *repo && m.n == rec.generation && m.state == MoveState::Done
+                    })
+                    .and_then(|m| m.ended.as_ref())
+                    .map(timestamp);
+                let rules = strata_session::Regenerable::new(&core.pinned(repo)?.regenerable, cfg);
+                (
+                    since,
+                    Some(rec.conflicts.iter().all(|path| rules.matches_path(path))),
+                )
+            };
             fetched.push(core.store.repo_fetch(repo)?.and_then(|f| f.ok_at));
             repos.insert(
                 repo.clone(),
@@ -400,13 +550,14 @@ impl Cache {
                     deps,
                     auto,
                     conflicts: rec.conflicts.clone(),
+                    conflicts_since,
+                    conflicts_regenerable,
+                    conflicts_escalation_new: None,
                     unpublished: Some(live.unpublished),
-                    fix: cfg.follow_main().then(|| {
-                        format!(
-                            "cd ~ && git-strata sync --session {} --repo {repo}",
-                            row.manifest.id
-                        )
-                    }),
+                    fix: cfg
+                        .follow_main()
+                        .then(|| sync_fix(core, &row.manifest.id, repo, &rec.conflicts))
+                        .transpose()?,
                 },
             );
         }
@@ -545,6 +696,17 @@ impl Cache {
     pub fn warm(&self, core: &Core) {
         let _catalog = core.admit();
         if let Ok(rows) = core.store.sessions() {
+            // Removed sessions will never run another hook to clear their latches.
+            let removed: BTreeSet<_> = rows
+                .iter()
+                .filter(|r| r.lifecycle == Lifecycle::Removed)
+                .map(|r| &r.manifest.id)
+                .collect();
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .escalations
+                .retain(|(id, _), _| !removed.contains(id));
             for row in rows
                 .into_iter()
                 .filter(|r| r.lifecycle == strata_store::Lifecycle::Active)

@@ -20,12 +20,19 @@ fn upstream_optional_fields_omit_and_round_trip() {
         "commits",
         "base_only",
         "conflicts",
+        "conflicts_since",
+        "conflicts_regenerable",
+        "conflicts_escalation_new",
     ] {
         assert!(value.get(key).is_none(), "{key}");
     }
     let mut row = row;
     row.behind = Some(0);
     row.unpublished = Some(false);
+    row.conflicts = vec![RepoPath::try_from("generated.json".to_string()).unwrap()];
+    row.conflicts_since = Some("2026-12-14T16:15:23Z".into());
+    row.conflicts_regenerable = Some(true);
+    row.conflicts_escalation_new = Some(false);
     row.deps = Some(UpstreamDeps {
         proposal: ProposalId::try_from(75u64).unwrap(),
         mode: SyncDeps::Apply,
@@ -47,6 +54,7 @@ fn upstream_optional_fields_omit_and_round_trip() {
     assert!(value.get("as_of").is_none());
     assert_eq!(value["repos"]["tool"]["behind"], 0);
     assert_eq!(value["repos"]["tool"]["unpublished"], false);
+    assert_eq!(value["repos"]["tool"]["conflicts_escalation_new"], false);
     assert_eq!(value["repos"]["tool"]["deps"]["mode"], "apply");
     assert_eq!(value["repos"]["tool"]["deps"]["proposal"], 75);
     assert!(value["repos"]["tool"]["deps"].get("summary").is_none());

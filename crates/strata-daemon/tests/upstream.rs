@@ -945,6 +945,232 @@ fn add_runs_main_follow_for_added_repos() {
 }
 
 #[test]
+fn conflict_hand_back_tracks_paths_and_target_not_retries() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let s = new(&server);
+    let repo = repo_name("tool");
+    let row = core.store.session(&s).unwrap().unwrap();
+    let ws = &row.manifest.repos[&repo];
+    advance(&fx, &core, "first");
+    advance(&fx, &core, "second");
+    let target = advance(&fx, &core, "third");
+    let tree = core.gits[&repo].tree_of(&target).unwrap();
+    let now = SystemTime::now();
+    core.store
+        .enroll_main(&s, &repo, &ws.base, &target, &tree, None, now)
+        .unwrap();
+    let rev = core
+        .store
+        .rebase_pending_of(&s, &repo)
+        .unwrap()
+        .unwrap()
+        .rev;
+    let defer = |paths: &[&str]| {
+        assert!(
+            core.store
+                .defer_pending(
+                    &s,
+                    &repo,
+                    rev,
+                    "conflicts",
+                    &json!({"paths":paths,"count":paths.len()}),
+                    SystemTime::now(),
+                )
+                .unwrap()
+        );
+    };
+    let hook = || check(&server, &s, true).repos[&repo].auto.clone().unwrap();
+    defer(&["a", "b"]);
+    let full = check(&server, &s, false);
+    assert_eq!(full.repos[&repo].behind, Some(3));
+    assert!(
+        full.repos[&repo]
+            .auto
+            .as_ref()
+            .unwrap()
+            .escalated_at
+            .is_none()
+    );
+    let first = hook();
+    assert!(first.escalation_new);
+    assert_eq!(first.attempts, 1);
+    assert_eq!(first.target.unwrap().head, target);
+    assert_eq!(
+        first.since,
+        strata_types::serde_rfc3339::format(&now).unwrap()
+    );
+    assert!(!hook().escalation_new);
+    defer(&["b", "a"]);
+    let retry = hook();
+    assert_eq!(retry.attempts, 2);
+    assert!(!retry.escalation_new);
+    assert_eq!(retry.escalated_at, first.escalated_at);
+    // An edit can close the quiet window for one pass without resolving
+    // the conflict. Its activity notice must not reset the conflict latch.
+    core.store
+        .defer_pending(
+            &s,
+            &repo,
+            rev,
+            "recent_writes",
+            &json!({}),
+            SystemTime::now(),
+        )
+        .unwrap();
+    assert!(hook().escalation_new);
+    defer(&["a", "b"]);
+    let unchanged = hook();
+    assert!(!unchanged.escalation_new);
+    assert_eq!(unchanged.escalated_at, first.escalated_at);
+    defer(&["b", "c"]);
+    assert!(
+        check(&server, &s, false).repos[&repo]
+            .auto
+            .as_ref()
+            .unwrap()
+            .escalated_at
+            .is_none()
+    );
+    assert!(hook().escalation_new);
+    assert!(!hook().escalation_new);
+    let next = advance(&fx, &core, "retarget");
+    let mut stale = check(&server, &s, false);
+    core.upstream
+        .hand_back_rechecking_for_test(&core, &s, &mut stale, || {
+            assert!(
+                core.store
+                    .retarget_pending(
+                        &s,
+                        &repo,
+                        rev,
+                        &next,
+                        &tree,
+                        &ws.base,
+                        true,
+                        SystemTime::now(),
+                    )
+                    .unwrap()
+            );
+        })
+        .unwrap();
+    assert!(!stale.repos[&repo].auto.as_ref().unwrap().escalation_new);
+    let changed = hook();
+    assert_eq!(changed.target.unwrap().head, next);
+    assert!(changed.escalation_new);
+    assert!(!hook().escalation_new);
+}
+
+#[test]
+fn kept_generated_conflict_has_move_time_and_its_own_hook_latch() {
+    let mut fx = Dfx::new();
+    let repo = repo_name("tool");
+    let main = fx.main("tool");
+    let file = "src/constants/permissionMap/generated.json";
+    let other = "src/extra.json";
+    fx.sb.commit(
+        &main,
+        &[(file, b"base\n"), (other, b"base\n")],
+        "generated files",
+    );
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    let cfg = fx.config.repos.get_mut(&repo).unwrap();
+    cfg.rm.regenerable = vec!["src/**".into()];
+    cfg.rebase.quiet_secs = 0;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let s = new(&server);
+    let _catalog = core.admit();
+    fs::write(ws(&core, &s, "tool").join(file), "ours\n").unwrap();
+    fs::write(ws(&core, &s, "tool").join(other), "ours\n").unwrap();
+    let follow = |files: &[(&str, &[u8])]| {
+        let target = fx.sb.commit(&main, files, "upstream");
+        fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+        core.gits[&repo].fetch("origin", "main").unwrap();
+        strata_daemon::main_sync::reconcile(&core, &repo).unwrap();
+        strata_daemon::handlers::catch_up_pass(
+            &d,
+            SystemTime::now() + std::time::Duration::from_secs(3600),
+        );
+        target
+    };
+    let target = follow(&[(file, b"theirs\n"), (other, b"theirs\n")]);
+    let read = |hook| check(&server, &s, hook).repos[&repo].clone();
+    let status = read(false);
+    assert_eq!(status.base_head.as_str(), target);
+    assert_eq!(status.behind, Some(0));
+    assert!(status.auto.is_none());
+    assert_eq!(status.conflicts, [rp(file), rp(other)]);
+    assert_eq!(status.conflicts_regenerable, Some(true));
+    let at = core
+        .store
+        .move_intents(&s)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .ended
+        .unwrap();
+    assert_eq!(
+        status.conflicts_since,
+        Some(strata_types::serde_rfc3339::format(&at).unwrap())
+    );
+    assert_eq!(
+        status.fix,
+        Some(format!(
+            "cd ~ && git-strata sync --session {s} --repo tool --resolved {file} --resolved {other}"
+        ))
+    );
+    assert_eq!(status.conflicts_escalation_new, None);
+    core.gits[&repo].take_git_calls();
+    assert_eq!(read(true).conflicts_escalation_new, Some(true));
+    assert_eq!(read(true).conflicts_escalation_new, Some(false));
+    assert!(core.gits[&repo].take_git_calls().is_empty());
+    let plain = ok(call(
+        &server,
+        "sync",
+        json!({"session":s,"repos":["tool"],"fetch":false}),
+    ));
+    assert_eq!(plain["repos"]["tool"]["result"], "up_to_date");
+    assert_eq!(read(true).conflicts_escalation_new, Some(false));
+    fs::write(ws(&core, &s, "tool").join(other), "regenerated\n").unwrap();
+    ok(call(
+        &server,
+        "sync",
+        json!({"session":s,"repos":["tool"],"resolved":[other],"fetch":false}),
+    ));
+    let remaining = read(true);
+    assert_eq!(remaining.base_head, status.base_head);
+    assert_eq!(remaining.conflicts, [rp(file)]);
+    assert_eq!(remaining.conflicts_escalation_new, Some(true));
+    assert_eq!(read(true).conflicts_escalation_new, Some(false));
+    let next = follow(&[("other", b"new\n")]);
+    let retargeted = read(true);
+    assert_eq!(retargeted.base_head.as_str(), next);
+    assert_eq!(retargeted.conflicts_escalation_new, Some(true));
+    assert_eq!(read(true).conflicts_escalation_new, Some(false));
+    let mut stale = check(&server, &s, false);
+    core.upstream
+        .hand_back_rechecking_for_test(&core, &s, &mut stale, || {
+            fs::write(ws(&core, &s, "tool").join(file), "regenerated\n").unwrap();
+            let reply = ok(call(
+                &server,
+                "sync",
+                json!({"session":s,"repos":["tool"],"resolved":[file],"fetch":false}),
+            ));
+            assert_eq!(reply["repos"]["tool"]["result"], "conflicts_cleared");
+        })
+        .unwrap();
+    assert_eq!(stale.repos[&repo].conflicts_escalation_new, Some(false));
+    assert!(read(true).conflicts.is_empty());
+}
+
+#[test]
 fn hand_back_refreshes_the_returned_auto_snapshot_before_consuming_the_latch() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
