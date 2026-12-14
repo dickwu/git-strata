@@ -4,9 +4,8 @@ import { Empty, Modal, Spin, Table, Tag } from 'antd';
 import { compactTime, copy, fullTime } from '@/lib/copy';
 import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
-import { syncCommand } from '@/lib/view';
 import { useSession } from '@/lib/queries';
-import { sessionDetail, short, type RepoView } from '@/lib/view';
+import { conflictItems, sessionDetail, short, syncCommand, type RepoView } from '@/lib/view';
 import { Copyable, Facts, PathMiddle, PathText, Row } from './Facts';
 import { useNav } from '@/stores/nav';
 import { ErrorNote } from './ErrorNote';
@@ -183,6 +182,7 @@ export function DetailBody({
                     key={r.repo}
                     repo={r.repo}
                     session={id}
+                    agent={d.row.agent}
                     upstream={r.upstream!}
                     now={now}
                   />
@@ -248,20 +248,17 @@ function Stamp({ at, now }: { at: Date; now: Date }) {
 export function UpstreamDetails({
   repo,
   session,
+  agent = null,
   upstream: u,
   now,
 }: {
   repo: string;
   session: string;
+  agent?: string | null;
   upstream: UpstreamRepo;
   now: Date;
 }) {
-  const conflicts = [
-    ...new Set([
-      ...(u.conflicts ?? []),
-      ...(u.auto?.reason === 'conflicts' ? (u.auto.detail?.paths ?? []) : []),
-    ]),
-  ];
+  const conflicts = conflictItems(session, repo, agent, u);
   return (
     <article className="upstream-repo">
       <div className="waiting-head">
@@ -335,20 +332,34 @@ export function UpstreamDetails({
           <Stamp at={new Date(u.auto.since)} now={now} />, attempt {u.auto.attempts}
         </p>
       )}
-      {(conflicts.length > 0 || u.auto?.reason === 'conflicts') && (
-        <>
-          <p>Needs the session's agent</p>
+      {conflicts.map((item) => (
+        <div key={item.key}>
+          <p>
+            <strong>{item.title}</strong> · {copy.waiting.owner(item.agent)}
+            {item.since && item.attempts == null && (
+              <>
+                {' '}
+                · <Stamp at={new Date(item.since)} now={now} />
+              </>
+            )}
+          </p>
           <ul>
-            {conflicts.map((p) => (
+            {item.paths?.map((p) => (
               <li className="mono" key={p}>
                 {p}
               </li>
             ))}
           </ul>
+          <p className="muted">{item.reason}</p>
+          {item.command && <CopyCommand command={item.command} />}
+        </div>
+      ))}
+      {conflicts.length === 0 && u.following !== false && (
+        <>
+          <p className="muted">Give this to the session's agent</p>
+          <CopyCommand command={u.fix ?? syncCommand(session, repo)} />
         </>
       )}
-      <p className="muted">Give this to the session's agent</p>
-      <CopyCommand command={u.fix ?? syncCommand(session, repo)} />
     </article>
   );
 }

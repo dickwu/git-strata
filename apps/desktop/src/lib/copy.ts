@@ -38,17 +38,23 @@ export const copy = {
     deps: (id: number, repo: string) => `Deps proposal ${id} in ${repo}`,
     conflict: (n: number, repo: string) =>
       n === 1 ? `1 conflict in ${repo}` : `${n} conflicts in ${repo}`,
-    /**
-     * A conflict card's title says what is wrong; the line under it says who acts. No count:
-     * only `auto.reason=conflicts` reported them (gui.md "Main-sync attribution").
-     */
-    conflictTitle: (n: number) =>
-      n === 0 ? 'Conflicts with main' : `${n} ${n === 1 ? 'conflict' : 'conflicts'} with main`,
-    /** With the sync command (`status.upstream`) or, without it, the Review button. */
-    conflictAgent: (command: boolean) =>
-      command
-        ? "Needs the session's agent: give it the sync command below."
-        : "Needs the session's agent to resolve them in its workspace.",
+    blocked: (behind?: number, capped?: boolean) =>
+      behind
+        ? `Auto-sync blocked · ${behind}${capped ? '+' : ''} ${behind === 1 && !capped ? 'commit' : 'commits'} behind`
+        : 'Auto-sync blocked',
+    kept: (n: number, current: boolean, generated: boolean) => {
+      const file = generated ? 'generated file' : 'kept file';
+      const title = n === 1 ? `${file} needs review` : `${n} ${file}s need review`;
+      return current ? `Up to date · ${title}` : title[0].toUpperCase() + title.slice(1);
+    },
+    merge: 'Run sync for the conflict report, then merge the changes in the session workspace.',
+    regenerate: 'Regenerate the kept files and verify the output before acknowledging them.',
+    checkKept: 'Review the kept files. Regenerate any generated files before acknowledging them.',
+    reviewKept: 'Review the kept files in the session workspace.',
+    owner: (agent?: string | null) => (agent ? `Agent · ${agent}` : 'Session agent'),
+    attempts: (n: number) => `${n} ${n === 1 ? 'attempt' : 'attempts'}`,
+    waiting: (elapsed: string) => `Waiting ${elapsed}`,
+    morePaths: (n: number) => `+${n} more`,
     fromMain: 'From the main branch',
     approve: (id: number) => `Review in a terminal: \`git-strata deps approve ${id}\``,
     resolve: 'Resolve it in the session workspace.',

@@ -630,30 +630,94 @@ describe('main-sync waiting groups', () => {
       `cd ~ && git-strata sync --session ${e.status.manifest.id} --repo web`
     );
   });
-  // The card said "needs the session's agent" as both title and subtitle.
-  test('a conflict card says what is wrong in its title and who acts beneath it', () => {
+  test('a kept generated file needs acknowledgement even at zero behind', () => {
     const { s, d } = pending();
     const e = s.sessions[0];
-    e.status.workspaces.web.upstream!.auto!.reason = 'conflicts';
+    e.status.manifest.agent = 'grok-bot';
+    const path = 'src/constants/permissionMap/generated.json';
+    const since = '2026-11-02T11:12:00Z';
+    const plain = `cd ~ && git-strata sync --session ${e.status.manifest.id} --repo web`;
+    const ws = e.status.workspaces.web;
+    ws.conflicts = [path];
+    ws.upstream = {
+      behind: 0,
+      conflicts: [path],
+      conflicts_regenerable: true,
+      conflicts_since: since,
+      fix: plain,
+      unpublished: false,
+    };
     const card = () => waitingGroups(s, d, capable, now)[0].items[0];
     expect(card()).toMatchObject({
       kind: 'conflict',
-      title: 'Conflicts with main',
-      reason: "Needs the session's agent: give it the sync command below.",
+      title: 'Up to date · generated file needs review',
+      paths: [path],
+      agent: 'grok-bot',
+      since,
+      command: `${plain} --resolved ${path}`,
     });
-    e.status.workspaces.web.conflicts = ['a.ts', 'b.ts'];
-    expect(card().title).toBe('2 conflicts with main');
-    e.status.workspaces.web.conflicts = ['a.ts'];
-    expect(card().title).toBe('1 conflict with main');
-    // Without `status.upstream` there is no sync command; the card offers Review instead.
+    expect(card().reason).toContain('Regenerate');
+    expect(card().attempts).toBeUndefined();
+    expect(waitingCount(s, d, capable, now)).toBe(0);
+    ws.upstream = { behind: 0, fix: plain };
+    expect(card().command).toBe(`${plain} --resolved ${path}`);
+    expect(card().reason).toContain('Regenerate');
+    const detail = sessionDetail(s, e.status.manifest.id, capable);
+    expect(detail?.repos.find((r) => r.repo === 'web')?.upstream?.conflicts).toEqual([path]);
+    const bound = `${plain} --resolved ${path} --target ${'a'.repeat(40)} --generation 4`;
+    ws.upstream.fix = bound;
+    expect(card().command).toBe(bound);
+    ws.upstream.fix = plain;
+    ws.upstream.unchecked = true;
+    expect(card().title).not.toContain('Up to date');
+    ws.conflicts = ["a file's name", '-option'];
+    expect(card().command).toBe(`${plain} --resolved 'a file'\\''s name' --resolved=-option`);
+    // Without status.upstream there is no command. The card still offers Review.
     const old = waitingGroups(s, d, daemon, now).find((g) => g.repo === 'web')!.items;
     expect(old.find((i) => i.kind === 'conflict')).toMatchObject({
-      title: '1 conflict with main',
-      reason: "Needs the session's agent to resolve them in its workspace.",
+      title: '2 kept files need review',
       command: undefined,
     });
-    for (const it of [card(), ...old.filter((i) => i.kind === 'conflict')])
-      expect(it.title).not.toBe(it.reason);
+  });
+  test('a blocked auto-sync shows the pending age, attempts, owner and blocking paths', () => {
+    const { s, d } = pending();
+    const e = s.sessions[0];
+    e.status.manifest.agent = 'grok-bot';
+    const ws = e.status.workspaces.web;
+    const u = ws.upstream!;
+    const path = 'app/Controller/Admin/ConfigController.php';
+    const since = '2026-11-02T11:07:00Z';
+    u.auto = {
+      source: 'main',
+      state: 'deferred',
+      reason: 'conflicts',
+      since,
+      attempts: 5,
+      detail: { paths: [path], count: 1 },
+    };
+    const cards = () => waitingGroups(s, d, capable, now)[0].items;
+    expect(cards()[0]).toMatchObject({
+      kind: 'conflict',
+      title: 'Auto-sync blocked · 3 commits behind',
+      paths: [path],
+      since,
+      attempts: 5,
+      agent: 'grok-bot',
+      command: `cd ~ && git-strata sync --session ${e.status.manifest.id} --repo web`,
+    });
+    u.behind = 1;
+    expect(cards()[0].title).toBe('Auto-sync blocked · 1 commit behind');
+    u.behind = 1000;
+    u.capped = true;
+    expect(cards()[0].title).toBe('Auto-sync blocked · 1000+ commits behind');
+    u.unchecked = true;
+    expect(cards()[0].title).toBe('Auto-sync blocked');
+    ws.conflicts = ['other.json'];
+    expect(cards()).toHaveLength(2);
+    expect(cards()[0].paths).toEqual([path]);
+    expect(cards()[1].command).toContain('--resolved other.json');
+    expect(cards()[1].since).toBeNull();
+    expect(waitingCount(s, d, capable, now)).toBe(0);
   });
   test('cached behind and detail upstream require the capability; cold entries are not zero', () => {
     const { s } = pending();

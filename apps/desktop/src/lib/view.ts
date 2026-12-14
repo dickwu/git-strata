@@ -31,10 +31,7 @@ export interface SessionRow {
   repos: number;
   /** Used first, then the rest; alphabetical within each. */
   repoList: RepoChip[];
-  /**
-   * The AI agent that created the session (Claude, Codex, …). The daemon does not record
-   * one yet (see the t72u proposal); read defensively so the GUI lights up once it does.
-   */
+  /** The agent that created the session, when recorded. */
   agent: string | null;
   pending: number;
   conflicts: number;
@@ -102,8 +99,7 @@ function repoList(s: SessionEntry): RepoChip[] {
 }
 
 function agentOf(s: SessionEntry): string | null {
-  const raw =
-    (s.status as { agent?: unknown }).agent ?? (s.status.manifest as { agent?: unknown }).agent;
+  const raw = (s.status as { agent?: unknown }).agent ?? s.status.manifest.agent;
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
 }
 
@@ -183,8 +179,11 @@ export interface WaitingItem {
   summarySince?: 'session_base';
   affected?: Array<{ id: string; ticket: string | null }>;
   mode?: 'apply' | 'confirm';
-  /** A conflict card's title: what is wrong. `reason` is the line under it: who acts. */
+  /** Conflict cards name the problem, owner, affected paths and next step. */
   title?: string;
+  agent?: string | null;
+  attempts?: number;
+  paths?: string[];
   reason?: string;
   command?: string;
   progress?: string;
@@ -203,10 +202,71 @@ export function repoUpstream(s: SessionEntry, repo: string): UpstreamRepo | unde
   if (s.status.manifest.repos[repo]?.tracked === false) return undefined;
   return s.status.workspaces?.[repo]?.upstream ?? s.status.upstream?.repos?.[repo];
 }
-export function syncCommand(session: string, repo: string): string {
+export function syncCommand(session: string, repo: string, resolved: string[] = []): string {
   // Real ids/names are validated by strata-types. Quoting also keeps imported fixtures safe.
-  const quote = (v: string) => (/^[a-zA-Z0-9_.-]+$/.test(v) ? v : `'${v.replace(/'/g, "'\\''")}'`);
-  return `cd ~ && git-strata sync --session ${quote(session)} --repo ${quote(repo)}`;
+  const quote = (v: string) => (/^[a-zA-Z0-9_./-]+$/.test(v) ? v : `'${v.replace(/'/g, "'\\''")}'`);
+  const arg = (flag: string, value: string) =>
+    ` ${flag}${value.startsWith('-') ? '=' : ' '}${quote(value)}`;
+  const base = `cd ~ && git-strata sync --session ${quote(session)}${arg('--repo', repo)}`;
+  return base + resolved.map((path) => arg('--resolved', path)).join('');
+}
+
+function storedPaths(stored: unknown[]): string[] {
+  return stored.flatMap((v) => {
+    const path = typeof v === 'object' && v !== null && 'path' in v ? v.path : v;
+    return typeof path === 'string' && path ? [path] : [];
+  });
+}
+
+/** A later auto-sync may be blocked while earlier kept files still need review.
+ * Keep the two sets of paths, times and commands separate in both views. */
+export function conflictItems(
+  session: string,
+  repo: string,
+  agent: string | null,
+  u: UpstreamRepo | undefined,
+  stored: unknown[] = []
+): WaitingItem[] {
+  const items: WaitingItem[] = [];
+  const key = `conflict:${session}:${repo}`;
+  const common = { kind: 'conflict' as const, session, repo, agent };
+  const w = copy.waiting;
+  const behind = u?.unchecked ? null : u?.behind;
+  const auto = u?.auto;
+  if (auto?.reason === 'conflicts') {
+    const paths = [...new Set(auto.detail?.paths ?? [])];
+    items.push({
+      ...common,
+      key: `${key}:auto`,
+      number: auto.detail?.count ?? paths.length,
+      title: w.blocked(behind ?? undefined, u?.capped),
+      reason: u?.following === false ? w.resolve : w.merge,
+      paths,
+      since: auto.since,
+      attempts: auto.attempts,
+      command: u?.following === false ? undefined : syncCommand(session, repo),
+    });
+  }
+  const paths = [...new Set([...(u?.conflicts ?? []), ...storedPaths(stored)])];
+  const n = Math.max(paths.length, stored.length);
+  if (n > 0) {
+    const generated = u?.conflicts_regenerable === true;
+    // Old daemons may still suggest a plain sync, which leaves these paths in place.
+    const fix = u?.fix?.includes(' --resolved') ? u.fix : undefined;
+    const command =
+      u && paths.length === n ? (fix ?? syncCommand(session, repo, paths)) : undefined;
+    items.push({
+      ...common,
+      key,
+      number: n,
+      title: w.kept(n, behind === 0 && u?.following !== false, generated),
+      reason: !command ? w.reviewKept : generated ? w.regenerate : w.checkKept,
+      paths,
+      since: u?.conflicts_since ?? null,
+      command,
+    });
+  }
+  return items;
 }
 function pendingIncludes(s: SessionEntry, repo: string, id: number): boolean {
   return (s.status.workspaces?.[repo]?.pending ?? []).some(
@@ -322,20 +382,10 @@ export function waitingGroups(
   for (const s of ss) {
     for (const [repo, w] of Object.entries(s.status.workspaces ?? {})) {
       const u = knownUpstream(s, repo, upstream);
-      const n = Math.max(w.conflicts?.length ?? 0, u?.conflicts?.length ?? 0);
-      if (n === 0 && u?.auto?.reason !== 'conflicts') continue;
-      group(repo).items.push({
-        key: `conflict:${s.status.manifest.id}:${repo}`,
-        kind: 'conflict',
-        number: n,
-        repo,
-        session: s.status.manifest.id,
-        since: null,
-        affected: [{ id: s.status.manifest.id, ticket: s.status.manifest.ticket ?? null }],
-        title: copy.waiting.conflictTitle(n),
-        reason: copy.waiting.conflictAgent(upstream),
-        command: upstream ? syncCommand(s.status.manifest.id, repo) : undefined,
-      });
+      const { id, ticket } = s.status.manifest;
+      for (const item of conflictItems(id, repo, agentOf(s), u, w.conflicts)) {
+        group(repo).items.push({ ...item, affected: [{ id, ticket: ticket ?? null }] });
+      }
     }
   }
   const deferred = new Map<string, Array<{ session: SessionEntry; since: string }>>();
@@ -480,9 +530,13 @@ export function sessionDetail(
   const repos = Object.entries(s.status.manifest.repos).map(([repo, m]): RepoView => {
     const w = s.status.workspaces[repo];
     const c = reply?.chains?.[repo];
+    const u = hasUpstream(daemon) ? repoUpstream(s, repo) : undefined;
     return {
       repo,
-      upstream: hasUpstream(daemon) ? repoUpstream(s, repo) : undefined,
+      upstream:
+        u && !u.conflicts?.length && w?.conflicts?.length
+          ? { ...u, conflicts: storedPaths(w.conflicts) }
+          : u,
       head: m.head,
       baseTree: m.base.tree,
       depsSet: m.base.deps,

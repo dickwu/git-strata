@@ -695,6 +695,19 @@ it may still run; check status and do not retry, gc, or rm. Reads/incomplete
 frames are `Busy client_timeout`; back off. `--progress` enables stderr notes
 without a TTY. stdout remains one compact JSON line: never use `2>&1 | jq`.
 
+**Two kinds of conflict.** The desktop shows the paths, session agent and wait
+time when available. The optional Stop hook names the repo, paths and target on
+the first check after a conflict appears. It repeats when the paths or target
+change, or after a daemon restart.
+
+- **Up to date · generated file needs review** means the base advanced and
+  the workspace kept its copy. Regenerate and verify the output. A plain
+  sync can return `up_to_date` and leave the path recorded. Acknowledge it
+  with `cd ~ && git-strata sync --session S --repo R --resolved PATH`.
+- **Auto-sync blocked** means a conflict stopped the move. Check the number
+  of commits behind and the attempt count, then run the repo's sync for a
+  conflict report. Merge the changes and use the report's target and generation.
+
 **Syncing main explicitly.** `git-strata sync --check` inspects local upstream;
 `cd ~ && git-strata sync --session S --repo R` fetches and attempts a move. A non-following upstream
 entry has `following:false` and no sync `fix`; ignore its behind count and only

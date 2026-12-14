@@ -2,7 +2,8 @@
 
 import { useState, type ReactNode } from 'react';
 import { Button, Popover } from 'antd';
-import { compactTime, copy, fullTime } from '@/lib/copy';
+import { useNow } from '@/hooks/useNow';
+import { compactTime, copy, duration, fullTime } from '@/lib/copy';
 import type { WaitingGroup, WaitingItem } from '@/lib/view';
 import { useNav } from '@/stores/nav';
 import { targetOf, useReview } from '@/stores/review';
@@ -10,12 +11,12 @@ import { Inline } from './Inline';
 import { CopyCommand } from './CopyCommand';
 
 /** One card in the list: what waits, since when, who acts, and the way to act. */
-function WaitingEntry({ it, close }: { it: WaitingItem; close: () => void }) {
+function WaitingEntry({ it, close, now }: { it: WaitingItem; close: () => void; now: Date }) {
   const openSession = useNav((s) => s.openSession);
   const openReview = useReview((s) => s.open);
   const go = useNav((s) => s.go);
   const w = copy.waiting;
-  const now = new Date();
+  const since = it.since ? new Date(it.since) : null;
   const sessionLink = (id: string, label: ReactNode, className?: string) => (
     <Button
       type="link"
@@ -72,12 +73,30 @@ function WaitingEntry({ it, close }: { it: WaitingItem; close: () => void }) {
             it.title
           )}
         </span>
-        {it.since && (
-          <time className="muted" dateTime={it.since} title={fullTime(new Date(it.since))}>
-            {compactTime(new Date(it.since), now)}
+        {since && Number.isFinite(since.getTime()) && (
+          <time className="muted" dateTime={since.toISOString()} title={fullTime(since)}>
+            {it.kind === 'conflict'
+              ? w.waiting(duration(now.getTime() - since.getTime()))
+              : compactTime(since, now)}
           </time>
         )}
       </div>
+      {it.kind === 'conflict' && (
+        <>
+          <div className="waiting-how muted">
+            {w.owner(it.agent)}
+            {it.attempts != null && ` · ${w.attempts(it.attempts)}`}
+          </div>
+          {it.paths?.map((path) => (
+            <div className="waiting-how mono selectable" key={path}>
+              {path}
+            </div>
+          ))}
+          {it.paths && it.number > it.paths.length && (
+            <div className="waiting-how muted">{w.morePaths(it.number - it.paths.length)}</div>
+          )}
+        </>
+      )}
       {it.summary && (
         <p className="waiting-summary" title={it.summary}>
           {it.summary}
@@ -143,6 +162,7 @@ export function WaitingList({
   close?: () => void;
 }) {
   const w = copy.waiting;
+  const now = new Date(useNow());
   return (
     <div className="waiting-list">
       <h2 className="waiting-list-title">{w.title}</h2>
@@ -154,7 +174,7 @@ export function WaitingList({
             <h3>{g.repo}</h3>
             <ul>
               {g.items.map((it) => (
-                <WaitingEntry key={it.key} it={it} close={close} />
+                <WaitingEntry key={it.key} it={it} close={close} now={now} />
               ))}
             </ul>
           </section>
@@ -172,6 +192,7 @@ export function WaitingNote({
   stale?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const now = new Date(useNow());
   const count = groups.reduce((n, g) => n + g.items.filter((i) => i.kind !== 'conflict').length, 0);
   const conflicts = groups.filter((g) => g.items.some((i) => i.kind === 'conflict')).length;
   const applying = groups.filter((g) => g.applying.length > 0);
@@ -207,7 +228,7 @@ export function WaitingNote({
                 <h3>{g.repo}</h3>
                 <ul>
                   {g.applying.map((it) => (
-                    <WaitingEntry key={it.key} it={it} close={() => {}} />
+                    <WaitingEntry key={it.key} it={it} close={() => {}} now={now} />
                   ))}
                 </ul>
               </section>

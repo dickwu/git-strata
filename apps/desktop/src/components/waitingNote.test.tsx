@@ -91,6 +91,44 @@ describe('Waiting for you panel layout', () => {
 });
 
 describe('Waiting list rendering', () => {
+  test('a blocked repo shows the owner, elapsed wait, attempts and paths', () => {
+    const since = new Date(Date.now() - 53 * 60_000).toISOString();
+    const html = renderToStaticMarkup(
+      <WaitingList
+        groups={[
+          {
+            repo: 'staff-api',
+            applying: [],
+            items: [
+              {
+                kind: 'conflict',
+                key: 'blocked',
+                session: 'S1',
+                repo: 'staff-api',
+                since,
+                title: 'Auto-sync blocked · 3 commits behind',
+                agent: 'grok-bot',
+                paths: ['src/a', 'src/b'],
+                number: 4,
+                attempts: 5,
+              },
+            ],
+          },
+        ]}
+      />
+    );
+    for (const text of [
+      '3 commits behind',
+      'Waiting 53m',
+      'grok-bot',
+      '5 attempts',
+      'src/a',
+      'src/b',
+      '+2 more',
+    ])
+      expect(html).toContain(text);
+    expect(html).toContain(`dateTime="${since}"`);
+  });
   const groups: WaitingGroup[] = [
     {
       repo: 'admin',

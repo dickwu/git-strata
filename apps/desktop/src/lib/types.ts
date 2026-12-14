@@ -311,9 +311,11 @@ export interface UpstreamRepo {
     since: string;
     attempts: number;
     target?: { head: string; tree: string };
-    detail?: { paths?: string[]; [key: string]: unknown };
+    detail?: { paths?: string[]; count?: number; [key: string]: unknown };
   } | null;
   conflicts?: string[];
+  conflicts_since?: string;
+  conflicts_regenerable?: boolean;
   fix?: string;
 }
 export interface Upstream {
@@ -374,6 +376,7 @@ export interface SessionEntry {
     created: string;
     manifest: {
       id: string;
+      agent?: string | null;
       repos: Record<string, RepoManifest>;
       root: string;
       ticket?: string | null;

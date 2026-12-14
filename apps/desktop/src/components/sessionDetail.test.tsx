@@ -140,6 +140,19 @@ describe('session detail', () => {
 });
 
 describe('upstream details', () => {
+  test('a current workspace with kept files never falls back to plain sync', () => {
+    const html = upHtml({
+      behind: 0,
+      conflicts: ['src/map.json'],
+      conflicts_regenerable: true,
+      fix: 'cd ~ && git-strata sync --session S1 --repo web',
+    });
+    expect(html).toContain('Up to date · generated file needs review');
+    expect(html).toContain('Regenerate');
+    expect(html).toContain('--repo web --resolved src/map.json');
+    expect(html).not.toContain('--repo web"');
+  });
+
   test('behind uses the shared wording: singular, plural, capped, unchecked', () => {
     expect(upHtml(upstream({ behind: 1 }))).toContain('1 commit behind main');
     expect(upHtml(upstream({ behind: 2 }))).toContain('2 commits behind main');
