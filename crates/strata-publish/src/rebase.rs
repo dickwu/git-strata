@@ -129,7 +129,12 @@ fn base_struct(store: &Store, g: &BaseGen) -> Result<Base> {
 
 /// The session's current overlay against its pinned base (a cold scan;
 /// never writes the store or the workspace).
-fn current_overlay(ctx: &Ctx, s: &SessionId, ws: &WorkspaceState, base: &Base) -> Result<Overlay> {
+fn current_overlay(
+    ctx: &deps::Ctx,
+    s: &SessionId,
+    ws: &WorkspaceState,
+    base: &Base,
+) -> Result<Overlay> {
     let w = WorkspaceRef {
         session: s,
         repo: ctx.repo,
@@ -139,6 +144,72 @@ fn current_overlay(ctx: &Ctx, s: &SessionId, ws: &WorkspaceState, base: &Base) -
         store: ctx.store,
     };
     strata_overlay::reconcile_full(&w, base)
+}
+
+/// A shared file can merge cleanly. Only conflicting text hunks count as
+/// overlapping edits, never binary, oversize, delete or type conflicts.
+pub struct MainEdits {
+    pub shared: Vec<RepoPath>,
+    pub overlaps: Option<Vec<RepoPath>>,
+}
+
+/// Background only, outside all locks. The caller checks activity and
+/// revalidates the workspace before publishing this advisory snapshot.
+pub fn preview_main_edits(
+    ctx: &deps::Ctx,
+    s: &SessionId,
+    ws: &WorkspaceState,
+    main: &crate::main_follow::PreparedMain,
+    idle: bool,
+) -> Result<MainEdits> {
+    let old = base_struct(ctx.store, &ws.base)?;
+    let mut overlay = current_overlay(ctx, s, ws, &old)?;
+    overlay
+        .entries
+        .retain(|e| !matches!(e.kind, EntryKind::Untracked { .. }));
+    let tracked = strata_overlay::changed_paths(None, &overlay);
+    let mut shared = Vec::new();
+    // Compare literal Git paths (including both ends of a rename). Bound
+    // argv, not the intersection: even a path past the UI cap can overlap.
+    for chunk in tracked.chunks(64) {
+        let before = ctx.git.tree_items(&ws.base.tree, chunk)?;
+        let after = ctx.git.tree_items(&main.tree, chunk)?;
+        for path in chunk {
+            if before.get(path.as_str()) != after.get(path.as_str()) {
+                shared.push(path.clone());
+            }
+        }
+    }
+    let overlaps = if shared.is_empty() {
+        Some(Vec::new())
+    } else if idle {
+        // Use the same checkout conversions, last-writer rules, preview
+        // blobs and merge3 regions as the sync conflict report. Discard
+        // hunk text immediately, one file at a time.
+        let new = main.preview_base(ctx)?;
+        let rules = strata_overlay::LwwRules::load(&new.dir)?;
+        let blobs = strata_overlay::PreviewBlobs::new(ctx.store, &ws.path, &overlay);
+        let mut paths = Vec::new();
+        for path in &shared {
+            if !strata_overlay::lww_matches(&rules, path)
+                && strata_overlay::rebase_conflicts(
+                    &overlay,
+                    &old,
+                    new,
+                    &blobs,
+                    std::slice::from_ref(path),
+                )?
+                .iter()
+                .any(|c| !c.hunks.is_empty())
+            {
+                paths.push(path.clone());
+            }
+        }
+        Some(paths)
+    } else {
+        None
+    };
+    Ok(MainEdits { shared, overlaps })
 }
 
 fn sleep_busy() {
@@ -404,7 +475,7 @@ fn policy_gates(
         }
     };
     let old_base = base_struct(ctx.store, old)?;
-    let overlay = current_overlay(ctx, s, &ws, &old_base)?;
+    let overlay = current_overlay(ctx.deps, s, &ws, &old_base)?;
     let ignorecase = ctx.git.read_index(&ws.path)?.ignorecase;
     let opts = RebaseOptions::for_move(new, ignorecase)?;
     let blobs = strata_overlay::PreviewBlobs::new(ctx.store, &ws.path, &overlay);
@@ -706,7 +777,7 @@ fn promote_draft(
     if d.from == *n {
         return Ok(None);
     }
-    let overlay = current_overlay(ctx, s, ws, &base_struct(ctx.store, old)?)?;
+    let overlay = current_overlay(ctx.deps, s, ws, &base_struct(ctx.store, old)?)?;
     if !inputs_landed(ctx, &overlay, new) {
         return Ok(None);
     }
@@ -1357,8 +1428,8 @@ pub fn diff_between(ctx: &Ctx, a: SessionId, b: SessionId, repo: &RepoName) -> R
     let wb = workspace(ctx, &b)?;
     let ba = base_struct(ctx.store, &wa.base)?;
     let bb = base_struct(ctx.store, &wb.base)?;
-    let mut oa = current_overlay(ctx, &a, &wa, &ba)?;
-    let mut ob = current_overlay(ctx, &b, &wb, &bb)?;
+    let mut oa = current_overlay(ctx.deps, &a, &wa, &ba)?;
+    let mut ob = current_overlay(ctx.deps, &b, &wb, &bb)?;
     // Different pins: project the older side onto the newer base.
     // Which side, if any, was projected (its entries then come from the
     // store; the other side is read from its workspace).

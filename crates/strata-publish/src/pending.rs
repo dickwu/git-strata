@@ -360,7 +360,7 @@ pub enum CatchUp {
 /// Whether a publish of `s` is running: the store's `publishing` flag
 /// (daemon.md §3), set from `record_publish` to the publish's close, across
 /// its lock-free gap before its own post-publish rebase.
-fn publishing(store: &Store, s: &SessionId) -> Result<bool> {
+pub fn publishing(store: &Store, s: &SessionId) -> Result<bool> {
     Ok(store
         .open_publishes()?
         .iter()
@@ -468,6 +468,16 @@ fn attempt_t2(
 /// `ctx.locks` must not wait ([`PublishLocks::waits`](crate::PublishLocks::waits)
 /// `false`): T2 never queues in front of a request.
 pub fn catch_up(ctx: &Ctx, now: SystemTime) -> Result<Vec<(SessionId, Result<CatchUp>)>> {
+    catch_up_with_preview(ctx, now, |_| {})
+}
+
+/// The daemon can warm advisory data after enrolment/retarget, outside
+/// the repo lock and before any move, including for rows still in backoff.
+pub fn catch_up_with_preview(
+    ctx: &Ctx,
+    now: SystemTime,
+    preview: impl FnOnce(&crate::main_follow::PreparedMain),
+) -> Result<Vec<(SessionId, Result<CatchUp>)>> {
     let sc = Scope::of(ctx);
     let prepared = crate::main_follow::prepare(ctx.deps)?;
     ctx.locks.with_repo(ctx.repo, &mut || {
@@ -477,6 +487,9 @@ pub fn catch_up(ctx: &Ctx, now: SystemTime) -> Result<Vec<(SessionId, Result<Cat
         }
         crate::main_follow::settle_auto(ctx.deps)
     })??;
+    if let Some(p) = prepared {
+        preview(&p);
+    }
     let rows: Vec<RebasePending> =
         ctx.store.rebase_pending(None)?.into_iter().filter(|r| r.repo == *ctx.repo && r.head.is_some()).collect();
     let mut out = Vec::new();

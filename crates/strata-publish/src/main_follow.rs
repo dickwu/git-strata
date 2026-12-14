@@ -6,6 +6,7 @@ use crate::{Ctx, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use strata_deps::{self as deps, ProposalState};
 use strata_store::{DepsAutoState, Health, Lifecycle, MoveState, PendingSource, ProposalDecision};
@@ -15,6 +16,7 @@ static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
 
 /// A private temporary export under daemon state, removed on every exit.
 /// The parent is exclusively created before any export; cleanup owns only it.
+#[derive(Debug)]
 pub struct TempTree {
     root: PathBuf,
 }
@@ -66,6 +68,31 @@ pub struct PreparedMain {
     pub tree: TreeOid,
     pub inputs: String,
     pub deps: DepsSetId,
+    // Keep the checkout-converted export for the background preview. Do
+    // not build or register a base just to inspect an incoming edit.
+    export: Arc<TempTree>,
+    preview: OnceLock<Result<strata_overlay::Base>>,
+}
+
+impl PreparedMain {
+    pub(crate) fn preview_base(&self, ctx: &deps::Ctx) -> Result<&strata_overlay::Base> {
+        self.preview
+            .get_or_init(|| {
+                let dir = self.export.path();
+                let manifest = strata_overlay::build_manifest(&dir, &self.tree, ctx.cfg)?;
+                Ok(strata_overlay::Base {
+                    r#gen: strata_types::BaseGen {
+                        repo: ctx.repo.clone(),
+                        tree: self.tree.clone(),
+                        deps: self.deps.clone(),
+                    },
+                    dir,
+                    manifest: Arc::new(manifest),
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
 }
 
 pub fn prepare_at(ctx: &deps::Ctx, head: &CommitOid) -> Result<PreparedMain> {
@@ -77,6 +104,8 @@ pub fn prepare_at(ctx: &deps::Ctx, head: &CommitOid) -> Result<PreparedMain> {
         tree,
         inputs,
         deps,
+        export: Arc::new(export),
+        preview: OnceLock::new(),
     })
 }
 
