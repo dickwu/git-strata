@@ -12,7 +12,7 @@ use serde_json::json;
 use sha2::Sha256;
 use strata_types::{Code, StrataError, WebhookConfig, WebhookName};
 
-/// Only the references needed to resolve the signing key, not the URL or headers.
+/// Only the references needed to resolve one credential, not the URL or headers.
 pub struct SecretSource<'a> {
     pub hook: &'a WebhookName,
     pub secret_env: Option<&'a str>,
@@ -27,18 +27,38 @@ impl<'a> SecretSource<'a> {
             secret_file: config.secret_file.as_deref(),
         }
     }
+
+    /// Resolve this with `load_secret` just like the signing key. Absence of
+    /// configuration is distinct from failure to load a configured credential.
+    pub fn bearer_from_config(hook: &'a WebhookName, config: &'a WebhookConfig) -> Option<Self> {
+        (config.bearer_env.is_some() || config.bearer_file.is_some()).then_some(Self {
+            hook,
+            secret_env: config.bearer_env.as_deref(),
+            secret_file: config.bearer_file.as_deref(),
+        })
+    }
 }
 
-/// An opaque signing key. Intentionally neither printable, serializable nor cloneable.
+/// An opaque credential. Intentionally neither printable, serializable nor cloneable.
 pub struct Secret(Vec<u8>);
+
+impl Secret {
+    pub(crate) fn bearer_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
 
 impl Drop for Secret {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            // SAFETY: each byte is uniquely borrowed and valid for a write. Volatile
-            // stores keep the wipe from being elided just before deallocation.
-            unsafe { std::ptr::write_volatile(byte, 0) };
-        }
+        wipe(&mut self.0);
+    }
+}
+
+pub(crate) fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: each byte is uniquely borrowed and valid for a write. Volatile
+        // stores keep the wipe from being elided just before deallocation.
+        unsafe { std::ptr::write_volatile(byte, 0) };
     }
 }
 

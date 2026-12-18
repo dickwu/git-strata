@@ -5,7 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Outbound webhook payloads and signing for git-strata"
+description = "Outbound webhook payloads, signing and delivery for git-strata"
+
+[features]
+default = []
+test-seams = ["strata-types/test-seams"]
 
 [dependencies]
 strata-types = { path = "../strata-types" }
@@ -16,6 +20,7 @@ hmac = "0.13.0"
 sha2 = "0.11.3"
 
 [dev-dependencies]
+strata-notify = { path = ".", features = ["test-seams"] }
 static_assertions = "1"
 tempfile = "3"
 

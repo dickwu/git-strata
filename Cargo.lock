@@ -2442,6 +2442,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "static_assertions",
+ "strata-notify",
  "strata-types",
  "tempfile",
 ]
