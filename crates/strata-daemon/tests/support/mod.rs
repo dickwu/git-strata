@@ -410,6 +410,7 @@ impl Dfx {
             status: Default::default(),
             dev_ports: Default::default(),
             publish: PublishDefaults { auto_close: false },
+            webhooks: BTreeMap::new(),
         };
         let config_dir = sb.path("cfg");
         let fx = Dfx {

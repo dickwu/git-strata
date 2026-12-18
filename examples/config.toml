@@ -63,3 +63,11 @@ checks = ["cargo check --locked"]
 publish = { branch = "main", push = true, confirm = false }
 deploy_on_push = false
 pin_unpushed = true
+
+# Optional outbound webhook (docs/config.md §2.7). Use the name of the
+# signing key's environment variable, not the key itself. Omit events to
+# subscribe to the four default flow events.
+# [webhooks.grok]
+# url = "https://bot.example.com/hooks/strata"
+# secret_env = "STRATA_GROK_SECRET"
+# events = ["flow.waiting_human", "flow.failed", "review.blocked"]

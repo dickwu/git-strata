@@ -47,6 +47,11 @@ env var or flag changes them; only `$HOME` does). Workspaces live under the
 data root (`[paths] root`, default `~/.strata`) as
 `<root>/sessions/<session-id>/<repo>/`.
 
+Optional `[webhooks.<name>]` tables are validated even when disabled
+(`InvalidInput`, rules W1–W8 in `docs/config.md`). They do not yet send
+notifications. Configure a signing key by environment variable name or absolute
+file path, never by embedding the key itself.
+
 ## Commands
 
 | Command | Arguments and flags | Human | No daemon | `data` on success |

@@ -283,7 +283,8 @@ paths and volume compatibility without opening a store or socket.
 
 A sample config is [examples/config.toml](examples/config.toml) (the app carries
 it as `Contents/Resources/config.toml`);
-the reference is [docs/config.md](docs/config.md).
+the reference is [docs/config.md](docs/config.md). Optional `[webhooks.<name>]`
+tables (§2.7) are parsed and validated, but do not yet send notifications.
 
 ### The daemon
 

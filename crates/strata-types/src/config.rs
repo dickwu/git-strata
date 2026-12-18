@@ -1,10 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Code, StrataError};
-use crate::ids::{RepoName, RepoPath};
+use crate::ids::{RepoName, RepoPath, WebhookName};
 use crate::model::PublishTarget;
+use webhook::WebhookConfig;
+
+pub(crate) mod webhook;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,7 +16,7 @@ pub struct Config {
     #[serde(default)]
     pub paths: Paths,
     #[serde(rename = "repo")]
-    pub repos: std::collections::BTreeMap<RepoName, RepoConfig>,
+    pub repos: BTreeMap<RepoName, RepoConfig>,
     /// `[status]` (config.md §2.5, status-perf D7). Omitted when default,
     /// so a config without the table writes back without it.
     #[serde(default, skip_serializing_if = "StatusConfig::is_default")]
@@ -25,6 +29,9 @@ pub struct Config {
     /// when default, so a config without the table writes back without it.
     #[serde(default, skip_serializing_if = "PublishDefaults::is_default")]
     pub publish: PublishDefaults,
+    /// Optional outbound destinations (`[webhooks.<name>]`, config.md §2.7).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub webhooks: BTreeMap<WebhookName, WebhookConfig>,
 }
 
 /// `[publish]`: what a repo's `publish` inherits (auto-close §5).
@@ -523,6 +530,7 @@ impl Config {
     fn parse_with_home(text: &str, home: Option<&Path>) -> Result<Self, StrataError> {
         let value: toml::Value = toml::from_str(text).map_err(toml_error)?;
         let order = repo_order(&value)?;
+        webhook::validate_names(&value)?;
         let mut config: Config = toml::from_str(text).map_err(toml_error)?;
         if let Some(home) = home
             && value
@@ -591,6 +599,7 @@ impl Config {
                 "status.parallel is not between 1 and 16",
             ));
         }
+        webhook::validate(&self.webhooks)?;
         self.dev_ports.validate()
     }
 }
@@ -818,7 +827,7 @@ fn stamp_repo(mut err: StrataError, repo: &str) -> StrataError {
 fn validate_check_siblings(
     name: &RepoName,
     cfg: &RepoConfig,
-    repos: &std::collections::BTreeMap<RepoName, RepoConfig>,
+    repos: &BTreeMap<RepoName, RepoConfig>,
 ) -> Result<(), StrataError> {
     let repo = name.as_str();
     for (i, s) in cfg.check_siblings.iter().enumerate() {

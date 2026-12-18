@@ -35,6 +35,10 @@ pub use upstream::{
     UpstreamMain,
 };
 
+pub use config::webhook::{
+    DEFAULT_WEBHOOK_EVENTS, WEBHOOK_EVENT_TEST, WEBHOOK_EVENTS, WebhookConfig,
+    is_subscribable_webhook_event,
+};
 pub use config::{
     Config, DepsChanged, DevPorts, Paths, PublishDefaults, RebaseConfig, RepoConfig, RmConfig,
     StatusConfig, SyncConfig, SyncDeps, regenerable_problem,
@@ -42,7 +46,7 @@ pub use config::{
 pub use error::{Code, StrataError};
 pub use ids::{
     AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
-    SessionId, TreeOid, ViewId,
+    SessionId, TreeOid, ViewId, WebhookName,
 };
 pub use mark::{MarkBy, MarkByKind, MarkState, SessionMark, validate_mark_note};
 pub use model::{

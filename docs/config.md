@@ -9,7 +9,7 @@
 ## 1. 概览
 
 - **一份全局配置**：`~/Library/Application Support/git-strata/config.toml`（TOML 1.0，UTF-8）。该目录只放配置和 daemon 的 socket（design §7）。design §7 把这个目录写作改名前的 `strata/`；本文按项目名用 `git-strata/`，design 的这一处待同步。
-- **配置表**：一张 `[paths]`、每个仓库一张 `[repo.<name>]`，以及可选的全局 `[publish]`、`[status]`、`[dev_ports]` 等设置。
+- **配置表**：一张 `[paths]`、每个仓库一张 `[repo.<name>]`，以及可选的全局 `[publish]`、`[status]`、`[dev_ports]`、`[webhooks.<name>]` 等设置。
 - **没有第二个来源**：strata 不读主 checkout 里的任何 strata 配置文件（不变量 2：对主 checkout 只读，且只读 `.git` 与种子文件）；没有环境变量或命令行 flag 能覆盖配置。对需要确认的仓库（`publish.confirm = true`），没有任何 flag、环境变量或配置项能让它的推送绕过人类确认（不变量 3、7）。[实现时补的决定]（2026-10-26）：门只看 `publish.confirm`，`deploy_on_push` 只是信息，见 §2 `deploy_on_push` 条。但 `deploy_on_push`、`publish.confirm`、`publish.push` 本身就是同一个 uid 可写的文件里的设置，把它们调松等于绕过确认，所以 daemon 钉住（pin）它加载过的这三个值：之后的重载若调松其中任何一个——`deploy_on_push` 由 `true` 变 `false`，`publish.confirm` 由 `true` 变 `false`，`publish.push` 由 `false` 变 `true`——要先过一次人类确认（`Action::ConfigRelax { repo: RepoId }`，types.md §4），调紧立即生效 [交给 `daemon.md`]。
 - **表是完整的，没有继承**：每张 `[repo.<name>]` 只在字段级有缺省值（§2.2 的"缺省"列），不存在"继承一份内置的 inter 默认表"。附录 A 是一份完整可用的 `config.toml`（把各小节的代码块按顺序拼起来即可）；它怎么随二进制分发（`include_str!`、安装时写出……）[交给构建者]，但只许维护这一份文本，不得在代码里手抄第二份。
 - **解析与校验在 `strata-types`，无 I/O**：输入是文本，不是路径；读文件是 daemon 的事。配置无效时使用方必须拒绝使用，不得带着部分配置运行。`strata-types` 为 `Config::parse` 依赖 `toml`（types.md §2.2 已列入）；§2.4 的 argv 切分是几十行的纯字符串代码，自己写，不另加依赖。
@@ -197,6 +197,31 @@ parallel = 4
 
 整个表可以不写（全用缺省）。daemon 启动和重载时按它设置新操作的分配策略，已有租约保留；只有装上带租约的 daemon 后才该写这个表（旧 daemon 会以 V11 拒绝未知键）。分配时对每块的 4 个端口做绑定探测（`0.0.0.0`、`[::]`、`127.0.0.1`，`SO_REUSEADDR`），不通过的块跳过；全部用尽时 `new` / `add` 照常成功，只是没有租约：`session ports` 把这个工作区列成一项 `{"ports": null, "reason": "ports_exhausted"}`（调用本身成功），`session exec` 与 `--reassign` 才回 `Busy ports_exhausted`。
 
+### 2.7 `[webhooks.<name>]` — outbound webhooks
+
+Each table describes one global destination, not a per-repo setting. Omit all
+webhook tables for no destinations. Quote a name containing a dot, for example
+`[webhooks."grok.dev"]`. Older binaries reject `webhooks` as an unknown key
+(V11). This configuration change adds parsing and validation only, not delivery.
+
+| Field | TOML type | Required / default | Meaning |
+| --- | --- | --- | --- |
+| `url` | string | required | Receiver URL (W2). |
+| `secret_env` | string | one of this or `secret_file` | Name of the environment variable holding the signing key. |
+| `secret_file` | string | one of this or `secret_env` | Absolute path to the signing key file. |
+| `signature_header` | string | `"X-Strata-Signature"` | Header for the signature. |
+| `bearer_env` | string | unset | Name of the environment variable holding an optional bearer token. |
+| `bearer_file` | string | unset | Absolute path to the bearer token file, instead of `bearer_env`. |
+| `headers` | table of strings | `{}` | Additional HTTP headers, e.g. `{ X-Team = "release" }`. |
+| `events` | array of strings | `["flow.waiting_human", "flow.failed", "flow.parked", "flow.completed"]` | Replaces the default list; `[]` subscribes to nothing. |
+| `enabled` | boolean | `true` | Set to `false` to disable this destination without removing it. |
+
+Use credential **references**, not the signing key or bearer token itself.
+`Config::parse` checks the text, including disabled hooks. It does not resolve
+hosts, look up credentials, or check file permissions. File permission checks
+belong at credential load time. `Debug` shows only the URL scheme and host and
+replaces each header value with `***`; the TOML itself is not redacted.
+
 ## 3. Rust 定义（`strata-types`）
 
 `Config`、`RepoConfig`、`Paths` 的定义在这里，`RepoName`、`PublishTarget`、`RepoPath`、`StrataError` 来自 `types.md`。下面的 `impl` 块只列签名，实现按 §4 的规则写。
@@ -208,7 +233,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PublishTarget, RepoName, RepoPath, StrataError};
+use crate::{PublishDefaults, PublishTarget, RepoName, RepoPath, StrataError, WebhookConfig, WebhookName};
 
 /// `config.toml` 的内存形态。无 I/O。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +250,11 @@ pub struct Config {
     /// `[dev_ports]`（§2.6），可省略。
     #[serde(default)]
     pub dev_ports: DevPorts,
+    #[serde(default, skip_serializing_if = "PublishDefaults::is_default")]
+    pub publish: PublishDefaults,
+    /// Outbound destinations (§2.7), omitted when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub webhooks: BTreeMap<WebhookName, WebhookConfig>,
 }
 
 /// `[status]`（§2.5，status-perf D7）。
@@ -345,7 +375,7 @@ impl Config {
 
 ### 4.1 静态规则（`Config::validate`，无 I/O）
 
-按 `[paths]`、再按各 `[repo.<name>]` 表在文件里的出现顺序检查，表内按 V1→V12 的顺序，最后是 `[status]` 的 V13；只报第一条违规 [我的决定]。
+按 `[paths]`、再按各 `[repo.<name>]` 表在文件里的出现顺序检查，之后是 `[status]` 的 V13、`[webhooks.<name>]` 的 W1–W8 和 `[dev_ports]` 的 P1–P3；只报第一条违规 [我的决定]。
 
 | 编号 | 规则 | 错误码 | 依据 |
 | --- | --- | --- | --- |
@@ -366,6 +396,37 @@ impl Config {
 | V16 | `sync.fetch_secs` is 0 or 60..=86400; split repos cannot explicitly enable `follow_main`; non-split repos cannot disable it with `deps = "apply"` | `InvalidInput` | main-sync §3.1 |
 | V17 | `rebase.quiet_skip` uses the safe relative-glob shape from V14. Invalid patterns name `field = "rebase.quiet_skip"`; tracked matches at runtime remain counted and warn once per repo. | `InvalidInput` | R2 quiet activity scope |
 | V13 | `[status] parallel` 在 1..=16 之间。`detail` 带 `repo = null`、`field = "parallel"`、`index = null`、`rule = "V13"`。在全部 repo 表之后检查（不改变已有规则的先后） | `InvalidInput` | status-perf D7 [实现时补的决定] |
+
+#### Webhook validation (§2.7)
+
+W1–W8 report `InvalidInput` with `detail.repo = null`, a field such as
+`webhooks.grok.url`, and a zero-based `index` for an event (`null` otherwise).
+`Config::parse` checks webhook names before typed deserialization so that
+illegal keys report W1. Unknown webhook fields are V11.
+
+- **W1** — At most eight hooks, including disabled ones. Like `AgentName`, a
+  `WebhookName` is 1–64 ASCII characters from `[A-Za-z0-9._-]`, starting with
+  a letter or digit.
+- **W2** — The URL must start with `https://`. Only `127.0.0.1`, `[::1]` and
+  `localhost` (case-insensitive) may use `http://`, with or without a port.
+  The host must be non-empty, and the authority must not contain `@`.
+  The entire URL is limited to 2048 bytes and must not contain whitespace,
+  control characters or `#`.
+- **W3** — Set exactly one of `secret_env` and `secret_file` (no unsigned
+  mode), and at most one of `bearer_env` and `bearer_file`.
+- **W4** — Both `*_env` names must match `[A-Za-z_][A-Za-z0-9_]*`.
+- **W5** — Both `*_file` paths must be absolute. `~` is not expanded.
+- **W6** — `signature_header` and each `headers` key must be non-empty HTTP
+  tokens (RFC 9110 `tchar`: ASCII letters, digits or `` !#$%&'*+-.^_`|~ ``).
+  Neither may use `Host`, `Content-Length`, `Content-Type`, `Transfer-Encoding`,
+  `Connection`, `User-Agent`, `Authorization`, `X-Strata-Event`,
+  `X-Strata-Event-Id` or `X-Strata-Delivery-Attempt`. No extra header may
+  match `signature_header`. All these comparisons ignore ASCII case.
+- **W7** — Each header value is at most 1024 bytes and contains no CR, LF or NUL.
+- **W8** — Each event may occur at most once. The only names are the four
+  default flow events in §2.7 plus `review.blocked`, `deps.proposal_created`
+  and `step.completed`. Names are case-sensitive. `webhook.test` is reserved
+  for `webhook test` and cannot appear in `events`.
 
 ### 4.2 `checks` 只读规则（`CheckMutates`）
 
@@ -761,6 +822,19 @@ checks = ["cargo clippy --all-targets -- -D warnings", "cargo fmt --check"]   # 
 publish = { branch = "main", push = true, confirm = false }   # D§6.7 默认
 deploy_on_push = false                     # C "Nothing ships on push"
 pin_unpushed = true
+```
+
+### A.6 Optional outbound webhook
+
+This example stays disabled. Replace the example receiver and configure the
+signing key before enabling it. Omitting `events` selects the four flow events
+in §2.7; no bearer token or extra headers are configured.
+
+```toml
+[webhooks.grok]
+url = "https://bot.example.com/hooks/strata"
+secret_env = "STRATA_GROK_SECRET"
+enabled = false
 ```
 
 ---

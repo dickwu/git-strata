@@ -55,6 +55,16 @@ impl std::fmt::Display for RepoName {
     }
 }
 
+const SHORT_NAME_MAX_LEN: usize = 64;
+
+fn valid_short_name(value: &str) -> bool {
+    (1..=SHORT_NAME_MAX_LEN).contains(&value.len())
+        && value.as_bytes()[0].is_ascii_alphanumeric()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Which AI agent created a session (`claude-code`, `codex`, `cursor-agent`,
 /// or any `STRATA_AGENT` / `--agent` value): 1-64 of `[A-Za-z0-9._-]`,
 /// starting with a letter or digit.
@@ -63,7 +73,7 @@ impl std::fmt::Display for RepoName {
 pub struct AgentName(String);
 
 impl AgentName {
-    pub const MAX_LEN: usize = 64;
+    pub const MAX_LEN: usize = SHORT_NAME_MAX_LEN;
 
     pub fn as_str(&self) -> &str {
         &self.0
@@ -74,11 +84,7 @@ impl TryFrom<String> for AgentName {
     type Error = StrataError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        let ok = !value.is_empty()
-            && value.len() <= Self::MAX_LEN
-            && value.as_bytes()[0].is_ascii_alphanumeric()
-            && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-');
-        if !ok {
+        if !valid_short_name(&value) {
             return Err(invalid(format!(
                 "agent name {value:?} must be 1-64 of [A-Za-z0-9._-] starting with a letter or digit (set STRATA_AGENT or --agent to e.g. claude-code)"
             ))
@@ -95,6 +101,44 @@ impl From<AgentName> for String {
 }
 
 impl std::fmt::Display for AgentName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The key of a `[webhooks.<name>]` table, with the same syntax as [`AgentName`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct WebhookName(String);
+
+impl WebhookName {
+    pub const MAX_LEN: usize = SHORT_NAME_MAX_LEN;
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for WebhookName {
+    type Error = StrataError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if !valid_short_name(&value) {
+            return Err(invalid(
+                "webhook name must be 1-64 of [A-Za-z0-9._-] starting with a letter or digit",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<WebhookName> for String {
+    fn from(value: WebhookName) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for WebhookName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }

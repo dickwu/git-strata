@@ -118,6 +118,7 @@ fn v1_name_must_match_path_basename_and_table_must_be_nonempty() {
         status: Default::default(),
         dev_ports: Default::default(),
         publish: Default::default(),
+        webhooks: std::collections::BTreeMap::new(),
     };
     assert_eq!(rule(&empty.validate().unwrap_err()), "V1");
 }
@@ -610,6 +611,7 @@ fn example_config_parses() {
     let text = include_str!("../../../examples/config.toml");
     let cfg = parse(text).unwrap_or_else(|err| panic!("{err} {:?}", err.detail));
     assert_eq!(cfg.repos.len(), 4);
+    assert!(cfg.webhooks.is_empty());
     assert!(cfg.repo(&repo("web")).unwrap().deploy_on_push);
     assert!(cfg.repo(&repo("web")).unwrap().needs_human_confirm());
     // api: deploys on push but publishes headless, without pushing.
@@ -619,6 +621,18 @@ fn example_config_parses() {
     // D21: the checks' siblings.
     assert_eq!(cfg.repo(&repo("web")).unwrap().check_siblings, vec![repo("ui-kit")]);
     assert!(cfg.repo(&repo("worker")).unwrap().check_siblings.is_empty());
+}
+
+#[test]
+fn example_webhook_parses_when_uncommented() {
+    let text = include_str!("../../../examples/config.toml");
+    let (base, fields) = text.split_once("# [webhooks.grok]").unwrap();
+    let text = format!("{base}[webhooks.grok]{}", fields.replace("\n# ", "\n"));
+    let cfg = parse(&text).unwrap();
+    let (name, hook) = cfg.webhooks.first_key_value().unwrap();
+    assert_eq!(name.as_str(), "grok");
+    assert_eq!(hook.secret_env.as_deref(), Some("STRATA_GROK_SECRET"));
+    assert!(hook.events.iter().any(|event| event == "review.blocked"));
 }
 
 fn sib_repo(name: &str, extra: &str) -> String {

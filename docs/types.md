@@ -428,6 +428,12 @@ pub enum Action {
 
 `Config`（全局配置）与 `RepoConfig`（每个仓库一张 `[repo.<name>]` 表）定义在 [config.md](config.md)。它们放在 `strata-types` 里，是纯数据、不做 I/O；`RepoConfig` 的 `publish` 字段类型是 `PublishTarget`。本文不重复它们的字段。
 
+`Config.webhooks` maps `WebhookName` (same syntax as `AgentName`) to
+`WebhookConfig`. See [config.md](config.md) §2.7 and W1–W8 for the fields and
+validation rules. `WEBHOOK_EVENTS` and `DEFAULT_WEBHOOK_EVENTS` list the
+subscribable and default events respectively. `is_subscribable_webhook_event`
+excludes `WEBHOOK_EVENT_TEST`.
+
 ## 6. 错误
 
 ### 6.1 定义
