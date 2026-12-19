@@ -1,4 +1,5 @@
 mod template;
+mod validate;
 mod when;
 
 use std::collections::BTreeMap;
