@@ -406,6 +406,7 @@ impl Core {
                 self.pins
                     .replace(next.pins.clone(), next.file_flags.clone(), None);
                 self.catalog.publish(next);
+                self.notify.proposals_reloaded(&source);
                 // new-lock §3.3: after the publish, so an old-tree judgement
                 // that read the epoch before admitting the old catalog is void.
                 for name in &reconfigured {

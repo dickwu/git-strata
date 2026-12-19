@@ -202,7 +202,8 @@ parallel = 4
 Each table describes one global destination, not a per-repo setting. Omit all
 webhook tables for no destinations. Quote a name containing a dot, for example
 `[webhooks."grok.dev"]`. Older binaries reject `webhooks` as an unknown key
-(V11). This configuration change adds parsing and validation only, not delivery.
+(V11). `deps.proposal_created` is opt-in: the daemon scans for new Pending
+proposals only while at least one enabled hook subscribes to it.
 
 | Field | TOML type | Required / default | Meaning |
 | --- | --- | --- | --- |

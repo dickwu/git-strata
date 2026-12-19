@@ -1345,6 +1345,13 @@ impl<'d, 'a> Server<'d, 'a> {
             let _observe = crate::activity::enter_request(core, name, session.clone());
             self.dispatch(&req.params)
         }));
+        // Even a failed multi-repo operation may already have changed proposals.
+        if matches!(
+            req.params,
+            Params::Publish(_) | Params::DepsPropose(_) | Params::Sync(_)
+        ) {
+            core.notify.hint_proposals();
+        }
         let wrote = WRITING.with(|w| w.replace(false)) || locks::is_visible();
         if let Ok(Err(e)) = &r {
             core.busy.record(name, session.as_ref(), e);

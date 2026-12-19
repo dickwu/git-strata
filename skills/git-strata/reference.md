@@ -178,6 +178,8 @@ Both commands require `webhook.emit`. `emit` defaults to all enabled subscribers
 `--hook` narrows the list, never widens it. The only events are the four default
 subscriptions (`flow.waiting_human`, `flow.failed`, `flow.parked`, `flow.completed`)
 and three opt-ins (`review.blocked`, `deps.proposal_created`, `step.completed`).
+The daemon emits `deps.proposal_created` for new Pending proposals after the
+first scan; don't emit it again from a script.
 Use the same `--event-id` (8–64 `[A-Za-z0-9._-]` characters) for the same event;
 the daemon deduplicates per hook for up to 24 h. Otherwise it generates `evt-`
 plus 26 random base32 characters.

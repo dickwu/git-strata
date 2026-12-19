@@ -951,6 +951,9 @@ previews `data.body` without sending. Commands in the payload are instructions
 for a person, not executed or approved. Keep secrets out of event fields and
 files: the daemon stores queued bodies in its outbox.
 
+Opt in to `deps.proposal_created` to have the daemon notify you when a new
+proposal is pending approval. The first scan per repo skips existing proposals.
+
 ## Release builds from a session
 
 A session workspace cannot run a release build, by design:

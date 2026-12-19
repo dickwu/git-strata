@@ -339,6 +339,28 @@ impl Outbox {
         Ok(())
     }
 
+    pub fn has_cursors(&self) -> bool {
+        !self.cursors.is_empty()
+    }
+
+    pub fn cursor(&self, key: &str) -> Option<u64> {
+        self.cursors.get(key).map(|c| c.value)
+    }
+
+    pub fn set_cursor(&mut self, key: &str, value: u64, at: SystemTime) -> io::Result<()> {
+        if self.cursor(key) == Some(value) {
+            return Ok(());
+        }
+        let cursor = Cursor {
+            at,
+            key: key.into(),
+            value,
+        };
+        self.append(Entry::Cursor(cursor.clone()))?;
+        self.cursors.insert(cursor.key.clone(), cursor);
+        Ok(())
+    }
+
     pub fn put(&mut self, job: &Job) -> io::Result<()> {
         self.append(Entry::Put(job.clone()))?;
         self.pending.push_back(job.clone());

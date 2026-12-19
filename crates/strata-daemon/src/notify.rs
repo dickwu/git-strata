@@ -2,6 +2,7 @@
 //! selects due work and drops the queue lock before credential or network I/O.
 
 mod outbox;
+mod proposals;
 mod rpc;
 #[cfg(feature = "test-seams")]
 pub(crate) mod seams;
@@ -11,6 +12,7 @@ pub(crate) use rpc::{webhook_emit, webhook_test};
 use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, SystemTime};
 
@@ -46,6 +48,8 @@ pub(crate) enum Source {
 pub(crate) struct Notifier {
     queue: Mutex<Outbox>,
     wake: Condvar,
+    proposals_due: AtomicBool,
+    proposals_paused: AtomicBool,
     audit: AuditFile,
     #[cfg(feature = "test-seams")]
     seams: Option<seams::WebhookSeams>,
@@ -135,10 +139,18 @@ impl Notifier {
         Self {
             queue: Mutex::new(Outbox::open(&opts.config_dir, now)),
             wake: Condvar::new(),
+            proposals_due: AtomicBool::new(false),
+            proposals_paused: AtomicBool::new(false),
             audit: AuditFile::new(opts.config_dir.join(AUDIT), ROTATE_BYTES),
             #[cfg(feature = "test-seams")]
             seams: opts.webhook_seams.clone(),
         }
+    }
+
+    /// Coalesce hints without taking the queue lock on a request thread.
+    pub(crate) fn hint_proposals(&self) {
+        self.proposals_due.store(true, Ordering::Release);
+        self.wake.notify_one();
     }
 
     fn now(&self) -> SystemTime {
@@ -462,10 +474,14 @@ fn post(
 }
 
 pub(crate) fn run(core: &Core, stop: &dyn Fn() -> bool) {
+    let mut proposals = proposals::Scanner::default();
     // Keep the polling loop responsive even when the disk is full, without
     // hammering the outbox (or repeating a warning) on every 20 ms tick.
     while !stop() {
-        let wait = match catch_unwind(AssertUnwindSafe(|| step(core, stop))) {
+        let wait = match catch_unwind(AssertUnwindSafe(|| {
+            proposals.poll(core, stop, std::time::Instant::now());
+            step(core, stop)
+        })) {
             Ok(Ok(true)) => continue,
             Ok(Ok(false)) => POLL,
             failure => {

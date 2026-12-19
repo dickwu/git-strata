@@ -18,6 +18,9 @@ use std::time::Instant;
 use strata_notify::PostResult::Http;
 use support::Dfx;
 
+#[path = "notify_proposals.rs"]
+mod deps_proposals;
+
 const SECRET: &str = "synthetic-notify-secret";
 const BEARER: &str = "synthetic-notify-bearer";
 const ID: &str = "r-k3q7xm2abc.4";
