@@ -171,6 +171,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// connection) and `stopping` (a drain or shutdown told that orphaned request
 /// to stop); both are omitted when false. Such a request answers `Busy`,
 /// reason `cancelled`.
+/// `webhook.emit`: `webhook_emit`, `webhook_test` and `[webhooks]` configuration.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -205,6 +206,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.cdhash_running",
     "du.measured_private",
     "daemon.request_stop",
+    "webhook.emit",
 ];
 
 /// The launchd label of the agent.

@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 28 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 30 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -97,6 +97,8 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `ports_ensure` | `store::ensure_dev_ports`：一个工作区的 dev 端口租约，没有就分配（D39） | 否 |
 | `ports_reassign` | `store::reassign_dev_ports`：把租约挪到另一块（D39） | 否 |
 | `drain` | 管理 daemon 的停机租约与封口，见 §5.9 | 否 |
+| `webhook_emit` | 将事件写入订阅它的出站 webhook 队列 | 否 |
+| `webhook_test` | 对指定 webhook 做一次签名投递，返回脱敏诊断 | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -134,6 +136,16 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `ports_ensure` | `{ "session": SessionId, "repo": RepoName }` | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
 | `ports_reassign` | `{ "session": SessionId, "repo": RepoName, "checked": u16 \| null }`（`checked`：cli 查过监听的那个 base，`null` 或缺省 = 它没看到租约；与事务里的租约不同时 `Busy lease_changed`，什么都不动） | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
 | `drain` | `{on: bool, ttl_s?: u32, lease_id?: string}` 或 `{seal: true, lease_id: string, then: "restart" \| "stop" \| "hold"}` | 开租、续租与封口回 `{lease_id}`，解租回 `{}`。错误与停机流程见 §5.9。 |
+| `webhook_emit` | `{event, event_id?, hooks?, run_id?, flow?, session?, ticket?, step?, status?, reason?, action_required?, verdict?, handoff_manifest?, summary?, sync?, dry_run?}` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}` |
+| `webhook_test` | `{name: string}` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}` |
+
+`webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
+
+- `webhook_emit` 只接受可订阅的事件。`event_id` 为 8–64 个 `[A-Za-z0-9._-]`，缺省生成 `evt-` 加 26 个随机小写 base32 字符。`hooks` 缺省或为空时选全部。`state` 为 `queued`、`deduped`、`rate_limited` 或 `skipped`（`why` 为 `disabled` 或 `not_subscribed`）；没有匹配时 `deliveries` 为空。`sync` 和 `dry_run` 缺省均为 false。`sync` 等待新入队各项的第一次尝试，返回 `delivered`、`retrying` 或 `rejected`；总共至多等约 11 秒，超时、停机或 drain 时未得到结果的仍报 `queued`，不撤销投递。`dry_run` 优先，只预览裁剪后的 `body`（JSON 对象），不入队，`deliveries` 为空。
+- 事件、ID、hook 名或交接路径不合法 → `InvalidInput`（`webhook_event`、`webhook_event_id`、`webhook_hook`、`webhook_manifest_path`）。会话 ID 格式不合法 → `InvalidInput` / `webhook_session`；`session` 只进载荷，不要求会话存在。`handoff_manifest` 必须是 `<root>/handoff/` 之下不含 `..` 的绝对路径。队列不足 → `Busy` / `webhook_queue_full`（`retry_safe: true`）。
+- 每个 hook 每小时最多 60 个事件。探测和普通入队共用额度；探测只在内存计数，重启后不恢复。超限时不发请求，审计记 `rate_limited`；探测返回 `Busy` / `webhook_delivery_failed`（`rate_limited: true, retry_safe: true`）。
+- `webhook_test` 用 `webhook.test` 绕过订阅列表，不入队、不重试；未知或禁用的目标 → `InvalidInput` / `webhook_hook`。诊断只列头名，不含 URL 路径、查询串、签名值或凭据内容。环境变量只报 `{source:"env", name, present}`，文件缺失时 `present:false`，`mode`、`owner_ok` 为 null；未配置 `bearer` 时为 null。凭据检查失败时不发请求，签名时间、签名、HTTP 状态和耗时为 null。失败诊断仍在 `data`，也放在 `error.detail.diagnostic`，供只保留 `StrataError` 的客户端读取。
+- 凭据文件缺失 → `NoSuchPath` / `webhook_secret_missing`；其余凭据问题 → `InvalidInput` / `webhook_secret_mode`、`webhook_secret_owner`、`webhook_secret_not_file`、`webhook_secret_empty` 或 `webhook_secret_env_unset`。永久拒绝 → `InvalidInput` / `webhook_rejected`；暂时失败 → `Busy` / `webhook_delivery_failed`（`retry_safe: true`）。
 
 设计 §6.3 的 `diff --base` 在 publish 草案里没有对应函数。本方法只做 `diff_between`。`--base` 等 publish 补了函数再加参数，不加方法名。
 

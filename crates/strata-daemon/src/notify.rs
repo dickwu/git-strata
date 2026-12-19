@@ -2,13 +2,16 @@
 //! selects due work and drops the queue lock before credential or network I/O.
 
 mod outbox;
+mod rpc;
 #[cfg(feature = "test-seams")]
 pub(crate) mod seams;
+
+pub(crate) use rpc::{webhook_emit, webhook_test};
 
 use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path};
-use std::sync::{Condvar, Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard, mpsc};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
@@ -56,14 +59,42 @@ pub(crate) struct Delivery {
     pub why: Option<&'static str>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Read by the P1-5 handler.
+type FirstAttempt = mpsc::Sender<Delivery>;
+
 pub(crate) struct Emission {
     pub body: Body,
     pub deliveries: Vec<Delivery>,
 }
 
+impl Job {
+    fn request<'a>(
+        &'a self,
+        config: &'a WebhookConfig,
+        secret: &'a Secret,
+        bearer: Option<&'a Secret>,
+    ) -> Request<'a> {
+        Request {
+            config,
+            secret,
+            bearer,
+            event: &self.event,
+            event_id: &self.event_id,
+            attempt: self.attempts,
+            body: &self.body,
+        }
+    }
+}
+
 fn subscribed(hook: &WebhookConfig, event: &str) -> bool {
     hook.enabled && (event == WEBHOOK_EVENT_TEST || hook.events.iter().any(|e| e == event))
+}
+
+fn skip_reason(hook: &WebhookConfig) -> &'static str {
+    if hook.enabled {
+        "not_subscribed"
+    } else {
+        "disabled"
+    }
 }
 
 fn invalid(reason: &'static str) -> StrataError {
@@ -142,13 +173,23 @@ impl Notifier {
     /// `config` is the caller's admitted snapshot. An empty filter selects
     /// all hooks. Preflight the whole fan-out before returning a retry-safe
     /// refusal: no hook may already have been enqueued in that case.
-    #[cfg_attr(not(test), allow(dead_code))] // Producers arrive in P1-5 and P1-7.
     pub fn emit(
         &self,
         config: &Config,
         source: Source,
         fields: &EventFields,
         hooks: &[String],
+    ) -> Result<Emission> {
+        self.enqueue(config, source, fields, hooks, None)
+    }
+
+    fn enqueue(
+        &self,
+        config: &Config,
+        source: Source,
+        fields: &EventFields,
+        hooks: &[String],
+        first: Option<&FirstAttempt>,
     ) -> Result<Emission> {
         let body = payload(config, fields, hooks).inspect_err(|_| {
             // Inputs haven't passed validation. Do not echo any of them.
@@ -166,14 +207,7 @@ impl Notifier {
                 continue;
             }
             let (state, why) = if !subscribed(hook, &fields.event) {
-                (
-                    "skipped",
-                    Some(if hook.enabled {
-                        "not_subscribed"
-                    } else {
-                        "disabled"
-                    }),
-                )
+                ("skipped", Some(skip_reason(hook)))
             } else if queue.seen(name, &fields.event_id, now) {
                 ("deduped", None)
             } else if queue.limited(name, now) {
@@ -206,6 +240,7 @@ impl Notifier {
                 source,
                 attempts: 0,
                 retry_at_ms: None,
+                first: first.cloned(),
             };
             let hook = config.webhooks.get(&job.hook);
             if delivery.state == "queued" {
@@ -267,7 +302,7 @@ impl Notifier {
         };
         let error = match response {
             Some(r) => r.error(),
-            None if outcome == "rejected" => Some(ErrorKind::Other),
+            None if matches!(outcome, "rejected" | "test_failed") => Some(ErrorKind::Other),
             None => None,
         };
         self.audit(&json!({
@@ -276,29 +311,39 @@ impl Notifier {
             "run_id": tags.run_id, "flow": tags.flow, "step": tags.step,
             "attempt": job.attempts, "outcome": outcome, "http_status": status,
             "duration_ms": response.map(|r| r.duration.as_millis()), "bytes": job.body.len(),
-            "host": hook.and_then(host), "error": error, "curl_exit": exit,
+            "host": hook.and_then(endpoint).map(|url| url.host), "error": error, "curl_exit": exit,
             "next_retry_ms": delay.map(|d| d.as_millis()),
         }));
         tracing::debug!(hook = %job.hook, event = %job.event, event_id = %job.event_id, result = outcome);
     }
 }
 
-// W2 has already checked the authority. Drop both the port and everything
-// following the authority, including a query with no preceding slash.
-fn host(hook: &WebhookConfig) -> Option<&str> {
-    let authority = hook
-        .url
-        .split_once("://")?
-        .1
-        .split(['/', '?', '#'])
-        .next()?;
+#[derive(Serialize)]
+struct Endpoint<'a> {
+    scheme: &'a str,
+    host: &'a str,
+    port: u16,
+    path: &'static str,
+}
+
+// W2 has already checked the authority. Neither the audit nor the probe
+// may see anything after it, including a query with no preceding slash.
+fn endpoint(hook: &WebhookConfig) -> Option<Endpoint<'_>> {
+    let (scheme, rest) = hook.url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
     if authority.contains(['@', '\\']) {
         return None;
     }
-    if authority.starts_with('[') {
-        return authority.get(..=authority.find(']')?);
-    }
-    authority.split(':').next()
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !authority.ends_with(']') => (host, port.parse().ok()?),
+        _ => (authority, if scheme == "https" { 443 } else { 80 }),
+    };
+    Some(Endpoint {
+        scheme,
+        host,
+        port,
+        path: "<redacted>",
+    })
 }
 
 /// One iteration; the only consumer. Backoff is a due time on the job, so a
@@ -338,15 +383,7 @@ fn step(core: &Core, stop: &dyn Fn() -> bool) -> std::io::Result<bool> {
             // Charge durably before crossing the network boundary. A crash
             // during a POST can cost an attempt but cannot grant a fifth one.
             notify.lock().reserve(index, &job)?;
-            let request = Request {
-                config: hook,
-                secret: &secret,
-                bearer: bearer.as_ref(),
-                event: &job.event,
-                event_id: &job.event_id,
-                attempt: job.attempts,
-                body: &job.body,
-            };
+            let request = job.request(hook, &secret, bearer.as_ref());
             let Some(result) = post(core, stop, &job.hook, &request) else {
                 // The lease or stop won the race with the reservation.
                 job.attempts -= 1;
@@ -373,9 +410,24 @@ fn step(core: &Core, stop: &dyn Fn() -> bool) -> std::io::Result<bool> {
     } else {
         "skipped"
     };
+    let first = job.first.take();
     let mut queue = notify.lock();
     queue.finish(index, &job, outcome, notify.now());
     notify.record(&job, hook, outcome, response, delay);
+    if let Some(tx) = first {
+        // Unbounded channel, at most one message per queued hook. A timeout
+        // drops the receiver without cancelling this job or its retries.
+        let state = match outcome {
+            "retry" => "retrying",
+            "expired" | "gave_up" => "rejected",
+            state => state,
+        };
+        let _ = tx.send(Delivery {
+            hook: job.hook.clone(),
+            state,
+            why: (state == "skipped").then(|| hook.map_or("not_subscribed", skip_reason)),
+        });
+    }
     queue.maintain(notify.now())?;
     Ok(true)
 }

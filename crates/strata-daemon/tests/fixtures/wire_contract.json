@@ -26,5 +26,7 @@
   "du": {"refresh": true},
   "ports_ensure": {"session": "s-abcdefgh", "repo": "tool"},
   "ports_reassign": {"session": "s-abcdefgh", "repo": "tool", "checked": 20000},
-  "drain": {"on": true}
+  "drain": {"on": true},
+  "webhook_emit": {"event": "flow.completed", "dry_run": true},
+  "webhook_test": {"name": "bot"}
 }

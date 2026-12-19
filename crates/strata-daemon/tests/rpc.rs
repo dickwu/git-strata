@@ -127,6 +127,8 @@ fn method_table_has_the_documented_names() {
             "ports_ensure",
             "ports_reassign",
             "drain",
+            "webhook_emit",
+            "webhook_test",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -235,6 +237,57 @@ fn every_method_parses_its_documented_params() {
         q.params,
         Params::DaemonStatus(rpc::DaemonStatusParams { verify: true })
     );
+}
+
+#[test]
+fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
+    assert!(strata_daemon::FEATURES.contains(&"webhook.emit"));
+    let frame = |method: &str, params: Value| json!({"id": 7, "method": method, "params": params});
+    let q = req(frame("webhook_emit", json!({"event":"flow.failed"}))).unwrap();
+    assert!(
+        matches!(q.params, Params::WebhookEmit(p) if p.event_id.is_none()
+        && p.hooks.is_empty() && !p.sync && !p.dry_run)
+    );
+    let q = req(frame(
+        "webhook_emit",
+        json!({
+            "event":"flow.waiting_human", "event_id":"r-k3q7xm2abc.4", "hooks":["bot"],
+            "run_id":"r-k3q7xm2abc", "flow":"release", "session":"s-abcdefgh", "ticket":"123",
+            "step":"06-gate", "status":"waiting_human", "reason":"blocked", "summary":"review",
+            "action_required":{"gate":"review", "command":"check", "resume":null, "see":null},
+            "verdict":{"kind":"review", "status":"blocked", "round":1, "scope":"all",
+                "blocking":2, "summary":"check", "path":"verdict.json"},
+            "handoff_manifest":null, "sync":true, "dry_run":true
+        }),
+    ))
+    .unwrap();
+    assert!(
+        matches!(q.params, Params::WebhookEmit(p) if p.sync && p.dry_run
+        && p.hooks == ["bot"] && p.verdict.as_ref().unwrap().blocking == Some(2))
+    );
+    let q = req(frame("webhook_test", json!({"name":"bot"}))).unwrap();
+    assert!(matches!(q.params, Params::WebhookTest(p) if p.name == "bot"));
+    for bad in [
+        frame("webhook_emit", json!({})),
+        frame("webhook_emit", json!({"event":1})),
+        frame("webhook_emit", json!({"event":"flow.failed", "sync":"yes"})),
+        frame(
+            "webhook_emit",
+            json!({"event":"flow.failed", "url":"override"}),
+        ),
+        frame(
+            "webhook_emit",
+            json!({"event":"flow.failed", "action_required":{"extra":1}}),
+        ),
+        frame("webhook_test", json!({})),
+        frame("webhook_test", json!({"name":false})),
+        frame("webhook_test", json!({"name":"bot", "headers":{}})),
+    ] {
+        let r = rejected(bad);
+        assert_eq!(r["id"], 7);
+        assert_eq!(rpc_of(&r), "Failed");
+        assert!(r["error"].get("code").is_none());
+    }
 }
 
 #[test]
@@ -723,7 +776,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"daemon.request_stop"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"daemon.request_stop"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 2),
+        Some(&"webhook.emit"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"webhook.emit"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

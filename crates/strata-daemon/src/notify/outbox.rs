@@ -58,6 +58,9 @@ pub(super) struct Job {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_at_ms: Option<u64>,
+    // A live sync caller only. Never journal a waiter, or carry it into a retry.
+    #[serde(skip)]
+    pub first: Option<super::FirstAttempt>,
 }
 
 impl Job {
@@ -142,6 +145,8 @@ pub(super) struct Outbox {
     path: PathBuf,
     pub pending: VecDeque<Job>,
     history: VecDeque<End>,
+    // Probes count towards the same hourly limit but are never journaled.
+    probes: VecDeque<(WebhookName, SystemTime)>,
     cursors: BTreeMap<String, Cursor>,
     lines: usize,
     // Never replace an outbox we couldn't read with an empty snapshot.
@@ -279,7 +284,13 @@ impl Outbox {
             .iter()
             .filter(|p| p.hook == *hook && recent(millis(p.at)))
             .count();
+        let probes = self
+            .probes
+            .iter()
+            .filter(|(name, at)| name == hook && recent(millis(*at)))
+            .count();
         queued
+            + probes
             + self
                 .history
                 .iter()
@@ -288,6 +299,16 @@ impl Outbox {
                 })
                 .count()
             >= PER_HOUR
+    }
+
+    // Called under the same mutex as emit's preflight, never across a POST.
+    pub fn admit_probe(&mut self, hook: &WebhookName, now: SystemTime) -> bool {
+        self.probes.retain(|(_, at)| age(now, *at) < HOUR);
+        if self.limited(hook, now) {
+            return false;
+        }
+        self.probes.push_back((hook.clone(), now));
+        true
     }
 
     pub fn due(&self, now: SystemTime) -> Option<usize> {

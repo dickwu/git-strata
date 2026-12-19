@@ -77,6 +77,8 @@ methods! {
     PortsEnsure = "ports_ensure", ro = false;
     PortsReassign = "ports_reassign", ro = false;
     Drain = "drain", ro = false;
+    WebhookEmit = "webhook_emit", ro = false;
+    WebhookTest = "webhook_test", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -484,6 +486,48 @@ pub struct ConfigRelaxParams {
     pub shown: Option<crate::PinnedFlags>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookEmitParams {
+    pub event: String,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub action_required: Option<strata_notify::ActionRequired>,
+    #[serde(default)]
+    pub verdict: Option<strata_notify::VerdictBrief>,
+    #[serde(default)]
+    pub handoff_manifest: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub sync: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookTestParams {
+    pub name: String,
+}
+
 /// The typed params of one request.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Params {
@@ -515,6 +559,8 @@ pub enum Params {
     PortsEnsure(PortsParams),
     PortsReassign(ReassignParams),
     Drain(DrainParams),
+    WebhookEmit(Box<WebhookEmitParams>),
+    WebhookTest(WebhookTestParams),
 }
 
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
@@ -564,6 +610,8 @@ impl Params {
             Method::Du => typed(v, Params::Du),
             Method::PortsEnsure => typed(v, Params::PortsEnsure),
             Method::PortsReassign => typed(v, Params::PortsReassign),
+            Method::WebhookEmit => typed(v, Params::WebhookEmit),
+            Method::WebhookTest => typed(v, Params::WebhookTest),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

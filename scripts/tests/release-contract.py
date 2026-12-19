@@ -268,7 +268,7 @@ def cli(binary, home, args, cwd=None):
     return reply
 
 
-def corpus(sock, session, other, checkpoint, client):
+def corpus(sock, session, other, checkpoint, client, features):
     cases = json.loads(CORPUS.read_text().replace("s-abcdefgh", session).replace("s-bcdefghi", other))
     cases["publish_plan"]["group"]["batches"] = [
         {"session": session, "repo": "tool", "checkpoint": checkpoint, "paths": ["note.txt"]}]
@@ -288,6 +288,16 @@ def corpus(sock, session, other, checkpoint, client):
         params = cases.pop(name)
         params.update(overrides)
         return rpc(sock, name, params, client)
+
+    # This fixture has no destinations. Exercise the raw write methods
+    # without sending a POST, including the pre-webhook daemon's refusal.
+    if "webhook.emit" in features:
+        assert data(call("webhook_emit"))["deliveries"] == []
+        error(call("webhook_test"), "InvalidInput", "webhook_hook")
+    else:
+        for name in ("webhook_emit", "webhook_test"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]
@@ -437,7 +447,7 @@ def pair(scratch, cli_new, cli_old, daemon, current_worker, release, candidate, 
                 # Raw corpus models a released client's unannotated wire and
                 # a new client's capability-driven envelope in each pairing.
                 announced = version if (local or not current_worker) and "envelope.client" in info["features"] else None
-                corpus(backend, sid, other, checkpoint, announced)
+                corpus(backend, sid, other, checkpoint, announced, info["features"])
                 if current_worker:
                     assert "envelope.client" in info["features"]
                     data(rpc(backend, "daemon_status", {}, release))

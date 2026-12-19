@@ -30,7 +30,7 @@ pub struct EventFields {
     pub summary: Option<String>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionRequired {
     pub gate: Option<String>,
@@ -40,7 +40,7 @@ pub struct ActionRequired {
 }
 
 /// Projection only: no artifacts, findings or other handoff content.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerdictBrief {
     pub kind: String,

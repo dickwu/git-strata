@@ -1351,7 +1351,17 @@ impl<'d, 'a> Server<'d, 'a> {
         }
         match r {
             Ok(Ok(v)) => Reply::ok(&req.id, v),
-            Ok(Err(e)) => Reply::error(&req.id, &e),
+            Ok(Err(e)) => {
+                let mut reply = Reply::error(&req.id, &e);
+                // Keep the diagnostic in detail too: existing RPC clients
+                // only retain StrataError on failure, not the reply's data.
+                if matches!(req.params, Params::WebhookTest(_))
+                    && let Some(data) = e.detail.as_ref().and_then(|d| d.get("diagnostic"))
+                {
+                    reply.0["data"] = data.clone();
+                }
+                reply
+            }
             Err(_) if wrote => Reply::error(
                 &req.id,
                 &StrataError::new(
@@ -1737,6 +1747,16 @@ impl<'d, 'a> Server<'d, 'a> {
             }
             Params::ConfigReload(_) => Ok(json_of(&core.request_reload(crate::reload::RELOAD_WAIT)?)),
             Params::DaemonStatus(p) => self.d.daemon_status(p.verify),
+            Params::WebhookEmit(p) => {
+                if !p.dry_run {
+                    writing();
+                }
+                crate::notify::webhook_emit(core, p, &|| self.d.stopping())
+            }
+            Params::WebhookTest(p) => {
+                writing();
+                crate::notify::webhook_test(core, &p.name, &|| self.d.stopping())
+            }
             Params::Drain(p) => {
                 // Read before the drain mutex is taken, never under it.
                 let configured = {

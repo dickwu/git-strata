@@ -4,6 +4,7 @@
 use crate::test_support as support;
 
 use super::*;
+use crate::handlers::{Server, Trackers};
 use crate::seams::{RecordingTransport, WebhookClock, WebhookSeams};
 use crate::startup::{self, Daemon};
 use serde_json::Value;
@@ -161,6 +162,493 @@ impl Fixture {
 
 fn tick(core: &Core) -> bool {
     step(core, &|| false).unwrap()
+}
+
+fn with_server(core: &Core, test: impl FnOnce(&Server<'_, '_>)) {
+    let daemon = Daemon::start(core).unwrap();
+    let trackers = Trackers::new(core);
+    test(&Server::new(&daemon, &trackers));
+}
+
+fn wire(server: &Server<'_, '_>, method: &str, params: Value) -> Value {
+    let line = json!({"id":"probe", "method":method, "params":params}).to_string();
+    let req = crate::rpc::parse_request(line.as_bytes()).unwrap();
+    assert!(crate::handlers::session_of(&req.params).is_none());
+    assert!(crate::handlers::repo_of(&req.params).is_none());
+    let reply: Value = serde_json::from_slice(&server.handle(req).to_line()).unwrap();
+    assert_eq!(reply["id"], "probe");
+    reply
+}
+
+fn error(reply: &Value, code: &str, reason: &str) {
+    assert_eq!(reply["ok"], false);
+    assert_eq!(reply["error"]["code"], code);
+    assert_eq!(reply["error"]["detail"]["reason"], reason);
+}
+
+fn generated(id: &Value) {
+    let suffix = id.as_str().unwrap().strip_prefix("evt-").unwrap();
+    assert_eq!(suffix.len(), 26);
+    assert!(
+        suffix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || matches!(b, b'2'..=b'7'))
+    );
+}
+
+#[test]
+fn webhook_emit_previews_the_clipped_body_and_queues_only_matching_hooks() {
+    let mut f = Fixture::new(&["bot", "off", "ops"], &[]);
+    f.fx.config.webhooks.get_mut(&name("off")).unwrap().enabled = false;
+    f.fx.config
+        .webhooks
+        .get_mut(&name("ops"))
+        .unwrap()
+        .events
+        .clear();
+    let core = f.core();
+    with_server(&core, |server| {
+        let emit = |params| wire(server, "webhook_emit", params);
+        let quiet = emit(json!({"event":"step.completed"}));
+        assert_eq!(quiet["ok"], true);
+        assert_eq!(quiet["data"]["deliveries"], json!([]));
+        generated(&quiet["data"]["event_id"]);
+        let manifest = core
+            .config
+            .paths
+            .root
+            .join("handoff/r-k3q7xm2abc/manifest.json");
+        let mut params = json!({
+            "event":"flow.waiting_human", "event_id":ID,
+            "run_id":"r-k3q7xm2abc", "flow":"release", "session":"s-abcdefgh", "ticket":"123",
+            "step":"06-gate", "status":"waiting_human", "reason":"  first\nsecond  ",
+            "action_required":{"gate":"review", "command":"check"},
+            "verdict":{"kind":"review", "status":"blocked", "path":"verdict.json"},
+            "handoff_manifest":manifest, "summary":"北京".repeat(500), "dry_run":true, "sync":true,
+        });
+        let preview = emit(params.clone());
+        let data = &preview["data"];
+        let body = &data["body"];
+        assert_eq!(body["event_id"], ID);
+        assert_eq!(body["session"], "s-abcdefgh");
+        assert_eq!(body["reason"], "first second");
+        assert_eq!(body["handoff_manifest"], json!(manifest));
+        assert_eq!(body["action_required"]["command"], "check");
+        assert_eq!(body["verdict"]["kind"], "review");
+        assert_eq!(body["truncated"], json!(["summary"]));
+        assert_eq!(data["clipped"], body["truncated"]);
+        assert_eq!(data["deliveries"], json!([]));
+        assert!(!f.path(outbox::FILE).exists());
+        assert!(core.notify.lock().pending.is_empty());
+
+        params["sync"] = json!(false);
+        params["dry_run"] = json!(false);
+        let queued = emit(params.clone());
+        let sent = &queued["data"];
+        assert!(sent.get("body").is_none());
+        assert_eq!(sent["event_id"], ID);
+        assert_eq!(sent["bytes"], data["bytes"]);
+        assert_eq!(sent["clipped"], data["clipped"]);
+        assert_eq!(
+            sent["deliveries"],
+            json!([
+                {"hook":"bot","state":"queued"},
+                {"hook":"off","state":"skipped","why":"disabled"},
+                {"hook":"ops","state":"skipped","why":"not_subscribed"}
+            ])
+        );
+        params["hooks"] = json!(["bot"]);
+        params["sync"] = json!(true);
+        let repeated = emit(params);
+        assert_eq!(
+            repeated["data"]["deliveries"],
+            json!([{"hook":"bot","state":"deduped"}])
+        );
+        assert!(f.transport.requests().is_empty());
+        let lines = f.lines(outbox::FILE);
+        assert_eq!(lines.len(), 1);
+        let raw = lines[0]["body"].as_str().unwrap();
+        assert_eq!(raw.len(), data["bytes"].as_u64().unwrap() as usize);
+        assert_eq!(serde_json::from_str::<Value>(raw).unwrap(), *body);
+        assert!(tick(&core));
+        assert_eq!(f.transport.requests().len(), 1);
+        let auto = emit(json!({"event":"flow.failed", "hooks":["bot"]}));
+        generated(&auto["data"]["event_id"]);
+        assert_ne!(auto["data"]["event_id"], quiet["data"]["event_id"]);
+        assert_eq!(
+            core.notify.lock().pending[0].event_id,
+            auto["data"]["event_id"]
+        );
+    });
+}
+
+#[test]
+fn webhook_emit_invalid_input_and_drain_lease_refuse_before_delivery() {
+    let mut f = Fixture::new(&["bot"], &[]);
+    let core = f.core();
+    with_server(&core, |server| {
+        let emit = |params| wire(server, "webhook_emit", params);
+        for event in ["webhook.test", "unknown"] {
+            error(
+                &emit(json!({"event":event})),
+                "InvalidInput",
+                "webhook_event",
+            );
+        }
+        for id in ["", "seven77", "bad id 8", "bad/id-8", &"a".repeat(65)] {
+            error(
+                &emit(json!({"event":"flow.failed", "event_id":id})),
+                "InvalidInput",
+                "webhook_event_id",
+            );
+        }
+        let root = &core.config.paths.root;
+        for path in [
+            "relative".into(),
+            root.join("elsewhere"),
+            root.join("handoff"),
+            root.join("handoff/../outside"),
+        ] {
+            error(
+                &emit(json!({"event":"flow.failed", "handoff_manifest":path, "dry_run":true})),
+                "InvalidInput",
+                "webhook_manifest_path",
+            );
+        }
+        error(
+            &emit(json!({"event":"flow.failed", "hooks":["bot", "unknown"]})),
+            "InvalidInput",
+            "webhook_hook",
+        );
+        error(
+            &emit(json!({"event":"flow.failed", "session":"other"})),
+            "InvalidInput",
+            "webhook_session",
+        );
+        error(
+            &wire(server, "webhook_test", json!({"name":"unknown"})),
+            "InvalidInput",
+            "webhook_hook",
+        );
+        let features = wire(server, "daemon_status", json!({}));
+        assert!(
+            features["data"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("webhook.emit"))
+        );
+        for reason in ["draining", "upgrading"] {
+            if reason == "upgrading" {
+                assert_eq!(wire(server, "drain", json!({"prepare":true}))["ok"], true);
+            }
+            let lease = wire(server, "drain", json!({"on":true}));
+            assert_eq!(lease["ok"], true);
+            for dry in [false, true] {
+                error(
+                    &emit(json!({"event":"flow.failed", "dry_run":dry})),
+                    "Busy",
+                    reason,
+                );
+            }
+            error(
+                &wire(server, "webhook_test", json!({"name":"bot"})),
+                "Busy",
+                reason,
+            );
+            assert_eq!(
+                wire(
+                    server,
+                    "drain",
+                    json!({"on":false, "lease_id":lease["data"]["lease_id"]})
+                )["ok"],
+                true
+            );
+        }
+        assert!(f.transport.requests().is_empty());
+        assert!(!f.path(outbox::FILE).exists());
+    });
+}
+
+#[test]
+fn webhook_emit_rate_limit_and_retry_safe_full_queue() {
+    let mut f = Fixture::new(&["a", "b", "c", "d", "e"], &[]);
+    let core = f.core();
+    with_server(&core, |server| {
+        let emit = |hooks| {
+            wire(
+                server,
+                "webhook_emit",
+                json!({"event":"flow.completed", "hooks":hooks}),
+            )
+        };
+        let probe = || wire(server, "webhook_test", json!({"name":"a"}));
+        assert_eq!(probe()["ok"], true);
+        assert!(!f.path(outbox::FILE).exists());
+        for _ in 0..59 {
+            assert_eq!(emit(json!(["a", "b", "c", "d"]))["ok"], true);
+        }
+        assert_eq!(emit(json!(["b", "c", "d"]))["ok"], true);
+        let limited = probe();
+        error(&limited, "Busy", "webhook_delivery_failed");
+        assert_eq!(limited["error"]["detail"]["rate_limited"], true);
+        assert_eq!(f.outcomes().last().unwrap(), "rate_limited");
+        assert_eq!(f.transport.requests().len(), 1);
+        assert_eq!(
+            emit(json!(["a"]))["data"]["deliveries"],
+            json!([{"hook":"a", "state":"rate_limited"}])
+        );
+        for _ in 0..17 {
+            assert_eq!(emit(json!(["e"]))["ok"], true);
+        }
+        let full = emit(json!(["e"]));
+        error(&full, "Busy", "webhook_queue_full");
+        assert_eq!(full["error"]["detail"]["retry_safe"], true);
+        assert_eq!(f.lines(outbox::FILE).len(), CAPACITY);
+        f.clock.advance(Duration::from_secs(3600));
+        assert_eq!(probe()["ok"], true);
+        assert_eq!(f.transport.requests().len(), 2);
+        assert_eq!(f.lines(outbox::FILE).len(), CAPACITY);
+    });
+}
+
+#[test]
+fn webhook_emit_sync_waits_only_for_first_attempts_and_yields_to_drain() {
+    let mut f = Fixture::new(&["a", "b", "c"], &[200, 503, 401, 200]);
+    let core = f.core();
+    with_server(&core, |server| {
+        let done = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reply = std::thread::scope(|s| {
+            s.spawn(|| {
+                run(&core, &|| {
+                    done.load(Ordering::SeqCst) || Instant::now() >= deadline
+                })
+            });
+            let r = wire(
+                server,
+                "webhook_emit",
+                json!({"event":"flow.completed", "sync":true}),
+            );
+            done.store(true, Ordering::SeqCst);
+            r
+        });
+        assert_eq!(
+            reply["data"]["deliveries"],
+            json!([
+                {"hook":"a", "state":"delivered"},
+                {"hook":"b", "state":"retrying"},
+                {"hook":"c", "state":"rejected"}
+            ])
+        );
+        assert_eq!(f.transport.requests().len(), 3);
+        f.clock.advance(Duration::from_secs(2));
+        assert!(tick(&core));
+        assert_eq!(f.transport.requests()[3].attempt, 2);
+        // A soft drain allows writes, but the worker cannot start a pass.
+        assert_eq!(wire(server, "drain", json!({"prepare":true}))["ok"], true);
+        error(
+            &wire(server, "webhook_test", json!({"name":"a"})),
+            "Busy",
+            "draining",
+        );
+        assert_eq!(f.transport.requests().len(), 4);
+        let reply = wire(
+            server,
+            "webhook_emit",
+            json!({"event":"flow.failed", "hooks":["a"], "sync":true}),
+        );
+        assert_eq!(
+            reply["data"]["deliveries"],
+            json!([{"hook":"a", "state":"queued"}])
+        );
+        assert_eq!(wire(server, "drain", json!({"prepare":false}))["ok"], true);
+        assert!(tick(&core));
+        assert_eq!(f.transport.requests().len(), 5);
+    });
+}
+
+#[test]
+fn webhook_sync_timeout_keeps_known_results_and_does_not_cancel_pending_work() {
+    let mut f = Fixture::new(&["a", "b"], &[503, 200]);
+    let core = f.core();
+    let (tx, rx) = mpsc::channel();
+    let mut emission = core
+        .notify
+        .enqueue(&f.fx.config, Source::Rpc, &f.fields(ID), &[], Some(&tx))
+        .unwrap();
+    drop(tx);
+    assert!(tick(&core));
+    rpc::wait_first(&mut emission.deliveries, rx, Instant::now(), || false);
+    assert_eq!(emission.deliveries[0].state, "retrying");
+    assert_eq!(emission.deliveries[1].state, "queued");
+    assert!(tick(&core));
+    assert_eq!(f.transport.requests().len(), 2);
+    assert_eq!(core.notify.lock().pending.len(), 1);
+    assert!(core.notify.lock().pending[0].first.is_none());
+}
+
+#[test]
+fn webhook_test_diagnoses_file_credentials_and_never_queues() {
+    let mut f = Fixture::new(&["bot"], &[200]);
+    let key = f.path("key");
+    let token = f.path("token");
+    let hook = f.fx.config.webhooks.get_mut(&name("bot")).unwrap();
+    hook.url = "https://bot.example.com?canary-query".into();
+    hook.secret_env = None;
+    hook.secret_file = Some(key.clone());
+    hook.bearer_env = None;
+    hook.bearer_file = Some(token.clone());
+    hook.events.clear();
+    let core = f.core();
+    with_server(&core, |server| {
+        let probe = || wire(server, "webhook_test", json!({"name":"bot"}));
+        let missing = probe();
+        error(&missing, "NoSuchPath", "webhook_secret_missing");
+        assert_eq!(missing["error"]["detail"]["path"], json!(key));
+        assert_eq!(
+            missing["data"]["secret"],
+            json!({
+                "source":"file", "path":key, "present":false, "mode":null, "owner_ok":null
+            })
+        );
+        fs::write(&key, SECRET).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+        let mode = probe();
+        error(&mode, "InvalidInput", "webhook_secret_mode");
+        assert_eq!(mode["error"]["detail"]["mode"], "0644");
+        assert_eq!(
+            mode["error"]["detail"]["fix"],
+            format!("chmod 600 {}", key.display())
+        );
+        assert_eq!(
+            mode["data"]["secret"],
+            json!({
+                "source":"file", "path":key, "present":true, "mode":"0644", "owner_ok":true
+            })
+        );
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let no_token = probe();
+        error(&no_token, "NoSuchPath", "webhook_secret_missing");
+        assert_eq!(no_token["error"]["detail"]["path"], json!(token));
+        assert_eq!(no_token["data"]["bearer"]["present"], false);
+        for reply in [missing, mode, no_token] {
+            let data = &reply["data"];
+            assert_eq!(data, &reply["error"]["detail"]["diagnostic"]);
+            assert_eq!(data["request"]["event"], WEBHOOK_EVENT_TEST);
+            assert!(data["request"]["signed_at"].is_null());
+            assert!(data["request"]["signature"].is_null());
+            assert_eq!(
+                data["response"],
+                json!({"ok":false,"http_status":null,"duration_ms":null})
+            );
+            assert!(!reply.to_string().contains(SECRET));
+        }
+        assert!(f.transport.requests().is_empty());
+        fs::write(&token, BEARER).unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let success = probe();
+        assert_eq!(success["ok"], true);
+        let requests = f.transport.requests();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+        assert!(req.has_bearer);
+        assert_eq!(req.attempt, 1);
+        assert_eq!(req.event, WEBHOOK_EVENT_TEST);
+        let body: Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(body["event"], WEBHOOK_EVENT_TEST);
+        assert_eq!(body["event_id"], req.event_id);
+        generated(&body["event_id"]);
+        assert_eq!(
+            success["data"],
+            json!({
+                "hook":"bot", "url":{"scheme":"https", "host":"bot.example.com", "port":443, "path":"<redacted>"},
+                "secret":{"source":"file", "path":key, "present":true, "mode":"0600", "owner_ok":true},
+                "bearer":{"source":"file", "path":token, "present":true, "mode":"0600", "owner_ok":true},
+                "signature_header":"X-Strata-Signature", "headers":["X-Synthetic"], "events":[],
+                "request":{"event":"webhook.test", "event_id":req.event_id, "bytes":req.body.len(),
+                    "signed_at":1797630067, "signature":"t=1797630067,v1=<redacted>"},
+                "response":{"http_status":200, "ok":true, "duration_ms":1}, "audit_error":null
+            })
+        );
+        assert_eq!(
+            f.outcomes(),
+            ["test_failed", "test_failed", "test_failed", "test_ok"]
+        );
+        assert!(!f.path(outbox::FILE).exists());
+        assert!(!tick(&core));
+    });
+}
+
+#[test]
+fn webhook_test_env_diagnostics_and_permanent_vs_transient_failures() {
+    let mut f = Fixture::new(&["bot", "off", "unset"], &[]);
+    f.fx.config.webhooks.get_mut(&name("off")).unwrap().enabled = false;
+    let unset = f.fx.config.webhooks.get_mut(&name("unset")).unwrap();
+    unset.secret_env = Some("UNSET".into());
+    unset.bearer_env = None;
+    let mut core = f.core();
+    let transport = Arc::new(RecordingTransport::new(
+        f.clock.clone(),
+        [
+            Http(401),
+            PostResult::CurlExit(60),
+            Http(503),
+            PostResult::Timeout,
+            Http(204),
+        ],
+    ));
+    core.opts.webhook_transport = transport.clone();
+    with_server(&core, |server| {
+        let probe = |hook| wire(server, "webhook_test", json!({"name":hook}));
+        error(&probe("off"), "InvalidInput", "webhook_hook");
+        let unset = probe("unset");
+        error(&unset, "InvalidInput", "webhook_secret_env_unset");
+        assert_eq!(unset["error"]["detail"]["name"], "UNSET");
+        assert_eq!(
+            unset["data"]["secret"],
+            json!({"source":"env", "name":"UNSET", "present":false})
+        );
+        assert!(unset["data"]["bearer"].is_null());
+        assert!(transport.requests().is_empty());
+        for (code, reason, status) in [
+            ("InvalidInput", "webhook_rejected", Some(401)),
+            ("InvalidInput", "webhook_rejected", None),
+            ("Busy", "webhook_delivery_failed", Some(503)),
+            ("Busy", "webhook_delivery_failed", None),
+        ] {
+            let reply = probe("bot");
+            error(&reply, code, reason);
+            let detail = &reply["error"]["detail"];
+            assert_eq!(detail["retry_safe"] == true, code == "Busy");
+            let data = &reply["data"];
+            assert_eq!(&detail["diagnostic"], data);
+            assert_eq!(
+                data["response"],
+                json!({"ok":false,"http_status":status,"duration_ms":1})
+            );
+            assert_eq!(
+                data["secret"],
+                json!({"source":"env","name":"NOTIFY_TEST_KEY","present":true})
+            );
+            assert_eq!(
+                data["bearer"],
+                json!({"source":"env","name":"NOTIFY_TEST_BEARER","present":true})
+            );
+            assert_eq!(data["request"]["signature"], "t=1797630067,v1=<redacted>");
+            assert_eq!(data["url"]["port"], 1);
+        }
+        f.clock.advance(Duration::from_secs(60));
+        assert!(!tick(&core));
+        assert_eq!(transport.requests().len(), 4);
+        assert_eq!(f.outcomes(), ["test_failed"; 5]);
+        assert!(f.lines(AUDIT).iter().all(|r| r["next_retry_ms"].is_null()));
+        fs::remove_file(f.path(AUDIT)).unwrap();
+        fs::create_dir(f.path(AUDIT)).unwrap();
+        let result = probe("bot");
+        assert_eq!(result["ok"], true);
+        assert!(result["data"]["audit_error"].is_string());
+        assert!(!f.path(outbox::FILE).exists());
+    });
 }
 
 #[test]
@@ -630,7 +1118,7 @@ fn delivery_pass(core: &Core) -> bool {
 
 // Keep the proof that the actual signature was absent from every sink
 // in memory. No request/header dumps, including on assertion failures.
-fn receive(listener: &TcpListener, core: &Core, attempt: u32, expected: &str) -> String {
+fn receive(listener: &TcpListener, core: &Core, attempt: u32, expected: Option<&str>) -> String {
     let deadline = Instant::now() + Duration::from_secs(4);
     let mut stream = loop {
         match listener.accept() {
@@ -662,7 +1150,14 @@ fn receive(listener: &TcpListener, core: &Core, attempt: u32, expected: &str) ->
     assert!(header("X-Strata-Delivery-Attempt") == attempt.to_string());
     let mut body = vec![0; header("Content-Length").parse().unwrap()];
     reader.read_exact(&mut body).unwrap();
-    assert!(body == expected.as_bytes());
+    if let Some(expected) = expected {
+        assert!(body == expected.as_bytes());
+    } else {
+        assert!(header("X-Strata-Event") == WEBHOOK_EVENT_TEST);
+        let payload: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["event"], WEBHOOK_EVENT_TEST);
+        assert!(payload["event_id"] == header("X-Strata-Event-Id"));
+    }
     let signature = header("X-Strata-Signature");
     let (t, hex) = signature
         .strip_prefix("t=")
@@ -684,7 +1179,7 @@ fn receive(listener: &TcpListener, core: &Core, attempt: u32, expected: &str) ->
 }
 
 #[test]
-fn real_curl_reloads_the_key_only_holds_drain_during_post_and_redacts_all_sinks() {
+fn webhook_rpc_real_curl_reloads_the_key_only_holds_drain_during_post_and_redacts_all_sinks() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut f = Fixture::new(&["bot"], &[]);
@@ -703,14 +1198,27 @@ fn real_curl_reloads_the_key_only_holds_drain_during_post_and_redacts_all_sinks(
     // even for sites already visited on other threads with no subscriber.
     let _other = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _guard = tracing::subscriber::set_default(trace.clone());
-    let emission = f.emit(&core.notify, ID);
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let fields = f.fields(ID);
+    let expected = build(&fields).unwrap();
+    let emitted = wire(
+        &server,
+        "webhook_emit",
+        json!({
+            "event":fields.event,"event_id":fields.event_id,"run_id":fields.run_id,"flow":fields.flow,
+            "step":fields.step,"reason":fields.reason,"summary":fields.summary,"action_required":fields.action_required
+        }),
+    );
+    assert_eq!(emitted["data"]["deliveries"][0]["state"], "queued");
     let mut signatures = Vec::new();
     const ROTATED: &str = "synthetic-rotated-secret";
     for (attempt, value) in [(1, SECRET), (2, ROTATED)] {
         fs::write(&key, value).unwrap();
         fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
         let hex = std::thread::scope(|s| {
-            let server = s.spawn(|| receive(&listener, &core, attempt, &emission.body.json));
+            let server = s.spawn(|| receive(&listener, &core, attempt, Some(&expected.json)));
             assert!(tick(&core));
             server.join().unwrap()
         });
@@ -720,13 +1228,29 @@ fn real_curl_reloads_the_key_only_holds_drain_during_post_and_redacts_all_sinks(
     }
     f.ended("delivered");
     assert!(signatures[0] != signatures[1]);
+    let before = f.lines(outbox::FILE);
+    let tested = std::thread::scope(|s| {
+        let receiver = s.spawn(|| receive(&listener, &core, 1, None));
+        let reply = wire(&server, "webhook_test", json!({"name":"bot"}));
+        signatures.push(receiver.join().unwrap());
+        reply
+    });
+    error(&tested, "Busy", "webhook_delivery_failed");
+    assert!(!delivery_pass(&core));
+    assert_eq!(before, f.lines(outbox::FILE));
+    assert_eq!(f.outcomes().last().unwrap(), "test_failed");
+    let replies = json!([emitted, tested]).to_string();
     let audit = fs::read_to_string(f.path(AUDIT)).unwrap();
     let outbox = fs::read_to_string(f.path(outbox::FILE)).unwrap();
     let alerts = f.fx.alerts().join("\n");
     let trace = trace.0.lock().unwrap();
     assert!(trace.contains("delivered"));
     assert!(f.lines(AUDIT).iter().all(|r| r["host"] == "127.0.0.1"));
+    assert!(trace.contains("test_failed"));
     for sink in [&audit, &outbox, &alerts, &*trace] {
+        assert!(!sink.contains("v1="));
+    }
+    for sink in [&audit, &outbox, &alerts, &*trace, &replies] {
         for token in [
             SECRET,
             ROTATED,
@@ -734,14 +1258,14 @@ fn real_curl_reloads_the_key_only_holds_drain_during_post_and_redacts_all_sinks(
             "canary-path",
             "canary-query",
             "canary-header",
-            "v1=",
             &signatures[0],
             &signatures[1],
+            &signatures[2],
         ] {
             assert!(!sink.contains(token), "sensitive value in webhook output");
         }
     }
-    for sink in [&audit, &alerts, &*trace] {
+    for sink in [&audit, &alerts, &*trace, &replies] {
         for text in ["private-summary", "private-reason", "private-command"] {
             assert!(!sink.contains(text), "unexpected payload text");
         }
