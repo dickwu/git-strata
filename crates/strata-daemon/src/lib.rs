@@ -23,6 +23,7 @@ pub mod fetch_after;
 pub mod handlers;
 pub mod launchd_socket;
 pub mod locks;
+mod notify;
 pub mod plist;
 pub mod purge;
 pub mod reload;
@@ -36,13 +37,20 @@ pub mod upstream;
 pub mod waiting;
 pub mod worker;
 
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 #[cfg(feature = "test-seams")]
 pub mod fixture;
 
-/// Confirm seams for isolated workers. Re-exporting these lets the CLI's
+/// Test seams for isolated workers. Re-exporting these lets the CLI's
 /// end-to-end tests inject a confirmer through the daemon dependency.
 #[cfg(feature = "test-seams")]
 pub mod seams {
+    pub use crate::notify::seams::{
+        RecordedRequest, RecordingTransport, WebhookClock, WebhookSeams,
+    };
     pub use strata_confirm::Confirmer;
     pub use strata_confirm::seams::{
         FakeClock, PromptLog, ScriptedAuth, Verdict, bypass_env_names,

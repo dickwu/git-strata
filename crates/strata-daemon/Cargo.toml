@@ -24,6 +24,7 @@ test-seams = ["strata-confirm/test-seams", "strata-gitio/test-seams", "strata-st
 
 [dependencies]
 strata-types = { path = "../strata-types" }
+strata-notify = { path = "../strata-notify" }
 strata-apfs = { path = "../strata-apfs" }
 strata-confirm = { path = "../strata-confirm" }
 strata-gitio = { path = "../strata-gitio" }

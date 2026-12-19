@@ -185,16 +185,21 @@ impl AuditFile {
     /// Best effort: a failure is logged and kept for `daemon_status`, and never
     /// changes the reply. A later success clears it.
     pub fn record(&self, value: &serde_json::Value) {
-        let written = serde_json::to_vec(value)
+        self.record_with(value, |e| {
+            tracing::warn!(path = %self.path.display(), error = %e, "audit_write_failed");
+        });
+    }
+
+    /// Sidecars with a stricter log allowlist supply their own warning.
+    pub(crate) fn record_with(&self, value: &serde_json::Value, warn: impl FnOnce(&io::Error)) {
+        let error = serde_json::to_vec(value)
             .map_err(io::Error::other)
-            .and_then(|line| self.append_line(&line));
-        let mut last = self.last_error.lock().unwrap_or_else(|p| p.into_inner());
-        match written {
-            Ok(()) => *last = None,
-            Err(e) => {
-                tracing::warn!(path = %self.path.display(), error = %e, "audit_write_failed");
-                *last = Some(e.to_string());
-            }
+            .and_then(|line| self.append_line(&line))
+            .err();
+        *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) =
+            error.as_ref().map(ToString::to_string);
+        if let Some(e) = error {
+            warn(&e);
         }
     }
 

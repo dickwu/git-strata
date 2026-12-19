@@ -743,6 +743,11 @@ pub fn serve(
             })
         });
         s.spawn(|| {
+            crate::notify::run(d.core, &|| {
+                done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
+            })
+        });
+        s.spawn(|| {
             crate::reload::run(d.core, &|| {
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })

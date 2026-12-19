@@ -1,7 +1,5 @@
-#[path = "../support/mod.rs"]
-mod support;
 use super::*;
-use support::*;
+use crate::test_support::*;
 
 fn prepare(fx: &Dfx) -> Core {
     fx.seed_pins();

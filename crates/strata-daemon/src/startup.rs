@@ -60,6 +60,10 @@ pub struct Options {
     pub install_path: String,
     /// One line for the human (stderr in production).
     pub alert: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Outbound webhooks: one bounded POST per call, on the delivery thread.
+    pub webhook_transport: Arc<dyn strata_notify::Transport>,
+    #[cfg(feature = "test-seams")]
+    pub webhook_seams: Option<crate::seams::WebhookSeams>,
     /// [`RECONCILE_EVERY`](crate::RECONCILE_EVERY) in production (§5.9);
     /// tests shorten it.
     pub reconcile_every: Duration,
@@ -86,6 +90,9 @@ impl Options {
             lock_wait: LOCK_WAIT,
             install_path: crate::install_path_for_home(home),
             alert: Arc::new(|line: &str| eprintln!("git-stratad: {line}")),
+            webhook_transport: Arc::new(strata_notify::CurlTransport::default()),
+            #[cfg(feature = "test-seams")]
+            webhook_seams: None,
             reconcile_every: crate::RECONCILE_EVERY,
             catch_up_every: crate::CATCH_UP_EVERY,
             config_poll_every: Duration::from_secs(2),
@@ -328,6 +335,7 @@ pub struct Core {
     pub busy: crate::busy::BusyLog,
     /// `request-ids.jsonl`: replies of writes sent with a `request_id`.
     pub(crate) request_ids: crate::request_ids::RequestIds,
+    pub(crate) notify: crate::notify::Notifier,
     /// `daemon_status.volume`: the data root's volume, sampled on a thread.
     pub volume: crate::volume::VolumeHandle,
     /// Status-bar §3.1: long work in flight (`daemon_status.activity`).
@@ -486,6 +494,7 @@ pub fn prepare_locked(
     Ok(Core {
         busy: Default::default(),
         request_ids: crate::request_ids::RequestIds::open(&opts.config_dir),
+        notify: crate::notify::Notifier::open(&opts),
         volume,
         catalog,
         commit: Mutex::new(()),
