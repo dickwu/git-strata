@@ -17,7 +17,10 @@ use strata_types::{Code, RepoName, RunId, StrataError};
 use crate::cutoff::{Clock, LocalTime};
 use crate::exec::Limits;
 use crate::run::{Notice, Notifier, RunFile};
-use crate::runner::{self, Context, Engine, Host, LockRequest, Locks, NewRun, RepoPaths, Resume};
+use crate::runner::{
+    self, Context, Engine, Host, LockRequest, Locks, NewRun, Proposal, ProposalState, RepoPaths,
+    Resume,
+};
 use crate::{Flow, Result};
 
 pub(super) const RUN_ID: &str = "r-abcdefgh23";
@@ -171,6 +174,7 @@ pub(super) struct Sent {
     pub(super) gate: Option<String>,
     pub(super) command: Option<String>,
     pub(super) summary: Option<String>,
+    pub(super) also: Option<String>,
 }
 
 /// Records every event. With `run_json` set it checks write-before-send:
@@ -216,6 +220,7 @@ impl Notifier for Recorder {
             gate: action.and_then(|a| a.gate.clone()),
             command: action.and_then(|a| a.command.clone()),
             summary: notice.summary.map(str::to_owned),
+            also: notice.also.map(str::to_owned),
         });
         Ok(())
     }
@@ -273,6 +278,10 @@ pub(super) struct FakeHost {
     pub(super) env: BTreeMap<String, String>,
     pub(super) workspace: PathBuf,
     pub(super) origin_reads: usize,
+    /// Every dependency proposal, in any state.
+    pub(super) deps: Vec<Proposal>,
+    /// `proposals` fails with this, if set.
+    pub(super) deps_down: bool,
 }
 
 impl Host for FakeHost {
@@ -290,6 +299,28 @@ impl Host for FakeHost {
     fn origin_head(&mut self) -> Result<String> {
         self.origin_reads += 1;
         Ok("0123abcd".into())
+    }
+
+    fn proposals(&mut self, repos: &[RepoName]) -> Result<Vec<Proposal>> {
+        if self.deps_down {
+            return Err(StrataError::new(Code::Unknown, "store unreadable"));
+        }
+        Ok(self
+            .deps
+            .iter()
+            .filter(|p| repos.contains(&p.repo))
+            .filter(|p| {
+                matches!(
+                    p.state,
+                    ProposalState::Pending | ProposalState::AwaitingPublish
+                )
+            })
+            .cloned()
+            .collect())
+    }
+
+    fn proposal(&mut self, id: u64) -> Result<Option<Proposal>> {
+        Ok(self.deps.iter().find(|p| p.id == id).cloned())
     }
 }
 
@@ -348,6 +379,8 @@ impl Harness {
                 env: BTreeMap::new(),
                 workspace,
                 origin_reads: 0,
+                deps: Vec::new(),
+                deps_down: false,
             },
             interrupt: Arc::new(AtomicBool::new(false)),
             context,

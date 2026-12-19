@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use strata_flow::cutoff::SystemClock;
 use strata_flow::run::{self as flow_run, NoNotifier, Notice, Notifier, RunFile};
 use strata_flow::runner::{
-    self, Context, Engine, Host, LockRequest, Locks, NewRun, NoLocks, RepoPaths, Resume,
+    self, Context, Engine, Host, LockRequest, Locks, NewRun, NoLocks, Proposal, ProposalState,
+    RepoPaths, Resume,
 };
 use strata_flow::{
     AssembledFlow, Flow, Layers, RunState, Step, ValidationContext, WebhookOverride, render_raw,
@@ -37,7 +38,7 @@ use strata_types::{Code, Config, RepoName, RunId, SessionId, StrataError};
 use crate::args::{FlowCmd, FlowRunArgs};
 use crate::ctx::Ctx;
 use crate::envelope::Envelope;
-use crate::rpc::Kind;
+use crate::rpc::{CallError, Kind};
 use crate::{Result, handoff, interrupt, ro};
 
 /// A layer file larger than this is refused rather than read.
@@ -108,7 +109,6 @@ fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
     }
     let config = ctx.config()?;
     let loaded = load(ctx, &config, &args)?;
-    check_supported(&loaded.assembled.flow)?;
     if args.dry_run {
         return Ok(Envelope::ok(dry_run(ctx, &config, &loaded)));
     }
@@ -278,23 +278,6 @@ fn read_layer(path: &Path) -> Result<Option<Value>> {
     }
 }
 
-/// The runner refuses these before it creates anything; refuse them before
-/// the run directory exists too.
-fn check_supported(flow: &Flow) -> Result<()> {
-    match flow
-        .steps
-        .iter()
-        .find(|s| s.gate.is_some() || s.review_loop.is_some())
-    {
-        Some(step) => Err(StrataError::new(
-            Code::Unsupported,
-            "review_loop and gate steps are not supported by this runner yet",
-        )
-        .with_detail(json!({"reason": "flow_step_unsupported", "step": step.name}))),
-        None => Ok(()),
-    }
-}
-
 /// `flow.lock` when the flow declares any lock, `webhook.emit` when the
 /// config has any hook (§4.13). A lock cannot be done without, so it is
 /// refused up front rather than degraded.
@@ -349,6 +332,12 @@ fn drive(
                 .keys()
                 .map(|n| n.as_str().to_owned())
                 .collect(),
+            subscribed: config
+                .webhooks
+                .iter()
+                .filter(|(_, hook)| hook.enabled)
+                .map(|(n, hook)| (n.as_str().to_owned(), hook.events.clone()))
+                .collect(),
             overrides: flow
                 .webhooks
                 .iter()
@@ -365,6 +354,7 @@ fn drive(
         Box::new(NoLocks)
     };
     let mut host = CliHost {
+        ctx,
         config: config.clone(),
         session,
         main_repo: flow.repo.clone(),
@@ -531,6 +521,7 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
                 "log": log,
                 "cause": cause,
                 "step_error": step_error,
+                "step_reason": record.and_then(|r| r.reason.clone()),
             }));
             Envelope::err_with(error, data)
         }
@@ -570,7 +561,6 @@ fn resume(ctx: &Ctx, id: &str, name: Option<&str>, options: Resume) -> Result<En
             ),
         );
     }
-    check_supported(&flow)?;
     require_features(ctx, &config, &flow)?;
     interrupt::install();
     // Built-ins are supplied again, not persisted: `branch` is the main
@@ -604,7 +594,6 @@ fn is_refusal(e: &StrataError) -> bool {
                 | "flow_resume_choice"
                 | "flow_resume_step"
                 | "flow_mismatch"
-                | "flow_step_unsupported"
         )
     )
 }
@@ -930,13 +919,14 @@ fn preview_raw(source: &str, vars: &BTreeMap<String, String>) -> String {
 
 // ----- host -----------------------------------------------------------------
 
-struct CliHost {
+struct CliHost<'a> {
+    ctx: &'a Ctx,
     config: Config,
     session: Option<SessionId>,
     main_repo: Option<RepoName>,
 }
 
-impl Host for CliHost {
+impl Host for CliHost<'_> {
     fn env_var(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
     }
@@ -995,6 +985,106 @@ impl Host for CliHost {
             .with_detail(json!({"reason": "flow_origin_head"}))),
         }
     }
+
+    /// `deps_list` per repo, as `git-strata deps list` reads it: the daemon,
+    /// or the read-only store when it is down.
+    fn proposals(&mut self, repos: &[RepoName]) -> Result<Vec<Proposal>> {
+        let mut out = Vec::new();
+        for repo in repos {
+            match self
+                .ctx
+                .try_call("deps_list", json!({"repo": repo}), Kind::Read)
+            {
+                Ok(v) => {
+                    let listed = v["proposals"].as_array().cloned().unwrap_or_default();
+                    for p in listed {
+                        let p: Listed = serde_json::from_value(p).map_err(|e| {
+                            StrataError::new(Code::Unknown, "unreadable deps_list reply")
+                                .with_detail(json!({"reason": "flow_deps", "error": e.to_string()}))
+                        })?;
+                        out.push(proposal_of(p.id, p.repo, p.origin, p.state));
+                    }
+                }
+                Err(CallError::Down(_)) => {
+                    let store = ro::open_store(&self.config)?;
+                    let open = strata_deps::open_proposals(&store, Some(repo))?;
+                    out.extend(
+                        open.into_iter()
+                            .map(|p| proposal_of(p.id, p.repo, p.origin, p.state)),
+                    );
+                }
+                Err(e) => return Err(e.into_error()),
+            }
+        }
+        // `deps_list` has only open proposals. A replaced proposal of this
+        // session is in the gate's scope too, and is judged by its
+        // replacement (§4.11), which may come from main.
+        if let Some(session) = &self.session {
+            let store = ro::open_store(&self.config)?;
+            for repo in repos {
+                for r in store.proposals(Some(repo), false)? {
+                    if let (strata_store::ProposalStatus::Superseded, Some(by), Some(origin)) =
+                        (r.status, r.superseded_by, &r.origin)
+                        && origin == session
+                    {
+                        out.push(Proposal {
+                            id: r.id.get(),
+                            repo: r.repo.clone(),
+                            session: Some(origin.clone()),
+                            state: ProposalState::Superseded { by: by.get() },
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// A proposal in any state, from the read-only store.
+    fn proposal(&mut self, id: u64) -> Result<Option<Proposal>> {
+        let Ok(id) = strata_types::ProposalId::try_from(id) else {
+            return Ok(None);
+        };
+        let store = ro::open_store(&self.config)?;
+        match strata_deps::get_proposal(&store, id) {
+            Ok(p) => Ok(Some(proposal_of(p.id, p.repo, p.origin, p.state))),
+            Err(e) if e.code == Code::NoSuchProposal => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// The fields of a `deps_list` proposal a deps gate reads; the rest of the
+/// reply is ignored.
+#[derive(serde::Deserialize)]
+struct Listed {
+    id: strata_types::ProposalId,
+    repo: RepoName,
+    origin: strata_deps::ProposalOrigin,
+    state: strata_deps::ProposalState,
+}
+
+fn proposal_of(
+    id: strata_types::ProposalId,
+    repo: RepoName,
+    origin: strata_deps::ProposalOrigin,
+    state: strata_deps::ProposalState,
+) -> Proposal {
+    use strata_deps::{ProposalOrigin as O, ProposalState as S};
+    Proposal {
+        id: id.get(),
+        repo,
+        session: match origin {
+            O::Main => None,
+            O::Session { session } => Some(session),
+        },
+        state: match state {
+            S::AwaitingPublish => ProposalState::AwaitingPublish,
+            S::Pending => ProposalState::Pending,
+            S::Applied => ProposalState::Applied,
+            S::Superseded { by } => ProposalState::Superseded { by: by.get() },
+        },
+    }
 }
 
 // ----- notifier -------------------------------------------------------------
@@ -1022,6 +1112,8 @@ struct DaemonNotifier<'a> {
     root: PathBuf,
     hooks: Vec<String>,
     overrides: BTreeMap<String, WebhookOverride>,
+    /// Each enabled hook's configured `events`.
+    subscribed: BTreeMap<String, Vec<String>>,
 }
 
 impl DaemonNotifier<'_> {
@@ -1042,15 +1134,23 @@ impl DaemonNotifier<'_> {
                 .collect(),
         )
     }
-}
 
-impl Notifier for DaemonNotifier<'_> {
-    fn emit(&mut self, notice: &Notice<'_>) -> Result<()> {
-        let hooks = match self.selected(notice.event) {
-            Some(hooks) if hooks.is_empty() => return Ok(()),
-            Some(hooks) => hooks,
-            None => Vec::new(),
-        };
+    /// Whether `hook` gets `event`: configured for it, and not narrowed
+    /// away by the flow.
+    fn reaches(&self, hook: &str, event: &str) -> bool {
+        let configured = self
+            .subscribed
+            .get(hook)
+            .is_some_and(|events| events.iter().any(|e| e == event));
+        configured
+            && match self.overrides.get(hook) {
+                None => true,
+                Some(WebhookOverride::Disabled) => false,
+                Some(WebhookOverride::Events { events }) => events.iter().any(|e| e == event),
+            }
+    }
+
+    fn send(&self, notice: &Notice<'_>, event: &str, hooks: Vec<String>) -> Result<()> {
         let run_id = notice.run_id.as_str();
         // A verdict that cannot be projected is left out, not fatal.
         let verdict = notice
@@ -1060,7 +1160,7 @@ impl Notifier for DaemonNotifier<'_> {
         self.ctx.call(
             "webhook_emit",
             json!({
-                "event": notice.event, "hooks": hooks, "event_id": notice.event_id,
+                "event": event, "hooks": hooks, "event_id": notice.event_id,
                 "run_id": run_id, "flow": notice.flow, "session": notice.session,
                 "ticket": notice.ticket, "step": notice.step, "status": notice.status,
                 "reason": notice.reason, "action_required": notice.action_required,
@@ -1069,6 +1169,30 @@ impl Notifier for DaemonNotifier<'_> {
             }),
             Kind::Write,
         )?;
+        Ok(())
+    }
+}
+
+impl Notifier for DaemonNotifier<'_> {
+    fn emit(&mut self, notice: &Notice<'_>) -> Result<()> {
+        match self.selected(notice.event) {
+            Some(hooks) if hooks.is_empty() => {}
+            Some(hooks) => self.send(notice, notice.event, hooks)?,
+            None => self.send(notice, notice.event, Vec::new())?,
+        }
+        // §1.4: `review.blocked` goes only to the hooks that subscribe to it
+        // and got no `flow.*` event of this transition; one POST per hook.
+        if let Some(also) = notice.also {
+            let hooks: Vec<String> = self
+                .hooks
+                .iter()
+                .filter(|h| self.reaches(h, also) && !self.reaches(h, notice.event))
+                .cloned()
+                .collect();
+            if !hooks.is_empty() {
+                self.send(notice, also, hooks)?;
+            }
+        }
         Ok(())
     }
 }
@@ -1286,6 +1410,7 @@ mod tests {
             root: PathBuf::from("/nonexistent"),
             hooks: vec!["a".into(), "b".into(), "c".into()],
             overrides: BTreeMap::new(),
+            subscribed: BTreeMap::new(),
         };
         assert_eq!(n.selected("flow.failed"), None);
         n.overrides.insert("a".into(), WebhookOverride::Disabled);
@@ -1300,5 +1425,52 @@ mod tests {
             n.selected("flow.completed"),
             Some(vec!["b".to_owned(), "c".to_owned()])
         );
+    }
+
+    #[test]
+    fn review_blocked_reaches_only_hooks_without_the_flow_event() {
+        let ctx = Ctx {
+            paths: crate::env::Paths {
+                home: PathBuf::from("/nonexistent"),
+                config_dir: PathBuf::from("/nonexistent"),
+                config_file: PathBuf::from("/nonexistent/config.toml"),
+                socket: PathBuf::from("/nonexistent/daemon.sock"),
+                pins: PathBuf::from("/nonexistent/pins.json"),
+            },
+            wait: Default::default(),
+        };
+        let events = |list: &[&str]| list.iter().map(|&e| e.to_owned()).collect::<Vec<_>>();
+        let mut n = DaemonNotifier {
+            ctx: &ctx,
+            root: PathBuf::from("/nonexistent"),
+            hooks: vec!["both".into(), "flow".into(), "review".into(), "off".into()],
+            overrides: BTreeMap::new(),
+            subscribed: [
+                ("both", events(&["flow.parked", "review.blocked"])),
+                ("flow", events(&["flow.parked"])),
+                ("review", events(&["review.blocked"])),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect(),
+        };
+        let gets = |n: &DaemonNotifier<'_>| -> Vec<&str> {
+            ["both", "flow", "review", "off"]
+                .into_iter()
+                .filter(|h| n.reaches(h, "review.blocked") && !n.reaches(h, "flow.parked"))
+                .collect()
+        };
+        assert_eq!(gets(&n), ["review"]);
+        // A flow that narrows `both` away from flow.parked hands it review.blocked.
+        n.overrides.insert(
+            "both".into(),
+            WebhookOverride::Events {
+                events: events(&["review.blocked"]),
+            },
+        );
+        assert_eq!(gets(&n), ["both", "review"]);
+        n.overrides
+            .insert("review".into(), WebhookOverride::Disabled);
+        assert_eq!(gets(&n), ["both"]);
     }
 }

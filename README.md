@@ -28,6 +28,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Headless command sequences](#headless-command-sequences)
 - [Handoff directories](#handoff-directories)
 - [Outbound webhooks](#outbound-webhooks)
+- [Flows](#flows)
 - [Release builds from a session](#release-builds-from-a-session)
 - [Publish conflicts: fix and rerun](#publish-conflicts-fix-and-rerun)
 - [Confirmation gate (Touch ID / TTY)](#confirmation-gate-touch-id--tty)
@@ -1005,6 +1006,22 @@ the report. If the file names a run, it must agree with `--run` when given.
 
 Opt in to `deps.proposal_created` to have the daemon notify you when a new
 proposal is pending approval. The first scan per repo skips existing proposals.
+
+## Flows
+
+`git-strata flow run NAME` runs a JSON flow from
+`<config dir>/flows/NAME.json` (or the main checkout's
+`.git-strata/flows/NAME.json`) step by step on this Mac: commands, a
+`review_loop` (an agent reviews, another fixes, up to `max_rounds`; verdicts
+go through `git-strata handoff verdict --review ROUND:SCOPE`), and a
+`gate: "deps"` step that waits while a dependency proposal of the session is
+pending approval. Steps never get a terminal, so a gated command, a pending
+proposal or a reviewer's `blocked` stops the run at `waiting_human` with the
+command for the human; `git-strata flow resume RUN_ID` continues it.
+`flow run NAME --dry-run` checks a flow without running it, and
+[examples/flows/release.json](examples/flows/release.json) is an example.
+Details: [docs/modules/flow.md](docs/modules/flow.md); outcomes:
+[skills/git-strata/errors.md](skills/git-strata/errors.md#flows).
 
 ## Release builds from a session
 

@@ -878,8 +878,17 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   the static checks. A layer file is a regular file of at most 256 KiB holding
   a JSON object. Failures are `InvalidInput` / `flow_invalid` with
   `{rule, step, field, message}`; neither a value nor a parser message is
-  echoed. `review_loop` and `gate` steps are refused up front with
-  `Unsupported` / `flow_step_unsupported`, before anything is created.
+  echoed. A `review_loop` step needs `--session`, and so does a
+  session-scoped `gate: "deps"` step (`flow_needs_session`); a gate's
+  `repos` must be configured repos (see [flow.md](flow.md)).
+- **Review loops and deps gates.** The runner in `strata-flow` runs them
+  ([flow.md](flow.md)). For a gate the CLI supplies the proposals: the
+  read-only `deps_list` per repo, or `strata_deps::open_proposals` on the
+  read-only store when the daemon is down, plus the session's
+  `Superseded` proposals from the read-only store's history (`deps_list`
+  lists open ones only); a replacement is followed through
+  `strata_deps::get_proposal` on the read-only store. Only the
+  `id`, `repo`, `origin` and `state` of a listed proposal are read.
 - **`--dry-run`** stops after the checks: `data` has `layers`
   (`{layer, path, found}`), the merged flow (`resolved`), and per step
   `skipped` / `skip_reason` (`skip`, `var_preset`) and a `preview` with every
@@ -908,17 +917,26 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   `reason`, `action_required`, a verdict projected as for `webhook emit
   --verdict-file`, and `handoff_manifest`. The flow's `webhooks` only narrow
   the configured hooks (`false` drops a hook, `{events}` keeps it for those
-  events); the daemon still applies each hook's own subscription. A failed
-  send leaves the event `pending` in `run.json` for the next runner.
+  events); the daemon still applies each hook's own subscription. A
+  transition that ends a review loop on `blocked` or exhausted rounds also
+  sends `review.blocked`, with the same event ID, to exactly the hooks that
+  subscribe to it (after the flow's narrowing) and get no `flow.*` event of
+  that transition. A failed send leaves the event `pending` in `run.json`
+  for the next runner.
 - **Outcomes.** stdout is one envelope when the runner stops; progress
   (event and step names only) goes to stderr. `data` is always
   `{run_id, state, handoff_dir, step, events}`, `events` being the events
   this invocation recorded. `completed` is ok. `waiting_human` is `NotTty` /
   `flow_waiting_human` with `{run_id, gate, command, commands, resume, cause,
-  step}`. `parked` is `Busy` / `flow_parked` with `{run_id, cause, step, fix,
-  retry_safe: false}`. `failed` is `flow_step_failed` with the step's own
-  code from its envelope (`detail.step_error`) or `CheckFailed`, plus `{step,
-  exit, log}`; other causes are `flow_failed` with `detail.cause`
+  step}` (`cause` `deps_pending`: gate `deps_approve`, one `git-strata deps
+  approve ID` per pending proposal in `commands`; `review_blocked`: no
+  command, read the round's `findings.md`). `parked` is `Busy` /
+  `flow_parked` with `{run_id, cause, step, fix, retry_safe: false}` (`cause`
+  includes `review_rounds_exhausted`). `failed` is `flow_step_failed` with
+  the step's own code from its envelope (`detail.step_error`) or
+  `CheckFailed`, plus `{step, exit, log, step_reason}` (`step_reason` is the
+  step record's reason, such as `verdict_missing`, `deps_unavailable` or
+  `review_rounds_exhausted`); other causes are `flow_failed` with `detail.cause`
   (`corrupt_state` → `Corrupt`, `engine_error` → `Unknown`, `aborted` and the
   rest → `CheckFailed`). SIGINT or SIGTERM parks the run (`interrupted`) and
   the command exits 130 or 143 after printing the envelope.

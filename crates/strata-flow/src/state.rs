@@ -14,6 +14,10 @@ pub const EVENT_PARKED: &str = "flow.parked";
 pub const EVENT_COMPLETED: &str = "flow.completed";
 /// Sent after a `"milestone": true` step completes. Not a transition.
 pub const EVENT_STEP_COMPLETED: &str = "step.completed";
+/// Carried along by a review loop's stop (§4.8): a review verdict of
+/// `blocked`, or exhausted rounds. Only hooks that subscribe to it and get
+/// no `flow.*` event for the same transition receive it (§1.4).
+pub const EVENT_REVIEW_BLOCKED: &str = "review.blocked";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

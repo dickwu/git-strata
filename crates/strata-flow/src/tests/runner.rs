@@ -925,13 +925,13 @@ fn a_live_runner_blocks_start_and_resume() {
 }
 
 #[test]
-fn unsupported_steps_and_mismatched_flows_are_refused_up_front() {
+fn empty_and_mismatched_flows_are_refused_up_front() {
     let mut h = Harness::new();
-    let gated = flow(json!({}), json!([{"name": "deps-gate", "gate": "deps"}]));
-    let e = h.start(&gated).unwrap_err();
+    let empty = flow(json!({}), json!([]));
+    let e = h.start(&empty).unwrap_err();
     assert_eq!(
         (e.code, reason_of(&e)),
-        (Code::Unsupported, json!("flow_step_unsupported"))
+        (Code::InvalidInput, json!("flow_invalid"))
     );
     assert!(!h.context.layout.run_json().exists());
 

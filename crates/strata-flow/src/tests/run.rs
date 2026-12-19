@@ -40,6 +40,7 @@ fn parked(store: &mut RunStore, clock: &TestClock, quiet: bool) -> u64 {
             ..ActionRequired::default()
         }),
         verdict: None,
+        also: None,
     };
     store
         .transition(

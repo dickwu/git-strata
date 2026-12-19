@@ -93,6 +93,13 @@ pub struct Step {
     pub gate: Option<Gate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review_loop: Option<ReviewLoop>,
+    /// `gate: "deps"` only (§4.11): whose proposals the gate looks at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GateScope>,
+    /// `gate: "deps"` only: the repos it checks. Default: every repo the
+    /// flow names.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<RepoName>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,6 +161,24 @@ pub struct ReviewLoop {
     pub fix: ReviewCommand,
 }
 
+impl Flow {
+    /// Every repo the flow names: its own, each step's, and each review
+    /// command's, sorted and without repeats. A deps gate's default
+    /// `repos` (§4.11), and the repos of a review request.
+    pub fn named_repos(&self) -> Vec<RepoName> {
+        let mut repos = std::collections::BTreeSet::new();
+        repos.extend(self.repo.iter().cloned());
+        for step in &self.steps {
+            repos.extend(step.repo.iter().cloned());
+            if let Some(review) = &step.review_loop {
+                repos.extend(review.review.repo.iter().cloned());
+                repos.extend(review.fix.repo.iter().cloned());
+            }
+        }
+        repos.into_iter().collect()
+    }
+}
+
 fn max_rounds() -> u8 {
     2
 }
@@ -185,6 +210,17 @@ pub struct ReviewCommand {
 #[serde(rename_all = "snake_case")]
 pub enum Gate {
     Deps,
+}
+
+/// `gate: "deps"`'s `scope` (§4.11).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateScope {
+    /// Only proposals whose origin is the run's session.
+    #[default]
+    Session,
+    /// Every pending proposal on the gate's repos.
+    Repo,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

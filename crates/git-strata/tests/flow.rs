@@ -645,3 +645,156 @@ fn a_session_flow_runs_in_the_workspace_under_a_real_daemon_lock() {
     let methods = live.requests.lock().unwrap().clone();
     assert!(methods.iter().any(|m| m == "flow_lock"), "{methods:?}");
 }
+
+/// A fake daemon whose `deps_list` reports `proposals` for every repo.
+fn deps_daemon(home: &Home, proposals: Value) -> FakeDaemon {
+    FakeDaemon::start(&home.socket(), move |q| {
+        let id = &q["id"];
+        match q["method"].as_str() {
+            Some("daemon_status") => {
+                json!({"id": id, "ok": true, "data": {"features": ["flow.lock", "webhook.emit"]}})
+            }
+            Some("deps_list") => {
+                json!({"id": id, "ok": true, "data": {"proposals": proposals.clone()}})
+            }
+            _ => {
+                json!({"id": id, "ok": false, "error": {"code": "Unsupported", "message": "no", "detail": {"reason": "unknown_method"}}})
+            }
+        }
+    })
+}
+
+#[test]
+fn a_deps_gate_waits_for_approval_and_passes_once_nothing_is_pending() {
+    let home = with_store();
+    write_flow(
+        &home,
+        "gate",
+        flow(
+            "gate",
+            json!({}),
+            json!([
+                {"name": "deps-gate", "gate": "deps", "scope": "repo", "repos": ["tool"]},
+                {"name": "after", "run": "true"},
+            ]),
+        ),
+    );
+    // Extra fields of the reply are ignored; AwaitingPublish does not block.
+    let pending = json!([
+        {"id": 612, "repo": "tool", "origin": {"kind": "Main"}, "state": {"kind": "Pending"},
+         "from": "x", "created": "2026-12-18T10:00:00Z"},
+        {"id": 613, "repo": "tool", "origin": {"kind": "Session", "session": "s-zdlxo47f"},
+         "state": {"kind": "AwaitingPublish"}},
+    ]);
+    let daemon = deps_daemon(&home, pending);
+    let r = home.run(&["flow", "run", "gate"]);
+    let env = refused(&r, "NotTty", "flow_waiting_human");
+    let run_id = env["data"]["run_id"].as_str().unwrap().to_owned();
+    let detail = &env["error"]["detail"];
+    assert_eq!(detail["cause"], "deps_pending");
+    assert_eq!(detail["gate"], "deps_approve");
+    assert_eq!(detail["command"], "git-strata deps approve 612");
+    assert_eq!(detail["step"], "deps-gate");
+    let file = run_json(&home, &run_id);
+    assert_eq!(file["wait"]["proposals"], json!([612]));
+    let listed: Vec<Value> = daemon
+        .operations()
+        .into_iter()
+        .filter(|q| q["method"] == "deps_list")
+        .map(|q| q["params"].clone())
+        .collect();
+    assert_eq!(listed, [json!({"repo": "tool"})]);
+
+    // Still pending on resume: waiting again.
+    let r = home.run(&["flow", "resume", &run_id]);
+    refused(&r, "NotTty", "flow_waiting_human");
+    drop(daemon);
+
+    // Daemon down: the read-only store has no open proposal, and the run
+    // asks it for 612 by ID too; there is none, so the gate passes.
+    let r = home.run(&["flow", "resume", &run_id]);
+    let data = r.ok();
+    assert_eq!(data["state"], "completed", "{r:?}");
+    let file = run_json(&home, &run_id);
+    assert_eq!(file["steps"][0]["reason"], "deps_approved");
+}
+
+#[test]
+fn a_review_loop_publishes_verdicts_through_handoff_verdict() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    // Round 1 asks for changes, round 2 approves; fix records its inputs.
+    script(
+        &live.home,
+        "review",
+        r#"bin=$1; run=$2; round=$3
+status=approved
+[ "$round" = 1 ] && status=changes_requested
+printf 'finding in round %s\n' "$round" > "$4"
+"$bin" handoff verdict --run "$run" --review "$round:code" --status "$status" --blocking 1 --summary "round $round" >/dev/null
+"#,
+    );
+    let fixed = live.home.path().join("fixed");
+    script(
+        &live.home,
+        "fix",
+        &format!("echo \"$1 $2 $(cat \"$3\")\" >> '{}'\n", fixed.display()),
+    );
+    write_flow(
+        &live.home,
+        "rev",
+        flow(
+            "rev",
+            json!({"repo": "tool"}),
+            json!([{
+                "name": "review",
+                "review_loop": {
+                    "scope": "code",
+                    "review": {"run": "sh {{ home }}/review.sh {{ strata_bin }} {{ run_id }} {{ review.round }} {{ review.findings }}"},
+                    "fix": {"run": "sh {{ home }}/fix.sh {{ review.round }} {{ review.status }} {{ review.findings }}"},
+                },
+            }]),
+        ),
+    );
+    live.serve(|_| {
+        let session = live.new_session("PROJ-8", "tool");
+        let r = live.run(&["flow", "run", "rev", "--session", session.as_str()]);
+        let data = r.ok();
+        assert_eq!(data["state"], "completed", "{r:?}");
+        let run_id = data["run_id"].as_str().unwrap();
+        assert_eq!(
+            fs::read_to_string(&fixed).unwrap(),
+            "1 changes_requested finding in round 1\n"
+        );
+        let dir = PathBuf::from(data["handoff_dir"].as_str().unwrap()).join("reviews");
+        assert!(dir.parent().unwrap().ends_with(run_id));
+        let request: Value =
+            serde_json::from_slice(&fs::read(dir.join("r2-code/request.json")).unwrap()).unwrap();
+        assert_eq!(request["target"]["session"], session.as_str());
+        assert_eq!(
+            request["previous"]["verdict"],
+            "reviews/r1-code/verdict.json"
+        );
+        let ws = live.ws(&session, "tool");
+        assert_eq!(
+            fs::canonicalize(
+                request["target"]["repos"]["tool"]["workspace"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+            fs::canonicalize(ws).unwrap()
+        );
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join("../manifest.json")).unwrap()).unwrap();
+        let reviews: Vec<(&str, &str)> = manifest["reviews"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["dir"].as_str().unwrap(), r["status"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            reviews,
+            [("r1-code", "changes_requested"), ("r2-code", "approved")]
+        );
+    });
+}

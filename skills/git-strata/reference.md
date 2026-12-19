@@ -262,6 +262,43 @@ redacted signature), `response` (HTTP status, ok, duration in ms) and `audit_err
 A credential failure leaves timing, signature and HTTP status null. See
 [errors.md](errors.md#outbound-webhooks) for recovery.
 
+## Flows
+
+A flow is a JSON file (`<config dir>/flows/NAME.json`, then the main
+checkout's `.git-strata/flows/NAME.json`) that the local runner executes step
+by step. `flow run NAME [--session S] [--var K=V]... [--skip STEP]...
+[--dry-run]` starts it, `flow resume RUN_ID [--rerun STEP | --skip STEP |
+--abort]` continues it, and `flow status [RUN_ID | --session S | --all]`
+reads it without the daemon. `--dry-run` creates and runs nothing; use it to
+check a flow first. Every reply is one envelope when the runner stops; read
+[errors.md](errors.md#flows) for each outcome. An example:
+`examples/flows/release.json` in the git-strata repository.
+
+- Steps run with stdin `/dev/null` and no TTY. A gated command (`publish`,
+  `push`, `deps approve`) stops the run at `waiting_human`: hand the human
+  `detail.command`, then run `detail.resume`. Never fake a terminal and never
+  edit `run.json`.
+- **`review_loop`** (needs `--session`): each round writes
+  `reviews/r<ROUND>-<SCOPE>/request.json`, runs `review`, then reads the
+  round's `verdict.json`. A reviewer step ends with `git-strata handoff
+  verdict --run RUN_ID --review ROUND:SCOPE --status approved |
+  changes_requested | blocked [--blocking N] [--summary TEXT]`, with the
+  long text in `{{ review.findings }}`. `approved` ends the loop;
+  `changes_requested` runs `fix` and the next round, up to `max_rounds`
+  (default 2), then parks with `review_rounds_exhausted` (or fails with
+  `on_exhausted: "abort"`); `blocked` waits for a human (`review_blocked`).
+  No verdict is `verdict_missing`, handled by the step's `error_policy`.
+  `{{ review.round }}`, `{{ review.scope }}`, `{{ review.request }}`,
+  `{{ review.findings }}`, `{{ review.verdict_path }}`, `{{ review.status }}`
+  and `{{ review.blocking }}` are available to `review` and `fix`.
+- **`gate: "deps"`** checks dependency proposals: with `scope: "session"`
+  (default, needs `--session`) those from the run's session, with `scope:
+  "repo"` all of them, on `repos` (default: every repo the flow names).
+  Pending ones stop the run at `waiting_human` (`deps_pending`) with one
+  `git-strata deps approve ID` per proposal in `detail.commands`; those are
+  the human's (Touch ID or TTY). After they approved, `flow resume` checks
+  again. A replaced proposal is judged by its replacement.
+
 ## Behaviour notes
 
 - In `upstream.repos.R`, optional `shared_paths` lists files changed on

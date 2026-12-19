@@ -18,8 +18,8 @@ use strata_handoff::layout::{valid_scope, valid_step_name};
 use strata_types::{Code, Config, RepoName, StrataError, WebhookName};
 
 use crate::{
-    AfterHuman, AssembledFlow, ErrorPolicy, Flow, Result, ReviewCommand, SCHEMA_VERSION, Step,
-    StepCutoff, VariableRef, WebhookOverride, When, is_builtin, render_shell, scan_template,
+    AfterHuman, AssembledFlow, ErrorPolicy, Flow, GateScope, Result, ReviewCommand, SCHEMA_VERSION,
+    Step, StepCutoff, VariableRef, WebhookOverride, When, is_builtin, render_shell, scan_template,
 };
 
 /// Facts from outside the flow document.
@@ -414,6 +414,7 @@ impl<'a> Validator<'a> {
                 self.step_repo(at, &format!("{field}.repo"), repo)?;
             }
         }
+        self.session_needs(at, step)?;
         self.env(at, Phase::Before, "env", &step.env)?;
         self.templates(at, step)?;
         if let Some(when) = &step.when {
@@ -484,6 +485,45 @@ impl<'a> Validator<'a> {
                 "F12",
                 field,
                 format!("runs in repo `{repo}` and needs a session; pass --session"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// F12 for the step forms that need a session: a review loop (its
+    /// `request.json` names the session) and a deps gate scoped to the
+    /// session. A gate's `repos` must be configured.
+    fn session_needs(&self, at: At, step: &Step) -> Result<()> {
+        if step.repos.as_ref().is_some_and(Vec::is_empty) {
+            return Err(at.fail("F12", "repos", "names at least one repo"));
+        }
+        let mut seen = BTreeSet::new();
+        for repo in step.repos.iter().flatten() {
+            self.known_repo(at, "repos", repo)?;
+            if !seen.insert(repo) {
+                return Err(at.fail("F12", "repos", format!("`{repo}` is listed twice")));
+            }
+        }
+        if step.gate.is_some() && step.repos.is_none() && self.flow.named_repos().is_empty() {
+            return Err(at.fail(
+                "F12",
+                "repos",
+                "the deps gate has no repo to check; set repos, or a flow or step repo",
+            ));
+        }
+        let field = if step.review_loop.is_some() {
+            "review_loop"
+        } else if step.gate.is_some() && step.scope.unwrap_or_default() == GateScope::Session {
+            "gate"
+        } else {
+            return Ok(());
+        };
+        if !self.context.session {
+            return Err(at.fail_with(
+                "flow_needs_session",
+                "F12",
+                field,
+                "needs a session; pass --session",
             ));
         }
         Ok(())
@@ -837,6 +877,16 @@ fn command_form(at: At, step: &Step) -> Result<()> {
     }
     if step.args.is_some() && step.command.is_none() {
         return Err(at.fail("F4", "args", "args requires command"));
+    }
+    if step.gate.is_none() {
+        for (field, present) in [
+            ("scope", step.scope.is_some()),
+            ("repos", step.repos.is_some()),
+        ] {
+            if present {
+                return Err(at.fail("F4", field, format!("{field} requires gate")));
+            }
+        }
     }
     for (field, inner) in inner_commands(step) {
         if inner.run.is_some() == inner.command.is_some() {

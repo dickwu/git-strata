@@ -25,7 +25,7 @@ This file is the short path. Read the linked files when you hit their topic:
 
 | File | Read it when |
 | --- | --- |
-| [reference.md](reference.md) | you need a command's flags, its `data` shape, or the full `detail.reason` list |
+| [reference.md](reference.md) | you need a command's flags, its `data` shape, or the full `detail.reason` list, or you run a flow (`flow run`, review loops, deps gates) |
 | [sync.md](sync.md) | `sync --check` is not clean, or you get `sync_conflict`, `HeadMoved`, `waiting`, `base_diverged`, `move_conflict` |
 | [publish.md](publish.md) | you publish, hit a publish `Conflict`, change dependencies, or `rm` says `Dirty` |
 | [dev-ports.md](dev-ports.md) | you start a dev server or `tauri dev`, or get `PortInUse` |

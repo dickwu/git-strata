@@ -11,9 +11,9 @@
 //! interrupt flag its signal handlers set. [`NoLocks`] and [`NoNotifier`]
 //! are the no-op versions.
 //!
-//! Not here yet: `review_loop` steps and `gate: "deps"` steps. A flow with
-//! either is refused before anything is created (`Unsupported` /
-//! `flow_step_unsupported`).
+//! `review_loop` steps (§4.8) and `gate: "deps"` steps (§4.11) live in the
+//! `review` and `gate` submodules; the caller supplies the dependency proposals a gate
+//! reads ([`Host::proposals`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -46,6 +46,9 @@ use crate::{
     render_shell, scan_template,
 };
 
+mod gate;
+mod review;
+
 /// How often a busy named lock is asked for again (§4.9).
 pub const LOCK_RETRY: Duration = Duration::from_secs(5);
 /// Retry delays double up to this, unless the configured delay is longer.
@@ -70,6 +73,33 @@ pub trait Host {
     fn repo_paths(&mut self, repo: &RepoName) -> Result<RepoPaths>;
     /// `origin_head`, asked for only by a step that refers to it.
     fn origin_head(&mut self) -> Result<String>;
+    /// `gate: "deps"`: the open dependency proposals on these repos
+    /// (`Pending`, and `AwaitingPublish` while its session lives), from the
+    /// read-only `deps_list` or, without a daemon, the read-only store; and
+    /// the run session's replaced (`Superseded`) ones, which are in a
+    /// session gate's scope and judged by their replacement.
+    fn proposals(&mut self, repos: &[RepoName]) -> Result<Vec<Proposal>>;
+    /// One proposal in any state, to follow a replacement; `None` if there
+    /// is no such proposal.
+    fn proposal(&mut self, id: u64) -> Result<Option<Proposal>>;
+}
+
+/// A dependency proposal, as much of it as `gate: "deps"` needs (§4.11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proposal {
+    pub id: u64,
+    pub repo: RepoName,
+    /// The session the proposal came from; `None` for one from main.
+    pub session: Option<SessionId>,
+    pub state: ProposalState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalState {
+    AwaitingPublish,
+    Pending,
+    Applied,
+    Superseded { by: u64 },
 }
 
 /// One `acquire` (§4.9).
@@ -206,7 +236,7 @@ pub fn start(
     flow: &Flow,
     new: NewRun,
 ) -> Result<RunFile> {
-    check_supported(flow)?;
+    check_step_count(flow)?;
     let lock = RunLock::acquire(&context.layout)?;
     let now = engine.clock.now();
     let today = engine.clock.local(now)?.date();
@@ -246,7 +276,7 @@ pub fn resume(
             "choose at most one of --rerun, --skip and --abort",
         ));
     }
-    check_supported(flow)?;
+    check_step_count(flow)?;
     let lock = RunLock::acquire(&context.layout)?;
     let store = RunStore::open(&context.layout, &lock)?;
     let file = store.file();
@@ -302,23 +332,12 @@ pub fn retry_delay(base_secs: u64, retry: u32) -> Duration {
     Duration::from_secs(doubled.min(RETRY_DELAY_CAP.as_secs()).max(base_secs))
 }
 
-fn check_supported(flow: &Flow) -> Result<()> {
+fn check_step_count(flow: &Flow) -> Result<()> {
     if flow.steps.is_empty() || flow.steps.len() > 99 {
         return Err(
             StrataError::new(Code::InvalidInput, "a flow has 1 to 99 steps")
                 .with_detail(json!({"reason": "flow_invalid", "rule": "F1"})),
         );
-    }
-    if let Some(step) = flow
-        .steps
-        .iter()
-        .find(|s| s.gate.is_some() || s.review_loop.is_some())
-    {
-        return Err(StrataError::new(
-            Code::Unsupported,
-            "review_loop and gate steps are not supported by this runner yet",
-        )
-        .with_detail(json!({"reason": "flow_step_unsupported", "step": step.name})));
     }
     Ok(())
 }
@@ -618,6 +637,12 @@ impl<'r, 'a> Runner<'r, 'a> {
     // ----- one attempt -----------------------------------------------------
 
     fn attempt(&mut self, index: u8, step: &Step, attempt: u32) -> Result<Attempted> {
+        if let Some(review) = &step.review_loop {
+            return self.review_attempt(index, step, review, attempt);
+        }
+        if step.gate.is_some() {
+            return self.deps_gate(index, step, attempt);
+        }
         let paths = match self.step_files(index, step, attempt) {
             Ok(files) => files,
             Err(_) => {
@@ -1145,6 +1170,16 @@ impl<'r, 'a> Runner<'r, 'a> {
             .find(|t| t.to == RunState::WaitingHuman)
             .and_then(|t| t.reason);
         self.after_human = true;
+        // A deps gate is checked against the proposals' state again, whatever
+        // `after_human` says (§4.11): rerunning cannot tell an approval.
+        if step.gate.is_some() {
+            self.gate_rerun = reason;
+            return self.update(|file| {
+                file.cursor.attempt += 1;
+                file.cursor.phase = Phase::Pending;
+                file.cursor.pgid = None;
+            });
+        }
         match step.after_human {
             crate::AfterHuman::Rerun => {
                 self.gate_rerun = reason;
@@ -1506,6 +1541,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             summary: Some(summary),
             action: Some(action),
             verdict: None,
+            also: None,
         }
     }
 

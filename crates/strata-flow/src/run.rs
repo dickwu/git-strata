@@ -237,6 +237,10 @@ pub struct Transition {
     pub action: Option<ActionRequired>,
     /// The `verdict.json` the event projects, for `step_blocked`.
     pub verdict: Option<PathBuf>,
+    /// A second event for the hooks that get no `flow.*` event of this
+    /// transition: `review.blocked` (§1.4, §4.8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub also: Option<String>,
 }
 
 /// What a transition's event carries besides the states.
@@ -246,6 +250,8 @@ pub struct TransitionInfo {
     pub summary: Option<String>,
     pub action: Option<ActionRequired>,
     pub verdict: Option<PathBuf>,
+    /// See [`Transition::also`].
+    pub also: Option<String>,
 }
 
 /// One event for `webhook_emit`, built from `run.json` alone.
@@ -268,6 +274,8 @@ pub struct Notice<'a> {
     pub summary: Option<&'a str>,
     /// `(from, to)` for a transition, `None` for `step.completed`.
     pub transition: Option<(Option<RunState>, RunState)>,
+    /// `review.blocked`, for the hooks that this event does not reach.
+    pub also: Option<&'a str>,
 }
 
 impl fmt::Debug for Notice<'_> {
@@ -606,6 +614,7 @@ impl RunStore {
                 summary: info.summary,
                 action: info.action,
                 verdict: info.verdict,
+                also: info.also.filter(|_| event.is_some()),
             });
             seq
         })
@@ -693,6 +702,7 @@ impl RunStore {
             verdict: None,
             summary: None,
             transition: None,
+            also: None,
         };
         if let Some(t) = file.transitions.iter().find(|t| t.seq == seq) {
             let (event, event_id) = (t.event.as_deref()?, t.event_id.as_deref()?);
@@ -702,6 +712,7 @@ impl RunStore {
                 reason: t.reason.map(Reason::as_str),
                 action_required: t.action.as_ref(),
                 verdict: t.verdict.as_deref(),
+                also: t.also.as_deref(),
                 summary: t.summary.as_deref(),
                 transition: Some((t.from, t.to)),
                 ..base(event, event_id)
@@ -793,6 +804,7 @@ pub(crate) fn new_run_file(
             summary: None,
             action: None,
             verdict: None,
+            also: None,
         }],
     }
 }

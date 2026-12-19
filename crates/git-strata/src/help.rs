@@ -958,7 +958,9 @@ pub const FLOW_AFTER: &str =
 .git-strata/flows/NAME.json, then repos/branches overrides, then --var/--skip.
 Steps run as children with stdin /dev/null and no TTY. A gated command
 (publish, push, deps approve) stops the run at waiting_human: give the human
-data.command, then run git-strata flow resume RUN_ID. flow status needs no daemon.
+data.command, then run git-strata flow resume RUN_ID. So does a deps gate
+while a proposal is pending, and a review_loop whose reviewer answers
+blocked. flow status needs no daemon.
 ";
 
 pub const FLOW_RUN_AFTER: &str = "ORDER
@@ -976,7 +978,8 @@ OUTCOMES (data always has run_id, state, handoff_dir, step, events)
                  (aborted, corrupt_state: Corrupt, engine_error: Unknown):
                  flow_failed with detail.cause
   SIGINT/SIGTERM park the run (interrupted) and exit 130/143.
-  review_loop and gate steps: Unsupported flow_step_unsupported.
+  Causes: deps_pending (give the human every detail.commands entry),
+  review_blocked (read the round's findings.md), review_rounds_exhausted.
 
 EXAMPLES
   git-strata flow run release --session PROJ-1 --dry-run

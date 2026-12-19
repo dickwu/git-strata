@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "release",
+  "description": "Test, review, publish and approve the dependency proposal of a session",
+  "repo": "hub",
+  "cutoff": "23:00",
+  "lock": "hub-release",
+  "lock_hold_secs": 1800,
+  "vars": { "publish_path": "src" },
+  "webhooks": { "ops": { "events": ["flow.waiting_human", "flow.failed", "flow.parked", "flow.completed", "review.blocked"] } },
+  "steps": [
+    { "name": "version", "run": "grep -m1 '^version' Cargo.toml", "repo": "hub",
+      "capture": "ver_line", "timeout_secs": 30 },
+    { "name": "test", "command": "cargo", "args": ["test", "--workspace"], "repo": "hub",
+      "timeout_secs": 3600, "error_policy": "retry", "max_retries": 1, "retry_then": "park" },
+    { "name": "review",
+      "review_loop": {
+        "scope": "code", "max_rounds": 2, "on_exhausted": "park",
+        "review": { "command": "codex", "repo": "hub", "timeout_secs": 1800,
+          "args": ["exec", "Review the change described in {{ review.request }}. Write findings to {{ review.findings }}. Finish by running: {{ strata_bin }} handoff verdict --run {{ run_id }} --review {{ review.round }}:code --status approved, changes_requested or blocked, with --blocking N and --summary TEXT."] },
+        "fix": { "command": "claude", "repo": "hub", "timeout_secs": 3600,
+          "args": ["-p", "Fix every blocking finding in {{ review.findings }}, then checkpoint."] } } },
+    { "name": "publish", "command": "git-strata", "repo": "hub", "timeout_secs": 900,
+      "args": ["publish", "--from", "{{ session_id }}:hub:{{ publish_path }}"] },
+    { "name": "deps-gate", "gate": "deps" },
+    { "name": "announce", "run": "echo released {{ ver_line:/(\\d+\\.\\d+\\.\\d+)/ }}", "cutoff": false }
+  ]
+}

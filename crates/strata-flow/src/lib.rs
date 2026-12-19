@@ -27,8 +27,8 @@ pub use model::*;
 pub use reference::VariableRef;
 pub use sanitize::clean_text;
 pub use state::{
-    EVENT_COMPLETED, EVENT_FAILED, EVENT_PARKED, EVENT_STEP_COMPLETED, EVENT_WAITING_HUMAN, Reason,
-    RunState, check_transition,
+    EVENT_COMPLETED, EVENT_FAILED, EVENT_PARKED, EVENT_REVIEW_BLOCKED, EVENT_STEP_COMPLETED,
+    EVENT_WAITING_HUMAN, Reason, RunState, check_transition,
 };
 pub use template::{TemplateExpression, render_raw, render_shell, scan_template};
 pub use validate::{ValidationContext, validate};

@@ -789,6 +789,87 @@ fn f12_repos_are_configured_and_repo_steps_need_a_session() {
 }
 
 #[test]
+fn the_shipped_example_flow_passes() {
+    let doc: Value =
+        serde_json::from_str(include_str!("../../../../examples/flows/release.json")).unwrap();
+    validate(&assembled(doc, &[], &[]), &context()).unwrap();
+}
+
+#[test]
+fn review_loops_and_deps_gates_check_their_session_and_repos() {
+    let mut no_session = context();
+    no_session.session = false;
+    // request.json names the session, so every review loop needs one.
+    let inner = review_loop(json!({"run": "r"}), json!({"run": "f"}));
+    let flow = assembled(step(json!({"review_loop": inner})), &[], &[]);
+    validate(&flow, &context()).unwrap();
+    rejected(
+        validate(&flow, &no_session),
+        "flow_needs_session",
+        "F12",
+        Some("s"),
+        "review_loop",
+    );
+    // A deps gate scoped to the session needs one; a repo-scoped one not.
+    let gate = |fields: Value| {
+        let mut step_fields = json!({"gate": "deps"});
+        deep_merge(&mut step_fields, fields);
+        assembled(step(step_fields), &[], &[])
+    };
+    rejected(
+        validate(&gate(json!({"repos": ["hub"]})), &no_session),
+        "flow_needs_session",
+        "F12",
+        Some("s"),
+        "gate",
+    );
+    validate(
+        &gate(json!({"scope": "repo", "repos": ["hub"]})),
+        &no_session,
+    )
+    .unwrap();
+    // Its repos are configured, not repeated, and not none at all.
+    invalid(
+        check(step(json!({"gate": "deps", "repos": ["nope"]}))),
+        "F12",
+        Some("s"),
+        "repos",
+    );
+    invalid(
+        check(step(json!({"gate": "deps", "repos": ["hub", "hub"]}))),
+        "F12",
+        Some("s"),
+        "repos",
+    );
+    invalid(
+        check(step(json!({"gate": "deps", "repos": []}))),
+        "F12",
+        Some("s"),
+        "repos",
+    );
+    invalid(
+        check(step(json!({"gate": "deps"}))),
+        "F12",
+        Some("s"),
+        "repos",
+    );
+    check(with(step(json!({"gate": "deps"})), json!({"repo": "hub"}))).unwrap();
+    // scope and repos belong to a gate only.
+    invalid(
+        check(step(json!({"run": "true", "scope": "repo"}))),
+        "F4",
+        Some("s"),
+        "scope",
+    );
+    invalid(
+        check(step(json!({"run": "true", "repos": ["hub"]}))),
+        "F4",
+        Some("s"),
+        "repos",
+    );
+}
+
+#[test]
 fn f13_env_names_are_valid_and_unreserved() {
     for key in ["1BAD", "A-B", "", "A B", "TOKEN=x"] {
         invalid(
