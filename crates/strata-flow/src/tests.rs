@@ -1,7 +1,19 @@
+mod template;
+mod when;
+
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use strata_types::Code;
 
 use super::*;
+
+fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs
+        .iter()
+        .map(|&(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
 
 #[test]
 fn recursive_objects_and_null_deletions() {
