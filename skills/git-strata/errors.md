@@ -47,6 +47,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy` (`lease_lost`) | Refresh daemon status before retrying. To cancel a sealed hold, reopen the App and resume the move with its recorded lease. |
 | `InvalidInput` (`sealed`) | The requested change conflicts with an existing seal. Wait for a sealed stop or restart to finish. For a sealed hold, reopen the App to finish or cancel the move. |
 | `Busy` (`lock_wait`) with `detail.retry_safe` | From `new`/`add`: a repo lock or the session queue stayed busy and nothing was created or changed (fetch records and tracking refs may have). The CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`; `holder`, `holder_session`, `holder_origin`, `held_ms` name who held it). Rerun the same command, or with `--timeout 0` to keep waiting. |
+| `Busy` (webhook failures) | See [Outbound webhooks](#outbound-webhooks) before retrying. |
 | `Busy` (other) | Repo lock held by another operation; wait and retry later. |
 | `InvalidInput` (`config_rejected`) | Fallback when a rejected `config reload` report supplies no reason; otherwise the daemon's reason is forwarded. Inspect `data.reasons` and `data.restart_required` (exit 2). |
 | `InvalidInput` (`recovery_failed`) | A new repo's pending-rebase reconstruction failed before catalog publication; the old catalog remains active. Inspect `data.reasons`, resolve the reported failure, then rerun `config reload`. |
@@ -80,12 +81,40 @@ All three keys are always present; `data` is never null. Branch on
 | `HeadMoved` (other) | Another publish or main moved first. For sync, use the fresh report and re-resolve; already-resolved unchanged bytes need an explicit `--keep`. Bound retries as in [sync.md](sync.md). |
 | `PushRefused` | Remote refused (detail has its words). Report to the human. |
 | `Unknown` | Outcome uncertain (e.g. push timeout, `socket_closed`). Do not retry, gc, or rm; run `status` and tell the human. Exception: `detail.reason` `poisoned` means nothing was written; the daemon restarts itself to reopen the store, so retry once after `git-strata daemon status` answers again. |
-| `Binary` / `TooLarge` | Per-entry markers in `diff` / `grep` results; not a call failure. |
+| `Binary` / `TooLarge` | Per-entry markers in `diff` / `grep` results; not a call failure there. `webhook emit` rejects oversized input files (below). |
 | `Corrupt` | Store damage. Stop and tell the human. |
 
 When a reply has a `fix`, it is the command to run next (or, when it starts
 with "ask the human", the text to relay). Never run a human-only command from
 a `fix` yourself (SKILL.md, hard rule 1).
+
+## Outbound webhooks
+
+Check `error.code` and `error.detail.reason`. A failed `webhook test` also
+returns the redacted diagnostic in `data` when available. Never read, request
+or paste a signing key, bearer token, full URL or signature. Leave credential
+fixes to the owner. For `emit`, inspect `data.deliveries` even on success:
+`queued` and `retrying` are still the daemon's responsibility; don't resend.
+`rejected` is final for that delivery; ask the owner to check the destination.
+
+| Code / reason | Action |
+| --- | --- |
+| `Unsupported` / `daemon_too_old` | Both commands require `webhook.emit` (exit 1 if absent). Ask the owner to upgrade the daemon. Do not send HTTP yourself. |
+| `InvalidInput` / `webhook_event`, `webhook_event_id` | Use a [listed event](reference.md#outbound-webhooks), never `webhook.test`, and an ID of 8–64 `[A-Za-z0-9._-]` characters. |
+| `InvalidInput` / `webhook_hook` | Check the configured name; `test` needs an enabled hook. Never work around a subscription or a disabled hook. |
+| `InvalidInput` / `webhook_run_id`, `webhook_flow`, `webhook_session`, `webhook_step` | Use `r-` + 10 lowercase base32 characters, a flow name matching `[a-z0-9][a-z0-9_-]{0,47}`, a session ID (not a ticket), or `01-` through `99-` plus a name of the same form as the flow. |
+| `InvalidInput` / `webhook_manifest_path` | RPC only: the manifest must be under the handoff root. Do not invent a path; report the caller error. |
+| `NoSuchPath` or `InvalidInput` / `webhook_summary_file`, `webhook_verdict_file` | Supply a readable regular file, not a symlink. Use UTF-8 and finish writing before calling. |
+| `TooLarge` / `webhook_summary_size`, `verdict_size` | Shorten the file to at most 64 KiB for a summary or 2048 bytes for a verdict. No partial file was sent. |
+| `InvalidInput` / `verdict_schema`; `Unsupported` / `handoff_schema` | Check the v1 step/review JSON and projected fields. For a newer schema, ask for a matching CLI; do not guess at conversion. |
+| `Busy` / `webhook_queue_full` | Wait for capacity, retry with the same event ID (`retry_safe:true`). For `draining` or `upgrading`, see the general rules above. |
+| `Unknown` / `webhook_outbox` | Persistence failed; some hooks may already be queued. Stop and tell the owner; don't replay or edit the journal. |
+| `InvalidInput` / `webhook_timestamp`; `Corrupt` / `webhook_payload` | Report an invalid clock or a payload construction failure. Do not retry in a loop. |
+| `NoSuchPath` / `webhook_secret_missing` | Ask the owner to provision the missing signing or bearer file at `detail.path`. |
+| `InvalidInput` / `webhook_secret_mode`, `webhook_secret_owner`, `webhook_secret_not_file`, `webhook_secret_empty` | Ask the owner for a readable, singly linked regular file owned by the daemon user, mode `0600`, 1–4096 bytes, one nonempty line without NUL. |
+| `InvalidInput` / `webhook_secret_env_unset`, `webhook_secret_source` | Ask the owner to use one credential source. Prefer `secret_file` / `bearer_file`: the daemon does not see shell exports. |
+| `InvalidInput` / `webhook_rejected` | Permanent rejection (e.g. 401 or certificate error). Report `data.response.http_status` to the owner; do not retry unchanged. |
+| `Busy` / `webhook_delivery_failed` | Temporary probe failure (`retry_safe:true`): back off before another `test`; if `rate_limited:true`, wait for the hourly allowance. |
 
 ## Daemon down
 

@@ -285,6 +285,9 @@ pub enum Cmd {
     /// Per-workspace dev ports (dev server, tauri-connector) and running with them
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SESSION_AFTER)]
     Session(SessionCmd),
+    /// Send signed webhook events or test a destination
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::WEBHOOK_AFTER)]
+    Webhook(WebhookCmd),
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -435,6 +438,72 @@ pub enum SessionCmd {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum WebhookCmd {
+    /// Send one signed webhook.test and report redacted diagnostics
+    #[command(after_long_help = crate::help::WEBHOOK_TEST_AFTER)]
+    Test {
+        /// Enabled hook name from config.toml
+        name: String,
+    },
+    /// Queue an event for subscribed hooks
+    #[command(after_long_help = crate::help::WEBHOOK_EMIT_AFTER)]
+    Emit(Box<WebhookEmitArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct WebhookEmitArgs {
+    /// Event name (see list below)
+    #[arg(long)]
+    pub event: String,
+    /// Only these hooks (repeatable; still subject to subscriptions)
+    #[arg(long = "hook", value_name = "NAME")]
+    pub hooks: Vec<String>,
+    /// Idempotency key per hook (8-64 letters, digits, dots, underscores or hyphens; default: random)
+    #[arg(long, value_name = "ID")]
+    pub event_id: Option<String>,
+    /// Run identifier only; no manifest lookup
+    #[arg(long = "run")]
+    pub run_id: Option<String>,
+    #[arg(long, value_name = "NAME")]
+    pub flow: Option<String>,
+    /// Session ID, not a ticket or cwd selector
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    pub ticket: Option<String>,
+    /// Step directory name, e.g. 06-deps-gate
+    #[arg(long, value_name = "NAME")]
+    pub step: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    pub status: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+    /// Gate requiring human action
+    #[arg(long, value_name = "NAME")]
+    pub gate: Option<String>,
+    /// Command for the human (not executed)
+    #[arg(long, value_name = "COMMAND")]
+    pub action: Option<String>,
+    /// Follow-up command (not executed)
+    #[arg(long, value_name = "COMMAND")]
+    pub resume: Option<String>,
+    /// Include a brief projection of verdict.json (v1, at most 2048 bytes)
+    #[arg(long, value_name = "PATH")]
+    pub verdict_file: Option<String>,
+    #[arg(long, value_name = "TEXT", conflicts_with = "summary_file")]
+    pub summary: Option<String>,
+    /// UTF-8 summary (at most 64 KiB; the daemon clips it to fit)
+    #[arg(long, value_name = "PATH")]
+    pub summary_file: Option<String>,
+    /// Wait up to about 11 seconds for first attempts, not retries
+    #[arg(long)]
+    pub sync: bool,
+    /// Return the clipped body without queueing or sending (overrides --sync)
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
 pub enum DaemonCmd {
     /// HUMAN ONLY: launchctl bootstrap the per-user agent (login HOME only)
     #[command(after_long_help = crate::help::DAEMON_AFTER)]
@@ -471,7 +540,7 @@ pub fn top_commands() -> Vec<String> {
     v
 }
 
-/// The commands of a group (`deps`, `daemon`, `config`), sorted.
+/// The commands of a group, sorted.
 pub fn group_commands(group: &str) -> Option<Vec<String>> {
     use clap::CommandFactory;
     let cmd = Cli::command();

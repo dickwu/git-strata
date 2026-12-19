@@ -24,6 +24,7 @@ pub mod show;
 pub mod sync;
 pub mod tty;
 mod wait;
+mod webhook;
 
 use std::ffi::OsString;
 
@@ -208,6 +209,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
     match cmd {
         Cmd::Help { .. } => unreachable!("help is dispatched before environment setup"),
         Cmd::Sync(args) => sync::run(&ctx, &args),
+        Cmd::Webhook(cmd) => webhook::run(&ctx, cmd),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }
@@ -227,7 +229,11 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
             dry_run,
         ),
         Cmd::Assign { file, session } => c::assign(&ctx, &file, &session),
-        Cmd::Rm { session, discard, no_trash } => c::rm(&ctx, &session, discard, no_trash),
+        Cmd::Rm {
+            session,
+            discard,
+            no_trash,
+        } => c::rm(&ctx, &session, discard, no_trash),
         Cmd::Mark {
             session,
             state,
@@ -297,7 +303,11 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
             cwd,
         }) => cmds::deps_propose_with_cwd(&ctx, session, repo, switch, &cwd),
         Cmd::Deps(DepsCmd::List { repo }) => cmds::deps_list(&ctx, repo),
-        Cmd::Gc { store, dry_run, purge_now } => cmds::gc(&ctx, store, dry_run, purge_now),
+        Cmd::Gc {
+            store,
+            dry_run,
+            purge_now,
+        } => cmds::gc(&ctx, store, dry_run, purge_now),
         Cmd::Du { refresh } => cmds::du(&ctx, refresh),
         Cmd::Daemon(DaemonCmd::Start) => launch::start(&ctx.paths.home),
         Cmd::Daemon(DaemonCmd::Stop) => launch::stop(&ctx.paths.home),

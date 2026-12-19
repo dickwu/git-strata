@@ -26,6 +26,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Seed files (.env)](#seed-files-env)
 - [Dev servers: per-session ports](#dev-servers-per-session-ports)
 - [Headless command sequences](#headless-command-sequences)
+- [Outbound webhooks](#outbound-webhooks)
 - [Release builds from a session](#release-builds-from-a-session)
 - [Publish conflicts: fix and rerun](#publish-conflicts-fix-and-rerun)
 - [Confirmation gate (Touch ID / TTY)](#confirmation-gate-touch-id--tty)
@@ -284,7 +285,7 @@ paths and volume compatibility without opening a store or socket.
 A sample config is [examples/config.toml](examples/config.toml) (the app carries
 it as `Contents/Resources/config.toml`);
 the reference is [docs/config.md](docs/config.md). Optional `[webhooks.<name>]`
-tables (§2.7) are parsed and validated, but do not yet send notifications.
+tables (§2.7) configure [outbound webhooks](#outbound-webhooks).
 
 ### The daemon
 
@@ -924,6 +925,32 @@ still working: wait for its JSON line and do not interrupt or rerun it.
 Hook mode (Claude Code `PostToolUse`): `git-strata checkpoint --tool-call`
 reads the hook JSON on stdin; see [hooks.md](skills/git-strata/hooks.md#checkpoint-after-every-tool-call-claude-code).
 
+## Outbound webhooks
+
+A script can notify a person when work stops at a gate. Configure an HTTPS
+receiver under `[webhooks.grok]` in `config.toml` ([fields in §2.7](docs/config.md)).
+Prefer an absolute `secret_file` owned by you, mode `0600`: the daemon reads
+it, not the CLI, and doesn't inherit your shell's environment. Both commands
+require a daemon with `webhook.emit`. Older versions reject the config table.
+
+```sh
+git-strata webhook test grok
+git-strata webhook emit --event flow.waiting_human --flow release-chain2 --ticket 10033 \
+  --status waiting_human --reason deps_pending --gate deps_approve \
+  --action 'git-strata deps approve 612' \
+  --summary 'hub: proposal 612 needs approval' \
+  --event-id rc2-20261218-deps-612
+```
+
+`test` makes one real signed POST and returns redacted diagnostics, even on
+rejection. `emit` queues for subscribed hooks; `--hook NAME` only narrows the
+list. With no hooks configured it still succeeds, with `deliveries: []` and a
+`note:` on stderr. Reuse the event ID for retries. Inspect `data.deliveries`
+for per-hook results; `--sync` waits for first attempts and `--dry-run`
+previews `data.body` without sending. Commands in the payload are instructions
+for a person, not executed or approved. Keep secrets out of event fields and
+files: the daemon stores queued bodies in its outbox.
+
 ## Release builds from a session
 
 A session workspace cannot run a release build, by design:
@@ -1178,6 +1205,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy` (`reload_pending`) | rerun `config reload`; the current attempt continues (exit 3) |
 | `Busy upgrading` with `retry_safe: true` | The CLI retried the refused RPC until its budget expired. Run the same command again. |
 | `Busy` (`lock_wait`, `new`/`add` with `detail.retry_safe`) | the CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`); nothing was created or changed: rerun, or pass `--timeout 0` to keep retrying |
+| `Busy` (`webhook_queue_full` / `webhook_delivery_failed`) | wait before retrying; reuse the event ID for `emit`. See [webhook errors](skills/git-strata/errors.md#outbound-webhooks) |
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
@@ -1325,6 +1353,8 @@ Flags, defaults and `data` shapes:
 | `chain --repo R (--accept-origin replay\|drop \| --restore)` | yes |
 | `config reload` | no |
 | `config relax REPO` | yes |
+| `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
+| `webhook test NAME` | no |
 | `session ports [--session S] [--repo R] [--all] [--check] [--reassign]` | no |
 | `session exec [--session S] [--repo R] [--tauri] [--no-check] -- CMD...` | no |
 

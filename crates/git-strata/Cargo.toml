@@ -36,6 +36,9 @@ regex = "1"
 # The in-process daemon of the end-to-end tests (its Confirmer is scripted
 # through strata_daemon::seams; this crate never names strata-confirm).
 strata-daemon = { path = "../strata-daemon", features = ["test-seams"] }
+# Verify the real loopback POST and capture daemon events in the redaction test.
+strata-notify = { path = "../strata-notify" }
+tracing = "0.1"
 tempfile = "3"
 libc = "0.2.191"
 

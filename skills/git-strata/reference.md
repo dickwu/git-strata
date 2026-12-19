@@ -48,9 +48,10 @@ data root (`[paths] root`, default `~/.strata`) as
 `<root>/sessions/<session-id>/<repo>/`.
 
 Optional `[webhooks.<name>]` tables are validated even when disabled
-(`InvalidInput`, rules W1–W8 in `docs/config.md`). They do not yet send
-notifications. Configure a signing key by environment variable name or absolute
-file path, never by embedding the key itself.
+(`InvalidInput`, rules W1–W8 in `docs/config.md`). Prefer an absolute
+`secret_file` (owned by the daemon user, mode `0600`); optional `bearer_file`
+has the same rules. `secret_env` / `bearer_env` name variables in the daemon,
+not your shell. Never embed credentials in config, arguments or event text.
 
 ## Commands
 
@@ -84,6 +85,8 @@ file path, never by embedding the key itself.
 | `chain` | `--repo <R>` + exactly one of `--accept-origin <replay\|drop>` / `--restore` | yes (`--restore` may also confirm) | no | `{repo,choice,outcome?\|refs_moved?}` |
 | `config reload` | — | no | no | ReloadReport in data; exits 0/1/2/3/4 |
 | `config relax <REPO>` | — | yes + confirm | no | — |
+| `webhook emit` | `--event <EVENT>`; optional `--hook <NAME>` (repeatable), `--event-id <ID>`, `--run <RUN_ID>`, `--flow <NAME>`, `--session <ID>`, `--ticket <TEXT>`, `--step <NAME>`, `--status <TEXT>`, `--reason <TEXT>`, `--gate <NAME>`, `--action <COMMAND>`, `--resume <COMMAND>`, `--verdict-file <PATH>`, `--summary <TEXT>` or `--summary-file <PATH>`, `--sync`, `--dry-run` | no | no | `{event_id,bytes,clipped,deliveries:[{hook,state,why?}],body?}` ([states](#outbound-webhooks)) |
+| `webhook test <NAME>` | Enabled hook name | no | no | Redacted `{hook,url,secret,bearer,signature_header,headers,events,request,response,audit_error}`; also in `data` on a failed probe |
 | `session ports` | `--session <S>`, `--repo <R>` (defaults: cwd's session; cwd's repo, else every repo), or `--all` (read-only, every live workspace; unleased ones show `ports: null`, `reason: "unleased"`); `--check` (who listens on each port); `--reassign` (move exactly one workspace's lease to another block) | no | yes when the lease exists | `{leases:[{session,repo,path,tauri_app_root,ports:{web,connector,connector_mcp,aux},env:{...},check?}]}` |
 | `session exec -- <CMD>...` | `--session <S>`, `--repo <R>` (exactly one workspace), `--tauri` (add `--config $STRATA_TAURI_DEV_CONFIG` to `tauri dev`), `--no-check` | no | yes when the lease exists | none: the process becomes `<CMD>` (its output and exit code) with the lease env set |
 
@@ -133,7 +136,8 @@ a new one; every new `--tool-call` ID records a row. `publish` records a fresh
 selected paths' current content (no flag selects an older checkpoint).
 
 Selectors: `--session` accepts a session id (`s-` + 8 base32 chars) or a
-ticket. Without it, the session comes from the cwd.
+ticket. Without it, the session comes from the cwd. `webhook emit` is the
+exception: `--session` is payload metadata only and takes an ID.
 
 Fixed `detail.reason` values produced by the CLI: `daemon_down`,
 `client_timeout` (`Busy` for reads/incomplete requests, `Unknown` for complete writes),
@@ -167,6 +171,48 @@ NoSuchSession, NoSuchRepo, NoSuchCheckpoint, NoSuchProposal, NoSuchView,
 NotConfirmed, NotTty, OpenFiles, CrossVolume, Drift, CheckFailed,
 CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
+
+## Outbound webhooks
+
+Both commands require `webhook.emit`. `emit` defaults to all enabled subscribers.
+`--hook` narrows the list, never widens it. The only events are the four default
+subscriptions (`flow.waiting_human`, `flow.failed`, `flow.parked`, `flow.completed`)
+and three opt-ins (`review.blocked`, `deps.proposal_created`, `step.completed`).
+Use the same `--event-id` (8–64 `[A-Za-z0-9._-]` characters) for the same event;
+the daemon deduplicates per hook for up to 24 h. Otherwise it generates `evt-`
+plus 26 random base32 characters.
+
+Unspecified metadata is null. `--run` sets only `run_id` (`r-` + 10 lowercase
+base32 characters), with no manifest lookup. `--flow` is a lowercase name,
+`--step` a directory name like `06-deps-gate`. `--gate`, `--action`, `--resume`
+describe `action_required:{gate,command,resume,see:null}`; they do not run
+commands or authorize a gated action. Use only non-sensitive text: the outbox
+stores the payload. File inputs must be regular files, not symlinks.
+
+- `--summary-file` reads UTF-8, rejecting more than 64 KiB; mutually exclusive
+  with `--summary`. The daemon cleans and clips text to fit. `bytes` is the
+  body length (≤4095), `clipped` the names of shortened or dropped fields.
+- `--verdict-file` reads one explicit JSON file (≤2048 bytes, `schema_version:1`).
+  `kind:step` takes `status:ok|failed|blocked`, optional `summary` ≤512 bytes.
+  `kind:review` takes `status:approved|changes_requested|blocked`, `round` 1–99,
+  `scope` matching `[a-z0-9][a-z0-9_-]{0,31}`, a nonnegative integer `blocking`
+  and optional `summary`. Only `{kind,status,round,scope,blocking,summary,path}`
+  is sent, using the supplied path. No artifact or findings file is read.
+- By default inspect `deliveries` for `queued`, `deduped`, `rate_limited` or
+  `skipped` (`why:disabled|not_subscribed`). No matches: success, `[]`; no hooks
+  configured: also `note: no webhooks configured` on stderr. `--sync` waits up
+  to about 11 s for first attempts: `delivered`, `retrying`, `rejected` or
+  still `queued`. A successful envelope is **not** proof of delivery.
+  `--dry-run` overrides `--sync`, adds the clipped `body` object and returns
+  `deliveries:[]` without queueing or sending.
+
+`test` makes one real `webhook.test` POST regardless of subscriptions (no
+outbox or retries). Both commands share a limit of 60 events per hook per hour.
+Inspect `data.secret` and `data.bearer` (file path/presence/mode/owner or env
+name/presence; absent bearer is null), `request` (event, ID, bytes, signed time,
+redacted signature), `response` (HTTP status, ok, duration in ms) and `audit_error`.
+A credential failure leaves timing, signature and HTTP status null. See
+[errors.md](errors.md#outbound-webhooks) for recovery.
 
 ## Behaviour notes
 

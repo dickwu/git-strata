@@ -200,11 +200,26 @@ impl Live {
         self.serve_scripted(verdicts, |c, _| f(c))
     }
 
+    /// Run the real background loops (including webhook delivery) instead of
+    /// the request observer. Other tests keep the RPC-only server by default.
+    pub fn serve_with_background<R>(&self, f: impl FnOnce(&Core) -> R) -> R {
+        self.serve_inner(vec![], true, |core, _| f(core))
+    }
+
     /// As `serve_with`, also handing `f` the authenticator's prompt log.
     /// Every request's method is appended to `self.requests`.
     pub fn serve_scripted<R>(
         &self,
         verdicts: Vec<Verdict>,
+        f: impl FnOnce(&Core, &PromptLog) -> R,
+    ) -> R {
+        self.serve_inner(verdicts, false, f)
+    }
+
+    fn serve_inner<R>(
+        &self,
+        verdicts: Vec<Verdict>,
+        background: bool,
         f: impl FnOnce(&Core, &PromptLog) -> R,
     ) -> R {
         let auth = ScriptedAuth::new(true, Ok(()), verdicts);
@@ -249,6 +264,9 @@ impl Live {
         let hooks = self.on_request.clone();
         std::thread::scope(|s| {
             let h = s.spawn(|| {
+                if background {
+                    return handlers::serve(&d, &listener, &ext);
+                }
                 let trackers = handlers::Trackers::new(&core);
                 let r = {
                     let server = handlers::Server::new(&d, &trackers);

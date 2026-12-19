@@ -1,0 +1,198 @@
+//! Outbound webhooks. Only the daemon selects destinations, reads credentials,
+//! builds the clipped body and signs it. CLI file inputs are explicit and local.
+
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use strata_types::{Code, StrataError};
+
+use crate::Result;
+use crate::args::{WebhookCmd, WebhookEmitArgs};
+use crate::cmds::invalid;
+use crate::ctx::Ctx;
+use crate::envelope::Envelope;
+use crate::rpc::Kind;
+
+pub(crate) fn run(ctx: &Ctx, cmd: WebhookCmd) -> Result<Envelope> {
+    crate::agent::require_feature(&ctx.paths.socket, "webhook.emit")?;
+    match cmd {
+        WebhookCmd::Emit(args) => emit(ctx, *args),
+        WebhookCmd::Test { name } => test(ctx, &name),
+    }
+}
+
+fn test(ctx: &Ctx, name: &str) -> Result<Envelope> {
+    match ctx.call("webhook_test", json!({"name": name}), Kind::Write) {
+        Ok(data) => Ok(Envelope::ok(data)),
+        Err(error) => {
+            // The RPC client retains only StrataError on failure.
+            match error
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("diagnostic"))
+                .cloned()
+            {
+                Some(diagnostic) => Ok(Envelope::err_with(error, diagnostic)),
+                None => Err(error),
+            }
+        }
+    }
+}
+
+fn emit(ctx: &Ctx, args: WebhookEmitArgs) -> Result<Envelope> {
+    let summary = match args.summary_file {
+        Some(path) => {
+            let bytes = read_file(
+                &path,
+                64 * 1024,
+                "webhook_summary_file",
+                "webhook_summary_size",
+            )?;
+            Some(
+                String::from_utf8(bytes)
+                    .map_err(|_| invalid("webhook_summary_file", "expected a UTF-8 summary"))?,
+            )
+        }
+        None => args.summary,
+    };
+    let verdict = args.verdict_file.as_deref().map(verdict).transpose()?;
+    let action = (args.gate.is_some() || args.action.is_some() || args.resume.is_some()).then(
+        || json!({"gate": args.gate, "command": args.action, "resume": args.resume, "see": null}),
+    );
+    let data = ctx.call(
+        "webhook_emit",
+        json!({
+            "event": args.event, "hooks": args.hooks, "event_id": args.event_id,
+            "run_id": args.run_id, "flow": args.flow, "session": args.session,
+            "ticket": args.ticket, "step": args.step, "status": args.status,
+            "reason": args.reason, "action_required": action, "verdict": verdict,
+            "summary": summary, "sync": args.sync, "dry_run": args.dry_run,
+        }),
+        Kind::Write,
+    )?;
+    // Previews and events with no subscribers also have empty deliveries.
+    // Consult local config for this notice only; never fail a successful RPC.
+    if data["deliveries"].as_array().is_some_and(Vec::is_empty)
+        && ctx.config().is_ok_and(|config| config.webhooks.is_empty())
+    {
+        eprintln!("note: no webhooks configured");
+    }
+    Ok(Envelope::ok(data))
+}
+
+// Refuse oversized files rather than silently sending a prefix. Bound the read
+// on the opened file even if it grows; don't wait for a writer on a FIFO.
+fn read_file(path: &str, limit: u64, reason: &str, size_reason: &str) -> Result<Vec<u8>> {
+    let unreadable = || invalid(reason, "expected a readable regular file, not a symlink");
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            ErrorKind::NotFound => {
+                StrataError::new(Code::NoSuchPath, "webhook input file not found")
+                    .with_detail(json!({"reason": reason}))
+            }
+            _ => unreadable(),
+        })?;
+    let meta = file.metadata().map_err(|_| unreadable())?;
+    if !meta.is_file() {
+        return Err(unreadable());
+    }
+    if meta.len() > limit {
+        return Err(
+            StrataError::new(Code::TooLarge, "webhook input exceeds the byte limit")
+                .with_detail(json!({"reason": size_reason, "limit": limit})),
+        );
+    }
+    let mut bytes = vec![0; meta.len() as usize];
+    file.read_exact(&mut bytes).map_err(|_| unreadable())?;
+    if file.metadata().map_err(|_| unreadable())?.len() != meta.len() {
+        return Err(invalid(reason, "webhook input changed size while reading"));
+    }
+    Ok(bytes)
+}
+
+// Standalone v1 verdicts only. Recognize non-projected metadata without
+// forwarding it or following any paths in the document.
+#[derive(Deserialize)]
+struct Version {
+    schema_version: u64,
+}
+
+#[derive(Deserialize)]
+struct Verdict {
+    kind: String,
+    status: String,
+    round: Option<u32>,
+    scope: Option<String>,
+    blocking: Option<u64>,
+    summary: Option<String>,
+    #[serde(flatten)]
+    metadata: std::collections::BTreeMap<String, Value>,
+}
+
+fn verdict(path: &str) -> Result<Value> {
+    let bytes = read_file(path, 2048, "webhook_verdict_file", "verdict_size")?;
+    // Never echo serde errors: they may quote arbitrary file contents.
+    let schema = || invalid("verdict_schema", "expected a v1 step or review verdict");
+    // Check the version before assuming even the presence of the v1 keys.
+    let version: Version = serde_json::from_slice(&bytes).map_err(|_| schema())?;
+    if version.schema_version > 1 {
+        return Err(
+            StrataError::new(Code::Unsupported, "unsupported verdict version")
+                .with_detail(json!({"reason": "handoff_schema"})),
+        );
+    }
+    let v: Verdict = serde_json::from_slice(&bytes).map_err(|_| schema())?;
+    let valid = match v.kind.as_str() {
+        "step" => {
+            matches!(v.status.as_str(), "ok" | "failed" | "blocked")
+                && v.round.is_none()
+                && v.scope.is_none()
+                && v.blocking.is_none()
+                && v.summary.as_ref().is_none_or(|s| s.len() <= 512)
+        }
+        "review" => {
+            matches!(
+                v.status.as_str(),
+                "approved" | "changes_requested" | "blocked"
+            ) && matches!(v.round, Some(1..=99))
+                && v.blocking.is_some()
+                && v.scope.as_ref().is_some_and(|s| {
+                    (1..=32).contains(&s.len())
+                        && s.as_bytes()[0].is_ascii_alphanumeric()
+                        && s.bytes().all(|b| {
+                            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                        })
+                })
+        }
+        _ => false,
+    };
+    // Allow the documented v1 metadata for each kind, but never treat it as
+    // event input. In particular the file cannot supply its own path.
+    let metadata_ok = v
+        .metadata
+        .iter()
+        .all(|(key, value)| match (v.kind.as_str(), key.as_str()) {
+            (_, "schema_version") => true, // checked separately above
+            (_, "run_id" | "created") | ("step", "output") | ("review", "findings") => {
+                value.is_string()
+            }
+            ("step", "step") => value.is_object(),
+            ("step", "artifacts") => value.as_array().is_some_and(|a| a.len() <= 8),
+            ("step", "next") => value.is_null() || value.is_string(),
+            ("review", "non_blocking") => value.is_u64(),
+            _ => false,
+        });
+    if version.schema_version != 1 || !valid || !metadata_ok {
+        return Err(schema());
+    }
+    Ok(json!({
+        "kind":v.kind, "status":v.status, "round":v.round, "scope":v.scope,
+        "blocking":v.blocking, "summary":v.summary, "path":path,
+    }))
+}

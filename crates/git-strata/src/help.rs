@@ -99,7 +99,7 @@ const OUTPUT: &str = "OUTPUT
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
-  detail.commands, and detail.group inside deps/daemon/config/session) or \"args\".
+  detail.commands, and detail.group inside deps/daemon/config/session/webhook) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -889,6 +889,41 @@ EXAMPLES
   git-strata session exec -- bun run dev
   git-strata session exec --tauri -- bun run tauri:dev
   git-strata session exec --session PROJ-1 --repo front -- npm run dev
+";
+
+pub const WEBHOOK_AFTER: &str =
+    "Configure destinations under [webhooks.<name>] in config.toml. The daemon
+reads credentials and signs each POST. Prefer an absolute secret_file (0600);
+secret_env names a variable in the daemon, not your shell. Both commands need
+a daemon advertising webhook.emit. Never put secrets in event fields.
+";
+
+pub const WEBHOOK_EMIT_AFTER: &str = "EVENTS
+  Subscribed by default: flow.waiting_human, flow.failed, flow.parked, flow.completed
+  Opt-in: review.blocked, deps.proposal_created, step.completed
+  webhook.test is reserved for git-strata webhook test NAME.
+
+OUTPUT
+  data: {event_id, bytes, clipped, deliveries:[{hook, state, why?}], body?}
+  Success means the daemon processed the event, not necessarily delivered it.
+  States: queued, deduped, skipped, rate_limited; --sync may also report
+  delivered, retrying or rejected. No matches: empty deliveries; no configured
+  hooks: also a note on stderr. Only --dry-run includes body.
+  The outbox stores the payload. Keep secrets out of all fields and files.
+
+EXAMPLE
+  git-strata webhook emit --event flow.waiting_human --gate deps_approve \\
+    --action 'git-strata deps approve 612' --event-id rc2-20261218-deps-612
+";
+
+pub const WEBHOOK_TEST_AFTER: &str =
+    "Sends a real probe regardless of the event list. No queue or retry; the hook's
+hourly limit still applies. Inspect data even on failure: credential metadata,
+header names, redacted URL and signature, and response status/timing. The
+response body is never included. Prefer secret_file (0600) to secret_env.
+
+EXAMPLE
+  git-strata webhook test grok
 ";
 
 const ERRORS_PUBLISH: &str = concat!(

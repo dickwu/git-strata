@@ -61,6 +61,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata deps propose` | `deps_propose` | 否 | 否 |
 | `git-strata deps approve` | `deps_approve` | 是 | `DepsApprove` |
 | `git-strata deps list` | `deps_list` | 否 | 否 |
+| `git-strata webhook emit` | `webhook_emit`（写） | 否 | 否 |
+| `git-strata webhook test` | `webhook_test`（写） | 否 | 否 |
 | `git-strata publish` | `publish`（总是先 `checkpoint`，再 `publish_plan`） | 是，当这次还要提交的仓库里有要推且钉住的值要确认的（review-2 N2） | 每个这样的仓库一次 `PushDeploy`，在该仓库 `commit_tree` 之前。不推的仓库、已经落地的仓库不确认 |
 | `git-strata push` | `push` | 是，当仓库要确认 | `PushDeploy` |
 | `git-strata assign` | `assign` | 否 | 否 |
@@ -84,7 +86,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 
 ### 3.1 参数
 
-选择器：`--session` 接受 `SessionId` 或 ticket。对不上 → 透传 `NoSuchSession`。ticket 对上不止一个会话 → 透传 `AmbiguousMatch`，`detail` 列出候选 id。不传时用 cwd：`session::resolve`；对不上任何工作区，而这条命令又需要会话 → `NoSuchSession`。`--all` 与 `--session` 同时给 → `InvalidInput`，`detail.reason = "both_selectors"`。
+选择器（不含 `webhook emit` 的载荷字段）：`--session` 接受 `SessionId` 或 ticket。对不上 → 透传 `NoSuchSession`。ticket 对上不止一个会话 → 透传 `AmbiguousMatch`，`detail` 列出候选 id。不传时用 cwd：`session::resolve`；对不上任何工作区，而这条命令又需要会话 → `NoSuchSession`。`--all` 与 `--session` 同时给 → `InvalidInput`，`detail.reason = "both_selectors"`。
 
 | 命令 | 参数 | 不合法 |
 | --- | --- | --- |
@@ -103,6 +105,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata deps propose` | `[--session S] [--repo R] [--switch] [--allow-cwd] [--allow-cwd-holders]`。repo 缺省 = cwd 的 repo。`--switch`：本会话（只有提议者）立刻换到提议的依赖集，不确认（design §6.4 第 3 步、deps §5.10 `plan_switch`）；别的会话不动 [实现时补的决定，review M3] | — |
 | `git-strata deps approve` | `<id>`（`ProposalId`）。`[--sessions S,S] [--allow-cwd] [--allow-cwd-holders]`，不给 = 该 repo 的全部会话，由 daemon 展开 | 非数字或超过 `i64::MAX` → `InvalidInput` |
 | `git-strata deps list` | `[--repo R]`。不给 = 全部 repo 的未关闭提议 | — |
+| `git-strata webhook emit` | `--event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--flow NAME] [--session ID] [--ticket TEXT] [--step NAME] [--status TEXT] [--reason TEXT] [--gate NAME] [--action COMMAND] [--resume COMMAND] [--verdict-file PATH] [--summary TEXT \| --summary-file PATH] [--sync] [--dry-run]` | 两种 summary 互斥；`--session` 只是载荷里的会话 ID，不按 ticket 或 cwd 选会话。见下文 Webhooks |
+| `git-strata webhook test` | `<NAME>`，已启用的 hook 名 | 未知或禁用 → `InvalidInput` / `webhook_hook` |
 | `git-strata publish` | `[--from S:path]` 或 `[--from S:repo:path]` 可重复。path 是 `RepoPath`（D31）。发布的是这些路径当下的内容：cli 先对每个批次记一条 `BeforePublish` checkpoint，再把它的号交给 `publish`（review L1）；没有选旧 checkpoint 的参数。点到 `Renamed` 的任一半由 publish 选中整个改名，cli 不拆开。一个都不给且 stdin 是 TTY：交互选择（§5.4）。不给且不是 TTY → `InvalidInput`，`detail.reason = "no_batch"` | `S:path` 缺冒号，或 path 不是 `RepoPath` → `InvalidInput` |
 | `git-strata push` | `<repo>` | 未知 repo 透传 `NoSuchRepo` |
 | `git-strata assign` | `--file PATH --session S`。PATH 是 `RepoPath`。不需要确认（design §6.9） | 缺一 → `InvalidInput` |
@@ -116,7 +120,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`。`git-strata deps`、`git-strata daemon` 或 `git-strata config` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`propose` / `approve` / `list`，`start` / `stop` / `status`，或 `relax` / `reload`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，或 `emit` / `test`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另一个例外：`ls --table` 成功时 stdout 只有表格（D36）；出错时照常是完整错误信封、退出码非 0。除此之外，stdout 上只有信封。
 
@@ -196,6 +200,8 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `deps propose` | `Proposal`；带 `--switch` 时是 `{ "proposal": Proposal, "switched": { "session", "kind": "moved"\|"skipped", "code"?, "detail"? } }`。本会话有打开的依赖文件等原因没换：`kind = "skipped"`、带 `code`（如 `OpenFiles`），提议照样记下，仍是 `ok: true`（同 D17） | `OpenFiles`（在 `switched.code` 里） |
 | `deps approve` | `{ "results": [ { "session", "kind": "moved"\|"skipped", "code"?, "detail"? } ] }`。某个会话 `OpenFiles` 则那一条 `kind = "skipped"`，`code = "OpenFiles"`，其余照常。全部跳过仍是 `ok: true`（D17） | `OpenFiles` |
 | `deps list` | `{ "proposals": [Proposal, …] }`，按 `ProposalId` 升序。daemon 返回的每行带有效的 `mode: "apply" \| "confirm"`；没有提议则空数组 | — |
+| `webhook emit` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}`；只有 `--dry-run` 带 `body`（JSON 对象） | 看每个 `state`，包括 `rejected` |
+| `webhook test` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}`；失败也保留 daemon 给的脱敏诊断 | — |
 | `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
 | `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
 | `assign` | `{}` | — |
@@ -755,6 +761,64 @@ A newer local store is reported as `Unsupported cli_too_old` before the
 checkpoint command sends an RPC. The repair identifies the release from
 `store_state.json` when its root and schema agree with the failed open.
 
+
+## Webhooks
+
+Both commands first require `daemon_status.features` to list `webhook.emit`,
+even before reading input files. Otherwise: `Unsupported` / `daemon_too_old`,
+no write. Neither has a local fallback. They use the ordinary single-line
+envelope and exit 0/1. The write RPCs retain the usual drain/upgrade handling
+(`Busy` / `draining` or `upgrading`). See [daemon.md §3](daemon.md).
+
+`emit` accepts exactly `flow.waiting_human`, `flow.failed`, `flow.parked`,
+`flow.completed` (the default subscriptions), `review.blocked`,
+`deps.proposal_created` and `step.completed`. Repeating `--hook` selects a
+subset; omission considers all hooks. Neither case overrides `enabled` or
+`events`. The daemon generates `evt-` plus 26 random base32 characters unless
+`--event-id` supplies 8–64 `[A-Za-z0-9._-]` characters. Deduplication is per
+hook and ID (24 h, bounded history). `--run` sets only `run_id`; there is no
+manifest lookup. `--flow`, `--session`, `--ticket`, `--step`, `--status` and
+`--reason` set the corresponding fields. Any of `--gate`, `--action` and
+`--resume` supplies `action_required:{gate,command,resume,see:null}`. Nothing
+is executed. Never put credentials in payload fields or input files.
+
+- `--summary` supplies text directly. `--summary-file` reads UTF-8 up to
+  64 KiB, refusing larger files (`TooLarge` / `webhook_summary_size`). The
+  daemon cleans and clips accepted text; `bytes` is the final body length
+  (≤4095), `clipped` lists affected fields.
+- `--verdict-file` reads a standalone v1 JSON file, not a handoff directory.
+  Only `{kind,status,round,scope,blocking,summary,path}` goes to the daemon;
+  `path` is the CLI argument, not a value from the document. No other file
+  is followed. Over 2048 bytes → `TooLarge` / `verdict_size`; invalid JSON
+  or projection → `InvalidInput` / `verdict_schema`; newer version →
+  `Unsupported` / `handoff_schema`. Both inputs require regular files, not
+  symlinks. Missing → `NoSuchPath`, unreadable or invalid summary encoding →
+  `InvalidInput`, with `webhook_summary_file` or `webhook_verdict_file`.
+- Normal states: `queued`, `deduped`, `rate_limited`, `skipped` (`why`:
+  `disabled` or `not_subscribed`). With no matches `deliveries` is empty,
+  still a success. If local config then shows no hooks the CLI also writes
+  `note: no webhooks configured` once to stderr, even without a TTY.
+  `--sync` waits up to about 11 s for first attempts (`delivered`, `retrying`,
+  `rejected`; still pending → `queued`). `--dry-run` takes precedence: no
+  queue or POST, empty deliveries, clipped `body` included.
+- `InvalidInput`: `webhook_event`, `webhook_event_id`, `webhook_hook`,
+  `webhook_run_id`, `webhook_flow`, `webhook_session`, `webhook_step` or
+  `webhook_manifest_path` (RPC only). `Busy` / `webhook_queue_full` is
+  retry-safe. Persistence failure → `Unknown` / `webhook_outbox`. Invalid clock
+  → `InvalidInput` / `webhook_timestamp`; body construction failure → `Corrupt`
+  / `webhook_payload`.
+
+`test NAME` sends one `webhook.test` to the enabled hook regardless of its
+subscription list, without queueing or retrying. It shares the 60/hour cap.
+`data` shows credential metadata, header names, a redacted URL and signature,
+request ID, byte count and response status/timing, never credential values or
+response content. On failure the CLI also copies `error.detail.diagnostic`
+into `data` if present; otherwise `data` is `{}`. A missing key or bearer file
+is `NoSuchPath` / `webhook_secret_missing`; `InvalidInput` covers
+`webhook_secret_mode`, `webhook_secret_owner`, `webhook_secret_not_file`,
+`webhook_secret_empty`, `webhook_secret_env_unset` and permanent rejection
+(`webhook_rejected`). Transient failure or rate limit → `Busy` /
+`webhook_delivery_failed` (`retry_safe:true`).
 
 ## Publish preview
 

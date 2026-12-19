@@ -964,6 +964,7 @@ dependencies = [
  "strata-daemon",
  "strata-deps",
  "strata-gitio",
+ "strata-notify",
  "strata-overlay",
  "strata-publish",
  "strata-search",
@@ -971,6 +972,7 @@ dependencies = [
  "strata-store",
  "strata-types",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
