@@ -299,6 +299,25 @@ def corpus(sock, session, other, checkpoint, client, features):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
+    # Flow locks: grant, list, refuse another run, release. The lease table
+    # lives in the sandbox HOME's config dir.
+    if "flow.lock" in features:
+        held = data(call("flow_lock"))
+        assert held["state"] == "active" and held["reacquired"] is False, held
+        lock = {"name": held["name"], "run_id": held["run_id"]}
+        names = [row["name"] for row in data(call("flow_locks"))["locks"]]
+        assert names == [held["name"]], names
+        error(rpc(sock, "flow_lock", {"op": "acquire", "name": held["name"],
+              "run_id": "r-abcdefghij"}, client), "Busy", "flow_lock_held")
+        released = data(rpc(sock, "flow_lock", {**lock, "op": "release",
+                        "lease_id": held["lease_id"]}, client))
+        assert released["released"] is True, released
+        assert data(rpc(sock, "flow_locks", {}, client))["locks"] == []
+    else:
+        for name in ("flow_lock", "flow_locks"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]
     assert data(call("mark", session=disposable))["mark"]["state"] == "done"

@@ -1,0 +1,626 @@
+//! The lease table on a fake clock and a temp config dir: grants, refusals,
+//! the two expiry clocks, persistence, restart and an unreadable file.
+
+use super::*;
+use crate::seams::FlowLockClock;
+use std::os::unix::fs::PermissionsExt;
+
+const A: &str = "r-k3q7xm2abc";
+const B: &str = "r-abcdefghij";
+
+struct Fx {
+    dir: tempfile::TempDir,
+    clock: FlowLockClock,
+}
+
+impl Fx {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            clock: FlowLockClock::new(SystemTime::UNIX_EPOCH + Duration::from_secs(1_797_630_067)),
+        }
+    }
+
+    /// A daemon start: the table read back from the directory.
+    fn open(&self) -> FlowLocks {
+        FlowLocks::with_clock(self.dir.path(), Arc::new(self.clock.clone()))
+    }
+
+    fn path(&self) -> PathBuf {
+        self.dir.path().join(FILE_NAME)
+    }
+
+    fn file(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.path()).unwrap()).unwrap()
+    }
+}
+
+fn call(locks: &FlowLocks, v: Value) -> Result<Value> {
+    locks.command(&serde_json::from_value(v).unwrap())
+}
+
+fn acquire(locks: &FlowLocks, name: &str, run: &str) -> Result<Value> {
+    call(
+        locks,
+        json!({"op":"acquire","name":name,"run_id":run,"flow":"release","pid":4242}),
+    )
+}
+
+fn op(locks: &FlowLocks, op: &str, name: &str, run: &str, lease: &Value) -> Result<Value> {
+    call(
+        locks,
+        json!({"op":op,"name":name,"run_id":run,"lease_id":lease}),
+    )
+}
+
+fn refused(r: Result<Value>, code: Code, reason: &str) -> Value {
+    let e = r.expect_err("must be refused");
+    assert_eq!(e.code, code, "{e:?}");
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["reason"], reason, "{detail}");
+    detail
+}
+
+fn expiry(v: &Value) -> SystemTime {
+    serde_rfc3339::parse(v["expires_at"].as_str().unwrap()).unwrap()
+}
+
+fn names(locks: &FlowLocks) -> Vec<String> {
+    locks.list().unwrap()["locks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| l["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn acquire_grants_once_and_refuses_another_run_with_the_holder() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let got = acquire(&locks, "gwd-release", A).unwrap();
+    assert_eq!(got["state"], "active");
+    assert_eq!(got["ttl_s"], DEFAULT_TTL_S);
+    assert_eq!(got["reacquired"], false);
+    assert_eq!(got["holder"], json!({"pid": 4242}));
+    assert!(valid_lease_id(got["lease_id"].as_str().unwrap()));
+    assert_eq!(expiry(&got), fx.clock.now() + Duration::from_secs(120));
+
+    fx.clock.advance(Duration::from_secs(30));
+    let detail = refused(
+        acquire(&locks, "gwd-release", B),
+        Code::Busy,
+        "flow_lock_held",
+    );
+    assert_eq!(detail["holder_run"], A);
+    assert_eq!(detail["holder_flow"], "release");
+    assert_eq!(detail["state"], "active");
+    assert_eq!(detail["held_ms"], 30_000);
+    assert_eq!(detail["retry_safe"], true);
+    assert_eq!(
+        serde_rfc3339::parse(detail["expires_at"].as_str().unwrap()).unwrap(),
+        fx.clock.now() + Duration::from_secs(90)
+    );
+    // Another name is independent.
+    acquire(&locks, "other", B).unwrap();
+    assert_eq!(names(&locks), ["gwd-release", "other"]);
+    let listed = locks.list().unwrap();
+    assert_eq!(listed["locks"][0]["held_ms"], 30_000);
+    assert_eq!(listed["locks"][0]["lease_id"], got["lease_id"]);
+}
+
+#[test]
+fn the_same_run_takes_its_lock_back_with_the_same_lease() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let got = acquire(&locks, "x", A).unwrap();
+    let lease = got["lease_id"].clone();
+    op(&locks, "suspend", "x", A, &lease).unwrap();
+    fx.clock.advance(Duration::from_secs(600));
+    let again = call(
+        &locks,
+        json!({"op":"acquire","name":"x","run_id":A,"flow":"release","step":"s2","ttl_s":300}),
+    )
+    .unwrap();
+    assert_eq!(again["lease_id"], lease);
+    assert_eq!(again["reacquired"], true);
+    assert_eq!(again["state"], "active");
+    assert_eq!(again["ttl_s"], 300);
+    assert_eq!(again["step"], "s2");
+    assert_eq!(again["holder"]["pid"], Value::Null);
+    assert_eq!(again["acquired_at"], got["acquired_at"]);
+    assert_eq!(expiry(&again), fx.clock.now() + Duration::from_secs(300));
+}
+
+#[test]
+fn an_active_lease_expires_on_the_monotonic_clock_only() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    acquire(&locks, "x", A).unwrap();
+    // The machine sleeps for a day: the runner slept too.
+    fx.clock.sleep(Duration::from_secs(86_400));
+    refused(acquire(&locks, "x", B), Code::Busy, "flow_lock_held");
+    fx.clock.advance(Duration::from_secs(119));
+    refused(acquire(&locks, "x", B), Code::Busy, "flow_lock_held");
+    fx.clock.advance(Duration::from_secs(1));
+    assert!(names(&locks).is_empty());
+    let next = acquire(&locks, "x", B).unwrap();
+    assert_eq!(next["run_id"], B);
+    assert_eq!(next["reacquired"], false);
+}
+
+#[test]
+fn renew_keeps_the_lock_and_anything_but_the_live_lease_is_lost() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    for _ in 0..5 {
+        fx.clock.advance(Duration::from_secs(100));
+        let renewed = op(&locks, "renew", "x", A, &lease).unwrap();
+        assert_eq!(expiry(&renewed), fx.clock.now() + Duration::from_secs(120));
+        refused(acquire(&locks, "x", B), Code::Busy, "flow_lock_held");
+    }
+    let other = json!("0123456789abcdef0123456789abcdef");
+    let detail = refused(
+        op(&locks, "renew", "x", A, &other),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+    assert_eq!(detail["state"], "active");
+    refused(
+        op(&locks, "renew", "x", B, &lease),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+    let detail = refused(
+        op(&locks, "renew", "y", A, &lease),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+    assert_eq!(detail["state"], Value::Null);
+
+    // A late heartbeat does not turn a suspended lock back into a lease.
+    op(&locks, "suspend", "x", A, &lease).unwrap();
+    let detail = refused(
+        op(&locks, "renew", "x", A, &lease),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+    assert_eq!(detail["state"], "suspended");
+    assert_eq!(locks.list().unwrap()["locks"][0]["state"], "suspended");
+
+    // An expired lease is lost even if nobody took the lock.
+    let lease = acquire(&locks, "z", A).unwrap()["lease_id"].clone();
+    fx.clock.advance(Duration::from_secs(120));
+    refused(
+        op(&locks, "renew", "z", A, &lease),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+}
+
+#[test]
+fn a_suspended_lock_expires_on_the_wall_clock_only() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    let held = op(&locks, "suspend", "x", A, &lease).unwrap();
+    assert_eq!(held["state"], "suspended");
+    assert_eq!(
+        expiry(&held),
+        fx.clock.now() + Duration::from_secs(DEFAULT_HOLD_S.into())
+    );
+    // No heartbeat while waiting for a human: the lease's ttl does not apply.
+    fx.clock.advance(Duration::from_secs(3600));
+    let detail = refused(acquire(&locks, "x", B), Code::Busy, "flow_lock_held");
+    assert_eq!(detail["state"], "suspended");
+    // Sleep counts towards the hold.
+    fx.clock.sleep(Duration::from_secs(3 * 3600 - 1));
+    refused(acquire(&locks, "x", B), Code::Busy, "flow_lock_held");
+    fx.clock.sleep(Duration::from_secs(1));
+    acquire(&locks, "x", B).unwrap();
+
+    let lease = acquire(&locks, "y", A).unwrap()["lease_id"].clone();
+    let held = call(
+        &locks,
+        json!({"op":"suspend","name":"y","run_id":A,"lease_id":lease,"ttl_s":MAX_HOLD_S}),
+    )
+    .unwrap();
+    assert_eq!(
+        expiry(&held),
+        fx.clock.now() + Duration::from_secs(MAX_HOLD_S.into())
+    );
+    // Suspending again sets a new hold.
+    let held = call(
+        &locks,
+        json!({"op":"suspend","name":"y","run_id":A,"lease_id":lease,"ttl_s":60}),
+    )
+    .unwrap();
+    assert_eq!(expiry(&held), fx.clock.now() + Duration::from_secs(60));
+}
+
+#[test]
+fn release_removes_the_lock_and_a_missing_one_is_success() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    let other = json!("0123456789abcdef0123456789abcdef");
+    refused(
+        op(&locks, "release", "x", A, &other),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+    refused(
+        op(&locks, "release", "x", B, &lease),
+        Code::Busy,
+        "flow_lock_lost",
+    );
+    assert_eq!(
+        op(&locks, "release", "x", A, &lease).unwrap(),
+        json!({"name":"x","released":true})
+    );
+    assert_eq!(
+        op(&locks, "release", "x", A, &lease).unwrap(),
+        json!({"name":"x","released":false})
+    );
+    // A suspended lock is released the same way.
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    op(&locks, "suspend", "x", A, &lease).unwrap();
+    assert_eq!(
+        op(&locks, "release", "x", A, &lease).unwrap()["released"],
+        true
+    );
+    acquire(&locks, "x", B).unwrap();
+}
+
+#[test]
+fn the_file_is_written_on_acquire_suspend_and_release_but_not_on_a_plain_renew() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    assert!(!fx.path().exists(), "no file before the first lock");
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    let mode = fs::metadata(fx.path()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let file = fx.file();
+    assert_eq!(file["v"], 1);
+    assert_eq!(file["locks"][0]["name"], "x");
+    assert_eq!(file["locks"][0]["lease_id"], lease);
+    assert_eq!(file["locks"][0]["state"], "active");
+    assert_eq!(file["locks"][0]["holder"], json!({"pid": 4242}));
+    assert!(file["locks"][0].get("held_ms").is_none());
+
+    let bytes = fs::read(fx.path()).unwrap();
+    fx.clock.advance(Duration::from_secs(60));
+    op(&locks, "renew", "x", A, &lease).unwrap();
+    assert_eq!(
+        fs::read(fx.path()).unwrap(),
+        bytes,
+        "a renew stays in memory"
+    );
+    call(
+        &locks,
+        json!({"op":"renew","name":"x","run_id":A,"lease_id":lease,"ttl_s":600}),
+    )
+    .unwrap();
+    assert_eq!(
+        fx.file()["locks"][0]["ttl_s"],
+        600,
+        "a new ttl_s is written"
+    );
+
+    op(&locks, "suspend", "x", A, &lease).unwrap();
+    assert_eq!(fx.file()["locks"][0]["state"], "suspended");
+    op(&locks, "release", "x", A, &lease).unwrap();
+    assert_eq!(fx.file()["locks"], json!([]));
+    let leftovers: Vec<_> = fs::read_dir(fx.dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n != FILE_NAME)
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+}
+
+#[test]
+fn a_restart_gives_active_leases_a_full_ttl_and_keeps_suspended_expiry() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let active = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    let lease = acquire(&locks, "release", A).unwrap()["lease_id"].clone();
+    let held = call(
+        &locks,
+        json!({"op":"suspend","name":"release","run_id":A,"lease_id":lease,"ttl_s":7200}),
+    )
+    .unwrap();
+    let hold_until = expiry(&held);
+    drop(locks);
+
+    // Down for an hour: far past the active lease, within the hold.
+    fx.clock.advance(Duration::from_secs(3600));
+    let locks = fx.open();
+    let listed = locks.list().unwrap()["locks"].clone();
+    assert_eq!(listed[0]["name"], "build");
+    assert_eq!(
+        expiry(&listed[0]),
+        fx.clock.now() + Duration::from_secs(120)
+    );
+    assert_eq!(listed[1]["name"], "release");
+    assert_eq!(expiry(&listed[1]), hold_until);
+    // The live runner renews with the lease it had.
+    fx.clock.advance(Duration::from_secs(100));
+    op(&locks, "renew", "build", A, &active).unwrap();
+    refused(acquire(&locks, "build", B), Code::Busy, "flow_lock_held");
+    refused(acquire(&locks, "release", B), Code::Busy, "flow_lock_held");
+    // The resumed run takes its suspended lock back.
+    assert_eq!(acquire(&locks, "release", A).unwrap()["lease_id"], lease);
+    drop(locks);
+
+    // A runner that died gets no more than the grace.
+    let locks = fx.open();
+    fx.clock.advance(Duration::from_secs(120));
+    assert!(names(&locks).is_empty());
+    drop(locks);
+
+    // A hold that ran out while the daemon was down is gone at start.
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    call(
+        &locks,
+        json!({"op":"suspend","name":"x","run_id":A,"lease_id":lease,"ttl_s":60}),
+    )
+    .unwrap();
+    drop(locks);
+    fx.clock.sleep(Duration::from_secs(60));
+    let locks = fx.open();
+    assert_eq!(names(&locks), Vec::<String>::new());
+    acquire(&locks, "x", B).unwrap();
+}
+
+#[test]
+fn an_unreadable_file_refuses_every_call_and_is_never_overwritten() {
+    let fx = Fx::new();
+    let good = {
+        let locks = fx.open();
+        acquire(&locks, "x", A).unwrap();
+        fs::read(fx.path()).unwrap()
+    };
+    let text = String::from_utf8(good.clone()).unwrap();
+    let damaged: Vec<Vec<u8>> = vec![
+        b"{\"v\":1,\"locks\":[".to_vec(),
+        text.replace("\"v\": 1", "\"v\": 2").into_bytes(),
+        text.replace("\"state\": \"active\"", "\"state\": \"held\"")
+            .into_bytes(),
+        text.replace("\"ttl_s\": 120", "\"ttl_s\": 0").into_bytes(),
+        text.replace("\"name\": \"x\"", "\"name\": \"X\"")
+            .into_bytes(),
+        // The same lock twice.
+        {
+            let mut v: Value = serde_json::from_slice(&good).unwrap();
+            let entry = v["locks"][0].clone();
+            v["locks"].as_array_mut().unwrap().push(entry);
+            serde_json::to_vec(&v).unwrap()
+        },
+    ];
+    for bytes in damaged {
+        assert_ne!(bytes, good);
+        fs::write(fx.path(), &bytes).unwrap();
+        let locks = fx.open();
+        let detail = refused(
+            acquire(&locks, "y", B),
+            Code::Corrupt,
+            "flow_locks_unavailable",
+        );
+        assert!(detail["path"].as_str().unwrap().ends_with(FILE_NAME));
+        refused(locks.list(), Code::Corrupt, "flow_locks_unavailable");
+        let lease = json!("0123456789abcdef0123456789abcdef");
+        refused(
+            op(&locks, "release", "x", A, &lease),
+            Code::Corrupt,
+            "flow_locks_unavailable",
+        );
+        assert_eq!(fs::read(fx.path()).unwrap(), bytes, "never overwritten");
+    }
+
+    // Repairing the file takes effect on the next call, without a restart.
+    let locks = fx.open();
+    refused(locks.list(), Code::Corrupt, "flow_locks_unavailable");
+    fs::write(fx.path(), &good).unwrap();
+    assert_eq!(names(&locks), ["x"]);
+    refused(acquire(&locks, "x", B), Code::Busy, "flow_lock_held");
+    fs::write(fx.path(), b"not json").unwrap();
+    let locks = fx.open();
+    fs::remove_file(fx.path()).unwrap();
+    acquire(&locks, "x", B).unwrap();
+
+    // Not a regular file.
+    fs::remove_file(fx.path()).unwrap();
+    std::os::unix::fs::symlink(fx.dir.path().join("elsewhere"), fx.path()).unwrap();
+    refused(fx.open().list(), Code::Corrupt, "flow_locks_unavailable");
+}
+
+#[test]
+fn a_lock_that_cannot_be_written_is_not_granted() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease = acquire(&locks, "x", A).unwrap()["lease_id"].clone();
+    let before = fs::read(fx.path()).unwrap();
+    let dir = fx.dir.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let results = [
+        acquire(&locks, "y", A),
+        op(&locks, "suspend", "x", A, &lease),
+        op(&locks, "release", "x", A, &lease),
+    ];
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    for r in results {
+        assert!(r.is_err(), "{r:?}");
+    }
+    assert_eq!(fs::read(fx.path()).unwrap(), before);
+    let listed = locks.list().unwrap()["locks"].clone();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["state"], "active");
+    // A plain renew writes nothing, so it still works.
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let renewed = op(&locks, "renew", "x", A, &lease);
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    renewed.unwrap();
+    acquire(&locks, "y", A).unwrap();
+}
+
+#[test]
+fn at_most_64_locks_are_held() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let mut first = Value::Null;
+    for i in 0..CAPACITY {
+        let got = acquire(&locks, &format!("lock-{i}"), A).unwrap();
+        if i == 0 {
+            first = got["lease_id"].clone();
+        }
+    }
+    let detail = refused(
+        acquire(&locks, "one-more", B),
+        Code::Busy,
+        "flow_locks_full",
+    );
+    assert_eq!(detail["capacity"], CAPACITY);
+    assert_eq!(detail["retry_safe"], true);
+    // The same run can still take back one it holds.
+    acquire(&locks, "lock-1", A).unwrap();
+    op(&locks, "release", "lock-0", A, &first).unwrap();
+    acquire(&locks, "one-more", B).unwrap();
+}
+
+#[test]
+fn params_are_checked_before_the_table() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease = "0123456789abcdef0123456789abcdef";
+    let cases = [
+        (json!({"op":"steal","name":"x","run_id":A}), "flow_lock_op"),
+        (
+            json!({"op":"acquire","name":"","run_id":A}),
+            "flow_lock_name",
+        ),
+        (
+            json!({"op":"acquire","name":"-x","run_id":A}),
+            "flow_lock_name",
+        ),
+        (
+            json!({"op":"acquire","name":"X","run_id":A}),
+            "flow_lock_name",
+        ),
+        (
+            json!({"op":"acquire","name":"a/b","run_id":A}),
+            "flow_lock_name",
+        ),
+        (
+            json!({"op":"acquire","name":"a".repeat(65),"run_id":A}),
+            "flow_lock_name",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":"r-short"}),
+            "flow_lock_run_id",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":"k3q7xm2abc"}),
+            "flow_lock_run_id",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"lease_id":lease}),
+            "flow_lock_params",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"ttl_s":0}),
+            "flow_lock_ttl",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"ttl_s":601}),
+            "flow_lock_ttl",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"flow":"Release"}),
+            "flow_lock_flow",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"flow":"a".repeat(49)}),
+            "flow_lock_flow",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"step":"a.b"}),
+            "flow_lock_step",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"pid":0}),
+            "flow_lock_pid",
+        ),
+        (
+            json!({"op":"acquire","name":"x","run_id":A,"pid":u32::MAX}),
+            "flow_lock_pid",
+        ),
+        (
+            json!({"op":"renew","name":"x","run_id":A}),
+            "flow_lock_lease_id",
+        ),
+        (
+            json!({"op":"renew","name":"x","run_id":A,"lease_id":"ABCDEF0123456789ABCDEF0123456789"}),
+            "flow_lock_lease_id",
+        ),
+        (
+            json!({"op":"renew","name":"x","run_id":A,"lease_id":"abc"}),
+            "flow_lock_lease_id",
+        ),
+        (
+            json!({"op":"renew","name":"x","run_id":A,"lease_id":lease,"pid":1}),
+            "flow_lock_params",
+        ),
+        (
+            json!({"op":"renew","name":"x","run_id":A,"lease_id":lease,"ttl_s":601}),
+            "flow_lock_ttl",
+        ),
+        (
+            json!({"op":"suspend","name":"x","run_id":A,"lease_id":lease,"ttl_s":0}),
+            "flow_lock_ttl",
+        ),
+        (
+            json!({"op":"suspend","name":"x","run_id":A,"lease_id":lease,"ttl_s":MAX_HOLD_S + 1}),
+            "flow_lock_ttl",
+        ),
+        (
+            json!({"op":"suspend","name":"x","run_id":A,"lease_id":lease,"flow":"f"}),
+            "flow_lock_params",
+        ),
+        (
+            json!({"op":"release","name":"x","run_id":A}),
+            "flow_lock_lease_id",
+        ),
+        (
+            json!({"op":"release","name":"x","run_id":A,"lease_id":lease,"ttl_s":5}),
+            "flow_lock_params",
+        ),
+        (
+            json!({"op":"release","name":"x","run_id":A,"lease_id":lease,"step":"s"}),
+            "flow_lock_params",
+        ),
+    ];
+    for (params, reason) in cases {
+        let e = call(&locks, params.clone()).expect_err(&params.to_string());
+        assert_eq!(e.code, Code::InvalidInput, "{params}");
+        assert_eq!(e.detail.unwrap()["reason"], reason, "{params}");
+    }
+    assert!(!fx.path().exists(), "a refused call writes nothing");
+    // The edges that are valid.
+    for name in ["a", "0", "a.b_c-d", &"a".repeat(64)] {
+        acquire(&locks, name, A).unwrap();
+    }
+    call(
+        &locks,
+        json!({"op":"acquire","name":"t","run_id":A,"ttl_s":MAX_TTL_S,"flow":"a".repeat(48),"step":"s_1-2","pid":i32::MAX}),
+    )
+    .unwrap();
+    call(
+        &locks,
+        json!({"op":"acquire","name":"u","run_id":A,"ttl_s":1}),
+    )
+    .unwrap();
+}

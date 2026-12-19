@@ -129,6 +129,8 @@ fn method_table_has_the_documented_names() {
             "drain",
             "webhook_emit",
             "webhook_test",
+            "flow_lock",
+            "flow_locks",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -146,7 +148,8 @@ fn method_table_has_the_documented_names() {
             "deps_list",
             "publish_plan",
             "daemon_status",
-            "du"
+            "du",
+            "flow_locks"
         ]
     );
     for m in Method::ALL {
@@ -282,6 +285,66 @@ fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
         frame("webhook_test", json!({})),
         frame("webhook_test", json!({"name":false})),
         frame("webhook_test", json!({"name":"bot", "headers":{}})),
+    ] {
+        let r = rejected(bad);
+        assert_eq!(r["id"], 7);
+        assert_eq!(rpc_of(&r), "Failed");
+        assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn flow_lock_rpc_params_are_closed() {
+    assert!(strata_daemon::FEATURES.contains(&"flow.lock"));
+    let frame = |method: &str, params: Value| json!({"id": 7, "method": method, "params": params});
+    let q = req(frame(
+        "flow_lock",
+        json!({"op":"acquire", "name":"gwd-release", "run_id":"r-k3q7xm2abc"}),
+    ))
+    .unwrap();
+    assert!(
+        matches!(q.params, Params::FlowLock(p) if p.op == "acquire" && p.lease_id.is_none()
+        && p.ttl_s.is_none() && p.flow.is_none() && p.step.is_none() && p.pid.is_none())
+    );
+    let q = req(frame(
+        "flow_lock",
+        json!({
+            "op":"renew", "name":"gwd-release", "run_id":"r-k3q7xm2abc",
+            "lease_id":"0123456789abcdef0123456789abcdef", "ttl_s":300,
+            "flow":"release", "step":"build", "pid":4242
+        }),
+    ))
+    .unwrap();
+    assert!(
+        matches!(q.params, Params::FlowLock(p) if p.ttl_s == Some(300) && p.pid == Some(4242)
+        && p.flow.as_deref() == Some("release") && p.step.as_deref() == Some("build"))
+    );
+    let q = req(frame("flow_locks", json!({}))).unwrap();
+    assert!(matches!(q.params, Params::FlowLocks(_)));
+    let ok = json!({"op":"acquire", "name":"x", "run_id":"r-k3q7xm2abc"});
+    for bad in [
+        frame("flow_lock", json!({})),
+        frame("flow_lock", json!({"op":"acquire", "name":"x"})),
+        frame(
+            "flow_lock",
+            json!({"op":1, "name":"x", "run_id":"r-k3q7xm2abc"}),
+        ),
+        frame("flow_lock", {
+            let mut v = ok.clone();
+            v["ttl_s"] = json!(-1);
+            v
+        }),
+        frame("flow_lock", {
+            let mut v = ok.clone();
+            v["pid"] = json!("4242");
+            v
+        }),
+        frame("flow_lock", {
+            let mut v = ok.clone();
+            v["state"] = json!("suspended");
+            v
+        }),
+        frame("flow_locks", json!({"name":"x"})),
     ] {
         let r = rejected(bad);
         assert_eq!(r["id"], 7);
@@ -781,7 +844,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"webhook.emit"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"webhook.emit"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 3),
+        Some(&"flow.lock"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"flow.lock"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

@@ -28,5 +28,7 @@
   "ports_reassign": {"session": "s-abcdefgh", "repo": "tool", "checked": 20000},
   "drain": {"on": true},
   "webhook_emit": {"event": "flow.completed", "dry_run": true},
-  "webhook_test": {"name": "bot"}
+  "webhook_test": {"name": "bot"},
+  "flow_lock": {"op": "acquire", "name": "gwd-release", "run_id": "r-k3q7xm2abc", "flow": "release", "pid": 4242},
+  "flow_locks": {}
 }

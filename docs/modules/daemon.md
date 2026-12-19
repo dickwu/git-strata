@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 30 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 32 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -99,6 +99,8 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `drain` | 管理 daemon 的停机租约与封口，见 §5.9 | 否 |
 | `webhook_emit` | 将事件写入订阅它的出站 webhook 队列 | 否 |
 | `webhook_test` | 对指定 webhook 做一次签名投递，返回脱敏诊断 | 否 |
+| `flow_lock` | 具名 flow 锁的租约：取得、续租、挂起、释放 | 否 |
+| `flow_locks` | 列出 flow 锁表 | 是 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -138,6 +140,8 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `drain` | `{on: bool, ttl_s?: u32, lease_id?: string}` 或 `{seal: true, lease_id: string, then: "restart" \| "stop" \| "hold"}` | 开租、续租与封口回 `{lease_id}`，解租回 `{}`。错误与停机流程见 §5.9。 |
 | `webhook_emit` | `{event, event_id?, hooks?, run_id?, flow?, session?, ticket?, step?, status?, reason?, action_required?, verdict?, handoff_manifest?, summary?, sync?, dry_run?}` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}` |
 | `webhook_test` | `{name: string}` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}` |
+| `flow_lock` | `{op: "acquire"\|"renew"\|"suspend"\|"release", name, run_id, lease_id?, ttl_s?, flow?, step?, pid?}` | 取得、续租、挂起：锁表项 `{name, run_id, lease_id, flow, step, state, ttl_s, acquired_at, expires_at, holder: {pid}, held_ms}`，取得另带 `reacquired`；释放：`{name, released}` |
+| `flow_locks` | `{}` | `{locks: [锁表项]}`，按 `name` 升序 |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -147,6 +151,18 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 - 每个 hook 每小时最多 60 个事件。探测和普通入队共用额度；探测只在内存计数，重启后不恢复。超限时不发请求，审计记 `rate_limited`；探测返回 `Busy` / `webhook_delivery_failed`（`rate_limited: true, retry_safe: true`）。
 - `webhook_test` 用 `webhook.test` 绕过订阅列表，不入队、不重试；未知或禁用的目标 → `InvalidInput` / `webhook_hook`。诊断只列头名，不含 URL 路径、查询串、签名值或凭据内容。环境变量只报 `{source:"env", name, present}`，文件缺失时 `present:false`，`mode`、`owner_ok` 为 null；未配置 `bearer` 时为 null。凭据检查失败时不发请求，签名时间、签名、HTTP 状态和耗时为 null。失败诊断仍在 `data`，也放在 `error.detail.diagnostic`，供只保留 `StrataError` 的客户端读取。
 - 凭据文件缺失 → `NoSuchPath` / `webhook_secret_missing`；其余凭据问题 → `InvalidInput` / `webhook_secret_mode`、`webhook_secret_owner`、`webhook_secret_not_file`、`webhook_secret_empty` 或 `webhook_secret_env_unset`。永久拒绝 → `InvalidInput` / `webhook_rejected`；暂时失败 → `Busy` / `webhook_delivery_failed`（`retry_safe: true`）。
+
+`flow.lock` 声明 `flow_lock` 与 `flow_locks`（`flow_locks.rs`，`Core.flow_locks`）。两者都不排会话队列、不取仓库锁、不调用 git。`flow_lock` 是写方法，drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）；`flow_locks` 只读，drain 期间照常回答。flow 锁不是封口的阻塞项。
+
+- 锁名为 `[a-z0-9][a-z0-9._-]{0,63}`（`flow_lock_name`）；`run_id` 为 `RunId`（`flow_lock_run_id`）；`lease_id` 为 32 个小写十六进制字符（`flow_lock_lease_id`），`renew`、`suspend`、`release` 必须带；`flow`、`step` 为 `[a-z0-9][a-z0-9_-]{0,47}`（`flow_lock_flow`、`flow_lock_step`）；`pid` 为正的 `i32`（`flow_lock_pid`）。`op` 不认识 → `flow_lock_op`。`acquire` 只接受 `ttl_s`、`flow`、`step`、`pid`；`renew` 与 `suspend` 只接受 `lease_id`、`ttl_s`；`release` 只接受 `lease_id`；多给的字段 → `flow_lock_params`（`detail.field`）。以上都是 `InvalidInput`，在查表之前拒绝，什么都不写。
+- `acquire`：`ttl_s` 缺省 120、上限 600（`flow_lock_ttl`）。空闲或已过期则授予新的 `lease_id`，`reacquired: false`。被同一个 `run_id` 持有（含挂起）则重新激活，保留原 `lease_id` 与 `acquired_at`，换上这次的 `ttl_s`、`flow`、`step`、`pid`，`reacquired: true`。被别的 run 持有 → `Busy` / `flow_lock_held`，`detail` 带 `name`、`holder_run`、`holder_flow`、`holder_step`、`state`、`held_ms`、`expires_at`、`retry_safe: true`。已有 64 把锁时新名字 → `Busy` / `flow_locks_full`（`capacity`、`retry_safe: true`）。
+- `renew`：只续 `active` 的锁，`ttl_s` 缺省沿用原值。`name`、`run_id`、`lease_id` 任一不符、锁已过期或已不存在、或锁已挂起 → `Busy` / `flow_lock_lost`（`detail.state` 为当前状态，无表项时为 null）。挂起的锁不能被续租重新激活：与 `suspend` 竞争的迟到心跳不会把它变回一个 runner 退出后两分钟就过期的租约；恢复只走 `acquire`。
+- `suspend`：`active` 或已挂起的锁转为 `suspended`，`ttl_s` 是保留时长，缺省 14400、上限 86400（`flow_lock_ttl`）；再次 `suspend` 重设保留时长。不符 → `flow_lock_lost`。
+- `release`：符合则删除，`released: true`；表项已不存在（含已过期）→ 成功，`released: false`；表项属于别的 run 或 `lease_id` 不符 → `flow_lock_lost`。
+- 过期：`active` 只看单调时钟（`Instant`，机器睡眠时不走），`suspended` 只看墙上时钟。过期项在下一次调用时清除。`active` 表项的 `expires_at` 是按当前墙上时间推算的估计值。
+- 持久化：`<配置目录>/flow-locks.json`（`{v: 1, locks: [...]}`，不含 `held_ms`），在 `acquire`、`suspend`、`release`，以及改了 `ttl_s` 的 `renew` 时原子重写（临时文件 0600、fsync、rename、fsync 目录）；不改 `ttl_s` 的续租只在内存里。写失败时这次调用返回 IO 错误，内存表恢复原状，锁没有授予或改动。
+- 重启：读回文件。`active` 的租约从启动时刻起给一个完整的 `ttl_s`；`suspended` 的保持原来的墙上到期时间（至多启动时刻加 86400 秒），启动时已过期的丢弃。
+- 文件读不出、不是普通文件、超过 1 MiB、JSON 不合法、`v` 不认识，或任一表项不合法、重名、超过 64 项：daemon 不覆盖它，内存表为空，`flow_lock` 与 `flow_locks` 都返回 `Corrupt` / `flow_locks_unavailable`（`path`、`error`），并在 stderr 记一行。每次调用都重读文件，修好或删掉后即生效，不必重启。不能跳过坏的表项：被跳过的锁可能被授予另一个 run。
 
 设计 §6.3 的 `diff --base` 在 publish 草案里没有对应函数。本方法只做 `diff_between`。`--base` 等 publish 补了函数再加参数，不加方法名。
 

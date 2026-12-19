@@ -64,6 +64,9 @@ pub struct Options {
     pub webhook_transport: Arc<dyn strata_notify::Transport>,
     #[cfg(feature = "test-seams")]
     pub webhook_seams: Option<crate::seams::WebhookSeams>,
+    /// Flow lock leases on a test clock instead of `Instant` and the wall clock.
+    #[cfg(feature = "test-seams")]
+    pub flow_lock_clock: Option<crate::seams::FlowLockClock>,
     /// [`RECONCILE_EVERY`](crate::RECONCILE_EVERY) in production (§5.9);
     /// tests shorten it.
     pub reconcile_every: Duration,
@@ -93,6 +96,8 @@ impl Options {
             webhook_transport: Arc::new(strata_notify::CurlTransport::default()),
             #[cfg(feature = "test-seams")]
             webhook_seams: None,
+            #[cfg(feature = "test-seams")]
+            flow_lock_clock: None,
             reconcile_every: crate::RECONCILE_EVERY,
             catch_up_every: crate::CATCH_UP_EVERY,
             config_poll_every: Duration::from_secs(2),
@@ -336,6 +341,8 @@ pub struct Core {
     /// `request-ids.jsonl`: replies of writes sent with a `request_id`.
     pub(crate) request_ids: crate::request_ids::RequestIds,
     pub(crate) notify: crate::notify::Notifier,
+    /// `flow-locks.json`: the named locks of flow runs (`flow_lock`).
+    pub(crate) flow_locks: crate::flow_locks::FlowLocks,
     /// `daemon_status.volume`: the data root's volume, sampled on a thread.
     pub volume: crate::volume::VolumeHandle,
     /// Status-bar §3.1: long work in flight (`daemon_status.activity`).
@@ -495,6 +502,7 @@ pub fn prepare_locked(
         busy: Default::default(),
         request_ids: crate::request_ids::RequestIds::open(&opts.config_dir),
         notify: crate::notify::Notifier::open(&opts),
+        flow_locks: crate::flow_locks::FlowLocks::open(&opts),
         volume,
         catalog,
         commit: Mutex::new(()),

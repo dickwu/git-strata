@@ -20,6 +20,7 @@ pub mod confirm_flow;
 mod drain;
 pub mod du;
 pub mod fetch_after;
+mod flow_locks;
 pub mod handlers;
 pub mod launchd_socket;
 pub mod locks;
@@ -48,6 +49,7 @@ pub mod fixture;
 /// end-to-end tests inject a confirmer through the daemon dependency.
 #[cfg(feature = "test-seams")]
 pub mod seams {
+    pub use crate::flow_locks::FlowLockClock;
     pub use crate::notify::seams::{
         RecordedRequest, RecordingTransport, WebhookClock, WebhookSeams,
     };
@@ -172,6 +174,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// to stop); both are omitted when false. Such a request answers `Busy`,
 /// reason `cancelled`.
 /// `webhook.emit`: `webhook_emit`, `webhook_test` and `[webhooks]` configuration.
+/// `flow.lock`: `flow_lock` and `flow_locks`, the named locks of flow runs.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -207,6 +210,7 @@ pub const FEATURES: &[&str] = &[
     "du.measured_private",
     "daemon.request_stop",
     "webhook.emit",
+    "flow.lock",
 ];
 
 /// The launchd label of the agent.

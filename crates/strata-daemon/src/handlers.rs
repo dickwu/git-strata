@@ -1764,6 +1764,11 @@ impl<'d, 'a> Server<'d, 'a> {
                 writing();
                 crate::notify::webhook_test(core, &p.name, &|| self.d.stopping())
             }
+            Params::FlowLock(p) => {
+                writing();
+                core.flow_locks.command(p)
+            }
+            Params::FlowLocks(_) => core.flow_locks.list(),
             Params::Drain(p) => {
                 // Read before the drain mutex is taken, never under it.
                 let configured = {

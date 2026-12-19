@@ -79,6 +79,8 @@ methods! {
     Drain = "drain", ro = false;
     WebhookEmit = "webhook_emit", ro = false;
     WebhookTest = "webhook_test", ro = false;
+    FlowLock = "flow_lock", ro = false;
+    FlowLocks = "flow_locks", ro = true;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -528,6 +530,27 @@ pub struct WebhookTestParams {
     pub name: String,
 }
 
+/// `flow_lock` (feature `flow.lock`). The handler checks `op` and which
+/// fields it takes, so a bad value is `InvalidInput`, not an RPC `Failed`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlowLockParams {
+    /// `acquire`, `renew`, `suspend` or `release`.
+    pub op: String,
+    pub name: String,
+    pub run_id: String,
+    #[serde(default)]
+    pub lease_id: Option<String>,
+    #[serde(default)]
+    pub ttl_s: Option<u32>,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub step: Option<String>,
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
 /// The typed params of one request.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Params {
@@ -561,6 +584,8 @@ pub enum Params {
     Drain(DrainParams),
     WebhookEmit(Box<WebhookEmitParams>),
     WebhookTest(WebhookTestParams),
+    FlowLock(FlowLockParams),
+    FlowLocks(EmptyParams),
 }
 
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
@@ -612,6 +637,8 @@ impl Params {
             Method::PortsReassign => typed(v, Params::PortsReassign),
             Method::WebhookEmit => typed(v, Params::WebhookEmit),
             Method::WebhookTest => typed(v, Params::WebhookTest),
+            Method::FlowLock => typed(v, Params::FlowLock),
+            Method::FlowLocks => typed(v, Params::FlowLocks),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {
