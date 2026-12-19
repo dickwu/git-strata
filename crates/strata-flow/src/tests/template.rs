@@ -222,3 +222,67 @@ fn shell_tracks_word_boundaries_escaped_quotes_and_literal_newlines() {
     }
     assert!(render_shell(r"\{{x}}", &bindings).is_err());
 }
+
+#[test]
+fn env_values_expand_dollar_names_around_templates_never_inside_them() {
+    use crate::template::render_env;
+    let env = |name: &str| match name {
+        "HOME" => Some("/Users/me".to_owned()),
+        "A_1" => Some("one".to_owned()),
+        "TRAP" => Some("{{ secret }}".to_owned()),
+        _ => None,
+    };
+    let bindings = vars(&[("bin", "$HOME/bin"), ("secret", "s3cret")]);
+    for (source, expected) in [
+        ("$HOME/.cargo/bin:$PATH", "/Users/me/.cargo/bin:"),
+        ("${HOME}x ${A_1}_ $A_1_", "/Users/mex one_ "),
+        // A value from either side is never expanded by the other.
+        ("{{ bin }}:$HOME", "$HOME/bin:/Users/me"),
+        ("$TRAP", "{{ secret }}"),
+        // Not a name: literal.
+        (
+            "$ $1 $- ${ ${HOME ${1} cost$",
+            "$ $1 $- ${ ${HOME ${1} cost$",
+        ),
+        ("", ""),
+        ("plain", "plain"),
+    ] {
+        assert_eq!(
+            render_env(source, &bindings, &env).unwrap(),
+            expected,
+            "{source}"
+        );
+    }
+    let error = render_env("{{ missing }}", &bindings, &env).unwrap_err();
+    assert_eq!(error.code, Code::CheckFailed);
+}
+
+#[test]
+fn display_quoting_for_commands_a_human_pastes() {
+    use crate::template::{shell_quote, single_quote};
+    for plain in [
+        "publish",
+        "--from",
+        "s-zdlxo47f:hub:src",
+        "a/b.c",
+        "k=v",
+        "x@y%z+1,2",
+    ] {
+        assert_eq!(shell_quote(plain), plain);
+    }
+    for (word, quoted) in [
+        ("", "''"),
+        ("two words", "'two words'"),
+        ("it's", r"'it'\''s'"),
+        ("$HOME", "'$HOME'"),
+        ("a;b", "'a;b'"),
+        ("*", "'*'"),
+        ("~", "'~'"),
+        ("é", "'é'"),
+        ("line\nbreak", "'line\nbreak'"),
+    ] {
+        assert_eq!(shell_quote(word), quoted, "{word:?}");
+    }
+    assert_eq!(single_quote("/tmp/plain"), "'/tmp/plain'");
+    assert_eq!(single_quote("/tmp/o'neil"), r"'/tmp/o'\''neil'");
+}

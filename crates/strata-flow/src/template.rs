@@ -1,7 +1,7 @@
 //! A single scanner drives both kinds of interpolation. Never rescan a value
 //! as template source or use its contents to infer shell quoting state.
 
-use std::{collections::BTreeMap, ops::Range};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use strata_types::{Code, StrataError};
 
@@ -75,6 +75,81 @@ pub fn render_raw(source: &str, vars: &BTreeMap<String, String>) -> Result<Strin
 /// it could defeat the quoting of the first character of the value.
 pub fn render_shell(source: &str, vars: &BTreeMap<String, String>) -> Result<String> {
     render(source, vars, Some(Shell::Boundary))
+}
+
+/// Interpolate a step environment value (§4.3, §4.4). `{{ … }}` behaves as in
+/// [`render_raw`]; `$NAME` and `${NAME}` in the literal text around it expand
+/// from `lookup`, the environment the runner inherited, and an unset name
+/// expands to nothing, as in `sh`. A substituted value is never expanded and
+/// an expanded value is never rendered, so neither can inject the other.
+pub(crate) fn render_env(
+    source: &str,
+    vars: &BTreeMap<String, String>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let mut out = String::with_capacity(source.len());
+    let mut offset = 0;
+    for expr in scan_template(source)? {
+        expand_env(&source[offset..expr.span.start], lookup, &mut out);
+        out.push_str(&expr.reference.resolve(vars)?);
+        offset = expr.span.end;
+    }
+    expand_env(&source[offset..], lookup, &mut out);
+    Ok(out)
+}
+
+// A `$` not followed by a name, or a `${` without its `}`, stays literal.
+fn expand_env(literal: &str, lookup: &dyn Fn(&str) -> Option<String>, out: &mut String) {
+    let name_len = |s: &str| {
+        let first = s
+            .bytes()
+            .next()
+            .filter(|b| b.is_ascii_alphabetic() || *b == b'_');
+        first.map_or(0, |_| {
+            s.bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count()
+        })
+    };
+    let mut rest = literal;
+    while let Some(at) = rest.find('$') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        let braced = after
+            .strip_prefix('{')
+            .and_then(|s| (name_len(s) > 0 && s[name_len(s)..].starts_with('}')).then_some(s));
+        let (name, consumed) = match braced {
+            Some(s) => (&s[..name_len(s)], name_len(s) + 2),
+            None => (&after[..name_len(after)], name_len(after)),
+        };
+        if name.is_empty() {
+            out.push('$');
+        } else if let Some(value) = lookup(name) {
+            out.push_str(&value);
+        }
+        rest = &after[consumed..];
+    }
+    out.push_str(rest);
+}
+
+/// One word of a command line for a human to paste into `sh`: as is when
+/// that is safe, otherwise single-quoted. A leading `-` is safe here: the
+/// word stands alone, so it cannot merge with a neighbour.
+pub(crate) fn shell_quote(value: &str) -> Cow<'_, str> {
+    let plain = !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.,:/@%+=".contains(&b));
+    if plain {
+        Cow::Borrowed(value)
+    } else {
+        Cow::Owned(single_quote(value))
+    }
+}
+
+/// Always single-quoted, for `cd '<cwd>'` (§4.11).
+pub(crate) fn single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn render(
