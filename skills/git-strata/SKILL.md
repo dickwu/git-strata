@@ -300,7 +300,9 @@ Everything else: [errors.md](errors.md).
    directory returned by `git-strata handoff path`, you may write only
    `output.md`, `findings.md` and `run.log` (append only). Use mode `0600`.
    Write all other handoff files only through the CLI, in particular
-   `git-strata handoff verdict` for `verdict.json`. See [handoffs](reference.md#handoffs).
+   `git-strata handoff verdict` for `verdict.json`. Never delete run directories
+   yourself. `init` can prune expired handoffs; preview manual cleanup with
+   `git-strata handoff prune --dry-run` (no trash). See [handoffs](reference.md#handoffs).
 3. Never `git push`, `git commit` or move refs in the main checkout. Commits
    come from `publish`; pushes from `git-strata push` or publish.
 4. Do not push unless the human asked.

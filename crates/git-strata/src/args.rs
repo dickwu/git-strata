@@ -485,6 +485,25 @@ pub enum HandoffCmd {
         #[command(flatten)]
         flags: VerdictArgs,
     },
+    /// Delete eligible handoff directories directly (no trash)
+    #[command(after_long_help = crate::help::HANDOFF_PRUNE_AFTER)]
+    Prune {
+        /// Limit to one run and bypass the age and count thresholds only
+        #[arg(long, value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Override each run's retention in days for this pass
+        #[arg(long, value_name = "DAYS")]
+        older_than: Option<u32>,
+        /// Override the closed-run count for this pass (default: 50)
+        #[arg(long, value_name = "N")]
+        keep: Option<usize>,
+        /// Preview without deleting directories or updating manifests
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]

@@ -6,9 +6,10 @@ mod support;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
-use strata_handoff::{HandoffFile, Layout, Manifest, RunState};
+use strata_handoff::{HandoffFile, Layout, Manifest, RunState, Timestamp};
 use strata_types::RunId;
 use support::live::Live;
 use support::{Home, RepoSpec, Run};
@@ -507,6 +508,218 @@ fn invalid_drafts_flags_and_sizes_do_not_allocate_or_publish() {
         error(publish(), "InvalidInput", "verdict_schema");
     }
     assert_eq!(verdict(&["--step", "build"]).ok(), original);
+}
+
+fn close_days_ago(run: &Layout, days: u64) {
+    run.update_manifest(|m| {
+        m.state = RunState::Closed;
+        m.closed_at = Some(Timestamp(
+            SystemTime::now() - Duration::from_secs(days * 86_400),
+        ));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn prune_previews_age_or_count_overrides_without_changing_retention() {
+    let home = configured();
+    error(
+        home.run(&["handoff", "prune"]),
+        "NoSuchPath",
+        "store_missing",
+    );
+    let root = home.canon().join("root");
+    drop(strata_store::Store::open(&root, &[]).unwrap());
+    let prune = |flags: &[&str]| home.run(&[["handoff", "prune"].as_slice(), flags].concat());
+    assert_eq!(
+        prune(&[]).ok(),
+        json!({"pruned":[], "would_prune":[], "skipped":[]})
+    );
+    assert!(!root.join("handoff").exists());
+    error(prune(&["--run", "../other"]), "InvalidInput", "handoff_run");
+    error(prune(&["--plain"]), "InvalidInput", "args");
+    let create = || {
+        Layout::new(
+            &root,
+            run_id(&home.run(&["handoff", "init", "--keep-days", "30"]).ok()),
+        )
+    };
+    let old = create();
+    let recent = create();
+    close_days_ago(&old, 20);
+    close_days_ago(&recent, 1);
+    let before = fs::read(old.manifest()).unwrap();
+    let preview = prune(&["--older-than", "14", "--dry-run", "--json"]).ok();
+    assert_eq!(
+        preview,
+        json!({"pruned":[], "would_prune":[old.run_id()],
+        "skipped":[{"path":recent.run_dir(),"reason":"retained"}]})
+    );
+    assert_eq!(fs::read(old.manifest()).unwrap(), before);
+    assert_eq!(prune(&[]).ok()["pruned"], json!([]));
+    assert_eq!(
+        prune(&["--keep", "1"]).ok()["pruned"],
+        json!([old.run_id()])
+    );
+    assert!(!old.run_dir().exists());
+    assert_eq!(
+        prune(&["--older-than", "0"]).ok()["pruned"],
+        json!([recent.run_id()])
+    );
+    assert!(!recent.run_dir().exists());
+}
+
+#[test]
+fn single_run_bypasses_only_retention_and_observes_session_removal() {
+    let live = Live::new(&["tool"], &[]);
+    let (run, session) = live.serve(|_| {
+        let session = live.new_session("T-prune", "tool");
+        let data = live
+            .run(&["handoff", "init", "--session", session.as_str()])
+            .ok();
+        let run = Layout::new(&live.root, run_id(&data));
+        close_days_ago(&run, 20);
+        let keep = live
+            .run(&["handoff", "prune", "--run", run.run_id().as_str()])
+            .ok();
+        assert_eq!(keep["skipped"][0]["reason"], "session_exists");
+        assert!(run.read_manifest().unwrap().session_gone_at.is_none());
+        live.run(&["rm", "--session", session.as_str()]).ok();
+        (run, session)
+    });
+    let id = run.run_id().as_str();
+    let prune = |args: &[&str]| {
+        live.run(&[["handoff", "prune", "--run", id].as_slice(), args].concat())
+            .ok()
+    };
+    let before = fs::read(run.manifest()).unwrap();
+    assert_eq!(prune(&["--dry-run"])["would_prune"], json!([id]));
+    assert_eq!(fs::read(run.manifest()).unwrap(), before);
+    let observed = live.run(&["handoff", "prune"]).ok();
+    assert_eq!(observed["skipped"][0]["reason"], "retained");
+    let m = run.read_manifest().unwrap();
+    assert_eq!(m.session, Some(session));
+    assert!(m.session_gone_at.unwrap().0 > m.closed_at.unwrap().0);
+    let other = live.run(&["handoff", "init"]).ok();
+    assert_eq!(run.read_manifest().unwrap(), m);
+    let second = Layout::new(&live.root, run_id(&other));
+    close_days_ago(&second, 20);
+    for state in ["running", "parked", "waiting_human"] {
+        fs::write(
+            run.run_json(),
+            json!({"schema_version":1,"run_id":id,"state":state}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(prune(&[])["skipped"][0]["reason"], "flow_active");
+    }
+    fs::remove_file(run.run_json()).unwrap();
+    let reply = prune(&["--older-than", "365", "--keep", "100", "--json"]);
+    assert_eq!(
+        reply,
+        json!({"pruned":[id], "would_prune":[], "skipped":[]})
+    );
+    assert!(!run.run_dir().exists());
+    assert!(second.run_dir().is_dir());
+}
+
+#[test]
+fn single_run_still_checks_idle_time_and_runner_lock() {
+    let (home, run) = initialized();
+    let prune = || {
+        home.run(&["handoff", "prune", "--run", run.run_id().as_str()])
+            .ok()
+    };
+    assert_eq!(prune()["skipped"][0]["reason"], "open");
+    run.update_manifest(|m| {
+        m.updated.0 -= Duration::from_secs(31 * 86_400);
+        m.retention.keep_days = 60;
+        Ok(())
+    })
+    .unwrap();
+    let runner = fs::File::create(run.run_lock()).unwrap();
+    runner.try_lock().unwrap();
+    assert_eq!(prune()["skipped"][0]["reason"], "runner_locked");
+    drop(runner);
+    assert_eq!(prune()["pruned"], json!([run.run_id()]));
+    assert!(!run.run_dir().exists());
+}
+
+#[test]
+fn prune_reports_unsafe_paths_links_and_mismatched_manifests() {
+    let (home, run) = initialized();
+    let parent = run.run_dir().parent().unwrap();
+    let root = parent.parent().unwrap();
+    let other = Layout::new(root, run_id(&home.run(&["handoff", "init"]).ok()));
+    close_days_ago(&run, 20);
+    close_days_ago(&other, 20);
+    // An invalid direct child, even if it contains a valid-looking run.
+    let bad = parent.join("nested");
+    fs::create_dir(&bad).unwrap();
+    let nested = bad.join(run.run_id().as_str());
+    fs::rename(run.run_dir(), &nested).unwrap();
+    symlink(&nested, run.run_dir()).unwrap();
+    // Otherwise valid manifest from the wrong run.
+    fs::copy(nested.join("manifest.json"), other.manifest()).unwrap();
+    let data = home.run(&["handoff", "prune", "--keep", "0"]).ok();
+    assert_eq!(data["pruned"], json!([]));
+    let skipped = data["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 3);
+    for (path, reason) in [
+        (bad.as_path(), "invalid_path"),
+        (run.run_dir(), "not_directory"),
+        (other.run_dir(), "invalid_manifest"),
+    ] {
+        assert!(
+            skipped.contains(&json!({"path":path,"reason":reason})),
+            "{data}"
+        );
+    }
+    assert!(nested.join("manifest.json").is_file());
+    assert!(run.run_dir().is_symlink());
+    assert!(other.manifest().exists());
+    let moved = root.join("other");
+    fs::rename(parent, &moved).unwrap();
+    symlink(&moved, parent).unwrap();
+    error(
+        home.run(&["handoff", "prune"]),
+        "InvalidInput",
+        "handoff_run",
+    );
+}
+
+#[test]
+fn init_prunes_first_and_notes_partial_failures_only_once() {
+    let (home, run) = initialized();
+    let parent = run.run_dir().parent().unwrap();
+    let root = parent.parent().unwrap();
+    let missing = Layout::new(root, run_id(&home.run(&["handoff", "init"]).ok()));
+    close_days_ago(&run, 15);
+    close_days_ago(&missing, 15);
+    missing
+        .update_manifest(|m| {
+            m.session = Some("s-aaaaaaaa".to_owned().try_into().unwrap());
+            Ok(())
+        })
+        .unwrap();
+    let before = missing.read_manifest().unwrap();
+    for name in ["r-aaaaaaaaaa", "r-bbbbbbbbbb"] {
+        let path = parent.join(name);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("manifest.json"), "invalid").unwrap();
+    }
+    let result = home.run(&["handoff", "init", "--keep-days", "0"]);
+    let data = result.ok();
+    assert_eq!(result.stderr.lines().count(), 1);
+    assert!(result.stderr.starts_with("note:"));
+    assert_eq!(data["pruned"], json!([run.run_id()]));
+    assert!(!run.run_dir().exists());
+    let new = Layout::new(root, run_id(&data));
+    assert_eq!(new.read_manifest().unwrap().state, RunState::Open);
+    let after = missing.read_manifest().unwrap();
+    assert!(after.session_gone_at.is_some());
+    assert_eq!(after.updated, before.updated);
+    assert_eq!(mode(&missing.manifest()), 0o600);
 }
 
 #[test]

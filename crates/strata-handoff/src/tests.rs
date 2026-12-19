@@ -1,3 +1,5 @@
+mod retention;
+
 use std::fmt::Debug;
 use std::fs::{self, DirBuilder};
 use std::io::{self, Write};

@@ -899,8 +899,10 @@ All commands use the JSON envelope by default (--json is explicit).";
 
 pub const HANDOFF_INIT_AFTER: &str =
     "Requires an existing store. Records the session's workspace paths if available.
-DATA {run_id, handoff_dir, manifest, session, pruned}. Save run_id for --run,
-especially outside a workspace or when the session has several open runs.";
+First tries handoff prune; pruned lists deleted run IDs. Cleanup failures only
+produce a note on stderr. DATA {run_id, handoff_dir, manifest, session, pruned}.
+Save run_id for --run, especially outside a workspace or when the session has
+several open runs.";
 
 pub const HANDOFF_PATH_AFTER: &str =
     "DATA {run_id, path}. Without --file returns the directory. Files by target:
@@ -916,6 +918,15 @@ Writes create the directory as needed and update the manifest. Maximum 2048 byte
   review: approved, changes_requested, blocked (nonnegative finding counts)
   git-strata handoff verdict --step implement --status ok --summary 'Tests passed'
   git-strata handoff verdict --review 1:code --from-file draft.json";
+
+pub const HANDOFF_PRUNE_AFTER: &str =
+    "Requires an existing store. Keeps live sessions, active or uncertain flows and
+open runs unless idle over 30 days with no runner. Deletes eligible runs older
+than their retention (default 14 days from closure or last activity for stale
+opens, or observed session removal if later) OR outside the newest 50 closed
+runs. --run ignores --older-than and --keep, not the other checks.
+DATA {pruned, would_prune, skipped}. The first two list run IDs; skipped lists
+{path, reason}. Preview first: git-strata handoff prune --dry-run";
 
 pub const WEBHOOK_AFTER: &str =
     "Configure destinations under [webhooks.<name>] in config.toml. The daemon

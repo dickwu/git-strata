@@ -4,7 +4,7 @@
 It runs locally, without a daemon or RPC. `crates/git-strata/src/handoff.rs`
 selects sessions and runs, creates directories and allocates step numbers.
 `strata-handoff` depends only on `strata-types` in the workspace. It owns the
-layout, v1 document types, validation, atomic writes and manifest lock.
+layout, v1 document types, validation, atomic writes, manifest lock and retention.
 
 ## Location and selection
 
@@ -30,8 +30,7 @@ are empty. `data.handoff_dir` and `data.manifest` are absolute paths.
 current workspace if any. The manifest records the session ID, ticket and all
 repo workspace paths. `--ticket` overrides the ticket, not session selection.
 A standalone run has `session: null` and `repos: {}`. `--flow` is a name, not
-a command. `--keep-days` records a value (default 14); no cleanup runs and
-`data.pruned` is `[]`.
+a command. `--keep-days` sets this run's retention (default 14).
 
 For `path` and `verdict`, pass `--run` to select an exact run. If also given,
 `path --session` must match. Otherwise, without `--run`, use the single open
@@ -91,3 +90,54 @@ directory as needed, publishes the verdict first and then the updated manifest.
 Each file is individually atomic, not a two-file transaction: create an exclusive
 same-directory temporary file, write, sync, rename and sync the directory.
 Readers take no lock and see a complete old or new document.
+
+## Retention
+
+```sh
+git-strata handoff prune [--run RUN_ID] [--older-than DAYS] [--keep N] [--dry-run] [--json]
+```
+
+`prune` scans all runs, not just the current workspace. Like `init` it requires
+an existing store, opened read-only. `init` tries the default pass after
+validation and before creating its directory. It returns deleted run IDs in
+`data.pruned`; incomplete cleanup produces just one `note:` on stderr and does
+not prevent creation. `strata_handoff::prune` takes a clock reading and session
+lookup from the CLI, with no store or daemon dependency.
+
+A run must pass **all four** checks:
+
+1. It is `closed`, or it is `open` with `updated` strictly more than 30 days
+   ago and the cleaner can immediately take an exclusive `flow/run.lock`.
+   The cleaner holds that lock through deletion.
+2. `flow/run.json` is absent or its v1 header identifies this run and a
+   terminal state (`completed`, `failed`). Keep `running`, `parked` and
+   `waiting_human`. Unreadable, malformed, unknown or oversized (over 256 KiB)
+   flow state also protects the run. Cleanup never writes `run.json`.
+3. No live session. A standalone run (`session: null`) needs no lookup or
+   removal timestamp. For a linked run, only `Removed` or a missing store row
+   counts as gone. Record the first such observation in `session_gone_at`
+   under the manifest lock, even for an open run. Do not refresh `updated`.
+   A failed lookup is not a missing row.
+4. Age **or** count: strictly more than `retention.keep_days` since the later
+   of `closed_at` and `session_gone_at` (where present), **or** outside the
+   newest 50 closed runs. A stale open without `closed_at` uses `updated` and
+   does not participate in the count. Rank all valid dated closed runs by
+   descending `closed_at`, breaking ties by ascending run ID. A closed run
+   missing its timestamp is kept unless explicitly targeted.
+
+`--older-than` and `--keep` replace the days and count respectively for this
+pass only; zero is allowed. Neither limit guarantees a minimum lifetime if the
+other is exceeded. `--run` selects exactly one ID and ignores both limits,
+including overrides. `--dry-run` simulates first observations without writing
+manifests, creating lock files or deleting anything.
+
+Only direct children named by a valid `RunId` are considered. The handoff and
+run directories must be real directories, not symlinks. The typed manifest
+must match both the directory ID and root. Recheck under `.lock` before
+removing an unchanged run **directly**, not via the store's trash.
+
+`data` is `{pruned, would_prune, skipped}`. The first two are arrays of run
+IDs: deletions and previews respectively (the other is empty). `skipped`
+lists `{path, reason}` for protected or failed entries, including invalid names,
+links and mismatched manifests. A missing `--run` target is `invalid_path`.
+Per-entry problems do not abort the scan; inspect `skipped` even on success.

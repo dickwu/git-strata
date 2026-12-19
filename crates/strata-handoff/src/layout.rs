@@ -97,6 +97,14 @@ impl Layout {
         self.run_dir.join("flow")
     }
 
+    pub fn run_json(&self) -> PathBuf {
+        self.flow().join("run.json")
+    }
+
+    pub fn run_lock(&self) -> PathBuf {
+        self.flow().join("run.lock")
+    }
+
     pub fn step(&self, index: u8, name: &str) -> Result<StepPaths> {
         Ok(StepPaths(self.steps().join(step_dir_name(index, name)?)))
     }

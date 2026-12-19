@@ -164,13 +164,12 @@ pub(crate) fn write_atomic(
     directory.sync_all()
 }
 
-// Each writer opens a separate file description. On macOS File::try_lock
-// takes flock(LOCK_EX | LOCK_NB); closing this file releases it on every exit.
-pub(crate) fn lock_manifest(path: &Path, timeout: Duration) -> Result<File> {
+// A dry-run probe must neither create the file nor change its mode.
+pub(crate) fn open_lock(path: &Path, create: bool) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(create)
+        .create(create)
         .truncate(false)
         .mode(FILE_MODE)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -184,10 +183,17 @@ pub(crate) fn lock_manifest(path: &Path, timeout: Duration) -> Result<File> {
         ));
     }
     // A restrictive umask can clear owner bits even on a fresh lock.
-    if meta.mode() & 0o7777 != FILE_MODE {
+    if create && meta.mode() & 0o7777 != FILE_MODE {
         file.set_permissions(Permissions::from_mode(FILE_MODE))
             .map_err(io_error)?;
     }
+    Ok(file)
+}
+
+// Each writer opens a separate file description. On macOS File::try_lock
+// takes flock(LOCK_EX | LOCK_NB); closing this file releases it on every exit.
+pub(crate) fn lock_manifest(path: &Path, timeout: Duration) -> Result<File> {
+    let file = open_lock(path, true)?;
     let start = Instant::now();
     loop {
         match file.try_lock() {

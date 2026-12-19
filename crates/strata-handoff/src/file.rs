@@ -79,29 +79,37 @@ pub trait HandoffFile: Serialize + DeserializeOwned {
 
     /// A lock-free snapshot, also suitable for a CLI-supplied draft path.
     fn read(path: &Path) -> Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)
-            .map_err(io_error)?;
-        let meta = file.metadata().map_err(io_error)?;
-        if !meta.is_file() {
-            return Err(invalid(
-                Self::SCHEMA_REASON,
-                "expected a regular handoff file",
-            ));
-        }
-        check_limit(
-            Self::SIZE_REASON,
-            "file",
-            meta.len() as usize,
+        let bytes = read_bytes(
+            path,
             Self::MAX_BYTES,
+            Self::SCHEMA_REASON,
+            Self::SIZE_REASON,
         )?;
-        // Bound the actual read too, even when a draft grows after fstat.
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        file.take(Self::MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(io_error)?;
         Self::decode(&bytes)
     }
+}
+
+pub(crate) fn read_bytes(
+    path: &Path,
+    limit: usize,
+    schema_reason: &str,
+    size_reason: &str,
+) -> Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(invalid(schema_reason, "expected a regular handoff file"));
+    }
+    check_limit(size_reason, "file", meta.len() as usize, limit)?;
+    // Bound the actual read too, even when a draft grows after fstat.
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    check_limit(size_reason, "file", bytes.len(), limit)?;
+    Ok(bytes)
 }

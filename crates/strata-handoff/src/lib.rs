@@ -5,11 +5,13 @@
 
 mod file;
 pub mod layout;
+mod retention;
 mod schema;
 mod storage;
 
 pub use file::{HandoffFile, SCHEMA_VERSION};
 pub use layout::Layout;
+pub use retention::*;
 pub use schema::*;
 pub use storage::io_error;
 

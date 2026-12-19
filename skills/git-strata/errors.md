@@ -107,6 +107,16 @@ a `fix` yourself (SKILL.md, hard rule 1).
 | `Busy` / `handoff_locked` | Writer busy for five seconds. Retry later; never remove the lock. |
 | `NoSuchPath` / `handoff_io` | Check the draft path, or whether the verdict has been published yet. For other I/O errors inspect before retrying. |
 
+`handoff prune` reports individual skips in `data.skipped` even on success.
+`open`, `session_exists`, `flow_active`, `runner_locked` and `retained` are
+normal protections. For `manifest_locked` or `manifest_changed`, preview again
+later. For `invalid_path`, `not_directory`, `invalid_manifest`, `invalid_lock`,
+`invalid_flow`, `session_lookup`, `session_update` or `remove_failed`, check
+the target ID and report the path and reason to the owner. Never remove locks,
+follow links or finish a deletion by hand. An incomplete cleanup at `init`
+only prints a `note:`; keep the returned run ID and inspect `handoff prune
+--dry-run` rather than repeating `init`.
+
 ## Outbound webhooks
 
 Check `error.code` and `error.detail.reason`. A failed `webhook test` also

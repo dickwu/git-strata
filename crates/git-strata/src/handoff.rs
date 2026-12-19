@@ -1,5 +1,5 @@
-//! Local handoff commands. Only session selection reads the store. The manifest
-//! is the index of a run; never derive a write destination from a draft path.
+//! Local handoff commands. Only session selection and retention read the store.
+//! The manifest indexes a run; never derive a write destination from a draft path.
 
 use std::fs::{self, DirBuilder, Permissions};
 use std::io::{self, ErrorKind, Write};
@@ -11,10 +11,12 @@ use serde::Serialize;
 use serde_json::json;
 use strata_handoff::layout::{self, DIR_MODE, FINDINGS, OUTPUT, VERDICT};
 use strata_handoff::{
-    Artifact, CreatedBy, HandoffFile, Layout, Manifest, Retention, ReviewEntry, ReviewStatus,
-    ReviewVerdict, ReviewVerdictStatus, RunState, SCHEMA_VERSION, Step, StepEntry, StepStatus,
-    StepVerdict, StepVerdictStatus, Timestamp, VerdictKind, Workspace, io_error,
+    Artifact, CreatedBy, HANDOFF_KEEP_DAYS, HandoffFile, Layout, Manifest, PruneOptions,
+    PruneReport, Retention, ReviewEntry, ReviewStatus, ReviewVerdict, ReviewVerdictStatus,
+    RunState, SCHEMA_VERSION, Step, StepEntry, StepStatus, StepVerdict, StepVerdictStatus,
+    Timestamp, VerdictKind, Workspace, io_error,
 };
+use strata_store::{Lifecycle, Store};
 use strata_types::{Code, Config, RunId, StrataError};
 
 use crate::args::{HandoffCmd, HandoffFileName as FileName, HandoffTarget, VerdictArgs};
@@ -22,8 +24,6 @@ use crate::cmds::invalid;
 use crate::ctx::Ctx;
 use crate::envelope::Envelope;
 use crate::{Result, ro};
-
-const HANDOFF_KEEP_DAYS: u32 = 14;
 
 pub(crate) fn run(ctx: &Ctx, cmd: HandoffCmd) -> Result<Envelope> {
     let config = ctx.config()?;
@@ -35,6 +35,22 @@ pub(crate) fn run(ctx: &Ctx, cmd: HandoffCmd) -> Result<Envelope> {
             keep_days,
             ..
         } => init(&config, session.as_deref(), flow, ticket, keep_days),
+        HandoffCmd::Prune {
+            run,
+            older_than,
+            keep,
+            dry_run,
+            ..
+        } => {
+            let options = PruneOptions {
+                run: run.as_deref().map(parse_run_id).transpose()?,
+                older_than,
+                keep,
+                dry_run,
+            };
+            let report = prune(&config.paths.root, &open_store(&config)?, &options)?;
+            Ok(Envelope::ok(json!(report)))
+        }
         HandoffCmd::Path {
             target,
             session,
@@ -72,7 +88,7 @@ pub(crate) fn emit_plain(env: &Envelope) -> i32 {
     env.exit_code(&result)
 }
 
-fn open_store(config: &Config) -> Result<strata_store::Store> {
+fn open_store(config: &Config) -> Result<Store> {
     ro::open_store(config).map_err(|mut e| {
         if e.code == Code::NoSuchPath {
             e.detail = Some(
@@ -81,6 +97,29 @@ fn open_store(config: &Config) -> Result<strata_store::Store> {
         }
         e
     })
+}
+
+fn parse_run_id(id: &str) -> Result<RunId> {
+    RunId::try_from(id.to_owned()).map_err(|e| invalid("handoff_run", e.message))
+}
+
+fn prune(root: &Path, store: &Store, options: &PruneOptions) -> Result<PruneReport> {
+    strata_handoff::prune(root, options, SystemTime::now(), |id| {
+        Ok(store
+            .session(id)?
+            .is_some_and(|r| r.lifecycle != Lifecycle::Removed))
+    })
+}
+
+fn opportunistic_prune(root: &Path, store: &Store) -> Vec<RunId> {
+    let result = prune(root, store, &PruneOptions::default());
+    if result.as_ref().map_or(true, PruneReport::has_warnings) {
+        let _ = writeln!(
+            io::stderr(),
+            "note: handoff cleanup incomplete; inspect git-strata handoff prune --dry-run"
+        );
+    }
+    result.unwrap_or_default().pruned
 }
 
 fn new_run_id() -> RunId {
@@ -179,6 +218,8 @@ fn init(
         reviews: vec![],
     };
     manifest.encode()?;
+    // Validate first, then sweep before allocating the new directory.
+    let pruned = opportunistic_prune(root, &store);
     directory(&layout::handoff_dir(root), "handoff_run", true)?;
     loop {
         match mkdir(run.run_dir()) {
@@ -197,7 +238,7 @@ fn init(
     run.create_manifest(&manifest)?;
     Ok(Envelope::ok(json!({
         "run_id": run.run_id(), "handoff_dir": run.run_dir(), "manifest": run.manifest(),
-        "session": manifest.session, "pruned": []
+        "session": manifest.session, "pruned": pruned
     })))
 }
 
@@ -205,8 +246,7 @@ fn resolve(config: &Config, id: Option<&str>, selector: Option<&str>) -> Result<
     let root = &config.paths.root;
     let parent = layout::handoff_dir(root);
     if let Some(id) = id {
-        let id = RunId::try_from(id.to_owned()).map_err(|e| invalid("handoff_run", e.message))?;
-        let run = Layout::new(root, id);
+        let run = Layout::new(root, parse_run_id(id)?);
         directory(&parent, "handoff_run", false)?;
         directory(run.run_dir(), "handoff_run", false)?;
         if let Some(s) = selector {

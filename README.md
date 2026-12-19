@@ -946,11 +946,22 @@ git-strata handoff verdict --run "$RUN" --step implement --status ok --summary '
 git-strata handoff verdict --run "$RUN" --step implement  # read it back
 ```
 
-Without `--run`, select the session's only open run from the cwd or with
-`path --session`. Multiple open runs return `AmbiguousMatch` with candidate IDs.
+For `path` and `verdict` without `--run`, select the session's only open run
+from the cwd or with `path --session`. Multiple open runs return
+`AmbiguousMatch` with candidate IDs.
 In directories returned by `handoff path`, agents may write only `output.md`,
 `findings.md` and append-only `run.log`. All other writes go through the CLI.
-`git-strata du` excludes handoffs. See the [file protocol](docs/modules/handoff.md).
+`git-strata du` excludes handoffs.
+
+Preview cleanup across all sessions with `git-strata handoff prune --dry-run`.
+Without `--dry-run`, eligible directories are **deleted directly, without trash**.
+`init` also tries this cleanup before creating a run and returns deleted IDs in
+`data.pruned`. A live session or an active or uncertain flow protects the run.
+Open runs must also be idle for over 30 days with a free runner lock. Cleanup
+then applies two limits: more than 14 days by default since closure (last
+activity for stale opens) or observed session removal, whichever is later,
+**or** outside the newest 50 closed runs. `--run` bypasses only these two limits.
+See the [file protocol](docs/modules/handoff.md#retention).
 
 ## Outbound webhooks
 
@@ -1386,6 +1397,7 @@ Flags, defaults and `data` shapes:
 | `handoff init [--session S] [--flow NAME] [--ticket TEXT] [--keep-days N] [--json]` | no |
 | `handoff path [--run RUN_ID] [--session S] [--step NAME \| --review ROUND:SCOPE] [--file FILE] [--create] [--plain \| --json]` | no |
 | `handoff verdict [--run RUN_ID] (--step NAME \| --review ROUND:SCOPE) [--status STATUS ... \| --from-file PATH] [--json]` (all fields: `handoff verdict --help`) | no |
+| `handoff prune [--run RUN_ID] [--older-than DAYS] [--keep N] [--dry-run] [--json]` | no |
 | `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
 | `webhook test NAME` | no |
 | `session ports [--session S] [--repo R] [--all] [--check] [--reassign]` | no |
