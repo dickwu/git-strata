@@ -13,6 +13,7 @@ mod cwd_guard;
 pub mod devports;
 pub mod env;
 pub mod envelope;
+mod flow;
 mod handoff;
 mod help;
 pub mod interrupt;
@@ -225,6 +226,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Sync(args) => sync::run(&ctx, &args),
         Cmd::Handoff(cmd) => handoff::run(&ctx, cmd),
         Cmd::Webhook(cmd) => webhook::run(&ctx, cmd),
+        Cmd::Flow(cmd) => flow::run(&ctx, cmd),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }

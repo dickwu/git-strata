@@ -1414,6 +1414,9 @@ Flags, defaults and `data` shapes:
 | `handoff prune [--run RUN_ID] [--older-than DAYS] [--keep N] [--dry-run] [--json]` | no |
 | `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--verdict-file PATH] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
 | `webhook test NAME` | no |
+| `flow run NAME [--session S] [--repo R] [--branch B] [--var K=V]... [--skip STEP]... [--dry-run]` / `flow run NAME --resume RUN_ID` | no (a gated step stops the run at `waiting_human` for the human) |
+| `flow resume RUN_ID [--rerun STEP \| --skip STEP \| --abort]` | no |
+| `flow status [RUN_ID \| --session S \| --all]` | no |
 | `session ports [--session S] [--repo R] [--all] [--check] [--reassign]` | no |
 | `session exec [--session S] [--repo R] [--tauri] [--no-check] -- CMD...` | no |
 

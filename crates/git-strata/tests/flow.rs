@@ -1,0 +1,647 @@
+//! `git-strata flow` through the real CLI: dry run, the human gate and
+//! resume, a failed step, an interrupt, the daemon lock client and its
+//! heartbeat (against a fake daemon), `flow status` without a daemon, and
+//! source scans. Steps are tiny shell scripts in the temporary HOME.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use support::{FakeDaemon, Home, RepoSpec, Run};
+
+fn configured() -> Home {
+    let home = Home::new();
+    home.write_config(&[RepoSpec {
+        name: "tool",
+        push: false,
+        confirm: false,
+        deploy_on_push: false,
+    }]);
+    home
+}
+
+fn with_store() -> Home {
+    let home = configured();
+    drop(strata_store::Store::open(&root(&home), &[]).unwrap());
+    home
+}
+
+fn root(home: &Home) -> PathBuf {
+    home.canon().join("root")
+}
+
+fn write_flow(home: &Home, name: &str, flow: Value) {
+    let dir = home.config_dir().join("flows");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{name}.json")), flow.to_string()).unwrap();
+}
+
+fn script(home: &Home, name: &str, body: &str) {
+    fs::write(home.path().join(format!("{name}.sh")), body).unwrap();
+}
+
+/// A step that runs `<home>/<name>.sh`.
+fn step(name: &str, extra: Value) -> Value {
+    let mut step = json!({"name": name, "run": format!("sh {{{{ home }}}}/{name}.sh")});
+    for (k, v) in extra.as_object().unwrap() {
+        step[k] = v.clone();
+    }
+    step
+}
+
+fn flow(name: &str, extra: Value, steps: Value) -> Value {
+    let mut doc = json!({"schema_version": 1, "name": name, "steps": steps});
+    for (k, v) in extra.as_object().unwrap() {
+        doc[k] = v.clone();
+    }
+    doc
+}
+
+fn refusal(code: &str, reason: &str, command: &str) -> String {
+    json!({"ok": false, "data": null, "error": {
+        "code": code, "message": "refused", "detail": {"reason": reason, "command": command}
+    }})
+    .to_string()
+}
+
+fn run_json(home: &Home, run_id: &str) -> Value {
+    let path = root(home)
+        .join("handoff")
+        .join(run_id)
+        .join("flow/run.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[track_caller]
+fn refused(run: &Run, code: &str, reason: &str) -> Value {
+    let env = run.env();
+    assert_eq!(env["ok"], false, "{run:?}");
+    assert_eq!(env["error"]["code"], code, "{run:?}");
+    assert_eq!(env["error"]["detail"]["reason"], reason, "{run:?}");
+    env
+}
+
+#[test]
+fn dry_run_merges_layers_previews_and_creates_nothing() {
+    let home = configured();
+    write_flow(
+        &home,
+        "demo",
+        flow(
+            "demo",
+            json!({"vars": {"who": "world"}}),
+            json!([
+                {"name": "hello", "run": "echo {{ who }} {{ flow }}", "capture": "out"},
+                {"name": "later", "command": "echo", "args": ["{{ out }}"]},
+                {"name": "gone", "run": "true"},
+            ]),
+        ),
+    );
+    let data = home
+        .run(&[
+            "flow",
+            "run",
+            "demo",
+            "--dry-run",
+            "--var",
+            "who=there",
+            "--skip",
+            "gone",
+        ])
+        .ok();
+    assert_eq!(data["dry_run"], true);
+    assert_eq!(data["flow"], "demo");
+    assert_eq!(data["layers"][0]["layer"], 1);
+    assert_eq!(data["layers"][0]["found"], true);
+    assert_eq!(data["layers"][1]["found"], false);
+    assert_eq!(data["steps"][0]["preview"]["run"], "echo there demo");
+    // An unknown reference stays as written.
+    assert_eq!(data["steps"][1]["preview"]["args"][0], "{{ out }}");
+    assert_eq!(data["steps"][2]["skipped"], true);
+    assert_eq!(data["skipped"], json!(["gone"]));
+    assert!(!root(&home).join("handoff").exists());
+
+    // Unknown flows, malformed --var and invalid names are refused statically.
+    let r = home.run(&["flow", "run", "absent", "--dry-run"]);
+    refused(&r, "InvalidInput", "flow_invalid");
+    let r = home.run(&["flow", "run", "demo", "--dry-run", "--var", "novalue"]);
+    refused(&r, "InvalidInput", "flow_invalid");
+    let r = home.run(&["flow", "run", "../x", "--dry-run"]);
+    refused(&r, "InvalidInput", "flow_invalid");
+    write_flow(
+        &home,
+        "loop",
+        flow(
+            "loop",
+            json!({}),
+            json!([{"name": "rev", "review_loop": {"reviewer": "x"}}]),
+        ),
+    );
+    let r = home.run(&["flow", "run", "loop"]);
+    assert_eq!(r.env()["ok"], false, "{r:?}");
+    assert!(!root(&home).join("handoff").exists());
+}
+
+#[test]
+fn human_gate_waits_then_resume_completes_and_status_hides_vars() {
+    let home = with_store();
+    let marker = home.path().join("published");
+    script(&home, "prep", "echo prepared\n");
+    script(
+        &home,
+        "publish",
+        &format!(
+            "if [ -f '{}' ]; then echo '{{\"ok\":true,\"data\":{{}},\"error\":null}}'; exit 0; fi\necho '{}'\nexit 1\n",
+            marker.display(),
+            refusal("NotTty", "not_tty", "publish"),
+        ),
+    );
+    write_flow(
+        &home,
+        "release",
+        flow(
+            "release",
+            json!({"vars": {"token": "placeholder"}}),
+            json!([step("prep", json!({})), step("publish", json!({}))]),
+        ),
+    );
+    let r = home.run(&["flow", "run", "release", "--var", "token=sekrit-value-42"]);
+    let env = refused(&r, "NotTty", "flow_waiting_human");
+    assert_eq!(r.code, 1, "{r:?}");
+    let run_id = env["data"]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(env["data"]["state"], "waiting_human");
+    assert_eq!(env["error"]["detail"]["run_id"], run_id.as_str());
+    assert_eq!(env["error"]["detail"]["gate"], "publish");
+    assert_eq!(
+        env["error"]["detail"]["resume"],
+        format!("git-strata flow resume {run_id}")
+    );
+    assert!(
+        env["error"]["detail"]["command"]
+            .as_str()
+            .unwrap()
+            .contains("publish.sh")
+    );
+    assert!(!r.stdout.contains("sekrit") && !r.stderr.contains("sekrit"));
+    let events: Vec<&str> = env["data"]["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"].as_str().unwrap())
+        .collect();
+    assert!(events.contains(&"flow.waiting_human"), "{events:?}");
+    let dir = root(&home).join("handoff").join(&run_id);
+    assert!(dir.join("flow/resolved.json").is_file());
+    assert!(dir.join("manifest.json").is_file());
+
+    // flow status: works without a daemon and never shows variable values.
+    let s = home.run(&["flow", "status", &run_id]);
+    let data = s.ok();
+    assert!(!s.stdout.contains("sekrit"), "{s:?}");
+    assert_eq!(data["runs"][0]["state"], "waiting_human");
+    assert_eq!(data["runs"][0]["stale"], false);
+    assert_eq!(data["runs"][0]["step"]["name"], "publish");
+    assert!(data["runs"][0].get("vars").is_none());
+    assert_eq!(data["locks"], Value::Null);
+    assert!(data["locks_error"].is_string());
+    let all = home.run(&["flow", "status", "--all"]).ok();
+    assert_eq!(all["runs"].as_array().unwrap().len(), 1);
+
+    // A different flow name with --resume is refused before anything runs.
+    let r = home.run(&["flow", "run", "other", "--resume", &run_id]);
+    refused(&r, "InvalidInput", "flow_mismatch");
+
+    // Resume runs the frozen flow/resolved.json, not the current file.
+    write_flow(
+        &home,
+        "release",
+        json!({"schema_version": 1, "name": "release", "steps": "broken"}),
+    );
+
+    // The human published: resume reruns the step, which now succeeds.
+    fs::write(&marker, "").unwrap();
+    let r = home.run(&["flow", "resume", &run_id]);
+    let data = r.ok();
+    assert_eq!(data["state"], "completed");
+    assert_eq!(data["run_id"], run_id.as_str());
+    assert_eq!(run_json(&home, &run_id)["state"], "completed");
+    let r = home.run(&["flow", "resume", &run_id]);
+    refused(&r, "InvalidInput", "flow_finished");
+    assert!(
+        !fs::read_to_string(dir.join("flow/run.json"))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_failed_step_reports_check_failed_with_its_log() {
+    let home = with_store();
+    script(&home, "boom", "echo failing >&2\nexit 3\n");
+    write_flow(
+        &home,
+        "f",
+        flow("f", json!({}), json!([step("boom", json!({}))])),
+    );
+    let r = home.run(&["flow", "run", "f"]);
+    let env = refused(&r, "CheckFailed", "flow_step_failed");
+    assert_eq!(env["data"]["state"], "failed");
+    assert_eq!(env["error"]["detail"]["step"], "boom");
+    assert_eq!(env["error"]["detail"]["exit"], 3);
+    let log = env["error"]["detail"]["log"].as_str().unwrap();
+    assert!(Path::new(log).is_file(), "{log}");
+    let run_id = env["data"]["run_id"].as_str().unwrap();
+    let r = home.run(&["flow", "resume", run_id, "--skip", "boom"]);
+    refused(&r, "InvalidInput", "flow_finished");
+}
+
+#[test]
+fn sigint_parks_the_run_and_resume_finishes_it() {
+    let home = with_store();
+    let marker = home.path().join("go");
+    script(
+        &home,
+        "wait",
+        &format!(
+            "if [ -f '{}' ]; then exit 0; fi\nsleep 30\n",
+            marker.display()
+        ),
+    );
+    write_flow(
+        &home,
+        "w",
+        flow("w", json!({}), json!([step("wait", json!({}))])),
+    );
+    let child = home
+        .cmd(&["flow", "run", "w"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let handoff = root(&home).join("handoff");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let run_id = loop {
+        assert!(Instant::now() < deadline, "the step never started");
+        let running = fs::read_dir(&handoff).ok().and_then(|entries| {
+            entries.flatten().find_map(|e| {
+                let id = e.file_name().to_string_lossy().into_owned();
+                let file = fs::read(e.path().join("flow/run.json")).ok()?;
+                let v: Value = serde_json::from_slice(&file).ok()?;
+                (v["cursor"]["pgid"].is_number()).then_some(id)
+            })
+        });
+        if let Some(id) = running {
+            break id;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    // SAFETY: the child was started by this test.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let out = Run::from(child.wait_with_output().unwrap());
+    assert_eq!(out.code, 130, "{out:?}");
+    let env = refused(&out, "Busy", "flow_parked");
+    assert_eq!(env["error"]["detail"]["cause"], "interrupted");
+    assert_eq!(run_json(&home, &run_id)["state"], "parked");
+
+    // The interrupted step's outcome is unknown: resume needs a choice.
+    fs::write(&marker, "").unwrap();
+    let r = home.run(&["flow", "resume", &run_id]);
+    refused(&r, "InvalidInput", "flow_resume_choice");
+    let data = home
+        .run(&["flow", "resume", &run_id, "--rerun", "wait"])
+        .ok();
+    assert_eq!(data["state"], "completed");
+}
+
+/// A fake daemon that has flow locks and answers `renew` per `lost`.
+fn lock_daemon(home: &Home, lost: bool) -> FakeDaemon {
+    FakeDaemon::start(&home.socket(), move |q| {
+        let id = &q["id"];
+        match q["method"].as_str() {
+            Some("daemon_status") => {
+                json!({"id": id, "ok": true, "data": {"features": ["flow.lock", "webhook.emit"]}})
+            }
+            Some("flow_lock") => match q["params"]["op"].as_str() {
+                Some("acquire") => json!({"id": id, "ok": true, "data": {
+                    "name": q["params"]["name"], "lease_id": "0123456789abcdef0123456789abcdef",
+                    "ttl_s": 3, "state": "active",
+                }}),
+                Some("renew") if lost => json!({"id": id, "ok": false, "error": {
+                    "code": "Busy", "message": "lost",
+                    "detail": {"reason": "flow_lock_lost", "name": q["params"]["name"], "state": "expired"},
+                }}),
+                _ => json!({"id": id, "ok": true, "data": {"name": q["params"]["name"]}}),
+            },
+            Some("webhook_emit") => {
+                json!({"id": id, "ok": true, "data": {"event_id": q["params"]["event_id"]}})
+            }
+            Some("flow_locks") => json!({"id": id, "ok": true, "data": {"locks": [
+                {"name": "rel", "run_id": "r-k3q7xm2abc", "lease_id": "0123456789abcdef0123456789abcdef"},
+            ]}}),
+            _ => {
+                json!({"id": id, "ok": false, "error": {"code": "Unsupported", "message": "no", "detail": {"reason": "unknown_method"}}})
+            }
+        }
+    })
+}
+
+fn ops(daemon: &FakeDaemon) -> Vec<String> {
+    daemon
+        .operations()
+        .iter()
+        .map(|q| {
+            format!(
+                "{} {}",
+                q["method"].as_str().unwrap_or(""),
+                q["params"]["op"].as_str().unwrap_or("")
+            )
+            .trim()
+            .to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn locks_are_acquired_renewed_and_released_through_the_daemon() {
+    let home = with_store();
+    script(&home, "slow", "sleep 2.5\n");
+    write_flow(
+        &home,
+        "l",
+        flow(
+            "l",
+            json!({}),
+            json!([step("slow", json!({"lock": "rel"}))]),
+        ),
+    );
+    let daemon = lock_daemon(&home, false);
+    let data = home.run(&["flow", "run", "l"]).ok();
+    assert_eq!(data["state"], "completed");
+    let ops = ops(&daemon);
+    assert_eq!(
+        ops.first().map(String::as_str),
+        Some("flow_lock acquire"),
+        "{ops:?}"
+    );
+    assert!(ops.iter().any(|o| o == "flow_lock renew"), "{ops:?}");
+    assert_eq!(
+        ops.last().map(String::as_str),
+        Some("flow_lock release"),
+        "{ops:?}"
+    );
+    let acquire = &daemon.operations()[0]["params"];
+    assert_eq!(acquire["step"], "slow");
+    assert_eq!(acquire["flow"], "l");
+    assert_eq!(acquire["run_id"], data["run_id"]);
+
+    // flow status shows the daemon's table without lease IDs.
+    let s = home.run(&["flow", "status", "--all"]);
+    let status = s.ok();
+    assert_eq!(status["locks"][0]["name"], "rel");
+    assert!(!s.stdout.contains("0123456789abcdef"), "{s:?}");
+}
+
+#[test]
+fn a_lost_lock_parks_the_run_after_the_step() {
+    let home = with_store();
+    script(&home, "slow", "sleep 2.5\n");
+    write_flow(
+        &home,
+        "l",
+        flow(
+            "l",
+            json!({"lock": "rel", "lock_hold_secs": 0}),
+            json!([step("slow", json!({})), step("never", json!({}))]),
+        ),
+    );
+    script(&home, "never", "exit 0\n");
+    let daemon = lock_daemon(&home, true);
+    let r = home.run(&["flow", "run", "l"]);
+    let env = refused(&r, "Busy", "flow_parked");
+    assert_eq!(env["error"]["detail"]["cause"], "lock_lost");
+    assert!(ops(&daemon).iter().any(|o| o == "flow_lock renew"));
+}
+
+#[test]
+fn an_old_daemon_is_refused_before_the_run_exists() {
+    let home = with_store();
+    write_flow(
+        &home,
+        "l",
+        flow(
+            "l",
+            json!({"lock": "rel"}),
+            json!([{"name": "a", "run": "true"}]),
+        ),
+    );
+    let daemon = FakeDaemon::start(
+        &home.socket(),
+        |q| json!({"id": q["id"], "ok": true, "data": {"features": ["session.mark"]}}),
+    );
+    let r = home.run(&["flow", "run", "l"]);
+    let env = refused(&r, "Unsupported", "daemon_too_old");
+    assert_eq!(env["error"]["detail"]["feature"], "flow.lock");
+    assert!(daemon.operations().is_empty());
+    assert!(!root(&home).join("handoff").exists());
+}
+
+#[test]
+fn flow_sources_never_open_a_terminal_and_clap_has_no_bypass() {
+    let banned = [
+        concat!("open", "pty"),
+        concat!("fork", "pty"),
+        concat!("posix_", "openpt"),
+        concat!("login_", "tty"),
+        concat!("Stdio::", "inherit"),
+    ];
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut files = vec![crates.join("git-strata/src/flow.rs")];
+    let mut dirs = vec![crates.join("strata-flow/src")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    for file in &files {
+        let text = fs::read_to_string(file).unwrap();
+        for word in banned {
+            assert!(!text.contains(word), "{} contains {word}", file.display());
+        }
+    }
+    let home = Home::new();
+    for args in [
+        vec!["flow", "--help"],
+        vec!["flow", "run", "--help"],
+        vec!["flow", "status", "--help"],
+        vec!["flow", "resume", "--help"],
+    ] {
+        let out = home.cmd(&args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{args:?}");
+        assert!(
+            !text.contains("--yes") && !text.contains("--force"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn transitions_are_sent_through_webhook_emit_and_overrides_only_narrow() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let home = with_store();
+    let dir = home.config_dir();
+    let key = dir.join("key");
+    fs::write(&key, "k3y-material").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join("config.toml"))
+        .unwrap();
+    for hook in ["bot", "quiet"] {
+        writeln!(
+            config,
+            "\n[webhooks.{hook}]\nurl = \"http://127.0.0.1:9/hook\"\nsecret_file = {key:?}"
+        )
+        .unwrap();
+    }
+    drop(config);
+    write_flow(
+        &home,
+        "n",
+        flow(
+            "n",
+            json!({"webhooks": {"quiet": false}}),
+            json!([{"name": "a", "run": "true"}]),
+        ),
+    );
+    let daemon = lock_daemon(&home, false);
+    let data = home.run(&["flow", "run", "n"]).ok();
+    let run_id = data["run_id"].as_str().unwrap();
+    let emits: Vec<Value> = daemon
+        .operations()
+        .into_iter()
+        .filter(|q| q["method"] == "webhook_emit")
+        .map(|q| q["params"].clone())
+        .collect();
+    let events: Vec<&str> = emits.iter().map(|p| p["event"].as_str().unwrap()).collect();
+    assert!(events.contains(&"flow.completed"), "{events:?}");
+    for p in &emits {
+        assert_eq!(p["hooks"], json!(["bot"]), "{p}");
+        assert_eq!(p["run_id"], run_id);
+        assert_eq!(p["flow"], "n");
+        assert!(
+            p["event_id"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("{run_id}."))
+        );
+        assert!(
+            p["handoff_manifest"]
+                .as_str()
+                .unwrap()
+                .ends_with("manifest.json")
+        );
+    }
+    // Every recorded event was sent.
+    let file = run_json(&home, run_id);
+    assert!(
+        file["transitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["notify"] != "pending"),
+        "{file}"
+    );
+}
+
+#[test]
+fn a_waiting_run_holds_its_flow_lock_suspended_and_abort_releases_it() {
+    let home = with_store();
+    script(
+        &home,
+        "publish",
+        &format!(
+            "echo '{}'\nexit 1\n",
+            refusal("NotTty", "not_tty", "publish")
+        ),
+    );
+    write_flow(
+        &home,
+        "g",
+        flow(
+            "g",
+            json!({"lock": "rel", "lock_hold_secs": 600}),
+            json!([step("publish", json!({}))]),
+        ),
+    );
+    let daemon = lock_daemon(&home, false);
+    let r = home.run(&["flow", "run", "g"]);
+    let env = refused(&r, "NotTty", "flow_waiting_human");
+    let run_id = env["data"]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(ops(&daemon), vec!["flow_lock acquire", "flow_lock suspend"]);
+    let suspend = &daemon.operations()[1]["params"];
+    assert_eq!(suspend["ttl_s"], 600);
+    assert_eq!(suspend["lease_id"], "0123456789abcdef0123456789abcdef");
+
+    let r = home.run(&["flow", "resume", &run_id, "--abort"]);
+    let env = refused(&r, "CheckFailed", "flow_failed");
+    assert_eq!(env["error"]["detail"]["cause"], "aborted");
+    assert_eq!(env["data"]["state"], "failed");
+    let ops = ops(&daemon);
+    assert_eq!(
+        ops.last().map(String::as_str),
+        Some("flow_lock release"),
+        "{ops:?}"
+    );
+    let release = daemon.operations().last().unwrap()["params"].clone();
+    assert_eq!(release["run_id"], run_id.as_str());
+}
+
+#[test]
+fn a_session_flow_runs_in_the_workspace_under_a_real_daemon_lock() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    let out = live.home.path().join("where");
+    write_flow(
+        &live.home,
+        "ws",
+        flow(
+            "ws",
+            json!({"repo": "tool", "lock": "rel"}),
+            json!([{
+                "name": "where", "repo": "tool",
+                "run": format!("pwd -P > '{}'", out.display()),
+            }]),
+        ),
+    );
+    live.serve(|_| {
+        let session = live.new_session("PROJ-7", "tool");
+        let data = live
+            .run(&["flow", "run", "ws", "--session", session.as_str()])
+            .ok();
+        assert_eq!(data["state"], "completed");
+        let ws = fs::canonicalize(live.ws(&session, "tool")).unwrap();
+        assert_eq!(
+            fs::read_to_string(&out).unwrap().trim_end(),
+            ws.to_str().unwrap()
+        );
+        let status = live
+            .run(&["flow", "status", "--session", session.as_str()])
+            .ok();
+        assert_eq!(status["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(status["runs"][0]["session"], session.as_str());
+        assert_eq!(status["locks"], json!([]));
+    });
+    let methods = live.requests.lock().unwrap().clone();
+    assert!(methods.iter().any(|m| m == "flow_lock"), "{methods:?}");
+}

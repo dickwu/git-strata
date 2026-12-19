@@ -336,3 +336,34 @@ fn debug_output_names_variables_but_never_shows_values() {
     let bytes = file.encode().unwrap();
     assert!(String::from_utf8(bytes).unwrap().contains("hunter2-secret"));
 }
+
+#[test]
+fn the_resolved_flow_is_frozen_once_and_read_back() {
+    let dir = TempDir::new("run");
+    let layout = layout(&dir.0);
+    let flow = crate::tests::fixture::flow(
+        serde_json::json!({"vars": {"who": "x"}}),
+        serde_json::json!([{"name": "a", "run": "true"}]),
+    );
+    crate::run::freeze(&layout, &flow).unwrap();
+    let path = crate::run::resolved_path(&layout);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(crate::run::frozen(&layout).unwrap(), flow);
+    // Never replaced.
+    let err = crate::run::freeze(&layout, &flow).unwrap_err();
+    assert_eq!(err.code, Code::Exists);
+    // Garbage is Corrupt and never quoted.
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, "secret-garbage").unwrap();
+    let err = crate::run::frozen(&layout).unwrap_err();
+    assert_eq!(err.code, Code::Corrupt);
+    assert!(!format!("{err:?}").contains("secret-garbage"));
+    fs::remove_file(&path).unwrap();
+    assert_eq!(
+        crate::run::frozen(&layout).unwrap_err().code,
+        Code::NoSuchPath
+    );
+}

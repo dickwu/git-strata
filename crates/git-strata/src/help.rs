@@ -101,7 +101,7 @@ const OUTPUT: &str = "OUTPUT
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
-  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook) or \"args\".
+  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook/flow) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -951,6 +951,53 @@ OUTPUT
 EXAMPLE
   git-strata webhook emit --event flow.waiting_human --gate deps_approve \\
     --action 'git-strata deps approve 612' --event-id rc2-20261218-deps-612
+";
+
+pub const FLOW_AFTER: &str =
+    "A flow is JSON: <config dir>/flows/NAME.json, then the main checkout's
+.git-strata/flows/NAME.json, then repos/branches overrides, then --var/--skip.
+Steps run as children with stdin /dev/null and no TTY. A gated command
+(publish, push, deps approve) stops the run at waiting_human: give the human
+data.command, then run git-strata flow resume RUN_ID. flow status needs no daemon.
+";
+
+pub const FLOW_RUN_AFTER: &str = "ORDER
+  load, merge, --var/--skip, static checks (F1-F16); --dry-run stops here.
+  Then feature checks (flow.lock for locks, webhook.emit when hooks exist),
+  <root>/handoff/RUN_ID/ with flow/resolved.json, the flow lock, the steps.
+  Progress goes to stderr; stdout is one envelope when the runner stops.
+
+OUTCOMES (data always has run_id, state, handoff_dir, step, events)
+  completed      ok, exit 0
+  waiting_human  NotTty flow_waiting_human: detail {run_id, gate, command, resume}
+  parked         Busy flow_parked: detail {cause, fix}; resume explicitly
+  failed         flow_step_failed: the step's code (detail.step_error) or
+                 CheckFailed; detail {step, exit, log}. Other causes
+                 (aborted, corrupt_state: Corrupt, engine_error: Unknown):
+                 flow_failed with detail.cause
+  SIGINT/SIGTERM park the run (interrupted) and exit 130/143.
+  review_loop and gate steps: Unsupported flow_step_unsupported.
+
+EXAMPLES
+  git-strata flow run release --session PROJ-1 --dry-run
+  git-strata flow run release --session PROJ-1 --var publish_path=src
+";
+
+pub const FLOW_STATUS_AFTER: &str =
+    "Reads <root>/handoff/*/flow/run.json directly; works without the daemon.
+data.runs: {run_id, flow, state, stale, step, wait, last_event} per run,
+newest first. Variable values are never shown. data.locks comes from the
+daemon; when it cannot be read, data.locks_error is the reason (daemon_down).
+";
+
+pub const FLOW_RESUME_AFTER: &str =
+    "Resumes from flow/resolved.json, never from current config. A live runner:
+Busy flow_running. A stale step whose process group is alive: Busy
+flow_step_still_running (pgid). A finished run: InvalidInput flow_finished.
+--rerun/--skip name the step the run stopped at; --abort ends it as failed.
+Outcomes are the same envelopes as flow run.
+  git-strata flow resume r-k3q7xm2abc
+  git-strata flow resume r-k3q7xm2abc --skip publish
 ";
 
 pub const WEBHOOK_TEST_AFTER: &str =

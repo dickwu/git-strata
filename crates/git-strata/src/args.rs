@@ -291,6 +291,9 @@ pub enum Cmd {
     /// Send signed webhook events or test a destination
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::WEBHOOK_AFTER)]
     Webhook(WebhookCmd),
+    /// Run flows (run, status, resume)
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::FLOW_AFTER)]
+    Flow(FlowCmd),
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -615,6 +618,69 @@ pub struct WebhookEmitArgs {
     #[arg(long)]
     pub sync: bool,
     /// Return the clipped body without queueing or sending (overrides --sync)
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FlowCmd {
+    /// Load, validate and run a flow (progress on stderr)
+    #[command(after_long_help = crate::help::FLOW_RUN_AFTER)]
+    Run(Box<FlowRunArgs>),
+    /// Show runs from their run.json files (no daemon required)
+    #[command(after_long_help = crate::help::FLOW_STATUS_AFTER)]
+    Status {
+        /// One run (default: the session's runs)
+        #[arg(value_name = "RUN_ID")]
+        run: Option<String>,
+        /// Session ID or ticket (default: cwd's session, if any)
+        #[arg(long, value_name = "ID", conflicts_with = "all")]
+        session: Option<String>,
+        /// Every run under <root>/handoff
+        #[arg(long)]
+        all: bool,
+    },
+    /// Resume a waiting, parked or stale run
+    #[command(after_long_help = crate::help::FLOW_RESUME_AFTER)]
+    Resume {
+        #[arg(value_name = "RUN_ID")]
+        run: String,
+        /// Run the step the run stopped at again
+        #[arg(long, value_name = "STEP", conflicts_with_all = ["skip", "abort"])]
+        rerun: Option<String>,
+        /// Mark the step the run stopped at as skipped
+        #[arg(long, value_name = "STEP", conflicts_with = "abort")]
+        skip: Option<String>,
+        /// End the run as failed (reason aborted)
+        #[arg(long)]
+        abort: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct FlowRunArgs {
+    /// Flow name: <config dir>/flows/NAME.json and <repo>/.git-strata/flows/NAME.json
+    #[arg(value_name = "NAME")]
+    pub name: String,
+    /// Session ID or ticket (default: cwd's session, if any)
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// The flow's main repo (selects the checkout layer)
+    #[arg(long, value_name = "NAME")]
+    pub repo: Option<String>,
+    /// Publish branch for branches.<glob> overrides
+    #[arg(long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Set a user variable (repeatable; not a built-in)
+    #[arg(long = "var", value_name = "K=V")]
+    pub vars: Vec<String>,
+    /// Skip a step (repeatable; with --resume: the stopped step)
+    #[arg(long = "skip", value_name = "STEP")]
+    pub skip: Vec<String>,
+    /// Same as flow resume RUN_ID; NAME must match the run's flow
+    #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["session", "repo", "branch", "vars", "dry_run"])]
+    pub resume: Option<String>,
+    /// Print layers, merged flow and command previews; create and run nothing
     #[arg(long)]
     pub dry_run: bool,
 }

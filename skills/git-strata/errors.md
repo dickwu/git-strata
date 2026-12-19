@@ -148,6 +148,29 @@ fixes to the owner. For `emit`, inspect `data.deliveries` even on success:
 | `InvalidInput` / `webhook_rejected` | Permanent rejection (e.g. 401 or certificate error). Report `data.response.http_status` to the owner; do not retry unchanged. |
 | `Busy` / `webhook_delivery_failed` | Temporary probe failure (`retry_safe:true`): back off before another `test`; if `rate_limited:true`, wait for the hourly allowance. |
 
+## Flows
+
+`flow run` and `flow resume` print one envelope when the runner stops; `data`
+always has `run_id`, `state`, `handoff_dir`, `step` and `events`. Progress is
+on stderr. Never fake a terminal for a step and never edit `run.json`.
+
+| `error.code` / `detail.reason` | What an agent should do |
+| --- | --- |
+| `NotTty` / `flow_waiting_human` | Give the human `detail.command` (it may need Touch ID or a TTY). After they ran it, run `detail.resume`. |
+| `Busy` / `flow_parked` | Read `detail.cause` (`interrupted`, `lock_unavailable`, `lock_lost`, `cutoff_passed`, …). Resume with `detail.fix` once the cause is gone; never in a loop. |
+| `CheckFailed` or the step's code / `flow_step_failed` | Read `detail.log` and `detail.step_error`. Fix the cause, then `flow resume RUN_ID --rerun STEP` or `--skip STEP` as the human decides. |
+| `CheckFailed`, `Corrupt` or `Unknown` / `flow_failed` | The run ended for `detail.cause` (`aborted`, `corrupt_state`, `engine_error`). For `Corrupt` / `Unknown` stop and tell the human. |
+| `InvalidInput` / `flow_invalid` | Fix the flow file, `--var` or `--skip` named by `detail.rule`, `detail.step` and `detail.field`; check with `--dry-run`. |
+| `Unsupported` / `flow_step_unsupported` | `review_loop` and `gate` steps are not run yet; remove them or wait for an upgrade. |
+| `Unsupported` / `daemon_too_old` | The flow uses locks (`flow.lock`) or the config has webhooks (`webhook.emit`). Ask the owner to upgrade the daemon. |
+| `InvalidInput` / `flow_finished`, `flow_mismatch` | The run already ended, or the flow name does not match the run. Start a new run instead. |
+| `InvalidInput` / `flow_resume_choice`, `flow_resume_step` | The step's outcome is unknown, or the choice names another or a finished step: inspect, then pass `--rerun STEP` or `--skip STEP` for `detail.step`. |
+| `Busy` / `flow_running`, `flow_step_still_running` | Another runner or the step's process group is still alive. Wait; never kill it yourself. |
+| `Busy` / `flow_locks_full`; `Corrupt` / `flow_locks_unavailable` | Lock table full (retry later) or unreadable (tell the owner). |
+
+`flow status` works without the daemon; then `data.locks` is null and
+`data.locks_error` says why. It never shows variable values.
+
 ## Daemon down
 
 **Agents never start, stop or restart the daemon** (`git-strata daemon start`
@@ -161,7 +184,7 @@ down, `checkpoint` (by hand or from a hook) answers `Busy` `daemon_down`.
 Tell the human which edits still need a checkpoint. Do not write, move or
 delete the plist yourself.
 
-Without the daemon, `handoff` works locally. These also work straight from the store:
+Without the daemon, `handoff` and `flow status` work locally. These also work straight from the store:
 `status`, `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, a
 repeated `checkpoint --tool-call ID` whose checkpoint already exists, and
 `session ports`/`session exec` of a workspace that already holds its lease. Every

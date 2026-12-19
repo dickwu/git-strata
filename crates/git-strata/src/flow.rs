@@ -1,0 +1,1304 @@
+//! `git-strata flow` (DESIGN §4.13): `run`, `status`, `resume` and
+//! `run --dry-run`. The engine (`strata_flow::runner`) drives the state
+//! machine; this file supplies what it must not decide itself: the layered
+//! documents, the run directory (`strata-handoff`), the daemon's named locks
+//! with their heartbeat, `webhook_emit`, repo paths, the clock and the
+//! SIGINT/SIGTERM flag. Children get stdin `/dev/null` and never a terminal:
+//! a gated command inside a flow meets `NotTty` and the run waits for a human.
+//!
+//! `run.json` may hold sensitive variable values. Nothing here prints them:
+//! progress on stderr names events and steps only, and `flow status` leaves
+//! `vars` out.
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use strata_flow::cutoff::SystemClock;
+use strata_flow::run::{self as flow_run, NoNotifier, Notice, Notifier, RunFile};
+use strata_flow::runner::{
+    self, Context, Engine, Host, LockRequest, Locks, NewRun, NoLocks, RepoPaths, Resume,
+};
+use strata_flow::{
+    AssembledFlow, Flow, Layers, RunState, Step, ValidationContext, WebhookOverride, render_raw,
+    render_shell, scan_template,
+};
+use strata_handoff::layout::{self, valid_step_name};
+use strata_handoff::{HandoffFile, Layout, io_error};
+use strata_types::{Code, Config, RepoName, RunId, SessionId, StrataError};
+
+use crate::args::{FlowCmd, FlowRunArgs};
+use crate::ctx::Ctx;
+use crate::envelope::Envelope;
+use crate::rpc::Kind;
+use crate::{Result, handoff, interrupt, ro};
+
+/// A layer file larger than this is refused rather than read.
+const LAYER_MAX_BYTES: u64 = 256 * 1024;
+/// While the daemon is down or draining, a renewal is retried this often (§4.9).
+const RENEW_RETRY: Duration = Duration::from_secs(10);
+/// How long one renewal may wait for the daemon.
+const RENEW_BUDGET: Duration = Duration::from_secs(5);
+/// How often the heartbeat thread looks at its leases.
+const HEARTBEAT_SLICE: Duration = Duration::from_millis(100);
+/// The daemon's default lease, when a reply does not say.
+const DEFAULT_TTL_S: u64 = 120;
+/// The daemon's ceiling for a suspended lock's hold.
+const MAX_HOLD_S: u64 = 86400;
+
+pub(crate) fn run(ctx: &Ctx, cmd: FlowCmd) -> Result<Envelope> {
+    match cmd {
+        FlowCmd::Run(args) => run_flow(ctx, *args),
+        FlowCmd::Status { run, session, all } => {
+            status(ctx, run.as_deref(), session.as_deref(), all)
+        }
+        FlowCmd::Resume {
+            run,
+            rerun,
+            skip,
+            abort,
+        } => resume(ctx, &run, None, Resume { rerun, skip, abort }),
+    }
+}
+
+// ----- errors ---------------------------------------------------------------
+
+/// `InvalidInput` / `flow_invalid` in the shape of the static checks.
+/// Never quotes a value from the command line or a layer file.
+fn flow_invalid(rule: &str, field: &str, message: &str) -> StrataError {
+    StrataError::new(Code::InvalidInput, message).with_detail(json!({
+        "reason": "flow_invalid", "rule": rule, "step": null, "field": field, "message": message
+    }))
+}
+
+fn parse_run_id(id: &str) -> Result<RunId> {
+    RunId::try_from(id.to_owned()).map_err(|e| crate::cmds::invalid("flow_run", e.message))
+}
+
+fn reason_of(e: &StrataError) -> Option<&str> {
+    e.detail
+        .as_ref()
+        .and_then(|d| d.get("reason"))
+        .and_then(Value::as_str)
+}
+
+// ----- flow run -------------------------------------------------------------
+
+fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
+    if let Some(id) = &args.resume {
+        if args.skip.len() > 1 {
+            return Err(crate::cmds::invalid(
+                "flow_resume_choice",
+                "with --resume, --skip names only the step the run stopped at",
+            ));
+        }
+        let options = Resume {
+            rerun: None,
+            skip: args.skip.into_iter().next(),
+            abort: false,
+        };
+        return resume(ctx, id, Some(&args.name), options);
+    }
+    let config = ctx.config()?;
+    let loaded = load(ctx, &config, &args)?;
+    check_supported(&loaded.assembled.flow)?;
+    if args.dry_run {
+        return Ok(Envelope::ok(dry_run(ctx, &config, &loaded)));
+    }
+    let flow = &loaded.assembled.flow;
+    require_features(ctx, &config, flow)?;
+    let store = loaded.store?;
+    interrupt::install();
+    let (layout, manifest, _pruned) = handoff::create_run(
+        &config,
+        &store,
+        loaded.session.clone(),
+        Some(flow.name.clone()),
+        None,
+        flow.handoff.as_ref().map(|r| r.keep_days),
+    )?;
+    drop(store);
+    flow_run::freeze(&layout, flow)?;
+    eprintln!(
+        "flow {}: run {} started in {}",
+        flow.name,
+        layout.run_id(),
+        layout.run_dir().display()
+    );
+    let context = context(
+        ctx,
+        &config,
+        layout,
+        loaded.session.as_ref(),
+        loaded.assembled.branch.clone(),
+    )?;
+    let new = NewRun {
+        skip: loaded.assembled.skip.clone(),
+        session: loaded.session.clone(),
+        ticket: manifest.ticket,
+    };
+    let run_id = context.layout.run_id().clone();
+    let result = drive(
+        ctx,
+        &config,
+        flow,
+        &run_id,
+        loaded.session.clone(),
+        |engine| runner::start(engine, &context, flow, new),
+    );
+    finish(&context.layout, result, 0)
+}
+
+/// The documents of every layer, merged and checked.
+struct Loaded {
+    store: Result<strata_store::Store>,
+    session: Option<SessionId>,
+    /// Layer 1 and layer 2, each with whether it exists.
+    layers: Vec<(u8, Option<PathBuf>, bool)>,
+    assembled: AssembledFlow,
+}
+
+fn load(ctx: &Ctx, config: &Config, args: &FlowRunArgs) -> Result<Loaded> {
+    let name = args.name.as_str();
+    if !valid_step_name(name) {
+        return Err(flow_invalid(
+            "F1",
+            "name",
+            "a flow name matches [a-z0-9][a-z0-9_-]{0,47}",
+        ));
+    }
+    let mut vars = BTreeMap::new();
+    for assignment in &args.vars {
+        match assignment.split_once('=') {
+            Some((key, value)) if !key.is_empty() => {
+                vars.insert(key.to_owned(), value.to_owned());
+            }
+            _ => return Err(flow_invalid("F2", "vars", "--var expects K=V")),
+        }
+    }
+    let repo = args
+        .repo
+        .clone()
+        .map(RepoName::try_from)
+        .transpose()
+        .map_err(|_| flow_invalid("F12", "repo", "--repo is not a repo name"))?;
+    let store = handoff::open_store(config);
+    let session = match (&args.session, &store) {
+        (Some(selector), Ok(store)) => Some(ro::select(store, selector)?),
+        (Some(_), Err(e)) => return Err(e.clone()),
+        (None, Ok(store)) => ro::cwd_session(store)?.map(|(id, _)| id),
+        (None, Err(_)) => None,
+    };
+    let file = format!("{name}.json");
+    let global_path = ctx.paths.config_dir.join("flows").join(&file);
+    let global = read_layer(&global_path)?;
+    let mut layers = Layers {
+        global,
+        repo,
+        branch: args.branch.clone(),
+        vars,
+        skip: args.skip.iter().cloned().collect(),
+        ..Layers::default()
+    };
+    let checkout_path = match layers.checkout_repo()? {
+        Some(repo) => config.repos.get(&repo).map(|rc| {
+            layers.publish_branch = Some(rc.publish.branch.clone());
+            rc.path.join(".git-strata").join("flows").join(&file)
+        }),
+        None => None,
+    };
+    layers.checkout = match &checkout_path {
+        Some(path) => read_layer(path)?,
+        None => None,
+    };
+    let found = (layers.global.is_some(), layers.checkout.is_some());
+    if found == (false, false) {
+        return Err(
+            StrataError::new(Code::InvalidInput, "no flow file defines this flow").with_detail(
+                json!({
+                    "reason": "flow_invalid", "rule": "F1", "step": null, "field": "name",
+                    "message": "no flow file defines this flow",
+                    "paths": [&global_path, &checkout_path],
+                }),
+            ),
+        );
+    }
+    let assembled = strata_flow::assemble(name, layers)?;
+    let context = ValidationContext::new(config, session.is_some());
+    strata_flow::validate(&assembled, &context)?;
+    Ok(Loaded {
+        store,
+        session,
+        layers: vec![(1, Some(global_path), found.0), (2, checkout_path, found.1)],
+        assembled,
+    })
+}
+
+/// One layer document: `None` when the file does not exist. Never quotes
+/// the file's contents or a parser diagnostic.
+fn read_layer(path: &Path) -> Result<Option<Value>> {
+    let unreadable = |message: &str| {
+        StrataError::new(Code::InvalidInput, message).with_detail(json!({
+            "reason": "flow_invalid", "rule": "F1", "step": null, "field": "file",
+            "message": message, "path": path,
+        }))
+    };
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unreadable("cannot open the flow file")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|_| unreadable("cannot open the flow file"))?;
+    if !meta.is_file() {
+        return Err(unreadable("the flow file is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(LAYER_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable("cannot read the flow file"))?;
+    if bytes.len() as u64 > LAYER_MAX_BYTES {
+        return Err(unreadable("the flow file exceeds 256 KiB"));
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value @ Value::Object(_)) => Ok(Some(value)),
+        _ => Err(unreadable("the flow file is not a JSON object")),
+    }
+}
+
+/// The runner refuses these before it creates anything; refuse them before
+/// the run directory exists too.
+fn check_supported(flow: &Flow) -> Result<()> {
+    match flow
+        .steps
+        .iter()
+        .find(|s| s.gate.is_some() || s.review_loop.is_some())
+    {
+        Some(step) => Err(StrataError::new(
+            Code::Unsupported,
+            "review_loop and gate steps are not supported by this runner yet",
+        )
+        .with_detail(json!({"reason": "flow_step_unsupported", "step": step.name}))),
+        None => Ok(()),
+    }
+}
+
+/// `flow.lock` when the flow declares any lock, `webhook.emit` when the
+/// config has any hook (§4.13). A lock cannot be done without, so it is
+/// refused up front rather than degraded.
+fn require_features(ctx: &Ctx, config: &Config, flow: &Flow) -> Result<()> {
+    if needs_locks(flow) {
+        crate::agent::require_feature(&ctx.paths.socket, "flow.lock")?;
+    }
+    if !config.webhooks.is_empty() {
+        crate::agent::require_feature(&ctx.paths.socket, "webhook.emit")?;
+    }
+    Ok(())
+}
+
+fn needs_locks(flow: &Flow) -> bool {
+    flow.lock.is_some() || flow.steps.iter().any(|s| s.lock.is_some())
+}
+
+fn context(
+    ctx: &Ctx,
+    config: &Config,
+    layout: Layout,
+    session: Option<&SessionId>,
+    branch: Option<String>,
+) -> Result<Context> {
+    Ok(Context {
+        layout,
+        session_dir: session.map(|s| config.paths.sessions().join(s.as_str())),
+        branch,
+        home: ctx.paths.home.clone(),
+        strata_bin: std::env::current_exe().map_err(io_error)?,
+    })
+}
+
+/// Build the engine around a run and drive it with `go`.
+fn drive(
+    ctx: &Ctx,
+    config: &Config,
+    flow: &Flow,
+    run_id: &RunId,
+    session: Option<SessionId>,
+    go: impl FnOnce(&mut Engine<'_>) -> Result<RunFile>,
+) -> Result<RunFile> {
+    let clock = SystemClock;
+    let mut hooks: Box<dyn Notifier> = if config.webhooks.is_empty() {
+        Box::new(NoNotifier)
+    } else {
+        Box::new(DaemonNotifier {
+            ctx,
+            root: config.paths.root.clone(),
+            hooks: config
+                .webhooks
+                .keys()
+                .map(|n| n.as_str().to_owned())
+                .collect(),
+            overrides: flow
+                .webhooks
+                .iter()
+                .map(|(n, o)| (n.as_str().to_owned(), o.clone()))
+                .collect(),
+        })
+    };
+    let mut notifier = Progress {
+        inner: hooks.as_mut(),
+    };
+    let mut locks: Box<dyn Locks> = if needs_locks(flow) {
+        Box::new(DaemonLocks::new(ctx, run_id))
+    } else {
+        Box::new(NoLocks)
+    };
+    let mut host = CliHost {
+        config: config.clone(),
+        session,
+        main_repo: flow.repo.clone(),
+    };
+    let mut engine = Engine::new(
+        &clock,
+        &mut notifier,
+        locks.as_mut(),
+        &mut host,
+        &interrupt::STOP,
+    );
+    go(&mut engine)
+}
+
+// ----- outcomes -------------------------------------------------------------
+
+/// The envelope of a stopped runner (§4.13), and 130/143 after a signal.
+fn finish(layout: &Layout, result: Result<RunFile>, before: u64) -> Result<Envelope> {
+    let signalled = interrupt::STOP.load(Ordering::SeqCst);
+    let envelope = match result {
+        Ok(file) => {
+            eprintln!("flow {}: {}", file.run_id, file.state.as_str());
+            outcome(layout, &file, before)
+        }
+        Err(e) => {
+            // The run could not go on (run.json unwritable, an engine error
+            // before the state machine took over): report what is on disk.
+            let data = match RunFile::read(&layout.run_json()) {
+                Ok(file) => data_of(layout, &file, before),
+                Err(_) => json!({
+                    "run_id": layout.run_id(), "state": null,
+                    "handoff_dir": layout.run_dir(), "step": null, "events": [],
+                }),
+            };
+            Envelope::err_with(e, data)
+        }
+    };
+    if signalled {
+        interrupt::exit_with_signal();
+    }
+    Ok(envelope)
+}
+
+fn data_of(layout: &Layout, file: &RunFile, before: u64) -> Value {
+    json!({
+        "run_id": file.run_id,
+        "state": file.state.as_str(),
+        "handoff_dir": layout.run_dir(),
+        "step": file.cursor.name,
+        "events": events(file, before),
+    })
+}
+
+/// The events this invocation recorded (seq after `before`), in order.
+fn events(file: &RunFile, before: u64) -> Vec<Value> {
+    let mut out: Vec<(u64, Value)> = file
+        .transitions
+        .iter()
+        .filter(|t| t.seq > before)
+        .filter_map(|t| {
+            let event = t.event.as_ref()?;
+            Some((
+                t.seq,
+                json!({
+                    "seq": t.seq, "event": event, "event_id": t.event_id,
+                    "notify": t.notify, "step": t.step,
+                }),
+            ))
+        })
+        .collect();
+    for record in &file.steps {
+        if let Some(e) = record.event.as_ref().filter(|e| e.seq > before) {
+            out.push((
+                e.seq,
+                json!({
+                    "seq": e.seq, "event": strata_flow::EVENT_STEP_COMPLETED,
+                    "event_id": e.event_id, "notify": e.notify, "step": record.name,
+                }),
+            ));
+        }
+    }
+    out.sort_by_key(|(seq, _)| *seq);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
+    let data = data_of(layout, file, before);
+    let run_id = &file.run_id;
+    let resume = format!("git-strata flow resume {run_id}");
+    let cause = file
+        .transitions
+        .last()
+        .and_then(|t| t.reason)
+        .map(|r| r.as_str());
+    match file.state {
+        RunState::Completed => Envelope::ok(data),
+        RunState::WaitingHuman => {
+            let wait = file.wait.as_ref();
+            let commands = wait.map(|w| w.commands.clone()).unwrap_or_default();
+            let error = StrataError::new(
+                Code::NotTty,
+                "the flow is waiting for a human; give them the command, then resume",
+            )
+            .with_detail(json!({
+                "reason": "flow_waiting_human",
+                "run_id": run_id,
+                "gate": wait.and_then(|w| w.gate.clone()),
+                "command": commands.first(),
+                "commands": commands,
+                "resume": resume,
+                "cause": wait.map(|w| w.reason.as_str()).or(cause),
+                "step": file.cursor.name,
+            }));
+            Envelope::err_with(error, data)
+        }
+        RunState::Parked => {
+            let error = StrataError::new(
+                Code::Busy,
+                "the flow is parked; resume it explicitly once the cause is gone",
+            )
+            .with_detail(json!({
+                "reason": "flow_parked",
+                "run_id": run_id,
+                "cause": cause,
+                "step": file.cursor.name,
+                "fix": resume,
+                "retry_safe": false,
+            }));
+            Envelope::err_with(error, data)
+        }
+        RunState::Failed => {
+            let record = file.steps.iter().find(|r| r.index == file.cursor.step);
+            let log = layout
+                .step(file.cursor.step, &file.cursor.name)
+                .ok()
+                .map(|p| p.log());
+            let step_error = record.and_then(|r| r.error.clone());
+            let (code, reason, message) = match cause {
+                Some("step_failed") | None => (
+                    step_error
+                        .as_ref()
+                        .and_then(|e| Code::ALL.iter().copied().find(|c| c.as_str() == e.code))
+                        .unwrap_or(Code::CheckFailed),
+                    "flow_step_failed",
+                    "a flow step failed; see the step log",
+                ),
+                Some("corrupt_state") => (
+                    Code::Corrupt,
+                    "flow_failed",
+                    "the flow state is corrupt; tell the human",
+                ),
+                Some("engine_error") => (
+                    Code::Unknown,
+                    "flow_failed",
+                    "the runner hit an error it cannot judge; inspect before anything else",
+                ),
+                Some(_) => (Code::CheckFailed, "flow_failed", "the flow run failed"),
+            };
+            let error = StrataError::new(code, message).with_detail(json!({
+                "reason": reason,
+                "run_id": run_id,
+                "step": file.cursor.name,
+                "exit": record.and_then(|r| r.exit),
+                "log": log,
+                "cause": cause,
+                "step_error": step_error,
+            }));
+            Envelope::err_with(error, data)
+        }
+        RunState::Running => {
+            // The runner returns only once the run stopped; a run still
+            // marked running was left by an error it already reported.
+            let error =
+                StrataError::new(Code::Unknown, "the runner stopped while the run is running")
+                    .with_detail(
+                        json!({"reason": "flow_running", "run_id": run_id, "fix": resume}),
+                    );
+            Envelope::err_with(error, data)
+        }
+    }
+}
+
+// ----- flow resume ----------------------------------------------------------
+
+fn resume(ctx: &Ctx, id: &str, name: Option<&str>, options: Resume) -> Result<Envelope> {
+    let config = ctx.config()?;
+    let layout = handoff::existing_run(&config.paths.root, parse_run_id(id)?)?;
+    let flow = flow_run::frozen(&layout)?;
+    if let Some(name) = name
+        && name != flow.name
+    {
+        return Err(crate::cmds::invalid(
+            "flow_mismatch",
+            "the flow name does not match the run",
+        ));
+    }
+    // A lock-free snapshot: the runner reads it again under run.lock.
+    let snapshot = RunFile::read(&layout.run_json())?;
+    if snapshot.state.is_terminal() {
+        return Err(
+            StrataError::new(Code::InvalidInput, "the flow run has already finished").with_detail(
+                json!({"reason": "flow_finished", "run_id": snapshot.run_id, "state": snapshot.state}),
+            ),
+        );
+    }
+    check_supported(&flow)?;
+    require_features(ctx, &config, &flow)?;
+    interrupt::install();
+    // Built-ins are supplied again, not persisted: `branch` is the main
+    // repo's configured publish branch.
+    let branch = flow
+        .repo
+        .as_ref()
+        .and_then(|r| config.repos.get(r))
+        .map(|rc| rc.publish.branch.clone());
+    let context = context(ctx, &config, layout, snapshot.session.as_ref(), branch)?;
+    eprintln!("flow {}: resuming run {}", flow.name, snapshot.run_id);
+    let session = snapshot.session.clone();
+    let result = drive(ctx, &config, &flow, &snapshot.run_id, session, |engine| {
+        runner::resume(engine, &context, &flow, options)
+    });
+    match result {
+        // Refusals before anything changed (flow_running, flow_finished,
+        // flow_step_still_running, a bad --rerun/--skip) stay plain errors.
+        Err(e) if is_refusal(&e) => Err(e),
+        result => finish(&context.layout, result, snapshot.seq),
+    }
+}
+
+fn is_refusal(e: &StrataError) -> bool {
+    matches!(
+        reason_of(e),
+        Some(
+            "flow_running"
+                | "flow_finished"
+                | "flow_step_still_running"
+                | "flow_resume_choice"
+                | "flow_resume_step"
+                | "flow_mismatch"
+                | "flow_step_unsupported"
+        )
+    )
+}
+
+// ----- flow status ----------------------------------------------------------
+
+fn status(ctx: &Ctx, id: Option<&str>, selector: Option<&str>, all: bool) -> Result<Envelope> {
+    let config = ctx.config()?;
+    let root = &config.paths.root;
+    let mut runs = Vec::new();
+    let mut session = None;
+    if let Some(id) = id {
+        runs.push(handoff::existing_run(root, parse_run_id(id)?)?);
+    } else {
+        if !all {
+            session = match (selector, handoff::open_store(&config)) {
+                (Some(s), Ok(store)) => Some(ro::select(&store, s)?),
+                (Some(_), Err(e)) => return Err(e),
+                (None, Ok(store)) => ro::cwd_session(&store)?.map(|(id, _)| id),
+                (None, Err(_)) => None,
+            };
+        }
+        let parent = layout::handoff_dir(root);
+        match std::fs::read_dir(&parent) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let Ok(id) = RunId::try_from(entry.file_name().to_string_lossy().into_owned())
+                    else {
+                        continue;
+                    };
+                    if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        let run = Layout::new(root, id);
+                        if std::fs::symlink_metadata(run.run_json()).is_ok() {
+                            runs.push(run);
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(io_error(e)),
+        }
+    }
+    let mut entries: Vec<(Option<std::time::SystemTime>, Value)> = Vec::new();
+    for run in &runs {
+        match RunFile::read(&run.run_json()) {
+            Ok(file) => {
+                if session.is_some() && file.session != session {
+                    continue;
+                }
+                entries.push((Some(file.created.0), run_entry(run, &file)));
+            }
+            Err(e) if id.is_some() => return Err(e),
+            Err(e) => entries.push((
+                None,
+                json!({
+                    "run_id": run.run_id(), "handoff_dir": run.run_dir(),
+                    "error": {"code": e.code.as_str(), "reason": reason_of(&e)},
+                }),
+            )),
+        }
+    }
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let mut data = json!({
+        "session": session,
+        "runs": entries.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+    });
+    match locks(ctx) {
+        Ok(locks) => data["locks"] = locks,
+        Err(e) => {
+            data["locks"] = json!(null);
+            data["locks_error"] = json!(reason_of(&e).unwrap_or(e.code.as_str()));
+        }
+    }
+    Ok(Envelope::ok(data))
+}
+
+/// The daemon's lock table, without lease IDs (a lease ID lets its holder
+/// renew, suspend or release the lock).
+fn locks(ctx: &Ctx) -> Result<Value> {
+    crate::agent::require_feature(&ctx.paths.socket, "flow.lock")?;
+    let mut reply = ctx.call("flow_locks", json!({}), Kind::Read)?;
+    let mut locks = reply["locks"].take();
+    if let Some(list) = locks.as_array_mut() {
+        for lock in list {
+            if let Some(m) = lock.as_object_mut() {
+                m.remove("lease_id");
+            }
+        }
+    }
+    Ok(locks)
+}
+
+fn run_entry(run: &Layout, file: &RunFile) -> Value {
+    let last_transition = file
+        .transitions
+        .iter()
+        .rev()
+        .find(|t| t.event.is_some())
+        .map(|t| {
+            (
+                t.seq,
+                json!({
+                    "seq": t.seq, "event": t.event, "event_id": t.event_id,
+                    "notify": t.notify, "at": t.at, "step": t.step,
+                }),
+            )
+        });
+    let last_step = file
+        .steps
+        .iter()
+        .filter_map(|r| r.event.as_ref().map(|e| (r, e)))
+        .max_by_key(|(_, e)| e.seq)
+        .map(|(r, e)| {
+            (
+                e.seq,
+                json!({
+                    "seq": e.seq, "event": strata_flow::EVENT_STEP_COMPLETED,
+                    "event_id": e.event_id, "notify": e.notify, "at": e.at, "step": r.name,
+                }),
+            )
+        });
+    let last_event = match (last_transition, last_step) {
+        (Some(a), Some(b)) => Some(if a.0 >= b.0 { a.1 } else { b.1 }),
+        (a, b) => a.or(b).map(|(_, v)| v),
+    };
+    let wait = file.wait.as_ref().map(|w| {
+        json!({
+            "reason": w.reason.as_str(), "gate": w.gate, "commands": w.commands,
+            "proposals": w.proposals, "since": w.since,
+        })
+    });
+    let steps: Vec<Value> = file
+        .steps
+        .iter()
+        .map(|r| {
+            json!({
+                "index": r.index, "name": r.name, "status": r.status, "reason": r.reason,
+                "attempts": r.attempts, "exit": r.exit, "error": r.error,
+            })
+        })
+        .collect();
+    json!({
+        "run_id": file.run_id,
+        "flow": file.flow,
+        "state": file.state.as_str(),
+        "stale": file.state == RunState::Running && !runner_alive(run),
+        "session": file.session,
+        "ticket": file.ticket,
+        "created": file.created,
+        "updated": file.updated,
+        "handoff_dir": run.run_dir(),
+        "step": {
+            "index": file.cursor.step, "name": file.cursor.name,
+            "attempt": file.cursor.attempt, "phase": file.cursor.phase,
+            "pgid": file.cursor.pgid,
+        },
+        "reason": file.transitions.last().and_then(|t| t.reason).map(|r| r.as_str()),
+        "wait": wait,
+        "last_event": last_event,
+        "pending_events": file.transitions.iter().filter(|t| t.notify == Some(flow_run::Notify::Pending)).count(),
+        "steps": steps,
+        "locks": file.locks.iter().map(|l| json!({"name": l.name, "scope": l.scope, "state": l.state})).collect::<Vec<_>>(),
+    })
+}
+
+/// Whether a runner holds `flow/run.lock` (§4.12). Probes with a shared,
+/// non-blocking lock on the existing file and never creates it.
+fn runner_alive(run: &Layout) -> bool {
+    let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(run.run_lock())
+    else {
+        return false;
+    };
+    match File::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
+    }
+}
+
+// ----- dry run --------------------------------------------------------------
+
+fn dry_run(ctx: &Ctx, config: &Config, loaded: &Loaded) -> Value {
+    let assembled = &loaded.assembled;
+    let flow = &assembled.flow;
+    let mut known = flow.vars.clone();
+    let session = loaded.session.as_ref();
+    known.insert("flow".into(), flow.name.clone());
+    known.insert("home".into(), ctx.paths.home.to_string_lossy().into_owned());
+    if let Ok(bin) = std::env::current_exe() {
+        known.insert("strata_bin".into(), bin.to_string_lossy().into_owned());
+    }
+    known.insert(
+        "session_id".into(),
+        session.map(|s| s.as_str().to_owned()).unwrap_or_default(),
+    );
+    known.insert(
+        "session_dir".into(),
+        session
+            .map(|s| {
+                config
+                    .paths
+                    .sessions()
+                    .join(s.as_str())
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_default(),
+    );
+    if let Some(branch) = &assembled.branch {
+        known.insert("branch".into(), branch.clone());
+    }
+    let mut skipped = Vec::new();
+    let mut steps = Vec::new();
+    for (i, step) in flow.steps.iter().enumerate() {
+        let preset = step
+            .capture
+            .as_ref()
+            .is_some_and(|c| assembled.preset_vars.contains(c));
+        let skip = if assembled.skip.contains(&step.name) {
+            Some("skip")
+        } else if preset {
+            Some("var_preset")
+        } else {
+            None
+        };
+        if skip.is_some() {
+            skipped.push(step.name.clone());
+        }
+        let mut vars = known.clone();
+        if let Some(repo) = &step.repo {
+            vars.insert("repo".into(), repo.as_str().to_owned());
+            if let Some(rc) = config.repos.get(repo) {
+                vars.insert("repo_main".into(), rc.path.to_string_lossy().into_owned());
+            }
+        }
+        vars.insert("step_name".into(), step.name.clone());
+        vars.insert("step_index".into(), (i + 1).to_string());
+        steps.push(json!({
+            "index": i + 1,
+            "name": step.name,
+            "skipped": skip.is_some(),
+            "skip_reason": skip,
+            "when": step.when,
+            "lock": step.lock,
+            "repo": step.repo,
+            "preview": preview(step, &vars),
+            "cwd": step.cwd.as_deref().map(|c| preview_raw(c, &vars)),
+        }));
+    }
+    json!({
+        "dry_run": true,
+        "flow": flow.name,
+        "session": session,
+        "branch": assembled.branch,
+        "layers": loaded.layers.iter().map(|(layer, path, found)| {
+            json!({"layer": layer, "path": path, "found": found})
+        }).collect::<Vec<_>>(),
+        "resolved": flow,
+        "steps": steps,
+        "skipped": skipped,
+    })
+}
+
+fn preview(step: &Step, vars: &BTreeMap<String, String>) -> Value {
+    if let Some(run) = &step.run {
+        return json!({"run": preview_shell(run, vars)});
+    }
+    if let Some(command) = &step.command {
+        let args: Vec<String> = step
+            .args
+            .iter()
+            .flatten()
+            .map(|a| preview_raw(a, vars))
+            .collect();
+        return json!({"command": command, "args": args});
+    }
+    Value::Null
+}
+
+/// Every reference whose root is already known is rendered; the others
+/// (captures, per-run built-ins) stay as written.
+fn roots_known(source: &str, vars: &BTreeMap<String, String>) -> Option<bool> {
+    let expressions = scan_template(source).ok()?;
+    Some(
+        expressions
+            .iter()
+            .all(|e| vars.contains_key(e.reference.root())),
+    )
+}
+
+fn preview_shell(source: &str, vars: &BTreeMap<String, String>) -> String {
+    match roots_known(source, vars) {
+        Some(true) => render_shell(source, vars).unwrap_or_else(|_| source.to_owned()),
+        _ => preview_raw(source, vars),
+    }
+}
+
+fn preview_raw(source: &str, vars: &BTreeMap<String, String>) -> String {
+    let Ok(expressions) = scan_template(source) else {
+        return source.to_owned();
+    };
+    let mut out = String::new();
+    let mut at = 0;
+    for e in &expressions {
+        out.push_str(&source[at..e.span.start]);
+        let text = &source[e.span.clone()];
+        if vars.contains_key(e.reference.root()) {
+            out.push_str(&render_raw(text, vars).unwrap_or_else(|_| text.to_owned()));
+        } else {
+            out.push_str(text);
+        }
+        at = e.span.end;
+    }
+    out.push_str(&source[at..]);
+    out
+}
+
+// ----- host -----------------------------------------------------------------
+
+struct CliHost {
+    config: Config,
+    session: Option<SessionId>,
+    main_repo: Option<RepoName>,
+}
+
+impl Host for CliHost {
+    fn env_var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    /// Read again for every attempt: a session sync can move the workspace.
+    fn repo_paths(&mut self, repo: &RepoName) -> Result<RepoPaths> {
+        let Some(session) = &self.session else {
+            return Err(
+                StrataError::new(Code::InvalidInput, "a step with repo needs a session")
+                    .with_detail(json!({"reason": "flow_needs_session", "repo": repo})),
+            );
+        };
+        let main = self
+            .config
+            .repos
+            .get(repo)
+            .map(|rc| rc.path.clone())
+            .ok_or_else(|| {
+                StrataError::new(Code::NoSuchRepo, "the repo is not configured")
+                    .with_detail(json!({"reason": "flow_repo", "repo": repo}))
+            })?;
+        let store = ro::open_store(&self.config)?;
+        let record = ro::record(&store, session)?;
+        let workspace = record
+            .manifest
+            .repos
+            .get(repo)
+            .map(|w| w.path.clone())
+            .ok_or_else(|| {
+                StrataError::new(
+                    Code::NoSuchRepo,
+                    "the session has no workspace for the repo",
+                )
+                .with_detail(json!({"reason": "flow_repo", "repo": repo, "session": session}))
+            })?;
+        Ok(RepoPaths { workspace, main })
+    }
+
+    fn origin_head(&mut self) -> Result<String> {
+        let rc = self
+            .main_repo
+            .as_ref()
+            .and_then(|r| self.config.repos.get(r))
+            .ok_or_else(|| {
+                StrataError::new(Code::InvalidInput, "origin_head needs the flow's repo")
+                    .with_detail(json!({"reason": "flow_repo"}))
+            })?;
+        let git = strata_gitio::Git::open(&rc.path)?;
+        let name = format!("refs/remotes/origin/{}", rc.default_branch);
+        match git.read_ref(&name)? {
+            Some(oid) => Ok(oid.as_str().to_owned()),
+            None => Err(StrataError::new(
+                Code::NoSuchBranch,
+                "origin's default branch is not fetched",
+            )
+            .with_detail(json!({"reason": "flow_origin_head"}))),
+        }
+    }
+}
+
+// ----- notifier -------------------------------------------------------------
+
+/// Progress on stderr: event and step names only, never summaries or
+/// commands (they can carry variable values).
+struct Progress<'a> {
+    inner: &'a mut dyn Notifier,
+}
+
+impl Notifier for Progress<'_> {
+    fn emit(&mut self, notice: &Notice<'_>) -> Result<()> {
+        match &notice.step {
+            Some(step) => eprintln!("flow {}: {} ({step})", notice.run_id, notice.event),
+            None => eprintln!("flow {}: {}", notice.run_id, notice.event),
+        }
+        self.inner.emit(notice)
+    }
+}
+
+/// `webhook_emit` through the daemon (§1.5: the runner sends no HTTP). The
+/// flow's `webhooks` can only narrow the configured hooks.
+struct DaemonNotifier<'a> {
+    ctx: &'a Ctx,
+    root: PathBuf,
+    hooks: Vec<String>,
+    overrides: BTreeMap<String, WebhookOverride>,
+}
+
+impl DaemonNotifier<'_> {
+    /// `None`: every subscribed hook. `Some(empty)`: nothing to send.
+    fn selected(&self, event: &str) -> Option<Vec<String>> {
+        if self.overrides.is_empty() {
+            return None;
+        }
+        Some(
+            self.hooks
+                .iter()
+                .filter(|hook| match self.overrides.get(*hook) {
+                    None => true,
+                    Some(WebhookOverride::Disabled) => false,
+                    Some(WebhookOverride::Events { events }) => events.iter().any(|e| e == event),
+                })
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+impl Notifier for DaemonNotifier<'_> {
+    fn emit(&mut self, notice: &Notice<'_>) -> Result<()> {
+        let hooks = match self.selected(notice.event) {
+            Some(hooks) if hooks.is_empty() => return Ok(()),
+            Some(hooks) => hooks,
+            None => Vec::new(),
+        };
+        let run_id = notice.run_id.as_str();
+        // A verdict that cannot be projected is left out, not fatal.
+        let verdict = notice
+            .verdict
+            .and_then(|p| crate::webhook::verdict(&p.to_string_lossy(), Some(run_id)).ok());
+        let handoff_manifest = Layout::new(&self.root, notice.run_id.clone()).manifest();
+        self.ctx.call(
+            "webhook_emit",
+            json!({
+                "event": notice.event, "hooks": hooks, "event_id": notice.event_id,
+                "run_id": run_id, "flow": notice.flow, "session": notice.session,
+                "ticket": notice.ticket, "step": notice.step, "status": notice.status,
+                "reason": notice.reason, "action_required": notice.action_required,
+                "verdict": verdict, "handoff_manifest": handoff_manifest,
+                "summary": notice.summary, "sync": false, "dry_run": false,
+            }),
+            Kind::Write,
+        )?;
+        Ok(())
+    }
+}
+
+// ----- locks ----------------------------------------------------------------
+
+/// One lease the heartbeat renews.
+struct Lease {
+    lease_id: String,
+    interval: Duration,
+    next: Instant,
+    lost: bool,
+}
+
+#[derive(Default)]
+struct Heart {
+    leases: Mutex<BTreeMap<String, Lease>>,
+    stop: AtomicBool,
+}
+
+impl Heart {
+    fn leases(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Lease>> {
+        self.leases.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// The daemon's named locks (§4.9) and the heartbeat thread that renews
+/// every active lease each `ttl_s / 3`.
+struct DaemonLocks {
+    ctx: Ctx,
+    /// Every lock of a run is held under its run ID.
+    run_id: String,
+    heart: Arc<Heart>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DaemonLocks {
+    fn new(ctx: &Ctx, run_id: &RunId) -> Self {
+        Self {
+            ctx: ctx.clone(),
+            run_id: run_id.as_str().to_owned(),
+            heart: Arc::default(),
+            thread: None,
+        }
+    }
+
+    fn start(&mut self) {
+        if self.thread.is_none() {
+            let ctx = self.ctx.clone();
+            let heart = self.heart.clone();
+            let run_id = self.run_id.clone();
+            self.thread = Some(std::thread::spawn(move || heartbeat(&ctx, &run_id, &heart)));
+        }
+    }
+
+    /// Stop renewing a lease (it is being suspended or released).
+    fn forget(&self, name: &str) {
+        self.heart.leases().remove(name);
+    }
+
+    /// Also for a lease recorded by an earlier runner of this run, e.g.
+    /// `flow resume --abort` releasing a suspended flow lock.
+    fn release_lease(&self, name: &str, lease_id: Option<&str>) -> Result<()> {
+        self.ctx.call(
+            "flow_lock",
+            json!({"op": "release", "name": name, "run_id": self.run_id, "lease_id": lease_id}),
+            Kind::Write,
+        )?;
+        Ok(())
+    }
+}
+
+impl Drop for DaemonLocks {
+    fn drop(&mut self) {
+        self.heart.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Locks for DaemonLocks {
+    fn acquire(&mut self, request: &LockRequest<'_>) -> Result<Option<String>> {
+        let reply = self.ctx.call(
+            "flow_lock",
+            json!({
+                "op": "acquire", "name": request.name, "run_id": request.run_id,
+                "flow": request.flow, "step": request.step, "pid": std::process::id(),
+            }),
+            Kind::Write,
+        )?;
+        let lease_id = reply["lease_id"]
+            .as_str()
+            .filter(|id| id.len() == 32)
+            .ok_or_else(|| {
+                StrataError::new(Code::Corrupt, "the daemon's lock reply has no lease")
+                    .with_detail(json!({"reason": "flow_lock_reply"}))
+            })?
+            .to_owned();
+        let ttl = reply["ttl_s"].as_u64().unwrap_or(DEFAULT_TTL_S).max(3);
+        let interval = Duration::from_secs(ttl / 3);
+        self.heart.leases().insert(
+            request.name.to_owned(),
+            Lease {
+                lease_id: lease_id.clone(),
+                interval,
+                next: Instant::now() + interval,
+                lost: false,
+            },
+        );
+        self.start();
+        Ok(Some(lease_id))
+    }
+
+    fn suspend(&mut self, name: &str, lease_id: Option<&str>, hold_secs: u64) -> Result<()> {
+        self.forget(name);
+        if hold_secs == 0 {
+            // `lock_hold_secs: 0`: the lock is not kept while the run waits.
+            return self.release_lease(name, lease_id);
+        }
+        self.ctx.call(
+            "flow_lock",
+            json!({
+                "op": "suspend", "name": name, "run_id": self.run_id, "lease_id": lease_id,
+                "ttl_s": hold_secs.min(MAX_HOLD_S),
+            }),
+            Kind::Write,
+        )?;
+        Ok(())
+    }
+
+    fn release(&mut self, name: &str, lease_id: Option<&str>) -> Result<()> {
+        self.forget(name);
+        self.release_lease(name, lease_id)
+    }
+
+    fn lost(&self, name: &str) -> bool {
+        self.heart.leases().get(name).is_some_and(|l| l.lost)
+    }
+}
+
+/// Renew each due lease. `flow_lock_lost` marks it lost (the runner lets
+/// the current step finish, then parks); anything else, such as
+/// `daemon_down`, `draining` or `upgrading`, is retried every 10 s without
+/// touching the running step.
+fn heartbeat(ctx: &Ctx, run_id: &str, heart: &Heart) {
+    while !heart.stop.load(Ordering::SeqCst) {
+        std::thread::sleep(HEARTBEAT_SLICE);
+        let now = Instant::now();
+        let due: Vec<(String, String)> = heart
+            .leases()
+            .iter()
+            .filter(|(_, l)| !l.lost && l.next <= now)
+            .map(|(name, l)| (name.clone(), l.lease_id.clone()))
+            .collect();
+        for (name, lease_id) in due {
+            if heart.stop.load(Ordering::SeqCst) {
+                return;
+            }
+            // A short budget: a down daemon is retried every RENEW_RETRY,
+            // not waited on, and never holds up the runner's exit for long.
+            let result = ctx
+                .call_within(
+                    "flow_lock",
+                    json!({"op": "renew", "name": name, "run_id": run_id, "lease_id": lease_id}),
+                    Kind::Write,
+                    RENEW_BUDGET,
+                )
+                .map_err(|e| e.into_error());
+            let mut leases = heart.leases();
+            let Some(lease) = leases.get_mut(&name).filter(|l| l.lease_id == lease_id) else {
+                continue;
+            };
+            match result {
+                Ok(_) => lease.next = Instant::now() + lease.interval,
+                Err(e) if reason_of(&e) == Some("flow_lock_lost") => {
+                    eprintln!("flow {run_id}: lock {name} was lost");
+                    lease.lost = true;
+                }
+                Err(_) => lease.next = Instant::now() + RENEW_RETRY,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_keeps_unknown_references() {
+        let mut vars = BTreeMap::new();
+        vars.insert("flow".to_owned(), "release".to_owned());
+        assert_eq!(
+            preview_raw("{{ flow }}-{{ ver }}", &vars),
+            "release-{{ ver }}"
+        );
+        assert_eq!(preview_shell("echo {{ flow }}", &vars), "echo release");
+    }
+
+    #[test]
+    fn overrides_only_narrow() {
+        let ctx = Ctx {
+            paths: crate::env::Paths {
+                home: PathBuf::from("/nonexistent"),
+                config_dir: PathBuf::from("/nonexistent"),
+                config_file: PathBuf::from("/nonexistent/config.toml"),
+                socket: PathBuf::from("/nonexistent/daemon.sock"),
+                pins: PathBuf::from("/nonexistent/pins.json"),
+            },
+            wait: Default::default(),
+        };
+        let mut n = DaemonNotifier {
+            ctx: &ctx,
+            root: PathBuf::from("/nonexistent"),
+            hooks: vec!["a".into(), "b".into(), "c".into()],
+            overrides: BTreeMap::new(),
+        };
+        assert_eq!(n.selected("flow.failed"), None);
+        n.overrides.insert("a".into(), WebhookOverride::Disabled);
+        n.overrides.insert(
+            "b".into(),
+            WebhookOverride::Events {
+                events: vec!["flow.completed".into()],
+            },
+        );
+        assert_eq!(n.selected("flow.failed"), Some(vec!["c".to_owned()]));
+        assert_eq!(
+            n.selected("flow.completed"),
+            Some(vec!["b".to_owned(), "c".to_owned()])
+        );
+    }
+}

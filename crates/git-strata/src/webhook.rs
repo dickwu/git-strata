@@ -155,7 +155,7 @@ struct Verdict {
     metadata: std::collections::BTreeMap<String, Value>,
 }
 
-fn verdict(path: &str, run_id: Option<&str>) -> Result<Value> {
+pub(crate) fn verdict(path: &str, run_id: Option<&str>) -> Result<Value> {
     let bytes = read_file(path, 2048, "webhook_verdict_file", "verdict_size")?;
     // Never echo serde errors: they may quote arbitrary file contents.
     let schema = || invalid("verdict_schema", "expected a v1 step or review verdict");

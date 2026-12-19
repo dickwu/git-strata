@@ -68,6 +68,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata handoff prune` | 本地清理，只读 store | 否 | 否 |
 | `git-strata webhook emit` | `webhook_emit`（写） | 否 | 否 |
 | `git-strata webhook test` | `webhook_test`（写） | 否 | 否 |
+| `git-strata flow run` | 本地文件；流程声明锁时 `flow_lock`（写），配置有 webhook 时 `webhook_emit`（写） | 否。步骤的子进程没有 TTY，闸门命令让运行停在 `waiting_human` | 否 |
+| `git-strata flow status` | 本地文件；`flow_locks`（读，不可用时只记 `locks_error`） | 否 | 否 |
+| `git-strata flow resume` | 同 `flow run`，流程取自 `flow/resolved.json` | 否 | 否 |
 | `git-strata publish` | `publish`（总是先 `checkpoint`，再 `publish_plan`） | 是，当这次还要提交的仓库里有要推且钉住的值要确认的（review-2 N2） | 每个这样的仓库一次 `PushDeploy`，在该仓库 `commit_tree` 之前。不推的仓库、已经落地的仓库不确认 |
 | `git-strata push` | `push` | 是，当仓库要确认 | `PushDeploy` |
 | `git-strata assign` | `assign` | 否 | 否 |
@@ -856,3 +859,87 @@ the caller directly.
 
 - `gc --purge-now`：只用于普通全局 `gc`（与 `--store`、`--dry-run` 互斥，clap 在解析时拒绝；daemon 对 `store`、repo、`dry_run` 同时给出时回 `InvalidInput`，`reason = purge_now_scope`）。守卫只去掉 1 小时年龄下限；`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging` 与 git 链接（alternates、worktree 的 gitdir 与 commondir）点名的条目照旧留下。参数只在给出时才发送：旧 daemon 的 `deny_unknown_fields` 会拒绝它，不会悄悄退回成不带 `--purge-now` 的 gc。`gc` 现在只把够老的条目改名进 `store/trash-purge/`，立刻返回 `trash = { removed: 0, staged, young, refused, stuck, purge }`；删除由 daemon 的清理线程在后台做（store.md §5.11c），进度看 `daemon status` 的 `purge`。
 - `rm --session S --discard --no-trash`：`--no-trash` 要求 `--discard`（clap `requires`），同样要 TTY（`require_tty_for("rm --discard --no-trash")`，非 TTY 回 `NotTty`，不连接 daemon）与 `--discard` 原有的确认。daemon 在 remove 成功之后，把这次 retire 的目录（`trash` 与 `orphans[].trash`）用 `trash_stage_entries` 改名进清理队列，不看年龄，引用检查照旧；某个条目仍被点名则留在 trash 并列在 `no_trash.refused`，gc 正在跑（`Busy`）则 `no_trash.error` 说明，条目留在 trash 由之后的 gc 处理，remove 本身已完成。
+
+## Flows
+
+`flow run NAME`, `flow status` and `flow resume RUN_ID` drive the
+`strata-flow` runner (design.md §5.3, §4). The engine owns the state machine,
+`run.json` and the step children; the CLI supplies the documents, the run
+directory, the daemon's named locks, `webhook_emit`, repo paths and the
+SIGINT/SIGTERM flag. There is no `--yes` or `--force`, and nothing here opens a
+terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
+`deps approve`, …) answers `NotTty` and the run waits for a human.
+
+- **Loading.** Layer 1 is `<config dir>/flows/NAME.json`, layer 2 the main
+  checkout's `.git-strata/flows/NAME.json` for the flow's repo (`--repo`
+  overrides it; the repo's configured publish branch is the default branch
+  for `branches.<glob>`, `--branch` overrides it). At least one layer must
+  exist. Then `repos` / `branches` overrides, `--var K=V`, `--skip STEP`, and
+  the static checks. A layer file is a regular file of at most 256 KiB holding
+  a JSON object. Failures are `InvalidInput` / `flow_invalid` with
+  `{rule, step, field, message}`; neither a value nor a parser message is
+  echoed. `review_loop` and `gate` steps are refused up front with
+  `Unsupported` / `flow_step_unsupported`, before anything is created.
+- **`--dry-run`** stops after the checks: `data` has `layers`
+  (`{layer, path, found}`), the merged flow (`resolved`), and per step
+  `skipped` / `skip_reason` (`skip`, `var_preset`) and a `preview` with every
+  reference whose value is already known rendered; captures and other
+  per-run values stay as written. Nothing is created, and the daemon is not
+  contacted.
+- **Feature checks.** A flow that declares any lock needs `flow.lock`; a
+  config with any `[webhooks.*]` needs `webhook.emit`. Without them:
+  `Unsupported` / `daemon_too_old`, before the run directory exists. A lock
+  cannot be done without, so it is never dropped.
+- **Run directory.** The store must exist (it is never bootstrapped). The run
+  is a handoff run (`handoff init`'s allocation, with `flow` set and the
+  flow's `handoff.keep_days`), and the validated flow is frozen in
+  `flow/resolved.json` (`0600`). Resume reads that copy and never reloads
+  config.
+- **Locks.** `acquire` sends `{name, run_id, flow, step, pid}`; the daemon's
+  `ttl_s` sets the heartbeat, which renews every active lease each
+  `ttl_s / 3` on its own thread. `flow_lock_lost` marks the lease lost (the
+  runner finishes the step, then parks with `lock_lost`); any other renewal
+  failure (`daemon_down`, `draining`, `upgrading`) is retried every 10 s
+  without touching the step. A stop that is not final suspends the flow lock
+  for `lock_hold_secs` (`0` releases it); a final state, including
+  `resume --abort`, releases it.
+- **Webhooks.** Each transition goes through `webhook_emit` with the event ID
+  `<run_id>.<seq>`, `run_id`, `flow`, `session`, `ticket`, `step`, `status`,
+  `reason`, `action_required`, a verdict projected as for `webhook emit
+  --verdict-file`, and `handoff_manifest`. The flow's `webhooks` only narrow
+  the configured hooks (`false` drops a hook, `{events}` keeps it for those
+  events); the daemon still applies each hook's own subscription. A failed
+  send leaves the event `pending` in `run.json` for the next runner.
+- **Outcomes.** stdout is one envelope when the runner stops; progress
+  (event and step names only) goes to stderr. `data` is always
+  `{run_id, state, handoff_dir, step, events}`, `events` being the events
+  this invocation recorded. `completed` is ok. `waiting_human` is `NotTty` /
+  `flow_waiting_human` with `{run_id, gate, command, commands, resume, cause,
+  step}`. `parked` is `Busy` / `flow_parked` with `{run_id, cause, step, fix,
+  retry_safe: false}`. `failed` is `flow_step_failed` with the step's own
+  code from its envelope (`detail.step_error`) or `CheckFailed`, plus `{step,
+  exit, log}`; other causes are `flow_failed` with `detail.cause`
+  (`corrupt_state` → `Corrupt`, `engine_error` → `Unknown`, `aborted` and the
+  rest → `CheckFailed`). SIGINT or SIGTERM parks the run (`interrupted`) and
+  the command exits 130 or 143 after printing the envelope.
+- **`flow resume RUN_ID [--rerun STEP | --skip STEP | --abort]`**, and
+  `flow run NAME --resume RUN_ID [--skip STEP]` (NAME must match:
+  `InvalidInput` / `flow_mismatch`). Refusals leave the run as it is and
+  carry `data: {}`: a finished run (`InvalidInput` / `flow_finished`), a live
+  runner (`Busy` / `flow_running`), a stale step whose process group is alive
+  (`Busy` / `flow_step_still_running`), and a step with an unknown outcome
+  resumed without a choice (`InvalidInput` / `flow_resume_choice`), and a
+  choice naming another or an already finished step (`InvalidInput` /
+  `flow_resume_step`). The built-in `branch` on resume is
+  the flow repo's configured publish branch.
+- **`flow status [RUN_ID | --session S | --all]`** reads
+  `<root>/handoff/*/flow/run.json` and needs no daemon. Without RUN_ID it
+  lists the session's runs (cwd's session by default, every run when there
+  is none), newest first: `{run_id, flow, state, stale, session, ticket,
+  created, updated, handoff_dir, step, reason, wait, last_event,
+  pending_events, steps, locks}`. `stale` is a `running` run whose
+  `flow/run.lock` no runner holds. Variable values are never shown. An
+  unreadable `run.json` is listed with `error: {code, reason}` (with RUN_ID
+  it is the error). `data.locks` is the daemon's lock table without lease
+  IDs; when it cannot be read it is null and `data.locks_error` names the
+  reason.

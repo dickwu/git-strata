@@ -963,6 +963,7 @@ dependencies = [
  "strata-client",
  "strata-daemon",
  "strata-deps",
+ "strata-flow",
  "strata-gitio",
  "strata-handoff",
  "strata-notify",

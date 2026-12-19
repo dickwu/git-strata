@@ -17,7 +17,7 @@ use strata_handoff::{
     Timestamp, VerdictKind, Workspace, io_error,
 };
 use strata_store::{Lifecycle, Store};
-use strata_types::{Code, Config, RunId, StrataError};
+use strata_types::{Code, Config, RunId, SessionId, StrataError};
 
 use crate::args::{HandoffCmd, HandoffFileName as FileName, HandoffTarget, VerdictArgs};
 use crate::cmds::invalid;
@@ -88,7 +88,7 @@ pub(crate) fn emit_plain(env: &Envelope) -> i32 {
     env.exit_code(&result)
 }
 
-fn open_store(config: &Config) -> Result<Store> {
+pub(crate) fn open_store(config: &Config) -> Result<Store> {
     ro::open_store(config).map_err(|mut e| {
         if e.code == Code::NoSuchPath {
             e.detail = Some(
@@ -177,11 +177,31 @@ fn init(
         Some(s) => Some(ro::select(&store, s)?),
         None => ro::cwd_session(&store)?.map(|(id, _)| id),
     };
+    if let Some(id) = &session {
+        crate::hint(id.clone());
+    }
+    let (run, manifest, pruned) = create_run(config, &store, session, flow, ticket, keep_days)?;
+    Ok(Envelope::ok(json!({
+        "run_id": run.run_id(), "handoff_dir": run.run_dir(), "manifest": run.manifest(),
+        "session": manifest.session, "pruned": pruned
+    })))
+}
+
+/// Allocate a new private run directory with `steps/`, `reviews/`, `flow/`
+/// and its manifest (`handoff init`, `flow run`). The session's ticket is
+/// the default ticket. Returns the run IDs the opportunistic prune removed.
+pub(crate) fn create_run(
+    config: &Config,
+    store: &Store,
+    session: Option<SessionId>,
+    flow: Option<String>,
+    ticket: Option<String>,
+    keep_days: Option<u32>,
+) -> Result<(Layout, Manifest, Vec<RunId>)> {
     let mut ticket = ticket;
     let repos = if let Some(id) = &session {
-        let source = ro::record(&store, id)?.manifest;
+        let source = ro::record(store, id)?.manifest;
         ticket = ticket.or(source.ticket);
-        crate::hint(id.clone());
         source
             .repos
             .into_iter()
@@ -219,7 +239,7 @@ fn init(
     };
     manifest.encode()?;
     // Validate first, then sweep before allocating the new directory.
-    let pruned = opportunistic_prune(root, &store);
+    let pruned = opportunistic_prune(root, store);
     directory(&layout::handoff_dir(root), "handoff_run", true)?;
     loop {
         match mkdir(run.run_dir()) {
@@ -236,10 +256,7 @@ fn init(
         mkdir(&dir).map_err(io_error)?;
     }
     run.create_manifest(&manifest)?;
-    Ok(Envelope::ok(json!({
-        "run_id": run.run_id(), "handoff_dir": run.run_dir(), "manifest": run.manifest(),
-        "session": manifest.session, "pruned": pruned
-    })))
+    Ok((run, manifest, pruned))
 }
 
 /// Resolve an explicit ID without selecting a session or creating anything.

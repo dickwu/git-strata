@@ -21,6 +21,7 @@ strata-client = { path = "../strata-client" }
 strata-daemon = { path = "../strata-daemon" }
 strata-store = { path = "../strata-store" }
 strata-handoff = { path = "../strata-handoff" }
+strata-flow = { path = "../strata-flow" }
 strata-gitio = { path = "../strata-gitio" }
 strata-deps = { path = "../strata-deps" }
 strata-session = { path = "../strata-session" }

@@ -30,7 +30,7 @@ use strata_types::{Code, RunId, SessionId, StrataError};
 use crate::cutoff::{Clock, LocalDate};
 use crate::envelope::StepError;
 use crate::state::{EVENT_STEP_COMPLETED, Reason, RunState, check_transition};
-use crate::{Result, SCHEMA_VERSION};
+use crate::{Flow, Result, SCHEMA_VERSION};
 
 const FILE_MODE: u32 = 0o600;
 static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -370,6 +370,57 @@ impl HandoffFile for RunFile {
         }
         Ok(())
     }
+}
+
+/// `flow/resolved.json` (§4.2): the merged, validated flow, frozen when the
+/// run is created. Resume uses this copy and never reloads configuration.
+pub fn resolved_path(layout: &Layout) -> PathBuf {
+    layout.flow().join("resolved.json")
+}
+
+/// Write `resolved.json` once (`0600`, atomic). Refuses to replace an existing
+/// copy. Creates `flow/` in the existing run directory when it is missing.
+pub fn freeze(layout: &Layout, flow: &Flow) -> Result<()> {
+    directory(&layout.flow())?;
+    let bytes = serde_json::to_vec(flow).map_err(|_| {
+        StrataError::new(Code::InvalidInput, "cannot encode the resolved flow")
+            .with_detail(json!({"reason": "flow_invalid"}))
+    })?;
+    if bytes.len() > Manifest::MAX_BYTES {
+        return Err(
+            StrataError::new(Code::TooLarge, "the resolved flow is too large")
+                .with_detail(json!({"reason": "flow_state_size", "limit": Manifest::MAX_BYTES})),
+        );
+    }
+    write_atomic(&resolved_path(layout), &bytes, true).map_err(|e| match e.kind() {
+        ErrorKind::AlreadyExists => StrataError::new(Code::Exists, "the flow run already exists")
+            .with_detail(json!({"reason": "flow_exists"})),
+        _ => io_error(e),
+    })
+}
+
+/// Read the frozen flow. Missing: `NoSuchPath`; anything that does not
+/// decode: `Corrupt` / `flow_state`. Never quotes the file's contents.
+pub fn frozen(layout: &Layout) -> Result<Flow> {
+    use std::io::Read;
+    let path = resolved_path(layout);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
+        return Err(corrupt("the resolved flow is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    file.take(Manifest::MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() > Manifest::MAX_BYTES {
+        return Err(corrupt("the resolved flow is too large"));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| corrupt("the resolved flow is not valid"))
 }
 
 /// The runner's liveness lock, `flow/run.lock` (§4.12): an exclusive flock
