@@ -989,6 +989,20 @@ previews `data.body` without sending. Commands in the payload are instructions
 for a person, not executed or approved. Keep secrets out of event fields and
 files: the daemon stores queued bodies in its outbox.
 
+Use the run and the published verdict from [Handoff directories](#handoff-directories)
+to preview a step notification:
+
+```sh
+VERDICT=$(git-strata handoff path --run "$RUN" --step implement --file verdict --plain) || exit 1
+git-strata webhook emit --event step.completed --run "$RUN" --verdict-file "$VERDICT" --dry-run
+```
+
+`--run` requires a valid local manifest. It includes the absolute path as
+`handoff_manifest` and fills in `flow`, `session` and `ticket` unless you
+supply those flags. Without `--run`, both `run_id` and `handoff_manifest`
+are null. `--verdict-file` adds only a short step or review projection, not
+the report. If the file names a run, it must agree with `--run` when given.
+
 Opt in to `deps.proposal_created` to have the daemon notify you when a new
 proposal is pending approval. The first scan per repo skips existing proposals.
 
@@ -1398,7 +1412,7 @@ Flags, defaults and `data` shapes:
 | `handoff path [--run RUN_ID] [--session S] [--step NAME \| --review ROUND:SCOPE] [--file FILE] [--create] [--plain \| --json]` | no |
 | `handoff verdict [--run RUN_ID] (--step NAME \| --review ROUND:SCOPE) [--status STATUS ... \| --from-file PATH] [--json]` (all fields: `handoff verdict --help`) | no |
 | `handoff prune [--run RUN_ID] [--older-than DAYS] [--keep N] [--dry-run] [--json]` | no |
-| `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
+| `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--verdict-file PATH] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
 | `webhook test NAME` | no |
 | `session ports [--session S] [--repo R] [--all] [--check] [--reassign]` | no |
 | `session exec [--session S] [--repo R] [--tauri] [--no-check] -- CMD...` | no |

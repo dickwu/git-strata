@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use strata_types::{Code, StrataError};
+use strata_types::{Code, RunId, StrataError};
 
 use crate::Result;
 use crate::args::{WebhookCmd, WebhookEmitArgs};
@@ -42,7 +42,23 @@ fn test(ctx: &Ctx, name: &str) -> Result<Envelope> {
     }
 }
 
-fn emit(ctx: &Ctx, args: WebhookEmitArgs) -> Result<Envelope> {
+fn emit(ctx: &Ctx, mut args: WebhookEmitArgs) -> Result<Envelope> {
+    let handoff_manifest = if let Some(id) = &args.run_id {
+        let id = RunId::try_from(id.clone()).map_err(|e| invalid("webhook_run_id", e.message))?;
+        // TOML diagnostics can quote credentials or URLs from the local config.
+        let config = ctx.config().map_err(|e| {
+            StrataError::new(e.code, "cannot load local config for --run")
+                .with_detail(json!({"reason": "config_unreadable"}))
+        })?;
+        let run = crate::handoff::existing_run(&config.paths.root, id)?;
+        let manifest = run.read_manifest()?;
+        args.flow = args.flow.or(manifest.flow);
+        args.session = args.session.or_else(|| manifest.session.map(String::from));
+        args.ticket = args.ticket.or(manifest.ticket);
+        Some(run.manifest())
+    } else {
+        None
+    };
     let summary = match args.summary_file {
         Some(path) => {
             let bytes = read_file(
@@ -58,7 +74,11 @@ fn emit(ctx: &Ctx, args: WebhookEmitArgs) -> Result<Envelope> {
         }
         None => args.summary,
     };
-    let verdict = args.verdict_file.as_deref().map(verdict).transpose()?;
+    let verdict = args
+        .verdict_file
+        .as_deref()
+        .map(|path| verdict(path, args.run_id.as_deref()))
+        .transpose()?;
     let action = (args.gate.is_some() || args.action.is_some() || args.resume.is_some()).then(
         || json!({"gate": args.gate, "command": args.action, "resume": args.resume, "see": null}),
     );
@@ -69,12 +89,13 @@ fn emit(ctx: &Ctx, args: WebhookEmitArgs) -> Result<Envelope> {
             "run_id": args.run_id, "flow": args.flow, "session": args.session,
             "ticket": args.ticket, "step": args.step, "status": args.status,
             "reason": args.reason, "action_required": action, "verdict": verdict,
+            "handoff_manifest": handoff_manifest,
             "summary": summary, "sync": args.sync, "dry_run": args.dry_run,
         }),
         Kind::Write,
     )?;
     // Previews and events with no subscribers also have empty deliveries.
-    // Consult local config for this notice only; never fail a successful RPC.
+    // A config error while checking for this notice must not fail a successful RPC.
     if data["deliveries"].as_array().is_some_and(Vec::is_empty)
         && ctx.config().is_ok_and(|config| config.webhooks.is_empty())
     {
@@ -116,8 +137,7 @@ fn read_file(path: &str, limit: u64, reason: &str, size_reason: &str) -> Result<
     Ok(bytes)
 }
 
-// Standalone v1 verdicts only. Recognize non-projected metadata without
-// forwarding it or following any paths in the document.
+// Recognize v1 metadata without forwarding it or following any paths in the document.
 #[derive(Deserialize)]
 struct Version {
     schema_version: u64,
@@ -135,7 +155,7 @@ struct Verdict {
     metadata: std::collections::BTreeMap<String, Value>,
 }
 
-fn verdict(path: &str) -> Result<Value> {
+fn verdict(path: &str, run_id: Option<&str>) -> Result<Value> {
     let bytes = read_file(path, 2048, "webhook_verdict_file", "verdict_size")?;
     // Never echo serde errors: they may quote arbitrary file contents.
     let schema = || invalid("verdict_schema", "expected a v1 step or review verdict");
@@ -190,6 +210,14 @@ fn verdict(path: &str) -> Result<Value> {
         });
     if version.schema_version != 1 || !valid || !metadata_ok {
         return Err(schema());
+    }
+    if let (Some(id), Some(file_id)) = (run_id, v.metadata.get("run_id"))
+        && file_id != id
+    {
+        return Err(invalid(
+            "verdict_schema",
+            "verdict run_id does not match --run",
+        ));
     }
     Ok(json!({
         "kind":v.kind, "status":v.status, "round":v.round, "scope":v.scope,

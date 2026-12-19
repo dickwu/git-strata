@@ -132,10 +132,13 @@ fixes to the owner. For `emit`, inspect `data.deliveries` even on success:
 | `InvalidInput` / `webhook_event`, `webhook_event_id` | Use a [listed event](reference.md#outbound-webhooks), never `webhook.test`, and an ID of 8–64 `[A-Za-z0-9._-]` characters. |
 | `InvalidInput` / `webhook_hook` | Check the configured name; `test` needs an enabled hook. Never work around a subscription or a disabled hook. |
 | `InvalidInput` / `webhook_run_id`, `webhook_flow`, `webhook_session`, `webhook_step` | Use `r-` + 10 lowercase base32 characters, a flow name matching `[a-z0-9][a-z0-9_-]{0,47}`, a session ID (not a ticket), or `01-` through `99-` plus a name of the same form as the flow. |
-| `InvalidInput` / `webhook_manifest_path` | RPC only: the manifest must be under the handoff root. Do not invent a path; report the caller error. |
+| `NoSuchPath` or `InvalidInput` / `config_unreadable` | `--run` needs the configured data root. Ask the owner to check local config. |
+| `NoSuchPath` or `InvalidInput` / `handoff_run`, `handoff_io` | Check the ID from `handoff init`. The run and manifest must exist and must not be symlinks. Never create them by hand. |
+| `InvalidInput` / `handoff_schema`; `TooLarge` / `handoff_size` | Report a malformed, mismatched or oversized manifest to the owner. See [handoff errors](#handoffs). |
+| `InvalidInput` / `webhook_manifest_path` | The daemon rejected the path. Ask the owner to check that the CLI and daemon use the same data root. |
 | `NoSuchPath` or `InvalidInput` / `webhook_summary_file`, `webhook_verdict_file` | Supply a readable regular file, not a symlink. Use UTF-8 and finish writing before calling. |
 | `TooLarge` / `webhook_summary_size`, `verdict_size` | Shorten the file to at most 64 KiB for a summary or 2048 bytes for a verdict. No partial file was sent. |
-| `InvalidInput` / `verdict_schema`; `Unsupported` / `handoff_schema` | Check the v1 step/review JSON and projected fields. For a newer schema, ask for a matching CLI; do not guess at conversion. |
+| `InvalidInput` / `verdict_schema`; `Unsupported` / `handoff_schema` | Check the v1 verdict and that its `run_id`, if present, agrees with `--run`. For a newer manifest or verdict schema, ask for a matching CLI; do not rewrite it. |
 | `Busy` / `webhook_queue_full` | Wait for capacity, retry with the same event ID (`retry_safe:true`). For `draining` or `upgrading`, see the general rules above. |
 | `Unknown` / `webhook_outbox` | Persistence failed; some hooks may already be queued. Stop and tell the owner; don't replay or edit the journal. |
 | `InvalidInput` / `webhook_timestamp`; `Corrupt` / `webhook_payload` | Report an invalid clock or a payload construction failure. Do not retry in a loop. |

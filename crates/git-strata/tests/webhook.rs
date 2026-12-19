@@ -4,7 +4,7 @@ mod support;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -220,6 +220,8 @@ fn webhook_signed_emit_dedup_sync_test_and_redaction() {
         assert_eq!(first.body["event"], "flow.waiting_human");
         assert_eq!(first.body["event_id"], ID);
         assert_eq!(first.body["flow"], "release-chain2");
+        assert_eq!(first.body.get("run_id"), Some(&Value::Null));
+        assert_eq!(first.body.get("handoff_manifest"), Some(&Value::Null));
         assert_eq!(first.body["ticket"], "10033");
         assert_eq!(first.body["status"], "waiting_human");
         assert_eq!(first.body["reason"], "deps_pending");
@@ -400,7 +402,7 @@ fn webhook_test_credential_failures_keep_diagnostic_without_posting() {
 }
 
 #[test]
-fn webhook_dry_run_projects_explicit_files_and_run_id_only() {
+fn webhook_dry_run_projects_explicit_files_without_inferring_a_run() {
     let (live, listener) = fixture();
     let home = live.home.path();
     fs::write(home.join("summary"), "a".repeat(64 * 1024)).unwrap();
@@ -417,8 +419,6 @@ fn webhook_dry_run_projects_explicit_files_and_run_id_only() {
             "emit",
             "--event",
             "flow.failed",
-            "--run",
-            "r-k3q7xm2abc",
             "--summary-file",
             "summary",
             "--verdict-file",
@@ -442,14 +442,14 @@ fn webhook_dry_run_projects_explicit_files_and_run_id_only() {
             json!({"kind":"review","round":2,"scope":"code","status":"blocked",
             "blocking":3,"summary":"Three blockers","path":"verdict.json"})
         );
-        assert_eq!(body["run_id"], "r-k3q7xm2abc");
+        assert_eq!(body.get("run_id"), Some(&Value::Null));
         assert_eq!(body["step"], "02-review");
         assert_eq!(
             body["action_required"],
             json!({"gate":null,"command":null,"resume":"do next","see":null})
         );
         for field in ["flow", "session", "ticket", "handoff_manifest"] {
-            assert!(body[field].is_null());
+            assert_eq!(body.get(field), Some(&Value::Null));
         }
         fs::write(
             &file,
@@ -493,6 +493,240 @@ fn webhook_dry_run_projects_explicit_files_and_run_id_only() {
         listener.accept().unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+}
+
+#[test]
+fn webhook_run_supplements_explicit_fields_and_projects_only_the_selected_verdict() {
+    let (live, _listener) = fixture();
+    live.serve(|_| {
+        let session = live.new_session("T-123", "tool");
+        let init = live
+            .run(&[
+                "handoff",
+                "init",
+                "--session",
+                session.as_str(),
+                "--flow",
+                "release",
+                "--ticket",
+                "T-snapshot",
+            ])
+            .ok();
+        let id = init["run_id"].as_str().unwrap();
+        let dir = live.root.join("handoff").join(id);
+        let manifest = dir.join("manifest.json");
+        let step = live
+            .run(&[
+                "handoff",
+                "verdict",
+                "--run",
+                id,
+                "--step",
+                "build",
+                "--status",
+                "ok",
+                "--summary",
+                "Built",
+                "--artifact",
+                "bundle=private-artifact",
+            ])
+            .ok();
+        let review = live
+            .run(&[
+                "handoff",
+                "verdict",
+                "--run",
+                id,
+                "--review",
+                "2:code",
+                "--status",
+                "blocked",
+                "--blocking",
+                "3",
+                "--non-blocking",
+                "5",
+                "--summary",
+                "Check tests",
+            ])
+            .ok();
+        let before = fs::read(&manifest).unwrap();
+        let inode = fs::metadata(&manifest).unwrap().ino();
+        fs::remove_file(dir.join(".lock")).unwrap();
+        let preview = |extra: &[&str]| {
+            let mut args = vec![
+                "webhook",
+                "emit",
+                "--event",
+                "flow.failed",
+                "--run",
+                id,
+                "--dry-run",
+            ];
+            args.extend_from_slice(extra);
+            let run = live.run(&args);
+            for canary in [
+                KEY,
+                TOKEN,
+                "cli-path-canary",
+                "cli-header-canary",
+                "private-artifact",
+            ] {
+                assert!(!run.stdout.contains(canary) && !run.stderr.contains(canary));
+            }
+            let data = run.ok();
+            let body = &data["body"];
+            assert_eq!(body["run_id"], id);
+            assert_eq!(body["handoff_manifest"], json!(manifest));
+            body.clone()
+        };
+        let body = preview(&[]);
+        assert_eq!(body["flow"], "release");
+        assert_eq!(body["session"], session.as_str());
+        assert_eq!(body["ticket"], "T-snapshot");
+        assert_eq!(body.get("verdict"), Some(&Value::Null));
+
+        let body = preview(&[
+            "--verdict-file",
+            step["path"].as_str().unwrap(),
+            "--ticket",
+            "T-explicit",
+        ]);
+        assert_eq!(body["flow"], "release");
+        assert_eq!(body["session"], session.as_str());
+        assert_eq!(body["ticket"], "T-explicit");
+        assert_eq!(
+            body["verdict"],
+            json!({"kind":"step","status":"ok","round":null,
+            "scope":null,"blocking":null,"summary":"Built","path":step["path"]})
+        );
+
+        let body = preview(&[
+            "--verdict-file",
+            review["path"].as_str().unwrap(),
+            "--flow",
+            "other",
+            "--session",
+            "s-abcdefgh",
+            "--ticket",
+            "T-456",
+        ]);
+        assert_eq!(body["flow"], "other");
+        assert_eq!(body["session"], "s-abcdefgh");
+        assert_eq!(body["ticket"], "T-456");
+        assert_eq!(
+            body["verdict"],
+            json!({"kind":"review","status":"blocked","round":2,
+            "scope":"code","blocking":3,"summary":"Check tests","path":review["path"]})
+        );
+        assert_eq!(fs::metadata(&manifest).unwrap().ino(), inode);
+        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert!(!dir.join(".lock").exists());
+    });
+}
+
+#[test]
+fn webhook_run_allows_unbound_verdict_but_rejects_a_different_run() {
+    let live = Live::new(&["tool"], &[]);
+    live.serve(|_| {
+        let init = live.run(&["handoff", "init"]).ok();
+        let other = live.run(&["handoff", "init"]).ok();
+        let args = [
+            "webhook",
+            "emit",
+            "--event",
+            "step.completed",
+            "--dry-run",
+            "--run",
+            init["run_id"].as_str().unwrap(),
+            "--verdict-file",
+            "verdict.json",
+        ];
+        let path = live.home.path().join("verdict.json");
+        let mut verdict = json!({"schema_version":1,"kind":"step","status":"ok"});
+        fs::write(&path, verdict.to_string()).unwrap();
+        let preview = live.run(&args);
+        let body = &preview.ok()["body"];
+        assert_eq!(preview.stderr, "note: no webhooks configured\n");
+        assert_eq!(body["handoff_manifest"], init["manifest"]);
+        for field in ["flow", "session", "ticket"] {
+            assert_eq!(body.get(field), Some(&Value::Null));
+        }
+        assert_eq!(body["verdict"]["path"], "verdict.json");
+
+        verdict["run_id"] = other["run_id"].clone();
+        fs::write(path, verdict.to_string()).unwrap();
+        let error = live.run(&args);
+        assert_eq!(error.err_code(), "InvalidInput");
+        assert_eq!(error.reason(), "verdict_schema");
+    });
+}
+
+#[test]
+fn webhook_run_rejects_missing_invalid_or_linked_handoffs_before_emit() {
+    let live = Live::new(&["tool"], &[]);
+    live.serve(|_| {
+        let reject = |id: &str, code: &str, reason: &str| {
+            let run = live.run(&["webhook", "emit", "--event", "flow.failed", "--run", id]);
+            assert!(!run.stdout.contains(KEY) && !run.stderr.contains(KEY));
+            assert_eq!(run.err_code(), code);
+            assert_eq!(run.reason(), reason);
+        };
+        let parent = live.root.join("handoff");
+        reject("../bad", "InvalidInput", "webhook_run_id");
+        reject("r-abcdefgh10", "InvalidInput", "webhook_run_id");
+        reject("r-k3q7xm2abc", "NoSuchPath", "handoff_run");
+        assert!(!parent.exists());
+        let init = live.run(&["handoff", "init"]).ok();
+        let id = init["run_id"].as_str().unwrap();
+        let dir = parent.join(id);
+        let path = dir.join("manifest.json");
+        let original = live.sb.join("original.json");
+        fs::rename(&path, &original).unwrap();
+        fs::remove_file(dir.join(".lock")).unwrap();
+        reject(id, "NoSuchPath", "handoff_io");
+        symlink(&original, &path).unwrap();
+        reject(id, "InvalidInput", "handoff_io");
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, vec![b' '; 256 * 1024 + 1]).unwrap();
+        reject(id, "TooLarge", "handoff_size");
+        fs::write(&path, r#"{"schema_version":2}"#).unwrap();
+        reject(id, "Unsupported", "handoff_schema");
+        let valid: Value = serde_json::from_slice(&fs::read(&original).unwrap()).unwrap();
+        for (field, value) in [
+            ("unknown", KEY),
+            ("run_id", "r-abcdefghij"),
+            ("root", "/wrong"),
+        ] {
+            let mut bad = valid.clone();
+            bad[field] = json!(value);
+            fs::write(&path, bad.to_string()).unwrap();
+            reject(id, "InvalidInput", "handoff_schema");
+        }
+        assert!(!dir.join(".lock").exists());
+        fs::rename(&original, &path).unwrap();
+        let moved = live.sb.join("moved");
+        for target in [&dir, &parent] {
+            fs::rename(target, &moved).unwrap();
+            symlink(&moved, target).unwrap();
+            reject(id, "InvalidInput", "handoff_run");
+            fs::remove_file(target).unwrap();
+            fs::rename(&moved, target).unwrap();
+        }
+        fs::write(
+            live.home.config_dir().join("config.toml"),
+            format!("bad = {KEY}"),
+        )
+        .unwrap();
+        reject(id, "InvalidInput", "config_unreadable");
+        assert!(
+            !live
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m == "webhook_emit")
+        );
+    });
 }
 
 #[test]
@@ -605,6 +839,8 @@ fn webhook_old_daemon_is_refused_before_files_or_writes() {
             "emit",
             "--event",
             "flow.failed",
+            "--run",
+            "r-k3q7xm2abc",
             "--summary-file",
             "absent",
         ],

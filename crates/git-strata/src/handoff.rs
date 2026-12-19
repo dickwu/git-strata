@@ -242,13 +242,18 @@ fn init(
     })))
 }
 
+/// Resolve an explicit ID without selecting a session or creating anything.
+pub(crate) fn existing_run(root: &Path, id: RunId) -> Result<Layout> {
+    let run = Layout::new(root, id);
+    directory(&layout::handoff_dir(root), "handoff_run", false)?;
+    directory(run.run_dir(), "handoff_run", false)?;
+    Ok(run)
+}
+
 fn resolve(config: &Config, id: Option<&str>, selector: Option<&str>) -> Result<Layout> {
     let root = &config.paths.root;
-    let parent = layout::handoff_dir(root);
     if let Some(id) = id {
-        let run = Layout::new(root, parse_run_id(id)?);
-        directory(&parent, "handoff_run", false)?;
-        directory(run.run_dir(), "handoff_run", false)?;
+        let run = existing_run(root, parse_run_id(id)?)?;
         if let Some(s) = selector {
             let session = ro::select(&open_store(config)?, s)?;
             if run.read_manifest()?.session.as_ref() != Some(&session) {
@@ -261,6 +266,7 @@ fn resolve(config: &Config, id: Option<&str>, selector: Option<&str>) -> Result<
         return Ok(run);
     }
     let (session, _) = ro::session_or_cwd(&open_store(config)?, selector)?;
+    let parent = layout::handoff_dir(root);
     directory(&parent, "handoff_run", false)?;
     let mut candidates = Vec::new();
     for entry in fs::read_dir(&parent).map_err(io_error)? {

@@ -577,7 +577,7 @@ pub struct WebhookEmitArgs {
     /// Idempotency key per hook (8-64 letters, digits, dots, underscores or hyphens; default: random)
     #[arg(long, value_name = "ID")]
     pub event_id: Option<String>,
-    /// Run identifier only; no manifest lookup
+    /// Include this handoff's manifest path and fill omitted --flow, --session and --ticket
     #[arg(long = "run")]
     pub run_id: Option<String>,
     #[arg(long, value_name = "NAME")]
@@ -603,7 +603,7 @@ pub struct WebhookEmitArgs {
     /// Follow-up command (not executed)
     #[arg(long, value_name = "COMMAND")]
     pub resume: Option<String>,
-    /// Include a brief projection of verdict.json (v1, at most 2048 bytes)
+    /// Project verdict.json (v1, at most 2048 bytes); its run_id, if present, must match --run
     #[arg(long, value_name = "PATH")]
     pub verdict_file: Option<String>,
     #[arg(long, value_name = "TEXT", conflicts_with = "summary_file")]

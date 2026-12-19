@@ -91,6 +91,20 @@ Each file is individually atomic, not a two-file transaction: create an exclusiv
 same-directory temporary file, write, sync, rename and sync the directory.
 Readers take no lock and see a complete old or new document.
 
+## Webhook emit
+
+`git-strata webhook emit --run RUN_ID` reads `<root>/handoff/<run_id>/manifest.json`
+with the same lock-free `Layout::read_manifest` as `handoff path`. Neither
+session selection nor a store lookup is involved. The directories must exist
+and must not be links (`NoSuchPath` or `InvalidInput` / `handoff_run`). A missing
+or symlinked manifest fails with `handoff_io`. The reader checks the size,
+schema, run ID and root before the CLI calls `webhook_emit`.
+
+The CLI sends the absolute manifest path, not the document, and uses its
+`flow`, `session` and `ticket` as defaults. To include a verdict, pass the
+`data.path` from `handoff verdict` as `--verdict-file`. Only the
+[projection](cli.md#webhooks) is sent. The daemon never opens handoff files.
+
 ## Retention
 
 ```sh

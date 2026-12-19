@@ -223,10 +223,15 @@ Use the same `--event-id` (8–64 `[A-Za-z0-9._-]` characters) for the same even
 the daemon deduplicates per hook for up to 24 h. Otherwise it generates `evt-`
 plus 26 random base32 characters.
 
-Unspecified metadata is null. `--run` sets only `run_id` (`r-` + 10 lowercase
-base32 characters), with no manifest lookup. `--flow` is a lowercase name,
-`--step` a directory name like `06-deps-gate`. `--gate`, `--action`, `--resume`
-describe `action_required:{gate,command,resume,see:null}`; they do not run
+`--run` takes an existing handoff ID (`r-` + 10 lowercase base32 characters).
+The CLI reads its manifest, includes the absolute path as `handoff_manifest`
+and fills `flow`, `session` and `ticket` from it. Explicit flags win per field.
+Without `--run`, `run_id` and `handoff_manifest` are null, even with a verdict.
+The daemon drops a manifest path over 1100 JSON-escaped bytes (null; see `clipped`).
+
+`--flow` is a lowercase name, `--step` a directory name like `06-deps-gate`.
+`--gate`, `--action`, `--resume` describe
+`action_required:{gate,command,resume,see:null}`; they do not run
 commands or authorize a gated action. Use only non-sensitive text: the outbox
 stores the payload. File inputs must be regular files, not symlinks.
 
@@ -238,7 +243,9 @@ stores the payload. File inputs must be regular files, not symlinks.
   `kind:review` takes `status:approved|changes_requested|blocked`, `round` 1–99,
   `scope` matching `[a-z0-9][a-z0-9_-]{0,31}`, a nonnegative integer `blocking`
   and optional `summary`. Only `{kind,status,round,scope,blocking,summary,path}`
-  is sent, using the supplied path. No artifact or findings file is read.
+  is sent. The supplied path stays as given, even if relative. A verdict's
+  `run_id`, if present, must match `--run` when supplied. No artifact or
+  findings file is read; without `--verdict-file`, `verdict` is null.
 - By default inspect `deliveries` for `queued`, `deduped`, `rate_limited` or
   `skipped` (`why:disabled|not_subscribed`). No matches: success, `[]`; no hooks
   configured: also `note: no webhooks configured` on stderr. `--sync` waits up

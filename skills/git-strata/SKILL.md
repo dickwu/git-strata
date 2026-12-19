@@ -303,6 +303,10 @@ Everything else: [errors.md](errors.md).
    `git-strata handoff verdict` for `verdict.json`. Never delete run directories
    yourself. `init` can prune expired handoffs; preview manual cleanup with
    `git-strata handoff prune --dry-run` (no trash). See [handoffs](reference.md#handoffs).
+   For a requested [webhook](reference.md#outbound-webhooks),
+   `webhook emit --run RUN_ID` includes the manifest path and defaults from
+   the run. Use `--verdict-file` with the published verdict's `data.path`,
+   not a report. Check `--dry-run` before sending; keep secrets out of the payload.
 3. Never `git push`, `git commit` or move refs in the main checkout. Commits
    come from `publish`; pushes from `git-strata push` or publish.
 4. Do not push unless the human asked.

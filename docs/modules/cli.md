@@ -789,19 +789,29 @@ envelope and exit 0/1. The write RPCs retain the usual drain/upgrade handling
 subset; omission considers all hooks. Neither case overrides `enabled` or
 `events`. The daemon generates `evt-` plus 26 random base32 characters unless
 `--event-id` supplies 8–64 `[A-Za-z0-9._-]` characters. Deduplication is per
-hook and ID (24 h, bounded history). `--run` sets only `run_id`; there is no
-manifest lookup. `--flow`, `--session`, `--ticket`, `--step`, `--status` and
-`--reason` set the corresponding fields. Any of `--gate`, `--action` and
-`--resume` supplies `action_required:{gate,command,resume,see:null}`. Nothing
-is executed. Never put credentials in payload fields or input files.
+hook and ID (24 h, bounded history). `--flow`, `--session`, `--ticket`,
+`--step`, `--status` and `--reason` set the corresponding fields. Any of
+`--gate`, `--action` and `--resume` supplies
+`action_required:{gate,command,resume,see:null}`. Nothing is executed. Never
+put credentials in payload fields or input files.
 
+- `--run RUN_ID` sets `run_id` and reads the [handoff manifest](handoff.md#webhook-emit)
+  under the configured root, even for `--dry-run`. The CLI sends its absolute
+  path as `handoff_manifest` and takes `flow`, `session` and `ticket` from the
+  manifest only where the corresponding flags were omitted. Nulls stay null.
+  Without `--run` there is no lookup; both `run_id` and `handoff_manifest`
+  are null. Failure to load local config (`config_unreadable`) or read a
+  valid manifest stops the command before `webhook_emit`. The daemon drops
+  paths over 1100 JSON-escaped bytes (null, `handoff_manifest` in `clipped`).
 - `--summary` supplies text directly. `--summary-file` reads UTF-8 up to
   64 KiB, refusing larger files (`TooLarge` / `webhook_summary_size`). The
   daemon cleans and clips accepted text; `bytes` is the final body length
   (≤4095), `clipped` lists affected fields.
-- `--verdict-file` reads a standalone v1 JSON file, not a handoff directory.
+- `--verdict-file` reads one explicit v1 step or review verdict. `--run`
+  alone never selects a verdict. If both `--run` and a file `run_id` are
+  present they must match (`InvalidInput` / `verdict_schema`).
   Only `{kind,status,round,scope,blocking,summary,path}` goes to the daemon;
-  `path` is the CLI argument, not a value from the document. No other file
+  `path` is the CLI argument, including if relative. No referenced file
   is followed. Over 2048 bytes → `TooLarge` / `verdict_size`; invalid JSON
   or projection → `InvalidInput` / `verdict_schema`; newer version →
   `Unsupported` / `handoff_schema`. Both inputs require regular files, not
@@ -816,7 +826,7 @@ is executed. Never put credentials in payload fields or input files.
   queue or POST, empty deliveries, clipped `body` included.
 - `InvalidInput`: `webhook_event`, `webhook_event_id`, `webhook_hook`,
   `webhook_run_id`, `webhook_flow`, `webhook_session`, `webhook_step` or
-  `webhook_manifest_path` (RPC only). `Busy` / `webhook_queue_full` is
+  `webhook_manifest_path` (daemon path check). `Busy` / `webhook_queue_full` is
   retry-safe. Persistence failure → `Unknown` / `webhook_outbox`. Invalid clock
   → `InvalidInput` / `webhook_timestamp`; body construction failure → `Corrupt`
   / `webhook_payload`.
