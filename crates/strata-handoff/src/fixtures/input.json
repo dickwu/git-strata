@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "run_id": "r-k3q7xm2abc",
+  "step": { "index": 3, "name": "implement" },
+  "created": "2026-12-18T20:06:00Z",
+  "instructions": "/Users/dev/.strata/handoff/r-k3q7xm2abc/steps/02-plan/output.md",
+  "inputs": [
+    { "name": "plan", "kind": "markdown", "path": "/Users/dev/.strata/handoff/r-k3q7xm2abc/steps/02-plan/output.md" },
+    { "name": "workspace", "kind": "dir", "path": "/Users/dev/.strata/sessions/s-zdlxo47f/hub" }
+  ],
+  "vars": { "ticket": "10033" },
+  "expects": { "output": "output.md", "verdict": "verdict.json" }
+}

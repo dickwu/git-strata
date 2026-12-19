@@ -564,6 +564,7 @@ crates/strata-apfs               clonefile / getattrlistbulk / gen count / FSEve
 crates/strata-gitio              git 子进程封装、.git/index 解析、diff3
 crates/strata-store              Turso 元数据（SQLite 文件格式）+ blob
 crates/strata-notify             出站 webhook 的请求体构造、裁剪、密钥读取与签名
+crates/strata-handoff            交接目录布局、JSON 文件校验与原子写、清单加锁更新
 crates/strata-overlay            overlay 计算、checkpoint、restore
 crates/strata-deps               依赖集 generation、认领、rollout 计划
 crates/strata-session            清单、兄弟布局、cwd 识别、move_workspace
@@ -579,7 +580,7 @@ crates/git-strata                bin git-strata：CLI
 依赖方向（`A ← B` 读作"B 依赖 A"）：
 
 ```text
-types ← apfs, gitio, store, notify ← overlay, deps ← session ← publish, search ← daemon ← cli
+types ← apfs, gitio, store, notify, handoff ← overlay, deps ← session ← publish, search ← daemon ← cli
 types ← client ← cli（以及 GUI 的 git-strata-desktop；P2 起 daemon 也可以依赖它）
 confirm 只被 daemon 用
 ```
@@ -590,7 +591,7 @@ confirm 只被 daemon 用
 | --- | --- | --- |
 | 0 | `strata-types` | 无 workspace crate |
 | 0′ | `strata-client` | 只依赖第 0 层（外部只有 serde、serde_json）。夹在第 0 层与第 1 层之间：第 1 层及以上的 crate 可以依赖它，它不能依赖任何第 1 层及以上的 crate。今天只有 `git-strata` 依赖它（cli 的 `rpc` 模块是它的 re-export，gui.md §3.1 P0）；核心 workspace 之外的 `git-strata-desktop` 也依赖它 |
-| 1 | `strata-apfs`、`strata-gitio`、`strata-store`、`strata-notify` | 第 0 层。同层只允许 store 与 gitio 依赖 apfs：store 的 blob 用 `apfs::clone_file` 写入；gitio 在根之下的读写（gitfile、管理目录、`export_tree`、经 `open_rooted_file` 读文件）都经 apfs（增补 7 的 Layering 行、增补 8） |
+| 1 | `strata-apfs`、`strata-gitio`、`strata-store`、`strata-notify`、`strata-handoff` | 第 0 层。同层只允许 store 与 gitio 依赖 apfs：store 的 blob 用 `apfs::clone_file` 写入；gitio 在根之下的读写（gitfile、管理目录、`export_tree`、经 `open_rooted_file` 读文件）都经 apfs（增补 7 的 Layering 行、增补 8） |
 | 2 | `strata-overlay`、`strata-deps` | 第 0–1 层；二者互不依赖 |
 | 3 | `strata-session` | 第 0–2 层 |
 | 4 | `strata-publish`、`strata-search` | 第 0–3 层；二者互不依赖。外部的 `tgrep-core` 只给 search 用 |

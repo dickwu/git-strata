@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "run_id": "r-k3q7xm2abc",
+  "round": 2,
+  "scope": "code",
+  "created": "2026-12-18T20:40:02Z",
+  "target": {
+    "session": "s-zdlxo47f",
+    "repos": { "hub": { "workspace": "/Users/dev/.strata/sessions/s-zdlxo47f/hub" } },
+    "diff_hint": "git-strata diff --session s-zdlxo47f"
+  },
+  "criteria": null,
+  "previous": { "verdict": "reviews/r1-code/verdict.json", "findings": "reviews/r1-code/findings.md" },
+  "expects": { "findings": "findings.md", "verdict": "verdict.json" }
+}

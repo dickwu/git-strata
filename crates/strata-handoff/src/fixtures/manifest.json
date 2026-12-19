@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "run_id": "r-k3q7xm2abc",
+  "created": "2026-12-18T20:05:11Z",
+  "updated": "2026-12-18T21:41:07Z",
+  "created_by": { "agent": "claude-code", "pid": 4242 },
+  "flow": "release",
+  "session": "s-zdlxo47f",
+  "ticket": "10033",
+  "repos": { "hub": { "workspace": "/Users/dev/.strata/sessions/s-zdlxo47f/hub" } },
+  "root": "/Users/dev/.strata/handoff/r-k3q7xm2abc",
+  "state": "open",
+  "closed_at": null,
+  "session_gone_at": null,
+  "retention": { "keep_days": 14 },
+  "steps": [
+    { "dir": "01-version", "index": 1, "name": "version", "status": "ok",
+      "verdict": "steps/01-version/verdict.json", "updated": "2026-12-18T20:05:14Z" }
+  ],
+  "reviews": [
+    { "dir": "r1-code", "round": 1, "scope": "code", "status": "changes_requested",
+      "verdict": "reviews/r1-code/verdict.json", "updated": "2026-12-18T20:31:40Z" }
+  ]
+}

@@ -2436,6 +2436,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-handoff"
+version = "0.3.12"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "strata-types",
+ "tempfile",
+]
+
+[[package]]
 name = "strata-notify"
 version = "0.3.12"
 dependencies = [

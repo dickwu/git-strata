@@ -1,0 +1,20 @@
+[package]
+name = "strata-handoff"
+version = "0.3.12"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Handoff directory layout and durable JSON files for git-strata"
+
+[dependencies]
+strata-types = { path = "../strata-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2.191"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

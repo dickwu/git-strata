@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "run_id": "r-k3q7xm2abc",
+  "kind": "review",
+  "round": 2,
+  "scope": "code",
+  "status": "changes_requested",
+  "blocking": 3,
+  "non_blocking": 5,
+  "summary": "Three blocking findings in the retry path",
+  "findings": "findings.md",
+  "created": "2026-12-18T20:52:19Z"
+}
