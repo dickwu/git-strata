@@ -2423,6 +2423,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "strata-flow"
+version = "0.3.12"
+dependencies = [
+ "globset",
+ "serde",
+ "serde_json",
+ "strata-handoff",
+ "strata-types",
+]
+
+[[package]]
 name = "strata-gitio"
 version = "0.3.12"
 dependencies = [
