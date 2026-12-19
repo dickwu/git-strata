@@ -26,6 +26,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Seed files (.env)](#seed-files-env)
 - [Dev servers: per-session ports](#dev-servers-per-session-ports)
 - [Headless command sequences](#headless-command-sequences)
+- [Handoff directories](#handoff-directories)
 - [Outbound webhooks](#outbound-webhooks)
 - [Release builds from a session](#release-builds-from-a-session)
 - [Publish conflicts: fix and rerun](#publish-conflicts-fix-and-rerun)
@@ -500,18 +501,20 @@ holds the daemon's config, socket and session data. Do not delete it.
 | Auto-close audit | `~/Library/Application Support/git-strata/sessions-audit.jsonl` |
 | Data root | `[paths] root` in `config.toml`; default `~/.strata` (must share an APFS volume with the repos) |
 | Session workspaces | `<root>/sessions/<session-id>/<repo>/` |
+| Handoff runs | `<root>/handoff/<run-id>/` |
 
 Only `$HOME` moves the first five; there is no flag or env var. The data root
-holds `store/`, `bases/`, `deps/` and `sessions/`, and must be on the same
+holds `store/`, `bases/`, `deps/`, `sessions/` and `handoff/`, and must be on the same
 APFS volume as the repos. Agents must not edit anything under the root except
-their own session workspace. Config format: [docs/config.md](docs/config.md).
+their own session workspace and the three [handoff files](#handoff-directories)
+allowed below. Config format: [docs/config.md](docs/config.md).
 `sessions-audit.jsonl` gets one line per session the daemon judged for
 auto-close, closed or not (mode 0600, rotated at 1 MiB to `.1`); the pin
 history stays in its own `audit.jsonl`.
 
 ## Output: the JSON envelope
 
-Every call prints exactly one compact JSON line on stdout:
+By default, each call prints exactly one compact JSON line on stdout:
 
 ```json
 {"ok":true,"data":{...},"error":null}
@@ -523,6 +526,9 @@ Every call prints exactly one compact JSON line on stdout:
 - Exit status is 0 when `ok` is true; ordinary errors use 1.
   `config reload` uses 2 for rejected config, 3 while pending, and 4 for an
   older daemon. Transport, argument and output failures still use 1.
+- On success `ls --table` prints a table and `handoff path --plain` prints
+  only the path plus a newline. Both still print an error envelope and exit 1
+  on failure.
 - Exception: `git-strata session exec` prints no envelope once its command
   starts; its stdout, stderr and exit status are the command's. A failure
   before the start (bad arguments, `PortInUse`, ...) is an envelope.
@@ -534,7 +540,7 @@ Every call prints exactly one compact JSON line on stdout:
 - Successful `help`, `--help` and `--version` print plain text on stdout and exit 0,
   with no envelope. Unknown help topics return `InvalidInput` / `help_topic`.
 - Bad arguments give `InvalidInput` with `detail.reason` `unknown_command`
-  (plus `detail.commands`, and `detail.group` inside `deps` / `daemon` / `config`)
+  (plus `detail.commands`, and `detail.group` inside a command group)
   or `args`.
 
 ## Session lifecycle
@@ -925,6 +931,27 @@ still working: wait for its JSON line and do not interrupt or rerun it.
 Hook mode (Claude Code `PostToolUse`): `git-strata checkpoint --tool-call`
 reads the hook JSON on stdin; see [hooks.md](skills/git-strata/hooks.md#checkpoint-after-every-tool-call-claude-code).
 
+## Handoff directories
+
+Pass a path to the next agent instead of copying a long report into a prompt.
+`handoff init` creates a private run outside the workspaces. It requires an
+existing store, not a running daemon. Save `data.run_id` as `RUN`:
+
+```sh
+git-strata handoff init --session PROJ-123
+# Set RUN to the returned run_id. Check success before using a plain path.
+OUT=$(git-strata handoff path --run "$RUN" --step implement --create --file output --plain) || exit 1
+# Write the report to "$OUT" (mode 0600), then publish its verdict.
+git-strata handoff verdict --run "$RUN" --step implement --status ok --summary 'Tests passed'
+git-strata handoff verdict --run "$RUN" --step implement  # read it back
+```
+
+Without `--run`, select the session's only open run from the cwd or with
+`path --session`. Multiple open runs return `AmbiguousMatch` with candidate IDs.
+In directories returned by `handoff path`, agents may write only `output.md`,
+`findings.md` and append-only `run.log`. All other writes go through the CLI.
+`git-strata du` excludes handoffs. See the [file protocol](docs/modules/handoff.md).
+
 ## Outbound webhooks
 
 A script can notify a person when work stops at a gate. Configure an HTTPS
@@ -1212,7 +1239,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
-| `AmbiguousMatch` | ticket matches several sessions; use an id from `detail` (`from_repo`: a `--from` path is in several repos; rerun with one of `detail.expected`, the `S:REPO:PATH` form) |
+| `AmbiguousMatch` | ticket matches several sessions or a session has several open handoffs; use an ID from `detail.candidates` (`from_repo`: a `--from` path is in several repos; rerun with one of `detail.expected`, the `S:REPO:PATH` form) |
 | `NoSuchSession` (`stale_cwd`) | cwd is in a staging/old tree; cd to `detail.workspace` |
 | `NoSuchSession` | cd into a workspace or pass `--session` |
 | `NoSuchRepo` | name not in config; `not_in_session`: run `detail.fix` (`git-strata add --session S --repo R`) |
@@ -1356,6 +1383,9 @@ Flags, defaults and `data` shapes:
 | `chain --repo R (--accept-origin replay\|drop \| --restore)` | yes |
 | `config reload` | no |
 | `config relax REPO` | yes |
+| `handoff init [--session S] [--flow NAME] [--ticket TEXT] [--keep-days N] [--json]` | no |
+| `handoff path [--run RUN_ID] [--session S] [--step NAME \| --review ROUND:SCOPE] [--file FILE] [--create] [--plain \| --json]` | no |
+| `handoff verdict [--run RUN_ID] (--step NAME \| --review ROUND:SCOPE) [--status STATUS ... \| --from-file PATH] [--json]` (all fields: `handoff verdict --help`) | no |
 | `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
 | `webhook test NAME` | no |
 | `session ports [--session S] [--repo R] [--all] [--check] [--reassign]` | no |

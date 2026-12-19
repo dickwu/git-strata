@@ -7,7 +7,9 @@ otherwise failures normally use 1. `config reload` uses 2 for rejected config,
 3 while pending, and 4 when the daemon lacks `config.reload`; argument, transport,
 output and invalid-report failures still use 1. Human prompts and notices go to
 stderr only. Exceptions: successful `help`, `--help`/`--version`;
-`ls --table` prints a text table; `sync --check --hook` prints the hook's
+`ls --table` prints a text table and `handoff path --plain` prints only the path
+plus a newline on success (both still print an error envelope and exit 1 on
+failure); `sync --check --hook` prints the hook's
 own JSON (see [hooks.md](hooks.md)); and a
 `session exec` that starts its command prints no envelope; stdout, stderr
 and the exit status are the command's (a failure before the start is an
@@ -57,7 +59,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Unsupported` (`agent_disabled`) | The launch agent is disabled and `daemon start` is human-only. Ask the human to open GIT STRATA to finish the update. Never run `launchctl`. |
 | `NotTty` | Command needs a human at a terminal. Stop; give the exact command to the human. |
 | `NotConfirmed` | Human confirmation failed / was cancelled / expired. Report it; the human reruns. Exception: `detail.reason` `plan_changed` (publish) means no confirmation was attempted and nothing was written: rerun the same command yourself first; if that rerun returns `NotTty`, hand the command to the human. |
-| `AmbiguousMatch` | Ticket matches several sessions; retry with an id from `detail`. |
+| `AmbiguousMatch` | Ticket matches several sessions or the session has several open runs; choose an ID from `detail.candidates` (`--session` or `--run` respectively). |
 | `NoSuchSession` | Wrong selector, or cwd is not inside a workspace; `cd` into one or pass `--session`. |
 | `NoSuchRepo` | Repo name not in config; check `--repo` / argument. With `detail.reason` `not_in_session`: the session has no workspace of that repo; run `detail.fix` (`git-strata add --session S --repo R`), then retry. |
 | `InvalidInput` (`message`) | Use a nonempty publish subject, at most 64 KiB, without control characters or reserved identity trailers. |
@@ -87,6 +89,23 @@ All three keys are always present; `data` is never null. Branch on
 When a reply has a `fix`, it is the command to run next (or, when it starts
 with "ask the human", the text to relay). Never run a human-only command from
 a `fix` yourself (SKILL.md, hard rule 1).
+
+## Handoffs
+
+| Code / `detail.reason` | Recovery |
+| --- | --- |
+| `InvalidInput` / `output_mode` | Choose `handoff path --plain` or `--json`, not both. |
+| `NoSuchPath` / `store_missing` | No initialized store. Ask the owner; do not create anything under the data root. |
+| `NoSuchPath` / `handoff_run` | Check the run ID or select a session with an open run. Outside a workspace, supply `--run` or use `path --session`. |
+| `AmbiguousMatch` / `handoff_run` | Pass `--run` with the intended ID from `detail.candidates`. |
+| `NoSuchPath` / `handoff_step`, `handoff_review` | Check the target. To allocate it, use `path --create` or publish a verdict. |
+| `InvalidInput` / `handoff_run`, `handoff_step`, `handoff_review`, `handoff_file` | Check IDs, session, names, index range and target/file combinations. Never substitute a link. |
+| `InvalidInput` / `verdict_status`, `verdict_schema` | Check [statuses and flags](reference.md#handoffs). Use a complete verdict for the chosen run and target, or use flags instead. |
+| `TooLarge` / `verdict_size`, `handoff_size` | Shorten the document. Keep long text in `output.md` or `findings.md`; the entire verdict must fit in 2048 bytes. |
+| `Unsupported` / `handoff_schema` | Use a CLI that supports this file version; do not rewrite it. |
+| `InvalidInput` / `handoff_schema`, `handoff_lock` | Check the flow name or draft; report malformed run files or locks to the owner. |
+| `Busy` / `handoff_locked` | Writer busy for five seconds. Retry later; never remove the lock. |
+| `NoSuchPath` / `handoff_io` | Check the draft path, or whether the verdict has been published yet. For other I/O errors inspect before retrying. |
 
 ## Outbound webhooks
 
@@ -129,7 +148,7 @@ down, `checkpoint` (by hand or from a hook) answers `Busy` `daemon_down`.
 Tell the human which edits still need a checkpoint. Do not write, move or
 delete the plist yourself.
 
-Without the daemon, only these work (read-only, straight from the store):
+Without the daemon, `handoff` works locally. These also work straight from the store:
 `status`, `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, a
 repeated `checkpoint --tool-call ID` whose checkpoint already exists, and
 `session ports`/`session exec` of a workspace that already holds its lease. Every

@@ -538,7 +538,7 @@ pub enum Code {
 
 ## 7. JSON 输出约定
 
-`git-strata` 的每个子命令都在 stdout 上恰好输出一个 JSON 文档，单行、紧凑，信封固定是下面两种之一：
+`git-strata` 的子命令缺省在 stdout 上输出一个 JSON 文档（`handoff path --plain` 和 `ls --table` 等例外见 cli.md §3.1），单行、紧凑，信封固定是下面两种之一：
 
 ```text
 {"ok":true,"data":<该子命令的结果>}
@@ -595,8 +595,8 @@ confirm 只被 daemon 用
 | 2 | `strata-overlay`、`strata-deps` | 第 0–1 层；二者互不依赖 |
 | 3 | `strata-session` | 第 0–2 层 |
 | 4 | `strata-publish`、`strata-search` | 第 0–3 层；二者互不依赖。外部的 `tgrep-core` 只给 search 用 |
-| 5 | `strata-daemon` | 第 0–4 层，外加 `strata-confirm` |
-| 6 | `git-strata` | 第 0–5 层（含第 0′ 层的 `strata-client`；对 `strata-daemon` 只依赖它的 lib），但不含 `strata-confirm` |
+| 5 | `strata-daemon` | 第 0–4 层，不含 `strata-handoff`；外加 `strata-confirm` |
+| 6 | `git-strata` | 第 0–5 层（含第 0′ 层的 `strata-client`；直接依赖 `strata-handoff` 实现本地 [handoff 命令](modules/handoff.md)；对 `strata-daemon` 只依赖它的 lib），但不含 `strata-confirm` |
 | — | `strata-confirm` | 只依赖第 0 层；只有 `strata-daemon` 依赖它，人类确认在 daemon 里发生（design §6.9） |
 
 `strata-confirm` 只负责签发和校验凭据（LocalAuthentication：Touch ID 或登录密码），不检查 TTY；TTY 检查（`require_tty`）在 cli 里。"confirm 只被 daemon 用"在 crate 层面成立：session 与 publish 只使用数据类型 `ConfirmToken` 和 `Action`，这两个类型放在 `strata-types` 里（§4）。

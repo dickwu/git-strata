@@ -85,6 +85,9 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `chain` | `--repo <R>` + exactly one of `--accept-origin <replay\|drop>` / `--restore` | yes (`--restore` may also confirm) | no | `{repo,choice,outcome?\|refs_moved?}` |
 | `config reload` | — | no | no | ReloadReport in data; exits 0/1/2/3/4 |
 | `config relax <REPO>` | — | yes + confirm | no | — |
+| `handoff init` | `--session <S>`, `--flow <NAME>`, `--ticket <TEXT>`, `--keep-days <N>` (default 14), `--json` | no | yes | `{run_id,handoff_dir,manifest,session,pruned}`; absolute paths, nullable session ID, `pruned: []` |
+| `handoff path` | `--run <RUN_ID>`, `--session <S>`, `--step <NAME>` or `--review <ROUND:SCOPE>`, `--file <FILE>`, `--create`, `--plain` or `--json` | no | yes | `{run_id,path}` or the path plus newline with `--plain` |
+| `handoff verdict` | `--run <RUN_ID>`, exactly one of `--step <NAME>` / `--review <ROUND:SCOPE>`, `--status <STATUS>` with optional `--summary <TEXT>`, `--blocking <N>`, `--non-blocking <N>`, `--artifact <NAME=PATH>` (repeatable), or `--from-file <PATH>`; `--json` | no | yes | `{run_id,path,verdict}`; omit both write modes to read |
 | `webhook emit` | `--event <EVENT>`; optional `--hook <NAME>` (repeatable), `--event-id <ID>`, `--run <RUN_ID>`, `--flow <NAME>`, `--session <ID>`, `--ticket <TEXT>`, `--step <NAME>`, `--status <TEXT>`, `--reason <TEXT>`, `--gate <NAME>`, `--action <COMMAND>`, `--resume <COMMAND>`, `--verdict-file <PATH>`, `--summary <TEXT>` or `--summary-file <PATH>`, `--sync`, `--dry-run` | no | no | `{event_id,bytes,clipped,deliveries:[{hook,state,why?}],body?}` ([states](#outbound-webhooks)) |
 | `webhook test <NAME>` | Enabled hook name | no | no | Redacted `{hook,url,secret,bearer,signature_header,headers,events,request,response,audit_error}`; also in `data` on a failed probe |
 | `session ports` | `--session <S>`, `--repo <R>` (defaults: cwd's session; cwd's repo, else every repo), or `--all` (read-only, every live workspace; unleased ones show `ports: null`, `reason: "unleased"`); `--check` (who listens on each port); `--reassign` (move exactly one workspace's lease to another block) | no | yes when the lease exists | `{leases:[{session,repo,path,tauri_app_root,ports:{web,connector,connector_mcp,aux},env:{...},check?}]}` |
@@ -171,6 +174,30 @@ NoSuchSession, NoSuchRepo, NoSuchCheckpoint, NoSuchProposal, NoSuchView,
 NotConfirmed, NotTty, OpenFiles, CrossVolume, Drift, CheckFailed,
 CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
+
+## Handoffs
+
+`handoff init` needs an existing store. It records the selected or cwd session's
+workspaces and ticket (`--ticket` overrides it). Outside a workspace you can
+start an unbound run. Save `data.run_id` for `--run`: without it, `path` and
+`verdict` require the session's only open run. `--json` is the default. Check
+exit status before using a `--plain` result as a path.
+
+- `path` returns a directory unless you request a file. At run level use
+  `--file manifest`; for a step use `input`, `output`, `verdict` or `log`;
+  for a review use `request`, `findings` or `verdict`. `--create` allocates a
+  missing step or review, not the file. Step and flow names match
+  `[a-z0-9][a-z0-9_-]{0,47}`. Reviews use `1:code` through `99:code` with
+  any scope matching `[a-z0-9][a-z0-9_-]{0,31}`.
+- `verdict` writes create missing directories. Step: `ok`, `failed`, `blocked`;
+  up to 8 artifacts, summary up to 512 bytes. Review: `approved`,
+  `changes_requested`, `blocked`; nonnegative counts default to zero.
+  A missing summary defaults to empty. `--from-file` takes a complete v1
+  document matching this run and target. The whole verdict must fit in 2048
+  bytes. For errors see [errors.md](errors.md#handoffs).
+- Keep large text in the paths for `output.md` or `findings.md`. Only those
+  files and append-only `run.log` may be written directly (mode `0600`).
+  Never edit `verdict.json` or `manifest.json`. `du` excludes handoffs.
 
 ## Outbound webhooks
 

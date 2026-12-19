@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[command(
     name = "git-strata",
     version,
-    about = "Per-session workspaces over shared base snapshots; every call prints one JSON envelope on stdout",
+    about = "Per-session workspaces over shared base snapshots",
     subcommand_required = true,
     arg_required_else_help = false,
     disable_help_subcommand = true,
@@ -285,6 +285,9 @@ pub enum Cmd {
     /// Per-workspace dev ports (dev server, tauri-connector) and running with them
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SESSION_AFTER)]
     Session(SessionCmd),
+    /// Local step and review handoffs
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::HANDOFF_AFTER)]
+    Handoff(HandoffCmd),
     /// Send signed webhook events or test a destination
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::WEBHOOK_AFTER)]
     Webhook(WebhookCmd),
@@ -435,6 +438,100 @@ pub enum SessionCmd {
         #[arg(last = true, required = true, value_name = "CMD")]
         cmd: Vec<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HandoffCmd {
+    /// Create a private run directory and its manifest
+    #[command(after_long_help = crate::help::HANDOFF_INIT_AFTER)]
+    Init {
+        /// Session ID or ticket (default: cwd's session, if any)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        flow: Option<String>,
+        /// Run ticket (default: the session's ticket)
+        #[arg(long, value_name = "TEXT")]
+        ticket: Option<String>,
+        /// Retention in days (default: 14)
+        #[arg(long, value_name = "N")]
+        keep_days: Option<u32>,
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a run, step, review or file path
+    #[command(after_long_help = crate::help::HANDOFF_PATH_AFTER)]
+    Path {
+        #[command(flatten)]
+        target: HandoffTarget,
+        /// Session ID or ticket (default: cwd's session when --run is absent)
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
+        #[arg(long, value_enum)]
+        file: Option<HandoffFileName>,
+        /// Allocate a missing step or review directory, not the file
+        #[arg(long)]
+        create: bool,
+        /// On success print just the path and a newline, instead of JSON
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Read or publish a step or review verdict
+    #[command(after_long_help = crate::help::HANDOFF_VERDICT_AFTER)]
+    Verdict {
+        #[command(flatten)]
+        target: HandoffTarget,
+        #[command(flatten)]
+        flags: VerdictArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct HandoffTarget {
+    /// Run ID (default: the session's only open run)
+    #[arg(long, value_name = "RUN_ID")]
+    pub run: Option<String>,
+    /// Step name, without its numeric prefix
+    #[arg(long, value_name = "NAME", conflicts_with = "review")]
+    pub step: Option<String>,
+    /// Review round (1-99) and scope
+    #[arg(long, value_name = "ROUND:SCOPE")]
+    pub review: Option<String>,
+    /// Print the JSON envelope (default)
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum HandoffFileName {
+    Manifest,
+    Input,
+    Output,
+    Verdict,
+    Log,
+    Request,
+    Findings,
+}
+
+#[derive(Debug, Args)]
+pub struct VerdictArgs {
+    #[arg(long)]
+    pub status: Option<String>,
+    #[arg(long, value_name = "TEXT")]
+    pub summary: Option<String>,
+    /// Review only (default: 0)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    pub blocking: Option<String>,
+    /// Review only (default: 0)
+    #[arg(long, value_name = "N", allow_negative_numbers = true)]
+    pub non_blocking: Option<String>,
+    /// Step only (repeatable)
+    #[arg(long = "artifact", value_name = "NAME=PATH")]
+    pub artifacts: Vec<String>,
+    /// Publish a complete v1 verdict draft instead of using status flags
+    #[arg(long, value_name = "PATH")]
+    pub from_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]

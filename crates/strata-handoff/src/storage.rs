@@ -20,7 +20,8 @@ const LOCK_WAIT: Duration = Duration::from_secs(5);
 const FILE_MODE: u32 = 0o600;
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn io_error(e: io::Error) -> StrataError {
+/// Use the same error mapping for caller-managed handoff directories and files.
+pub fn io_error(e: io::Error) -> StrataError {
     let code = match e.kind() {
         ErrorKind::NotFound => Code::NoSuchPath,
         ErrorKind::AlreadyExists => Code::Exists,

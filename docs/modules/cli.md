@@ -2,7 +2,7 @@
 
 **Crate**：`crates/git-strata`（bin `git-strata`）· **设计来源**：design.md §5、§6、§8、§9 不变量 3、6、7 · **邻居版本**：daemon 方法表以本文冻结的名字为准（T13 可并行改写，不跟它的草稿改名），confirm.md @229f4e3，types.md 的 JSON 约定与闭集 `Code`，config.md 的 `needs_human_confirm`
 
-> 本文按 module-rulings.md 写：「T14 cli」，以及标了 T14 或 Everyone 的增补。后写的裁定压过本文初稿里冲突的句子，冲突记在 §9。`require_tty` 在这里，不在 daemon。每个子命令对应 daemon 的一个方法，方法名不改。成功与失败都是一行 JSON：`{ok, data, error}`。`data` 总是有，空时是 `{}`。零命中的 grep 是空列表。确认类命令在非 TTY 上、在连接 daemon 之前拒绝。没有环境变量、没有 flag 能跳过确认。cli 不发明 `Code`。
+> 本文按 module-rulings.md 写：「T14 cli」，以及标了 T14 或 Everyone 的增补。后写的裁定压过本文初稿里冲突的句子，冲突记在 §9。`require_tty` 在这里，不在 daemon。需要 RPC 的子命令对应 daemon 的方法，方法名不改；`handoff` 只操作本地文件。成功与失败缺省都是一行 JSON：`{ok, data, error}`。`data` 总是有，空时是 `{}`。零命中的 grep 是空列表。确认类命令在非 TTY 上、在连接 daemon 之前拒绝。没有环境变量、没有 flag 能跳过确认。cli 不发明 `Code`。
 
 ## 1. 职责与边界
 
@@ -13,14 +13,15 @@ cli 是人与钩子的入口。它不持有 repo 锁，不进会话队列，不�
 
 输出风格借用 `gwd`：机器只读这一行 JSON；成功退出 0，普通错误 1；`config reload` 另用 2（拒绝）、3（pending）、4（旧 daemon）；分支只看 `error.code`，不看 `message`。给人看的提示只写 stderr，不进 JSON（types.md §7）。
 
-daemon 没在跑时，只读命令直接读 store 与工作区。写命令失败并说明要请人先跑 `git-strata daemon start`（agent 不自己起停 daemon，D38）。
+daemon 没在跑时，只读命令直接读 store 与工作区。`handoff` 的读写都不需要 daemon。需要 daemon 的写命令失败并说明要请人先跑 `git-strata daemon start`（agent 不自己起停 daemon，D38）。
 
 ## 2. 依赖
 
 | 模块 | 用到的 |
 | --- | --- |
 | daemon | lib 里的 RPC 类型。方法名见 §3，一一对应。cli 依赖 `strata-daemon` 的 lib，不依赖 bin |
-| types | `Code`、`StrataError`、`Action`、`SessionId`、`RepoName`、`RepoPath`、`CheckpointId`、`ProposalId`、`Checkpoint`、`PushOutcome`、`SessionManifest`。信封见 §4 |
+| handoff | `Layout`、`HandoffFile` 与 v1 清单和判定文件；目录、锁和写入约定见 [handoff.md](handoff.md) |
+| types | `Code`、`StrataError`、`Action`、`RunId`、`SessionId`、`RepoName`、`RepoPath`、`CheckpointId`、`ProposalId`、`Checkpoint`、`PushOutcome`、`SessionManifest`。信封见 §4 |
 | confirm @229f4e3 | 不调用 `require`。只在确认类命令上先 `require_tty`。等人的上限要大于 confirm 的 `PROMPT_TIMEOUT + CANCEL_GRACE`（60 s + 5 s） |
 | session | 本地只读路径打开 `Sessions`（session.md：cli 只在 daemon 没在跑时自己打开）。`resolve`、`select`、`status`、`resolve_failed_move` 的结果类型 |
 | deps | `open_proposals`、`Proposal`。批准时展示的就是这条 `Proposal`，不另造一种计划 |
@@ -61,6 +62,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata deps propose` | `deps_propose` | 否 | 否 |
 | `git-strata deps approve` | `deps_approve` | 是 | `DepsApprove` |
 | `git-strata deps list` | `deps_list` | 否 | 否 |
+| `git-strata handoff init` | 本地文件，只读 store | 否 | 否 |
+| `git-strata handoff path` | 本地文件，按会话选择时只读 store | 否 | 否 |
+| `git-strata handoff verdict` | 本地文件，按会话选择时只读 store | 否 | 否 |
 | `git-strata webhook emit` | `webhook_emit`（写） | 否 | 否 |
 | `git-strata webhook test` | `webhook_test`（写） | 否 | 否 |
 | `git-strata publish` | `publish`（总是先 `checkpoint`，再 `publish_plan`） | 是，当这次还要提交的仓库里有要推且钉住的值要确认的（review-2 N2） | 每个这样的仓库一次 `PushDeploy`，在该仓库 `commit_tree` 之前。不推的仓库、已经落地的仓库不确认 |
@@ -105,6 +109,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata deps propose` | `[--session S] [--repo R] [--switch] [--allow-cwd] [--allow-cwd-holders]`。repo 缺省 = cwd 的 repo。`--switch`：本会话（只有提议者）立刻换到提议的依赖集，不确认（design §6.4 第 3 步、deps §5.10 `plan_switch`）；别的会话不动 [实现时补的决定，review M3] | — |
 | `git-strata deps approve` | `<id>`（`ProposalId`）。`[--sessions S,S] [--allow-cwd] [--allow-cwd-holders]`，不给 = 该 repo 的全部会话，由 daemon 展开 | 非数字或超过 `i64::MAX` → `InvalidInput` |
 | `git-strata deps list` | `[--repo R]`。不给 = 全部 repo 的未关闭提议 | — |
+| `git-strata handoff init` | `[--session S] [--flow NAME] [--ticket TEXT] [--keep-days N] [--json]`。保留天数缺省 14；记录会话的工作区，`--ticket` 优先于会话的 ticket | 缺 store → `NoSuchPath` / `store_missing` |
+| `git-strata handoff path` | `[--run RUN_ID] [--session S] [--step NAME \| --review ROUND:SCOPE] [--file FILE] [--create] [--plain \| --json]`。文件名与目录选择见 [handoff.md](handoff.md) | 两种输出旗标同给 → `InvalidInput` / `output_mode` |
+| `git-strata handoff verdict` | `[--run RUN_ID] (--step NAME \| --review ROUND:SCOPE) [--status STATUS [--summary TEXT] [--blocking N] [--non-blocking N] [--artifact NAME=PATH]... \| --from-file PATH] [--json]`。不给写入参数就是读 | `InvalidInput` / `verdict_status`、`verdict_schema` 或 `TooLarge` / `verdict_size` |
 | `git-strata webhook emit` | `--event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--flow NAME] [--session ID] [--ticket TEXT] [--step NAME] [--status TEXT] [--reason TEXT] [--gate NAME] [--action COMMAND] [--resume COMMAND] [--verdict-file PATH] [--summary TEXT \| --summary-file PATH] [--sync] [--dry-run]` | 两种 summary 互斥；`--session` 只是载荷里的会话 ID，不按 ticket 或 cwd 选会话。见下文 Webhooks |
 | `git-strata webhook test` | `<NAME>`，已启用的 hook 名 | 未知或禁用 → `InvalidInput` / `webhook_hook` |
 | `git-strata publish` | `[--from S:path]` 或 `[--from S:repo:path]` 可重复。path 是 `RepoPath`（D31）。发布的是这些路径当下的内容：cli 先对每个批次记一条 `BeforePublish` checkpoint，再把它的号交给 `publish`（review L1）；没有选旧 checkpoint 的参数。点到 `Renamed` 的任一半由 publish 选中整个改名，cli 不拆开。一个都不给且 stdin 是 TTY：交互选择（§5.4）。不给且不是 TTY → `InvalidInput`，`detail.reason = "no_batch"` | `S:path` 缺冒号，或 path 不是 `RepoPath` → `InvalidInput` |
@@ -120,9 +127,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，或 `emit` / `test`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`handoff`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `verdict`，或 `emit` / `test`。
 
-`-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另一个例外：`ls --table` 成功时 stdout 只有表格（D36）；出错时照常是完整错误信封、退出码非 0。除此之外，stdout 上只有信封。
+`-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
 ### 3.2 每个子命令的 `data`
 
@@ -200,6 +207,9 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `deps propose` | `Proposal`；带 `--switch` 时是 `{ "proposal": Proposal, "switched": { "session", "kind": "moved"\|"skipped", "code"?, "detail"? } }`。本会话有打开的依赖文件等原因没换：`kind = "skipped"`、带 `code`（如 `OpenFiles`），提议照样记下，仍是 `ok: true`（同 D17） | `OpenFiles`（在 `switched.code` 里） |
 | `deps approve` | `{ "results": [ { "session", "kind": "moved"\|"skipped", "code"?, "detail"? } ] }`。某个会话 `OpenFiles` 则那一条 `kind = "skipped"`，`code = "OpenFiles"`，其余照常。全部跳过仍是 `ok: true`（D17） | `OpenFiles` |
 | `deps list` | `{ "proposals": [Proposal, …] }`，按 `ProposalId` 升序。daemon 返回的每行带有效的 `mode: "apply" \| "confirm"`；没有提议则空数组 | — |
+| `handoff init` | `{run_id, handoff_dir, manifest, session, pruned}`，两个绝对路径；`session` 可为 null | `pruned` 暂为空数组 |
+| `handoff path` | `{run_id, path}`，`path` 为绝对路径 | `--plain` 见 §3.1 |
+| `handoff verdict` | `{run_id, path, verdict}`，读写同形 | 写入时创建缺失的目录并更新清单 |
 | `webhook emit` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}`；只有 `--dry-run` 带 `body`（JSON 对象） | 看每个 `state`，包括 `rejected` |
 | `webhook test` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}`；失败也保留 daemon 给的脱敏诊断 | — |
 | `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
@@ -305,7 +315,7 @@ Claude Code 不设 `TOOL_USE_ID` 这类环境变量；工具调用的 id 在钩�
 
 ## 4. 数据与不变量
 
-cli 不拥有表，不拥有目录。它读的配置目录是 `~/Library/Application Support/git-strata/`（design 裁定：不是 `~/Library/Application Support/strata/`）。
+cli 不拥有表。`handoff` 命令直接管理数据根下的 [handoff 目录](handoff.md)，不发 RPC。它读的配置目录是 `~/Library/Application Support/git-strata/`（design 裁定：不是 `~/Library/Application Support/strata/`）。
 
 每一行输出：
 

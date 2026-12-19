@@ -11,6 +11,7 @@ mod storage;
 pub use file::{HandoffFile, SCHEMA_VERSION};
 pub use layout::Layout;
 pub use schema::*;
+pub use storage::io_error;
 
 pub type Result<T> = std::result::Result<T, strata_types::StrataError>;
 

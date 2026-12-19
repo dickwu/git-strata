@@ -44,7 +44,7 @@ When this skill and the binary disagree, the binary wins:
   **Never start, stop or restart the daemon
   yourself**, never run `launchctl` or `brew services`, and never write its
   plist, not even with a temp `HOME`. Without the daemon only `status`,
-  `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, a repeated
+  `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, `handoff`, a repeated
   `checkpoint --tool-call ID`, and `session ports`/`session exec` of a
   workspace that already holds its port lease work; the rest return `Busy` `daemon_down`, and
   edits made meanwhile are not checkpointed (tell the human which).
@@ -228,8 +228,10 @@ Leave the path pending if any input or check is missing. A current base can stil
 [kept workspace conflicts](sync.md#legacy-workspace-conflicts-move_conflict).
 Exception: an `upstream` with `as_of_rm: "before"` describes a session that
 is already closed (read before teardown); ignore its `fix` and run nothing
-against that session. Exceptions to the envelope: successful `help`, `--help`/`--version`, `ls --table`, a
+against that session. Exceptions to the envelope: successful `help`, `--help`/`--version`,
+`ls --table`, `handoff path --plain` (just the path plus a newline), a
 `session exec` that started its command, and `sync --check --hook`.
+On failure `handoff path --plain` still prints the error envelope and exits 1.
 Unknown help topics return an `InvalidInput` / `help_topic` envelope.
 
 | You got | Do |
@@ -294,7 +296,11 @@ Everything else: [errors.md](errors.md).
    the human's chain recovery ([sync.md](sync.md)).
 2. Work only in your own session's workspaces. Never edit `.strata/`, base
    snapshots, dependency caches, untracked sibling workspaces, or anything
-   else under the git-strata root.
+   else under the git-strata root. **Handoff exception:** in the step or review
+   directory returned by `git-strata handoff path`, you may write only
+   `output.md`, `findings.md` and `run.log` (append only). Use mode `0600`.
+   Write all other handoff files only through the CLI, in particular
+   `git-strata handoff verdict` for `verdict.json`. See [handoffs](reference.md#handoffs).
 3. Never `git push`, `git commit` or move refs in the main checkout. Commits
    come from `publish`; pushes from `git-strata push` or publish.
 4. Do not push unless the human asked.

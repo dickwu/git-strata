@@ -1,4 +1,4 @@
-//! git-strata, the command-line client (cli.md). Every call prints exactly
+//! git-strata, the command-line client (cli.md). By default calls print
 //! one compact JSON envelope on stdout (§4); config reload also uses exit
 //! codes 2/3/4 alongside the usual 0/1. Human text
 //! goes to stderr only. The binary never runs `git` itself and never
@@ -13,6 +13,7 @@ mod cwd_guard;
 pub mod devports;
 pub mod env;
 pub mod envelope;
+mod handoff;
 mod help;
 pub mod interrupt;
 pub mod launch;
@@ -33,7 +34,7 @@ use clap::error::ErrorKind;
 use serde_json::json;
 use strata_types::{Code, StrataError};
 
-use crate::args::{Cli, Cmd, ConfigCmd, DaemonCmd, DepsCmd, SessionCmd};
+use crate::args::{Cli, Cmd, ConfigCmd, DaemonCmd, DepsCmd, HandoffCmd, SessionCmd};
 use crate::ctx::Ctx;
 use crate::envelope::{Envelope, emit_stdout};
 
@@ -99,9 +100,9 @@ pub fn run_args(argv: Vec<OsString>) -> i32 {
     {
         return sync::hook(args, started);
     }
-    // status-perf C: `ls --table` prints a table instead of a successful
-    // envelope (a stated exception to D19); errors stay envelopes.
+    // These output modes replace only a successful envelope.
     let table = matches!(cli.cmd, Cmd::Ls { table: true });
+    let plain = matches!(cli.cmd, Cmd::Handoff(HandoffCmd::Path { plain: true, .. }));
     let (mut env, reload_code) = dispatch(cli.cmd, cli.wait);
     if table && env.ok {
         return cmds::emit_table(&env);
@@ -110,6 +111,9 @@ pub fn run_args(argv: Vec<OsString>) -> i32 {
     // command resolved go into `data.pending_proposals` (before the
     // envelope is written); a failed read changes nothing.
     let hinted = HINT.lock().ok().and_then(|mut h| h.take());
+    if plain && env.ok {
+        return handoff::emit_plain(&env);
+    }
     if env.ok
         && let Some(s) = hinted
         && let Ok(config) = env::Paths::from_env().and_then(|p| p.config())
@@ -191,6 +195,16 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
     use crate::confirm as c;
     // Argument checks that need no environment come first.
     match &cmd {
+        Cmd::Handoff(HandoffCmd::Path {
+            plain: true,
+            target,
+            ..
+        }) if target.json => {
+            return Err(cmds::invalid(
+                "output_mode",
+                "choose --plain or --json, not both",
+            ));
+        }
         Cmd::Resolve {
             abandon, accept, ..
         } if *abandon == *accept => {
@@ -209,6 +223,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
     match cmd {
         Cmd::Help { .. } => unreachable!("help is dispatched before environment setup"),
         Cmd::Sync(args) => sync::run(&ctx, &args),
+        Cmd::Handoff(cmd) => handoff::run(&ctx, cmd),
         Cmd::Webhook(cmd) => webhook::run(&ctx, cmd),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)

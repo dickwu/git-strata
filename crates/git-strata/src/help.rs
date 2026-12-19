@@ -86,7 +86,7 @@ macro_rules! gate_brief {
     };
 }
 const OUTPUT: &str = "OUTPUT
-  stdout carries exactly one compact JSON line per call:
+  stdout normally carries exactly one compact JSON line per call:
     {\"ok\":true,\"data\":{...},\"error\":null}
     {\"ok\":false,\"data\":{...},\"error\":{\"code\":\"Busy\",\"message\":\"...\",\"detail\":{\"reason\":\"daemon_down\"}}}
   All three keys are always present; data is never null (on errors it may hold
@@ -96,10 +96,12 @@ const OUTPUT: &str = "OUTPUT
   error.detail.reason; never parse message. stderr has human notices only.
   Known help topics/commands, --help and --version print text, exit 0, no JSON.
   Unknown help topics return InvalidInput with detail.reason help_topic.
+  On success ls --table prints a table and handoff path --plain prints just
+  the path plus a newline. Errors stay JSON envelopes (exit 1).
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
-  detail.commands, and detail.group inside deps/daemon/config/session/webhook) or \"args\".
+  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -132,7 +134,7 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   NoSuchSession      cd into a workspace or pass --session
   NoSuchRepo not_in_session  run detail.fix (git-strata add --session S --repo R)
   InvalidInput siblings_missing  publish checks need sibling repos: run detail.fix
-  AmbiguousMatch     use a session id from detail
+  AmbiguousMatch     use a candidate ID
   Dirty              mark done and report unpublished work; never run rm --discard
   CheckFailed        fix the code, checkpoint, publish again
   OpenFiles caller_cwd  run detail.fix outside the workspace; it preserves request flags
@@ -184,8 +186,7 @@ const SYNC_ACK: &str = "SYNC ACKNOWLEDGEMENT
 ";
 
 pub const TOP: &str = "OUTPUT
-  One compact JSON envelope on stdout; human notices on stderr. Exit 0 on
-  success, 1 on error. Full contract: git-strata help output
+  Default: JSON on stdout; notices on stderr. Exit 0/1. See git-strata help output
 
 PATHS
   Config/pins/socket: ~/Library/Application Support/git-strata/
@@ -196,7 +197,7 @@ PATHS
 DAEMON
   Busy daemon_down: tell the human; retry after they start the daemon.
   Agents never start/stop it. Without it: status, ls, grep, files, diff,
-  deps list, daemon status; repeated checkpoint --tool-call ID; leased session ports/exec.
+  deps list, daemon status, handoff; repeated checkpoint --tool-call ID; leased session ports/exec.
 
 GATES
   push/pushing publish, rm --discard, deps approve, config relax, resolve/chain:
@@ -890,6 +891,31 @@ EXAMPLES
   git-strata session exec --tauri -- bun run tauri:dev
   git-strata session exec --session PROJ-1 --repo front -- npm run dev
 ";
+
+pub const HANDOFF_AFTER: &str =
+    "Keep large outputs outside workspaces in <root>/handoff/<run_id>/. No daemon
+required. Pass paths between agents; publish verdict.json only via handoff verdict.
+All commands use the JSON envelope by default (--json is explicit).";
+
+pub const HANDOFF_INIT_AFTER: &str =
+    "Requires an existing store. Records the session's workspace paths if available.
+DATA {run_id, handoff_dir, manifest, session, pruned}. Save run_id for --run,
+especially outside a workspace or when the session has several open runs.";
+
+pub const HANDOFF_PATH_AFTER: &str =
+    "DATA {run_id, path}. Without --file returns the directory. Files by target:
+  run: manifest    step: input, output, verdict, log    review: request, findings, verdict
+Without --run use --session or the cwd. For AmbiguousMatch choose a run ID
+from detail.candidates. --plain and --json conflict; errors stay JSON (exit 1).
+  git-strata handoff path --step implement --create --file output --plain";
+
+pub const HANDOFF_VERDICT_AFTER: &str =
+    "Choose --step or --review. Omit --status and --from-file to read data.verdict.
+Writes create the directory as needed and update the manifest. Maximum 2048 bytes.
+  step: ok, failed, blocked (summary up to 512 bytes, up to 8 artifacts)
+  review: approved, changes_requested, blocked (nonnegative finding counts)
+  git-strata handoff verdict --step implement --status ok --summary 'Tests passed'
+  git-strata handoff verdict --review 1:code --from-file draft.json";
 
 pub const WEBHOOK_AFTER: &str =
     "Configure destinations under [webhooks.<name>] in config.toml. The daemon
