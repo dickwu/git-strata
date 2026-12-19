@@ -16,6 +16,13 @@ fn hex_ok(value: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+fn base32_ok(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RepoName(String);
@@ -181,11 +188,7 @@ impl TryFrom<String> for SessionId {
         let Some(rest) = value.strip_prefix("s-") else {
             return Err(invalid("session id must start with s-"));
         };
-        let ok = rest.len() == 8
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b));
-        if !ok {
+        if !base32_ok(rest, 8) {
             return Err(invalid(
                 "session id must be s- plus 8 lowercase base32 characters",
             ));
@@ -201,6 +204,45 @@ impl From<SessionId> for String {
 }
 
 impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// A handoff run's directory name: `r-` followed by ten lowercase base32 characters.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct RunId(String);
+
+impl RunId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for RunId {
+    type Error = StrataError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let Some(rest) = value.strip_prefix("r-") else {
+            return Err(invalid("run id must start with r-"));
+        };
+        if !base32_ok(rest, 10) {
+            return Err(invalid(
+                "run id must be r- plus 10 lowercase base32 characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<RunId> for String {
+    fn from(value: RunId) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for RunId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
@@ -358,5 +400,50 @@ impl ViewId {
 impl std::fmt::Display for ViewId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Code, RunId};
+
+    #[test]
+    fn run_id_round_trips_as_a_plain_string() {
+        for raw in ["r-k3q7xm2abc", "r-az234567az", "r-abcdefghij"] {
+            let id = RunId::try_from(raw.to_owned()).unwrap();
+            assert_eq!(id.as_str(), raw);
+            assert_eq!(id.to_string(), raw);
+            let json = serde_json::to_value(&id).unwrap();
+            assert_eq!(json, raw);
+            assert_eq!(serde_json::from_value::<RunId>(json).unwrap(), id);
+            assert_eq!(String::from(id), raw);
+        }
+    }
+
+    #[test]
+    fn run_id_rejects_wrong_prefix_length_or_alphabet() {
+        for raw in [
+            "abcdefghij",
+            "s-abcdefghij",
+            "R-abcdefghij",
+            "r-abcdefghi",
+            "r-abcdefghijk",
+            "r-abcdefghiJ",
+            "r-abcdefghi0",
+            "r-abcdefghi1",
+            "r-abcdefghi8",
+            "r-abcdefghi9",
+            "r-abcdefghé",
+            "r-abcdefghi/",
+            "r-abcdefghi ",
+            "r-abcdefghij\n",
+        ] {
+            let err = RunId::try_from(raw.to_owned()).unwrap_err();
+            assert_eq!(err.code, Code::InvalidInput, "{raw:?}");
+            assert!(
+                serde_json::from_value::<RunId>(raw.into()).is_err(),
+                "{raw:?}"
+            );
+        }
     }
 }

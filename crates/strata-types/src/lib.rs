@@ -46,7 +46,7 @@ pub use config::{
 pub use error::{Code, StrataError};
 pub use ids::{
     AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
-    SessionId, TreeOid, ViewId, WebhookName,
+    RunId, SessionId, TreeOid, ViewId, WebhookName,
 };
 pub use mark::{MarkBy, MarkByKind, MarkState, SessionMark, validate_mark_note};
 pub use model::{

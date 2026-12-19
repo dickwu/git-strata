@@ -25,14 +25,17 @@ use crate::schema::{APPLICATION_ID, BASE_VERSION, LATEST, ddl, pending};
 use crate::seams::{self, Seam, Seams};
 use crate::{Result, Store};
 
-/// The names `open` accepts in `<root>`. `daemon` is the daemon's scratch
+/// The names `open` accepts in `<root>` when creating a store. Existing
+/// stores skip this check. `daemon` is the daemon's scratch
 /// and kept push scenes (`<root>/daemon/{push,observe,approve}`): without
 /// it, any daemon start after a standalone push or an approve was refused
 /// `NotEmpty` (found with review M6) [实现时补的决定].
 /// Entries a strata root may hold. `search` is the daemon's search index
 /// (strata-search); incident 2026-10-27: a root holding it was refused.
-pub(crate) const LAYOUT_NAMES: [&str; 6] =
-    ["store", "bases", "deps", "sessions", "daemon", "search"];
+/// `handoff` holds run directories outside the session worktrees.
+pub(crate) const LAYOUT_NAMES: [&str; 7] = [
+    "store", "bases", "deps", "sessions", "daemon", "search", "handoff",
+];
 const MAGIC: &[u8; 16] = b"SQLite format 3\0";
 const READER_BUSY_MS: u64 = 2000;
 
