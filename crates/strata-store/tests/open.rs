@@ -5,7 +5,10 @@ mod support;
 use std::fs;
 use std::path::PathBuf;
 
-use strata_store::{AttemptKind, AttemptState, DepsMain, DepsOrigin, Lifecycle, MoveState, NewProposal, ProposalDecision, Seam, Store};
+use strata_store::{
+    AttemptKind, AttemptState, DepsMain, DepsOrigin, Lifecycle, MoveState, NewProposal,
+    ProposalDecision, Seam, Store,
+};
 use strata_types::Code;
 use support::*;
 
@@ -14,11 +17,15 @@ fn header_u32(db: &std::path::Path, off: usize) -> u32 {
     u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn without_volatile(s: std::collections::BTreeMap<PathBuf, Snap>) -> std::collections::BTreeMap<PathBuf, Snap> {
+fn without_volatile(
+    s: std::collections::BTreeMap<PathBuf, Snap>,
+) -> std::collections::BTreeMap<PathBuf, Snap> {
     s.into_iter()
         .filter(|(p, _)| {
             let n = p.to_string_lossy();
-            !n.ends_with("store.db-wal") && !n.ends_with("store.db-shm") && !n.ends_with("clean-shutdown")
+            !n.ends_with("store.db-wal")
+                && !n.ends_with("store.db-shm")
+                && !n.ends_with("clean-shutdown")
         })
         .collect()
 }
@@ -32,7 +39,10 @@ fn open_creates_layout_on_empty_root() {
         }
         let s = env.open();
         let blobs = env.store_dir().join("blobs");
-        let fan: Vec<_> = fs::read_dir(&blobs).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let fan: Vec<_> = fs::read_dir(&blobs)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
         assert_eq!(fan.len(), 256);
         for i in 0..=255u8 {
             assert!(blobs.join(format!("{i:02x}")).is_dir());
@@ -70,7 +80,11 @@ fn interrupted_creation_is_resumed() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert!(tmp.iter().any(|n| n.starts_with("init-") && n.ends_with(".db")), "{tmp:?}");
+    assert!(
+        tmp.iter()
+            .any(|n| n.starts_with("init-") && n.ends_with(".db")),
+        "{tmp:?}"
+    );
     for (p, k) in snapshot(&env.root) {
         let n = p.to_string_lossy();
         if n.starts_with("store/tmp/") || n == "store/LOCK" {
@@ -167,7 +181,11 @@ fn open_pins_durable_pragmas() {
         ("foreign_keys", "1"),
         ("busy_timeout", "0"),
     ] {
-        assert_eq!(s.debug_pragma(true, name).unwrap().to_lowercase(), want, "writer {name}");
+        assert_eq!(
+            s.debug_pragma(true, name).unwrap().to_lowercase(),
+            want,
+            "writer {name}"
+        );
     }
     for (name, want) in [("query_only", "1"), ("foreign_keys", "1")] {
         assert_eq!(s.debug_pragma(false, name).unwrap(), want, "reader {name}");
@@ -182,9 +200,15 @@ fn open_pins_durable_pragmas() {
 fn patch_db(env: &Env, find: &[u8], with: &[u8]) {
     assert_eq!(find.len(), with.len(), "in-place patch must keep lengths");
     let wal = env.store_dir().join("store.db-wal");
-    assert!(!wal.exists() || fs::metadata(&wal).unwrap().len() == 0, "WAL not checkpointed");
+    assert!(
+        !wal.exists() || fs::metadata(&wal).unwrap().len() == 0,
+        "WAL not checkpointed"
+    );
     let mut bytes = fs::read(env.db()).unwrap();
-    let at = bytes.windows(find.len()).position(|w| w == find).unwrap_or_else(|| panic!("{:?} not found", String::from_utf8_lossy(find)));
+    let at = bytes
+        .windows(find.len())
+        .position(|w| w == find)
+        .unwrap_or_else(|| panic!("{:?} not found", String::from_utf8_lossy(find)));
     bytes[at..at + with.len()].copy_from_slice(with);
     fs::write(env.db(), &bytes).unwrap();
 }
@@ -220,9 +244,18 @@ fn open_refuses_schema_drift() {
     let edits = [
         ("drop table", Edit::Sql("DROP TABLE gc_runs;")),
         ("drop trigger", Edit::Sql("DROP TRIGGER blobs_no_update;")),
-        ("extra index", Edit::Sql("CREATE INDEX extra_idx ON blobs (size);")),
-        ("extra table", Edit::Sql("CREATE TABLE embeddings_x (id INTEGER PRIMARY KEY);")),
-        ("drop check", Edit::Patch("CHECK (size >= 0)", "CHECK (size >= 1)")),
+        (
+            "extra index",
+            Edit::Sql("CREATE INDEX extra_idx ON blobs (size);"),
+        ),
+        (
+            "extra table",
+            Edit::Sql("CREATE TABLE embeddings_x (id INTEGER PRIMARY KEY);"),
+        ),
+        (
+            "drop check",
+            Edit::Patch("CHECK (size >= 0)", "CHECK (size >= 1)"),
+        ),
         ("change type", Edit::Patch("ticket TEXT,", "ticket BLOB,")),
     ];
     for (what, edit) in edits {
@@ -232,12 +265,16 @@ fn open_refuses_schema_drift() {
             Edit::Sql(q) => {
                 let (c, _) = raw(&env.db(), true);
                 c.execute_batch(q).unwrap_or_else(|e| panic!("{what}: {e}"));
-                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(())).unwrap();
+                c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
+                    .unwrap();
             }
             Edit::Patch(f, w) => patch_db(&env, f.as_bytes(), w.as_bytes()),
         }
         let before = fs::read(env.db()).unwrap();
-        let e = env.try_open().err().unwrap_or_else(|| panic!("{what}: open succeeded"));
+        let e = env
+            .try_open()
+            .err()
+            .unwrap_or_else(|| panic!("{what}: open succeeded"));
         assert_reason(&e, Code::Corrupt, "schema");
         assert_eq!(fs::read(env.db()).unwrap(), before, "{what}: bytes changed");
         let e = Store::open_read_only(&env.root).err().unwrap();
@@ -252,8 +289,10 @@ fn open_refuses_unknown_user_version() {
         env.open().close().unwrap();
         {
             let c = bare(&env.db());
-            c.execute_batch(&format!("PRAGMA user_version = {v}")).unwrap();
-            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(())).unwrap();
+            c.execute_batch(&format!("PRAGMA user_version = {v}"))
+                .unwrap();
+            c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
+                .unwrap();
         }
         let before = fs::read(env.db()).unwrap();
         let e = env.try_open().err().unwrap();
@@ -269,8 +308,10 @@ fn open_leaves_unrelated_database_untouched() {
     fs::create_dir_all(env.store_dir()).unwrap();
     {
         let c = strata_store::sql::open(&env.db(), strata_store::sql::Mode::Private).unwrap();
-        c.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);").unwrap();
-        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(())).unwrap();
+        c.execute_batch("CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);")
+            .unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
+            .unwrap();
     }
     for side in ["store.db-wal", "store.db-shm", "store.db-tshm"] {
         let _ = fs::remove_file(env.store_dir().join(side));
@@ -296,14 +337,24 @@ fn second_writer_open_is_busy() {
     let before = snapshot(&env.store_dir());
     let e = env.try_open().err().unwrap();
     assert_code(&e, Code::Busy);
-    assert_eq!(detail(&e, "lock").and_then(|v| v.as_str()), Some("store-writer"));
+    assert_eq!(
+        detail(&e, "lock").and_then(|v| v.as_str()),
+        Some("store-writer")
+    );
     assert_eq!(snapshot(&env.store_dir()), before);
     let out = run_child(
         "second_writer_child",
-        &[("STRATA_ROOT", env.root.to_str().unwrap()), ("STRATA_CHECKOUT", env.checkout.to_str().unwrap())],
+        &[
+            ("STRATA_ROOT", env.root.to_str().unwrap()),
+            ("STRATA_CHECKOUT", env.checkout.to_str().unwrap()),
+        ],
     );
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "child failed: {text}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "child failed: {text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(text.contains("CHILD_BUSY_OK"), "{text}");
     let r = Store::open_read_only(&env.root).unwrap();
     assert!(r.is_read_only());
@@ -318,9 +369,14 @@ fn second_writer_child() {
     }
     let root = PathBuf::from(std::env::var("STRATA_ROOT").unwrap());
     let checkout = PathBuf::from(std::env::var("STRATA_CHECKOUT").unwrap());
-    let e = Store::open(&root, &[&checkout]).err().expect("second writer must fail");
+    let e = Store::open(&root, &[&checkout])
+        .err()
+        .expect("second writer must fail");
     assert_code(&e, Code::Busy);
-    assert_eq!(detail(&e, "lock").and_then(|v| v.as_str()), Some("store-writer"));
+    assert_eq!(
+        detail(&e, "lock").and_then(|v| v.as_str()),
+        Some("store-writer")
+    );
     let r = Store::open_read_only(&root).expect("read-only open");
     r.close().unwrap();
     println!("CHILD_BUSY_OK");
@@ -336,7 +392,9 @@ fn read_only_open_refuses_every_write() {
     let tree = strata_types::TreeOid::try_from("1".repeat(40)).unwrap();
     let head = strata_types::CommitOid::try_from("2".repeat(40)).unwrap();
     let at = std::time::SystemTime::now();
-    let attempt = w.begin_deps_attempt(&repo, &set('a'), AttemptKind::Build, at).unwrap();
+    let attempt = w
+        .begin_deps_attempt(&repo, &set('a'), AttemptKind::Build, at)
+        .unwrap();
     let proposal = NewProposal {
         repo: repo.clone(),
         origin: None,
@@ -349,7 +407,14 @@ fn read_only_open_refuses_every_write() {
         head: Some(head.clone()),
     };
     let pid = w.record_proposal(&proposal, None, at).unwrap().unwrap();
-    let main = DepsMain { repo: repo.clone(), tree: tree.clone(), head: head.clone(), inputs_hash: "a".repeat(64), set: set('a'), observed: at };
+    let main = DepsMain {
+        repo: repo.clone(),
+        tree: tree.clone(),
+        head: head.clone(),
+        inputs_hash: "a".repeat(64),
+        set: set('a'),
+        observed: at,
+    };
     w.set_deps_main(&main, None).unwrap();
     let empty = strata_types::DepsSet {
         id: set('c'),
@@ -359,9 +424,17 @@ fn read_only_open_refuses_every_write() {
         toolchain: "t".into(),
         dirs: vec![],
     };
-    w.record_deps_set(&empty, DepsOrigin::Empty, None, at).unwrap();
-    let base = strata_types::BaseGen { repo: repo.clone(), tree: tree.clone(), deps: set('c') };
-    let manifest = strata_types::BaseManifest { tree: tree.clone(), entries: Default::default() };
+    w.record_deps_set(&empty, DepsOrigin::Empty, None, at)
+        .unwrap();
+    let base = strata_types::BaseGen {
+        repo: repo.clone(),
+        tree: tree.clone(),
+        deps: set('c'),
+    };
+    let manifest = strata_types::BaseManifest {
+        tree: tree.clone(),
+        entries: Default::default(),
+    };
     w.record_base_gen(&base, &manifest, at).unwrap();
     let sid = strata_types::SessionId::try_from("s-aaaaaaaa".to_string()).unwrap();
     let sroot = env.root.join("sessions/s-aaaaaaaa");
@@ -370,14 +443,31 @@ fn read_only_open_refuses_every_write() {
         ticket: None,
         agent: None,
         root: sroot.clone(),
-        repos: [(repo.clone(), strata_types::WorkspaceState { base: base.clone(), head: head.clone(), path: sroot.join(repo.as_str()), tracked: true })]
-            .into_iter()
-            .collect(),
+        repos: [(
+            repo.clone(),
+            strata_types::WorkspaceState {
+                base: base.clone(),
+                head: head.clone(),
+                path: sroot.join(repo.as_str()),
+                tracked: true,
+            },
+        )]
+        .into_iter()
+        .collect(),
     };
     w.create_session(&session, at).unwrap();
-    assert!(w.set_lifecycle(&sid, Lifecycle::Creating, Lifecycle::Active, None, at).unwrap());
-    let mv = w.begin_move(&sid, &repo, &base, &head, &sroot.join(".m"), at).unwrap();
-    std::fs::create_dir_all(env.root.join("bases/app/.staging/0123456789abcdef0123456789abcdef")).unwrap();
+    assert!(
+        w.set_lifecycle(&sid, Lifecycle::Creating, Lifecycle::Active, None, at)
+            .unwrap()
+    );
+    let mv = w
+        .begin_move(&sid, &repo, &base, &head, &sroot.join(".m"), at)
+        .unwrap();
+    std::fs::create_dir_all(
+        env.root
+            .join("bases/app/.staging/0123456789abcdef0123456789abcdef"),
+    )
+    .unwrap();
     let cp = strata_types::Checkpoint {
         id: strata_types::CheckpointId::try_from(1u64).unwrap(),
         session: sid.clone(),
@@ -425,12 +515,23 @@ fn read_only_open_refuses_every_write() {
         r.put_blob_rooted(&src, &f).err().unwrap(),
         r.put_bytes(b"would be new").err().unwrap(),
         // Task 3
-        r.begin_deps_attempt(&repo, &set('c'), AttemptKind::Adopt, at).err().unwrap(),
-        r.set_deps_attempt_pid(attempt, 42).err().unwrap(),
-        r.set_deps_attempt_pid(attempt, 0).err().unwrap(),
-        r.end_deps_attempt(attempt, AttemptState::Failed, &strata_types::StrataError { code: Code::Unknown, message: "x".into(), detail: None }, at)
+        r.begin_deps_attempt(&repo, &set('c'), AttemptKind::Adopt, at)
             .err()
             .unwrap(),
+        r.set_deps_attempt_pid(attempt, 42).err().unwrap(),
+        r.set_deps_attempt_pid(attempt, 0).err().unwrap(),
+        r.end_deps_attempt(
+            attempt,
+            AttemptState::Failed,
+            &strata_types::StrataError {
+                code: Code::Unknown,
+                message: "x".into(),
+                detail: None,
+            },
+            at,
+        )
+        .err()
+        .unwrap(),
         r.record_deps_set(
             &strata_types::DepsSet {
                 id: set('a'),
@@ -448,36 +549,74 @@ fn read_only_open_refuses_every_write() {
         .unwrap(),
         r.record_proposal(&proposal, Some(pid), at).err().unwrap(),
         r.promote_proposal(pid, &tree, &head, at).err().unwrap(),
-        r.decide_proposal(pid, ProposalDecision::Applied, at).err().unwrap(),
+        r.decide_proposal(pid, ProposalDecision::Applied, at)
+            .err()
+            .unwrap(),
         r.set_deps_main(&main, Some(&main)).err().unwrap(),
         // Task 4
         r.record_base_gen(&base, &manifest, at).err().unwrap(),
         // Task 5
         r.create_session(&session, at).err().unwrap(),
         r.set_session_phase(&sid, "x").err().unwrap(),
-        r.set_lifecycle(&sid, Lifecycle::Active, Lifecycle::Removing, None, at).err().unwrap(),
+        r.set_lifecycle(&sid, Lifecycle::Active, Lifecycle::Removing, None, at)
+            .err()
+            .unwrap(),
         r.record_seeds(&sid, &repo, &[]).err().unwrap(),
-        r.begin_move(&sid, &repo, &base, &head, &sroot.join(".n"), at).err().unwrap(),
+        r.begin_move(&sid, &repo, &base, &head, &sroot.join(".n"), at)
+            .err()
+            .unwrap(),
         r.set_move_phase(&sid, &repo, mv, "x").err().unwrap(),
-        r.set_move_state(&sid, &repo, mv, MoveState::Preparing, MoveState::Refused, None, at).err().unwrap(),
+        r.set_move_state(
+            &sid,
+            &repo,
+            mv,
+            MoveState::Preparing,
+            MoveState::Refused,
+            None,
+            at,
+        )
+        .err()
+        .unwrap(),
         r.finish_move(&sid, &repo, mv, &[], at).err().unwrap(),
-        r.fail_move(&sid, &repo, mv, &serde_json::json!(1), at).err().unwrap(),
+        r.fail_move(&sid, &repo, mv, &serde_json::json!(1), at)
+            .err()
+            .unwrap(),
         r.resolve_move(&sid, &repo, mv, false, at).err().unwrap(),
-        r.set_old_tree(&sid, &repo, mv, &sroot.join(".o")).err().unwrap(),
-        r.retire_dir(&env.root.join("bases/app/.staging/0123456789abcdef0123456789abcdef")).err().unwrap(),
+        r.set_old_tree(&sid, &repo, mv, &sroot.join(".o"))
+            .err()
+            .unwrap(),
+        r.retire_dir(
+            &env.root
+                .join("bases/app/.staging/0123456789abcdef0123456789abcdef"),
+        )
+        .err()
+        .unwrap(),
         // Task 6
         r.record_checkpoint(cp.clone()).err().unwrap(),
         // Task 7
         r.record_publish(
             &strata_types::ReleaseGroup {
                 id: 0,
-                batches: vec![strata_types::Batch { session: sid.clone(), repo: repo.clone(), checkpoint: cpid, paths: vec![f.clone()] }],
+                batches: vec![strata_types::Batch {
+                    session: sid.clone(),
+                    repo: repo.clone(),
+                    checkpoint: cpid,
+                    paths: vec![f.clone()],
+                }],
             },
             at,
         )
         .err()
         .unwrap(),
-        r.set_publish_phase(1, strata_store::PublishPhase::Running, strata_store::PublishPhase::Done, None, at).err().unwrap(),
+        r.set_publish_phase(
+            1,
+            strata_store::PublishPhase::Running,
+            strata_store::PublishPhase::Done,
+            None,
+            at,
+        )
+        .err()
+        .unwrap(),
         r.record_ref_change(&strata_store::RefChange {
             at,
             repo: repo.clone(),
@@ -521,9 +660,20 @@ fn quick_check_runs_only_after_unclean_exit() {
     env.open().close().unwrap();
     let root_page: i64 = {
         let c = bare(&env.db());
-        c.query_row("SELECT rootpage FROM sqlite_schema WHERE name = 'blobs'", [], |r| r.get(0)).unwrap()
+        c.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name = 'blobs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
-    assert!(!env.store_dir().join("store.db-wal").exists() || fs::metadata(env.store_dir().join("store.db-wal")).unwrap().len() == 0);
+    assert!(
+        !env.store_dir().join("store.db-wal").exists()
+            || fs::metadata(env.store_dir().join("store.db-wal"))
+                .unwrap()
+                .len()
+                == 0
+    );
     let mut bytes = fs::read(env.db()).unwrap();
     let page = 4096usize;
     let off = (root_page as usize - 1) * page;
@@ -543,6 +693,57 @@ fn quick_check_runs_only_after_unclean_exit() {
     assert_reason(&e, Code::Corrupt, "sqlite");
     drop(s); // no close: no marker
     assert!(!env.store_dir().join("clean-shutdown").exists());
-    let e = env.try_open().err().expect("unclean reopen runs quick_check");
+    let e = env
+        .try_open()
+        .err()
+        .expect("unclean reopen runs quick_check");
     assert_reason(&e, Code::Corrupt, "sqlite");
+}
+
+#[test]
+fn open_with_hooks_reports_stages_and_quick_check() {
+    let td = tempfile::tempdir().unwrap();
+    let root = td.path().join("strata");
+    let mut first_events = Vec::new();
+    let store = Store::open_with_hooks(&root, &[], |_| Ok(()), |ev| first_events.push(ev)).unwrap();
+    let first_stages: Vec<_> = first_events.iter().map(|e| e.stage).collect();
+    assert!(first_stages.contains(&strata_store::StoreOpenStage::OpeningStore));
+    assert!(first_stages.contains(&strata_store::StoreOpenStage::CheckingSchema));
+    // Clean close writes clean-shutdown marker.
+    store.close().unwrap();
+
+    // Clean reopen should NOT emit QuickCheck.
+    let mut clean_events = Vec::new();
+    let store2 =
+        Store::open_with_hooks(&root, &[], |_| Ok(()), |ev| clean_events.push(ev)).unwrap();
+    let clean_stages: Vec<_> = clean_events.iter().map(|e| e.stage).collect();
+    assert_eq!(
+        clean_stages,
+        vec![
+            strata_store::StoreOpenStage::OpeningStore,
+            strata_store::StoreOpenStage::CheckingSchema,
+        ]
+    );
+    assert!(
+        clean_events
+            .iter()
+            .all(|e| e.db_bytes.is_some_and(|b| b > 0))
+    );
+    // Drop without close() simulates unclean shutdown (no clean-shutdown marker).
+    drop(store2);
+
+    let mut unclean_events = Vec::new();
+    let store3 =
+        Store::open_with_hooks(&root, &[], |_| Ok(()), |ev| unclean_events.push(ev)).unwrap();
+    let unclean_stages: Vec<_> = unclean_events.iter().map(|e| e.stage).collect();
+    assert_eq!(
+        unclean_stages,
+        vec![
+            strata_store::StoreOpenStage::OpeningStore,
+            strata_store::StoreOpenStage::CheckingSchema,
+            strata_store::StoreOpenStage::QuickCheck,
+        ]
+    );
+    assert!(unclean_events[2].db_bytes.is_some_and(|b| b > 0));
+    store3.close().unwrap();
 }

@@ -25,7 +25,7 @@ use strata_deps::InstallEnv;
 use strata_gitio::Git;
 use strata_overlay::{Base, Checkpointed, WorkspaceRef};
 use strata_session::{BeforeCheckpoint, RecoverReport, Sessions};
-use strata_store::{PublishPhase, Store};
+use strata_store::{PublishPhase, Store, StoreOpenEvent, StoreOpenStage};
 use strata_types::{CheckpointReason, Code, Config, RepoId, RepoName, StrataError};
 
 use crate::confirm_flow::{self, Pins};
@@ -402,11 +402,34 @@ fn read_config(opts: &Options) -> Result<(String, Config)> {
 /// moves into the [`Core`] only on success; on an error it stays in
 /// `instance`, so `main` can retry without letting another daemon in
 /// (§5.1a, waiting for the store).
+fn report_store_open(progress: &crate::waiting::WaitState, event: StoreOpenEvent) {
+    let detail = event
+        .db_bytes
+        .map(|b| format!("{} store.db", crate::waiting::format_bytes(b)));
+    let (stage, label) = match event.stage {
+        StoreOpenStage::OpeningStore => ("opening_store", "Opening store"),
+        StoreOpenStage::CheckingSchema => ("checking_schema", "Checking store schema"),
+        StoreOpenStage::QuickCheck => ("quick_check", "Checking store integrity"),
+        StoreOpenStage::Migrating => ("migrating", "Migrating store schema"),
+    };
+    progress.set_progress(stage, label, None, None, detail, true);
+}
+
 pub fn prepare_locked(
     opts: Options,
     confirmer: Confirmer,
     open_git: &(impl Fn(&Path) -> Result<Git> + Clone + Send + Sync + 'static),
     instance: &mut Option<InstanceLock>,
+) -> Result<Core> {
+    prepare_locked_with_progress(opts, confirmer, open_git, instance, None)
+}
+
+pub fn prepare_locked_with_progress(
+    opts: Options,
+    confirmer: Confirmer,
+    open_git: &(impl Fn(&Path) -> Result<Git> + Clone + Send + Sync + 'static),
+    instance: &mut Option<InstanceLock>,
+    progress: Option<&crate::waiting::WaitState>,
 ) -> Result<Core> {
     if instance.is_none() {
         return Err(StrataError::new(
@@ -434,10 +457,15 @@ pub fn prepare_locked(
     }
     // 6. The store checks its own clean-shutdown marker.
     let checkouts: Vec<&Path> = config.repos.values().map(|r| r.path.as_path()).collect();
-    let store = Arc::new(store_state::open(
+    let store = Arc::new(store_state::open_with_progress(
         &opts.config_dir,
         &config.paths.root,
         &checkouts,
+        |ev| {
+            if let Some(p) = progress {
+                report_store_open(p, ev);
+            }
+        },
     )?);
     // deps-drift §2.4: publish's install-input snapshots of a stopped daemon.
     for p in strata_deps::clean_snapshots(&config.paths) {
@@ -453,7 +481,30 @@ pub fn prepare_locked(
     // 7. One Git per repo; two names for one repository → NameTaken.
     let mut gits = BTreeMap::new();
     let mut ids: BTreeMap<RepoId, RepoName> = BTreeMap::new();
-    for (name, rc) in &config.repos {
+    let repo_total = config.repos.len() as u64;
+    if let Some(p) = progress
+        && repo_total > 0
+    {
+        p.set_progress(
+            "opening_repos",
+            "Opening repositories",
+            Some(0),
+            Some(repo_total),
+            None,
+            false,
+        );
+    }
+    for (idx, (name, rc)) in config.repos.iter().enumerate() {
+        if let Some(p) = progress {
+            p.set_progress(
+                "opening_repos",
+                "Opening repositories",
+                Some(idx as u64),
+                Some(repo_total),
+                Some(name.as_str().to_owned()),
+                false,
+            );
+        }
         let git = open_git(&rc.path)?;
         let id = git.repo_id();
         if let Some(other) = ids.get(&id) {
@@ -465,6 +516,16 @@ pub fn prepare_locked(
         }
         ids.insert(id, name.clone());
         gits.insert(name.clone(), git);
+        if let Some(p) = progress {
+            p.set_progress(
+                "opening_repos",
+                "Opening repositories",
+                Some((idx + 1) as u64),
+                Some(repo_total),
+                Some(name.as_str().to_owned()),
+                false,
+            );
+        }
     }
     let locks = Locks::new(config.repos.keys().cloned(), opts.lock_wait);
     locks.set_store(store.clone());
@@ -739,6 +800,13 @@ pub struct Daemon<'a> {
 impl<'a> Daemon<'a> {
     /// Steps 8–11.
     pub fn start(core: &'a Core) -> Result<Daemon<'a>> {
+        Self::start_with_progress(core, None)
+    }
+
+    pub fn start_with_progress(
+        core: &'a Core,
+        progress: Option<&crate::waiting::WaitState>,
+    ) -> Result<Daemon<'a>> {
         let _admission = core.admit();
         // Review P1-5: a ref transaction killed between prepare and commit
         // (SIGKILL, power loss, our own killpg) leaves `refs/strata/*.lock`;
@@ -769,14 +837,50 @@ impl<'a> Daemon<'a> {
         )?
         .with_catalog(core);
         // 9. recover, then gc per repo under its write lock.
-        let recovered = sessions.recover()?;
+        let recovered = sessions.recover_with_progress(|done, total| {
+            if let Some(p) = progress {
+                let indeterminate = total == 0;
+                p.set_progress(
+                    "scanning_sessions",
+                    "Scanning sessions",
+                    if indeterminate { None } else { Some(done) },
+                    if indeterminate { None } else { Some(total) },
+                    None,
+                    indeterminate,
+                );
+            }
+        })?;
         for p in &recovered.orphans_retired {
             tracing::warn!(path = %p.display(), "recover retired an orphan session directory");
         }
         // status-perf A1: status reads old-tree verdicts the `old-tree`
         // thread makes (started by `serve`, so after this recover).
         sessions.set_old_tree_mode(strata_session::OldTreeMode::Deferred);
+        let reconcile_total = (core.config.repos.len() + core.gits.len()) as u64;
+        let mut reconcile_done: u64 = 0;
+        if let Some(p) = progress
+            && reconcile_total > 0
+        {
+            p.set_progress(
+                "reconciling",
+                "Reconciling repositories",
+                Some(0),
+                Some(reconcile_total),
+                None,
+                false,
+            );
+        }
         for repo in core.config.repos.keys() {
+            if let Some(p) = progress {
+                p.set_progress(
+                    "reconciling",
+                    "Reconciling repositories",
+                    Some(reconcile_done),
+                    Some(reconcile_total),
+                    Some(repo.as_str().to_owned()),
+                    false,
+                );
+            }
             if let Err(e) = core
                 .locks
                 .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
@@ -784,6 +888,17 @@ impl<'a> Daemon<'a> {
                 core.warnings.add(DaemonWarning::VerifyFailed {
                     message: format!("gc {repo}: {}", e.message),
                 });
+            }
+            reconcile_done += 1;
+            if let Some(p) = progress {
+                p.set_progress(
+                    "reconciling",
+                    "Reconciling repositories",
+                    Some(reconcile_done),
+                    Some(reconcile_total),
+                    Some(repo.as_str().to_owned()),
+                    false,
+                );
             }
         }
         // 10. Running → Unknown, then reconcile any Unknown row whose commit is
@@ -811,10 +926,22 @@ impl<'a> Daemon<'a> {
                 core.reconcile_unknown_from_tracking_locked(git, repo, &rc.publish.branch);
                 Ok(())
             });
+            reconcile_done += 1;
+            if let Some(p) = progress {
+                p.set_progress(
+                    "reconciling",
+                    "Reconciling repositories",
+                    Some(reconcile_done),
+                    Some(reconcile_total),
+                    Some(repo.as_str().to_owned()),
+                    false,
+                );
+            }
         }
         for rec in core.store.open_publishes()? {
             if rec.phase == PublishPhase::Unknown {
-                core.warnings.add(DaemonWarning::UnknownPublish { id: rec.group.id });
+                core.warnings
+                    .add(DaemonWarning::UnknownPublish { id: rec.group.id });
             }
         }
         // rm-followups §1.6 rule 4: each repo's rebase_pending rows are
@@ -850,6 +977,9 @@ impl<'a> Daemon<'a> {
         }
         if core.store.is_poisoned() {
             core.warnings.add(DaemonWarning::StorePoisoned);
+        }
+        if let Some(p) = progress {
+            p.set_progress("ready", "Ready", Some(1), Some(1), None, false);
         }
         Ok(Daemon {
             core,

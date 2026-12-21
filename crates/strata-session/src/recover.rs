@@ -73,7 +73,10 @@ impl Sessions<'_> {
     }
 
     fn is_live_staging(&self, p: &Path) -> bool {
-        self.live_staging.lock().unwrap_or_else(|x| x.into_inner()).contains(p)
+        self.live_staging
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .contains(p)
     }
 
     /// §5.5 `leftovers()`: read-only. Staging directories this process is
@@ -123,15 +126,31 @@ impl Sessions<'_> {
     /// request. Only the store's codes pass through; per-item failures go
     /// into `errors`.
     pub fn recover(&self) -> Result<RecoverReport> {
+        self.recover_with_progress(|_, _| {})
+    }
+
+    /// Like [`recover`](Self::recover), reporting `(scanned, total)` sessions
+    /// as Step 1 walks the store's sessions.
+    pub fn recover_with_progress(
+        &self,
+        mut on_progress: impl FnMut(u64, u64),
+    ) -> Result<RecoverReport> {
         let mut rep = RecoverReport::default();
         let root = &self.config.paths.root;
 
         // Step 1: Creating and Removing sessions become Unknown.
-        for rec in self.store.sessions()? {
+        let sessions = self.store.sessions()?;
+        let total = sessions.len() as u64;
+        on_progress(0, total);
+        for (idx, rec) in sessions.into_iter().enumerate() {
+            let step = (idx + 1) as u64;
             let (op, first) = match rec.lifecycle {
                 Lifecycle::Creating => (SceneOp::New, "root"),
                 Lifecycle::Removing => (SceneOp::Remove, "retire"),
-                _ => continue,
+                _ => {
+                    on_progress(step, total);
+                    continue;
+                }
             };
             let id = rec.manifest.id.clone();
             let phase = rec.phase.clone().unwrap_or_else(|| first.to_string());
@@ -168,6 +187,7 @@ impl Sessions<'_> {
                 ),
                 Err(e) => rep.errors.push(e),
             }
+            on_progress(step, total);
         }
 
         // Step 2: open move intents. Preparing ones never reached the swap:

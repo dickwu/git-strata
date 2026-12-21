@@ -8,22 +8,32 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 use strata_apfs::{IoSide, classify_io_error, full_fsync};
-use strata_store::Store;
+use strata_store::{Store, StoreOpenEvent};
 use strata_types::{Code, STORE_SCHEMA, StrataError, serde_rfc3339};
 
 use crate::Result;
 
 /// Replace the last snapshot only when the store is about to change schema
 /// or has finished opening. A rejected open can leave valid evidence intact.
-pub(super) fn open(config_dir: &Path, root: &Path, checkouts: &[&Path]) -> Result<Store> {
+pub(super) fn open_with_progress(
+    config_dir: &Path,
+    root: &Path,
+    checkouts: &[&Path],
+    on_progress: impl FnMut(StoreOpenEvent),
+) -> Result<Store> {
     let mut migrated_from = None;
-    let store = Store::open_with_schema_hook(root, checkouts, |from| {
-        migrated_from = from;
-        write(
-            config_dir,
-            json!({ "root": root, "migrating_to": STORE_SCHEMA }),
-        )
-    })?;
+    let store = Store::open_with_hooks(
+        root,
+        checkouts,
+        |from| {
+            migrated_from = from;
+            write(
+                config_dir,
+                json!({ "root": root, "migrating_to": STORE_SCHEMA }),
+            )
+        },
+        on_progress,
+    )?;
 
     let at = serde_rfc3339::format(&SystemTime::now())
         .map_err(|e| StrataError::new(Code::Unknown, e))?;

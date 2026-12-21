@@ -31,8 +31,8 @@ mod gens;
 mod marks;
 mod move_activity;
 mod open;
-mod records;
 mod purge;
+mod records;
 mod retire;
 mod rm_state;
 mod schema;
@@ -47,9 +47,10 @@ mod vfs;
 pub use close_guard::{IfUnchanged, PendingKey};
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
-pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
-pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
 #[cfg(feature = "test-seams")]
+pub use open::{StoreOpenEvent, StoreOpenStage};
+pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
+pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
 pub use seams::{Seam, SyncCounts};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
@@ -105,7 +106,11 @@ impl Store {
 
     /// `bases/<repo>/<tree>/<deps>/`
     pub fn base_dir(&self, g: &BaseGen) -> PathBuf {
-        self.root.join("bases").join(g.repo.as_str()).join(g.tree.as_str()).join(g.deps.as_str())
+        self.root
+            .join("bases")
+            .join(g.repo.as_str())
+            .join(g.tree.as_str())
+            .join(g.deps.as_str())
     }
 
     /// `deps/<repo>/<deps>/`
@@ -115,7 +120,11 @@ impl Store {
 
     /// `deps/<repo>/.staging/<attempt>/`
     pub fn deps_staging_dir(&self, repo: &RepoName, attempt: u64) -> PathBuf {
-        self.root.join("deps").join(repo.as_str()).join(".staging").join(attempt.to_string())
+        self.root
+            .join("deps")
+            .join(repo.as_str())
+            .join(".staging")
+            .join(attempt.to_string())
     }
 }
 

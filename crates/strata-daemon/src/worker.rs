@@ -58,7 +58,15 @@ pub fn serve(
         }
     };
     let got = waiting::wait_until(
-        || startup::prepare_locked(opts.clone(), confirmer(), &open_git, &mut instance),
+        || {
+            startup::prepare_locked_with_progress(
+                opts.clone(),
+                confirmer(),
+                &open_git,
+                &mut instance,
+                Some(&state),
+            )
+        },
         Policy::PRODUCTION,
         &|| TERM.load(Ordering::SeqCst),
         &|line| alert(line),
@@ -94,7 +102,7 @@ pub fn serve(
     };
     state.starting();
     let result = (|| {
-        let daemon = Daemon::start(&core)?;
+        let daemon = Daemon::start_with_progress(&core, Some(&state))?;
         // session.md D53: back-to-back `new`/`add` reuse a fetch younger
         // than this (publish fetches for itself). Tests keep the default 0.
         daemon

@@ -33,6 +33,23 @@ use crate::{Result, Store};
 /// Entries a strata root may hold. `search` is the daemon's search index
 /// (strata-search); incident 2026-10-27: a root holding it was refused.
 /// `handoff` holds run directories outside the session worktrees.
+/// Stage of `Store::open_with_hooks` reported to startup progress observers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreOpenStage {
+    OpeningStore,
+    CheckingSchema,
+    QuickCheck,
+    Migrating,
+}
+
+/// One progress event emitted while opening a store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreOpenEvent {
+    pub stage: StoreOpenStage,
+    /// Size of `store/store.db` in bytes when known.
+    pub db_bytes: Option<u64>,
+}
+
 pub(crate) const LAYOUT_NAMES: [&str; 7] = [
     "store", "bases", "deps", "sessions", "daemon", "search", "handoff",
 ];
@@ -455,7 +472,19 @@ impl Store {
     pub fn open_with_schema_hook(
         root: &Path,
         checkouts: &[&Path],
+        before_schema_change: impl FnMut(Option<u32>) -> Result<()>,
+    ) -> Result<Store> {
+        Self::open_with_hooks(root, checkouts, before_schema_change, |_| {})
+    }
+
+    /// Like [`open_with_schema_hook`](Self::open_with_schema_hook), also
+    /// reporting startup open stages (`OpeningStore`, `CheckingSchema`,
+    /// `QuickCheck`, `Migrating`) to `on_progress`.
+    pub fn open_with_hooks(
+        root: &Path,
+        checkouts: &[&Path],
         mut before_schema_change: impl FnMut(Option<u32>) -> Result<()>,
+        mut on_progress: impl FnMut(StoreOpenEvent),
     ) -> Result<Store> {
         if !root.is_absolute() {
             return Err(err(
@@ -473,7 +502,7 @@ impl Store {
         // a store in a directory that is not one. (An error here is left
         // to steps 3 and 4 to classify.)
         if let Ok(true) = exists(&root.join("store").join("store.db")) {
-            return open_existing(root, None, &mut before_schema_change);
+            return open_existing(root, None, &mut before_schema_change, &mut on_progress);
         }
         // 3. look at <root>
         match retry_eintr(|| fs::metadata(root)) {
@@ -515,7 +544,7 @@ impl Store {
         let db = store_dir.join("store.db");
         // 4.
         if exists(&db).map_err(|e| ioe(&e, IoSide::Read, &db, "open"))? {
-            return open_existing(root, None, &mut before_schema_change);
+            return open_existing(root, None, &mut before_schema_change, &mut on_progress);
         }
         for d in ["bases", "deps", "sessions"] {
             let p = root.join(d);
@@ -532,7 +561,7 @@ impl Store {
         }
         let anc = retry_eintr(|| nearest_existing_ancestor(root))
             .map_err(|e| classify_io_error(&e, IoSide::Read, root))?;
-        create(root, &anc, &mut before_schema_change)
+        create(root, &anc, &mut before_schema_change, &mut on_progress)
     }
 
     pub fn open_read_only(root: &Path) -> Result<Store> {
@@ -682,7 +711,12 @@ fn create(
     root: &Path,
     anc: &Path,
     before_schema_change: &mut impl FnMut(Option<u32>) -> Result<()>,
+    on_progress: &mut impl FnMut(StoreOpenEvent),
 ) -> Result<Store> {
+    on_progress(StoreOpenEvent {
+        stage: StoreOpenStage::OpeningStore,
+        db_bytes: None,
+    });
     let mut created = Vec::new();
     // <root> and any missing parents below the nearest existing ancestor
     let mut chain = Vec::new();
@@ -706,7 +740,7 @@ fn create(
     let lock = take_lock(&store_dir)?;
     let db = store_dir.join("store.db");
     if exists(&db).map_err(|e| ioe(&e, IoSide::Read, &db, "init"))? {
-        return open_existing(root, Some(lock), before_schema_change);
+        return open_existing(root, Some(lock), before_schema_change, on_progress);
     }
     // 6. probe clonefile
     let probe = tmp.join(format!("probe-{}", hex32()));
@@ -795,7 +829,7 @@ fn create(
     before_schema_change(None)?;
     rename_excl(&tdb, &db).map_err(|e| ioe(&e, IoSide::Write, &db, "init"))?;
     full_sync_path(&store_dir, "init", errors::UNCERTAIN)?;
-    open_existing(root, Some(lock), before_schema_change)
+    open_existing(root, Some(lock), before_schema_change, on_progress)
 }
 
 /// §5.2, the writer path (from step 1, or step 2 with L1 already held).
@@ -803,6 +837,7 @@ fn open_existing(
     root: &Path,
     lock: Option<File>,
     before_schema_change: &mut impl FnMut(Option<u32>) -> Result<()>,
+    on_progress: &mut impl FnMut(StoreOpenEvent),
 ) -> Result<Store> {
     let store_dir = root.join("store");
     let lock = match lock {
@@ -810,6 +845,11 @@ fn open_existing(
         None => take_lock(&store_dir)?,
     };
     let db = store_dir.join("store.db");
+    let db_bytes = retry_eintr(|| fs::metadata(&db)).ok().map(|m| m.len());
+    on_progress(StoreOpenEvent {
+        stage: StoreOpenStage::OpeningStore,
+        db_bytes,
+    });
     check_header(&db)?;
     let real_root =
         retry_eintr(|| fs::canonicalize(root)).map_err(|e| ioe(&e, IoSide::Read, root, "open"))?;
@@ -820,6 +860,10 @@ fn open_existing(
         .map_err(|e| sql(e, "open", NOT_WRITTEN))?;
     let v = check_identity(&c, "open")?;
     pin_writer(&c, "open")?;
+    on_progress(StoreOpenEvent {
+        stage: StoreOpenStage::CheckingSchema,
+        db_bytes,
+    });
     check_schema(&c, "open", v)?;
     // The marker goes first: a migration that fails or dies below must
     // never leave a stale clean-shutdown claim behind.
@@ -835,13 +879,25 @@ fn open_existing(
         })?;
         full_sync_path(&rstore, "open", errors::UNCERTAIN)?;
     } else {
+        on_progress(StoreOpenEvent {
+            stage: StoreOpenStage::QuickCheck,
+            db_bytes,
+        });
         quick_check_on(&c)?;
         checked = true;
     }
     if v < LATEST {
         if !checked {
+            on_progress(StoreOpenEvent {
+                stage: StoreOpenStage::QuickCheck,
+                db_bytes,
+            });
             quick_check_on(&c)?;
         }
+        on_progress(StoreOpenEvent {
+            stage: StoreOpenStage::Migrating,
+            db_bytes,
+        });
         migrate(&c, &rstore, &rdb, v, before_schema_change)?;
     }
     Ok(new_store(root, real_root, false, c, Some(lock)))

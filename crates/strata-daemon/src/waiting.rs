@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strata_types::{Code, StrataError};
 
@@ -54,7 +55,10 @@ pub struct Backoff {
 
 impl Backoff {
     pub fn new(first: Duration, cap: Duration) -> Backoff {
-        Backoff { next: first.min(cap), cap }
+        Backoff {
+            next: first.min(cap),
+            cap,
+        }
     }
 
     /// The wait before the next attempt; the one after doubles (to `cap`).
@@ -96,7 +100,9 @@ impl ErrorLog {
 /// migration COMMIT (store.md §4.4: only a fresh process re-runs WAL
 /// recovery, so the daemon must exit and let launchd start a new one).
 pub fn retryable(e: &StrataError) -> bool {
-    let Some(d) = e.detail.as_ref() else { return false };
+    let Some(d) = e.detail.as_ref() else {
+        return false;
+    };
     if matches!(
         d.get("reason").and_then(Value::as_str),
         Some("daemon_running" | "test_seams" | "no_instance_lock" | "migration_commit")
@@ -108,7 +114,12 @@ pub fn retryable(e: &StrataError) -> bool {
 
 /// The key two errors are "the same" by: code, message and errno.
 fn error_key(e: &StrataError) -> String {
-    let errno = e.detail.as_ref().and_then(|d| d.get("errno")).cloned().unwrap_or(Value::Null);
+    let errno = e
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("errno"))
+        .cloned()
+        .unwrap_or(Value::Null);
     format!("{}|{}|{}", e.code, e.message, errno)
 }
 
@@ -134,7 +145,10 @@ pub fn wait_until<T>(
         match attempt() {
             Ok(v) => {
                 if n > 1 {
-                    log(&format!("store available after {n} attempts ({}s)", started.elapsed().as_secs()));
+                    log(&format!(
+                        "store available after {n} attempts ({}s)",
+                        started.elapsed().as_secs()
+                    ));
                 }
                 return Ok(Some(v));
             }
@@ -153,7 +167,11 @@ pub fn wait_until<T>(
                     if stop() {
                         return Ok(None);
                     }
-                    std::thread::sleep(policy.tick.min(until.saturating_duration_since(Instant::now())));
+                    std::thread::sleep(
+                        policy
+                            .tick
+                            .min(until.saturating_duration_since(Instant::now())),
+                    );
                 }
             }
             Err(e) => return Err(e),
@@ -162,41 +180,137 @@ pub fn wait_until<T>(
 }
 
 fn unix_now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Live daemon startup / store scan progress reported in `Busy` / `starting` replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupProgress {
+    pub stage: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub elapsed_ms: u64,
+    pub indeterminate: bool,
+}
+
+/// Format a byte count for human-readable startup progress detail (e.g. `2.3 GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * KIB;
+    const GIB: f64 = 1024.0 * MIB;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.1} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+struct WaitInner {
+    started_at: Instant,
+    value: Value,
+    progress: Option<StartupProgress>,
 }
 
 /// What the waiting socket answers with; shared with `main`'s loop.
 #[derive(Clone)]
-pub struct WaitState(Arc<Mutex<Value>>);
+pub struct WaitState(Arc<Mutex<WaitInner>>);
 
 impl Default for WaitState {
     fn default() -> Self {
-        WaitState(Arc::new(Mutex::new(json!({ "state": "starting", "since": unix_now(), "attempts": 0 }))))
+        let progress = StartupProgress {
+            stage: "opening_store".to_owned(),
+            label: "Opening store".to_owned(),
+            current: None,
+            total: None,
+            percent: None,
+            detail: None,
+            elapsed_ms: 0,
+            indeterminate: true,
+        };
+        WaitState(Arc::new(Mutex::new(WaitInner {
+            started_at: Instant::now(),
+            value: json!({ "state": "starting", "since": unix_now(), "attempts": 0 }),
+            progress: Some(progress),
+        })))
     }
 }
 
 impl WaitState {
+    /// Update the live startup progress snapshot.
+    pub fn set_progress(
+        &self,
+        stage: impl Into<String>,
+        label: impl Into<String>,
+        current: Option<u64>,
+        total: Option<u64>,
+        detail: Option<String>,
+        indeterminate: bool,
+    ) {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let percent = match (indeterminate, current, total) {
+            (false, Some(c), Some(t)) if t > 0 => {
+                Some(((c.saturating_mul(100)) / t).min(100) as u8)
+            }
+            _ => None,
+        };
+        inner.progress = Some(StartupProgress {
+            stage: stage.into(),
+            label: label.into(),
+            current,
+            total,
+            percent,
+            detail,
+            elapsed_ms: inner.started_at.elapsed().as_millis() as u64,
+            indeterminate,
+        });
+    }
+
     /// A failed attempt: `store_unavailable` with the error and the next try.
     pub fn failed(&self, e: &StrataError, attempts: u32, wait: Duration) {
-        let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        v["state"] = json!("store_unavailable");
-        v["attempts"] = json!(attempts);
-        v["last_error"] = serde_json::to_value(e).unwrap_or(Value::Null);
-        v["last_error_at"] = json!(unix_now());
-        v["next_retry_in_ms"] = json!(wait.as_millis() as u64);
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.value["state"] = json!("store_unavailable");
+        inner.value["attempts"] = json!(attempts);
+        inner.value["last_error"] = serde_json::to_value(e).unwrap_or(Value::Null);
+        inner.value["last_error_at"] = json!(unix_now());
+        inner.value["next_retry_in_ms"] = json!(wait.as_millis() as u64);
     }
 
     /// The store opened; the rest of startup (recover, gc) is running.
     pub fn starting(&self) {
-        let mut v = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        v["state"] = json!("starting");
-        if let Some(o) = v.as_object_mut() {
+        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        inner.value["state"] = json!("starting");
+        if let Some(o) = inner.value.as_object_mut() {
             o.remove("next_retry_in_ms");
         }
     }
 
     pub fn snapshot(&self) -> Value {
-        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        let inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut v = inner.value.clone();
+        if v["state"].as_str() == Some("starting")
+            && let Some(mut p) = inner.progress.clone()
+        {
+            p.elapsed_ms = inner.started_at.elapsed().as_millis() as u64;
+            if let Ok(pv) = serde_json::to_value(&p) {
+                v["startup_progress"] = pv;
+            }
+        }
+        v
     }
 
     /// The error every request gets while waiting.
@@ -204,7 +318,9 @@ impl WaitState {
         let v = self.snapshot();
         let state = v["state"].as_str().unwrap_or("starting").to_owned();
         let message = match v["last_error"]["message"].as_str() {
-            Some(m) if state == "store_unavailable" => format!("git-stratad is waiting for its store: {m}"),
+            Some(m) if state == "store_unavailable" => {
+                format!("git-stratad is waiting for its store: {m}")
+            }
             _ => "git-stratad is starting".to_owned(),
         };
         let mut detail = v;
@@ -240,40 +356,52 @@ impl Waiting {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (st, s2) = (stop.clone(), state.clone());
-        let thread = std::thread::Builder::new().name("strata-waiting".into()).spawn(move || {
-            // Review P1-3: at most MAX_CONNS connection threads at once.
-            let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            while !st.load(Ordering::SeqCst) {
-                if live.load(Ordering::SeqCst) >= crate::startup::MAX_CONNS {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
-                }
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
-                        let s3 = s2.clone();
-                        let l2 = live.clone();
-                        l2.fetch_add(1, Ordering::SeqCst);
-                        let spawned = std::thread::Builder::new().name("strata-waiting-conn".into()).spawn(move || {
-                            if let Ok(mut w) = stream.try_clone() {
-                                // Like the real server: no read timeout; the peer owns the connection.
-                                let mut r = BufReader::new(stream);
-                                let mut h = |req: Request| s3.reply(&req);
-                                let _ = rpc::serve_connection(&mut r, &mut w, MAX_FRAME, &mut h);
-                            }
-                            l2.fetch_sub(1, Ordering::SeqCst);
-                        });
-                        if spawned.is_err() {
-                            live.fetch_sub(1, Ordering::SeqCst);
-                        }
+        let thread = std::thread::Builder::new()
+            .name("strata-waiting".into())
+            .spawn(move || {
+                // Review P1-3: at most MAX_CONNS connection threads at once.
+                let live = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                while !st.load(Ordering::SeqCst) {
+                    if live.load(Ordering::SeqCst) >= crate::startup::MAX_CONNS {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
-                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let s3 = s2.clone();
+                            let l2 = live.clone();
+                            l2.fetch_add(1, Ordering::SeqCst);
+                            let spawned = std::thread::Builder::new()
+                                .name("strata-waiting-conn".into())
+                                .spawn(move || {
+                                    if let Ok(mut w) = stream.try_clone() {
+                                        // Like the real server: no read timeout; the peer owns the connection.
+                                        let mut r = BufReader::new(stream);
+                                        let mut h = |req: Request| s3.reply(&req);
+                                        let _ = rpc::serve_connection(
+                                            &mut r, &mut w, MAX_FRAME, &mut h,
+                                        );
+                                    }
+                                    l2.fetch_sub(1, Ordering::SeqCst);
+                                });
+                            if spawned.is_err() {
+                                live.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(20))
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                    }
                 }
-            }
-            listener
-        })?;
-        Ok(Waiting { stop, thread: Some(thread), state })
+                listener
+            })?;
+        Ok(Waiting {
+            stop,
+            thread: Some(thread),
+            state,
+        })
     }
 
     /// Stop answering; the listener, back in blocking mode's hands of the caller.
@@ -304,11 +432,20 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     fn io_err(errno: i32) -> StrataError {
-        strata_apfs::classify_io_error(&io::Error::from_raw_os_error(errno), strata_apfs::IoSide::Read, Path::new("/Volumes/X/.strata"))
+        strata_apfs::classify_io_error(
+            &io::Error::from_raw_os_error(errno),
+            strata_apfs::IoSide::Read,
+            Path::new("/Volumes/X/.strata"),
+        )
     }
 
     fn quick() -> Policy {
-        Policy { first: Duration::from_millis(1), cap: Duration::from_millis(4), remind: Duration::from_secs(600), tick: Duration::from_millis(1) }
+        Policy {
+            first: Duration::from_millis(1),
+            cap: Duration::from_millis(4),
+            remind: Duration::from_secs(600),
+            tick: Duration::from_millis(1),
+        }
     }
 
     #[test]
@@ -338,12 +475,20 @@ mod tests {
         let running = StrataError::new(Code::Exists, "another git-stratad is running")
             .with_detail(json!({ "reason": "daemon_running", "errno": 35 }));
         assert!(!retryable(&running));
-        assert!(!retryable(&StrataError::new(Code::InvalidInput, "bad config")));
+        assert!(!retryable(&StrataError::new(
+            Code::InvalidInput,
+            "bad config"
+        )));
         let uncertain = StrataError::new(Code::Unknown, "COMMIT of the schema migration failed")
             .with_detail(serde_json::json!({ "reason": "migration_commit", "outcome": "uncertain", "errno": libc::EIO }));
-        assert!(!retryable(&uncertain), "an uncertain migration COMMIT exits for a fresh process");
+        assert!(
+            !retryable(&uncertain),
+            "an uncertain migration COMMIT exits for a fresh process"
+        );
         let missing = StrataError::new(Code::InvalidInput, "repo x: /a does not exist")
-            .with_detail(json!({ "reason": "missing", "io": "Interrupted system call (os error 4)" }));
+            .with_detail(
+                json!({ "reason": "missing", "io": "Interrupted system call (os error 4)" }),
+            );
         assert!(retryable(&missing));
     }
 
@@ -355,7 +500,11 @@ mod tests {
         let r = wait_until(
             || {
                 calls.set(calls.get() + 1);
-                if calls.get() < 4 { Err(io_err(libc::EINTR)) } else { Ok("core") }
+                if calls.get() < 4 {
+                    Err(io_err(libc::EINTR))
+                } else {
+                    Ok("core")
+                }
             },
             quick(),
             &|| false,
@@ -368,7 +517,10 @@ mod tests {
         assert_eq!(seen, vec![(1, 1), (2, 2), (3, 4)]);
         let lines = lines.into_inner();
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].contains("Interrupted system call") && lines[0].contains("not exiting"), "{lines:?}");
+        assert!(
+            lines[0].contains("Interrupted system call") && lines[0].contains("not exiting"),
+            "{lines:?}"
+        );
         assert!(lines[1].contains("after 4 attempts"), "{lines:?}");
     }
 
@@ -415,7 +567,10 @@ mod tests {
     #[test]
     fn stop_ends_the_wait() {
         let calls = Cell::new(0);
-        let p = Policy { first: Duration::from_secs(3600), ..quick() };
+        let p = Policy {
+            first: Duration::from_secs(3600),
+            ..quick()
+        };
         let r: Result<Option<()>> = wait_until(
             || {
                 calls.set(calls.get() + 1);
@@ -434,7 +589,10 @@ mod tests {
     /// blocked (nothing has failed yet).
     #[test]
     fn the_socket_answers_during_a_blocked_first_attempt() {
-        let dir = tempfile::Builder::new().prefix("sw").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("sw")
+            .tempdir_in("/tmp")
+            .unwrap();
         let sock = dir.path().join("d.sock");
         let state = WaitState::default();
         let w = answer_early(&sock, &state).unwrap();
@@ -443,25 +601,31 @@ mod tests {
             // A first prepare attempt stuck in a syscall.
             let _ = rx.recv_timeout(Duration::from_secs(30));
         });
-        let e = crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
         assert_eq!(e.code, Code::Busy, "{e:?}");
         assert_eq!(e.detail.unwrap()["reason"], "starting");
         tx.send(()).unwrap();
         blocked.join().unwrap();
         state.failed(&io_err(libc::EINTR), 1, Duration::from_secs(1));
-        let e = crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
         assert_eq!(e.detail.unwrap()["reason"], "store_unavailable");
         assert!(w.finish().is_some());
     }
 
     #[test]
     fn the_waiting_socket_answers_store_unavailable_and_hands_the_listener_back() {
-        let dir = tempfile::Builder::new().prefix("sw").tempdir_in("/tmp").unwrap();
+        let dir = tempfile::Builder::new()
+            .prefix("sw")
+            .tempdir_in("/tmp")
+            .unwrap();
         let sock = dir.path().join("d.sock");
         let state = WaitState::default();
         state.failed(&io_err(libc::EINTR), 3, Duration::from_secs(4));
         let w = Waiting::start(UnixListener::bind(&sock).unwrap(), state.clone()).unwrap();
-        let e = crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
         assert_eq!(e.code, Code::Busy, "{e:?}");
         let d = e.detail.unwrap();
         assert_eq!(d["reason"], "store_unavailable", "{d}");
@@ -469,10 +633,98 @@ mod tests {
         assert_eq!(d["last_error"]["detail"]["errno"], libc::EINTR, "{d}");
         assert!(e.message.contains("waiting for its store"), "{}", e.message);
         state.starting();
-        let e = crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
         assert_eq!(e.detail.unwrap()["reason"], "starting");
         let l = w.finish().expect("listener back");
         assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
         drop(l);
+    }
+
+    #[test]
+    fn format_bytes_human_readable() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KiB");
+        assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MiB");
+        assert_eq!(format_bytes(2_469_606_195), "2.3 GiB");
+    }
+
+    #[test]
+    fn startup_progress_transitions_and_non_blocking_status_replies() {
+        let dir = tempfile::Builder::new()
+            .prefix("sp")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = dir.path().join("d.sock");
+        let state = WaitState::default();
+        let w = answer_early(&sock, &state).unwrap();
+
+        // Initial opening_store stage is indeterminate.
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        assert_eq!(e.code, Code::Busy);
+        let d = e.detail.unwrap();
+        assert_eq!(d["reason"], "starting");
+        assert_eq!(d["startup_progress"]["stage"], "opening_store");
+        assert_eq!(d["startup_progress"]["indeterminate"], true);
+        assert!(d["startup_progress"]["elapsed_ms"].as_u64().is_some());
+
+        // Quick check stage carries store.db size and stays indeterminate with advancing elapsed_ms.
+        state.set_progress(
+            "quick_check",
+            "Checking store integrity",
+            None,
+            None,
+            Some("2.3 GiB store.db".to_owned()),
+            true,
+        );
+        std::thread::sleep(Duration::from_millis(15));
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let d = e.detail.unwrap();
+        assert_eq!(d["startup_progress"]["stage"], "quick_check");
+        assert_eq!(d["startup_progress"]["label"], "Checking store integrity");
+        assert_eq!(d["startup_progress"]["detail"], "2.3 GiB store.db");
+        assert_eq!(d["startup_progress"]["indeterminate"], true);
+        assert!(d["startup_progress"]["percent"].is_null());
+        assert!(d["startup_progress"]["elapsed_ms"].as_u64().unwrap() >= 10);
+
+        // Scanning sessions stage is determinate with current, total, and percent.
+        state.set_progress(
+            "scanning_sessions",
+            "Scanning sessions",
+            Some(12),
+            Some(48),
+            None,
+            false,
+        );
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let d = e.detail.unwrap();
+        assert_eq!(d["startup_progress"]["stage"], "scanning_sessions");
+        assert_eq!(d["startup_progress"]["current"], 12);
+        assert_eq!(d["startup_progress"]["total"], 48);
+        assert_eq!(d["startup_progress"]["percent"], 25);
+        assert_eq!(d["startup_progress"]["indeterminate"], false);
+
+        // When store_unavailable, startup_progress is omitted so error shape stays clean.
+        state.failed(&io_err(libc::EINTR), 1, Duration::from_secs(1));
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let d = e.detail.unwrap();
+        assert_eq!(d["reason"], "store_unavailable");
+        assert!(d.get("startup_progress").is_none());
+
+        // Returning to starting restores startup_progress.
+        state.starting();
+        state.set_progress("ready", "Ready", Some(1), Some(1), None, false);
+        let e =
+            crate::client::call(&sock, "daemon_status", json!({ "verify": false })).unwrap_err();
+        let d = e.detail.unwrap();
+        assert_eq!(d["reason"], "starting");
+        assert_eq!(d["startup_progress"]["stage"], "ready");
+        assert_eq!(d["startup_progress"]["percent"], 100);
+
+        assert!(w.finish().is_some());
     }
 }
