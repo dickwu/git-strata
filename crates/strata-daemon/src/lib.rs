@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use strata_types::{RepoName, SessionId, StrataError};
 
 pub mod activity;
+mod archive;
 mod auto_close;
 pub mod catalog;
 mod cdhash;
@@ -177,6 +178,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `flow.lock`: `flow_lock` and `flow_locks`, the named locks of flow runs.
 /// `flow.queue`: FIFO waiter queue on `flow_lock` (`enqueue`, `dequeue`,
 /// `settle_secs`, claim TTL) and `flow_locks.queues`.
+/// `store.archive`: background cold-session archiving and on-demand lazy archive
+/// shard queries (`archive.stats`, `archive.list`, `archive.session`, `archive.run`).
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -215,6 +218,7 @@ pub const FEATURES: &[&str] = &[
     "flow.lock",
     "new.no_seed_caches",
     "flow.queue",
+    "store.archive",
 ];
 
 /// The launchd label of the agent.

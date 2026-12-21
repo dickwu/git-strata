@@ -96,6 +96,7 @@ fn removed_takes_refuse_at_shutdown_like_a_closed_lock() {
         dev_ports: Default::default(),
         publish: Default::default(),
         webhooks: BTreeMap::new(),
+        store: Default::default(),
     };
     let store = Store::open(&root, &[]).unwrap();
     let gits = BTreeMap::new();

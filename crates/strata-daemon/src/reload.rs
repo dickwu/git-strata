@@ -405,6 +405,10 @@ impl Core {
                     .collect();
                 self.pins
                     .replace(next.pins.clone(), next.file_flags.clone(), None);
+                self.store.configure_archive_pool(
+                    next.config.store.archive.max_open_shards,
+                    Duration::from_secs(next.config.store.archive.shard_idle_ttl_secs),
+                );
                 self.catalog.publish(next);
                 self.notify.proposals_reloaded(&source);
                 // new-lock §3.3: after the publish, so an old-tree judgement

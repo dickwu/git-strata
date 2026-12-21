@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 32 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 36 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -101,6 +101,10 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `webhook_test` | 对指定 webhook 做一次签名投递，返回脱敏诊断 | 否 |
 | `flow_lock` | 具名 flow 锁的租约：取得、续租、挂起、释放 | 否 |
 | `flow_locks` | 列出 flow 锁表 | 是 |
+| `archive.stats` | 从热库读取归档分片统计与 `ArchivePool` 已打开分片数（不打开分片） | 是 |
+| `archive.list` | 从热库索引列出已归档会话（支持 limit/offset/repo，不打开分片） | 是 |
+| `archive.session` | 通过 `ArchivePool` 按需只读打开目标分片并返回会话、检查点与发布记录 | 是 |
+| `archive.run` | 立即执行一批有界冷会话归档并返回批次报告 | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 

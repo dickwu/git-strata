@@ -478,6 +478,10 @@ pub fn prepare_locked_with_progress(
     store.set_dev_ports_policy(Some(strata_store::DevPortsPolicy::probing(
         config.dev_ports.blocks()?,
     )));
+    store.configure_archive_pool(
+        config.store.archive.max_open_shards,
+        Duration::from_secs(config.store.archive.shard_idle_ttl_secs),
+    );
     // 7. One Git per repo; two names for one repository → NameTaken.
     let mut gits = BTreeMap::new();
     let mut ids: BTreeMap<RepoId, RepoName> = BTreeMap::new();

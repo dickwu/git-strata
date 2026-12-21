@@ -1447,6 +1447,7 @@ mod tests {
             dev_ports: Default::default(),
             publish: Default::default(),
             webhooks: BTreeMap::new(),
+            store: Default::default(),
         };
         let upstream = json!({ "s-abcdefgh": { "clean": false, "repos": {} } });
         for kind in ["Pushed", "Refused", "Unknown"] {

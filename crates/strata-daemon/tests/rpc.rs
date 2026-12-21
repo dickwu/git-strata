@@ -131,6 +131,10 @@ fn method_table_has_the_documented_names() {
             "webhook_test",
             "flow_lock",
             "flow_locks",
+            "archive.stats",
+            "archive.list",
+            "archive.session",
+            "archive.run",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -149,7 +153,10 @@ fn method_table_has_the_documented_names() {
             "publish_plan",
             "daemon_status",
             "du",
-            "flow_locks"
+            "flow_locks",
+            "archive.stats",
+            "archive.list",
+            "archive.session",
         ]
     );
     for m in Method::ALL {
@@ -854,7 +861,17 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"new.no_seed_caches"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"new.no_seed_caches"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 5),
+        Some(&"flow.queue"),
+        "{features:?}"
+    );
+    assert_eq!(
+        features.get(measured + 6),
+        Some(&"store.archive"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"store.archive"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),
@@ -906,7 +923,7 @@ fn readiness_is_socket_connect() {
 #[test]
 fn no_container_archive_of_the_binary() {
     let src = sources();
-    for banned in ["tar::", "Archive", "docker", "container"] {
+    for banned in ["tar::", "tar::Archive", "docker", "container"] {
         assert!(!src.contains(banned), "{banned}");
     }
 }

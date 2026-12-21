@@ -81,6 +81,10 @@ methods! {
     WebhookTest = "webhook_test", ro = false;
     FlowLock = "flow_lock", ro = false;
     FlowLocks = "flow_locks", ro = true;
+    ArchiveStats = "archive.stats", ro = true;
+    ArchiveList = "archive.list", ro = true;
+    ArchiveSession = "archive.session", ro = true;
+    ArchiveRun = "archive.run", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -592,6 +596,38 @@ pub enum Params {
     WebhookTest(WebhookTestParams),
     FlowLock(FlowLockParams),
     FlowLocks(EmptyParams),
+    ArchiveStats(EmptyParams),
+    ArchiveList(ArchiveListParams),
+    ArchiveSession(ArchiveSessionParams),
+    ArchiveRun(ArchiveRunParams),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveListParams {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub repo: Option<RepoName>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveSessionParams {
+    pub session: SessionId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArchiveRunParams {
+    #[serde(default)]
+    pub retention_secs: Option<u64>,
+    #[serde(default)]
+    pub max_sessions: Option<usize>,
+    #[serde(default)]
+    pub compact: Option<bool>,
 }
 
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
@@ -645,6 +681,10 @@ impl Params {
             Method::WebhookTest => typed(v, Params::WebhookTest),
             Method::FlowLock => typed(v, Params::FlowLock),
             Method::FlowLocks => typed(v, Params::FlowLocks),
+            Method::ArchiveStats => typed(v, Params::ArchiveStats),
+            Method::ArchiveList => typed(v, Params::ArchiveList),
+            Method::ArchiveSession => typed(v, Params::ArchiveSession),
+            Method::ArchiveRun => typed(v, Params::ArchiveRun),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

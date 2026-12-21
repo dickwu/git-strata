@@ -411,6 +411,7 @@ impl Dfx {
             dev_ports: Default::default(),
             publish: PublishDefaults { auto_close: false },
             webhooks: BTreeMap::new(),
+            store: Default::default(),
         };
         let config_dir = sb.path("cfg");
         let fx = Dfx {

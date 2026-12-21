@@ -41,7 +41,7 @@ pub use config::webhook::{
 };
 pub use config::{
     Config, DepsChanged, DevPorts, Paths, PublishDefaults, RebaseConfig, RepoConfig, RmConfig,
-    StatusConfig, SyncConfig, SyncDeps, regenerable_problem,
+    StatusConfig, StoreArchiveConfig, StoreConfig, SyncConfig, SyncDeps, regenerable_problem,
 };
 pub use error::{Code, StrataError};
 pub use ids::{

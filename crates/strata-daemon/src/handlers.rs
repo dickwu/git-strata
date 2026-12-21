@@ -752,6 +752,11 @@ pub fn serve(
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
         });
+        s.spawn(|| {
+            crate::archive::run(d.core, &|| {
+                done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
+            })
+        });
         let r = server.serve(listener, external, &|_| {});
         done.store(true, Ordering::SeqCst);
         r
@@ -1136,6 +1141,7 @@ pub(crate) fn session_of(p: &Params) -> Option<SessionId> {
         Params::ResolveMove(p) => Some(p.session.clone()),
         Params::PortsEnsure(p) => Some(p.session.clone()),
         Params::PortsReassign(p) => Some(p.session.clone()),
+        Params::ArchiveSession(p) => Some(p.session.clone()),
         _ => None,
     }
 }
@@ -1167,6 +1173,7 @@ pub(crate) fn repo_of(p: &Params) -> Option<RepoName> {
         Params::ConfigRelax(p) => Some(&p.repo),
         Params::PortsEnsure(p) => Some(&p.repo),
         Params::PortsReassign(p) => Some(&p.repo),
+        Params::ArchiveList(p) => p.repo.as_ref(),
         _ => None,
     };
     repo.cloned()
@@ -1759,6 +1766,13 @@ impl<'d, 'a> Server<'d, 'a> {
                 core.flow_locks.command(p)
             }
             Params::FlowLocks(_) => core.flow_locks.list(),
+            Params::ArchiveStats(_) => crate::archive::stats(core),
+            Params::ArchiveList(p) => crate::archive::list(core, p.limit, p.offset, p.repo.as_ref()),
+            Params::ArchiveSession(p) => crate::archive::session(core, &p.session),
+            Params::ArchiveRun(p) => {
+                writing();
+                crate::archive::run_once(core, p.retention_secs, p.max_sessions, p.compact)
+            }
             Params::Drain(p) => {
                 // Read before the drain mutex is taken, never under it.
                 let configured = {

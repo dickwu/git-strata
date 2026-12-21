@@ -32,6 +32,165 @@ pub struct Config {
     /// Optional outbound destinations (`[webhooks.<name>]`, config.md §2.7).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub webhooks: BTreeMap<WebhookName, WebhookConfig>,
+    /// `[store]`: store maintenance and automatic cold-session archiving.
+    /// Omitted when default, so a config without the table writes back without it.
+    #[serde(default, skip_serializing_if = "StoreConfig::is_default")]
+    pub store: StoreConfig,
+}
+
+/// `[store]`: store maintenance settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreConfig {
+    /// `[store.archive]`: background cold-session archiving and lazy shard pool limits.
+    #[serde(default, skip_serializing_if = "StoreArchiveConfig::is_default")]
+    pub archive: StoreArchiveConfig,
+}
+
+impl StoreConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), StrataError> {
+        self.archive.validate()
+    }
+}
+
+/// `[store.archive]`: background cold-session archiving and read-only shard LRU pool.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoreArchiveConfig {
+    /// Enable automatic background archiving of cold removed sessions.
+    #[serde(default = "StoreArchiveConfig::default_enabled")]
+    pub enabled: bool,
+    /// Minimum age in seconds since removal before a session is archived (default: 7 days).
+    #[serde(default = "StoreArchiveConfig::default_retention_secs")]
+    pub retention_secs: u64,
+    /// Background sweep cadence in seconds (default: 3600s = 1 hour).
+    #[serde(default = "StoreArchiveConfig::default_interval_secs")]
+    pub interval_secs: u64,
+    /// Initial delay in seconds after daemon ready before the first background sweep (default: 60s).
+    #[serde(default = "StoreArchiveConfig::default_startup_delay_secs")]
+    pub startup_delay_secs: u64,
+    /// Maximum cold sessions archived per sweep batch (default: 50).
+    #[serde(default = "StoreArchiveConfig::default_max_sessions_per_batch")]
+    pub max_sessions_per_batch: usize,
+    /// Minimum freelist_count / page_count ratio before hot store VACUUM (default: 0.25).
+    #[serde(default = "StoreArchiveConfig::default_compact_min_freelist_ratio")]
+    pub compact_min_freelist_ratio: f64,
+    /// Minimum reclaimable freelist bytes before hot store VACUUM (default: 64 MiB).
+    #[serde(default = "StoreArchiveConfig::default_compact_min_freelist_bytes")]
+    pub compact_min_freelist_bytes: u64,
+    /// Maximum open read-only archive shard handles kept in the LRU pool (default: 4).
+    #[serde(default = "StoreArchiveConfig::default_max_open_shards")]
+    pub max_open_shards: usize,
+    /// Idle TTL in seconds before an unused shard handle is evicted from the pool (default: 300s).
+    #[serde(default = "StoreArchiveConfig::default_shard_idle_ttl_secs")]
+    pub shard_idle_ttl_secs: u64,
+}
+
+impl PartialEq for StoreArchiveConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.enabled == other.enabled
+            && self.retention_secs == other.retention_secs
+            && self.interval_secs == other.interval_secs
+            && self.startup_delay_secs == other.startup_delay_secs
+            && self.max_sessions_per_batch == other.max_sessions_per_batch
+            && self.compact_min_freelist_ratio.to_bits()
+                == other.compact_min_freelist_ratio.to_bits()
+            && self.compact_min_freelist_bytes == other.compact_min_freelist_bytes
+            && self.max_open_shards == other.max_open_shards
+            && self.shard_idle_ttl_secs == other.shard_idle_ttl_secs
+    }
+}
+
+impl Eq for StoreArchiveConfig {}
+
+impl Default for StoreArchiveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Self::default_enabled(),
+            retention_secs: Self::default_retention_secs(),
+            interval_secs: Self::default_interval_secs(),
+            startup_delay_secs: Self::default_startup_delay_secs(),
+            max_sessions_per_batch: Self::default_max_sessions_per_batch(),
+            compact_min_freelist_ratio: Self::default_compact_min_freelist_ratio(),
+            compact_min_freelist_bytes: Self::default_compact_min_freelist_bytes(),
+            max_open_shards: Self::default_max_open_shards(),
+            shard_idle_ttl_secs: Self::default_shard_idle_ttl_secs(),
+        }
+    }
+}
+
+impl StoreArchiveConfig {
+    pub fn default_enabled() -> bool {
+        true
+    }
+    pub fn default_retention_secs() -> u64 {
+        7 * 24 * 3600
+    }
+    pub fn default_interval_secs() -> u64 {
+        3600
+    }
+    pub fn default_startup_delay_secs() -> u64 {
+        60
+    }
+    pub fn default_max_sessions_per_batch() -> usize {
+        50
+    }
+    pub fn default_compact_min_freelist_ratio() -> f64 {
+        0.25
+    }
+    pub fn default_compact_min_freelist_bytes() -> u64 {
+        64 * 1024 * 1024
+    }
+    pub fn default_max_open_shards() -> usize {
+        4
+    }
+    pub fn default_shard_idle_ttl_secs() -> u64 {
+        300
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), StrataError> {
+        if self.interval_secs == 0 {
+            return Err(violation(
+                Code::InvalidInput,
+                None,
+                "store.archive.interval_secs",
+                None,
+                "V18",
+                "store.archive.interval_secs must be at least 1",
+            ));
+        }
+        if !self.compact_min_freelist_ratio.is_finite()
+            || !(0.0..=1.0).contains(&self.compact_min_freelist_ratio)
+        {
+            return Err(violation(
+                Code::InvalidInput,
+                None,
+                "store.archive.compact_min_freelist_ratio",
+                None,
+                "V18",
+                "store.archive.compact_min_freelist_ratio must be between 0.0 and 1.0",
+            ));
+        }
+        if self.max_open_shards == 0 {
+            return Err(violation(
+                Code::InvalidInput,
+                None,
+                "store.archive.max_open_shards",
+                None,
+                "V18",
+                "store.archive.max_open_shards must be at least 1",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// `[publish]`: what a repo's `publish` inherits (auto-close §5).
@@ -600,6 +759,7 @@ impl Config {
             ));
         }
         webhook::validate(&self.webhooks)?;
+        self.store.validate()?;
         self.dev_ports.validate()
     }
 }

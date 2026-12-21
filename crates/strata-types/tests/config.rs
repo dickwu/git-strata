@@ -119,6 +119,7 @@ fn v1_name_must_match_path_basename_and_table_must_be_nonempty() {
         dev_ports: Default::default(),
         publish: Default::default(),
         webhooks: std::collections::BTreeMap::new(),
+        store: Default::default(),
     };
     assert_eq!(rule(&empty.validate().unwrap_err()), "V1");
 }
@@ -507,8 +508,16 @@ fn publish_auto_close_false_round_trips_and_the_default_writes_nothing() {
 #[test]
 fn publish_auto_close_per_repo_key_is_kept_and_omitted_when_inherited() {
     for (global, per_repo, want) in [
-        ("[publish]\nauto_close = false\n", ", auto_close = true", Some(true)),
-        ("[publish]\nauto_close = true\n", ", auto_close = false", Some(false)),
+        (
+            "[publish]\nauto_close = false\n",
+            ", auto_close = true",
+            Some(true),
+        ),
+        (
+            "[publish]\nauto_close = true\n",
+            ", auto_close = false",
+            Some(false),
+        ),
         ("", ", auto_close = false", Some(false)),
         ("[publish]\nauto_close = false\n", "", None),
     ] {
@@ -526,7 +535,13 @@ fn publish_table_refuses_unknown_keys_and_wrong_types() {
     assert!(parse(&auto_close_config("[publish]\nauto_clse = true\n", "")).is_err());
     assert!(parse(&auto_close_config("[publish]\nauto_close = \"yes\"\n", "")).is_err());
     // `PublishTarget` stays `deny_unknown_fields` beside the new key.
-    assert!(parse(&auto_close_config("", ", auto_close = true, auto_clse = true")).is_err());
+    assert!(
+        parse(&auto_close_config(
+            "",
+            ", auto_close = true, auto_clse = true"
+        ))
+        .is_err()
+    );
 }
 
 #[test]
@@ -619,7 +634,10 @@ fn example_config_parses() {
     assert!(cfg.repo(&repo("api")).unwrap().deploy_on_push);
     assert!(!cfg.repo(&repo("api")).unwrap().publish.push);
     // D21: the checks' siblings.
-    assert_eq!(cfg.repo(&repo("web")).unwrap().check_siblings, vec![repo("ui-kit")]);
+    assert_eq!(
+        cfg.repo(&repo("web")).unwrap().check_siblings,
+        vec![repo("ui-kit")]
+    );
     assert!(cfg.repo(&repo("worker")).unwrap().check_siblings.is_empty());
 }
 
@@ -652,8 +670,12 @@ publish = {{ branch = "main", push = true, confirm = false }}
 fn check_siblings_defaults_to_empty_and_names_other_configured_repos() {
     let cfg = parse(&(sib_repo("tool", "") + &sib_repo("admin", ""))).unwrap();
     assert!(cfg.repo(&repo("tool")).unwrap().check_siblings.is_empty());
-    let cfg = parse(&(sib_repo("tool", r#"check_siblings = ["admin"]"#) + &sib_repo("admin", ""))).unwrap();
-    assert_eq!(cfg.repo(&repo("tool")).unwrap().check_siblings, vec![repo("admin")]);
+    let cfg = parse(&(sib_repo("tool", r#"check_siblings = ["admin"]"#) + &sib_repo("admin", "")))
+        .unwrap();
+    assert_eq!(
+        cfg.repo(&repo("tool")).unwrap().check_siblings,
+        vec![repo("admin")]
+    );
 }
 
 #[test]
@@ -693,13 +715,17 @@ publish = { branch = "main", push = true, confirm = false }
     assert_eq!(rule(&err), "V12");
     assert_eq!(err.detail.unwrap()["repo"], "zzz");
     // Within one repo the per-repo rules (V10 here) come first.
-    let text = sib_repo("aaa", "checks = [\"prettier --write .\"]\ncheck_siblings = [\"nope\"]");
+    let text = sib_repo(
+        "aaa",
+        "checks = [\"prettier --write .\"]\ncheck_siblings = [\"nope\"]",
+    );
     assert_eq!(rule(&parse(&text).unwrap_err()), "V10");
 }
 
 #[test]
 fn a_misspelt_check_siblings_key_is_v11() {
-    let err = parse(&(sib_repo("tool", r#"check_sibling = ["admin"]"#) + &sib_repo("admin", ""))).unwrap_err();
+    let err = parse(&(sib_repo("tool", r#"check_sibling = ["admin"]"#) + &sib_repo("admin", "")))
+        .unwrap_err();
     assert_eq!(rule(&err), "V11");
 }
 
@@ -710,7 +736,10 @@ fn status_parallel_defaults_and_bounds() {
     let repo = bare_repo("tool", "/Volumes/Code/src/tool");
     let cfg = parse(&minimal(&repo)).unwrap();
     assert_eq!(cfg.status.parallel, 4);
-    assert!(!toml::to_string(&cfg).unwrap().contains("[status]"), "the default table is not written back");
+    assert!(
+        !toml::to_string(&cfg).unwrap().contains("[status]"),
+        "the default table is not written back"
+    );
     for ok in [1, 16] {
         let cfg = parse(&format!("{}\n[status]\nparallel = {ok}\n", minimal(&repo))).unwrap();
         assert_eq!(cfg.status.parallel, ok);
@@ -723,7 +752,11 @@ fn status_parallel_defaults_and_bounds() {
         assert_eq!(rule(&err), "V13");
         assert_eq!(err.detail.as_ref().unwrap()["field"], "parallel");
     }
-    let err = parse(&format!("{}\n[status]\nparallel = 2\nfast = true\n", minimal(&repo))).unwrap_err();
+    let err = parse(&format!(
+        "{}\n[status]\nparallel = 2\nfast = true\n",
+        minimal(&repo)
+    ))
+    .unwrap_err();
     assert_eq!(rule(&err), "V11");
 }
 
@@ -733,7 +766,10 @@ fn dev_ports_default_to_2500_blocks_and_validate_their_range() {
     let c = parse(&base).unwrap();
     assert_eq!(c.dev_ports, strata_types::DevPorts::default());
     let blocks = c.dev_ports.blocks().unwrap();
-    assert_eq!((blocks.len(), blocks[0], *blocks.last().unwrap()), (2500, 20000, 29996));
+    assert_eq!(
+        (blocks.len(), blocks[0], *blocks.last().unwrap()),
+        (2500, 20000, 29996)
+    );
 
     let with = |t: &str| format!("{base}\n[dev_ports]\n{t}\n");
     let c = parse(&with("range = \"20001-20011\"\nexclude = [20005]")).unwrap();
@@ -745,7 +781,11 @@ fn dev_ports_default_to_2500_blocks_and_validate_their_range() {
         ("range = \"9000-9600\"", "P2", "dev_ports.range"),
         ("range = \"4000-4003\"", "P2", "dev_ports.range"),
         ("range = \"20001-20003\"", "P3", "dev_ports.range"),
-        ("range = \"20000-20003\"\nexclude = [20002]", "P3", "dev_ports.range"),
+        (
+            "range = \"20000-20003\"\nexclude = [20002]",
+            "P3",
+            "dev_ports.range",
+        ),
         ("exclude = [0]", "P1", "dev_ports.exclude"),
     ] {
         let e = parse(&with(t)).unwrap_err();
@@ -757,7 +797,10 @@ fn dev_ports_default_to_2500_blocks_and_validate_their_range() {
 }
 
 fn rm_repo(extra: &str) -> String {
-    minimal(&format!("{}{extra}\n", bare_repo("tool", "/Volumes/Code/src/tool")))
+    minimal(&format!(
+        "{}{extra}\n",
+        bare_repo("tool", "/Volumes/Code/src/tool")
+    ))
 }
 
 #[test]
@@ -765,7 +808,10 @@ fn config_without_new_keys_loads_with_defaults() {
     let cfg = parse(&minimal(&bare_repo("tool", "/Volumes/Code/src/tool"))).unwrap();
     let tool = cfg.repo(&repo("tool")).unwrap();
     assert!(tool.rm.regenerable.is_empty());
-    assert_eq!(tool.rebase.deps_changed, strata_types::DepsChanged::MoveSource);
+    assert_eq!(
+        tool.rebase.deps_changed,
+        strata_types::DepsChanged::MoveSource
+    );
     assert_eq!(tool.rebase.quiet_secs, 120);
 }
 
@@ -784,22 +830,51 @@ fn rm_and_rebase_tables_parse() {
 #[test]
 fn v14_rejects_bad_regenerable_patterns() {
     for bad in [
-        "", " a.json", "a.json ", "! a.json", "#c", "%include x", "/abs.json", "!/abs", "a/../b",
-        ".git/x", ".GIT/config", "*", "**", "?", "!*", "a/.g*/x", "*/?git",
+        "",
+        " a.json",
+        "a.json ",
+        "! a.json",
+        "#c",
+        "%include x",
+        "/abs.json",
+        "!/abs",
+        "a/../b",
+        ".git/x",
+        ".GIT/config",
+        "*",
+        "**",
+        "?",
+        "!*",
+        "a/.g*/x",
+        "*/?git",
     ] {
         let toml_pat = bad.replace('\\', "\\\\").replace('"', "\\\"");
-        let err = parse(&rm_repo(&format!("[repo.tool.rm]\nregenerable = [\"{toml_pat}\"]\n")))
-            .expect_err(bad);
+        let err = parse(&rm_repo(&format!(
+            "[repo.tool.rm]\nregenerable = [\"{toml_pat}\"]\n"
+        )))
+        .expect_err(bad);
         assert_eq!(err.code, Code::InvalidInput, "{bad}");
         assert_eq!(rule(&err), "V14", "{bad}");
         assert_eq!(err.detail.as_ref().unwrap()["field"], "rm.regenerable");
     }
     for nl in ["a\\nb", "a\\rb"] {
-        let err = parse(&rm_repo(&format!("[repo.tool.rm]\nregenerable = [\"{nl}\"]\n"))).unwrap_err();
+        let err = parse(&rm_repo(&format!(
+            "[repo.tool.rm]\nregenerable = [\"{nl}\"]\n"
+        )))
+        .unwrap_err();
         assert_eq!(rule(&err), "V14", "{nl}");
     }
-    for good in ["generated/**", "**/gen.json", "*.gen.ts", "!keep.json", "a/b/c.json"] {
-        parse(&rm_repo(&format!("[repo.tool.rm]\nregenerable = [\"{good}\"]\n"))).expect(good);
+    for good in [
+        "generated/**",
+        "**/gen.json",
+        "*.gen.ts",
+        "!keep.json",
+        "a/b/c.json",
+    ] {
+        parse(&rm_repo(&format!(
+            "[repo.tool.rm]\nregenerable = [\"{good}\"]\n"
+        )))
+        .expect(good);
     }
 }
 
@@ -815,8 +890,10 @@ fn v15_bounds_quiet_secs_and_unknown_rm_keys_are_v11() {
 
 #[test]
 fn v16_rejects_follow_main_true_on_split_repo() {
-    let cfg = rm_repo("[repo.tool.sync]\nfollow_main = true\n")
-        .replace("publish = { branch = \"main\"", "publish = { branch = \"release\"");
+    let cfg = rm_repo("[repo.tool.sync]\nfollow_main = true\n").replace(
+        "publish = { branch = \"main\"",
+        "publish = { branch = \"release\"",
+    );
     let e = parse(&cfg).unwrap_err();
     assert_eq!(rule(&e), "V16");
     assert_eq!(e.detail.unwrap()["field"], "sync.follow_main");
@@ -826,7 +903,10 @@ fn v16_rejects_follow_main_true_on_split_repo() {
 fn v16_rejects_follow_main_false_with_apply() {
     let e = parse(&rm_repo("[repo.tool.sync]\nfollow_main = false\n")).unwrap_err();
     assert_eq!(rule(&e), "V16");
-    parse(&rm_repo("[repo.tool.sync]\nfollow_main = false\ndeps = \"confirm\"\n")).unwrap();
+    parse(&rm_repo(
+        "[repo.tool.sync]\nfollow_main = false\ndeps = \"confirm\"\n",
+    ))
+    .unwrap();
 }
 
 #[test]
@@ -838,15 +918,25 @@ fn sync_defaults_bounds_and_serialization() {
     assert_eq!(r.sync.deps, SyncDeps::Apply);
     assert_eq!(r.sync.fetch_secs, 900);
     assert!(serde_json::to_value(r).unwrap().get("sync").is_none());
-    let split = parse(&rm_repo("").replace("publish = { branch = \"main\"", "publish = { branch = \"release\"")).unwrap();
+    let split = parse(&rm_repo("").replace(
+        "publish = { branch = \"main\"",
+        "publish = { branch = \"release\"",
+    ))
+    .unwrap();
     assert!(!split.repo(&repo("tool")).unwrap().follow_main());
     for n in [0, 60, 900, 86400] {
         parse(&rm_repo(&format!("[repo.tool.sync]\nfetch_secs = {n}\n"))).unwrap();
     }
     for n in [1, 59, 86401] {
-        assert_eq!(rule(&parse(&rm_repo(&format!("[repo.tool.sync]\nfetch_secs = {n}\n"))).unwrap_err()), "V16");
+        assert_eq!(
+            rule(&parse(&rm_repo(&format!("[repo.tool.sync]\nfetch_secs = {n}\n"))).unwrap_err()),
+            "V16"
+        );
     }
-    assert_eq!(rule(&parse(&rm_repo("[repo.tool.sync]\nunknown = true\n")).unwrap_err()), "V11");
+    assert_eq!(
+        rule(&parse(&rm_repo("[repo.tool.sync]\nunknown = true\n")).unwrap_err()),
+        "V11"
+    );
 }
 
 #[test]
@@ -883,4 +973,58 @@ fn quiet_skip_uses_relative_safe_globs_and_defaults_empty() {
             .len(),
         2
     );
+}
+
+#[test]
+fn store_archive_defaults_and_backwards_compat() {
+    let base = "[paths]\nroot = \"/tmp/strata\"\n\n[repo.tool]\npath = \"/tmp/repos/tool\"\ndefault_branch = \"main\"\ndeps_dirs = []\n[repo.tool.publish]\nbranch = \"main\"\npush = false\nconfirm = false\n";
+    let cfg = parse(base).expect("omitted [store.archive] must parse");
+    assert!(cfg.store.is_default());
+    assert!(cfg.store.archive.enabled);
+    assert_eq!(cfg.store.archive.retention_secs, 7 * 24 * 3600);
+    assert_eq!(cfg.store.archive.interval_secs, 3600);
+    assert_eq!(cfg.store.archive.startup_delay_secs, 60);
+    assert_eq!(cfg.store.archive.max_sessions_per_batch, 50);
+    assert_eq!(cfg.store.archive.compact_min_freelist_ratio, 0.25);
+    assert_eq!(
+        cfg.store.archive.compact_min_freelist_bytes,
+        64 * 1024 * 1024
+    );
+    assert_eq!(cfg.store.archive.max_open_shards, 4);
+    assert_eq!(cfg.store.archive.shard_idle_ttl_secs, 300);
+    let rendered = toml::to_string(&cfg).unwrap();
+    assert!(
+        !rendered.contains("[store"),
+        "default [store] must be omitted: {rendered}"
+    );
+}
+
+#[test]
+fn store_archive_custom_and_validation() {
+    let text = "[paths]\nroot = \"/tmp/strata\"\n\n[store.archive]\nenabled = false\nretention_secs = 0\ninterval_secs = 10\nstartup_delay_secs = 0\nmax_sessions_per_batch = 12\ncompact_min_freelist_ratio = 0.5\ncompact_min_freelist_bytes = 1024\nmax_open_shards = 2\nshard_idle_ttl_secs = 60\n\n[repo.tool]\npath = \"/tmp/repos/tool\"\ndefault_branch = \"main\"\ndeps_dirs = []\n[repo.tool.publish]\nbranch = \"main\"\npush = false\nconfirm = false\n";
+    let cfg = parse(text).expect("custom [store.archive] must parse");
+    assert!(!cfg.store.archive.enabled);
+    assert_eq!(cfg.store.archive.retention_secs, 0);
+    assert_eq!(cfg.store.archive.interval_secs, 10);
+    assert_eq!(cfg.store.archive.startup_delay_secs, 0);
+    assert_eq!(cfg.store.archive.max_sessions_per_batch, 12);
+    assert_eq!(cfg.store.archive.compact_min_freelist_ratio, 0.5);
+    assert_eq!(cfg.store.archive.compact_min_freelist_bytes, 1024);
+    assert_eq!(cfg.store.archive.max_open_shards, 2);
+    assert_eq!(cfg.store.archive.shard_idle_ttl_secs, 60);
+
+    for bad in [
+        "interval_secs = 0",
+        "compact_min_freelist_ratio = 1.5",
+        "compact_min_freelist_ratio = -0.1",
+        "max_open_shards = 0",
+    ] {
+        let bad_toml = format!(
+            "[paths]\nroot = \"/tmp/strata\"\n[store.archive]\n{bad}\n[repo.tool]\npath = \"/tmp/repos/tool\"\ndefault_branch = \"main\"\ndeps_dirs = []\n[repo.tool.publish]\nbranch = \"main\"\npush = false\nconfirm = false\n"
+        );
+        assert!(
+            parse(&bad_toml).is_err(),
+            "expected validation failure for {bad}"
+        );
+    }
 }
