@@ -1,6 +1,7 @@
 //! Outbound webhook queue. Producers only validate and journal; one consumer
 //! selects due work and drops the queue lock before credential or network I/O.
 
+mod lifecycle;
 mod outbox;
 mod proposals;
 mod rpc;
@@ -50,6 +51,7 @@ pub(crate) struct Notifier {
     wake: Condvar,
     proposals_due: AtomicBool,
     proposals_paused: AtomicBool,
+    lifecycle_paused: AtomicBool,
     audit: AuditFile,
     #[cfg(feature = "test-seams")]
     seams: Option<seams::WebhookSeams>,
@@ -141,6 +143,7 @@ impl Notifier {
             wake: Condvar::new(),
             proposals_due: AtomicBool::new(false),
             proposals_paused: AtomicBool::new(false),
+            lifecycle_paused: AtomicBool::new(false),
             audit: AuditFile::new(opts.config_dir.join(AUDIT), ROTATE_BYTES),
             #[cfg(feature = "test-seams")]
             seams: opts.webhook_seams.clone(),

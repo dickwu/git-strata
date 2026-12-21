@@ -1011,6 +1011,10 @@ the report. If the file names a run, it must agree with `--run` when given.
 
 Opt in to `deps.proposal_created` to have the daemon notify you when a new
 proposal is pending approval. The first scan per repo skips existing proposals.
+Opt in to `deps.proposal_approved`, `deps.proposal_rejected` and
+`deps.proposal_applied` for proposal outcomes: applied (plus approved when it
+was not an automatic apply) or superseded. Existing outcomes are not replayed
+when you upgrade or subscribe.
 
 ## Flows
 

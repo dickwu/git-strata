@@ -18,6 +18,8 @@ use std::time::Instant;
 use strata_notify::PostResult::Http;
 use support::Dfx;
 
+#[path = "notify_lifecycle.rs"]
+mod deps_lifecycle;
 #[path = "notify_proposals.rs"]
 mod deps_proposals;
 
@@ -127,6 +129,7 @@ impl Fixture {
             }),
             verdict: None,
             handoff_manifest: None,
+            proposal: None,
         }
     }
 

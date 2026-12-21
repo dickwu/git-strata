@@ -28,6 +28,19 @@ pub struct EventFields {
     pub verdict: Option<VerdictBrief>,
     pub handoff_manifest: Option<String>,
     pub summary: Option<String>,
+    /// Proposal lifecycle events only; absent from every other body.
+    pub proposal: Option<ProposalNotice>,
+}
+
+/// Proposal fields appended to the proposal lifecycle event bodies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProposalNotice {
+    pub proposal_id: u64,
+    pub repo: String,
+    pub state: String,
+    /// Effective sync.deps policy of the repo: apply or confirm.
+    pub mode: String,
+    pub origin_session: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
@@ -77,8 +90,19 @@ struct Payload<'a> {
     verdict: Option<Verdict>,
     handoff_manifest: Option<&'a str>,
     summary: Option<String>,
+    #[serde(flatten)]
+    proposal: Option<ProposalPayload<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     truncated: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+struct ProposalPayload<'a> {
+    proposal_id: u64,
+    repo: &'a str,
+    state: &'a str,
+    mode: &'a str,
+    origin_session: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -116,6 +140,13 @@ pub fn build(fields: &EventFields) -> Result<Body, StrataError> {
         verdict: fields.verdict.clone().map(Verdict::Full),
         handoff_manifest: fields.handoff_manifest.as_deref(),
         summary: fields.summary.as_deref().map(clean),
+        proposal: fields.proposal.as_ref().map(|p| ProposalPayload {
+            proposal_id: p.proposal_id,
+            repo: &p.repo,
+            state: &p.state,
+            mode: &p.mode,
+            origin_session: p.origin_session.as_deref(),
+        }),
         truncated: Vec::new(),
     };
     payload.apply_budgets()?;

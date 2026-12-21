@@ -24,12 +24,14 @@ impl Notifier {
             self.proposals_paused.store(true, Ordering::Release);
         }
         self.hint_proposals();
+        self.lifecycle_reloaded(config);
     }
 }
 
 #[derive(Default)]
 pub(super) struct Scanner {
     last: Option<Instant>,
+    lifecycle: super::lifecycle::Scanner,
 }
 
 impl Scanner {
@@ -38,6 +40,7 @@ impl Scanner {
         // Take the hint *before* scanning. A change racing a store snapshot
         // will leave another hint for the next delivery iteration.
         let hinted = notify.proposals_due.swap(false, Ordering::AcqRel);
+        self.lifecycle.poll(core, stop, hinted, now);
         if !hinted
             && self
                 .last
@@ -173,5 +176,6 @@ fn fields(repo: &RepoName, id: u64, timestamp: SystemTime) -> EventFields {
         summary: Some(format!(
             "{repo}: dependency proposal {id} is pending approval"
         )),
+        proposal: None,
     }
 }

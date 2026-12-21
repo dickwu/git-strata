@@ -193,6 +193,7 @@ fn signs_the_built_bytes_and_sends_all_headers_with_no_debug_leaks() {
         verdict: None,
         handoff_manifest: None,
         summary: Some(r#"summary-canary: "café" \n \t \\ 你好 🦀"#.into()),
+        proposal: None,
     })
     .unwrap();
     let req = Request {

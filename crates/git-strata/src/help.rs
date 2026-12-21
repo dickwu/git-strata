@@ -939,6 +939,7 @@ a daemon advertising webhook.emit. Never put secrets in event fields.
 pub const WEBHOOK_EMIT_AFTER: &str = "EVENTS
   Subscribed by default: flow.waiting_human, flow.failed, flow.parked, flow.completed
   Opt-in: review.blocked, deps.proposal_created, step.completed
+  Opt-in: deps.proposal_approved, deps.proposal_rejected, deps.proposal_applied
   webhook.test is reserved for git-strata webhook test NAME.
 
 OUTPUT

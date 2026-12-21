@@ -1338,7 +1338,7 @@ impl<'d, 'a> Server<'d, 'a> {
         // Even a failed multi-repo operation may already have changed proposals.
         if matches!(
             req.params,
-            Params::Publish(_) | Params::DepsPropose(_) | Params::Sync(_)
+            Params::Publish(_) | Params::DepsPropose(_) | Params::DepsApprove(_) | Params::Sync(_)
         ) {
             core.notify.hint_proposals();
         }

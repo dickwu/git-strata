@@ -425,8 +425,9 @@ illegal keys report W1. Unknown webhook fields are V11.
   match `signature_header`. All these comparisons ignore ASCII case.
 - **W7** — Each header value is at most 1024 bytes and contains no CR, LF or NUL.
 - **W8** — Each event may occur at most once. The only names are the four
-  default flow events in §2.7 plus `review.blocked`, `deps.proposal_created`
-  and `step.completed`. Names are case-sensitive. `webhook.test` is reserved
+  default flow events in §2.7 plus `review.blocked`, `deps.proposal_created`,
+  `step.completed`, `deps.proposal_approved`, `deps.proposal_rejected` and
+  `deps.proposal_applied`. Names are case-sensitive. `webhook.test` is reserved
   for `webhook test` and cannot appear in `events`.
 
 ### 4.2 `checks` 只读规则（`CheckMutates`）

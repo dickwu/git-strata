@@ -216,9 +216,17 @@ exit status before using a `--plain` result as a path.
 Both commands require `webhook.emit`. `emit` defaults to all enabled subscribers.
 `--hook` narrows the list, never widens it. The only events are the four default
 subscriptions (`flow.waiting_human`, `flow.failed`, `flow.parked`, `flow.completed`)
-and three opt-ins (`review.blocked`, `deps.proposal_created`, `step.completed`).
+and six opt-ins (`review.blocked`, `deps.proposal_created`, `step.completed`,
+`deps.proposal_approved`, `deps.proposal_rejected`, `deps.proposal_applied`).
 The daemon emits `deps.proposal_created` for new Pending proposals after the
-first scan; don't emit it again from a script.
+first scan; don't emit it again from a script. It also emits the lifecycle
+events: `deps.proposal_applied` when a proposal becomes Applied,
+`deps.proposal_approved` just before it when that Applied was not an automatic
+apply (`deps approve`, or confirm mode with no session left to move), and
+`deps.proposal_rejected` when a proposal becomes Superseded. Each repo's first
+lifecycle scan records existing Applied and Superseded proposals without
+sending, so upgrading or subscribing later never replays history. Their bodies
+add `proposal_id`, `repo`, `state`, `mode` and `origin_session`.
 Use the same `--event-id` (8–64 `[A-Za-z0-9._-]` characters) for the same event;
 the daemon deduplicates per hook for up to 24 h. Otherwise it generates `evt-`
 plus 26 random base32 characters.

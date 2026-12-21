@@ -357,6 +357,9 @@ fn w8_closed_list_is_unique_and_excludes_test_deliveries() {
         "review.blocked",
         "deps.proposal_created",
         "step.completed",
+        "deps.proposal_approved",
+        "deps.proposal_rejected",
+        "deps.proposal_applied",
     ];
     assert_eq!(WEBHOOK_EVENTS, all);
     assert!(all.iter().all(|e| is_subscribable_webhook_event(e)));
@@ -366,7 +369,15 @@ fn w8_closed_list_is_unique_and_excludes_test_deliveries() {
     );
     assert!(hook("events = []").unwrap().events.is_empty());
     assert_eq!(WEBHOOK_EVENT_TEST, "webhook.test");
-    for event in [WEBHOOK_EVENT_TEST, "Flow.failed", "unknown", ""] {
+    for event in [
+        WEBHOOK_EVENT_TEST,
+        "Flow.failed",
+        "unknown",
+        "",
+        "deps.proposal_pending",
+        "deps.proposal_Approved",
+        "deps.proposal_superseded",
+    ] {
         assert!(!is_subscribable_webhook_event(event));
         violation(
             hook(&format!("events = ['flow.failed', '{event}']")).unwrap_err(),

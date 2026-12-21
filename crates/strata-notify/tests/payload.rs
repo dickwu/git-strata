@@ -25,6 +25,7 @@ fn example() -> EventFields {
         verdict: None,
         handoff_manifest: Some("/Users/dev/.strata/handoff/r-k3q7xm2abc/manifest.json".into()),
         summary: Some("hub: dependency proposal 612 is pending approval".into()),
+        proposal: None,
     }
 }
 
@@ -77,6 +78,7 @@ fn absent_fields_stay_null_including_for_test_events() {
         verdict: None,
         handoff_manifest: None,
         summary: None,
+        proposal: None,
     };
     let body = build(&fields).unwrap();
     assert_eq!(

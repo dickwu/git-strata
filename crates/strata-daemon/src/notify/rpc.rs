@@ -53,6 +53,7 @@ fn fields(p: &WebhookEmitParams, timestamp: SystemTime) -> Result<EventFields> {
         verdict: p.verdict.clone(),
         handoff_manifest: p.handoff_manifest.clone(),
         summary: p.summary.clone(),
+        proposal: None,
     })
 }
 

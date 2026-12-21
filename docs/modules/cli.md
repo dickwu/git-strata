@@ -788,7 +788,8 @@ envelope and exit 0/1. The write RPCs retain the usual drain/upgrade handling
 
 `emit` accepts exactly `flow.waiting_human`, `flow.failed`, `flow.parked`,
 `flow.completed` (the default subscriptions), `review.blocked`,
-`deps.proposal_created` and `step.completed`. Repeating `--hook` selects a
+`deps.proposal_created`, `step.completed`, `deps.proposal_approved`,
+`deps.proposal_rejected` and `deps.proposal_applied`. Repeating `--hook` selects a
 subset; omission considers all hooks. Neither case overrides `enabled` or
 `events`. The daemon generates `evt-` plus 26 random base32 characters unless
 `--event-id` supplies 8–64 `[A-Za-z0-9._-]` characters. Deduplication is per

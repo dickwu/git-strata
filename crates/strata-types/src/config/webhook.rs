@@ -19,6 +19,9 @@ pub const WEBHOOK_EVENTS: &[&str] = &[
     "review.blocked",
     "deps.proposal_created",
     "step.completed",
+    "deps.proposal_approved",
+    "deps.proposal_rejected",
+    "deps.proposal_applied",
 ];
 pub const DEFAULT_WEBHOOK_EVENTS: &[&str] = WEBHOOK_EVENTS.split_at(4).0;
 /// Reserved for `webhook test`, not a subscription.
