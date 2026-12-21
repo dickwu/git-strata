@@ -52,10 +52,10 @@ pub use archive::{
 pub use close_guard::{IfUnchanged, PendingKey};
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
-#[cfg(feature = "test-seams")]
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
 pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
+#[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
