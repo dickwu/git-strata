@@ -798,3 +798,345 @@ printf 'finding in round %s\n' "$round" > "$4"
         );
     });
 }
+
+fn wait_for_state(
+    live: &support::live::Live,
+    run_id: &str,
+    want: &[&str],
+    timeout: std::time::Duration,
+) -> Value {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let status = live.run(&["flow", "status", run_id]).ok();
+        let state = status["runs"][0]["state"].as_str().unwrap_or("");
+        if want.contains(&state) {
+            return status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {run_id} to reach {want:?}; last status: {status}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+}
+
+#[test]
+fn detach_returns_immediately_and_child_completes_with_runner_log() {
+    let live = support::live::Live::new(
+        &["tool"],
+        &[(
+            "a.txt", b"a
+",
+        )],
+    );
+    let marker = live.home.path().join("detached_done");
+    write_flow(
+        &live.home,
+        "bg",
+        flow(
+            "bg",
+            json!({"repo": "tool"}),
+            json!([{
+                "name": "work",
+                "run": format!("echo hello-detached; touch '{}'", marker.display()),
+            }]),
+        ),
+    );
+    live.serve(|_| {
+        let launched = live.run(&["flow", "run", "bg", "--detach"]).ok();
+        assert_eq!(launched["detached"], true);
+        assert_eq!(launched["state"], "queued");
+        let run_id = launched["run_id"].as_str().unwrap().to_owned();
+        let log_path = PathBuf::from(launched["log"].as_str().unwrap());
+        assert!(log_path.ends_with("runner.log"));
+
+        wait_for_state(
+            &live,
+            &run_id,
+            &["completed"],
+            std::time::Duration::from_secs(15),
+        );
+        assert!(marker.exists(), "detached step should have created marker");
+        let log = fs::read_to_string(&log_path).unwrap();
+        assert!(
+            log.contains(&run_id),
+            "runner.log should record detached run output: {log:?}"
+        );
+    });
+}
+
+#[test]
+fn queue_serializes_detached_runs_fifo_and_status_exposes_queue_and_holder() {
+    let live = support::live::Live::new(
+        &["tool"],
+        &[(
+            "a.txt", b"a
+",
+        )],
+    );
+    let order_log = live.home.path().join("order.log");
+    let started1 = live.home.path().join("started1");
+    let release1 = live.home.path().join("release1");
+    write_flow(
+        &live.home,
+        "first",
+        flow(
+            "first",
+            json!({"repo": "tool", "lock": "build"}),
+            json!([{
+                "name": "hold",
+                "run": format!(
+                    "echo 1-start >> '{0}'; touch '{1}'; while [ ! -f '{2}' ]; do sleep 0.05; done; echo 1-end >> '{0}'",
+                    order_log.display(),
+                    started1.display(),
+                    release1.display(),
+                ),
+            }]),
+        ),
+    );
+    write_flow(
+        &live.home,
+        "second",
+        flow(
+            "second",
+            json!({"repo": "tool", "lock": "build"}),
+            json!([{
+                "name": "append",
+                "run": format!("echo 2 >> '{}'", order_log.display()),
+            }]),
+        ),
+    );
+    write_flow(
+        &live.home,
+        "third",
+        flow(
+            "third",
+            json!({"repo": "tool", "lock": "build"}),
+            json!([{
+                "name": "append",
+                "run": format!("echo 3 >> '{}'", order_log.display()),
+            }]),
+        ),
+    );
+
+    live.serve(|_| {
+        let r1 = live
+            .run(&["flow", "run", "first", "--detach", "--queue"])
+            .ok()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started1.exists() {
+            assert!(std::time::Instant::now() < deadline, "run 1 did not start");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let r2 = live
+            .run(&["flow", "run", "second", "--detach", "--queue"])
+            .ok()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        // Wait until r2 appears in the daemon's queue before launching r3 so FIFO order is deterministic.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let st = live.run(&["flow", "status", "--all"]).ok();
+            let q = st["queues"].as_array().cloned().unwrap_or_default();
+            if q.iter().any(|entry| {
+                entry["name"] == "build"
+                    && entry["waiters"]
+                        .as_array()
+                        .is_some_and(|w| w.iter().any(|x| x["run_id"] == r2))
+            }) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "r2 did not enqueue: {st}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let r3 = live
+            .run(&["flow", "run", "third", "--detach", "--queue"])
+            .ok()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            let st = live.run(&["flow", "status", "--all"]).ok();
+            let waiters = st["queues"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|q| q["name"] == "build"))
+                .and_then(|q| q["waiters"].as_array());
+            if waiters.is_some_and(|w| w.len() == 2) {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "r3 did not enqueue: {st}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+
+        // Verify flow status exposes holder + ordered queue + per-run queue enrichment.
+        assert_eq!(status["locks"][0]["name"], "build");
+        assert_eq!(status["locks"][0]["run_id"], r1);
+        let waiters = status["queues"][0]["waiters"].as_array().unwrap();
+        assert_eq!(waiters[0]["run_id"], r2);
+        assert_eq!(waiters[0]["position"], 1);
+        assert_eq!(waiters[1]["run_id"], r3);
+        assert_eq!(waiters[1]["position"], 2);
+        let r2_entry = status["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["run_id"] == r2)
+            .unwrap();
+        assert_eq!(r2_entry["state"], "queued");
+        assert_eq!(r2_entry["queue"]["position"], 1);
+        assert_eq!(r2_entry["queue"]["holder"]["run_id"], r1);
+
+        // Release r1 -> r2 then r3 complete in strict FIFO order.
+        fs::write(
+            &release1, b"go
+",
+        )
+        .unwrap();
+        wait_for_state(
+            &live,
+            &r1,
+            &["completed"],
+            std::time::Duration::from_secs(15),
+        );
+        wait_for_state(
+            &live,
+            &r2,
+            &["completed"],
+            std::time::Duration::from_secs(15),
+        );
+        wait_for_state(
+            &live,
+            &r3,
+            &["completed"],
+            std::time::Duration::from_secs(15),
+        );
+
+        let lines: Vec<String> = fs::read_to_string(&order_log)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(lines, vec!["1-start", "1-end", "2", "3"]);
+    });
+}
+
+#[test]
+fn cancel_dequeues_queued_run_and_stops_running_detached_run() {
+    let live = support::live::Live::new(
+        &["tool"],
+        &[(
+            "a.txt", b"a
+",
+        )],
+    );
+    let started = live.home.path().join("slow_started");
+    write_flow(
+        &live.home,
+        "slow",
+        flow(
+            "slow",
+            json!({"repo": "tool", "lock": "cancel-lock"}),
+            json!([{
+                "name": "sleep",
+                "run": format!("touch '{}'; sleep 30", started.display()),
+            }]),
+        ),
+    );
+
+    live.serve(|_| {
+        let r1 = live
+            .run(&["flow", "run", "slow", "--detach", "--queue"])
+            .ok()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started.exists() {
+            assert!(std::time::Instant::now() < deadline, "r1 did not start");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let r2 = live
+            .run(&["flow", "run", "slow", "--detach", "--queue"])
+            .ok()["run_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let st = live.run(&["flow", "status", "--all"]).ok();
+            let queued = st["queues"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|q| q["name"] == "cancel-lock"))
+                .and_then(|q| q["waiters"].as_array())
+                .is_some_and(|w| w.iter().any(|x| x["run_id"] == r2));
+            if queued {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "r2 did not enqueue: {st}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // Cancel queued r2 first.
+        let c2 = live.run(&["flow", "cancel", &r2]).ok();
+        assert_eq!(c2["state"], "canceled");
+        let st_after_c2 = live.run(&["flow", "status", "--all"]).ok();
+        assert_eq!(st_after_c2["queues"], json!([]));
+        assert_eq!(
+            live.run(&["flow", "status", &r2]).ok()["runs"][0]["state"],
+            "canceled"
+        );
+
+        // Cancel running detached r1.
+        let c1 = live.run(&["flow", "cancel", &r1]).ok();
+        assert_eq!(c1["state"], "canceled");
+        assert!(c1["signaled_pid"].as_u64().is_some());
+        assert_eq!(
+            live.run(&["flow", "status", &r1]).ok()["runs"][0]["state"],
+            "canceled"
+        );
+        let st_after_c1 = live.run(&["flow", "status", "--all"]).ok();
+        assert_eq!(st_after_c1["locks"], json!([]));
+    });
+}
+
+#[test]
+fn queue_flag_refuses_daemon_without_flow_queue_feature() {
+    let home = with_store();
+    write_flow(
+        &home,
+        "queued",
+        flow(
+            "queued",
+            json!({"lock": "build"}),
+            json!([step("one", json!({}))]),
+        ),
+    );
+    let _daemon = FakeDaemon::start(&home.socket(), |q| {
+        let id = &q["id"];
+        if q["method"] == "daemon_status" {
+            json!({"id": id, "ok": true, "data": {"features": ["flow.lock"]}})
+        } else {
+            panic!("unexpected rpc: {q}");
+        }
+    });
+    let r = home.run(&["flow", "run", "queued", "--queue"]);
+    let env = refused(&r, "Unsupported", "daemon_too_old");
+    assert_eq!(env["error"]["detail"]["feature"], "flow.queue");
+}

@@ -105,6 +105,14 @@ impl Layout {
         self.flow().join("run.lock")
     }
 
+    pub fn runner_log(&self) -> PathBuf {
+        self.run_dir.join("runner.log")
+    }
+
+    pub fn cancel_marker(&self) -> PathBuf {
+        self.flow().join("cancel")
+    }
+
     pub fn step(&self, index: u8, name: &str) -> Result<StepPaths> {
         Ok(StepPaths(self.steps().join(step_dir_name(index, name)?)))
     }

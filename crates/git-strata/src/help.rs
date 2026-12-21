@@ -986,13 +986,15 @@ OUTCOMES (data always has run_id, state, handoff_dir, step, events)
 EXAMPLES
   git-strata flow run release --session PROJ-1 --dry-run
   git-strata flow run release --session PROJ-1 --var publish_path=src
+  git-strata flow run release --session PROJ-1 --detach --queue --settle-secs 5
 ";
 
 pub const FLOW_STATUS_AFTER: &str =
     "Reads <root>/handoff/*/flow/run.json directly; works without the daemon.
 data.runs: {run_id, flow, state, stale, step, wait, last_event} per run,
 newest first. Variable values are never shown. data.locks comes from the
-daemon; when it cannot be read, data.locks_error is the reason (daemon_down).
+daemon along with data.queues (ordered FIFO waiters and lock holders); when
+the daemon cannot be read, data.locks_error is the reason (daemon_down).
 ";
 
 pub const FLOW_RESUME_AFTER: &str =
@@ -1003,6 +1005,13 @@ flow_step_still_running (pgid). A finished run: InvalidInput flow_finished.
 Outcomes are the same envelopes as flow run.
   git-strata flow resume r-k3q7xm2abc
   git-strata flow resume r-k3q7xm2abc --skip publish
+";
+
+pub const FLOW_CANCEL_AFTER: &str =
+    "Dequeues the run from the daemon lock queue if queued, sends SIGTERM to a
+live runner recorded in flow/run.lock, and marks the run canceled. Already
+finished runs (completed, failed, canceled) return InvalidInput flow_finished.
+  git-strata flow cancel r-k3q7xm2abc
 ";
 
 pub const WEBHOOK_TEST_AFTER: &str =

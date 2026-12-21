@@ -991,3 +991,70 @@ fn builtins_and_repo_paths_reach_the_command() {
     );
     assert_eq!(h.host.origin_reads, 1);
 }
+
+#[test]
+fn cutoff_while_queued_dequeues_parks_and_emits_flow_parked() {
+    let mut h = Harness::new();
+    // Anchor is 2026-12-18 10:00 (from FakeClock default); set cutoff to 10:00 so it is already passed.
+    h.locks.busy.insert("build".into());
+    h.locks.queue_waits = 5;
+    let f = flow(
+        json!({"lock": "build", "cutoff": "09:00"}),
+        json!([{"name": "one", "run": "true"}]),
+    );
+    let new = NewRun {
+        queue: true,
+        settle_secs: 2,
+        ..NewRun::default()
+    };
+    let file = h.start_with(&f, new).unwrap();
+    assert_eq!(file.state, RunState::Parked);
+    let last = file.transitions.last().unwrap();
+    assert_eq!(last.reason, Some(Reason::CutoffWhileQueued));
+    assert_eq!(last.event.as_deref(), Some(crate::EVENT_PARKED));
+    assert!(
+        h.locks.calls.iter().any(|c| c == "dequeue build"),
+        "expected dequeue on cutoff_while_queued: {:?}",
+        h.locks.calls
+    );
+    assert!(
+        h.notifier
+            .sent
+            .iter()
+            .any(|n| n.event == crate::EVENT_PARKED),
+        "expected flow.parked webhook: {:?}",
+        h.notifier.sent
+    );
+}
+
+#[test]
+fn queued_run_waits_then_claims_and_completes() {
+    let mut h = Harness::new();
+    h.locks.queue_waits = 2;
+    let f = flow(
+        json!({"lock": "build"}),
+        json!([{"name": "one", "run": "true"}]),
+    );
+    let new = NewRun {
+        queue: true,
+        settle_secs: 1,
+        ..NewRun::default()
+    };
+    let file = h.start_with(&f, new).unwrap();
+    assert_eq!(file.state, RunState::Completed);
+    let states: Vec<RunState> = file.transitions.iter().map(|t| t.to).collect();
+    assert_eq!(
+        states,
+        vec![RunState::Queued, RunState::Running, RunState::Completed]
+    );
+    assert!(
+        h.locks
+            .calls
+            .iter()
+            .filter(|c| c.starts_with("enqueue build"))
+            .count()
+            >= 3
+    );
+    assert!(h.locks.calls.iter().any(|c| c == "acquire build"));
+    assert!(h.locks.calls.iter().any(|c| c == "release build"));
+}

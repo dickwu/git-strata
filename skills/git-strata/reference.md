@@ -306,6 +306,16 @@ check a flow first. Every reply is one envelope when the runner stops; read
   `git-strata deps approve ID` per proposal in `detail.commands`; those are
   the human's (Touch ID or TTY). After they approved, `flow resume` checks
   again. A replaced proposal is judged by its replacement.
+- **Detached & queued runs**: `flow run NAME --detach [--queue] [--settle-secs N]`
+  writes initial `run.json` (`queued`), spawns a `setsid`-detached runner logging
+  to `<run_dir>/runner.log`, and returns immediately with `run_id` and `log`.
+  With `--queue` (requires daemon feature `flow.queue`), runs sharing a named
+  lock serialize in strict FIFO order with optional post-release `--settle-secs`
+  cooldown; if `cutoff` passes while queued, the run auto-dequeues, parks with
+  `cutoff_while_queued`, and emits `flow.parked`. `flow status` reports
+  `data.queues` and per-run `queue` position/holder; `flow cancel RUN_ID`
+  dequeues, signals the runner PID in `flow/run.lock` (`SIGTERM`), and marks
+  the run `canceled`.
 
 ## Behaviour notes
 

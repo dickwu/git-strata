@@ -132,6 +132,32 @@ transition that also sends `review.blocked` records it as `also` (omitted
 otherwise). Only a review loop writes it, and runners before P3-8 refused
 review loops, so no earlier run has it.
 
+
+## Detached runner, FIFO lock queue, and cancellation (feature `flow.queue`)
+
+- **FIFO lock queue (`flow_lock` `enqueue` / `dequeue`)**: the daemon maintains
+  an in-memory per-lock FIFO waiter queue alongside `flow-locks.json`. When a
+  holder releases or its lease expires, the head waiter is promoted after its
+  optional `settle_secs` post-release cooldown (0-600 s) with a short 15 s claim
+  TTL so a dead queued runner never wedges the queue. Unqueued `acquire` calls
+  cannot jump ahead of queued waiters (`Busy` / `flow_lock_queued`).
+- **Detached execution (`flow run --detach [--queue] [--settle-secs N]`)**:
+  allocates `run_id`, freezes `flow/resolved.json`, writes initial `flow/run.json`
+  in `state: "queued"`, and spawns a `setsid`-detached `git-strata flow _run`
+  child with stdin `/dev/null` and stdout/stderr redirected to
+  `<run_dir>/runner.log`. The parent exits immediately with `run_id`, `state`,
+  `pid`, and `log`.
+- **Cutoff while queued**: while waiting in the FIFO queue, the runner evaluates
+  the flow-level `cutoff`; if it passes or the day rolls, the runner auto-dequeues
+  from the daemon, transitions to `parked` with reason `cutoff_while_queued`, and
+  emits `flow.parked`.
+- **Status & cancel**: `flow status` exposes `data.queues` and enriches queued
+  entries in `data.runs` with `queue: {lock, position, queue_len, promoted,
+  can_claim, ready_at, holder}`. `flow cancel <run_id>` writes
+  `flow/cancel`, dequeues the run from the daemon if queued, sends `SIGTERM` to
+  the live runner PID recorded in `flow/run.lock`, and transitions the run to
+  terminal state `canceled`.
+
 ## Tests
 
 - `cargo test -p strata-flow` (`src/tests/review_gate.rs`: review rounds,

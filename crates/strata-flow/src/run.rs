@@ -15,6 +15,7 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -475,7 +476,14 @@ impl RunLock {
                 .map_err(io_error)?;
         }
         match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file, path }),
+            Ok(()) => {
+                let mut file = file;
+                let _ = file.set_len(0);
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                Ok(Self { _file: file, path })
+            }
             Err(TryLockError::WouldBlock) => Err(StrataError::new(
                 Code::Busy,
                 "a runner is still running this flow",
@@ -484,6 +492,25 @@ impl RunLock {
                 "reason": "flow_running", "run_id": layout.run_id(), "retry_safe": true
             }))),
             Err(TryLockError::Error(e)) => Err(io_error(e)),
+        }
+    }
+
+    /// Read the PID recorded in `flow/run.lock` if a live runner currently holds
+    /// the flock. Returns `None` when the file is missing, unlocked, or has no PID.
+    pub fn live_pid(layout: &Layout) -> Option<u32> {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(layout.run_lock())
+            .ok()?;
+        match file.try_lock() {
+            Ok(()) => None,
+            Err(TryLockError::WouldBlock) => {
+                let mut text = String::new();
+                file.take(32).read_to_string(&mut text).ok()?;
+                text.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+            }
+            Err(TryLockError::Error(_)) => None,
         }
     }
 
@@ -758,6 +785,25 @@ impl RunStore {
 
 /// A new run's first state: `running`, created by transition 1, which sends
 /// nothing.
+/// Write the cancel marker file so a live runner converts SIGTERM into
+/// `RunState::Canceled` rather than `RunState::Parked` (`interrupted`).
+pub fn write_cancel_marker(layout: &Layout) -> Result<()> {
+    directory(&layout.flow())?;
+    write_atomic(
+        &layout.cancel_marker(),
+        b"1
+",
+        false,
+    )
+    .map_err(io_error)
+}
+
+/// Whether `flow cancel` has requested cancellation for this run.
+pub fn is_cancel_requested(layout: &Layout) -> bool {
+    layout.cancel_marker().is_file()
+}
+
+#[cfg(test)]
 pub(crate) fn new_run_file(
     run_id: RunId,
     flow: String,
@@ -765,11 +811,22 @@ pub(crate) fn new_run_file(
     day_anchor: LocalDate,
     first_step: String,
 ) -> RunFile {
+    new_run_file_in_state(run_id, flow, at, day_anchor, first_step, RunState::Running)
+}
+
+pub(crate) fn new_run_file_in_state(
+    run_id: RunId,
+    flow: String,
+    at: SystemTime,
+    day_anchor: LocalDate,
+    first_step: String,
+    initial_state: RunState,
+) -> RunFile {
     let at = timestamp(at);
     RunFile {
         schema_version: SCHEMA_VERSION,
         run_id,
-        state: RunState::Running,
+        state: initial_state,
         flow,
         seq: 1,
         created: at,
@@ -794,7 +851,7 @@ pub(crate) fn new_run_file(
         transitions: vec![Transition {
             seq: 1,
             from: None,
-            to: RunState::Running,
+            to: initial_state,
             reason: None,
             at,
             step: None,

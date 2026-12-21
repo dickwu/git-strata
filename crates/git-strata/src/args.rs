@@ -658,6 +658,22 @@ pub enum FlowCmd {
         #[arg(long)]
         abort: bool,
     },
+    /// Cancel a queued, running, waiting or parked flow run
+    #[command(after_long_help = crate::help::FLOW_CANCEL_AFTER)]
+    Cancel {
+        #[arg(value_name = "RUN_ID")]
+        run: String,
+    },
+    /// Internal detached runner entrypoint spawned by `flow run --detach`
+    #[command(name = "_run", hide = true)]
+    DetachedRun {
+        #[arg(long, value_name = "RUN_ID")]
+        run: String,
+        #[arg(long)]
+        queue: bool,
+        #[arg(long, default_value_t = 0)]
+        settle_secs: u32,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -686,6 +702,15 @@ pub struct FlowRunArgs {
     /// Print layers, merged flow and command previews; create and run nothing
     #[arg(long)]
     pub dry_run: bool,
+    /// Run in a setsid-detached background process (<run_dir>/runner.log) and return immediately
+    #[arg(long, conflicts_with_all = ["dry_run", "resume"])]
+    pub detach: bool,
+    /// Wait in the daemon's FIFO lock queue when the flow lock is busy
+    #[arg(long, conflicts_with_all = ["dry_run", "resume"])]
+    pub queue: bool,
+    /// Post-release settle delay in seconds when waiting in the lock queue (implies --queue)
+    #[arg(long, value_name = "SECS", conflicts_with_all = ["dry_run", "resume"])]
+    pub settle_secs: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]

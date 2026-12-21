@@ -22,27 +22,31 @@ pub const EVENT_REVIEW_BLOCKED: &str = "review.blocked";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunState {
+    Queued,
     Running,
     WaitingHuman,
     Parked,
     Completed,
     Failed,
+    Canceled,
 }
 
 impl RunState {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Queued => "queued",
             Self::Running => "running",
             Self::WaitingHuman => "waiting_human",
             Self::Parked => "parked",
             Self::Completed => "completed",
             Self::Failed => "failed",
+            Self::Canceled => "canceled",
         }
     }
 
-    /// `completed` and `failed` are final.
+    /// `completed`, `failed` and `canceled` are final.
     pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Completed | Self::Failed)
+        matches!(self, Self::Completed | Self::Failed | Self::Canceled)
     }
 
     /// `waiting_human` and `parked` wait for `flow resume`.
@@ -51,10 +55,10 @@ impl RunState {
     }
 
     /// The webhook event a transition into this state sends. Entering
-    /// `running` sends none.
+    /// `queued`, `running` or `canceled` sends none.
     pub fn event(self) -> Option<&'static str> {
         match self {
-            Self::Running => None,
+            Self::Queued | Self::Running | Self::Canceled => None,
             Self::WaitingHuman => Some(EVENT_WAITING_HUMAN),
             Self::Parked => Some(EVENT_PARKED),
             Self::Completed => Some(EVENT_COMPLETED),
@@ -85,6 +89,8 @@ pub enum Reason {
     LockUnavailable,
     LockLost,
     Interrupted,
+    CutoffWhileQueued,
+    Canceled,
 }
 
 impl Reason {
@@ -107,6 +113,8 @@ impl Reason {
         Self::LockUnavailable,
         Self::LockLost,
         Self::Interrupted,
+        Self::CutoffWhileQueued,
+        Self::Canceled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -129,6 +137,8 @@ impl Reason {
             Self::LockUnavailable => "lock_unavailable",
             Self::LockLost => "lock_lost",
             Self::Interrupted => "interrupted",
+            Self::CutoffWhileQueued => "cutoff_while_queued",
+            Self::Canceled => "canceled",
         }
     }
 
@@ -140,7 +150,10 @@ impl Reason {
     }
 
     pub fn is_cutoff(self) -> bool {
-        matches!(self, Self::CutoffPassed | Self::CutoffDayRolled)
+        matches!(
+            self,
+            Self::CutoffPassed | Self::CutoffDayRolled | Self::CutoffWhileQueued
+        )
     }
 }
 
@@ -156,7 +169,18 @@ pub fn check_transition(
     use Reason::*;
     use RunState::*;
     let allowed = match (from, to) {
-        (None, Running) => reason.is_none(),
+        (None, Running | Queued) => reason.is_none(),
+        (Some(Queued), Running) => reason.is_none(),
+        (Some(Queued), Parked) => matches!(
+            reason,
+            Some(
+                CutoffWhileQueued | CutoffPassed | CutoffDayRolled | LockUnavailable | Interrupted
+            )
+        ),
+        (Some(Queued), Failed) => matches!(reason, Some(EngineError | CorruptState)),
+        (Some(Queued | Running | WaitingHuman | Parked), RunState::Canceled) => {
+            reason == Some(Reason::Canceled)
+        }
         (Some(Running), Completed) => reason.is_none(),
         (Some(Running), Failed) => matches!(reason, Some(StepFailed | EngineError | CorruptState)),
         (Some(Running), WaitingHuman) => matches!(

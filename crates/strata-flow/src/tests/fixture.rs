@@ -245,6 +245,8 @@ pub(super) struct FakeLocks {
     pub(super) busy: BTreeSet<String>,
     pub(super) lost: BTreeSet<String>,
     pub(super) calls: Vec<String>,
+    /// Number of `enqueue` polls that report `can_claim: false` before promoting.
+    pub(super) queue_waits: usize,
 }
 
 impl Locks for FakeLocks {
@@ -266,6 +268,35 @@ impl Locks for FakeLocks {
     fn release(&mut self, name: &str, lease_id: Option<&str>) -> Result<()> {
         assert_eq!(lease_id, Some(format!("lease-{name}").as_str()));
         self.calls.push(format!("release {name}"));
+        Ok(())
+    }
+
+    fn enqueue(
+        &mut self,
+        request: &LockRequest<'_>,
+        settle_secs: u32,
+    ) -> Result<crate::runner::QueueStatus> {
+        self.calls
+            .push(format!("enqueue {} settle={settle_secs}", request.name));
+        if self.queue_waits > 0 {
+            self.queue_waits -= 1;
+            return Ok(crate::runner::QueueStatus {
+                position: 1,
+                promoted: false,
+                can_claim: false,
+                ready_in_ms: None,
+            });
+        }
+        Ok(crate::runner::QueueStatus {
+            position: 1,
+            promoted: true,
+            can_claim: !self.busy.contains(request.name),
+            ready_in_ms: Some(0),
+        })
+    }
+
+    fn dequeue(&mut self, name: &str, _run_id: &RunId) -> Result<()> {
+        self.calls.push(format!("dequeue {name}"));
         Ok(())
     }
 
