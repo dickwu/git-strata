@@ -987,6 +987,14 @@ EXAMPLES
   git-strata flow run release --session PROJ-1 --dry-run
   git-strata flow run release --session PROJ-1 --var publish_path=src
   git-strata flow run release --session PROJ-1 --detach --queue --settle-secs 5
+  git-strata flow run release --detach --wait-pid 4242 --settle-secs 5
+
+PRE-WAIT (after the lock/queue slot, before step 1; runs in the runner)
+  --wait-pid PID   wait until PID exits (start time checked against PID
+                   reuse), then --settle-secs; stored in run.json for --detach.
+  flow `wait_until`: {command, interval_secs=5, settle_secs=0, timeout_secs}
+                   poll command until exit 0 stays stable for settle_secs.
+  cutoff parks (flow.parked); flow cancel cancels. flow status shows prewait.
 ";
 
 pub const FLOW_STATUS_AFTER: &str =

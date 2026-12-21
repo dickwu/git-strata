@@ -120,8 +120,33 @@ fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
     if args.dry_run {
         return Ok(Envelope::ok(dry_run(ctx, &config, &loaded)));
     }
-    let queue = args.queue || args.settle_secs.is_some();
+    // With --wait-pid, --settle-secs is the post-exit settle delay and does
+    // not by itself put the run in the lock queue.
+    let queue = args.queue || (args.settle_secs.is_some() && args.wait_pid.is_none());
     let settle_secs = args.settle_secs.unwrap_or(0);
+    let wait_pid = match args.wait_pid {
+        Some(0) => {
+            return Err(
+                StrataError::new(Code::InvalidInput, "--wait-pid must be a positive PID")
+                    .with_detail(json!({"reason": "flow_wait_pid", "pid": 0})),
+            );
+        }
+        Some(pid) if pid > i32::MAX as u32 => {
+            return Err(
+                StrataError::new(Code::InvalidInput, "--wait-pid is not a valid PID")
+                    .with_detail(json!({"reason": "flow_wait_pid", "pid": pid})),
+            );
+        }
+        // Captured now, before a detached child starts, so PID reuse later
+        // cannot be mistaken for the original process.
+        Some(pid) => Some(strata_flow::run::WaitPid {
+            pid,
+            start: strata_flow::prewait::process_start(pid),
+            settle_secs: u64::from(settle_secs),
+            gone_at_start: strata_flow::prewait::process_gone(pid),
+        }),
+        None => None,
+    };
     if settle_secs > 600 {
         return Err(
             StrataError::new(Code::InvalidInput, "settle_secs must be 0 to 600")
@@ -147,6 +172,7 @@ fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
         ticket: manifest.ticket,
         queue,
         settle_secs,
+        wait_pid,
     };
     if args.detach {
         runner::prepare_detached(&SystemClock, &layout, flow, new)?;
@@ -1012,6 +1038,15 @@ fn run_entry(run: &Layout, file: &RunFile) -> Value {
         },
         "reason": file.transitions.last().and_then(|t| t.reason).map(|r| r.as_str()),
         "wait": wait,
+        "prewait": file.prewait.as_ref().map(|p| {
+            json!({
+                "phase": p.phase.as_str(), "detail": p.detail, "since": p.since,
+                "wait_pid": p.wait_pid.as_ref().map(|w| json!({
+                    "pid": w.pid, "start": w.start, "settle_secs": w.settle_secs,
+                })),
+                "wait_until": p.wait_until, "probes": p.probes, "last_exit": p.last_exit,
+            })
+        }),
         "last_event": last_event,
         "pending_events": file.transitions.iter().filter(|t| t.notify == Some(flow_run::Notify::Pending)).count(),
         "steps": steps,

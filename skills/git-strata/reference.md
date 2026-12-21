@@ -317,6 +317,8 @@ check a flow first. Every reply is one envelope when the runner stops; read
   dequeues, signals the runner PID in `flow/run.lock` (`SIGTERM`), and marks
   the run `canceled`.
 
+- **Pre-wait before step 1**: `flow run NAME --wait-pid PID [--settle-secs N]` waits, after the lock (and FIFO queue slot) is held and before step 1, until PID exits, checking its start time so PID reuse never hangs the run; an already-exited PID proceeds at once, then waits `--settle-secs` (default 0). Works with `--detach` (stored in `run.json`). A flow may set `"wait_until": {"command": "...", "interval_secs": 5, "settle_secs": 0, "timeout_secs": N}`: the runner polls the shell command until it exits 0 and stays 0 for `settle_secs`; `timeout_secs` parks with `wait_until_timeout`. Both run in the runner, never the daemon, honor `cutoff` (`flow.parked`) and `flow cancel`/signals. `flow status` shows `prewait` (`phase`, `detail`, `probes`, `last_exit`); probes log to `flow/prewait.log`.
+
 ## Behaviour notes
 
 - In `upstream.repos.R`, optional `shared_paths` lists files changed on

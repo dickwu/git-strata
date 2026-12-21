@@ -158,6 +158,52 @@ review loops, so no earlier run has it.
   the live runner PID recorded in `flow/run.lock`, and transitions the run to
   terminal state `canceled`.
 
+## Pre-wait before step 1: `--wait-pid` and `wait_until`
+
+Both pre-waits run in the flow runner process (foreground, or the detached
+`flow _run` child), never in the daemon. They start only after the run holds
+the flow lock, which includes winning the FIFO queue slot when `--queue` is
+used, and they finish before step 1. A queued run therefore stays strictly
+serialized: it does not pre-wait while it is still queued.
+
+- **`flow run NAME --wait-pid PID [--settle-secs N]`**: when `flow run` starts,
+  it records the target PID and its process start time (macOS
+  `proc_pidinfo`, Linux `/proc/<pid>/stat`). If the process has already
+  exited, or is a zombie, it is recorded as `gone_at_start` and treated as
+  finished, with no settle delay. After the lock is held, the runner polls
+  every 250 ms. The target counts as exited when it is gone, is a zombie, or
+  the PID now belongs to a process with a different start time, so PID reuse
+  cannot keep the run waiting. Once it exits, the runner waits
+  `--settle-secs` seconds (default 0) and then continues. With `--wait-pid`,
+  `--settle-secs` is this post-exit delay and does not by itself imply
+  `--queue`. The target is stored in `run.json`, so `--detach --wait-pid PID`
+  works: the detached child reads it from there. PID 0 and out-of-range PIDs
+  are refused (`InvalidInput` / `flow_wait_pid`).
+- **Flow-level `wait_until`**:
+  `"wait_until": {"command": "<sh script>", "interval_secs": 5, "settle_secs": 0, "timeout_secs": N}`.
+  `command` is required and is a shell template like a step's `run`. It runs
+  as `/bin/sh -c` in the run directory, with the flow's `env`, the runner's
+  own `STRATA_*` variables, and the environment the runner inherited.
+  `interval_secs` defaults to 5 and must be at least 1. `settle_secs`
+  defaults to 0: after a probe exits 0, probes must keep exiting 0 until
+  `settle_secs` have passed since the first success in that streak. A probe
+  that does not exit 0 resets the streak. The optional `timeout_secs` parks
+  the run with reason `wait_until_timeout` when it runs out. If both are set,
+  `wait_until` runs after `--wait-pid`.
+- **While pre-waiting**: the lock lease keeps being renewed by the runner's
+  heartbeat. `flow cancel` moves the run to `canceled`, and SIGINT/SIGTERM
+  park it as `interrupted`. If the flow `cutoff` passes or the day rolls, the
+  run parks with `cutoff_passed` / `cutoff_day_rolled` and sends
+  `flow.parked`. Every stop releases or suspends the flow lock as usual.
+  `flow resume` of a run parked before step 1 runs the unfinished pre-wait
+  again.
+- **Observability**: `run.json` has a `prewait` object with `phase`
+  (`pending`, `wait_pid`, `wait_pid_settle`, `wait_until`,
+  `wait_until_settle`, `done`), `detail`, `since`, `wait_pid`, `wait_until`,
+  `probes` and `last_exit`. `flow status RUN_ID` shows it as
+  `run.prewait`. Probe output and progress lines go to
+  `<run_dir>/flow/prewait.log`.
+
 ## Tests
 
 - `cargo test -p strata-flow` (`src/tests/review_gate.rs`: review rounds,

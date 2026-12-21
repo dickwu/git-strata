@@ -91,6 +91,7 @@ pub enum Reason {
     Interrupted,
     CutoffWhileQueued,
     Canceled,
+    WaitUntilTimeout,
 }
 
 impl Reason {
@@ -115,6 +116,7 @@ impl Reason {
         Self::Interrupted,
         Self::CutoffWhileQueued,
         Self::Canceled,
+        Self::WaitUntilTimeout,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -139,6 +141,7 @@ impl Reason {
             Self::Interrupted => "interrupted",
             Self::CutoffWhileQueued => "cutoff_while_queued",
             Self::Canceled => "canceled",
+            Self::WaitUntilTimeout => "wait_until_timeout",
         }
     }
 
@@ -206,6 +209,7 @@ pub fn check_transition(
                     | LockUnavailable
                     | LockLost
                     | Interrupted
+                    | WaitUntilTimeout
             )
         ),
         (Some(WaitingHuman | Parked), Running) => reason.is_none(),

@@ -711,6 +711,9 @@ pub struct FlowRunArgs {
     /// Post-release settle delay in seconds when waiting in the lock queue (implies --queue)
     #[arg(long, value_name = "SECS", conflicts_with_all = ["dry_run", "resume"])]
     pub settle_secs: Option<u32>,
+    /// Before step 1 (after winning the lock queue), wait until this process exits
+    #[arg(long, value_name = "PID", conflicts_with_all = ["dry_run", "resume"])]
+    pub wait_pid: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]

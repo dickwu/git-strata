@@ -1140,3 +1140,174 @@ fn queue_flag_refuses_daemon_without_flow_queue_feature() {
     let env = refused(&r, "Unsupported", "daemon_too_old");
     assert_eq!(env["error"]["detail"]["feature"], "flow.queue");
 }
+fn cli_run_json(home: &Home, run_id: &str) -> Value {
+    run_json(home, run_id)
+}
+
+fn spawn_marker_child(home: &Home, secs: &str) -> std::process::Child {
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "sleep {secs}; touch '{}'",
+            home.path().join("child_exited").display()
+        ))
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn wait_pid_waits_until_the_process_exits_then_runs_step_1() {
+    let home = with_store();
+    let marker = home.path().join("step_ran");
+    write_flow(
+        &home,
+        "wp",
+        flow(
+            "wp",
+            json!({}),
+            json!([{"name": "one", "run": format!("test -f '{}' || exit 9; touch '{}'", home.path().join("child_exited").display(), marker.display())}]),
+        ),
+    );
+    let mut child = spawn_marker_child(&home, "1.5");
+    let pid = child.id().to_string();
+    let began = Instant::now();
+    let out = home.run(&["flow", "run", "wp", "--wait-pid", &pid]).ok();
+    let _ = child.wait();
+    assert_eq!(out["state"], "completed");
+    assert!(marker.exists());
+    assert!(began.elapsed() >= Duration::from_millis(1000));
+    let file = cli_run_json(&home, out["run_id"].as_str().unwrap());
+    assert_eq!(file["prewait"]["phase"], "done");
+    assert_eq!(file["prewait"]["wait_pid"]["pid"], child.id());
+    assert!(file["prewait"]["wait_pid"]["start"].is_string());
+}
+
+#[test]
+fn wait_pid_that_already_exited_proceeds_and_zero_is_refused() {
+    let home = with_store();
+    write_flow(
+        &home,
+        "wp",
+        flow("wp", json!({}), json!([{"name": "one", "run": "true"}])),
+    );
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    let out = home
+        .run(&[
+            "flow",
+            "run",
+            "wp",
+            "--wait-pid",
+            &pid.to_string(),
+            "--settle-secs",
+            "30",
+        ])
+        .ok();
+    assert_eq!(out["state"], "completed");
+    let file = cli_run_json(&home, out["run_id"].as_str().unwrap());
+    assert_eq!(file["prewait"]["wait_pid"]["gone_at_start"], true);
+    let bad = home.run(&["flow", "run", "wp", "--wait-pid", "0"]);
+    assert_ne!(bad.code, 0);
+}
+
+#[test]
+fn detach_with_wait_pid_persists_the_target_and_waits() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    let marker = live.home.path().join("step_ran");
+    write_flow(
+        &live.home,
+        "wp",
+        flow(
+            "wp",
+            json!({"repo": "tool"}),
+            json!([{"name": "one", "run": format!("test -f '{}' || exit 9; touch '{}'", live.home.path().join("child_exited").display(), marker.display())}]),
+        ),
+    );
+    live.serve(|_| {
+        let mut child = spawn_marker_child(&live.home, "3");
+        let pid = child.id().to_string();
+        let launched = live
+            .run(&["flow", "run", "wp", "--detach", "--wait-pid", &pid])
+            .ok();
+        let run_id = launched["run_id"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = live.run(&["flow", "status", &run_id]).ok();
+            if st["runs"][0]["prewait"]["phase"] == "wait_pid" {
+                assert_eq!(st["runs"][0]["prewait"]["wait_pid"]["pid"], child.id());
+                break;
+            }
+            assert!(Instant::now() < deadline, "never entered wait_pid: {st}");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert!(!marker.exists(), "step 1 ran before the pid exited");
+        let _ = child.wait();
+        wait_for_state(&live, &run_id, &["completed"], Duration::from_secs(15));
+        assert!(marker.exists());
+    });
+}
+
+#[test]
+fn cancel_while_detached_prewait_cancels_the_run() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    write_flow(
+        &live.home,
+        "wp",
+        flow(
+            "wp",
+            json!({"repo": "tool"}),
+            json!([{"name": "one", "run": "touch '{{ home }}/ran'"}]),
+        ),
+    );
+    live.serve(|_| {
+        let mut child = spawn_marker_child(&live.home, "60");
+        let pid = child.id().to_string();
+        let launched = live
+            .run(&["flow", "run", "wp", "--detach", "--wait-pid", &pid])
+            .ok();
+        let run_id = launched["run_id"].as_str().unwrap().to_owned();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = live.run(&["flow", "status", &run_id]).ok();
+            if st["runs"][0]["prewait"]["phase"] == "wait_pid" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never entered wait_pid: {st}");
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        let c = live.run(&["flow", "cancel", &run_id]).ok();
+        assert_eq!(c["state"], "canceled");
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!live.home.path().join("ran").exists());
+    });
+}
+
+#[test]
+fn wait_until_is_polled_by_the_cli_before_step_1() {
+    let home = with_store();
+    let flag = home.path().join("ready");
+    let marker = home.path().join("step_ran");
+    write_flow(
+        &home,
+        "wu",
+        flow(
+            "wu",
+            json!({"wait_until": {"command": format!("test -f '{}'", flag.display()), "interval_secs": 1}}),
+            json!([{"name": "one", "run": format!("touch '{}'", marker.display())}]),
+        ),
+    );
+    let flag2 = flag.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2500));
+        fs::write(flag2, b"1").unwrap();
+    });
+    let out = home.run(&["flow", "run", "wu"]).ok();
+    t.join().unwrap();
+    assert_eq!(out["state"], "completed");
+    assert!(marker.exists());
+    let file = cli_run_json(&home, out["run_id"].as_str().unwrap());
+    assert_eq!(file["prewait"]["phase"], "done");
+    assert!(file["prewait"]["probes"].as_u64().unwrap() >= 2);
+}

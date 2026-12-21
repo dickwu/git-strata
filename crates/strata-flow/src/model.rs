@@ -34,7 +34,33 @@ pub struct Flow {
     pub webhooks: BTreeMap<WebhookName, WebhookOverride>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff: Option<Retention>,
+    /// External pre-wait, run by the runner after the flow lock is held and
+    /// before step 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until: Option<WaitUntil>,
     pub steps: Vec<Step>,
+}
+
+/// Flow-level `wait_until`: poll a shell command until it exits 0 and stays
+/// 0 for `settle_secs`, before step 1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitUntil {
+    /// `/bin/sh -c` script, a shell template like a step's `run`.
+    pub command: String,
+    /// Seconds between probes (default 5, at least 1).
+    #[serde(default = "wait_until_interval_secs")]
+    pub interval_secs: u64,
+    /// Consecutive exit-0 stability required before step 1 (default 0).
+    #[serde(default)]
+    pub settle_secs: u64,
+    /// Give up (park `wait_until_timeout`) after this many seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+}
+
+fn wait_until_interval_secs() -> u64 {
+    5
 }
 
 fn lock_hold_secs() -> u64 {

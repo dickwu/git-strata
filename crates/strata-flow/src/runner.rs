@@ -47,6 +47,7 @@ use crate::{
 };
 
 mod gate;
+mod prewait;
 mod review;
 
 /// How often a busy named lock is asked for again (§4.9).
@@ -239,6 +240,27 @@ pub struct NewRun {
     pub queue: bool,
     /// Post-release settle delay in seconds when queued (`--settle-secs`).
     pub settle_secs: u32,
+    /// `--wait-pid <pid>`, with its start time captured at `flow run`.
+    pub wait_pid: Option<crate::run::WaitPid>,
+}
+
+impl NewRun {
+    /// The initial `run.json` pre-wait record, if this run has one.
+    fn prewait(&self, flow: &Flow) -> Option<crate::run::Prewait> {
+        let wait_until = flow.wait_until.is_some();
+        if self.wait_pid.is_none() && !wait_until {
+            return None;
+        }
+        Some(crate::run::Prewait {
+            wait_pid: self.wait_pid.clone(),
+            wait_until,
+            phase: crate::run::PrewaitPhase::Pending,
+            detail: Some("pre-wait has not started".into()),
+            since: None,
+            probes: 0,
+            last_exit: None,
+        })
+    }
 }
 
 /// `flow resume`'s choices. At most one of the three.
@@ -279,6 +301,7 @@ pub fn start(
         flow.steps[0].name.clone(),
         initial_state,
     );
+    file.prewait = new.prewait(flow);
     file.session = new.session;
     file.ticket = new.ticket;
     file.skip = new.skip;
@@ -290,7 +313,7 @@ pub fn start(
     } else {
         runner.acquire_flow_lock()?
     };
-    if acquired {
+    if acquired && runner.prewait()? {
         runner.drive()?;
     }
     Ok(runner.store.file().clone())
@@ -316,6 +339,7 @@ pub fn prepare_detached(
         flow.steps[0].name.clone(),
         RunState::Queued,
     );
+    file.prewait = new.prewait(flow);
     file.session = new.session;
     file.ticket = new.ticket;
     file.skip = new.skip;
@@ -356,7 +380,7 @@ pub fn run_detached(
     } else {
         false
     };
-    if acquired {
+    if acquired && runner.prewait()? {
         runner.drive()?;
     }
     Ok(runner.store.file().clone())
@@ -1564,7 +1588,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             self.resumed = stopped_for;
             self.after_human = phase == Phase::Gate && !skip;
         }
-        if self.acquire_flow_lock()? {
+        if self.acquire_flow_lock()? && self.prewait()? {
             self.drive()?;
         }
         Ok(())

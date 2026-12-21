@@ -66,6 +66,75 @@ pub struct RunFile {
     /// Why a `waiting_human` or `parked` run waits, and what to run.
     pub wait: Option<Wait>,
     pub transitions: Vec<Transition>,
+    /// `--wait-pid` / `wait_until` before step 1. Absent for runs without
+    /// a pre-wait, and in files written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prewait: Option<Prewait>,
+}
+
+/// `--wait-pid <pid>`, captured when `flow run` starts.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitPid {
+    pub pid: u32,
+    /// The process start time at `flow run`; `None` if it had already
+    /// exited (then treated as finished) or could not be read.
+    pub start: Option<String>,
+    /// Seconds to wait after the process exits (`--settle-secs`).
+    #[serde(default)]
+    pub settle_secs: u64,
+    /// The process had already exited (or was a zombie) at `flow run`.
+    #[serde(default)]
+    pub gone_at_start: bool,
+}
+
+/// Where the pre-wait before step 1 is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrewaitPhase {
+    /// Not started yet (queued for the lock, or not yet reached).
+    #[default]
+    Pending,
+    WaitPid,
+    WaitPidSettle,
+    WaitUntil,
+    WaitUntilSettle,
+    Done,
+}
+
+impl PrewaitPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::WaitPid => "wait_pid",
+            Self::WaitPidSettle => "wait_pid_settle",
+            Self::WaitUntil => "wait_until",
+            Self::WaitUntilSettle => "wait_until_settle",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// The pre-wait recorded in `run.json`, shown by `flow status`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prewait {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_pid: Option<WaitPid>,
+    #[serde(default)]
+    pub wait_until: bool,
+    pub phase: PrewaitPhase,
+    /// Human-readable description of what the run is waiting for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    /// `wait_until` probes run so far.
+    #[serde(default)]
+    pub probes: u32,
+    /// Exit code of the last `wait_until` probe, if it exited normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit: Option<i32>,
 }
 
 impl fmt::Debug for RunFile {
@@ -848,6 +917,7 @@ pub(crate) fn new_run_file_in_state(
         skip: BTreeSet::new(),
         locks: Vec::new(),
         wait: None,
+        prewait: None,
         transitions: vec![Transition {
             seq: 1,
             from: None,

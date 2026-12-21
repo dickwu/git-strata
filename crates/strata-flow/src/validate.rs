@@ -72,6 +72,7 @@ const MAX_RETRIES: u8 = 5;
 const MAX_RETRY_DELAY_SECS: u64 = 3600;
 const MAX_LOCK_WAIT_SECS: u64 = 86400;
 const MAX_LOCK_HOLD_SECS: u64 = 86400;
+const MAX_WAIT_UNTIL_SECS: u64 = 86400;
 const MAX_ROUNDS: RangeInclusive<u8> = 1..=5;
 const PATTERN_CHARS: usize = 200;
 const RESERVED_ENV_PREFIXES: &[&str] = &["STRATA_FLOW_", "STRATA_HANDOFF_"];
@@ -351,6 +352,38 @@ impl<'a> Validator<'a> {
         }
         if let Some(lock) = &flow.lock {
             lock_name(at, lock)?;
+        }
+        if let Some(wait_until) = &flow.wait_until {
+            if wait_until.command.trim().is_empty() {
+                return Err(at.fail("F8", "wait_until.command", "must not be empty"));
+            }
+            in_range(
+                at,
+                "wait_until.interval_secs",
+                wait_until.interval_secs,
+                1..=MAX_WAIT_UNTIL_SECS,
+            )?;
+            in_range(
+                at,
+                "wait_until.settle_secs",
+                wait_until.settle_secs,
+                0..=MAX_WAIT_UNTIL_SECS,
+            )?;
+            if let Some(timeout) = wait_until.timeout_secs {
+                in_range(
+                    at,
+                    "wait_until.timeout_secs",
+                    timeout,
+                    1..=MAX_WAIT_UNTIL_SECS,
+                )?;
+            }
+            self.template(
+                at,
+                Phase::Flow,
+                "wait_until.command",
+                &wait_until.command,
+                true,
+            )?;
         }
         if let Some(repo) = &flow.repo {
             self.known_repo(at, "repo", repo)?;

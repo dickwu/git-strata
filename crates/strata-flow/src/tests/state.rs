@@ -37,6 +37,7 @@ fn every_row_of_the_transition_table_and_nothing_else() {
         LockUnavailable,
         LockLost,
         Interrupted,
+        WaitUntilTimeout,
     ];
     let states = [Running, WaitingHuman, Parked, Completed, Failed];
     let reasons = std::iter::once(None).chain(Reason::ALL.iter().copied().map(Some));
@@ -69,7 +70,7 @@ fn every_row_of_the_transition_table_and_nothing_else() {
         }
     }
     // 1 + 1 + 3 + 8 + 7 + 2 + 2.
-    assert_eq!(allowed, 24);
+    assert_eq!(allowed, 25);
 }
 
 #[test]
