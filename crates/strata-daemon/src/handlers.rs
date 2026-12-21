@@ -1532,7 +1532,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 // writing; the cli gates TTY / confirmation on `repos` only.
                 let mut messages = strata_publish::message::Messages { message: p.message.clone(), message_for: p.message_for.clone() };
                 messages.validate(&p.group)?;
-                let (g, already) = rerun_plan(core, &core.store.publishes()?, &p.group)?;
+                let (g, already) = rerun_plan(core, &core.store.publishes_for_sources(&group_sources(&p.group))?, &p.group)?;
                 let repos: BTreeSet<RepoName> = g.batches.iter().map(|b| b.repo.clone()).collect();
                 messages.message_for.retain(|repo, _| repos.contains(repo));
                 let subjects = self.publish_preflight(&g, &messages, &already)?;
@@ -1540,7 +1540,7 @@ impl<'d, 'a> Server<'d, 'a> {
             }
             Params::Push(p) => self.push(&p.repo, p.shown.as_ref()),
             Params::Assign(p) => {
-                let repo = core.store.publishes()?.into_iter().find(|r| r.group.id == p.group).and_then(|r| {
+                let repo = core.store.publish_record(p.group)?.and_then(|r| {
                     r.group.batches.iter().find(|b| b.session == p.session).or(r.group.batches.first()).map(|b| b.repo.clone())
                 });
                 let run = || {
@@ -2620,7 +2620,7 @@ impl<'d, 'a> Server<'d, 'a> {
         let upstream_sessions: BTreeSet<_> =
             group.batches.iter().map(|b| b.session.clone()).collect();
         let baselines = crate::auto_close::baselines(core, &upstream_sessions);
-        let rows = core.store.publishes()?;
+        let rows = core.store.publishes_for_sources(&group_sources(group))?;
         let (group, mut already) = rerun_plan(core, &rows, group)?;
         let repos: BTreeSet<RepoName> = group.batches.iter().map(|b| b.repo.clone()).collect();
         // Membership belongs to the original request. A retry may have already
@@ -3091,6 +3091,15 @@ fn landed_after_commit(repo: &RepoName, commit: Value, d: &Value) -> Value {
 /// repos none of whose batches remain. Read-only; `publish` and
 /// `publish_plan` share it, so the cli's TTY gate sees the same repos the
 /// publish will confirm.
+fn group_sources(group: &strata_types::ReleaseGroup) -> Vec<(SessionId, RepoName)> {
+    let unique: BTreeSet<(SessionId, RepoName)> = group
+        .batches
+        .iter()
+        .map(|b| (b.session.clone(), b.repo.clone()))
+        .collect();
+    unique.into_iter().collect()
+}
+
 fn rerun_plan(
     core: &Core,
     rows: &[strata_store::PublishRecord],

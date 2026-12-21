@@ -15,8 +15,8 @@ use strata_gitio::{Git, Merge3, TreeItem, is_binary, merge3};
 use strata_overlay::{LwwRules, MERGE_MAX_BYTES, lww_matches};
 use strata_store::Store;
 use strata_types::{
-    Batch, Checkpoint, CheckpointId, Code, CommitOid, EntryKind, OverlayEntry, ReleaseGroup, RepoPath, SessionId,
-    StrataError, TreeOid,
+    Batch, Checkpoint, CheckpointId, Code, CommitOid, EntryKind, OverlayEntry, ReleaseGroup,
+    RepoPath, SessionId, StrataError, TreeOid,
 };
 
 use crate::deps_select::{Layout, OwnDeps, Select};
@@ -71,7 +71,14 @@ pub(crate) struct Ver {
 impl Ver {
     fn from_bytes(mode: u32, bytes: Vec<u8>) -> Ver {
         let blake = blake3::hash(&bytes).to_hex().to_string();
-        Ver { mode, blake: Some(blake), oid: None, size: Some(bytes.len() as u64), file: None, data: Some(Arc::new(bytes)) }
+        Ver {
+            mode,
+            blake: Some(blake),
+            oid: None,
+            size: Some(bytes.len() as u64),
+            file: None,
+            data: Some(Arc::new(bytes)),
+        }
     }
     pub(crate) fn is_link(&self) -> bool {
         self.mode == MODE_LINK
@@ -227,7 +234,9 @@ fn hits(cp: &Checkpoint, p: &str) -> Vec<usize> {
     cp.entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| is_under(e.path.as_str(), p) || from_of(e).is_some_and(|f| is_under(&f, p)))
+        .filter(|(_, e)| {
+            is_under(e.path.as_str(), p) || from_of(e).is_some_and(|f| is_under(&f, p))
+        })
         .map(|(i, _)| i)
         .collect()
 }
@@ -299,18 +308,30 @@ fn lww_rules(git: &Git, tree: &TreeOid) -> Result<LwwRules> {
     Ok(LwwRules::parse(&text))
 }
 
-fn lww_into(git: &Git, tree: &TreeOid, rel: &str, budget: &mut usize, out: &mut String) -> Result<()> {
+fn lww_into(
+    git: &Git,
+    tree: &TreeOid,
+    rel: &str,
+    budget: &mut usize,
+    out: &mut String,
+) -> Result<()> {
     if *budget == 0 {
         return Ok(());
     }
     *budget -= 1;
-    let Ok(path) = RepoPath::try_from(rel.to_string()) else { return Ok(()) };
+    let Ok(path) = RepoPath::try_from(rel.to_string()) else {
+        return Ok(());
+    };
     let items = git.tree_items(tree, std::slice::from_ref(&path))?;
-    let Some(item) = items.get(path.as_str()) else { return Ok(()) };
+    let Some(item) = items.get(path.as_str()) else {
+        return Ok(());
+    };
     if item.kind != "blob" || item.mode == MODE_LINK || item.size > LWW_MAX_BYTES {
         return Ok(());
     }
-    let Ok(text) = String::from_utf8(git.object_bytes(&item.oid)?) else { return Ok(()) };
+    let Ok(text) = String::from_utf8(git.object_bytes(&item.oid)?) else {
+        return Ok(());
+    };
     for line in text.lines() {
         let t = line.trim_end_matches('\r').trim();
         if let Some(rest) = t.strip_prefix("%include")
@@ -378,7 +399,13 @@ enum Step {
 
 /// Three-way merge of one path (§5.3 byte rules). `lww` → the later side
 /// (`ours`, unless `theirs_wins`) takes the whole file.
-fn merge_path(src: &Src, base: Option<&Ver>, ours: Option<&Ver>, theirs: Option<&Ver>, lww: Option<bool>) -> Result<Step> {
+fn merge_path(
+    src: &Src,
+    base: Option<&Ver>,
+    ours: Option<&Ver>,
+    theirs: Option<&Ver>,
+    lww: Option<bool>,
+) -> Result<Step> {
     let ours_changed = !src.same(base, ours)?;
     if !ours_changed {
         return Ok(Step::Keep);
@@ -394,7 +421,11 @@ fn merge_path(src: &Src, base: Option<&Ver>, ours: Option<&Ver>, theirs: Option<
         && ours.is_some()
         && theirs.is_some()
     {
-        return Ok(if theirs_wins { Step::Keep } else { Step::Take(ours.cloned()) });
+        return Ok(if theirs_wins {
+            Step::Keep
+        } else {
+            Step::Take(ours.cloned())
+        });
     }
     let (o, t) = match (ours, theirs) {
         (Some(o), Some(t)) => (o, t),
@@ -427,7 +458,12 @@ fn merge_path(src: &Src, base: Option<&Ver>, ours: Option<&Ver>, theirs: Option<
         }
         match merge3(&bb, &ob, &tb) {
             Merge3::Clean(bytes) => Ver::from_bytes(mode, bytes),
-            Merge3::Conflict(hunks) => return Ok(Step::Conflict("text", hunks.iter().map(hunk_json).collect())),
+            Merge3::Conflict(hunks) => {
+                return Ok(Step::Conflict(
+                    "text",
+                    hunks.iter().map(hunk_json).collect(),
+                ));
+            }
         }
     };
     Ok(Step::Take(Some(Ver { mode, ..content })))
@@ -440,10 +476,16 @@ type Changes = Vec<(RepoPath, Option<Ver>)>;
 /// `merge`), `NoCommit`. Nothing is written.
 pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<Plan> {
     if group.batches.is_empty() {
-        return Err(StrataError::new(Code::InvalidInput, "a release group needs at least one batch")
-            .with_detail(json!({ "reason": "empty_group" })));
+        return Err(StrataError::new(
+            Code::InvalidInput,
+            "a release group needs at least one batch",
+        )
+        .with_detail(json!({ "reason": "empty_group" })));
     }
-    let src = Src { store: ctx.store, git: ctx.git };
+    let src = Src {
+        store: ctx.store,
+        git: ctx.git,
+    };
     let b_tree = ctx.git.tree_of(base)?;
     // Per batch: its checkpoint and selected changes.
     let mut loaded: Vec<(Checkpoint, Changes)> = Vec::new();
@@ -451,7 +493,12 @@ pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<
         if &b.repo != ctx.repo {
             return Err(StrataError::new(
                 Code::InvalidInput,
-                format!("batch of session {} is for {}, not {}", b.session.as_str(), b.repo.as_str(), ctx.repo.as_str()),
+                format!(
+                    "batch of session {} is for {}, not {}",
+                    b.session.as_str(),
+                    b.repo.as_str(),
+                    ctx.repo.as_str()
+                ),
             )
             .with_detail(json!({ "reason": "repo_mismatch", "repo": b.repo.as_str() })));
         }
@@ -538,39 +585,61 @@ pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<
     }
     if !refused.is_empty() {
         let n = refused.len();
-        return Err(StrataError::new(Code::Conflict, format!("{n} path(s) are assigned to another session; nothing was published"))
-            .with_detail(json!({ "reason": "assigned", "conflicts": refused })));
+        return Err(StrataError::new(
+            Code::Conflict,
+            format!("{n} path(s) are assigned to another session; nothing was published"),
+        )
+        .with_detail(json!({ "reason": "assigned", "conflicts": refused })));
     }
     // Every touched path, read from B (and descendants: `ls-tree` is recursive).
     let all: Vec<RepoPath> = {
-        let s: BTreeSet<RepoPath> = loaded.iter().flat_map(|(_, c)| c.iter().map(|(p, _)| p.clone())).collect();
+        let s: BTreeSet<RepoPath> = loaded
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|(p, _)| p.clone()))
+            .collect();
         s.into_iter().collect()
     };
     let b_items = ctx.git.tree_items(&b_tree, &all)?;
     let rules = lww_rules(ctx.git, &b_tree)?;
     let mut result: BTreeMap<RepoPath, Slot> = BTreeMap::new();
     let mut conflicts: Vec<Value> = Vec::new();
+    let mut manifests: BTreeMap<(strata_types::RepoName, TreeOid), strata_types::BaseManifest> =
+        BTreeMap::new();
     for (cp, changes) in &loaded {
         let paths: Vec<RepoPath> = changes.iter().map(|(p, _)| p.clone()).collect();
-        let manifest = ctx.store.manifest(ctx.repo, &cp.base.tree)?.ok_or_else(|| {
-            StrataError::new(Code::Corrupt, "the checkpoint's base manifest is missing")
-                .with_detail(json!({ "tree": cp.base.tree.as_str(), "repo": ctx.repo.as_str() }))
-        })?;
+        let manifest = match manifests.entry((ctx.repo.clone(), cp.base.tree.clone())) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let m = ctx
+                    .store
+                    .manifest(ctx.repo, &cp.base.tree)?
+                    .ok_or_else(|| {
+                        StrataError::new(Code::Corrupt, "the checkpoint's base manifest is missing")
+                            .with_detail(
+                                json!({ "tree": cp.base.tree.as_str(), "repo": ctx.repo.as_str() }),
+                            )
+                    })?;
+                e.insert(m)
+            }
+        };
         let base_items = ctx.git.tree_items(&cp.base.tree, &paths)?;
         let base_dir = ctx.store.base_dir(&cp.base);
         for (p, ours) in changes {
             let base_v = manifest.entries.get(p).map(|m| Ver {
                 mode: git_mode(m.mode),
                 blake: Some(m.blob.as_str().to_string()),
-                oid: base_items.get(p.as_str()).filter(|i| i.kind == "blob").map(|i| i.oid.clone()),
+                oid: base_items
+                    .get(p.as_str())
+                    .filter(|i| i.kind == "blob")
+                    .map(|i| i.oid.clone()),
                 size: Some(m.size),
                 file: Some((base_dir.clone(), p.clone())),
                 data: None,
             });
-            let cur = result
-                .get(p)
-                .cloned()
-                .unwrap_or_else(|| Slot { ver: b_items.get(p.as_str()).and_then(tree_ver), prov: None });
+            let cur = result.get(p).cloned().unwrap_or_else(|| Slot {
+                ver: b_items.get(p.as_str()).and_then(tree_ver),
+                prov: None,
+            });
             let lww = lww_matches(&rules, p).then(|| match &cur.prov {
                 Some(pv) if pv.session == cp.session => pv.checkpoint > cp.id,
                 _ => false,
@@ -580,7 +649,13 @@ pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<
                 Step::Take(v) => {
                     result.insert(
                         p.clone(),
-                        Slot { ver: v, prov: Some(Prov { session: cp.session.clone(), checkpoint: cp.id }) },
+                        Slot {
+                            ver: v,
+                            prov: Some(Prov {
+                                session: cp.session.clone(),
+                                checkpoint: cp.id,
+                            }),
+                        },
                     );
                 }
                 Step::Conflict(kind, hunks) => conflicts.push(json!({
@@ -591,8 +666,11 @@ pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<
         }
     }
     // A file where B still has a directory with surviving entries.
-    let deleted: BTreeSet<&str> =
-        result.iter().filter(|(_, s)| s.ver.is_none()).map(|(p, _)| p.as_str()).collect();
+    let deleted: BTreeSet<&str> = result
+        .iter()
+        .filter(|(_, s)| s.ver.is_none())
+        .map(|(p, _)| p.as_str())
+        .collect();
     for (p, slot) in &result {
         if slot.ver.is_none() {
             continue;
@@ -612,8 +690,11 @@ pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<
     }
     if !conflicts.is_empty() {
         let n = conflicts.len();
-        return Err(StrataError::new(Code::Conflict, format!("{n} path(s) conflict; nothing was published"))
-            .with_detail(json!({ "reason": "merge", "conflicts": conflicts })));
+        return Err(StrataError::new(
+            Code::Conflict,
+            format!("{n} path(s) conflict; nothing was published"),
+        )
+        .with_detail(json!({ "reason": "merge", "conflicts": conflicts })));
     }
     let mut changed = BTreeMap::new();
     for (p, slot) in result {
@@ -625,13 +706,25 @@ pub(crate) fn plan(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<
     if changed.is_empty() {
         return Err(no_commit(base));
     }
-    let layout_session = group.batches.iter().map(|b| b.session.clone()).min().expect("non-empty");
-    Ok(Plan { b_tree, changed, layout_session })
+    let layout_session = group
+        .batches
+        .iter()
+        .map(|b| b.session.clone())
+        .min()
+        .expect("non-empty");
+    Ok(Plan {
+        b_tree,
+        changed,
+        layout_session,
+    })
 }
 
 pub(crate) fn no_commit(base: &CommitOid) -> StrataError {
-    StrataError::new(Code::NoCommit, "the selected paths do not change B; nothing to commit")
-        .with_detail(json!({ "base": base.as_str() }))
+    StrataError::new(
+        Code::NoCommit,
+        "the selected paths do not change B; nothing to commit",
+    )
+    .with_detail(json!({ "base": base.as_str() }))
 }
 
 /// D4: `<root of the smallest session id>/.strata-publish-<repo>-<id>`, as a
@@ -639,15 +732,25 @@ pub(crate) fn no_commit(base: &CommitOid) -> StrataError {
 pub(crate) fn layout_rel(ctx: &Ctx, session: &SessionId, id: u64) -> Result<(PathBuf, RepoPath)> {
     let root = &ctx.deps.paths.root;
     let rec = ctx.store.session(session)?.ok_or_else(|| {
-        StrataError::new(Code::NoSuchSession, format!("no session {}", session.as_str()))
-            .with_detail(json!({ "session": session.as_str() }))
+        StrataError::new(
+            Code::NoSuchSession,
+            format!("no session {}", session.as_str()),
+        )
+        .with_detail(json!({ "session": session.as_str() }))
     })?;
     let sroot = rec.manifest.root;
     let rel = sroot.strip_prefix(root).map_err(|_| {
-        StrataError::new(Code::InvalidInput, "the session root is not under the strata root")
-            .with_detail(json!({ "reason": "session_root", "path": sroot.to_string_lossy() }))
+        StrataError::new(
+            Code::InvalidInput,
+            "the session root is not under the strata root",
+        )
+        .with_detail(json!({ "reason": "session_root", "path": sroot.to_string_lossy() }))
     })?;
-    let rel = format!("{}/.strata-publish-{}-{id}", rel.to_string_lossy(), ctx.repo.as_str());
+    let rel = format!(
+        "{}/.strata-publish-{}-{id}",
+        rel.to_string_lossy(),
+        ctx.repo.as_str()
+    );
     let rp = RepoPath::try_from(rel)?;
     Ok((root.join(rp.as_str()), rp))
 }
@@ -663,8 +766,11 @@ fn refuse_symlinks(root: &Path, rel: &RepoPath) -> Result<()> {
                 format!("{} is a symlink; staging never follows one", p.display()),
             )
             .with_detail(json!({ "path": p.to_string_lossy(), "reason": "symlink" }))),
-            Ok(m) if !m.is_dir() => Err(StrataError::new(Code::NotDirectory, format!("{} is not a directory", p.display()))
-                .with_detail(json!({ "path": p.to_string_lossy() }))),
+            Ok(m) if !m.is_dir() => Err(StrataError::new(
+                Code::NotDirectory,
+                format!("{} is not a directory", p.display()),
+            )
+            .with_detail(json!({ "path": p.to_string_lossy() }))),
             _ => Ok(()),
         }
     };
@@ -703,34 +809,53 @@ fn write_ver(src: &Src, root: &Path, p: &RepoPath, v: &Ver) -> Result<()> {
         }
     }
     if v.is_link() {
-        let bytes = src.load(v)?.ok_or_else(|| StrataError::new(Code::TooLarge, "symlink target too large"))?;
+        let bytes = src
+            .load(v)?
+            .ok_or_else(|| StrataError::new(Code::TooLarge, "symlink target too large"))?;
         return strata_apfs::symlink_rooted(root, p, std::ffi::OsStr::from_bytes(&bytes));
     }
     let perm = if v.mode == MODE_EXEC { 0o755 } else { 0o644 };
     let file = match src.load(v)? {
         Some(bytes) => {
             let mut f = strata_apfs::create_file_rooted(root, p, 0o600)?;
-            f.write_all(&bytes)
-                .map_err(|e| strata_apfs::classify_io_error(&e, strata_apfs::IoSide::Write, &root.join(p.as_str())))?;
+            f.write_all(&bytes).map_err(|e| {
+                strata_apfs::classify_io_error(
+                    &e,
+                    strata_apfs::IoSide::Write,
+                    &root.join(p.as_str()),
+                )
+            })?;
             f
         }
         None => {
             let id = strata_types::BlobId::try_from(v.blake.clone().ok_or_else(|| {
-                StrataError::new(Code::TooLarge, format!("{} is too large to rewrite", p.as_str()))
+                StrataError::new(
+                    Code::TooLarge,
+                    format!("{} is too large to rewrite", p.as_str()),
+                )
             })?)?;
             src.store.get_blob_rooted(&id, root, p)?;
             strata_apfs::open_rooted_file(root, p)?
         }
     };
     file.set_permissions(std::fs::Permissions::from_mode(perm))
-        .map_err(|e| strata_apfs::classify_io_error(&e, strata_apfs::IoSide::AfterWrite, &root.join(p.as_str())))
+        .map_err(|e| {
+            strata_apfs::classify_io_error(
+                &e,
+                strata_apfs::IoSide::AfterWrite,
+                &root.join(p.as_str()),
+            )
+        })
 }
 
 fn clear_dir(staging: &Path, p: &RepoPath) -> Result<()> {
     let r = strata_apfs::remove_tree_rooted(staging, p)?;
     if r.stuck_total > 0 {
-        return Err(StrataError::new(Code::Unknown, format!("{} could not be cleared in staging", p.as_str()))
-            .with_detail(json!({ "path": p.as_str(), "stuck": r.stuck_total })));
+        return Err(StrataError::new(
+            Code::Unknown,
+            format!("{} could not be cleared in staging", p.as_str()),
+        )
+        .with_detail(json!({ "path": p.as_str(), "stuck": r.stuck_total })));
     }
     Ok(())
 }
@@ -773,15 +898,26 @@ fn apply(src: &Src, staging: &Path, changed: &BTreeMap<RepoPath, Option<Ver>>) -
 /// only the plan's paths.
 fn clone_own_deps(ctx: &Ctx, id: &strata_types::DepsSetId, worktree: &Path) -> Result<OwnDeps> {
     let Some(mut set) = strata_deps::find_set(ctx.store, ctx.repo, id)? else {
-        return Err(StrataError::new(Code::Corrupt, format!("the sealed deps set {} of {} is not recorded", id.as_str(), ctx.repo))
-            .with_detail(json!({ "repo": ctx.repo.as_str(), "set": id.as_str() })));
+        return Err(StrataError::new(
+            Code::Corrupt,
+            format!(
+                "the sealed deps set {} of {} is not recorded",
+                id.as_str(),
+                ctx.repo
+            ),
+        )
+        .with_detail(json!({ "repo": ctx.repo.as_str(), "set": id.as_str() })));
     };
     let pinned = set.clone();
-    set.dirs.retain(|d| std::fs::symlink_metadata(worktree.join(d.as_str())).is_err());
+    set.dirs
+        .retain(|d| std::fs::symlink_metadata(worktree.join(d.as_str())).is_err());
     if !set.dirs.is_empty() {
         strata_deps::clone_into(ctx.store, &set, worktree)?;
     }
-    Ok(OwnDeps { pinned, cloned: set.dirs })
+    Ok(OwnDeps {
+        pinned,
+        cloned: set.dirs,
+    })
 }
 
 /// Build the layout for `plan` (D4, D12): export B, attach the private git
@@ -799,7 +935,14 @@ pub(crate) fn build(
 ) -> Result<Staged> {
     let root = ctx.deps.paths.root.clone();
     let (layout, rel) = layout_rel(ctx, &plan.layout_session, group.id)?;
-    let supplies = crate::siblings::place(ctx.store, ctx.git, ctx.cfg, ctx.repo, Some(&plan.layout_session), prep)?;
+    let supplies = crate::siblings::place(
+        ctx.store,
+        ctx.git,
+        ctx.cfg,
+        ctx.repo,
+        Some(&plan.layout_session),
+        prep,
+    )?;
     refuse_symlinks(&root, &rel)?;
     strata_apfs::mkdir_rooted(&root, &rel, 0o755, false)?;
     let r = (|| -> Result<Staged> {
@@ -818,20 +961,39 @@ pub(crate) fn build(
                 }
                 let src = ctx.store.base_dir(&ws.base);
                 if src.is_dir() {
-                    strata_apfs::clone_tree_rooted(&src, &layout, &RepoPath::try_from(rn.as_str().to_string())?)?;
+                    strata_apfs::clone_tree_rooted(
+                        &src,
+                        &layout,
+                        &RepoPath::try_from(rn.as_str().to_string())?,
+                    )?;
                     cloned.insert(rn.clone());
                 }
             }
         }
         // An `add` that landed after `place` already put its pin here.
-        let rest: Vec<_> = supplies.iter().filter(|s| !cloned.contains(&s.repo)).cloned().collect();
+        let rest: Vec<_> = supplies
+            .iter()
+            .filter(|s| !cloned.contains(&s.repo))
+            .cloned()
+            .collect();
         crate::siblings::clone_supplies(&rest, &layout).map_err(|m| {
-            crate::siblings::missing_error(ctx.repo, Some(&plan.layout_session), std::slice::from_ref(&m))
+            crate::siblings::missing_error(
+                ctx.repo,
+                Some(&plan.layout_session),
+                std::slice::from_ref(&m),
+            )
         })?;
         // deps-drift §2.6 B: the export before the merged paths land.
         let selecting = select.applies(ctx, own.as_ref());
-        let b = if selecting { crate::deps_select::records(ctx, &worktree) } else { None };
-        let src = Src { store: ctx.store, git: ctx.git };
+        let b = if selecting {
+            crate::deps_select::records(ctx, &worktree)
+        } else {
+            None
+        };
+        let src = Src {
+            store: ctx.store,
+            git: ctx.git,
+        };
         apply(&src, &worktree, &plan.changed)?;
         let paths: Vec<RepoPath> = plan.changed.keys().cloned().collect();
         let tree = ctx.git.stage(&worktree, &paths)?;
@@ -843,10 +1005,29 @@ pub(crate) fn build(
             && let Some(ws) = rec.manifest.repos.get(ctx.repo)
         {
             let sessions: BTreeSet<&SessionId> = group.batches.iter().map(|b| &b.session).collect();
-            let l = Layout { session: &plan.layout_session, ws, single: sessions.len() == 1, row: group.id };
-            deps_warning = crate::deps_select::select_own_deps(ctx, select, plan, &worktree, own, b.as_deref(), &l)?;
+            let l = Layout {
+                session: &plan.layout_session,
+                ws,
+                single: sessions.len() == 1,
+                row: group.id,
+            };
+            deps_warning = crate::deps_select::select_own_deps(
+                ctx,
+                select,
+                plan,
+                &worktree,
+                own,
+                b.as_deref(),
+                &l,
+            )?;
         }
-        Ok(Staged { worktree, gitdir, tree, paths, deps_warning })
+        Ok(Staged {
+            worktree,
+            gitdir,
+            tree,
+            paths,
+            deps_warning,
+        })
     })();
     match r {
         Ok(s) => Ok(s),
@@ -872,7 +1053,11 @@ pub fn stage(ctx: &Ctx, group: &ReleaseGroup, base: &CommitOid) -> Result<Staged
     let plan = plan(ctx, group, base)?;
     let prep = crate::siblings::prepare(ctx, Some(&plan.layout_session))?;
     if !prep.missing.is_empty() {
-        return Err(crate::siblings::missing_error(ctx.repo, Some(&plan.layout_session), &prep.missing));
+        return Err(crate::siblings::missing_error(
+            ctx.repo,
+            Some(&plan.layout_session),
+            &prep.missing,
+        ));
     }
     build(ctx, group, base, &plan, &prep, Select::PinnedOnly)
 }

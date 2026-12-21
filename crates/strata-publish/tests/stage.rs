@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use strata_publish::{Staged, stage};
-use strata_types::{Checkpoint, CommitOid, Code, EntryKind, ReleaseGroup, SessionId, StrataError};
+use strata_types::{Checkpoint, Code, CommitOid, EntryKind, ReleaseGroup, SessionId, StrataError};
 use support::*;
 
 const ORIGIN: &str = "refs/strata/remotes/origin/main";
@@ -70,7 +70,10 @@ fn ls(fx: &Fx, tree: &str) -> Vec<(String, String)> {
         .lines()
         .map(|l| {
             let (meta, path) = l.split_once('\t').unwrap();
-            (meta.split(' ').next().unwrap().to_string(), path.to_string())
+            (
+                meta.split(' ').next().unwrap().to_string(),
+                path.to_string(),
+            )
         })
         .collect()
 }
@@ -88,20 +91,31 @@ fn mode(fx: &Fx, tree: &str, p: &str) -> String {
 }
 
 fn cat(fx: &Fx, tree: &str, p: &str) -> Vec<u8> {
-    let out = fx.sb.git_output(&fx.main("tool"), &["cat-file", "blob", &format!("{tree}:{p}")]);
+    let out = fx.sb.git_output(
+        &fx.main("tool"),
+        &["cat-file", "blob", &format!("{tree}:{p}")],
+    );
     assert!(out.status.success(), "no {p} in {tree}");
     out.stdout
 }
 
 fn conflicts(e: &StrataError) -> Vec<Value> {
     assert_eq!(e.code, Code::Conflict, "{e:?}");
-    e.detail.as_ref().unwrap()["conflicts"].as_array().unwrap().clone()
+    e.detail.as_ref().unwrap()["conflicts"]
+        .as_array()
+        .unwrap()
+        .clone()
 }
 
 fn kinds(e: &StrataError) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = conflicts(e)
         .iter()
-        .map(|c| (c["path"].as_str().unwrap().to_string(), c["kind"].as_str().unwrap().to_string()))
+        .map(|c| {
+            (
+                c["path"].as_str().unwrap().to_string(),
+                c["kind"].as_str().unwrap().to_string(),
+            )
+        })
         .collect();
     v.sort();
     v
@@ -113,7 +127,10 @@ fn layouts(fx: &Fx) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for s in fs::read_dir(sessions).into_iter().flatten().flatten() {
         for e in fs::read_dir(s.path()).into_iter().flatten().flatten() {
-            if e.file_name().to_string_lossy().starts_with(".strata-publish-") {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(".strata-publish-")
+            {
                 out.push(e.path());
             }
         }
@@ -125,8 +142,16 @@ fn index_writers(fx: &Fx) -> Vec<Vec<String>> {
     fx.git_of("tool")
         .take_git_calls()
         .into_iter()
-        .map(|c| c.args.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>())
-        .filter(|a| a.iter().any(|x| x == "update-index" || x == "read-tree" || x == "write-tree"))
+        .map(|c| {
+            c.args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        })
+        .filter(|a| {
+            a.iter()
+                .any(|x| x == "update-index" || x == "read-tree" || x == "write-tree")
+        })
         .collect()
 }
 
@@ -135,13 +160,28 @@ fn lines(n: usize) -> String {
 }
 
 fn with_line(n: usize, at: usize, text: &str) -> String {
-    (1..=n).map(|i| if i == at { format!("{text}\n") } else { format!("line {i}\n") }).collect()
+    (1..=n)
+        .map(|i| {
+            if i == at {
+                format!("{text}\n")
+            } else {
+                format!("line {i}\n")
+            }
+        })
+        .collect()
 }
 
 #[test]
 fn stage_only_selected_paths() {
     let fx = Fx::with(&["tool"]);
-    let base = seed(&fx, &[("a.txt", b"a\n"), ("b.txt", b"b\n"), ("r.txt", b"rename me\n")]);
+    let base = seed(
+        &fx,
+        &[
+            ("a.txt", b"a\n"),
+            ("b.txt", b"b\n"),
+            ("r.txt", b"rename me\n"),
+        ],
+    );
     let s = fx.new_session(&["tool"]);
     fx.edit(&s, "tool", &[("a.txt", b"a2\n"), ("b.txt", b"b2\n")]);
     mv(&fx, &s, "r.txt", "r2.txt");
@@ -171,10 +211,21 @@ fn two_sessions_nonoverlapping_hunks_merge_clean() {
     let base = seed(&fx, &[("f.txt", lines(10).as_bytes())]);
     let s1 = fx.new_session(&["tool"]);
     let s2 = fx.new_session(&["tool"]);
-    fx.edit(&s1, "tool", &[("f.txt", with_line(10, 2, "two").as_bytes())]);
-    fx.edit(&s2, "tool", &[("f.txt", with_line(10, 8, "eight").as_bytes())]);
+    fx.edit(
+        &s1,
+        "tool",
+        &[("f.txt", with_line(10, 2, "two").as_bytes())],
+    );
+    fx.edit(
+        &s2,
+        "tool",
+        &[("f.txt", with_line(10, 8, "eight").as_bytes())],
+    );
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    let g = group(vec![batch(&s1, "tool", c1.id, &["f.txt"]), batch(&s2, "tool", c2.id, &["f.txt"])]);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["f.txt"]),
+        batch(&s2, "tool", c2.id, &["f.txt"]),
+    ]);
     let st = run(&fx, &g, &base).unwrap();
     let got = String::from_utf8(cat(&fx, st.tree.as_str(), "f.txt")).unwrap();
     assert!(got.contains("two\n") && got.contains("eight\n"), "{got}");
@@ -187,10 +238,24 @@ fn same_hunk_conflict_stops_whole_group() {
     let base = seed(&fx, &[("f.txt", lines(10).as_bytes()), ("g.txt", b"g\n")]);
     let s1 = fx.new_session(&["tool"]);
     let s2 = fx.new_session(&["tool"]);
-    fx.edit(&s1, "tool", &[("f.txt", with_line(10, 5, "one").as_bytes()), ("g.txt", b"g1\n")]);
-    fx.edit(&s2, "tool", &[("f.txt", with_line(10, 5, "other").as_bytes())]);
+    fx.edit(
+        &s1,
+        "tool",
+        &[
+            ("f.txt", with_line(10, 5, "one").as_bytes()),
+            ("g.txt", b"g1\n"),
+        ],
+    );
+    fx.edit(
+        &s2,
+        "tool",
+        &[("f.txt", with_line(10, 5, "other").as_bytes())],
+    );
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    let g = group(vec![batch(&s1, "tool", c1.id, &["f.txt", "g.txt"]), batch(&s2, "tool", c2.id, &["f.txt"])]);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["f.txt", "g.txt"]),
+        batch(&s2, "tool", c2.id, &["f.txt"]),
+    ]);
     fx.git_of("tool").take_git_calls();
     let e = run(&fx, &g, &base).unwrap_err();
     let cs = conflicts(&e);
@@ -205,14 +270,29 @@ fn same_hunk_conflict_stops_whole_group() {
         .git_of("tool")
         .take_git_calls()
         .into_iter()
-        .map(|c| c.args.iter().map(|a| a.to_string_lossy().into_owned()).collect())
+        .map(|c| {
+            c.args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        })
         .collect();
     for a in &calls {
-        for bad in ["update-index", "read-tree", "write-tree", "commit-tree", "push", "checkout-index"] {
+        for bad in [
+            "update-index",
+            "read-tree",
+            "write-tree",
+            "commit-tree",
+            "push",
+            "checkout-index",
+        ] {
             assert!(!a.iter().any(|x| x == bad), "{a:?}");
         }
     }
-    assert_eq!(fx.read_ref("tool", &strata_publish::chain_ref("main")), None);
+    assert_eq!(
+        fx.read_ref("tool", &strata_publish::chain_ref("main")),
+        None
+    );
 }
 
 #[test]
@@ -247,15 +327,28 @@ fn rename_both_sides_keeps_both_names_not_hardlinks() {
     mv(&fx, &s1, "a.txt", "x.txt");
     mv(&fx, &s2, "a.txt", "y.txt");
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    assert!(matches!(c1.entries.iter().find(|e| e.path.as_str() == "x.txt").unwrap().kind, EntryKind::Renamed { .. }));
-    let g = group(vec![batch(&s1, "tool", c1.id, &["x.txt"]), batch(&s2, "tool", c2.id, &["y.txt"])]);
+    assert!(matches!(
+        c1.entries
+            .iter()
+            .find(|e| e.path.as_str() == "x.txt")
+            .unwrap()
+            .kind,
+        EntryKind::Renamed { .. }
+    ));
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["x.txt"]),
+        batch(&s2, "tool", c2.id, &["y.txt"]),
+    ]);
     let st = run(&fx, &g, &base).unwrap();
     let t = st.tree.as_str();
     assert!(!has(&fx, t, "a.txt"));
     assert_eq!(cat(&fx, t, "x.txt"), b"content a\n");
     assert_eq!(cat(&fx, t, "y.txt"), b"content a\n");
     for n in ["x.txt", "y.txt"] {
-        assert_eq!(fs::symlink_metadata(st.worktree.join(n)).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::symlink_metadata(st.worktree.join(n)).unwrap().nlink(),
+            1
+        );
     }
 }
 
@@ -269,8 +362,14 @@ fn delete_against_edit_conflicts() {
     fx.edit(&s2, "tool", &[("f.txt", b"edited\n")]);
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
     for g in [
-        group(vec![batch(&s1, "tool", c1.id, &["f.txt"]), batch(&s2, "tool", c2.id, &["f.txt"])]),
-        group(vec![batch(&s2, "tool", c2.id, &["f.txt"]), batch(&s1, "tool", c1.id, &["f.txt"])]),
+        group(vec![
+            batch(&s1, "tool", c1.id, &["f.txt"]),
+            batch(&s2, "tool", c2.id, &["f.txt"]),
+        ]),
+        group(vec![
+            batch(&s2, "tool", c2.id, &["f.txt"]),
+            batch(&s1, "tool", c1.id, &["f.txt"]),
+        ]),
     ] {
         let e = run(&fx, &g, &base).unwrap_err();
         assert_eq!(kinds(&e), vec![("f.txt".into(), "modify_delete".into())]);
@@ -308,9 +407,15 @@ fn delete_against_disjoint_add_keeps_add() {
     rm(&fx, &s1, "d1");
     fx.edit(&s2, "tool", &[("d1/new.txt", b"new\n")]);
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    let g = group(vec![batch(&s1, "tool", c1.id, &["d1"]), batch(&s2, "tool", c2.id, &["d1/new.txt"])]);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["d1"]),
+        batch(&s2, "tool", c2.id, &["d1/new.txt"]),
+    ]);
     let st = run(&fx, &g, &base).unwrap();
-    let under: Vec<String> = paths(&fx, st.tree.as_str()).into_iter().filter(|p| p.starts_with("d1/")).collect();
+    let under: Vec<String> = paths(&fx, st.tree.as_str())
+        .into_iter()
+        .filter(|p| p.starts_with("d1/"))
+        .collect();
     assert_eq!(under, vec!["d1/new.txt".to_string()]);
 }
 
@@ -323,7 +428,10 @@ fn one_sided_exec_bit_kept() {
     chmod(&fx, &s1, "run.sh", 0o700);
     fx.edit(&s2, "tool", &[("other.txt", b"o2\n")]);
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    let g = group(vec![batch(&s1, "tool", c1.id, &["run.sh"]), batch(&s2, "tool", c2.id, &["other.txt"])]);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["run.sh"]),
+        batch(&s2, "tool", c2.id, &["other.txt"]),
+    ]);
     let st = run(&fx, &g, &base).unwrap();
     let t = st.tree.as_str();
     assert_eq!(mode(&fx, t, "run.sh"), "100755");
@@ -382,8 +490,16 @@ fn merge_root_oracle_path_level() {
     fx.edit(&s1, "tool", &[("dj/a.txt", b"a1\n")]);
     fx.edit(&s2, "tool", &[("dj/b.txt", b"b2\n")]);
     // text-merge
-    fx.edit(&s1, "tool", &[("tm/f.txt", with_line(10, 2, "two").as_bytes())]);
-    fx.edit(&s2, "tool", &[("tm/f.txt", with_line(10, 9, "nine").as_bytes())]);
+    fx.edit(
+        &s1,
+        "tool",
+        &[("tm/f.txt", with_line(10, 2, "two").as_bytes())],
+    );
+    fx.edit(
+        &s2,
+        "tool",
+        &[("tm/f.txt", with_line(10, 9, "nine").as_bytes())],
+    );
     // move-directory, both directions
     mv(&fx, &s1, "mv1", "mv1n");
     mv(&fx, &s2, "mv2", "mv2n");
@@ -398,7 +514,16 @@ fn merge_root_oracle_path_level() {
     fx.edit(&s1, "tool", &[("aa/same.txt", b"same\n")]);
     fx.edit(&s2, "tool", &[("aa/same.txt", b"same\n")]);
     // boundary names
-    fx.edit(&s1, "tool", &[("sb/n1/f", b"1\n"), ("sb/n1.y", b"2\n"), ("sb/n1-z", b"3\n"), ("sb/n1x.txt", b"4\n")]);
+    fx.edit(
+        &s1,
+        "tool",
+        &[
+            ("sb/n1/f", b"1\n"),
+            ("sb/n1.y", b"2\n"),
+            ("sb/n1-z", b"3\n"),
+            ("sb/n1x.txt", b"4\n"),
+        ],
+    );
     // delete-directory-against-delete-inside
     rm(&fx, &s1, "dd");
     rm(&fx, &s2, "dd/a.txt");
@@ -407,10 +532,38 @@ fn merge_root_oracle_path_level() {
     mv(&fx, &s2, "be.txt", "be2.txt");
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
     let g = group(vec![
-        batch(&s1, "tool", c1.id, &[
-            "dj/a.txt", "tm/f.txt", "mv1n", "rp", "df", "df/x.txt", "df/y.txt", "aa/same.txt", "sb", "dd", "be1.txt",
-        ]),
-        batch(&s2, "tool", c2.id, &["dj/b.txt", "tm/f.txt", "mv2n", "rp/d.txt", "aa/same.txt", "dd/a.txt", "be2.txt"]),
+        batch(
+            &s1,
+            "tool",
+            c1.id,
+            &[
+                "dj/a.txt",
+                "tm/f.txt",
+                "mv1n",
+                "rp",
+                "df",
+                "df/x.txt",
+                "df/y.txt",
+                "aa/same.txt",
+                "sb",
+                "dd",
+                "be1.txt",
+            ],
+        ),
+        batch(
+            &s2,
+            "tool",
+            c2.id,
+            &[
+                "dj/b.txt",
+                "tm/f.txt",
+                "mv2n",
+                "rp/d.txt",
+                "aa/same.txt",
+                "dd/a.txt",
+                "be2.txt",
+            ],
+        ),
     ]);
     let st = run(&fx, &g, &base).unwrap();
     let t = st.tree.as_str();
@@ -421,26 +574,47 @@ fn merge_root_oracle_path_level() {
     assert!(!has(&fx, t, "mv1/f.txt") && !has(&fx, t, "mv2/f.txt"));
     assert_eq!(cat(&fx, t, "mv1n/f.txt"), b"mv1\n");
     assert_eq!(cat(&fx, t, "mv2n/f.txt"), b"mv2\n");
-    let rp: Vec<String> = paths(&fx, t).into_iter().filter(|p| p.starts_with("rp/")).collect();
+    let rp: Vec<String> = paths(&fx, t)
+        .into_iter()
+        .filter(|p| p.starts_with("rp/"))
+        .collect();
     assert_eq!(rp, vec!["rp/c.txt".to_string(), "rp/d.txt".to_string()]);
     assert_eq!(cat(&fx, t, "df"), b"now a file\n");
     assert!(!has(&fx, t, "df/x.txt"));
     assert_eq!(cat(&fx, t, "aa/same.txt"), b"same\n");
-    let sb_names: Vec<String> =
-        fx.sb.git(&fx.main("tool"), &["ls-tree", "--name-only", &format!("{t}:sb")]).lines().map(String::from).collect();
+    let sb_names: Vec<String> = fx
+        .sb
+        .git(
+            &fx.main("tool"),
+            &["ls-tree", "--name-only", &format!("{t}:sb")],
+        )
+        .lines()
+        .map(String::from)
+        .collect();
     assert_eq!(sb_names, vec!["n1-z", "n1.y", "n1", "n1x.txt"]);
     assert!(paths(&fx, t).iter().all(|p| !p.starts_with("dd/")));
     assert!(!has(&fx, t, "be.txt"));
     for n in ["be1.txt", "be2.txt"] {
         assert_eq!(cat(&fx, t, n), b"both move\n");
-        assert_eq!(fs::symlink_metadata(st.worktree.join(n)).unwrap().nlink(), 1);
+        assert_eq!(
+            fs::symlink_metadata(st.worktree.join(n)).unwrap().nlink(),
+            1
+        );
     }
 
     // Conflict rows: one group, every path listed.
     let s3 = fx.new_session(&["tool"]);
     let s4 = fx.new_session(&["tool"]);
-    fx.edit(&s3, "tool", &[("tc/f.txt", with_line(10, 4, "three").as_bytes())]);
-    fx.edit(&s4, "tool", &[("tc/f.txt", with_line(10, 4, "four").as_bytes())]);
+    fx.edit(
+        &s3,
+        "tool",
+        &[("tc/f.txt", with_line(10, 4, "three").as_bytes())],
+    );
+    fx.edit(
+        &s4,
+        "tool",
+        &[("tc/f.txt", with_line(10, 4, "four").as_bytes())],
+    );
     rm(&fx, &s3, "md/f.txt");
     fx.edit(&s4, "tool", &[("md/f.txt", b"md edited\n")]);
     mv(&fx, &s3, "me", "me2");
@@ -449,8 +623,18 @@ fn merge_root_oracle_path_level() {
     fx.edit(&s4, "tool", &[("ad/f.txt", b"two\n")]);
     let (c3, c4) = (cp(&fx, &s3), cp(&fx, &s4));
     let g = group(vec![
-        batch(&s3, "tool", c3.id, &["tc/f.txt", "md/f.txt", "me2", "ad/f.txt"]),
-        batch(&s4, "tool", c4.id, &["tc/f.txt", "md/f.txt", "me/f.txt", "ad/f.txt"]),
+        batch(
+            &s3,
+            "tool",
+            c3.id,
+            &["tc/f.txt", "md/f.txt", "me2", "ad/f.txt"],
+        ),
+        batch(
+            &s4,
+            "tool",
+            c4.id,
+            &["tc/f.txt", "md/f.txt", "me/f.txt", "ad/f.txt"],
+        ),
     ]);
     let e = run(&fx, &g, &base).unwrap_err();
     assert_eq!(
@@ -492,10 +676,27 @@ fn lww_later_batch_wins() {
     let base = lww_fixture(&fx);
     let s1 = fx.new_session(&["tool"]);
     let s2 = fx.new_session(&["tool"]);
-    fx.edit(&s1, "tool", &[("deps.lock", b"v1\n"), ("gen/out.json", b"{\"a\":1}\n"), ("plain.txt", b"p1\n")]);
-    fx.edit(&s2, "tool", &[("deps.lock", b"v2\n"), ("gen/out.json", b"{\"b\":2}\n")]);
+    fx.edit(
+        &s1,
+        "tool",
+        &[
+            ("deps.lock", b"v1\n"),
+            ("gen/out.json", b"{\"a\":1}\n"),
+            ("plain.txt", b"p1\n"),
+        ],
+    );
+    fx.edit(
+        &s2,
+        "tool",
+        &[("deps.lock", b"v2\n"), ("gen/out.json", b"{\"b\":2}\n")],
+    );
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    let a = batch(&s1, "tool", c1.id, &["deps.lock", "gen/out.json", "plain.txt"]);
+    let a = batch(
+        &s1,
+        "tool",
+        c1.id,
+        &["deps.lock", "gen/out.json", "plain.txt"],
+    );
     let bb = batch(&s2, "tool", c2.id, &["deps.lock", "gen/out.json"]);
     let st = run(&fx, &group(vec![a.clone(), bb.clone()]), &base).unwrap();
     let t = st.tree.as_str();
@@ -510,7 +711,10 @@ fn lww_later_batch_wins() {
     let s3 = fx.new_session(&["tool"]);
     fx.edit(&s3, "tool", &[("plain.txt", b"p3\n")]);
     let c3 = cp(&fx, &s3);
-    let g = group(vec![batch(&s1, "tool", c1.id, &["deps.lock"]), batch(&s3, "tool", c3.id, &["plain.txt"])]);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["deps.lock"]),
+        batch(&s3, "tool", c3.id, &["plain.txt"]),
+    ]);
     let st = run(&fx, &g, &base).unwrap();
     assert_eq!(cat(&fx, st.tree.as_str(), "deps.lock"), b"v1\n");
 }
@@ -525,7 +729,10 @@ fn lww_later_checkpoint_wins_within_session() {
     fx.edit(&s, "tool", &[("deps.lock", b"second\n")]);
     let c2 = cp(&fx, &s);
     assert!(c2.id > c1.id);
-    let g = group(vec![batch(&s, "tool", c2.id, &["deps.lock"]), batch(&s, "tool", c1.id, &["deps.lock"])]);
+    let g = group(vec![
+        batch(&s, "tool", c2.id, &["deps.lock"]),
+        batch(&s, "tool", c1.id, &["deps.lock"]),
+    ]);
     let st = run(&fx, &g, &base).unwrap();
     assert_eq!(cat(&fx, st.tree.as_str(), "deps.lock"), b"second\n");
 }
@@ -535,11 +742,26 @@ fn deps_dirs_are_not_merge_units() {
     let fx = Fx::with(&["tool"]);
     let base = seed(&fx, &[("README", b"r\n")]);
     let s = fx.new_session(&["tool"]);
-    fx.edit(&s, "tool", &[("node_modules/x/index.js", b"dep\n"), ("src/index.ts", b"export const a = 1\n")]);
+    fx.edit(
+        &s,
+        "tool",
+        &[
+            ("node_modules/x/index.js", b"dep\n"),
+            ("src/index.ts", b"export const a = 1\n"),
+        ],
+    );
     let c = cp(&fx, &s);
-    assert!(c.entries.iter().all(|e| !e.path.as_str().starts_with("node_modules")));
+    assert!(
+        c.entries
+            .iter()
+            .all(|e| !e.path.as_str().starts_with("node_modules"))
+    );
     let st = run(&fx, &one(&s, &c, &["src/index.ts"]), &base).unwrap();
-    assert!(paths(&fx, st.tree.as_str()).iter().all(|p| !p.starts_with("node_modules")));
+    assert!(
+        paths(&fx, st.tree.as_str())
+            .iter()
+            .all(|p| !p.starts_with("node_modules"))
+    );
     let e = run(&fx, &one(&s, &c, &["node_modules"]), &base).unwrap_err();
     assert_eq!(e.code, Code::NoMatch, "{e:?}");
 }
@@ -570,9 +792,17 @@ fn file_to_symlink_is_one_modified() {
     rm(&fx, &s, "l.txt");
     std::os::unix::fs::symlink("target.txt", ws(&fx, &s).join("l.txt")).unwrap();
     let c = cp(&fx, &s);
-    let e: Vec<_> = c.entries.iter().filter(|e| e.path.as_str() == "l.txt").collect();
+    let e: Vec<_> = c
+        .entries
+        .iter()
+        .filter(|e| e.path.as_str() == "l.txt")
+        .collect();
     assert_eq!(e.len(), 1);
-    assert!(matches!(e[0].kind, EntryKind::Modified { .. }), "{:?}", e[0]);
+    assert!(
+        matches!(e[0].kind, EntryKind::Modified { .. }),
+        "{:?}",
+        e[0]
+    );
     assert_eq!(e[0].mode, 0o120000);
     let st = run(&fx, &one(&s, &c, &["l.txt"]), &base).unwrap();
     assert_eq!(mode(&fx, st.tree.as_str(), "l.txt"), "120000");
@@ -586,8 +816,14 @@ fn untracked_publishes_as_added() {
     let s = fx.new_session(&["tool"]);
     fx.edit(&s, "tool", &[("new.txt", b"brand new\n")]);
     let c = cp(&fx, &s);
-    let e = c.entries.iter().find(|e| e.path.as_str() == "new.txt").unwrap();
-    let EntryKind::Untracked { blob } = &e.kind else { panic!("{e:?}") };
+    let e = c
+        .entries
+        .iter()
+        .find(|e| e.path.as_str() == "new.txt")
+        .unwrap();
+    let EntryKind::Untracked { blob } = &e.kind else {
+        panic!("{e:?}")
+    };
     let st = run(&fx, &one(&s, &c, &["new.txt"]), &base).unwrap();
     let untracked_tree = st.tree.clone();
     fs::remove_dir_all(st.layout_root()).unwrap();
@@ -599,7 +835,12 @@ fn untracked_publishes_as_added() {
         }
     }
     let id = fx.store().record_checkpoint(added).unwrap();
-    let st = run(&fx, &group(vec![batch(&s, "tool", id, &["new.txt"])]), &base).unwrap();
+    let st = run(
+        &fx,
+        &group(vec![batch(&s, "tool", id, &["new.txt"])]),
+        &base,
+    )
+    .unwrap();
     assert_eq!(st.tree, untracked_tree);
     assert_eq!(cat(&fx, st.tree.as_str(), "new.txt"), b"brand new\n");
 }
@@ -615,7 +856,11 @@ fn empty_directory_absent_from_tree() {
     let e = run(&fx, &one(&s, &c, &["emptyd"]), &base).unwrap_err();
     assert_eq!(e.code, Code::NoMatch);
     let st = run(&fx, &one(&s, &c, &["a.txt"]), &base).unwrap();
-    assert!(paths(&fx, st.tree.as_str()).iter().all(|p| !p.starts_with("emptyd")));
+    assert!(
+        paths(&fx, st.tree.as_str())
+            .iter()
+            .all(|p| !p.starts_with("emptyd"))
+    );
     assert!(ws(&fx, &s).join("emptyd").is_dir());
 }
 
@@ -627,14 +872,24 @@ fn binary_and_oversize_conflict_without_byte_diff() {
     let s2 = fx.new_session(&["tool"]);
     let big = vec![b'a'; (strata_overlay::MERGE_MAX_BYTES + 1) as usize];
     fx.edit(&s1, "tool", &[("bin.dat", b"\0one\n"), ("big.txt", &big)]);
-    fx.edit(&s2, "tool", &[("bin.dat", b"\0two\n"), ("big.txt", b"small edit\n")]);
+    fx.edit(
+        &s2,
+        "tool",
+        &[("bin.dat", b"\0two\n"), ("big.txt", b"small edit\n")],
+    );
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
     let g = group(vec![
         batch(&s1, "tool", c1.id, &["bin.dat", "big.txt"]),
         batch(&s2, "tool", c2.id, &["bin.dat", "big.txt"]),
     ]);
     let e = run(&fx, &g, &base).unwrap_err();
-    assert_eq!(kinds(&e), vec![("big.txt".into(), "too_large".into()), ("bin.dat".into(), "binary".into())]);
+    assert_eq!(
+        kinds(&e),
+        vec![
+            ("big.txt".into(), "too_large".into()),
+            ("bin.dat".into(), "binary".into())
+        ]
+    );
     for c in conflicts(&e) {
         let h = c["hunks"].as_array().unwrap();
         assert_eq!(h.len(), 1, "{c}");
@@ -663,7 +918,10 @@ fn hunk_text_cap_keeps_small_hunk_exact() {
     fx.edit(&s1, "tool", &[("f.txt", mk("A", &xs).as_bytes())]);
     fx.edit(&s2, "tool", &[("f.txt", mk("B", &ys).as_bytes())]);
     let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
-    let g = group(vec![batch(&s1, "tool", c1.id, &["f.txt"]), batch(&s2, "tool", c2.id, &["f.txt"])]);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["f.txt"]),
+        batch(&s2, "tool", c2.id, &["f.txt"]),
+    ]);
     let e = run(&fx, &g, &base).unwrap_err();
     let cs = conflicts(&e);
     let hunks = cs[0]["hunks"].as_array().unwrap();
@@ -690,7 +948,10 @@ fn no_commit_when_identical_to_base() {
     let e = run(&fx, &one(&s, &c, &["a.txt"]), &base).unwrap_err();
     assert_eq!(e.code, Code::NoCommit, "{e:?}");
     assert!(layouts(&fx).is_empty());
-    assert_eq!(fx.read_ref("tool", &strata_publish::chain_ref("main")), None);
+    assert_eq!(
+        fx.read_ref("tool", &strata_publish::chain_ref("main")),
+        None
+    );
 }
 
 #[test]
@@ -698,7 +959,11 @@ fn special_mode_bits_never_written() {
     let fx = Fx::with(&["tool"]);
     let base = seed(&fx, &[("suid", b"s\n"), ("sgid", b"g\n"), ("d/f", b"f\n")]);
     let s = fx.new_session(&["tool"]);
-    fx.edit(&s, "tool", &[("suid", b"s2\n"), ("sgid", b"g2\n"), ("d/f", b"f2\n")]);
+    fx.edit(
+        &s,
+        "tool",
+        &[("suid", b"s2\n"), ("sgid", b"g2\n"), ("d/f", b"f2\n")],
+    );
     chmod(&fx, &s, "suid", 0o4755);
     chmod(&fx, &s, "sgid", 0o2644);
     chmod(&fx, &s, "d", 0o1777);
@@ -711,7 +976,11 @@ fn special_mode_bits_never_written() {
         assert!(m == "100644" || m == "100755" || m == "120000", "{m}");
     }
     for n in ["suid", "sgid", "d/f"] {
-        assert_eq!(fs::symlink_metadata(st.worktree.join(n)).unwrap().mode() & 0o7000, 0, "{n}");
+        assert_eq!(
+            fs::symlink_metadata(st.worktree.join(n)).unwrap().mode() & 0o7000,
+            0,
+            "{n}"
+        );
     }
 }
 
@@ -748,7 +1017,13 @@ fn staging_refuses_to_follow_a_symlink() {
     assert_eq!(fs::metadata(&moved).unwrap().mtime_nsec(), before);
     assert!(!moved.join(".strata-publish-tool-0").exists());
     for c in fx.git_of("tool").take_git_calls() {
-        assert!(!c.args.iter().any(|a| a == "commit-tree" || a == "write-tree"), "{:?}", c.args);
+        assert!(
+            !c.args
+                .iter()
+                .any(|a| a == "commit-tree" || a == "write-tree"),
+            "{:?}",
+            c.args
+        );
     }
     fs::remove_file(&sroot).unwrap();
     fs::rename(&moved, &sroot).unwrap();
@@ -765,19 +1040,38 @@ fn stage_goes_through_gitio_stage() {
     fx.git_of("tool").take_git_calls();
     let st = run(&fx, &one(&s, &c, &["a.txt", "b.txt"]), &base).unwrap();
     let calls = fx.git_of("tool").take_git_calls();
-    let args: Vec<Vec<String>> =
-        calls.iter().map(|c| c.args.iter().map(|a| a.to_string_lossy().into_owned()).collect()).collect();
-    assert!(args.iter().all(|a| !a.iter().any(|x| x.starts_with("--index-output"))), "{args:?}");
-    let writers: Vec<&Vec<String>> =
-        args.iter().filter(|a| a.iter().any(|x| x == "update-index" || x == "read-tree")).collect();
+    let args: Vec<Vec<String>> = calls
+        .iter()
+        .map(|c| {
+            c.args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        })
+        .collect();
+    assert!(
+        args.iter()
+            .all(|a| !a.iter().any(|x| x.starts_with("--index-output"))),
+        "{args:?}"
+    );
+    let writers: Vec<&Vec<String>> = args
+        .iter()
+        .filter(|a| a.iter().any(|x| x == "update-index" || x == "read-tree"))
+        .collect();
     assert!(!writers.is_empty());
     // Every index write is on the staging git dir.
     for c in &calls {
-        let a: Vec<String> = c.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let a: Vec<String> = c
+            .args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
         if a.iter().any(|x| x == "update-index" || x == "read-tree") {
             // gitio's export uses a private index; attach/stage use the staging git dir.
             let on_staging = c.env.keys().any(|k| k == "GIT_INDEX_FILE")
-                || c.env.get(std::ffi::OsStr::new("GIT_DIR")).is_some_and(|v| Path::new(v) == st.gitdir)
+                || c.env
+                    .get(std::ffi::OsStr::new("GIT_DIR"))
+                    .is_some_and(|v| Path::new(v) == st.gitdir)
                 || a.iter().any(|x| x.contains(&*st.gitdir.to_string_lossy()));
             assert!(on_staging, "{a:?} {:?}", c.cwd);
         }
@@ -792,7 +1086,11 @@ fn non_utf8_link_target_refused_before_commit() {
     let fx = Fx::with(&["tool"]);
     let base = seed(&fx, &[("a.txt", b"a\n")]);
     let s = fx.new_session(&["tool"]);
-    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(b"bad\xff\xfe"), ws(&fx, &s).join("link")).unwrap();
+    std::os::unix::fs::symlink(
+        std::ffi::OsStr::from_bytes(b"bad\xff\xfe"),
+        ws(&fx, &s).join("link"),
+    )
+    .unwrap();
     let c = cp(&fx, &s);
     fx.git_of("tool").take_git_calls();
     let e = run(&fx, &one(&s, &c, &["link"]), &base).unwrap_err();
@@ -835,4 +1133,108 @@ fn publish_refuses_unacknowledged_move_conflict() {
     assert_eq!(detail["conflicts"][0]["fix"], detail["fix"]);
     fx.store().clear_conflicts(&s, &rn, &[rp("a")]).unwrap();
     run(&fx, &one(&s, &c, &["a"]), &head).unwrap();
+}
+
+#[test]
+fn stage_plan_deduplicates_manifest_reads_across_batches_sharing_base_tree() {
+    let fx = Fx::with(&["tool"]);
+    let base = seed(
+        &fx,
+        &[
+            (
+                "a.txt", b"a0
+",
+            ),
+            (
+                "b.txt", b"b0
+",
+            ),
+            (
+                "c.txt", b"c0
+",
+            ),
+        ],
+    );
+    let s1 = fx.new_session(&["tool"]);
+    let s2 = fx.new_session(&["tool"]);
+    let s3 = fx.new_session(&["tool"]);
+    fx.edit(
+        &s1,
+        "tool",
+        &[(
+            "a.txt", b"a1
+",
+        )],
+    );
+    fx.edit(
+        &s2,
+        "tool",
+        &[(
+            "b.txt", b"b1
+",
+        )],
+    );
+    fx.edit(
+        &s3,
+        "tool",
+        &[(
+            "c.txt", b"c1
+",
+        )],
+    );
+    let c1 = cp(&fx, &s1);
+    let c2 = cp(&fx, &s2);
+    let c3 = cp(&fx, &s3);
+    let rn = repo_name("tool");
+    let g1 = ReleaseGroup {
+        id: 1,
+        batches: vec![strata_types::Batch {
+            session: s1.clone(),
+            repo: rn.clone(),
+            checkpoint: c1.id,
+            paths: rps(&["a.txt"]),
+        }],
+    };
+    let g3 = ReleaseGroup {
+        id: 2,
+        batches: vec![
+            strata_types::Batch {
+                session: s1,
+                repo: rn.clone(),
+                checkpoint: c1.id,
+                paths: rps(&["a.txt"]),
+            },
+            strata_types::Batch {
+                session: s2,
+                repo: rn.clone(),
+                checkpoint: c2.id,
+                paths: rps(&["b.txt"]),
+            },
+            strata_types::Batch {
+                session: s3,
+                repo: rn.clone(),
+                checkpoint: c3.id,
+                paths: rps(&["c.txt"]),
+            },
+        ],
+    };
+    let p1 = run(&fx, &g1, &base).unwrap();
+    let p3 = run(&fx, &g3, &base).unwrap();
+    assert_eq!(p1.paths, rps(&["a.txt"]));
+    assert_eq!(p3.paths, rps(&["a.txt", "b.txt", "c.txt"]));
+    assert_eq!(
+        cat(&fx, p3.tree.as_str(), "a.txt"),
+        b"a1
+"
+    );
+    assert_eq!(
+        cat(&fx, p3.tree.as_str(), "b.txt"),
+        b"b1
+"
+    );
+    assert_eq!(
+        cat(&fx, p3.tree.as_str(), "c.txt"),
+        b"c1
+"
+    );
 }
