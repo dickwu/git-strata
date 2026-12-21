@@ -77,13 +77,11 @@ fn flow_lock_round_trip_on_the_wire() {
     let core = start(&fx, &clock);
     serve(&core, |server| {
         let features = data(call(server, "daemon_status", json!({})))["features"].clone();
-        assert_eq!(
-            features.as_array().unwrap().last(),
-            Some(&json!("flow.lock"))
-        );
+        assert!(features.as_array().unwrap().contains(&json!("flow.lock")));
+        assert!(features.as_array().unwrap().contains(&json!("flow.queue")));
         assert_eq!(
             data(call(server, "flow_locks", json!({}))),
-            json!({"locks": []})
+            json!({"locks": [], "queues": []})
         );
 
         let got = data(call(
@@ -276,6 +274,57 @@ fn a_daemon_restart_keeps_the_locks() {
             "flow_lock",
             json!({"op":"acquire","name":"release","run_id":B}),
         ));
+    });
+    core.close().unwrap();
+}
+
+#[test]
+fn flow_queue_round_trip_and_feature_advertisement() {
+    assert!(strata_daemon::FEATURES.contains(&"flow.queue"));
+    let fx = Dfx::new();
+    let clock = clock();
+    let core = start(&fx, &clock);
+    serve(&core, |server| {
+        let lease_a = data(call(
+            server,
+            "flow_lock",
+            json!({"op":"acquire","name":"build","run_id":A}),
+        ))["lease_id"]
+            .clone();
+        let q = data(call(
+            server,
+            "flow_lock",
+            json!({"op":"enqueue","name":"build","run_id":B,"settle_secs":2,"flow":"nightly"}),
+        ));
+        assert_eq!(q["queued"], true);
+        assert_eq!(q["position"], 1);
+        assert_eq!(q["promoted"], false);
+
+        let table = data(call(server, "flow_locks", json!({})));
+        assert_eq!(table["queues"][0]["name"], "build");
+        assert_eq!(table["queues"][0]["waiters"][0]["run_id"], B);
+
+        data(call(
+            server,
+            "flow_lock",
+            json!({"op":"release","name":"build","run_id":A,"lease_id":lease_a}),
+        ));
+        refused(
+            &call(
+                server,
+                "flow_lock",
+                json!({"op":"acquire","name":"build","run_id":B}),
+            ),
+            "Busy",
+            "flow_lock_settling",
+        );
+        clock.advance(Duration::from_secs(2));
+        let claimed = data(call(
+            server,
+            "flow_lock",
+            json!({"op":"acquire","name":"build","run_id":B}),
+        ));
+        assert_eq!(claimed["run_id"], B);
     });
     core.close().unwrap();
 }

@@ -624,3 +624,175 @@ fn params_are_checked_before_the_table() {
     )
     .unwrap();
 }
+
+const C: &str = "r-cccccccccc";
+const D: &str = "r-dddddddddd";
+
+#[test]
+fn fifo_queue_ordering_blocks_jumpers_and_promotes_on_release() {
+    let fx = Fx::new();
+    let locks = fx.open();
+
+    let lease_a = acquire(&locks, "build", A).unwrap();
+    let q_b = call(
+        &locks,
+        json!({"op":"enqueue","name":"build","run_id":B,"flow":"nightly","pid":101}),
+    )
+    .unwrap();
+    assert_eq!(q_b["queued"], true);
+    assert_eq!(q_b["position"], 1);
+    assert_eq!(q_b["promoted"], false);
+    assert_eq!(q_b["can_claim"], false);
+    assert_eq!(q_b["holder"]["run_id"], A);
+
+    let q_c = call(
+        &locks,
+        json!({"op":"enqueue","name":"build","run_id":C,"flow":"nightly","pid":102}),
+    )
+    .unwrap();
+    assert_eq!(q_c["position"], 2);
+    assert_eq!(q_c["queue_len"], 2);
+
+    // list() exposes both the active lease and the ordered queue.
+    let listed = locks.list().unwrap();
+    assert_eq!(listed["queues"][0]["name"], "build");
+    assert_eq!(listed["queues"][0]["waiters"][0]["run_id"], B);
+    assert_eq!(listed["queues"][0]["waiters"][0]["position"], 1);
+    assert_eq!(listed["queues"][0]["waiters"][1]["run_id"], C);
+    assert_eq!(listed["queues"][0]["waiters"][1]["position"], 2);
+
+    // Release A -> B is promoted immediately; C and unqueued D cannot jump ahead.
+    op(&locks, "release", "build", A, &lease_a["lease_id"]).unwrap();
+    let d_err = refused(acquire(&locks, "build", D), Code::Busy, "flow_lock_queued");
+    assert_eq!(d_err["head_run"], B);
+    let c_err = refused(acquire(&locks, "build", C), Code::Busy, "flow_lock_queued");
+    assert_eq!(c_err["head_run"], B);
+
+    // B polls enqueue -> promoted and ready to claim.
+    let q_b2 = call(&locks, json!({"op":"enqueue","name":"build","run_id":B})).unwrap();
+    assert_eq!(q_b2["promoted"], true);
+    assert_eq!(q_b2["can_claim"], true);
+    assert_eq!(q_b2["ready_in_ms"], 0);
+
+    // B claims via acquire -> C advances to position 1 (waiting behind B).
+    let lease_b = acquire(&locks, "build", B).unwrap();
+    let q_c2 = call(&locks, json!({"op":"enqueue","name":"build","run_id":C})).unwrap();
+    assert_eq!(q_c2["position"], 1);
+    assert_eq!(q_c2["promoted"], false);
+    assert_eq!(q_c2["holder"]["run_id"], B);
+
+    // Release B -> C is promoted and claims.
+    op(&locks, "release", "build", B, &lease_b["lease_id"]).unwrap();
+    let lease_c = acquire(&locks, "build", C).unwrap();
+    assert_eq!(lease_c["run_id"], C);
+    assert_eq!(locks.list().unwrap()["queues"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn promotion_on_holder_expiry_and_settle_secs_delay() {
+    let fx = Fx::new();
+    let locks = fx.open();
+
+    call(
+        &locks,
+        json!({"op":"acquire","name":"build","run_id":A,"ttl_s":10}),
+    )
+    .unwrap();
+    let q_b = call(
+        &locks,
+        json!({"op":"enqueue","name":"build","run_id":B,"settle_secs":5}),
+    )
+    .unwrap();
+    assert_eq!(q_b["promoted"], false);
+
+    // Holder A expires on monotonic clock.
+    fx.clock.advance(Duration::from_secs(10));
+    let q_b_settle = call(&locks, json!({"op":"enqueue","name":"build","run_id":B})).unwrap();
+    assert_eq!(q_b_settle["promoted"], true);
+    assert_eq!(q_b_settle["can_claim"], false);
+    assert_eq!(q_b_settle["ready_in_ms"], 5000);
+
+    // Acquire before settle_secs elapses is refused with flow_lock_settling.
+    let err = refused(
+        acquire(&locks, "build", B),
+        Code::Busy,
+        "flow_lock_settling",
+    );
+    assert_eq!(err["ready_in_ms"], 5000);
+
+    // After 5s settle delay, B can claim.
+    fx.clock.advance(Duration::from_secs(5));
+    let q_b_ready = call(&locks, json!({"op":"enqueue","name":"build","run_id":B})).unwrap();
+    assert_eq!(q_b_ready["can_claim"], true);
+    assert_eq!(q_b_ready["ready_in_ms"], 0);
+    let lease_b = acquire(&locks, "build", B).unwrap();
+    assert_eq!(lease_b["run_id"], B);
+}
+
+#[test]
+fn dead_waiter_claim_ttl_expiry_promotes_next_waiter() {
+    let fx = Fx::new();
+    let locks = fx.open();
+
+    let lease_a = acquire(&locks, "build", A).unwrap();
+    call(&locks, json!({"op":"enqueue","name":"build","run_id":B})).unwrap();
+    call(&locks, json!({"op":"enqueue","name":"build","run_id":C})).unwrap();
+    op(&locks, "release", "build", A, &lease_a["lease_id"]).unwrap();
+
+    // B is promoted, but never claims (e.g., dead runner).
+    fx.clock
+        .advance(Duration::from_secs(CLAIM_TTL_S as u64 - 1));
+    refused(acquire(&locks, "build", C), Code::Busy, "flow_lock_queued");
+
+    // At CLAIM_TTL_S, B's claim expires and C is promoted automatically.
+    fx.clock.advance(Duration::from_secs(1));
+    let q_c = call(&locks, json!({"op":"enqueue","name":"build","run_id":C})).unwrap();
+    assert_eq!(q_c["position"], 1);
+    assert_eq!(q_c["promoted"], true);
+    assert_eq!(q_c["can_claim"], true);
+    let lease_c = acquire(&locks, "build", C).unwrap();
+    assert_eq!(lease_c["run_id"], C);
+}
+
+#[test]
+fn dequeue_removes_waiter_and_promotes_next_if_head() {
+    let fx = Fx::new();
+    let locks = fx.open();
+
+    let lease_a = acquire(&locks, "build", A).unwrap();
+    call(&locks, json!({"op":"enqueue","name":"build","run_id":B})).unwrap();
+    call(&locks, json!({"op":"enqueue","name":"build","run_id":C})).unwrap();
+    op(&locks, "release", "build", A, &lease_a["lease_id"]).unwrap();
+
+    // Dequeue promoted head B -> C is immediately promoted.
+    let deq = call(&locks, json!({"op":"dequeue","name":"build","run_id":B})).unwrap();
+    assert_eq!(deq["dequeued"], true);
+    // Idempotent second dequeue.
+    let deq2 = call(&locks, json!({"op":"dequeue","name":"build","run_id":B})).unwrap();
+    assert_eq!(deq2["dequeued"], false);
+
+    let lease_c = acquire(&locks, "build", C).unwrap();
+    assert_eq!(lease_c["run_id"], C);
+}
+
+#[test]
+fn enqueue_and_dequeue_validate_params() {
+    let fx = Fx::new();
+    let locks = fx.open();
+
+    let e = call(
+        &locks,
+        json!({"op":"enqueue","name":"x","run_id":A,"settle_secs":MAX_SETTLE_S + 1}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, Code::InvalidInput);
+    assert_eq!(e.detail.unwrap()["reason"], "flow_lock_settle_secs");
+
+    let e = call(
+        &locks,
+        json!({"op":"dequeue","name":"x","run_id":A,"settle_secs":1}),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, Code::InvalidInput);
+    assert_eq!(e.detail.unwrap()["reason"], "flow_lock_params");
+}

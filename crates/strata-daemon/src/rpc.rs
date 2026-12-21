@@ -538,7 +538,7 @@ pub struct WebhookTestParams {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FlowLockParams {
-    /// `acquire`, `renew`, `suspend` or `release`.
+    /// `acquire`, `renew`, `suspend`, `release`, `enqueue` or `dequeue`.
     pub op: String,
     pub name: String,
     pub run_id: String,
@@ -552,6 +552,9 @@ pub struct FlowLockParams {
     pub step: Option<String>,
     #[serde(default)]
     pub pid: Option<u32>,
+    /// Post-release settle delay in seconds for `enqueue` (feature `flow.queue`).
+    #[serde(default)]
+    pub settle_secs: Option<u32>,
 }
 
 /// The typed params of one request.

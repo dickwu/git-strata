@@ -38,6 +38,15 @@ pub(crate) const MAX_TTL_S: u32 = 600;
 /// How long a suspended lock is kept, in seconds (`lock_hold_secs`).
 pub(crate) const DEFAULT_HOLD_S: u32 = 4 * 3600;
 pub(crate) const MAX_HOLD_S: u32 = 24 * 3600;
+/// Waiter heartbeat TTL while waiting in a lock's FIFO queue, in seconds.
+pub(crate) const DEFAULT_WAIT_TTL_S: u32 = 60;
+/// Short claim window once a queued waiter is promoted and settled, so a dead
+/// runner never wedges the queue.
+pub(crate) const CLAIM_TTL_S: u32 = 15;
+/// Maximum post-release settle delay in seconds.
+pub(crate) const MAX_SETTLE_S: u32 = 600;
+/// At most this many waiters per named lock queue.
+pub(crate) const MAX_QUEUE_PER_LOCK: usize = 64;
 /// At most this many locks are held at once.
 pub(crate) const CAPACITY: usize = 64;
 /// A larger file is treated as unreadable.
@@ -223,16 +232,120 @@ impl Lease {
     }
 }
 
+#[derive(Clone, Debug)]
+struct Promotion {
+    ready_at: Instant,
+    claim_deadline: Instant,
+    ready_at_wall: SystemTime,
+    claim_expires_at_wall: SystemTime,
+}
+
+#[derive(Clone, Debug)]
+struct Waiter {
+    run_id: RunId,
+    flow: Option<String>,
+    pid: Option<u32>,
+    settle_secs: u32,
+    wait_ttl_s: u32,
+    enqueued_at: SystemTime,
+    waiter_deadline: Instant,
+    promoted: Option<Promotion>,
+}
+
+impl Waiter {
+    fn view(&self, position: usize, mono: Instant) -> Value {
+        let (promoted, can_claim, ready_in_ms, ready_at, claim_expires_at) = match &self.promoted {
+            Some(p) => {
+                let rem = p.ready_at.saturating_duration_since(mono).as_millis() as u64;
+                (
+                    true,
+                    mono >= p.ready_at,
+                    Some(rem),
+                    serde_rfc3339::format(&p.ready_at_wall).ok(),
+                    serde_rfc3339::format(&p.claim_expires_at_wall).ok(),
+                )
+            }
+            None => (false, false, None, None, None),
+        };
+        json!({
+            "run_id": self.run_id,
+            "flow": self.flow,
+            "pid": self.pid,
+            "position": position,
+            "settle_secs": self.settle_secs,
+            "enqueued_at": serde_rfc3339::format(&self.enqueued_at).ok(),
+            "promoted": promoted,
+            "can_claim": can_claim,
+            "ready_in_ms": ready_in_ms,
+            "ready_at": ready_at,
+            "claim_expires_at": claim_expires_at,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Table {
     leases: BTreeMap<String, Lease>,
+    /// Per-lock FIFO waiter queues (in-memory; feature `flow.queue`).
+    queues: BTreeMap<String, Vec<Waiter>>,
+    /// Monotonic time the previous lease for a lock was released or expired.
+    last_released: BTreeMap<String, Instant>,
     /// Why the file could not be read; nothing is granted or written meanwhile.
     unavailable: Option<String>,
 }
 
 impl Table {
     fn prune(&mut self, mono: Instant, wall: SystemTime) {
-        self.leases.retain(|_, l| !l.expired(mono, wall));
+        let mut expired = Vec::new();
+        self.leases.retain(|name, l| {
+            if l.expired(mono, wall) {
+                expired.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for name in expired {
+            self.last_released.insert(name, mono);
+        }
+        for queue in self.queues.values_mut() {
+            queue.retain(|w| match &w.promoted {
+                Some(p) => mono < p.claim_deadline,
+                None => mono < w.waiter_deadline,
+            });
+        }
+        self.queues.retain(|_, q| !q.is_empty());
+        self.promote_all(mono, wall);
+    }
+
+    fn promote_all(&mut self, mono: Instant, wall: SystemTime) {
+        for (name, queue) in &mut self.queues {
+            if self.leases.contains_key(name) {
+                for w in queue.iter_mut() {
+                    w.promoted = None;
+                }
+                continue;
+            }
+            if let Some(head) = queue.first_mut()
+                && head.promoted.is_none()
+            {
+                let settle_until = self
+                    .last_released
+                    .get(name)
+                    .map(|&t| t + Duration::from_secs(head.settle_secs.into()))
+                    .unwrap_or(mono);
+                let ready_at = mono.max(settle_until);
+                let settle_rem = ready_at.saturating_duration_since(mono);
+                let claim_window = Duration::from_secs(CLAIM_TTL_S.min(head.wait_ttl_s).into());
+                let claim_deadline = ready_at + claim_window;
+                head.promoted = Some(Promotion {
+                    ready_at,
+                    claim_deadline,
+                    ready_at_wall: wall + settle_rem,
+                    claim_expires_at_wall: wall + settle_rem + claim_window,
+                });
+            }
+        }
     }
 }
 
@@ -249,6 +362,8 @@ enum Op {
     Renew,
     Suspend,
     Release,
+    Enqueue,
+    Dequeue,
 }
 
 /// `FlowLockParams` after validation.
@@ -261,6 +376,7 @@ struct Request {
     flow: Option<String>,
     step: Option<String>,
     pid: Option<u32>,
+    settle_secs: Option<u32>,
 }
 
 impl FlowLocks {
@@ -341,7 +457,20 @@ impl FlowLocks {
         let (mono, wall) = self.now();
         table.prune(mono, wall);
         let locks: Vec<Value> = table.leases.values().map(|l| l.view(mono, wall)).collect();
-        Ok(json!({ "locks": locks }))
+        let queues: Vec<Value> = table
+            .queues
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(name, q)| {
+                let waiters: Vec<Value> = q
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| w.view(i + 1, mono))
+                    .collect();
+                json!({ "name": name, "waiters": waiters })
+            })
+            .collect();
+        Ok(json!({ "locks": locks, "queues": queues }))
     }
 
     /// `flow_lock`: one `acquire`, `renew`, `suspend` or `release`.
@@ -351,16 +480,22 @@ impl FlowLocks {
         self.available(&mut table)?;
         let (mono, wall) = self.now();
         table.prune(mono, wall);
-        let before = table.leases.clone();
+        let before_leases = table.leases.clone();
+        let before_queues = table.queues.clone();
+        let before_released = table.last_released.clone();
         let (reply, persist) = match req.op {
             Op::Acquire => acquire(&mut table, req, mono, wall)?,
             Op::Renew => renew(&mut table, req, mono, wall)?,
             Op::Suspend => suspend(&mut table, req, mono, wall)?,
-            Op::Release => release(&mut table, req)?,
+            Op::Release => release(&mut table, req, mono, wall)?,
+            Op::Enqueue => enqueue(&mut table, req, mono, wall)?,
+            Op::Dequeue => dequeue(&mut table, req, mono, wall)?,
         };
         if persist && let Err(e) = self.persist(&table, mono, wall) {
             // Not durable, so not granted: the table is as it was.
-            table.leases = before;
+            table.leases = before_leases;
+            table.queues = before_queues;
+            table.last_released = before_released;
             return Err(e);
         }
         Ok(reply)
@@ -429,6 +564,22 @@ fn acquire(
         let mut v = lease.view(mono, wall);
         v["reacquired"] = json!(true);
         return Ok((v, true));
+    }
+    if let Some(queue) = table.queues.get_mut(&req.name)
+        && let Some(head) = queue.first()
+    {
+        if head.run_id != req.run_id {
+            return Err(queued_ahead(&req.name, head, queue.len()));
+        }
+        if let Some(p) = &head.promoted
+            && mono < p.ready_at
+        {
+            return Err(settling(&req.name, p, mono));
+        }
+        queue.remove(0);
+        if queue.is_empty() {
+            table.queues.remove(&req.name);
+        }
     }
     if table.leases.len() >= CAPACITY {
         return Err(StrataError::new(
@@ -501,13 +652,193 @@ fn suspend(
     Ok((lease.view(mono, wall), true))
 }
 
-fn release(table: &mut Table, req: Request) -> Result<(Value, bool)> {
+fn release(
+    table: &mut Table,
+    req: Request,
+    mono: Instant,
+    wall: SystemTime,
+) -> Result<(Value, bool)> {
     if !table.leases.contains_key(&req.name) {
         return Ok((json!({ "name": req.name, "released": false }), false));
     }
     owned(table, &req, &[State::Active, State::Suspended])?;
     table.leases.remove(&req.name);
+    table.last_released.insert(req.name.clone(), mono);
+    table.promote_all(mono, wall);
     Ok((json!({ "name": req.name, "released": true }), true))
+}
+
+fn enqueue(
+    table: &mut Table,
+    req: Request,
+    mono: Instant,
+    wall: SystemTime,
+) -> Result<(Value, bool)> {
+    if let Some(lease) = table.leases.get(&req.name)
+        && lease.run_id == req.run_id
+    {
+        return Ok((
+            json!({
+                "name": req.name,
+                "run_id": req.run_id,
+                "queued": false,
+                "held_by_self": true,
+                "position": 0,
+                "queue_len": table.queues.get(&req.name).map_or(0, Vec::len),
+                "promoted": true,
+                "can_claim": true,
+                "ready_in_ms": 0,
+                "holder": holder_summary(lease),
+            }),
+            false,
+        ));
+    }
+    let wait_ttl_s = req.ttl_s.unwrap_or(DEFAULT_WAIT_TTL_S);
+    let settle_secs = req.settle_secs.unwrap_or(0);
+    let already_queued = table
+        .queues
+        .get(&req.name)
+        .is_some_and(|q| q.iter().any(|w| w.run_id == req.run_id));
+    if !already_queued {
+        if !table.queues.contains_key(&req.name) && table.queues.len() >= CAPACITY {
+            return Err(StrataError::new(
+                Code::Busy,
+                format!("{CAPACITY} flow lock queues are already active"),
+            )
+            .with_detail(json!({
+                "reason": "flow_locks_full",
+                "capacity": CAPACITY,
+                "retry_safe": true,
+            })));
+        }
+        let queue = table.queues.entry(req.name.clone()).or_default();
+        if queue.len() >= MAX_QUEUE_PER_LOCK {
+            return Err(StrataError::new(
+                Code::Busy,
+                format!(
+                    "flow lock {} queue is full ({MAX_QUEUE_PER_LOCK})",
+                    req.name
+                ),
+            )
+            .with_detail(json!({
+                "reason": "flow_lock_queue_full",
+                "name": req.name,
+                "capacity": MAX_QUEUE_PER_LOCK,
+                "retry_safe": true,
+            })));
+        }
+        queue.push(Waiter {
+            run_id: req.run_id.clone(),
+            flow: req.flow,
+            pid: req.pid,
+            settle_secs,
+            wait_ttl_s,
+            enqueued_at: wall,
+            waiter_deadline: mono + Duration::from_secs(wait_ttl_s.into()),
+            promoted: None,
+        });
+    } else if let Some(queue) = table.queues.get_mut(&req.name)
+        && let Some(waiter) = queue.iter_mut().find(|w| w.run_id == req.run_id)
+    {
+        if req.ttl_s.is_some() {
+            waiter.wait_ttl_s = wait_ttl_s;
+        }
+        if req.settle_secs.is_some() {
+            waiter.settle_secs = settle_secs;
+        }
+        if req.flow.is_some() {
+            waiter.flow = req.flow;
+        }
+        if req.pid.is_some() {
+            waiter.pid = req.pid;
+        }
+        waiter.waiter_deadline = mono + Duration::from_secs(waiter.wait_ttl_s.into());
+    }
+    table.promote_all(mono, wall);
+    let queue = &table.queues[&req.name];
+    let idx = queue
+        .iter()
+        .position(|w| w.run_id == req.run_id)
+        .unwrap_or(0);
+    let mut v = queue[idx].view(idx + 1, mono);
+    v["name"] = json!(req.name);
+    v["queued"] = json!(true);
+    v["queue_len"] = json!(queue.len());
+    v["holder"] = table
+        .leases
+        .get(&req.name)
+        .map_or(Value::Null, holder_summary);
+    Ok((v, false))
+}
+
+fn dequeue(
+    table: &mut Table,
+    req: Request,
+    mono: Instant,
+    wall: SystemTime,
+) -> Result<(Value, bool)> {
+    let mut removed = false;
+    if let Some(queue) = table.queues.get_mut(&req.name) {
+        let before = queue.len();
+        queue.retain(|w| w.run_id != req.run_id);
+        removed = queue.len() != before;
+        if queue.is_empty() {
+            table.queues.remove(&req.name);
+        }
+    }
+    if removed {
+        table.promote_all(mono, wall);
+    }
+    Ok((
+        json!({
+            "name": req.name,
+            "run_id": req.run_id,
+            "dequeued": removed,
+        }),
+        false,
+    ))
+}
+
+fn holder_summary(lease: &Lease) -> Value {
+    json!({
+        "run_id": lease.run_id,
+        "flow": lease.flow,
+        "step": lease.step,
+        "state": lease.state(),
+        "pid": lease.pid,
+    })
+}
+
+fn queued_ahead(name: &str, head: &Waiter, queue_len: usize) -> StrataError {
+    StrataError::new(
+        Code::Busy,
+        format!(
+            "flow lock {name} is reserved for queued run {}",
+            head.run_id
+        ),
+    )
+    .with_detail(json!({
+        "reason": "flow_lock_queued",
+        "name": name,
+        "head_run": head.run_id,
+        "queue_len": queue_len,
+        "retry_safe": true,
+    }))
+}
+
+fn settling(name: &str, p: &Promotion, mono: Instant) -> StrataError {
+    let ready_in_ms = p.ready_at.saturating_duration_since(mono).as_millis() as u64;
+    StrataError::new(
+        Code::Busy,
+        format!("flow lock {name} is settling ({ready_in_ms} ms remaining)"),
+    )
+    .with_detail(json!({
+        "reason": "flow_lock_settling",
+        "name": name,
+        "ready_in_ms": ready_in_ms,
+        "ready_at": serde_rfc3339::format(&p.ready_at_wall).ok(),
+        "retry_safe": true,
+    }))
 }
 
 fn held(lease: &Lease, mono: Instant, wall: SystemTime) -> StrataError {
@@ -577,10 +908,12 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
         "renew" => Op::Renew,
         "suspend" => Op::Suspend,
         "release" => Op::Release,
+        "enqueue" => Op::Enqueue,
+        "dequeue" => Op::Dequeue,
         _ => {
             return Err(invalid(
                 "flow_lock_op",
-                "op must be acquire, renew, suspend or release",
+                "op must be acquire, renew, suspend, release, enqueue or dequeue",
             ));
         }
     };
@@ -605,11 +938,14 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
         ("flow", p.flow.is_some()),
         ("step", p.step.is_some()),
         ("pid", p.pid.is_some()),
+        ("settle_secs", p.settle_secs.is_some()),
     ];
     let allowed: &[&str] = match op {
         Op::Acquire => &["ttl_s", "flow", "step", "pid"],
         Op::Renew | Op::Suspend => &["lease_id", "ttl_s"],
         Op::Release => &["lease_id"],
+        Op::Enqueue => &["ttl_s", "flow", "step", "pid", "settle_secs"],
+        Op::Dequeue => &[],
     };
     if let Some((field, _)) = given
         .iter()
@@ -617,7 +953,7 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
     {
         return Err(unexpected(field));
     }
-    if op != Op::Acquire {
+    if matches!(op, Op::Renew | Op::Suspend | Op::Release) {
         match &p.lease_id {
             None => {
                 return Err(invalid(
@@ -663,6 +999,15 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
     if p.pid.is_some_and(|pid| !valid_pid(pid)) {
         return Err(invalid("flow_lock_pid", "pid must be a process id"));
     }
+    if let Some(settle) = p.settle_secs
+        && settle > MAX_SETTLE_S
+    {
+        return Err(StrataError::new(
+            Code::InvalidInput,
+            format!("settle_secs must be 0 to {MAX_SETTLE_S}"),
+        )
+        .with_detail(json!({ "reason": "flow_lock_settle_secs", "max": MAX_SETTLE_S })));
+    }
     Ok(Request {
         op,
         name: p.name.clone(),
@@ -672,6 +1017,7 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
         flow: p.flow.clone(),
         step: p.step.clone(),
         pid: p.pid,
+        settle_secs: p.settle_secs,
     })
 }
 
@@ -751,6 +1097,8 @@ fn restore(
     }
     let mut table = Table {
         leases,
+        queues: BTreeMap::new(),
+        last_released: BTreeMap::new(),
         unavailable: None,
     };
     table.prune(mono, wall);
