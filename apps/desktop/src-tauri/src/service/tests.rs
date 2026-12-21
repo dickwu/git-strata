@@ -2122,3 +2122,101 @@ fn a_failed_bootout_call_is_marked_dispatched_and_a_preflight_refusal_is_not() {
     assert_eq!(call(false).detail["dispatched"], json!(true));
     assert_ne!(call(true).detail["dispatched"], json!(true));
 }
+
+#[tokio::test]
+async fn wait_ready_forwards_startup_progress_and_tolerates_older_daemons() {
+    let policy = WaitPolicy {
+        interval: Duration::from_millis(5),
+        timeout: Duration::from_secs(2),
+    };
+    let step = std::sync::atomic::AtomicUsize::new(0);
+    let mut seen = Vec::new();
+    wait_ready(
+        || {
+            let n = step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                match n {
+                    // Older daemon without startup_progress
+                    0 => Err(GuiError::new(
+                        strata_types::Code::Busy,
+                        "git-stratad is starting",
+                        json!({ "reason": "starting" }),
+                    )),
+                    // Newer daemon reporting quick_check
+                    1 => Err(GuiError::new(
+                        strata_types::Code::Busy,
+                        "git-stratad is starting",
+                        json!({
+                            "reason": "starting",
+                            "startup_progress": {
+                                "stage": "quick_check",
+                                "label": "Checking store integrity",
+                                "detail": "2.3 GiB store.db",
+                                "elapsed_ms": 4200,
+                                "indeterminate": true
+                            }
+                        }),
+                    )),
+                    // Determinate session scan
+                    2 => Err(GuiError::new(
+                        strata_types::Code::Busy,
+                        "git-stratad is starting",
+                        json!({
+                            "reason": "starting",
+                            "startup_progress": {
+                                "stage": "scanning_sessions",
+                                "label": "Scanning sessions",
+                                "current": 12,
+                                "total": 48,
+                                "percent": 25,
+                                "elapsed_ms": 5000,
+                                "indeterminate": false
+                            }
+                        }),
+                    )),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            }
+        },
+        policy,
+        &mut |p| seen.push(p),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        seen.len(),
+        5,
+        "expected Waiting + 3 Recovering + Ready: {seen:?}"
+    );
+    assert_eq!(seen[0], Progress::Waiting);
+    assert_eq!(
+        seen[1],
+        Progress::Recovering {
+            startup_progress: None
+        }
+    );
+    match &seen[2] {
+        Progress::Recovering {
+            startup_progress: Some(p),
+        } => {
+            assert_eq!(p.stage, "quick_check");
+            assert!(p.indeterminate);
+            assert_eq!(p.detail.as_deref(), Some("2.3 GiB store.db"));
+        }
+        other => panic!("unexpected progress[2]: {other:?}"),
+    }
+    match &seen[3] {
+        Progress::Recovering {
+            startup_progress: Some(p),
+        } => {
+            assert_eq!(p.stage, "scanning_sessions");
+            assert_eq!(p.current, Some(12));
+            assert_eq!(p.total, Some(48));
+            assert_eq!(p.percent, Some(25));
+            assert!(!p.indeterminate);
+        }
+        other => panic!("unexpected progress[3]: {other:?}"),
+    }
+    assert_eq!(seen[4], Progress::Ready);
+}

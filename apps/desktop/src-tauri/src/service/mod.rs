@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strata_types::Code;
 
@@ -168,6 +168,25 @@ pub enum Action {
     Observed,
 }
 
+/// Live daemon startup / store scan progress forwarded from `Busy` / `starting` replies.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupProgress {
+    pub stage: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub indeterminate: bool,
+}
+
 /// Progress for the Start button, sent over a channel while it runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
@@ -184,8 +203,11 @@ pub enum Progress {
     WaitingStore {
         tcc: bool,
     },
-    /// The store opened; recovery is running.
-    Recovering,
+    /// The daemon is starting and scanning its store or recovering sessions.
+    Recovering {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        startup_progress: Option<StartupProgress>,
+    },
     Ready,
 }
 
@@ -219,8 +241,13 @@ const TCC_ERRNOS: [i64; 3] = [1, 4, 13];
 enum Seen {
     Ready,
     Down,
-    Store { tcc: bool, message: String },
-    Recovering,
+    Store {
+        tcc: bool,
+        message: String,
+    },
+    Recovering {
+        startup_progress: Option<StartupProgress>,
+    },
 }
 
 fn classify(res: &Result<Value, GuiError>) -> Seen {
@@ -245,7 +272,13 @@ fn classify(res: &Result<Value, GuiError>) -> Seen {
                 message,
             }
         }
-        Some("starting") => Seen::Recovering,
+        Some("starting") => {
+            let startup_progress = e
+                .detail
+                .get("startup_progress")
+                .and_then(|v| serde_json::from_value::<StartupProgress>(v.clone()).ok());
+            Seen::Recovering { startup_progress }
+        }
         // daemon_down, daemon_timeout, request_in_flight (the window's own
         // poll got there first) and anything else: keep waiting.
         _ => Seen::Down,
@@ -456,7 +489,12 @@ where
             }
             Seen::Down => {}
             Seen::Store { tcc, .. } => send(Progress::WaitingStore { tcc: *tcc }, progress),
-            Seen::Recovering => send(Progress::Recovering, progress),
+            Seen::Recovering { startup_progress } => send(
+                Progress::Recovering {
+                    startup_progress: startup_progress.clone(),
+                },
+                progress,
+            ),
         }
         // A daemon that has answered once and then drops (a respawn) keeps
         // the more telling earlier reading.

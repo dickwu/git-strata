@@ -118,7 +118,14 @@ export type Blocker =
       stopping?: boolean;
     }
   | { kind: 'background_pass'; name: string; started_at: string }
-  | { kind: 'repo_lock'; repo: string; method: string; session?: string; since: string; configured: boolean }
+  | {
+      kind: 'repo_lock';
+      repo: string;
+      method: string;
+      session?: string;
+      since: string;
+      configured: boolean;
+    }
   | { kind: 'session_queue'; session: string; method: string; since: string };
 
 /** `daemon_status.seal_check` (feature `daemon.seal_check`): the daemon's own seal test. `more` counts unlisted blockers. */
@@ -599,11 +606,23 @@ export interface LegacyAgent {
 }
 
 /** daemon_start progress, one per change (service::Progress, tagged by `phase`). */
+/** Live daemon startup / store scan progress reported in `Busy` (`reason: 'starting'`). */
+export interface StartupProgress {
+  stage: string;
+  label: string;
+  current?: number | null;
+  total?: number | null;
+  percent?: number | null;
+  detail?: string | null;
+  elapsed_ms: number;
+  indeterminate: boolean;
+}
+
 export type StartProgress =
   | { phase: 'launching'; action: 'kickstart' | 'bootstrap' }
   | { phase: 'waiting' }
   | { phase: 'waiting_store'; tcc: boolean }
-  | { phase: 'recovering' }
+  | { phase: 'recovering'; startup_progress?: StartupProgress }
   | { phase: 'ready' };
 
 export interface Started {
@@ -641,7 +660,12 @@ interface UpdatePresentation {
   operation_error?: GuiError;
   install_eligibility?: InstallEligibility;
   latest_offer?: UpdateTarget;
-  schema_consent?: { request_id: string; from_schema: number | null; to_schema: number; version: string };
+  schema_consent?: {
+    request_id: string;
+    from_schema: number | null;
+    to_schema: number;
+    version: string;
+  };
   version_details?: {
     program?: string;
     cli?: { path: string; label: 'this app' | `Homebrew formula ${string}` | 'other' }[];
@@ -671,47 +695,48 @@ export interface StaleUpdate {
 }
 
 /** Version-upgrade design §4.3. */
-export type UpdateState = UpdatePresentation & (
-  | { phase: 'idle' }
-  | { phase: 'checking' }
-  | { phase: 'up_to_date' }
-  | { phase: 'available'; target: UpdateTarget }
-  | { phase: 'check_failed' }
-  | { phase: 'confirming' }
-  | { phase: 'downloading'; pct: number | null; received?: number | null; total?: number | null }
-  | { phase: 'verifying_bundle' }
-  | {
-      phase: 'draining';
-      inflight: Inflight[];
-      background: LockHoldJson[];
-      /** The daemon's `seal_check.blockers` (or the legacy view). Absent from an app older than 0.3.4. */
-      blockers?: Blocker[];
-      /** Seconds since the lease, in 5 s steps. */
-      waited_s?: number;
-      /** A legacy daemon's seal said `not_idle` while its status showed nothing. */
-      hidden?: boolean;
-    }
-  | { phase: 'stopping' }
-  | { phase: 'stop_detail'; slow: boolean; close_error?: unknown }
-  | { phase: 'installing' }
-  | { phase: 'starting_daemon' }
-  | { phase: 'relaunching' }
-  | { phase: 'reconciling' }
-  | { phase: 'waiting_daemon'; since: string }
-  | { phase: 'done' }
-  | { phase: 'daemon_failed'; reason: string }
-  | { phase: 'waiting_permission' }
-  // Restart only: its budget ended on the macOS permission prompt (terminal, closable).
-  | { phase: 'permission_pending' }
-  | { phase: 'cancelled' }
-  | { phase: 'not_starting' }
-  | { phase: 'install_failed_unchanged' }
-  | { phase: 'restored'; from: string }
-  | { phase: 'restore_failed' }
-  | { phase: 'cancel_blocked' }
-  | { phase: 'bootout_failed' }
-  | { phase: 'fence_uncertain' }
-);
+export type UpdateState = UpdatePresentation &
+  (
+    | { phase: 'idle' }
+    | { phase: 'checking' }
+    | { phase: 'up_to_date' }
+    | { phase: 'available'; target: UpdateTarget }
+    | { phase: 'check_failed' }
+    | { phase: 'confirming' }
+    | { phase: 'downloading'; pct: number | null; received?: number | null; total?: number | null }
+    | { phase: 'verifying_bundle' }
+    | {
+        phase: 'draining';
+        inflight: Inflight[];
+        background: LockHoldJson[];
+        /** The daemon's `seal_check.blockers` (or the legacy view). Absent from an app older than 0.3.4. */
+        blockers?: Blocker[];
+        /** Seconds since the lease, in 5 s steps. */
+        waited_s?: number;
+        /** A legacy daemon's seal said `not_idle` while its status showed nothing. */
+        hidden?: boolean;
+      }
+    | { phase: 'stopping' }
+    | { phase: 'stop_detail'; slow: boolean; close_error?: unknown }
+    | { phase: 'installing' }
+    | { phase: 'starting_daemon' }
+    | { phase: 'relaunching' }
+    | { phase: 'reconciling' }
+    | { phase: 'waiting_daemon'; since: string }
+    | { phase: 'done' }
+    | { phase: 'daemon_failed'; reason: string }
+    | { phase: 'waiting_permission' }
+    // Restart only: its budget ended on the macOS permission prompt (terminal, closable).
+    | { phase: 'permission_pending' }
+    | { phase: 'cancelled' }
+    | { phase: 'not_starting' }
+    | { phase: 'install_failed_unchanged' }
+    | { phase: 'restored'; from: string }
+    | { phase: 'restore_failed' }
+    | { phase: 'cancel_blocked' }
+    | { phase: 'bootout_failed' }
+    | { phase: 'fence_uncertain' }
+  );
 
 /** Persisted update transaction (§4.2 step 4). */
 export interface Txn {

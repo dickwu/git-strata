@@ -7,6 +7,7 @@ import { downVariant, foreignText, phaseText, startErrorText } from '@/lib/daemo
 import { call } from '@/lib/tauri';
 import type { LegacyAgent } from '@/lib/types';
 import { useDaemonStart } from '@/stores/daemonStart';
+import { DaemonStartingInline } from './DaemonStarting';
 import { Inline } from './Inline';
 import css from './DaemonStart.module.css';
 
@@ -83,7 +84,13 @@ export function DaemonStart({ agent }: { agent: LegacyAgent | undefined }) {
           {running && (
             <>
               <span className={css.pulse} aria-hidden />
-              {progress ? phaseText(progress) : s.phase.kickstart}
+              {progress?.phase === 'recovering' && progress.startup_progress ? (
+                <DaemonStartingInline progress={progress.startup_progress} />
+              ) : progress ? (
+                phaseText(progress)
+              ) : (
+                s.phase.kickstart
+              )}
             </>
           )}
         </span>

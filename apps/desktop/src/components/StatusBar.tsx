@@ -5,6 +5,7 @@ import { CloseOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 import { useQueryClient, type UseQueryResult } from '@tanstack/react-query';
 import { copy } from '@/lib/copy';
+import { parseStartupProgress, startupProgressToBarRow } from '@/lib/startupProgress';
 import { useDu } from '@/lib/queries';
 import {
   capChips,
@@ -634,7 +635,10 @@ export function StatusBar({
   });
   const independentError = status.isError && !isExpectedDaemonRestartError(status.error);
   const versions = { app: appVersion, daemon: current?.version, restarting, independentError };
-  const progress = progressView(live ? status.data : undefined, snapshot, at);
+  const startupProg = status.isError ? parseStartupProgress(status.error) : null;
+  const progress =
+    progressView(live ? status.data : undefined, snapshot, at) ??
+    (startupProg ? startupProgressToBarRow(startupProg) : null);
   const model = versionedStatusBar(withoutScanChip(baseModel, progress), versions);
   const cancelScan = async () => {
     setCancelling(true);

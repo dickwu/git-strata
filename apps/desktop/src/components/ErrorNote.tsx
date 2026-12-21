@@ -4,7 +4,9 @@ import { Alert } from 'antd';
 import { copy } from '@/lib/copy';
 import { asGuiError, reason } from '@/lib/tauri';
 import { isExpectedDaemonRestartError, restartingDaemon, useUpdates } from '@/lib/update';
+import { isDaemonStarting } from '@/lib/startupProgress';
 import { DaemonDownAlert } from './DaemonStart';
+import { DaemonStarting } from './DaemonStarting';
 import { Inline } from './Inline';
 
 /** One place that turns a GuiError into §5.2 copy. */
@@ -31,6 +33,7 @@ export function ErrorNote({ error }: { error: unknown }) {
   const restarting = useUpdates(restartingDaemon);
   if (restarting && isExpectedDaemonRestartError(error)) return null;
   if (reason(asGuiError(error)) === 'daemon_down') return <DaemonDownAlert />;
+  if (isDaemonStarting(error)) return <DaemonStarting error={error} />;
   const t = errorText(error);
   return (
     <Alert

@@ -64,11 +64,18 @@ test('a planned stop hides the Daemon panel down banner and keeps independent er
   const expectedRestart = modal(down, true);
   expect(expectedRestart).not.toContain('Start daemon');
   expect(expectedRestart).toContain('Daemon restarting…');
-  for (const reason of ['daemon_timeout', 'request_in_flight', 'starting']) {
+  for (const reason of ['daemon_timeout', 'request_in_flight']) {
     const error = { code: 'Busy', message: 'Daemon unavailable', detail: { reason, seconds: 15 } };
     expect(modal(error, false)).toContain('role="alert"');
     expect(modal(error, true)).not.toContain('role="alert"');
   }
+  const startingErr = {
+    code: 'Busy',
+    message: 'Daemon unavailable',
+    detail: { reason: 'starting', seconds: 15 },
+  };
+  expect(modal(startingErr, false)).toContain('data-testid="daemon-starting"');
+  expect(modal(startingErr, true)).not.toContain('data-testid="daemon-starting"');
   expect(modal(failed, true)).toContain('The data store needs attention');
 });
 

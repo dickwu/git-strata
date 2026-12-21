@@ -1,0 +1,165 @@
+/*
+ * Live daemon startup / store scan progress banner. Uses the same --sev-blue progress track
+ * language as the bottom status bar, clearly communicating active startup rather than failure.
+ */
+.card {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--sev-blue) 28%, var(--border, transparent));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--sev-blue) 6%, var(--bg-elevated, transparent));
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.titleGroup {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pulse {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--sev-blue);
+  animation: strata-starting-breathe 1.4s ease-in-out infinite;
+}
+
+@keyframes strata-starting-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.title {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.stage {
+  color: var(--text-muted);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.figure {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.track {
+  display: block;
+  width: 100%;
+  height: 6px;
+  overflow: hidden;
+  border: 0;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--sev-blue) 18%, transparent);
+  appearance: none;
+}
+
+.track::-webkit-progress-bar {
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--sev-blue) 18%, transparent);
+}
+
+.track::-webkit-progress-value {
+  border-radius: 3px;
+  background: var(--sev-blue);
+  transition: width 0.4s ease-out;
+}
+
+.track::-moz-progress-bar {
+  border-radius: 3px;
+  background: var(--sev-blue);
+}
+
+.track:indeterminate {
+  background:
+    linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--sev-blue) 35%,
+        var(--sev-blue) 50%,
+        transparent 85%
+      )
+      0 0 / 35% 100% no-repeat,
+    color-mix(in srgb, var(--sev-blue) 18%, transparent);
+  animation: strata-starting-slide 1.4s ease-in-out infinite;
+}
+
+.track:indeterminate::-webkit-progress-bar {
+  background: transparent;
+}
+
+@keyframes strata-starting-slide {
+  from {
+    background-position:
+      -50% 0,
+      0 0;
+  }
+  to {
+    background-position:
+      150% 0,
+      0 0;
+  }
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.meta {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.inlineTrack {
+  width: 88px;
+  height: 4px;
+  flex: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pulse {
+    animation: none;
+    opacity: 0.85;
+  }
+  .track:indeterminate {
+    background: color-mix(in srgb, var(--sev-blue) 45%, transparent);
+    animation: none;
+  }
+}
