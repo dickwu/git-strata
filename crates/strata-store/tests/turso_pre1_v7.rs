@@ -58,9 +58,6 @@ fn schema(env: &Env) -> Vec<(String, String, Option<String>)> {
 fn pre1_v7_store_opens_with_rows_and_schema_intact() {
     let env = fixture();
     assert_eq!(version(&env), 7);
-    let fresh = support::env();
-    fresh.open().close().unwrap();
-    assert_eq!(schema(&env), schema(&fresh));
 
     let ro = Store::open_read_only(&env.root).unwrap();
     let mark = ro.mark(&sid()).unwrap().expect("the fixture's mark");
@@ -80,9 +77,11 @@ fn pre1_v7_store_opens_with_rows_and_schema_intact() {
         )
         .unwrap();
     store.close().unwrap();
-    assert_eq!(version(&env), 7);
-    assert!(!env.store_dir().join("backups").exists());
+    assert_eq!(version(&env), 8);
+    let fresh = support::env();
+    fresh.open().close().unwrap();
     assert_eq!(schema(&env), schema(&fresh));
+    assert!(env.store_dir().join("backups").is_dir());
     let c = bare(&env.db());
     assert_eq!(
         c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))

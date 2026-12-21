@@ -583,3 +583,88 @@ impl Store {
         })
     }
 }
+
+pub(crate) fn publishes_for_session_on(
+    c: &Connection,
+    session: &SessionId,
+) -> Result<Vec<PublishRecord>> {
+    let mut ids: BTreeSet<i64> = BTreeSet::new();
+    {
+        let mut st = c
+            .prepare("SELECT DISTINCT publish FROM publish_items WHERE session = ?1")
+            .map_err(sql_read)?;
+        for row in st
+            .query_map([session.as_str()], |r| r.get::<_, i64>(0))
+            .map_err(sql_read)?
+        {
+            ids.insert(row.map_err(sql_read)?);
+        }
+    }
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let id_list: Vec<i64> = ids.into_iter().collect();
+    let message = if crate::rm_state::user_version(c)? >= 6 {
+        "message"
+    } else {
+        "NULL"
+    };
+    let mut headers: BTreeMap<i64, PublishHeader> = BTreeMap::new();
+    let mut items_by_pub: BTreeMap<i64, Vec<PublishItemRow>> = BTreeMap::new();
+    for chunk in id_list.chunks(BIND_CHUNK) {
+        let ph = placeholders(1, chunk.len());
+        let bind: Vec<SqlValue> = chunk.iter().copied().map(SqlValue::Integer).collect();
+        let mut hst = c
+            .prepare(&format!(
+                "SELECT id, phase, started_ns, ended_ns, outcome, {message} FROM publishes WHERE id IN ({ph}) ORDER BY id"
+            ))
+            .map_err(sql_read)?;
+        for row in hst
+            .query_map(bind.clone(), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            })
+            .map_err(sql_read)?
+        {
+            let h = row.map_err(sql_read)?;
+            headers.insert(h.0, h);
+        }
+        let mut ist = c
+            .prepare(&format!(
+                "SELECT publish, batch, item, session, repo, checkpoint, path FROM publish_items WHERE publish IN ({ph}) ORDER BY publish, batch, item"
+            ))
+            .map_err(sql_read)?;
+        for row in ist
+            .query_map(bind, |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                ))
+            })
+            .map_err(sql_read)?
+        {
+            let (pid, b, i, sess, repo, cp, path) = row.map_err(sql_read)?;
+            items_by_pub
+                .entry(pid)
+                .or_default()
+                .push((b, i, sess, repo, cp, path));
+        }
+    }
+    let mut out = Vec::with_capacity(headers.len());
+    for (pid, header) in headers {
+        let items = items_by_pub.remove(&pid).unwrap_or_default();
+        out.push(build_publish_record(header, items)?);
+    }
+    Ok(out)
+}

@@ -310,7 +310,7 @@ fn pin(c: &Connection, name: &str, set: &str, expect: &str, op: &str) -> Result<
 /// The §4.2 settings for a write connection (journal_mode is in the file).
 /// `SQLITE_DBCONFIG_DEFENSIVE` has no Turso equivalent; Turso refuses
 /// writes to `sqlite_schema` unconditionally, which is the part we need.
-fn pin_writer(c: &Connection, op: &str) -> Result<()> {
+pub(crate) fn pin_writer(c: &Connection, op: &str) -> Result<()> {
     c.busy_timeout(Duration::ZERO)
         .map_err(|e| sql(e, op, NOT_WRITTEN))?;
     pin(c, "synchronous", "FULL", "2", op)?;
@@ -595,8 +595,10 @@ impl Store {
             readers,
             writer_lock,
             poisoned,
+            archives,
             ..
         } = self;
+        archives.close_all();
         let readers = readers.into_inner().unwrap_or_else(|p| p.into_inner());
         for r in readers {
             let _ = r.close();
@@ -657,6 +659,7 @@ fn new_store(
     db: Connection,
     lock: Option<File>,
 ) -> Store {
+    let archives = crate::archive::ArchivePool::new(real_root.join("store"));
     Store {
         root: root.to_path_buf(),
         real_root,
@@ -670,6 +673,7 @@ fn new_store(
         poisoned: AtomicBool::new(false),
         seams: Seams::default(),
         dev_ports: Mutex::new(None),
+        archives,
     }
 }
 

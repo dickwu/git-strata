@@ -361,7 +361,7 @@ pub fn open(path: &Path, mode: Mode) -> SqlResult<Connection> {
         .to_str()
         .ok_or_else(|| Error::Misuse(format!("database path is not UTF-8: {}", path.display())))?;
     #[allow(unused_mut)]
-    let mut b = turso::Builder::new_local(p).experimental_multiprocess_wal(mode == Mode::Shared);
+    let mut b = turso::Builder::new_local(p).experimental_multiprocess_wal(mode == Mode::Shared).experimental_vacuum(true);
     #[cfg(feature = "test-seams")]
     {
         b = b.with_io_impl(crate::vfs::io());

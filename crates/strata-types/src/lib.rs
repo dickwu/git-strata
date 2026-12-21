@@ -57,7 +57,7 @@ pub use model::{
 
 /// Latest supported store schema. The author of a store migration bumps this
 /// alongside `strata-store`'s `schema::LATEST`.
-pub const STORE_SCHEMA: u32 = 7;
+pub const STORE_SCHEMA: u32 = 8;
 
 /// Oldest release that can read the persisted formats this release writes.
 /// The release owner updates it when a change to the store, pins, or config

@@ -19,6 +19,7 @@ use strata_types::{
 mod main_sync;
 pub use main_sync::{DepsAuto, DepsAutoState, RepoFetch, SyncReportRow};
 
+mod archive;
 mod blob;
 mod checkpoints;
 mod close_guard;
@@ -44,6 +45,10 @@ mod txn;
 #[cfg(feature = "test-seams")]
 mod vfs;
 
+pub use archive::{
+    ArchiveBatchReport, ArchiveConfig, ArchivePool, ArchiveShardInfo, ArchiveStats,
+    ArchivedSessionSummary, DEFAULT_ARCHIVE_POOL_CAPACITY, DEFAULT_ARCHIVE_POOL_IDLE_TTL,
+};
 pub use close_guard::{IfUnchanged, PendingKey};
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
@@ -76,6 +81,8 @@ pub struct Store {
     pub(crate) seams: seams::Seams,
     /// How new dev-port leases are chosen (the daemon sets it from config).
     pub(crate) dev_ports: Mutex<Option<std::sync::Arc<devports::DevPortsPolicy>>>,
+    /// On-demand LRU read-only pool for archive shards (empty on open).
+    pub(crate) archives: archive::ArchivePool,
 }
 
 impl Store {

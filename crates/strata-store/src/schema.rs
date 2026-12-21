@@ -624,6 +624,37 @@ BEGIN SELECT RAISE(ABORT, 'delete outside active/unknown lifecycle or gc: sessio
 PRAGMA user_version = 7;
 "#,
     },
+    Migration {
+        to: 8,
+        name: "archive_index",
+        sql: r#"
+CREATE TABLE archive_shards (
+    shard_id      TEXT    NOT NULL PRIMARY KEY,
+    rel_path      TEXT    NOT NULL UNIQUE,
+    created_at    INTEGER NOT NULL,
+    updated_at    INTEGER NOT NULL,
+    session_count INTEGER NOT NULL CHECK (session_count >= 0),
+    row_count     INTEGER NOT NULL CHECK (row_count >= 0),
+    size_bytes    INTEGER NOT NULL CHECK (size_bytes >= 0)
+) STRICT;
+CREATE TABLE archived_sessions (
+    session_id       TEXT    NOT NULL PRIMARY KEY,
+    shard_id         TEXT    NOT NULL REFERENCES archive_shards (shard_id),
+    name             TEXT,
+    repo_key         TEXT,
+    state            TEXT,
+    created_at       INTEGER,
+    removed_at       INTEGER,
+    archived_at      INTEGER NOT NULL,
+    checkpoint_count INTEGER NOT NULL DEFAULT 0 CHECK (checkpoint_count >= 0),
+    publish_count    INTEGER NOT NULL DEFAULT 0 CHECK (publish_count >= 0)
+) STRICT;
+CREATE INDEX archived_sessions_by_shard ON archived_sessions (shard_id);
+CREATE INDEX archived_sessions_by_removed ON archived_sessions (removed_at);
+CREATE INDEX archived_sessions_by_archived ON archived_sessions (archived_at);
+PRAGMA user_version = 8;
+"#,
+    },
 ];
 
 /// The oldest schema version this build opens (and migrates from).
@@ -661,10 +692,10 @@ mod tests {
             assert_eq!(m.to, BASE_VERSION + 1 + i as u32, "{}", m.name);
             assert!(m.sql.trim_end().ends_with(&format!("PRAGMA user_version = {};", m.to)), "{}", m.name);
         }
-        assert_eq!(LATEST, 7);
-        assert_eq!(pending(1).count(), 6);
-        assert_eq!(pending(2).count(), 5);
-        assert_eq!(pending(3).count(), 4);
+        assert_eq!(LATEST, 8);
+        assert_eq!(pending(1).count(), 7);
+        assert_eq!(pending(2).count(), 6);
+        assert_eq!(pending(3).count(), 5);
         assert_eq!(pending(LATEST).count(), 0);
         assert!(ddl(1) == BASE_DDL && ddl(2).len() > BASE_DDL.len() && ddl(3).len() > ddl(2).len());
     }

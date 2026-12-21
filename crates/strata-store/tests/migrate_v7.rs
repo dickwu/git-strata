@@ -50,7 +50,7 @@ fn v6_to_v7_preserves_checkpoints_and_adds_only_marks() {
     let before = {
         let c = bare(&env.db());
         c.execute_batch("PRAGMA foreign_keys=1;").unwrap();
-        c.execute_batch("DROP TABLE session_marks; PRAGMA user_version = 6;")
+        c.execute_batch("DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; PRAGMA user_version = 6;")
             .unwrap();
         assert_eq!(
             c.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
@@ -81,7 +81,7 @@ fn v6_to_v7_preserves_checkpoints_and_adds_only_marks() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        7
+        8
     );
     assert_eq!(
         c.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))

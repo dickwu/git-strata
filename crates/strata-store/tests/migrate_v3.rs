@@ -18,7 +18,7 @@ use support::world::*;
 use support::*;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/store-v2.db");
-const NEW_TABLES: [&str; 8] = [
+const NEW_TABLES: [&str; 10] = [
     "move_activity",
     "rebase_pending",
     "rm_attempts",
@@ -27,6 +27,8 @@ const NEW_TABLES: [&str; 8] = [
     "sync_report",
     "sync_move_history",
     "session_marks",
+    "archive_shards",
+    "archived_sessions",
 ];
 
 fn header_u32(db: &Path, off: usize) -> u32 {
@@ -137,9 +139,9 @@ fn v2_to_v3_migration_forward_only() {
     assert!(s.rebase_pending(None).unwrap().is_empty());
     s.close().unwrap();
 
-    assert_eq!(header_u32(&env.db(), 60), 7);
+    assert_eq!(header_u32(&env.db(), 60), 8);
     let (uv, ic, after) = dump_copy(&env.db());
-    assert_eq!((uv, ic.as_str()), (7, "ok"));
+    assert_eq!((uv, ic.as_str()), (8, "ok"));
     let mut keys: Vec<&str> = before.keys().map(String::as_str).collect();
     keys.extend(NEW_TABLES);
     keys.sort();
@@ -163,7 +165,7 @@ fn v2_to_v3_migration_forward_only() {
     let s = env.open();
     s.close().unwrap();
     assert_eq!(backups(&env), b, "no second backup");
-    assert_eq!(header_u32(&env.db(), 60), 7);
+    assert_eq!(header_u32(&env.db(), 60), 8);
 }
 
 #[test]
@@ -212,20 +214,20 @@ fn open_rejects_newer_store_with_upgrade_hint() {
     env.open().close().unwrap();
     {
         let c = bare(&env.db());
-        c.execute_batch("PRAGMA user_version = 8").unwrap();
+        c.execute_batch("PRAGMA user_version = 9").unwrap();
         c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
             .unwrap();
     }
     for e in [
-        env.try_open().err().expect("v8 refused"),
+        env.try_open().err().expect("v9 refused"),
         Store::open_read_only(&env.root)
             .err()
-            .expect("v8 refused ro"),
+            .expect("v9 refused ro"),
     ] {
         assert_reason(&e, Code::Corrupt, "user_version");
         assert!(
             e.message.contains(
-                "this git-strata is older than the store (v8); install the matching git-strata"
+                "this git-strata is older than the store (v9); install the matching git-strata"
             ),
             "{}",
             e.message

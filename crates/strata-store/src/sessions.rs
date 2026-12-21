@@ -1070,7 +1070,7 @@ impl Store {
     // ------------------------------------------------------------ reads
 
     pub fn session(&self, id: &SessionId) -> Result<Option<SessionRecord>> {
-        self.read(|c| session_rows(c, Some(id.as_str()))?.into_iter().next().map(|s| load_session(c, s)).transpose())
+        self.read(|c| load_session_by_id(c, id))
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionRecord>> {
@@ -1086,4 +1086,12 @@ impl Store {
         let q = format!("SELECT {INTENT_COLS} FROM move_intents WHERE state IN ('preparing', 'swapping') ORDER BY session, repo, n");
         self.read(|c| collect(c, &q, [], intent_row))
     }
+}
+
+pub(crate) fn load_session_by_id(c: &Connection, id: &SessionId) -> Result<Option<SessionRecord>> {
+    session_rows(c, Some(id.as_str()))?
+        .into_iter()
+        .next()
+        .map(|s| load_session(c, s))
+        .transpose()
 }

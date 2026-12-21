@@ -523,24 +523,7 @@ impl Store {
         session: &SessionId,
         repo: Option<&RepoName>,
     ) -> Result<Vec<CheckpointInfo>> {
-        self.read(|c| {
-            let mut st = c
-                .prepare(&format!(
-                    "{HEAD_SQL} WHERE c.session = ?1 AND (?2 IS NULL OR c.repo = ?2) ORDER BY c.id"
-                ))
-                .map_err(sql_read)?;
-            let rows = st
-                .query_map(
-                    params![session.as_str(), repo.map(RepoName::as_str)],
-                    head_of,
-                )
-                .map_err(sql_read)?;
-            let mut out = Vec::new();
-            for h in rows {
-                out.push(info(h.map_err(sql_read)?)?);
-            }
-            Ok(out)
-        })
+        self.read(|c| list_checkpoints_on(c, session, repo))
     }
 }
 
@@ -550,4 +533,27 @@ fn e_path(_e: &io::Error, cp: &Checkpoint, blob: &BlobId) -> String {
         .find(|e| kind_cols(&e.kind).1 == Some(blob))
         .map(|e| e.path.as_str().to_owned())
         .unwrap_or_default()
+}
+
+pub(crate) fn list_checkpoints_on(
+    c: &Connection,
+    session: &SessionId,
+    repo: Option<&RepoName>,
+) -> Result<Vec<CheckpointInfo>> {
+    let mut st = c
+        .prepare(&format!(
+            "{HEAD_SQL} WHERE c.session = ?1 AND (?2 IS NULL OR c.repo = ?2) ORDER BY c.id"
+        ))
+        .map_err(sql_read)?;
+    let rows = st
+        .query_map(
+            params![session.as_str(), repo.map(RepoName::as_str)],
+            head_of,
+        )
+        .map_err(sql_read)?;
+    let mut out = Vec::new();
+    for h in rows {
+        out.push(info(h.map_err(sql_read)?)?);
+    }
+    Ok(out)
 }
