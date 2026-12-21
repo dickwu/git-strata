@@ -297,6 +297,9 @@ pub enum Cmd {
     /// Run flows (run, status, resume)
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::FLOW_AFTER)]
     Flow(FlowCmd),
+    /// Cold-session store archives
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::ARCHIVE_AFTER)]
+    Archive(ArchiveCmd),
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -767,4 +770,53 @@ pub fn group_commands(group: &str) -> Option<Vec<String>> {
         .collect();
     v.sort();
     Some(v)
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ArchiveCmd {
+    /// Show archive shard counts, sizes, and open lazy-pool handles (opens 0 shards)
+    Stats {
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
+    /// List archived sessions from the hot store index (opens 0 shards)
+    List {
+        /// Maximum number of archived sessions to return
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Number of archived sessions to skip
+        #[arg(long, default_value_t = 0, value_name = "N")]
+        offset: usize,
+        /// Filter to archived sessions that included this repo
+        #[arg(long, value_name = "R")]
+        repo: Option<String>,
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lazily load one archived session, its checkpoints, and its publishes
+    Show {
+        /// Archived session ID (s-xxxxxxxx)
+        #[arg(value_name = "SESSION_ID")]
+        session: String,
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run one bounded cold-session archive pass immediately
+    Run {
+        /// Override minimum age in seconds since removal for this pass
+        #[arg(long, value_name = "SECS")]
+        retention_secs: Option<u64>,
+        /// Override maximum sessions archived in this pass
+        #[arg(long, value_name = "N")]
+        max_sessions: Option<usize>,
+        /// Skip hot store VACUUM compaction check for this pass
+        #[arg(long)]
+        no_compact: bool,
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
 }

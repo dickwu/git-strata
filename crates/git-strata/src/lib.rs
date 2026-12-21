@@ -5,6 +5,7 @@
 //! calls strata-confirm (§1): confirmations happen in the daemon.
 
 pub mod agent;
+mod archive;
 pub mod args;
 pub mod cmds;
 pub mod confirm;
@@ -227,6 +228,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Handoff(cmd) => handoff::run(&ctx, cmd),
         Cmd::Webhook(cmd) => webhook::run(&ctx, cmd),
         Cmd::Flow(cmd) => flow::run(&ctx, cmd),
+        Cmd::Archive(cmd) => archive::run(&ctx, cmd),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }

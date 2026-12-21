@@ -189,9 +189,8 @@ pub const TOP: &str = "OUTPUT
   Default: JSON on stdout; notices on stderr. Exit 0/1. See git-strata help output
 
 PATHS
-  Config/pins/socket: ~/Library/Application Support/git-strata/
-  Only $HOME moves them; no flag or other env var.
-  Data root: [paths] root in config.toml (default ~/.strata).
+  Config/pins/socket: ~/Library/Application Support/git-strata/ ($HOME only).
+  Data root: [paths].root (default ~/.strata).
   Workspaces: <root>/sessions/<session-id>/<repo>/
 
 DAEMON
@@ -209,7 +208,7 @@ HEADLESS FLOW
   new --repo R; edit; checkpoint -m TEXT; diff; publish --from S:PATH.
   A full publish closes the session; otherwise read data.auto_close, which says what is left. Full example: git-strata help headless
   Sync from outside: cd ~ && git-strata sync --session S; then cd back.
-  Do not use git push. Full rules: git-strata help push-guards
+  Do not use git push. See: git-strata help push-guards
 
 ERRORS
   Busy: back off. NotTty/NotConfirmed: give the command to the human.
@@ -217,8 +216,8 @@ ERRORS
   OpenFiles caller_cwd/cwd_holders: cd out or follow detail.fix.
   NoSuchSession stale_cwd: cd back to the live workspace path.
   client_timeout: Busy means read/unsent; Unknown means sent, inspect status.
-  Unknown: do not retry, gc, or rm; inspect status and tell the human.
-  Corrupt: stop and tell the human. Full table: git-strata help errors
+  Unknown: do not retry/gc/rm; inspect status and tell the human.
+  Corrupt: stop and tell the human. See: git-strata help errors
 
 TOPICS
   git-strata help gate | push-guards | errors | errors-publish | output | headless
@@ -1110,3 +1109,5 @@ pub fn render(words: &[String]) -> crate::Result<String> {
     }
 }
 pub const CONFIG_RELOAD_AFTER: &str = "After editing config.toml, run git-strata config reload. The ordinary JSON envelope's data contains outcome, generation, repos, added, changed, restart_required, pending_relax and reasons. Check membership in repos before using a new repo. No TTY or confirmation is needed. Exit 0: applied/unchanged; 1: argument/transport/output or invalid-report failure; 2: rejected (the daemon reason, or config_rejected); 3: reload_pending (rerun); 4: daemon_too_old. Parse and validation failures preserve data.reasons; unknown outcomes preserve data with invalid_reload_report. Tightenings fence older work; relaxations still require config relax. Repo removal, paths.root, status.parallel, and existing repo identity/exclusion changes require an owner restart.";
+
+pub const ARCHIVE_AFTER: &str = "Inspect cold-session archive shards and trigger bounded archive passes. stats and list read only the hot store index (0 shard files opened); show lazily opens only the target session shard via the daemon LRU pool; run executes one bounded archive batch immediately.";
