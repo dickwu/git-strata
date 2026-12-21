@@ -162,6 +162,9 @@ pub struct NewParams {
     /// it only when `daemon_status.features` has `new.agent`.
     #[serde(default)]
     pub agent: Option<String>,
+    /// Skip cloning configured rebuildable seed_caches into the new workspaces.
+    #[serde(default)]
+    pub no_seed_caches: bool,
 }
 
 /// `add` (session.md D52): more repos for an existing session.

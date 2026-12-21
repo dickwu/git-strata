@@ -29,6 +29,7 @@ impl Sessions<'_> {
         ticket_: Option<&str>,
         repos: &[RepoName],
         layout: Layout,
+        no_seed_caches: bool,
     ) -> Result<Validated> {
         // 1. ticket
         if let Some(t) = ticket_ {
@@ -52,7 +53,7 @@ impl Sessions<'_> {
             Layout::Siblings => self.configuration()?.repos.keys().cloned().collect(),
             Layout::Only => tracked.clone(),
         };
-        self.validate_members(&members, &tracked)?;
+        self.validate_members(&members, &tracked, no_seed_caches)?;
         // 7. session id; no retry with another one
         let id = self
             .seams
@@ -71,12 +72,21 @@ impl Sessions<'_> {
     /// (rm-followups R1).
     pub(crate) fn id_free(&self, id: &SessionId) -> Result<()> {
         if self.store.session(id)?.is_some() {
-            return Err(StrataError::new(Code::Exists, format!("session {id} already has a store row"))
-                .with_detail(json!({ "session": id.as_str(), "reason": "store_row" })));
+            return Err(StrataError::new(
+                Code::Exists,
+                format!("session {id} already has a store row"),
+            )
+            .with_detail(json!({ "session": id.as_str(), "reason": "store_row" })));
         }
         let sessions = self.config.paths.root.join("sessions");
-        for p in [sessions.join(id.as_str()), sessions.join(".repos").join(id.as_str())] {
-            if lstat(&p).map_err(|e| classify_io_error(&e, IoSide::Read, &p))?.is_some() {
+        for p in [
+            sessions.join(id.as_str()),
+            sessions.join(".repos").join(id.as_str()),
+        ] {
+            if lstat(&p)
+                .map_err(|e| classify_io_error(&e, IoSide::Read, &p))?
+                .is_some()
+            {
                 return Err(StrataError::new(Code::Exists, format!("{} already exists", p.display()))
                     .with_detail(json!({ "session": id.as_str(), "path": p.to_string_lossy(), "reason": "directory" })));
             }
@@ -90,6 +100,7 @@ impl Sessions<'_> {
         &self,
         members: &BTreeSet<RepoName>,
         tracked: &BTreeSet<RepoName>,
+        no_seed_caches: bool,
     ) -> Result<()> {
         let config = self.configuration()?;
         let scope = || config.repos.iter().filter(|(n, _)| members.contains(*n));
@@ -209,7 +220,7 @@ impl Sessions<'_> {
                     }
                 }
             }
-            if tracked.contains(name) {
+            if !no_seed_caches && tracked.contains(name) {
                 for (index, c) in rc.seed_caches.iter().enumerate() {
                     let src = rc.path.join(c.as_str());
                     let Some(m) =
@@ -272,6 +283,9 @@ fn check_dir(p: &Path, repo: Option<&RepoName>, field: &str) -> Result<()> {
     } else {
         return Ok(());
     };
-    Err(StrataError::new(Code::NotDirectory, format!("{field} {} is not a real directory ({reason})", p.display()))
-        .with_detail(detail(json!({ "reason": reason }))))
+    Err(StrataError::new(
+        Code::NotDirectory,
+        format!("{field} {} is not a real directory ({reason})", p.display()),
+    )
+    .with_detail(detail(json!({ "reason": reason }))))
 }

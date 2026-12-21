@@ -261,6 +261,7 @@ that is none of these should `export STRATA_AGENT=<name>` (1-64 of
 pub const NEW_AFTER: &str = "EXAMPLES
   git-strata new PROJ-123 --repo api                  # one workspace
   git-strata new PROJ-123 --repo web --repo api
+  git-strata new PROJ-123 --repo web --no-seed-caches # skip rebuildable seed_caches
   git-strata new --ticket PROJ-123 --repos tool       # every repo, tool tracked
   STRATA_AGENT=aider git-strata new PROJ-123 --repo web
 

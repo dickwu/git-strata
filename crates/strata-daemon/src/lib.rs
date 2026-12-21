@@ -211,6 +211,7 @@ pub const FEATURES: &[&str] = &[
     "daemon.request_stop",
     "webhook.emit",
     "flow.lock",
+    "new.no_seed_caches",
 ];
 
 /// The launchd label of the agent.

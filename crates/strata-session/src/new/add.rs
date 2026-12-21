@@ -88,7 +88,7 @@ impl Sessions<'_> {
                 warnings: Vec::new(),
             });
         }
-        self.validate_members(&new, &new)?;
+        self.validate_members(&new, &new, false)?;
         let root = rec.manifest.root.clone();
         for r in &new {
             for p in [root.join(r.as_str()), self.shadow_dir(id, r)] {

@@ -160,3 +160,68 @@ fn spent_budget_returns_the_last_refusal_with_the_fix() {
         "an invalid budget is refused before anything is sent"
     );
 }
+
+#[test]
+fn new_no_seed_caches_requires_daemon_feature_and_omits_field_by_default() {
+    let h = Home::new();
+    // 1. Old daemon lacking new.no_seed_caches.
+    let d = FakeDaemon::start(&h.socket(), |q| {
+        if q["method"] == "daemon_status" {
+            json!({ "id": q["id"], "ok": true, "data": {
+                "version": "0.3.14",
+                "features": ["new.agent", "new.base"],
+            } })
+        } else {
+            json!({ "id": q["id"], "ok": true, "data": { "session": { "manifest": { "id": "s-12345678", "repos": {} }, "warnings": [] } } })
+        }
+    });
+    let old = h.run(&["new", "T-1", "--repo", "tool", "--no-seed-caches"]);
+    assert_eq!(
+        (old.err_code().as_str(), old.reason().as_str()),
+        ("Unsupported", "daemon_too_old")
+    );
+    assert_eq!(
+        d.requests().iter().filter(|q| q["method"] == "new").count(),
+        0,
+        "must refuse before sending new"
+    );
+
+    // Default new (without --no-seed-caches) omits the field so old daemons still accept it.
+    let def = h.run(&["new", "T-1", "--repo", "tool"]);
+    assert_eq!(def.code, 0, "{def:?}");
+    let new_req = d
+        .requests()
+        .into_iter()
+        .find(|q| q["method"] == "new")
+        .unwrap();
+    assert!(
+        new_req["params"].get("no_seed_caches").is_none(),
+        "default must omit no_seed_caches: {new_req}"
+    );
+    drop(d);
+    let _ = std::fs::remove_file(h.socket());
+
+    // 2. New daemon advertising new.no_seed_caches receives no_seed_caches: true.
+    let d = FakeDaemon::start(&h.socket(), |q| {
+        if q["method"] == "daemon_status" {
+            json!({ "id": q["id"], "ok": true, "data": {
+                "version": "0.3.15",
+                "features": ["new.agent", "new.base", "new.no_seed_caches"],
+            } })
+        } else {
+            json!({ "id": q["id"], "ok": true, "data": { "session": { "manifest": { "id": "s-12345678", "repos": {} }, "warnings": [] } } })
+        }
+    });
+    let ok = h.run(&["new", "T-2", "--repo", "tool", "--no-seed-caches"]);
+    assert_eq!(ok.code, 0, "{ok:?}");
+    let new_req = d
+        .requests()
+        .into_iter()
+        .find(|q| q["method"] == "new")
+        .unwrap();
+    assert_eq!(
+        new_req["params"]["no_seed_caches"],
+        json!(true),
+        "{new_req}"
+    );
+}

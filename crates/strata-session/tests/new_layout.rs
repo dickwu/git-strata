@@ -24,7 +24,9 @@ fn ws(rep: &NewReport, repo: &str) -> PathBuf {
 }
 
 fn trash_count(fx: &Fx) -> usize {
-    fs::read_dir(fx.root().join("store/trash")).map(|d| d.count()).unwrap_or(0)
+    fs::read_dir(fx.root().join("store/trash"))
+        .map(|d| d.count())
+        .unwrap_or(0)
 }
 
 fn staging_empty(fx: &Fx, repo: &str) -> bool {
@@ -78,14 +80,23 @@ fn ensure_base_builds_outside_the_lock() {
 
     // Export, deps and manifest run without the lock.
     fx.lock.set_wait(Duration::from_millis(200));
-    for (i, phase) in ["base.export", "base.deps", "base.manifest"].iter().enumerate() {
-        let head = commit_oid(&fx.sb.commit(&main, &[(&format!("f{i}.txt"), b"x\n")], "more"));
+    for (i, phase) in ["base.export", "base.deps", "base.manifest"]
+        .iter()
+        .enumerate()
+    {
+        let head = commit_oid(
+            &fx.sb
+                .commit(&main, &[(&format!("f{i}.txt"), b"x\n")], "more"),
+        );
         std::thread::scope(|sc| {
-            s.arm(SessionSeam::PauseAt { phase: phase.to_string() });
+            s.arm(SessionSeam::PauseAt {
+                phase: phase.to_string(),
+            });
             let h = sc.spawn(|| s.ensure_base(&tool, &head));
             s.wait_paused();
             let mut ran = false;
-            fx.lock_write(&tool, || ran = true).unwrap_or_else(|e| panic!("{phase}: lock held: {e:?}"));
+            fx.lock_write(&tool, || ran = true)
+                .unwrap_or_else(|e| panic!("{phase}: lock held: {e:?}"));
             assert!(ran);
             s.release();
             let g = h.join().unwrap().unwrap();
@@ -97,15 +108,24 @@ fn ensure_base_builds_outside_the_lock() {
 
     // Register waits for the lock.
     let head = commit_oid(&fx.sb.commit(&main, &[("reg.txt", b"r\n")], "reg"));
-    let want = BaseGen { repo: tool.clone(), tree: fx.gits[&tool].tree_of(&head).unwrap(), deps: g0.deps.clone() };
+    let want = BaseGen {
+        repo: tool.clone(),
+        tree: fx.gits[&tool].tree_of(&head).unwrap(),
+        deps: g0.deps.clone(),
+    };
     std::thread::scope(|sc| {
-        s.arm(SessionSeam::PauseAt { phase: "base.register".into() });
+        s.arm(SessionSeam::PauseAt {
+            phase: "base.register".into(),
+        });
         let h = sc.spawn(|| s.ensure_base(&tool, &head));
         s.wait_paused();
         let guard = fx.lock.hold("tool");
         s.release();
         std::thread::sleep(Duration::from_millis(200));
-        assert!(!fx.store().has_base_gen(&want).unwrap(), "registered while the lock was held");
+        assert!(
+            !fx.store().has_base_gen(&want).unwrap(),
+            "registered while the lock was held"
+        );
         drop(guard);
         assert_eq!(h.join().unwrap().unwrap(), want);
     });
@@ -115,7 +135,9 @@ fn ensure_base_builds_outside_the_lock() {
     let tree = fx.gits[&tool].tree_of(&head).unwrap();
     let before_trash = trash_count(&fx);
     std::thread::scope(|sc| {
-        s.arm(SessionSeam::PauseAt { phase: "base.register".into() });
+        s.arm(SessionSeam::PauseAt {
+            phase: "base.register".into(),
+        });
         let a = sc.spawn(|| s.ensure_base(&tool, &head));
         s.wait_paused();
         let b = s.ensure_base(&tool, &head).unwrap();
@@ -123,9 +145,14 @@ fn ensure_base_builds_outside_the_lock() {
         let a = a.join().unwrap().unwrap();
         assert_eq!(a, b);
     });
-    let gens: Vec<_> = fs::read_dir(fx.root().join("bases/tool").join(tree.as_str())).unwrap().collect();
+    let gens: Vec<_> = fs::read_dir(fx.root().join("bases/tool").join(tree.as_str()))
+        .unwrap()
+        .collect();
     assert_eq!(gens.len(), 1, "one generation directory");
-    assert!(trash_count(&fx) > before_trash, "A's staging went to the trash");
+    assert!(
+        trash_count(&fx) > before_trash,
+        "A's staging went to the trash"
+    );
     assert!(staging_empty(&fx, "tool"));
 
     // ensure_base_for: an old tree with a newer sealed set, never installing.
@@ -133,28 +160,54 @@ fn ensure_base_builds_outside_the_lock() {
     let h2 = commit_oid(&fx.sb.commit(&main, &[("bun.lock", b"lock v2\n")], "bump"));
     let g2 = s.ensure_base(&tool, &h2).unwrap();
     assert_ne!(g2.deps, g0.deps);
-    fx.sb.set_install_script("echo no cold installs here >&2; exit 1\n");
+    fx.sb
+        .set_install_script("echo no cold installs here >&2; exit 1\n");
     let installs = fx.sb.install_count();
     let g = s.ensure_base_for(&tool, &old_tree, &g2.deps).unwrap();
-    assert_eq!(g, BaseGen { repo: tool.clone(), tree: old_tree.clone(), deps: g2.deps.clone() });
+    assert_eq!(
+        g,
+        BaseGen {
+            repo: tool.clone(),
+            tree: old_tree.clone(),
+            deps: g2.deps.clone()
+        }
+    );
     assert!(fx.store().has_base_gen(&g).unwrap());
-    assert_eq!(fx.sb.install_count(), installs, "ensure_base_for never installs");
+    assert_eq!(
+        fx.sb.install_count(),
+        installs,
+        "ensure_base_for never installs"
+    );
 
     // rm-followups §1.6 T2: inside `no_wait` a held repo lock is `Busy`
     // at once; nothing is registered and the staging is retired.
     let h3 = commit_oid(&fx.sb.commit(&main, &[("nowait.txt", b"n\n")], "nowait"));
     let t3 = fx.gits[&tool].tree_of(&h3).unwrap();
-    let g3 = BaseGen { repo: tool.clone(), tree: t3.clone(), deps: g2.deps.clone() };
+    let g3 = BaseGen {
+        repo: tool.clone(),
+        tree: t3.clone(),
+        deps: g2.deps.clone(),
+    };
     {
         let _guard = fx.lock.hold("tool");
         let t0 = Instant::now();
-        let e = s.no_wait(|| s.ensure_base_for(&tool, &t3, &g2.deps)).unwrap_err();
+        let e = s
+            .no_wait(|| s.ensure_base_for(&tool, &t3, &g2.deps))
+            .unwrap_err();
         assert_eq!(e.code, Code::Busy, "{e:?}");
-        assert!(t0.elapsed() < Duration::from_secs(5), "no wait: {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "no wait: {:?}",
+            t0.elapsed()
+        );
         assert!(!fx.store().has_base_gen(&g3).unwrap());
         assert!(staging_empty(&fx, "tool"));
     }
-    assert_eq!(s.ensure_base_for(&tool, &t3, &g2.deps).unwrap(), g3, "outside no_wait it waits as before");
+    assert_eq!(
+        s.ensure_base_for(&tool, &t3, &g2.deps).unwrap(),
+        g3,
+        "outside no_wait it waits as before"
+    );
 
     let unsealed = DepsSetId::try_from("ab".repeat(32)).unwrap();
     let e = s.ensure_base_for(&tool, &tree, &unsealed).unwrap_err();
@@ -169,8 +222,18 @@ fn ensure_base_builds_outside_the_lock() {
 #[test]
 fn new_clones_entire_sibling_layout() {
     let fx = Fx::with(&["quick-start", "release-notes", "tool"]);
-    push(&fx, "quick-start", &[("src/index.ts", b"export const quick = 42;\n")], "quick");
-    push(&fx, "tool", &[("scripts/read.sh", b"cat ../quick-start/src/index.ts\n")], "sibling read");
+    push(
+        &fx,
+        "quick-start",
+        &[("src/index.ts", b"export const quick = 42;\n")],
+        "quick",
+    );
+    push(
+        &fx,
+        "tool",
+        &[("scripts/read.sh", b"cat ../quick-start/src/index.ts\n")],
+        "sibling read",
+    );
     let s = fx.sessions();
     let rep = s.new(Some("9246"), &[fx.rn("tool")]).unwrap();
     let m = &rep.manifest;
@@ -182,16 +245,34 @@ fn new_clones_entire_sibling_layout() {
     }
     assert_eq!(m.root, fx.root().join("sessions").join(m.id.as_str()));
     let names = |p: PathBuf| -> BTreeSet<String> {
-        fs::read_dir(p).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect()
+        fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
     };
-    assert_eq!(names(m.root.clone()), ["quick-start", "release-notes", "tool"].iter().map(|s| s.to_string()).collect());
+    assert_eq!(
+        names(m.root.clone()),
+        ["quick-start", "release-notes", "tool"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    );
     assert_eq!(
         names(fx.root().join("sessions/.repos").join(m.id.as_str())),
-        ["quick-start.git", "release-notes.git", "tool.git"].iter().map(|s| s.to_string()).collect()
+        ["quick-start.git", "release-notes.git", "tool.git"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
     );
     let via_sibling = fs::read(ws(&rep, "tool").join("../quick-start/src/index.ts")).unwrap();
     let pinned = &m.repos[&fx.rn("quick-start")].head;
-    let want = fx.sb.cmd(&fx.main("quick-start")).args(["show", &format!("{}:src/index.ts", pinned.as_str())]).output().unwrap().stdout;
+    let want = fx
+        .sb
+        .cmd(&fx.main("quick-start"))
+        .args(["show", &format!("{}:src/index.ts", pinned.as_str())])
+        .output()
+        .unwrap()
+        .stdout;
     assert_eq!(via_sibling, want);
     let rec = fx.store().session(&m.id).unwrap().unwrap();
     assert_eq!(rec.lifecycle, Lifecycle::Active);
@@ -237,17 +318,28 @@ fn workspace_equals_tree(n: usize) {
     let skip: BTreeSet<&str> = [".git", "node_modules", ".cache"].into();
     let mut got = BTreeMap::new();
     walk(&w, Path::new(""), &skip, &mut got);
-    let ls = fx.sb.git(&main, &["ls-tree", "-r", "--full-tree", st.head.as_str()]);
+    let ls = fx
+        .sb
+        .git(&main, &["ls-tree", "-r", "--full-tree", st.head.as_str()]);
     let mut want = BTreeMap::new();
     for line in ls.lines() {
         let (meta, path) = line.split_once('\t').unwrap();
         let f: Vec<&str> = meta.split(' ').collect();
         want.insert(path.to_string(), (f[0].to_string(), f[2].to_string()));
     }
-    assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>());
+    assert_eq!(
+        got.keys().collect::<Vec<_>>(),
+        want.keys().collect::<Vec<_>>()
+    );
     for (p, (mode, oid)) in &want {
         let md = &got[p];
-        let blob = fx.sb.cmd(&main).args(["cat-file", "blob", oid]).output().unwrap().stdout;
+        let blob = fx
+            .sb
+            .cmd(&main)
+            .args(["cat-file", "blob", oid])
+            .output()
+            .unwrap()
+            .stdout;
         match mode.as_str() {
             "120000" => {
                 assert!(md.file_type().is_symlink(), "{p}");
@@ -256,7 +348,11 @@ fn workspace_equals_tree(n: usize) {
             m => {
                 assert!(md.is_file(), "{p}");
                 assert_eq!(fs::read(w.join(p)).unwrap(), blob, "{p}");
-                assert_eq!(md.permissions().mode() & 0o111 != 0, m == "100755", "{p} exec bit");
+                assert_eq!(
+                    md.permissions().mode() & 0o111 != 0,
+                    m == "100755",
+                    "{p} exec bit"
+                );
             }
         }
     }
@@ -264,7 +360,13 @@ fn workspace_equals_tree(n: usize) {
     assert!(fx.store().base_dir(&st.base).is_dir());
     assert!(staging_empty(&fx, "tool"));
     let beside: Vec<String> = fx.session_dirs();
-    assert_eq!(beside, vec![format!(".repos/{}", rep.manifest.id), rep.manifest.id.to_string()]);
+    assert_eq!(
+        beside,
+        vec![
+            format!(".repos/{}", rep.manifest.id),
+            rep.manifest.id.to_string()
+        ]
+    );
 }
 
 #[test]
@@ -285,7 +387,12 @@ fn new_workspace_keeps_seed_bytes_and_link_targets() {
     symlink("../../outside/the/repo", main.join("outside")).unwrap();
     symlink(OsStr::from_bytes(b"caf\xe9-latin1"), main.join("latin1")).unwrap();
     fs::write(main.join("bin.dat"), [0u8, 159, 146, 150, 255, 0, 1]).unwrap();
-    fx.sb.git(&main, &["add", "to-deps", "broken", "self", "outside", "latin1", "bin.dat"]);
+    fx.sb.git(
+        &main,
+        &[
+            "add", "to-deps", "broken", "self", "outside", "latin1", "bin.dat",
+        ],
+    );
     fx.sb.git(&main, &["commit", "-q", "-m", "links"]);
     fx.sb.git(&main, &["push", "-q", "origin", "HEAD:main"]);
     // Seeds: binary .env.local, CLAUDE.md as a link, a non-UTF-8 link candidate.
@@ -297,7 +404,11 @@ fn new_workspace_keeps_seed_bytes_and_link_targets() {
     fx.sb.git(&main, &["push", "-q", "origin", "HEAD:main"]);
     symlink("CLAUDE-real.md", main.join("CLAUDE.md")).unwrap();
     fs::create_dir_all(main.join(".claude")).unwrap();
-    symlink(OsStr::from_bytes(b"\xff\xfe-not-utf8"), main.join(".claude/settings.local.json")).unwrap();
+    symlink(
+        OsStr::from_bytes(b"\xff\xfe-not-utf8"),
+        main.join(".claude/settings.local.json"),
+    )
+    .unwrap();
     fs::write(main.join("other.txt"), b"not a seed\n").unwrap();
 
     // Explicit non-UTF-8 link: refused before create_session.
@@ -316,15 +427,35 @@ fn new_workspace_keeps_seed_bytes_and_link_targets() {
     let w = ws(&rep, "tool");
     let head = rep.manifest.repos[&fx.rn("tool")].head.clone();
     for l in ["to-deps", "broken", "self", "outside", "latin1"] {
-        let blob = fx.sb.cmd(&main).args(["cat-file", "blob", &format!("{}:{l}", head.as_str())]).output().unwrap().stdout;
+        let blob = fx
+            .sb
+            .cmd(&main)
+            .args(["cat-file", "blob", &format!("{}:{l}", head.as_str())])
+            .output()
+            .unwrap()
+            .stdout;
         assert_eq!(readlink_bytes(&w.join(l)), blob, "{l}");
     }
-    assert_eq!(fs::read(w.join("bin.dat")).unwrap(), fs::read(main.join("bin.dat")).unwrap());
+    assert_eq!(
+        fs::read(w.join("bin.dat")).unwrap(),
+        fs::read(main.join("bin.dat")).unwrap()
+    );
     assert_eq!(fs::read(w.join(".env.local")).unwrap(), env_bytes);
-    assert!(fs::symlink_metadata(w.join("CLAUDE.md")).unwrap().file_type().is_symlink());
+    assert!(
+        fs::symlink_metadata(w.join("CLAUDE.md"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     assert_eq!(readlink_bytes(&w.join("CLAUDE.md")), b"CLAUDE-real.md");
-    assert!(fs::symlink_metadata(w.join(".claude/settings.local.json")).is_err(), "a non-UTF-8 candidate is skipped");
-    assert!(!w.join("other.txt").exists(), "ignored files outside the list stay out");
+    assert!(
+        fs::symlink_metadata(w.join(".claude/settings.local.json")).is_err(),
+        "a non-UTF-8 candidate is skipped"
+    );
+    assert!(
+        !w.join("other.txt").exists(),
+        "ignored files outside the list stay out"
+    );
 
     fs::write(main.join(".env.local"), b"changed\n").unwrap();
     fs::remove_file(main.join("CLAUDE.md")).unwrap();
@@ -333,9 +464,18 @@ fn new_workspace_keeps_seed_bytes_and_link_targets() {
 
     let gitfile = fs::symlink_metadata(w.join(".git")).unwrap();
     assert!(gitfile.is_file(), ".git is a gitfile");
-    let shadow = fx.root().join("sessions/.repos").join(rep.manifest.id.as_str()).join("tool.git");
-    assert!(shadow.join("objects/info/alternates").is_file(), "objects are borrowed, not copied");
-    let packs = fs::read_dir(shadow.join("objects/pack")).map(|d| d.count()).unwrap_or(0);
+    let shadow = fx
+        .root()
+        .join("sessions/.repos")
+        .join(rep.manifest.id.as_str())
+        .join("tool.git");
+    assert!(
+        shadow.join("objects/info/alternates").is_file(),
+        "objects are borrowed, not copied"
+    );
+    let packs = fs::read_dir(shadow.join("objects/pack"))
+        .map(|d| d.count())
+        .unwrap_or(0);
     assert_eq!(packs, 0, "no packs copied into the shadow");
 }
 
@@ -344,7 +484,15 @@ fn new_refuses_explicit_seed_tracked_or_unignored() {
     let mut fx = Fx::with(&["tool"]);
     let main = fx.main("tool");
     ignore(&fx, "tool", ".env*\n.ENV*\n.claude-target/\n");
-    push(&fx, "tool", &[("src-tauri/src/secrets.rs", b"pub const S: &str = \"\";\n"), ("CLAUDE.md", b"# tracked\n")], "tracked");
+    push(
+        &fx,
+        "tool",
+        &[
+            ("src-tauri/src/secrets.rs", b"pub const S: &str = \"\";\n"),
+            ("CLAUDE.md", b"# tracked\n"),
+        ],
+        "tracked",
+    );
     fs::write(main.join("notes.txt"), b"not ignored\n").unwrap();
     let tree_of_main = |fx: &Fx| -> BaseGen {
         let st = fx.store().sessions().unwrap();
@@ -367,8 +515,20 @@ fn new_refuses_explicit_seed_tracked_or_unignored() {
         drop(s);
         assert_refused_without_session(fx, &e);
     };
-    case(&mut fx, &["src-tauri/src/secrets.rs"], Code::InvalidInput, "tracked", 0);
-    case(&mut fx, &["notes.txt"], Code::InvalidInput, "not_ignored", 0);
+    case(
+        &mut fx,
+        &["src-tauri/src/secrets.rs"],
+        Code::InvalidInput,
+        "tracked",
+        0,
+    );
+    case(
+        &mut fx,
+        &["notes.txt"],
+        Code::InvalidInput,
+        "not_ignored",
+        0,
+    );
     case(&mut fx, &["CLAUDE.md"], Code::InvalidInput, "tracked", 0);
     // The base generation was built and registered all the same.
     let g = tree_of_main(&fx);
@@ -377,7 +537,8 @@ fn new_refuses_explicit_seed_tracked_or_unignored() {
     // Case-insensitive volume: the tracked .ENV blocks an explicit .env.
     push(&fx, "tool", &[(".ENV", b"TRACKED=1\n")], "upper env");
     fx.sb.git(&main, &["add", "-f", ".ENV"]);
-    fx.sb.git(&main, &["commit", "-q", "--allow-empty", "-m", "force"]);
+    fx.sb
+        .git(&main, &["commit", "-q", "--allow-empty", "-m", "force"]);
     fx.sb.git(&main, &["push", "-q", "origin", "HEAD:main"]);
     let tracked = fx.sb.git(&main, &["ls-files", ".ENV"]);
     assert_eq!(tracked, ".ENV");
@@ -395,7 +556,13 @@ fn new_refuses_explicit_seed_tracked_or_unignored() {
     fx.reopen_gits();
 
     fs::write(main.join(".env.local"), b"A=1\n").unwrap();
-    case(&mut fx, &[".env.local", ".ENV.LOCAL"], Code::InvalidInput, "duplicate", 1);
+    case(
+        &mut fx,
+        &[".env.local", ".ENV.LOCAL"],
+        Code::InvalidInput,
+        "duplicate",
+        1,
+    );
 
     // An explicit entry under a symlinked .claude.
     fs::create_dir_all(main.join(".claude-target")).unwrap();
@@ -416,7 +583,13 @@ fn snapshot_with_mtime(dir: &Path) -> (Vec<String>, std::time::SystemTime) {
     fn rec(d: &Path, base: &Path, v: &mut Vec<String>) {
         for e in fs::read_dir(d).unwrap() {
             let e = e.unwrap();
-            v.push(e.path().strip_prefix(base).unwrap().to_string_lossy().into_owned());
+            v.push(
+                e.path()
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             if e.file_type().unwrap().is_dir() {
                 rec(&e.path(), base, v);
             }
@@ -450,7 +623,8 @@ fn new_seed_writes_never_leave_the_session_root() {
     fs::write(main.join(".git/info/exclude"), b"conf/\n.claude/\n").unwrap();
     fx.sb.write(&main, "conf/.env", b"E=1\n");
     fx.sb.write(&main, "conf/cache/m.bin", b"main cache");
-    fx.sb.write(&main, ".claude/settings.local.json", b"{\"main\":1}\n");
+    fx.sb
+        .write(&main, ".claude/settings.local.json", b"{\"main\":1}\n");
     let before = snapshot_with_mtime(&o);
 
     fx.cfg_mut("tool").seed_files = Some(rps(&["conf/.env"]));
@@ -467,9 +641,25 @@ fn new_seed_writes_never_leave_the_session_root() {
     let s = fx.sessions();
     let rep = s.new(None, &[fx.rn("tool")]).unwrap();
     let w = ws(&rep, "tool");
-    assert!(fs::symlink_metadata(w.join("conf")).unwrap().file_type().is_symlink());
-    assert!(fs::symlink_metadata(w.join(".claude")).unwrap().file_type().is_symlink());
-    let seeds = &fx.store().session(&rep.manifest.id).unwrap().unwrap().workspaces[&fx.rn("tool")].seeds;
+    assert!(
+        fs::symlink_metadata(w.join("conf"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(
+        fs::symlink_metadata(w.join(".claude"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let seeds = &fx
+        .store()
+        .session(&rep.manifest.id)
+        .unwrap()
+        .unwrap()
+        .workspaces[&fx.rn("tool")]
+        .seeds;
     assert!(seeds.is_empty(), "{seeds:?}");
     assert_eq!(snapshot_with_mtime(&o), before, "O was written to");
 }
@@ -480,7 +670,16 @@ fn pinned_head(fx: &Fx) -> String {
     let s = fx.sessions();
     let rep = s.new(None, &[fx.rn("tool")]).unwrap();
     let h = rep.manifest.repos[&fx.rn("tool")].head.as_str().to_string();
-    assert_eq!(fx.sb.git(&fx.main("tool"), &["rev-parse", &format!("refs/strata/pins/{}", rep.manifest.id)]), h);
+    assert_eq!(
+        fx.sb.git(
+            &fx.main("tool"),
+            &[
+                "rev-parse",
+                &format!("refs/strata/pins/{}", rep.manifest.id)
+            ]
+        ),
+        h
+    );
     h
 }
 
@@ -521,7 +720,10 @@ fn new_pins_chain_top_when_ahead() {
     assert_eq!(pinned_head(&fx), c0);
     // Diverged → origin.
     set_ref(&fx, "refs/strata/publish/main", Some(&c2));
-    fx.sb.git(&main, &["push", "-q", "origin", &format!("{c1}:refs/heads/main")]);
+    fx.sb.git(
+        &main,
+        &["push", "-q", "origin", &format!("{c1}:refs/heads/main")],
+    );
     assert_eq!(pinned_head(&fx), c1);
     // Behind → origin.
     set_ref(&fx, "refs/strata/publish/main", Some(&c0));
@@ -564,9 +766,13 @@ fn new_seeds_default_names_only_when_untracked_and_ignored() {
     let excludes = fx.sb.root.join("global-excludes");
     fs::write(&excludes, b".claude/\n").unwrap();
     let mut gc = fs::read_to_string(fx.sb.home.join(".gitconfig")).unwrap();
-    gc.push_str(&format!("[core]\n\texcludesFile = {}\n", excludes.display()));
+    gc.push_str(&format!(
+        "[core]\n\texcludesFile = {}\n",
+        excludes.display()
+    ));
     fs::write(fx.sb.home.join(".gitconfig"), gc).unwrap();
-    fx.sb.write(&main, ".claude/settings.local.json", b"{\"a\":1}\n");
+    fx.sb
+        .write(&main, ".claude/settings.local.json", b"{\"a\":1}\n");
 
     let s = fx.sessions();
     let rep = s.new(None, &[fx.rn("tool")]).unwrap();
@@ -575,8 +781,17 @@ fn new_seeds_default_names_only_when_untracked_and_ignored() {
     assert_eq!(fs::read(w.join("CLAUDE.md")).unwrap(), b"# base\n");
     assert!(!w.join(".env").exists());
     assert_eq!(fs::read(w.join(".env.local")).unwrap(), b"LOCAL=1\n");
-    assert_eq!(fs::read(w.join(".claude/settings.local.json")).unwrap(), b"{\"a\":1}\n");
-    let seeds = &fx.store().session(&rep.manifest.id).unwrap().unwrap().workspaces[&fx.rn("tool")].seeds;
+    assert_eq!(
+        fs::read(w.join(".claude/settings.local.json")).unwrap(),
+        b"{\"a\":1}\n"
+    );
+    let seeds = &fx
+        .store()
+        .session(&rep.manifest.id)
+        .unwrap()
+        .unwrap()
+        .workspaces[&fx.rn("tool")]
+        .seeds;
     let paths: BTreeSet<&str> = seeds.iter().map(|r| r.path.as_str()).collect();
     assert_eq!(paths, [".claude/settings.local.json", ".env.local"].into());
 
@@ -596,8 +811,14 @@ fn new_seeds_default_names_only_when_untracked_and_ignored() {
     push(&fx, "tool", &[(".ENV", b"BASE=1\n")], "upper");
     let rep = s.new(None, &[fx.rn("tool")]).unwrap();
     let w = ws(&rep, "tool");
-    let names: Vec<String> = fs::read_dir(&w).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
-    assert!(names.contains(&".ENV".to_string()) && !names.contains(&".env".to_string()), "{names:?}");
+    let names: Vec<String> = fs::read_dir(&w)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.contains(&".ENV".to_string()) && !names.contains(&".env".to_string()),
+        "{names:?}"
+    );
     assert_eq!(fs::read(w.join(".ENV")).unwrap(), b"BASE=1\n");
 }
 
@@ -606,7 +827,8 @@ fn new_clones_seed_caches_as_real_directories() {
     let mut fx = Fx::new();
     ignore(&fx, "tool", "target/\n.next/\n");
     for r in ["front", "tool"] {
-        fx.cfg_mut(r).seed_caches = rps(&["src-tauri/target", ".next/cache", "node_modules/.cache"]);
+        fx.cfg_mut(r).seed_caches =
+            rps(&["src-tauri/target", ".next/cache", "node_modules/.cache"]);
         let m = fx.main(r);
         fx.sb.write(&m, "src-tauri/target/debug/app", b"binary");
         fx.sb.write(&m, ".next/cache/c.json", b"{}");
@@ -615,17 +837,30 @@ fn new_clones_seed_caches_as_real_directories() {
     let s = fx.sessions();
     let rep = s.new(None, &[fx.rn("tool")]).unwrap();
     let w = ws(&rep, "tool");
-    for (c, f) in [("src-tauri/target", "debug/app"), (".next/cache", "c.json"), ("node_modules/.cache", "x.bin")] {
+    for (c, f) in [
+        ("src-tauri/target", "debug/app"),
+        (".next/cache", "c.json"),
+        ("node_modules/.cache", "x.bin"),
+    ] {
         let md = fs::symlink_metadata(w.join(c)).unwrap();
         assert!(md.is_dir() && !md.file_type().is_symlink(), "{c}");
         fs::write(w.join(c).join(f), b"edited").unwrap();
-        assert_ne!(fs::read(fx.main("tool").join(c).join(f)).unwrap(), b"edited", "{c}");
+        assert_ne!(
+            fs::read(fx.main("tool").join(c).join(f)).unwrap(),
+            b"edited",
+            "{c}"
+        );
     }
     // The deps dir from the base generation is still whole around the cache.
-    let bdir = fx.store().base_dir(&rep.manifest.repos[&fx.rn("tool")].base);
+    let bdir = fx
+        .store()
+        .base_dir(&rep.manifest.repos[&fx.rn("tool")].base);
     for e in fs::read_dir(bdir.join("node_modules")).unwrap() {
         let n = e.unwrap().file_name();
-        assert!(fs::symlink_metadata(w.join("node_modules").join(&n)).is_ok(), "{n:?} lost from the deps dir");
+        assert!(
+            fs::symlink_metadata(w.join("node_modules").join(&n)).is_ok(),
+            "{n:?} lost from the deps dir"
+        );
     }
     let front = ws(&rep, "front");
     assert!(!front.join("src-tauri/target").exists());
@@ -658,11 +893,16 @@ fn new_reports_a_failed_observation_as_a_warning() {
         let first = fx.rn("front");
         let s = fx.sessions();
         let rep = if mode == "fail" {
-            s.arm(SessionSeam::FailAt { phase: "new.observe@front".into(), errno: libc::EIO });
+            s.arm(SessionSeam::FailAt {
+                phase: "new.observe@front".into(),
+                errno: libc::EIO,
+            });
             s.new(None, &fx.all()).unwrap()
         } else {
             std::thread::scope(|sc| {
-                s.arm(SessionSeam::PauseAt { phase: "new.finalize".into() });
+                s.arm(SessionSeam::PauseAt {
+                    phase: "new.finalize".into(),
+                });
                 let h = sc.spawn(|| s.new(None, &fx.all()));
                 s.wait_paused();
                 let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -685,14 +925,23 @@ fn new_reports_a_failed_observation_as_a_warning() {
             })
         };
         assert_eq!(rep.warnings.len(), 1, "{mode}: {:?}", rep.warnings);
-        let NewWarning::ObserveFailed { repo, detail } = &rep.warnings[0] else { panic!("expected observation warning") };
+        let NewWarning::ObserveFailed { repo, detail } = &rep.warnings[0] else {
+            panic!("expected observation warning")
+        };
         assert_eq!(repo, &first);
-        let want = if mode == "fail" { Code::Unknown } else { Code::Busy };
+        let want = if mode == "fail" {
+            Code::Unknown
+        } else {
+            Code::Busy
+        };
         assert_eq!(detail.code, want, "{mode}: {detail:?}");
         let rec = fx.store().session(&rep.manifest.id).unwrap().unwrap();
         assert_eq!(rec.lifecycle, Lifecycle::Active);
         assert!(rec.scene.is_none());
-        assert!(fx.store().deps_main(&fx.rn("tool")).unwrap().is_some(), "{mode}: tool was observed");
+        assert!(
+            fx.store().deps_main(&fx.rn("tool")).unwrap().is_some(),
+            "{mode}: tool was observed"
+        );
         assert!(ws(&rep, "front").join("src/index.ts").is_file());
         assert!(!fx.pins("front").is_empty());
         let ctx_ok = fx.store().deps_main(&first).unwrap();
@@ -700,7 +949,12 @@ fn new_reports_a_failed_observation_as_a_warning() {
         // status is unaffected, and observing again fills the gap.
         let st = fx.sessions().status(&rep.manifest.id).unwrap();
         assert_eq!(st.state, strata_session::SessionState::Active, "{mode}");
-        assert!(st.workspaces.values().all(|w| w.health == strata_session::WorkspaceHealth::Ok), "{mode}");
+        assert!(
+            st.workspaces
+                .values()
+                .all(|w| w.health == strata_session::WorkspaceHealth::Ok),
+            "{mode}"
+        );
         let fw = &rep.manifest.repos[&first];
         let ctx = strata_deps::Ctx {
             store: fx.store(),
@@ -711,8 +965,17 @@ fn new_reports_a_failed_observation_as_a_warning() {
             env: &fx.env,
             locks: &fx.lock,
         };
-        strata_deps::observe_main(&ctx, &fw.base.tree, &fw.head, &fx.store().base_dir(&fw.base)).unwrap();
-        assert!(fx.store().deps_main(&first).unwrap().is_some(), "{mode}: front recorded after observing again");
+        strata_deps::observe_main(
+            &ctx,
+            &fw.base.tree,
+            &fw.head,
+            &fx.store().base_dir(&fw.base),
+        )
+        .unwrap();
+        assert!(
+            fx.store().deps_main(&first).unwrap().is_some(),
+            "{mode}: front recorded after observing again"
+        );
     }
 }
 
@@ -724,30 +987,73 @@ fn workspace_git_is_detached_and_prepush_refuses() {
     let s = fx.sessions();
     let rep = s.new(None, &fx.all()).unwrap();
     let bare = fx.sb.root.join("push-target.git");
-    fx.sb.git(&fx.sb.root, &["init", "-q", "--bare", bare.to_str().unwrap()]);
+    fx.sb.git(
+        &fx.sb.root,
+        &["init", "-q", "--bare", bare.to_str().unwrap()],
+    );
     for (r, st) in &rep.manifest.repos {
         let w = &st.path;
-        assert!(!fx.sb.git_output(w, &["symbolic-ref", "-q", "HEAD"]).status.success(), "{r} attached");
+        assert!(
+            !fx.sb
+                .git_output(w, &["symbolic-ref", "-q", "HEAD"])
+                .status
+                .success(),
+            "{r} attached"
+        );
         assert_eq!(fx.sb.git(w, &["rev-parse", "HEAD"]), st.head.as_str());
         assert_eq!(fx.gits[r].tree_of(&st.head).unwrap(), st.base.tree);
         let common = PathBuf::from(fx.sb.git(w, &["rev-parse", "--git-common-dir"]));
-        let want = fx.root().join("sessions/.repos").join(rep.manifest.id.as_str()).join(format!("{r}.git"));
-        assert_eq!(fs::canonicalize(w.join(&common)).unwrap(), fs::canonicalize(&want).unwrap());
+        let want = fx
+            .root()
+            .join("sessions/.repos")
+            .join(rep.manifest.id.as_str())
+            .join(format!("{r}.git"));
+        assert_eq!(
+            fs::canonicalize(w.join(&common)).unwrap(),
+            fs::canonicalize(&want).unwrap()
+        );
         assert_eq!(fx.sb.git(w, &["remote"]), "");
         assert_eq!(fx.sb.git(w, &["status", "--porcelain"]), "", "{r} dirty");
 
         let url = bare.to_str().unwrap();
         let o = fx.sb.git_output(w, &["push", url, "HEAD:refs/heads/x"]);
         assert!(!o.status.success());
-        assert!(String::from_utf8_lossy(&o.stderr).contains("git-strata"), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("git-strata"),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
         let empty_hooks = fx.sb.root.join("empty-hooks");
         fs::create_dir_all(&empty_hooks).unwrap();
         let global = fx.sb.root.join("global-hooks.gitconfig");
-        fs::write(&global, format!("[core]\n\thooksPath = {}\n", empty_hooks.display())).unwrap();
-        let o = fx.sb.cmd(w).env("GIT_CONFIG_GLOBAL", &global).args(["push", url, "HEAD:refs/heads/x"]).output().unwrap();
-        assert!(!o.status.success(), "a user-level hooksPath bypassed the guard");
-        assert!(fx.sb.git(&bare, &["for-each-ref", "refs/heads/x"]).is_empty());
-        let o = fx.sb.cmd(w).env("STRATA_PUBLISH", "1").args(["push", "-q", url, "HEAD:refs/heads/x"]).output().unwrap();
+        fs::write(
+            &global,
+            format!("[core]\n\thooksPath = {}\n", empty_hooks.display()),
+        )
+        .unwrap();
+        let o = fx
+            .sb
+            .cmd(w)
+            .env("GIT_CONFIG_GLOBAL", &global)
+            .args(["push", url, "HEAD:refs/heads/x"])
+            .output()
+            .unwrap();
+        assert!(
+            !o.status.success(),
+            "a user-level hooksPath bypassed the guard"
+        );
+        assert!(
+            fx.sb
+                .git(&bare, &["for-each-ref", "refs/heads/x"])
+                .is_empty()
+        );
+        let o = fx
+            .sb
+            .cmd(w)
+            .env("STRATA_PUBLISH", "1")
+            .args(["push", "-q", url, "HEAD:refs/heads/x"])
+            .output()
+            .unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
         fx.sb.git(&bare, &["update-ref", "-d", "refs/heads/x"]);
     }
@@ -761,7 +1067,10 @@ fn manifest_round_trips_through_store() {
         s.new(Some("9246"), &[fx.rn("tool")]).unwrap()
     };
     let json = serde_json::to_string(&rep.manifest).unwrap();
-    assert_eq!(serde_json::from_str::<strata_types::SessionManifest>(&json).unwrap(), rep.manifest);
+    assert_eq!(
+        serde_json::from_str::<strata_types::SessionManifest>(&json).unwrap(),
+        rep.manifest
+    );
     fx.close_store();
     fx.reopen_store();
     let rec = fx.store().session(&rep.manifest.id).unwrap().unwrap();
@@ -788,16 +1097,39 @@ fn local_base_cold_construction_releases_repo_lock() {
     let tool = repo_name("tool");
     let s = fx.sessions();
     fx.lock.set_wait(Duration::from_millis(200));
-    for (i, phase) in ["base.export", "base.deps", "base.manifest"].iter().enumerate() {
-        let rev = fx.sb.commit(&fx.main("tool"), &[(&format!("park-{i}"), b"base")], "parked");
+    for (i, phase) in ["base.export", "base.deps", "base.manifest"]
+        .iter()
+        .enumerate()
+    {
+        let rev = fx.sb.commit(
+            &fx.main("tool"),
+            &[(&format!("park-{i}"), b"base")],
+            "parked",
+        );
         let bases = BTreeMap::from([(tool.clone(), rev)]);
         std::thread::scope(|sc| {
-            s.arm(SessionSeam::PauseAt { phase: phase.to_string() });
-            let task = sc.spawn(|| s.new_at(None, std::slice::from_ref(&tool), strata_session::Layout::Only, None, &bases));
+            s.arm(SessionSeam::PauseAt {
+                phase: phase.to_string(),
+            });
+            let task = sc.spawn(|| {
+                s.new_at(
+                    None,
+                    std::slice::from_ref(&tool),
+                    strata_session::Layout::Only,
+                    None,
+                    &bases,
+                )
+            });
             s.wait_paused();
-            fx.lock_write(&tool, || ()).unwrap_or_else(|e| panic!("{phase} held the repo lock: {e:?}"));
+            fx.lock_write(&tool, || ())
+                .unwrap_or_else(|e| panic!("{phase} held the repo lock: {e:?}"));
             s.release();
-            assert_eq!(task.join().unwrap().unwrap().manifest.repos[&tool].head.as_str(), bases[&tool]);
+            assert_eq!(
+                task.join().unwrap().unwrap().manifest.repos[&tool]
+                    .head
+                    .as_str(),
+                bases[&tool]
+            );
         });
     }
 }
@@ -809,14 +1141,24 @@ fn local_base_refusals_create_no_session_and_dependency_move_cannot_drop_it() {
     let main = fx.main("tool");
     let initial = fx.sb.head(&main);
     let s = fx.sessions();
-    let run = |rev: &str| s.new_at(None, std::slice::from_ref(&repo), strata_session::Layout::Only, None, &BTreeMap::from([(repo.clone(),rev.into())]));
+    let run = |rev: &str| {
+        s.new_at(
+            None,
+            std::slice::from_ref(&repo),
+            strata_session::Layout::Only,
+            None,
+            &BTreeMap::from([(repo.clone(), rev.into())]),
+        )
+    };
     let e = run("does-not-exist").unwrap_err();
     assert_eq!(e.code, Code::NoSuchCommit);
     assert_refused_without_session(&fx, &e);
     for bad in ["-x", "a\0b", "origin/main", "a\nb"] {
-        let e = run(bad).unwrap_err(); assert_eq!(e.code,Code::InvalidInput); assert_refused_without_session(&fx,&e);
+        let e = run(bad).unwrap_err();
+        assert_eq!(e.code, Code::InvalidInput);
+        assert_refused_without_session(&fx, &e);
     }
-    let c = fx.sb.commit(&main,&[("only-c",b"keep C")],"C");
+    let c = fx.sb.commit(&main, &[("only-c", b"keep C")], "C");
     let parked = run(&c).unwrap();
     fx.sb.git(&main, &["reset", "--hard", &initial]);
     let d = push(&fx, "tool", &[("only-d", b"D")], "D");
@@ -873,20 +1215,28 @@ fn local_base_refusals_create_no_session_and_dependency_move_cannot_drop_it() {
 
 #[test]
 fn quiet_scope_protects_workspace_head_tracked_files_not_main_index() {
-    let fx=Fx::with(&["tool"]); let repo=repo_name("tool"); let s=fx.sessions().new(None,std::slice::from_ref(&repo)).unwrap();
-    let mut w=s.manifest.repos[&repo].clone(); let main=fx.main("tool"); let original=fx.sb.head(&main);
+    let fx = Fx::with(&["tool"]);
+    let repo = repo_name("tool");
+    let s = fx
+        .sessions()
+        .new(None, std::slice::from_ref(&repo))
+        .unwrap();
+    let mut w = s.manifest.repos[&repo].clone();
+    let main = fx.main("tool");
+    let original = fx.sb.head(&main);
     fs::create_dir_all(main.join("node_modules")).unwrap();
-    fs::write(main.join("node_modules/tracked"),b"tracked").unwrap();
-    fx.sb.git(&main,&["add","-f","node_modules/tracked"]); fx.sb.git(&main,&["commit","-m","tracked dependency"]);
-    w.head=commit_oid(&fx.sb.head(&main));
-    fx.sb.git(&main,&["reset","--hard",&original]);
-    let cfg=&fx.config.repos[&repo];
-    let scope=strata_session::activity_scope(cfg,&fx.gits[&repo],fx.store(),&w).unwrap();
+    fs::write(main.join("node_modules/tracked"), b"tracked").unwrap();
+    fx.sb.git(&main, &["add", "-f", "node_modules/tracked"]);
+    fx.sb.git(&main, &["commit", "-m", "tracked dependency"]);
+    w.head = commit_oid(&fx.sb.head(&main));
+    fx.sb.git(&main, &["reset", "--hard", &original]);
+    let cfg = &fx.config.repos[&repo];
+    let scope = strata_session::activity_scope(cfg, &fx.gits[&repo], fx.store(), &w).unwrap();
     assert!(!scope.skip.contains(&"node_modules".to_string()));
-    let mut cfg=cfg.clone();
+    let mut cfg = cfg.clone();
     if !strata_apfs::volume_caps(&w.path).unwrap().case_sensitive {
-        cfg.deps_dirs=vec![rp("NODE_MODULES")];
-        let scope=strata_session::activity_scope(&cfg,&fx.gits[&repo],fx.store(),&w).unwrap();
+        cfg.deps_dirs = vec![rp("NODE_MODULES")];
+        let scope = strata_session::activity_scope(&cfg, &fx.gits[&repo], fx.store(), &w).unwrap();
         assert!(scope.fold);
         assert!(
             scope.skip.is_empty(),
@@ -931,4 +1281,136 @@ fn quiet_scope_protects_workspace_head_tracked_files_not_main_index() {
     .unwrap()
     .unwrap_err();
     assert_eq!(idle.reason, "recent_writes");
+}
+
+#[test]
+fn new_with_no_seed_caches_skips_caches_but_keeps_seeds_deps_shadow_git_and_rollback() {
+    let mut fx = Fx::new();
+    ignore(
+        &fx,
+        "tool",
+        "target/
+.next/
+.env.local
+",
+    );
+    ignore(
+        &fx,
+        "front",
+        "target/
+.next/
+.env.local
+",
+    );
+    for r in ["front", "tool"] {
+        fx.cfg_mut(r).seed_caches =
+            rps(&["src-tauri/target", ".next/cache", "node_modules/.cache"]);
+        fx.cfg_mut(r).seed_files = Some(rps(&[".env.local"]));
+        let m = fx.main(r);
+        fx.sb.write(&m, "src-tauri/target/debug/app", b"binary");
+        fx.sb.write(&m, ".next/cache/c.json", b"{}");
+        fx.sb.write(&m, "node_modules/.cache/x.bin", b"cached");
+        fx.sb.write(
+            &m,
+            ".env.local",
+            b"SECRET=1
+",
+        );
+    }
+    let s = fx.sessions();
+
+    // Default (no_seed_caches = false) copies seed_caches and seed_files.
+    let rep_default = s.new(None, &[fx.rn("tool")]).unwrap();
+    let wd = ws(&rep_default, "tool");
+    assert!(wd.join("src-tauri/target/debug/app").is_file());
+    assert!(wd.join(".next/cache/c.json").is_file());
+    assert!(wd.join("node_modules/.cache/x.bin").is_file());
+    assert_eq!(
+        fs::read(wd.join(".env.local")).unwrap(),
+        b"SECRET=1
+"
+    );
+
+    // With no_seed_caches = true: skips seed_caches, preserves base, deps, seed_files, siblings, shadow git, pins.
+    let rep_skip = s
+        .new_with_options(
+            Some("T-NOCACHE"),
+            &[fx.rn("tool")],
+            strata_session::Layout::Siblings,
+            None,
+            &std::collections::BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+    let ws_tool = ws(&rep_skip, "tool");
+    assert!(
+        !ws_tool.join("src-tauri/target").exists(),
+        "seed_caches must be skipped"
+    );
+    assert!(
+        !ws_tool.join(".next/cache").exists(),
+        "seed_caches must be skipped"
+    );
+    assert!(
+        !ws_tool.join("node_modules/.cache").exists(),
+        "nested seed_caches must be skipped"
+    );
+    assert_eq!(
+        fs::read(ws_tool.join(".env.local")).unwrap(),
+        b"SECRET=1
+",
+        "seed_files preserved"
+    );
+    assert!(ws_tool.join(".git").is_file(), "shadow git preserved");
+    // Sealed deps directory preserved.
+    let bdir = fx
+        .store()
+        .base_dir(&rep_skip.manifest.repos[&fx.rn("tool")].base);
+    for e in fs::read_dir(bdir.join("node_modules")).unwrap() {
+        let n = e.unwrap().file_name();
+        assert!(
+            fs::symlink_metadata(ws_tool.join("node_modules").join(&n)).is_ok(),
+            "{n:?} lost from deps"
+        );
+    }
+    // Sibling dir preserved.
+    let ws_front = ws(&rep_skip, "front");
+    assert!(ws_front.is_dir(), "sibling workspace preserved");
+    assert!(
+        ws_front.join(".git").is_file(),
+        "sibling shadow git preserved"
+    );
+    // Pin ref preserved.
+    let pin = format!("refs/strata/pins/{}", rep_skip.manifest.id.as_str());
+    assert!(
+        strata_gitio::Git::open(&fx.main("tool"))
+            .unwrap()
+            .read_ref(&pin)
+            .unwrap()
+            .is_some(),
+        "pin ref preserved"
+    );
+
+    // Failure rollback with no_seed_caches = true cleans up session dir and pin.
+    let dirs_before = fx.session_dirs();
+    s.arm(SessionSeam::FailAt {
+        phase: "new.seed_files@tool".into(),
+        errno: libc::EIO,
+    });
+    let err = s
+        .new_with_options(
+            Some("T-ROLLBACK"),
+            &[fx.rn("tool")],
+            strata_session::Layout::Only,
+            None,
+            &std::collections::BTreeMap::new(),
+            true,
+        )
+        .unwrap_err();
+    let _ = err;
+    assert_eq!(
+        fx.session_dirs(),
+        dirs_before,
+        "failed new --no-seed-caches must roll back directories"
+    );
 }

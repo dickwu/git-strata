@@ -849,7 +849,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"flow.lock"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"flow.lock"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 4),
+        Some(&"new.no_seed_caches"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"new.no_seed_caches"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

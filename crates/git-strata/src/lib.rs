@@ -280,6 +280,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
             repos,
             agent,
             base,
+            no_seed_caches,
         } => cmds::new(
             &ctx,
             ticket_flag,
@@ -288,6 +289,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
             &repos,
             agent.as_deref(),
             &base,
+            no_seed_caches,
             &ctx.wait,
         ),
         Cmd::Add { session, repo } => cmds::add(&ctx, session, &repo, &ctx.wait),

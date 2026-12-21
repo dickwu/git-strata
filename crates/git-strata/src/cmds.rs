@@ -144,6 +144,7 @@ pub fn new(
     repos: &[String],
     agent_flag: Option<&str>,
     bases: &[String],
+    no_seed_caches: bool,
     wait: &crate::args::WaitArgs,
 ) -> Result<Envelope> {
     // new-lock §4.2: the budget bounds only the retries; parse it before
@@ -199,6 +200,10 @@ pub fn new(
     let status = &operation.status;
     if !bases.is_empty() {
         strata_client::require_feature(status, "new.base")?;
+    }
+    if no_seed_caches {
+        strata_client::require_feature(status, "new.no_seed_caches")?;
+        params["no_seed_caches"] = json!(true);
     }
     let mut dropped = None;
     if let Some(a) = &agent {

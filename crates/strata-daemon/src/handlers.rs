@@ -1378,7 +1378,7 @@ impl<'d, 'a> Server<'d, 'a> {
     fn dispatch(&self, p: &Params) -> Result<Value> {
         let core = self.core();
         match p {
-            Params::New(p) => self.new_session(p.ticket.as_deref(), &p.repos, p.only, p.agent.clone(), &p.base),
+            Params::New(p) => self.new_session(p.ticket.as_deref(), &p.repos, p.only, p.agent.clone(), &p.base, p.no_seed_caches),
             Params::Add(p) => self.add_repos(&p.session, &p.repos),
             Params::Status(p) if p.summary || p.workspaces => {
                 self.status_summary(p.cwd.as_deref(), p.session.as_deref(), p.all, p.chains, p.summary, p.workspaces)
@@ -1853,6 +1853,7 @@ impl<'d, 'a> Server<'d, 'a> {
         only: bool,
         agent: Option<String>,
         bases: &BTreeMap<RepoName, String>,
+        no_seed_caches: bool,
     ) -> Result<Value> {
         // Validate before anything is written: a bad name creates nothing.
         let agent = agent.map(AgentName::try_from).transpose()?;
@@ -1860,11 +1861,14 @@ impl<'d, 'a> Server<'d, 'a> {
         writing();
         let t0 = std::time::Instant::now();
         let layout = if only { Layout::Only } else { Layout::Siblings };
-        let mut rep = match self
-            .d
-            .sessions
-            .new_at(ticket, repos, layout, agent.as_ref(), bases)
-        {
+        let mut rep = match self.d.sessions.new_with_options(
+            ticket,
+            repos,
+            layout,
+            agent.as_ref(),
+            bases,
+            no_seed_caches,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 for r in repos {

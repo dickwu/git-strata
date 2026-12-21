@@ -139,6 +139,18 @@ impl Sessions<'_> {
         agent: Option<&AgentName>,
         bases: &BTreeMap<RepoName, String>,
     ) -> Result<NewReport> {
+        self.new_with_options(ticket, repos, layout, agent, bases, false)
+    }
+
+    pub fn new_with_options(
+        &self,
+        ticket: Option<&str>,
+        repos: &[RepoName],
+        layout: Layout,
+        agent: Option<&AgentName>,
+        bases: &BTreeMap<RepoName, String>,
+        no_seed_caches: bool,
+    ) -> Result<NewReport> {
         if !bases.is_empty() && (layout != Layout::Only || bases.keys().any(|r| !repos.contains(r)))
         {
             return Err(StrataError::new(
@@ -150,7 +162,7 @@ impl Sessions<'_> {
         for rev in bases.values() {
             validate_base_rev(rev)?;
         }
-        let v = self.validate_new(ticket, repos, layout)?;
+        let v = self.validate_new(ticket, repos, layout, no_seed_caches)?;
         // new-lock §2.4a: a fence checkpoint before the head work.
         self.locks.check_fence(&v.members)?;
         // status-bar §11.2, §12.8: the daemon's `session_create` activity,
@@ -172,6 +184,9 @@ impl Sessions<'_> {
                 }
                 if let Some(agent) = agent {
                     command.push_str(&format!(" --agent {}", quote(agent.as_str())));
+                }
+                if no_seed_caches {
+                    command.push_str(" --no-seed-caches");
                 }
                 if let Some(d) = &mut e.detail {
                     d["fix"] = json!(command);
@@ -196,7 +211,7 @@ impl Sessions<'_> {
         let planned = dispatch::each_repo(&all, &|_| Ok(()), &|r| {
             let (_, tree) = &heads[r];
             let bg = self.base_flow(r, tree, None)?;
-            let plan = self.plan_repo(r, &bg, tree, v.tracked.contains(r))?;
+            let plan = self.plan_repo(r, &bg, tree, v.tracked.contains(r) && !no_seed_caches)?;
             Ok((bg, plan))
         })?;
         let plans: BTreeMap<RepoName, (BaseGen, Plan)> = planned.into_iter().collect();
@@ -242,7 +257,7 @@ impl Sessions<'_> {
         }
 
         // Phase D, steps 12-14.
-        self.build_layout(&manifest, &plans, enroll, &observed)?;
+        self.build_layout(&manifest, &plans, enroll, &observed, no_seed_caches)?;
 
         // Step 15: observe main; failures are warnings only.
         observed.step("observe");
@@ -307,10 +322,11 @@ impl Sessions<'_> {
         plans: &BTreeMap<RepoName, (BaseGen, Plan)>,
         enroll: MutexGuard<'_, ()>,
         observed: &crate::observe::Observed,
+        no_seed_caches: bool,
     ) -> Result<()> {
         let at = Mutex::new(("root", None::<RepoName>));
         let owned = Mutex::new(Vec::new());
-        match self.layout_steps(m, plans, &at, &owned, enroll, observed) {
+        match self.layout_steps(m, plans, &at, &owned, enroll, observed, no_seed_caches) {
             Ok(()) => Ok(()),
             Err(e) if crate::seams::is_stop(&e) => Err(e),
             Err(e) => {
@@ -402,6 +418,7 @@ impl Sessions<'_> {
         err
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn layout_steps(
         &self,
         m: &SessionManifest,
@@ -410,6 +427,7 @@ impl Sessions<'_> {
         owned: &Mutex<Vec<(PathBuf, crate::orphans::Ident)>>,
         enroll: MutexGuard<'_, ()>,
         observed: &crate::observe::Observed,
+        no_seed_caches: bool,
     ) -> Result<()> {
         let id = &m.id;
         let proot = &self.config.paths.root;
@@ -476,7 +494,7 @@ impl Sessions<'_> {
         // 13.1 and 13.4. Each tracked repo's seed caches are cloned by a
         // background worker as soon as that repo's workspace is cloned
         // (D54), overlapping the other repos' clones only (D56).
-        let wants_cache = |r: &RepoName| m.repos[r].tracked;
+        let wants_cache = |r: &RepoName| !no_seed_caches && m.repos[r].tracked;
         let (tx, rx) = std::sync::mpsc::channel::<RepoName>();
         let tx = Mutex::new(Some(tx));
         let rx = Mutex::new(rx);
