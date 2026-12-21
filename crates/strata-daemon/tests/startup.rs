@@ -767,3 +767,112 @@ fn plist_gives_launchd_the_daemon_socket() {
         assert!(!text.contains("LaunchConstraint"), "{text}");
     }
 }
+
+#[test]
+fn startup_reconciles_unknown_publish_from_local_tracking_ref() {
+    let fx = Dfx::new();
+    let (unknown, tip) = {
+        let core = fx.prepare().unwrap();
+        let d = Daemon::start(&core).unwrap();
+        let id = {
+            let _catalog = core.admit();
+            d.sessions.new(None, &[repo_name("tool")]).unwrap()
+        }
+        .manifest
+        .id;
+        fx.sb.write(&ws(&core, &id, "tool"), "src/a.ts", b"a\n");
+        let cp = checkpoint(&core, &id, "tool");
+        let tip = core.gits[&repo_name("tool")]
+            .read_ref(&strata_gitio::remote_ref("origin", "main"))
+            .unwrap()
+            .expect("origin/main tracking ref");
+        let now = SystemTime::now();
+        let unknown = core
+            .store
+            .record_publish(&group(vec![batch(&id, "tool", cp.id, &["src/a.ts"])]), now)
+            .unwrap();
+        assert!(
+            core.store
+                .set_publish_phase(
+                    unknown,
+                    PublishPhase::Running,
+                    PublishPhase::Unknown,
+                    Some(&json!({ "repo": "tool", "commit": tip.as_str() })),
+                    now
+                )
+                .unwrap()
+        );
+        drop(d);
+        core.close().unwrap();
+        (unknown, tip)
+    };
+
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    assert_eq!(unknown_ids(&status(&d)), Vec::<u64>::new());
+    let rec = core.store.publish_record(unknown).unwrap().unwrap();
+    assert_eq!(rec.phase, PublishPhase::Done);
+    assert_eq!(rec.outcome.unwrap()["reconciled"]["remote"], tip.as_str());
+    assert_eq!(push_calls(&core), Vec::<String>::new());
+    drop(d);
+    core.close().unwrap();
+}
+
+#[test]
+fn startup_with_unreachable_remote_does_not_block_or_fail() {
+    let fx = Dfx::new();
+    let unknown = {
+        let core = fx.prepare().unwrap();
+        let d = Daemon::start(&core).unwrap();
+        let id = {
+            let _catalog = core.admit();
+            d.sessions.new(None, &[repo_name("tool")]).unwrap()
+        }
+        .manifest
+        .id;
+        fx.sb.write(&ws(&core, &id, "tool"), "src/a.ts", b"a\n");
+        let cp = checkpoint(&core, &id, "tool");
+        let now = SystemTime::now();
+        let unknown = core
+            .store
+            .record_publish(&group(vec![batch(&id, "tool", cp.id, &["src/a.ts"])]), now)
+            .unwrap();
+        assert!(
+            core.store
+                .set_publish_phase(
+                    unknown,
+                    PublishPhase::Running,
+                    PublishPhase::Unknown,
+                    Some(&json!({ "repo": "tool", "commit": "0000000000000000000000000000000000000000" })),
+                    now
+                )
+                .unwrap()
+        );
+        drop(d);
+        core.close().unwrap();
+        unknown
+    };
+
+    // Point origin to an unreachable remote URL; startup must not hang or fail.
+    fx.sb.git(
+        &fx.main("tool"),
+        &["remote", "set-url", "origin", "http://127.0.0.1:1/offline-remote.git"],
+    );
+
+    let t0 = std::time::Instant::now();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "startup should not block on unreachable remote, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(unknown_ids(&status(&d)), vec![unknown]);
+    assert_eq!(
+        core.store.publish_record(unknown).unwrap().unwrap().phase,
+        PublishPhase::Unknown
+    );
+    assert_eq!(push_calls(&core), Vec::<String>::new());
+    drop(d);
+    core.close().unwrap();
+}

@@ -2679,7 +2679,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 }
                 writing();
                 let bound = token.as_ref().map(|_| shown.get(&repo).cloned().flatten());
-                self.with_publish_ctx(&repo, |ctx| {
+                let res = self.with_publish_ctx(&repo, |ctx| {
                     strata_publish::publish_with_messages(
                         ctx,
                         &group,
@@ -2687,7 +2687,9 @@ impl<'d, 'a> Server<'d, 'a> {
                         bound.clone(),
                         &messages,
                     )
-                })
+                });
+                core.sync_unknown_publish_warnings();
+                res
             })();
             match r {
                 Ok(p) => done.push(json!({
@@ -2868,6 +2870,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 })));
             }
             let Some(tip) = tip else {
+                core.reconcile_unknown_from_tracking_locked(git, repo, &branch);
                 return Err(StrataError::new(
                     Code::NoCommit,
                     format!("the publish chain of {repo} has no commit to push"),
@@ -2909,6 +2912,9 @@ impl<'d, 'a> Server<'d, 'a> {
             }
             if matches!(r, Ok(strata_types::PushOutcome::Pushed)) {
                 resolve::settle_push_scenes(core, git, repo, &branch, &tip, dest.as_ref());
+                core.reconcile_unknown_locked(git, repo, &branch, &tip);
+            } else if r.as_ref().is_err_and(|e| e.code == Code::NoCommit) {
+                core.reconcile_unknown_from_tracking_locked(git, repo, &branch);
             }
             Ok((r?, tip))
         })?;

@@ -95,16 +95,76 @@ pub struct AfterNew {
 }
 
 impl Core {
+    /// Remove `DaemonWarning::UnknownPublish` entries for reconciled publish IDs.
+    pub(crate) fn clear_unknown_publish_warnings(&self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        self.warnings
+            .remove(|w| matches!(w, DaemonWarning::UnknownPublish { id } if ids.contains(id)));
+    }
+
+    /// Drop any in-memory `DaemonWarning::UnknownPublish` whose row is no longer
+    /// `Unknown` in the store (e.g., reconciled to `Done` by `publish`).
+    pub(crate) fn sync_unknown_publish_warnings(&self) {
+        let Ok(open) = self.store.open_publishes() else {
+            return;
+        };
+        let still_unknown: std::collections::BTreeSet<u64> = open
+            .into_iter()
+            .filter(|r| r.phase == strata_store::PublishPhase::Unknown)
+            .map(|r| r.group.id)
+            .collect();
+        self.warnings.remove(|w| {
+            matches!(w, DaemonWarning::UnknownPublish { id } if !still_unknown.contains(id))
+        });
+    }
+
+    /// Reconcile `Unknown` publish rows of `repo` against a verified remote
+    /// `tip` of `origin/<branch>` and clear their in-memory warnings immediately.
+    /// Caller holds `repo`'s write lock.
+    pub(crate) fn reconcile_unknown_locked(
+        &self,
+        git: &Git,
+        repo: &RepoName,
+        branch: &str,
+        tip: &CommitOid,
+    ) -> Vec<u64> {
+        let ids = strata_publish::reconcile_unknown_at(&self.store, git, repo, branch, tip);
+        self.clear_unknown_publish_warnings(&ids);
+        ids
+    }
+
+    /// Local-only reconciliation of `Unknown` publish rows of `repo` against the
+    /// local tracking ref `refs/strata/remotes/origin/<branch>`, clearing their
+    /// in-memory warnings immediately. Caller holds `repo`'s write lock.
+    pub(crate) fn reconcile_unknown_from_tracking_locked(
+        &self,
+        git: &Git,
+        repo: &RepoName,
+        branch: &str,
+    ) -> Vec<u64> {
+        let ids = strata_publish::reconcile_unknown_from_tracking(&self.store, git, repo, branch);
+        self.clear_unknown_publish_warnings(&ids);
+        ids
+    }
+
     /// §5.7 for one repo: take the repo write lock and advance its
     /// default branch's anchor. A failed transaction adds
     /// `AnchorNotAdvanced` and returns the `Unknown`.
     pub fn advance_anchor(&self, repo: &RepoName) -> Result<AnchorStep> {
         let _catalog = self.admit();
         let git = self.git(repo)?;
-        let branch = self.repo_cfg(repo)?.default_branch.clone();
-        let r = self
-            .locks
-            .with_repo(repo, || advance_anchor_locked(git, &branch));
+        let rc = self.repo_cfg(repo)?;
+        let branch = rc.default_branch.clone();
+        let publish_branch = rc.publish.branch.clone();
+        let r = self.locks.with_repo(repo, || {
+            let step = advance_anchor_locked(git, &branch)?;
+            if publish_branch == branch {
+                self.reconcile_unknown_from_tracking_locked(git, repo, &publish_branch);
+            }
+            Ok(step)
+        });
         if let Err(e) = &r
             && e.code == Code::Unknown
             && reason_of(e) == Some("anchor_transaction")

@@ -216,7 +216,13 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
                 let r = core.git(repo)?.fetch("origin", &cfg.default_branch);
                 let at = SystemTime::now();
                 core.store.record_fetch(repo,r.is_ok(),r.as_ref().err().map(|e|e.message.as_str()),at)?;
-                if r.is_ok() { crate::fetch_after::advance_anchor_locked(core.git(repo)?,&cfg.default_branch)?; }
+                if let Ok(tip) = &r {
+                    let git = core.git(repo)?;
+                    crate::fetch_after::advance_anchor_locked(git, &cfg.default_branch)?;
+                    if cfg.publish.branch == cfg.default_branch {
+                        core.reconcile_unknown_locked(git, repo, &cfg.publish.branch, tip);
+                    }
+                }
                 Ok(json!({"ok":r.is_ok(),"at":strata_types::serde_rfc3339::format(&at).unwrap_or_default(),"error":r.err()}))
             })?;
             fetched.insert(repo.clone(), result);

@@ -786,7 +786,10 @@ impl<'a> Daemon<'a> {
                 });
             }
         }
-        // 10. Running → Unknown, then report every Unknown. No push, no replay.
+        // 10. Running → Unknown, then reconcile any Unknown row whose commit is
+        // already on the local tracking ref of origin/<publish.branch> (no
+        // network at startup, so offline remotes never block). Report every
+        // remaining Unknown. No push, no replay.
         let now = SystemTime::now();
         for rec in core.store.open_publishes()? {
             let id = rec.group.id;
@@ -799,7 +802,20 @@ impl<'a> Daemon<'a> {
                     now,
                 )?;
             }
-            core.warnings.add(DaemonWarning::UnknownPublish { id });
+        }
+        for (repo, git) in core.gits.iter() {
+            let Some(rc) = core.config.repos.get(repo) else {
+                continue;
+            };
+            let _ = core.locks.with_repo(repo, || {
+                core.reconcile_unknown_from_tracking_locked(git, repo, &rc.publish.branch);
+                Ok(())
+            });
+        }
+        for rec in core.store.open_publishes()? {
+            if rec.phase == PublishPhase::Unknown {
+                core.warnings.add(DaemonWarning::UnknownPublish { id: rec.group.id });
+            }
         }
         // rm-followups §1.6 rule 4: each repo's rebase_pending rows are
         // reconstructed under its write lock (no publish runs yet).

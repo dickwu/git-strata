@@ -104,6 +104,7 @@ fn fetch_due_inner(
                     RefUpdate::set(&tracking, fetched.clone(), expected.clone()),
                 ])?;
                 crate::fetch_after::advance_anchor_locked(git, &cfg.default_branch)?;
+                core.reconcile_unknown_locked(git, repo, &cfg.publish.branch, &fetched);
                 let tip = strata_deps::main_tip(ctx.cfg, git)?;
                 if let Some(p) = prepared.iter().find(|p| Some(&p.head) == tip.as_ref()) {
                     // Observation is required even when source following is off.

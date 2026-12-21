@@ -719,7 +719,8 @@ pub fn chain_resolve(
                 SystemTime::now(),
             );
         }
-        fetched?;
+        let fetched_tip = fetched?;
+        core.reconcile_unknown_locked(git, repo, &branch, &fetched_tip);
         let (chain, c) = rewound_or_diverged(strata_deps::publish_chain(git, &branch)?)?;
         let (o, a) = (chain.origin.clone(), chain.anchor.clone());
         let mut done = ChainResolved {
@@ -1051,7 +1052,8 @@ pub(crate) fn push_replaying(
             SystemTime::now(),
         );
     }
-    fetched?;
+    let fetched_tip = fetched?;
+    core.reconcile_unknown_locked(git, repo, branch, &fetched_tip);
     let chain = strata_deps::publish_chain(git, branch)?;
     let mut plan = None;
     let mut supplies = Vec::new();
@@ -1164,6 +1166,7 @@ pub(crate) fn push_replaying(
     );
     if matches!(r, Ok(PushOutcome::Pushed)) {
         settle_push_scenes(core, git, repo, branch, &tip, dest.as_ref());
+        core.reconcile_unknown_locked(git, repo, branch, &tip);
     }
     r.map(|_| tip)
 }

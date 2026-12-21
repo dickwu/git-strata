@@ -3274,3 +3274,237 @@ fn gc_purge_now_and_no_trash_shapes() {
     drop(d);
     core.close().unwrap();
 }
+
+/// Auto-reconciling an `Unknown` publish row via `git-strata push`, periodic
+/// fetch, or the next `publish` transitions the row to `Done` and immediately
+/// removes `DaemonWarning::UnknownPublish { id }` from in-memory warnings
+/// without restarting the daemon; when origin does NOT contain the commit, both
+/// the row and the warning stay.
+#[test]
+fn unknown_publish_reconciled_by_push_and_periodic_fetch_clears_warning() {
+    let fx = Dfx::new();
+    let hook = origin_dir(&fx).join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+    let t0 = std::time::Instant::now();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sock = fx.socket();
+    let core = fx.prepare().unwrap();
+    strata_publish::seams::set_push_timeout(
+        &core.gits[&repo_name("tool")],
+        Some(Duration::from_millis(300)),
+    );
+    let d = Daemon::start(&core).unwrap();
+    serving(&d, || {
+        let id = new_session(&sock);
+        let root = ws(&core, &id, "tool");
+        external(&root, "printf 'export const a = 42\\n' > src/index.ts");
+        let cp = ok(call(
+            &sock,
+            "checkpoint",
+            json!({
+                "session": id, "repo": "tool",
+                "reason": reason_json(CheckpointReason::Manual { message: "m".into() }), "paths": [],
+            }),
+        ));
+        let cp_id = serde_json::from_value(cp["checkpoint"]["id"].clone()).unwrap();
+        let g = group(vec![batch(&id, "tool", cp_id, &["src/index.ts"])]);
+
+        let r = call(&sock, "publish", json!({ "group": g }));
+        assert_eq!(r["ok"], json!(false), "{r:#}");
+        assert_eq!(r["error"]["code"], "Unknown", "{r:#}");
+        let rows = core.store.open_publishes().unwrap();
+        assert_eq!(rows.len(), 1);
+        let unknown = rows[0].group.id;
+        let dst = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(unknown_ids(&dst), vec![unknown], "{dst:#}");
+
+        strata_publish::seams::set_push_timeout(&core.gits[&repo_name("tool")], None);
+        std::thread::sleep(Duration::from_secs(3).saturating_sub(t0.elapsed()));
+        fs::remove_file(&hook).unwrap();
+
+        // Origin still does NOT contain the commit: periodic fetch leaves the
+        // row Unknown and keeps the warning.
+        let step = strata_daemon::periodic_fetch::fetch_due(
+            &core,
+            &repo_name("tool"),
+            std::time::SystemTime::now() + Duration::from_secs(3600),
+        )
+        .unwrap();
+        assert_eq!(step, strata_daemon::periodic_fetch::FetchStep::Fetched);
+        assert_eq!(
+            core.store.publish_record(unknown).unwrap().unwrap().phase,
+            PublishPhase::Unknown
+        );
+        let dst = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(unknown_ids(&dst), vec![unknown], "warning stays when origin lacks commit: {dst:#}");
+
+        // Now run `push` RPC: pushes the commit to origin, reconciles the row
+        // to Done, and immediately clears UnknownPublish without restart.
+        let pushed = ok(call(&sock, "push", json!({ "repo": "tool", "shown": null })));
+        assert_eq!(pushed["push"]["kind"], "Pushed", "{pushed:#}");
+        assert_eq!(
+            core.store.publish_record(unknown).unwrap().unwrap().phase,
+            PublishPhase::Done
+        );
+        let dst = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(unknown_ids(&dst), Vec::<u64>::new(), "warning cleared without restart: {dst:#}");
+    });
+    drop(d);
+    core.close().unwrap();
+}
+
+#[test]
+fn unknown_publish_reconciled_after_external_push_via_periodic_fetch_clears_warning() {
+    let fx = Dfx::new();
+    let hook = origin_dir(&fx).join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+    let t0 = std::time::Instant::now();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sock = fx.socket();
+    let chain = strata_publish::chain_ref("main");
+    let core = fx.prepare().unwrap();
+    strata_publish::seams::set_push_timeout(
+        &core.gits[&repo_name("tool")],
+        Some(Duration::from_millis(300)),
+    );
+    let d = Daemon::start(&core).unwrap();
+    serving(&d, || {
+        let id = new_session(&sock);
+        let root = ws(&core, &id, "tool");
+        external(&root, "printf 'export const b = 7\\n' > src/index.ts");
+        let cp = ok(call(
+            &sock,
+            "checkpoint",
+            json!({
+                "session": id, "repo": "tool",
+                "reason": reason_json(CheckpointReason::Manual { message: "m".into() }), "paths": [],
+            }),
+        ));
+        let cp_id = serde_json::from_value(cp["checkpoint"]["id"].clone()).unwrap();
+        let g = group(vec![batch(&id, "tool", cp_id, &["src/index.ts"])]);
+
+        let r = call(&sock, "publish", json!({ "group": g }));
+        assert_eq!(r["ok"], json!(false), "{r:#}");
+        assert_eq!(r["error"]["code"], "Unknown", "{r:#}");
+        let unknown = core.store.open_publishes().unwrap()[0].group.id;
+        let commit = core.gits[&repo_name("tool")]
+            .read_ref(&chain)
+            .unwrap()
+            .expect("chain commit");
+        let dst = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(unknown_ids(&dst), vec![unknown], "{dst:#}");
+
+        strata_publish::seams::set_push_timeout(&core.gits[&repo_name("tool")], None);
+        std::thread::sleep(Duration::from_secs(3).saturating_sub(t0.elapsed()));
+        fs::remove_file(&hook).unwrap();
+
+        // Simulate an external terminal `git push` directly to origin so
+        // origin/main has the commit while strata's tracking ref is still stale.
+        fx.sb.git(
+            &fx.main("tool"),
+            &["push", "origin", &format!("{}:refs/heads/main", commit.as_str())],
+        );
+
+        // Periodic fetch discovers the commit on origin, reconciles the row to
+        // Done, and clears UnknownPublish from core.warnings immediately.
+        let step = strata_daemon::periodic_fetch::fetch_due(
+            &core,
+            &repo_name("tool"),
+            std::time::SystemTime::now() + Duration::from_secs(3600),
+        )
+        .unwrap();
+        assert_eq!(step, strata_daemon::periodic_fetch::FetchStep::Fetched);
+        let rec = core.store.publish_record(unknown).unwrap().unwrap();
+        assert_eq!(rec.phase, PublishPhase::Done);
+        assert_eq!(rec.outcome.unwrap()["reconciled"]["remote"], commit.as_str());
+        let dst = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(unknown_ids(&dst), Vec::<u64>::new(), "warning cleared after periodic fetch: {dst:#}");
+    });
+    drop(d);
+    core.close().unwrap();
+}
+
+#[test]
+fn unknown_publish_reconciled_by_next_publish_clears_warning_immediately() {
+    let fx = Dfx::new();
+    let hook = origin_dir(&fx).join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+    let t0 = std::time::Instant::now();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let sock = fx.socket();
+    let chain = strata_publish::chain_ref("main");
+    let core = fx.prepare().unwrap();
+    strata_publish::seams::set_push_timeout(
+        &core.gits[&repo_name("tool")],
+        Some(Duration::from_millis(300)),
+    );
+    let d = Daemon::start(&core).unwrap();
+    serving(&d, || {
+        let id = new_session(&sock);
+        let root = ws(&core, &id, "tool");
+        external(&root, "printf 'export const a = 1\\n' > src/index.ts");
+        let cp = ok(call(
+            &sock,
+            "checkpoint",
+            json!({
+                "session": id, "repo": "tool",
+                "reason": reason_json(CheckpointReason::Manual { message: "m1".into() }), "paths": [],
+            }),
+        ));
+        let cp_id = serde_json::from_value(cp["checkpoint"]["id"].clone()).unwrap();
+        let g1 = group(vec![batch(&id, "tool", cp_id, &["src/index.ts"])]);
+
+        let r = call(&sock, "publish", json!({ "group": g1 }));
+        assert_eq!(r["ok"], json!(false), "{r:#}");
+        let unknown = core.store.open_publishes().unwrap()[0].group.id;
+        let commit = core.gits[&repo_name("tool")]
+            .read_ref(&chain)
+            .unwrap()
+            .expect("chain commit");
+        assert_eq!(unknown_ids(&ok(call(&sock, "daemon_status", json!({})))), vec![unknown]);
+
+        strata_publish::seams::set_push_timeout(&core.gits[&repo_name("tool")], None);
+        std::thread::sleep(Duration::from_secs(3).saturating_sub(t0.elapsed()));
+        fs::remove_file(&hook).unwrap();
+
+        // Push externally so origin/main contains the commit.
+        fx.sb.git(
+            &fx.main("tool"),
+            &["push", "origin", &format!("{}:refs/heads/main", commit.as_str())],
+        );
+
+        // Next publish reconciles the Unknown row and must clear the in-memory warning.
+        let id2 = new_session(&sock);
+        let root2 = ws(&core, &id2, "tool");
+        external(&root2, "printf 'export const c = 3\\n' > src/other.ts");
+        let cp2 = ok(call(
+            &sock,
+            "checkpoint",
+            json!({
+                "session": id2, "repo": "tool",
+                "reason": reason_json(CheckpointReason::Manual { message: "m2".into() }), "paths": [],
+            }),
+        ));
+        let cp2_id = serde_json::from_value(cp2["checkpoint"]["id"].clone()).unwrap();
+        let g2 = group(vec![batch(&id2, "tool", cp2_id, &["src/other.ts"])]);
+        ok(call(&sock, "publish", json!({ "group": g2 })));
+
+        assert_eq!(
+            core.store.publish_record(unknown).unwrap().unwrap().phase,
+            PublishPhase::Done
+        );
+        let dst = ok(call(&sock, "daemon_status", json!({})));
+        assert_eq!(unknown_ids(&dst), Vec::<u64>::new(), "warning cleared by next publish: {dst:#}");
+    });
+    drop(d);
+    core.close().unwrap();
+}

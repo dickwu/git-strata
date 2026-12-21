@@ -818,3 +818,39 @@ fn unknown_row_is_reconciled_when_the_remote_has_the_commit() {
     assert_eq!(o["push"]["kind"], "Pushed", "{o}");
     assert!(o["reconciled"]["remote"].is_string(), "{o}");
 }
+
+#[test]
+fn reconcile_unknown_at_and_from_tracking_respect_remote_containment() {
+    let fx = fx();
+    let t0 = Instant::now();
+    hook(&fx, "sleep 2\nexit 1");
+    seams::set_push_timeout(fx.git_of("tool"), Some(Duration::from_millis(300)));
+    let (_s, g) = edit(&fx, "src/index.ts", b"export const a = 99\n");
+    let e = run(&fx, &g, None).unwrap_err();
+    assert_eq!(e.code, Code::Unknown, "{e:?}");
+    let c = commit_of(&e);
+    let id = last_row(&fx).group.id;
+    assert_eq!(row(&fx, id).phase, PublishPhase::Unknown);
+    seams::set_push_timeout(fx.git_of("tool"), None);
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(t0.elapsed()));
+    fs::remove_file(origin_dir(&fx).join("hooks/pre-receive")).unwrap();
+
+    // Local tracking ref does not contain `c` yet: stays Unknown.
+    let tool = repo_name("tool");
+    assert!(strata_publish::reconcile_unknown_from_tracking(fx.store(), fx.git_of("tool"), &tool, "main").is_empty());
+    assert_eq!(row(&fx, id).phase, PublishPhase::Unknown);
+
+    // Push the commit to origin (updates tracking ref): now reconciles to Done.
+    let st = staging_for(&fx, &c);
+    let cfg = fx.config.repos[&tool].clone();
+    assert_eq!(push(fx.git_of("tool"), &cfg, &tool, &st, None).unwrap(), PushOutcome::Pushed);
+    let reconciled = strata_publish::reconcile_unknown_from_tracking(fx.store(), fx.git_of("tool"), &tool, "main");
+    assert_eq!(reconciled, vec![id]);
+    let r = row(&fx, id);
+    assert_eq!(r.phase, PublishPhase::Done);
+    let o = r.outcome.unwrap();
+    assert_eq!(o["commit"], c.as_str(), "{o}");
+    assert_eq!(o["push"]["kind"], "Pushed", "{o}");
+    assert_eq!(o["reconciled"]["remote"], c.as_str(), "{o}");
+    assert_eq!(o["reconciled"]["branch"], "main", "{o}");
+}

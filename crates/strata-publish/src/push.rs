@@ -394,8 +394,12 @@ fn report_json(s: &SessionId, r: &RebaseReport) -> Value {
     v
 }
 
+fn outcome_base_for(repo: &RepoName) -> Value {
+    json!({ "repo": repo.as_str(), "commit": null, "checks_ran": null, "push": null, "warnings": [], "rebase": [] })
+}
+
 fn outcome_base(ctx: &Ctx) -> Value {
-    json!({ "repo": ctx.repo.as_str(), "commit": null, "checks_ran": null, "push": null, "warnings": [], "rebase": [] })
+    outcome_base_for(ctx.repo)
 }
 
 /// Close the row after a failure: named and nothing written → `Done` with
@@ -468,7 +472,7 @@ fn is_bare_refusal(e: &StrataError) -> bool {
 /// The commit an `Unknown` row wrote: `outcome.commit`, else the applied
 /// chain-ref update recorded for the row (a row closed by startup has no
 /// outcome).
-pub(crate) fn row_commit(ctx: &Ctx, r: &strata_store::PublishRecord) -> Option<CommitOid> {
+fn row_commit_in(store: &strata_store::Store, r: &strata_store::PublishRecord) -> Option<CommitOid> {
     if let Some(c) = r
         .outcome
         .as_ref()
@@ -477,8 +481,69 @@ pub(crate) fn row_commit(ctx: &Ctx, r: &strata_store::PublishRecord) -> Option<C
     {
         return CommitOid::try_from(c.to_owned()).ok();
     }
-    let changes = ctx.store.ref_changes(r.group.id).ok()?;
+    let changes = store.ref_changes(r.group.id).ok()?;
     changes.into_iter().rev().find(|c| c.op == RefOp::UpdateRef && c.outcome == RefOutcome::Applied).map(|c| c.new)
+}
+
+pub(crate) fn row_commit(ctx: &Ctx, r: &strata_store::PublishRecord) -> Option<CommitOid> {
+    row_commit_in(ctx.store, r)
+}
+
+/// Reconcile any `Unknown` publish rows for `repo` whose recorded commit is
+/// contained in `tip` (the verified tip of `origin/<branch>`). Rows whose
+/// commit is not an ancestor of `tip` stay `Unknown`; nothing is replayed.
+/// Returns the publish IDs transitioned from `Unknown` to `Done`.
+/// The caller holds `repo`'s write lock (or calls during exclusive startup).
+pub fn reconcile_unknown_at(
+    store: &strata_store::Store,
+    git: &Git,
+    repo: &RepoName,
+    branch: &str,
+    tip: &CommitOid,
+) -> Vec<u64> {
+    let Ok(open) = store.open_publishes() else { return Vec::new() };
+    let rows: Vec<_> = open
+        .into_iter()
+        .filter(|r| r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *repo))
+        .collect();
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut reconciled = Vec::new();
+    for row in &rows {
+        let Some(c) = row_commit_in(store, row) else { continue };
+        if !git.is_ancestor(&c, tip).unwrap_or(false) {
+            continue;
+        }
+        let mut o = row.outcome.clone().filter(Value::is_object).unwrap_or_else(|| outcome_base_for(repo));
+        o["commit"] = json!(c.as_str());
+        o["push"] = serde_json::to_value(PushOutcome::Pushed).unwrap_or(Value::Null);
+        o["reconciled"] = json!({ "remote": tip.as_str(), "branch": branch });
+        match store.set_publish_phase(row.group.id, PublishPhase::Unknown, PublishPhase::Done, Some(&o), now()) {
+            Ok(true) => {
+                tracing::info!(publish = row.group.id, commit = c.as_str(), "unknown publish reconciled: the remote has the commit");
+                reconciled.push(row.group.id);
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(publish = row.group.id, error = %e.message, "unknown publish not reconciled"),
+        }
+    }
+    reconciled
+}
+
+/// Local-only reconciliation against the already-fetched remote tracking ref
+/// `refs/strata/remotes/origin/<branch>`. Does no network I/O and never blocks
+/// on an offline remote.
+pub fn reconcile_unknown_from_tracking(
+    store: &strata_store::Store,
+    git: &Git,
+    repo: &RepoName,
+    branch: &str,
+) -> Vec<u64> {
+    let Ok(Some(tip)) = git.read_ref(&remote_ref(REMOTE, branch)) else {
+        return Vec::new();
+    };
+    reconcile_unknown_at(store, git, repo, branch, &tip)
 }
 
 /// Review P0-2: the way out of an `Unknown` row. Before the §6 check, the
@@ -486,17 +551,14 @@ pub(crate) fn row_commit(ctx: &Ctx, r: &strata_store::PublishRecord) -> Option<C
 /// lock: a row whose commit is now contained in `origin/<branch>` (fetched
 /// here) did land, so it closes `Done` with `push = Pushed` and
 /// `reconciled` naming the remote tip. A row whose commit is not on the
-/// remote stays `Unknown` (status keeps reporting it); the human pushes
-/// the chain with `git-strata push REPO` (which pushes that commit when
-/// it is still on the chain) and the next publish reconciles. Nothing is
-/// replayed. Fetch or git failures leave the rows as they are.
+/// remote stays `Unknown` (status keeps reporting it). Nothing is replayed.
+/// Fetch or git failures leave the rows as they are.
 fn reconcile_unknown(ctx: &Ctx) {
     let Ok(open) = ctx.store.open_publishes() else { return };
-    let rows: Vec<_> = open
-        .into_iter()
-        .filter(|r| r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *ctx.repo))
-        .collect();
-    if rows.is_empty() {
+    if !open
+        .iter()
+        .any(|r| r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *ctx.repo))
+    {
         return;
     }
     let branch = &ctx.cfg.publish.branch;
@@ -506,20 +568,7 @@ fn reconcile_unknown(ctx: &Ctx) {
             let _ = ctx.store.record_fetch(ctx.repo, fetched.is_ok(), fetched.as_ref().err().map(|e| e.message.as_str()), SystemTime::now());
         }
         let tip = fetched?;
-        for row in &rows {
-            let Some(c) = row_commit(ctx, row) else { continue };
-            if !ctx.git.is_ancestor(&c, &tip).unwrap_or(false) {
-                continue;
-            }
-            let mut o = row.outcome.clone().filter(Value::is_object).unwrap_or_else(|| outcome_base(ctx));
-            o["commit"] = json!(c.as_str());
-            o["push"] = serde_json::to_value(PushOutcome::Pushed).unwrap_or(Value::Null);
-            o["reconciled"] = json!({ "remote": tip.as_str(), "branch": branch });
-            match ctx.store.set_publish_phase(row.group.id, PublishPhase::Unknown, PublishPhase::Done, Some(&o), now()) {
-                Ok(_) => tracing::info!(publish = row.group.id, commit = c.as_str(), "unknown publish reconciled: the remote has the commit"),
-                Err(e) => tracing::warn!(publish = row.group.id, error = %e.message, "unknown publish not reconciled"),
-            }
-        }
+        let _ = reconcile_unknown_at(ctx.store, ctx.git, ctx.repo, branch, &tip);
         Ok(())
     });
     if let Err(e) | Ok(Err(e)) = r {

@@ -517,7 +517,7 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 | 检查要的兄弟补不上（D21） | `InvalidInput`（`siblings_missing`）。`detail`：`repo`、`session`（L）、`missing[]`（`repo`、`why` 为 `main_tip_unavailable` / `base_unavailable` / `base_collected` / `clone_failed`、`next`、`cause`）、`fix` = `git-strata add --session <L> --repo …` | 第 1 步拒绝时无行、无目录；第 4 步拒绝时目录已删完，行按 D16 收成 `Done`。兄弟的锚点前移若已完成，那是做完的副作用 |
 | 等兄弟的 repo 锁超时 | `Busy`，`detail.sibling` | 无行、无目录 |
 
-`Unknown` 的行挡住这个 repo 的下一次发布，直到它对上账（D19）：每次发布在第 2 步之前，拿 repo 写锁 fetch 一次，行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新）已在 `origin/<branch>` 里 → 行收成 `Done`，`push = Pushed`，`reconciled = { remote, branch }`。不在远端 → 行仍 `Unknown`，照旧 `Busy publish_unknown`；人用 `git-strata push REPO` 把链推上去之后，下一次发布对上账。什么都不重放。fetch 或 git 失败时行不动。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
+`Unknown` 的行挡住这个 repo 的下一次发布，直到它对上账（D19）：每次发布在第 2 步之前，拿 repo 写锁 fetch 一次，行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新）已在 `origin/<branch>` 里 → 行收成 `Done`，`push = Pushed`，`reconciled = { remote, branch }`。不在远端 → 行仍 `Unknown`，照旧 `Busy publish_unknown`；人用 `git-strata push REPO` 把链推上去，或后台/其他操作 fetch 到含该 commit 的 `origin/<branch>`（及启动时本地 tracking ref 已含该 commit）时都会自动对账收行并立即清除内存里的 `UnknownPublish` 告警。什么都不重放。fetch 或 git 失败时行不动。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
 
 deps-drift（§5.2 第 4 步）：
 
