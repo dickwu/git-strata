@@ -22,6 +22,28 @@ use std::time::Duration;
 
 pub use turso::Value;
 
+#[cfg(feature = "test-seams")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryStats {
+    pub queries: u64,
+    pub rows: u64,
+}
+
+#[cfg(feature = "test-seams")]
+std::thread_local! {
+    static QUERY_STATS: std::cell::Cell<QueryStats> = const { std::cell::Cell::new(QueryStats { queries: 0, rows: 0 }) };
+}
+
+#[cfg(feature = "test-seams")]
+pub fn reset_query_stats() {
+    QUERY_STATS.with(|s| s.set(QueryStats::default()));
+}
+
+#[cfg(feature = "test-seams")]
+pub fn query_stats() -> QueryStats {
+    QUERY_STATS.with(|s| s.get())
+}
+
 pub type Error = turso::Error;
 pub type SqlResult<T> = std::result::Result<T, Error>;
 
@@ -322,7 +344,9 @@ pub struct Connection {
 
 impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Connection").field("path", &self.path).finish()
+        f.debug_struct("Connection")
+            .field("path", &self.path)
+            .finish()
     }
 }
 
@@ -333,7 +357,9 @@ impl std::fmt::Debug for Connection {
 /// make a later writer in the same process read-only (and vice versa).
 /// Read-only handles are enforced with `PRAGMA query_only = 1` instead.
 pub fn open(path: &Path, mode: Mode) -> SqlResult<Connection> {
-    let p = path.to_str().ok_or_else(|| Error::Misuse(format!("database path is not UTF-8: {}", path.display())))?;
+    let p = path
+        .to_str()
+        .ok_or_else(|| Error::Misuse(format!("database path is not UTF-8: {}", path.display())))?;
     #[allow(unused_mut)]
     let mut b = turso::Builder::new_local(p).experimental_multiprocess_wal(mode == Mode::Shared);
     #[cfg(feature = "test-seams")]
@@ -342,20 +368,32 @@ pub fn open(path: &Path, mode: Mode) -> SqlResult<Connection> {
     }
     let db = block_on(b.build())?;
     let conn = db.connect()?;
-    Ok(Connection { conn, db, path: p.to_string() })
+    Ok(Connection {
+        conn,
+        db,
+        path: p.to_string(),
+    })
 }
 
 /// A private in-memory database (the schema reference).
 pub fn open_in_memory() -> SqlResult<Connection> {
     let db = block_on(turso::Builder::new_local(":memory:").build())?;
     let conn = db.connect()?;
-    Ok(Connection { conn, db, path: ":memory:".into() })
+    Ok(Connection {
+        conn,
+        db,
+        path: ":memory:".into(),
+    })
 }
 
 impl Connection {
     /// Another connection to the same database.
     pub fn connect(&self) -> SqlResult<Connection> {
-        Ok(Connection { conn: self.db.connect()?, db: self.db.clone(), path: self.path.clone() })
+        Ok(Connection {
+            conn: self.db.connect()?,
+            db: self.db.clone(),
+            path: self.path.clone(),
+        })
     }
 
     pub fn path(&self) -> Option<&str> {
@@ -376,7 +414,7 @@ impl Connection {
     }
 
     fn collect(&self, sql: &str, v: Vec<Value>, limit: Option<usize>) -> SqlResult<Vec<Row>> {
-        block_on(async {
+        let out: Vec<Row> = block_on(async {
             let mut st = self.conn.prepare(sql).await?;
             let mut rows = st.query(v).await?;
             let mut out = Vec::new();
@@ -386,11 +424,24 @@ impl Connection {
                     break;
                 }
             }
-            Ok(out)
-        })
+            SqlResult::Ok(out)
+        })?;
+        #[cfg(feature = "test-seams")]
+        QUERY_STATS.with(|s| {
+            let mut cur = s.get();
+            cur.queries += 1;
+            cur.rows += out.len() as u64;
+            s.set(cur);
+        });
+        Ok(out)
     }
 
-    pub fn query_row<T, P: Params, F: FnOnce(&Row) -> SqlResult<T>>(&self, sql: &str, p: P, f: F) -> SqlResult<T> {
+    pub fn query_row<T, P: Params, F: FnOnce(&Row) -> SqlResult<T>>(
+        &self,
+        sql: &str,
+        p: P,
+        f: F,
+    ) -> SqlResult<T> {
         let rows = self.collect(sql, p.values()?, None)?;
         match rows.first() {
             Some(r) => f(r),
@@ -399,7 +450,10 @@ impl Connection {
     }
 
     pub fn prepare(&self, sql: &str) -> SqlResult<Statement<'_>> {
-        Ok(Statement { conn: self, sql: sql.to_string() })
+        Ok(Statement {
+            conn: self,
+            sql: sql.to_string(),
+        })
     }
 
     pub fn is_autocommit(&self) -> bool {
@@ -441,7 +495,10 @@ impl Statement<'_> {
 
     pub fn query<P: Params>(&mut self, p: P) -> SqlResult<Rows> {
         let rows = self.conn.collect(&self.sql, p.values()?, None)?;
-        Ok(Rows { rows: rows.into_iter(), cur: None })
+        Ok(Rows {
+            rows: rows.into_iter(),
+            cur: None,
+        })
     }
 
     /// Number of result columns (prepares the statement).
@@ -450,7 +507,10 @@ impl Statement<'_> {
     }
 
     pub fn exists<P: Params>(&mut self, p: P) -> SqlResult<bool> {
-        Ok(!self.conn.collect(&self.sql, p.values()?, Some(1))?.is_empty())
+        Ok(!self
+            .conn
+            .collect(&self.sql, p.values()?, Some(1))?
+            .is_empty())
     }
 
     pub fn execute<P: Params>(&mut self, p: P) -> SqlResult<usize> {

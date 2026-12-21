@@ -1278,7 +1278,7 @@ impl<'d, 'a> Server<'d, 'a> {
         }
         let mut base_warnings = Vec::new();
         for (repo, u) in &upstream.repos {
-            if u.ahead > 0 && !core.store.checkpoints(&id, Some(repo))?.is_empty() {
+            if u.ahead > 0 && core.store.has_checkpoints(&id, repo)? {
                 base_warnings.push(format!(
                     "{repo}: base commits not on origin: publish will refuse until they are pushed"
                 ));

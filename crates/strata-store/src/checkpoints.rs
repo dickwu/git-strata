@@ -7,12 +7,15 @@ use crate::sql::{Connection, OptionalExtension, params};
 use serde_json::json;
 use strata_apfs::IoSide;
 use strata_types::{
-    BaseGen, BlobId, Checkpoint, CheckpointId, CheckpointReason, Code, EntryKind, OverlayEntry, RepoName, RepoPath,
-    SessionId, StrataError,
+    BaseGen, BlobId, Checkpoint, CheckpointId, CheckpointReason, Code, EntryKind, OverlayEntry,
+    RepoName, RepoPath, SessionId, StrataError,
 };
 
 use crate::codec::*;
-use crate::errors::{NOT_WRITTEN, bad_row, corrupt, err, errno, invalid, io as io_err, no_such_repo, no_such_session, sql, sql_read, too_large};
+use crate::errors::{
+    NOT_WRITTEN, bad_row, corrupt, err, errno, invalid, io as io_err, no_such_repo,
+    no_such_session, sql, sql_read, too_large,
+};
 use crate::seams::Seam;
 use crate::sessions::{base_gen_id, session_lifecycle, workspace};
 use crate::txn::Tx;
@@ -44,7 +47,11 @@ fn reason_of(kind: &str, text: Option<String>) -> Result<CheckpointReason> {
         ("before_restore", None) => CheckpointReason::BeforeRestore,
         ("before_rollout", None) => CheckpointReason::BeforeRollout,
         ("before_remove", None) => CheckpointReason::BeforeRemove,
-        (k, _) => return Err(bad_row(format!("checkpoint reason {k:?} does not match its reason_text"))),
+        (k, _) => {
+            return Err(bad_row(format!(
+                "checkpoint reason {k:?} does not match its reason_text"
+            )));
+        }
     })
 }
 
@@ -59,7 +66,11 @@ fn kind_cols(k: &EntryKind) -> (&'static str, Option<&BlobId>, Option<&RepoPath>
 }
 
 fn entry_invalid(path: &RepoPath, why: &str, msg: String) -> StrataError {
-    err(Code::InvalidInput, msg, json!({ "reason": "entries", "why": why, "path": path.as_str() }))
+    err(
+        Code::InvalidInput,
+        msg,
+        json!({ "reason": "entries", "why": why, "path": path.as_str() }),
+    )
 }
 
 /// Step 1: the entries must describe one coherent overlay.
@@ -67,7 +78,11 @@ fn validate(cp: &Checkpoint) -> Result<()> {
     let mut paths = BTreeSet::new();
     for e in &cp.entries {
         if !paths.insert(e.path.as_str()) {
-            return Err(entry_invalid(&e.path, "duplicate_path", format!("two entries for {}", e.path.as_str())));
+            return Err(entry_invalid(
+                &e.path,
+                "duplicate_path",
+                format!("two entries for {}", e.path.as_str()),
+            ));
         }
     }
     let mut froms = BTreeSet::new();
@@ -75,7 +90,11 @@ fn validate(cp: &Checkpoint) -> Result<()> {
         let (kind, blob, from) = kind_cols(&e.kind);
         if let Some(from) = from {
             if from == &e.path {
-                return Err(entry_invalid(&e.path, "rename_to_self", format!("{} is renamed from itself", e.path.as_str())));
+                return Err(entry_invalid(
+                    &e.path,
+                    "rename_to_self",
+                    format!("{} is renamed from itself", e.path.as_str()),
+                ));
             }
             if paths.contains(from.as_str()) {
                 return Err(entry_invalid(
@@ -85,7 +104,11 @@ fn validate(cp: &Checkpoint) -> Result<()> {
                 ));
             }
             if !froms.insert(from.as_str()) {
-                return Err(entry_invalid(&e.path, "duplicate_rename_source", format!("{} is renamed twice", from.as_str())));
+                return Err(entry_invalid(
+                    &e.path,
+                    "duplicate_rename_source",
+                    format!("{} is renamed twice", from.as_str()),
+                ));
             }
         }
         let ok = match blob {
@@ -93,7 +116,11 @@ fn validate(cp: &Checkpoint) -> Result<()> {
             Some(_) => MODES.contains(&e.mode),
         };
         if !ok {
-            return Err(entry_invalid(&e.path, "mode", format!("mode {:o} does not fit a {kind} entry", e.mode)));
+            return Err(entry_invalid(
+                &e.path,
+                "mode",
+                format!("mode {:o} does not fit a {kind} entry", e.mode),
+            ));
         }
     }
     Ok(())
@@ -130,8 +157,13 @@ fn info(h: Head) -> Result<CheckpointInfo> {
     let id = seq(h.id, "checkpoint id")?;
     let repo: RepoName = parse(h.repo, "checkpoint repo")?;
     Ok(CheckpointInfo {
-        id: CheckpointId::try_from(id).map_err(|_| bad_row(format!("checkpoint id {} out of range", h.id)))?,
-        base: BaseGen { repo: repo.clone(), tree: parse(h.tree, "base tree")?, deps: parse(h.deps, "base deps")? },
+        id: CheckpointId::try_from(id)
+            .map_err(|_| bad_row(format!("checkpoint id {} out of range", h.id)))?,
+        base: BaseGen {
+            repo: repo.clone(),
+            tree: parse(h.tree, "base tree")?,
+            deps: parse(h.deps, "base deps")?,
+        },
         repo,
         at: time(h.at),
         reason: reason_of(&h.reason, h.reason_text)?,
@@ -145,7 +177,13 @@ fn entries_of(c: &Connection, session: &str, id: i64) -> Result<Vec<OverlayEntry
         .map_err(sql_read)?;
     let rows = st
         .query_map(params![session, id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?, r.get::<_, i64>(4)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
         })
         .map_err(sql_read)?;
     let mut out = Vec::new();
@@ -159,10 +197,19 @@ fn entries_of(c: &Connection, session: &str, id: i64) -> Result<Vec<OverlayEntry
             ("deleted", None, None) => EntryKind::Deleted,
             ("renamed", Some(blob), Some(from)) => EntryKind::Renamed { from, blob },
             ("untracked", Some(blob), None) => EntryKind::Untracked { blob },
-            (k, _, _) => return Err(bad_row(format!("overlay entry kind {k:?} does not match its columns"))),
+            (k, _, _) => {
+                return Err(bad_row(format!(
+                    "overlay entry kind {k:?} does not match its columns"
+                )));
+            }
         };
-        let mode = u32::try_from(mode).map_err(|_| bad_row(format!("overlay entry mode {mode} out of range")))?;
-        out.push(OverlayEntry { path: parse(path, "entry path")?, kind, mode });
+        let mode = u32::try_from(mode)
+            .map_err(|_| bad_row(format!("overlay entry mode {mode} out of range")))?;
+        out.push(OverlayEntry {
+            path: parse(path, "entry path")?,
+            kind,
+            mode,
+        });
     }
     Ok(out)
 }
@@ -175,12 +222,25 @@ fn full(c: &Connection, session: &SessionId, h: Head) -> Result<Checkpoint> {
     if entries.len() as i64 != expected {
         return Err(err(
             Code::Corrupt,
-            format!("checkpoint {} of {} has {} entry rows, its row says {expected}", raw_id, session.as_str(), entries.len()),
+            format!(
+                "checkpoint {} of {} has {} entry rows, its row says {expected}",
+                raw_id,
+                session.as_str(),
+                entries.len()
+            ),
             json!({ "reason": "entries_mismatch", "session": session.as_str(), "checkpoint": raw_id,
                     "expected": expected, "actual": entries.len() }),
         ));
     }
-    Ok(Checkpoint { id: i.id, session: session.clone(), repo: i.repo, base: i.base, at: i.at, reason: i.reason, entries })
+    Ok(Checkpoint {
+        id: i.id,
+        session: session.clone(),
+        repo: i.repo,
+        base: i.base,
+        at: i.at,
+        reason: i.reason,
+        entries,
+    })
 }
 
 impl Store {
@@ -194,7 +254,9 @@ impl Store {
         let _gate = self.gate_shared();
         let mut sizes: BTreeMap<&str, i64> = BTreeMap::new();
         for e in &cp.entries {
-            let Some(blob) = kind_cols(&e.kind).1 else { continue };
+            let Some(blob) = kind_cols(&e.kind).1 else {
+                continue;
+            };
             if sizes.contains_key(blob.as_str()) {
                 continue;
             }
@@ -204,7 +266,11 @@ impl Store {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     return Err(err(
                         Code::Corrupt,
-                        format!("blob {} referenced by {} is not in the store", blob.as_str(), e_path(&e, &cp, blob)),
+                        format!(
+                            "blob {} referenced by {} is not in the store",
+                            blob.as_str(),
+                            e_path(&e, &cp, blob)
+                        ),
                         json!({ "reason": "blob_missing", "blob": blob.as_str() }),
                     ));
                 }
@@ -217,7 +283,8 @@ impl Store {
                     json!({ "reason": "blob_type", "blob": blob.as_str() }),
                 ));
             }
-            let size = i64::try_from(md.len()).map_err(|_| corrupt("blob_size", "blob larger than i64::MAX"))?;
+            let size = i64::try_from(md.len())
+                .map_err(|_| corrupt("blob_size", "blob larger than i64::MAX"))?;
             sizes.insert(blob.as_str(), size);
         }
         let session = cp.session.as_str();
@@ -322,7 +389,11 @@ impl Store {
         let raw = u64::from(id) as i64;
         self.read(|c| {
             let h = c
-                .query_row(&format!("{HEAD_SQL} WHERE c.session = ?1 AND c.id = ?2"), params![session.as_str(), raw], head_of)
+                .query_row(
+                    &format!("{HEAD_SQL} WHERE c.session = ?1 AND c.id = ?2"),
+                    params![session.as_str(), raw],
+                    head_of,
+                )
                 .optional()
                 .map_err(sql_read)?
                 .ok_or_else(|| {
@@ -336,11 +407,17 @@ impl Store {
         })
     }
 
-    pub fn latest_checkpoint(&self, session: &SessionId, repo: &RepoName) -> Result<Option<Checkpoint>> {
+    pub fn latest_checkpoint(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+    ) -> Result<Option<Checkpoint>> {
         self.read(|c| {
             let h = c
                 .query_row(
-                    &format!("{HEAD_SQL} WHERE c.session = ?1 AND c.repo = ?2 ORDER BY c.id DESC LIMIT 1"),
+                    &format!(
+                        "{HEAD_SQL} WHERE c.session = ?1 AND c.repo = ?2 ORDER BY c.id DESC LIMIT 1"
+                    ),
                     params![session.as_str(), repo.as_str()],
                     head_of,
                 )
@@ -350,12 +427,114 @@ impl Store {
         })
     }
 
-    pub fn checkpoints(&self, session: &SessionId, repo: Option<&RepoName>) -> Result<Vec<CheckpointInfo>> {
+    /// Exact lookup of a ToolCall checkpoint id via checkpoints_by_tool_call.
+    pub fn tool_call_checkpoint_id(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        tool_call_id: &str,
+    ) -> Result<Option<CheckpointId>> {
+        self.read(|c| {
+            let raw: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM checkpoints WHERE session = ?1 AND repo = ?2 AND reason = 'tool_call' AND reason_text = ?3",
+                    params![session.as_str(), repo.as_str(), tool_call_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_read)?;
+            raw.map(|id| {
+                let id = seq(id, "checkpoint id")?;
+                CheckpointId::try_from(id).map_err(|_| bad_row("checkpoint id out of range"))
+            })
+            .transpose()
+        })
+    }
+
+    /// Latest checkpoint id for (session, repo) via checkpoints_by_repo (no base_gens join or entries load).
+    pub fn latest_checkpoint_id(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+    ) -> Result<Option<CheckpointId>> {
+        self.read(|c| {
+            let raw: Option<i64> = c
+                .query_row(
+                    "SELECT id FROM checkpoints WHERE session = ?1 AND repo = ?2 ORDER BY id DESC LIMIT 1",
+                    params![session.as_str(), repo.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_read)?;
+            raw.map(|id| {
+                let id = seq(id, "checkpoint id")?;
+                CheckpointId::try_from(id).map_err(|_| bad_row("checkpoint id out of range"))
+            })
+            .transpose()
+        })
+    }
+
+    /// Latest checkpoint id per repo in a single read snapshot via checkpoints_by_repo.
+    pub fn latest_checkpoint_ids(
+        &self,
+        session: &SessionId,
+        repos: &[RepoName],
+    ) -> Result<BTreeMap<RepoName, CheckpointId>> {
+        if repos.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        self.read(|c| {
+            let mut out = BTreeMap::new();
+            for repo in repos {
+                let raw: Option<i64> = c
+                    .query_row(
+                        "SELECT id FROM checkpoints WHERE session = ?1 AND repo = ?2 ORDER BY id DESC LIMIT 1",
+                        params![session.as_str(), repo.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(sql_read)?;
+                if let Some(id) = raw {
+                    let id = seq(id, "checkpoint id")?;
+                    let id = CheckpointId::try_from(id).map_err(|_| bad_row("checkpoint id out of range"))?;
+                    out.insert(repo.clone(), id);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Whether (session, repo) has at least one checkpoint, via EXISTS on checkpoints_by_repo.
+    pub fn has_checkpoints(&self, session: &SessionId, repo: &RepoName) -> Result<bool> {
+        self.read(|c| {
+            let has: i64 = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM checkpoints WHERE session = ?1 AND repo = ?2)",
+                    params![session.as_str(), repo.as_str()],
+                    |r| r.get(0),
+                )
+                .map_err(sql_read)?;
+            Ok(has != 0)
+        })
+    }
+
+    pub fn checkpoints(
+        &self,
+        session: &SessionId,
+        repo: Option<&RepoName>,
+    ) -> Result<Vec<CheckpointInfo>> {
         self.read(|c| {
             let mut st = c
-                .prepare(&format!("{HEAD_SQL} WHERE c.session = ?1 AND (?2 IS NULL OR c.repo = ?2) ORDER BY c.id"))
+                .prepare(&format!(
+                    "{HEAD_SQL} WHERE c.session = ?1 AND (?2 IS NULL OR c.repo = ?2) ORDER BY c.id"
+                ))
                 .map_err(sql_read)?;
-            let rows = st.query_map(params![session.as_str(), repo.map(RepoName::as_str)], head_of).map_err(sql_read)?;
+            let rows = st
+                .query_map(
+                    params![session.as_str(), repo.map(RepoName::as_str)],
+                    head_of,
+                )
+                .map_err(sql_read)?;
             let mut out = Vec::new();
             for h in rows {
                 out.push(info(h.map_err(sql_read)?)?);

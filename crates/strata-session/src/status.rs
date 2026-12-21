@@ -417,7 +417,7 @@ impl Sessions<'_> {
 
         // 2.3 checkpoint.
         let checkpoint = if ws.tracked {
-            self.store.latest_checkpoint(id, repo)?.map(|c| c.id)
+            self.store.latest_checkpoint_id(id, repo)?
         } else {
             warnings.push(StatusWarning::NotCheckpointed);
             None

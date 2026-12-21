@@ -88,7 +88,8 @@ pub fn summary(
     let mut recs = match sel {
         SummarySelect::All => live_sorted(store)?,
         SummarySelect::Session(s) => {
-            let id = select_in(store, s).map_err(|e| crate::rm_note::with_leftover_detail(store, root, s, e))?;
+            let id = select_in(store, s)
+                .map_err(|e| crate::rm_note::with_leftover_detail(store, root, s, e))?;
             store.session(&id)?.into_iter().collect()
         }
         SummarySelect::Cwd(cwd) => match resolve_in(store, root, cwd)? {
@@ -106,13 +107,14 @@ pub fn summary(
     let mut out = Vec::with_capacity(recs.len());
     for rec in recs {
         let ws = if workspaces {
-            let mut latest: BTreeMap<RepoName, CheckpointId> = BTreeMap::new();
-            for c in store.checkpoints(&rec.manifest.id, None)? {
-                let e = latest.entry(c.repo.clone()).or_insert(c.id);
-                if c.id > *e {
-                    *e = c.id;
-                }
-            }
+            let tracked_repos: Vec<RepoName> = rec
+                .manifest
+                .repos
+                .iter()
+                .filter(|(_, st)| st.tracked)
+                .map(|(r, _)| r.clone())
+                .collect();
+            let latest = store.latest_checkpoint_ids(&rec.manifest.id, &tracked_repos)?;
             let mut v = Vec::new();
             for (repo, st) in &rec.manifest.repos {
                 let health = match rec.workspaces.get(repo).map(|w| w.health) {

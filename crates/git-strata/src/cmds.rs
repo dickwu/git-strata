@@ -846,12 +846,9 @@ pub fn checkpoint(
     let mut done: BTreeMap<RepoName, Value> = BTreeMap::new();
     // Idempotency (§3.5): the (session, repo, id) rows already in the store.
     if let CheckpointReason::ToolCall { id } = &reason {
-        for info in store.checkpoints(&s, None)? {
-            if todo.contains_key(&info.repo)
-                && !done.contains_key(&info.repo)
-                && matches!(&info.reason, CheckpointReason::ToolCall { id: x } if x == id)
-            {
-                done.insert(info.repo.clone(), checkpoint_json(&store, &s, info.id)?);
+        for repo in todo.keys() {
+            if let Some(cp_id) = store.tool_call_checkpoint_id(&s, repo, id)? {
+                done.insert(repo.clone(), checkpoint_json(&store, &s, cp_id)?);
             }
         }
     }
@@ -1302,7 +1299,7 @@ fn diff_default_repo(
             let git = strata_gitio::Git::open(&config.repo(r)?.path)?;
             change_kinds(&overlay_of(config, store, &git, s, r)?)
         };
-        if !kinds.is_empty() || !store.checkpoints(s, Some(r))?.is_empty() {
+        if !kinds.is_empty() || store.has_checkpoints(s, r)? {
             return Ok(Some(kinds));
         }
         Ok(None)
