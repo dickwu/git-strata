@@ -90,6 +90,11 @@ for daemon work to finish before replacing the bundle. New writes may get
 interruption and let the app finish. Retry any unrecorded checkpoints once
 `git-strata daemon status` reports `data.running: true`.
 
+When **Restart daemon** needs to register a different bundled daemon, the
+app waits for the old process to exit first. `daemon_stop_timeout` means
+launchd still reported a running process at the deadline. Registration of
+the replacement has not started.
+
 Use the in-app updater after the move. If Homebrew replaces the app, follow
 the app's **Restart daemon** prompt and review any store schema warning. A
 daemon crash before that restart can cause launchd to start the new bundled

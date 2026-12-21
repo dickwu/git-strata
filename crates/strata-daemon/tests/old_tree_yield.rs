@@ -117,6 +117,29 @@ fn stop_paused(d: &Daemon<'_>) {
     d.sessions.release();
 }
 
+/// Shutdown must wake the idle worker even if the claim timer is late.
+/// Keep the injected wait finite so a regression also joins on failure.
+#[test]
+fn shutdown_wakes_an_idle_old_tree_claim_without_its_timer() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let waiting = d.sessions.test_delay_old_tree_wait(Duration::from_secs(5));
+    let (done, ended) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            handlers::test_old_tree_loop(&d, &|| d.stopping(), Duration::from_secs(5), &|| {});
+            let _ = done.send(());
+        });
+        let entered = waiting.recv_timeout(Duration::from_secs(10));
+        d.request_stop();
+        entered.expect("worker never reached the idle claim wait");
+        ended
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown waited for the claim timer");
+    });
+}
+
 /// §3.1, §3.5: the walk holds neither the session's place nor the repo
 /// lock, so foreground takes of both go through at once; it shows as an
 /// `old_tree_check` activity in its walk, not as a hold. Shutdown during

@@ -1729,9 +1729,13 @@ and is admitted to the catalog, installs the activity observer and runs
   waiter look at it again.
 
 A busy, yielded or deferred claim is retried after `OLD_TREE_RETRY` (5 s), 50
-s from the third consecutive retry. Shutdown stops the walks (the loop's stop
-flag), and a stopped claim is neither recorded nor retried. A panic is logged
-and the claim's drop guard ends it.
+s from the third consecutive retry. A reversible drain pauses walks and
+requeues interrupted claims. On a sealed stop or restart, SIGTERM or the end
+of serving, the watcher stops walks and calls `Sessions::stop_old_tree_claims`.
+This wakes an idle claim before the server joins its workers, so shutdown
+does not depend on the queue timer. The loop checks the stop request directly.
+A claim stopped by shutdown writes no verdict and is not retried. A panic is
+logged and the claim's drop guard ends it.
 
 **Foreground guards** (`Sessions::old_tree_guard`), each registered before any
 queue place or repo lock: `rm` before its `discard_action` preflight (no

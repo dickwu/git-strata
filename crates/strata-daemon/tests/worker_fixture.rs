@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use strata_daemon::fixture::{FakeLaunchd, LaunchdCall, WorkerFixture};
 use strata_daemon::plist::Launchd;
 use strata_daemon::startup;
@@ -139,7 +139,7 @@ fn process_refuses_outside_data_before_instance_lock_and_early_listener() {
             .spawn()
             .unwrap(),
     );
-    assert!(!child.wait().success());
+    assert!(!child.wait(Duration::from_secs(20)).success());
     let mut output = String::new();
     child
         .0
@@ -177,8 +177,8 @@ fn missing_process_fixture_is_refused() {
 
 struct OwnedWorker(Child);
 impl OwnedWorker {
-    fn wait(&mut self) -> std::process::ExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(20);
+    fn wait(&mut self, timeout: Duration) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
@@ -199,11 +199,20 @@ impl Drop for OwnedWorker {
     }
 }
 
-#[test]
-fn fixture_process_serves_and_shuts_down_under_its_own_home() {
-    let fx = Dfx::new();
+fn rpc(mut stream: UnixStream, method: &str, params: Value) -> Value {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let request = json!({ "id": 1, "method": method, "params": params });
+    writeln!(stream, "{request}").unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+fn running_worker(fx: &Dfx) -> OwnedWorker {
     let mut child = OwnedWorker(
-        fixture(&fx)
+        fixture(fx)
             .command(Path::new(TEST_BIN))
             .stdout(Stdio::null())
             .spawn()
@@ -215,18 +224,8 @@ fn fixture_process_serves_and_shuts_down_under_its_own_home() {
             child.0.try_wait().unwrap().is_none(),
             "worker exited during startup"
         );
-        if let Ok(mut stream) = UnixStream::connect(fx.socket()) {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            writeln!(
-                stream,
-                r#"{{"id":1,"method":"daemon_status","params":{{}}}}"#
-            )
-            .unwrap();
-            let mut line = String::new();
-            BufReader::new(stream).read_line(&mut line).unwrap();
-            let reply: Value = serde_json::from_str(&line).unwrap();
+        if let Ok(stream) = UnixStream::connect(fx.socket()) {
+            let reply = rpc(stream, "daemon_status", json!({}));
             if reply["ok"] == true {
                 assert_eq!(reply["data"]["pid"], child.0.id());
                 break;
@@ -237,10 +236,64 @@ fn fixture_process_serves_and_shuts_down_under_its_own_home() {
         std::thread::sleep(Duration::from_millis(25));
     }
     assert!(fx.config.paths.store().join("LOCK").is_file());
+    let held = startup::take_instance(&fx.options())
+        .err()
+        .expect("worker must hold daemon.lock");
+    assert_eq!(held.code, strata_types::Code::Exists);
+    child
+}
+
+fn assert_shutdown(fx: &Dfx, child: &mut OwnedWorker, mode: &str, code: i32) {
+    assert_eq!(child.wait(Duration::from_secs(5)).code(), Some(code));
+    assert!(!fx.socket().exists());
+    let record: Value =
+        serde_json::from_slice(&fs::read(fx.config_dir.join("last_shutdown.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["mode"], mode);
+    assert_eq!(record.get("close_error"), Some(&Value::Null));
+    startup::take_instance(&fx.options()).expect("daemon.lock must be available again");
+}
+
+#[test]
+fn fixture_process_serves_and_shuts_down_under_its_own_home() {
+    let fx = Dfx::new();
+    let mut child = running_worker(&fx);
     // SAFETY: the child has not been reaped and no other code can reap it.
     assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
-    assert!(child.wait().success());
-    assert!(!fx.socket().exists());
+    assert_shutdown(&fx, &mut child, "sigterm", 0);
+}
+
+fn sealed_shutdown(mode: &str, code: i32) {
+    let fx = Dfx::new();
+    let mut child = running_worker(&fx);
+    let drain = |params| rpc(UnixStream::connect(fx.socket()).unwrap(), "drain", params);
+    let acquired = drain(json!({ "on": true }));
+    assert_eq!(acquired["ok"], true);
+    let id = acquired["data"]["lease_id"].as_str().unwrap();
+    // A startup pass may still be finishing when the lease is acquired.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = drain(json!({ "lease_id": id, "seal": true, "then": mode }));
+        if reply["ok"] == true {
+            assert!(reply["data"]["lease_id"] == id);
+            break;
+        }
+        assert_eq!(reply["error"]["code"], "Busy");
+        assert_eq!(reply["error"]["detail"]["reason"], "not_idle");
+        assert!(Instant::now() < deadline, "worker never became idle");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_shutdown(&fx, &mut child, mode, code);
+}
+
+#[test]
+fn fixture_process_exits_after_sealed_stop() {
+    sealed_shutdown("stop", 0);
+}
+
+#[test]
+fn fixture_process_exits_after_sealed_restart() {
+    sealed_shutdown("restart", 75);
 }
 
 #[test]

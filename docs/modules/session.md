@@ -1744,7 +1744,10 @@ holding no lock.
   `in_flight`, the verdicts, the tokens, `completed` (the cooldown, recorded
   only when a comparison ran) and the guards. `promote_due` never moves a key
   that is in flight; `release_old_tree_claim` gives a claim back unjudged (the
-  drain refused it), with or without requeueing it.
+  drain refused it), with or without requeueing it. At shutdown
+  `stop_old_tree_claims` sets a permanent flag under the same mutex and
+  wakes the worker. `claim_old_tree` checks the flag before taking work
+  and after each wake, returning `None` with the queue intact.
 - `check_old_tree(key, path, ino, stop)` judges in place without locks
   (tests): it claims the key (`Skipped("in_flight")` while another claim of
   it runs) and schedules no retry.

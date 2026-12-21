@@ -28,7 +28,7 @@ const GUARD_POLL: Duration = Duration::from_millis(50);
 pub(crate) struct OldTrees {
     pub(super) mode: Mutex<OldTreeMode>,
     pub(super) state: Mutex<QueueState>,
-    /// Work was queued or a guard dropped: the worker looks again.
+    /// Work was queued, a guard dropped or the worker is shutting down.
     pub(super) wake: Condvar,
     /// A claim exited: blocking guards look again.
     pub(super) exits: Condvar,
@@ -36,6 +36,9 @@ pub(crate) struct OldTrees {
 
 #[derive(Default)]
 pub(crate) struct QueueState {
+    claims_stopped: bool,
+    #[cfg(feature = "test-seams")]
+    next_claim_wait: Option<(Duration, std::sync::mpsc::Sender<()>)>,
     pub(super) verdicts: BTreeMap<OldTreeKey, Judged>,
     /// Queued keys with the path and inode they were queued for.
     pub(super) pending: BTreeMap<OldTreeKey, (PathBuf, u64)>,
@@ -432,13 +435,34 @@ impl<'a> Sessions<'a> {
         self.old_trees.wake.notify_all();
     }
 
+    /// End the worker's claims for this process. Set the predicate under
+    /// the waiter's mutex so a stop just before it sleeps cannot be lost.
+    /// A reversible drain never calls this.
+    pub fn stop_old_tree_claims(&self) {
+        lock(&self.old_trees.state).claims_stopped = true;
+        self.old_trees.wake.notify_all();
+    }
+
+    /// Model one late timer. Signal under the queue lock so the test can
+    /// request shutdown exactly as the worker enters the condition wait.
+    #[cfg(feature = "test-seams")]
+    pub fn test_delay_old_tree_wait(&self, delay: Duration) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        lock(&self.old_trees.state).next_claim_wait = Some((delay, tx));
+        rx
+    }
+
     /// §3.6: pop a due key and mark it in flight, atomically, waiting up to
     /// `wait` for one. A key of a session with a foreground guard is not
-    /// popped; it stays queued until the guard drops.
+    /// popped; it stays queued until the guard drops. Shutdown returns
+    /// `None` without consuming queued work.
     pub fn claim_old_tree(&self, wait: Duration) -> Option<OldTreeClaim> {
         let deadline = Instant::now() + wait;
         let mut st = lock(&self.old_trees.state);
         loop {
+            if st.claims_stopped {
+                return None;
+            }
             st.promote_due();
             let next = st
                 .pending
@@ -456,10 +480,16 @@ impl<'a> Sessions<'a> {
                 return None;
             }
             // Retries and Q passes come due without a notification.
+            let slice = left.min(GUARD_POLL);
+            #[cfg(feature = "test-seams")]
+            let slice = st.next_claim_wait.take().map_or(slice, |(delay, tx)| {
+                let _ = tx.send(());
+                delay
+            });
             st = self
                 .old_trees
                 .wake
-                .wait_timeout(st, left.min(GUARD_POLL))
+                .wait_timeout(st, slice)
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
         }

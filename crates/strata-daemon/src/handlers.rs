@@ -946,27 +946,21 @@ fn old_tree_loop_with_retry(
     // Background work: this thread's disk I/O at utility priority (du's
     // workers no longer are: see `du::worker_io`).
     crate::du::utility_io();
-    let flag = Arc::new(AtomicBool::new(false));
-    // What the claims and the sweep stop on: shutdown (`flag`, sticky) or a
-    // requested drain (follows it back down). Their walks and lock yields end
-    // at a safe boundary and the claim is requeued.
+    // Walks yield for a reversible drain as well as for shutdown. Only
+    // shutdown ends the worker and wakes it out of an idle claim.
     let halt = Arc::new(AtomicBool::new(false));
-    let finished = AtomicBool::new(false);
     let drain = &d.core.drain;
     std::thread::scope(|s| {
         s.spawn(|| {
-            while !finished.load(Ordering::SeqCst) {
-                if stop() {
-                    flag.store(true, Ordering::SeqCst);
-                    halt.store(true, Ordering::SeqCst);
-                    return;
-                }
+            while !stop() {
                 halt.store(drain.drain_requested(), Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
+            halt.store(true, Ordering::SeqCst);
+            d.sessions.stop_old_tree_claims();
         });
         let mut sweep_at = std::time::Instant::now();
-        while !flag.load(Ordering::SeqCst) {
+        while !stop() {
             if std::time::Instant::now() >= sweep_at
                 && let Some(_pass) = d.core.drain.background("old_tree_sweep")
             {
@@ -1002,7 +996,7 @@ fn old_tree_loop_with_retry(
             if matches!(
                 r,
                 Ok(Ok(strata_session::OldTreeOutcome::Skipped("stopped")))
-            ) && !flag.load(Ordering::SeqCst)
+            ) && !stop()
             {
                 d.sessions
                     .requeue_old_tree(key.clone(), claim_path, claim_ino);
@@ -1016,11 +1010,7 @@ fn old_tree_loop_with_retry(
                 }
                 _ => {}
             }
-            if flag.load(Ordering::SeqCst) {
-                break;
-            }
         }
-        finished.store(true, Ordering::SeqCst);
     });
 }
 

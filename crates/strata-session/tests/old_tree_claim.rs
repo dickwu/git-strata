@@ -670,6 +670,26 @@ fn delayed_q_pass_not_lost() {
     s.release_old_tree_claim(c, false);
 }
 
+/// Shutdown can race the transition from a sweep to the next claim. A
+/// notification sent before the worker waits must still take precedence
+/// over a ready item, without creating a flight or dropping the item.
+#[test]
+fn shutdown_before_claim_leaves_due_work_queued() {
+    let fx = Fx::with(&["tool"]);
+    let s = fx.sessions();
+    let key = OldTreeKey {
+        session: "s-abcdefgh".to_string().try_into().unwrap(),
+        repo: fx.rn("tool"),
+        n: 1,
+    };
+    let path = fx.main("tool");
+    s.requeue_old_tree(key.clone(), path.clone(), 1);
+    s.stop_old_tree_claims();
+    assert!(s.claim_old_tree(Duration::ZERO).is_none());
+    assert!(!s.old_tree_claim_in_flight(&key.session));
+    assert_eq!(s.next_old_tree(Duration::ZERO), Some((key, path, 1)));
+}
+
 /// §3.6: a pass the drain refuses releases its claim atomically and puts
 /// the key back; released without requeue, it is gone.
 #[test]

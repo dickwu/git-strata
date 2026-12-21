@@ -186,6 +186,11 @@ down, `checkpoint` (by hand or from a hook) answers `Busy` `daemon_down`.
 Tell the human which edits still need a checkpoint. Do not write, move or
 delete the plist yourself.
 
+If the app reports `daemon_stop_timeout` during Restart, it was still
+waiting for the old daemon to exit before registering the replacement.
+Report the error and any unrecorded checkpoints to the owner. Leave the
+process, socket and lock file alone.
+
 Without the daemon, `handoff` and `flow status` work locally. These also work straight from the store:
 `status`, `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, a
 repeated `checkpoint --tool-call ID` whose checkpoint already exists, and
