@@ -21,6 +21,7 @@ pub mod confirm_flow;
 mod drain;
 pub mod du;
 pub mod fetch_after;
+mod first_gc;
 mod flow_locks;
 pub mod handlers;
 pub mod launchd_socket;

@@ -506,6 +506,18 @@ impl Dfx {
         self.alerts.lock().unwrap().clone()
     }
 
+    /// Wait until the daemon's first gc of `repo` is over. It runs once the
+    /// daemon serves (daemon.md §5.9), and no other gc can run meanwhile.
+    pub fn wait_first_gc(&self, repo: &str) {
+        let line = format!(" gc {repo}: ");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !self.alerts().iter().any(|l| l.contains(&line)) {
+            let late = std::time::Instant::now() >= deadline;
+            assert!(!late, "no gc of {repo}: {:?}", self.alerts());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn confirmer(&self, verdicts: Vec<Verdict>) -> (Confirmer, Arc<PromptLog>, FakeClock) {
         let auth = ScriptedAuth::new(true, Ok(()), verdicts);
         let log = auth.log();

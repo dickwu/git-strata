@@ -2273,6 +2273,7 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
         assert_eq!(t["logical"], json!(trashed + size), "{t}");
         assert_eq!(t["unmeasured"], json!(0), "{t}");
 
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         // next-gc: gc only stages (O(1) renames); the purger thread deletes
         assert!(g["trash"]["staged"].as_u64().unwrap() >= 1, "{g:#}");
@@ -2355,6 +2356,7 @@ fn store_gc_is_opt_in_and_previews_first() {
             "a dry run records no gc run"
         );
 
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null, "store": true })));
         assert!(g["store"]["trash_staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(g["store"]["error"].is_null(), "{g:#}");
@@ -2408,6 +2410,7 @@ fn gc_and_startup_sweep_orphan_session_dirs() {
             "{g:#}"
         );
         assert!(!late.exists());
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         assert!(
             g["orphans"].as_array().is_none_or(|a| a.is_empty()),
@@ -3337,6 +3340,7 @@ fn gc_purge_now_and_no_trash_shapes() {
     fs::create_dir_all(young.join("x")).unwrap();
     fs::write(young.join("x/f"), b"y").unwrap();
     serving(&d, || {
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         assert_eq!(
             (g["trash"]["staged"].clone(), g["trash"]["young"].clone()),

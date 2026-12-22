@@ -61,7 +61,7 @@ pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_pro
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
-pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
+pub use rm_state::{PendingChange, PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
 #[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
 pub use writer::{WriterHold, WriterStatus};

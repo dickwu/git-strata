@@ -133,6 +133,7 @@ fn out_of_descriptors_the_daemon_sheds_with_busy_and_recovers() {
     let sock = fx.socket();
     let saved = rlimit();
     serving(&d, || {
+        fx.wait_first_gc("tool");
         ok(call(&sock, "daemon_status", json!({})));
         set_soft((fds() + 64) as u64);
         let mut fill: Vec<File> = Vec::new();

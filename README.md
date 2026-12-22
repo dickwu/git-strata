@@ -332,6 +332,11 @@ one writer, so when commands hang this names the operation they wait for
 also prints a line to `daemon.err.log` when one write takes 5 s, and one for
 every gc and archive pass with what it removed or why it failed.
 
+The daemon runs a gc of every repo on its own, soon after it has started and
+then every hour. It moves base generations and dependency sets that are older
+than 14 days and that no session uses to the trash. Commands are answered
+meanwhile, also right after a restart.
+
 Workers advertising `daemon.handover` also report `handover`. It is null when
 idle. During parking it shows the target worker PID, how many requests are
 held, and which requests and background passes the worker is waiting for.

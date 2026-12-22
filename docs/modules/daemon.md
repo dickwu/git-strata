@@ -437,7 +437,7 @@ value; workers should use the accessor for subsequent passes.
 6. `Store::open(paths.store(), checkouts)`，`checkouts` 是配置里的主 checkout。它自己看 `store/clean-shutdown`：标记不在就跑 `quick_check`，不是 `ok` 则返回 `Corrupt`。daemon 不另跑，返回 `Corrupt` 就不听 socket。不建 `daemon.clean`。
 7. 每个 repo `Git::open(主 checkout)`。`repo_id` 撞车 → `NameTaken`，不听 socket。
 8. `Sessions::open` 一次。之后不再开。
-9. `session::recover`。然后才 gc：每个 repo 依次，持该 repo 的写锁调 `gc_repo(repo, GC_KEEP)`，再放开。gc 失败记进告警，不因此不听 socket。
+9. `session::recover`。gc 要在它之后，但不在启动里跑：一个 repo 的 gc 可能要几分钟。开始听之后马上做（§5.9 的「启动后的第一次 gc」）。
 10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。然后逐个 repo 用本地的跟踪 ref 核对 `Unknown` 行（publish.md §6，不联网，只能证明落地）；剩下的由 `daemon_status` 从 store 报出。再看一遍没移除的会话的根目录，把发布已不在跑的 `.strata-publish-<repo>-<id>` 报成 `PublishStagingLeft`。不调用 `git push`，不重放。
 11. 隔离区非空，或 `worktrees` 不是目录 → `Quarantine` 告警，stderr 一行。
 12. 然后才 bind socket、听。
@@ -453,7 +453,7 @@ value; workers should use the accessor for subsequent passes.
 - 日志：第一次出错写一行（带错误原文、第几次、多久后重试）；之后只在错误变了，或每 10 分钟提醒一次时再写。成功时写一行 `store available after N attempts`。
 - 第一次尝试**之前**就 bind socket（review P1-6，D30；原来第一次出错才 bind，第一次尝试卡在系统调用里时 socket 没人答）。等待期间每个请求都回 `Busy`，带 `since`、`attempts`，失败过还带 `last_error`、`last_error_at`。同一个 listener 之后交给正式的 accept 循环。
 - `detail.reason`（与 `detail.state` 同值）：一次尝试失败后是 `"store_unavailable"`，带 `next_retry_in_ms`。还没失败过，或有一次尝试已经越过 `opening_store` 阶段（见下），就是 `"starting"`，直到开始听；它不带 `next_retry_in_ms`。越过之后再失败，又回到 `"store_unavailable"`。
-- `SIGTERM`/`SIGINT` 立即结束两次尝试之间的等待。一次尝试成功之后，以及第 8–11 步的各阶段之间，也检查它，收到就不再往下做。两种情况都在 `last_shutdown.json` 记下 `sigterm`，删 socket，退出 0。阶段内部不能中断：正在跑的一次尝试（含 `quick_check` 和 schema 迁移）、整个 `recover`、一个 repo 的 gc，都要先做完。
+- `SIGTERM`/`SIGINT` 立即结束两次尝试之间的等待。一次尝试成功之后，以及第 8–11 步的各阶段之间，也检查它，收到就不再往下做。两种情况都在 `last_shutdown.json` 记下 `sigterm`，删 socket，退出 0。阶段内部不能中断：正在跑的一次尝试（含 `quick_check` 和 schema 迁移）、整个 `recover`、第 10 步里一个 repo 的核对，都要先做完。
 - 配置错误、`Corrupt`、`NameTaken` 等非 I/O 错误照旧：stdout 一行，退出。
 - 单个文件系统调用遇到 `EINTR` 先就地重试几次（`strata_apfs::retry_eintr`，5 次），仍失败才进上面的等待。
 
@@ -477,7 +477,7 @@ value; workers should use the accessor for subsequent passes.
 | `migrating` | 备份 `store.db`，迁移 schema | 无 |
 | `opening_repos` | 第 7 步。之后清理过期 ref 锁和第 8 步，不计数 | repo |
 | `scanning_sessions` | 第 9 步的 `recover`。只有它的第 1 步计数 | 会话 |
-| `reconciling` | 第 9 步的 gc，然后第 10 步的 tracking ref 核对，每个 repo 各算一项。之后找遗留的发布暂存目录、重建 `rebase_pending`，不计数 | repo × 2 |
+| `reconciling` | 第 10 步的 tracking ref 核对。之后找遗留的发布暂存目录、重建 `rebase_pending`，不计数 | repo |
 | `ready` | 第 8–11 步做完，马上开始听 | 1 / 1 |
 
 计数在处理每一项之前报告，所以只有 `ready` 会到 100%。
@@ -639,6 +639,8 @@ daemon 实现 `publish::PublishLocks`（`with_sessions`、`with_repo`），放�
 
 实现（review M1）：`handlers::serve` 在 accept 循环旁边起一条对账线程，与 accept 循环同生同灭，丢 Tracker 之前先 join。线程先做 §5.1 第 13 步（给每个 Active 会话里 tracked 的工作区建 Tracker 并 watch；队列被占的跳过，由持有它的请求自己建），然后每 `Options::reconcile_every`（生产为 `RECONCILE_EVERY`，测试缩短）跑一轮 `Trackers::reconcile_once`：`Locks::try_session` 不等、不排队；占上就 `compute(.., None)`（不带脏集合 = 走全树，事件整段没来也能发现），只更新缓存。每 20 ms 看一次停机标志，停机不等间隔；正在跑的一轮做完（之后的取锁按 D17 失败）。一轮 panic 记进 `daemon_status`，不拖垮 daemon。上一轮结果写进 `daemon_status.reconcile` [实现时补的决定]。同一条线程每 `SEED_REFRESH_EVERY`（2 s）跑一轮种子刷新（session.md "种子刷新"）：对每个会话先只读地 `seeds_due`，有要换的才 `try_session` 再 `refresh_seeds`；错误与 panic 都吞掉，下一轮再试 [实现时补的决定]（2026-10-26）。
 
+启动后的第一次 gc（`first_gc.rs`）：它原来在 §5.1 第 9 步、开始听之前，重启后的每条命令都得等它做完。现在开始听之后马上跑，每个 repo 持自己的写锁调一次 `gc_repo(repo, GC_KEEP)`。不留给第一轮对账：那在一小时之后，而崩溃可能留下删了一半的基线树，用到它的 `new` 在 gc 做完之前会失败。它在 catch-up 线程上，排在第一轮 catch-up（T2）之前，与原来的先后相同：两者同时跑，catch-up 会碰上 gc 持着的 repo 锁，那些会话要隔几分钟才再试。拿不到 repo 锁、另一个 gc 正在跑（都是 `Busy`）或正在 drain 的 repo，留到下一轮 catch-up（`catch_up_every`，60 s）之前再试，直到每个 repo 做过一次；别的失败记进告警，留给对账。每个 repo 各是一个名为 `reconcile` 的后台 pass，停机和 drain 不等下一个。它不算一轮对账，`daemon_status.reconcile` 不变 [实现时补的决定]。
+
 停机（SIGTERM）：停止 accept。在跑的请求做完。还在排队的以 `ReadOnly` 失败，`detail.reason = "shutting_down"`（types.md 没有 Closed 这个码，映射到已有的「写被拒绝」）[我的决定 D17]。在请求线程上丢掉 Tracker（从而丢掉 Watcher），不在回调里丢。放开全部 `Arc<Store>` 之后 `Store::close`（它写 `store/clean-shutdown`）。不写 `daemon.clean`。unlink socket。放开 flock。正常的 SIGTERM 停机（含 hold 封口后）以 0 退出，收尾错误记入日志与 `last_shutdown.json`。
 
 #### Drain RPC
@@ -658,7 +660,7 @@ When shutting down from a seal, the daemon stops reading requests and allows up 
 **Seal check** (feature `daemon.seal_check`). One predicate, owned by the daemon, decides whether a seal passes. `Drain::seal_check` lists the blockers, and the seal, the `not_idle` refusal and `daemon_status.seal_check` all read it, so `seal_check.idle == true` means a seal would pass at that instant. Once a lease exists nothing new can start, so the answer only moves toward idle. The reply is `{idle, blockers, more}`. `blockers` holds at most 20 entries and `more` counts the rest. Each entry has a `kind`:
 
 - `request`: a write that blocks the lease, with the `inflight` fields `{method, session?, repo?, phase, started_at}`. With `daemon.request_stop` a `grep` or `files` row may also carry `orphaned: true` (its client closed the connection) and `stopping: true` (a drain, handover or shutdown told it to stop); see Orphaned searches.
-- `background_pass`: `{name, started_at}` for an admitted pass. The names are `du_scan`, `old_tree_sweep`, `old_tree_check`, `catch_up`, `reconcile`, `refresh_seeds`, `watch_tracked`, `deps_auto_install`, `periodic_fetch`, `deps_summary`, `config_poll` and `volume_sample`.
+- `background_pass`: `{name, started_at}` for an admitted pass. The names are `du_scan`, `old_tree_sweep`, `old_tree_check`, `catch_up`, `reconcile` (the first gc after a start too), `refresh_seeds`, `watch_tracked`, `deps_auto_install`, `periodic_fetch`, `deps_summary`, `config_poll` and `volume_sample`.
 - `repo_lock`: `{repo, method, session?, since, configured}` for a repo lock held by background work. `configured` is false for a repo a config reload removed, which `holds` omits.
 - `session_queue`: `{session, method, since}` for a session queue place held by background work (`queues[].origin == "background"`).
 
@@ -1962,7 +1964,7 @@ git-stratad: 2026-12-22T19:12:40Z store writer: gc_repo has been writing for 5 s
 
 A line has the counts of the pass's report that are not zero, or the code, the
 reason and the message of its error, and the time the pass took without the wait
-for the repo lock. `gc <repo>` is `Store::gc_repo`, from the hourly pass, the
-start or the `gc` method; `gc --store` and `gc trash` are the other two steps of
-that method. `store archive` is one pass of the archiver, by itself or through
+for the repo lock. `gc <repo>` is `Store::gc_repo`, from the first gc after
+a start, the hourly pass or the `gc` method; `gc --store` and `gc trash` are the
+other two steps of that method. `store archive` is one pass of the archiver, by itself or through
 `archive_run`.

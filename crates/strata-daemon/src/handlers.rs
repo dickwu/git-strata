@@ -30,6 +30,7 @@ use strata_types::{
 
 use crate::confirm_flow::{needs_confirm, recheck, require_validated};
 use crate::fetch_after::{alert_attach, report_guard_disabled};
+use crate::first_gc::FirstGc;
 use crate::locks::{self, RequestScope};
 use crate::pass_log;
 use crate::resolve;
@@ -810,12 +811,14 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
 }
 
 /// rm-followups §1.6 T2 on its own thread (started by `serve`, so after
-/// startup's recover and reconstruction): one [`catch_up_pass`] at once,
-/// then one every `opts.catch_up_every` until `stop` (checked every 20 ms).
-/// A panicking pass is logged, not fatal.
+/// startup's recover and reconstruction): each repo's first gc ([`FirstGc`])
+/// and one [`catch_up_pass`] at once, then one every `opts.catch_up_every`
+/// until `stop` (checked every 20 ms). A panicking pass is logged, not fatal.
 fn catch_up_loop(d: &Daemon<'_>, stop: &dyn Fn() -> bool) {
     let every = d.core.opts.catch_up_every;
+    let mut first_gc = FirstGc::new(d.core);
     loop {
+        first_gc.run(d.core, stop);
         if stop() {
             return;
         }

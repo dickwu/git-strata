@@ -314,7 +314,7 @@ impl WaitState {
         inner.value["next_retry_in_ms"] = json!(wait.as_millis() as u64);
     }
 
-    /// The store opened; the rest of startup (recover, gc) is running.
+    /// The store opened; the rest of startup (recover, tracking refs) is running.
     pub fn starting(&self) {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).resume();
     }

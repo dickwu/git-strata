@@ -418,6 +418,8 @@ fn background_auto_archiver_sweeps_after_ready_and_evicts_idle_shards() {
             strata_daemon::client::call(&sock, method, params).unwrap()
         };
 
+        // A sweep that meets a gc waits for its next round.
+        fx.wait_first_gc("tool");
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let st = rpc_call("archive_stats", json!({}));

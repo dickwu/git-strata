@@ -249,6 +249,64 @@ fn main_pending_cas_rewrites_base_and_preserves_only_requested_backoff() {
     assert!(row(&s, &id).is_none());
 }
 
+fn enroll(to: char) -> PendingChange {
+    PendingChange::Enroll { from: g('1'), head: head(to), tree: tree(to), to_deps: None }
+}
+
+fn retarget(rev: u64, to: char) -> PendingChange {
+    PendingChange::Retarget { rev, head: head(to), tree: tree(to), from: g('1'), keep_backoff: false }
+}
+
+#[test]
+fn changes_for_many_sessions_are_one_commit() {
+    let (env, s, a) = world(true);
+    let [b, c, d] = ["bbbbbbbb", "cccccccc", "dddddddd"].map(|name| second(&env, &s, name));
+    for id in [&b, &c, &d] {
+        assert!(s.enroll_main(id, &repo("app"), &g('1'), &head('2'), &tree('2'), None, t(20)).unwrap());
+    }
+    let commits = s.sync_counts().wal_full;
+    let changes = [
+        (a.clone(), enroll('3')),
+        (b.clone(), retarget(0, '3')),
+        (c.clone(), PendingChange::ToDeps { rev: 0, to_deps: Some(set_id('b')) }),
+        (d.clone(), PendingChange::Drop { rev: 0 }),
+    ];
+    assert_eq!(s.change_pending(&repo("app"), &changes, t(30)).unwrap(), 4);
+    assert_eq!(s.sync_counts().wal_full, commits + 1);
+    let of = |id: &SessionId| row(&s, id).map(|r| (r.head.unwrap(), r.to_deps, r.rev));
+    assert_eq!(of(&a), Some((hex('3'), None, 0)));
+    assert_eq!(of(&b), Some((hex('3'), None, 1)));
+    assert_eq!(of(&c), Some((hex('2'), Some(set_id('b')), 1)));
+    assert_eq!(of(&d), None);
+}
+
+#[test]
+fn a_change_that_no_longer_fits_stops_none_of_the_others() {
+    let (env, s, a) = world(true);
+    let [stale, enrolled, leaving] = ["bbbbbbbb", "cccccccc", "dddddddd"].map(|name| second(&env, &s, name));
+    for id in [&stale, &enrolled] {
+        assert!(s.enroll_main(id, &repo("app"), &g('1'), &head('2'), &tree('2'), None, t(20)).unwrap());
+    }
+    to_removing(&s, &leaving);
+    let rows = || [&a, &stale, &enrolled, &leaving].map(|id| row(&s, id));
+    let before = rows();
+
+    // An error is another matter: then nothing at all is written.
+    let other = PendingChange::Enroll { from: BaseGen { repo: repo("tool"), ..g('1') }, head: head('3'), tree: tree('3'), to_deps: None };
+    let e = s.change_pending(&repo("app"), &[(a.clone(), enroll('3')), (stale.clone(), other)], t(30)).unwrap_err();
+    assert_eq!(e.detail.unwrap()["reason"], "repo_mismatch");
+    assert_eq!(rows(), before);
+
+    let changes = [(stale.clone(), retarget(7, '3')), (enrolled.clone(), enroll('3')), (leaving.clone(), enroll('3')), (a.clone(), enroll('3'))];
+    let commits = s.sync_counts().wal_full;
+    assert_eq!(s.change_pending(&repo("app"), &changes[..3], t(30)).unwrap(), 0);
+    assert_eq!(s.change_pending(&repo("app"), &[], t(30)).unwrap(), 0);
+    assert_eq!((rows(), s.sync_counts().wal_full), (before.clone(), commits), "nothing to write, no commit");
+    assert_eq!(s.change_pending(&repo("app"), &changes, t(30)).unwrap(), 1);
+    assert_eq!(rows()[1..], before[1..]);
+    assert_eq!(row(&s, &a).unwrap().head, Some(hex('3')));
+}
+
 #[test]
 fn to_deps_nulled_by_publish_promotion() {
     let (_env, s, id) = world(true);

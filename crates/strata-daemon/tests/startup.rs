@@ -902,8 +902,8 @@ fn a_stop_between_startup_stages_ends_the_start_there() {
         assert_eq!(checks.get(), stops + 1, "it went on after the stop");
         stops += 1;
     }
-    // At the top, before each repo's gc, before step 10, before the
-    // rebase_pending rows.
+    // At the top, before step 10, before each repo's tracking refs, before
+    // the rebase_pending rows.
     assert_eq!(stops, 5);
 }
 
@@ -970,10 +970,10 @@ fn startup_progress_is_full_only_when_ready() {
         ["opening_repos", "tool", 1, 2, 50],
         // Next: stale ref locks.
         ["opening_repos", null, null, null, null],
-        // Recover is over, app's gc is next.
+        // Recover is over. Next: step 10.
         ["scanning_sessions", null, null, null, null],
-        ["reconciling", "app", 0, 4, 0],
-        ["reconciling", "tool", 1, 4, 25],
+        ["reconciling", "app", 0, 2, 0],
+        ["reconciling", "tool", 1, 2, 50],
         // Next: the rebase_pending rows.
         ["reconciling", null, null, null, null],
         ["ready", null, 1, 1, 100],

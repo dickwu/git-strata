@@ -95,6 +95,8 @@ fn a_write_that_takes_long_is_reported_on_stderr() {
     thread::scope(|s| {
         s.spawn(|| strata_daemon::handlers::serve(&d, &listener, &stop).unwrap());
         let _stop = Stop(&stop);
+        // It writes as well.
+        fx.wait_first_gc("tool");
         core.store.arm(Seam::PauseBeforeCommit);
         s.spawn(|| write(&core));
         core.store.wait_paused();
