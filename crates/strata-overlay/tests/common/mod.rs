@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,6 +45,18 @@ pub fn put_link(dir: &Path, rel: &str, target: &str) {
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     let _ = fs::remove_file(&p);
     symlink(target, &p).unwrap();
+}
+
+/// Drops the pages of the file at `p` from the page cache.
+pub fn evict(p: &Path) {
+    let f = File::open(p).unwrap();
+    f.sync_all().unwrap();
+    // SAFETY: nobody writes the file while it is mapped here.
+    let map = unsafe { memmap2::Mmap::map(&f).unwrap() };
+    let at = map.as_ptr() as *mut libc::c_void;
+    // SAFETY: the range is exactly the mapping above.
+    let done = unsafe { libc::msync(at, map.len(), libc::MS_INVALIDATE) };
+    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
 }
 
 pub fn blake3_hex(b: &[u8]) -> String {

@@ -1,5 +1,6 @@
-//! Test seams (§3): one-shot pauses keyed by the workspace root. Without the
-//! `test-seams` feature every hook is an empty inline function.
+//! Test seams (§3): one-shot pauses keyed by the workspace root, and a size
+//! limit. Without the `test-seams` feature every hook is an empty inline
+//! function.
 
 use std::path::Path;
 
@@ -39,6 +40,9 @@ mod imp {
         /// Restore: after `after` apply steps (0: everything staged, before the
         /// first rename).
         PauseInApply { after: u32 },
+        /// Checkpoint: a file of `bytes` is large already (§5.6 step 2).
+        /// Nothing pauses, and it stays armed.
+        LargeFrom { bytes: u64 },
     }
 
     #[derive(Default)]
@@ -102,6 +106,14 @@ mod imp {
         }
     }
 
+    pub(crate) fn large_from(root: &Path) -> Option<u64> {
+        let g = lock();
+        g.get(root)?.armed.iter().find_map(|f| match f {
+            OverlayFault::LargeFrom { bytes } => Some(*bytes),
+            _ => None,
+        })
+    }
+
     pub(crate) fn hit(root: &Path, pred: impl Fn(&OverlayFault) -> bool) {
         let mut g = lock();
         let Some(s) = g.get_mut(root) else { return };
@@ -120,6 +132,15 @@ mod imp {
 
 #[cfg(feature = "test-seams")]
 use imp::{OverlayFault as F, hit};
+
+/// From which size on a file is large, when a test says so.
+#[inline]
+pub(crate) fn large_from(_root: &Path) -> Option<u64> {
+    #[cfg(feature = "test-seams")]
+    return imp::large_from(_root);
+    #[cfg(not(feature = "test-seams"))]
+    None
+}
 
 #[inline]
 pub(crate) fn after_hash(_root: &Path, _path: &RepoPath) {

@@ -294,7 +294,7 @@ pub fn restore(
     };
 
     // 5. Scan (full, whatever the tracker's events say).
-    let mut pass = begin(ws, base, tracker, None)?;
+    let mut pass = begin(ws, base, tracker, None, false)?;
     let c = settle(base, &mut pass);
 
     let planned = (|| -> Result<Vec<Op>> {
@@ -812,7 +812,8 @@ fn bare_dir_tree(p: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(p) else {
         return false;
     };
-    rd.into_iter().all(|e| e.is_ok_and(|e| bare_dir_tree(&e.path())))
+    rd.into_iter()
+        .all(|e| e.is_ok_and(|e| bare_dir_tree(&e.path())))
 }
 
 const LOCK_FLAGS: u32 = libc::UF_IMMUTABLE | libc::SF_IMMUTABLE | libc::UF_APPEND | libc::SF_APPEND;

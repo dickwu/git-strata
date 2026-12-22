@@ -513,6 +513,9 @@ fn read_only_open_refuses_every_write() {
     for e in [
         r.put_blob(&src.join("f")).err().unwrap(),
         r.put_blob_rooted(&src, &f).err().unwrap(),
+        r.put_open_file(&fs::File::open(src.join("f")).unwrap(), &src.join("f"))
+            .err()
+            .unwrap(),
         r.put_bytes(b"would be new").err().unwrap(),
         // Task 3
         r.begin_deps_attempt(&repo, &set('c'), AttemptKind::Adopt, at)

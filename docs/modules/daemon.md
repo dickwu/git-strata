@@ -1664,9 +1664,9 @@ nothing on a thread without one. `activity::enter_request` and
 `spawn_pinned` helpers inherit them. Work handed to a pool is timed on the
 thread that waits for it.
 
-Stages nest: a scan includes the git calls and the hashing it does. They
-therefore do not add up to an operation's `elapsed_ms`, and time in none of
-them is not shown.
+Stages nest: a scan includes the git calls and the hashing it does, and the
+clones of large files a checkpoint's scan stores. They therefore do not add up
+to an operation's `elapsed_ms`, and time in none of them is not shown.
 
 ```json
 {"operations":5,

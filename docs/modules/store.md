@@ -7,7 +7,7 @@
 store 负责 git-strata 全部的持久元数据和内容存储，落在 `[paths] root`（config.md，默认 `/Volumes/GWD/inter/.strata`）之下。按增补 4，**只有一份 schema，全部在本文 §4.3**：别的模块不执行 SQL，store 也不提供通用的写事务，每个写都是 §3 里一个具名方法、一个事务。
 
 - **元数据库**（`<root>/store/store.db`；引擎 Turso，SQLite 文件格式）：基线 generation 与基线清单；依赖集、依赖集的认领与冷装尝试、依赖变更提议、主干当前的依赖集；会话、工作区、种子文件、`move_workspace` 的意图；checkpoint 与 overlay 条目；blob 登记；发布记录与 ref 变动审计；gc 记录（design §5 模块表、§7，增补 3、4）。
-- **按 BLAKE3 寻址的 blob 存储**（`<root>/store/blobs/`）：一文件一 blob，存为普通文件；写入 = 从工作区 `clonefile` 进来（零拷贝；工作区里的文件经 `put_blob_rooted`，每一级都不跟随符号链接，增补 8），读出 = 反向克隆（design §7；写进会话树的经 `get_blob_rooted`，同样每一级都不跟随，增补 8）。
+- **按 BLAKE3 寻址的 blob 存储**（`<root>/store/blobs/`）：一文件一 blob，存为普通文件；写入 = 从工作区 `clonefile` 进来（零拷贝；工作区里的文件经 `put_open_file` 或 `put_blob_rooted`，每一级都不跟随符号链接，增补 8），读出 = 反向克隆（design §7；写进会话树的经 `get_blob_rooted`，同样每一级都不跟随，增补 8）。
 - **`<root>` 的布局**：基线、依赖集与依赖集暂存目录的路径由 store 按键算出（§4.1）。目录由 session、deps 建，由 store 登记；目录离开活路径只有一条路：`retire_dir` 把它改名进 store 的 trash（增补 3），之后只由 gc 删除。
 - **回收**：`gc` 与 `gc_repo` 按引用与保留期删除行与目录，是全模块唯一发出 `DELETE` 的路径（裁定 T6）。
 - **状态图的守卫**：每个模块拥有自己状态的词汇、转换图和含义；store 用自己定义的行类型镜像它们（从不依赖 deps、session、publish 的类型，由所有者把行映射到自己 §3 的类型），并用触发器守住转换图（增补 4）。
@@ -28,7 +28,7 @@ store 负责 git-strata 全部的持久元数据和内容存储，落在 `[paths
 Workspace crate：
 
 - `strata-types`：全部标识（`BlobId`、`CheckpointId`、`ProposalId`、`SessionId`、`RepoName`、`RepoPath`、`TreeOid`、`CommitOid`、`DepsSetId`），结构（`BaseGen`、`DepsSet`、`BaseManifest`、`ManifestEntry`、`OverlayEntry`、`EntryKind`、`Checkpoint`、`CheckpointReason`、`SessionManifest`、`WorkspaceState`、`ReleaseGroup`、`Batch`、`Action`），`StrataError` 与 `Code`，以及 `serde_rfc3339` 适配模块。
-- `strata-apfs`：`clone_file`（`put_blob` 与 `get_blob`）、`same_volume` 与 `nearest_existing_ancestor`（`open` 的同卷检查）、`classify_io_error`（`io::Error` 的归类），以及在根之下不跟随符号链接的操作：`attrs_of` 与 `clone_from_rooted`（`put_blob_rooted`）、`clone_file_rooted` 与 `open_rooted_file`（`get_blob_rooted`）、`set_file_meta`（规整 put 的克隆体与 get、`get_blob_rooted` 刚克隆出的文件）、`open_rooted` 与 `make_removable`（准备 generation 的根目录）、`rename_rooted`（`retire_dir` 与 gc 改名进 trash）、`remove_tree_rooted`（gc 删 trash 与 `store/tmp/` 的每个条目，不论种类）、`remove_rooted`（删清扫之后变空的目录）、`list_dir` 与 `Attrs::last_changed`（gc 清扫活路径与基线暂存，列出 trash 与 tmp 的条目）、`full_fsync`（改名之后同步 trash）。增补 8：store 在会话树、generation 树与 trash 上不自己发 `*at` 调用，那里的打开、克隆、改名与删除全经 apfs；store 自己的 `store/` 之下（`tmp/`、`blobs/`、库文件）照常用 libc，只是 gc 删 `tmp/` 的条目也经 `remove_tree_rooted`；store 自己从不调 `fchflags`、`fchmod`、`futimens`：get 出来的文件与 put 的克隆体都经 `set_file_meta` 改元数据，从不按路径改标志（module-rulings 的"remove_tree_rooted takes any entry kind""Metadata changes through a handle go through apfs::set_file_meta"）。这条规则管的是别的进程摸得到的文件（会话树、暂存、基线 generation、工作区）；store 的私有区（`store/blobs`、`store/tmp`）里增补 8 的 libc 许可照旧：put 的克隆体经 `set_file_meta` 是选择，put 第 7 步按路径刷新已存 blob 的时间（`utimensat(AT_SYMLINK_NOFOLLOW)`）也留着，能经根之外的硬链接摸到一个 blob，说明有人动了 strata 的私有区，能变的也只有它的时间（module-rulings 的"set_file_meta scope, corrected"）。types.md §8 第 1 层只允许 store 依赖 apfs 这一个同层例外；依赖表以 types.md 为准（裁定 T6）。
+- `strata-apfs`：`clone_file`（`put_blob` 与 `get_blob`）、`same_volume` 与 `nearest_existing_ancestor`（`open` 的同卷检查）、`classify_io_error`（`io::Error` 的归类），以及在根之下不跟随符号链接的操作：`attrs_of` 与 `clone_from_rooted`（`put_blob_rooted`）、`clone_open_file`（`put_open_file`）、`clone_file_rooted` 与 `open_rooted_file`（`get_blob_rooted`）、`set_file_meta`（规整 put 的克隆体与 get、`get_blob_rooted` 刚克隆出的文件）、`open_rooted` 与 `make_removable`（准备 generation 的根目录）、`rename_rooted`（`retire_dir` 与 gc 改名进 trash）、`remove_tree_rooted`（gc 删 trash 与 `store/tmp/` 的每个条目，不论种类）、`remove_rooted`（删清扫之后变空的目录）、`list_dir` 与 `Attrs::last_changed`（gc 清扫活路径与基线暂存，列出 trash 与 tmp 的条目）、`full_fsync`（改名之后同步 trash）。增补 8：store 在会话树、generation 树与 trash 上不自己发 `*at` 调用，那里的打开、克隆、改名与删除全经 apfs；store 自己的 `store/` 之下（`tmp/`、`blobs/`、库文件）照常用 libc，只是 gc 删 `tmp/` 的条目也经 `remove_tree_rooted`；store 自己从不调 `fchflags`、`fchmod`、`futimens`：get 出来的文件与 put 的克隆体都经 `set_file_meta` 改元数据，从不按路径改标志（module-rulings 的"remove_tree_rooted takes any entry kind""Metadata changes through a handle go through apfs::set_file_meta"）。这条规则管的是别的进程摸得到的文件（会话树、暂存、基线 generation、工作区）；store 的私有区（`store/blobs`、`store/tmp`）里增补 8 的 libc 许可照旧：put 的克隆体经 `set_file_meta` 是选择，put 第 7 步按路径刷新已存 blob 的时间（`utimensat(AT_SYMLINK_NOFOLLOW)`）也留着，能经根之外的硬链接摸到一个 blob，说明有人动了 strata 的私有区，能变的也只有它的时间（module-rulings 的"set_file_meta scope, corrected"）。types.md §8 第 1 层只允许 store 依赖 apfs 这一个同层例外；依赖表以 types.md 为准（裁定 T6）。
 
 apfs.md（@1e723f2，module-rulings 的"apfs names committed at sdd/task-4 1e723f2"）里 store 用到的签名：
 
@@ -60,7 +60,7 @@ apfs.md（@1e723f2，module-rulings 的"apfs names committed at sdd/task-4 1e723
 - `rusqlite`，开 `bundled` [我的决定]：SQLite 的版本与编译选项随 crate 固定，§4.2 的回读、STRICT 表与 JSON 函数都依赖它；不链接系统 libsqlite3，免得系统更新改变持久语义。
 - 【引擎变更，2026-10-23 用户决定】元数据引擎已改为 Turso（crate `turso`，钉 `=0.9.0-pre.5`，2026-11-10 由 `=0.9.0-pre.1` 升上来，最初为 `=0.8.3`；SQLite 文件格式兼容，开多进程 WAL）；上一条的 rusqlite 已不再使用，本文其余写 SQLite、PRAGMA、`rusqlite::ffi` 的地方按 Turso 的实际行为读，实现差异与缺口见 docs/impl-progress/store.md「Engine: Turso」。
 - 选这个引擎是为了日后的项目向量化：嵌入可以放进同一个 store.db，用 `vector32` / `vector_distance_cos` 查询（现在不建向量表）。
-- `blake3`，开 `mmap` 与 `rayon`：算 `BlobId`；16 MiB 及以上的文件走 mmap 加多线程 [我的决定]。
+- `blake3`，开 `mmap` 与 `rayon`：算 `BlobId`；16 MiB 及以上的文件每次读 8 MiB、多线程算，不用 mmap（§5.3 第 6 步）[我的决定]。
 - `libc`：`flock`、`open(O_CLOEXEC)`、`fcntl(F_BARRIERFSYNC)` 与 `fcntl(F_FULLFSYNC)`、`renamex_np(RENAME_EXCL)`（只用在 store 自己的 `tmp/` 到 `blobs/`、临时库到 `store.db`）、`flistxattr`/`fremovexattr`、`utimensat(AT_SYMLINK_NOFOLLOW)`（刷新已存 blob 的时间）、`arc4random_buf`（design §11 第 2 条：macOS API 走 libc）。
 - `serde`、`serde_json`：JSON 列（§4.4）与 `GcReport`。
 - 开发依赖：`tempfile`（测试根目录）。§7 的 VFS 计数与故障注入用 `rusqlite::ffi`，不另加 crate。
@@ -155,7 +155,7 @@ impl Store {
 
     /// 把 src 此刻的内容存成 blob，返回它的 BlobId（§5.3）。不碰 SQLite：blob 的行由 record_checkpoint 登记。
     /// 只给 strata 自己的文件用（合并结果的临时文件、核对过的基线字节）：src 按路径解析，上级里的符号链接照常跟随，
-    /// 所以工作区里的文件一律用 put_blob_rooted（增补 8）。
+    /// 所以工作区里的文件一律用 put_blob_rooted，或由 `open_rooted_file` 打开再用 put_open_file（增补 8）。
     /// 普通文件经 clonefile 进 tmp/；符号链接存它的目标文本（mode 120000 记在条目里，裁定 T7）。
     /// 克隆之后只看克隆体，所以返回的 id 就是存下的那份字节的 BLAKE3；调用方用这个返回值，不用自己事先算的哈希。
     /// 同一内容已存在时不新增文件、不回读已存副本、不做屏障，只核对长度并刷新它的时间（§5.3 第 7 步）。
@@ -164,7 +164,7 @@ impl Store {
     /// Corrupt（已存同名 blob 不是普通文件或长度不对）、Unknown（I/O，带 detail.outcome）。
     pub fn put_blob(&self, src: &Path) -> Result<BlobId>;
 
-    /// 从工作区捕获：把 src_root 之下 src 此刻的内容存成 blob（§5.3，增补 8）。overlay 的 checkpoint 用它；session 的携带
+    /// 从工作区捕获：把 src_root 之下 src 此刻的内容存成 blob（§5.3，增补 8）。rebase 的基线文件、publish 与 daemon 用它；session 的携带
     /// 不是捕获，不经 blob 存储（module-rulings 的 "Carry is not a capture"）。
     /// src 的每一级都不跟随符号链接：扫描之后某一级目录被换成指向工作区之外的符号链接，捕获就失败，从不存下工作区之外的文件。
     /// 普通文件经 apfs::clone_from_rooted（CloneKind::File）克隆进 tmp/，再哈希克隆体；检查之后 src 被换成目录、特殊文件或符号链接，
@@ -173,6 +173,10 @@ impl Store {
     /// 码：ReadOnly；apfs 透传的 NoSuchPath、NotDirectory（某一级上级不是目录或是符号链接，detail.reason = "symlink"）、IsDirectory、
     /// NotFile、CrossVolume、Unsupported、ReadOnly、InvalidInput（名字过长）；Corrupt、Unknown（同 put_blob）。
     pub fn put_blob_rooted(&self, src_root: &Path, src: &RepoPath) -> Result<BlobId>;
+
+    /// 把已经打开的普通文件 src 存成 blob：存下的是句柄背后的那个文件，不管它的路径这时指向什么；shown 就是那个路径，只用在错误信息里。
+    /// 给先要核对"打开的是不是我看过属性的那个文件"的调用方（overlay.md §5.2、§5.6）。码：同 put_blob_rooted，但源已经打开，没有 NoSuchPath 与 NotDirectory。
+    pub fn put_open_file(&self, src: &File, shown: &Path) -> Result<BlobId>;
 
     /// 把一段字节存成 blob（三方合并的结果、符号链接的目标）。规则同 put_blob。
     /// 码：ReadOnly、Corrupt、Unknown。
@@ -751,6 +755,8 @@ pub struct GcReport {
 pub enum Seam {
     /// 下一次 put 在改名进 blobs/ 时返回这个 errno。
     BlobRenameFails { errno: i32 },
+    /// 下一次 put 新内容时，改名进 blobs/ 之后对扇出目录的屏障返回这个 errno：Unknown，outcome = "uncertain"。
+    DirBarrierFails { errno: i32 },
     /// 下一次 put 生成的第一个临时名视为已被占用。
     TempNameTaken,
     /// 下一次建库在临时库改名到 store.db 之前以 I/O 错误中止。
@@ -814,8 +820,9 @@ impl Store {
 | `open`、`open_read_only`、`close` | daemon；cli（只读） | 打开 Store；正常关闭并留下 clean-shutdown 标记 |
 | `is_poisoned` | daemon（status） | 写者是否中毒 |
 | `quick_check` | daemon（校验命令） | 按需的 `PRAGMA quick_check` |
-| `put_blob_rooted` | overlay（checkpoint） | 从工作区捕获 blob，每一级都不跟随符号链接（增补 8）；不碰 SQLite。session 的携带不是捕获，不经 blob 存储（module-rulings 的"Carry is not a capture"） |
-| `put_blob`、`put_bytes` | overlay（rebase 的合并结果、核对过的基线字节） | 存 strata 自己的文件或字节，不碰 SQLite |
+| `put_blob_rooted` | overlay（rebase 的基线文件）、publish 与 daemon（扫描找到的内容，结果要与扫描的相同） | 从一棵目录树捕获 blob，每一级都不跟随符号链接（增补 8）；不碰 SQLite。session 的携带不是捕获，不经 blob 存储（module-rulings 的"Carry is not a capture"） |
+| `put_open_file` | overlay（checkpoint） | 把 overlay 从工作区打开的文件存成 blob；不碰 SQLite |
+| `put_bytes` | overlay（rebase 的合并结果、checkpoint 里符号链接的目标） | 存一段字节，不碰 SQLite。`put_blob` 现在只有测试在用 |
 | `get_blob_rooted` | overlay（restore 取进会话根之下的临时目录 T，root 是会话根；投影取进 dst 正下方的临时名，root 是 dst；之后都经 `apfs::rename_rooted` 换到位置上，增补 3、7）；往会话树里写 blob 内容的别的调用方（session.md @853fdf8 里没有） | 按文件克隆出 blob，dst 的每一级上级都不跟随符号链接（增补 8） |
 | `get_blob` | strata 自己的、不在会话树（`<root>/sessions/`）之下的目的地（增补 8）。目前各模块文档里没有这样的调用方：overlay 的 restore 与投影改用 `get_blob_rooted`，由 overlay 的修订轮落实；store 自己的测试用它 | 按文件克隆出 blob，dst 按路径解析 |
 | `read_blob` | overlay（符号链接目标）、publish（三方合并的输入） | 读出 blob 字节，有上限 |
@@ -1567,7 +1574,7 @@ store 不覆盖工作区里已有的文件，所以本模块没有"先做 checkp
 3. 取临时名 `store/tmp/put-<arc4random 生成的 128 bit，十六进制>`，`apfs::clone_file(src, tmp)`（不跟随 src 的符号链接）。临时名已存在（`Exists`）就换一个名字重试，最多 8 次，仍不行 → `Unknown`。新写入从不采用或截断已存在的临时文件（3a:228）。`clone_file` 的其它错误原样透传。测试接缝 `PauseInPut` 停在这一步之后。
 4. 此后只看克隆体，不再碰 src：克隆是 src 那一刻的快照，哈希期间 src 被改写的竞态在这里不存在（overlay 的写竞态规则管的是它自己的判断，见 overlay.md）。`lstat(tmp)`：是符号链接 → `readlink(tmp)` 得到目标的字节，删掉自己的 tmp，转到第 10 步写临时文件的那一段存目标文本（符号链接的 blob 内容就是目标，mode 120000 记在条目里，裁定 T7）。这一转仍在第 2 步取得的 L3 共享锁之下，不再取一次（L3 不可重入，见本节开头）。是普通文件 → 以 `O_RDONLY | O_NOFOLLOW | O_CLOEXEC` 打开 tmp，第 5 到 9 步在 tmp 上的改动、读与屏障都用这个句柄。
 5. 规整。克隆会把 src 的 mode、扩展属性、BSD 标志一起带过来，2026-10-22 实测连 `uchg` 也带。依次：`apfs::set_file_meta(&tmp, &FileMeta { clear_flags: true, mode: Some(0o600), mtime: None })` 清掉标志（`UF_COMPRESSED` 保留）并设 0600（只读文件上删扩展属性会 `EACCES`，同日实测）；`flistxattr(XATTR_NOFOLLOW)` 列出的每个名字都 `fremovexattr`，跳过 `com.apple.provenance`、`com.apple.decmpfs`、`com.apple.ResourceFork`（§4.6）。删扩展属性也是句柄上的改动，不另做核对：它夹在两次 `set_file_meta` 之间、用的是同一个句柄，第一次调用已经核对过这个 inode 只有 tmp 一个名字，之后才出现的别名指向的也只是 store 自己的克隆体（module-rulings 的"set_file_meta callers, clarified"）。
-6. 哈希：读 tmp 的全部字节算 BLAKE3，16 MiB 及以上走 mmap 加多线程。代价与文件大小成正比；稀疏文件和大文件一样整份读，空洞读成零，不特殊处理（裁定 T7）。结果是 `id`，读到的字节数是 `size`。
+6. 哈希：读 tmp 的全部字节算 BLAKE3，16 MiB 及以上每次读 8 MiB、多线程算。不用 mmap：磁盘读不出的块在映射里是 SIGBUS，整个 daemon 崩掉，用 `read` 则是这次 put 失败，或者 gc 的 scrub 报错停在这个 blob 上。代价与文件大小成正比；稀疏文件和大文件一样整份读，空洞读成零，不特殊处理（裁定 T7）。结果是 `id`，读到的字节数是 `size`。
 7. 先看目标：`lstat(blobs/<id 前两位>/<id>)`。已存在，即同一内容已经存过：
    - 不是普通文件 → `Corrupt`（`blob_type`）；大小不等于 `size` → `Corrupt`（`blob_size`）。两种都把 `detail.path` 指向 tmp：tmp 是正确的一份，留给人修复，gc 过了年龄下限收走（3a:506）。
    - 否则 `utimensat(AT_FDCWD, 已存的 blob, UTIME_NOW, AT_SYMLINK_NOFOLLOW)` 刷新它的时间（私有区里的 libc 许可，§2），删掉自己的 tmp，返回 `id`。按路径设时间只要求是文件的属主，已存副本被改成 000 权限时 `open` 会 `EACCES`，这一步照样成功（2026-10-22 实测）。重复内容的 put 不做任何屏障，也不回读、不重算已存副本（3a:505、3a:507，裁定 T6）。
@@ -1589,6 +1596,8 @@ store 不覆盖工作区里已有的文件，所以本模块没有"先做 checkp
    - `File` → 下一步。
 3. 取临时名（同第 3 步），`apfs::clone_from_rooted(src_root, src, tmp, CloneKind::File)`。apfs 在根之下逐级不跟随地打开 `src`，`fstat` 钉住的描述符，再从它克隆，所以存下的是这一刻 `src` 上的那个对象，绝不是根之外的文件。第 2 步之后 `src` 被换掉，apfs 在克隆之前拒绝、原样透传，`tmp` 不存在，`store/tmp/` 里什么都没多：换成目录 → `IsDirectory`；换成 FIFO、socket、设备或符号链接 → `NotFile`；某一级上级换成符号链接 → `NotDirectory`（`reason = "symlink"`）。
 4. 克隆体是普通文件（apfs 按 `CloneKind::File` 核对过钉住的描述符）：从第 5 步一直做到第 9 步（规整、哈希、看目标并核对长度、0444 与 mtime、屏障、改名），L3、长度与 mtime 的规则都和 `put_blob` 一样。
+
+`put_open_file(src, shown)` 的源已经由调用方打开，所以没有第 2 步，第 3 步改为 `apfs::clone_open_file(src, shown, tmp)`，其余一样。测试：`tests/put_open_file.rs`，那里也测改名之后屏障失败的 put（`uncertain`）。
 
 工作区为什么不能用 `put_blob(ws.root/path)`：按路径克隆时，内核照常跟随上级里的符号链接。overlay 扫描之后、put 之前，工作区里某一级目录被换成指向工作区之外的符号链接，按路径的 put 就会把外面同名的文件存进 store（2026-10-22 实测：`a/b` 换成指向别处的符号链接之后，对 `a/b/f` 的 `clonefile` 克隆出的是别处的 `f`），之后的 restore 或发布再把它带进工作区或 git。
 
@@ -2057,7 +2066,7 @@ git commit -m "feat(store): open, layout, pinned schema and guards"
 Run: `cargo test -p strata-store --features test-seams --test blob`
 Expected: FAIL（`put_blob` 等还不存在）
 
-- [ ] **Step 3: 写让测试通过的最少实现**：§5.3 的 L3 共享锁、克隆、只看克隆体、规整（标志、mode、扩展属性的跳过表）、BLAKE3（16 MiB 起 mmap 加 rayon）、先看目标再决定（已存在就 `utimensat` 刷新、不做屏障）、两次 `apfs::set_file_meta`（0600 与 0444）、两个 `F_BARRIERFSYNC`、`RENAME_EXCL` 与 `EEXIST` 分支；`put_blob_rooted`（`attrs_of` 先看种类：目录与特殊文件在克隆之前拒绝，符号链接直接存目标；`clone_from_rooted(…, CloneKind::File)` 克隆进 tmp，检查之后被换掉的由 apfs 在克隆之前拒绝；`test-seams` 同时打开 `strata-apfs/test-seams`）；§5.4 的按文件工作（有登记行才比长度）、受信任 get（把 dst 的句柄交给 `apfs::set_file_meta`：清标志、0644、mtime 为当前时刻，被拒绝或中途失败就是 `Unknown`（`partial`））、`get_blob_rooted`（`clone_file_rooted` 传 `None`，再把 `open_rooted_file` 的句柄交给同一个 `set_file_meta`，打不开或被拒绝就是 `Unknown`（`partial`））、read 的上限、verify 的重算
+- [ ] **Step 3: 写让测试通过的最少实现**：§5.3 的 L3 共享锁、克隆、只看克隆体、规整（标志、mode、扩展属性的跳过表）、BLAKE3（16 MiB 起分块读加 rayon，不 mmap，第 6 步）、先看目标再决定（已存在就 `utimensat` 刷新、不做屏障）、两次 `apfs::set_file_meta`（0600 与 0444）、两个 `F_BARRIERFSYNC`、`RENAME_EXCL` 与 `EEXIST` 分支；`put_blob_rooted`（`attrs_of` 先看种类：目录与特殊文件在克隆之前拒绝，符号链接直接存目标；`clone_from_rooted(…, CloneKind::File)` 克隆进 tmp，检查之后被换掉的由 apfs 在克隆之前拒绝；`test-seams` 同时打开 `strata-apfs/test-seams`）；§5.4 的按文件工作（有登记行才比长度）、受信任 get（把 dst 的句柄交给 `apfs::set_file_meta`：清标志、0644、mtime 为当前时刻，被拒绝或中途失败就是 `Unknown`（`partial`））、`get_blob_rooted`（`clone_file_rooted` 传 `None`，再把 `open_rooted_file` 的句柄交给同一个 `set_file_meta`，打不开或被拒绝就是 `Unknown`（`partial`））、read 的上限、verify 的重算
 - [ ] **Step 4: 跑测试，确认通过**
 
 Run: `cargo test -p strata-store --features test-seams --test blob`
@@ -2293,7 +2302,7 @@ design.md 里标 [交给构建者]、落在本模块的事项：
 | 事项（design 里标 [交给构建者]、落在本模块） | 选择 | 理由 | 日期 |
 | --- | --- | --- | --- |
 | SQLite 的来源（§2） | `rusqlite` 开 `bundled` | 版本与编译选项随 crate 固定，系统更新改不了持久语义 | 2026-10-22 |
-| 哈希大文件（§2） | `blake3` 开 `mmap` 与 `rayon`，16 MiB 起走 mmap 加多线程 | 大文件的哈希是 checkpoint 的主要成本之一 | 2026-10-22 |
+| 哈希大文件（§2） | 16 MiB 起每次读 8 MiB，用 `blake3` 的 `rayon` 多线程算；不用 mmap（起初用） | 大文件的哈希是 checkpoint 的主要成本之一；映射里读不出的块是 SIGBUS，会带走 daemon | 2026-10-22，2026-12-22 改 |
 | 清单怎么登记（§3、§5.5） | `record_base_gen(gen, manifest)` 一个事务登记两者，删去单独的 `record_manifest`，不设 `put_manifest` | 增补 3 让 store 选；清单不会没有 generation 而单独存在，调用方只有 session 一个 | 2026-10-22 |
 | 清单重登记不同（§5.5） | 同一 (repo, tree) 的清单不同时返回 `InvalidInput`（`manifest_mismatch`） | 同一个 tree 导出了不同的字节，多半是检出过滤的配置变了，要人来看 | 2026-10-22 |
 | `record_proposal` 的位置核对（§3、§5.6） | 多一个 `replaces` 参数，位置上的那条与它不符时什么都不写、返回 `Ok(None)` | deps.md 原来在一个写事务里先读后写；换成具名方法之后，靠它守住读与写之间的变化 | 2026-10-22；待 deps.md 修订轮确认 |

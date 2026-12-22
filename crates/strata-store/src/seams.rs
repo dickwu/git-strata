@@ -10,21 +10,42 @@ use std::sync::{Condvar, Mutex};
 /// See store.md §3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seam {
-    BlobRenameFails { errno: i32 },
+    BlobRenameFails {
+        errno: i32,
+    },
+    /// Next put of new content: the barrier on its directory fails, after the
+    /// rename.
+    DirBarrierFails {
+        errno: i32,
+    },
     TempNameTaken,
     InitBeforeRename,
     AfterCheckpointRow,
     CommitSyncFails,
     PauseBeforeCommit,
     PauseInPut,
-    GcStopAfterRetire { n: u64 },
-    GcUnlinkFails { errno: i32 },
-    AgeFloor { secs: u64 },
-    ScrubBudget { bytes: u64 },
-    RetirePrepFails { errno: i32 },
-    GcBatchRows { rows: u64 },
+    GcStopAfterRetire {
+        n: u64,
+    },
+    GcUnlinkFails {
+        errno: i32,
+    },
+    AgeFloor {
+        secs: u64,
+    },
+    ScrubBudget {
+        bytes: u64,
+    },
+    RetirePrepFails {
+        errno: i32,
+    },
+    GcBatchRows {
+        rows: u64,
+    },
     GcPauseBeforeRows,
-    GcPauseAfterBatch { n: u64 },
+    GcPauseAfterBatch {
+        n: u64,
+    },
     /// Next open: the schema migration fails after its statements, before COMMIT.
     MigrateFailsBeforeCommit,
     /// Next open: the instrumented VFS fails the migration COMMIT's WAL sync.
