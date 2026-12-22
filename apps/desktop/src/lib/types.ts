@@ -51,7 +51,7 @@ export type DaemonActivity = ActivityBase &
   (
     | {
         kind: 'move';
-        cause: 'catch_up' | 'publish' | 'sync' | 'deps' | 'replay';
+        cause: 'catch_up' | 'publish' | 'sync' | 'deps' | 'replay' | 'merge';
         phase: 'checkpoint' | 'prepare' | 'recheck' | 'swap' | 'pin' | 'record' | 'old_tree' | null;
       }
     | { kind: 'deps_rollout'; sessions: number; done: number }

@@ -76,7 +76,9 @@ export const statusBarCopy = {
             ? `Sync moving ${session}`
             : cause === 'deps'
               ? `Moving ${session} to new dependencies`
-              : `Replaying ${session}`,
+              : cause === 'merge'
+                ? `Merging a fork into ${session}`
+                : `Replaying ${session}`,
     rollout: (done: number, total: number) => `Rolling out deps ${done}/${total}`,
     base: 'Building base',
     create: (session: string | undefined, repos: number) =>
