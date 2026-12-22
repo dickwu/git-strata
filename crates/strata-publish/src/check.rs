@@ -21,14 +21,14 @@ pub struct ChecksRan {
 
 /// Split one configured command line by config.md §2.4 (the splitter
 /// `validate_commands` uses, reached through `install_argv`).
-fn argv_of(cfg: &RepoConfig, line: &str) -> Result<Vec<String>> {
+pub(crate) fn argv_of(cfg: &RepoConfig, line: &str) -> Result<Vec<String>> {
     let mut one = cfg.clone();
     one.install = Some(line.to_string());
     one.install_argv()?
         .ok_or_else(|| StrataError::new(Code::InvalidInput, "empty check command"))
 }
 
-fn tail(bytes: &[u8]) -> String {
+pub(crate) fn tail(bytes: &[u8]) -> String {
     let mut s = bytes.len().saturating_sub(CHECK_OUTPUT_TAIL);
     // Do not start inside a UTF-8 sequence (at most 3 continuation bytes).
     for _ in 0..3 {
@@ -37,6 +37,23 @@ fn tail(bytes: &[u8]) -> String {
         }
     }
     String::from_utf8_lossy(&bytes[s..]).into_owned()
+}
+
+/// The environment of every check, wherever it runs.
+pub(crate) fn private_env(cmd: &mut Command, tmp: &Path) {
+    // check-tmpdir: a temp dir of this publish's own, so a tool cache that
+    // lands in $TMPDIR (phpstan without tmpDir) never holds paths of another
+    // session or of an earlier, removed layout.
+    let mut t = tmp.as_os_str().to_os_string();
+    t.push("/");
+    cmd.env("TMPDIR", &t).env("TMP", tmp).env("TEMP", tmp);
+    // The staging `.git` gitfile decides the repository; no inherited
+    // GIT_* variable may point a check at the main checkout.
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
 }
 
 /// Run one check with `cwd` = the staged repo directory, no shell, stdin
@@ -53,19 +70,7 @@ fn run_one(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // check-tmpdir: a temp dir of this publish's own, so a tool cache that
-    // lands in $TMPDIR (phpstan without tmpDir) never holds paths of another
-    // session or of an earlier, removed layout.
-    let mut t = tmp.as_os_str().to_os_string();
-    t.push("/");
-    cmd.env("TMPDIR", &t).env("TMP", tmp).env("TEMP", tmp);
-    // The staging `.git` gitfile decides the repository; no inherited
-    // GIT_* variable may point a check at the main checkout.
-    for (k, _) in std::env::vars_os() {
-        if k.to_string_lossy().starts_with("GIT_") {
-            cmd.env_remove(&k);
-        }
-    }
+    private_env(&mut cmd, tmp);
     let mut child = cmd.spawn()?;
     let mut err = child.stderr.take().unwrap();
     let errs = std::thread::spawn(move || {

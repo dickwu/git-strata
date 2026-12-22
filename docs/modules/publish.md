@@ -997,3 +997,30 @@ keeps the base it was made on. Two rules follow.
   `settle_auto` does not count forks, since no proposal ever moves one.
 
 Tests: `tests/fork_base.rs`; the daemon's `tests/fork.rs` covers the RPCs.
+
+### Checks of a comparison
+
+`Bench` runs the configured checks of a state that nobody publishes (daemon.md "Comparing
+forks"). One state after the other is put into the same directory,
+`<root>/sessions/.strata-compare`, so that nothing a check derives from its own path
+differs between two of them.
+
+- `place` puts one repo there the way a publish stages it: a clone of its base with the
+  sealed dependencies, the changes on top, and a git repository of its own that has them
+  staged. When the state has other install inputs than its base, the dependency set that
+  is sealed for those takes the place of the one from the base. `None` means that there is
+  no such set; the caller runs no check there then. Nothing is ever installed.
+- `supply` adds the `check_siblings` that the session does not have. The caller prepares
+  them once (`siblings::prepare`) for all states.
+- `check` runs every line of `checks`, also after one that failed, with the environment
+  and the private `TMPDIR` of a publish check. A `CheckRun` says how the line ended, its
+  `seconds` and its `cpu_seconds`, the processor time of the check and of the children it
+  waited for. A line runs as a process group and prints to a file. When it ended, took
+  longer than the limit or is stopped, what is left of the group is killed, so nothing of
+  it runs beside the next one.
+- Unlike a publish, it does not look whether a check changed tracked files: nothing is
+  committed, and the next state gets fresh copies.
+- `clear` removes what a comparison left behind that was cut off. The daemon calls it at
+  start, and `open` does before each state.
+
+Tests: `tests/bench.rs`, and the unit tests in `src/timed.rs`.
