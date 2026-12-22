@@ -132,31 +132,107 @@ transition that also sends `review.blocked` records it as `also` (omitted
 otherwise). Only a review loop writes it, and runners before P3-8 refused
 review loops, so no earlier run has it.
 
+`queue` and `prewait` are in `run.json` only for runs that use them, and a run
+passes through `queued` only with `--queue` or `--detach`. v0.3.14 knows
+neither these fields nor the states `queued` and `canceled`: it reports
+`flow_state` for such a run and leaves it as it is.
 
-## Detached runner, FIFO lock queue, and cancellation (feature `flow.queue`)
+## Waiting for the flow lock: `--queue` (feature `flow.queue`)
 
-- **FIFO lock queue (`flow_lock` `enqueue` / `dequeue`)**: the daemon maintains
-  an in-memory per-lock FIFO waiter queue alongside `flow-locks.json`. When a
-  holder releases or its lease expires, the head waiter is promoted after its
-  optional `settle_secs` post-release cooldown (0-600 s) with a short 15 s claim
-  TTL so a dead queued runner never wedges the queue. Unqueued `acquire` calls
-  cannot jump ahead of queued waiters (`Busy` / `flow_lock_queued`).
-- **Detached execution (`flow run --detach [--queue] [--settle-secs N]`)**:
-  allocates `run_id`, freezes `flow/resolved.json`, writes initial `flow/run.json`
-  in `state: "queued"`, and spawns a `setsid`-detached `git-strata flow _run`
-  child with stdin `/dev/null` and stdout/stderr redirected to
-  `<run_dir>/runner.log`. The parent exits immediately with `run_id`, `state`,
-  `pid`, and `log`.
-- **Cutoff while queued**: while waiting in the FIFO queue, the runner evaluates
-  the flow-level `cutoff`; if it passes or the day rolls, the runner auto-dequeues
-  from the daemon, transitions to `parked` with reason `cutoff_while_queued`, and
-  emits `flow.parked`.
-- **Status & cancel**: `flow status` exposes `data.queues` and enriches queued
-  entries in `data.runs` with `queue: {lock, position, queue_len, promoted,
-  can_claim, ready_at, holder}`. `flow cancel <run_id>` writes
-  `flow/cancel`, dequeues the run from the daemon if queued, sends `SIGTERM` to
-  the live runner PID recorded in `flow/run.lock`, and transitions the run to
-  terminal state `canceled`.
+Without `--queue` a run asks for the flow's `lock` once, and parks with
+`lock_unavailable` while another run holds it. With `--queue` it stays
+`queued` until its turn comes (`runner/queue.rs`). The daemon's side is
+`flow_lock` `enqueue` and `dequeue` in [daemon.md](daemon.md).
+
+- **Options.** `--settle-secs N` (0-600) is how long the lock must have been
+  free before this run takes it. Without `--wait-pid` it implies `--queue`. A
+  flow without a flow-level `lock` is refused before anything is created
+  (`InvalidInput` / `flow_queue_needs_lock`).
+- **Order.** `run.json` has `queue: {settle_secs, since_ms}`. `since_ms` is
+  when this wait began. `flow run` sets it before a detached child starts,
+  and every poll sends it as `queued_at_ms`. The daemon orders the waiters by
+  it, so they run in launch order, also after a daemon restart. `flow resume`
+  of such a run queues again with a new `since_ms`: a run that was parked for
+  days does not jump the queue.
+- **Polls.** The head of the queue polls every 250 ms, the runs behind it
+  every 2 s, and so does the head while the lock settles. `flow cancel`,
+  SIGINT/SIGTERM and the `cutoff` are checked before each poll. A poll is one
+  plain request without a request ID and gives up after 5 s, so a daemon that
+  hangs cannot keep the run from stopping.
+- **Daemon away.** While the daemon is down, starting, draining or being
+  replaced, or when a reply is lost, the run goes on waiting. The pause
+  between polls doubles from 250 ms to 5 s. A restarted daemon gives nobody a
+  turn until 10 s after the first poll, so every waiter is back by then. Any
+  other error takes the run out of the queue and parks it with
+  `lock_unavailable` and the daemon's message.
+- **After an expired lease.** When a runner dies, its lease expires within
+  120 s. The step has a process group of its own and may still be running. The
+  daemon names that run (`lapsed_run`), and the waiter reads its `run.json`.
+  While the process group in `cursor.pgid` is alive the waiter keeps its place
+  and does not start; it says so once on stderr. Only queued runs check this:
+  a run without `--queue` takes a free lock, as before.
+- **Cutoff.** If the `cutoff` passes or the day rolls while the run is
+  queued, it leaves the queue and parks with `cutoff_while_queued`
+  (`flow.parked`).
+
+## Detached runner: `flow run --detach`
+
+- The parent creates the run, freezes `flow/resolved.json`, writes
+  `flow/run.json` with `state: "queued"` and starts the hidden
+  `git-strata flow _run`. That child has a session of its own (`setsid`), the
+  run directory as its working directory, stdin `/dev/null`, and stdout and
+  stderr appended to `<run_dir>/runner.log`. Every other descriptor is closed
+  on exec. So the run neither keeps the workspace it was launched from in use
+  (`OpenFiles`) nor holds a pipe of the caller open.
+- The parent returns once the child has written its PID into `flow/run.lock`,
+  which it does when it holds that lock. The parent only reads the text:
+  trying the lock itself could make the child fail to get it.
+- If the child exits first, the parent returns the child's own error, or
+  `Unknown` / `flow_detach_failed` (`exit`, `signal`) if it left none. After
+  20 s with neither, it returns `Unknown` / `flow_detach_pending`
+  (`retry_safe: false`) and leaves the child alone. In both cases `data`
+  names the run. It is still `queued`, `flow status` shows it as `stale`,
+  retention keeps it, and it can be resumed or canceled.
+- `flow resume` of a `queued` run without a runner first records that it
+  stopped: `parked` / `interrupted`, without an event. `--rerun`, `--skip` and
+  `--abort` then apply as to any stopped run, and `--abort` runs no step.
+
+`flow/run.lock` holds the runner's PID and, on a second line, its identity:
+`<boot session UUID>:<unique process ID>`. macOS never reuses that ID before
+the next boot. `flow cancel` signals the PID only if its process still has
+that identity. A v0.3.14 runner leaves the file empty. `flow cancel` cannot
+stop such a runner and answers `flow_step_still_running` or `flow_running`.
+
+## Cancel: `flow cancel`
+
+`canceled` is final and sends no event. The run gives up its locks with it, so
+none of its steps may be running any more (`runner/cancel.rs`).
+
+- **With a runner**, the command writes the marker `flow/cancel`, takes the
+  run out of the queue and sends the runner SIGTERM. The runner sends the
+  step's process group SIGTERM, after 10 s SIGKILL, and waits until the group
+  is empty. Then it records `canceled` and releases the locks. The step it
+  stopped in becomes `failed`, with reason `interrupted`, or `canceled` if it
+  had none. The command waits up to 20 s for this. After that it answers
+  `Busy` / `flow_step_still_running` or `flow_cancel_pending`, and the runner
+  goes on with the cancel.
+- **Without a runner**, the command makes the transition itself. Two things
+  refuse it before anything is written:
+  - The step of the last runner is still running: `Busy` /
+    `flow_step_still_running` with its `pgid`. It is never signalled: the
+    number comes from a file and may belong to another process by now.
+  - The run holds a suspended lock and the daemon cannot be reached. Only the
+    lease ID in `run.json` can free that lock before its hold ends.
+- Canceling a `canceled` run again succeeds. A `completed` or `failed` run is
+  `InvalidInput` / `flow_finished`.
+- Ctrl-C or SIGTERM to a foreground runner is not a cancel. The step gets
+  SIGTERM and 10 s, but no SIGKILL, and the run parks as `interrupted`. If the
+  step survives that, `flow resume` and `flow cancel` are refused until it is
+  gone.
+
+`flow status` lists the daemon's queues as `data.queues`, and gives each
+waiting run in `data.runs` a `queue: {lock, position, queue_len, promoted,
+can_claim, ready_at, holder}`.
 
 ## Pre-wait before step 1: `--wait-pid` and `wait_until`
 
@@ -167,36 +243,41 @@ used, and they finish before step 1. A queued run therefore stays strictly
 serialized: it does not pre-wait while it is still queued.
 
 - **`flow run NAME --wait-pid PID [--settle-secs N]`**: when `flow run` starts,
-  it records the target PID and its process start time (macOS
-  `proc_pidinfo`, Linux `/proc/<pid>/stat`). If the process has already
-  exited, or is a zombie, it is recorded as `gone_at_start` and treated as
-  finished, with no settle delay. After the lock is held, the runner polls
-  every 250 ms. The target counts as exited when it is gone, is a zombie, or
-  the PID now belongs to a process with a different start time, so PID reuse
-  cannot keep the run waiting. Once it exits, the runner waits
+  it records the target PID, its start time (`proc_pidinfo`) and its identity
+  (as in `run.lock`; readable for other users' processes too). If the process
+  has already exited, or is a zombie, it is recorded as `gone_at_start` and
+  treated as finished, with no settle delay. After the lock is held, the
+  runner polls every 250 ms. The target counts as exited when it is gone, is a
+  zombie, or the PID's identity is another one or can no longer be read, so
+  PID reuse cannot keep the run waiting. A run recorded without an identity
+  compares the start time. Once the target has exited, the runner waits
   `--settle-secs` seconds (default 0) and then continues. With `--wait-pid`,
   `--settle-secs` is this post-exit delay and does not by itself imply
-  `--queue`. The target is stored in `run.json`, so `--detach --wait-pid PID`
-  works: the detached child reads it from there. PID 0 and out-of-range PIDs
-  are refused (`InvalidInput` / `flow_wait_pid`).
+  `--queue`. With `--queue` as well, the delay passes once: after the exit,
+  or in the queue if the process was already gone at `flow run`. The target
+  is stored in `run.json`, so `--detach --wait-pid PID` works: the detached
+  child reads it from there. PID 0 and out-of-range PIDs are refused
+  (`InvalidInput` / `flow_wait_pid`).
 - **Flow-level `wait_until`**:
   `"wait_until": {"command": "<sh script>", "interval_secs": 5, "settle_secs": 0, "timeout_secs": N}`.
-  `command` is required and is a shell template like a step's `run`. It runs
-  as `/bin/sh -c` in the run directory, with the flow's `env`, the runner's
-  own `STRATA_*` variables, and the environment the runner inherited.
-  `interval_secs` defaults to 5 and must be at least 1. `settle_secs`
-  defaults to 0: after a probe exits 0, probes must keep exiting 0 until
-  `settle_secs` have passed since the first success in that streak. A probe
-  that does not exit 0 resets the streak. The optional `timeout_secs` parks
-  the run with reason `wait_until_timeout` when it runs out. If both are set,
-  `wait_until` runs after `--wait-pid`.
+  `command` is required and is a shell template like a step's `run`,
+  `{{ origin_head }}` included. It runs as `/bin/sh -c` in the run directory,
+  with the flow's `env`, the runner's own `STRATA_*` variables, and the
+  environment the runner inherited. `interval_secs` defaults to 5 and must be
+  at least 1. `settle_secs` defaults to 0: after a probe exits 0, probes must
+  keep exiting 0 until `settle_secs` have passed since the first success in
+  that streak. A probe that does not exit 0 resets the streak, and so does one
+  that could not be started, for example because the store was busy. The
+  optional `timeout_secs` parks the run with reason `wait_until_timeout` when
+  it runs out; it also ends a probe that is still running then. If both are
+  set, `wait_until` runs after `--wait-pid`.
 - **While pre-waiting**: the lock lease keeps being renewed by the runner's
   heartbeat. `flow cancel` moves the run to `canceled`, and SIGINT/SIGTERM
   park it as `interrupted`. If the flow `cutoff` passes or the day rolls, the
   run parks with `cutoff_passed` / `cutoff_day_rolled` and sends
   `flow.parked`. Every stop releases or suspends the flow lock as usual.
   `flow resume` of a run parked before step 1 runs the unfinished pre-wait
-  again.
+  again, also with `--rerun` or `--skip` of step 1.
 - **Observability**: `run.json` has a `prewait` object with `phase`
   (`pending`, `wait_pid`, `wait_pid_settle`, `wait_until`,
   `wait_until_settle`, `done`), `detail`, `since`, `wait_pid`, `wait_until`,
@@ -209,8 +290,10 @@ serialized: it does not pre-wait while it is still queued.
 - `cargo test -p strata-flow` (`src/tests/review_gate.rs`: review rounds,
   exhaustion, blocked, missing verdicts, a failed fix, deps gates with fake
   proposals; `src/tests/validate.rs`: the new static checks and
-  `examples/flows/release.json`).
+  `examples/flows/release.json`; `src/tests/queue.rs`, `detached.rs`,
+  `cancel.rs` and `prewait.rs`: the sections above, with real process groups).
 - `cargo test -p git-strata --test flow` (`a_deps_gate_waits_for_approval_…`
   against a fake daemon and the read-only store;
   `a_review_loop_publishes_verdicts_through_handoff_verdict` with a live
-  in-process daemon and a fake reviewer that calls `handoff verdict`).
+  in-process daemon and a fake reviewer that calls `handoff verdict`;
+  `queued_runs_start_in_launch_order_across_a_daemon_restart`).

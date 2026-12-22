@@ -18,18 +18,18 @@ A bump is irreversible for users. The daemon migrates the store on its first sta
    - The engine is Turso (pinned in `crates/strata-store/Cargo.toml`), not stock SQLite. Stay with SQL forms the file already uses; its header comment lists forms Turso rejects.
    - Model a new table on its nearest neighbour: `STRICT`, with the same style of insert, update and delete guard triggers.
 
-2. **Give a session-scoped table to the store gc.** A table with a foreign key to `sessions` joins the `TABLES` list in `delete_sessions` in `crates/strata-store/src/gc.rs`, placed where the delete order stays FK-safe.
+2. **Give a session-scoped table to the store gc and the archive.** A table with a foreign key to `sessions` joins `SESSION_TABLES` in `crates/strata-store/src/session_rows.rs`, placed where the delete order stays FK-safe. The archiver moves the same tables, so a new table, or a new column in one of them, also goes into the shards: `SHARD_DDL` in `crates/strata-store/src/shard.rs`. Existing shards keep the layout they were written with, so give them a way to follow (a new `SHARD_VERSION` and an `ALTER TABLE` when a shard is opened for writing) and keep the old layout readable. The unit test `session_tables_and_shards_follow_the_schema` fails until both lists match the schema.
 
 3. **Move the hard-coded version numbers.** They are literals, so `cargo test -p strata-store` stays red until each one is moved. Search `crates/strata-store/tests/` and the unit test in `schema.rs` for the old `LATEST` and for `LATEST + 1`. They come in four kinds:
-   - The version a migration ends at: `LATEST` and the `pending(n).count()` values that grow in the `schema.rs` unit test `migrations_are_contiguous_and_set_their_version`, and the expectations in `migrate.rs`, `migrate_v3.rs`, `migrate_v4.rs`, `migrate_v6.rs` and `migrate_v7.rs`.
+   - The version a migration ends at: `LATEST` and the `pending(n).count()` values that grow in the `schema.rs` unit test `migrations_are_contiguous_and_set_their_version`, and the expectations in `migrate.rs`, `migrate_v3.rs`, `migrate_v4.rs`, `migrate_v6.rs`, `migrate_v7.rs` and `migrate_v8.rs`.
    - The "newer store is refused" cases in `migrate.rs`, `migrate_v3.rs` and `open.rs`, which set `LATEST + 1` and match the message `older than the store (v<LATEST + 1>)`.
    - Both `NEW_TABLES` lists, in `migrate.rs` and `migrate_v3.rs`, when the migration adds a table.
-   - Test names that carry the number, such as `v3_to_v7_migration_keeps_rows` and `crash_right_after_commit_keeps_v7`.
+   - Test names that carry the number, such as `v3_to_v8_migration_keeps_rows` and `crash_right_after_commit_keeps_v8`.
 
    In `crates/strata-types/src/lib.rs`, set `STORE_SCHEMA` to the new `LATEST` and raise `DOWNGRADE_FLOOR` to the oldest release that can read the newly written store and other persisted files. The release packager reads these values from `print-release-meta` for the signed app. The updater feed copies the bundle's schema number.
 
 4. **Add `crates/strata-store/tests/migrate_v<N>.rs`.** It proves that a populated store of the previous version migrates, that rows which existed before are unchanged afterwards, and that the migrated schema equals a fresh store's. Obtain the previous-version store in one of two ways:
-   - Build a current store with `support::env()` and `support::world`, then strip the new addition and set `PRAGMA user_version` back, as `migrate_v7.rs` does. Stripping yields an exact older schema only while that migration is the newest. The previous `migrate_v<N-1>.rs` therefore has to strip your addition as well, or move to a fixture.
+   - Build a current store with `support::env()` and `support::world`, then strip the new addition and set `PRAGMA user_version` back, as `migrate_v8.rs` does. Stripping yields an exact older schema only while that migration is the newest. The previous `migrate_v<N-1>.rs` therefore has to strip your addition as well, or move to a fixture, and so does `make_v6_store` in `crates/strata-daemon/tests/check_config.rs`.
    - Commit a fixture `tests/fixtures/store-v<N-1>.db` produced by the previous commit's code, and record how in `tests/fixtures/README.md`, as `migrate_v6.rs` does with `store-v5.db`.
 
    The earlier migrations are never rewritten to produce a fixture.

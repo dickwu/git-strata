@@ -317,7 +317,7 @@ pub enum PublishFault {
 }
 ```
 
-`push` 没有推时为 `null`。推了就嵌 types.md 的 `PushOutcome`（`kind` + `message`）。`stopped` 只在具名拒绝把行收成 `Done` 时出现，值是那个码的名字（D16）。`assigned` 由 `assign` 写上，不写在工作树里。`record_ref_change` 的 `confirmed` 只存 `Action`，不存 `ConfirmToken`。
+`push` 没有推时为 `null`。推了就嵌 types.md 的 `PushOutcome`（`kind` + `message`）。`stopped` 只在没有发布成功、行却收成 `Done` 时出现，值是那个码的名字（D16）；对账收的行另有 `Dropped` 和 `Interrupted`（§6）。`reconciled` 只在对账收的行上。`assigned` 由 `assign` 写上，不写在工作树里。`record_ref_change` 的 `confirmed` 只存 `Action`，不存 `ConfirmToken`。
 
 ### 4.3 不变量
 
@@ -365,7 +365,7 @@ deps-drift 的冷装（§5.2 第 4 步）在第一轮放开 repo 写锁与会话
    从 `attach_staging` 起，gitfile 的 commondir 是主 checkout；`gitio::stage` 会把对象写进主对象库。这两步都在凭据闸门之后。这一步之后若要具名返回，先按 §4.1 删完目录。
 5. **检查。** §5.5。仍在同一段锁里，仍在 `commit_tree` 之前。非零退出要返回 `CheckFailed` 时，先 `remove_tree_rooted`。删完、gitfile 不再是进主 ref 库的路径，才返回 `CheckFailed`。删不完 → `Unknown`，发布行保持 `Unknown`，status 报出，不返回 `CheckFailed`。
 6. **提交。** `commit_tree` 把对象写进主对象库，这是不可收回的可见写。此后任何失败对外都是 `Unknown`，现场留下，不删链、不删对象、不重放。链与锚点用 gitio 的一次 ref 事务写下（§2 第 3 条），`expected` 是锁里读到的链顶，没有链时为不存在。事务失败 → `Unknown`，`detail` 里保留 `HeadMoved` 的期望值与实际值（3d `:197`）。不返回 `HeadMoved` 作为对外的码。不重新合并、不重试。
-7. **推送。** `publish.push` 为假 → 停在本地，`push` 为 `None`。要推：同一段锁里调用记录 `Pushed` 的那一次 gitio 调用（§2 第 6 条）。它提交时，远端跟踪 ref 和锚点一起变成推上去的 commit。提交之前推送没有完成，不返回 `Pushed`，§5.4 不把这个窗口前移成 `Leads`。`Refused` → 链留在本地；这发生在可见的写之后，所以对外是 `Unknown`，`detail.kind = "PushRefused"`，远端原话留在 `detail.message`。单独的 `push` 调用还没写过，仍返回 `PushRefused`。超时、连接中断，或远端已收下而这次调用还没提交 → `Unknown`，链留下，行记 `Unknown`，不重放。之后的 fetch 若显示锚点不在 origin 上，是 `Rewound`，不是 `Leads`。
+7. **推送。** `publish.push` 为假 → 停在本地，`push` 为 `None`。要推：同一段锁里调用记录 `Pushed` 的那一次 gitio 调用（§2 第 6 条）。它提交时，远端跟踪 ref 和锚点一起变成推上去的 commit。提交之前推送没有完成，不返回 `Pushed`，§5.4 不把这个窗口前移成 `Leads`。`Refused` → 链留在本地，布局根删掉（结果是确定的，没有现场要留）；这发生在可见的写之后，所以对外是 `Unknown`，`detail.kind = "PushRefused"`，远端原话留在 `detail.message`。单独的 `push` 调用还没写过，仍返回 `PushRefused`。超时、连接中断，或远端已收下而这次调用还没提交 → `Unknown`，链留下，行记 `Unknown`，不重放。之后的 fetch 若显示锚点不在 origin 上，是 `Rewound`，不是 `Leads`。
 8. **放开锁，再放开队列。** 然后 `observe_main`（它自己取锁）。失败 → 警告 `ObserveFailed`，发布仍成功。新基线的依赖集与会话当前的不同时，在这里、锁外 `ensure` 那个集合（"Lock order, extended"）。然后再按升序占队列、拿锁，对每个参与会话做 §5.8。rebase 失败不把已成功的发布改成失败。
 9. **收尾。** 全部会话都 `Moved` 或明确 `Waiting` / `OpenFiles` 时，`set_publish_phase(Running, Done, outcome)`。有会话的 rebase 在可见的写之后失败 → 行记 `Unknown`，commit 仍在结果里。成功之后删掉布局根；删不完则行记 `Unknown`，status 报出这个目录。
 
@@ -485,16 +485,16 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 
 ## 6. 失败与恢复
 
-具名拒绝不得留下指向主 checkout 的 gitfile（P8）。`validate_commands`、凭据核对、内存里的冲突判定都在 `attach_staging` 与 `gitio::stage` 之前，这些拒绝不建目录。目录一旦建了，具名返回之前 `remove_tree_rooted` 必须完成；删不完则返回 `Unknown`，发布行保持 `Unknown`，status 报出，不把这次收成 `Done`。删得完的具名拒绝才按 D16 收成 `Done`，`outcome.stopped` 记下那个码。人从 `detail` 看到的仍是那个具名码。重启不会重放一条 `Done`。意图行本身不是可见的写。本文不删行（store 的行只由 gc 删，而 `publishes` 永不删）。
+具名拒绝不得留下指向主 checkout 的 gitfile（P8）。`validate_commands`、凭据核对、内存里的冲突判定都在 `attach_staging` 与 `gitio::stage` 之前，这些拒绝不建目录。目录一旦建了，具名返回之前 `remove_tree_rooted` 必须完成；删不完则返回 `Unknown`，发布行保持 `Unknown`，status 报出，不把这次收成 `Done`。删得完的具名拒绝才按 D16 收成 `Done`，`outcome.stopped` 记下那个码。人从 `detail` 看到的仍是那个具名码。写成 commit 对象之前，git 自己说不清原因的失败（离线、超时，对外也是 `Unknown`）同样收成 `Done`，`stopped = "Unknown"`，原错误留在 `outcome.error`：链没有动，而推送只送链，所以什么都没发布出去。它的目录还在、或查不了时，行仍留 `Unknown`。重启不会重放一条 `Done`。意图行本身不是可见的写。本文不删行（store 的行只由 gc 删，而 `publishes` 永不删）。
 
 `commit_tree` 把对象写进主对象库之后，对外只有 `Unknown`。`HeadMoved` 只出现在 `detail` 里，不是对外的码。
 
 | 情形 | 对外的码 | 留下什么 | 之后 |
 | --- | --- | --- | --- |
-| 链与锚点的那一次事务失败 | `Unknown`，`detail` 保留 `HeadMoved` | commit 对象在。事务是一次调用，不留下「链已前进、锚点没写」的半截 | 不重试、不重合并。status 报出。已有的不一致不读成 `Leads` 来补 |
-| 同一次调用里，commit 已写入之后推送被拒 | `Unknown`，`detail.kind = "PushRefused"`（cli 报 `PushRefused`）。远端明确拒绝是确定的结果：行收成 `Done`，`outcome.stopped = "PushRefused"`，带 `commit`、`push`（D19） | 链在本地 | 人处理后再 `push`，或下一次发布连同这个 commit 一起推。不自动重推。单独的 `push` 调用还没写过，仍返回草稿表里的 `PushRefused` |
+| 链与锚点的那一次事务失败 | `Unknown`，`detail` 保留 `HeadMoved` | commit 对象在。事务是一次调用，不留下「链已前进、锚点没写」的半截 | 不重试、不重合并。status 报出，直到对账确认链和 origin 都没有它（下文）。已有的不一致不读成 `Leads` 来补 |
+| 同一次调用里，commit 已写入之后推送被拒 | `Unknown`，`detail.kind = "PushRefused"`（cli 报 `PushRefused`）。远端明确拒绝是确定的结果：行收成 `Done`，`outcome.stopped = "PushRefused"`，带 `commit`、`push`（D19） | 链在本地。布局根已删；删不掉的由 daemon 报成 `PublishStagingLeft` | 人处理后再 `push`，或下一次发布连同这个 commit 一起推。不自动重推。单独的 `push` 调用还没写过，仍返回草稿表里的 `PushRefused` |
 | commit 已写入之后的任何错误（review-2 N3） | `Unknown`，`detail.commit`；另带 `detail.push`（已知的推送结果，`PushOutcome` 的 JSON，含推送成功后 rebase / 关行失败时的 `Pushed`；没推为 null）和 `detail.checks_ran`；链 ref 事务失败（commit 已写、还没推）也带 `push: null` 和 `checks_ran`（review-3 R3）；行关不上（`row_moved` / `row_not_closed`）时只把 `commit` / `push` / `checks_ran` 这三个结果键从原错误拷过来，原错误的 `kind` / `message` 只留在 `detail.cause` 里，外层错误仍是记录失败而不是被包住的拒绝（review-3 T2） [实现时补的决定] | 不变 | daemon 把它们放进 `detail.landed`，信封里不丢已落地的结果 |
-| 推送超时或连接中断 | `Unknown` | 链在本地，行是 `Unknown` | 重启只报出，不重放 |
+| 推送超时或连接中断 | `Unknown` | 链在本地，行是 `Unknown` | 重启只报出，不重放。之后对账（下文） |
 | 推送之后的 I/O、rebase 写到一半 | `Unknown` | 现场留下 | 不重放。已进链的 commit 由 status 报出，不当成没发生 |
 | `observe_main` 失败 | 无（警告 `ObserveFailed`） | 发布已成功 | daemon 再观察 |
 | 兄弟的锚点事务、冷装或基线登记不确定（D21） | `Unknown`，`detail.sibling`；锚点事务另带 `reason = "anchor_transaction"` 与 `detail.cause` | 无发布行、无目录；兄弟那边的现场按 session / deps 的规则留下 | 人看 `detail` 处理后重跑 |
@@ -517,7 +517,21 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 | 检查要的兄弟补不上（D21） | `InvalidInput`（`siblings_missing`）。`detail`：`repo`、`session`（L）、`missing[]`（`repo`、`why` 为 `main_tip_unavailable` / `base_unavailable` / `base_collected` / `clone_failed`、`next`、`cause`）、`fix` = `git-strata add --session <L> --repo …` | 第 1 步拒绝时无行、无目录；第 4 步拒绝时目录已删完，行按 D16 收成 `Done`。兄弟的锚点前移若已完成，那是做完的副作用 |
 | 等兄弟的 repo 锁超时 | `Busy`，`detail.sibling` | 无行、无目录 |
 
-`Unknown` 的行挡住这个 repo 的下一次发布，直到它对上账（D19）：每次发布在第 2 步之前，拿 repo 写锁 fetch 一次，行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新）已在 `origin/<branch>` 里 → 行收成 `Done`，`push = Pushed`，`reconciled = { remote, branch }`。不在远端 → 行仍 `Unknown`，照旧 `Busy publish_unknown`；人用 `git-strata push REPO` 把链推上去，或后台/其他操作 fetch 到含该 commit 的 `origin/<branch>`（及启动时本地 tracking ref 已含该 commit）时都会自动对账收行并立即清除内存里的 `UnknownPublish` 告警。什么都不重放。fetch 或 git 失败时行不动。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
+`Unknown` 的行挡住这个 repo 的下一次发布，直到它的结果得到证明（D19）。证明只有两种，都在 repo 写锁里读。什么都不重放，读失败时行不动。
+
+- **落地了**：某个跟踪 ref `refs/strata/remotes/origin/*` 含有行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新），或重放它得到的副本（`Git::landed_copy`，与 auto-close 同一个判定）。跟踪 ref 只由 fetch 和确认了的推送写。行收成 `Done`：`push = Pushed`，`reconciled = { remote, branch, copy? }`，落地的是副本时才有 `copy`；没有 `paths` 就用 commit 对它第一父提交的差异补上，否则 `assign` 不会结束，重跑也认不出已发布的文件。
+- **没落地**：行所去的分支刚从远端读过，而所有跟踪 ref 和所有发布链 `refs/strata/publish/*` 的历史里既没有这个 commit，也没有带这次发布 id 的副本。推送送的总是链 ref，所以 commit 上链之前没有推送；发布只往链上加，重放会带上链上已有的，所以它要么没上过链，要么被人用 `chain --accept-origin` 拿掉了。后者只在 origin 已离开那次推送所依据的 tip 时才做得成，而服务器只从那个 tip 更新分支，在途的推送也不可能再落地。行收成 `Done`：`commit = null`；`stopped` 为 `Dropped`（上过链）、原错误的码，或 `Interrupted`（daemon 停在半途，没有错误可记）；`reconciled = { remote, branch, commit }`。行带着 `error`、又没写成 commit 时，布局根还在就不收（P8）。
+
+行所去的分支取自它自己记下的 ref 更新，没有记录才用今天的 `publish.branch`。行的 `ended` 不改。对账的时机：
+
+| 时机 | 能给出的证明 |
+| --- | --- |
+| 每次 `publish` 的第 2 步之前：fetch 今天的分支，以及没收的行所去的分支 | 两种 |
+| `push` 确认之后，`chain --accept-origin` / `--restore` 之后 | 两种 |
+| 后台 fetch 与 `sync` 的 fetch，只限 `publish.branch` 就是默认分支的 repo | 两种 |
+| `new`、`add` 之后（同一限制），daemon 启动时：只读本地的跟踪 ref | 只有落地 |
+
+检查兄弟的 fetch（D21）从不对账。对不上的行仍是 `Unknown`，照旧 `Busy publish_unknown`：commit 还在链上（人用 `git-strata push REPO` 推上去，或用 `chain` 决定）；行所去的分支 fetch 不到；浅克隆里查不到（历史不全，查不到不等于没有）。`UnknownPublish` 告警按 store 里的行现算，行一收就没有。对账不删布局根：行收了而目录还在，由 `PublishStagingLeft` 报出，直到人删掉它。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
 
 deps-drift（§5.2 第 4 步）：
 
@@ -576,7 +590,7 @@ deps-drift（§5.2 第 4 步）：
 | `commit_cas_failure_is_not_retried` | 读过链顶之后、ref 事务之前，另一边推进了链 → 不重新合并。`commit_tree` 已把对象写进主对象库之后，对外是 `Unknown`，`HeadMoved` 只在 `detail` 里，带期望值与实际值。不把 `HeadMoved` 当作对外的码 | `layerfs-daemon/tests/lane_merge.rs::a_commit_landing_before_the_lane_is_merged_in_the_lane`；`layerfs-daemon/tests/mount_control.rs::an_unresolved_moved_head_failure_is_answered_and_not_dropped` |
 | `deploy_on_push_without_confirm_stops_before_push` | [实现时补的决定]（2026-10-26，peilin："将api 也改为不用确认"）：改名 `confirm_without_a_matching_token_stops_before_push`，组合改为 (deploy_on_push, confirm) ∈ {(true,true),(false,true)}；另加 `deploy_on_push_without_confirm_pushes_headless`：`deploy_on_push = true`、`confirm = false` 不带凭据就推，记录的 `confirmed` 为空。原文：`deploy_on_push` 或 `publish.confirm` 为真、凭据缺失或 `action` 不是 `PushDeploy` 的这个 repo 与分支 → `NotConfirmed`。`attach_staging`、`gitio::stage`、`commit_tree` 都没被调用。记录 `Pushed` 的那一次调用不启动。没有 gitfile | 新增（计划；不变量 7） |
 | `push_timeout_keeps_chain_reports_unknown` | 推送超时后链 ref 仍是新 commit，结果 `Unknown`，`publishes` 行是 `Unknown`。重启后 status 报出同一行，不调用 `push` | 新增（Review Focus 5）；`layerfs-daemon/tests/mounted_commit_failures.rs::f3_unknown_history_outcome_keeps_custody_and_the_mount_still_serves`；`layerfs-daemon/tests/store_commit.rs::unknown_history_acknowledgement_retains_original_intent_and_capture` |
-| `push_refused_keeps_local_chain` | 远端拒绝 → 链仍指向新 commit，对外 `Unknown`，`detail.kind = "PushRefused"`，`detail.message` 是远端原话；行 `Done`，`stopped = "PushRefused"`（D19）。`refused_publish_does_not_block_the_next`、`unknown_row_is_reconciled_when_the_remote_has_the_commit` 覆盖 D19 | 新增（types.md `PushRefused`；写了之后不交具名码） |
+| `push_refused_keeps_local_chain` | 远端拒绝 → 链仍指向新 commit，对外 `Unknown`，`detail.kind = "PushRefused"`，`detail.message` 是远端原话；行 `Done`，`stopped = "PushRefused"`（D19）。`refused_publish_does_not_block_the_next`、`unknown_row_is_reconciled_when_the_remote_has_the_commit` 与 `tests/reconcile.rs` 覆盖 D19 | 新增（types.md `PushRefused`；写了之后不交具名码） |
 | `push_false_leaves_chain_local` | `publish.push = false` → 记录 `Pushed` 的那一次调用不启动，链指向新 commit，`Published.push` 为 `None` | 新增（design §6.7） |
 | `a_confirmed_push_is_bound_to_the_approved_url` | `publish.confirm = true`，凭据的 `url` 是原来的 origin，`remote.origin.pushurl` 已改到另一个裸仓库 → `NotConfirmed`（`remote_changed`，`detail.confirmed`/`now`），不暂存、不推，链不动，两个远端都没收到；去掉 `pushurl` 后同一凭据推上去（review P1-15，D20） | 新增 |
 | `pushed_sets_anchor_to_pushed_commit` | `Pushed` 只在同一次 gitio 调用提交之后返回：那次调用比较并交换远端跟踪 ref 和锚点，锚点等于推上去的 commit。提交之前推送没有完成。远端已收下而这次调用没提交就崩溃 → `Unknown`；之后 fetch 显示锚点不在 origin 上 → `Rewound`，不是 `Leads`，§5.4 不把 a 设成 o | 新增（"The publish chain carries an anchor"） |
@@ -815,9 +829,9 @@ git commit -m "feat(publish): one merge under the repo lock"
 | D5 hunk 文本上限 | 4096 字节，UTF-8 字符边界。超限的带 `truncated`，同冲突里的小 hunk 保持原文 | 裁定要求本文定上限。3d 的那一行要求小 hunk 精确 | 2026-10-23 |
 | D18 推到给定地址（review-4 F1） | [实现时补的决定] 新增 `push_to`，可带调用方解析好的推送地址；发布流程自己的推送不变（仍由 gitio 读） | daemon 的单独 push 要推到它记进现场的地址，记录与实际目的地才一致 | 2026-10-24 |
 | D12 导出在锁里 | `export_tree` 的对象是锁里刚读到的 B，在同一段锁里导出再合并。导出在凭据闸门和内存冲突判定之后 | 锁外导出再合并，会让并发的不相交发布得到 `HeadMoved`，与 3d 的「全部落地」矛盾。闸门之前不建目录 | 2026-10-23 |
-| D16 具名拒绝的相位 | 目录已删完、或还没建目录时，返回具名码之前把 `Running` 收成 `Done`，`outcome.stopped` 记下那个码。删不完则行保持 `Unknown`，不收成 `Done` | `publishes` 只允许进 `Done` 或 `Unknown`。留着 `Running`，重启会把一次干净的 `Conflict` 报成不确定。删不完的 gitfile 不能靠收成 `Done` 假装没有 | 2026-10-23 |
+| D16 具名拒绝的相位 | 目录已删完、或还没建目录时，返回具名码之前把 `Running` 收成 `Done`，`outcome.stopped` 记下那个码。删不完则行保持 `Unknown`，不收成 `Done`。v0.3.15：写成 commit 对象之前的 `Unknown`（git 离线、超时）按同一规则收，`stopped = "Unknown"` | `publishes` 只允许进 `Done` 或 `Unknown`。留着 `Running`，重启会把一次干净的 `Conflict` 报成不确定。删不完的 gitfile 不能靠收成 `Done` 假装没有 | 2026-10-23 |
 | D17 合并基线取锁里的读 | 锁外的计划与锁里的 `publish_chain` 不一致时，用锁里的 B 做这一次合并，不因此 `HeadMoved`。对象已写入之后，对外是 `Unknown`，`HeadMoved` 只在 `detail` 里 | 草稿写「与计划不一致就 `HeadMoved`」。3d 的并发行要求取锁前落地的不相交发布并进这一次合并、全部落地。两处不能同时成立，矩阵行的断言取胜。草稿的「不重新合并、不重试」留在比较并交换失败上 | 2026-10-23 |
-| D19 拒绝收行、Unknown 对账（review P0-2） | 推送被远端明确拒绝时行收成 `Done`（`stopped = "PushRefused"`）；`Unknown` 行在同 repo 下一次发布前对远端对账，commit 已在远端就收成 `Done`（`reconciled`） | 原来拒绝也记成 `Unknown`，而 `Unknown` 没有出口，repo 永远 `Busy publish_unknown`。拒绝时远端没收、本地链留着，结果是确定的。对账只认"远端已含这个 commit"这一种确定情况；不在远端的仍留 `Unknown`，由人 `push` 之后自然对上。否决：自动重推（重放）；提供"手工清行"命令（会把未知当成已知） | 2026-10-27 |
+| D19 拒绝收行、Unknown 对账（review P0-2） | 推送被远端明确拒绝时行收成 `Done`（`stopped = "PushRefused"`）；`Unknown` 行对远端对账，结果得到证明就收成 `Done`（`reconciled`，§6） | 原来拒绝也记成 `Unknown`，而 `Unknown` 没有出口，repo 永远 `Busy publish_unknown`。拒绝时远端没收、本地链留着，结果是确定的。对账起初只认"远端已含这个 commit"。v0.3.15 起也认重放出的副本，以及"origin 和链都没有它"：前者的 commit 被重放换掉，后者从没上链或被人丢弃，原来都永远对不上，repo 一直 `Busy`。其余仍留 `Unknown`。否决：自动重推（重放）；提供"手工清行"命令（会把未知当成已知） | 2026-10-27 |
 | D20 确认绑定推送 URL（review P1-15） | `PushDeploy` 带 `url`（弹框前读的 origin 推送 URL，弹框文字显示它）。repo 锁里的闸门再读一次 origin 推送 URL，与凭据不同 → `NotConfirmed`（`remote_changed`），不暂存、不推；相同则推到凭据里的那个 URL。URL 里的用户信息在弹框、cli、错误 detail 与 store 记录里都写成 `***` | 原来凭据只有 repo 与分支：弹框之后改了 `remote.origin.pushurl`（或 `url`），人批准的推送会去一个没见过的远端 | 2026-10-27 |
 
 草稿里的 D1、D2、D3 保持原选择。D11（两次 `update_ref`，失败的那次靠下一次前移补上）撤回：它覆盖了「链与锚点同一次 ref 事务」的裁定。上游要求在 §2 第 3 条。

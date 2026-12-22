@@ -29,7 +29,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy` (`daemon_down`) | Keep working and report it to the human. Let an in-app update finish. Retry once `daemon status` shows `running`. Never start it yourself. See [Daemon down](#daemon-down). |
 | `Busy` (`too_many_open_files`) | The daemon answered but is out of file handles. Tell the human; do not treat this as an id mismatch or start another daemon. The desktop shows an Alert and keeps waiting items visible. |
 | `Busy` (`workspace_changed`) | A file changed while reading it; retry. |
-| `Busy` (`publish_unknown`) | An earlier publish of this repo is `Unknown`. It clears by itself once origin has that commit (checked on each publish). Do not loop: tell the human; they may run `git-strata push <REPO>` first. |
+| `Busy` (`publish_unknown`) | An earlier publish of this repo is `Unknown`. Each publish checks origin first and goes on if that settles it: origin has the commit, or neither origin nor a local publish chain has it. So this error means the commit is still only on the chain, or origin could not be read. Do not loop: tell the human; they may run `git-strata push <REPO>`, or decide with `git-strata chain`. |
 | `Busy` / `Unknown` with `detail.sibling` | Preparing that sibling repo (fetch, anchor) was busy or unknown. `Busy`: retry later. `Unknown`: stop and tell the human. |
 | `Busy upgrading` with `detail.retry_safe: true` | The CLI already retried the refused RPC until its timeout. Run the same command again. `handover_id` and `phase` identify the upgrade. `retry_after_ms` is the daemon's hint. For a persistent control stream with `generation_changed: true`, reconnect and check the worker identity. Shipped 0.3.x checkpoint hooks return the refusal immediately. |
 | `Busy starting` / `Busy store_unavailable` | Startup has not finished. Pass `--wait` to wait within the retry budget. A down socket still returns immediately. |
@@ -152,26 +152,36 @@ fixes to the owner. For `emit`, inspect `data.deliveries` even on success:
 
 `flow run` and `flow resume` print one envelope when the runner stops; `data`
 always has `run_id`, `state`, `handoff_dir`, `step` and `events`. Progress is
-on stderr. Never fake a terminal for a step and never edit `run.json`.
+on stderr. `flow run --detach` prints its envelope once the background runner
+has taken over the run, and `data` has `run_id`, `state`, `pid` and `log`.
+Never fake a terminal for a step and never edit `run.json`.
 
 | `error.code` / `detail.reason` | What an agent should do |
 | --- | --- |
 | `NotTty` / `flow_waiting_human` | Give the human `detail.command` (it may need Touch ID or a TTY). After they ran it, run `detail.resume`. |
 | `NotTty` / `flow_waiting_human`, `detail.cause` `deps_pending` | A `gate: "deps"` step found dependency proposals pending approval. Give the human every entry of `detail.commands` (`git-strata deps approve ID`, Touch ID or a TTY); never run them yourself. Then run `detail.resume`: the gate checks the proposals again and waits again, without a new event, while any is still pending. |
 | `NotTty` / `flow_waiting_human`, `detail.cause` `review_blocked` | The reviewer answered `blocked`. Read `findings.md` and `verdict.json` of the round (`git-strata handoff path --run RUN_ID --review ROUND:SCOPE --file findings`; the round is in `flow status`). Tell the human; after they resolved it, `detail.resume` reviews the same round again. Never write the verdict yourself to get past it. |
-| `Busy` / `flow_parked` | Read `detail.cause` (`interrupted`, `lock_unavailable`, `lock_lost`, `cutoff_passed`, …). Resume with `detail.fix` once the cause is gone; never in a loop. |
+| `Busy` / `flow_parked` | Read `detail.cause` (`interrupted`, `lock_unavailable`, `lock_lost`, `cutoff_passed`, `cutoff_while_queued`, `wait_until_timeout`, …). Resume with `detail.fix` once the cause is gone; never in a loop. |
+| `Busy` / `flow_parked`, `detail.cause` `lock_unavailable` | The daemon did not grant the flow's lock: another run holds it (`flow_lock_held`), it is reserved for a queued run (`flow_lock_queued`, `flow_lock_settling`), or 64 runs already wait (`flow_lock_queue_full`). `flow status` shows who, in `data.locks` and `data.queues`. Resume once it is free, or start with `flow run --queue` next time: that waits its turn instead of parking. |
 | `Busy` / `flow_parked`, `detail.cause` `review_rounds_exhausted` | The last review round still asked for changes. Read that round's `findings.md`, report to the human, and let them choose: fix in the session and `detail.fix` (the last round is reviewed again), `flow resume RUN_ID --skip STEP`, or `--abort`. |
 | `CheckFailed` or the step's code / `flow_step_failed` | Read `detail.log`, `detail.step_error` and `detail.step_reason`. Fix the cause, then `flow resume RUN_ID --rerun STEP` or `--skip STEP` as the human decides. `step_reason` `verdict_missing`: the reviewer left no valid `verdict.json` for its round; `deps_unavailable`: the proposals could not be read; `review_rounds_exhausted`: `on_exhausted: "abort"` ended the run. |
 | `CheckFailed`, `Corrupt` or `Unknown` / `flow_failed` | The run ended for `detail.cause` (`aborted`, `corrupt_state`, `engine_error`). For `Corrupt` / `Unknown` stop and tell the human. |
 | `InvalidInput` / `flow_invalid` | Fix the flow file, `--var` or `--skip` named by `detail.rule`, `detail.step` and `detail.field`; check with `--dry-run`. |
-| `Unsupported` / `daemon_too_old` | The flow uses locks (`flow.lock`) or the config has webhooks (`webhook.emit`). Ask the owner to upgrade the daemon. |
+| `InvalidInput` / `flow_queue_needs_lock`, `flow_lock_settle_secs`, `flow_wait_pid` | Nothing was started. `--queue` and `--settle-secs` need a flow with a `lock` of its own, `--settle-secs` takes 0 to 600, and `--wait-pid` takes the PID of a process. |
+| `Unknown` / `flow_detach_failed`, or any other error with `data.detached` | The background runner ended before it took over the run `data.run_id`. Read `data.log`. The run exists and is still `queued`: once the cause is gone, `flow resume RUN_ID`, or `flow cancel RUN_ID`. Do not start a second run. |
+| `Unknown` / `flow_detach_pending` | The background runner is slow and may still take over the run. Do not start another one. Look at `flow status RUN_ID` later: `stale: true` means that it has no runner. |
+| `Busy` / `flow_canceled` | Someone ended the run with `flow cancel`. It cannot be resumed; do not start a new one unless you are asked to. |
+| `Busy` / `flow_cancel_pending` | The runner has not finished the cancel within 20 s. Run the same `flow cancel` again later. |
+| `Unsupported` / `daemon_too_old` | The flow uses locks (`flow.lock`), the run waits in the lock queue (`flow.queue`), or the config has webhooks (`webhook.emit`). Ask the owner to upgrade the daemon. |
 | `InvalidInput` / `flow_finished`, `flow_mismatch` | The run already ended, or the flow name does not match the run. Start a new run instead. |
 | `InvalidInput` / `flow_resume_choice`, `flow_resume_step` | The step's outcome is unknown, or the choice names another or a finished step: inspect, then pass `--rerun STEP` or `--skip STEP` for `detail.step`. |
-| `Busy` / `flow_running`, `flow_step_still_running` | Another runner or the step's process group is still alive. Wait; never kill it yourself. |
+| `Busy` / `flow_running`, `flow_step_still_running` | Another runner, or process group `detail.pgid` of the step, is still alive. The run keeps its lock. Wait, then repeat `flow resume` or `flow cancel`; never kill it yourself. If it does not end, tell the human. |
 | `Busy` / `flow_locks_full`; `Corrupt` / `flow_locks_unavailable` | Lock table full (retry later) or unreadable (tell the owner). |
 
-`flow status` works without the daemon; then `data.locks` is null and
-`data.locks_error` says why. It never shows variable values.
+`flow status` works without the daemon; then `data.locks` and `data.queues`
+are null and `data.locks_error` says why. `stale: true` marks a `queued` or
+`running` run whose runner is gone: `flow resume` continues it. Variable
+values are never shown.
 
 ## Daemon down
 
@@ -230,6 +240,18 @@ the [0.1.2 release notes](https://github.com/dickwu/git-strata/blob/main/docs/re
   is what `git-strata gc` could reclaim; run `gc` only when the human asks.
   `gc --store` also deletes checkpoints of sessions removed over 30 days
   ago: run `gc --store --dry-run` first and only run `--store` when asked.
+- `archive` commands: `NoSuchSession` from `archive show` means that no archived
+  session has this id (a session is archived 7 days after its removal by
+  default). `Busy` `gc_running` from `archive run`: a gc is running; try later.
+  `Corrupt` `archive_shard_corrupt` and `NoSuchPath` `archive_shard_missing`
+  name a file under `store/archives/` that is damaged or gone. Report it to the
+  human and do not touch the files: `gc --store` fails too until a damaged one
+  is restored or moved away, and no session of that month is archived until the
+  file is back. `Corrupt` `entries_mismatch` in the `failed` list of
+  `archive run`: an interrupted `gc --store` of an older version deleted a part
+  of that removed session. It stays in the store, and the next `gc --store`
+  deletes the rest. `Unsupported` `daemon_too_old`: the daemon predates
+  archives.
 
 R2 base errors: `base_not_on_main` and `base_diverged_from_main` are human
 hand-offs. If the publish chain has unpushed commits, the human pushes that

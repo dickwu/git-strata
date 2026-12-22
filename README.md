@@ -389,16 +389,15 @@ Without a running daemon only these work, read-only, straight from the store:
 repeating a `checkpoint --tool-call ID` whose checkpoint already exists.
 Everything else returns `Busy` with `detail.reason = "daemon_down"`.
 
-**Downgrade warning:** a store written by this build (schema v7 whose
-`session_marks.by_kind` CHECK includes `'daemon'`) is not openable by an older
-binary: at open the schema is compared row for row and a mismatch returns
-`Corrupt` with `reason: "schema"` before any mark is read, so clearing daemon
-marks cannot restore compatibility. To roll back, stop the daemon, preserve the
-current database and sidecars, restore a compatible
-`store/backups/store-v<from>-<ns>.db` as described in
+**Downgrade warning:** the first start of 0.3.15 or later migrates the store to
+schema v8 and keeps a copy of the old one in `store/backups/`. No older binary
+opens a v8 store: 0.3.14 and earlier return `Corrupt` with
+`reason: "user_version"`, and the desktop app refuses to roll back to them. To
+go back, stop the daemon, preserve the current database and sidecars, restore
+the compatible `store/backups/store-v<from>-<ns>.db` as described in
 [store recovery](docs/modules/store.md), install matching older CLI and daemon
-binaries together with a config they accept, then start. Work recorded after the
-backup is absent from the restored store.
+binaries together with a config they accept (no `[store.archive]` table), then
+start. Work recorded after the backup is absent from the restored store.
 
 ### Testing daemon changes
 
@@ -580,8 +579,15 @@ By default, each call prints exactly one compact JSON line on stdout:
    second session is not created.
    Result: `data.manifest.id` (the session id, `s-` + 8 base32 chars) and
    `data.manifest.repos.<repo>.{path, tracked, base, head}`.
+   `--no-seed-caches` skips cloning the repos' `seed_caches` (build caches
+   such as `target/`): the session is made faster and starts with a cold build.
+   Seed files and dependencies are copied as usual. The daemon must announce
+   the feature `new.no_seed_caches`; otherwise the command stops with
+   `Unsupported` (`daemon_too_old`) and creates nothing.
    **`add --repo R [--session S]`** gives an existing active session
-   workspaces for more repos (tracked), built like `new` builds them. Repos it
+   workspaces for more repos (tracked), built like `new` builds them, with
+   their `seed_caches` even if the session was created with
+   `--no-seed-caches`. Repos it
    already has are listed in `data.already` and left alone. A command naming a
    repo the session lacks fails `NoSuchRepo` with `detail.reason`
    `not_in_session` and `detail.fix` = that `add` command.
@@ -1012,9 +1018,11 @@ the report. If the file names a run, it must agree with `--run` when given.
 Opt in to `deps.proposal_created` to have the daemon notify you when a new
 proposal is pending approval. The first scan per repo skips existing proposals.
 Opt in to `deps.proposal_approved`, `deps.proposal_rejected` and
-`deps.proposal_applied` for proposal outcomes: applied (plus approved when it
-was not an automatic apply) or superseded. Existing outcomes are not replayed
-when you upgrade or subscribe.
+`deps.proposal_applied` for the outcome of a proposal that was pending
+approval: applied (plus approved when it was not an automatic apply) or
+superseded. If the daemon finishes a proposal that you approved for only some
+sessions, you get `applied` alone. Existing outcomes are not replayed when you
+upgrade or subscribe.
 
 ## Flows
 
@@ -1029,6 +1037,15 @@ proposal or a reviewer's `blocked` stops the run at `waiting_human` with the
 command for the human; `git-strata flow resume RUN_ID` continues it.
 `flow run NAME --dry-run` checks a flow without running it, and
 [examples/flows/release.json](examples/flows/release.json) is an example.
+
+`flow run NAME --detach` runs the flow in the background. `git-strata flow
+status RUN_ID` shows how far it is, and `git-strata flow cancel RUN_ID` ends
+it for good. Runs that share a `lock` never overlap: a second run parks, or
+waits its turn with `--queue`. Queued runs start in the order in which you
+launched them, also after the daemon restarts. `--settle-secs N` adds a pause
+after the lock is released. `--wait-pid PID` starts step 1 only once that
+process has exited, and a flow's `wait_until` only once a command succeeds.
+
 Details: [docs/modules/flow.md](docs/modules/flow.md); outcomes:
 [skills/git-strata/errors.md](skills/git-strata/errors.md#flows).
 
@@ -1265,7 +1282,10 @@ config. Do not edit git config yourself.
 
 Push outcomes: `Pushed` -> ok; `Refused` -> `PushRefused` (message has the
 remote's words); uncertain -> `Unknown` (`push_unknown`), and the kept
-staging scene is listed by `daemon status` as `UnknownPush`.
+staging scene is listed by `daemon status` as `UnknownPush`. For a publish it
+lists the publish in `unknown_publishes` until its outcome is proven, and a
+staging directory left behind as `PublishStagingLeft` until it is gone
+(removing the session takes it along).
 
 ## Error codes and what to do
 
@@ -1276,7 +1296,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy` (`not_idle` / `lease_lost`) | The App could not seal the drain yet or no longer owns the lease. Check `git-strata daemon status` for the current state. |
 | `InvalidInput` (`sealed`) | An accepted stop or restart is in progress. Wait for the App to finish. |
 | `Busy` (`workspace_changed`) | a file changed while read; retry |
-| `Busy` (`publish_unknown`) | an earlier publish of this repo has an unknown outcome; it clears once origin has that commit (checked at each publish), e.g. after the human runs `git-strata push REPO`; a definite remote refusal never blocks |
+| `Busy` (`publish_unknown`) | an earlier publish of this repo has an unknown outcome. It clears once that outcome is proven: origin has the commit, or neither origin nor a local publish chain has it. Each publish, `push` and `chain` choice checks, and so do the background fetch and `sync` when `publish.branch` is the default branch. A commit still on the chain needs the human: `git-strata push REPO`, or `git-strata chain`. A definite remote refusal never blocks |
 | `Busy` (`port_unidentified` / `port_probe_error`) | `session exec` could not identify a port's holder; retry shortly |
 | `Busy` (`ports_exhausted`) | no free port block in `[dev_ports]`; tell the human |
 | `Busy` (`lease_changed`) | `session ports --reassign`: another caller moved the lease since the check; run `session ports --check` again and decide afresh |
@@ -1402,6 +1422,29 @@ store/tmp leftovers, old trash) and changes nothing; `git-strata gc --store`
 does it and runs a budgeted blob integrity scan. Nothing runs it
 automatically.
 
+### Archived sessions
+
+The store keeps a record of every removed session: its checkpoints, moves and
+publishes. So that the store does not grow with them, the daemon moves the
+records of sessions removed more than 7 days ago into one file per month,
+`<root>/store/archives/YYYY-MM.db`, and gives the freed space back to the disk.
+It looks for work once an hour and archives up to 50 sessions at a time. The
+`[store.archive]` table changes the times and limits or turns it off
+([config](docs/config.md)).
+
+```sh
+git-strata archive stats                 # the files, their sizes and session counts
+git-strata archive list --limit 20       # latest removal first
+git-strata archive show s-k3q7xm2a       # one session, its checkpoints and publishes
+git-strata archive run                   # a pass now instead of at the next hour
+```
+
+Archived records are only for looking up: a removed session cannot be restored,
+archived or not. No command deletes them. `gc --store` removes the file contents
+of sessions removed more than 30 days ago, archived or not, and leaves the
+records. `archive run` lists in `failed` what it could not move; those sessions
+stay in the store, and the next pass tries them again.
+
 ## Commands
 
 Flags, defaults and `data` shapes:
@@ -1411,7 +1454,7 @@ Flags, defaults and `data` shapes:
 | Command | Human needed |
 | --- | --- |
 | `help [TOPIC \| COMMAND ...]` | no |
-| `new [TICKET] [--ticket T] (--repo R... \| --repos A,B) [--timeout SECS] [--progress]` | no |
+| `new [TICKET] [--ticket T] (--repo R... \| --repos A,B) [--no-seed-caches] [--timeout SECS] [--progress]` | no |
 | `add --repo R... [--session S] [--timeout SECS] [--progress]` | no |
 | `status [--session S \| --all] [--brief] [--timeout SECS] [--progress]` | no |
 | `checkpoint (--tool-call [ID] \| -m MSG) [--session S] [--path P]...` | no |
@@ -1440,9 +1483,11 @@ Flags, defaults and `data` shapes:
 | `handoff prune [--run RUN_ID] [--older-than DAYS] [--keep N] [--dry-run] [--json]` | no |
 | `webhook emit --event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--verdict-file PATH] [--sync] [--dry-run]` (all fields: `webhook emit --help`) | no |
 | `webhook test NAME` | no |
-| `flow run NAME [--session S] [--repo R] [--branch B] [--var K=V]... [--skip STEP]... [--dry-run]` / `flow run NAME --resume RUN_ID` | no (a gated step stops the run at `waiting_human` for the human) |
+| `flow run NAME [--session S] [--repo R] [--branch B] [--var K=V]... [--skip STEP]... [--detach] [--queue] [--settle-secs N] [--wait-pid PID] [--dry-run]` / `flow run NAME --resume RUN_ID` | no (a gated step stops the run at `waiting_human` for the human) |
 | `flow resume RUN_ID [--rerun STEP \| --skip STEP \| --abort]` | no |
+| `flow cancel RUN_ID` | no |
 | `flow status [RUN_ID \| --session S \| --all]` | no |
+| `archive stats` / `archive list [--limit N] [--offset N] [--repo R]` / `archive show SESSION_ID` / `archive run [--retention-secs S] [--max-sessions N] [--no-compact]` | no |
 | `session ports [--session S] [--repo R] [--all] [--check] [--reassign]` | no |
 | `session exec [--session S] [--repo R] [--tauri] [--no-check] -- CMD...` | no |
 

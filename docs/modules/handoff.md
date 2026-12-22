@@ -124,9 +124,10 @@ A run must pass **all four** checks:
    ago and the cleaner can immediately take an exclusive `flow/run.lock`.
    The cleaner holds that lock through deletion.
 2. `flow/run.json` is absent or its v1 header identifies this run and a
-   terminal state (`completed`, `failed`). Keep `running`, `parked` and
-   `waiting_human`. Unreadable, malformed, unknown or oversized (over 256 KiB)
-   flow state also protects the run. Cleanup never writes `run.json`.
+   terminal state (`completed`, `failed`, `canceled`). Keep `queued`,
+   `running`, `parked` and `waiting_human`. Unreadable, malformed, unknown or
+   oversized (over 256 KiB) flow state also protects the run. Cleanup never
+   writes `run.json`.
 3. No live session. A standalone run (`session: null`) needs no lookup or
    removal timestamp. For a linked run, only `Removed` or a missing store row
    counts as gone. Record the first such observation in `session_gone_at`

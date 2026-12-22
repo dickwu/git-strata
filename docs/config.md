@@ -113,7 +113,7 @@ restored store; preserve the displaced database and its sidecars.
 
 - **`path`**：主 checkout 的路径。加载配置时它必须已经存在，并且等于它的 realpath：绝对、没有尾部 `/`、任何分量都不是符号链接。不是 realpath 的，加载时 `InvalidInput`，`detail` 写出 realpath（module-rulings「Repo paths in config are realpaths」）。通过之后 session、deps、apfs 把 `path` 原样往下传，不再解析。词法上的绝对与已规范化仍由 V2 在无 I/O 的 `validate` 里拒绝。
 - **`deps_dirs`**：属于依赖集的目录（design §4）：不进 overlay、不被监听；在会话里是可写的 CoW 克隆（归会话所有）。`strata new` 优先从主 checkout **认领**（安装输入哈希与基线一致就 `clonefile` 封存为第一代），不一致才用 `install` 冷装（design §6.1）。目录里除 `node_modules`、`vendor` 外，还要包含 `install` 产出的其它被 ignore 的目录：tool 的 `postinstall` 把 wasm 等资源从 `node_modules` 复制到 `public/mediapipe/wasm`、`public/pdfium`、`public/file-viewer`；insurance-check 的 `postinstall` 另外装 `sidecar/node_modules`。
-- **`seed_caches`**：构建缓存（design §4）。新建会话时从温热的主 checkout `clonefile` 过来，归会话所有、可写，**不同步、不 checkpoint、不封存**。可以嵌套在某个依赖目录之内（默认的 `node_modules/.cache`），封存依赖集时把它排除。冷建要 30–40 分钟（design §6.1），所以只克隆、绝不冷建。纯 Rust 仓库用 `target`（`src-tauri/target` 的对应物）。主 checkout 里不存在的条目静默跳过。
+- **`seed_caches`**：构建缓存（design §4）。新建会话时从温热的主 checkout `clonefile` 过来，归会话所有、可写，**不同步、不 checkpoint、不封存**。可以嵌套在某个依赖目录之内（默认的 `node_modules/.cache`），封存依赖集时把它排除。冷建要 30–40 分钟（design §6.1），所以只克隆、绝不冷建。纯 Rust 仓库用 `target`（`src-tauri/target` 的对应物）。主 checkout 里不存在的条目静默跳过。`git-strata new --no-seed-caches` 不克隆它们，只管那一次 `new`。
 - **`seed_files`**：被 gitignore 但运行必需的文件，新建会话时从主 checkout 复制（design §4）；不 checkpoint；`status` 列出来源与时间，不显示内容（`staff-api/.env` 是生产库配置，`secrets.rs` 含密钥）。**条目必须是被 ignore 且未被跟踪的路径**：已被跟踪的文件随基线导出，再从主 checkout 复制会把可能是脏的版本盖到基线上；未被 ignore 的文件复制过去会以 `Untracked` 进 overlay。两种条目两种待遇 [我的决定]：**缺省的四项是候选**——每一项只在该仓库里未被跟踪且被 ignore 时才是种子文件，已被跟踪（admin、maxident-sync、insurance-check、rust-socket、rust-mail、gwd、sockdbg 七个仓库跟踪着 `CLAUDE.md`）或未被 ignore 的缺省项静默不算，不报错也不告警，所以省略 `seed_files` 的最小 `[repo.<name>]` 表在任何仓库上都能 `new`；**显式写出的条目**是硬要求：存在但被跟踪或未被 ignore → `session::new` 拒绝（`InvalidInput`，§4.3）。附录 A 的取法：design §4 的默认四项 ∩ 该仓库里被 ignore 的，再加仓库特有的（maxident-sync、insurance-check 的 `src-tauri/src/secrets.rs`：被 ignore，但没有它 Rust 编译不过）。主 checkout 里不存在的条目静默跳过。
 - **`install_inputs`**：依赖集的键（design §3"锁文件不一定在 git 里"、§4）。每项是仓库内相对路径，指文件，或指目录（目录 = 其下被 git 跟踪的全部文件，递归）。内容经 BLAKE3 哈希，与平台、工具链一起得到 `DepsSetId`（types.md）。经验规则：
   1. 只列**被 git 跟踪**的文件。基线是从 git 对象导出的；被 ignore 的锁文件会被 `bun install` 改写，列进去会让漂移检测抖动。front 因此用被跟踪的 `package-lock.json`，不用被 ignore 的 `bun.lock`；surgical-timeout 的 `bun.lock` 同样被 ignore，所以它只有 `package.json`。
@@ -143,9 +143,10 @@ restored store; preserve the displaced database and its sidecars.
   regenerable = ["src/constants/permissionMap/generated.json"]
   ```
 - **`[repo.<name>.rebase]`**：[实现时补的决定]（2026-10-29，rm-followups §1.3）`deps_changed = "move_source" | "wait"`（缺省 `move_source`：发布改了安装输入时，自动 rebase 只把源码移到新树、沿用旧依赖集，依赖提案保持 Pending；`wait` = 旧的 `Waiting`）；`quiet_secs`（缺省 120，≤ 86400，V15）是自动 rebase 的安静窗口。（2026-10-29 rm-followups 2.2–2.5 起生效：`quiet_secs` 是 Auto 门 G2 的安静窗口，`deps_changed` 决定 C2 只挪源码还是 `Waiting`；只影响自动 rebase（发布、push 重放、daemon 追赶），依赖审批的 rollout 与显式 move 不受影响。）
-- **新键的上线顺序**：`[repo.<name>.rm]`、`[repo.<name>.rebase]` 旧二进制不认（V11），而且一旦 `pins.json` 钉进了非空的 `regenerable`，旧 daemon 也读不了它（旧 CLI 把读不了的 pins.json 当作"要确认"）。所以先把新的 `git-strata` 与 `git-stratad` 一起装好并重启 daemon，再往配置里加这些键。新二进制读没有这些键的配置（缺省值）。 `publish.auto_close` 和全局 `[publish]` 同样要先升级二进制再添加。
+- **新键的上线顺序**：`[repo.<name>.rm]`、`[repo.<name>.rebase]` 旧二进制不认（V11），而且一旦 `pins.json` 钉进了非空的 `regenerable`，旧 daemon 也读不了它（旧 CLI 把读不了的 pins.json 当作"要确认"）。所以先把新的 `git-strata` 与 `git-stratad` 一起装好并重启 daemon，再往配置里加这些键。新二进制读没有这些键的配置（缺省值）。 `publish.auto_close`、全局 `[publish]` 和 `[store.archive]` 同样要先升级二进制再添加。
 - **TOML 1.1 语法**：从 toml 1.2（TOML 1.1 规范）起，`Config::parse` 也接受 TOML 1.1 才有的写法，例如跨行、带尾逗号的内联表（`publish = { … }` 写成多行）。0.2.1 及更早的二进制把这种文件当作语法错误（`rule: "toml"`），CLI 与 daemon 都会拒绝它。所以在读这份配置的每个二进制都升级之前，配置文件只用 TOML 1.0 的写法。
 - **降级警告（daemon mark / store v7）**：旧 daemon 既读不了 `by.kind = "daemon"` 的完成标记（store 返回 `bad_row`，`ls`/`status` 会失败），也打不开本二进制写出的 v7 store：`session_marks.by_kind` 的 CHECK 已含 `'daemon'`，打开时的 schema 比对会在读任何 mark 之前以 `Corrupt` / `reason: "schema"` 拒绝。清掉 daemon mark 解决不了这份不兼容。要回退，停 daemon，按 [store.md](modules/store.md) 把兼容的 `store/backups/store-v<from>-<ns>.db` 恢复回来，再装回匹配的旧 CLI 与 daemon（以及对应配置），然后启动；备份之后写入的改动不会出现在恢复后的 store 里，挪开的数据库及其 sidecar 要留着。
+- **降级警告（store v8）**：0.3.15 起的 store 是 v8，0.3.14 及更早的二进制一律以 `Corrupt` / `reason: "user_version"` 拒绝打开它，所以不能直接换回旧版本。回退的步骤同上一条，要恢复的是升级时留下的 `store-v7-<ns>.db`；旧二进制也不认 `[store.archive]`（V11），先从配置里删掉它。`store/archives/` 留在原处，旧二进制不读它。
 
 ### 2.4 命令行字符串（`install` 与 `checks`）
 
@@ -223,6 +224,35 @@ hosts, look up credentials, or check file permissions. File permission checks
 belong at credential load time. `Debug` shows only the URL scheme and host and
 replaces each header value with `***`; the TOML itself is not redacted.
 
+### 2.8 `[store.archive]` — archive of removed sessions
+
+Optional. The daemon moves the store rows of sessions that were removed a while
+ago into one file per month of removal, `<root>/store/archives/YYYY-MM.db`, and
+then gives the free pages of `store.db` back to the disk
+([store.md](modules/store.md) §5.13 and §5.14).
+
+| Key | TOML type | Default | Meaning |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | Archive in the background. `git-strata archive run` works either way. |
+| `retention_secs` | integer | `604800` (7 days) | Archive a session this long after its removal. |
+| `interval_secs` | integer, at least 1 | `3600` | Time between two passes. |
+| `startup_delay_secs` | integer | `60` | Time between the daemon's start and its first pass. |
+| `max_sessions_per_batch` | integer, at least 1 | `50` | Most sessions moved in one pass. |
+| `compact_min_freelist_ratio` | number, 0 to 1 | `0.25` | Compact `store.db` after a pass when at least this share of the file is free, |
+| `compact_min_freelist_bytes` | integer | `67108864` (64 MiB) | and at least this many bytes are. |
+| `max_open_shards` | integer, at least 1 | `4` | Most archive files kept open for `git-strata archive show`. |
+| `shard_idle_ttl_secs` | integer | `300` | Close an archive file that nobody asked for in this long. |
+
+```toml
+[store.archive]
+retention_secs = 2592000
+```
+
+A missing table or key means its default, and default values are not written
+back. All keys hot-reload; `startup_delay_secs` matters at the next start only.
+Violations are rule V18. Setting `enabled = false` keeps what is archived
+already: nothing moves records back into `store.db`.
+
 ## 3. Rust 定义（`strata-types`）
 
 `Config`、`RepoConfig`、`Paths` 的定义在这里，`RepoName`、`PublishTarget`、`RepoPath`、`StrataError` 来自 `types.md`。下面的 `impl` 块只列签名，实现按 §4 的规则写。
@@ -256,6 +286,9 @@ pub struct Config {
     /// Outbound destinations (§2.7), omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub webhooks: BTreeMap<WebhookName, WebhookConfig>,
+    /// `[store.archive]` (§2.8), omitted when default.
+    #[serde(default, skip_serializing_if = "StoreConfig::is_default")]
+    pub store: StoreConfig,
 }
 
 /// `[status]`（§2.5，status-perf D7）。
@@ -376,7 +409,7 @@ impl Config {
 
 ### 4.1 静态规则（`Config::validate`，无 I/O）
 
-按 `[paths]`、再按各 `[repo.<name>]` 表在文件里的出现顺序检查，之后是 `[status]` 的 V13、`[webhooks.<name>]` 的 W1–W8 和 `[dev_ports]` 的 P1–P3；只报第一条违规 [我的决定]。
+按 `[paths]`、再按各 `[repo.<name>]` 表在文件里的出现顺序检查，之后是 `[status]` 的 V13、`[webhooks.<name>]` 的 W1–W8、`[store.archive]` 的 V18 和 `[dev_ports]` 的 P1–P3；只报第一条违规 [我的决定]。
 
 | 编号 | 规则 | 错误码 | 依据 |
 | --- | --- | --- | --- |
@@ -396,6 +429,7 @@ impl Config {
 | V15 | `[repo.<name>.rebase] quiet_secs` ≤ 86400 | `InvalidInput` | rm-followups §1.3 [实现时补的决定] |
 | V16 | `sync.fetch_secs` is 0 or 60..=86400; split repos cannot explicitly enable `follow_main`; non-split repos cannot disable it with `deps = "apply"` | `InvalidInput` | main-sync §3.1 |
 | V17 | `rebase.quiet_skip` uses the safe relative-glob shape from V14. Invalid patterns name `field = "rebase.quiet_skip"`; tracked matches at runtime remain counted and warn once per repo. | `InvalidInput` | R2 quiet activity scope |
+| V18 | `[store.archive]`: `interval_secs`, `max_sessions_per_batch` and `max_open_shards` are at least 1; `compact_min_freelist_ratio` is between 0 and 1. `detail.field` is `store.archive.<key>`. | `InvalidInput` | §2.8 |
 | V13 | `[status] parallel` 在 1..=16 之间。`detail` 带 `repo = null`、`field = "parallel"`、`index = null`、`rule = "V13"`。在全部 repo 表之后检查（不改变已有规则的先后） | `InvalidInput` | status-perf D7 [实现时补的决定] |
 
 #### Webhook validation (§2.7)

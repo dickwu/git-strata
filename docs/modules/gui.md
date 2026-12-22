@@ -145,7 +145,8 @@ pub fn call(socket: &Path, method: &str, params: Value, kind: Kind) -> Result<Va
 parameters are identical. The tray poller may join a flight; a window caller never joins one.
 Another window flight still returns `request_in_flight`. Behind a poller flight, the window
 waits under one total deadline, discards its result, then starts its own read with a full deadline
-(total at most 2×). The Start probe follows the window rule. Single-session status and `du`
+(total at most 2×). The Start and Setup probes follow the poller rule: the window polls the same
+status meanwhile, and neither read may turn the other away. Single-session status and `du`
 keep refuse-on-busy. Request params and `deny_unknown_fields` are unchanged; no new feature is
 added to FEATURES, and upstream-derived states require the existing `status.upstream` string.
 Each blocking flight records once with its per-key generation, then removes its slot, then
@@ -565,7 +566,8 @@ only the exact null-id Busy/too_many_open_files shed exception (cli.md §3.4).
 
 **Warnings.** Error: StorePoisoned, VerifyFailed, UnknownPublish, UnknownPush, Quarantine,
 AttachOutside. Waiting: ConfigRelaxPending. Notice: abnormal LongHold, PublishRunning,
-AnchorNotAdvanced, FetchFailed, StaleRefLock, and unknown variants. On a 0.2.2 daemon, a
+AnchorNotAdvanced, FetchFailed, StaleRefLock, PublishStagingLeft (a publish that no longer runs
+left its staging directory; gone once the directory is), and unknown variants. On a 0.2.2 daemon, a
 LongHold whose own method is `catch_up`, `old_tree`, `periodic_fetch` or `daemon` is background
 activity below 30 min and is excluded from notices; at 30 min it becomes a notice again.
 Request methods such as `publish`, `push` and `sync` remain notices. A LongHold with a present,
@@ -689,6 +691,7 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
 | 计划过期（G2，含 `remote_changed`） | 对话框作废并重取 | 重新确认 |
 | 部分成功 | 逐仓库结果（§5.4） | 按每行的 reason 处理 |
 | 新 daemon 起不来（升级 / 迁移后） | 显示退出码、日志 `~/Library/Logs/git-strata/daemon.log` | §5.7 回滚 |
+| 新 daemon 还在启动（一直回 `Busy starting`：打开、检查或迁移 store，或在恢复） | 显示当前阶段；这段时间不计入启动预算，不算失败，也不回滚。满 10 分钟仍未就绪时，Start 写明 daemon 仍在启动，重启、Move、Setup 以 `startup_pending` 结束，更新继续等 | 更新无需操作；其余稍后点 `Finish restart` / `Finish move` / `Finish setup` 复核 |
 | 迁移时旧 daemon 不回答（fd 用尽 / EMFILE、连不上、`daemon_status` 5 s 超时、EOF；或 `status{all:true}` 60 s 超时） | 按情形分开措辞（§5.7 迁移第 3 条 ③）：连不上 / EOF → "…closed the connection without answering — it may have run out of file descriptors."；5 s 超时 → "…did not answer within 5 seconds — it may have run out of file descriptors or be stuck."；60 s 超时 → "…is answering, but listing session status took longer than 60 seconds — it is probably busy."；都列出已做的核对 | 不迁移、socket 改回原名；人重启旧 daemon 后 `Retry`，或手动迁移（§5.7 迁移第 3 条 ③） |
 | GUI 崩溃 | 未封口的租约到期自动解除。已封口的 hold 持续拒绝新写入，直到应用用记录的租约解除或 daemon 收到 SIGTERM。 | 重开 GIT STRATA 继续或取消迁移。 |
 
@@ -767,7 +770,8 @@ take the lock the same way as an update. Only the same transaction may take
 the lock back: same id, same phase and the same rollback attempt (this
 App's own Cancel moving to `cancel_after_stop` is the one allowed change);
 anything else is `Busy update_owner_changed` (closed: `update_txn_unexpected`).
-Restart never suspends its 150 s budget. When the budget ends on the
+Restart suspends its 150 s budget only for a daemon that is still starting
+(below), never for the prompt. When the budget ends on the
 permission prompt and launchd's new process (a new pid, verified against
 the plist and program) waits on it, the restart ends `permission_pending`:
 no registration stamp, closable, with Finish restart. That click reads one
@@ -791,6 +795,25 @@ other lifecycle actions until then. Setup remembers the app version in
 memory; Finish setup re-verifies while launchd still runs that job from this
 login's plist, and otherwise runs a normal setup (a repeated bootstrap used
 to fail with `setup_agent_loaded`).
+
+A daemon that is still starting. While the daemon answers `Busy` /
+`starting` it is opening, checking or migrating its store, or recovering,
+and that can take minutes. Start (30 s), Restart, Move, Setup and an update
+(150 s each) charge their budget only for the time without that answer
+(`StartWait` in `src-tauri/src/service/start_wait.rs`), and the countdown
+pauses with it. A wait still ends after 10 minutes in all
+(`STARTING_CAP`), so no command holds the lifecycle lock without a limit.
+That end is not a failure: Start returns `Busy still_starting`, and Restart,
+Move and Setup end `startup_pending` with the daemon's stage. Finish
+restart, Finish move and Finish setup then work as after
+`permission_pending`. Move rolls back for silence or a real error, never for
+a daemon that is starting. An open update does not end there, because only
+this wait closes its transaction before the next launch of the app: it stays
+in `waiting_startup`, and past the cap it releases the lifecycle lock
+between polls, as on the permission prompt. Only silence for the rest of the
+budget fails it. When the app is opened again during the wait, the daemon's
+first answer judges the time in between, so a long migration is not a
+timeout.
 
 Between processes (Codex l2r2 #7). Right after access is allowed launchd
 can show the job loaded from this app's plist and program without a pid
@@ -1282,7 +1305,8 @@ their short label in the bar so they are not missed; freshness or error detail
 is not drawn in the bar in any state, and appears on hover and in the
 accessible name. Health text is shown once on the trigger, so muted states do not take
 priority over actionable chips. `store_unavailable` uses a volume-wait trigger and separate guidance
-for permission/TCC versus an unavailable volume; `starting` means recovery is in progress.
+for permission/TCC versus an unavailable volume; `starting` means the daemon is opening its store or
+recovering, and the bar shows how far it is (see Startup under Progress bar).
 
 Only chips backed by `warnings[]` target the Warnings section, except activity chips. Activity
 chips (0.2.2 background LongHolds and transient deferrals, P-b work) and Busy chips open
@@ -1395,6 +1419,22 @@ still sends no write but `deps_approve`). The daemon drops the queue, gives up t
 progress and keeps the figures it has; plain reads do not start a scan again for 10 minutes,
 while an explicit refresh does. Older daemons refuse the field, so the button is hidden for
 them. A failed cancel shows its error in the bar's tooltip.
+
+**Startup.** A starting daemon answers every request with `Busy` / `starting`. Its
+`detail.startup_progress` (fields and stages in daemon.md §5.1a, read by
+`src/lib/startupProgress.ts`) is then the row, unless the app's own work has one: the stage's
+label with its count and percent, or a moving stripe, the detail and the elapsed time when the
+stage has no count. The `Daemon starting` card shows the same figures wherever the window
+reports a `daemon_status` error, and the Start button's row shows them inline. `daemon_status`
+is polled every second meanwhile. A daemon without the field (0.3.14 and older) gets no row, and
+a card without figures. `src-tauri/tests/fixtures/startup_progress.json` holds two such answers
+as the daemon sends them; `crates/strata-daemon/tests/startup.rs` and
+`src/lib/startupProgressContract.test.ts` both check it.
+
+When `daemon_status` succeeds after a `starting` answer, the session list, the open session
+and the proposals are read again at once. A `starting` answer that one of these reads still
+holds is no longer shown. In the card and in the Start button's row only the stage label is a
+live region, so a screen reader is not told the figures on every poll.
 
 ### Daemon modal and Daemon screen (S3/S4)
 

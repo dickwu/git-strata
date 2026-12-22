@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 36 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 36 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -99,12 +99,12 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `drain` | 管理 daemon 的停机租约与封口，见 §5.9 | 否 |
 | `webhook_emit` | 将事件写入订阅它的出站 webhook 队列 | 否 |
 | `webhook_test` | 对指定 webhook 做一次签名投递，返回脱敏诊断 | 否 |
-| `flow_lock` | 具名 flow 锁的租约：取得、续租、挂起、释放 | 否 |
-| `flow_locks` | 列出 flow 锁表 | 是 |
-| `archive_stats` | 从热库读取归档分片统计与 `ArchivePool` 已打开分片数（不打开分片） | 是 |
-| `archive_list` | 从热库索引列出已归档会话（支持 limit/offset/repo，不打开分片） | 是 |
-| `archive_show` | 通过 `ArchivePool` 按需只读打开目标分片并返回会话、检查点与发布记录 | 是 |
-| `archive_run` | 立即执行一批有界冷会话归档并返回批次报告 | 否 |
+| `flow_lock` | 具名 flow 锁的租约：取得、续租、挂起、释放；排队与离队 | 否 |
+| `flow_locks` | 列出 flow 锁表与等待队列 | 是 |
+| `archive_stats` | 归档分片的统计与已打开的分片数；不打开分片 | 是 |
+| `archive_list` | 从索引列出已归档的会话；不打开分片 | 是 |
+| `archive_show` | 一个已归档的会话，连同它的 checkpoint 与发布；只读打开它所在的分片 | 是 |
+| `archive_run` | 立即归档一轮 | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -114,7 +114,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 
 | method | params | data |
 | --- | --- | --- |
-| `new` | `{ "ticket": string\|null, "repos": [RepoName], "only"?: bool, "agent"?: string\|null, "base"?: {RepoName: string} }` | `NewReport`。`only` 为真时会话只有 `repos` 这些工作区（session.md D51）；缺省为假，cli 只在 `--repo` 时才发这个字段，好让新 cli 也能用旧 daemon。`agent`（D38）是创建会话的 AI agent 名；缺省或 null 表示不知道；在调 session 之前按 types.md `AgentName` 校验，不合法 → `InvalidInput`（`detail.reason = "agent"`），什么都不写；不是字符串 → RPC `Failed`。它进会话清单的 `agent`，`new` 的回复与 `status` 里都在 `manifest.agent`（没有就省略这个键）。cli 只在 `daemon_status.features` 含 `"new.agent"` 时才发这个字段。`base` 缺省为空，只有 `new.base` feature 可用时才发送，按 session.md 的 local-base 规则校验 |
+| `new` | `{ "ticket": string\|null, "repos": [RepoName], "only"?: bool, "agent"?: string\|null, "base"?: {RepoName: string}, "no_seed_caches"?: bool }` | `NewReport`。`only` 为真时会话只有 `repos` 这些工作区（session.md D51）；缺省为假，cli 只在 `--repo` 时才发这个字段，好让新 cli 也能用旧 daemon。`agent`（D38）是创建会话的 AI agent 名；缺省或 null 表示不知道；在调 session 之前按 types.md `AgentName` 校验，不合法 → `InvalidInput`（`detail.reason = "agent"`），什么都不写；不是字符串 → RPC `Failed`。它进会话清单的 `agent`，`new` 的回复与 `status` 里都在 `manifest.agent`（没有就省略这个键）。cli 只在 `daemon_status.features` 含 `"new.agent"` 时才发这个字段。`base` 缺省为空，只有 `new.base` feature 可用时才发送，按 session.md 的 local-base 规则校验。`no_seed_caches` 缺省为假；为真时不克隆 `seed_caches`（session.md §5.1 第 13 步）。cli 只在给了 `--no-seed-caches`、且 `features` 含 `new.no_seed_caches` 时才发送；`add` 没有这个字段 |
 | `sync` | `SyncParams {session?, cwd?, repos?, check?, fetch?, resolved?, keep?, target?, generation?, accept_diverged?, hook?, caller_pids?, allow_cwd?, allow_cwd_holders?}`（非 check 映射为 `SyncRequest`） | check: `{session, upstream, base_warnings}`；否则 `{session, fetched, repos, next, upstream?}`; non-check moves, report persistence and legacy conflict acknowledgement (see Main-sync non-check handler) |
 | `add` | `{ "session": SessionId, "repos": [RepoName] }` | `{ report: AddReport, anchor_unknown }`（session.md D52） |
 | `status` | `{ "cwd": string\|null, "session": string\|null, "all": bool, "chains"?: bool, "summary"?: bool, "workspaces"?: bool }` | 见 §5.4；`chains` 缺省 false。`summary: true`（status-perf C）：只读 store，回 `{ sessions: [SessionSummary] }`（cli.md §3.2 `status --brief`），按 id 升序，选择优先级同普通 status（`all` > `session` > `cwd` > 全部）；不 stat 工作区、不跑 git、不走旧树，不进池。`workspaces: true` 给每个会话带上 `workspaces`，只在 `summary` 时合法，否则 `InvalidInput`（`workspaces_without_summary`）；`summary` 与 `chains: true` 同给 → `InvalidInput`（`summary_with_chains`）。旧 daemon 不认识这两个字段，以 RPC `Failed`「unknown field」拒绝，cli 读 store 回退 |
@@ -144,30 +144,38 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `drain` | `{on: bool, ttl_s?: u32, lease_id?: string}` 或 `{seal: true, lease_id: string, then: "restart" \| "stop" \| "hold"}` | 开租、续租与封口回 `{lease_id}`，解租回 `{}`。错误与停机流程见 §5.9。 |
 | `webhook_emit` | `{event, event_id?, hooks?, run_id?, flow?, session?, ticket?, step?, status?, reason?, action_required?, verdict?, handoff_manifest?, summary?, sync?, dry_run?}` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}` |
 | `webhook_test` | `{name: string}` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}` |
-| `flow_lock` | `{op: "acquire"\|"renew"\|"suspend"\|"release", name, run_id, lease_id?, ttl_s?, flow?, step?, pid?}` | 取得、续租、挂起：锁表项 `{name, run_id, lease_id, flow, step, state, ttl_s, acquired_at, expires_at, holder: {pid}, held_ms}`，取得另带 `reacquired`；释放：`{name, released}` |
-| `flow_locks` | `{}` | `{locks: [锁表项]}`，按 `name` 升序 |
+| `flow_lock` | `{op: "acquire"\|"renew"\|"suspend"\|"release"\|"enqueue"\|"dequeue", name, run_id, lease_id?, ttl_s?, flow?, step?, pid?, settle_secs?, queued_at_ms?}` | 取得、续租、挂起：锁表项 `{name, run_id, lease_id, flow, step, state, ttl_s, acquired_at, expires_at, holder: {pid}, held_ms}`，取得另带 `reacquired`；释放：`{name, released}`；排队：等待项另加 `{name, queued, queue_len, holder, lapsed_run}`；离队：`{name, run_id, dequeued}` |
+| `flow_locks` | `{}` | `{locks: [锁表项], queues: [{name, waiters: [等待项]}]}`，两者都按 `name` 升序；等待项 `{run_id, flow, pid, position, settle_secs, enqueued_at, promoted, can_claim, ready_in_ms, ready_at, claim_expires_at}`，按次序排列。没有 `flow.queue` 的 daemon 不回复 `queues` |
+| `archive_stats` | `{}` | `{enabled, shard_count, session_count, row_count, total_size_bytes, open_shards, shards: [{shard_id, rel_path, created_at, updated_at, session_count, row_count, size_bytes}]}` |
+| `archive_list` | `{limit?: usize, offset?: usize, repo?: RepoName}` | `{sessions: [{session_id, shard_id, name, repo_key, state, created_at, removed_at, archived_at, checkpoint_count, publish_count}], open_shards}`，最近移除的在前；`name` 是 ticket，`repo_key` 是逗号连接的 repo 名 |
+| `archive_show` | `{session: SessionId}` | `{session, checkpoints, publishes, open_shards}`；索引里没有 → `NoSuchSession` |
+| `archive_run` | `{retention_secs?: u64, max_sessions?: usize, compact?: bool}`，缺省取 `[store.archive]`，`compact` 缺省 true | `{archived_sessions, archived_rows, shards_touched, reclaimed_candidates, vacuumed, failed: [{shard_id, session_id, error}], open_shards}`；gc 正在跑 → `Busy`（`gc_running`） |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
 - `webhook_emit` 只接受可订阅的事件。`event_id` 为 8–64 个 `[A-Za-z0-9._-]`，缺省生成 `evt-` 加 26 个随机小写 base32 字符。`hooks` 缺省或为空时选全部。`state` 为 `queued`、`deduped`、`rate_limited` 或 `skipped`（`why` 为 `disabled` 或 `not_subscribed`）；没有匹配时 `deliveries` 为空。`sync` 和 `dry_run` 缺省均为 false。`sync` 等待新入队各项的第一次尝试，返回 `delivered`、`retrying` 或 `rejected`；总共至多等约 11 秒，超时、停机或 drain 时未得到结果的仍报 `queued`，不撤销投递。`dry_run` 优先，只预览裁剪后的 `body`（JSON 对象），不入队，`deliveries` 为空。
 - 事件、ID、hook 名或交接路径不合法 → `InvalidInput`（`webhook_event`、`webhook_event_id`、`webhook_hook`、`webhook_manifest_path`）。会话 ID 格式不合法 → `InvalidInput` / `webhook_session`；`session` 只进载荷，不要求会话存在。`handoff_manifest` 必须是 `<root>/handoff/` 之下不含 `..` 的绝对路径。队列不足 → `Busy` / `webhook_queue_full`（`retry_safe: true`）。
 - `deps.proposal_created` 只在有启用的订阅者时由 daemon 扫描。`publish`、`deps_propose`、`sync` 返回后提示扫描，另每 60 秒兜底。每仓库首次扫描（含新增仓库）或全部取消订阅后重新启用时，以现有最大提议 ID 为起点，不补发历史。此后新提议进入 `Pending` 时入队，`event_id` 为 `deps-<repo>-<id>`（超过 64 字符只截短仓库名，保留全局唯一的数字 ID），提示人执行 `git-strata deps approve <id>`。游标随 outbox 持久化；队列满时丢弃并审计 `dropped`。
-- `deps.proposal_approved`、`deps.proposal_rejected`、`deps.proposal_applied` 是提议终态的 opt-in 事件，同样只在有启用的订阅者时由 daemon 在同一轮提议扫描中检查（`publish`、`deps_propose`、`deps_approve`、`sync` 返回后提示，另每 60 秒兜底）。store v7 没有单独的 approved/rejected 状态：提议从 `Pending` 变为 `Applied` 或 `Superseded`。变为 `Applied` 时发 `deps.proposal_applied`；若该 `Applied` 不是自动应用（`deps_auto` 没有该提议的 `applied` 记录），即由 `deps approve` 应用，或 confirm 模式下已没有会话需要移动，则先发 `deps.proposal_approved`。变为 `Superseded`（被更新的提议取代）时发 `deps.proposal_rejected`。
-- 升级安全与去重：每个仓库在 outbox 游标中保存基线标记 `deps-life:<repo>:baseline`，每个已处理的终态提议保存 `deps-life:p:<id>`。每仓库首次扫描（含升级后首次启动、新增仓库）或全部生命周期订阅者取消订阅后重新启用时，只记录当时已有的 `Applied`/`Superseded` 提议，不发送，因此不会补发历史。此后扫描到没有记录的终态提议即为新转换：先入队已订阅的事件，再写入记录；重启或重复扫描不会再次发送，不受 24 小时投递去重窗口限制。`event_id` 分别为 `deps-approved-<repo>-<id>`、`deps-rejected-<repo>-<id>`、`deps-applied-<repo>-<id>`（超过 64 字符只截短仓库名）。载荷在标准信封之后附加 `proposal_id`、`repo`、`state`（`applied` 或 `superseded`）、`mode`（该仓库生效的 `sync.deps`：`apply` 或 `confirm`）和 `origin_session`（主线提议为 null）；其他事件的载荷不变。只订阅了部分生命周期事件时，未订阅的事件不补发。
+- `deps.proposal_approved`、`deps.proposal_rejected`、`deps.proposal_applied` 是提议终态的 opt-in 事件，同样只在有启用的订阅者时由 daemon 在同一轮提议扫描中检查（`publish`、`deps_propose`、`deps_approve`、`sync` 返回后提示，另每 60 秒兜底）。store v7 没有单独的 approved/rejected 状态：提议从 `Pending` 变为 `Applied` 或 `Superseded`。变为 `Applied` 时发 `deps.proposal_applied`；若该 `Applied` 不是自动应用（`deps_auto` 没有该提议的 `applied` 记录），即由 `deps approve` 应用，或 confirm 模式下已没有会话需要移动，则先发 `deps.proposal_approved`。store 不记录批准本身，所以 `deps.proposal_approved` 只表示「不是由自动路径完成的」：`deps approve` 后仍有会话没移动（被跳过，或用了 `--session`），提议留在 `Pending`，之后由自动路径完成时只发 `deps.proposal_applied`。从 `Pending` 变为 `Superseded`（被更新的提议取代）时发 `deps.proposal_rejected`；草稿（`AwaitingPublish`，没有 `tree`）没有请求过批准，被取代时只保存记录，不发送。
+- 升级安全与去重：每个仓库在 outbox 游标中保存基线标记 `deps-life:<repo>:baseline`，每个已处理的终态提议保存 `deps-life:p:<id>`。每仓库首次扫描（含升级后首次启动、新增仓库）或全部生命周期订阅者取消订阅后重新启用时，只记录当时已有的 `Applied`/`Superseded` 提议，不发送，因此不会补发历史。此后扫描到没有记录的终态提议即为新转换：先入队已订阅的事件，再写入记录；重启或重复扫描不会再次发送，不受 24 小时投递去重窗口限制。store gc 删除提议后，下一次扫描删除它的记录（ID 不复用）。`event_id` 分别为 `deps-approved-<repo>-<id>`、`deps-rejected-<repo>-<id>`、`deps-applied-<repo>-<id>`（超过 64 字符只截短仓库名）。载荷在标准信封之后附加 `proposal_id`、`repo`、`state`（`applied` 或 `superseded`）、`mode`（该仓库生效的 `sync.deps`：`apply` 或 `confirm`）和 `origin_session`（主线提议为 null）；其他事件的载荷不变。只订阅了部分生命周期事件时，未订阅的事件不补发。
 - 每个 hook 每小时最多 60 个事件。探测和普通入队共用额度；探测只在内存计数，重启后不恢复。超限时不发请求，审计记 `rate_limited`；探测返回 `Busy` / `webhook_delivery_failed`（`rate_limited: true, retry_safe: true`）。
 - `webhook_test` 用 `webhook.test` 绕过订阅列表，不入队、不重试；未知或禁用的目标 → `InvalidInput` / `webhook_hook`。诊断只列头名，不含 URL 路径、查询串、签名值或凭据内容。环境变量只报 `{source:"env", name, present}`，文件缺失时 `present:false`，`mode`、`owner_ok` 为 null；未配置 `bearer` 时为 null。凭据检查失败时不发请求，签名时间、签名、HTTP 状态和耗时为 null。失败诊断仍在 `data`，也放在 `error.detail.diagnostic`，供只保留 `StrataError` 的客户端读取。
 - 凭据文件缺失 → `NoSuchPath` / `webhook_secret_missing`；其余凭据问题 → `InvalidInput` / `webhook_secret_mode`、`webhook_secret_owner`、`webhook_secret_not_file`、`webhook_secret_empty` 或 `webhook_secret_env_unset`。永久拒绝 → `InvalidInput` / `webhook_rejected`；暂时失败 → `Busy` / `webhook_delivery_failed`（`retry_safe: true`）。
 
-`flow.lock` 声明 `flow_lock` 与 `flow_locks`（`flow_locks.rs`，`Core.flow_locks`）。两者都不排会话队列、不取仓库锁、不调用 git。`flow_lock` 是写方法，drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）；`flow_locks` 只读，drain 期间照常回答。flow 锁不是封口的阻塞项。
+`flow.lock` 声明 `flow_lock` 与 `flow_locks`（`flow_locks.rs`，`Core.flow_locks`），`flow.queue` 声明 `flow_lock` 的 `enqueue`、`dequeue` 与 `flow_locks` 的 `queues`。两个方法都不排会话队列、不取仓库锁、不调用 git。`flow_lock` 是写方法，drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。不带 `ttl_s` 的 `renew` 例外：它只推后内存里的到期时刻，drain 期间照常成功，否则 drain 超过租约时，正在运行的步骤会把锁丢给别的 run。`flow_locks` 只读，drain 期间照常回答。flow 锁不是封口的阻塞项。
 
-- 锁名为 `[a-z0-9][a-z0-9._-]{0,63}`（`flow_lock_name`）；`run_id` 为 `RunId`（`flow_lock_run_id`）；`lease_id` 为 32 个小写十六进制字符（`flow_lock_lease_id`），`renew`、`suspend`、`release` 必须带；`flow`、`step` 为 `[a-z0-9][a-z0-9_-]{0,47}`（`flow_lock_flow`、`flow_lock_step`）；`pid` 为正的 `i32`（`flow_lock_pid`）。`op` 不认识 → `flow_lock_op`。`acquire` 只接受 `ttl_s`、`flow`、`step`、`pid`；`renew` 与 `suspend` 只接受 `lease_id`、`ttl_s`；`release` 只接受 `lease_id`；多给的字段 → `flow_lock_params`（`detail.field`）。以上都是 `InvalidInput`，在查表之前拒绝，什么都不写。
-- `acquire`：`ttl_s` 缺省 120、上限 600（`flow_lock_ttl`）。空闲或已过期则授予新的 `lease_id`，`reacquired: false`。被同一个 `run_id` 持有（含挂起）则重新激活，保留原 `lease_id` 与 `acquired_at`，换上这次的 `ttl_s`、`flow`、`step`、`pid`，`reacquired: true`。被别的 run 持有 → `Busy` / `flow_lock_held`，`detail` 带 `name`、`holder_run`、`holder_flow`、`holder_step`、`state`、`held_ms`、`expires_at`、`retry_safe: true`。已有 64 把锁时新名字 → `Busy` / `flow_locks_full`（`capacity`、`retry_safe: true`）。
+- 锁名为 `[a-z0-9][a-z0-9._-]{0,63}`（`flow_lock_name`）；`run_id` 为 `RunId`（`flow_lock_run_id`）；`lease_id` 为 32 个小写十六进制字符（`flow_lock_lease_id`），`renew`、`suspend`、`release` 必须带；`flow`、`step` 为 `[a-z0-9][a-z0-9_-]{0,47}`（`flow_lock_flow`、`flow_lock_step`）；`pid` 为正的 `i32`（`flow_lock_pid`）。`op` 不认识 → `flow_lock_op`。`acquire` 只接受 `ttl_s`、`flow`、`step`、`pid`；`renew` 与 `suspend` 只接受 `lease_id`、`ttl_s`；`release` 只接受 `lease_id`；`enqueue` 比 `acquire` 多接受 `settle_secs`、`queued_at_ms`；`dequeue` 一个也不接受；多给的字段 → `flow_lock_params`（`detail.field`）。以上都是 `InvalidInput`，在查表之前拒绝，什么都不写。
+- `acquire`：`ttl_s` 缺省 120、上限 600（`flow_lock_ttl`）。空闲或已过期则授予新的 `lease_id`，`reacquired: false`。被同一个 `run_id` 持有（含挂起）则重新激活，保留原 `lease_id` 与 `acquired_at`，换上这次的 `ttl_s`、`flow`、`step`、`pid`，`reacquired: true`。被别的 run 持有 → `Busy` / `flow_lock_held`，`detail` 带 `name`、`holder_run`、`holder_flow`、`holder_step`、`state`、`held_ms`、`expires_at`、`retry_safe: true`。锁空闲但有人排队时只授予队首：别的 run → `Busy` / `flow_lock_queued`（`name`、`head_run`、`queue_len`、`retry_safe: true`）；队首来得太早、锁还在冷却 → `Busy` / `flow_lock_settling`（`name`、`ready_in_ms`、`ready_at`、`retry_safe: true`）。已有 64 把锁时新名字 → `Busy` / `flow_locks_full`（`capacity`、`retry_safe: true`），队首的位置不变。
 - `renew`：只续 `active` 的锁，`ttl_s` 缺省沿用原值。`name`、`run_id`、`lease_id` 任一不符、锁已过期或已不存在、或锁已挂起 → `Busy` / `flow_lock_lost`（`detail.state` 为当前状态，无表项时为 null）。挂起的锁不能被续租重新激活：与 `suspend` 竞争的迟到心跳不会把它变回一个 runner 退出后两分钟就过期的租约；恢复只走 `acquire`。
 - `suspend`：`active` 或已挂起的锁转为 `suspended`，`ttl_s` 是保留时长，缺省 14400、上限 86400（`flow_lock_ttl`）；再次 `suspend` 重设保留时长。不符 → `flow_lock_lost`。
 - `release`：符合则删除，`released: true`；表项已不存在（含已过期）→ 成功，`released: false`；表项属于别的 run 或 `lease_id` 不符 → `flow_lock_lost`。
+- `enqueue`：在这把锁的 FIFO 队列里占一个位置，同时是等待者的心跳。等待者反复发送，直到 `can_claim` 为真，再 `acquire`。次序按 `queued_at_ms`：这次等待从何时开始，1970 年起的毫秒数，缺省为第一次 `enqueue` 的时刻；相同则先到先得。同一个 run 带相同的时刻或不带时刻再发，位置不变；带另一个时刻，说明它停过又恢复了，按新时刻重新排。`ttl_s` 是多久没有心跳就离队，缺省 60、上限 600（`flow_lock_ttl`）。`settle_secs` 是锁空出之后的冷却时间，0 到 600（`flow_lock_settle_secs`）。`holder` 是当前持有者 `{run_id, flow, step, state, pid}`，没有则为 null。一把锁至多 64 个等待者（`Busy` / `flow_lock_queue_full`），至多 64 条队列（`Busy` / `flow_locks_full`）。这个 run 已经持有锁 → `queued: false, held_by_self: true, can_claim: true`。
+- 轮到：锁释放或过期后轮到队首（`promoted: true`），`ready_at` 是锁空出的时刻加 `settle_secs`，从那时起 `can_claim` 为真。之后 15 秒（`ttl_s` 更短则取 `ttl_s`）内没有 `acquire` 也没有再 `enqueue` 就离队；冷却期间队首和别的等待者一样按 `ttl_s` 心跳。
+- `lapsed_run`：这把锁上一个租约没有释放就过期时，是持有它的 run 的 ID，否则为 null，下一次授予时清除。那个 run 的 runner 已经不在或停住了，它的步骤有自己的进程组，可能还在运行。daemon 不检查进程，由等待者检查（[flow.md](flow.md)）。
+- `dequeue`：离队，`dequeued` 说明它此前是否在队里。
 - 过期：`active` 只看单调时钟（`Instant`，机器睡眠时不走），`suspended` 只看墙上时钟。过期项在下一次调用时清除。`active` 表项的 `expires_at` 是按当前墙上时间推算的估计值。
-- 持久化：`<配置目录>/flow-locks.json`（`{v: 1, locks: [...]}`，不含 `held_ms`），在 `acquire`、`suspend`、`release`，以及改了 `ttl_s` 的 `renew` 时原子重写（临时文件 0600、fsync、rename、fsync 目录）；不改 `ttl_s` 的续租只在内存里。写失败时这次调用返回 IO 错误，内存表恢复原状，锁没有授予或改动。
-- 重启：读回文件。`active` 的租约从启动时刻起给一个完整的 `ttl_s`；`suspended` 的保持原来的墙上到期时间（至多启动时刻加 86400 秒），启动时已过期的丢弃。
+- 持久化：`<配置目录>/flow-locks.json`（`{v: 1, locks: [...]}`，不含 `held_ms`），在 `acquire`、`suspend`、`release`，以及改了 `ttl_s` 的 `renew` 时原子重写（临时文件 0600、fsync、rename、fsync 目录）；不改 `ttl_s` 的续租、`enqueue` 与 `dequeue` 只在内存里。写失败时这次调用返回 IO 错误，内存表恢复原状，锁没有授予或改动。
+- 重启：读回文件。`active` 的租约从启动时刻起给一个完整的 `ttl_s`；`suspended` 的保持原来的墙上到期时间（至多启动时刻加 86400 秒），停机期间已过期的在第一次调用时清除，同样记为 `lapsed_run`。队列与 `lapsed_run` 不写文件。启动时锁文件已存在的 daemon，从第一次 `enqueue` 起 10 秒内不轮到任何人，让原来的等待者都回来，按 `queued_at_ms` 恢复次序。它不知道锁是何时释放的，冷却从启动时刻算起。
 - 文件读不出、不是普通文件、超过 1 MiB、JSON 不合法、`v` 不认识，或任一表项不合法、重名、超过 64 项：daemon 不覆盖它，内存表为空，`flow_lock` 与 `flow_locks` 都返回 `Corrupt` / `flow_locks_unavailable`（`path`、`error`），并在 stderr 记一行。每次调用都重读文件，修好或删掉后即生效，不必重启。不能跳过坏的表项：被跳过的锁可能被授予另一个 run。
 
 设计 §6.3 的 `diff --base` 在 publish 草案里没有对应函数。本方法只做 `diff_between`。`--base` 等 publish 补了函数再加参数，不加方法名。
@@ -233,7 +241,8 @@ pub enum DaemonWarning {
     /// 持锁过久（§5.2）。`origin`、`session` 是 status-bar §3.1 加的（`#[serde(default)]`，旧 daemon 的读作 None）；
     /// `session` 是持锁者的 subject（`locks::with_subject`），没有时是请求自己的会话。
     LongHold { repo: RepoName, method: String, since: SystemTime, origin: Option<Origin>, session: Option<SessionId> },
-    /// publishes 里 phase = Unknown 的一行。不重放、不删除。
+    /// publishes 里 phase = Unknown 的一行。不重放、不删除。`daemon_status` 每次从 store 现读，行一收就没有；
+    /// `warning_times` 的 `raised_at` 是那次发布停下的时刻。
     UnknownPublish { id: u64 },
     /// 不再产生。启动时 Running 已改成 Unknown，按 UnknownPublish 报出。
     PublishRunning { id: u64 },
@@ -255,6 +264,9 @@ pub enum DaemonWarning {
     FetchFailed { repo: RepoName },
     /// 单独 `push`（或 restore）的推送结果不确定：暂存目录 `scene`（含 `push.json`）保留。review M6 [实现时补的决定]
     UnknownPush { repo: RepoName, commit: CommitOid, scene: PathBuf },
+    /// 会话根下的发布暂存目录 `path`，而发布 `id` 已不在跑：它的结果曾经不确定，或目录没删掉。
+    /// 行可能已收成 Done；目录里的 gitfile 通向主仓库。目录没了，告警就撤。
+    PublishStagingLeft { id: u64, repo: RepoName, path: PathBuf },
     /// 启动时删掉的 `refs/strata/**/*.lock`（被杀的 ref 事务留下的）。review P1-5（D29）
     StaleRefLock { repo: RepoName, path: PathBuf },
 }
@@ -426,7 +438,7 @@ value; workers should use the accessor for subsequent passes.
 7. 每个 repo `Git::open(主 checkout)`。`repo_id` 撞车 → `NameTaken`，不听 socket。
 8. `Sessions::open` 一次。之后不再开。
 9. `session::recover`。然后才 gc：每个 repo 依次，持该 repo 的写锁调 `gc_repo(repo, GC_KEEP)`，再放开。gc 失败记进告警，不因此不听 socket。
-10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。然后把 `Unknown`（含刚改的）记进内存，供 status。不调用 `git push`，不重放。
+10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。然后逐个 repo 用本地的跟踪 ref 核对 `Unknown` 行（publish.md §6，不联网，只能证明落地）；剩下的由 `daemon_status` 从 store 报出。再看一遍没移除的会话的根目录，把发布已不在跑的 `.strata-publish-<repo>-<id>` 报成 `PublishStagingLeft`。不调用 `git push`，不重放。
 11. 隔离区非空，或 `worktrees` 不是目录 → `Quarantine` 告警，stderr 一行。
 12. 然后才 bind socket、听。
 13. 对已有的、tracked 的工作区 `Tracker::new(root, DEFAULT_DIRTY_CAPACITY)` 再 `watch`。
@@ -435,14 +447,40 @@ value; workers should use the accessor for subsequent passes.
 
 #### 5.1a 等 store
 
-第 3–8 步遇到 I/O 错误（`detail` 带 `errno`/`io_kind`/`io`，例如 macOS TCC 还没放行可移动卷时的 `EINTR`、`EPERM`/`EACCES`），daemon 不退出，在进程内重试：间隔 1 s 起翻倍，封顶 60 s。不退出是为了不让 launchd 的 `KeepAlive` 变成每几秒一次的重启循环（每次重启又去撞 TCC）。
+第 3–7 步遇到 I/O 错误（`detail` 带 `errno`/`io_kind`/`io`，例如 macOS TCC 还没放行可移动卷时的 `EINTR`、`EPERM`/`EACCES`），daemon 不退出，在进程内重试：间隔 1 s 起翻倍，封顶 60 s。不退出是为了不让 launchd 的 `KeepAlive` 变成每几秒一次的重启循环（每次重启又去撞 TCC）。
 
 - `daemon.lock` 在整个等待期间一直持有。
 - 日志：第一次出错写一行（带错误原文、第几次、多久后重试）；之后只在错误变了，或每 10 分钟提醒一次时再写。成功时写一行 `store available after N attempts`。
-- 第一次尝试**之前**就 bind socket（review P1-6，D30；原来第一次出错才 bind，第一次尝试卡在系统调用里时 socket 没人答）。等待期间每个请求都回 `Busy`，`detail.reason = "store_unavailable"`（或还没失败过、成功后开始听之前的 `"starting"`），带 `attempts`、`last_error`、`last_error_at`、`next_retry_in_ms`、`since`。同一个 listener 之后交给正式的 accept 循环。
-- `SIGTERM`/`SIGINT` 立即结束等待，删 socket，退出 0。
+- 第一次尝试**之前**就 bind socket（review P1-6，D30；原来第一次出错才 bind，第一次尝试卡在系统调用里时 socket 没人答）。等待期间每个请求都回 `Busy`，带 `since`、`attempts`，失败过还带 `last_error`、`last_error_at`。同一个 listener 之后交给正式的 accept 循环。
+- `detail.reason`（与 `detail.state` 同值）：一次尝试失败后是 `"store_unavailable"`，带 `next_retry_in_ms`。还没失败过，或有一次尝试已经越过 `opening_store` 阶段（见下），就是 `"starting"`，直到开始听；它不带 `next_retry_in_ms`。越过之后再失败，又回到 `"store_unavailable"`。
+- `SIGTERM`/`SIGINT` 立即结束两次尝试之间的等待。一次尝试成功之后，以及第 8–11 步的各阶段之间，也检查它，收到就不再往下做。两种情况都在 `last_shutdown.json` 记下 `sigterm`，删 socket，退出 0。阶段内部不能中断：正在跑的一次尝试（含 `quick_check` 和 schema 迁移）、整个 `recover`、一个 repo 的 gc，都要先做完。
 - 配置错误、`Corrupt`、`NameTaken` 等非 I/O 错误照旧：stdout 一行，退出。
 - 单个文件系统调用遇到 `EINTR` 先就地重试几次（`strata_apfs::retry_eintr`，5 次），仍失败才进上面的等待。
+
+`"starting"` 的回答带 `detail.startup_progress`，说明启动进行到哪里。它只在内存里。0.3.14 及更早的 daemon 没有这个字段。
+
+| 字段 | 含义 |
+|---|---|
+| `stage` | 阶段，见下表 |
+| `label` | 阶段的英文标题，给人看，可能改写 |
+| `current`、`total` | 做完的项数与总项数；没有计数时不出现 |
+| `percent` | `current / total` 的整数百分比；没有计数时不出现 |
+| `detail` | 可选。前四个阶段是 `store.db` 的大小（如 `2.3 GiB store.db`）；按 repo 计数时是正在处理的 repo |
+| `elapsed_ms` | 启动已用的毫秒数。失败过的，从回到 `"starting"` 时重新算 |
+| `indeterminate` | 没有计数时为 `true` |
+
+| `stage` | 在做什么 | 计数 |
+|---|---|---|
+| `opening_store` | 打开 `store.db` | 无 |
+| `checking_schema` | 核对 schema | 无 |
+| `quick_check` | 没有 `store/clean-shutdown`，或要迁移 schema | 无 |
+| `migrating` | 备份 `store.db`，迁移 schema | 无 |
+| `opening_repos` | 第 7 步。之后清理过期 ref 锁和第 8 步，不计数 | repo |
+| `scanning_sessions` | 第 9 步的 `recover`。只有它的第 1 步计数 | 会话 |
+| `reconciling` | 第 9 步的 gc，然后第 10 步的 tracking ref 核对，每个 repo 各算一项。之后找遗留的发布暂存目录、重建 `rebase_pending`，不计数 | repo × 2 |
+| `ready` | 第 8–11 步做完，马上开始听 | 1 / 1 |
+
+计数在处理每一项之前报告，所以只有 `ready` 会到 100%。
 
 ### 5.2 等锁
 
@@ -477,11 +515,11 @@ value; workers should use the accessor for subsequent passes.
 
 组装：`session::status`（或 `all`）的 `SessionStatus`，加上 `overlay::compute` 在读时算出的 `changed`（session §2 第 5 条，daemon 照做）、`Tracker::warnings`、`leftovers`、`deps::attempts`、`open_proposals`、每个 repo 的 `publish_chain`（Rewound / Diverged 时带上 a..c；只在 `chains: true` 时算，否则回复里**没有** `chains` 键，不是 `{}`——缺键是「没算」，`{}` 是「算了但没有」。status-perf D2：CLI 从不发 `chains`；GUI 只在会话详情里发。旧 daemon 不认识 `chains`，以 RPC `Failed`「unknown field `chains`」拒绝，GUI 见到这一种拒绝就去掉它重发一次）。健康 `Unknown` 的工作区带上两个选择：`Abandon` 与 `Accept`，不执行。`OldTreeKept.holders` 原样带上。restore 暂存目录非空时，session 的 `RestoreScene` 已经含 `plan.json` 的路径，不另造。
 
-再加上 §3 的 `DaemonWarning`：隔离、attach、过久的 `LongHold`（§5.2 的门槛）、`UnknownPublish`、`PublishRunning`、`ConfigRelaxPending`、`ConfigReloadFailed`、`ConfigRestartRequired`、`CatalogGrowth`、`StorePoisoned`。没到门槛的持锁不进 `status`（进 `daemon_status` 的 `holds`）。重载成功（含 unchanged）清除 `ConfigReloadFailed` 与 `ConfigRestartRequired`；`CatalogGrowth` 保留最新计数，只提示一次。
+再加上 §3 的 `DaemonWarning`：隔离、attach、过久的 `LongHold`（§5.2 的门槛）、`UnknownPublish`、`PublishStagingLeft`、`PublishRunning`、`ConfigRelaxPending`、`ConfigReloadFailed`、`ConfigRestartRequired`、`CatalogGrowth`、`StorePoisoned`。没到门槛的持锁不进 `status`（进 `daemon_status` 的 `holds`）。重载成功（含 unchanged）清除 `ConfigReloadFailed` 与 `ConfigRestartRequired`；`CatalogGrowth` 保留最新计数，只提示一次。
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。
 
@@ -607,7 +645,7 @@ daemon 实现 `publish::PublishLocks`（`with_sessions`、`with_repo`），放�
 
 Desktop callers require the `daemon.drain` feature. `drain{on:true}` creates a lease with a default TTL of 120 seconds and a maximum of 600 seconds. When a lease already exists, a lease-less acquisition returns `Busy draining` without a lease ID. To renew from the current time, send `drain{on:true, lease_id}` with the ID returned by acquisition. An unknown or expired ID returns `Busy lease_lost`. An unsealed lease expires automatically and can be released with `drain{on:false}`.
 
-Write admission, inflight registration, background-pass admission and sealing use the same critical section. A write arriving during an upgrade lease receives `Busy upgrading` with `detail: {reason: "upgrading", retry_safe: true, retry_after_ms: 500, phase: "lease"|"sealed"}` (the request was not started, so the CLI sends it again, as for handover parking). An upgrade lease is one taken or renewed while a soft-phase `drain{prepare}` is active, or one sealed with `then: restart` or `hold`. A plain unsealed lease (no prepare) keeps the 0.3.3 wire, `Busy draining` with no `retry_safe`, and so does a lease sealed with `then: stop`, because that daemon is not coming back on its own. Daemons without `daemon.drain_prepare` answer `Busy draining` with no `retry_safe`. Already admitted work can finish. Read-only calls, including sync checks and store-GC previews, can continue. The worker conservatively refuses cross-session diff, grep and files during a cold lease because they can populate the store or a disk index. A standalone publish preview holds one admission for the entire request. A preview admitted during a lease can read cached refs. If it needs a refresh it returns `Busy draining` before changing any ref. During drain, `status` and sync checks can reuse cached upstream dependency summaries. `deps_list` omits the optional `changes` field.
+Write admission, inflight registration, background-pass admission and sealing use the same critical section. A write arriving during an upgrade lease receives `Busy upgrading` with `detail: {reason: "upgrading", retry_safe: true, retry_after_ms: 500, phase: "lease"|"sealed"}` (the request was not started, so the CLI sends it again, as for handover parking). An upgrade lease is one taken or renewed while a soft-phase `drain{prepare}` is active, or one sealed with `then: restart` or `hold`. A plain unsealed lease (no prepare) keeps the 0.3.3 wire, `Busy draining` with no `retry_safe`, and so does a lease sealed with `then: stop`, because that daemon is not coming back on its own. Daemons without `daemon.drain_prepare` answer `Busy draining` with no `retry_safe`. Already admitted work can finish. Read-only calls, including sync checks and store-GC previews, can continue, and so can a `flow_lock` `renew` without `ttl_s`. The worker conservatively refuses cross-session diff, grep and files during a cold lease because they can populate the store or a disk index. A standalone publish preview holds one admission for the entire request. A preview admitted during a lease can read cached refs. If it needs a refresh it returns `Busy draining` before changing any ref. During drain, `status` and sync checks can reuse cached upstream dependency summaries. `deps_list` omits the optional `changes` field.
 
 Background passes wait for release or expiry before starting. These include catch-up, reconciliation, seed refresh, old-tree checks, autonomous config polling, main-follow fetch, automatic dependency work and disk sampling. An admitted `config_reload` ticket can run during drain and keeps its inflight entry through completion, even after a `pending` reply. `drain` is exempt from the fence and from inflight tracking.
 
@@ -644,7 +682,7 @@ R2 old-tree worker (queued items superseded by new-lock: each item is now a clai
 
 只读（`ro = true`），不排队，不拿锁。实现在 `du.rs`，`Daemon.du` 持有 `Du`，daemon 停时停掉后台线程。
 
-**单元**。把数据根切成可分别缓存的单元：`store/blobs/<分片>`、`store/trash/<条目>`、`store/tmp`、`store/store.db*` 与 `LOCK`、`store/` 下其余条目、`bases/<repo>/<名字>`、`deps/<repo>/<名字>`、`sessions/<sid>` 与 `sessions/.repos/<sid>`。每个单元用 `apfs::usage_with` 量（apfs.md §5.10），得到 `logical`、`allocated`、`private`、`files`、`errors`、`exact`。
+**单元**。把数据根切成可分别缓存的单元：`store/blobs/<分片>`、`store/trash/<条目>`、`store/tmp`、`store/store.db*` 与 `LOCK`、`READERS`、`store/` 下其余条目（归档分片在 `store/archives`，算在这里）、`bases/<repo>/<名字>`、`deps/<repo>/<名字>`、`sessions/<sid>` 与 `sessions/.repos/<sid>`。每个单元用 `apfs::usage_with` 量（apfs.md §5.10），得到 `logical`、`allocated`、`private`、`files`、`errors`、`exact`。
 
 **缓存**。`<root>/daemon/du/cache.json`（原子写：临时文件加改名），每个单元记 inode、mtime（ns）、`as_of_ms`（量完的时刻；Codex l2r3 #6 之前记的是开始量的时刻，一次超过 10 分钟的遍历量完就已过期）、`took_ms`。schema 钉死（`user_version = 1`），所以不进 store.db，放旁车文件 [实现时补的决定]。新鲜的判定：store.db* 每次调用当场量（Live，便宜）；其余单元 inode 或 mtime 变了、或超过 TTL 就过期。TTL：不可变的（`bases`、`deps` 下不以 `.` 开头的快照、blob 分片、trash 条目）7 天（0.3.8 起；之前 24 h，一轮完整扫描比一天还长，扫描永远收不了尾。根的 inode、mtime 不变时 logical、allocated、文件数不会变，只有 `private` 会随别处的克隆被删或被写而漂移，所以一周懒刷新一次），可变的（`store/tmp`、会话、点目录）10 min。目录的 mtime 只反映直接条目，深处的改动要靠 TTL 兜底，所以会话的数字最多旧 10 分钟。
 
@@ -696,7 +734,7 @@ design §8 的数字落在 overlay 与 session 上。daemon 加的约束：check
 | 锚点事务已调用之后失败 | `Unknown` | 不声称 ref 没变 | 不重放，不改成 `InvalidInput` 或 `Conflict` |
 | 恢复但 o 不是 c 的祖先 | `InvalidInput`（reason `not_fast_forward`） | 无 push | 改用接受 origin。gitio 不强推 |
 | 恢复要确认而凭据不符 | `NotConfirmed` | 无 push | 重新确认 |
-| 上次推送不确定 | status 报出 `UnknownPublish`，不重放、不删行；commit 确认落在 `origin/<branch>` 后（`push`、下一次发布、`periodic_fetch`/其他 fetch 或启动本地 tracking ref 检查）自动收行并立即清除内存里的 `UnknownPublish` 告警（publish.md D19） | 行还在（对上账后收成 Done） | 人决定：`git-strata push REPO` 推上去或外部推送后自动对账清告警 |
+| 上次推送不确定 | status 报出 `UnknownPublish`，不重放、不删行。结果得到证明（commit 或它的副本已在 origin，或 origin 和链都没有它）就把行收成 `Done`，告警随之消失；哪些操作会核对、各能证明什么，见 publish.md §6 | 行还在；暂存目录也还在，行收了以后由 `PublishStagingLeft` 报出 | commit 还在链上时由人决定：`git-strata push REPO` 推上去，或用 `git-strata chain` |
 | 崩溃留下的 Running 发布 | 先 `set_publish_phase(Running → Unknown)`，再当 Unknown 报出，不重放 | 行变成 Unknown | 人决定。留下 Running 会让下一次 publish 一直 Busy |
 | `observe_main` 失败 | 警告 `ObserveFailed`，再试一次 | 调用本身已完成的留下 | 下次观察补上 |
 | attach 越界 | `Unknown` 原样透传，加告警 | 现场留下 | 人看主 checkout 的 index，daemon 不改 |
@@ -1867,3 +1905,23 @@ During parking or abort replay the object has `id`, `phase` (`park` or
 `waiting_on`. Its `inflight` array uses the existing inflight row shape and
 includes all admitted methods in the parked set. Its `background`
 count includes each admitted background pass through completion.
+
+## Archive of removed sessions
+
+`archive.rs` runs the archiver of store.md §5.13 on a background thread that
+starts once the daemon is ready. The first pass waits `startup_delay_secs`, the
+next ones `interval_secs`. The thread looks at the config every second, so a
+reload of `[store.archive]` (config.md §2.8) counts at once: a shorter interval
+does not wait for the old one to end, and `enabled = false` stops the passes.
+It also closes the shards that `archive_show` opened and nobody uses any more.
+
+A pass is a background pass (`store_archive`): it does not start while a drain
+lease exists, and a drain or a shutdown ends it after the transaction that is
+running. When it finds a gc running it tries again after a minute. What a pass
+could not move is logged as a warning, once for each session or shard: it fails
+again in every pass.
+
+The feature `store.archive` announces the four `archive_*` methods and the
+`[store.archive]` table. `archive_run` is a write method; it runs one pass on the
+request's thread, whatever `enabled` says, and takes no session queue and no
+repo lock.

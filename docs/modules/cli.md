@@ -68,9 +68,10 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata handoff prune` | 本地清理，只读 store | 否 | 否 |
 | `git-strata webhook emit` | `webhook_emit`（写） | 否 | 否 |
 | `git-strata webhook test` | `webhook_test`（写） | 否 | 否 |
-| `git-strata flow run` | 本地文件；流程声明锁时 `flow_lock`（写），配置有 webhook 时 `webhook_emit`（写） | 否。步骤的子进程没有 TTY，闸门命令让运行停在 `waiting_human` | 否 |
+| `git-strata flow run` | 本地文件；流程声明锁时 `flow_lock`（写；`--queue` 时先排队，要 `flow.queue`），配置有 webhook 时 `webhook_emit`（写） | 否。步骤的子进程没有 TTY，闸门命令让运行停在 `waiting_human` | 否 |
 | `git-strata flow status` | 本地文件；`flow_locks`（读，不可用时只记 `locks_error`） | 否 | 否 |
 | `git-strata flow resume` | 同 `flow run`，流程取自 `flow/resolved.json` | 否 | 否 |
+| `git-strata flow cancel` | 本地文件；流程有锁时 `flow_lock`（写）：离队，以及没有 runner 时释放挂起的锁，后者连不上 daemon 就拒绝 | 否 | 否 |
 | `git-strata publish` | `publish`（总是先 `checkpoint`，再 `publish_plan`） | 是，当这次还要提交的仓库里有要推且钉住的值要确认的（review-2 N2） | 每个这样的仓库一次 `PushDeploy`，在该仓库 `commit_tree` 之前。不推的仓库、已经落地的仓库不确认 |
 | `git-strata push` | `push` | 是，当仓库要确认 | `PushDeploy` |
 | `git-strata assign` | `assign` | 否 | 否 |
@@ -100,6 +101,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | --- | --- | --- |
 | `git-strata new` | `--repos a,b`（至少一个 `RepoName`）。ticket 用 `--ticket T` 或第一个位置参数，二者给了同一个字段；都不给则没有标签。ticket 只是标签，不进路径。`--repos` 只选 tracked，每个配置的 repo 都建工作区；cli 在 stderr 提示一行 `note: --repos tracks …`（D35） | 空 `--repos`；ticket 形如 `SessionId` 由 session 返回 `ReservedName`，cli 透传 |
 | `git-strata new`（精简） | `--repo R`，可重复或逗号分隔：只有这些 repo 建工作区，全部 tracked（session.md D51；daemon `new` 的 `only = true`）。ticket 同上 | 与 `--repos` 同给 → `InvalidInput`，`detail.reason = "repo_flags"`；两个都不给 → `InvalidInput` |
+| `git-strata new --no-seed-caches` | 不克隆 `seed_caches`，两种形式都可用；`add` 没有这个 flag，之后加的 repo 照常克隆 | daemon 没有 `new.no_seed_caches` → `Unsupported`（`daemon_too_old`），什么都不发。状态探测超时 → `Busy`（`client_timeout`），不当成旧 daemon；`--base` 同样 |
 | `git-strata new` 的 agent | `--agent NAME`（可选，`new` 与精简形式都有）。创建会话的 AI agent，按 D36 检测：`--agent`，否则 `STRATA_AGENT`（空 = 没设），否则 Claude Code（`CLAUDECODE`、`CLAUDE_CODE_SESSION_ID`、`CLAUDE_CODE_ENTRYPOINT` 任一非空 → `claude-code`）、Codex（`CODEX_THREAD_ID`、`CODEX_SANDBOX` → `codex`）、Cursor（`CURSOR_AGENT` → `cursor-agent`），按这个顺序取第一个；都没有就不记 | `--agent` 或 `STRATA_AGENT` 不是合法的 `AgentName`（types.md）或不是 UTF-8 → `InvalidInput`，`detail = {reason: "agent", source: "--agent" \| "STRATA_AGENT"}`，在连 daemon 之前，什么都不发 |
 | `git-strata add` | `--repo R`（至少一个，可重复或逗号分隔）`[--session S]`，不给 = cwd 的会话（session.md D52） | 没有 `--repo` → `InvalidInput`（`repos`）；未知 repo 透传 `NoSuchRepo`；会话不是 `Active` 透传 session 的码 |
 | `git-strata new` / `add` 的重试 | `[--timeout SECS] [--progress]`（new-lock §4）：`--timeout` 只限定重试，不限定单次调用；`--timeout` 优先于 `GIT_STRATA_TIMEOUT`，都不给 = 600 s，0 = 不限。只重发 daemon 证明可重放的拒绝（`Busy`，`detail.reason = "lock_wait"` 且 `detail.retry_safe = true`），见 §5 的 new-lock 小节 | `--timeout` 或 `GIT_STRATA_TIMEOUT` 不是有限的非负秒数 → `InvalidInput`，`detail.reason = "timeout"`，在发送之前 |
@@ -125,6 +127,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata rm` | `--session S` `[--discard]`。`--discard` 会丢掉未发布改动，所以要确认 | 不给会话 → `InvalidInput` |
 | `git-strata gc` | 无 | — |
 | `git-strata du` | `--refresh` | 缺省 false：只返回缓存，过期的单元在后台重算；true：后台把全部单元重算一遍，立即返回 |
+| `git-strata archive` | `stats`；`list [--limit N] [--offset N] [--repo R]`；`show SESSION_ID`；`run [--retention-secs S] [--max-sessions N] [--no-compact]`。都接受 `--json`（缺省就是信封）。`run` 省略的值取 `[store.archive]`；`--max-sessions 0` 只压缩 | 不是会话 id → RPC `Failed`；没有归档 → `NoSuchSession` |
 | `git-strata resolve` | `--session S --repo R`，以及 `--abandon` 与 `--accept` 恰好一个。没有缺省 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接 |
 | `git-strata chain` | `--repo R`，以及恰好一个：`--accept-origin replay`、`--accept-origin drop`、`--restore`。没有缺省。`--restore` 在 `!is_ancestor(o, c)` 时不连接、不推 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接。不能快进 → `InvalidInput`，`detail.reason = "not_ancestor"`，在任何 push 之前 |
 | `git-strata config reload` | 无参数 | 旧 daemon 返回 Unsupported daemon_too_old（退出 4），不发未知 RPC |
@@ -132,7 +135,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`handoff`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，或 `emit` / `test`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook` 或 `git-strata archive` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，或 `list` / `run` / `show` / `stats`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -224,6 +227,7 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `rm` | `RemoveReport` | — |
 | `gc` | `{}`；`--store` 时 `{ store: GcReport }`；`--store --dry-run` 时 `{ dry_run: true, preview: GcPreview }` | daemon 回复里的 `skipped` 与 `trash`（`removed`、`young`、`refused`、`stuck`）打到 stderr；`--store` 时再打 `trash_refused`、`stuck` 与 `corrupt`（D33） |
 | `du` | daemon `du` 的回复原样（daemon.md §5.12） | — |
+| `archive stats` / `list` / `show` / `run` | daemon `archive_*` 的回复原样（daemon.md §3 的方法表）。旧 daemon 没有 feature `store.archive` → `Unsupported`（`daemon_too_old`） | — |
 | `daemon start` / `stop` | `{ "already": true }` 或 `{}` | — |
 | `daemon status` | 见 §3.3。daemon 没在跑也有这个对象 | — |
 | `resolve` | `ResolutionReport` | — |
@@ -863,10 +867,10 @@ the caller directly.
 
 ## Flows
 
-`flow run NAME`, `flow status` and `flow resume RUN_ID` drive the
-`strata-flow` runner (design.md §5.3, §4). The engine owns the state machine,
-`run.json` and the step children; the CLI supplies the documents, the run
-directory, the daemon's named locks, `webhook_emit`, repo paths and the
+`flow run NAME`, `flow status`, `flow resume RUN_ID` and `flow cancel RUN_ID`
+drive the `strata-flow` runner (design.md §5.3, §4). The engine owns the state
+machine, `run.json` and the step children; the CLI supplies the documents, the
+run directory, the daemon's named locks, `webhook_emit`, repo paths and the
 SIGINT/SIGTERM flag. There is no `--yes` or `--force`, and nothing here opens a
 terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
 `deps approve`, …) answers `NotTty` and the run waits for a human.
@@ -896,7 +900,8 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   reference whose value is already known rendered; captures and other
   per-run values stay as written. Nothing is created, and the daemon is not
   contacted.
-- **Feature checks.** A flow that declares any lock needs `flow.lock`; a
+- **Feature checks.** A flow that declares any lock needs `flow.lock`; a run
+  that waits in the lock queue needs `flow.queue`, also when it is resumed; a
   config with any `[webhooks.*]` needs `webhook.emit`. Without them:
   `Unsupported` / `daemon_too_old`, before the run directory exists. A lock
   cannot be done without, so it is never dropped.
@@ -913,6 +918,25 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   without touching the step. A stop that is not final suspends the flow lock
   for `lock_hold_secs` (`0` releases it); a final state, including
   `resume --abort`, releases it.
+- **Queue.** `--queue` waits for the flow's `lock` instead of parking with
+  `lock_unavailable`. `--settle-secs N` (0-600, else `InvalidInput` /
+  `flow_lock_settle_secs`) also waits until the lock has been free for N
+  seconds, and implies `--queue` without `--wait-pid`. A flow without `lock`:
+  `InvalidInput` / `flow_queue_needs_lock`. Order, daemon restarts and
+  expired leases are described in [flow.md](flow.md).
+- **`--wait-pid PID`** starts step 1 only after that process has exited;
+  `--settle-secs N` is then the delay after the exit. The process is
+  identified when `flow run` starts. PID 0 and numbers past `i32::MAX`:
+  `InvalidInput` / `flow_wait_pid`.
+- **`--detach`** runs the flow in a background process of its own
+  (`flow _run`, `src/flow/detach.rs`) and returns once that process has taken
+  over the run: `data` is `{run_id, flow, state: "queued", detached: true,
+  pid, handoff_dir, log}`, `log` being the runner's `runner.log`. If the
+  process ended first, the envelope has its error, or `Unknown` /
+  `flow_detach_failed` (`exit`, `signal`) if it reported none, and `pid` is
+  null. If it has done neither after 20 s: `Unknown` / `flow_detach_pending`
+  (`retry_safe: false`), with `pid`. `data` is the same in all these cases,
+  and the run can be resumed or canceled.
 - **Webhooks.** Each transition goes through `webhook_emit` with the event ID
   `<run_id>.<seq>`, `run_id`, `flow`, `session`, `ticket`, `step`, `status`,
   `reason`, `action_required`, a verdict projected as for `webhook emit
@@ -939,7 +963,8 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   step record's reason, such as `verdict_missing`, `deps_unavailable` or
   `review_rounds_exhausted`); other causes are `flow_failed` with `detail.cause`
   (`corrupt_state` → `Corrupt`, `engine_error` → `Unknown`, `aborted` and the
-  rest → `CheckFailed`). SIGINT or SIGTERM parks the run (`interrupted`) and
+  rest → `CheckFailed`). `canceled` is `Busy` / `flow_canceled`
+  (`retry_safe: false`). SIGINT or SIGTERM parks the run (`interrupted`) and
   the command exits 130 or 143 after printing the envelope.
 - **`flow resume RUN_ID [--rerun STEP | --skip STEP | --abort]`**, and
   `flow run NAME --resume RUN_ID [--skip STEP]` (NAME must match:
@@ -949,16 +974,32 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   (`Busy` / `flow_step_still_running`), and a step with an unknown outcome
   resumed without a choice (`InvalidInput` / `flow_resume_choice`), and a
   choice naming another or an already finished step (`InvalidInput` /
-  `flow_resume_step`). The built-in `branch` on resume is
+  `flow_resume_step`). A `queued` run whose runner is gone counts as
+  stopped. A run started with `--queue` that no longer holds the lock queues
+  again, behind the runs that already wait. The built-in `branch` on resume is
   the flow repo's configured publish branch.
+- **`flow cancel RUN_ID`** ends a run for good, whether a runner drives it or
+  not, and releases its locks. `data` is `{run_id, flow, state: "canceled",
+  dequeued, signaled_pid, handoff_dir}`: whether the run was in the lock
+  queue, and the runner that got SIGTERM or null. Canceling it again succeeds
+  with the same `data`. A `completed` or `failed` run: `InvalidInput` /
+  `flow_finished`. A step that outlived its runner: `Busy` /
+  `flow_step_still_running` (`step`, `pgid`). Only the daemon can release a
+  suspended lock, so a run that holds one is refused with the daemon's error
+  (`daemon_down`, …) when it cannot be reached. These refusals change
+  nothing. With a live runner the command waits up to 20 s for it, and then
+  answers `flow_step_still_running`, or `Busy` / `flow_cancel_pending`
+  (`pid`, `retry_safe: true`); the runner goes on with the cancel.
 - **`flow status [RUN_ID | --session S | --all]`** reads
   `<root>/handoff/*/flow/run.json` and needs no daemon. Without RUN_ID it
   lists the session's runs (cwd's session by default, every run when there
   is none), newest first: `{run_id, flow, state, stale, session, ticket,
-  created, updated, handoff_dir, step, reason, wait, last_event,
-  pending_events, steps, locks}`. `stale` is a `running` run whose
+  created, updated, handoff_dir, step, reason, wait, prewait, last_event,
+  pending_events, steps, locks}`. `stale` is a `running` or `queued` run whose
   `flow/run.lock` no runner holds. Variable values are never shown. An
   unreadable `run.json` is listed with `error: {code, reason}` (with RUN_ID
   it is the error). `data.locks` is the daemon's lock table without lease
-  IDs; when it cannot be read it is null and `data.locks_error` names the
-  reason.
+  IDs, and `data.queues` the runs that wait for each lock; a waiting run in
+  `data.runs` also has `queue: {lock, position, queue_len, promoted,
+  can_claim, ready_at, holder}`. When the table cannot be read both are null
+  and `data.locks_error` names the reason.

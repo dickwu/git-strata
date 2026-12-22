@@ -57,8 +57,8 @@ not your shell. Never embed credentials in config, arguments or event text.
 
 | Command | Arguments and flags | Human | No daemon | `data` on success |
 | --- | --- | --- | --- | --- |
-| `new [TICKET]` | `--ticket <T>` (same as positional), `--repo <R>` (repeatable or comma separated; only these repos get a workspace, all tracked; preferred) or `--repos <A,B>` (the tracked repos; every configured repo still gets a workspace); one of the two, not both (`repo_flags`); `--agent <NAME>` (default: `STRATA_AGENT`, else detected: `claude-code`, `codex`, `cursor-agent`; invalid: `InvalidInput` `agent`); `--base REV` with one `--repo`, or repeat `--base R=REV` for selected repos (requires `new.base`; incompatible with `--repos`); `--no-seed-caches` (skip cloning rebuildable `seed_caches`; requires `new.no_seed_caches`); `--timeout SECS`, `--progress` (retry budget, above) | no | no | `{manifest:{id,ticket?,agent?,root,repos:{<repo>:{base,head,path,tracked}}},warnings:[]}`; warning `AgentNotRecorded` (`daemon_too_old`): the daemon predates agent recording, the session is fine; warning `FetchSkipped` `{repo,holder,holder_session,last_fetch_at}`: the repo was busy, its base is main as last fetched |
-| `add` | `--repo <R>` (at least one; repeatable or comma separated), `--session <S>` (default: cwd's session); `--timeout SECS`, `--progress` (as `new`) | no | no | `{session,added:{<repo>:WorkspaceState},already:{<repo>:WorkspaceState},warnings:[]}` (`warnings` as `new`'s `FetchSkipped`); `Exists` `add_leftover`: an earlier failed add left `detail.path` (an `rm` of the session clears it) |
+| `new [TICKET]` | `--ticket <T>` (same as positional), `--repo <R>` (repeatable or comma separated; only these repos get a workspace, all tracked; preferred) or `--repos <A,B>` (the tracked repos; every configured repo still gets a workspace); one of the two, not both (`repo_flags`); `--agent <NAME>` (default: `STRATA_AGENT`, else detected: `claude-code`, `codex`, `cursor-agent`; invalid: `InvalidInput` `agent`); `--base REV` with one `--repo`, or repeat `--base R=REV` for selected repos (requires `new.base`; incompatible with `--repos`); `--no-seed-caches` (skip cloning rebuildable `seed_caches`, so the first build is cold; this `new` only; requires `new.no_seed_caches`); `--timeout SECS`, `--progress` (retry budget, above) | no | no | `{manifest:{id,ticket?,agent?,root,repos:{<repo>:{base,head,path,tracked}}},warnings:[]}`; warning `AgentNotRecorded` (`daemon_too_old`): the daemon predates agent recording, the session is fine; warning `FetchSkipped` `{repo,holder,holder_session,last_fetch_at}`: the repo was busy, its base is main as last fetched |
+| `add` | `--repo <R>` (at least one; repeatable or comma separated; its `seed_caches` are cloned, also into a session made with `new --no-seed-caches`), `--session <S>` (default: cwd's session); `--timeout SECS`, `--progress` (as `new`) | no | no | `{session,added:{<repo>:WorkspaceState},already:{<repo>:WorkspaceState},warnings:[]}` (`warnings` as `new`'s `FetchSkipped`); `Exists` `add_leftover`: an earlier failed add left `detail.path` (an `rm` of the session clears it) |
 | `ls` | `--table` (a table for people; errors stay envelopes) | no | yes (`data.source: "local"`) | `{sessions:[{id,ticket,state,created,repos,phase?}]}`; cache-only, never runs git |
 | `status` | `--session <S>` or `--all` (default: cwd's session); `--brief` (store only: no drift, seeds, mirrors, old trees), `--timeout SECS`, `--progress` | no | yes | `SessionStatus` (per repo `upstream`: behind/ahead, following, state, fix); `--all`: `{sessions:[...]}`; health `Unknown` with `choices` = the human's `resolve` |
 | `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?}` with per-repo `moved`, `source_only`, `up_to_date`, `retained_generated`, `review_required`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
@@ -76,7 +76,7 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `assign` | `--file <PATH> --session <S>` (both required) | no | no | `{}` |
 | `mark` | `--session <S>` (required), `done [--note TEXT]` or `active`, `[--agent NAME]` | no | no | `{session, mark}`; asks nothing, and a done session can be auto-closed later (`git-strata mark --help`); requires `session.mark`; note 1–2000 UTF-8 bytes, tab/newline allowed; active clears metadata |
 | `rm` | `--session <S>` (required), `--discard` | `--discard`: yes + confirm | no | `RemoveReport` (`data.regenerable`: paths kept under the pinned `rm.regenerable`); A full publish closes the session; run this when `data.auto_close` says it is yours. `Dirty`: mark done and report unpublished work; nothing removed, `detail.repos` / `untracked_repos` / `unresolved`; `Dirty` `changed_during_remove`: retry |
-| `gc` | `--store` (also the store-wide gc: sessions removed over 30 days ago, their checkpoints and blobs, decided proposals, store/tmp, blob scrub), `--dry-run` (with `--store`: report only). Plain `gc` also empties `store/trash` entries older than 1 h that nothing names; refused/stuck on stderr. Agents run it only when the human asks, never after `Unknown` | no | no | `{}`; `--store`: `{store: report}`; `--store --dry-run`: `{dry_run:true,preview:{...}}` |
+| `gc` | `--store` (also the store-wide gc: sessions removed over 30 days ago, their checkpoints and blobs, decided proposals, store/tmp, blob scrub; of archived sessions only the blobs), `--dry-run` (with `--store`: report only). Plain `gc` also empties `store/trash` entries older than 1 h that nothing names; refused/stuck on stderr. Agents run it only when the human asks, never after `Unknown` | no | no | `{}`; `--store`: `{store: report}`; `--store --dry-run`: `{dry_run:true,preview:{...}}` |
 | `du` | `--refresh` (re-size everything in the background; returns at once) | no | no | `{root,now,total,store{all,db,blobs,tmp,other,trash{...,entries,eligible{entries,reclaim_min,reclaim_max},young,floor_secs,gc}},bases{all,repos},deps{all,repos},sessions{all,list[{session,savings,...}]},savings{live,cumulative},scan{running,paused,started,active,done,queued,full,failed,unresolved,last_full},took_ms}`; `scan.unresolved`: one `{unit,error,at}` per unit whose last measurement failed (`failed` is the history); every figure `{logical,allocated,private,shared,files,exact,errors,units,stale,pending,complete,as_of}` |
 | `daemon start` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after bootstrapping an unloaded agent or kickstarting a loaded, stopped agent. `{already:true}` if running. `Unsupported` with `detail.reason = "agent_disabled"` means the human should open GIT STRATA to finish the update if one is in progress. |
 | `daemon stop` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after launchd confirms the service is unloaded. `{already:true}` if already unloaded. A stop that went ahead of an app launch still in flight (bounded at 75 s) adds `ahead_of_launch`, `rebootouts` and maybe `launch_child_running`. |
@@ -91,6 +91,10 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `handoff prune` | `--run <RUN_ID>`, `--older-than <DAYS>`, `--keep <N>`, `--dry-run`, `--json` | no | yes | `{pruned,would_prune,skipped:[{path,reason}]}`; deleted or previewed run IDs |
 | `webhook emit` | `--event <EVENT>`; optional `--hook <NAME>` (repeatable), `--event-id <ID>`, `--run <RUN_ID>`, `--flow <NAME>`, `--session <ID>`, `--ticket <TEXT>`, `--step <NAME>`, `--status <TEXT>`, `--reason <TEXT>`, `--gate <NAME>`, `--action <COMMAND>`, `--resume <COMMAND>`, `--verdict-file <PATH>`, `--summary <TEXT>` or `--summary-file <PATH>`, `--sync`, `--dry-run` | no | no | `{event_id,bytes,clipped,deliveries:[{hook,state,why?}],body?}` ([states](#outbound-webhooks)) |
 | `webhook test <NAME>` | Enabled hook name | no | no | Redacted `{hook,url,secret,bearer,signature_header,headers,events,request,response,audit_error}`; also in `data` on a failed probe |
+| `archive stats` | — | no | no | `{enabled,shard_count,session_count,row_count,total_size_bytes,open_shards,shards:[{shard_id,rel_path,created_at,updated_at,session_count,row_count,size_bytes}]}`; one shard per month of removal |
+| `archive list` | `--limit <N>` (default: all), `--offset <N>`, `--repo <R>` | no | no | `{sessions:[{session_id,shard_id,name,repo_key,state,created_at,removed_at,archived_at,checkpoint_count,publish_count}],open_shards}`, latest removal first; `name` is the ticket |
+| `archive show <SESSION_ID>` | — | no | no | `{session,checkpoints:[...],publishes:[...],open_shards}` of one archived session. To look at only: it cannot be restored |
+| `archive run` | `--retention-secs <S>`, `--max-sessions <N>` (0 only compacts), `--no-compact`. The daemon does this once an hour by itself; run it only when the human asks | no | no | `{archived_sessions,archived_rows,shards_touched,reclaimed_candidates,vacuumed,failed:[{shard_id,session_id,error}],open_shards}`; the sessions in `failed` stay in the store, whole |
 | `session ports` | `--session <S>`, `--repo <R>` (defaults: cwd's session; cwd's repo, else every repo), or `--all` (read-only, every live workspace; unleased ones show `ports: null`, `reason: "unleased"`); `--check` (who listens on each port); `--reassign` (move exactly one workspace's lease to another block) | no | yes when the lease exists | `{leases:[{session,repo,path,tauri_app_root,ports:{web,connector,connector_mcp,aux},env:{...},check?}]}` |
 | `session exec -- <CMD>...` | `--session <S>`, `--repo <R>` (exactly one workspace), `--tauri` (add `--config $STRATA_TAURI_DEV_CONFIG` to `tauri dev`), `--no-check` | no | yes when the lease exists | none: the process becomes `<CMD>` (its output and exit code) with the lease env set |
 
@@ -223,7 +227,10 @@ first scan; don't emit it again from a script. It also emits the lifecycle
 events: `deps.proposal_applied` when a proposal becomes Applied,
 `deps.proposal_approved` just before it when that Applied was not an automatic
 apply (`deps approve`, or confirm mode with no session left to move), and
-`deps.proposal_rejected` when a proposal becomes Superseded. Each repo's first
+`deps.proposal_rejected` when a Pending proposal becomes Superseded. A draft
+superseded before it was Pending sends nothing. No approval is recorded: when
+the daemon finishes what a partial `deps approve` left Pending, only
+`deps.proposal_applied` is sent. Each repo's first
 lifecycle scan records existing Applied and Superseded proposals without
 sending, so upgrading or subscribing later never replays history. Their bodies
 add `proposal_id`, `repo`, `state`, `mode` and `origin_session`.
@@ -276,9 +283,10 @@ A flow is a JSON file (`<config dir>/flows/NAME.json`, then the main
 checkout's `.git-strata/flows/NAME.json`) that the local runner executes step
 by step. `flow run NAME [--session S] [--var K=V]... [--skip STEP]...
 [--dry-run]` starts it, `flow resume RUN_ID [--rerun STEP | --skip STEP |
---abort]` continues it, and `flow status [RUN_ID | --session S | --all]`
-reads it without the daemon. `--dry-run` creates and runs nothing; use it to
-check a flow first. Every reply is one envelope when the runner stops; read
+--abort]` continues it, `flow cancel RUN_ID` ends it for good, and `flow
+status [RUN_ID | --session S | --all]` reads it without the daemon.
+`--dry-run` creates and runs nothing; use it to check a flow first. Every
+reply is one envelope when the runner stops; read
 [errors.md](errors.md#flows) for each outcome. An example:
 `examples/flows/release.json` in the git-strata repository.
 
@@ -306,18 +314,36 @@ check a flow first. Every reply is one envelope when the runner stops; read
   `git-strata deps approve ID` per proposal in `detail.commands`; those are
   the human's (Touch ID or TTY). After they approved, `flow resume` checks
   again. A replaced proposal is judged by its replacement.
-- **Detached & queued runs**: `flow run NAME --detach [--queue] [--settle-secs N]`
-  writes initial `run.json` (`queued`), spawns a `setsid`-detached runner logging
-  to `<run_dir>/runner.log`, and returns immediately with `run_id` and `log`.
-  With `--queue` (requires daemon feature `flow.queue`), runs sharing a named
-  lock serialize in strict FIFO order with optional post-release `--settle-secs`
-  cooldown; if `cutoff` passes while queued, the run auto-dequeues, parks with
-  `cutoff_while_queued`, and emits `flow.parked`. `flow status` reports
-  `data.queues` and per-run `queue` position/holder; `flow cancel RUN_ID`
-  dequeues, signals the runner PID in `flow/run.lock` (`SIGTERM`), and marks
-  the run `canceled`.
-
-- **Pre-wait before step 1**: `flow run NAME --wait-pid PID [--settle-secs N]` waits, after the lock (and FIFO queue slot) is held and before step 1, until PID exits, checking its start time so PID reuse never hangs the run; an already-exited PID proceeds at once, then waits `--settle-secs` (default 0). Works with `--detach` (stored in `run.json`). A flow may set `"wait_until": {"command": "...", "interval_secs": 5, "settle_secs": 0, "timeout_secs": N}`: the runner polls the shell command until it exits 0 and stays 0 for `settle_secs`; `timeout_secs` parks with `wait_until_timeout`. Both run in the runner, never the daemon, honor `cutoff` (`flow.parked`) and `flow cancel`/signals. `flow status` shows `prewait` (`phase`, `detail`, `probes`, `last_exit`); probes log to `flow/prewait.log`.
+- **In the background**: `flow run NAME --detach` returns once a runner of its
+  own has taken over the run. `data` has `run_id`, `state` (`queued`), `pid`
+  and `log` (`<run_dir>/runner.log`). Follow the run with `flow status RUN_ID`.
+  If the call fails but `data.run_id` is set, the run exists: resume or cancel
+  it instead of starting another one.
+- **Waiting for the lock**: a run whose flow has a `lock` parks with
+  `lock_unavailable` while another run holds it. With `--queue` it waits its
+  turn instead, in the order in which the runs were started, also across a
+  daemon restart. `--settle-secs N` (0-600) also waits until the lock has been
+  free for N seconds; it implies `--queue`. Both need a flow-level `lock` and
+  the daemon feature `flow.queue`. If the `cutoff` passes meanwhile, the run
+  parks with `cutoff_while_queued`. A resumed run queues again behind the
+  others. `flow status` shows `data.queues`, and the position and the holder
+  in a waiting run's `queue`.
+- **Pre-wait before step 1**: `--wait-pid PID [--settle-secs N]` starts step 1
+  only after that process has exited, and N seconds after its exit. It waits
+  while it holds the lock. The process is identified when you run the command,
+  so a reused PID never hangs the run; if it has already exited, the run goes
+  on at once, without the delay (with `--queue`, the delay applies to the lock
+  instead). A flow can also set `"wait_until": {"command": "...",
+  "interval_secs": 5, "settle_secs": 0, "timeout_secs": N}`: the runner
+  repeats the shell command until it exits 0, and goes on doing so for
+  `settle_secs`; after `timeout_secs` the run parks with `wait_until_timeout`.
+  Both work with `--detach` and stop at the `cutoff`. `flow status` shows
+  `prewait` (`phase`, `detail`, `probes`, `last_exit`); probes log to
+  `flow/prewait.log`.
+- **`flow cancel RUN_ID`** ends an unfinished run, with or without a runner:
+  its step gets SIGTERM and after 10 s SIGKILL, its locks are released, and
+  the state is `canceled`. There is no way back; to go on later, leave the run
+  parked. Repeating it is safe. Cancel only your own runs, or when asked.
 
 ## Behaviour notes
 
