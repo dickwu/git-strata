@@ -504,9 +504,8 @@ impl Drain {
                 if state.closing {
                     return Err(shutting_down());
                 }
-                let ttl = Duration::from_secs(u64::from(
-                    ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
-                ));
+                let ttl =
+                    Duration::from_secs(u64::from(ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S)));
                 let prepare = state.prepare.insert(Prepare {
                     deadline: Instant::now() + ttl,
                     expires_at: SystemTime::now() + ttl,
@@ -610,9 +609,10 @@ impl Drain {
     pub(crate) fn prepare_status(&self) -> Value {
         let mut state = self.state();
         state.expire();
-        state.prepare.as_ref().map_or(Value::Null, |p| {
-            json!({ "expires_at": serde_rfc3339::format(&p.expires_at).ok() })
-        })
+        state.prepare.as_ref().map_or(
+            Value::Null,
+            |p| json!({ "expires_at": serde_rfc3339::format(&p.expires_at).ok() }),
+        )
     }
 
     pub(crate) fn status(&self) -> (Value, Value, Value) {

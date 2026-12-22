@@ -2272,12 +2272,24 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
         assert!(g["trash"]["staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(!old.exists());
         wait_for("trash purged", || {
-            fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true)
+            fs::read_dir(root.join("store/trash-purge"))
+                .map(|d| d.count() == 0)
+                .unwrap_or(true)
         });
         let s = ok(call(&sock, "daemon_status", json!({})));
-        assert!(s["features"].as_array().unwrap().contains(&json!("gc.purge")), "{s:#}");
+        assert!(
+            s["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("gc.purge")),
+            "{s:#}"
+        );
         assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
-        assert!(s["purge"]["files_removed"].as_u64().unwrap() >= 1, "{}", s["purge"]);
+        assert!(
+            s["purge"]["files_removed"].as_u64().unwrap() >= 1,
+            "{}",
+            s["purge"]
+        );
         let g = ok(call(&sock, "gc", json!({ "repo": "tool" })));
         assert_eq!(g["trash"], Value::Null, "a repo gc leaves trash alone");
     });
@@ -2326,7 +2338,10 @@ fn store_gc_is_opt_in_and_previews_first() {
         );
         assert_eq!(p["preview"]["keep_secs"], json!(30 * 24 * 3600), "{p:#}");
         assert!(old.exists(), "a dry run deletes nothing");
-        assert!(p["preview"]["trash_purge"]["entries"].is_u64(), "queue size in the preview: {p:#}");
+        assert!(
+            p["preview"]["trash_purge"]["entries"].is_u64(),
+            "queue size in the preview: {p:#}"
+        );
         assert!(p["preview"]["trash_purge_queued"].is_u64(), "{p:#}");
         assert_eq!(
             core.store.last_gc_report(None).unwrap(),
@@ -2339,7 +2354,9 @@ fn store_gc_is_opt_in_and_previews_first() {
         assert!(g["store"]["error"].is_null(), "{g:#}");
         assert!(!old.exists());
         wait_for("trash purged", || {
-            fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true)
+            fs::read_dir(root.join("store/trash-purge"))
+                .map(|d| d.count() == 0)
+                .unwrap_or(true)
         });
         assert!(
             core.store.last_gc_report(None).unwrap().is_some(),
@@ -3195,12 +3212,22 @@ fn purger_resumes_a_queue_left_by_the_last_daemon() {
     let root = fx.config.paths.root.clone();
     let queue = root.join("store/trash-purge");
     fs::create_dir_all(queue.join(format!("1000-{}/x", "1".repeat(32)))).unwrap();
-    fs::write(queue.join(format!("1000-{}/x/f", "1".repeat(32))), b"half deleted").unwrap();
+    fs::write(
+        queue.join(format!("1000-{}/x/f", "1".repeat(32))),
+        b"half deleted",
+    )
+    .unwrap();
     serving(&d, || {
-        wait_for("the queue is purged", || fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true));
+        wait_for("the queue is purged", || {
+            fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true)
+        });
         let s = ok(call(&sock, "daemon_status", json!({})));
         assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
-        assert!(s["purge"]["entries_removed"].as_u64().unwrap() >= 1, "{}", s["purge"]);
+        assert!(
+            s["purge"]["entries_removed"].as_u64().unwrap() >= 1,
+            "{}",
+            s["purge"]
+        );
     });
     drop(d);
     core.close().unwrap();
@@ -3227,7 +3254,9 @@ fn purger_empties_a_queue_of_many_entries() {
         }
     }
     serving(&d, || {
-        wait_for("the queue is purged", || fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true));
+        wait_for("the queue is purged", || {
+            fs::read_dir(&queue).map(|d| d.count() == 0).unwrap_or(true)
+        });
         let s = ok(call(&sock, "daemon_status", json!({})));
         assert_eq!(s["purge"]["pending_entries"], json!(0), "{}", s["purge"]);
         assert_eq!(s["purge"]["entries_removed"], json!(24), "{}", s["purge"]);
@@ -3249,12 +3278,23 @@ fn gc_purge_now_and_no_trash_shapes() {
     let root = fx.config.paths.root.clone();
     let trash = root.join("store/trash");
     fs::create_dir_all(&trash).unwrap();
-    let young = trash.join(format!("{}-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(), "7".repeat(32)));
+    let young = trash.join(format!(
+        "{}-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+        "7".repeat(32)
+    ));
     fs::create_dir_all(young.join("x")).unwrap();
     fs::write(young.join("x/f"), b"y").unwrap();
     serving(&d, || {
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
-        assert_eq!((g["trash"]["staged"].clone(), g["trash"]["young"].clone()), (json!(0), json!(1)), "{g:#}");
+        assert_eq!(
+            (g["trash"]["staged"].clone(), g["trash"]["young"].clone()),
+            (json!(0), json!(1)),
+            "{g:#}"
+        );
         assert!(young.exists(), "the floor still holds without purge_now");
         for p in [
             json!({ "repo": null, "store": true, "purge_now": true }),
@@ -3262,14 +3302,34 @@ fn gc_purge_now_and_no_trash_shapes() {
             json!({ "repo": null, "store": true, "dry_run": true, "purge_now": true }),
         ] {
             let r = call(&sock, "gc", p.clone());
-            assert_eq!(r["error"]["detail"]["reason"], json!("purge_now_scope"), "{p}: {r:#}");
+            assert_eq!(
+                r["error"]["detail"]["reason"],
+                json!("purge_now_scope"),
+                "{p}: {r:#}"
+            );
         }
-        let g = ok(call(&sock, "gc", json!({ "repo": null, "purge_now": true })));
+        let g = ok(call(
+            &sock,
+            "gc",
+            json!({ "repo": null, "purge_now": true }),
+        ));
         assert_eq!(g["trash"]["staged"], json!(1), "{g:#}");
         assert!(!young.exists());
-        wait_for("purged", || fs::read_dir(root.join("store/trash-purge")).map(|d| d.count() == 0).unwrap_or(true));
-        let r = call(&sock, "rm", json!({ "session": "s-aaaaaaaa", "discard": false, "no_trash": true }));
-        assert_eq!(r["error"]["detail"]["reason"], json!("no_trash_without_discard"), "{r:#}");
+        wait_for("purged", || {
+            fs::read_dir(root.join("store/trash-purge"))
+                .map(|d| d.count() == 0)
+                .unwrap_or(true)
+        });
+        let r = call(
+            &sock,
+            "rm",
+            json!({ "session": "s-aaaaaaaa", "discard": false, "no_trash": true }),
+        );
+        assert_eq!(
+            r["error"]["detail"]["reason"],
+            json!("no_trash_without_discard"),
+            "{r:#}"
+        );
     });
     drop(d);
     core.close().unwrap();
@@ -3339,18 +3399,30 @@ fn unknown_publish_reconciled_by_push_and_periodic_fetch_clears_warning() {
             PublishPhase::Unknown
         );
         let dst = ok(call(&sock, "daemon_status", json!({})));
-        assert_eq!(unknown_ids(&dst), vec![unknown], "warning stays when origin lacks commit: {dst:#}");
+        assert_eq!(
+            unknown_ids(&dst),
+            vec![unknown],
+            "warning stays when origin lacks commit: {dst:#}"
+        );
 
         // Now run `push` RPC: pushes the commit to origin, reconciles the row
         // to Done, and immediately clears UnknownPublish without restart.
-        let pushed = ok(call(&sock, "push", json!({ "repo": "tool", "shown": null })));
+        let pushed = ok(call(
+            &sock,
+            "push",
+            json!({ "repo": "tool", "shown": null }),
+        ));
         assert_eq!(pushed["push"]["kind"], "Pushed", "{pushed:#}");
         assert_eq!(
             core.store.publish_record(unknown).unwrap().unwrap().phase,
             PublishPhase::Done
         );
         let dst = ok(call(&sock, "daemon_status", json!({})));
-        assert_eq!(unknown_ids(&dst), Vec::<u64>::new(), "warning cleared without restart: {dst:#}");
+        assert_eq!(
+            unknown_ids(&dst),
+            Vec::<u64>::new(),
+            "warning cleared without restart: {dst:#}"
+        );
     });
     drop(d);
     core.close().unwrap();
@@ -3408,7 +3480,11 @@ fn unknown_publish_reconciled_after_external_push_via_periodic_fetch_clears_warn
         // origin/main has the commit while strata's tracking ref is still stale.
         fx.sb.git(
             &fx.main("tool"),
-            &["push", "origin", &format!("{}:refs/heads/main", commit.as_str())],
+            &[
+                "push",
+                "origin",
+                &format!("{}:refs/heads/main", commit.as_str()),
+            ],
         );
 
         // Periodic fetch discovers the commit on origin, reconciles the row to
@@ -3422,9 +3498,16 @@ fn unknown_publish_reconciled_after_external_push_via_periodic_fetch_clears_warn
         assert_eq!(step, strata_daemon::periodic_fetch::FetchStep::Fetched);
         let rec = core.store.publish_record(unknown).unwrap().unwrap();
         assert_eq!(rec.phase, PublishPhase::Done);
-        assert_eq!(rec.outcome.unwrap()["reconciled"]["remote"], commit.as_str());
+        assert_eq!(
+            rec.outcome.unwrap()["reconciled"]["remote"],
+            commit.as_str()
+        );
         let dst = ok(call(&sock, "daemon_status", json!({})));
-        assert_eq!(unknown_ids(&dst), Vec::<u64>::new(), "warning cleared after periodic fetch: {dst:#}");
+        assert_eq!(
+            unknown_ids(&dst),
+            Vec::<u64>::new(),
+            "warning cleared after periodic fetch: {dst:#}"
+        );
     });
     drop(d);
     core.close().unwrap();
@@ -3470,7 +3553,10 @@ fn unknown_publish_reconciled_by_next_publish_clears_warning_immediately() {
             .read_ref(&chain)
             .unwrap()
             .expect("chain commit");
-        assert_eq!(unknown_ids(&ok(call(&sock, "daemon_status", json!({})))), vec![unknown]);
+        assert_eq!(
+            unknown_ids(&ok(call(&sock, "daemon_status", json!({})))),
+            vec![unknown]
+        );
 
         strata_publish::seams::set_push_timeout(&core.gits[&repo_name("tool")], None);
         std::thread::sleep(Duration::from_secs(3).saturating_sub(t0.elapsed()));
@@ -3479,7 +3565,11 @@ fn unknown_publish_reconciled_by_next_publish_clears_warning_immediately() {
         // Push externally so origin/main contains the commit.
         fx.sb.git(
             &fx.main("tool"),
-            &["push", "origin", &format!("{}:refs/heads/main", commit.as_str())],
+            &[
+                "push",
+                "origin",
+                &format!("{}:refs/heads/main", commit.as_str()),
+            ],
         );
 
         // Next publish reconciles the Unknown row and must clear the in-memory warning.
@@ -3503,7 +3593,11 @@ fn unknown_publish_reconciled_by_next_publish_clears_warning_immediately() {
             PublishPhase::Done
         );
         let dst = ok(call(&sock, "daemon_status", json!({})));
-        assert_eq!(unknown_ids(&dst), Vec::<u64>::new(), "warning cleared by next publish: {dst:#}");
+        assert_eq!(
+            unknown_ids(&dst),
+            Vec::<u64>::new(),
+            "warning cleared by next publish: {dst:#}"
+        );
     });
     drop(d);
     core.close().unwrap();

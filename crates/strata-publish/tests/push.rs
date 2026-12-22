@@ -11,7 +11,9 @@ use strata_deps::{ChainState, publish_chain};
 use strata_publish::seams::{self, FailPoint, PublishFault};
 use strata_publish::{Published, publish, push};
 use strata_store::PublishPhase;
-use strata_types::{Action, Code, CommitOid, ConfirmToken, PushOutcome, ReleaseGroup, SessionId, StrataError};
+use strata_types::{
+    Action, Code, CommitOid, ConfirmToken, PushOutcome, ReleaseGroup, SessionId, StrataError,
+};
 use support::*;
 
 const CHAIN: &str = "refs/strata/publish/main";
@@ -32,7 +34,11 @@ fn edit(fx: &Fx, file: &str, content: &[u8]) -> (SessionId, ReleaseGroup) {
     (s.clone(), group(vec![batch(&s, "tool", c.id, &[file])]))
 }
 
-fn run(fx: &Fx, g: &ReleaseGroup, confirm: Option<ConfirmToken>) -> strata_publish::Result<Published> {
+fn run(
+    fx: &Fx,
+    g: &ReleaseGroup,
+    confirm: Option<ConfirmToken>,
+) -> strata_publish::Result<Published> {
     let d = fx.deps_ctx("tool");
     let ss = fx.sessions();
     let ctx = fx.ctx(&d, &ss);
@@ -40,7 +46,11 @@ fn run(fx: &Fx, g: &ReleaseGroup, confirm: Option<ConfirmToken>) -> strata_publi
 }
 
 fn token(action: Action) -> ConfirmToken {
-    ConfirmToken { action, issued: Instant::now(), nonce: 7 }
+    ConfirmToken {
+        action,
+        issued: Instant::now(),
+        nonce: 7,
+    }
 }
 
 /// Review P1-15: the approval names origin's push URL as read now.
@@ -49,7 +59,11 @@ fn deploy(fx: &Fx, branch: &str) -> Action {
 }
 
 fn deploy_at(branch: &str, url: &str) -> Action {
-    Action::PushDeploy { repo: repo_name("tool"), branch: branch.into(), url: url.into() }
+    Action::PushDeploy {
+        repo: repo_name("tool"),
+        branch: branch.into(),
+        url: url.into(),
+    }
 }
 
 /// Every git call since the last take: `"<subcommand> <argv…> cwd=… <GIT_* env>"`.
@@ -58,7 +72,11 @@ fn calls(fx: &Fx) -> Vec<String> {
         .take_git_calls()
         .into_iter()
         .map(|c| {
-            let args: Vec<String> = c.args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+            let args: Vec<String> = c
+                .args
+                .iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
             let mut sub = String::new();
             let mut skip = false;
             for a in &args {
@@ -85,7 +103,10 @@ fn calls(fx: &Fx) -> Vec<String> {
 }
 
 fn ran(calls: &[String], sub: &str) -> usize {
-    calls.iter().filter(|c| c.split(' ').next() == Some(sub)).count()
+    calls
+        .iter()
+        .filter(|c| c.split(' ').next() == Some(sub))
+        .count()
 }
 
 fn touched_layout(calls: &[String]) -> bool {
@@ -98,7 +119,12 @@ fn layouts(fx: &Fx, s: &SessionId) -> Vec<PathBuf> {
         .unwrap()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with(".strata-publish-"))
+        .filter(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".strata-publish-")
+        })
         .collect();
     v.sort();
     v
@@ -109,19 +135,35 @@ fn row(fx: &Fx, id: u64) -> strata_store::PublishRecord {
 }
 
 fn id_of(e: &StrataError) -> Option<u64> {
-    e.detail.as_ref().and_then(|d| d.get("publish")).and_then(|v| v.as_u64())
+    e.detail
+        .as_ref()
+        .and_then(|d| d.get("publish"))
+        .and_then(|v| v.as_u64())
 }
 
 fn last_row(fx: &Fx) -> strata_store::PublishRecord {
-    fx.store().publishes().unwrap().pop().expect("a publish row")
+    fx.store()
+        .publishes()
+        .unwrap()
+        .pop()
+        .expect("a publish row")
 }
 
 fn commit_of(e: &StrataError) -> String {
-    e.detail.as_ref().unwrap()["commit"].as_str().expect("detail.commit").to_string()
+    e.detail.as_ref().unwrap()["commit"]
+        .as_str()
+        .expect("detail.commit")
+        .to_string()
 }
 
 fn object_exists(fx: &Fx, oid: &str) -> bool {
-    fx.sb.git_output(&fx.main("tool"), &["cat-file", "-e", &format!("{oid}^{{commit}}")]).status.success()
+    fx.sb
+        .git_output(
+            &fx.main("tool"),
+            &["cat-file", "-e", &format!("{oid}^{{commit}}")],
+        )
+        .status
+        .success()
 }
 
 fn origin_dir(fx: &Fx) -> PathBuf {
@@ -148,7 +190,10 @@ fn staging_for(fx: &Fx, commit: &str) -> PathBuf {
 }
 
 fn state(fx: &Fx) -> ChainState {
-    publish_chain(fx.git_of("tool"), "main").unwrap().unwrap().state
+    publish_chain(fx.git_of("tool"), "main")
+        .unwrap()
+        .unwrap()
+        .state
 }
 
 #[test]
@@ -178,7 +223,11 @@ fn commit_cas_failure_is_not_retried() {
     let cs = calls(&fx);
     assert_eq!(ran(&cs, "commit-tree"), 1, "not retried: {cs:#?}");
     assert_eq!(ran(&cs, "push"), 0);
-    assert_eq!(fx.read_ref("tool", CHAIN).unwrap(), origin, "the chain keeps the other writer's value");
+    assert_eq!(
+        fx.read_ref("tool", CHAIN).unwrap(),
+        origin,
+        "the chain keeps the other writer's value"
+    );
     let r = last_row(&fx);
     assert_eq!(r.phase, PublishPhase::Unknown);
     assert_eq!(r.outcome.as_ref().unwrap()["commit"], c.as_str());
@@ -192,8 +241,15 @@ fn confirm_without_a_matching_token_stops_before_push() {
     let bad = [
         None,
         Some(token(deploy(&fx, "other"))),
-        Some(token(Action::PushDeploy { repo: repo_name("front"), branch: "main".into(), url: fx.git_of("tool").push_url("origin").unwrap() })),
-        Some(token(Action::RemoveDiscard { session: s.clone(), kept_trees: vec![] })),
+        Some(token(Action::PushDeploy {
+            repo: repo_name("front"),
+            branch: "main".into(),
+            url: fx.git_of("tool").push_url("origin").unwrap(),
+        })),
+        Some(token(Action::RemoveDiscard {
+            session: s.clone(),
+            kept_trees: vec![],
+        })),
     ];
     for (deploy_on_push, confirm) in [(true, true), (false, true)] {
         fx.cfg_mut("tool").deploy_on_push = deploy_on_push;
@@ -220,7 +276,10 @@ fn confirm_without_a_matching_token_stops_before_push() {
     assert_eq!(p.push, Some(PushOutcome::Pushed));
     assert_eq!(fx.origin_head("tool", "main"), p.commit.as_str());
     let changes = fx.store().ref_changes(p.id).unwrap();
-    let pushed = changes.iter().find(|c| c.op == strata_store::RefOp::Push).expect("push recorded");
+    let pushed = changes
+        .iter()
+        .find(|c| c.op == strata_store::RefOp::Push)
+        .expect("push recorded");
     assert_eq!(pushed.confirmed, Some(deploy(&fx, "main")));
 }
 
@@ -236,9 +295,15 @@ fn a_confirmed_push_is_bound_to_the_approved_url() {
     let origin = fx.origin_head("tool", "main");
     let approved = fx.git_of("tool").push_url("origin").unwrap();
     let other = fx.sb.root.join("elsewhere.git");
-    fx.sb.git(&fx.sb.root, &["init", "-q", "--bare", other.to_str().unwrap()]);
+    fx.sb.git(
+        &fx.sb.root,
+        &["init", "-q", "--bare", other.to_str().unwrap()],
+    );
     let main = fx.main("tool");
-    fx.sb.git(&main, &["config", "remote.origin.pushurl", other.to_str().unwrap()]);
+    fx.sb.git(
+        &main,
+        &["config", "remote.origin.pushurl", other.to_str().unwrap()],
+    );
     let (s, g) = edit(&fx, "src/index.ts", b"export const a = 9\n");
     calls(&fx);
     let e = run(&fx, &g, Some(token(deploy_at("main", &approved)))).unwrap_err();
@@ -253,9 +318,17 @@ fn a_confirmed_push_is_bound_to_the_approved_url() {
     assert!(layouts(&fx, &s).is_empty());
     assert_eq!(fx.read_ref("tool", CHAIN), None);
     assert_eq!(fx.origin_head("tool", "main"), origin);
-    assert_eq!(fx.sb.git(&fx.sb.root, &["--git-dir", other.to_str().unwrap(), "for-each-ref"]), "", "nothing reached the other remote");
+    assert_eq!(
+        fx.sb.git(
+            &fx.sb.root,
+            &["--git-dir", other.to_str().unwrap(), "for-each-ref"]
+        ),
+        "",
+        "nothing reached the other remote"
+    );
     // A token for the URL as it is now pushes there (the human approved it).
-    fx.sb.git(&main, &["config", "--unset", "remote.origin.pushurl"]);
+    fx.sb
+        .git(&main, &["config", "--unset", "remote.origin.pushurl"]);
     let p = run(&fx, &g, Some(token(deploy_at("main", &approved)))).unwrap();
     assert_eq!(p.push, Some(PushOutcome::Pushed));
     assert_eq!(fx.origin_head("tool", "main"), p.commit.as_str());
@@ -272,7 +345,10 @@ fn deploy_on_push_without_confirm_pushes_headless() {
     assert_eq!(p.push, Some(PushOutcome::Pushed));
     assert_eq!(fx.origin_head("tool", "main"), p.commit.as_str());
     let changes = fx.store().ref_changes(p.id).unwrap();
-    let pushed = changes.iter().find(|c| c.op == strata_store::RefOp::Push).expect("push recorded");
+    let pushed = changes
+        .iter()
+        .find(|c| c.op == strata_store::RefOp::Push)
+        .expect("push recorded");
     assert_eq!(pushed.confirmed, None);
 }
 
@@ -297,7 +373,10 @@ fn push_timeout_keeps_chain_reports_unknown() {
     fx.reopen_store();
     fx.reopen_gits();
     let open = fx.store().open_publishes().unwrap();
-    assert!(open.iter().any(|r| r.group.id == id && r.phase == PublishPhase::Unknown));
+    assert!(
+        open.iter()
+            .any(|r| r.group.id == id && r.phase == PublishPhase::Unknown)
+    );
     let e = run(&fx, &g, None).unwrap_err();
     assert_eq!(e.code, Code::Busy);
     assert_eq!(reason(&e), Some("publish_unknown"));
@@ -319,7 +398,10 @@ fn push_refused_keeps_local_chain() {
     assert_eq!(e.code, Code::Unknown, "{e:?}");
     let d = e.detail.as_ref().unwrap();
     assert_eq!(d["kind"], "PushRefused");
-    assert!(d["message"].as_str().unwrap().contains("denied by policy"), "{d}");
+    assert!(
+        d["message"].as_str().unwrap().contains("denied by policy"),
+        "{d}"
+    );
     let c = commit_of(&e);
     assert_eq!(fx.read_ref("tool", CHAIN).unwrap(), c);
     assert_eq!(fx.read_ref("tool", TRACK).unwrap(), origin);
@@ -339,10 +421,17 @@ fn push_refused_keeps_local_chain() {
     let cfg = fx.config.repos[&repo_name("tool")].clone();
     let e = push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, None).unwrap_err();
     assert_eq!(e.code, Code::PushRefused, "{e:?}");
-    assert!(detail_str(&e, "message").unwrap().contains("denied by policy"));
+    assert!(
+        detail_str(&e, "message")
+            .unwrap()
+            .contains("denied by policy")
+    );
     assert_eq!(fx.read_ref("tool", CHAIN).unwrap(), c);
     fs::remove_file(origin_dir(&fx).join("hooks/pre-receive")).unwrap();
-    assert_eq!(push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, None).unwrap(), PushOutcome::Pushed);
+    assert_eq!(
+        push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, None).unwrap(),
+        PushOutcome::Pushed
+    );
     assert_eq!(fx.origin_head("tool", "main"), c);
     assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), c);
 }
@@ -359,7 +448,11 @@ fn push_false_leaves_chain_local() {
     assert_eq!(p.checks_ran, 0);
     assert_eq!(ran(&calls(&fx), "push"), 0);
     assert_eq!(fx.read_ref("tool", CHAIN).unwrap(), p.commit.as_str());
-    assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), origin, "B was origin's tip");
+    assert_eq!(
+        fx.read_ref("tool", ANCHOR).unwrap(),
+        origin,
+        "B was origin's tip"
+    );
     assert_eq!(fx.origin_head("tool", "main"), origin);
     assert_eq!(state(&fx), ChainState::Leads);
     let r = row(&fx, p.id);
@@ -370,7 +463,10 @@ fn push_false_leaves_chain_local() {
     assert_eq!(o["commit"], p.commit.as_str());
     assert_eq!(o["repo"], "tool");
     assert!(o.get("stopped").is_none());
-    assert!(layouts(&fx, &s).is_empty(), "the layout is removed on success");
+    assert!(
+        layouts(&fx, &s).is_empty(),
+        "the layout is removed on success"
+    );
 
     // A later push is its own call; it checks the confirmation first.
     let st = staging_for(&fx, p.commit.as_str());
@@ -382,13 +478,27 @@ fn push_false_leaves_chain_local() {
     assert_eq!(e.code, Code::NotConfirmed);
     assert_eq!(ran(&calls(&fx), "push"), 0);
     assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), origin);
-    let out = push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, Some(token(deploy(&fx, "main")))).unwrap();
+    let out = push(
+        fx.git_of("tool"),
+        &cfg,
+        &repo_name("tool"),
+        &st,
+        Some(token(deploy(&fx, "main"))),
+    )
+    .unwrap();
     assert_eq!(out, PushOutcome::Pushed);
     assert_eq!(fx.origin_head("tool", "main"), p.commit.as_str());
     assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), p.commit.as_str());
     assert_eq!(fx.read_ref("tool", TRACK).unwrap(), p.commit.as_str());
     // Nothing leads any more: NoCommit.
-    let e = push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, Some(token(deploy(&fx, "main")))).unwrap_err();
+    let e = push(
+        fx.git_of("tool"),
+        &cfg,
+        &repo_name("tool"),
+        &st,
+        Some(token(deploy(&fx, "main"))),
+    )
+    .unwrap_err();
     assert_eq!(e.code, Code::NoCommit);
 }
 
@@ -407,12 +517,17 @@ fn pushed_sets_anchor_to_pushed_commit() {
     // The remote accepts; the call has not recorded yet; then the record
     // cannot commit (the tracking ref moved under it): not Pushed.
     let (_s2, g2) = edit(&fx, "src/b.ts", b"export const b = 1\n");
-    let initial = fx.sb.git(&fx.main("tool"), &["rev-parse", &format!("{c1}^")]).trim().to_string();
+    let initial = fx
+        .sb
+        .git(&fx.main("tool"), &["rev-parse", &format!("{c1}^")])
+        .trim()
+        .to_string();
     let pz = seams::pause(fx.git_of("tool"), PublishFault::PauseBeforePushRecorded);
     let r = std::thread::scope(|sc| {
         let h = sc.spawn(|| run(&fx, &g2, None));
         pz.wait_until_paused();
-        fx.sb.git(&fx.main("tool"), &["update-ref", TRACK, &initial]);
+        fx.sb
+            .git(&fx.main("tool"), &["update-ref", TRACK, &initial]);
         pz.release();
         h.join().unwrap()
     });
@@ -420,14 +535,24 @@ fn pushed_sets_anchor_to_pushed_commit() {
     assert_eq!(e.code, Code::Unknown, "{e:?}");
     let c2 = commit_of(&e);
     assert_eq!(fx.origin_head("tool", "main"), c2, "the remote has it");
-    assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), c1, "the anchor was not written on its own");
+    assert_eq!(
+        fx.read_ref("tool", ANCHOR).unwrap(),
+        c1,
+        "the anchor was not written on its own"
+    );
     assert_ne!(state(&fx), ChainState::Leads);
     // The remote is later rewound below the anchor: the next fetch reads
     // Rewound, not Leads, and the anchor is not moved to origin.
-    fx.sb.git(&origin_dir(&fx), &["update-ref", "refs/heads/main", &initial]);
+    fx.sb.git(
+        &origin_dir(&fx),
+        &["update-ref", "refs/heads/main", &initial],
+    );
     fx.git_of("tool").fetch("origin", "main").unwrap();
     assert_eq!(state(&fx), ChainState::Rewound);
-    assert_eq!(strata_publish::advance_anchor(fx.git_of("tool"), "main").unwrap(), None);
+    assert_eq!(
+        strata_publish::advance_anchor(fx.git_of("tool"), "main").unwrap(),
+        None
+    );
     assert_eq!(fx.read_ref("tool", ANCHOR).unwrap(), c1);
 }
 
@@ -437,7 +562,13 @@ fn no_flag_or_env_bypass() {
     fx.cfg_mut("tool").deploy_on_push = true;
     fx.cfg_mut("tool").publish.confirm = true;
     let g = fx.git_of("tool");
-    for k in ["STRATA_PUBLISH", "STRATA_CONFIRM", "STRATA_NO_CONFIRM", "STRATA_YES", "CI"] {
+    for k in [
+        "STRATA_PUBLISH",
+        "STRATA_CONFIRM",
+        "STRATA_NO_CONFIRM",
+        "STRATA_YES",
+        "CI",
+    ] {
         g.set_env(k, Some(std::ffi::OsStr::new("1")));
     }
     let origin = fx.origin_head("tool", "main");
@@ -459,13 +590,20 @@ fn no_flag_or_env_bypass() {
     ] {
         // (check.rs lists the inherited names only to scrub them from the
         // child's environment; no value is read.)
-        assert!(!src.contains("env::var(") && !src.contains("env::var_os("), "publish must not read the environment");
+        assert!(
+            !src.contains("env::var(") && !src.contains("env::var_os("),
+            "publish must not read the environment"
+        );
     }
 }
 
 #[test]
 fn injected_failure_after_commit_is_unknown() {
-    for at in [FailPoint::BeforeRefs, FailPoint::BeforePush, FailPoint::BeforeDone] {
+    for at in [
+        FailPoint::BeforeRefs,
+        FailPoint::BeforePush,
+        FailPoint::BeforeDone,
+    ] {
         let fx = fx();
         let origin = fx.origin_head("tool", "main");
         let (s, g) = edit(&fx, "src/index.ts", b"export const a = 8\n");
@@ -494,17 +632,29 @@ fn injected_failure_after_commit_is_unknown() {
                 assert_eq!(fx.origin_head("tool", "main"), c);
                 assert_eq!(layouts(&fx, &s).len(), 1, "the scene stays");
             }
-            FailPoint::BeforeRebase | FailPoint::SiblingAnchor | FailPoint::ColdInstall | FailPoint::ColdInstallPanic => {
+            FailPoint::BeforeRebase
+            | FailPoint::SiblingAnchor
+            | FailPoint::ColdInstall
+            | FailPoint::ColdInstallPanic => {
                 unreachable!()
             }
         }
         let r = last_row(&fx);
         assert_eq!(r.phase, PublishPhase::Unknown, "{at:?}");
         assert_eq!(r.outcome.as_ref().unwrap()["commit"], c.as_str());
-        assert_eq!(fs::read(fx.ws(&s, "tool").join("src/index.ts")).unwrap(), ws_before, "overlay untouched");
+        assert_eq!(
+            fs::read(fx.ws(&s, "tool").join("src/index.ts")).unwrap(),
+            ws_before,
+            "overlay untouched"
+        );
         if at == FailPoint::BeforeDone {
             // The rebase (§5.8) ran before the last step.
-            assert_eq!(fx.base_of(&s, "tool").tree, fx.git_of("tool").tree_of(&strata_types::CommitOid::try_from(c.clone()).unwrap()).unwrap());
+            assert_eq!(
+                fx.base_of(&s, "tool").tree,
+                fx.git_of("tool")
+                    .tree_of(&strata_types::CommitOid::try_from(c.clone()).unwrap())
+                    .unwrap()
+            );
         } else {
             assert_eq!(fx.base_of(&s, "tool"), base_before);
         }
@@ -516,7 +666,10 @@ fn second_attempt_does_not_overwrite() {
     let fx = fx();
     let (s, g) = edit(&fx, "src/index.ts", b"export const a = 9\n");
     // An orphaned Running row in the same scope.
-    let orphan = fx.store().record_publish(&g, std::time::SystemTime::now()).unwrap();
+    let orphan = fx
+        .store()
+        .record_publish(&g, std::time::SystemTime::now())
+        .unwrap();
     calls(&fx);
     let e = run(&fx, &g, None).unwrap_err();
     assert_eq!(e.code, Code::Busy, "{e:?}");
@@ -530,10 +683,17 @@ fn second_attempt_does_not_overwrite() {
 
     // An Unknown row blocks every publish of the repo; its outcome stays.
     let mark = serde_json::json!({ "repo": "tool", "note": "original" });
-    assert!(fx
-        .store()
-        .set_publish_phase(orphan, PublishPhase::Running, PublishPhase::Unknown, Some(&mark), std::time::SystemTime::now())
-        .unwrap());
+    assert!(
+        fx.store()
+            .set_publish_phase(
+                orphan,
+                PublishPhase::Running,
+                PublishPhase::Unknown,
+                Some(&mark),
+                std::time::SystemTime::now()
+            )
+            .unwrap()
+    );
     let (_s2, g2) = edit(&fx, "src/other.ts", b"export const o = 1\n");
     for gr in [&g, &g2] {
         let e = run(&fx, gr, None).unwrap_err();
@@ -549,7 +709,10 @@ fn second_attempt_does_not_overwrite() {
 fn running_row_of_another_session_does_not_block() {
     let fx = fx();
     let (_s1, g1) = edit(&fx, "src/index.ts", b"export const a = 10\n");
-    let other = fx.store().record_publish(&g1, std::time::SystemTime::now()).unwrap();
+    let other = fx
+        .store()
+        .record_publish(&g1, std::time::SystemTime::now())
+        .unwrap();
     let (_s2, g2) = edit(&fx, "src/other.ts", b"export const o = 2\n");
     let p = run(&fx, &g2, None).unwrap();
     assert_eq!(p.push, Some(PushOutcome::Pushed));
@@ -564,11 +727,16 @@ fn uncertain_cleanup_stays_unknown() {
     let st = fx.sb.state.display().to_string();
     // The check leaves a directory that is swapped for a symlink while it
     // is being removed, so the removal cannot finish.
-    fx.sb.write_program("leaves", &format!("#!/bin/sh\nmkdir -p inner/x\npwd > '{st}/leaves.pwd'\nexit 2\n"));
+    fx.sb.write_program(
+        "leaves",
+        &format!("#!/bin/sh\nmkdir -p inner/x\npwd > '{st}/leaves.pwd'\nexit 2\n"),
+    );
     fx.cfg_mut("tool").checks = vec![fx.sb.bin.join("leaves").display().to_string()];
     let pwd = fx.sb.state.join("leaves.pwd");
     strata_apfs::seams::set_before_open(Some(Box::new(move |_, name| {
-        let Ok(dir) = fs::read_to_string(&pwd) else { return };
+        let Ok(dir) = fs::read_to_string(&pwd) else {
+            return;
+        };
         let p = Path::new(dir.trim()).join("inner");
         if name == "inner" && p.is_dir() && !p.is_symlink() {
             fs::rename(&p, p.with_file_name("inner.gone")).unwrap();
@@ -614,7 +782,11 @@ fn restart_reports_unknown_never_replays() {
     assert_eq!(r.phase, PublishPhase::Unknown);
     assert_eq!(r.outcome.as_ref().unwrap()["commit"], c.as_str());
     let cs = calls(&fx);
-    assert_eq!(ran(&cs, "push") + ran(&cs, "commit-tree") + ran(&cs, "update-ref"), 0, "opening writes nothing");
+    assert_eq!(
+        ran(&cs, "push") + ran(&cs, "commit-tree") + ran(&cs, "update-ref"),
+        0,
+        "opening writes nothing"
+    );
     let e = run(&fx, &g, None).unwrap_err();
     assert_eq!(e.code, Code::Busy);
     assert_eq!(reason(&e), Some("publish_unknown"));
@@ -639,7 +811,10 @@ fn pre_write_wait_is_busy_post_write_wait_is_not() {
         assert_eq!(e.code, Code::Busy, "{e:?}");
         assert_eq!(ran(&calls(&fx), "commit-tree"), 0);
         assert_eq!(fx.read_ref("tool", CHAIN), None);
-        assert!(fx.store().publishes().unwrap().is_empty(), "the bounded base gate has not inserted a row");
+        assert!(
+            fx.store().publishes().unwrap().is_empty(),
+            "the bounded base gate has not inserted a row"
+        );
     }
     // After commit_tree, a holder keeps the lock for longer than the bound:
     // the call waits it out.
@@ -668,7 +843,10 @@ fn pre_write_wait_is_busy_post_write_wait_is_not() {
     });
     let p = r.unwrap();
     assert_eq!(fx.read_ref("tool", CHAIN).unwrap(), p.commit.as_str());
-    assert!(done >= got + hold_for - Duration::from_millis(50), "the post-write wait outlasted the bound");
+    assert!(
+        done >= got + hold_for - Duration::from_millis(50),
+        "the post-write wait outlasted the bound"
+    );
     assert_eq!(row(&fx, p.id).phase, PublishPhase::Done);
 }
 
@@ -676,7 +854,16 @@ fn pre_write_wait_is_busy_post_write_wait_is_not() {
 fn removed_session_is_nosuchsession() {
     let fx = fx();
     let (s, g) = edit(&fx, "src/index.ts", b"export const a = 14\n");
-    fx.sessions().remove(&s, true, Some(token(Action::RemoveDiscard { session: s.clone(), kept_trees: vec![] }))).unwrap();
+    fx.sessions()
+        .remove(
+            &s,
+            true,
+            Some(token(Action::RemoveDiscard {
+                session: s.clone(),
+                kept_trees: vec![],
+            })),
+        )
+        .unwrap();
     let e = run(&fx, &g, None).unwrap_err();
     assert_eq!(e.code, Code::NoSuchSession, "{e:?}");
     assert!(fx.store().publishes().unwrap().is_empty(), "no new row");
@@ -703,7 +890,8 @@ fn publish_refuses_rewound_and_diverged_chain() {
 
     // Rewound: the anchor is not on origin. Refused outside the lock, no row.
     let rows = fx.store().publishes().unwrap().len();
-    fx.sb.git(&fx.main("tool"), &["update-ref", ANCHOR, p.commit.as_str()]);
+    fx.sb
+        .git(&fx.main("tool"), &["update-ref", ANCHOR, p.commit.as_str()]);
     let e = run(&fx, &g2, None).unwrap_err();
     assert_eq!(e.code, Code::InvalidInput);
     assert_eq!(reason(&e), Some("chain_rewound"));
@@ -724,7 +912,10 @@ fn chain_ref_failure_reports_checks_ran_and_no_push() {
     let d = e.detail.as_ref().unwrap();
     assert!(object_exists(&fx, &commit_of(&e)));
     assert_eq!(d["checks_ran"], 2, "{d}");
-    assert!(d.get("push").is_some_and(serde_json::Value::is_null), "explicit push: null: {d}");
+    assert!(
+        d.get("push").is_some_and(serde_json::Value::is_null),
+        "explicit push: null: {d}"
+    );
     assert_eq!(fx.read_ref("tool", CHAIN), None);
 }
 
@@ -744,10 +935,17 @@ fn refusal_with_a_moved_row_keeps_the_recording_error_and_the_result() {
         // Someone else moves the Running row while the publish is paused.
         let id = last_row(&fx).group.id;
         let mark = serde_json::json!({ "repo": "tool", "note": "moved" });
-        assert!(fx
-            .store()
-            .set_publish_phase(id, PublishPhase::Running, PublishPhase::Unknown, Some(&mark), std::time::SystemTime::now())
-            .unwrap());
+        assert!(
+            fx.store()
+                .set_publish_phase(
+                    id,
+                    PublishPhase::Running,
+                    PublishPhase::Unknown,
+                    Some(&mark),
+                    std::time::SystemTime::now()
+                )
+                .unwrap()
+        );
         p.release();
         h.join().unwrap()
     });
@@ -755,12 +953,22 @@ fn refusal_with_a_moved_row_keeps_the_recording_error_and_the_result() {
     assert_eq!(e.code, Code::Unknown, "{e:?}");
     let d = e.detail.as_ref().unwrap();
     assert_eq!(d["reason"], "row_moved", "{d}");
-    assert!(d.get("kind").is_none(), "the outer error is not the refusal: {d}");
+    assert!(
+        d.get("kind").is_none(),
+        "the outer error is not the refusal: {d}"
+    );
     assert_eq!(d["cause"]["detail"]["kind"], "PushRefused", "{d}");
     assert_eq!(d["push"]["kind"], "Refused", "{d}");
     assert_eq!(d["checks_ran"], 1, "{d}");
-    assert_eq!(d["commit"].as_str().unwrap(), fx.read_ref("tool", CHAIN).unwrap());
-    assert_eq!(last_row(&fx).outcome.unwrap()["note"], "moved", "the other writer's outcome stays");
+    assert_eq!(
+        d["commit"].as_str().unwrap(),
+        fx.read_ref("tool", CHAIN).unwrap()
+    );
+    assert_eq!(
+        last_row(&fx).outcome.unwrap()["note"],
+        "moved",
+        "the other writer's outcome stays"
+    );
 }
 
 /// Review P0-2: a refused publish does not block the next one; the next
@@ -777,7 +985,14 @@ fn refused_publish_does_not_block_the_next() {
     let p = run(&fx, &g2, None).unwrap();
     assert_eq!(p.push, Some(PushOutcome::Pushed));
     assert_eq!(fx.origin_head("tool", "main"), p.commit.as_str());
-    assert!(fx.git_of("tool").is_ancestor(&strata_types::CommitOid::try_from(first).unwrap(), &p.commit).unwrap());
+    assert!(
+        fx.git_of("tool")
+            .is_ancestor(
+                &strata_types::CommitOid::try_from(first).unwrap(),
+                &p.commit
+            )
+            .unwrap()
+    );
 }
 
 /// Review P0-2: an `Unknown` row whose commit is now on the remote is
@@ -808,7 +1023,10 @@ fn unknown_row_is_reconciled_when_the_remote_has_the_commit() {
     // The human pushes the chain; the next publish reconciles and runs.
     let st = staging_for(&fx, &c);
     let cfg = fx.config.repos[&repo_name("tool")].clone();
-    assert_eq!(push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, None).unwrap(), PushOutcome::Pushed);
+    assert_eq!(
+        push(fx.git_of("tool"), &cfg, &repo_name("tool"), &st, None).unwrap(),
+        PushOutcome::Pushed
+    );
     let p = run(&fx, &g2, None).unwrap();
     assert_eq!(p.push, Some(PushOutcome::Pushed));
     let r = row(&fx, id);
@@ -837,14 +1055,30 @@ fn reconcile_unknown_at_and_from_tracking_respect_remote_containment() {
 
     // Local tracking ref does not contain `c` yet: stays Unknown.
     let tool = repo_name("tool");
-    assert!(strata_publish::reconcile_unknown_from_tracking(fx.store(), fx.git_of("tool"), &tool, "main").is_empty());
+    assert!(
+        strata_publish::reconcile_unknown_from_tracking(
+            fx.store(),
+            fx.git_of("tool"),
+            &tool,
+            "main"
+        )
+        .is_empty()
+    );
     assert_eq!(row(&fx, id).phase, PublishPhase::Unknown);
 
     // Push the commit to origin (updates tracking ref): now reconciles to Done.
     let st = staging_for(&fx, &c);
     let cfg = fx.config.repos[&tool].clone();
-    assert_eq!(push(fx.git_of("tool"), &cfg, &tool, &st, None).unwrap(), PushOutcome::Pushed);
-    let reconciled = strata_publish::reconcile_unknown_from_tracking(fx.store(), fx.git_of("tool"), &tool, "main");
+    assert_eq!(
+        push(fx.git_of("tool"), &cfg, &tool, &st, None).unwrap(),
+        PushOutcome::Pushed
+    );
+    let reconciled = strata_publish::reconcile_unknown_from_tracking(
+        fx.store(),
+        fx.git_of("tool"),
+        &tool,
+        "main",
+    );
     assert_eq!(reconciled, vec![id]);
     let r = row(&fx, id);
     assert_eq!(r.phase, PublishPhase::Done);

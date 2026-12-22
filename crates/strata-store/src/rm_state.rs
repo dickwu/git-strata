@@ -10,9 +10,11 @@ use std::time::SystemTime;
 use crate::sql::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strata_types::{BaseGen, Code, CommitOid, DepsSetId, RepoName, SessionId, StrataError, TreeOid};
+use strata_types::{
+    BaseGen, Code, CommitOid, DepsSetId, RepoName, SessionId, StrataError, TreeOid,
+};
 
-use crate::codec::{ns, nonneg, parse, time, to_json};
+use crate::codec::{nonneg, ns, parse, time, to_json};
 use crate::errors::{NOT_WRITTEN, bad_row, err, sql, sql_read};
 use crate::sessions::session_lifecycle;
 use crate::txn::Tx;
@@ -28,7 +30,8 @@ fn w(op: &'static str) -> impl Fn(crate::sql::Error) -> StrataError {
 }
 
 pub(crate) fn user_version(c: &Connection) -> Result<i64> {
-    c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(sql_read)
+    c.query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sql_read)
 }
 
 /// How an `rm` request that did not remove its session ended.
@@ -123,7 +126,11 @@ impl Store {
         const OP: &str = "record_rm_attempt";
         self.writable()?;
         if !a.detail.is_object() {
-            return Err(err(Code::InvalidInput, "an rm attempt's detail is an object", json!({ "reason": "detail" })));
+            return Err(err(
+                Code::InvalidInput,
+                "an rm attempt's detail is an object",
+                json!({ "reason": "detail" }),
+            ));
         }
         let detail = to_json(&a.detail, "detail")?;
         let at = ns(a.at, "at")?;
@@ -159,7 +166,12 @@ impl Store {
                 .map_err(sql_read)?;
             let rows = st
                 .query_map([session.map(SessionId::as_str)], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
                 })
                 .map_err(sql_read)?
                 .collect::<crate::sql::SqlResult<Vec<_>>>()
@@ -170,7 +182,8 @@ impl Store {
                     session: parse(s, "rm_attempts.session")?,
                     at: time(at),
                     outcome: outcome_of(&o)?,
-                    detail: serde_json::from_str(&d).map_err(|e| bad_row(format!("rm_attempts.detail_json: {e}")))?,
+                    detail: serde_json::from_str(&d)
+                        .map_err(|e| bad_row(format!("rm_attempts.detail_json: {e}")))?,
                 });
             }
             Ok(out)
@@ -205,11 +218,18 @@ type PendingRow = (
     Option<String>,
 );
 
-pub(crate) fn read_rebase_pending(c: &Connection, session: Option<&SessionId>) -> Result<Vec<RebasePending>> {
+pub(crate) fn read_rebase_pending(
+    c: &Connection,
+    session: Option<&SessionId>,
+) -> Result<Vec<RebasePending>> {
     if user_version(c)? < V3 {
         return Ok(Vec::new());
     }
-    let extra = if user_version(c)? >= V4 { "source, to_deps" } else { "'publish', NULL" };
+    let extra = if user_version(c)? >= V4 {
+        "source, to_deps"
+    } else {
+        "'publish', NULL"
+    };
     let mut st = c
         .prepare(
             &format!("SELECT session, repo, rev, from_tree, from_deps, head, tree, planned_head, planned_tree, planned_publish, \
@@ -244,7 +264,27 @@ pub(crate) fn read_rebase_pending(c: &Connection, session: Option<&SessionId>) -
         .collect::<crate::sql::SqlResult<Vec<_>>>()
         .map_err(sql_read)?;
     let mut out = Vec::with_capacity(rows.len());
-    for (s, repo, rev, ft, fd, head, tree, ph, pt, pp, reason, detail, first, last, attempts, unpushed, source, to_deps) in rows {
+    for (
+        s,
+        repo,
+        rev,
+        ft,
+        fd,
+        head,
+        tree,
+        ph,
+        pt,
+        pp,
+        reason,
+        detail,
+        first,
+        last,
+        attempts,
+        unpushed,
+        source,
+        to_deps,
+    ) in rows
+    {
         out.push(RebasePending {
             session: parse(s, "rebase_pending.session")?,
             repo: parse(repo, "rebase_pending.repo")?,
@@ -255,17 +295,24 @@ pub(crate) fn read_rebase_pending(c: &Connection, session: Option<&SessionId>) -
                 "main" => PendingSource::Main,
                 _ => return Err(bad_row(format!("rebase_pending.source {source:?}"))),
             },
-            to_deps: to_deps.map(|v| parse(v, "rebase_pending.to_deps")).transpose()?,
+            to_deps: to_deps
+                .map(|v| parse(v, "rebase_pending.to_deps"))
+                .transpose()?,
             from_tree: ft,
             from_deps: fd,
             head,
             tree,
             planned_head: ph,
             planned_tree: pt,
-            planned_publish: pp.map(|p| nonneg(p, "rebase_pending.planned_publish")).transpose()?,
+            planned_publish: pp
+                .map(|p| nonneg(p, "rebase_pending.planned_publish"))
+                .transpose()?,
             reason,
             detail: detail
-                .map(|d| serde_json::from_str(&d).map_err(|e| bad_row(format!("rebase_pending.detail_json: {e}"))))
+                .map(|d| {
+                    serde_json::from_str(&d)
+                        .map_err(|e| bad_row(format!("rebase_pending.detail_json: {e}")))
+                })
                 .transpose()?,
             first_at: time(first),
             last_at: time(last),
@@ -293,7 +340,11 @@ fn wp(op: &'static str) -> impl Fn(crate::sql::Error) -> StrataError {
 
 /// The workspace's current `(base tree, base deps)`; `None` when the pair
 /// has no workspace.
-fn ws_base(c: &Connection, session: &str, repo: &str) -> crate::sql::SqlResult<Option<(String, String)>> {
+fn ws_base(
+    c: &Connection,
+    session: &str,
+    repo: &str,
+) -> crate::sql::SqlResult<Option<(String, String)>> {
     use crate::sql::OptionalExtension;
     c.query_row(
         "SELECT g.tree, g.deps FROM workspaces w JOIN base_gens g ON g.repo = w.repo AND g.id = w.base_gen \
@@ -305,7 +356,9 @@ fn ws_base(c: &Connection, session: &str, repo: &str) -> crate::sql::SqlResult<O
 }
 
 fn row_of(c: &Connection, session: &SessionId, repo: &RepoName) -> Result<Option<RebasePending>> {
-    Ok(read_rebase_pending(c, Some(session))?.into_iter().find(|p| p.repo == *repo))
+    Ok(read_rebase_pending(c, Some(session))?
+        .into_iter()
+        .find(|p| p.repo == *repo))
 }
 
 /// A row with no committed target, no planned replay target and no
@@ -325,7 +378,13 @@ fn drop_if_empty(c: &Connection, session: &str, repo: &str, op: &'static str) ->
 }
 
 fn rev_i(rev: u64) -> Result<i64> {
-    i64::try_from(rev).map_err(|_| err(Code::InvalidInput, "rev is too large", json!({ "reason": "rev" })))
+    i64::try_from(rev).map_err(|_| {
+        err(
+            Code::InvalidInput,
+            "rev is too large",
+            json!({ "reason": "rev" }),
+        )
+    })
 }
 
 /// Auto-close §3.2: a session that has left for removal takes no new target.
@@ -347,14 +406,25 @@ fn is_active(c: &Connection, session: &str, op: &'static str) -> Result<bool> {
 /// Rule 1 of §1.6, inside `record_publish`'s transaction: every workspace
 /// of the group gets `planned_publish = id` (the row is inserted
 /// when absent; other targets are left as they are).
-pub(crate) fn plan_publish(c: &Connection, op: &'static str, id: i64, pairs: &[(&str, &str)], at_ns: i64) -> Result<()> {
+pub(crate) fn plan_publish(
+    c: &Connection,
+    op: &'static str,
+    id: i64,
+    pairs: &[(&str, &str)],
+    at_ns: i64,
+) -> Result<()> {
     if user_version(c)? < V3 {
         return Ok(());
     }
     for (session, repo) in pairs {
-        let Some((tree, deps)) = ws_base(c, session, repo).map_err(wp(op))? else { continue };
+        let Some((tree, deps)) = ws_base(c, session, repo).map_err(wp(op))? else {
+            continue;
+        };
         let n = c
-            .execute("UPDATE rebase_pending SET planned_publish = ?3 WHERE session = ?1 AND repo = ?2", params![session, repo, id])
+            .execute(
+                "UPDATE rebase_pending SET planned_publish = ?3 WHERE session = ?1 AND repo = ?2",
+                params![session, repo, id],
+            )
             .map_err(wp(op))?;
         if n == 0 {
             c.execute(
@@ -385,10 +455,15 @@ pub(crate) fn consume_on_move(
     if user_version(c)? < V3 {
         return Ok(());
     }
-    let (Ok(sid), Ok(rn)) = (SessionId::try_from(session.to_string()), RepoName::try_from(repo.to_string())) else {
+    let (Ok(sid), Ok(rn)) = (
+        SessionId::try_from(session.to_string()),
+        RepoName::try_from(repo.to_string()),
+    ) else {
         return Ok(());
     };
-    let Some(row) = row_of(c, &sid, &rn)? else { return Ok(()) };
+    let Some(row) = row_of(c, &sid, &rn)? else {
+        return Ok(());
+    };
     let attempted = match consume {
         Some(r) => row.rev == r,
         None => row.head.as_deref() == Some(head),
@@ -412,7 +487,11 @@ pub(crate) fn consume_on_move(
 
 impl Store {
     /// The row of one pair, if any (empty on a store older than v3).
-    pub fn rebase_pending_of(&self, session: &SessionId, repo: &RepoName) -> Result<Option<RebasePending>> {
+    pub fn rebase_pending_of(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+    ) -> Result<Option<RebasePending>> {
         self.read(|c| row_of(c, session, repo))
     }
 
@@ -468,7 +547,12 @@ impl Store {
     /// §1.6 rule 3: a publish that is not live and has no reachable commit
     /// loses its plan; other targets are untouched. `false` when the row's
     /// `planned_publish` is not `publish`.
-    pub fn clear_planned_publish(&self, session: &SessionId, repo: &RepoName, publish: u64) -> Result<bool> {
+    pub fn clear_planned_publish(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        publish: u64,
+    ) -> Result<bool> {
         const OP: &str = "clear_planned_publish";
         let p = rev_i(publish)?;
         self.write(OP, |c| {
@@ -490,7 +574,15 @@ impl Store {
     /// Drop the committed target of rev `rev` (stale, §1.6 "Staleness", or
     /// unreachable at a promotion): `rev + 1`, `reason`, `detail`; the row
     /// is deleted when nothing else is planned. `false` when `rev` moved.
-    pub fn discard_pending_target(&self, session: &SessionId, repo: &RepoName, rev: u64, reason: &str, detail: &Value, at: SystemTime) -> Result<bool> {
+    pub fn discard_pending_target(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        rev: u64,
+        reason: &str,
+        detail: &Value,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "discard_pending_target";
         let at = ns(at, "at")?;
         let r = rev_i(rev)?;
@@ -515,7 +607,15 @@ impl Store {
     /// §1.6 rule 6: an attempt of rev `rev` was deferred. Only an update of
     /// that rev (never an insert): `reason`, `detail`, `last_at`,
     /// `attempts + 1`. `false` when the row moved on meanwhile.
-    pub fn defer_pending(&self, session: &SessionId, repo: &RepoName, rev: u64, reason: &str, detail: &Value, at: SystemTime) -> Result<bool> {
+    pub fn defer_pending(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        rev: u64,
+        reason: &str,
+        detail: &Value,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "defer_pending";
         let at = ns(at, "at")?;
         let r = rev_i(rev)?;
@@ -537,7 +637,13 @@ impl Store {
 
     /// The committed target of rev `rev` keeps its place but is marked
     /// `reason` (rule 5: `publish_unfinished`). `false` when `rev` moved.
-    pub fn set_pending_reason(&self, session: &SessionId, repo: &RepoName, rev: u64, reason: &str) -> Result<bool> {
+    pub fn set_pending_reason(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        rev: u64,
+        reason: &str,
+    ) -> Result<bool> {
         const OP: &str = "set_pending_reason";
         let r = rev_i(rev)?;
         self.write(OP, |c| {
@@ -598,7 +704,14 @@ impl Store {
     /// target (`rev + 1`, reason `pending`, attempts 0, `from_*` = the
     /// current base), or, with `adopt = false`, is cleared. Conditioned on
     /// the row still planning `planned_head`.
-    pub fn settle_planned(&self, session: &SessionId, repo: &RepoName, planned_head: &str, adopt: bool, at: SystemTime) -> Result<bool> {
+    pub fn settle_planned(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        planned_head: &str,
+        adopt: bool,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "settle_planned";
         let at = ns(at, "at")?;
         self.write(OP, |c| {
@@ -635,10 +748,23 @@ impl Store {
     /// Insert a main target only if no pending row exists. The caller holds
     /// the repo write lock and has checked workspace eligibility.
     #[allow(clippy::too_many_arguments)]
-    pub fn enroll_main(&self, session: &SessionId, repo: &RepoName, from: &BaseGen,
-        head: &CommitOid, tree: &TreeOid, to_deps: Option<DepsSetId>, at: SystemTime) -> Result<bool> {
+    pub fn enroll_main(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        from: &BaseGen,
+        head: &CommitOid,
+        tree: &TreeOid,
+        to_deps: Option<DepsSetId>,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "enroll_main";
-        if from.repo != *repo { return Err(crate::errors::invalid("repo_mismatch", "the base belongs to another repo")); }
+        if from.repo != *repo {
+            return Err(crate::errors::invalid(
+                "repo_mismatch",
+                "the base belongs to another repo",
+            ));
+        }
         let at = ns(at, "at")?;
         self.write(OP, |c| {
             if !is_active(c, session.as_str(), OP)? {
@@ -656,10 +782,24 @@ impl Store {
     /// CAS a committed target, rewriting the observed base (NB6). Busy-row
     /// backoff and its reason/detail survive when `keep_backoff` is true.
     #[allow(clippy::too_many_arguments)]
-    pub fn retarget_pending(&self, session: &SessionId, repo: &RepoName, rev: u64,
-        head: &CommitOid, tree: &TreeOid, from: &BaseGen, keep_backoff: bool, at: SystemTime) -> Result<bool> {
+    pub fn retarget_pending(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        rev: u64,
+        head: &CommitOid,
+        tree: &TreeOid,
+        from: &BaseGen,
+        keep_backoff: bool,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "retarget_pending";
-        if from.repo != *repo { return Err(crate::errors::invalid("repo_mismatch", "the base belongs to another repo")); }
+        if from.repo != *repo {
+            return Err(crate::errors::invalid(
+                "repo_mismatch",
+                "the base belongs to another repo",
+            ));
+        }
         let (rev, at) = (rev_i(rev)?, ns(at, "at")?);
         self.write(OP, |c| {
             if !is_active(c, session.as_str(), OP)? {
@@ -677,7 +817,14 @@ impl Store {
     }
 
     /// CAS the dependency target; a changed target starts a fresh attempt.
-    pub fn set_pending_to_deps(&self, session: &SessionId, repo: &RepoName, rev: u64, to_deps: Option<DepsSetId>, at: SystemTime) -> Result<bool> {
+    pub fn set_pending_to_deps(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        rev: u64,
+        to_deps: Option<DepsSetId>,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "set_pending_to_deps";
         let (rev, at) = (rev_i(rev)?, ns(at, "at")?);
         self.write(OP, |c| {
@@ -695,9 +842,17 @@ impl Store {
         const OP: &str = "drop_pending";
         let rev = rev_i(rev)?;
         self.write(OP, |c| {
-            let n = c.execute("DELETE FROM rebase_pending WHERE session = ?1 AND repo = ?2 AND rev = ?3",
-                params![session.as_str(), repo.as_str(), rev]).map_err(wp(OP))?;
-            Ok(if n == 1 { Tx::Commit(true) } else { Tx::Rollback(false) })
+            let n = c
+                .execute(
+                    "DELETE FROM rebase_pending WHERE session = ?1 AND repo = ?2 AND rev = ?3",
+                    params![session.as_str(), repo.as_str(), rev],
+                )
+                .map_err(wp(OP))?;
+            Ok(if n == 1 {
+                Tx::Commit(true)
+            } else {
+                Tx::Rollback(false)
+            })
         })
     }
 }

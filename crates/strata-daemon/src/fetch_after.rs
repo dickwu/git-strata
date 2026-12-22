@@ -115,9 +115,9 @@ impl Core {
             .filter(|r| r.phase == strata_store::PublishPhase::Unknown)
             .map(|r| r.group.id)
             .collect();
-        self.warnings.remove(|w| {
-            matches!(w, DaemonWarning::UnknownPublish { id } if !still_unknown.contains(id))
-        });
+        self.warnings.remove(
+            |w| matches!(w, DaemonWarning::UnknownPublish { id } if !still_unknown.contains(id)),
+        );
     }
 
     /// Reconcile `Unknown` publish rows of `repo` against a verified remote

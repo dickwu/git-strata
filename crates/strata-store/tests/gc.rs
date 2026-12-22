@@ -7,8 +7,8 @@ mod support;
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::macos::fs::MetadataExt as _;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -18,8 +18,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use strata_store::*;
 use strata_types::{
-    BaseGen, BaseManifest, Batch, BlobId, Checkpoint, CheckpointId, CheckpointReason, Code, CommitOid, DepsSet, DepsSetId,
-    EntryKind, OverlayEntry, ReleaseGroup, RepoName, RepoPath, SessionId, SessionManifest, StrataError, TreeOid, WorkspaceState,
+    BaseGen, BaseManifest, Batch, BlobId, Checkpoint, CheckpointId, CheckpointReason, Code,
+    CommitOid, DepsSet, DepsSetId, EntryKind, OverlayEntry, ReleaseGroup, RepoName, RepoPath,
+    SessionId, SessionManifest, StrataError, TreeOid, WorkspaceState,
 };
 use support::*;
 
@@ -34,7 +35,13 @@ fn repo(s: &str) -> RepoName {
 /// Letters outside hex map onto distinct digits so tests can keep mnemonic names.
 fn set_id(c: char) -> DepsSetId {
     let c = match c {
-        'x' => '1', 'y' => '2', 'z' => '3', 'w' => '4', 'r' => '5', 'q' => '6', 's' => '7',
+        'x' => '1',
+        'y' => '2',
+        'z' => '3',
+        'w' => '4',
+        'r' => '5',
+        'q' => '6',
+        's' => '7',
         c => c,
     };
     DepsSetId::try_from(c.to_string().repeat(64)).unwrap()
@@ -55,7 +62,11 @@ fn t(secs: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs)
 }
 fn g(tr: char, d: char) -> BaseGen {
-    BaseGen { repo: repo("app"), tree: tree(tr), deps: set_id(d) }
+    BaseGen {
+        repo: repo("app"),
+        tree: tree(tr),
+        deps: set_id(d),
+    }
 }
 fn mk(p: &Path) {
     fs::create_dir_all(p).unwrap();
@@ -63,7 +74,12 @@ fn mk(p: &Path) {
 }
 fn chflags(p: &Path, flags: u32) {
     let c = CString::new(p.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::lchflags(c.as_ptr(), flags) }, 0, "chflags {}", p.display());
+    assert_eq!(
+        unsafe { libc::lchflags(c.as_ptr(), flags) },
+        0,
+        "chflags {}",
+        p.display()
+    );
 }
 fn flags(p: &Path) -> u32 {
     fs::symlink_metadata(p).unwrap().st_flags()
@@ -77,7 +93,11 @@ fn mode(p: &Path) -> u32 {
 /// mtime 2020 (ctime stays now).
 fn old_mtime(p: &Path) {
     let _w = support::spawn_window();
-    let st = Command::new("touch").args(["-h", "-t", "202001010000"]).arg(p).status().unwrap();
+    let st = Command::new("touch")
+        .args(["-h", "-t", "202001010000"])
+        .arg(p)
+        .status()
+        .unwrap();
     assert!(st.success());
 }
 fn exists(p: &Path) -> bool {
@@ -105,19 +125,36 @@ fn deps(s: &Store, d: char) {
         toolchain: "none".into(),
         dirs: vec![],
     };
-    s.record_deps_set(&set, DepsOrigin::Empty, None, t(1)).unwrap();
+    s.record_deps_set(&set, DepsOrigin::Empty, None, t(1))
+        .unwrap();
 }
 /// Register `b` at `t(at)` and give it a directory with one file.
 fn reg(s: &Store, b: &BaseGen, at: u64) {
-    let m = BaseManifest { tree: b.tree.clone(), entries: BTreeMap::new() };
+    let m = BaseManifest {
+        tree: b.tree.clone(),
+        entries: BTreeMap::new(),
+    };
     s.record_base_gen(b, &m, t(at)).unwrap();
     mk(&s.base_dir(b));
 }
 fn has_gen(env: &Env, b: &BaseGen) -> bool {
-    count(env, &format!("SELECT count(*) FROM base_gens WHERE tree = '{}' AND deps = '{}'", b.tree.as_str(), b.deps.as_str())) == 1
+    count(
+        env,
+        &format!(
+            "SELECT count(*) FROM base_gens WHERE tree = '{}' AND deps = '{}'",
+            b.tree.as_str(),
+            b.deps.as_str()
+        ),
+    ) == 1
 }
 fn has_set(env: &Env, d: char) -> bool {
-    count(env, &format!("SELECT count(*) FROM deps_sets WHERE id = '{}'", set_id(d).as_str())) == 1
+    count(
+        env,
+        &format!(
+            "SELECT count(*) FROM deps_sets WHERE id = '{}'",
+            set_id(d).as_str()
+        ),
+    ) == 1
 }
 /// Deps `a` and generation app/1/a (at t(1)).
 fn setup() -> (Env, Store) {
@@ -131,19 +168,56 @@ fn session(env: &Env, s: &Store, name: &str, b: &BaseGen) -> SessionId {
     let id = sess(name);
     let root = env.root.join("sessions").join(id.as_str());
     let mut repos = BTreeMap::new();
-    repos.insert(repo("app"), WorkspaceState { base: b.clone(), head: head('1'), path: root.join("app"), tracked: true });
-    s.create_session(&SessionManifest { id: id.clone(), ticket: None, agent: None, root, repos }, t(10)).unwrap();
-    assert!(s.set_lifecycle(&id, Lifecycle::Creating, Lifecycle::Active, None, t(11)).unwrap());
+    repos.insert(
+        repo("app"),
+        WorkspaceState {
+            base: b.clone(),
+            head: head('1'),
+            path: root.join("app"),
+            tracked: true,
+        },
+    );
+    s.create_session(
+        &SessionManifest {
+            id: id.clone(),
+            ticket: None,
+            agent: None,
+            root,
+            repos,
+        },
+        t(10),
+    )
+    .unwrap();
+    assert!(
+        s.set_lifecycle(&id, Lifecycle::Creating, Lifecycle::Active, None, t(11))
+            .unwrap()
+    );
     id
 }
 fn remove(s: &Store, id: &SessionId) {
-    assert!(s.set_lifecycle(id, Lifecycle::Active, Lifecycle::Removing, None, t(12)).unwrap());
-    assert!(s.set_lifecycle(id, Lifecycle::Removing, Lifecycle::Removed, None, t(13)).unwrap());
+    assert!(
+        s.set_lifecycle(id, Lifecycle::Active, Lifecycle::Removing, None, t(12))
+            .unwrap()
+    );
+    assert!(
+        s.set_lifecycle(id, Lifecycle::Removing, Lifecycle::Removed, None, t(13))
+            .unwrap()
+    );
 }
 fn added(p: &str, b: &BlobId) -> OverlayEntry {
-    OverlayEntry { path: rp(p), kind: EntryKind::Added { blob: b.clone() }, mode: 0o100644 }
+    OverlayEntry {
+        path: rp(p),
+        kind: EntryKind::Added { blob: b.clone() },
+        mode: 0o100644,
+    }
 }
-fn cp(s: &Store, id: &SessionId, b: &BaseGen, reason: CheckpointReason, entries: Vec<OverlayEntry>) -> CheckpointId {
+fn cp(
+    s: &Store,
+    id: &SessionId,
+    b: &BaseGen,
+    reason: CheckpointReason,
+    entries: Vec<OverlayEntry>,
+) -> CheckpointId {
     s.record_checkpoint(Checkpoint {
         id: CheckpointId::try_from(999u64).unwrap(),
         session: id.clone(),
@@ -156,10 +230,15 @@ fn cp(s: &Store, id: &SessionId, b: &BaseGen, reason: CheckpointReason, entries:
     .unwrap()
 }
 fn manual() -> CheckpointReason {
-    CheckpointReason::Manual { message: "m".into() }
+    CheckpointReason::Manual {
+        message: "m".into(),
+    }
 }
 fn blob_path(env: &Env, id: &BlobId) -> PathBuf {
-    env.store_dir().join("blobs").join(&id.as_str()[..2]).join(id.as_str())
+    env.store_dir()
+        .join("blobs")
+        .join(&id.as_str()[..2])
+        .join(id.as_str())
 }
 /// Same length, different bytes.
 fn corrupt(p: &Path) {
@@ -177,11 +256,20 @@ fn rewrite(p: &Path, bytes: &[u8]) {
 }
 fn outcomes(env: &Env, scope: Option<&str>) -> Vec<String> {
     let (c, _) = raw(&env.db(), false);
-    let mut q = c.prepare("SELECT outcome FROM gc_runs WHERE scope IS ?1 ORDER BY id").unwrap();
-    q.query_map([scope], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+    let mut q = c
+        .prepare("SELECT outcome FROM gc_runs WHERE scope IS ?1 ORDER BY id")
+        .unwrap();
+    q.query_map([scope], |r| r.get::<_, String>(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
 }
 fn interrupted() -> StrataError {
-    StrataError { code: Code::Unknown, message: "x".into(), detail: Some(serde_json::json!({ "reason": "interrupted" })) }
+    StrataError {
+        code: Code::Unknown,
+        message: "x".into(),
+        detail: Some(serde_json::json!({ "reason": "interrupted" })),
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -204,7 +292,10 @@ fn gc_keeps_referenced_generations() {
     // a referenced blob row cannot be deleted even with the gate open
     {
         let (c, _gate) = raw(&env.db(), true);
-        assert!(c.execute("DELETE FROM blobs WHERE id = ?1", [x.as_str()]).is_err());
+        assert!(
+            c.execute("DELETE FROM blobs WHERE id = ?1", [x.as_str()])
+                .is_err()
+        );
     }
     remove(&s, &a);
     let r = s.gc(K0).unwrap();
@@ -224,8 +315,28 @@ fn gc_keeps_base_of_every_retained_checkpoint() {
     let a = session(&env, &s, "aaaaaaaa", &g1);
     let x = s.put_bytes(b"on g1").unwrap();
     cp(&s, &a, &g1, manual(), vec![added("f", &x)]);
-    let n = s.begin_move(&a, &repo("app"), &g2, &head('2'), &env.root.join("sessions/s-aaaaaaaa/stage"), t(20)).unwrap();
-    assert!(s.set_move_state(&a, &repo("app"), n, MoveState::Preparing, MoveState::Swapping, Some(&[]), t(21)).unwrap());
+    let n = s
+        .begin_move(
+            &a,
+            &repo("app"),
+            &g2,
+            &head('2'),
+            &env.root.join("sessions/s-aaaaaaaa/stage"),
+            t(20),
+        )
+        .unwrap();
+    assert!(
+        s.set_move_state(
+            &a,
+            &repo("app"),
+            n,
+            MoveState::Preparing,
+            MoveState::Swapping,
+            Some(&[]),
+            t(21)
+        )
+        .unwrap()
+    );
     s.finish_move(&a, &repo("app"), n, &[], t(22)).unwrap();
     floor0(&s);
     s.gc_repo(&repo("app"), K0).unwrap();
@@ -233,7 +344,10 @@ fn gc_keeps_base_of_every_retained_checkpoint() {
     remove(&s, &a);
     s.gc(FOREVER).unwrap();
     s.gc_repo(&repo("app"), K0).unwrap();
-    assert!(has_gen(&env, &g1), "removed session within keep still pins G1 through its checkpoint");
+    assert!(
+        has_gen(&env, &g1),
+        "removed session within keep still pins G1 through its checkpoint"
+    );
     assert_eq!(s.gc(K0).unwrap().sessions, 1);
     s.gc_repo(&repo("app"), K0).unwrap();
     assert!(!has_gen(&env, &g1) && !s.base_dir(&g1).exists());
@@ -246,7 +360,13 @@ fn gc_reclaims_removed_sessions_after_keep() {
     let g1 = g('1', 'a');
     let a = session(&env, &s, "aaaaaaaa", &g1);
     let x = s.put_bytes(b"only a").unwrap();
-    cp(&s, &a, &g1, CheckpointReason::BeforeRemove, vec![added("f", &x), added("g", &x)]);
+    cp(
+        &s,
+        &a,
+        &g1,
+        CheckpointReason::BeforeRemove,
+        vec![added("f", &x), added("g", &x)],
+    );
     let np = NewProposal {
         repo: repo("app"),
         origin: Some(a.clone()),
@@ -267,10 +387,31 @@ fn gc_reclaims_removed_sessions_after_keep() {
     assert_eq!(count(&env, "SELECT count(*) FROM deps_proposals"), 1);
     let r = s.gc(K0).unwrap();
     assert!(s.session(&a).unwrap().is_none());
-    for tbl in ["workspaces", "seeds", "move_intents", "checkpoints", "overlay_entries", "deps_proposals", "blobs"] {
-        assert_eq!(count(&env, &format!("SELECT count(*) FROM {tbl}")), 0, "{tbl}");
+    for tbl in [
+        "workspaces",
+        "seeds",
+        "move_intents",
+        "checkpoints",
+        "overlay_entries",
+        "deps_proposals",
+        "blobs",
+    ] {
+        assert_eq!(
+            count(&env, &format!("SELECT count(*) FROM {tbl}")),
+            0,
+            "{tbl}"
+        );
     }
-    assert_eq!((r.sessions, r.checkpoints, r.overlay_entries, r.proposals, r.blobs), (1, 1, 2, 1, 1));
+    assert_eq!(
+        (
+            r.sessions,
+            r.checkpoints,
+            r.overlay_entries,
+            r.proposals,
+            r.blobs
+        ),
+        (1, 1, 2, 1, 1)
+    );
     assert!(!blob_path(&env, &x).exists());
 }
 
@@ -312,23 +453,47 @@ fn gc_keeps_pending_proposal_deps() {
         tree: Some(tree('1')),
         head: Some(head('1')),
     };
-    let pending = s.record_proposal(&p('a', 'b'), None, t(30)).unwrap().unwrap();
-    let aw = NewProposal { origin: Some(live.clone()), tree: None, head: None, ..p('a', 'c') };
+    let pending = s
+        .record_proposal(&p('a', 'b'), None, t(30))
+        .unwrap()
+        .unwrap();
+    let aw = NewProposal {
+        origin: Some(live.clone()),
+        tree: None,
+        head: None,
+        ..p('a', 'c')
+    };
     s.record_proposal(&aw, None, t(30)).unwrap().unwrap();
-    let main = DepsMain { repo: repo("app"), tree: tree('1'), head: head('1'), inputs_hash: "3".repeat(64), set: set_id('d'), observed: t(31) };
+    let main = DepsMain {
+        repo: repo("app"),
+        tree: tree('1'),
+        head: head('1'),
+        inputs_hash: "3".repeat(64),
+        set: set_id('d'),
+        observed: t(31),
+    };
     assert!(s.set_deps_main(&main, None).unwrap().0);
     floor0(&s);
     s.gc(K0).unwrap();
     let r = s.gc_repo(&repo("app"), K0).unwrap();
     assert_eq!(r.deps_sets, 2, "{r:?}");
     for d in ['b', 'c', 'd', 'f'] {
-        assert!(has_set(&env, d) && s.deps_dir(&repo("app"), &set_id(d)).exists(), "{d}");
+        assert!(
+            has_set(&env, d) && s.deps_dir(&repo("app"), &set_id(d)).exists(),
+            "{d}"
+        );
     }
     for d in ['a', 'e'] {
-        assert!(!has_set(&env, d) && !s.deps_dir(&repo("app"), &set_id(d)).exists(), "{d}");
+        assert!(
+            !has_set(&env, d) && !s.deps_dir(&repo("app"), &set_id(d)).exists(),
+            "{d}"
+        );
     }
     // decided past keep: the proposal goes, then its to-set
-    assert!(s.decide_proposal(pending, ProposalDecision::Applied, t(40)).unwrap());
+    assert!(
+        s.decide_proposal(pending, ProposalDecision::Applied, t(40))
+            .unwrap()
+    );
     assert_eq!(s.gc(K0).unwrap().proposals, 1);
     s.gc_repo(&repo("app"), K0).unwrap();
     assert!(!has_set(&env, 'b'));
@@ -343,7 +508,9 @@ fn gc_reclaims_closed_attempts_keeps_failed_scenes() {
     for d in ['a', 'b', 'c'] {
         deps(&s, d);
     }
-    let sealed = s.begin_deps_attempt(&r, &set_id('x'), AttemptKind::Build, t(20)).unwrap();
+    let sealed = s
+        .begin_deps_attempt(&r, &set_id('x'), AttemptKind::Build, t(20))
+        .unwrap();
     let set = DepsSet {
         id: set_id('x'),
         repo: r.clone(),
@@ -352,23 +519,47 @@ fn gc_reclaims_closed_attempts_keeps_failed_scenes() {
         toolchain: "none".into(),
         dirs: vec![],
     };
-    s.record_deps_set(&set, DepsOrigin::Build, Some(sealed), t(21)).unwrap();
-    let refused = s.begin_deps_attempt(&r, &set_id('y'), AttemptKind::Build, t(22)).unwrap();
-    assert!(s.end_deps_attempt(refused, AttemptState::Refused, &interrupted(), t(23)).unwrap());
-    let failed = s.begin_deps_attempt(&r, &set_id('z'), AttemptKind::Build, t(24)).unwrap();
-    let staging = s.deps_attempts(Some(&r)).unwrap().into_iter().find(|a| a.id == failed).unwrap().staging;
+    s.record_deps_set(&set, DepsOrigin::Build, Some(sealed), t(21))
+        .unwrap();
+    let refused = s
+        .begin_deps_attempt(&r, &set_id('y'), AttemptKind::Build, t(22))
+        .unwrap();
+    assert!(
+        s.end_deps_attempt(refused, AttemptState::Refused, &interrupted(), t(23))
+            .unwrap()
+    );
+    let failed = s
+        .begin_deps_attempt(&r, &set_id('z'), AttemptKind::Build, t(24))
+        .unwrap();
+    let staging = s
+        .deps_attempts(Some(&r))
+        .unwrap()
+        .into_iter()
+        .find(|a| a.id == failed)
+        .unwrap()
+        .staging;
     mk(&staging);
-    assert!(s.end_deps_attempt(failed, AttemptState::Failed, &interrupted(), t(25)).unwrap());
+    assert!(
+        s.end_deps_attempt(failed, AttemptState::Failed, &interrupted(), t(25))
+            .unwrap()
+    );
     floor0(&s);
     let rep = s.gc(K0).unwrap();
     assert_eq!(rep.attempts, 2);
-    let left: Vec<u64> = s.deps_attempts(Some(&r)).unwrap().into_iter().map(|a| a.id).collect();
+    let left: Vec<u64> = s
+        .deps_attempts(Some(&r))
+        .unwrap()
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
     assert_eq!(left, vec![failed]);
     assert!(staging.exists());
     fs::remove_dir_all(&staging).unwrap();
     assert_eq!(s.gc(K0).unwrap().attempts, 1);
     assert!(s.deps_attempts(Some(&r)).unwrap().is_empty());
-    let next = s.begin_deps_attempt(&r, &set_id('w'), AttemptKind::Adopt, t(30)).unwrap();
+    let next = s
+        .begin_deps_attempt(&r, &set_id('w'), AttemptKind::Adopt, t(30))
+        .unwrap();
     assert!(next > failed, "attempt ids are never reused");
 }
 
@@ -419,7 +610,10 @@ fn gc_spares_in_flight_put_with_old_mtime() {
             tx.send(()).unwrap();
             r
         });
-        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "gc must wait for the put's L3");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "gc must wait for the put's L3"
+        );
         s.release();
         let id = put.join().unwrap().unwrap();
         let r = gc.join().unwrap().unwrap();
@@ -458,14 +652,30 @@ fn gc_skips_paths_of_open_intents_and_attempts() {
     // can never own a path inside bases/; its staging is simply left alone.
     let odd = env.root.join("sessions/s-aaaaaaaa/.move-stage");
     mk(&odd);
-    let n = s.begin_move(&a, &r, &g('2', 'a'), &head('2'), &odd, t(20)).unwrap();
-    let running = s.begin_deps_attempt(&r, &set_id('r'), AttemptKind::Build, t(20)).unwrap();
-    let failed = s.begin_deps_attempt(&r, &set_id('q'), AttemptKind::Build, t(20)).unwrap();
-    let st = |id: u64| s.deps_attempts(Some(&r)).unwrap().into_iter().find(|x| x.id == id).unwrap().staging;
+    let n = s
+        .begin_move(&a, &r, &g('2', 'a'), &head('2'), &odd, t(20))
+        .unwrap();
+    let running = s
+        .begin_deps_attempt(&r, &set_id('r'), AttemptKind::Build, t(20))
+        .unwrap();
+    let failed = s
+        .begin_deps_attempt(&r, &set_id('q'), AttemptKind::Build, t(20))
+        .unwrap();
+    let st = |id: u64| {
+        s.deps_attempts(Some(&r))
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == id)
+            .unwrap()
+            .staging
+    };
     let (rs, fs_) = (st(running), st(failed));
     mk(&rs);
     mk(&fs_);
-    assert!(s.end_deps_attempt(failed, AttemptState::Failed, &interrupted(), t(21)).unwrap());
+    assert!(
+        s.end_deps_attempt(failed, AttemptState::Failed, &interrupted(), t(21))
+            .unwrap()
+    );
     floor0(&s);
     s.gc(K0).unwrap();
     s.gc_repo(&r, K0).unwrap();
@@ -473,7 +683,18 @@ fn gc_skips_paths_of_open_intents_and_attempts() {
         assert!(p.join("f").exists(), "{}", p.display());
     }
     assert!(has_gen(&env, &g('2', 'a')), "target of an open intent");
-    assert!(s.set_move_state(&a, &r, n, MoveState::Preparing, MoveState::Refused, None, t(22)).unwrap());
+    assert!(
+        s.set_move_state(
+            &a,
+            &r,
+            n,
+            MoveState::Preparing,
+            MoveState::Refused,
+            None,
+            t(22)
+        )
+        .unwrap()
+    );
     s.gc_repo(&r, K0).unwrap();
     assert!(rs.exists() && fs_.exists());
 }
@@ -550,8 +771,24 @@ fn gc_rechecks_pins_written_after_its_snapshot() {
         let h = sc.spawn(|| s.gc_repo(&r, K0));
         s.wait_paused();
         let a = session(&env, &s, "aaaaaaaa", &g1);
-        let n = s.begin_move(&a, &r, &g2, &head('2'), &env.root.join("sessions/s-aaaaaaaa/stage"), t(20)).unwrap();
-        let main = DepsMain { repo: r.clone(), tree: tree('1'), head: head('1'), inputs_hash: "3".repeat(64), set: set_id('s'), observed: t(31) };
+        let n = s
+            .begin_move(
+                &a,
+                &r,
+                &g2,
+                &head('2'),
+                &env.root.join("sessions/s-aaaaaaaa/stage"),
+                t(20),
+            )
+            .unwrap();
+        let main = DepsMain {
+            repo: r.clone(),
+            tree: tree('1'),
+            head: head('1'),
+            inputs_hash: "3".repeat(64),
+            set: set_id('s'),
+            observed: t(31),
+        };
         assert!(s.set_deps_main(&main, None).unwrap().0);
         s.release();
         let rep = h.join().unwrap().unwrap();
@@ -565,10 +802,28 @@ fn gc_rechecks_pins_written_after_its_snapshot() {
     }
     assert!(has_set(&env, 's') && sd.join("f").exists());
     assert!(trash(&env).is_empty());
-    assert_ne!(mode(&s.base_dir(&g1)) & 0o200, 0, "prepared roots are not restored");
+    assert_ne!(
+        mode(&s.base_dir(&g1)) & 0o200,
+        0,
+        "prepared roots are not restored"
+    );
     let (a, n, main) = a;
-    assert!(s.set_move_state(&a, &r, n, MoveState::Preparing, MoveState::Refused, None, t(22)).unwrap());
-    let other = DepsMain { set: set_id('a'), ..main.clone() };
+    assert!(
+        s.set_move_state(
+            &a,
+            &r,
+            n,
+            MoveState::Preparing,
+            MoveState::Refused,
+            None,
+            t(22)
+        )
+        .unwrap()
+    );
+    let other = DepsMain {
+        set: set_id('a'),
+        ..main.clone()
+    };
     assert!(s.set_deps_main(&other, Some(&main)).unwrap().0);
     let rep = s.gc_repo(&r, K0).unwrap();
     assert_eq!((rep.base_gens, rep.deps_sets), (1, 1), "{rep:?}");
@@ -589,8 +844,19 @@ fn gc_refuses_publish_pins_between_batches() {
     thread::scope(|sc| {
         let h = sc.spawn(|| s.gc(K0));
         s.wait_paused();
-        let group = ReleaseGroup { id: 1, batches: vec![Batch { session: a.clone(), repo: repo("app"), checkpoint: c1, paths: vec![rp("f")] }] };
-        assert_code(&s.record_publish(&group, t(60)).unwrap_err(), Code::NoSuchSession);
+        let group = ReleaseGroup {
+            id: 1,
+            batches: vec![Batch {
+                session: a.clone(),
+                repo: repo("app"),
+                checkpoint: c1,
+                paths: vec![rp("f")],
+            }],
+        };
+        assert_code(
+            &s.record_publish(&group, t(60)).unwrap_err(),
+            Code::NoSuchSession,
+        );
         assert_eq!(count(&env, "SELECT count(*) FROM publishes"), 0);
         assert_eq!(count(&env, "SELECT count(*) FROM publish_items"), 0);
         let e = s.checkpoint(&a, c1).unwrap_err();
@@ -617,7 +883,9 @@ fn gc_retires_stale_base_staging() {
     // APFS is case-insensitive: pick a name that differs from every lowercase one
     let upper = stg.join("ABCDEF0123456789ABCDEF0123456789");
     mk(&upper);
-    let dstg = env.root.join("deps/app/.staging/0123456789abcdef0123456789abcdef");
+    let dstg = env
+        .root
+        .join("deps/app/.staging/0123456789abcdef0123456789abcdef");
     mk(&dstg);
     s.arm(Seam::AgeFloor { secs: 1 });
     thread::sleep(Duration::from_millis(1100));
@@ -630,7 +898,11 @@ fn gc_retires_stale_base_staging() {
         assert!(p.exists(), "{}", p.display());
     }
     // the builder's registration rename now fails: nothing appears
-    let e = fs::rename(old.join("tree"), env.root.join("bases/app").join(tree('5').as_str())).unwrap_err();
+    let e = fs::rename(
+        old.join("tree"),
+        env.root.join("bases/app").join(tree('5').as_str()),
+    )
+    .unwrap_err();
     assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
     assert!(!env.root.join("bases/app").join(tree('5').as_str()).exists());
 }
@@ -686,13 +958,28 @@ fn gc_deletes_supersede_chains_across_batches() {
         tree: origin.is_none().then(|| tree('1')),
         head: origin.is_none().then(|| head('1')),
     };
-    let p1 = s.record_proposal(&np('b', Some(live.clone())), None, t(30)).unwrap().unwrap();
-    let p2 = s.record_proposal(&np('c', None), None, t(31)).unwrap().unwrap();
+    let p1 = s
+        .record_proposal(&np('b', Some(live.clone())), None, t(30))
+        .unwrap()
+        .unwrap();
+    let p2 = s
+        .record_proposal(&np('c', None), None, t(31))
+        .unwrap()
+        .unwrap();
     // p2 (newer) superseded by p1 (older)
-    assert!(s.promote_proposal(p1, &tree('1'), &head('1'), t(32)).unwrap());
+    assert!(
+        s.promote_proposal(p1, &tree('1'), &head('1'), t(32))
+            .unwrap()
+    );
     // p1 superseded by p3 (newer)
-    let p3 = s.record_proposal(&np('d', None), Some(p1), t(33)).unwrap().unwrap();
-    assert!(s.decide_proposal(p3, ProposalDecision::Applied, t(34)).unwrap());
+    let p3 = s
+        .record_proposal(&np('d', None), Some(p1), t(33))
+        .unwrap()
+        .unwrap();
+    assert!(
+        s.decide_proposal(p3, ProposalDecision::Applied, t(34))
+            .unwrap()
+    );
     let all = s.proposals(None, false).unwrap();
     let by: BTreeMap<_, _> = all.iter().map(|p| (p.id, p.superseded_by)).collect();
     assert_eq!(by[&p2], Some(p1));
@@ -704,15 +991,38 @@ fn gc_deletes_supersede_chains_across_batches() {
     assert_eq!(count(&env, "SELECT count(*) FROM deps_proposals"), 0);
     // a kept (pending) row stays; the decided row pointing at it may go,
     // since nothing kept references it through superseded_by
-    let q1 = s.record_proposal(&np('b', None), None, t(40)).unwrap().unwrap();
-    let q2 = s.record_proposal(&np('c', None), Some(q1), t(41)).unwrap().unwrap();
+    let q1 = s
+        .record_proposal(&np('b', None), None, t(40))
+        .unwrap()
+        .unwrap();
+    let q2 = s
+        .record_proposal(&np('c', None), Some(q1), t(41))
+        .unwrap()
+        .unwrap();
     s.gc(K0).unwrap();
-    let left: Vec<_> = s.proposals(None, false).unwrap().into_iter().map(|p| p.id).collect();
-    assert_eq!(left, vec![q2], "q1 is superseded and past keep; q2 is pending");
+    let left: Vec<_> = s
+        .proposals(None, false)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    assert_eq!(
+        left,
+        vec![q2],
+        "q1 is superseded and past keep; q2 is pending"
+    );
     // with a keep no row is past, the superseded row stays as well
-    let q3 = s.record_proposal(&np('d', None), Some(q2), t(42)).unwrap().unwrap();
+    let q3 = s
+        .record_proposal(&np('d', None), Some(q2), t(42))
+        .unwrap()
+        .unwrap();
     s.gc(FOREVER).unwrap();
-    let left: Vec<_> = s.proposals(None, false).unwrap().into_iter().map(|p| p.id).collect();
+    let left: Vec<_> = s
+        .proposals(None, false)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     assert_eq!(left, vec![q2, q3]);
 }
 
@@ -731,7 +1041,10 @@ fn symlink_put_never_retakes_the_blob_gate() {
         thread::sleep(Duration::from_millis(200)); // gc queues on L3 exclusive
         s.release();
         let started = Instant::now();
-        let id = rx.recv_timeout(Duration::from_secs(1)).expect("put returned within 1 s").unwrap();
+        let id = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("put returned within 1 s")
+            .unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert_eq!(id.as_str(), blake3::hash(b"target text").to_hex().as_str());
         gc.join().unwrap().unwrap();
@@ -748,18 +1061,42 @@ fn gc_keeps_open_publish_scenes() {
     let a = session(&env, &s, "aaaaaaaa", &g1);
     let x = s.put_bytes(b"x").unwrap();
     let c1 = cp(&s, &a, &g1, manual(), vec![added("f", &x)]);
-    let group = ReleaseGroup { id: 1, batches: vec![Batch { session: a.clone(), repo: repo("app"), checkpoint: c1, paths: vec![rp("f")] }] };
+    let group = ReleaseGroup {
+        id: 1,
+        batches: vec![Batch {
+            session: a.clone(),
+            repo: repo("app"),
+            checkpoint: c1,
+            paths: vec![rp("f")],
+        }],
+    };
     let p = s.record_publish(&group, t(60)).unwrap();
     remove(&s, &a);
     assert_eq!(s.gc(K0).unwrap().sessions, 0);
     assert!(s.session(&a).unwrap().is_some());
-    assert!(s.set_publish_phase(p, PublishPhase::Running, PublishPhase::Unknown, None, t(61)).unwrap());
+    assert!(
+        s.set_publish_phase(p, PublishPhase::Running, PublishPhase::Unknown, None, t(61))
+            .unwrap()
+    );
     assert_eq!(s.gc(K0).unwrap().sessions, 0);
     assert_eq!(s.checkpoint(&a, c1).unwrap().entries.len(), 1);
-    assert!(s.set_publish_phase(p, PublishPhase::Unknown, PublishPhase::Done, Some(&serde_json::json!({})), t(62)).unwrap());
+    assert!(
+        s.set_publish_phase(
+            p,
+            PublishPhase::Unknown,
+            PublishPhase::Done,
+            Some(&serde_json::json!({})),
+            t(62)
+        )
+        .unwrap()
+    );
     assert_eq!(s.gc(K0).unwrap().sessions, 1);
     assert!(s.session(&a).unwrap().is_none());
-    assert_eq!(count(&env, "SELECT count(*) FROM publish_items"), 1, "publish rows are never deleted");
+    assert_eq!(
+        count(&env, "SELECT count(*) FROM publish_items"),
+        1,
+        "publish rows are never deleted"
+    );
 }
 
 #[test]
@@ -782,7 +1119,10 @@ fn gc_retires_dirs_through_trash_and_resumes() {
     let e = s.gc_repo(&repo("app"), K0).unwrap_err();
     assert_code(&e, Code::Unknown);
     assert_eq!(e.detail.as_ref().unwrap()["outcome"], "partial");
-    assert!(!has_gen(&env, &g1) && !has_gen(&env, &g2), "committed batches stay");
+    assert!(
+        !has_gen(&env, &g1) && !has_gen(&env, &g2),
+        "committed batches stay"
+    );
     assert_eq!([d1.exists(), d2.exists()].iter().filter(|x| **x).count(), 1);
     let r = s.gc_repo(&repo("app"), K0).unwrap();
     assert_eq!(r.dirs_retired, 1);
@@ -791,8 +1131,15 @@ fn gc_retires_dirs_through_trash_and_resumes() {
     // a symlink in trash pointing outside the root: only the link goes
     let outside = env.dir.path().join("outside");
     mk(&outside);
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
-    symlink(&outside, env.store_dir().join(format!("trash/{now_ms}-link"))).unwrap();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    symlink(
+        &outside,
+        env.store_dir().join(format!("trash/{now_ms}-link")),
+    )
+    .unwrap();
     let r = s.gc(K0).unwrap();
     assert_eq!(r.trash_removed, 0, "younger than the floor");
     s.arm(Seam::AgeFloor { secs: 0 });
@@ -814,7 +1161,10 @@ fn gc_touches_nothing_outside_its_areas() {
         env.root.join("sessions/s-whatever/app/file"),
         env.root.join("bases/app/.tmp-export/x"),
         env.root.join("bases/app/not-a-key/x"),
-        env.root.join("bases/app").join(tree('1').as_str()).join("not-deps/x"),
+        env.root
+            .join("bases/app")
+            .join(tree('1').as_str())
+            .join("not-deps/x"),
     ];
     for p in &keep {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -866,8 +1216,14 @@ fn gc_scrub_reports_corrupt_and_resumes_from_cursor() {
     let (env, s) = setup();
     let g1 = g('1', 'a');
     let a = session(&env, &s, "aaaaaaaa", &g1);
-    let mut ids: Vec<BlobId> = (0..4u8).map(|i| s.put_bytes(&vec![b'a' + i; 3000]).unwrap()).collect();
-    let entries = ids.iter().enumerate().map(|(i, b)| added(&format!("f{i}"), b)).collect();
+    let mut ids: Vec<BlobId> = (0..4u8)
+        .map(|i| s.put_bytes(&vec![b'a' + i; 3000]).unwrap())
+        .collect();
+    let entries = ids
+        .iter()
+        .enumerate()
+        .map(|(i, b)| added(&format!("f{i}"), b))
+        .collect();
     cp(&s, &a, &g1, manual(), entries);
     ids.sort_by(|x, y| x.as_str().cmp(y.as_str()));
     let bad = ids[2].clone();
@@ -878,7 +1234,11 @@ fn gc_scrub_reports_corrupt_and_resumes_from_cursor() {
     let r3 = s.gc(FOREVER).unwrap();
     assert_eq!((r1.verified, r2.verified, r3.verified), (2, 2, 2));
     assert!(r1.corrupt.is_empty());
-    assert_eq!(r2.corrupt, vec![bad.clone()], "found in the run that reached it");
+    assert_eq!(
+        r2.corrupt,
+        vec![bad.clone()],
+        "found in the run that reached it"
+    );
     assert!(r3.corrupt.is_empty(), "wrapped to the start");
     let r4 = s.gc(FOREVER).unwrap();
     assert_eq!(r4.corrupt, vec![bad]);
@@ -898,7 +1258,11 @@ fn corrupt_blob_is_reported_never_overwritten() {
     assert_eq!(r.corrupt, vec![x.clone()]);
     assert_eq!(fs::read(&bp).unwrap(), broken);
     assert_eq!(s.put_bytes(b"precious bytes").unwrap(), x);
-    assert_eq!(fs::read(&bp).unwrap(), broken, "put never overwrites a stored copy");
+    assert_eq!(
+        fs::read(&bp).unwrap(),
+        broken,
+        "put never overwrites a stored copy"
+    );
     rewrite(&bp, b"precious bytes");
     s.verify_blob(&x).unwrap();
     assert!(s.gc(FOREVER).unwrap().corrupt.is_empty());
@@ -910,7 +1274,10 @@ fn gc_report_persisted_for_status() {
     let r1 = s.gc(K0).unwrap();
     assert_eq!(s.last_gc_report(None).unwrap(), Some(r1.clone()));
     let r2 = s.gc_repo(&repo("app"), K0).unwrap();
-    assert_eq!(s.last_gc_report(Some(&repo("app"))).unwrap(), Some(r2.clone()));
+    assert_eq!(
+        s.last_gc_report(Some(&repo("app"))).unwrap(),
+        Some(r2.clone())
+    );
     assert_eq!(s.last_gc_report(Some(&repo("lib"))).unwrap(), None);
     drop(s);
     let s = env.open();
@@ -933,13 +1300,15 @@ fn gc_report_persisted_for_status() {
     assert_eq!(outcomes(&env, None), vec!["complete", "complete"]);
 }
 
-
 #[test]
 fn gc_trash_removes_only_old_unreferenced_trash() {
     let (env, s) = setup();
     let t_dir = env.store_dir().join("trash");
     fs::create_dir_all(&t_dir).unwrap();
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     let old = now_ms - 2 * 3600 * 1000;
     let free = t_dir.join(format!("{old}-{}", "1".repeat(32)));
     let young = t_dir.join(format!("{now_ms}-{}", "2".repeat(32)));
@@ -965,7 +1334,11 @@ fn gc_trash_removes_only_old_unreferenced_trash() {
     assert_eq!(r.refused.len(), 2, "{r:?}");
     assert!(!exists(&free));
     assert!(young.exists() && by_row.exists() && by_extra.exists());
-    assert_eq!(count(&env, "SELECT count(*) FROM gc_runs"), before, "no gc_runs row");
+    assert_eq!(
+        count(&env, "SELECT count(*) FROM gc_runs"),
+        before,
+        "no gc_runs row"
+    );
     // nothing outside trash was touched
     assert!(s.base_dir(&g('1', 'a')).join("f").exists());
     // once nothing names them, they go (the floor still applies to `young`)
@@ -985,7 +1358,10 @@ fn gc_trash_step_spares_referenced_trash() {
     let (env, s) = setup();
     let t_dir = env.store_dir().join("trash");
     fs::create_dir_all(&t_dir).unwrap();
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
     let old = now_ms - 2 * 3600 * 1000;
     let free = t_dir.join(format!("{old}-{}", "1".repeat(32)));
     let by_row = t_dir.join(format!("{old}-{}", "3".repeat(32)));
@@ -1018,23 +1394,55 @@ fn gc_preview_counts_and_writes_nothing() {
     let b = session(&env, &s, "bbbbbbbb", &g1);
     let x = s.put_bytes(b"only a").unwrap();
     let y = s.put_bytes(b"shared").unwrap();
-    cp(&s, &a, &g1, CheckpointReason::BeforeRemove, vec![added("f", &x), added("g", &y)]);
-    cp(&s, &b, &g1, CheckpointReason::BeforeRemove, vec![added("g", &y)]);
+    cp(
+        &s,
+        &a,
+        &g1,
+        CheckpointReason::BeforeRemove,
+        vec![added("f", &x), added("g", &y)],
+    );
+    cp(
+        &s,
+        &b,
+        &g1,
+        CheckpointReason::BeforeRemove,
+        vec![added("g", &y)],
+    );
     remove(&s, &a);
     let t_dir = env.store_dir().join("trash");
     fs::create_dir_all(&t_dir).unwrap();
-    let old = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() - 2 * 3600 * 1000;
+    let old = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        - 2 * 3600 * 1000;
     mk(&t_dir.join(format!("{old}-{}", "1".repeat(32))));
     floor0(&s);
-    let tables = ["sessions", "checkpoints", "overlay_entries", "blobs", "gc_runs"];
-    let before: Vec<i64> = tables.iter().map(|t| count(&env, &format!("SELECT count(*) FROM {t}"))).collect();
+    let tables = [
+        "sessions",
+        "checkpoints",
+        "overlay_entries",
+        "blobs",
+        "gc_runs",
+    ];
+    let before: Vec<i64> = tables
+        .iter()
+        .map(|t| count(&env, &format!("SELECT count(*) FROM {t}")))
+        .collect();
     let p = s.gc_preview(FOREVER, &[]).unwrap();
     assert!(p.sessions.is_empty() && p.blobs == 0, "{p:?}");
     let p = s.gc_preview(K0, &[]).unwrap();
     assert_eq!(p.sessions, vec![a.as_str().to_owned()], "{p:?}");
     assert_eq!((p.blobs, p.blob_bytes), (1, 6), "only a's own blob: {p:?}");
-    assert_eq!((p.trash_eligible, p.trash_young, p.trash_refused.len()), (1, 0, 0), "{p:?}");
-    let after: Vec<i64> = tables.iter().map(|t| count(&env, &format!("SELECT count(*) FROM {t}"))).collect();
+    assert_eq!(
+        (p.trash_eligible, p.trash_young, p.trash_refused.len()),
+        (1, 0, 0),
+        "{p:?}"
+    );
+    let after: Vec<i64> = tables
+        .iter()
+        .map(|t| count(&env, &format!("SELECT count(*) FROM {t}")))
+        .collect();
     assert_eq!(before, after, "the preview wrote nothing");
     assert!(blob_path(&env, &x).exists());
     assert_eq!(trash(&env).len(), 1);
@@ -1047,10 +1455,20 @@ fn gc_preview_counts_and_writes_nothing() {
 #[test]
 fn gc_deletes_deps_auto_with_proposal() {
     let (env, s) = setup();
-    let p = NewProposal { repo: repo("app"), origin: None, from: set_id('a'), from_inputs: "a".repeat(64),
-        from_head: None, to: set_id('b'), to_inputs: "b".repeat(64), tree: Some(tree('1')), head: Some(head('1')) };
+    let p = NewProposal {
+        repo: repo("app"),
+        origin: None,
+        from: set_id('a'),
+        from_inputs: "a".repeat(64),
+        from_head: None,
+        to: set_id('b'),
+        to_inputs: "b".repeat(64),
+        tree: Some(tree('1')),
+        head: Some(head('1')),
+    };
     let id = s.record_proposal(&p, None, t(20)).unwrap().unwrap();
-    s.set_deps_auto(id, DepsAutoState::Ready, None, t(21)).unwrap();
+    s.set_deps_auto(id, DepsAutoState::Ready, None, t(21))
+        .unwrap();
     assert_eq!(s.gc(K0).unwrap().proposals, 0);
     assert!(s.deps_auto(id).unwrap().is_some());
     assert!(s.auto_applied(id, t(22)).unwrap());
@@ -1065,15 +1483,29 @@ fn sync_report_ours_blob_resolvable_after_edit() {
     let (env, s) = setup();
     let id = session(&env, &s, "livelive", &g('1', 'a'));
     let old = s.put_bytes(b"conflicting bytes before edit").unwrap();
-    let row = SyncReportRow { target: head('2'), generation: 1, path: rp("f"), kind: "text".into(),
-        ours_blob: Some(old.clone()), hunks: serde_json::json!([{"theirs_len": 1000000}]) };
-    s.put_sync_report(&id, &repo("app"), &head('2'), 1, &[row]).unwrap();
+    let row = SyncReportRow {
+        target: head('2'),
+        generation: 1,
+        path: rp("f"),
+        kind: "text".into(),
+        ours_blob: Some(old.clone()),
+        hunks: serde_json::json!([{"theirs_len": 1000000}]),
+    };
+    s.put_sync_report(&id, &repo("app"), &head('2'), 1, &[row])
+        .unwrap();
     // The new edit has no checkpoint reference to the old blob.
     s.put_bytes(b"new resolution bytes").unwrap();
     floor0(&s);
-    assert_eq!(s.gc_preview(K0, &[]).unwrap().blobs, 0, "report retains its registered blob");
+    assert_eq!(
+        s.gc_preview(K0, &[]).unwrap().blobs,
+        0,
+        "report retains its registered blob"
+    );
     assert_eq!(s.gc(K0).unwrap().blobs, 1);
-    assert_eq!(s.read_blob(&old, 1024).unwrap(), b"conflicting bytes before edit");
+    assert_eq!(
+        s.read_blob(&old, 1024).unwrap(),
+        b"conflicting bytes before edit"
+    );
     s.delete_sync_report(&id, &repo("app")).unwrap();
     assert_eq!(s.gc(K0).unwrap().blobs, 1);
 }
@@ -1134,7 +1566,10 @@ fn second_gc_is_busy_not_blocked() {
             assert_eq!(e.code, Code::Busy, "{e:?}");
             assert_eq!(e.detail.as_ref().unwrap()["reason"], "gc_running");
         }
-        assert!(t0.elapsed() < Duration::from_secs(5), "must not wait for the running gc");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "must not wait for the running gc"
+        );
         s.release();
         assert!(h.join().unwrap().unwrap().error.is_none());
     });
@@ -1153,7 +1588,11 @@ fn queued(env: &Env) -> usize {
 fn trash_entry(env: &Env, age_ms: u128, hex: char, files: usize) -> PathBuf {
     let t_dir = env.store_dir().join("trash");
     fs::create_dir_all(&t_dir).unwrap();
-    let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() - age_ms;
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        - age_ms;
     let d = t_dir.join(format!("{ms}-{}", hex.to_string().repeat(32)));
     for i in 0..files {
         let sub = d.join(format!("d{}", i % 2));
@@ -1184,7 +1623,12 @@ fn stage_then_purge_in_steps() {
     let mut steps = 0;
     let mut removed = 0;
     loop {
-        let r = s.purge_step(PurgeLimit { max_removed: 10, ..Default::default() }).unwrap();
+        let r = s
+            .purge_step(PurgeLimit {
+                max_removed: 10,
+                ..Default::default()
+            })
+            .unwrap();
         steps += 1;
         removed += r.files_removed;
         assert!(steps < 20 && r.stuck.is_empty());
@@ -1199,9 +1643,21 @@ fn stage_then_purge_in_steps() {
     assert_eq!(removed, 30 + 2 + 1, "files, 2 dirs and the entry itself");
     assert_eq!(queued(&env), 0);
     let p = s.purge_progress().unwrap();
-    assert_eq!((p.pending_entries, p.entries_removed, p.files_removed, p.running), (0, 1, 33, false), "{p:?}");
+    assert_eq!(
+        (
+            p.pending_entries,
+            p.entries_removed,
+            p.files_removed,
+            p.running
+        ),
+        (0, 1, 33, false),
+        "{p:?}"
+    );
     // an empty queue is a no-op
-    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap(), PurgeStep::default());
+    assert_eq!(
+        s.purge_step(PurgeLimit::default()).unwrap(),
+        PurgeStep::default()
+    );
     // young and referenced entries were left where they were
     assert!(young.exists() && by_extra.exists());
 }
@@ -1220,7 +1676,10 @@ fn stage_purge_now_skips_floor_keeps_refs() {
     assert_eq!((st.staged, st.young), (0, 2), "{st:?}");
     let st = s.trash_stage(&[], true).unwrap();
     assert_eq!((st.staged, st.young, st.refused.len()), (1, 0, 1), "{st:?}");
-    assert!(!exists(&young) && by_row.exists(), "the row-named entry stays");
+    assert!(
+        !exists(&young) && by_row.exists(),
+        "the row-named entry stays"
+    );
 }
 
 /// A restart loses nothing: the queue is a directory, a half-deleted entry
@@ -1230,7 +1689,12 @@ fn purge_resumes_after_reopen() {
     let (env, s) = setup();
     let e = trash_entry(&env, 2 * HOUR, '1', 40);
     assert_eq!(s.trash_stage(&[], false).unwrap().staged, 1);
-    let r = s.purge_step(PurgeLimit { max_removed: 15, ..Default::default() }).unwrap();
+    let r = s
+        .purge_step(PurgeLimit {
+            max_removed: 15,
+            ..Default::default()
+        })
+        .unwrap();
     assert!(r.halted && r.entries_removed == 0);
     drop(s);
     let s2 = env.open();
@@ -1253,17 +1717,31 @@ fn purge_step_holds_no_gc_lock() {
         polls.set(polls.get() + 1);
         if polls.get() == 1 {
             // a repo gc and a stage, mid-purge, neither Busy
-            s.gc_repo(&repo("app"), K0).expect("gc_repo is not blocked by the purger");
-            assert_eq!(s.trash_stage(&[], false).expect("stage is not blocked by the purger").staged, 1);
+            s.gc_repo(&repo("app"), K0)
+                .expect("gc_repo is not blocked by the purger");
+            assert_eq!(
+                s.trash_stage(&[], false)
+                    .expect("stage is not blocked by the purger")
+                    .staged,
+                1
+            );
         }
         false
     };
-    let r = s.purge_step(PurgeLimit { stop: Some(&stop), ..Default::default() }).unwrap();
+    let r = s
+        .purge_step(PurgeLimit {
+            stop: Some(&stop),
+            ..Default::default()
+        })
+        .unwrap();
     assert!(polls.get() >= 1);
     assert!(!r.halted, "{r:?}");
     // the entry staged mid-step was not in that step's listing; the next step takes it
     assert_eq!((queued(&env), trash(&env).len()), (1, 0));
-    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap().entries_removed, 1);
+    assert_eq!(
+        s.purge_step(PurgeLimit::default()).unwrap().entries_removed,
+        1
+    );
     assert_eq!(queued(&env), 0);
 }
 
@@ -1278,10 +1756,19 @@ fn purge_remembers_stuck_entries() {
     assert_eq!((r.entries_removed, r.stuck.len()), (0, 1), "{r:?}");
     assert_eq!(queued(&env), 1);
     let again = s.purge_step(PurgeLimit::default()).unwrap();
-    assert_eq!((again.entries_removed, again.stuck.len()), (0, 1), "not retried");
+    assert_eq!(
+        (again.entries_removed, again.stuck.len()),
+        (0, 1),
+        "not retried"
+    );
     let p = s.purge_progress().unwrap();
     assert_eq!((p.pending_entries, p.stuck.len()), (0, 1));
-    let r = s.purge_step(PurgeLimit { retry_stuck: true, ..Default::default() }).unwrap();
+    let r = s
+        .purge_step(PurgeLimit {
+            retry_stuck: true,
+            ..Default::default()
+        })
+        .unwrap();
     assert_eq!((r.entries_removed, r.stuck.len()), (1, 0), "{r:?}");
     assert_eq!(queued(&env), 0);
 }
@@ -1307,16 +1794,28 @@ fn stage_entries_ignores_age_and_keeps_refs() {
     let ws = env.root.join("sessions").join(id.as_str());
     fs::create_dir_all(&ws).unwrap();
     symlink(&named, ws.join("app")).unwrap();
-    let st = s.trash_stage_entries(&[mine.clone(), named.clone()], &[]).unwrap();
+    let st = s
+        .trash_stage_entries(&[mine.clone(), named.clone()], &[])
+        .unwrap();
     assert_eq!((st.staged, st.young, st.refused.len()), (1, 0, 1), "{st:?}");
-    assert!(!exists(&mine) && other.exists() && named.exists(), "only the named, unreferenced entry moved");
+    assert!(
+        !exists(&mine) && other.exists() && named.exists(),
+        "only the named, unreferenced entry moved"
+    );
     assert_eq!(queued(&env), 1);
-    for bad in [env.root.join("sessions"), env.store_dir().join("trash").join("x/y"), env.store_dir().join("trash")] {
+    for bad in [
+        env.root.join("sessions"),
+        env.store_dir().join("trash").join("x/y"),
+        env.store_dir().join("trash"),
+    ] {
         let e = s.trash_stage_entries(&[bad], &[]).unwrap_err();
         assert_eq!(e.code, Code::InvalidInput);
         assert_eq!(e.detail.as_ref().unwrap()["reason"], "not_trash_entry");
     }
-    assert_eq!(s.purge_step(PurgeLimit::default()).unwrap().entries_removed, 1);
+    assert_eq!(
+        s.purge_step(PurgeLimit::default()).unwrap().entries_removed,
+        1
+    );
 }
 
 /// Purge steps on several threads share the queue: every entry is removed
@@ -1334,7 +1833,12 @@ fn concurrent_purge_steps_split_the_queue() {
                 sc.spawn(|| {
                     let mut n = 0;
                     loop {
-                        let r = s.purge_step(PurgeLimit { max_removed: 20, ..Default::default() }).unwrap();
+                        let r = s
+                            .purge_step(PurgeLimit {
+                                max_removed: 20,
+                                ..Default::default()
+                            })
+                            .unwrap();
                         n += r.entries_removed;
                         if !r.halted && r.remaining == 0 {
                             return n;

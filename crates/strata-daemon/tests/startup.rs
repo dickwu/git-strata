@@ -856,7 +856,12 @@ fn startup_with_unreachable_remote_does_not_block_or_fail() {
     // Point origin to an unreachable remote URL; startup must not hang or fail.
     fx.sb.git(
         &fx.main("tool"),
-        &["remote", "set-url", "origin", "http://127.0.0.1:1/offline-remote.git"],
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "http://127.0.0.1:1/offline-remote.git",
+        ],
     );
 
     let t0 = std::time::Instant::now();

@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use strata_store::*;
 use strata_types::{
-    BaseGen, BaseManifest, BlobId, Checkpoint, CheckpointId, CheckpointReason, CommitOid, DepsSet, DepsSetId,
-    EntryKind, OverlayEntry, RepoName, RepoPath, SessionId, SessionManifest, TreeOid, WorkspaceState,
+    BaseGen, BaseManifest, BlobId, Checkpoint, CheckpointId, CheckpointReason, CommitOid, DepsSet,
+    DepsSetId, EntryKind, OverlayEntry, RepoName, RepoPath, SessionId, SessionManifest, TreeOid,
+    WorkspaceState,
 };
 
 use super::{CHILD_ENV, Env};
@@ -49,17 +50,39 @@ pub fn world(env: &Env, s: &Store) {
         toolchain: "none".into(),
         dirs: vec![],
     };
-    s.record_deps_set(&set, DepsOrigin::Empty, None, t(1)).unwrap();
-    let m = BaseManifest { tree: gen1().tree, entries: BTreeMap::new() };
+    s.record_deps_set(&set, DepsOrigin::Empty, None, t(1))
+        .unwrap();
+    let m = BaseManifest {
+        tree: gen1().tree,
+        entries: BTreeMap::new(),
+    };
     s.record_base_gen(&gen1(), &m, t(1)).unwrap();
     let root = env.root.join("sessions").join(sid().as_str());
     let mut repos = BTreeMap::new();
     repos.insert(
         repo(),
-        WorkspaceState { base: gen1(), head: CommitOid::try_from("1".repeat(40)).unwrap(), path: root.join("app"), tracked: true },
+        WorkspaceState {
+            base: gen1(),
+            head: CommitOid::try_from("1".repeat(40)).unwrap(),
+            path: root.join("app"),
+            tracked: true,
+        },
     );
-    s.create_session(&SessionManifest { id: sid(), ticket: None, agent: None, root, repos }, t(10)).unwrap();
-    assert!(s.set_lifecycle(&sid(), Lifecycle::Creating, Lifecycle::Active, None, t(11)).unwrap());
+    s.create_session(
+        &SessionManifest {
+            id: sid(),
+            ticket: None,
+            agent: None,
+            root,
+            repos,
+        },
+        t(10),
+    )
+    .unwrap();
+    assert!(
+        s.set_lifecycle(&sid(), Lifecycle::Creating, Lifecycle::Active, None, t(11))
+            .unwrap()
+    );
 }
 
 /// A checkpoint of `app` adding `paths` with `blobs`; reason is a tool call
@@ -77,10 +100,18 @@ pub fn tool_cp(call: &str, entries: Vec<OverlayEntry>) -> Checkpoint {
 }
 
 pub fn added(p: &str, b: &BlobId) -> OverlayEntry {
-    OverlayEntry { path: rp(p), kind: EntryKind::Added { blob: b.clone() }, mode: 0o100644 }
+    OverlayEntry {
+        path: rp(p),
+        kind: EntryKind::Added { blob: b.clone() },
+        mode: 0o100644,
+    }
 }
 pub fn deleted(p: &str) -> OverlayEntry {
-    OverlayEntry { path: rp(p), kind: EntryKind::Deleted, mode: 0 }
+    OverlayEntry {
+        path: rp(p),
+        kind: EntryKind::Deleted,
+        mode: 0,
+    }
 }
 
 /// A child process re-running `test` of this binary, with piped stdio.
@@ -92,11 +123,17 @@ pub struct ChildProc {
 pub fn spawn_child(test: &str, envs: &[(&str, &str)]) -> ChildProc {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", test, "--nocapture", "--test-threads=1", "--include-ignored"])
-        .env(CHILD_ENV, "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+    cmd.args([
+        "--exact",
+        test,
+        "--nocapture",
+        "--test-threads=1",
+        "--include-ignored",
+    ])
+    .env(CHILD_ENV, "1")
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -174,5 +211,11 @@ pub fn env_path(k: &str) -> PathBuf {
 
 /// Store env vars for a child.
 pub fn child_env(env: &Env) -> Vec<(&'static str, String)> {
-    vec![("STRATA_ROOT", env.root.to_str().unwrap().to_string()), ("STRATA_CHECKOUT", env.checkout.to_str().unwrap().to_string())]
+    vec![
+        ("STRATA_ROOT", env.root.to_str().unwrap().to_string()),
+        (
+            "STRATA_CHECKOUT",
+            env.checkout.to_str().unwrap().to_string(),
+        ),
+    ]
 }

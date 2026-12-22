@@ -34,7 +34,11 @@ impl Store {
     /// Statement errors inside `f` roll back (`outcome = not_written`); an
     /// I/O error on COMMIT itself is `Unknown` / `uncertain` and poisons
     /// the writer (§6.4).
-    pub(crate) fn write<T>(&self, op: &str, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
+    pub(crate) fn write<T>(
+        &self,
+        op: &str,
+        f: impl FnOnce(&Connection) -> Result<Tx<T>>,
+    ) -> Result<T> {
         self.writable()?;
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
         // Re-check under L2: another writer may have poisoned us meanwhile.
@@ -45,7 +49,8 @@ impl Store {
             // A previous failure left a transaction open; never build on it.
             let _ = db.execute_batch("ROLLBACK");
         }
-        db.execute_batch("BEGIN IMMEDIATE").map_err(|e| sql(e, op, NOT_WRITTEN))?;
+        db.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| sql(e, op, NOT_WRITTEN))?;
         let out = f(&db);
         let v = match out {
             Ok(Tx::Commit(v)) => v,
@@ -74,8 +79,12 @@ impl Store {
         match res {
             Ok(()) => Ok(v),
             Err(e) => {
-                let definite =
-                    matches!(&e, turso::Error::Constraint(_) | turso::Error::Busy(_) | turso::Error::BusySnapshot(_));
+                let definite = matches!(
+                    &e,
+                    turso::Error::Constraint(_)
+                        | turso::Error::Busy(_)
+                        | turso::Error::BusySnapshot(_)
+                );
                 if definite {
                     // Deferred FK violation or lock: the engine left the
                     // transaction open and nothing reached the WAL.
@@ -109,7 +118,11 @@ fn rollback(db: &Connection) {
 /// top of i64 → `TooLarge` with `limit`.
 pub(crate) fn next_seq(c: &Connection, table: &str, limit: &str, op: &str) -> Result<i64> {
     let cur: Option<i64> = c
-        .query_row("SELECT seq FROM sqlite_sequence WHERE name = ?1", [table], |r| r.get(0))
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?1",
+            [table],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(|e| sql(e, op, NOT_WRITTEN))?;
     let max: Option<i64> = c

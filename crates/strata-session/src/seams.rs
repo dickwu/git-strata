@@ -58,7 +58,10 @@ impl Seams {
     pub(crate) fn take_next_id(&self) -> Option<SessionId> {
         #[cfg(feature = "test-seams")]
         {
-            self.next_id.lock().unwrap_or_else(|p| p.into_inner()).take()
+            self.next_id
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
         }
         #[cfg(not(feature = "test-seams"))]
         {
@@ -87,13 +90,17 @@ impl Seams {
                 };
                 let seam = if hit { armed.take() } else { None };
                 if let Some(SessionSeam::FailKeepAt { errno, .. }) = &seam {
-                    *armed = Some(SessionSeam::FailAt { phase: "new.rollback".into(), errno: *errno });
+                    *armed = Some(SessionSeam::FailAt {
+                        phase: "new.rollback".into(),
+                        errno: *errno,
+                    });
                 }
                 seam
             };
             match seam {
                 None => {}
-                Some(SessionSeam::FailAt { errno, .. }) | Some(SessionSeam::FailKeepAt { errno, .. }) => {
+                Some(SessionSeam::FailAt { errno, .. })
+                | Some(SessionSeam::FailKeepAt { errno, .. }) => {
                     let err = std::io::Error::from_raw_os_error(errno);
                     let mut e = strata_apfs::classify_io_error(
                         &err,
