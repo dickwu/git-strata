@@ -1201,15 +1201,16 @@ configured checks of its repos come out. Nothing is ranked, and no workspace is
 written. Each fork is read once at the start, so work in it can go on.
 
 CHECKS
-  Each state is put together in one private directory, with its sealed
-  dependencies and the check_siblings beside it. The state the forks started from
-  is checked first, then each fork, one after the other in that same directory. So
-  a check that failed before is told from one that a fork broke. All checks of a
-  repo run, also after a failure; one that takes 15 minutes is ended. Nothing is
-  installed.
+  The state the forks started from is checked first, then each fork, one after the
+  other in the same private directory. So a check that failed before is told from
+  one that a fork broke (\"still fail\" on stderr). The checks of each repo get a
+  fresh copy of all repos of the state, with their sealed dependencies. All checks
+  of a repo run, also after a failure; one that takes 15 minutes is ended. Nothing
+  is fetched or installed. The comparison ends when this command is killed.
   checks.state: ran {passed, seconds, cpu_seconds, runs}; not_needed (nothing the
   checks look at differs from the start); none (none configured); not_asked
-  (--no-checks); skipped {reason, message}.
+  (--no-checks); skipped {reason, message}: deps_not_sealed, or siblings_not_built
+  for a check_siblings repo that is not in the session and has no built base.
   seconds is one run on a machine that does other work too; cpu_seconds is
   steadier. If speed decides, measure it yourself.
 

@@ -1,8 +1,9 @@
 //! What a fork did since it was made (session.md, "Comparing forks").
 //!
 //! Both ends come from the store: the checkpoint a fork recorded when it was
-//! made, and a snapshot of what it has now. No workspace is read here, so an
-//! answer cannot mix two moments.
+//! made, and a snapshot of what it has now. So an answer does not mix two
+//! moments. The workspace is looked at for one thing only: whether a file the
+//! snapshot does not list is gone, or just hidden from git.
 
 use std::collections::BTreeMap;
 
@@ -10,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use strata_deps::{Changes, Content, Version};
 use strata_overlay::{MergeOptions, MergeState, Overlay, state_changes, state_content};
 use strata_store::{ForkRecord, SnapshotRecord};
-use strata_types::{BaseGen, CheckpointId, CommitOid, RepoName, RepoPath, SessionId};
+use strata_types::{BaseGen, CheckpointId, CommitOid, RepoName, RepoPath, SessionId, Uncaptured};
 
+use crate::hidden::add_hidden;
 use crate::merge::MergedFile;
 use crate::{Result, Sessions};
 
@@ -31,6 +33,15 @@ pub struct RepoState {
 /// Every repo of a session at one moment: enough to build its workspaces
 /// again.
 pub type WorkState = BTreeMap<RepoName, RepoState>;
+
+/// What a fork has now.
+#[derive(Clone, Debug)]
+pub struct ForkNow {
+    pub state: WorkState,
+    /// Files it started with that it changed and that no scan lists any more.
+    /// `state` has them as they were, and no checkpoint has the change.
+    pub hidden: BTreeMap<RepoName, Uncaptured>,
+}
 
 /// One path that a fork has differently from its start.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,20 +82,33 @@ impl Sessions<'_> {
         repos.collect()
     }
 
-    /// The state a snapshot holds.
-    pub fn snapshot_state(&self, snapshot: &SnapshotRecord) -> Result<WorkState> {
-        let session = &snapshot.request.session;
-        let repos = snapshot.manifest.iter().flat_map(|m| &m.repos);
-        let repos = repos.map(|(repo, at)| {
+    /// The state that `snapshot`, just taken of a fork, holds. A file of
+    /// `start` that the fork still has is in it as well, listed or not: the
+    /// fork did not delete it.
+    pub fn fork_now(&self, start: &WorkState, snapshot: &SnapshotRecord) -> Result<ForkNow> {
+        let session = self.live_session(&snapshot.request.session)?.manifest;
+        let mut out = ForkNow {
+            state: BTreeMap::new(),
+            hidden: BTreeMap::new(),
+        };
+        for (repo, at) in snapshot.manifest.iter().flat_map(|m| &m.repos) {
+            let mut changes = self.changes_at(&session.id, &at.base, at.checkpoint)?;
+            let was = start.get(repo).filter(|_| at.tracked);
+            if let Some((was, ws)) = was.zip(session.repos.get(repo)) {
+                let base = self.base_of(&at.base)?;
+                let (all, changed) = add_hidden(&ws.path, &base, &was.changes, changes)?;
+                out.hidden.extend(changed.map(|c| (repo.clone(), c)));
+                changes = all;
+            }
             let state = RepoState {
                 tracked: at.tracked,
                 head: at.head.clone(),
                 base: at.base.clone(),
-                changes: self.changes_at(session, &at.base, at.checkpoint)?,
+                changes,
             };
-            Ok((repo.clone(), state))
-        });
-        repos.collect()
+            out.state.insert(repo.clone(), state);
+        }
+        Ok(out)
     }
 
     fn changes_at(
@@ -93,15 +117,10 @@ impl Sessions<'_> {
         base: &BaseGen,
         checkpoint: Option<CheckpointId>,
     ) -> Result<Overlay> {
-        match checkpoint {
-            Some(id) => Ok(Overlay::from_checkpoint(
-                &self.store.checkpoint(session, id)?,
-            )),
-            None => Ok(Overlay {
-                base: base.clone(),
-                entries: Vec::new(),
-            }),
-        }
+        Ok(match checkpoint {
+            Some(id) => Overlay::from_checkpoint(&self.store.checkpoint(session, id)?),
+            None => Overlay::empty(base.clone()),
+        })
     }
 
     /// What `now` has differently from `start` in every repo of a fork.
@@ -122,7 +141,7 @@ impl Sessions<'_> {
         let (cfg, git) = (self.repo_cfg(repo)?, self.git(repo)?);
         let base = self.base_of(&is.base)?;
         // Every worktree of a repository shares its configuration.
-        let ignorecase = git.read_index(&cfg.path)?.ignorecase;
+        let ignorecase = git.main_ignorecase()?;
         let state = |overlay| MergeState {
             overlay,
             blobs: self.store,
@@ -145,8 +164,11 @@ impl Sessions<'_> {
                     Version::Before => from,
                     Version::After => to,
                 };
-                let content = state_content(&base, state, path, INPUT_MAX_BYTES)?;
-                Ok(content.map_or(Content::Unread, |c| c.map_or(Content::Absent, Content::Is)))
+                Ok(match state_content(&base, state, path, INPUT_MAX_BYTES)? {
+                    Some(Some(bytes)) => Content::Is(bytes),
+                    Some(None) => Content::Absent,
+                    None => Content::Unread,
+                })
             })
         });
         Ok(RepoWork {

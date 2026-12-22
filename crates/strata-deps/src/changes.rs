@@ -138,16 +138,15 @@ pub fn changes_between(
         if !has_parser(path) {
             return Ok(None);
         }
-        Ok(
-            match read(version, &RepoPath::try_from(path.to_owned())?)? {
-                Content::Absent => Some(Packages::new()),
-                Content::Is(bytes) => parse(basename(path), &bytes),
-                Content::Unread => {
-                    unread.set(true);
-                    None
-                }
-            },
-        )
+        let at = RepoPath::try_from(path.to_owned())?;
+        Ok(match read(version, &at)? {
+            Content::Absent => Some(Packages::new()),
+            Content::Is(bytes) => parse(basename(path), &bytes),
+            Content::Unread => {
+                unread.set(true);
+                None
+            }
+        })
     })?;
     Ok(finish(diff.packages, &diff.fallbacks, unread.get()))
 }
@@ -359,8 +358,8 @@ fn compare(
     })?;
     remaining(deadline)?;
     let truncated = diff.files.iter().any(|path| {
-        let versions = [a.get(path), b.get(path)].into_iter().flatten();
-        versions.into_iter().any(|i| i.size > BLOB_LIMIT)
+        let versions = [a.get(path), b.get(path)];
+        versions.iter().flatten().any(|i| i.size > BLOB_LIMIT)
     });
     let result = finish(diff.packages, &diff.fallbacks, truncated);
     // Keep very large names/specs out of the cache as well as bounding entry count.

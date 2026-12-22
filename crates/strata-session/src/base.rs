@@ -72,6 +72,13 @@ impl Sessions<'_> {
         self.base_flow(repo, &tree, None)
     }
 
+    /// What [`Self::ensure_base`] gives, if it is built already. Builds and
+    /// installs nothing.
+    pub fn ready_base(&self, repo: &RepoName, head: &CommitOid) -> Result<Option<BaseGen>> {
+        let tree = self.git(repo)?.tree_of(head)?;
+        self.hot_base(repo, &tree, None)
+    }
+
     /// `tree` with the given, already sealed deps set; never `deps::ensure`
     /// (§5.2). Called without holding `repo`'s write lock.
     pub fn ensure_base_for(

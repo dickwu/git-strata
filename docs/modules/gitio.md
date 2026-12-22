@@ -57,7 +57,7 @@ gitio 是 strata 里唯一起 git 子进程的模块。它从 tgrep 借了两段
 | 调用方 | 用到 |
 | --- | --- |
 | daemon | `open`、`repo_id`。加载配置时检查每个 `path` 是工作树根、两张表不是同一个 `RepoId`（config.md §4.3） |
-| session | `fetch`、`read_ref`、`is_ancestor`、`merge_base`、`tree_of`、`tree_contains`（种子文件"在基线 tree 里未被跟踪"，config.md §4.3）、`tree_has_file`（`rm` 判已发布的删除，session.md §5.6 第 4.2 步，D57）、`export_tree`（在锁外导出到自己的基线暂存）、`ensure_shadow`（只在 `new`）、`shadow_at`（此后与 daemon 重启后）、`attach_worktree`、`update_ref` 与 `delete_ref`（pin ref 的比较并交换）、`is_ignored`、`is_ignored_in_export`（工作区建好之前判显式种子，session.md @853fdf8 §2 的上游要求）、`worktree_gitdir`（`resolve_failed_move` 核对失败的移动留下的现场，session.md @cec336b §2 的上游要求）；`shadow_drift`（status 的告警；fix round 4 起多一个参数 `workspace`，pre-push 守卫按 git 在工作区里的有效 hooks 目录判断，review M3）；`read_index`（`move_workspace` 第 13.2 步取工作区的 `ignorecase`，session.md @5797ee8 §5.7）与 `repo_id`（`RepoId` 就是 `git.repo_id()`，session.md @5797ee8 §4.4），这两项是 re-review r5 对照 session 补上的 |
+| session | `fetch`、`read_ref`、`is_ancestor`、`merge_base`、`tree_of`、`tree_contains`（种子文件"在基线 tree 里未被跟踪"，config.md §4.3）、`tree_has_file`（`rm` 判已发布的删除，session.md §5.6 第 4.2 步，D57）、`export_tree`（在锁外导出到自己的基线暂存）、`ensure_shadow`（只在 `new`）、`shadow_at`（此后与 daemon 重启后）、`attach_worktree`、`update_ref` 与 `delete_ref`（pin ref 的比较并交换）、`is_ignored`、`is_ignored_in_export`（工作区建好之前判显式种子，session.md @853fdf8 §2 的上游要求）、`worktree_gitdir`（`resolve_failed_move` 核对失败的移动留下的现场，session.md @cec336b §2 的上游要求）；`shadow_drift`（status 的告警；fix round 4 起多一个参数 `workspace`，pre-push 守卫按 git 在工作区里的有效 hooks 目录判断，review M3）；`read_index`（`move_workspace` 第 13.2 步取工作区的 `ignorecase`，session.md @5797ee8 §5.7）与 `repo_id`（`RepoId` 就是 `git.repo_id()`，session.md @5797ee8 §4.4），这两项是 re-review r5 对照 session 补上的；`main_ignorecase`（`work_since` 比较分叉，session.md「Comparing forks」） |
 | deps | `is_ignored`、`tree_of`；`read_ref` 与 `remote_ref`（`main_tip` 读 origin 默认分支的跟踪 ref 与发布链）、`is_ancestor`（只在 `main_tip` 里判断发布链是否领先 origin，design §6.7 的钉基线规则）。按 deps.md @22e1fac §2 的 gitio 行与 §3 的 `main_tip` 行 |
 | overlay | `read_index`、`is_ignored`（增量点查与全量对账用同一个函数）、`merge3`（`rebase` 用） |
 | publish | `fetch`、`read_ref`、`is_ancestor`、`merge_base`、`tree_of`、`export_tree`、`attach_staging`、`stage`、`commit_tree`、`update_ref`、`push`、`merge3`、`is_binary` |
@@ -298,6 +298,9 @@ impl Git {
     /// Code：NoSuchPath（没有 .git）；InvalidInput（worktree 属于别的仓库）；NotText；Unsupported（sparse index）；
     /// Unknown（index 不存在为 detail.reason = "no-index"；index、gitfile、`commondir`、config 读不了、不是普通文件（G11）或格式坏）。
     pub fn read_index(&self, worktree: &Path) -> Result<IndexInfo>;
+    /// 主 checkout 的 `core.ignorecase`。只读 `<common>/config`，不读它的 index：那里可能是 sparse index，也可能没有。
+    /// Code：Unknown（config 读不了、不是普通文件或格式坏）。
+    pub fn main_ignorecase(&self) -> Result<bool>;
     /// git 在这个 worktree 里会不会忽略这个路径（§5.8）。已跟踪的永远是 false；目录按规则回答，目录本身从不算已跟踪。
     /// Code：read_index 的那些；Unknown（规则文件读不了或不是普通文件，G11：工作树里的 `.gitignore` 是符号链接或目录时
     /// 当作没有；全局排除文件的查询超时）。

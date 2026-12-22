@@ -5,20 +5,27 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use strata_publish::{Bench, CheckRun, siblings};
-use strata_session::{Layout, RepoState, SnapshotAsk, SnapshotTrackers};
-use strata_types::{CommitOid, DepsSetId, SessionId};
+use strata_gitio::remote_ref;
+use strata_publish::{Bench, CheckRun, ready_siblings};
+use strata_session::{Layout, RepoState, SnapshotAsk, SnapshotTrackers, WorkState};
+use strata_types::{Code, CommitOid, DepsSetId, RepoPath, SessionId};
 use support::*;
 
 const LONG: Duration = Duration::from_secs(60);
 
 /// What `session` has in `tool` now.
 fn state(f: &Fx, session: &SessionId) -> RepoState {
+    work(f, session).remove(&f.rn("tool")).unwrap()
+}
+
+/// What `session` has now.
+fn work(f: &Fx, session: &SessionId) -> WorkState {
     let s = f.sessions();
     let ask = SnapshotAsk {
         session: session.clone(),
@@ -27,13 +34,23 @@ fn state(f: &Fx, session: &SessionId) -> RepoState {
         keep: Duration::from_secs(3600),
     };
     let taken = s.take_snapshot(&ask, SnapshotTrackers::new()).unwrap();
-    let mut state = s.snapshot_state(&taken).unwrap();
-    state.remove(&f.rn("tool")).unwrap()
+    s.fork_now(&WorkState::new(), &taken).unwrap().state
 }
 
 fn place(f: &Fx, bench: &Bench, at: &RepoState) -> Option<DepsSetId> {
+    place_among(f, bench, at, &BTreeSet::new())
+}
+
+/// `changed` is what any of the compared states changes.
+fn place_among(
+    f: &Fx,
+    bench: &Bench,
+    at: &RepoState,
+    changed: &BTreeSet<RepoPath>,
+) -> Option<DepsSetId> {
     let (deps, sessions) = (f.deps_ctx("tool"), f.sessions());
-    bench.place(&f.ctx(&deps, &sessions), at).unwrap()
+    let ctx = f.ctx(&deps, &sessions);
+    bench.place(&ctx, at, changed).unwrap()
 }
 
 fn check(f: &Fx, bench: &Bench, limit: Duration, stop: bool) -> Option<Vec<CheckRun>> {
@@ -74,11 +91,16 @@ fn a_state_is_put_together_as_a_publish_stages_it() {
     let staged = "M  src/index.ts\nA  src/new.ts";
     assert_eq!(git(&["status", "--porcelain"]), staged);
 
-    // The next state takes the same place, and nothing of this one is in it.
+    // Nothing of it stays, also when the comparison ends early.
+    drop(bench);
+    assert!(!dir(&f).exists());
+    // The next one takes the same place, whatever a crash left there.
+    let left = dir(&f).join("tool");
+    fs::create_dir_all(&left).unwrap();
+    fs::write(left.join("old.ts"), "old\n").unwrap();
     let bench = Bench::open(&f.root()).unwrap();
     assert_eq!(snapshot(&dir(&f)), []);
-    bench.close().unwrap();
-    assert!(!dir(&f).exists());
+    drop(bench);
     Bench::clear(&f.root()).unwrap();
     assert_eq!(snapshot(&ws), was);
     assert_eq!(f.main_snap("tool"), main);
@@ -108,13 +130,41 @@ fn other_install_inputs_get_the_set_that_is_sealed_for_them() {
         fs::read_to_string(installed).unwrap(),
         "module.exports = 2\n"
     );
-    bench.close().unwrap();
+    drop(bench);
 
     f.edit(&id, "tool", &[("bun.lock", b"lock v3\n")]);
     let bench = Bench::open(&f.root()).unwrap();
     assert_eq!(place(&f, &bench, &state(&f, &id)), None);
-    bench.close().unwrap();
     assert_eq!(f.sb.install_count(), installs);
+}
+
+/// A build cache that lives outside of the place compares times. Without a new
+/// one, a file that only another state changed looks older than what was built
+/// from it there.
+#[test]
+fn a_file_that_any_state_changes_is_new_in_each_of_them() {
+    let f = Fx::with(&["tool"]);
+    let edited = f.new_session(&["tool"]);
+    let edits: [(&str, &[u8]); 2] = [("src/index.ts", b"edited\n"), ("src/new.ts", b"new\n")];
+    f.edit(&edited, "tool", &edits);
+    let edited = state(&f, &edited);
+    let changed: BTreeSet<RepoPath> = edited.changes.states().into_keys().cloned().collect();
+    assert_eq!(changed.len(), 2);
+    let plain = state(&f, &f.new_session(&["tool"]));
+
+    let tool = dir(&f).join("tool");
+    let time = |path: &str| fs::metadata(tool.join(path)).unwrap().modified().unwrap();
+    let bench = Bench::open(&f.root()).unwrap();
+    place_among(&f, &bench, &edited, &changed);
+    let built = SystemTime::now();
+    drop(bench);
+    let bench = Bench::open(&f.root()).unwrap();
+    place_among(&f, &bench, &plain, &changed);
+    assert!(time("src/index.ts") >= built, "it is not as it was built");
+    assert!(time("package.json") < built, "no state changes this one");
+    let status = f.sb.git(&tool, &["status", "--porcelain"]);
+    assert_eq!(status, "", "only the time is another");
+    drop(bench);
 }
 
 #[test]
@@ -145,40 +195,57 @@ fn every_check_runs_in_the_state_also_after_one_that_failed() {
         None,
         "no result when it is stopped"
     );
-    bench.close().unwrap();
 }
 
 /// A sibling that the session does not have comes from its main tip, as for a
-/// publish.
+/// publish. But nothing is fetched or built for it.
 #[test]
-fn siblings_are_put_beside_the_repo() {
+fn siblings_are_put_beside_the_repo_if_they_are_built() {
     let mut f = Fx::with(&["tool", "admin"]);
-    for repo in ["tool", "admin"] {
-        f.git_of(repo).fetch("origin", "main").unwrap();
-    }
     let admin = f.rn("admin");
     let cfg = f.cfg_mut("tool");
     cfg.checks = vec!["test -f ../admin/marker.txt".into()];
-    cfg.check_siblings = vec![admin];
+    cfg.check_siblings = vec![admin.clone()];
     let only = [f.rn("tool")];
     let id = f.sessions().new_with(None, &only, Layout::Only).unwrap();
     let id = id.manifest.id;
-    f.land_on_origin(
-        "admin",
-        "main",
-        &[("marker.txt", b"newer\n")],
-        "admin moves",
-    );
-    let at = state(&f, &id);
+    let marker: &[(&str, &[u8])] = &[("marker.txt", b"newer\n")];
+    f.land_on_origin("admin", "main", marker, "admin moves");
+    let at = work(&f, &id);
+    // This one is not known here.
+    let url = f.sb.git(&f.main("admin"), &["remote", "get-url", "origin"]);
+    let elsewhere = f.sb.root.join("elsewhere");
+    let clone = ["clone", "-q", &url, elsewhere.to_str().unwrap()];
+    f.sb.git(&f.sb.root, &clone);
+    f.sb.commit(&elsewhere, &[("later.txt", b"later\n")], "again");
+    f.sb.git(&elsewhere, &["push", "-q", "origin", "HEAD:main"]);
 
     let (deps, sessions) = (f.deps_ctx("tool"), f.sessions());
     let ctx = f.ctx(&deps, &sessions);
-    let ready = siblings::prepare(&ctx, Some(&id)).unwrap();
-    let supplies = siblings::place(ctx.store, ctx.git, ctx.cfg, ctx.repo, Some(&id), &ready);
+    let (refs, installs) = (f.main_snap("admin"), f.sb.install_count());
+    let e = ready_siblings(&ctx, &at).unwrap_err();
+    assert_eq!(
+        (e.code, reason(&e)),
+        (Code::InvalidInput, Some("siblings_not_built"))
+    );
+    assert_eq!(e.detail.unwrap()["missing"], serde_json::json!(["admin"]));
+    assert_eq!(f.main_snap("admin"), refs, "nothing is fetched");
+    assert_eq!(f.sb.install_count(), installs);
+
+    let tip = f
+        .git_of("admin")
+        .read_ref(&remote_ref("origin", "main"))
+        .unwrap()
+        .unwrap();
+    assert_ne!(tip.as_str(), f.origin_head("admin", "main"));
+    let base = sessions.ensure_base(&admin, &tip).unwrap();
+    let ready = ready_siblings(&ctx, &at).unwrap();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].src, f.store().base_dir(&base));
     let bench = Bench::open(&f.root()).unwrap();
-    place(&f, &bench, &at);
-    bench.supply(&supplies.unwrap()).unwrap();
+    place(&f, &bench, &at[&f.rn("tool")]);
+    bench.supply(&ready).unwrap();
     let runs = check(&f, &bench, LONG, false).unwrap();
     assert!(runs[0].passed, "{runs:?}");
-    bench.close().unwrap();
+    assert!(!dir(&f).join("admin/later.txt").exists());
 }

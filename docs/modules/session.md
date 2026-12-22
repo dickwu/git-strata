@@ -2051,14 +2051,19 @@ Tests: `tests/merge.rs`, `tests/merge_failures.rs` and `tests/merge_unseen.rs`.
 `src/compare.rs` says what a fork did since it was made, for the daemon's `compare`:
 
 - `fork_start(fork)` is the state a finished fork started from, read from its own first
-  checkpoint. `snapshot_state(record)` is the state a snapshot holds. Both are a
-  `WorkState`: by repo the base, the `head` and the changes on top, which is enough to
-  build the workspaces again.
+  checkpoint. `fork_now(start, record)` is the state in a snapshot that was just taken of
+  it. Both are a `WorkState`: by repo the base, the `head` and the changes on top, which is
+  enough to build the workspaces again.
 - `work_since(start, now)` gives by repo the `files` that differ, with the lines added
   and removed, the `install_inputs` among them and what these mean in `packages`
   (deps.md §5.13a).
 
-Both ends come from the store. No workspace is read, so an answer cannot mix two
-moments.
+Both ends come from the store, so an answer does not mix two moments. The workspace is
+looked at for one thing only: whether a file of the start that the snapshot does not list is
+gone, or still there (see "Files no scan lists"). `fork_now` keeps one that is there as it
+was, and names it in `hidden` if the fork changed it.
+
+`ready_base(repo, head)` is what `ensure_base` gives, if that is built already. A comparison
+uses it for the siblings that the session does not have, because it builds nothing.
 
 Tests: `tests/compare.rs`.

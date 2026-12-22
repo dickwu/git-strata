@@ -17,26 +17,27 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use strata_publish::siblings::{self, Prepared, Supply};
-use strata_publish::{Bench, CheckRun};
-use strata_session::{RepoWork, SnapshotAsk, WorkState};
+use strata_publish::siblings::Supply;
+use strata_publish::{Bench, CheckRun, ready_siblings};
+use strata_session::{RepoWork, SnapshotAsk, WorkState, WorkedFile};
 use strata_store::{ForkRecord, ForkState, Lifecycle, ReleaseReason, SnapshotRecord};
 use strata_types::{
-    Code, DepsDrift, RepoName, SessionId, Snapshot, SnapshotId, SnapshotRepo, StrataError,
+    Code, DepsDrift, DepsSetId, RepoName, RepoPath, SessionId, Snapshot, SnapshotId, SnapshotRepo,
+    StrataError,
 };
 
 use crate::drain::{Write, shutting_down};
-use crate::handlers::{Server, git_of, repo_cfg, writing};
+use crate::handlers::{Server, repo_cfg, writing};
 use crate::merge::cut;
 use crate::rpc::CompareParams;
-use crate::snapshot::{guarded, left_out, named, take};
+use crate::snapshot::{guarded, left_out_message, named, take};
 use crate::startup::{Core, Daemon};
 use crate::{Result, locks};
 
 /// How long a capture lives when nobody gets to release it.
 const KEEP: Duration = Duration::from_secs(24 * 3600);
 /// How long the release of a capture waits for a fork that is busy. Past it
-/// the capture goes once it expires.
+/// the next sweep finishes the release.
 const RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// How long one line of `checks` may take.
 const CHECK_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -175,7 +176,7 @@ struct Held<'d, 'a> {
 
 impl Drop for Held<'_, '_> {
     fn drop(&mut self) {
-        let locks = &self.d.core.locks;
+        let core = self.d.core;
         for (session, id) in self.taken.drain(..) {
             let until = Instant::now() + RELEASE_WAIT;
             let release = || {
@@ -183,7 +184,11 @@ impl Drop for Held<'_, '_> {
                     .sessions
                     .release_snapshot(&id, ReleaseReason::Dropped)
             };
-            let _ = guarded(|| locks.with_sessions_until(&[session], until, release));
+            let released = guarded(|| core.locks.with_sessions_until(&[session], until, release));
+            if released.is_err() {
+                // The sweep goes on with a release that has begun.
+                let _ = guarded(|| core.store.begin_release(&id, ReleaseReason::Dropped));
+            }
         }
     }
 }
@@ -228,24 +233,34 @@ impl Candidate {
         held.taken.push((id.clone(), taken.request.id.clone()));
         let sessions = s.sessions();
         let start = sessions.fork_start(&fork)?;
-        let now = sessions.snapshot_state(&taken)?;
-        let work = sessions.work_since(&start, &now)?;
-        let captured = captured(taken)?;
+        let now = sessions.fork_now(&start, &taken)?;
+        let work = sessions.work_since(&start, &now.state)?;
+        let mut captured = captured(taken)?;
+        for (repo, changed) in now.hidden {
+            if let Some(at) = captured.repos.get_mut(&repo) {
+                at.uncaptured.push(changed);
+            }
+        }
         Ok(Candidate {
             fork,
             ticket,
             captured,
             start,
-            now,
+            now: now.state,
             work,
         })
     }
 
+    /// Whether the base of `repo` has another dependency set than at the start.
+    fn base_deps_differ(&self, repo: &RepoName) -> bool {
+        let (was, is) = (self.start.get(repo), self.now.get(repo));
+        was.map(|at| &at.base.deps) != is.map(|at| &at.base.deps)
+    }
+
     /// Whether a check of `repo` can come out otherwise than at the start.
     fn differs_in(&self, repo: &RepoName) -> bool {
-        let deps = |state: &WorkState| state.get(repo).map(|at| at.base.deps.clone());
         let files = self.work.get(repo).is_some_and(|w| !w.files.is_empty());
-        files || deps(&self.start) != deps(&self.now)
+        files || self.base_deps_differ(repo)
     }
 
     /// The repos whose checks have to run: they, or what the checks find
@@ -263,7 +278,8 @@ impl Candidate {
     }
 
     /// Why the results of this fork cannot be held against those of another.
-    fn differs(&self, core: &Core, checks: &BTreeMap<RepoName, Checks>) -> Result<Vec<Value>> {
+    /// What was put together for the checks decides, as far as any ran.
+    fn differs(&self, core: &Core, start: &Ran, now: &Ran) -> Result<Vec<Value>> {
         let mut found = Vec::new();
         let mut tell = |reason: &str, repo: &RepoName, message: String| {
             found.push(json!({ "reason": reason, "repo": repo, "message": message }));
@@ -271,28 +287,38 @@ impl Candidate {
         for (repo, at) in &self.captured.repos {
             let inputs = self.work.get(repo).map(|w| w.install_inputs.as_slice());
             let inputs = inputs.unwrap_or_default();
-            if !inputs.is_empty() {
-                let list = named(inputs, inputs.len() as u64);
-                let message = format!("{repo}: installs from other files than the start: {list}");
-                tell("other_deps", repo, message);
-            } else if self.now[repo].base.deps != self.start[repo].base.deps {
-                let message = format!("{repo}: has another dependency set than the start");
+            let placed = now.deps.get(repo);
+            let other = match start.deps.get(repo).zip(placed) {
+                Some((was, is)) => was != is,
+                None => !inputs.is_empty() || self.base_deps_differ(repo),
+            };
+            if other {
+                let message = if inputs.is_empty() {
+                    format!("{repo}: has another dependency set than the start")
+                } else {
+                    let list = named(inputs, inputs.len() as u64);
+                    format!("{repo}: installs from other files than the start: {list}")
+                };
                 tell("other_deps", repo, message);
             }
-            if !sealed(core, repo, at)? {
+            let sealed = match placed {
+                Some(set) => set.is_some(),
+                None => sealed(core, repo, at)?,
+            };
+            if !sealed {
                 let session = &self.fork.session;
                 let message = format!(
                     "{repo}: no dependency set is sealed for its install inputs; git-strata deps propose --session {session} --repo {repo} --switch installs one"
                 );
                 tell("deps_not_sealed", repo, message);
             }
-            for left in left_out(repo, &at.uncaptured, "the comparison") {
-                let message = left["message"].as_str().unwrap_or_default();
-                tell("left_out", repo, message.to_owned());
+            for left in &at.uncaptured {
+                let message = left_out_message(repo, left, "the comparison");
+                tell("left_out", repo, message);
             }
             if let Some(Checks::Skipped {
                 reason, message, ..
-            }) = checks.get(repo)
+            }) = now.checks.get(repo)
                 && reason != DEPS_NOT_SEALED
             {
                 tell("checks_skipped", repo, format!("{repo}: {message}"));
@@ -301,13 +327,13 @@ impl Candidate {
         Ok(found)
     }
 
-    fn told(&self, core: &Core, checks: &BTreeMap<RepoName, Checks>) -> Result<Value> {
-        let differs = self.differs(core, checks)?;
+    fn told(&self, core: &Core, start: &Ran, now: &Ran) -> Result<Value> {
+        let differs = self.differs(core, start, now)?;
         let repos = self.captured.repos.iter();
         // An untracked sibling is never changed, unless somebody did it by hand.
         let repos = repos.filter(|(_, at)| at.tracked || !at.uncaptured.is_empty());
         let repos = repos.map(|(repo, at)| {
-            let row = self.row(repo, at, checks.get(repo));
+            let row = self.row(repo, at, now.checks.get(repo));
             (repo.to_string(), row)
         });
         Ok(json!({
@@ -322,19 +348,21 @@ impl Candidate {
     fn row(&self, repo: &RepoName, at: &SnapshotRepo, checks: Option<&Checks>) -> Value {
         let work = self.work.get(repo);
         let mut files = work.map(|w| w.files.clone()).unwrap_or_default();
-        let sum = |of: &dyn Fn(&_) -> Option<u64>| files.iter().filter_map(of).sum::<u64>();
+        let sum = |of: fn(&WorkedFile) -> Option<u64>| files.iter().filter_map(of).sum::<u64>();
         let totals = json!({
             "files": files.len(),
-            "added": sum(&|f: &strata_session::WorkedFile| f.added),
-            "removed": sum(&|f: &strata_session::WorkedFile| f.removed),
+            "added": sum(|f| f.added),
+            "removed": sum(|f| f.removed),
             "uncounted": files.iter().filter(|f| f.added.is_none()).count(),
         });
+        let mut inputs = work.map(|w| w.install_inputs.clone()).unwrap_or_default();
         let mut omitted = Map::new();
         cut(&mut files, "files", &mut omitted);
+        cut(&mut inputs, "install_inputs", &mut omitted);
         let mut row = json!({
             "totals": totals,
             "files": files,
-            "install_inputs": work.map(|w| w.install_inputs.as_slice()).unwrap_or_default(),
+            "install_inputs": inputs,
             "packages": work.and_then(|w| w.packages.as_ref()),
             "left_out": at.uncaptured,
             "deps": { "set": at.base.deps, "drift": at.deps.drift() },
@@ -415,6 +443,23 @@ impl Checks {
     }
 }
 
+/// What came of one state.
+#[derive(Default)]
+struct Ran {
+    checks: BTreeMap<RepoName, Checks>,
+    /// The dependency set each repo had when a check ran, `None` when none is
+    /// sealed for its install inputs. Empty when nothing was put together.
+    deps: BTreeMap<RepoName, Option<DepsSetId>>,
+}
+
+/// What all states of a group are put together with, so that only they differ.
+struct Common {
+    /// The paths that any of them changes, for each repo.
+    changed: BTreeMap<RepoName, BTreeSet<RepoPath>>,
+    /// The siblings that no state has, for each repo whose checks are due.
+    siblings: BTreeMap<RepoName, Result<Vec<Supply>>>,
+}
+
 /// The forks of one snapshot.
 struct Group {
     snapshot: SnapshotId,
@@ -427,32 +472,30 @@ impl Group {
         &self.forks[0].start
     }
 
-    /// Any of them: they have the same repos, on the same commits.
-    fn layout(&self) -> &SessionId {
-        &self.forks[0].fork.session
-    }
-
     fn told(&self, s: &Server<'_, '_>, asked: bool, stop: &Stop<'_>) -> Result<Value> {
         let core = s.core();
-        let due = self.forks.iter().map(|c| c.due(core));
+        let due = self.forks.iter().map(|c| {
+            if asked {
+                c.due(core)
+            } else {
+                Ok(BTreeSet::new())
+            }
+        });
         let due: Vec<BTreeSet<RepoName>> = due.collect::<Result<_>>()?;
         let any: BTreeSet<RepoName> = due.iter().flatten().cloned().collect();
-        let siblings = if asked {
-            self.siblings(s, &any)
-        } else {
-            BTreeMap::new()
-        };
+        let common = self.common(s, &any);
         let run = |state: &WorkState, due: &BTreeSet<RepoName>| {
-            self.checks(s, state, due, &siblings, asked, stop)
+            checks(s, state, asked.then_some(due), &common, stop)
         };
         let before = run(self.start(), &any)?;
         let mut forks = Vec::new();
         for (fork, due) in self.forks.iter().zip(&due) {
-            forks.push(fork.told(core, &run(&fork.now, due)?)?);
+            forks.push(fork.told(core, &before, &run(&fork.now, due)?)?);
         }
         let start = self.start().iter().filter(|(_, at)| at.tracked);
         let start = start.map(|(repo, at)| {
-            let row = json!({ "head": at.head, "deps": at.base.deps, "checks": before.get(repo) });
+            let checks = before.checks.get(repo);
+            let row = json!({ "head": at.head, "deps": at.base.deps, "checks": checks });
             (repo.to_string(), row)
         });
         Ok(json!({
@@ -462,138 +505,90 @@ impl Group {
         }))
     }
 
-    /// The siblings a publish would give the checks, when the forks do not
-    /// have them. Prepared once, so that every state gets the same.
-    fn siblings(
-        &self,
-        s: &Server<'_, '_>,
-        due: &BTreeSet<RepoName>,
-    ) -> BTreeMap<RepoName, Result<Prepared>> {
-        let each = due.iter().map(|repo| {
-            let prepare = |ctx: &strata_publish::Ctx| siblings::prepare(ctx, Some(self.layout()));
-            (repo.clone(), s.with_publish_ctx(repo, prepare))
+    /// Found once, so that every state gets the same. All of them have the
+    /// same repos.
+    fn common(&self, s: &Server<'_, '_>, due: &BTreeSet<RepoName>) -> Common {
+        let mut changed: BTreeMap<RepoName, BTreeSet<RepoPath>> = BTreeMap::new();
+        let states = self.forks.iter().map(|c| &c.now);
+        for (repo, at) in once(self.start()).chain(states).flatten() {
+            let paths = at.changes.states().into_keys().cloned();
+            changed.entry(repo.clone()).or_default().extend(paths);
+        }
+        let siblings = due.iter().map(|repo| {
+            let ready = |ctx: &strata_publish::Ctx| ready_siblings(ctx, self.start());
+            (repo.clone(), s.with_publish_ctx(repo, ready))
         });
-        each.collect()
-    }
-
-    /// What there is to say about the checks of every tracked repo of `state`,
-    /// once those of `due` ran.
-    fn checks(
-        &self,
-        s: &Server<'_, '_>,
-        state: &WorkState,
-        due: &BTreeSet<RepoName>,
-        siblings: &BTreeMap<RepoName, Result<Prepared>>,
-        asked: bool,
-        stop: &Stop<'_>,
-    ) -> Result<BTreeMap<RepoName, Checks>> {
-        stop.heed()?;
-        let mut ran = if !asked || due.is_empty() {
-            BTreeMap::new()
-        } else {
-            match self.run(s, state, due, siblings, stop) {
-                Ok(ran) => ran,
-                Err(_) if stop.asked() => return Err(stop.error()),
-                // The next state gets its own chance.
-                Err(e) => {
-                    let skipped = due.iter().map(|r| (r.clone(), Checks::skipped(&e)));
-                    skipped.collect()
-                }
-            }
-        };
-        let mut told = BTreeMap::new();
-        for (repo, _) in state.iter().filter(|(_, at)| at.tracked) {
-            let checks = if repo_cfg(s.core(), repo)?.checks.is_empty() {
-                Checks::None
-            } else if !asked {
-                Checks::NotAsked
-            } else {
-                ran.remove(repo).unwrap_or(Checks::NotNeeded)
-            };
-            told.insert(repo.clone(), checks);
+        Common {
+            siblings: siblings.collect(),
+            changed,
         }
-        Ok(told)
-    }
-
-    /// Put `state` together and run the checks of `due` in it.
-    fn run(
-        &self,
-        s: &Server<'_, '_>,
-        state: &WorkState,
-        due: &BTreeSet<RepoName>,
-        siblings: &BTreeMap<RepoName, Result<Prepared>>,
-        stop: &Stop<'_>,
-    ) -> Result<BTreeMap<RepoName, Checks>> {
-        let core = s.core();
-        let mut told = BTreeMap::new();
-        let mut here: BTreeSet<&RepoName> = BTreeSet::new();
-        let mut supplies: BTreeMap<RepoName, Supply> = BTreeMap::new();
-        for repo in due {
-            let cfg = repo_cfg(core, repo)?;
-            let supply = siblings[repo].clone().and_then(|ready| {
-                let git = git_of(core, repo)?;
-                let layout = Some(self.layout());
-                siblings::place(&core.store, git, cfg, repo, layout, &ready)
-            });
-            match supply {
-                Ok(supply) => {
-                    supplies.extend(supply.into_iter().map(|s| (s.repo.clone(), s)));
-                    let beside = cfg.check_siblings.iter();
-                    here.extend(beside.filter(|r| state.contains_key(*r)));
-                    here.insert(repo);
-                }
-                Err(e) => {
-                    told.insert(repo.clone(), Checks::skipped(&without_fix(e)));
-                }
-            }
-        }
-        let bench = Bench::open(&core.config.paths.root)?;
-        let mut bare = BTreeSet::new();
-        for repo in here {
-            let place = |ctx: &strata_publish::Ctx| bench.place(ctx, &state[repo]);
-            if s.with_publish_ctx(repo, place)?.is_none() {
-                bare.insert(repo);
-            }
-        }
-        let supplies: Vec<Supply> = supplies.into_values().collect();
-        bench.supply(&supplies)?;
-        for repo in due {
-            if told.contains_key(repo) {
-                continue;
-            }
-            let cfg = repo_cfg(core, repo)?;
-            let needs = once(repo).chain(&cfg.check_siblings);
-            let without: Vec<&str> = needs
-                .filter(|r| bare.contains(r))
-                .map(|r| r.as_str())
-                .collect();
-            let checks = if without.is_empty() {
-                let check =
-                    |ctx: &strata_publish::Ctx| bench.check(ctx, CHECK_LIMIT, &|| stop.asked());
-                let runs = s.with_publish_ctx(repo, check)?;
-                Checks::ran(runs.ok_or_else(|| stop.error())?)
-            } else {
-                Checks::Skipped {
-                    reason: DEPS_NOT_SEALED.into(),
-                    message: format!(
-                        "no dependency set is sealed for the install inputs of {}",
-                        without.join(", ")
-                    ),
-                    error: None,
-                }
-            };
-            told.insert(repo.clone(), checks);
-        }
-        bench.close()?;
-        Ok(told)
     }
 }
 
-/// What a publish says to do about a missing sibling is not for a fork, which
-/// takes no other repos.
-fn without_fix(mut e: StrataError) -> StrataError {
-    if let Some(Value::Object(detail)) = &mut e.detail {
-        detail.remove("fix");
+/// What there is to say about the checks of every tracked repo of `state`, once
+/// those of `due` ran. `None`: nobody asked for any.
+fn checks(
+    s: &Server<'_, '_>,
+    state: &WorkState,
+    due: Option<&BTreeSet<RepoName>>,
+    common: &Common,
+    stop: &Stop<'_>,
+) -> Result<Ran> {
+    let mut ran = Ran::default();
+    for (repo, _) in state.iter().filter(|(_, at)| at.tracked) {
+        stop.heed()?;
+        let configured = &repo_cfg(s.core(), repo)?.checks;
+        let checks = match due {
+            _ if configured.is_empty() => Checks::None,
+            None => Checks::NotAsked,
+            Some(due) if !due.contains(repo) => Checks::NotNeeded,
+            Some(_) => match run(s, state, repo, common, stop, &mut ran.deps) {
+                Ok(checks) => checks,
+                Err(_) if stop.asked() => return Err(stop.error()),
+                // The next repo, and the next state, get their own chance.
+                Err(e) => Checks::skipped(&e),
+            },
+        };
+        ran.checks.insert(repo.clone(), checks);
     }
-    e
+    Ok(ran)
+}
+
+/// Put `state` together and run the checks of `repo` in it. All its repos are
+/// there, as they are for a publish, so a check finds one that the
+/// configuration does not name too.
+fn run(
+    s: &Server<'_, '_>,
+    state: &WorkState,
+    repo: &RepoName,
+    common: &Common,
+    stop: &Stop<'_>,
+    deps: &mut BTreeMap<RepoName, Option<DepsSetId>>,
+) -> Result<Checks> {
+    let core = s.core();
+    let siblings = common.siblings[repo].clone()?;
+    let bench = Bench::open(&core.config.paths.root)?;
+    for (other, at) in state {
+        let changed = &common.changed[other];
+        let place = |ctx: &strata_publish::Ctx| bench.place(ctx, at, changed);
+        deps.insert(other.clone(), s.with_publish_ctx(other, place)?);
+        stop.heed()?;
+    }
+    bench.supply(&siblings)?;
+    let needs = once(repo).chain(&repo_cfg(core, repo)?.check_siblings);
+    let bare = needs.filter(|r| deps.get(*r).is_some_and(Option::is_none));
+    let bare: Vec<&str> = bare.map(|r| r.as_str()).collect();
+    if !bare.is_empty() {
+        return Ok(Checks::Skipped {
+            reason: DEPS_NOT_SEALED.into(),
+            message: format!(
+                "no dependency set is sealed for the install inputs of {}",
+                bare.join(", ")
+            ),
+            error: None,
+        });
+    }
+    let check = |ctx: &strata_publish::Ctx| bench.check(ctx, CHECK_LIMIT, &|| stop.asked());
+    let runs = s.with_publish_ctx(repo, check)?;
+    Ok(Checks::ran(runs.ok_or_else(|| stop.error())?))
 }

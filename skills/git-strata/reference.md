@@ -259,7 +259,8 @@ daemon feature `session.fork`.
 
 `git-strata compare --parent S` lists for every fork what it changed since it was made and
 how its repo's `checks` come out. Requires `session.compare`. It can take as long as all
-the checks of all forks; `--no-checks` is quick.
+the checks of all forks; `--no-checks` is quick. When the command is killed the comparison
+ends too, so run it in the background if it can outlast your tool timeout.
 
 - Look at `start.repos.<repo>.checks` first. A check that fails there failed before any
   fork changed anything.
@@ -267,7 +268,10 @@ the checks of all forks; `--no-checks` is quick.
   true. Otherwise `differs` says what else is different; repeat that when you report.
 - `checks.state: "skipped"` with `reason: "deps_not_sealed"`: the fork changed what its
   dependencies are installed from. `git-strata deps propose --session <FORK> --repo R
-  --switch` installs and seals them for that fork; then compare again.
+  --switch` installs and seals them for that fork; then compare again. With `reason:
+  "siblings_not_built"`: the checks need a repo that the session does not have. Run
+  `error.detail.fix`, then compare again.
+- The checks of a repo find all repos of the session beside it, as the fork has them.
 - `seconds` is one run beside other work. Do not call a fork faster because of a small
   difference; `cpu_seconds` is steadier.
 - It ranks nothing. Pick as you were told to, or report the facts and let the human pick.

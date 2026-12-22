@@ -2049,8 +2049,9 @@ come out. Feature `session.compare` advertises it; a daemon without it answers
 - **Which forks.** Those of `parent` that are not removed, oldest first. The parent may
   be closed. Without any: `InvalidInput` `no_forks`.
 - **One capture each.** A fork is read once, as a snapshot that is taken under its queue
-  with its warm Trackers and released with the answer (after 24 hours if the daemon dies
-  first). All the rest is read from the captures, without any queue, so work in a fork can
+  with its warm Trackers and released with the answer. When the fork is busy then, the next
+  sweep finishes the release; when the daemon dies first, the capture expires after 24
+  hours. All the rest is read from the captures, without any queue, so work in a fork can
   go on while its checks run. A fork whose queue stays taken for `LOCK_WAIT`, that keeps
   changing, or that is not a finished, healthy session is in `not_compared` with its error,
   and the others are compared.
@@ -2059,11 +2060,14 @@ come out. Feature `session.compare` advertises it; a daemon without it answers
   `retry_safe: true`. `no_checks` takes no turn.
 - **Checks.** Each state is put together in one private directory and checked there
   (publish.md "Checks of a comparison"): first the state that the forks of a snapshot
-  started from, then each of them. The same `check_siblings` are beside all of them. The
-  checks of a repo run for a fork only if the repo or one of its `check_siblings` differs
-  from the start, in files or in the dependency set, and for the start only if they run for
-  some fork. A line of `checks` is ended after 15 minutes. An error while one state is put
-  together is that state's result, and the next one is tried.
+  started from, then each of them. For the checks of each repo that is done anew, with all
+  repos of the state side by side. So a comparison clones every repo of the session once per
+  state and checked repo. `check_siblings` that the session does not have are the same for
+  all states; one whose base is not built is not built here either. The checks of a repo run
+  for a fork only if the repo or one of its `check_siblings` differs from the start, in files
+  or in the dependency set, and for the start only if they run for some fork. A line of
+  `checks` is ended after 15 minutes. An error while a state is put together for the checks of
+  one repo is their result (`skipped`), and the next ones are tried.
 - **Ending early.** The comparison stops when the daemon closes (`ReadOnly`
   `shutting_down`) or when nobody waits for the answer any more (`Busy` `client_gone`),
   also in the middle of a check. A drain waits for it, as for a publish.
@@ -2077,12 +2081,12 @@ each other.
 | `groups[].snapshot` | The snapshot the forks were made from |
 | `groups[].start.repos.<repo>` | `{head, deps, checks}` of the state they started from, for each tracked repo |
 | `groups[].forks[]` | `{session, ticket, comparable, differs, repos}` |
-| `differs[]` | `{reason, repo, message}`: why the results of this fork cannot be held against those of another. `other_deps` (other install inputs, or another set, than the start), `deps_not_sealed` (no set is sealed for its inputs), `left_out` (content that no checkpoint holds), `checks_skipped` |
+| `differs[]` | `{reason, repo, message}`: why the results of this fork cannot be held against those of another. `other_deps` (another dependency set than the start), `deps_not_sealed` (no set is sealed for its inputs), `left_out` (content that no checkpoint holds), `checks_skipped`. The sets are those that the checks ran with. Where none ran, other install inputs or another base count as another set |
 | `comparable` | `differs` is empty |
 | `repos.<repo>.totals` | `{files, added, removed, uncounted}`; `uncounted` files are not text, or too large |
 | `repos.<repo>.files[]` | `{path, change, from?, added?, removed?}`, where `change` is `added`, `modified`, `deleted` or `renamed`. At most 200; `omitted.files` counts the others |
-| `repos.<repo>.install_inputs`, `packages` | The changed files that dependencies are installed from, and the packages they change (deps.md §5.13a) |
-| `repos.<repo>.left_out` | As `uncaptured` of a snapshot |
+| `repos.<repo>.install_inputs`, `packages` | The changed files that dependencies are installed from, at most 200 (`omitted.install_inputs`), and the packages they change (deps.md §5.13a) |
+| `repos.<repo>.left_out` | As `uncaptured` of a snapshot, and the kind `hidden`: files of the start that the fork changed and that no scan lists any more (session.md "Files no scan lists") |
 | `repos.<repo>.deps` | `{set, drift}`: the set its base has, and what no longer matches it |
 | `repos.<repo>.checks` | By `state`: `none` (none configured), `not_asked`, `not_needed` (nothing they look at differs from the start), `ran` with `{passed, seconds, cpu_seconds, runs}`, or `skipped` with `{reason, message, error?}` |
 

@@ -382,8 +382,9 @@ impl Git {
         Ok(Arc::new(build_table(raw, icase)?))
     }
 
-    /// `core.ignorecase` of the main checkout's `<common>/config`.
-    pub(crate) fn main_ignorecase(&self) -> Result<bool> {
+    /// `core.ignorecase` of the main checkout's `<common>/config`. Its index is
+    /// not read: it can be sparse, or not there.
+    pub fn main_ignorecase(&self) -> Result<bool> {
         let common = &self.inner.common_dir;
         let Some((bytes, _, _)) = fsx::read_human(&common.join("config"))? else {
             return Ok(false);

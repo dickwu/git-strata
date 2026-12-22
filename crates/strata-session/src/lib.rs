@@ -58,7 +58,7 @@ pub use activity::{
     Activity, Idle, activity_scope, baseline_of, busy_reason, changed_since, holders_json,
     idle_activity, idle_activity_scoped, walk_activity, walk_activity_scoped,
 };
-pub use compare::{RepoState, RepoWork, WorkState, WorkedFile};
+pub use compare::{ForkNow, RepoState, RepoWork, WorkState, WorkedFile};
 pub use failed_move::{MoveResolution, ResolutionReport};
 pub use fork::{ForkAsk, ForkReport, ParentNow};
 pub use merge::{

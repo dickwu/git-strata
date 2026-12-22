@@ -2,20 +2,23 @@
 //! comparison").
 //!
 //! A state of a session is put together in one private directory, all its
-//! repos side by side, and its checks run there; then the next state takes
-//! the same place. So nothing a check derives from its own path differs
-//! between two states. Each repo is what a publish would stage: the sealed
-//! base with its dependencies, the changes on top, and a git repository of
-//! its own that has them staged.
+//! repos side by side, and the checks of one repo run there; then the next
+//! state, or the next repo, takes the same place. So nothing a check derives
+//! from its own path differs between two states, and no check sees what those
+//! of another repo left behind. Each repo is what a publish would stage: the
+//! sealed base with its dependencies, the changes on top, and a git repository
+//! of its own that has them staged.
 //!
-//! No workspace is read or written, and nothing is ever installed.
+//! No workspace is read or written, and nothing is ever fetched or installed.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::json;
-use strata_session::RepoState;
-use strata_types::{Code, DepsSetId, RepoPath, StrataError};
+use strata_apfs::FileMeta;
+use strata_session::{RepoState, WorkState};
+use strata_types::{Code, DepsSetId, RepoName, RepoPath, StrataError};
 
 use crate::check::{CHECK_TMP_DIR, check_tmp_dir};
 use crate::siblings::{Supply, clone_supplies};
@@ -28,7 +31,8 @@ pub const BENCH_DIR: &str = "sessions/.strata-compare";
 /// What a check prints. Like [`CHECK_TMP_DIR`] it cannot be a repo's name.
 const OUTPUT: &str = "+output";
 
-/// The place for one state.
+/// The place for the checks of one repo in one state. It goes when this is
+/// dropped.
 pub struct Bench {
     root: PathBuf,
     dir: PathBuf,
@@ -55,22 +59,29 @@ impl Bench {
         })
     }
 
-    /// Put `ctx.repo` in its place. Gives the dependency set that is there
-    /// now, `None` when no set is sealed for the install inputs the state has.
-    pub fn place(&self, ctx: &Ctx, at: &RepoState) -> Result<Option<DepsSetId>> {
+    /// Put `ctx.repo` in its place. `changed` are the paths that any of the
+    /// compared states changes. Gives the dependency set that is there now,
+    /// `None` when no set is sealed for the install inputs the state has.
+    pub fn place(
+        &self,
+        ctx: &Ctx,
+        at: &RepoState,
+        changed: &BTreeSet<RepoPath>,
+    ) -> Result<Option<DepsSetId>> {
         let repo = ctx.repo.as_str();
         let worktree = self.dir.join(repo);
         let from = ctx.store.base_dir(&at.base);
         strata_apfs::clone_tree_rooted(&from, &self.dir, &RepoPath::try_from(repo.to_owned())?)?;
         strata_overlay::project(ctx.store, &at.changes, &worktree)?;
+        renew(&worktree, changed)?;
         let gitdir = self.dir.join(format!(".git-{repo}"));
         ctx.git.attach_staging(&worktree, &gitdir, &at.head)?;
-        let changed: Vec<RepoPath> = at.changes.states().into_keys().cloned().collect();
-        ctx.git.stage(&worktree, &changed)?;
+        let own: Vec<RepoPath> = at.changes.states().into_keys().cloned().collect();
+        ctx.git.stage(&worktree, &own)?;
         fit_deps(ctx, at, &worktree)
     }
 
-    /// Put the siblings beside the repos that the session does not have.
+    /// Put the siblings that the session does not have beside its repos.
     pub fn supply(&self, siblings: &[Supply]) -> Result<()> {
         clone_supplies(siblings, &self.dir).map_err(|missing| missing.cause)
     }
@@ -99,11 +110,76 @@ impl Bench {
             .map(|line| timed::run(ctx.cfg, line, &site, limit, stop))
             .collect()
     }
+}
 
-    /// Take the place down.
-    pub fn close(self) -> Result<()> {
-        Bench::clear(&self.root)
+impl Drop for Bench {
+    fn drop(&mut self) {
+        // What stays is cleared before the next one, or reported then.
+        if let Err(e) = Bench::clear(&self.root) {
+            tracing::warn!(error = %e.message, "the place of a comparison could not be removed");
+        }
     }
+}
+
+/// Give the files of `changed` that are there the time of this moment. A copy
+/// of a base has the times of the base. To a build cache outside of the place,
+/// a file that another state changed would look older than what was built from
+/// it there, and the check would run what the other state built.
+fn renew(worktree: &Path, changed: &BTreeSet<RepoPath>) -> Result<()> {
+    let now = FileMeta {
+        mtime: Some(SystemTime::now()),
+        ..FileMeta::default()
+    };
+    for path in changed {
+        match strata_apfs::open_rooted_file(worktree, path) {
+            Ok(file) => strata_apfs::set_file_meta(&file, &now)?,
+            // This state does not have it, or not as a file.
+            Err(e)
+                if matches!(
+                    e.code,
+                    Code::NoSuchPath | Code::NotDirectory | Code::NotFile | Code::IsDirectory
+                ) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// The siblings that the checks of `ctx.repo` need and `state` does not have,
+/// each as its main tip is known here. A publish fetches them and builds their
+/// bases; for a comparison the base has to be there.
+pub fn ready_siblings(ctx: &Ctx, state: &WorkState) -> Result<Vec<Supply>> {
+    let needed: BTreeSet<&RepoName> = ctx.cfg.check_siblings.iter().collect();
+    let mut ready = Vec::new();
+    let mut missing = Vec::new();
+    for repo in needed.into_iter().filter(|r| !state.contains_key(*r)) {
+        let (cfg, git) = ctx.sessions.repo_handles(repo)?;
+        let tip = strata_deps::main_tip(cfg, git)?;
+        let base = tip.map(|tip| ctx.sessions.ready_base(repo, &tip));
+        match base.transpose()?.flatten() {
+            Some(base) => ready.push(Supply {
+                repo: repo.clone(),
+                src: ctx.store.base_dir(&base),
+            }),
+            None => missing.push(repo.as_str()),
+        }
+    }
+    if missing.is_empty() {
+        return Ok(ready);
+    }
+    let message = format!(
+        "the checks of {} need {} beside it, and no base of the main tip is built; a comparison builds none",
+        ctx.repo,
+        missing.join(", ")
+    );
+    Err(
+        StrataError::new(Code::InvalidInput, message).with_detail(json!({
+            "reason": "siblings_not_built",
+            "repo": ctx.repo,
+            "missing": missing,
+            "fix": format!("git-strata new --repo {} builds it", missing.join(" --repo ")),
+        })),
+    )
 }
 
 /// The base brings the dependencies it was sealed with. A state whose install

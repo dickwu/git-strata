@@ -74,6 +74,7 @@ All three keys are always present; `data` is never null. Branch on
 | `InvalidInput` (`fork_candidate`) | The session is a fork of `detail.parent`. Edit, test and `checkpoint` in it, but do not try to `publish`, `sync`, `add` or `assign` there: it holds the parent's unpublished work and stays on its base. Its work goes back to the parent with [`git-strata merge`](reference.md#merge-a-fork), and is published from there. Do not copy its files into another session to get past this. |
 | `InvalidInput` (`not_a_fork`, `not_the_parent`) from `merge` | `--from` has to be a fork of `--into`. `detail.parent` names the session it was made from. |
 | `InvalidInput` (`no_forks`) from `compare` | The session has no fork that is still there. |
+| `InvalidInput` (`siblings_not_built`) in a skipped check of `compare` | The checks need `detail.missing`, which the session does not have and nobody has built. Run `detail.fix`, then compare again. |
 | `HeadMoved` (`parent_moved`) from `merge` | The parent was synced or published since the fork was made, and has another base now (`detail.repos`). This fork cannot be merged any more. Take a new snapshot of the parent, fork it, and bring the work over by hand. Tell the human. |
 | `Corrupt` (`fork_state`) | From `fork`: the new workspaces did not hold what the snapshot has (`detail.paths`), and the fork was removed again. Tell the human. |
 | `Corrupt` (`merge_state`) | From `merge`: the new workspace of `detail.repo` did not hold what the merge should give (`detail.paths`), and it was not put in place. Tell the human. |

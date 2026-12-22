@@ -898,10 +898,11 @@ lines, packages) and how the repo's configured `checks` come out. It ranks nothi
 the human pick.
 
 - **The same conditions.** The state that the forks started from is checked first, then
-  each fork, one after the other in one private directory with the same `check_siblings`.
-  So a check that failed before anyone changed anything is told from one that a fork
-  broke. Nothing is installed: a fork that needs dependencies nobody has sealed yet has
-  `checks.state: "skipped"`.
+  each fork, one after the other in one private directory. All repos of the session are
+  there side by side, in a fresh copy for the checks of each repo. So a check that failed
+  before anyone changed anything is told from one that a fork broke. Nothing is fetched or
+  installed: checks that need dependencies nobody has sealed yet, or a `check_siblings`
+  repo that is neither in the session nor built already, are `skipped`.
 - **What cannot be compared.** `comparable` is false when results may differ for another
   reason than the code, and `differs` names it: other dependencies than the start, content
   that no checkpoint can hold, checks that did not run. Forks of two snapshots are in two
@@ -911,7 +912,8 @@ the human pick.
   `cpu_seconds` is steadier. If speed decides, measure it yourself.
 - Each fork is read once, at the start, so its agent can go on working. A line of `checks`
   is ended after 15 minutes. One comparison at a time runs checks (`Busy`
-  `compare_running`, which the CLI retries).
+  `compare_running`, which the CLI retries). It ends when the command that asked for it
+  does.
 
 ### Merging a fork
 

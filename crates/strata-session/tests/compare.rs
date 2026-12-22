@@ -18,8 +18,8 @@ fn work(fx: &Fx, s: &Sessions<'_>, fork: &SessionId) -> BTreeMap<RepoName, RepoW
     let made = fx.store().fork_of(fork).unwrap().unwrap();
     let start = s.fork_start(&made).unwrap();
     let now = take(s, &ask(fork)).unwrap();
-    let now = s.snapshot_state(&now).unwrap();
-    s.work_since(&start, &now).unwrap()
+    let now = s.fork_now(&start, &now).unwrap();
+    s.work_since(&start, &now.state).unwrap()
 }
 
 fn row(f: &WorkedFile) -> (String, FileChange, Option<(u64, u64)>) {
@@ -57,6 +57,8 @@ fn a_fork_is_measured_from_its_own_start() {
     // An untracked sibling is no part of what a fork does.
     let front = ws(&fx, &pair.fork, "front");
     fs::write(front.join("src/index.ts"), "by hand\n").unwrap();
+    // Nor does it matter what the user's own checkout is in.
+    fs::remove_file(fx.main("tool").join(".git/index")).unwrap();
 
     let done = work(&fx, &s, &pair.fork);
     assert_eq!(done[&fx.rn("front")].files, []);

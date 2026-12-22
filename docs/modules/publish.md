@@ -1004,17 +1004,26 @@ Tests: `tests/fork_base.rs`; the daemon's `tests/fork.rs` covers the RPCs.
 ### Checks of a comparison
 
 `Bench` runs the configured checks of a state that nobody publishes (daemon.md "Comparing
-forks"). One state after the other is put into the same directory,
-`<root>/sessions/.strata-compare`, so that nothing a check derives from its own path
-differs between two of them.
+forks"). The checks of one repo get a place in which all repos of the state are side by side,
+as for a publish, so they find also a repo that the configuration does not name. Every place
+is the same directory, `<root>/sessions/.strata-compare`, and empty at first. So nothing a
+check derives from its own path differs between two states, and none sees what those of
+another repo left behind.
 
 - `place` puts one repo there the way a publish stages it: a clone of its base with the
   sealed dependencies, the changes on top, and a git repository of its own that has them
   staged. When the state has other install inputs than its base, the dependency set that
-  is sealed for those takes the place of the one from the base. `None` means that there is
-  no such set; the caller runs no check there then. Nothing is ever installed.
-- `supply` adds the `check_siblings` that the session does not have. The caller prepares
-  them once (`siblings::prepare`) for all states.
+  is sealed for those takes the place of the one from the base. The result is the set that
+  is there now. `None` means that none is sealed; the caller then runs no check that looks at
+  this repo. Nothing is ever installed.
+- **File times.** `changed` names the files that any of the compared states changes. They get
+  the time of this moment, also in a state that has them as the base does. A clone has the
+  times of its base, and to a build cache outside of the place such a file would look older
+  than what another state had built from it there.
+- `supply` adds the `check_siblings` that the session does not have. `ready_siblings` finds
+  them, once for all states: the base of the main tip that is known here. A publish would
+  fetch the tip and build its base; here one that is not built is refused (`InvalidInput`
+  `siblings_not_built`, with the command that builds it).
 - `check` runs every line of `checks`, also after one that failed, with the environment
   and the private `TMPDIR` of a publish check. A `CheckRun` says how the line ended, its
   `seconds` and its `cpu_seconds`, the processor time of the check and of the children it
@@ -1024,7 +1033,7 @@ differs between two of them.
   daemon is not in the group any more and stays, as after a publish.
 - Unlike a publish, it does not look whether a check changed tracked files: nothing is
   committed, and the next state gets fresh copies.
-- `clear` removes what a comparison left behind that was cut off. The daemon calls it at
-  start, and `open` does before each state.
+- The place goes with the `Bench`, however that ends. `clear` removes what a daemon that was
+  killed left there; the next one calls it at start.
 
 Tests: `tests/bench.rs`, and the unit tests in `src/timed.rs`.

@@ -28,7 +28,7 @@ pub mod selection {
 pub mod stage;
 mod timed;
 
-pub use bench::{BENCH_DIR, Bench};
+pub use bench::{BENCH_DIR, Bench, ready_siblings};
 pub use chain::{advance_anchor, anchor_ref, chain_ref, merge_base};
 pub use check::{CHECK_OUTPUT_TAIL, CHECK_TMP_DIR, ChecksRan, check};
 pub use push::{

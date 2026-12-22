@@ -8,17 +8,16 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 use strata_daemon::handlers::Server;
+use strata_daemon::snapshot::sweep;
 use strata_daemon::startup::{Core, Daemon};
 use strata_types::SessionId;
 use support::close;
 use support::snap::*;
 use support::*;
-
-const LONG: Duration = Duration::from_secs(60);
 
 fn fork(server: &Server<'_, '_>, snap: &Value, ticket: &str) -> SessionId {
     let ask = json!({ "snapshot": snap["id"], "ticket": ticket });
@@ -84,14 +83,6 @@ fn program(fx: &mut Dfx, name: &str, body: &str) {
 /// Where the states are put together.
 fn bench(fx: &Dfx) -> PathBuf {
     fx.config.paths.root.join("sessions/.strata-compare")
-}
-
-fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let end = Instant::now() + LONG;
-    while !done() {
-        assert!(Instant::now() < end, "{what}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// No capture of a comparison is left.
@@ -257,6 +248,70 @@ fn a_change_of_a_sibling_runs_the_checks_that_look_at_it() {
     });
 }
 
+/// As for a publish, all repos of a session are there, also one that the
+/// configuration of the checked repo does not name. What the checks of one repo
+/// write there is gone before those of the next one run.
+#[test]
+fn the_checks_of_each_repo_find_the_others_as_the_state_has_them() {
+    let mut fx = checked(&["tool", "front"], &["grep -q good ../front/src/index.ts"]);
+    program(&mut fx, "untouched", "test ! -e left.txt");
+    let front = fx.config.repos.get_mut(&repo_name("front")).unwrap();
+    front.checks = vec!["touch ../tool/left.txt".into()];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let parent = close::new_in(server, &["tool", "front"]);
+        write(&core, &parent, "front", "good\n");
+        let snap = create(server, &parent);
+        let id = fork(server, &snap, "a");
+        for repo in ["tool", "front"] {
+            put(&core, &id, repo, "new.txt", "new\n");
+        }
+        let told = compare(server, &parent);
+        let start = &told["groups"][0]["start"]["repos"];
+        assert_eq!(start["tool"]["checks"]["passed"], true, "{start:#}");
+        let fork = row(&told, &id);
+        assert_eq!(passed(&fork, "front"), [true]);
+        assert_eq!(passed(&fork, "tool"), [true, true], "{fork:#}");
+    });
+}
+
+/// A publish fetches and builds a sibling that the session does not have. A
+/// comparison takes it as it is built already, or leaves the checks out.
+#[test]
+fn a_sibling_that_no_fork_has_is_not_built_for_a_comparison() {
+    let mut fx = checked(&["tool", "front"], &["test -d ../front/src"]);
+    let tool = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
+    tool.check_siblings = vec![repo_name("front")];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let parent = close::new_only(server, &["tool"]);
+        let snap = create(server, &parent);
+        let id = fork(server, &snap, "a");
+        put(&core, &id, "tool", "new.txt", "new\n");
+        let installs = fx.sb.install_count();
+        let told = compare(server, &parent);
+        let left = row(&told, &id);
+        assert_eq!(reasons(&left), ["checks_skipped"], "{left:#}");
+        let why = checks(&left, "tool");
+        let state = (&why["state"], &why["reason"]);
+        assert_eq!(state, (&json!("skipped"), &json!("siblings_not_built")));
+        let fix = &why["error"]["detail"]["fix"];
+        assert_eq!(fix, "git-strata new --repo front builds it");
+        assert_eq!(fx.sb.install_count(), installs);
+        assert!(!bench(&fx).exists());
+
+        close::new_only(server, &["front"]);
+        let installs = fx.sb.install_count();
+        let told = compare(server, &parent);
+        let ran = row(&told, &id);
+        assert_eq!(passed(&ran, "tool"), [true]);
+        assert_eq!(reasons(&ran), Vec::<&str>::new());
+        assert_eq!(fx.sb.install_count(), installs);
+    });
+}
+
 #[test]
 fn what_makes_results_incomparable_is_named() {
     let fx = checked(&["tool"], &["true"]);
@@ -264,9 +319,13 @@ fn what_makes_results_incomparable_is_named() {
     with_server(&core, |_, _, server| {
         let parent = session(server);
         let snap = create(server, &parent);
-        let [deps, socket, plain] = ["deps", "socket", "plain"].map(|t| fork(server, &snap, t));
+        let [deps, socket, plain, bumped] =
+            ["deps", "socket", "plain", "bumped"].map(|t| fork(server, &snap, t));
         // Another lockfile, for which nothing is installed anywhere.
         put(&core, &deps, "tool", "bun.lock", "lock v2\n");
+        // An install input, but nothing in it that an install depends on.
+        let version = PACKAGE_JSON.replace("1.0.87", "1.0.88");
+        put(&core, &bumped, "tool", "package.json", &version);
         put(&core, &socket, "tool", "new.txt", "new\n");
         let at = ws(&core, &socket, "tool").join("run.sock");
         let _socket = std::os::unix::net::UnixListener::bind(&at).unwrap();
@@ -285,6 +344,13 @@ fn what_makes_results_incomparable_is_named() {
         assert_eq!(reasons(&socket), ["left_out"], "{socket:#}");
         assert_eq!(passed(&socket, "tool"), [true]);
         assert_eq!(reasons(&plain), Vec::<&str>::new());
+        let bumped = row(&told, &bumped);
+        assert_eq!(
+            bumped["repos"]["tool"]["install_inputs"],
+            json!(["package.json"])
+        );
+        assert_eq!(reasons(&bumped), Vec::<&str>::new(), "{bumped:#}");
+        assert_eq!(passed(&bumped, "tool"), [true]);
         let same = |row: &Value| row["comparable"] == true;
         assert_eq!(
             (same(&deps), same(&socket), same(&plain)),
@@ -330,6 +396,40 @@ fn a_fork_that_switched_its_dependencies_is_checked_with_them() {
     });
 }
 
+/// What counts is the set that the checks ran with. Here the state that all
+/// began as already asks for new packages, and one fork had them installed.
+#[test]
+fn a_set_that_one_fork_had_installed_is_there_for_all_states() {
+    let fx = checked(&["tool"], &["test -d node_modules/x"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let parent = session(server);
+        put(&core, &parent, "tool", "package.json", NEW_DEP);
+        let snap = create(server, &parent);
+        let forks = ["a", "b"].map(|t| fork(server, &snap, t));
+        for id in &forks {
+            put(&core, id, "tool", "new.txt", "new\n");
+        }
+        let start = |told: &Value| told["groups"][0]["start"]["repos"]["tool"]["checks"].clone();
+        let told = compare(server, &parent);
+        assert_eq!(start(&told)["reason"], "deps_not_sealed", "{told:#}");
+        for id in &forks {
+            let fork = row(&told, id);
+            assert_eq!(reasons(&fork), ["deps_not_sealed"], "{fork:#}");
+        }
+
+        let ask = json!({ "session": forks[0], "repo": "tool", "switch": true });
+        ok(call(server, "deps_propose", ask));
+        let told = compare(server, &parent);
+        assert_eq!(start(&told)["passed"], true, "{told:#}");
+        for id in &forks {
+            let fork = row(&told, id);
+            assert_eq!(passed(&fork, "tool"), [true]);
+            assert_eq!(reasons(&fork), Vec::<&str>::new(), "{fork:#}");
+        }
+    });
+}
+
 #[test]
 fn forks_of_two_snapshots_are_two_groups() {
     let fx = Dfx::new();
@@ -365,23 +465,12 @@ fn a_fork_that_cannot_be_read_is_named_and_left_out() {
         let parent = session(server);
         let snap = create(server, &parent);
         let [a, b] = ["a", "b"].map(|t| fork(server, &snap, t));
-        let (held, is_held) = std::sync::mpsc::channel();
-        let (done, is_done) = std::sync::mpsc::channel::<()>();
         std::thread::scope(|s| {
-            let (core, a) = (&core, &a);
-            s.spawn(move || {
-                let hold = || {
-                    held.send(()).unwrap();
-                    let _ = is_done.recv();
-                    Ok(())
-                };
-                core.locks
-                    .with_sessions(std::slice::from_ref(a), hold)
-                    .unwrap();
-            });
-            is_held.recv().unwrap();
-            let told = compare(server, &parent);
-            drop(done);
+            let one = std::slice::from_ref(&a);
+            let busy = holding(s, |hold| core.locks.with_sessions(one, hold));
+            let told = call(server, "compare", json!({ "parent": parent }));
+            drop(busy);
+            let told = ok(told);
             let [left] = told["not_compared"].as_array().unwrap().as_slice() else {
                 panic!("{told:#}");
             };
@@ -441,6 +530,37 @@ fn one_comparison_runs_checks_at_a_time_and_nobody_else_waits() {
             let told = ok(first.join().unwrap());
             assert_eq!(passed(&row(&told, &id), "tool"), [true]);
         });
+    });
+}
+
+/// Somebody works in the fork when the comparison ends. It does not wait for
+/// long, and the next sweep takes what it held.
+#[test]
+fn the_capture_of_a_busy_fork_goes_with_the_next_sweep() {
+    let mut fx = Dfx::new();
+    waiting(&mut fx);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, trackers, server| {
+        let (parent, id) = with_work(&core, server);
+        let told = std::thread::scope(|s| {
+            let asked = s.spawn(|| {
+                let server = Server::new(d, trackers);
+                call(&server, "compare", json!({ "parent": parent }))
+            });
+            started(&fx);
+            let one = std::slice::from_ref(&id);
+            let busy = holding(s, |hold| core.locks.with_sessions(one, hold));
+            fs::write(fx.sb.state.join("go"), "").unwrap();
+            let told = asked.join().unwrap();
+            drop(busy);
+            told
+        });
+        assert_eq!(passed(&row(&ok(told), &id), "tool"), [true]);
+        let left = list(server, json!({ "session": id }));
+        assert_eq!(left[0]["state"], "releasing", "{left:#?}");
+        let done = sweep(d, SystemTime::now());
+        assert_eq!(done["released"][0]["snapshot"], left[0]["id"], "{done:#}");
+        no_captures(server, &[&id]);
     });
 }
 

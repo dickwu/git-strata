@@ -11,7 +11,7 @@ use strata_overlay::MergeConflictKind;
 use strata_types::{Uncaptured, UncapturedKind};
 use support::fork::files;
 use support::merge::{Pair, changes, conflicts, project, seen};
-use support::snap::{session, ws};
+use support::snap::{self, session, take, ws};
 use support::*;
 
 /// Another line in the ignore rules of a workspace.
@@ -51,6 +51,11 @@ fn a_file_the_fork_only_hides_is_not_deleted() {
     fs::write(theirs.join("lib/one.ts"), "changed, then hidden\n").unwrap();
 
     let dry = pair.dry_run(&s).unwrap();
+    let made = fx.store().fork_of(&pair.fork).unwrap().unwrap();
+    let start = s.fork_start(&made).unwrap();
+    let now = take(&s, &snap::ask(&pair.fork)).unwrap();
+    let compared = s.fork_now(&start, &now).unwrap();
+    let work = s.work_since(&start, &compared.state).unwrap();
     let got = pair.merge(&s).unwrap();
 
     let want = [
@@ -60,6 +65,9 @@ fn a_file_the_fork_only_hides_is_not_deleted() {
     ];
     assert_eq!(changes(&dry, "tool"), want);
     assert_eq!(changes(&got, "tool"), want);
+    let work = work[&fx.rn("tool")].files.iter();
+    let work = work.map(|f| format!("{} {:?}", f.file.path, f.file.change));
+    assert_eq!(work.collect::<Vec<_>>(), want);
     let now = files(&ours);
     assert_eq!(now["notes/plan.md"], "the plan\n");
     assert_eq!(now["lib/one.ts"], "one\n");
@@ -75,6 +83,7 @@ fn a_file_the_fork_only_hides_is_not_deleted() {
     for left in [&dry.left_out, &got.left_out] {
         assert!(left[&fx.rn("tool")].contains(&changed), "{left:?}");
     }
+    assert_eq!(compared.hidden[&fx.rn("tool")], changed);
     let there = fs::read_to_string(theirs.join("lib/one.ts")).unwrap();
     assert_eq!(there, "changed, then hidden\n");
 }
