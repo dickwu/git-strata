@@ -825,9 +825,8 @@ checkpoint belongs to a single repo and says nothing about the others.
 
 A checkpoint that a snapshot records carries the message `snapshot <id>`, which
 `publish` never uses as a commit subject. An unchanged workspace keeps the
-checkpoint and the message it has. A `checkpoint -m` right after a snapshot finds
-nothing changed and records no message, so give the message first or pass
-`publish -m`.
+checkpoint and the message it has. A `checkpoint -m` after `snapshot <id>` records
+your message, also when nothing changed since.
 
 ## Forks
 

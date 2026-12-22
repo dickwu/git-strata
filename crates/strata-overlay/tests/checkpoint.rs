@@ -867,6 +867,31 @@ fn unchanged_checkpoint_is_up_to_date() {
     assert_eq!(rows(&w), n);
 }
 
+/// A snapshot and a merge record the state under a message that no publish
+/// quotes, so what the work is can still be said afterwards.
+#[test]
+fn a_message_counts_on_a_state_that_strata_recorded() {
+    let w = World::with(default_tree);
+    let mut t = tracker(&w);
+    let mut say = |message: &str| {
+        let message = message.to_owned();
+        cp(&w, Some(&mut t), CheckpointReason::Manual { message })
+    };
+    w.write("a.txt", b"a\n");
+    let own = say("merge of s-bbbbbbbb");
+    assert!(own.recorded);
+    assert!(!say("snapshot snap-cccccccc").recorded);
+
+    let said = say("fix: parse it");
+    assert!(said.recorded && said.changed.is_empty());
+    assert_eq!(said.checkpoint.entries, own.checkpoint.entries);
+    for later in ["fix: more", "snapshot snap-cccccccc"] {
+        let c = say(later);
+        assert!(!c.recorded, "{later}");
+        assert_eq!(c.checkpoint.id, said.checkpoint.id);
+    }
+}
+
 #[test]
 fn checkpoint_never_touches_base_or_leaves_residue() {
     let w = World::with(default_tree);

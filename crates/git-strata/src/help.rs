@@ -374,8 +374,9 @@ pub const CHECKPOINT_AFTER: &str = "EXAMPLES
 
 Each path goes to the session repo whose workspace holds it; paths outside the
 session are skipped (stderr). No paths: every tracked repo is scanned.
--m with nothing changed returns the latest checkpoint. --tool-call ID is
-idempotent per (session, repo, ID).
+-m with nothing changed returns the latest checkpoint, unless its message is
+strata's own (snapshot <id>, merge of <session>). --tool-call ID is idempotent per
+(session, repo, ID).
 DATA {checkpoints:[...]}, one per repo recorded.
 ERRORS InvalidInput checkpoint_reason (give exactly one of --tool-call / -m),
 NoSuchSession (cwd is not in a workspace: cd there or pass --session).

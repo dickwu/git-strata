@@ -133,8 +133,14 @@ fn a_dry_run_tells_what_the_merge_then_does() {
             "{kept:?}"
         );
 
+        // The merge recorded this state with a message of strata's own, which
+        // no commit quotes. What the agent says of it is recorded beside that.
+        let noted = saved(parent);
+        assert_ne!(noted["id"], row["after"]);
+        assert_eq!(noted["reason"]["message"], "work");
+        assert_eq!(saved(parent)["id"], noted["id"], "nothing new was said");
+
         // The Tracker of the workspace that is gone does not answer for this one.
-        assert_eq!(saved(parent)["id"], row["after"], "nothing changed since");
         put(&core, parent, "tool", "own.txt", "of the parent, later\n");
         let later = saved(parent);
         let entries = later["entries"].as_array().unwrap().iter();

@@ -183,7 +183,8 @@ git-strata push api
   names several; use an id from `detail`). Write `"${S}:path"`, never
   `"$S:path"`: zsh reads `$S:t`, `$S:h` as modifiers.
 - `checkpoint -m` with nothing changed returns the latest checkpoint and does
-  not record the new message, so it cannot feed a later publish subject;
+  not record the new message, so it cannot feed a later publish subject. Only
+  after a snapshot or a merge it does, because their messages are strata's own.
   `publish` snapshots the selected paths itself, so it always publishes their
   current content. To keep an edit out, revert or `restore` it first.
 - `publish` replies only after checks, commit, push and the rebase of every

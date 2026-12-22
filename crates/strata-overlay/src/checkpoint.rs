@@ -365,7 +365,10 @@ pub(crate) fn finish(
     // repeated id is the store's dedup (the row already there). Without
     // the row, a later change would make a replay of the no-op id return
     // a different checkpoint.
-    let may_skip = matches!(reason, CheckpointReason::Manual { .. });
+    // A snapshot or a merge records the state with a message of strata's own,
+    // which no publish quotes. What somebody says about it is new all the same.
+    let says_more = !reason.is_own() && latest.as_ref().is_some_and(|l| l.reason.is_own());
+    let may_skip = matches!(reason, CheckpointReason::Manual { .. }) && !says_more;
     let out =
         |cp: Checkpoint, recorded: bool, o: &Overlay, pass: &Pass, prev: Option<&Checkpoint>| {
             let prev = prev.map(Overlay::from_checkpoint);

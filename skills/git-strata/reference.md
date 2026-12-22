@@ -142,7 +142,8 @@ means a lock held past its threshold (30 s for a request, 30 min for background
 work or a long move, rollout, base build or session creation).
 
 `checkpoint -m` with nothing changed returns the latest checkpoint instead of
-a new one; every new `--tool-call` ID records a row. `publish` records a fresh
+a new one, unless the message of that one is strata's own (`snapshot <id>`,
+`merge of <session>`); every new `--tool-call` ID records a row. `publish` records a fresh
 `BeforePublish` checkpoint of each `--from` batch first, so it publishes the
 selected paths' current content (no flag selects an older checkpoint).
 
@@ -213,9 +214,9 @@ Requires the daemon feature `snapshot`.
   hour. A repo that is missing from the config stays `pending` until it is back.
 - `base_rev_unreferenced` in the reply of a drop names a commit that nothing keeps
   any more. Tell the human, who can keep it with `git branch NAME OID`.
-- An unchanged workspace keeps its latest checkpoint and that one's message. A
-  `checkpoint -m` right after a snapshot usually finds nothing changed and
-  records no message. Give the message first, or use `publish -m`.
+- An unchanged workspace keeps its latest checkpoint and that one's message. A new
+  checkpoint is called `snapshot <id>`, which a publish never quotes; a
+  `checkpoint -m` after it records your message, also when nothing changed.
 
 ## Forks
 
