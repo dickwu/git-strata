@@ -19,7 +19,7 @@ const PARALLEL_MIN: u64 = 16 << 20;
 /// The read size for files hashed with rayon.
 const PARALLEL_CHUNK: usize = 8 << 20;
 
-fn blob_id(h: blake3::Hash) -> BlobId {
+pub(crate) fn blob_id(h: blake3::Hash) -> BlobId {
     BlobId::try_from(h.to_hex().to_string()).expect("blake3 hex is a blob id")
 }
 
