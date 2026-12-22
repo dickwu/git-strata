@@ -1036,7 +1036,9 @@ needs no TTY and no confirmation, and does not work without a daemon.
   deadline. `Busy` `compare_running` is sent again until `--timeout` is spent.
 - **stderr.** A line at the start that the checks run, one line per fork with its totals
   and how its checks came out, and a `warning:` line per entry of `differs` and
-  `not_compared`.
+  `not_compared`. The checks of a repo have `passed`, `failed` or `timed out`, or were
+  `skipped`. They `still fail` when every command that fails failed in the start too, which
+  is not the fork's doing.
 
 Tests: `tests/compare.rs`.
 

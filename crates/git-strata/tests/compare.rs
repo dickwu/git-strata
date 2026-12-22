@@ -34,7 +34,7 @@ fn live(check: &str) -> Live {
 
 #[test]
 fn each_fork_has_a_line_and_a_failed_check_is_no_error() {
-    let live = live("test -f new.txt");
+    let live = live("grep -q one a.txt");
     live.serve(|_| {
         let [a, b] = forked(&live);
         write(&live.ws(&a, "tool"), "new.txt", b"new\n");
@@ -53,7 +53,7 @@ fn each_fork_has_a_line_and_a_failed_check_is_no_error() {
         assert_eq!(run.code, 0);
         let told = run.ok();
         let start = &told["groups"][0]["start"]["repos"]["tool"]["checks"];
-        assert_eq!(start["passed"], false);
+        assert_eq!(start["passed"], true);
 
         // By id, and without the checks.
         let run = live.run(&["compare", "--parent", &parent, "--no-checks"]);
