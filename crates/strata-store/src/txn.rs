@@ -40,7 +40,7 @@ impl Store {
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(poisoned());
         }
-        // A previous failure left a transaction open; never build on it.
+        // A previous failure may have left a transaction open; never build on it.
         rollback(&db);
         Ok(db)
     }
@@ -199,8 +199,10 @@ impl Drop for ForeignKeysOff<'_> {
     fn drop(&mut self) {
         // Inside a transaction the engine ignores the pragma.
         rollback(self.db);
-        let stuck = self.st.seams.hit(&Seam::ForeignKeysStayOff);
-        if stuck || pin(self.db, "foreign_keys", "1", "1", "foreign_keys").is_err() {
+        if self.st.seams.hit(&Seam::ForeignKeysStayOff) {
+            let _ = self.db.execute_batch("BEGIN");
+        }
+        if pin(self.db, "foreign_keys", "1", "1", "foreign_keys").is_err() {
             // Nobody may write without the checks by accident.
             self.st.poisoned.store(true, Ordering::SeqCst);
         }
@@ -241,12 +243,12 @@ mod tests {
     fn the_checks_are_off_for_one_delete_however_it_ends() {
         let (_dir, st) = store();
         let delete = |end: fn(i64) -> Tx<i64>| {
-            let checks = |c: &Connection| {
+            st.write_deleting_no_fk("t", |c| {
                 c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                    .map(end)
                     .map_err(|e| sql(e, "t", NOT_WRITTEN))
-            };
-            st.write_deleting_no_fk("t", |c| checks(c).map(end))
-                .unwrap()
+            })
+            .unwrap()
         };
         let back_on = |after: &str| {
             let now = st.debug_pragma(true, "foreign_keys").unwrap();

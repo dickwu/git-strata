@@ -32,7 +32,7 @@ fn reads(env: &Env, act: impl FnOnce(&Store)) -> u64 {
     reads
 }
 
-/// `cost` of having `UNRELATED` rows or just one that `what` does not concern.
+/// `cost(n)`: the reads of each `what` next to `n` unrelated rows.
 #[track_caller]
 fn assert_no_scan<const N: usize>(what: [&str; N], cost: impl Fn(usize) -> [u64; N] + Sync) {
     let (alone, crowded) = thread::scope(|sc| {
@@ -44,8 +44,8 @@ fn assert_no_scan<const N: usize>(what: [&str; N], cost: impl Fn(usize) -> [u64;
     for (what, alone, crowded) in &costs {
         println!("{what}: {alone} reads, {crowded} next to {UNRELATED} unrelated rows");
     }
-    let scans = costs.iter().any(|(_, a, c)| *c > a + DEEPER);
-    assert!(!scans, "(what, alone, crowded): {costs:?}");
+    let bounded = costs.iter().all(|(_, a, c)| *a > 0 && *c <= a + DEEPER);
+    assert!(bounded, "(what, alone, crowded): {costs:?}");
 }
 
 /// Write many rows past the store: all at once, unchecked and unsynced, which
@@ -125,14 +125,14 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
             let of = format!("session = '{}'", sid());
             multiply(c, "overlay_entries", columns, &of, unrelated);
         });
-        let sids = ["s-archived", "s-deletedd"].map(|id| {
+        let [to_archive, to_gc] = ["s-archived", "s-deletedd"].map(|id| {
             let sid = make_session(&env, &s, id, None, utc_time(JAN));
             for call in ["1", "2"] {
                 record_cp(&s, &sid, call, &blob, utc_time(JAN));
             }
             sid
         });
-        remove_session(&s, &sids[0], utc_time(JAN));
+        remove_session(&s, &to_archive, utc_time(JAN));
         s.close().unwrap();
         let archive = reads(&env, |s| {
             s.arm(small.clone());
@@ -147,7 +147,7 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
             assert_eq!((r.archived_sessions, r.failed.len()), (1, 0), "{r:?}");
         });
         let s = env.open();
-        remove_session(&s, &sids[1], utc_time(JAN));
+        remove_session(&s, &to_gc, utc_time(JAN));
         s.close().unwrap();
         let gc = reads(&env, |s| {
             s.arm(small.clone());
@@ -159,17 +159,14 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
 }
 
 /// The trees of a store and how many files each has left.
-fn trees(env: &Env) -> Vec<(String, i64)> {
+fn trees(env: &Env) -> Vec<(char, i64)> {
     let q = "SELECT substr(t.tree, 1, 1), (SELECT count(*) FROM manifest_entries m \
                  WHERE m.repo = t.repo AND m.tree = t.tree) \
              FROM base_trees t ORDER BY t.tree";
-    bare(&env.db())
-        .prepare(q)
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
+    query(&bare(&env.db()), q, |r| {
+        let digit: String = r.get(0)?;
+        Ok((digit.parse().unwrap(), r.get(1)?))
+    })
 }
 
 #[test]
@@ -195,15 +192,12 @@ fn a_tree_goes_with_the_last_of_its_files() {
         assert_eq!(gc.join().unwrap().unwrap().base_trees, 3);
         seen
     });
-    let left = |trees: &[(&str, i64)]| -> Vec<(String, i64)> {
-        trees.iter().map(|(t, n)| (t.to_string(), *n)).collect()
-    };
     let expected = [
-        left(&[("2", 10), ("3", 25)]),
-        left(&[("3", 25)]),
-        left(&[("3", 15)]),
-        left(&[("3", 5)]),
-        left(&[]),
+        vec![('2', 10), ('3', 25)],
+        vec![('3', 25)],
+        vec![('3', 15)],
+        vec![('3', 5)],
+        vec![],
     ];
     assert_eq!(seen, expected);
     assert_eq!(orphans(&env), [""; 0]);
@@ -216,7 +210,9 @@ fn a_tree_that_is_used_again_during_a_gc_stays() {
     let s = env.open();
     world(&env, &s);
     fill(&env, |c| {
-        ['2', '3'].into_iter().for_each(|t| tree(c, "app", t, 3))
+        for digit in ['2', '3'] {
+            tree(c, "app", digit, 3);
+        }
     });
     let again = BaseGen {
         tree: TreeOid::try_from("3".repeat(40)).unwrap(),
@@ -236,35 +232,21 @@ fn a_tree_that_is_used_again_during_a_gc_stays() {
     assert_eq!(orphans(&env), [""; 0]);
 }
 
-fn strings(c: &Connection, q: &str, column: usize) -> Vec<String> {
-    c.prepare(q)
-        .unwrap()
-        .query_map([], |r| r.get(column))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
 /// The columns of every index of `table` that has all of its rows.
 fn indexes(c: &Connection, table: &str) -> Vec<Vec<String>> {
     let q = format!("PRAGMA index_list({table})");
-    let all: Vec<(String, bool)> = c
-        .prepare(&q)
-        .unwrap()
-        .query_map([], |r| Ok((r.get(1)?, r.get(4)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let all: Vec<(String, bool)> = query(c, &q, |r| Ok((r.get(1)?, r.get(4)?)));
     all.iter()
         .filter(|(_, partial)| !partial)
-        .map(|(index, _)| strings(c, &format!("PRAGMA index_info({index})"), 2))
+        .map(|(index, _)| query(c, &format!("PRAGMA index_info({index})"), |r| r.get(2)))
         .collect()
 }
 
 /// The foreign keys that the engine can only check with a scan of the child
-/// table: none of its indexes is on exactly these columns, or (which it never
-/// uses one for) the table refers to itself. A partial index does not count,
-/// because rows are missing from it.
+/// table: none of its indexes is on exactly these columns, or the table refers
+/// to itself, for which the engine never uses an index. A partial index does
+/// not count: this version of the engine uses the one of `move_intents`, and
+/// overlooks the rows that are not in it.
 const SCANNED: [&str; 12] = [
     "base_gens(repo, tree) of base_trees",
     "checkpoints(session, repo) of workspaces",
@@ -283,12 +265,20 @@ const SCANNED: [&str; 12] = [
 /// A migration that adds to this list has made each delete of a parent row
 /// cost a scan. Give the new key an index of its own, or delete the parent
 /// with `write_deleting_no_fk` and its children in the same transaction.
+/// Nothing checks the deletes that are done that way already, so they have to
+/// know every child: `SESSION_TABLES` has a test of its own, and `delete_tree`
+/// in gc.rs handles the two tables below.
 #[test]
 fn the_foreign_keys_that_need_a_scan_are_known() {
     let env = env();
     env.open().close().unwrap();
     let c = bare(&env.db());
-    let mut scanned: Vec<String> = foreign_keys(&c)
+    let keys = foreign_keys(&c);
+    let of_trees = keys.iter().filter(|k| k.parent == "base_trees");
+    let children: Vec<&str> = of_trees.map(|k| k.child.as_str()).collect();
+    assert_eq!(children, ["base_gens", "manifest_entries"]);
+
+    let mut scanned: Vec<String> = keys
         .iter()
         .filter(|k| k.child == k.parent || !indexes(&c, &k.child).contains(&k.from))
         .map(|k| format!("{}({}) of {}", k.child, k.from.join(", "), k.parent))

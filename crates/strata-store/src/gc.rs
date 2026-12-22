@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sql::{Connection, OptionalExtension, SqlResult, ToSql, params};
+use crate::sql::{Connection, Error, OptionalExtension, SqlResult, ToSql, params};
 use serde_json::json;
 use strata_apfs::{Attrs, FileKind, IoSide, RemoveKind, RenameMode};
 use strata_types::{BlobId, Code, DepsSetId, RepoName, RepoPath, StrataError, TreeOid};
@@ -961,12 +961,18 @@ fn delete_tree(c: &Connection, repo: &str, tree: &str, batch: i64) -> SqlResult<
     if any("base_gens")? {
         return Ok(Tx::Rollback(None));
     }
-    c.execute(
+    let files = c.execute(
         "DELETE FROM manifest_entries WHERE rowid IN \
          (SELECT rowid FROM manifest_entries WHERE repo = ?1 AND tree = ?2 LIMIT ?3)",
         params![repo, tree, batch],
     )?;
     if any("manifest_entries")? {
+        if files == 0 {
+            // The next try would end the same way, and so on for ever.
+            return Err(Error::Corrupt(format!(
+                "an index of manifest_entries has files of tree {tree} that the table lacks"
+            )));
+        }
         return Ok(Tx::Commit(Some(false)));
     }
     let q = "DELETE FROM base_trees WHERE repo = ?1 AND tree = ?2";
@@ -1488,5 +1494,26 @@ impl Store {
             .map_err(sql_read)
         })?;
         text.map(|t| from_json(&t, "gc_runs.report")).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_that_cannot_be_deleted_stops_the_gc() {
+        let c = crate::sql::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE base_gens (repo, tree); CREATE TABLE base_trees (repo, tree); \
+             CREATE TABLE manifest_entries (repo, tree); \
+             INSERT INTO base_trees VALUES ('app', 't'); \
+             INSERT INTO manifest_entries VALUES ('app', 't');",
+        )
+        .unwrap();
+        // With a batch of 0 rows nothing is deleted although a file is left. A
+        // damaged index looks the same.
+        let gone = delete_tree(&c, "app", "t", 0);
+        assert!(matches!(gone, Err(Error::Corrupt(_))));
     }
 }
