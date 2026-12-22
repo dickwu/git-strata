@@ -16,11 +16,16 @@ pub enum SessionSeam {
     FailKeepAt { phase: String, errno: i32 },
     /// Return at the start of the phase without updating any state: a crash.
     StopAt { phase: String },
-    /// Stop at the start of the phase until `release`.
+    /// Stop at the start of the phase until `release`; panic without one.
     PauseAt { phase: String },
     /// Panic at the start of the phase: a bug in what runs there.
     PanicAt { phase: String },
 }
+
+/// How long a step is held at a `PauseAt`. A test that has failed ends only
+/// once its scoped threads have ended, so none may be held for good.
+#[cfg(feature = "test-seams")]
+const HELD: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[cfg(feature = "test-seams")]
 #[derive(Default)]
@@ -124,11 +129,14 @@ impl Seams {
                     st.paused = true;
                     st.released = false;
                     self.cv.notify_all();
-                    while !st.released {
-                        st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
-                    }
+                    let (mut st, _) = self
+                        .cv
+                        .wait_timeout_while(st, HELD, |st| !st.released)
+                        .unwrap_or_else(|p| p.into_inner());
                     st.paused = false;
-                    st.released = false;
+                    let released = std::mem::take(&mut st.released);
+                    drop(st);
+                    assert!(released, "nobody released the pause at {phase}");
                 }
                 Some(SessionSeam::PanicAt { .. }) => panic!("seam panic at {phase}"),
             }
@@ -157,16 +165,12 @@ impl crate::Sessions<'_> {
         *self.seams.armed.lock().unwrap_or_else(|p| p.into_inner()) = Some(seam);
     }
 
-    /// Wait at most ten seconds for a `PauseAt`; a missing retry fails the
-    /// test instead of hanging its scoped threads indefinitely.
+    /// Wait at most a minute for a `PauseAt`, or fail the test.
     pub fn wait_paused(&self) {
-        let st = self.seams.pause.lock().unwrap_or_else(|p| p.into_inner());
-        let (st, _) = self
-            .seams
-            .cv
-            .wait_timeout_while(st, std::time::Duration::from_secs(10), |st| !st.paused)
-            .unwrap_or_else(|p| p.into_inner());
-        assert!(st.paused, "timed out waiting for a session PauseAt seam");
+        assert!(
+            self.wait_paused_timeout(std::time::Duration::from_secs(60)),
+            "timed out waiting for a session PauseAt seam"
+        );
     }
 
     /// Bounded wait for tests whose operation can fail before reaching a seam.

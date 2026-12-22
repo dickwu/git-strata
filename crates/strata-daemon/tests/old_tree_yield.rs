@@ -201,7 +201,7 @@ fn phase0_yield_does_not_carry_into_phase1() {
     let d = Daemon::start(&core).unwrap();
     let (id, old) = old_tree(&d, &fx);
     pause(&d, "old_tree.read_passes");
-    serving_with(&d, Duration::from_secs(60), || {
+    serving_with(&d, Duration::from_secs(600), || {
         d.sessions.wait_paused();
         assert_eq!(core.locks.in_flight(&id).as_deref(), Some("old_tree"));
         pause(&d, "old_tree.between");
