@@ -14,6 +14,7 @@ mod hash;
 mod inbox;
 mod lww;
 mod manifest;
+mod merge;
 mod overlay;
 mod project;
 mod rebase;
@@ -40,6 +41,10 @@ pub use inbox::Inbox;
 pub use inbox::InboxView;
 pub use lww::{LwwRules, lww_matches};
 pub use manifest::build_manifest;
+pub use merge::{
+    Merge, MergeConflict, MergeConflictKind, MergeInput, MergeOptions, MergeState, StateChange,
+    merge_states, state_changes, state_content,
+};
 pub use overlay::*;
 pub use project::project;
 pub use rebase::{

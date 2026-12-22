@@ -135,19 +135,23 @@ fn states_are_equal_exactly_when_the_files_are() {
     let moved = ov(vec![renamed("b", "a"), plain("n", 'd')]);
     let apart = ov(vec![deleted("a"), new("b", 'c'), new("n", 'd')]);
     assert_eq!(moved.states(), apart.states());
+    assert!(moved.differs_from(&apart).is_empty());
     let (a, b) = (p("a"), p("b"));
     assert_eq!(moved.states()[&a], None);
     assert_eq!(moved.states()[&b], Some((&blob('c'), 0o100644)));
 
     let mut exec = new("b", 'c');
     exec.mode = 0o100755;
-    for other in [
-        vec![deleted("a"), new("b", 'd'), new("n", 'd')],
-        vec![deleted("a"), exec, new("n", 'd')],
-        vec![new("b", 'c'), new("n", 'd')],
-        vec![deleted("a"), new("b", 'c')],
+    for (other, path) in [
+        (vec![deleted("a"), new("b", 'd'), new("n", 'd')], "b"),
+        (vec![deleted("a"), exec, new("n", 'd')], "b"),
+        (vec![new("b", 'c'), new("n", 'd')], "a"),
+        (vec![deleted("a"), new("b", 'c')], "n"),
     ] {
-        assert_ne!(moved.states(), ov(other).states());
+        let other = ov(other);
+        assert_ne!(moved.states(), other.states());
+        assert_eq!(moved.differs_from(&other), [&p(path)]);
+        assert_eq!(other.differs_from(&moved), [&p(path)]);
     }
     assert!(ov(vec![]).states().is_empty());
 }

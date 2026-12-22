@@ -1358,6 +1358,16 @@ independent of the main index. `base_only` excludes both B and main_tip.
 `commits_between_trailers` lets Git parse the final Strata-Publish trailer block;
 `changed_path_count` counts the final B/staged-tree diff without rename folding.
 
+### Line changes
+
+`line_changes(old, new) -> Option<Vec<LineChange>>` gives the runs of lines in which
+one text differs from another, in file order, as the diff behind `merge3` finds them.
+`line_count(old, new) -> Option<LineCount>` only counts the lines `added` and
+`removed`, without building the runs; the two always agree. Both are `None` when one
+of the texts is binary (`is_binary`), and when the texts are more than 20,000 added
+and removed lines apart, since the diff takes time in proportion to the square of
+that. Line numbers count as in `Hunk`. Tests: the unit tests in `src/lines.rs`.
+
 
 ## Fixture Git subprocesses
 

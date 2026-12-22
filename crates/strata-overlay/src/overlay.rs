@@ -115,6 +115,13 @@ impl Overlay {
         out
     }
 
+    /// The paths whose files differ between two overlays of one base.
+    pub fn differs_from<'o>(&'o self, other: &'o Overlay) -> Vec<&'o RepoPath> {
+        let (a, b) = (self.states(), other.states());
+        let paths: BTreeSet<&RepoPath> = a.keys().chain(b.keys()).copied().collect();
+        paths.into_iter().filter(|p| a.get(p) != b.get(p)).collect()
+    }
+
     pub fn paired(&self, path: &RepoPath) -> Vec<RepoPath> {
         groups(self.entries.iter()).remove(path).unwrap_or_default()
     }

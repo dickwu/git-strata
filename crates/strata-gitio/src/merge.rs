@@ -97,7 +97,7 @@ fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], favour_ours: bool) -> Me
     Merge3::Clean(out)
 }
 
-fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
+pub(crate) fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
     lines
         .iter()
         .map(|l| {
@@ -120,7 +120,7 @@ fn whole_file(base: &[u8], ours: &[u8], theirs: &[u8]) -> Merge3 {
 
 /// Lines keep their `\n` (a `\r` stays in the line); a last line without
 /// `\n` counts.
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|&c| c == b'\n').collect()
 }
 

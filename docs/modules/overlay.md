@@ -1344,3 +1344,68 @@ move, before any swap.
 using the scan's rooted reads and Git modes. It hashes symlink targets as
 link text, treats an absent file as an absent side and refuses unstable
 reads. The check leaves the tracker, workspace and blob store untouched.
+
+### Three-way merge
+
+`src/merge.rs` merges two workspaces that started from one state, such as a fork and
+the session it was made from (session.md "Merging a fork"):
+
+```rust
+pub struct MergeInput<'a> { pub base: &'a Base, pub from: MergeState<'a>, pub ours: MergeState<'a>, pub theirs: MergeState<'a> }
+pub fn merge_states(input: &MergeInput<'_>, opts: &MergeOptions) -> Result<Merge>;
+pub fn state_changes(base: &Base, from: MergeState<'_>, to: MergeState<'_>, opts: &MergeOptions) -> Result<Vec<StateChange>>;
+pub fn state_content(base: &Base, state: MergeState<'_>, p: &RepoPath, max: u64) -> Result<Option<Option<Vec<u8>>>>;
+```
+
+`from` is the state both started from, `ours` the side that is merged into, `theirs`
+the side that is brought in. All three are overlays of one base tree. What counts is
+the difference to `from`, never the one to the base: a change that was there at the
+start belongs to neither side. No workspace is written. A `MergeState` reads its
+content from the store, or from `PreviewBlobs` for a workspace that was only looked
+at; what the merge makes is put where `ours` reads.
+
+`Merge.overlay` is what `ours` has afterwards, against its base. `Merge.apply` is the
+same against `ours` itself, for `project` onto a copy of that workspace. `merged`
+names the paths where changes of both sides went together, `lww` the `.strata/lww`
+paths both changed. With any conflict neither overlay is the merge, and nothing may be
+written from them.
+
+| Against `from` | Result |
+| --- | --- |
+| `theirs` did not change the path | `ours` stays |
+| Only `theirs` changed it | `theirs` is taken |
+| Both made the same of it | It stays |
+| Both changed it, and `.strata/lww` names it | `theirs` is taken, and `lww` tells |
+| Both changed it | Text goes through `merge3`; an executable bit that one side changed is taken |
+
+A rename is what `Renamed` is (§5.3), against `from`: the same content under another
+name. The two names are then one file, and a change of the other side follows it to
+the new name. That needs a rename that is certain (no other file with this content was
+moved, or only the case of the name differs) and a new name that the other side left
+alone. Empty files are never paired: that two of them are equal says nothing.
+
+**Conflicts.** `MergeConflict` has the path in `from`, the `kind`, where each side has
+the file now, the three blobs and `hunks` (`ConflictHunk`, at most 4096 bytes a side):
+
+| `kind` | When | `hunks` |
+| --- | --- | --- |
+| `text` | Both changed the same lines | The regions |
+| `add_add` | Both added the file, with different content | Where the two differ |
+| `delete_modify` | One deleted it, the other changed it | What the change did; the other side is empty |
+| `rename_delete` | One renamed it, the other deleted it | None |
+| `rename_modify` | One renamed it, the other changed it, and the change cannot follow | What the change did |
+| `rename_rename` | Both renamed it, to different names | None |
+| `binary`, `too_large` | Both changed it, and one of the three is not text, or has more than `MERGE_MAX_BYTES` | None |
+| `type` | Both changed it, and a symlink is involved | None |
+| `file_directory` | A new file would be where `ours` has a directory, or below a file of `ours` | None |
+| `case_fold` | Two names differ only in case, on a volume that does not tell them apart | None |
+| `occupied` | Not found here: the caller adds it when the workspace of `ours` has something at the path that no overlay records, such as a file git ignores | None |
+
+`state_changes` gives what one state has differently from another, each with its
+`LineCount`, which is `None` for a symlink, for a file above 8 MiB and where
+`line_count` gives none. `state_content` reads one path of a state: `Some(None)`
+where no file is, `None` for a symlink or a file above `max`.
+`Overlay::differs_from(other)` names the paths where two overlays of one tree differ
+in content or mode.
+
+Tests: `tests/merge.rs`.

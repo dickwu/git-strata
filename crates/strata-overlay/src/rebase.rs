@@ -78,7 +78,7 @@ fn line_count(bytes: &[u8]) -> usize {
     bytes.split_inclusive(|b| *b == b'\n').count()
 }
 
-fn hunk_detail(h: &strata_gitio::Hunk) -> ConflictHunk {
+pub(crate) fn hunk_detail(h: &strata_gitio::Hunk) -> ConflictHunk {
     const CAP: usize = 4096;
     let text = |v: &[u8]| String::from_utf8_lossy(&v[..v.len().min(CAP)]).into_owned();
     ConflictHunk {
@@ -134,7 +134,7 @@ pub struct Rebased {
     pub lww: Vec<RepoPath>,
 }
 
-type Side = Option<(BlobId, u32)>;
+pub(crate) type Side = Option<(BlobId, u32)>;
 
 /// Where the projection reads the session's blobs and keeps what it makes
 /// (rm-followups §1.4 G3). [`Store`] is the real one; [`PreviewBlobs`]
@@ -253,7 +253,7 @@ fn invalid(reason: &str, msg: &str) -> StrataError {
     StrataError::new(Code::InvalidInput, msg.to_owned()).with_detail(json!({ "reason": reason }))
 }
 
-fn corrupt(
+pub(crate) fn corrupt(
     base: &Base,
     p: &RepoPath,
     expected: &BlobId,
@@ -271,7 +271,7 @@ fn corrupt(
     }))
 }
 
-fn side(m: &BaseManifest, p: &RepoPath) -> Side {
+pub(crate) fn side(m: &BaseManifest, p: &RepoPath) -> Side {
     m.entries.get(p).map(|e| (e.blob.clone(), e.mode))
 }
 
@@ -361,13 +361,13 @@ pub fn rebase_conflicts(
         .collect()
 }
 
-fn regular(s: &Side) -> bool {
+pub(crate) fn regular(s: &Side) -> bool {
     matches!(s, Some((_, MODE_FILE | MODE_EXEC)))
 }
 
 /// A base file's bytes, checked against the manifest. Missing or different
 /// is `Corrupt`, never a new file (Addendum 4).
-fn read_base(base: &Base, p: &RepoPath) -> Result<Vec<u8>> {
+pub(crate) fn read_base(base: &Base, p: &RepoPath) -> Result<Vec<u8>> {
     let want = &base.manifest.entries[p].blob;
     let mut f = strata_apfs::open_rooted_file(&base.dir, p).map_err(|e| {
         let mut c = corrupt(base, p, want, None, "is missing or not a regular file");
@@ -465,7 +465,7 @@ fn merge_content(
     }
 }
 
-fn merge_mode(b: &Side, o: u32, t: u32) -> u32 {
+pub(crate) fn merge_mode(b: &Side, o: u32, t: u32) -> u32 {
     match b {
         Some((_, bm)) if *bm != o => o,
         Some(_) => t,

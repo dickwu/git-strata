@@ -22,6 +22,7 @@ mod export;
 mod fsx;
 mod ignore;
 mod index;
+mod lines;
 mod merge;
 mod publish_io;
 mod push;
@@ -39,6 +40,7 @@ mod upstream;
 mod worktree;
 
 pub use index::IndexInfo;
+pub use lines::{LineChange, LineCount, line_changes, line_count};
 pub use merge::{Hunk, Merge3, is_binary, merge3, merge3_favour_ours};
 pub use publish_io::{RefUpdate, TreeBlob, TreeItem};
 pub use refs::RefsStamp;
