@@ -4,16 +4,20 @@
 
 mod support;
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use strata_publish::{RebaseReport, gate, main_follow, message::Messages, pending};
-use strata_session::{ForkAsk, SnapshotAsk, SnapshotTrackers};
-use strata_store::PendingSource;
-use strata_types::{Code, CommitOid, SessionId};
+use strata_session::{ForkAsk, MoveResolution, SessionSeam, SnapshotAsk, SnapshotTrackers};
+use strata_store::{MoveState, PendingSource};
+use strata_types::{Code, CommitOid, SessionId, SnapshotId};
 use support::*;
 
 /// A fork of `parent` as it is now.
 fn fork(f: &Fx, parent: &SessionId) -> SessionId {
+    fork_from(f, capture(f, parent))
+}
+
+fn capture(f: &Fx, parent: &SessionId) -> SnapshotId {
     let s = f.sessions();
     let ask = SnapshotAsk {
         session: parent.clone(),
@@ -22,13 +26,17 @@ fn fork(f: &Fx, parent: &SessionId) -> SessionId {
         keep: Duration::from_secs(3600),
     };
     let taken = s.take_snapshot(&ask, SnapshotTrackers::new()).unwrap();
+    taken.request.id
+}
+
+fn fork_from(f: &Fx, snapshot: SnapshotId) -> SessionId {
     let ask = ForkAsk {
-        snapshot: taken.request.id,
+        snapshot,
         ticket: None,
         agent: None,
         no_seed_caches: false,
     };
-    s.fork(&ask).unwrap().manifest.id
+    f.sessions().fork(&ask).unwrap().manifest.id
 }
 
 /// Main gets one more commit, and strata has fetched it.
@@ -103,6 +111,94 @@ fn a_move_enrolled_before_the_fork_waits_until_the_fork_is_gone() {
         panic!("{moved:?}")
     };
     assert_eq!((who, head(&f, &parent)), (&parent, next));
+}
+
+/// A pass looks for forks before it has the locks of the session, so one can be
+/// made in between. The move is then given up before it replaces the workspace.
+#[test]
+fn a_move_that_a_fork_overtakes_is_given_up() {
+    let f = Fx::with(&["tool"]);
+    let parent = f.new_session(&["tool"]);
+    let was = head(&f, &parent);
+    let next = advance(&f, "src/next.ts");
+    reconcile(&f);
+    let from = capture(&f, &parent);
+    let ws = f.ws(&parent, "tool");
+    let files = snapshot(&ws);
+
+    let (deps, sessions) = (f.deps_ctx("tool"), f.sessions());
+    let phase = "move.prepare".to_owned();
+    sessions.arm(SessionSeam::PauseAt { phase });
+    let later = SystemTime::now() + Duration::from_secs(3600);
+    let wait = Duration::from_secs(120);
+    let (done, child) = std::thread::scope(|scope| {
+        let moving = scope.spawn(|| pending::catch_up(&f.ctx(&deps, &sessions), later).unwrap());
+        let paused = sessions.wait_paused_timeout(wait);
+        let making = scope.spawn(|| fork_from(&f, from));
+        // It needs the lock the move has. But its record is there before that.
+        let until = Instant::now() + wait;
+        let held = || f.store().fixed_bases().unwrap().is_fixed(&parent);
+        while !held() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        sessions.release();
+        assert!(paused);
+        (moving.join().unwrap(), making.join().unwrap())
+    });
+    let [(who, Ok(pending::CatchUp::Attempted(RebaseReport::Deferred { detail, .. })))] = &done[..]
+    else {
+        panic!("{done:?}")
+    };
+    assert_eq!(who, &parent);
+    assert_eq!(detail["detail"]["reason"], "held_by_forks", "{detail}");
+    assert_eq!((head(&f, &parent), snapshot(&ws)), (was, files));
+    let intents = f.store().move_intents(&parent).unwrap();
+    assert!(
+        intents.iter().all(|i| i.state == MoveState::Refused),
+        "{intents:?}"
+    );
+    let beside = std::fs::read_dir(ws.parent().unwrap()).unwrap().count();
+    assert_eq!(beside, 1, "the staging directory is gone");
+    assert_eq!(enrolled(&f, &parent), Some(PendingSource::Main));
+
+    f.sessions().remove(&child, false, None).unwrap();
+    pass(&f);
+    assert_eq!(head(&f, &parent), next);
+}
+
+/// Once somebody has accepted a move that had failed, the base a session waits
+/// for is the one it is on. Then nothing waits, also while it has forks.
+#[test]
+fn a_held_move_is_forgotten_once_the_session_is_there() {
+    let f = Fx::with(&["tool"]);
+    let tool = f.rn("tool");
+    let parent = f.new_session(&["tool"]);
+    let next = advance(&f, "src/next.ts");
+    reconcile(&f);
+    let sessions = f.sessions();
+    let base = sessions.ensure_base(&tool, &next).unwrap();
+    let repo = f.git_of("tool").repo_id();
+    sessions.arm(SessionSeam::FailAt {
+        phase: "move.record".to_owned(),
+        errno: libc::ENOSPC,
+    });
+    let moved = f.lock_write(&tool, || {
+        let moved = sessions.move_workspace(&parent, &repo, base.clone(), next.clone());
+        assert_eq!(moved.unwrap_err().code, Code::Unknown);
+    });
+    moved.unwrap();
+    let choice = MoveResolution::Accept;
+    let accepted = sessions.resolve_failed_move(&parent, &tool, choice);
+    accepted.unwrap();
+    assert_eq!(head(&f, &parent), next);
+    assert_eq!(enrolled(&f, &parent), Some(PendingSource::Main));
+    fork(&f, &parent);
+    let done = pass(&f);
+    let [(who, pending::CatchUp::Dropped(why))] = &done[..] else {
+        panic!("{done:?}")
+    };
+    assert_eq!((who, why.as_str()), (&parent, "stale_base"));
+    assert_eq!(enrolled(&f, &parent), None);
 }
 
 /// A replay writes the commits of the publish chain again, on a newer origin.

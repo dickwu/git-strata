@@ -987,9 +987,12 @@ keeps the base it was made on. Two rules follow.
   written. There is no override.
 - **Nothing automatic moves a fork or its parent.** `main_follow` enrolls no
   session for which `Store::fixed_bases().is_fixed` is true: a fork, or the parent
-  of one that is `creating` or `active`. A `source=main` row that was there before
-  waits (`CatchUp::NotDue`, `FixedBases::holds`) and is due again when the last
-  fork is gone. Two kinds of row are not held back: that of the parent's own
+  of one that can still be merged into it (store.md). A `source=main` row that was there
+  before waits (`CatchUp::NotDue`, `FixedBases::holds`) and is due again when there is no
+  such fork any more. A move that is on its way when the fork is made does not begin its
+  swap: the store refuses it (`Busy` `held_by_forks`), and the row waits from then on. A row
+  that asks for what the session has already is dropped, held or not. Two kinds of row are
+  not held back: that of the parent's own
   publish, which it asked for, and that of a replay, after which its old commits are
   on no branch any more. The parent then has another base than its forks. A replay
   plans the parent by the commit it is on: `plan_replay` leaves out a row that

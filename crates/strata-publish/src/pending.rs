@@ -649,14 +649,14 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
     let Ok(tree) = TreeOid::try_from(tree.to_string()) else {
         return Ok(CatchUp::NotDue);
     };
-    if ctx.store.fixed_bases()?.holds(row) {
-        return Ok(CatchUp::NotDue);
-    }
+    // A move that waits for forks is not attempted, but its row still goes once
+    // there is nothing left to move to.
+    let held = ctx.store.fixed_bases()?.holds(row);
     let wait = backoff(ctx.cfg.rebase.quiet_secs, row.attempts);
-    if now < row.last_at + wait && !early_retry(ctx, row, &tree).unwrap_or(false) {
+    if !held && now < row.last_at + wait && !early_retry(ctx, row, &tree).unwrap_or(false) {
         return Ok(CatchUp::NotDue);
     }
-    if needs_push(ctx, row, &head) {
+    if !held && needs_push(ctx, row, &head) {
         return Ok(CatchUp::Unpushed);
     }
     if let Some((why, detail)) = stale(ctx, row, &head)? {
@@ -670,6 +670,9 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
             SystemTime::now(),
         )?;
         return Ok(CatchUp::Dropped(why.to_owned()));
+    }
+    if held {
+        return Ok(CatchUp::NotDue);
     }
     Ok(CatchUp::Attempted(attempt_t2(ctx, row, &head, tree)?))
 }
