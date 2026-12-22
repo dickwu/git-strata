@@ -933,7 +933,8 @@ falling back to a legacy subject only when that trailer is absent.
 
 Without flags, the latest distinct manual checkpoint subject per session is
 joined in batch order (100 characters, word boundary, ellipsis). The body lists
-the window's manual subjects. A prior closed row consumes its checkpoint window
+the window's manual subjects. A checkpoint that a snapshot recorded
+(`CheckpointReason::snapshot_id`) names no work and is skipped. A prior closed row consumes its checkpoint window
 when its commit is known from outcome.commit or recovered from an applied
 ref-audit update, including an Unknown row with NULL outcome after startup.
 Preview and execution share this recovery; preview does not rewrite the row.

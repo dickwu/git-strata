@@ -590,6 +590,36 @@ fn recovered_publish_without_outcome_consumes_messages_in_preview_and_commit() {
     assert_eq!(recovered.outcome.unwrap()["commit"], commit.as_str());
 }
 
+/// A snapshot records a checkpoint of its own, often the latest one before a
+/// publish. Its message names the snapshot and must not reach a commit.
+#[test]
+fn a_snapshot_checkpoint_never_supplies_the_subject() {
+    let fx = fx();
+    let s = fx.new_session(&["tool"]);
+    let snapshot = CheckpointReason::snapshot(&"snap-k3q7xm2a".to_string().try_into().unwrap());
+    let text = |c: &Checkpoint| {
+        let g = group(vec![batch(&s, "tool", c.id, &["a"])]);
+        let d = fx.deps_ctx("tool");
+        let ss = fx.sessions();
+        let ctx = fx.ctx(&d, &ss);
+        let chosen = strata_publish::message::choose(&ctx, &g, &Messages::default()).unwrap();
+        chosen.text.unwrap()
+    };
+    // The fixture gives the first checkpoint of an edit the message "test".
+    fx.edit(&s, "tool", &[("a", b"a")]);
+    assert_eq!(
+        text(&cp(&fx, &s, snapshot.clone())),
+        "test\n\n- test",
+        "the latest message is the snapshot's"
+    );
+    manual(&fx, &s, "fix: the work");
+    let after_the_work = text(&cp(&fx, &s, snapshot));
+    assert_eq!(after_the_work, "fix: the work\n\n- test\n- fix: the work");
+    // Only strata's own form is left out.
+    let named = text(&manual(&fx, &s, "snapshot tests for the parser"));
+    assert_eq!(named.lines().next(), Some("snapshot tests for the parser"));
+}
+
 #[test]
 fn duplicate_latest_checkpoint_still_supplies_the_subject() {
     let fx = fx();

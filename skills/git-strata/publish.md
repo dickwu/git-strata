@@ -218,7 +218,7 @@ rule: the README's [Confirmation gate](https://github.com/dickwu/git-strata/blob
 - Never `rm` after an `Unknown` outcome.
 
 Publish messages default to distinct latest manual checkpoint subjects in the
-unpublished window, with a bounded body listing messages. `-m` and
+unpublished window (not those of a `snapshot`), with a bounded body listing messages. `-m` and
 `--message-for REPO=TEXT` override them. Empty/control/reserved-trailer messages
 are refused; reserved-key errors name the line and its one-based number in
 `detail.line` / `detail.line_number`. Messages already consumed by a committed
