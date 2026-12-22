@@ -4,9 +4,9 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::RwLockReadGuard;
 use std::sync::atomic::Ordering;
@@ -26,7 +26,11 @@ const TMP_TRIES: usize = 8;
 /// From this size on, hashing maps the file and uses every core.
 const MMAP_MIN: u64 = 16 << 20;
 /// Extended attributes kept on a blob (§4.6): kernel-managed ones.
-const XATTR_KEEP: [&str; 3] = ["com.apple.provenance", "com.apple.decmpfs", "com.apple.ResourceFork"];
+const XATTR_KEEP: [&str; 3] = [
+    "com.apple.provenance",
+    "com.apple.decmpfs",
+    "com.apple.ResourceFork",
+];
 
 fn cpath(p: &Path) -> CString {
     CString::new(p.as_os_str().as_bytes()).expect("store paths have no NUL")
@@ -36,7 +40,13 @@ fn last_os() -> io::Error {
     io::Error::last_os_error()
 }
 
-fn unknown(op: &str, outcome: &str, path: &Path, msg: impl Into<String>, e: Option<&io::Error>) -> StrataError {
+fn unknown(
+    op: &str,
+    outcome: &str,
+    path: &Path,
+    msg: impl Into<String>,
+    e: Option<&io::Error>,
+) -> StrataError {
     let mut d = json!({ "op": op, "outcome": outcome, "path": path.to_string_lossy() });
     if let Some(n) = e.and_then(|e| e.raw_os_error()) {
         d["errno"] = json!(n);
@@ -49,7 +59,11 @@ fn partial(e: StrataError, dst: &Path) -> StrataError {
     let cause = format!("{:?}", e.code);
     let mut out = err(
         Code::Unknown,
-        format!("{}: the file was created but could not be finished: {}", dst.display(), e.message),
+        format!(
+            "{}: the file was created but could not be finished: {}",
+            dst.display(),
+            e.message
+        ),
         json!({ "op": "get", "outcome": PARTIAL, "path": dst.to_string_lossy(), "cause": cause }),
     );
     if let Some(d) = e.detail {
@@ -125,7 +139,16 @@ fn strip_xattrs(f: &File, path: &Path) -> Result<()> {
     let n = unsafe { libc::flistxattr(fd, std::ptr::null_mut(), 0, 0) };
     if n < 0 {
         let e = last_os();
-        return Err(unknown("put", NOT_WRITTEN, path, format!("{}: listing extended attributes failed: {e}", path.display()), Some(&e)));
+        return Err(unknown(
+            "put",
+            NOT_WRITTEN,
+            path,
+            format!(
+                "{}: listing extended attributes failed: {e}",
+                path.display()
+            ),
+            Some(&e),
+        ));
     }
     if n == 0 {
         return Ok(());
@@ -134,9 +157,21 @@ fn strip_xattrs(f: &File, path: &Path) -> Result<()> {
     let n = unsafe { libc::flistxattr(fd, buf.as_mut_ptr().cast(), buf.len(), 0) };
     if n < 0 {
         let e = last_os();
-        return Err(unknown("put", NOT_WRITTEN, path, format!("{}: listing extended attributes failed: {e}", path.display()), Some(&e)));
+        return Err(unknown(
+            "put",
+            NOT_WRITTEN,
+            path,
+            format!(
+                "{}: listing extended attributes failed: {e}",
+                path.display()
+            ),
+            Some(&e),
+        ));
     }
-    for name in buf[..n as usize].split(|b| *b == 0).filter(|s| !s.is_empty()) {
+    for name in buf[..n as usize]
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+    {
         if XATTR_KEEP.iter().any(|k| k.as_bytes() == name) {
             continue;
         }
@@ -150,7 +185,11 @@ fn strip_xattrs(f: &File, path: &Path) -> Result<()> {
                 "put",
                 NOT_WRITTEN,
                 path,
-                format!("{}: removing extended attribute {} failed: {e}", path.display(), String::from_utf8_lossy(name)),
+                format!(
+                    "{}: removing extended attribute {} failed: {e}",
+                    path.display(),
+                    String::from_utf8_lossy(name)
+                ),
                 Some(&e),
             ));
         }
@@ -176,7 +215,12 @@ impl Store {
             let tmp = dir.join(format!("put-{}", hex32()));
             if i == 0 && self.seams.hit(&Seam::TempNameTaken) {
                 // Make the collision real: the name now holds a stranger's file.
-                let _ = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).and_then(|mut f| f.write_all(b"taken"));
+                let _ = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .and_then(|mut f| f.write_all(b"taken"));
             }
             match make(&tmp) {
                 Ok(v) => return Ok((tmp, v)),
@@ -184,7 +228,16 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
-        Err(unknown("put", NOT_WRITTEN, &dir, format!("no free temp name in {} after {TMP_TRIES} tries", dir.display()), None))
+        Err(unknown(
+            "put",
+            NOT_WRITTEN,
+            &dir,
+            format!(
+                "no free temp name in {} after {TMP_TRIES} tries",
+                dir.display()
+            ),
+            None,
+        ))
     }
 
     /// Store `src`'s current content (§5.3).
@@ -193,9 +246,11 @@ impl Store {
         let _gate = self.gate_shared();
         let (tmp, ()) = self.fresh_tmp(|tmp| strata_apfs::clone_file(src, tmp))?;
         self.seams.pause_if(&Seam::PauseInPut);
-        let md = fs::symlink_metadata(&tmp).map_err(|e| io(&e, IoSide::Read, &tmp, "put", NOT_WRITTEN))?;
+        let md = fs::symlink_metadata(&tmp)
+            .map_err(|e| io(&e, IoSide::Read, &tmp, "put", NOT_WRITTEN))?;
         if md.file_type().is_symlink() {
-            let target = fs::read_link(&tmp).map_err(|e| io(&e, IoSide::Read, &tmp, "put", NOT_WRITTEN))?;
+            let target =
+                fs::read_link(&tmp).map_err(|e| io(&e, IoSide::Read, &tmp, "put", NOT_WRITTEN))?;
             let _ = fs::remove_file(&tmp);
             return self.put_bytes_locked(target.as_os_str().as_bytes());
         }
@@ -218,7 +273,9 @@ impl Store {
                     json!({ "path": shown.to_string_lossy(), "reason": "directory" }),
                 ));
             }
-            FileKind::Symlink { target } => return self.put_bytes_locked(target.as_os_str().as_bytes()),
+            FileKind::Symlink { target } => {
+                return self.put_bytes_locked(target.as_os_str().as_bytes());
+            }
             other => {
                 let reason = match other {
                     FileKind::Fifo => "fifo",
@@ -232,7 +289,8 @@ impl Store {
                 ));
             }
         }
-        let (tmp, ()) = self.fresh_tmp(|tmp| strata_apfs::clone_from_rooted(src_root, src, tmp, CloneKind::File))?;
+        let (tmp, ()) = self
+            .fresh_tmp(|tmp| strata_apfs::clone_from_rooted(src_root, src, tmp, CloneKind::File))?;
         self.seams.pause_if(&Seam::PauseInPut);
         self.finish_put(&tmp)
     }
@@ -255,18 +313,28 @@ impl Store {
                 .open(tmp)
                 .map_err(|e| io(&e, IoSide::Write, tmp, "put", NOT_WRITTEN))
         })?;
-        f.write_all(bytes).map_err(|e| io(&e, IoSide::Write, &tmp, "put", NOT_WRITTEN))?;
+        f.write_all(bytes)
+            .map_err(|e| io(&e, IoSide::Write, &tmp, "put", NOT_WRITTEN))?;
         let id = blob_id(hash_bytes(bytes));
         self.store_tmp(&tmp, &f, id, bytes.len() as u64)
     }
 
     /// §5.3 steps 4–9 on a regular-file clone at `tmp`.
     fn finish_put(&self, tmp: &Path) -> Result<BlobId> {
-        let f = open_nofollow(tmp, false).map_err(|e| io(&e, IoSide::Read, tmp, "put", NOT_WRITTEN))?;
-        strata_apfs::set_file_meta(&f, &FileMeta { clear_flags: true, mode: Some(0o600), mtime: None })
-            .map_err(|e| annotate(e, "put", NOT_WRITTEN))?;
+        let f =
+            open_nofollow(tmp, false).map_err(|e| io(&e, IoSide::Read, tmp, "put", NOT_WRITTEN))?;
+        strata_apfs::set_file_meta(
+            &f,
+            &FileMeta {
+                clear_flags: true,
+                mode: Some(0o600),
+                mtime: None,
+            },
+        )
+        .map_err(|e| annotate(e, "put", NOT_WRITTEN))?;
         strip_xattrs(&f, tmp)?;
-        let (hex, size) = hash_file(&f).map_err(|e| io(&e, IoSide::Read, tmp, "put", NOT_WRITTEN))?;
+        let (hex, size) =
+            hash_file(&f).map_err(|e| io(&e, IoSide::Read, tmp, "put", NOT_WRITTEN))?;
         self.store_tmp(tmp, &f, blob_id(hex), size)
     }
 
@@ -277,9 +345,24 @@ impl Store {
         if self.reuse_existing(&dst, tmp, size)? {
             return Ok(id);
         }
-        strata_apfs::set_file_meta(f, &FileMeta { clear_flags: false, mode: Some(0o444), mtime: Some(SystemTime::now()) })
-            .map_err(|e| annotate(e, "put", NOT_WRITTEN))?;
-        barrier(f).map_err(|e| unknown("put", NOT_WRITTEN, tmp, format!("{}: F_BARRIERFSYNC failed: {e}", tmp.display()), Some(&e)))?;
+        strata_apfs::set_file_meta(
+            f,
+            &FileMeta {
+                clear_flags: false,
+                mode: Some(0o444),
+                mtime: Some(SystemTime::now()),
+            },
+        )
+        .map_err(|e| annotate(e, "put", NOT_WRITTEN))?;
+        barrier(f).map_err(|e| {
+            unknown(
+                "put",
+                NOT_WRITTEN,
+                tmp,
+                format!("{}: F_BARRIERFSYNC failed: {e}", tmp.display()),
+                Some(&e),
+            )
+        })?;
         self.seams.blob_barriers.fetch_add(1, Ordering::SeqCst);
         let renamed = match self.seams.take(|s| match s {
             Seam::BlobRenameFails { errno } => Some(*errno),
@@ -291,9 +374,15 @@ impl Store {
         match renamed {
             Ok(()) => {
                 let fan = dst.parent().expect("blob path has a fan-out dir");
-                File::open(fan)
-                    .and_then(|d| barrier(&d))
-                    .map_err(|e| unknown("put", crate::errors::UNCERTAIN, fan, format!("{}: F_BARRIERFSYNC failed: {e}", fan.display()), Some(&e)))?;
+                File::open(fan).and_then(|d| barrier(&d)).map_err(|e| {
+                    unknown(
+                        "put",
+                        crate::errors::UNCERTAIN,
+                        fan,
+                        format!("{}: F_BARRIERFSYNC failed: {e}", fan.display()),
+                        Some(&e),
+                    )
+                })?;
                 self.seams.dir_barriers.fetch_add(1, Ordering::SeqCst);
                 Ok(id)
             }
@@ -301,14 +390,27 @@ impl Store {
                 if self.reuse_existing(&dst, tmp, size)? {
                     Ok(id)
                 } else {
-                    Err(unknown("put", NOT_WRITTEN, tmp, format!("{}: rename reported EEXIST but the blob is gone", dst.display()), Some(&e)))
+                    Err(unknown(
+                        "put",
+                        NOT_WRITTEN,
+                        tmp,
+                        format!(
+                            "{}: rename reported EEXIST but the blob is gone",
+                            dst.display()
+                        ),
+                        Some(&e),
+                    ))
                 }
             }
             Err(e) => Err(unknown(
                 "put",
                 NOT_WRITTEN,
                 tmp,
-                format!("renaming {} to {} failed: {e}", tmp.display(), dst.display()),
+                format!(
+                    "renaming {} to {} failed: {e}",
+                    tmp.display(),
+                    dst.display()
+                ),
                 Some(&e),
             )),
         }
@@ -325,7 +427,11 @@ impl Store {
         if !md.file_type().is_file() {
             return Err(err(
                 Code::Corrupt,
-                format!("{} is not a regular file; the correct copy is kept at {}", dst.display(), tmp.display()),
+                format!(
+                    "{} is not a regular file; the correct copy is kept at {}",
+                    dst.display(),
+                    tmp.display()
+                ),
                 json!({ "reason": "blob_type", "path": tmp.to_string_lossy(), "blob": dst.to_string_lossy() }),
             ));
         }
@@ -343,12 +449,32 @@ impl Store {
         }
         let c = cpath(dst);
         let ts = [
-            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
-            libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_NOW },
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_NOW,
+            },
+            libc::timespec {
+                tv_sec: 0,
+                tv_nsec: libc::UTIME_NOW,
+            },
         ];
-        if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        if unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                ts.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             let e = last_os();
-            return Err(unknown("put", NOT_WRITTEN, dst, format!("{}: refreshing times failed: {e}", dst.display()), Some(&e)));
+            return Err(unknown(
+                "put",
+                NOT_WRITTEN,
+                dst,
+                format!("{}: refreshing times failed: {e}", dst.display()),
+                Some(&e),
+            ));
         }
         let _ = fs::remove_file(tmp);
         Ok(true)
@@ -378,7 +504,11 @@ impl Store {
         let r = self.reader()?;
         let row: Option<i64> = {
             use crate::sql::OptionalExtension;
-            r.query_row("SELECT size FROM blobs WHERE id = ?1", [id.as_str()], |r| r.get(0)).optional().map_err(sql_read)?
+            r.query_row("SELECT size FROM blobs WHERE id = ?1", [id.as_str()], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(sql_read)?
         };
         drop(r);
         if let Some(s) = row
@@ -398,7 +528,8 @@ impl Store {
         let _gate = self.gate_shared();
         let (p, _) = self.locate(id)?;
         strata_apfs::clone_file(&p, dst)?;
-        let f = open_nofollow(dst, false).map_err(|e| partial(io(&e, IoSide::Read, dst, "get", PARTIAL), dst))?;
+        let f = open_nofollow(dst, false)
+            .map_err(|e| partial(io(&e, IoSide::Read, dst, "get", PARTIAL), dst))?;
         normalize_checkout(&f).map_err(|e| partial(e, dst))
     }
 
@@ -424,9 +555,11 @@ impl Store {
                 json!({ "limit": "read_max", "max": max, "size": size }),
             ));
         }
-        let f = open_nofollow(&p, false).map_err(|e| io(&e, IoSide::Read, &p, "read", NOT_WRITTEN))?;
+        let f =
+            open_nofollow(&p, false).map_err(|e| io(&e, IoSide::Read, &p, "read", NOT_WRITTEN))?;
         let mut out = vec![0u8; size as usize];
-        f.read_exact_at(&mut out, 0).map_err(|e| io(&e, IoSide::Read, &p, "read", NOT_WRITTEN))?;
+        f.read_exact_at(&mut out, 0)
+            .map_err(|e| io(&e, IoSide::Read, &p, "read", NOT_WRITTEN))?;
         Ok(out)
     }
 
@@ -440,8 +573,10 @@ impl Store {
     /// gc integrity scan; the gate is not reentrant).
     pub(crate) fn verify_locked(&self, id: &BlobId) -> Result<()> {
         let (p, _) = self.locate(id)?;
-        let f = open_nofollow(&p, false).map_err(|e| io(&e, IoSide::Read, &p, "verify", NOT_WRITTEN))?;
-        let (hex, _) = hash_file(&f).map_err(|e| io(&e, IoSide::Read, &p, "verify", NOT_WRITTEN))?;
+        let f = open_nofollow(&p, false)
+            .map_err(|e| io(&e, IoSide::Read, &p, "verify", NOT_WRITTEN))?;
+        let (hex, _) =
+            hash_file(&f).map_err(|e| io(&e, IoSide::Read, &p, "verify", NOT_WRITTEN))?;
         if hex != id.as_str() {
             return Err(err(
                 Code::Corrupt,
@@ -455,5 +590,12 @@ impl Store {
 
 /// Flags cleared, 0644, mtime now (§5.4 step 4).
 fn normalize_checkout(f: &File) -> Result<()> {
-    strata_apfs::set_file_meta(f, &FileMeta { clear_flags: true, mode: Some(0o644), mtime: Some(SystemTime::now()) })
+    strata_apfs::set_file_meta(
+        f,
+        &FileMeta {
+            clear_flags: true,
+            mode: Some(0o644),
+            mtime: Some(SystemTime::now()),
+        },
+    )
 }
