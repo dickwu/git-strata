@@ -866,6 +866,10 @@ pub fn chain_resolve(
                 done.anchor = o.as_str().to_string();
             }
         }
+        // The rows this choice decided: landed by the restore push, or dropped
+        // from the chain by the human.
+        let origin = if done.pushed { &c } else { &o };
+        core.reconcile_unknown_locked(git, repo, &branch, origin);
         tips.1 = strata_deps::main_tip(cfg, git).ok().flatten();
         Ok(done)
     });

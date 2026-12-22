@@ -681,8 +681,20 @@ fn second_attempt_does_not_overwrite() {
     assert_eq!(ran(&calls(&fx), "commit-tree"), 0);
     let _ = s;
 
-    // An Unknown row blocks every publish of the repo; its outcome stays.
-    let mark = serde_json::json!({ "repo": "tool", "note": "original" });
+    // An Unknown row blocks every publish of the repo; its outcome stays. Its
+    // commit is on the chain and not on origin: a push may have sent it.
+    let main = fx.main("tool");
+    let c = fx.sb.commit(
+        &main,
+        &[("src/index.ts", b"export const a = 9\n")],
+        "published",
+    );
+    fx.sb.git(&main, &["update-ref", CHAIN, &c]);
+    fx.sb.git(
+        &main,
+        &["update-ref", ANCHOR, &fx.origin_head("tool", "main")],
+    );
+    let mark = serde_json::json!({ "repo": "tool", "commit": c, "note": "original" });
     assert!(
         fx.store()
             .set_publish_phase(

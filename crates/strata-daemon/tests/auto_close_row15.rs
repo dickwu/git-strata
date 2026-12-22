@@ -223,6 +223,26 @@ fn earlier_split_branch_sibling_holds_the_close_on_a_rejudge() {
     earlier_sibling(true, true);
 }
 
+/// A `front` publish of `s` that stops before its push: the row is `Unknown`
+/// and its commit is on the chain. The row's id and the commit.
+fn unknown_front(server: &Server<'_, '_>, core: &Core, s: &SessionId) -> (u64, String) {
+    fs::write(ws(core, s, "front").join("new.txt"), "mine\n").unwrap();
+    strata_publish::seams::fail_once(
+        &core.gits[&repo_name("front")],
+        strata_publish::seams::FailPoint::BeforePush,
+    );
+    let failed = close::publish(server, core, s, "front", &["new.txt"]);
+    assert_eq!(failed["ok"], false, "{failed}");
+    assert!(
+        mark_of(core, s).is_none(),
+        "failed publish must not mark done"
+    );
+    let rows = core.store.publishes().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].phase, PublishPhase::Unknown);
+    (rows[0].group.id, pending_head(core, s))
+}
+
 #[test]
 fn unknown_publish_of_a_sibling_holds_the_close() {
     let fx = fixture(false, true);
@@ -231,21 +251,7 @@ fn unknown_publish_of_a_sibling_holds_the_close() {
     let trackers = Trackers::new(&core);
     let server = Server::new(&d, &trackers);
     let s = close::new_in(&server, &["front", "tool"]);
-    fs::write(ws(&core, &s, "front").join("new.txt"), "mine\n").unwrap();
-    strata_publish::seams::fail_once(
-        &core.gits[&repo_name("front")],
-        strata_publish::seams::FailPoint::BeforePush,
-    );
-    let failed = close::publish(&server, &core, &s, "front", &["new.txt"]);
-    assert_eq!(failed["ok"], false, "{failed}");
-    assert!(
-        mark_of(&core, &s).is_none(),
-        "failed publish must not mark done"
-    );
-    let rows = core.store.publishes().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].phase, PublishPhase::Unknown);
-    let commit = pending_head(&core, &s);
+    let (id, commit) = unknown_front(&server, &core, &s);
     restore(&core, &s);
     let out = write_publish(&server, &core, &s, "tool", "x.txt");
     assert_publish_hold(&out, &s, &commit, false);
@@ -258,14 +264,37 @@ fn unknown_publish_of_a_sibling_holds_the_close() {
     assert_active(&core, &s);
     let pushed = push_front(&server);
     assert_closed(&core, &pushed, &s);
+    // The confirmed push proved that the row's commit landed.
+    let row = core.store.publish_record(id).unwrap().unwrap();
+    assert_eq!(row.phase, PublishPhase::Done);
+    let outcome = row.outcome.unwrap();
+    assert_eq!(outcome["commit"], commit.as_str(), "{outcome}");
+    assert!(outcome["reconciled"].is_object(), "{outcome}");
+}
+
+/// Auto-close judges commits, not phases: a publish that landed does not hold
+/// the close, even while nothing has settled its row.
+#[test]
+fn unknown_publish_that_landed_does_not_hold_the_close() {
+    let fx = fixture(false, true);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let s = close::new_in(&server, &["front", "tool"]);
+    let (id, commit) = unknown_front(&server, &core, &s);
+    restore(&core, &s);
+    // Someone else's push, and a fetch that settles no row.
+    let main = fx.main("front");
+    fx.sb
+        .git(&main, &["push", "-q", "origin", &format!("{commit}:main")]);
+    core.gits[&repo_name("front")]
+        .fetch("origin", "main")
+        .unwrap();
+    let out = write_publish(&server, &core, &s, "tool", "x.txt");
+    assert_closed(&core, &out, &s);
     assert_eq!(
-        core.store
-            .publishes()
-            .unwrap()
-            .iter()
-            .find(|r| r.group.id == rows[0].group.id)
-            .unwrap()
-            .phase,
+        core.store.publish_record(id).unwrap().unwrap().phase,
         PublishPhase::Unknown
     );
 }

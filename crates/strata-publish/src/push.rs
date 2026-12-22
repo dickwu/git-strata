@@ -1,6 +1,6 @@
 //! Commit, push and the publish flow (publish.md §5.2 steps 1–9, §5.6, §6).
-//! Before `commit_tree` a refusal is named and the row closes `Done`
-//! (D16); after it, every failure is `Unknown`, the scene stays, and
+//! Before `commit_tree` nothing is written, so any failure closes the row
+//! `Done` (D16); after it, every failure is `Unknown`, the scene stays, and
 //! nothing is retried or replayed.
 
 use std::collections::BTreeSet;
@@ -18,7 +18,7 @@ use strata_types::{
 };
 
 use crate::chain::{advance_anchor, anchor_ref, chain_ref, refuse_state};
-use crate::check::{check, remove_staged_layout};
+use crate::check::{check, remove_staged_layout, unstage};
 use crate::deps_select::{Installed, Select};
 use crate::rebase::RebaseReport;
 use crate::seams::{self, FailPoint, Point};
@@ -26,7 +26,7 @@ use crate::stage::{self, Staged};
 use crate::{Ctx, Result};
 
 /// The remote publish pushes to (§2): always `origin`.
-const REMOTE: &str = "origin";
+pub(crate) const REMOTE: &str = "origin";
 
 /// The result of one publish (§3). The commit on the chain is the success;
 /// what follows it never turns it into a failure (§6).
@@ -506,7 +506,7 @@ fn report_json(s: &SessionId, r: &RebaseReport) -> Value {
     v
 }
 
-fn outcome_base_for(repo: &RepoName) -> Value {
+pub(crate) fn outcome_base_for(repo: &RepoName) -> Value {
     json!({ "repo": repo.as_str(), "commit": null, "checks_ran": null, "push": null, "warnings": [], "rebase": [] })
 }
 
@@ -514,10 +514,16 @@ fn outcome_base(ctx: &Ctx) -> Value {
     outcome_base_for(ctx.repo)
 }
 
-/// Close the row after a failure: named and nothing written → `Done` with
-/// `stopped` (D16); `Unknown` or anything after the commit → `Unknown`.
-/// Returns the error the caller reports.
-fn close_failed(ctx: &Ctx, id: u64, written: Option<&CommitOid>, e: StrataError) -> StrataError {
+/// Close the row after a failure: nothing written → `Done` with `stopped`
+/// (D16), unless the staging directory is still there; anything after the
+/// commit → `Unknown`. Returns the error the caller reports.
+fn close_failed(
+    ctx: &Ctx,
+    group: &ReleaseGroup,
+    written: Option<&CommitOid>,
+    e: StrataError,
+) -> StrataError {
+    let id = group.id;
     let mut e = match written {
         Some(c) => after_write(c, e),
         None => e,
@@ -551,7 +557,17 @@ fn close_failed(ctx: &Ctx, id: u64, written: Option<&CommitOid>, e: StrataError)
         PublishPhase::Done
     } else if e.code == Code::Unknown {
         o["error"] = err_json(&e);
-        PublishPhase::Unknown
+        // Without a commit object the chain did not move, and a push sends
+        // only the chain: git may not know why it failed (offline, a timeout),
+        // but nothing was published. A staging directory that could not be
+        // removed, or not checked, keeps the row open (§6).
+        if written.is_none() && matches!(stage::left_behind(ctx.store, ctx.repo, group), Ok(false))
+        {
+            o["stopped"] = json!(e.code.as_str());
+            PublishPhase::Done
+        } else {
+            PublishPhase::Unknown
+        }
     } else {
         o["stopped"] = json!(e.code.as_str());
         // §5.7: `assign` names a resolver for one of these paths.
@@ -598,148 +614,6 @@ fn is_bare_refusal(e: &StrataError) -> bool {
             d.get("kind").and_then(Value::as_str) == Some("PushRefused")
                 && d.get("reason").is_none()
         })
-}
-
-/// The commit an `Unknown` row wrote: `outcome.commit`, else the applied
-/// chain-ref update recorded for the row (a row closed by startup has no
-/// outcome).
-fn row_commit_in(
-    store: &strata_store::Store,
-    r: &strata_store::PublishRecord,
-) -> Option<CommitOid> {
-    if let Some(c) = r
-        .outcome
-        .as_ref()
-        .and_then(|o| o.get("commit"))
-        .and_then(Value::as_str)
-    {
-        return CommitOid::try_from(c.to_owned()).ok();
-    }
-    let changes = store.ref_changes(r.group.id).ok()?;
-    changes
-        .into_iter()
-        .rev()
-        .find(|c| c.op == RefOp::UpdateRef && c.outcome == RefOutcome::Applied)
-        .map(|c| c.new)
-}
-
-pub(crate) fn row_commit(ctx: &Ctx, r: &strata_store::PublishRecord) -> Option<CommitOid> {
-    row_commit_in(ctx.store, r)
-}
-
-/// Reconcile any `Unknown` publish rows for `repo` whose recorded commit is
-/// contained in `tip` (the verified tip of `origin/<branch>`). Rows whose
-/// commit is not an ancestor of `tip` stay `Unknown`; nothing is replayed.
-/// Returns the publish IDs transitioned from `Unknown` to `Done`.
-/// The caller holds `repo`'s write lock (or calls during exclusive startup).
-pub fn reconcile_unknown_at(
-    store: &strata_store::Store,
-    git: &Git,
-    repo: &RepoName,
-    branch: &str,
-    tip: &CommitOid,
-) -> Vec<u64> {
-    let Ok(open) = store.open_publishes() else {
-        return Vec::new();
-    };
-    let rows: Vec<_> = open
-        .into_iter()
-        .filter(|r| {
-            r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *repo)
-        })
-        .collect();
-    if rows.is_empty() {
-        return Vec::new();
-    }
-    let mut reconciled = Vec::new();
-    for row in &rows {
-        let Some(c) = row_commit_in(store, row) else {
-            continue;
-        };
-        if !git.is_ancestor(&c, tip).unwrap_or(false) {
-            continue;
-        }
-        let mut o = row
-            .outcome
-            .clone()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| outcome_base_for(repo));
-        o["commit"] = json!(c.as_str());
-        o["push"] = serde_json::to_value(PushOutcome::Pushed).unwrap_or(Value::Null);
-        o["reconciled"] = json!({ "remote": tip.as_str(), "branch": branch });
-        match store.set_publish_phase(
-            row.group.id,
-            PublishPhase::Unknown,
-            PublishPhase::Done,
-            Some(&o),
-            now(),
-        ) {
-            Ok(true) => {
-                tracing::info!(
-                    publish = row.group.id,
-                    commit = c.as_str(),
-                    "unknown publish reconciled: the remote has the commit"
-                );
-                reconciled.push(row.group.id);
-            }
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(publish = row.group.id, error = %e.message, "unknown publish not reconciled")
-            }
-        }
-    }
-    reconciled
-}
-
-/// Local-only reconciliation against the already-fetched remote tracking ref
-/// `refs/strata/remotes/origin/<branch>`. Does no network I/O and never blocks
-/// on an offline remote.
-pub fn reconcile_unknown_from_tracking(
-    store: &strata_store::Store,
-    git: &Git,
-    repo: &RepoName,
-    branch: &str,
-) -> Vec<u64> {
-    let Ok(Some(tip)) = git.read_ref(&remote_ref(REMOTE, branch)) else {
-        return Vec::new();
-    };
-    reconcile_unknown_at(store, git, repo, branch, &tip)
-}
-
-/// Review P0-2: the way out of an `Unknown` row. Before the §6 check, the
-/// repo's `Unknown` rows are reconciled against the remote under the repo
-/// lock: a row whose commit is now contained in `origin/<branch>` (fetched
-/// here) did land, so it closes `Done` with `push = Pushed` and
-/// `reconciled` naming the remote tip. A row whose commit is not on the
-/// remote stays `Unknown` (status keeps reporting it). Nothing is replayed.
-/// Fetch or git failures leave the rows as they are.
-fn reconcile_unknown(ctx: &Ctx) {
-    let Ok(open) = ctx.store.open_publishes() else {
-        return;
-    };
-    if !open.iter().any(|r| {
-        r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *ctx.repo)
-    }) {
-        return;
-    }
-    let branch = &ctx.cfg.publish.branch;
-    let r = ctx.locks.with_repo(ctx.repo, &mut || {
-        let fetched = ctx.git.fetch(REMOTE, branch);
-        if branch == &ctx.cfg.default_branch {
-            let _ = ctx.store.record_fetch(
-                ctx.repo,
-                fetched.is_ok(),
-                fetched.as_ref().err().map(|e| e.message.as_str()),
-                SystemTime::now(),
-            );
-        }
-        let tip = fetched?;
-        let _ = reconcile_unknown_at(ctx.store, ctx.git, ctx.repo, branch, &tip);
-        Ok(())
-    });
-    if let Err(e) | Ok(Err(e)) = r {
-        tracing::warn!(repo = %ctx.repo, error = %e.message, "unknown publishes not reconciled");
-    }
 }
 
 fn record_ref(ctx: &Ctx, change: RefChange) {
@@ -839,22 +713,24 @@ fn after_stage(
     let ran = check(ctx.cfg, &staged.worktree)?;
     // Step 6: the first visible write.
     let expected = chain.top.clone();
-    let text = ctx.store.publish_record(id)?.and_then(|r| r.message);
-    let chosen = crate::message::Chosen {
-        text,
-        source: crate::message::Source::Legacy,
-    };
-    let paths = ctx.git.changed_path_count(base, &staged.tree)?;
-    let message = chosen.render(group, ctx.repo, paths);
-    let r = commit_into(
-        ctx.git,
-        branch,
-        &staged,
-        base,
-        expected.as_ref(),
-        &message,
-        written,
-    );
+    let r = (|| {
+        let text = ctx.store.publish_record(id)?.and_then(|r| r.message);
+        let chosen = crate::message::Chosen {
+            text,
+            source: crate::message::Source::Legacy,
+        };
+        let paths = ctx.git.changed_path_count(base, &staged.tree)?;
+        let message = chosen.render(group, ctx.repo, paths);
+        commit_into(
+            ctx.git,
+            branch,
+            &staged,
+            base,
+            expected.as_ref(),
+            &message,
+            written,
+        )
+    })();
     if let Some(c) = written.as_ref() {
         let head_moved = matches!(&r, Err(e) if e.detail.as_ref().and_then(|d| d.get("reason")) == Some(&json!("head_moved")));
         if r.is_ok() || head_moved {
@@ -881,11 +757,13 @@ fn after_stage(
     }
     // Review-3 R3: a failure once the object exists (the chain-ref
     // transaction) still says no push was sent and how many checks ran.
+    // Without an object it is a refusal like a failing check, and like one
+    // it leaves no staging directory.
     let commit = r.map_err(|e| {
         if written.is_some() {
             with_landed(e, Value::Null, ran.ran)
         } else {
-            e
+            unstage(&staged.worktree, e)
         }
     })?;
     // rm-followups §1.6 rule 2: under the lock, the commit is each
@@ -939,6 +817,11 @@ fn after_stage(
         match out.map_err(|e| with_landed(after_write(&commit, e), unknown(), ran.ran))? {
             PushOutcome::Pushed => Some(PushOutcome::Pushed),
             PushOutcome::Refused(m) => {
+                // The outcome is known, so there is no scene to keep. A
+                // directory that stays is reported by the daemon.
+                if let Err(e) = remove_staged_layout(&staged.worktree) {
+                    tracing::warn!(publish = id, error = %e.message, "the staging directory of a refused push stays");
+                }
                 let push =
                     serde_json::to_value(PushOutcome::Refused(m.clone())).unwrap_or(Value::Null);
                 return Err(StrataError::new(Code::Unknown, "the remote refused the push; the commit stays on the local chain").with_detail(
@@ -1073,7 +956,7 @@ pub fn publish_with_messages(
         rows: std::cell::RefCell::new(Vec::new()),
     };
     let (id, landed) = loop {
-        reconcile_unknown(ctx);
+        crate::reconcile::before_publish(ctx);
         let select = Select::Publish {
             allow_install: installed.is_none(),
             installed: installed.as_ref(),
@@ -1146,7 +1029,7 @@ pub fn publish_with_messages(
                         let mut e = e;
                         e.detail.get_or_insert_with(|| json!({}))["message_source"] =
                             json!(chosen.source);
-                        Err(close_failed(ctx, id, written.as_ref(), e))
+                        Err(close_failed(ctx, &group, written.as_ref(), e))
                     }
                 }
             })());

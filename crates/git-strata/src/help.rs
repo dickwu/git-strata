@@ -1039,9 +1039,10 @@ const ERRORS_PUBLISH: &str = concat!(
   CheckFailed        the repo's check failed in staging: fix, rerun
   PushRefused        the commit landed (data.commits) but the remote refused
   Unknown push_unknown  push outcome unknown: do not retry; tell the human
-  Busy publish_unknown  an earlier publish of the repo is Unknown. It clears
-                     by itself once origin has that commit (checked on each
-                     publish); the human can `git-strata push REPO` first
+  Busy publish_unknown  an earlier publish of the repo is Unknown, and origin,
+                     read again just now, does not settle it: the commit is
+                     still only on the chain, or origin cannot be read. Tell
+                     the human (`git-strata push REPO` or `git-strata chain`)
   InvalidInput chain_rewound / chain_diverged  origin moved under an unpushed
                      chain. diverged on a repo without confirmation: run
                      `git-strata push REPO` (it replays), then rerun publish.

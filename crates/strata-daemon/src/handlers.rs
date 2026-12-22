@@ -1832,11 +1832,8 @@ impl<'d, 'a> Server<'d, 'a> {
             Params::ChainResolve(p) => {
                 let r = resolve::chain_resolve(core, &p.repo, p.choice, p.shown.as_ref(), &mut |tip| {
                     resolve::observe_tip(core, &p.repo, tip)
-                });
-                if r.as_ref().is_err_and(|e| e.code == Code::Unknown) {
-                    self.report_unknown();
-                }
-                Ok(json_of(&r?))
+                })?;
+                Ok(json_of(&r))
             }
             Params::DepsPropose(p) => strata_session::cwd::with_move_cwd(
                 strata_session::cwd::MoveCwd {
@@ -2582,21 +2579,6 @@ impl<'d, 'a> Server<'d, 'a> {
         f(&ctx)
     }
 
-    /// Every `Unknown` publish row becomes an `UnknownPublish` warning
-    /// (reported, never replayed).
-    fn report_unknown(&self) {
-        let core = self.core();
-        if let Ok(rows) = core.store.open_publishes() {
-            for r in rows
-                .into_iter()
-                .filter(|r| r.phase == PublishPhase::Unknown)
-            {
-                core.warnings
-                    .add(DaemonWarning::UnknownPublish { id: r.group.id });
-            }
-        }
-    }
-
     /// `publish::publish` once per repo of the group, in name order. The
     /// confirmation (when the pinned flags ask for one and the publish
     /// pushes) is redeemed before; publish takes its own locks. Review H2:
@@ -2697,7 +2679,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 }
                 writing();
                 let bound = token.as_ref().map(|_| shown.get(&repo).cloned().flatten());
-                let res = self.with_publish_ctx(&repo, |ctx| {
+                self.with_publish_ctx(&repo, |ctx| {
                     strata_publish::publish_with_messages(
                         ctx,
                         &group,
@@ -2705,9 +2687,7 @@ impl<'d, 'a> Server<'d, 'a> {
                         bound.clone(),
                         &messages,
                     )
-                });
-                core.sync_unknown_publish_warnings();
-                res
+                })
             })();
             match r {
                 Ok(p) => done.push(json!({
@@ -2722,13 +2702,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 })),
                 Err(e)
                     if e.code == Code::NoCommit
-                        && let Some(v) = group
-                            .batches
-                            .iter()
-                            .filter(|b| b.repo == repo)
-                            .map(|b| landed_before(&rows, b).map(|v| refresh_refused(core, b, v)))
-                            .collect::<Option<Vec<Value>>>()
-                            .and_then(|v| v.into_iter().next_back()) =>
+                        && let Some(v) = landed_already(core, &group, &repo) =>
                 {
                     already.push(v);
                 }
@@ -2803,7 +2777,8 @@ impl<'d, 'a> Server<'d, 'a> {
     /// review-4 F2): `detail.repo` (the repo that stopped, unless set),
     /// `detail.landed` after a written commit, `published_before` (the
     /// repos of this call that landed) and `already_published` (the repos
-    /// skipped as already landed). An `Unknown` is reported.
+    /// skipped as already landed). An `Unknown` may have left its staging
+    /// directory, which is reported.
     fn decorate_publish_error(
         &self,
         mut e: StrataError,
@@ -2812,7 +2787,7 @@ impl<'d, 'a> Server<'d, 'a> {
         already: Vec<Value>,
     ) -> StrataError {
         if e.code == Code::Unknown {
-            self.report_unknown();
+            self.core().report_left_staging();
         }
         let d = e.detail.get_or_insert_with(|| json!({}));
         if d.is_object() {
@@ -2925,9 +2900,6 @@ impl<'d, 'a> Server<'d, 'a> {
                     )
                 },
             );
-            if r.as_ref().is_err_and(|e| e.code == Code::Unknown) {
-                self.report_unknown();
-            }
             if matches!(r, Ok(strata_types::PushOutcome::Pushed)) {
                 resolve::settle_push_scenes(core, git, repo, &branch, &tip, dest.as_ref());
                 core.reconcile_unknown_locked(git, repo, &branch, &tip);
@@ -2974,9 +2946,6 @@ impl Server<'_, '_> {
             tips.1 = strata_deps::main_tip(rc, git).ok().flatten();
             r
         });
-        if r.as_ref().is_err_and(|e| e.code == Code::Unknown) {
-            self.report_unknown();
-        }
         let mut rebases = Vec::new();
         let mut warnings: Vec<Value> = prep
             .warnings
@@ -3296,6 +3265,25 @@ fn landed_before(rows: &[strata_store::PublishRecord], b: &strata_types::Batch) 
             json!({ "repo": b.repo.as_str(), "publish": r.group.id, "commit": commit, "message_source": o.get("message_source"), "push": o.get("push").cloned().unwrap_or(Value::Null) })
         })
     })
+}
+
+/// The `already_published` entry of `repo` when every batch of it landed before
+/// ([`landed_before`]). The rows are read here, after the publish: it may just
+/// have settled the row of a push that timed out and landed.
+fn landed_already(
+    core: &Core,
+    group: &strata_types::ReleaseGroup,
+    repo: &RepoName,
+) -> Option<Value> {
+    let rows = core
+        .store
+        .publishes_for_sources(&group_sources(group))
+        .ok()?;
+    let mut last = None;
+    for b in group.batches.iter().filter(|b| b.repo == *repo) {
+        last = Some(refresh_refused(core, b, landed_before(&rows, b)?));
+    }
+    last
 }
 
 /// An `already_published` entry copies its row's `push`, and a later push leaves

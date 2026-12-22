@@ -17,6 +17,7 @@ pub mod message;
 pub mod pending;
 pub mod push;
 pub mod rebase;
+mod reconcile;
 pub mod seams;
 pub mod siblings;
 /// Review-2 N1: stage's selection rules as a read-only query, for the
@@ -30,16 +31,17 @@ pub use chain::{advance_anchor, anchor_ref, chain_ref, merge_base};
 pub use check::{CHECK_OUTPUT_TAIL, CHECK_TMP_DIR, ChecksRan, check};
 pub use push::{
     PublishWarning, Published, WarningKind, commit, publish, publish_bound, publish_with_messages,
-    push, push_to, reconcile_unknown_at, reconcile_unknown_from_tracking, remote_changed,
+    push, push_to, remote_changed,
 };
 pub use rebase::{
     BetweenDiff, HunkPreview, Merge3Preview, MovePolicy, RebaseReport, assign, assigned_to,
     diff_between, rebase_session, rebase_session_with,
 };
+pub use reconcile::{reconcile_unknown_at, reconcile_unknown_from_tracking};
 pub use seams::PUSH_TIMEOUT;
 #[cfg(feature = "test-seams")]
 pub use seams::PublishFault;
-pub use stage::{HUNK_TEXT_CAP, Staged, remove_layout, stage};
+pub use stage::{HUNK_TEXT_CAP, Staged, layout_of, remove_layout, stage};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 

@@ -347,6 +347,14 @@ pub enum DaemonWarning {
         commit: strata_types::CommitOid,
         scene: PathBuf,
     },
+    /// The staging directory `path` of publish `id`, which no longer runs: its
+    /// outcome was unknown, or the directory could not be removed. A gitfile in
+    /// it leads into the main repository.
+    PublishStagingLeft {
+        id: u64,
+        repo: RepoName,
+        path: PathBuf,
+    },
     /// Review P1-5: a `refs/strata/**/*.lock` left by a killed ref
     /// transaction, removed at startup.
     StaleRefLock {

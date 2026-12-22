@@ -154,7 +154,7 @@ pub fn choose(ctx: &Ctx, group: &ReleaseGroup, messages: &Messages) -> Result<Ch
         .filter(|r| {
             r.phase != strata_store::PublishPhase::Running
                 && r.group.batches.iter().any(|b| &b.repo == ctx.repo)
-                && crate::push::row_commit(ctx, r).is_some()
+                && crate::reconcile::row_commit(ctx.store, r).is_some()
         })
         .collect();
     let mut by_session = Vec::new();

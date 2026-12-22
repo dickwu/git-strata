@@ -942,12 +942,7 @@ impl<'a> Daemon<'a> {
                 );
             }
         }
-        for rec in core.store.open_publishes()? {
-            if rec.phase == PublishPhase::Unknown {
-                core.warnings
-                    .add(DaemonWarning::UnknownPublish { id: rec.group.id });
-            }
-        }
+        core.report_left_staging();
         // rm-followups §1.6 rule 4: each repo's rebase_pending rows are
         // reconstructed under its write lock (no publish runs yet).
         for (repo, git) in core.gits.iter() {
@@ -1219,6 +1214,8 @@ impl<'a> Daemon<'a> {
     /// `daemon_status`: holds, queues, the daemon's warnings; never waits.
     pub fn daemon_status(&self, verify: bool) -> Result<Value> {
         let _catalog = self.core.admit();
+        // Before the snapshots below: it looks at the file system.
+        self.core.forget_removed_staging();
         let (draining, inflight, handover) = self.core.drain.status();
         // Feature `daemon.seal_check`: the seal's own idle test, so
         // `idle: true` here means a seal would pass at this instant.
@@ -1251,6 +1248,9 @@ impl<'a> Daemon<'a> {
             .filter(|h| catalog.config.repos.contains_key(&h.repo))
             .collect();
         warnings.extend(self.core.locks.long_waits());
+        // From the store, so a settled row stops being reported at once.
+        let unknown = self.core.unknown_publishes();
+        warnings.extend(unknown.iter().map(|(w, _)| w.clone()));
         let pending = self.core.store.rebase_pending(None).unwrap_or_default();
         for p in pending
             .iter()
@@ -1295,6 +1295,10 @@ impl<'a> Daemon<'a> {
         );
         let mut warning_times = self.core.warnings.times(&warnings);
         for (w, time) in warnings.iter().zip(&mut warning_times) {
+            if let Some((_, at)) = unknown.iter().find(|(u, _)| u == w) {
+                time["raised_at"] =
+                    json!(strata_types::serde_rfc3339::format(at).unwrap_or_default());
+            }
             if let DaemonWarning::AutoRebaseStuck { session, repo, .. } = w
                 && let Some(p) = pending
                     .iter()

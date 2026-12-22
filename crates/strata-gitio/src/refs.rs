@@ -137,6 +137,28 @@ impl Git {
             .collect()
     }
 
+    /// The commit refs under `prefix` (inside `refs/strata/`, ending in `/`),
+    /// each by the rest of its name.
+    pub fn strata_refs_under(&self, prefix: &str) -> Result<Vec<(String, CommitOid)>> {
+        check_strata_ref(&format!("{prefix}x"))?;
+        let mut c = self.repo_command();
+        c.args(["for-each-ref", "--format=%(objectname) %(refname)", prefix]);
+        let out = self.run(c, Opts::c())?;
+        if !out.ok() {
+            return Err(failed("for-each-ref", &out));
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|line| {
+                let (oid, name) = line
+                    .split_once(' ')
+                    .and_then(|(o, n)| Some((o, n.strip_prefix(prefix)?)))
+                    .ok_or_else(|| failed("for-each-ref line", &out))?;
+                Ok((name.to_owned(), parse_oid(oid.as_bytes(), "for-each-ref")?))
+            })
+            .collect()
+    }
+
     /// How the storage of `names` (under `refs/strata/`) looks on disk: each
     /// loose ref file, `packed-refs` and the reftable list, by device,
     /// inode, size and times. Git replaces these files (a lock file renamed

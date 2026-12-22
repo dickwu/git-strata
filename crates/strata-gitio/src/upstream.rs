@@ -1,5 +1,5 @@
 //! Bounded local-ref history reads for main-sync status. Never fetches.
-use crate::command::Opts;
+use crate::command::{Opts, Out};
 use crate::refs::parse_oid;
 use crate::{Git, Result};
 use strata_types::CommitOid;
@@ -94,6 +94,39 @@ pub struct PublishCommit {
     pub sessions: Vec<String>,
 }
 
+/// What `git log` prints for one [`PublishCommit`].
+const PUBLISH_COMMIT: &str = "--format=%H%x00%s%x00%(trailers:key=Strata-Publish,valueonly,separator=%x01)%x00%(trailers:key=sessions,valueonly,separator=%x1f)";
+
+/// `git log -z` output in the [`PUBLISH_COMMIT`] format.
+fn parse_publish_commits(out: &Out) -> Result<Vec<PublishCommit>> {
+    let mut fields = out.stdout.split(|b| *b == 0);
+    let mut rows = Vec::new();
+    while let Some(oid) = fields.next().filter(|b| !b.is_empty()) {
+        let (Some(subject), Some(trailers), Some(sessions)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(crate::command::failed("log trailer fields", out));
+        };
+        rows.push(PublishCommit {
+            oid: parse_oid(oid, "log")?,
+            subject: String::from_utf8_lossy(subject).into_owned(),
+            publishes: String::from_utf8_lossy(trailers)
+                .split(['\u{1}', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            sessions: String::from_utf8_lossy(sessions)
+                .split([',', '\u{1f}', '\n'])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+        });
+    }
+    Ok(rows)
+}
+
 /// How far back from the tip [`Git::landed_copy`] looks, first parent.
 pub const LANDED_COPY_LIMIT: usize = 500;
 
@@ -105,39 +138,90 @@ impl Git {
         limit: usize,
     ) -> Result<Vec<PublishCommit>> {
         let mut c = self.repo_command();
-        c.args(["log", "-z", "--first-parent", "--no-show-signature",
-            "--format=%H%x00%s%x00%(trailers:key=Strata-Publish,valueonly,separator=%x01)%x00%(trailers:key=sessions,valueonly,separator=%x1f)",
-            &format!("--max-count={limit}"), tip.as_str(), "--not", anchor.as_str(), "--"]);
+        c.args([
+            "log",
+            "-z",
+            "--first-parent",
+            "--no-show-signature",
+            PUBLISH_COMMIT,
+            &format!("--max-count={limit}"),
+            tip.as_str(),
+            "--not",
+            anchor.as_str(),
+            "--",
+        ]);
         let out = self.run(c, Opts::c())?;
         if !out.ok() {
             return Err(self.missing_commit_or(&[anchor, tip], "log", &out));
         }
-        let mut fields = out.stdout.split(|b| *b == 0);
-        let mut rows = Vec::new();
-        while let Some(oid) = fields.next().filter(|b| !b.is_empty()) {
-            let (Some(subject), Some(trailers), Some(sessions)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                return Err(crate::command::failed("log trailer fields", &out));
-            };
-            rows.push(PublishCommit {
-                oid: parse_oid(oid, "log")?,
-                subject: String::from_utf8_lossy(subject).into_owned(),
-                publishes: String::from_utf8_lossy(trailers)
-                    .split(['\u{1}', '\n'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-                sessions: String::from_utf8_lossy(sessions)
-                    .split([',', '\u{1f}', '\n'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            });
+        parse_publish_commits(&out)
+    }
+
+    /// Every commit reachable from `tips` that strata wrote for publish `id`
+    /// of `repo` with `session` in it: the commit itself and each replayed
+    /// copy, since a replay keeps the message. The whole history is read,
+    /// over every parent, so unlike [`Git::landed_copy`]'s `None` an empty
+    /// list proves that no such commit is there. A shallow history ends early
+    /// and can prove nothing: `None`.
+    pub fn publish_commits(
+        &self,
+        id: u64,
+        repo: &strata_types::RepoName,
+        session: &strata_types::SessionId,
+        tips: &[&CommitOid],
+    ) -> Result<Option<Vec<CommitOid>>> {
+        let mut c = self.repo_command();
+        c.args(["rev-parse", "--is-shallow-repository"]);
+        let out = self.run(c, Opts::c())?;
+        if !out.ok() {
+            return Err(crate::command::failed(
+                "rev-parse --is-shallow-repository",
+                &out,
+            ));
         }
-        Ok(rows)
+        if out.stdout.trim_ascii() != b"false" {
+            return Ok(None);
+        }
+        // With no revision `git log` would read HEAD.
+        if tips.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let identity = format!("{id} ({repo})");
+        // Both strings are in every message strata ever wrote. The leading
+        // space keeps publish 1 from matching publish 41. The trailers then
+        // decide, with the separator strata writes whatever the user's git
+        // configuration says.
+        let mut c = self.repo_command();
+        c.args([
+            "-c",
+            "trailer.separators=:",
+            "log",
+            "-z",
+            "--no-show-signature",
+            PUBLISH_COMMIT,
+            "--fixed-strings",
+            "--all-match",
+            &format!("--grep= {identity}"),
+            &format!("--grep={session}"),
+        ]);
+        c.args(tips.iter().map(|t| t.as_str())).arg("--");
+        let out = self.run(c, Opts::c())?;
+        if !out.ok() {
+            return Err(self.missing_commit_or(tips, "log", &out));
+        }
+        let subject = format!("strata publish {identity}");
+        Ok(Some(
+            parse_publish_commits(&out)?
+                .into_iter()
+                .filter(|c| c.sessions.iter().any(|s| s == session.as_str()))
+                // Before v0.2.0 only the subject named the publish.
+                .filter(|c| {
+                    c.publishes.contains(&identity)
+                        || (c.publishes.is_empty() && c.subject == subject)
+                })
+                .map(|c| c.oid)
+                .collect(),
+        ))
     }
 
     /// The commit on `tip`'s first-parent line past `merge_base(commit, tip)`
@@ -200,6 +284,29 @@ impl Git {
             .count())
     }
 
+    /// The paths `commit` changed against its first parent, in tree order; all
+    /// its files when it has none.
+    pub fn commit_paths(&self, commit: &CommitOid) -> Result<Vec<strata_types::RepoPath>> {
+        let mut c = self.repo_command();
+        c.args([
+            "diff-tree",
+            "--root",
+            "--diff-merges=first-parent",
+            "-r",
+            "--no-renames",
+            "--no-commit-id",
+            "--name-only",
+            "-z",
+            commit.as_str(),
+            "--",
+        ]);
+        let out = self.run(c, Opts::c())?;
+        if !out.ok() {
+            return Err(self.missing_commit_or(&[commit], "diff-tree", &out));
+        }
+        parse_paths(&out, "diff-tree")
+    }
+
     /// All commits on head that neither accepted publish baseline contains.
     pub fn base_only(
         &self,
@@ -251,14 +358,19 @@ impl Git {
         if !out.ok() {
             return Err(self.missing_commit_or(&[head], "ls-tree", &out));
         }
-        out.stdout
-            .split(|b| *b == 0)
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let p = std::str::from_utf8(p)
-                    .map_err(|_| crate::command::failed("ls-tree path", &out))?;
-                strata_types::RepoPath::try_from(p.to_owned())
-            })
-            .collect()
+        parse_paths(&out, "ls-tree")
     }
+}
+
+/// The NUL-separated paths `git <what> --name-only -z` printed.
+fn parse_paths(out: &Out, what: &str) -> Result<Vec<strata_types::RepoPath>> {
+    out.stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let p = std::str::from_utf8(p)
+                .map_err(|_| crate::command::failed(&format!("{what} path"), out))?;
+            strata_types::RepoPath::try_from(p.to_owned())
+        })
+        .collect()
 }

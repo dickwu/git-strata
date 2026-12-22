@@ -16,7 +16,7 @@ use strata_overlay::{LwwRules, MERGE_MAX_BYTES, lww_matches};
 use strata_store::Store;
 use strata_types::{
     Batch, Checkpoint, CheckpointId, Code, CommitOid, EntryKind, OverlayEntry, ReleaseGroup,
-    RepoPath, SessionId, StrataError, TreeOid,
+    RepoName, RepoPath, SessionId, StrataError, TreeOid,
 };
 
 use crate::deps_select::{Layout, OwnDeps, Select};
@@ -746,13 +746,41 @@ pub(crate) fn layout_rel(ctx: &Ctx, session: &SessionId, id: u64) -> Result<(Pat
         )
         .with_detail(json!({ "reason": "session_root", "path": sroot.to_string_lossy() }))
     })?;
-    let rel = format!(
-        "{}/.strata-publish-{}-{id}",
-        rel.to_string_lossy(),
-        ctx.repo.as_str()
-    );
+    let rel = format!("{}/{}", rel.to_string_lossy(), layout_name(ctx.repo, id));
     let rp = RepoPath::try_from(rel)?;
     Ok((root.join(rp.as_str()), rp))
+}
+
+const LAYOUT_PREFIX: &str = ".strata-publish-";
+
+fn layout_name(repo: &RepoName, id: u64) -> String {
+    format!("{LAYOUT_PREFIX}{repo}-{id}")
+}
+
+/// The repo and the publish id a layout root's name carries; `None` for any
+/// other name.
+pub fn layout_of(name: &str) -> Option<(RepoName, u64)> {
+    let (repo, id) = name.strip_prefix(LAYOUT_PREFIX)?.rsplit_once('-')?;
+    Some((RepoName::try_from(repo.to_owned()).ok()?, id.parse().ok()?))
+}
+
+/// Whether the layout root of `repo`'s publish `group` is still on disk.
+pub(crate) fn left_behind(store: &Store, repo: &RepoName, group: &ReleaseGroup) -> Result<bool> {
+    let Some(session) = group.batches.iter().map(|b| &b.session).min() else {
+        return Ok(false);
+    };
+    let Some(rec) = store.session(session)? else {
+        return Ok(false);
+    };
+    let layout = rec.manifest.root.join(layout_name(repo, group.id));
+    match std::fs::symlink_metadata(&layout) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(StrataError::new(
+            Code::Unknown,
+            format!("{} could not be read: {e}", layout.display()),
+        )),
+    }
 }
 
 /// Refuse a layout root whose location or any parent (from the strata root

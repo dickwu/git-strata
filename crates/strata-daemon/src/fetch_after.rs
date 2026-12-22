@@ -6,11 +6,13 @@
 //! shadow repository's config.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 use strata_deps::{ChainState, publish_chain};
 use strata_gitio::{Git, RefUpdate};
 use strata_session::{NewReport, NewWarning, SessionStatus};
+use strata_store::{Lifecycle, PublishPhase};
 use strata_types::{Code, CommitOid, RepoName, SessionId, StrataError};
 
 use crate::startup::{Core, Warnings};
@@ -95,34 +97,63 @@ pub struct AfterNew {
 }
 
 impl Core {
-    /// Remove `DaemonWarning::UnknownPublish` entries for reconciled publish IDs.
-    pub(crate) fn clear_unknown_publish_warnings(&self, ids: &[u64]) {
-        if ids.is_empty() {
-            return;
+    /// `UnknownPublish` for every row that is `Unknown` in the store, with the
+    /// time its publish stopped. `daemon_status` asks for each answer: a list in
+    /// memory could miss a row or outlive it.
+    pub(crate) fn unknown_publishes(&self) -> Vec<(DaemonWarning, SystemTime)> {
+        let rows = self.store.open_publishes().unwrap_or_default();
+        rows.into_iter()
+            .filter(|r| r.phase == PublishPhase::Unknown)
+            .map(|r| {
+                let at = r.ended.unwrap_or(r.started);
+                (DaemonWarning::UnknownPublish { id: r.group.id }, at)
+            })
+            .collect()
+    }
+
+    /// `PublishStagingLeft` for every staging directory in a live session's
+    /// root whose publish no longer runs. Settling a row does not remove its
+    /// directory, so the row cannot stand for it (design.md §9, invariant 6).
+    pub(crate) fn report_left_staging(&self) {
+        for rec in self.store.sessions().unwrap_or_default() {
+            if rec.lifecycle == Lifecycle::Removed {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&rec.manifest.root) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let Some((repo, id)) = name.to_str().and_then(strata_publish::layout_of) else {
+                    continue;
+                };
+                let row = self.store.publish_record(id).ok().flatten();
+                if row.is_none_or(|r| r.phase != PublishPhase::Running) {
+                    let path = e.path();
+                    self.warnings
+                        .add(DaemonWarning::PublishStagingLeft { id, repo, path });
+                }
+            }
         }
-        self.warnings
-            .remove(|w| matches!(w, DaemonWarning::UnknownPublish { id } if ids.contains(id)));
     }
 
-    /// Drop any in-memory `DaemonWarning::UnknownPublish` whose row is no longer
-    /// `Unknown` in the store (e.g., reconciled to `Done` by `publish`).
-    pub(crate) fn sync_unknown_publish_warnings(&self) {
-        let Ok(open) = self.store.open_publishes() else {
-            return;
-        };
-        let still_unknown: std::collections::BTreeSet<u64> = open
-            .into_iter()
-            .filter(|r| r.phase == strata_store::PublishPhase::Unknown)
-            .map(|r| r.group.id)
-            .collect();
-        self.warnings.remove(
-            |w| matches!(w, DaemonWarning::UnknownPublish { id } if !still_unknown.contains(id)),
-        );
+    /// Drop each `PublishStagingLeft` whose directory is gone. The disk is read
+    /// without the warnings lock: a stalled volume must not hold up a warning.
+    pub(crate) fn forget_removed_staging(&self) {
+        let mut gone = self.warnings.snapshot();
+        gone.retain(|w| match w {
+            DaemonWarning::PublishStagingLeft { path, .. } => std::fs::symlink_metadata(path)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+            _ => false,
+        });
+        if !gone.is_empty() {
+            self.warnings.remove(|w| gone.contains(w));
+        }
     }
 
-    /// Reconcile `Unknown` publish rows of `repo` against a verified remote
-    /// `tip` of `origin/<branch>` and clear their in-memory warnings immediately.
-    /// Caller holds `repo`'s write lock.
+    /// Settle the `Unknown` publish rows of `repo` whose outcome is proven,
+    /// given `tip`: `origin/<branch>` as a fetch or a confirmed push just read
+    /// it. Caller holds `repo`'s write lock.
     pub(crate) fn reconcile_unknown_locked(
         &self,
         git: &Git,
@@ -130,23 +161,18 @@ impl Core {
         branch: &str,
         tip: &CommitOid,
     ) -> Vec<u64> {
-        let ids = strata_publish::reconcile_unknown_at(&self.store, git, repo, branch, tip);
-        self.clear_unknown_publish_warnings(&ids);
-        ids
+        strata_publish::reconcile_unknown_at(&self.store, git, repo, branch, tip)
     }
 
-    /// Local-only reconciliation of `Unknown` publish rows of `repo` against the
-    /// local tracking ref `refs/strata/remotes/origin/<branch>`, clearing their
-    /// in-memory warnings immediately. Caller holds `repo`'s write lock.
+    /// The same from local refs alone, which can only show that a commit
+    /// landed. Caller holds `repo`'s write lock.
     pub(crate) fn reconcile_unknown_from_tracking_locked(
         &self,
         git: &Git,
         repo: &RepoName,
         branch: &str,
     ) -> Vec<u64> {
-        let ids = strata_publish::reconcile_unknown_from_tracking(&self.store, git, repo, branch);
-        self.clear_unknown_publish_warnings(&ids);
-        ids
+        strata_publish::reconcile_unknown_from_tracking(&self.store, git, repo, branch)
     }
 
     /// §5.7 for one repo: take the repo write lock and advance its

@@ -8,6 +8,7 @@ use serde_json::json;
 use strata_types::{Code, RepoConfig, RepoPath, StrataError};
 
 use crate::Result;
+use crate::push::err_json;
 use crate::stage::remove_layout;
 
 /// D5-style cap for the output tail in a `CheckFailed` detail.
@@ -152,17 +153,22 @@ pub fn check(cfg: &RepoConfig, staged: &Path) -> Result<ChecksRan> {
                 format!("check `{line}` failed; nothing was committed"),
             )
             .with_detail(detail);
-            // §6: a cleanup that fails is `Unknown`; the original code and
-            // detail stay in `detail.cause`.
-            remove_staged_layout(staged).map_err(|mut u| {
-                let d = u.detail.get_or_insert_with(|| json!({}));
-                d["cause"] = json!({ "code": named.code.as_str(), "message": named.message, "detail": named.detail });
-                u
-            })?;
-            return Err(named);
+            return Err(unstage(staged, named));
         }
     }
     Ok(ChecksRan { ran })
+}
+
+/// §6: the refusal `named` takes the staging layout with it. A cleanup that
+/// fails is `Unknown`; the original code and detail stay in `detail.cause`.
+pub(crate) fn unstage(staged: &Path, named: StrataError) -> StrataError {
+    match remove_staged_layout(staged) {
+        Ok(()) => named,
+        Err(mut u) => {
+            u.detail.get_or_insert_with(|| json!({}))["cause"] = err_json(&named);
+            u
+        }
+    }
 }
 
 /// Remove the layout root that holds `staged` (its parent directory).

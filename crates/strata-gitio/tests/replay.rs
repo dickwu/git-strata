@@ -146,6 +146,223 @@ fn landed_copy_ignores_a_copy_past_the_limit() {
     );
 }
 
+/// Unlike `landed_copy`, an empty answer is a proof: the whole history is
+/// read, over every parent, and the user's git configuration does not hide a
+/// commit.
+#[test]
+fn publish_commits_finds_every_copy_and_nothing_else() {
+    let sb = Sandbox::new();
+    let (repo, c, copy) = replayed_with(&sb, GROUP_MESSAGE);
+    for (k, v) in [
+        ("trailer.separators", "="),
+        ("grep.patternType", "perl"),
+        ("log.showSignature", "true"),
+    ] {
+        sb.git(&repo, &["config", k, v]);
+    }
+    let g = sb.open(&repo);
+    let tree = sb.tree_of(&repo, copy.as_str());
+    // The copy sits on a merged side branch, past `landed_copy`'s limit.
+    let mut tip = sb.git(&repo, &["rev-parse", &format!("{}^", copy.as_str())]);
+    tip = sb.git(
+        &repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &tip,
+            "-p",
+            copy.as_str(),
+            "-m",
+            "merge",
+        ],
+    );
+    for i in 0..LANDED_COPY_LIMIT {
+        tip = sb.git(
+            &repo,
+            &[
+                "commit-tree",
+                &tree,
+                "-p",
+                &tip,
+                "-m",
+                &format!("later {i}"),
+            ],
+        );
+    }
+    let tip = oid(&tip);
+    let s = sid("s-aaaaaaaa");
+    assert_eq!(g.landed_copy(41, &rn("r"), &s, &c, &tip).unwrap(), None);
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &s, &[&tip]).unwrap(),
+        Some(vec![copy.clone()])
+    );
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &s, &[&c]).unwrap(),
+        Some(vec![c.clone()]),
+        "the commit itself"
+    );
+    let mut both = g
+        .publish_commits(41, &rn("r"), &s, &[&tip, &c])
+        .unwrap()
+        .unwrap();
+    both.sort();
+    let mut want = vec![c.clone(), copy];
+    want.sort();
+    assert_eq!(both, want);
+    for (id, repo, session) in [
+        (1, "r", "s-aaaaaaaa"),
+        (41, "q", "s-aaaaaaaa"),
+        (41, "r", "s-cccccccc"),
+    ] {
+        assert_eq!(
+            g.publish_commits(id, &rn(repo), &sid(session), &[&tip, &c])
+                .unwrap(),
+            Some(vec![]),
+            "{id} {repo} {session}"
+        );
+    }
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &s, &[]).unwrap(),
+        Some(vec![]),
+        "no tip, not HEAD"
+    );
+    let gone = oid(&"1".repeat(40));
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &s, &[&gone])
+            .unwrap_err()
+            .code,
+        Code::NoSuchCommit
+    );
+}
+
+/// Before v0.2.0 the subject named the publish and there was no
+/// `Strata-Publish` trailer.
+#[test]
+fn publish_commits_reads_the_old_message() {
+    let sb = Sandbox::new();
+    let (repo, _c, copy) = replayed_with(
+        &sb,
+        "strata publish 41 (r)\n\nsessions: s-aaaaaaaa\npaths: 1\n",
+    );
+    let g = sb.open(&repo);
+    let s = sid("s-aaaaaaaa");
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &s, &[&copy]).unwrap(),
+        Some(vec![copy.clone()])
+    );
+    // A trailer that names another publish wins over the subject.
+    let msg = "strata publish 41 (r)\n\nsessions: s-aaaaaaaa\npaths: 1\nStrata-Publish: 140 (r)\n";
+    let other = oid(&sb.git(
+        &repo,
+        &["commit-tree", &sb.tree_of(&repo, copy.as_str()), "-m", msg],
+    ));
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &s, &[&other]).unwrap(),
+        Some(vec![])
+    );
+}
+
+/// The history of a shallow repository ends early: not finding a commit in
+/// it proves nothing.
+#[test]
+fn publish_commits_has_no_answer_in_a_shallow_repository() {
+    let sb = Sandbox::new();
+    let (repo, _c, copy) = replayed_with(&sb, GROUP_MESSAGE);
+    let g = sb.open(&repo);
+    fs::write(repo.join(".git/shallow"), format!("{}\n", copy.as_str())).unwrap();
+    assert_eq!(
+        g.publish_commits(41, &rn("r"), &sid("s-aaaaaaaa"), &[&copy])
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn commit_paths_lists_what_a_commit_changed() {
+    let sb = Sandbox::new();
+    let repo = sb.init_repo("r");
+    sb.commit_file(&repo, "gone.txt", b"g\n", "one");
+    fs::remove_file(repo.join("gone.txt")).unwrap();
+    sb.git(&repo, &["rm", "-q", "--cached", "gone.txt"]);
+    fs::create_dir_all(repo.join("dir")).unwrap();
+    fs::write(repo.join("dir/caf\u{e9} b.txt"), b"n\n").unwrap();
+    sb.git(&repo, &["add", "dir"]);
+    let c = sb.commit_file(&repo, "README.md", b"changed\n", "two");
+    let g = sb.open(&repo);
+    let got: Vec<String> = g
+        .commit_paths(&oid(&c))
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().to_string())
+        .collect();
+    assert_eq!(got, ["README.md", "dir/caf\u{e9} b.txt", "gone.txt"]);
+    assert_eq!(
+        g.commit_paths(&oid(&"1".repeat(40))).unwrap_err().code,
+        Code::NoSuchCommit
+    );
+}
+
+/// A first commit changed all its files; a merge, what it brought to its
+/// first parent.
+#[test]
+fn commit_paths_of_a_root_and_of_a_merge() {
+    let sb = Sandbox::new();
+    let repo = sb.init_repo("r");
+    let root = sb
+        .git(&repo, &["rev-list", "--max-parents=0", "HEAD"])
+        .trim()
+        .to_string();
+    let files = sb.git(&repo, &["ls-tree", "-r", "--name-only", &root]);
+    let line = sb
+        .git(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .trim()
+        .to_string();
+    sb.git(&repo, &["checkout", "-q", "-b", "side"]);
+    sb.commit_file(&repo, "side.txt", b"s\n", "side");
+    sb.git(&repo, &["checkout", "-q", &line]);
+    sb.commit_file(&repo, "line.txt", b"l\n", "line");
+    sb.git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "side"]);
+    let merge = sb.git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+    let g = sb.open(&repo);
+    let paths = |c: &str| -> Vec<String> {
+        g.commit_paths(&oid(c))
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
+    };
+    assert_eq!(paths(&merge), ["side.txt"]);
+    assert_eq!(paths(&root), files.lines().collect::<Vec<_>>());
+    assert!(!paths(&root).is_empty());
+}
+
+#[test]
+fn strata_refs_under_lists_one_prefix() {
+    let sb = Sandbox::new();
+    let (repo, c, copy) = replayed_with(&sb, GROUP_MESSAGE);
+    for (name, at) in [
+        ("publish/main", &c),
+        ("publish/release/1.0", &copy),
+        ("publisher/x", &c),
+    ] {
+        sb.git(
+            &repo,
+            &["update-ref", &format!("refs/strata/{name}"), at.as_str()],
+        );
+    }
+    let g = sb.open(&repo);
+    assert_eq!(
+        g.strata_refs_under("refs/strata/publish/").unwrap(),
+        vec![("main".to_string(), c), ("release/1.0".to_string(), copy)]
+    );
+    assert_eq!(g.strata_refs_under("refs/strata/none/").unwrap(), vec![]);
+    assert_eq!(
+        g.strata_refs_under("refs/heads/").unwrap_err().code,
+        Code::InvalidInput
+    );
+}
+
 /// main: base a; branch "chain": a → c1 (x.txt) → c2 (y.txt); branch
 /// "origin": a → o1 (README.md changed). Returns (repo, a, c, o).
 fn diverged(sb: &Sandbox) -> (std::path::PathBuf, String, String, String) {
