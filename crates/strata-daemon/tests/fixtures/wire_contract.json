@@ -183,5 +183,21 @@
     "max_file_bytes": 1048576,
     "max_text_bytes": 262144,
     "cursor": null
+  },
+  "snapshot_create": {
+    "session": "s-abcdefgh",
+    "strict": true,
+    "ttl_s": 3600,
+    "note": "before review"
+  },
+  "snapshot_show": {
+    "snapshot": "snap-abcdefgh"
+  },
+  "snapshot_list": {
+    "session": "s-abcdefgh",
+    "all": true
+  },
+  "snapshot_drop": {
+    "snapshot": "snap-abcdefgh"
   }
 }

@@ -318,6 +318,46 @@ def corpus(sock, session, other, checkpoint, client, features):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
+    # The archive index of a store whose sessions are all live, so a batch finds
+    # nothing cold.
+    if "store.archive" in features:
+        assert data(call("archive_run"))["archived_sessions"] == 0
+        assert data(call("archive_stats"))["session_count"] == 0
+        assert data(call("archive_list"))["sessions"] == []
+        error(call("archive_show"), "NoSuchSession")
+    else:
+        for name in ("archive_run", "archive_stats", "archive_list", "archive_show"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
+    # The history of the checkpoint `commands` made: found by the path it changed,
+    # shown, and compared with its base.
+    if "session.history" in features:
+        rows = data(call("history_list", reasons=[], path="note.txt"))["checkpoints"]
+        assert checkpoint in [row["id"] for row in rows], rows
+        shown = data(call("history_show", checkpoint=checkpoint))
+        assert [row["path"] for row in shown["changes"]] == ["note.txt"], shown
+        changed = data(call("history_diff", to=checkpoint, paths=[]))
+        assert [row["path"] for row in changed["files"]] == ["note.txt"], changed
+    else:
+        for name in ("history_list", "history_show", "history_diff"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
+    # Snapshots: a strict one of both tracked repos, read back, listed and dropped.
+    if "snapshot" in features:
+        made = data(call("snapshot_create"))["snapshot"]
+        assert made["state"] == "ready" and made["complete"] is True, made
+        assert set(made["repos"]) == set(made["pins"]) == {"front", "tool"}, made
+        assert data(call("snapshot_show", snapshot=made["id"]))["snapshot"] == made
+        assert [row["id"] for row in data(call("snapshot_list"))["snapshots"]] == [made["id"]]
+        dropped = data(call("snapshot_drop", snapshot=made["id"]))
+        assert dropped["state"] == "released" and dropped["pending"] == [], dropped
+    else:
+        for name in ("snapshot_create", "snapshot_show", "snapshot_list", "snapshot_drop"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]
     assert data(call("mark", session=disposable))["mark"]["state"] == "done"

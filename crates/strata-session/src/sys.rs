@@ -9,7 +9,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 use strata_apfs::{IoSide, classify_io_error};
-use strata_types::SessionId;
+use strata_types::{SessionId, SnapshotId};
 
 use crate::Result;
 
@@ -24,7 +24,12 @@ pub(crate) fn real_dir_io(p: &Path) -> io::Result<PathBuf> {
     let c = CString::new(p.as_os_str().as_bytes())
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     // SAFETY: c is a valid NUL-terminated string; the fd is closed below.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -46,7 +51,10 @@ pub(crate) fn real_dir_io(p: &Path) -> io::Result<PathBuf> {
 pub(crate) fn lstat(p: &Path) -> io::Result<Option<Metadata>> {
     match std::fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) || e.raw_os_error() == Some(libc::ENOTDIR) => {
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOENT)
+                || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
             Ok(None)
         }
         Err(e) => Err(e),
@@ -79,11 +87,14 @@ pub(crate) fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
     }
     a.iter().zip(b.iter()).all(|(x, y)| {
         let (x, y) = (x.as_os_str().as_bytes(), y.as_os_str().as_bytes());
-        if fold { x.eq_ignore_ascii_case(y) } else { x == y }
+        if fold {
+            x.eq_ignore_ascii_case(y)
+        } else {
+            x == y
+        }
     })
 }
 
-/// A fresh session id: 40 random bits as `s-` + 8 lowercase base32 chars.
 /// `2 * bytes` lowercase hex digits from arc4random.
 pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
@@ -95,10 +106,12 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 /// A RepoPath from a path this crate composes itself.
 pub(crate) fn rp(s: impl Into<String>) -> strata_types::RepoPath {
     let s = s.into();
-    strata_types::RepoPath::try_from(s.clone()).unwrap_or_else(|e| panic!("composed path {s:?} is not a RepoPath: {e:?}"))
+    strata_types::RepoPath::try_from(s.clone())
+        .unwrap_or_else(|e| panic!("composed path {s:?} is not a RepoPath: {e:?}"))
 }
 
-pub(crate) fn random_session_id() -> SessionId {
+/// 40 random bits as 8 lowercase base32 chars.
+fn random_base32() -> String {
     let mut b = [0u8; 5];
     // SAFETY: arc4random_buf fills exactly b.len() bytes.
     unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
@@ -107,11 +120,22 @@ pub(crate) fn random_session_id() -> SessionId {
         v = (v << 8) | u64::from(x);
     }
     const ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut s = String::from("s-");
-    for i in (0..8).rev() {
-        s.push(ALPHA[((v >> (i * 5)) & 31) as usize] as char);
-    }
-    SessionId::try_from(s).expect("generated ids have the session-id form")
+    (0..8)
+        .rev()
+        .map(|i| ALPHA[((v >> (i * 5)) & 31) as usize] as char)
+        .collect()
+}
+
+/// A fresh session id: `s-` and 40 random bits.
+pub(crate) fn random_session_id() -> SessionId {
+    SessionId::try_from(format!("s-{}", random_base32()))
+        .expect("generated ids have the session-id form")
+}
+
+/// A fresh snapshot id: `snap-` and 40 random bits.
+pub(crate) fn random_snapshot_id() -> SnapshotId {
+    SnapshotId::try_from(format!("snap-{}", random_base32()))
+        .expect("generated ids have the snapshot-id form")
 }
 
 #[cfg(test)]
@@ -123,6 +147,7 @@ mod tests {
         for _ in 0..100 {
             let id = random_session_id();
             assert!(crate::ticket::looks_like_session_id(id.as_str()));
+            assert!(random_snapshot_id().as_str().starts_with("snap-"));
         }
     }
 

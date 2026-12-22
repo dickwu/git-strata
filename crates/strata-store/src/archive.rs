@@ -56,7 +56,7 @@ impl Default for ArchiveConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveBatchReport {
     pub archived_sessions: u64,
-    /// Rows that left the hot store.
+    /// Rows moved to shards. Released snapshot records are only deleted and do not count.
     pub archived_rows: u64,
     pub shards_touched: Vec<String>,
     /// Sessions that were eligible when the pass started.

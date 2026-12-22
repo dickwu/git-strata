@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use strata_store::ReasonKind;
 use strata_types::{
     CheckpointId, CheckpointReason, Code, CommitOid, MarkState, ProposalId, ReleaseGroup, RepoName,
-    RepoPath, SessionId, StrataError,
+    RepoPath, SessionId, SnapshotId, StrataError,
 };
 
 use crate::{ChainChoice, MAX_FRAME, RpcReject};
@@ -89,6 +89,10 @@ methods! {
     HistoryList = "history_list", ro = true;
     HistoryShow = "history_show", ro = true;
     HistoryDiff = "history_diff", ro = true;
+    SnapshotCreate = "snapshot_create", ro = false;
+    SnapshotShow = "snapshot_show", ro = true;
+    SnapshotList = "snapshot_list", ro = true;
+    SnapshotDrop = "snapshot_drop", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -615,6 +619,10 @@ pub enum Params {
     HistoryList(HistoryListParams),
     HistoryShow(HistoryShowParams),
     HistoryDiff(HistoryDiffParams),
+    SnapshotCreate(SnapshotCreateParams),
+    SnapshotShow(SnapshotParams),
+    SnapshotList(SnapshotListParams),
+    SnapshotDrop(SnapshotParams),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -700,6 +708,42 @@ pub struct HistoryDiffParams {
     pub cursor: Option<String>,
 }
 
+/// `snapshot_create` (feature `snapshot`): one verified version of every
+/// repo of an active session.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreateParams {
+    pub session: SessionId,
+    /// Refuse a session whose workspaces hold content the snapshot would
+    /// leave out, such as local changes in an untracked sibling.
+    #[serde(default)]
+    pub strict: bool,
+    /// Seconds until the snapshot may be given up; absent means
+    /// [`crate::SNAPSHOT_KEEP`]. Outside [`crate::SNAPSHOT_TTL_S`]:
+    /// `InvalidInput`, reason `ttl`.
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `snapshot_show` and `snapshot_drop`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotParams {
+    pub snapshot: SnapshotId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotListParams {
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// Also the released ones whose record is still there.
+    #[serde(default)]
+    pub all: bool,
+}
+
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
     serde_json::from_value::<T>(v)
         .map(wrap)
@@ -758,6 +802,10 @@ impl Params {
             Method::HistoryList => typed(v, Params::HistoryList),
             Method::HistoryShow => typed(v, Params::HistoryShow),
             Method::HistoryDiff => typed(v, Params::HistoryDiff),
+            Method::SnapshotCreate => typed(v, Params::SnapshotCreate),
+            Method::SnapshotShow => typed(v, Params::SnapshotShow),
+            Method::SnapshotList => typed(v, Params::SnapshotList),
+            Method::SnapshotDrop => typed(v, Params::SnapshotDrop),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

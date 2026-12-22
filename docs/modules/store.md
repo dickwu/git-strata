@@ -905,7 +905,7 @@ impl Store {
 | `SQLITE_DBCONFIG_DEFENSIVE` | 每个连接都开 | 关掉 `writable_schema` 一类改 schema 的后门（沿用 LayerFS 的做法） |
 | `query_only` | 1（读连接） | 读连接写不了 |
 | `application_id` | 1398035009，即 0x53545241（"STRA"） | 建库时写入；在文件头偏移 68，open 靠它认出这是 Store |
-| `user_version` | 9（`schema::LATEST`） | 建库时写入；在文件头偏移 60；旧库由写者 open 前进迁移，已发布的迁移 SQL 保持冻结；v5 到 v8 各见 §9 的同名小节，v9 见 §4.4d |
+| `user_version` | 9（`schema::LATEST`） | 建库时写入；在文件头偏移 60；旧库由写者 open 前进迁移，已发布的迁移 SQL 保持冻结；v5 到 v8 各见 §9 的同名小节，v9 见 §4.4d 与 Snapshots |
 
 `wal_autocheckpoint` 保持 SQLite 的缺省值（1000 页），写者提交时自动做；读事务都很短，不会让 WAL 无限增长。
 
@@ -1495,7 +1495,8 @@ CREATE TABLE checkpoint_overlay_refs (
 - **Archive.** A shard has the same table, and one written by 0.3.15 gets it with
   the next session archived into it (§5.13). A reader treats a store or shard below
   v9 as one where every list is its checkpoint's own.
-- **Migration.** v8 → v9 adds the table, its index and the triggers. No row is
+- **Migration.** v8 → v9 adds the table, its index and the triggers, and with
+  them the tables of the snapshots (§9, Snapshots). No row is
   rewritten, and lists that are already equal stay separate copies
   (`tests/migrate_v9.rs`). Every binary before 0.3.16 refuses a v9 store with
   `Corrupt user_version`, so `DOWNGRADE_FLOOR` is 0.3.16.
@@ -1754,11 +1755,11 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 `gc(keep)`：
 
 1. **保留集**，在一个读快照里算：
-   - 可回收的会话 R：`lifecycle = 'removed'` 且 `removed_ns < now − keep`，并且没有阶段为 Running 或 Unknown 的发布在 `publish_items` 里点名它（S9）。阶段为 Done 的发布不钉任何东西 [我的决定]：Done 之后，发布的内容已经在 git 里（commit 与 `refs_audit` 记着），store 里没有它还要的东西；Running 与 Unknown 的发布是现场，钉住它的会话。design §7 把"发布记录"列为引用之一，这一处由 T15 按增补 4 的 T15 一条改写。
+   - 可回收的会话 R：`lifecycle = 'removed'` 且 `removed_ns < now − keep`，没有阶段为 Running 或 Unknown 的发布在 `publish_items` 里点名它（S9），也没有快照钉着它（`snapshot_pins`，§9 Snapshots）。阶段为 Done 的发布不钉任何东西 [我的决定]：Done 之后，发布的内容已经在 git 里（commit 与 `refs_audit` 记着），store 里没有它还要的东西；Running 与 Unknown 的发布是现场，钉住它的会话。design §7 把"发布记录"列为引用之一，这一处由 T15 按增补 4 的 T15 一条改写。
    - 可删的提议 D：Applied 或 Superseded、且 `updated_ns < now − keep` 的；以及提出会话属于 R 或已经没有行的 AwaitingPublish（增补 4：随会话一起删）。再做闭包：只要 D 里某条还被 D 外的行经 `superseded_by` 引用，就把它移出 D，直到不动为止。
    - 可删的尝试：Sealed、Refused 且 `ended_ns < now − keep` 的；Failed 且 `ended_ns < now − keep`、而它的 `staging` 已经不在的 [我的决定：暂存还在的 Failed 是现场]。
    - 可删的 gc 记录：`ended_ns < now − keep`、而且不是本 scope 最新的那一行 [我的决定：`last_gc_report` 只要每个 scope 最新的一行]。
-2. **删行**，分批：R 里的会话一个接一个删（session_rows.rs 的 `delete_some`，归档也用它，§5.13）。每批删最旧的几个 checkpoint 连同它们的条目；后面的 checkpoint 还在共享的列表（§4.4d）连同持有它的 checkpoint 留到最后一个读它的 checkpoint，在同一批里删；轮到最后一个 checkpoint 时，会话其余的行（`SESSION_TABLES`，`sessions` 在最后）在同一个事务里一起删。所以中断的 gc 至多留下一个少了几个 checkpoint 的会话，留下的 checkpoint 都是完整的，照样能读、能归档。0.3.14 及更早的版本先删所有会话的条目，中断后会留下条目不全的 checkpoint；归档拒绝这样的会话，下一轮 gc 接着删它们。然后 D；然后尝试；然后 gc 记录。D 按引用的顺序删，从不按号：一条提议只在已经没有未删的行经 `superseded_by` 指向它时才删（指向它的行要么已经删了，要么在同一批里），所以每批先挑 D 里没有被剩下的行指向的那些，一条取代链从被取代的一头删起。号的大小说明不了方向：`promote_proposal` 之后，号大的 Pending 可以被号小的行取代，号小的行之后又可以被更新的行取代。同一批里互相引用的行一起删没有问题，外键在 COMMIT 时才检查（延迟外键）。
+2. **删行**，分批：先删放开已过 `keep` 的快照记录（§9 Snapshots）。R 里的会话一个接一个删（session_rows.rs 的 `delete_some_hot`，归档也用它，§5.13）；会话剩下的快照记录（`SNAPSHOT_TABLES`）都已放开，随它的第一批删。每批删最旧的几个 checkpoint 连同它们的条目；后面的 checkpoint 还在共享的列表（§4.4d）连同持有它的 checkpoint 留到最后一个读它的 checkpoint，在同一批里删；轮到最后一个 checkpoint 时，会话其余的行（`SESSION_TABLES`，`sessions` 在最后）在同一个事务里一起删。所以中断的 gc 至多留下一个少了几个 checkpoint 的会话，留下的 checkpoint 都是完整的，照样能读、能归档。0.3.14 及更早的版本先删所有会话的条目，中断后会留下条目不全的 checkpoint；归档拒绝这样的会话，下一轮 gc 接着删它们。然后 D；然后尝试；然后 gc 记录。D 按引用的顺序删，从不按号：一条提议只在已经没有未删的行经 `superseded_by` 指向它时才删（指向它的行要么已经删了，要么在同一批里），所以每批先挑 D 里没有被剩下的行指向的那些，一条取代链从被取代的一头删起。号的大小说明不了方向：`promote_proposal` 之后，号大的 Pending 可以被号小的行取代，号小的行之后又可以被更新的行取代。同一批里互相引用的行一起删没有问题，外键在 COMMIT 时才检查（延迟外键）。
 3. **blob**，持 L3 独占锁，每批至多 10 000 个：(i) 没有 overlay 条目引用、文件已经不在或年龄超过下限的 `blobs` 行：先删行并提交，再删文件；外键保证被引用的 blob 行删不掉（3a:600）。(ii) 清扫 `blobs/<aa>/`：没有行、年龄超过下限的文件删掉，它们是 put 之后、`record_checkpoint` 之前崩溃留下的孤儿（3a:293）。持独占锁时没有进行中的 put、get 与 `record_checkpoint`，所以一个刚 put、马上要被登记的 blob 不会在这一段里消失；刚 put 完的 blob 又因为年龄（ctime）太小而留着。已归档、且 `removed_at >= now − keep` 的会话在分片里引用的 blob 两步都不删；分片读不了时这一轮以错误结束（§5.13）。
 4. **tmp**，持 L3 独占锁：`store/tmp/` 里年龄超过下限的条目删掉（死掉的 put 的克隆体、建库剩下的临时库与探测文件）。每个条目一次 `apfs::remove_tree_rooted(<root>, store/tmp/<名字>)`，不论种类（module-rulings 的"remove_tree_rooted takes any entry kind"）：put 死在第 5 步规整之前，克隆体还带着源的 `uchg`，由 apfs 在删之前清掉；store 自己从不按路径改标志（增补 8、A10）。报告没删干净，或者调用在动手之前就被拒绝，条目留在原处、记进报告的 `stuck`，下一轮再删。
 5. **删 trash**：名字里的时刻早于 `now` 减去年龄下限（缺省 1 小时，与守卫 (b) 同一个值）的条目逐个删 [我的决定：上一版是过了 `keep` 才删；进 trash 的目录都已经没有活记录，留 1 小时，让还在按路径读它的进程（例如对旧树的扫描）有时间读完，也给人一个找回的窗口]。条目用 `apfs::list_dir` 列出，每个条目一次 `apfs::remove_tree_rooted(<root>, store/trash/<名字>)`（增补 8；不论种类，module-rulings 的"remove_tree_rooted takes any entry kind"）。目录自底向上删整棵树：树里的符号链接只删链接本身、不跟随，不跨设备，删之前清掉 `UF_IMMUTABLE` 与 `UF_APPEND`（封存若用了 `chflags uchg`，克隆会把它带过来）、让目录对属主可写（deps 封存的根是 0555，deps.md §4.6）。不是目录的条目（`gc_repo` 第 2 步只挪走、没有准备的符号链接或文件）只删它本身，符号链接从不跟随。返回的报告没删干净（`is_complete()` 为假），或者调用在动手之前就被拒绝，条目都留在 trash 里、路径记进报告的 `stuck`，不让整轮失败，下一轮再删（module-rulings 的"remove_tree_rooted reports, it does not fail"：没删干净的结果是确定的，不是 `Unknown`）。删之前按 §5.11a 的引用集核对（review GS-09，2026-10-27）：行（`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging`）或调用方经 `gc_with(keep, extra)` 传入的路径（及其规范化形式）落在条目之内的，不删，记进报告的 `trash_refused`。`gc(keep)` 即 `gc_with(keep, &[])`。
@@ -1769,7 +1770,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 ### 5.11b `gc_preview(keep, extra)`
 
-只读，不要求写者，不拿 `gc_running`、不拿 L3、不写 `gc_runs`。在一个读快照里算第 1 步的保留集（与 `gc` 共用同一个函数 `retention`），返回 `GcPreview { keep_secs, floor_secs, sessions, proposals, attempts, gc_runs, blobs, blob_bytes, trash_eligible, trash_young, trash_refused }`：`sessions` 是 R 的 id；`blobs` 与 `blob_bytes` 是只被 R 的条目（或没有条目）引用、文件不在或年龄过了下限的 blob 行；trash 三项按 §5.11a 的规则数。数字是上限：真跑时每批还要重新核对。daemon 的 `gc` 方法在 `store = true, dry_run = true` 时用它（`git-strata gc --store --dry-run`）。测试：`gc_preview_counts_and_writes_nothing`、`gc_trash_step_spares_referenced_trash`。
+只读，不要求写者，不拿 `gc_running`、不拿 L3、不写 `gc_runs`。在一个读快照里算第 1 步的保留集（与 `gc` 共用同一个函数 `retention`），返回 `GcPreview { keep_secs, floor_secs, sessions, snapshots, proposals, attempts, gc_runs, blobs, blob_bytes, trash_eligible, trash_young, trash_refused }`：`sessions` 是 R 的 id；`snapshots` 是放开已过保留期的快照记录，加上 R 里会话的全部快照记录（它们随会话一起删，不论多新）；`blobs` 与 `blob_bytes` 是只被 R 的条目（或没有条目）引用、文件不在或年龄过了下限的 blob 行；trash 三项按 §5.11a 的规则数。数字是上限：真跑时每批还要重新核对。daemon 的 `gc` 方法在 `store = true, dry_run = true` 时用它（`git-strata gc --store --dry-run`）。测试：`gc_preview_counts_and_writes_nothing`、`gc_trash_step_spares_referenced_trash`、`the_preview_counts_a_young_record_that_goes_with_its_session`。
 
 ### 5.11a `gc_trash(extra)`
 
@@ -1829,7 +1830,7 @@ Opening a store opens no shard.
 
 **Which sessions.** Those removed longer ago than `retention_secs` that no
 Running or Unknown publish names, that have no Preparing, Swapping or Unknown
-move intent, and whose id is not in the index yet.
+move intent, that no snapshot pins, and whose id is not in the index yet.
 
 **The pass.** `archive_cold_sessions(config, now, stop)` moves at most
 `max_sessions_per_batch` sessions, the longest removed first. For each one:
@@ -1848,7 +1849,8 @@ move intent, and whose id is not in the index yet.
 3. `F_FULLFSYNC` the shard and `store/archives/`.
 4. In one transaction of `store.db`, check that the session is still eligible
    and that its rows are still those of step 1, add it to the index, and begin
-   to delete its rows from `SESSION_TABLES` with the gc gate open.
+   to delete its rows from `SESSION_TABLES` with the gc gate open. The records of
+   its released snapshots (`SNAPSHOT_TABLES`) go here too and are not copied.
 5. Delete the rows that are left.
 
 Until step 4 commits the session is whole in `store.db`, and the copy counts for
@@ -2670,7 +2672,7 @@ have is therefore read from the shard: the store has only what is left of the mo
 | `HistoryState` | Its rows | The bases and blobs its checkpoints need |
 | --- | --- | --- |
 | `Open` | in the store | pinned |
-| `Closed` (lifecycle `Removed`) | in the store, until `gc` deletes sessions removed longer ago than its `keep` | pinned by those rows |
+| `Closed` (lifecycle `Removed`) | in the store, until `gc` deletes sessions removed longer ago than its `keep` that no snapshot pins | pinned by those rows |
 | `Archived { at }` | in the shard, read through `ArchivePool` | not pinned: `gc_repo` may take the bases and `gc` the blobs |
 
 Choosing a session to work on still leaves removed ones out, and nothing here
@@ -2730,3 +2732,75 @@ verified; the reader does that.
 | `InvalidInput` | `cursor_mismatch` | the cursor belongs to another listing |
 | `InvalidInput` | `cursor_malformed` | it is not a cursor |
 | `Corrupt` | `archive_session_missing` | the archive index names a shard that does not have the session |
+
+### Snapshots (schema v9)
+
+Migration 9 (`checkpoint_overlay_refs+snapshots`) adds, beside the shared entry
+lists of §4.4d, three STRICT tables, three indexes and nine guard triggers for
+snapshots. No existing table, row or earlier migration changes, and no snapshot
+is made up for an existing session.
+
+| Table | One row per | Written | Deleted |
+| --- | --- | --- | --- |
+| `snapshots` | snapshot: the request, its state and, once verified, the capture window | `begin_snapshot`; later writes change only the state and what belongs to it | gc, once `released`; the archiver, with its session |
+| `snapshot_repos` | repo of a verified snapshot: `tracked`, `generation`, `head`, base, `checkpoint`, `uncaptured` and `deps` (JSON) | once, in the transaction that makes the snapshot `ready`; immutable | with its snapshot |
+| `snapshot_pins` | repo of a snapshot that is not released: base generation, checkpoint, ref name and commit | `begin_snapshot`; `finish_snapshot` adds the checkpoint | `finish_release` only |
+
+`state` moves `capturing` → `ready` → `releasing` → `released`; a capture that
+is given up goes from `capturing` straight to `releasing`. The update guard
+allows no other step. It makes a snapshot `ready` only when every pinned repo
+has its `snapshot_repos` row, and `released` only when no pin is left.
+`release_reason` is `dropped`, `expired`, `failed` or `interrupted`, and stays
+the first one given.
+
+**Pins are the protection.** They are foreign keys to `base_gens` and
+`checkpoints`, and the retention rules read them:
+
+- `gc` and the archiver keep every row of a session that has a pin: its
+  checkpoints, their overlay entries, shared or not (§4.4d), and so their blobs.
+  This holds after `rm`, for as long as the snapshot lasts.
+- `gc_repo` keeps a pinned base generation, and with it the dependency set the
+  generation names. A pin counts even after the workspace has moved on.
+- The Git commit is kept by the ref `refs/strata/snapshots/<id>` in each repo
+  (`snapshot_ref`), which `strata-session` creates and deletes.
+
+**No check-then-reap window.** `begin_snapshot` reads the workspace rows and
+inserts the pins in one write transaction, after comparing the rows with those
+the caller read. Every gc batch evaluates its retention predicate again inside
+its own delete transaction (§5.11). Both run on the one writer connection, so a
+batch either sees the pin or has committed before `begin_snapshot` read the
+rows. In the second case the insert guard and the foreign keys refuse a pin on
+anything that is gone. Pins are taken on active sessions only, so a removed
+session that gc is deleting batch by batch can never gain one.
+
+**Order with Git.** A pin row is written before its ref is created and deleted
+after its ref is gone. A crash in between leaves a row that names what is left
+(`capturing` or `releasing`), never a ref that nothing knows of. The pins
+protect until the release commits, whatever the clock says: an expired
+snapshot still protects.
+
+API: `begin_snapshot(request, seen)`, `finish_snapshot(id, seen, capture,
+repos)`, `begin_release(id, reason)`, `finish_release(id, at)`, `snapshot(id)`,
+`snapshots(session, all)` and `snapshot_holds(id)`. `finish_snapshot` compares
+the session's rows with `seen` once more in the transaction that writes the
+manifest; a difference is `Busy` `session_changed` with the `repos`.
+`begin_release` refuses a `ready` snapshot that an unfinished operation may
+still need with `Busy` `snapshot_held` and `held_by`: a running or unknown
+publish of one of its checkpoints, an open or unknown move of one of its repos
+(unless the session is `removed`: only an active one can settle a move), or an
+`unknown` session. A capture nobody could use yet is not checked. The
+other refusals are `InvalidInput` with reason `no_such_snapshot`,
+`snapshot_state`, `snapshot_manifest` or `lifecycle`.
+
+gc deletes a released snapshot once `released_ns` is older than `keep`, and
+the records of a removed session together with that session. `GcReport.snapshots`
+and `GcPreview.snapshots` count them. The archiver moves a session to a shard
+only when no snapshot pins it, and does not copy the released records: what
+they named is no longer kept.
+
+Readers of an older schema return `None` or an empty list. The writer's first
+open migrates with the usual verified backup, transaction and schema check
+(§4.4a). Older binaries refuse the store with `Corrupt user_version`.
+`tests/migrate_v9.rs` migrates a populated v8 store and compares every earlier
+row and the final schema; `tests/snapshots.rs` covers the states and guards,
+and `tests/snapshots_gc.rs` the pins under gc, a concurrent gc and a restart.

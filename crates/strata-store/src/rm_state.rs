@@ -26,6 +26,8 @@ pub(crate) const V3: i64 = 3;
 pub(crate) const V4: i64 = 4;
 /// The schema version that added the index of archived sessions.
 pub(crate) const V8: i64 = 8;
+/// The schema version that added shared entry lists and snapshots.
+pub(crate) const V9: i64 = 9;
 
 fn w(op: &'static str) -> impl Fn(crate::sql::Error) -> StrataError {
     move |e| sql(e, op, NOT_WRITTEN)

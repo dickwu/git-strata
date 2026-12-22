@@ -327,8 +327,8 @@ and when it is `session_agent` only if the session it names is yours; print a
 
 `publish -m "subject"` overrides the commit message (`-m` repeats as paragraphs;
 `--message-for REPO=TEXT` overrides one repo). Otherwise the latest manual
-checkpoint subjects in the unpublished window are used; tool-call IDs are
-excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
+checkpoint subjects in the unpublished window are used; tool-call IDs and
+snapshots are excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
 

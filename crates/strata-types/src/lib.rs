@@ -28,6 +28,7 @@ mod error;
 mod ids;
 mod mark;
 mod model;
+mod snapshot;
 mod sync;
 pub mod upstream;
 pub use sync::SyncRequest;
@@ -47,13 +48,17 @@ pub use config::{
 pub use error::{Code, StrataError};
 pub use ids::{
     AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
-    RunId, SessionId, TreeOid, ViewId, WebhookName,
+    RunId, SessionId, SnapshotId, TreeOid, ViewId, WebhookName,
 };
 pub use mark::{MarkBy, MarkByKind, MarkState, SessionMark, validate_mark_note};
 pub use model::{
     Action, BaseGen, BaseManifest, Batch, Checkpoint, CheckpointReason, ConfirmToken, DepsSet,
     EntryKind, KeptTreeRef, ManifestEntry, OverlayEntry, PublishTarget, PushOutcome, ReleaseGroup,
     SessionManifest, WorkspaceState, display_url,
+};
+pub use snapshot::{
+    DepsDrift, DepsFacts, Snapshot, SnapshotCapture, SnapshotDeps, SnapshotRepo,
+    UNCAPTURED_PATHS_MAX, Uncaptured, UncapturedKind,
 };
 
 /// Latest supported store schema. The author of a store migration bumps this

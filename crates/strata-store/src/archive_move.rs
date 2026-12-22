@@ -23,7 +23,9 @@ use strata_types::{Code, StrataError};
 
 use crate::errors::{NOT_WRITTEN, err, sql};
 use crate::seams::Seam;
-use crate::session_rows::{Checkpoint, PAGED, SESSION_TABLES, checkpoints, delete_some, runs};
+use crate::session_rows::{
+    Checkpoint, PAGED, SESSION_TABLES, checkpoints, delete_some, delete_some_hot, runs,
+};
 use crate::sql::{Connection, SqlResult, Value, params};
 use crate::txn::Tx;
 use crate::{Result, Stop, Store, shard};
@@ -31,13 +33,15 @@ use crate::{Result, Stop, Store, shard};
 const OP: &str = "archive";
 
 /// A session that may leave the hot store (alias `s`, `?1` = cutoff): removed
-/// before the cutoff, with no publish or base move left open. An id that is
-/// in the index already names another session, which must not be replaced.
+/// before the cutoff, with no publish or base move left open and no snapshot
+/// that still pins it (snapshots.rs). An id that is in the index already names
+/// another session, which must not be replaced.
 pub(crate) const ELIGIBLE: &str = "s.lifecycle = 'removed' AND s.removed_ns < ?1 \
     AND NOT EXISTS (SELECT 1 FROM publish_items i JOIN publishes p ON p.id = i.publish \
                     WHERE i.session = s.id AND p.phase IN ('running', 'unknown')) \
     AND NOT EXISTS (SELECT 1 FROM move_intents m \
                     WHERE m.session = s.id AND m.state IN ('preparing', 'swapping', 'unknown')) \
+    AND NOT EXISTS (SELECT 1 FROM snapshot_pins sp WHERE sp.session = s.id) \
     AND NOT EXISTS (SELECT 1 FROM archived_sessions a WHERE a.session_id = s.id)";
 
 /// What [`Snapshot::shared`] is read from: the table, which of its rows
@@ -165,7 +169,7 @@ impl Snapshot {
         Ok((count_entries(c, id)? != self.entries).then_some(PAGED))
     }
 
-    /// Rows the move deletes from the hot store.
+    /// Rows the move takes to the shard.
     fn moved_rows(&self) -> i64 {
         let own: usize = self.own.iter().map(|(_, rows)| rows.len()).sum();
         own as i64 + self.entries
@@ -225,7 +229,7 @@ pub(crate) fn delete_moved(store: &Store, stop: Stop<'_>) -> Result<()> {
                 return Ok(());
             }
             done = store.write_deleting(OP, |c| {
-                let gone = delete_some(c, &id, store.batch_rows() as i64).map_err(sqle)?;
+                let gone = delete_some_hot(c, &id, store.batch_rows() as i64).map_err(sqle)?;
                 Ok(Tx::Commit(gone.all))
             })?;
         }
@@ -266,9 +270,10 @@ impl<'a> Mover<'a> {
         })
     }
 
-    /// Steps 1 to 3 for session `id`; the number of rows that leave the hot
-    /// store. `None`: not eligible, changed while it was copied, or ended by
-    /// `stop`; nothing moved.
+    /// Steps 1 to 3 for session `id`; the number of rows moved to the shard,
+    /// without its released snapshot records, which are only deleted.
+    /// `None`: not eligible, changed while it was copied, or ended by `stop`;
+    /// nothing moved.
     pub(crate) fn move_session(
         &self,
         id: &str,
@@ -293,7 +298,7 @@ impl<'a> Mover<'a> {
             }
             let rows = snap.moved_rows();
             self.index(c, id, now_ns, rows, size)?;
-            delete_some(c, id, self.batch).map_err(sqle)?;
+            delete_some_hot(c, id, self.batch).map_err(sqle)?;
             Ok(Tx::Commit(Some(rows as u64)))
         })?;
         if moved.is_none() {
@@ -414,6 +419,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
+    use crate::session_rows::SNAPSHOT_TABLES;
     use crate::shard::SHARD_DDL;
     use crate::sql::{self, Mode};
 
@@ -461,8 +467,12 @@ mod tests {
         {
             found.insert(t.0.clone());
         }
-        let listed: Vec<&str> = SESSION_TABLES.iter().map(|(t, _)| *t).collect();
-        let as_set: BTreeSet<String> = listed.iter().map(|t| t.to_string()).collect();
+        let archived = SESSION_TABLES.map(|(t, _)| t);
+        // In the order in which they are deleted.
+        let listed = [&SNAPSHOT_TABLES[..], &archived[..]].concat();
+        let mut as_set: BTreeSet<String> = listed.iter().map(|t| t.to_string()).collect();
+        // A session that has one of these is not touched (`ELIGIBLE`, gc.rs).
+        as_set.insert("snapshot_pins".into());
         assert_eq!(found, as_set, "tables that refer to a session");
         for (i, t) in listed.iter().enumerate() {
             let later = |p: &String| listed[i + 1..].contains(&p.as_str()) || !found.contains(p);
@@ -478,7 +488,7 @@ mod tests {
             let columns = |c| column(c, &q, 1).into_iter().collect::<BTreeSet<_>>();
             assert_eq!(columns(&shard), columns(&hot), "{t}");
         }
-        let missing: Vec<_> = listed
+        let missing: Vec<_> = archived
             .iter()
             .filter(|t| !tables(&shard).iter().any(|s| s == *t))
             .collect();

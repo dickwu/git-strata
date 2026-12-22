@@ -306,6 +306,11 @@ pub enum Cmd {
     /// Read-only health check
     #[command(after_long_help = crate::help::DOCTOR_AFTER)]
     Doctor(DoctorArgs),
+    /// Keep a version
+    ///
+    /// Verified versions of all repos of a session, kept from gc
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SNAPSHOT_AFTER)]
+    Snapshot(SnapshotCmd),
 }
 
 #[derive(Debug, Args)]
@@ -923,5 +928,46 @@ pub enum HistoryCmd {
         /// Session id (also of a closed or archived session), or a live session's ticket (default: cwd's session)
         #[arg(long)]
         session: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCmd {
+    /// Record one verified version of every repo of a session
+    Create {
+        /// Session id or ticket (default: the session of the current directory)
+        #[arg(long)]
+        session: Option<String>,
+        /// Refuse if a workspace holds anything the snapshot would leave out,
+        /// such as local changes in an untracked sibling
+        #[arg(long)]
+        strict: bool,
+        /// Days until the daemon may give it up, 1 to 90 (default 7)
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..=90))]
+        keep_days: Option<u64>,
+        /// What it is for (1–2000 UTF-8 bytes; tabs and newlines allowed)
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Show one snapshot: its repos, what it leaves out and what keeps it
+    Show {
+        /// Snapshot id (snap-xxxxxxxx)
+        #[arg(value_name = "SNAPSHOT_ID")]
+        id: String,
+    },
+    /// List snapshots, newest first
+    List {
+        /// Session id (also of a removed session) or ticket (default: all)
+        #[arg(long)]
+        session: Option<String>,
+        /// Also the released ones whose record is still there
+        #[arg(long)]
+        all: bool,
+    },
+    /// Give a snapshot up; gc may then take what only it kept
+    Drop {
+        /// Snapshot id (snap-xxxxxxxx)
+        #[arg(value_name = "SNAPSHOT_ID")]
+        id: String,
     },
 }

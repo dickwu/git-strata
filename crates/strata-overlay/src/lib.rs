@@ -21,6 +21,7 @@ mod rebase;
 mod rename;
 mod restore;
 mod scan;
+mod seeds;
 mod tracker;
 mod version;
 mod version_diff;
@@ -51,6 +52,7 @@ pub use rebase::{
     rebase_with,
 };
 pub use restore::{RestoreRequest, Restored, restore};
+pub use seeds::unignored_seeds;
 pub use tracker::{Tracker, watch_exclude_paths};
 pub use version::{Gone, Version};
 pub use version_diff::{

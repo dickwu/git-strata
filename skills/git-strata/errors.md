@@ -49,6 +49,10 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy` (`lease_lost`) | Refresh daemon status before retrying. To cancel a sealed hold, reopen the App and resume the move with its recorded lease. |
 | `InvalidInput` (`sealed`) | The requested change conflicts with an existing seal. Wait for a sealed stop or restart to finish. For a sealed hold, reopen the App to finish or cancel the move. |
 | `Busy` (`lock_wait`) with `detail.retry_safe` | From `new`/`add`: a repo lock or the session queue stayed busy and nothing was created or changed (fetch records and tracking refs may have). The CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`; `holder`, `holder_session`, `holder_origin`, `held_ms` name who held it). Rerun the same command, or with `--timeout 0` to keep waiting. |
+| `Busy` (`workspace_changing`) | From `snapshot create`: files kept changing during three captures, so there is no snapshot. `detail.repos` names the repos and the files it knows of. Stop what you started that writes there, such as a dev server or a build, then run it again. |
+| `Busy` (`session_changed`) | From `snapshot create`: the session itself changed during the capture. Run it again. |
+| `Busy` (`snapshot_held`) | From `snapshot drop`: a publish or move that may need the snapshot is running or `Unknown`, or its session is `Unknown` (`detail.held_by`). Leave it; it is released after its expiry once nothing holds it. |
+| `HeadMoved` (`snapshot_ref_moved`) | From `snapshot create`: something else changed the snapshot's ref while it was taken. Tell the human; do not touch `refs/strata/*`. |
 | `Busy` (webhook failures) | See [Outbound webhooks](#outbound-webhooks) before retrying. |
 | `Busy` (other) | Repo lock held by another operation; wait and retry later. |
 | `InvalidInput` (`config_rejected`) | Fallback when a rejected `config reload` report supplies no reason; otherwise the daemon's reason is forwarded. Inspect `data.reasons` and `data.restart_required` (exit 2). |
@@ -61,7 +65,7 @@ All three keys are always present; `data` is never null. Branch on
 | `NotConfirmed` | Human confirmation failed / was cancelled / expired. Report it; the human reruns. Exception: `detail.reason` `plan_changed` (publish) means no confirmation was attempted and nothing was written: rerun the same command yourself first; if that rerun returns `NotTty`, hand the command to the human. |
 | `AmbiguousMatch` | Ticket matches several sessions or the session has several open runs; choose an ID from `detail.candidates` (`--session` or `--run` respectively). |
 | `NoSuchSession` (`no_history`, `history_deleted`) | `history`: `gc --store` deleted the session, or part of it, 30 days or more after it closed (`no_history`: or the id never existed). Say so; never read another session or the current code instead. |
-| `NoSuchSession` | Wrong selector, or cwd is not inside a workspace; `cd` into one or pass `--session`. A closed session is found only by `git-strata history --session <exact id>`. |
+| `NoSuchSession` | Wrong selector, or cwd is not inside a workspace; `cd` into one or pass `--session`. A closed session is found only by its exact id: `git-strata history list --session <id>`, `git-strata snapshot list --session <id>` and, once it is archived, `git-strata archive show <id>`. |
 | `NoSuchCheckpoint` | The session has no such checkpoint: `git-strata history list` shows the ids it has. |
 | `NoSuchPath` (`base_missing`, `content_missing`) | `history`: the recorded content is gone, usually because the session is archived (`detail.session_state`). `history show <CHECKPOINT>` lists what is still `stored: true`; export those files by their exact paths. |
 | `NoSuchPath` (`not_in_version`) | `history`: the checkpoint has nothing at `detail.path`. Paths are from the repo's root. |
@@ -72,6 +76,8 @@ All three keys are always present; `data` is never null. Branch on
 | `Unsupported` (`target_volume`) | `history export`: the volume of `--to` (exFAT, some network shares) cannot rename a directory only if the name is free. Export to an APFS volume and copy it from there. |
 | `InvalidInput` (`cursor_mismatch`, `limit`) | `history`: pass a cursor with the options it came with, or leave it out to start over; a limit must be in `detail.min`..`detail.max`. |
 | `NoSuchRepo` | Repo name not in config; check `--repo` / argument. With `detail.reason` `not_in_session`: the session has no workspace of that repo; run `detail.fix` (`git-strata add --session S --repo R`), then retry. |
+| `InvalidInput` (`no_such_snapshot`, `snapshot_id`) | The id is wrong, or the snapshot was released and gc or the archiver has deleted its record. `git-strata snapshot list --all` shows what is left. |
+| `InvalidInput` (`lifecycle`, `move_awaiting_recover`) from `snapshot create` | The session is not active, or a move of `detail.repo` stopped half way. Run `git-strata status --session S` and tell the human. |
 | `InvalidInput` (`message`) | Use a nonempty publish subject, at most 64 KiB, without control characters or reserved identity trailers. |
 | `InvalidInput` (`message_repo`) | Every `--message-for R=TEXT` must name a repo selected by the original publish request. A retry may keep overrides for already-landed selected repos. |
 | `HeadMoved` (`baseline_moved`) | Rerun the complete literal publish command in `detail.fix` to take fresh checkpoints; it preserves selectors and message overrides. |
@@ -86,6 +92,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Conflict` `replay_conflict` (from `push`) | Origin moved and `detail.commit` of the unpushed chain does not apply onto `detail.origin`. Nothing was written or pushed. Fix the conflicting change in a session and publish, or hand `git-strata chain --repo R ...` to the human. Do not retry the push unchanged. |
 | `NoMatch` | A `--from` path is not in the session's checkpoint; checkpoint first. |
 | `Dirty` | `rm` without `--discard` on unpublished work (`detail.repos`; edited untracked siblings in `detail.untracked_repos`). Mark done and tell the human what is unpublished; never run `rm --discard` or seek a bypass. |
+| `Dirty` (`snapshot_incomplete`) | From `snapshot create --strict`: `detail.uncaptured` names per repo what the snapshot would leave out. Never edit or revert a sibling workspace to get past it. Tell the human, or create the snapshot without `--strict` and say what it does not cover. |
 | `InvalidInput` (`url-rewritten`, `url-is-remote-name`, `empty-url`, `no-such-remote`) | git-strata's push refused before sending: origin's push URL is rewritten or ambiguous in the main checkout's git config. Tell the human; do not edit git config. |
 | `OpenFiles` | A process holds files in the directory (`detail` has pids). Stop it (only if you started it) and retry. |
 | `CheckFailed` | The repo's check failed in staging; fix the code, checkpoint, publish again. |

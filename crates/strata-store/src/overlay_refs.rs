@@ -9,7 +9,9 @@
 //! session, repo and base generation, and gc and the archiver delete a shared
 //! list only with the last checkpoint that reads it (session_rows.rs).
 //!
-//! Every reader of entries goes through [`source`] or [`source_expr`].
+//! Every reader of entries goes through [`source`] or [`source_expr`]. In a
+//! store (a read-only handle) or archive shard from before v9 every list is
+//! its checkpoint's own.
 
 use serde_json::json;
 use strata_types::{Code, OverlayEntry, StrataError};
@@ -17,12 +19,8 @@ use strata_types::{Code, OverlayEntry, StrataError};
 use crate::Result;
 use crate::checkpoints::{entries_at, entries_mismatch};
 use crate::errors::{err, sql_read};
-use crate::rm_state::user_version;
+use crate::rm_state::{V9, user_version};
 use crate::sql::{Connection, OptionalExtension, SqlResult, params};
-
-/// The schema version that has the table. In an older store (a read-only
-/// handle) or archive shard every list is its checkpoint's own.
-const V9: i64 = 9;
 
 /// The reference `r` of one checkpoint. Turso has no statistics to choose an
 /// index by. It would take one of ours that begins with `session` over the

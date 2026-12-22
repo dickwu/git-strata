@@ -23,7 +23,7 @@ A bump is irreversible for users. The daemon migrates the store on its first sta
 3. **Move the hard-coded version numbers.** They are literals, so `cargo test -p strata-store` stays red until each one is moved. Search `crates/strata-store/tests/` and the unit test in `schema.rs` for the old `LATEST` and for `LATEST + 1`. They come in four kinds:
    - The version a migration ends at: `LATEST` and the `pending(n).count()` values that grow in the `schema.rs` unit test `migrations_are_contiguous_and_set_their_version`, and the expectations in `migrate.rs`, `migrate_v3.rs`, `migrate_v4.rs`, `migrate_v6.rs`, `migrate_v7.rs`, `migrate_v8.rs` and `migrate_v9.rs`.
    - The "newer store is refused" cases in `migrate.rs`, `migrate_v3.rs` and `open.rs`, which set `LATEST + 1` and match the message `older than the store (v<LATEST + 1>)`.
-   - The `NEW_TABLES` lists in `migrate.rs`, `migrate_v3.rs` and `migrate_v8.rs`, when the migration adds a table.
+   - The `NEW_TABLES` lists in `migrate.rs`, `migrate_v3.rs`, `migrate_v8.rs` and `migrate_v9.rs`, when the migration adds a table.
    - Test names that carry the number, such as `v3_to_v9_migration_keeps_rows` and `crash_right_after_commit_keeps_v9`.
 
    In `crates/strata-types/src/lib.rs`, set `STORE_SCHEMA` to the new `LATEST` and raise `DOWNGRADE_FLOOR` to the oldest release that can read the newly written store and other persisted files. The release packager reads these values from `print-release-meta` for the signed app. The updater feed copies the bundle's schema number.

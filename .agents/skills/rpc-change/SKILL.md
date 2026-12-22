@@ -36,7 +36,7 @@ Work through every site the change touches.
 
 5. **Desktop contract**: when a reply the desktop reads changes (`daemon_status`, `status`, `deps_list`, `du`), regenerate the fixtures with `GUI_FIXTURES=write cargo test -p git-strata --test gui_fixtures` and update `apps/desktop/src/lib/types.ts`.
 
-6. **Tests**: daemon behaviour in `crates/strata-daemon/tests/`, including a params case in `tests/rpc.rs`; the command end to end in `crates/git-strata/tests/<command>.rs`, using `support::live::Live`, which runs an in-process daemon under a temp `HOME`.
+6. **Tests**: daemon behaviour in `crates/strata-daemon/tests/`, including a params case in `tests/rpc.rs`; the command end to end in `crates/git-strata/tests/<command>.rs`, using `support::live::Live`, which runs an in-process daemon under a temp `HOME`. A new method also needs its line in `tests/fixtures/wire_contract.json` and a check in `corpus()` of `scripts/tests/release-contract.py`, which fails for a method without one. No ordinary test run notices a missing check: only the hosted release matrix and the ignored test `c1_fixture_worker_contract` (`docs/upgrade-wire.md`) run that script.
 
 7. **User docs**, in the same branch: `README.md` (the "Commands" table and the section describing the behaviour), `docs/modules/cli.md` and `docs/modules/daemon.md`, and the shipped skill: `skills/git-strata/reference.md` for flags, defaults and `data` shapes, `errors.md` for a new `code` and `reason` pair, `SKILL.md` when the agent's loop changes.
 

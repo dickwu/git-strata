@@ -27,6 +27,12 @@ pub(crate) const SESSION_TABLES: [(&str, &str); 14] = [
     ("sessions", "id"),
 ];
 
+/// The records of a session's released snapshots, deleted in this order
+/// before `SESSION_TABLES`; the last has one row for each. They are not
+/// archived: what they name is no longer kept. While a snapshot is not
+/// released its `snapshot_pins` keep gc and the archiver from the session.
+pub(crate) const SNAPSHOT_TABLES: [&str; 2] = ["snapshot_repos", "snapshots"];
+
 /// Holds most of a session's rows, so it is handled one checkpoint at a
 /// time. A trigger makes it write-once: an equal row count means equal rows.
 pub(crate) const PAGED: &str = "overlay_entries";
@@ -98,11 +104,12 @@ pub(crate) fn runs(all: &[Checkpoint], batch: i64) -> impl Iterator<Item = &[Che
     })
 }
 
-/// What one [`delete_some`] deleted.
+/// What one [`delete_some`] or [`delete_some_hot`] deleted.
 #[derive(Default)]
 pub(crate) struct Deleted {
     pub(crate) entries: u64,
     pub(crate) checkpoints: u64,
+    pub(crate) snapshots: u64,
     /// Nothing of the session is left.
     pub(crate) all: bool,
 }
@@ -132,7 +139,7 @@ pub(crate) fn delete_some(c: &Connection, id: &str, batch: i64) -> SqlResult<Del
             Ok(Deleted {
                 entries: delete(PAGED, "checkpoint")? as u64,
                 checkpoints: delete("checkpoints", "id")? as u64,
-                all: false,
+                ..Deleted::default()
             })
         }
         _ => {
@@ -152,4 +159,16 @@ pub(crate) fn delete_some(c: &Connection, id: &str, batch: i64) -> SqlResult<Del
             Ok(gone)
         }
     }
+}
+
+/// [`delete_some`] in the hot store, where a session can also have snapshot
+/// records: they go first.
+pub(crate) fn delete_some_hot(c: &Connection, id: &str, batch: i64) -> SqlResult<Deleted> {
+    let mut snapshots = 0;
+    for table in SNAPSHOT_TABLES {
+        let q = format!("DELETE FROM {table} WHERE session = ?1");
+        snapshots = c.execute(&q, [id])? as u64;
+    }
+    let gone = delete_some(c, id, batch)?;
+    Ok(Deleted { snapshots, ..gone })
 }

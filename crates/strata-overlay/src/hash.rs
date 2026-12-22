@@ -250,6 +250,24 @@ pub fn workspace_side(root: &Path, path: &RepoPath) -> Result<Option<(BlobId, u3
     }
 }
 
+/// The mode bits `getattrlistbulk` leaves out: it lists a 4755 file as 755.
+const UNLISTED_BITS: u32 = 0o6000;
+
+/// `listed`, fit to be compared with the cache: attrs of the file itself
+/// where the cached ones had an unlisted bit, or where the ctime says that a
+/// `chmod`, which leaves the gen count alone, may have set one since.
+fn with_unlisted_bits(
+    root: &Path,
+    path: &RepoPath,
+    listed: Attrs,
+    cached: &Attrs,
+) -> Result<Option<Attrs>> {
+    if cached.mode & UNLISTED_BITS == 0 && listed.ctime == cached.ctime {
+        return Ok(Some(listed));
+    }
+    reattr(root, path)
+}
+
 /// §5.2: read one candidate whose first attrs are `a1`; with `store`, from
 /// the clone put there (§5.6). Either way the attrs around the read decide,
 /// and whether what was read is the file they are about.
@@ -260,6 +278,13 @@ pub(crate) fn read_path(
     cache: Option<&Cached>,
     store: Option<&Store>,
 ) -> Result<Got> {
+    let a1 = match cache {
+        None => a1,
+        Some(c) => match with_unlisted_bits(root, path, a1, &c.attrs)? {
+            Some(a) => a,
+            None => return Ok(Got::Gone),
+        },
+    };
     if let Some(c) = cache
         && a1.unchanged_since(&c.attrs)
         && let Some(mode) = git_mode(&a1)

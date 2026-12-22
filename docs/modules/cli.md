@@ -80,6 +80,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata mark` | `mark` | 否 | 否 |
 | `git-strata rm` | `rm` | `--discard` 时是 | `RemoveDiscard` |
 | `git-strata gc` | `gc` | 否 | 否 |
+| `git-strata snapshot create` / `drop` | `snapshot_create` / `snapshot_drop`（写） | 否 | 否 |
+| `git-strata snapshot show` / `list` | `snapshot_show` / `snapshot_list`（读） | 否 | 否 |
 | `git-strata du [--refresh]` | `du` | 否 | 否 |
 | `git-strata doctor` | 只读：daemon 持有实例锁时 `daemon_status`，其余只读 store、本地 ref 与文件系统（见 Doctor） | 否 | 否 |
 | `git-strata daemon start` | — | 否 | 否 |
@@ -140,10 +142,13 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata chain` | `--repo R`，以及恰好一个：`--accept-origin replay`、`--accept-origin drop`、`--restore`。没有缺省。`--restore` 在 `!is_ancestor(o, c)` 时不连接、不推 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接。不能快进 → `InvalidInput`，`detail.reason = "not_ancestor"`，在任何 push 之前 |
 | `git-strata config reload` | 无参数 | 旧 daemon 返回 Unsupported daemon_too_old（退出 4），不发未知 RPC |
 | `git-strata config relax` | `<repo>` | 未知 repo 透传 `NoSuchRepo`。文件变了不会自己跑这条命令 |
+| `git-strata snapshot create` | `[--session S] [--strict] [--keep-days N] [--note TEXT]`。不给会话 = cwd 的会话；`N` 是 1 到 90，缺省 7 | `N` 越界 → `InvalidInput` / `args`；`--note` 不合规 → `InvalidInput` / `note`，都在连 daemon 之前 |
+| `git-strata snapshot show` / `drop` | `<SNAPSHOT_ID>` | 形状不对 → `InvalidInput` / `snapshot_id`，不连接；没有这个快照 → `no_such_snapshot` |
+| `git-strata snapshot list` | `[--session S] [--all]`。不给会话 = 全部；会话 id 也可以是已删除的会话，ticket 只认活会话。`--all` 连同已放开的一起列 | — |
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive` 或 `git-strata history` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，或 `diff` / `export` / `list` / `show`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，或 `create` / `drop` / `list` / `show`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -235,6 +240,9 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
 | `assign` | `{}` | — |
 | `rm` | `RemoveReport` | — |
+| `snapshot create` / `show` | `{ snapshot, warnings }`（daemon.md「Snapshots」） | 每条 `warnings` 在 stderr 写一行 |
+| `snapshot list` | `{ snapshots: [...] }`，新的在前 | — |
+| `snapshot drop` | `{ snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced }` | 删不掉的 ref 在 `pending`，`state` 停在 `releasing`；三个数组的每一条都在 stderr 写一行 |
 | `gc` | `{}`；`--store` 时 `{ store: GcReport }`；`--store --dry-run` 时 `{ dry_run: true, preview: GcPreview }` | daemon 回复里的 `skipped` 与 `trash`（`removed`、`young`、`refused`、`stuck`）打到 stderr；`--store` 时再打 `trash_refused`、`stuck` 与 `corrupt`（D33） |
 | `du` | daemon `du` 的回复原样（daemon.md §5.12） | — |
 | `archive stats` / `list` / `show` / `run` | daemon `archive_*` 的回复原样（daemon.md §3 的方法表）。旧 daemon 没有 feature `store.archive` → `Unsupported`（`daemon_too_old`） | — |
@@ -291,7 +299,7 @@ pub enum DiffPreview {
 - `running`：daemon 是否在听 socket。没在跑时 cli 本地造这份对象，`running` 为 false，`holders` 与 `unknown_publishes` 为空数组，不假装知道锁。
 - `session`：cwd 能解析出会话才有，否则省略。daemon 回答了时，这个查找（读 config、开 store）放在另一个线程里，最多等 2 秒（`STATUS_LOOKUP_WAIT`）；超时就省略 `session`，加 `"session_lookup": "timed_out"`，信封照常 `ok`。SessionStart 钩子不会因为 store 一时读不动而卡住。daemon 没在跑时直接查。
 - `holders`：谁持着哪把 repo 写锁、从什么时候起。daemon 在跑时由 `daemon_status` 填。
-- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "session.history", "daemon_status.stages"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
+- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "session.history", "daemon_status.stages", "snapshot"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
 - `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon.handover` 时，CLI 会原样透传 `handover`。空闲时该字段为 null。暂停写请求时可看到交接 ID、阶段、目标 PID、排队数，以及尚在执行的请求和后台任务数。
@@ -369,7 +377,7 @@ The CLI takes no repo lock or session queue. Status/sync use one deadline across
 1. 解析子命令。未知子命令 → `InvalidInput`，`detail.commands` 见 §3.1。不到第 2 步。
 2. 确认类，以及 D18 的 `resolve` 与 `chain` 的选择：`require_tty`。要确认的 `chain --restore`、`config relax` 也在连接前查 TTY。`publish` 是例外（D23）：总是先连 daemon 发每个批次的 `BeforePublish` checkpoint 与只读的 `publish_plan`，再只对还要提交且要推、要确认的仓库查 TTY；不是 TTY 时同样返回 `NotTty`，不发 `publish`、不弹框、不取凭据（review-3 T4）。TTY 检查失败即返回 `NotTty`，不到第 3 步；计划阶段的 `Busy` 和基线拒绝保留原错误（D23）。`resolve` / `chain` 在这一步之前就拒绝缺选择或两个都给，同样不连接。`chain --restore` 且 `!is_ancestor(o, c)` → `InvalidInput`，`detail.reason = "not_ancestor"`，不连接、不取凭据、不推。
 3. daemon 在听：写一行请求，读一行回答，原样映射到信封（上游的码不变）。`UnknownMethod` / `Failed` 按 D7。
-4. daemon 没在听：`status`、`grep`、`files`、`diff`、`deps list`、`daemon status` 走本地只读路径（§5.1），`history` 直接只读 store（见 Session history）。其余返回 `error.code = "Busy"`，`detail.reason = "daemon_down"`，`message` 请人先跑 `git-strata daemon start`（agent 只转告，D38）。不新加码（D2）。
+4. daemon 没在听：`status`、`grep`、`files`、`diff`、`deps list`、`daemon status` 走本地只读路径（§5.1），`history` 直接只读 store（见 Session history），`doctor` 照常检查（见 Doctor）。其余返回 `error.code = "Busy"`，`detail.reason = "daemon_down"`，`message` 请人先跑 `git-strata daemon start`（agent 只转告，D38）。不新加码（D2）。
 5. `checkpoint --tool-call ID`：先按 §3.5 查本地。已经都有则返回那几条，不再请 daemon 记第二条。
 
 确认类在第 3 步之前多做一次展示，仍然不发写请求：
@@ -1239,3 +1247,30 @@ closed session has no workspace to be in. A trailing `/` is allowed.
 
 None of the four changes a session, a workspace or a checkpoint. `restore` is still the
 only command that puts recorded content back into a workspace, and only into a live one.
+
+## Snapshots
+
+`git-strata snapshot create|show|list|drop` (`src/snapshot.rs`) calls the
+daemon's `snapshot_*` methods and returns the reply as `data` unchanged
+(daemon.md "Snapshots"). None of them needs a TTY or a confirmation, and none
+works without a daemon.
+
+- **Older daemons.** Every subcommand checks for the feature `snapshot` first.
+  Without it the answer is `Unsupported` `daemon_too_old` with
+  `detail.feature`, and nothing else was sent. That question and the request are
+  one call (`Ctx::begin_gated`, like `mark`), so `--wait` and the retry budget
+  cover both.
+- **Checked locally.** `--keep-days`, `--note` and the shape of a snapshot id
+  are refused before the daemon is asked. `--keep-days N` is sent as `ttl_s`.
+- **Selecting.** `create` resolves an id, a ticket or the cwd like other
+  commands. `list --session` takes a valid session id as it is, because a
+  snapshot can outlive its session; only a ticket needs a live one.
+- **stderr.** `create` and `show` print one `warning:` line per entry of
+  `data.warnings`. `drop` names refs it could not delete yet, refs that something
+  else moved, and commits that no ref contains any more. The JSON has the same
+  facts.
+- `create` can take as long as reading every workspace of the session twice, or
+  three times with `--strict`, and waits in the session queue. Like other writes
+  it has no deadline.
+
+Tests: `tests/snapshot.rs`.

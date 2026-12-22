@@ -102,7 +102,7 @@ const OUTPUT: &str = "OUTPUT
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
   detail.commands, and detail.group inside
-  deps/daemon/config/session/handoff/webhook/flow/archive/history) or \"args\".
+  deps/daemon/config/session/handoff/webhook/flow/archive/history/snapshot) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -113,16 +113,16 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy reload_pending rerun config reload; its current attempt continues
   Unsupported daemon_too_old  ask the owner to upgrade/restart
   Unsupported agent_disabled  ask the human to open GIT STRATA to finish the update.
-                              daemon start is human-only. Never run launchctl.
+                     daemon start is human-only. Never run launchctl.
   InvalidInput config_rejected  fallback if the rejected report has no reason;
-                               otherwise the daemon reason is forwarded.
-                               Inspect data.reasons and data.restart_required
+                     otherwise the daemon reason is forwarded.
+                     Inspect data.reasons and data.restart_required
   InvalidInput recovery_failed  new-repo pending-rebase recovery failed; inspect
-                               data.reasons, resolve the failure, rerun config reload
+                     data.reasons, resolve the failure, rerun config reload
   InvalidInput shown_required  use a CLI that sends the displayed flags
   InvalidInput config_not_applied  run config reload before config relax
-  NotTty             hand the command to a human   NotConfirmed     report; human reruns
-                                                   (plan_changed: rerun it yourself once)
+  NotTty             hand the command to a human
+  NotConfirmed       report; human reruns (plan_changed: rerun it yourself once)
   Conflict (publish) fix detail.conflicts in detail.repo, rerun the same publish
   Conflict sync_conflict  cd ~ && git-strata sync --session S --repo R --resolved PATH
                           (or --keep PATH) for every reported path,
@@ -137,6 +137,7 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   InvalidInput siblings_missing  publish checks need sibling repos: run detail.fix
   AmbiguousMatch     use a candidate ID
   Dirty              mark done and report unpublished work; never run rm --discard
+  Dirty snapshot_incomplete  report it; never edit a sibling
   CheckFailed        fix the code, checkpoint, publish again
   OpenFiles caller_cwd  run detail.fix outside the workspace; it preserves request flags
   OpenFiles cwd_holders  cd holders out, or explicitly use --allow-cwd-holders
@@ -702,15 +703,16 @@ session, workspace, move intent or git link stay.
 
 --store also runs the store-wide gc (opt-in; never automatic): rows of
 sessions removed more than 30 days ago (their checkpoints can no longer be
-restored), decided deps proposals, closed deps attempts, old gc records,
-blobs nothing kept references, store/tmp leftovers older than 1 h, the same
-trash rule as above, and a budgeted (2 GiB) blob integrity scan. Sessions a
-running or Unknown publish names are kept. Of a session already archived
+restored), records of snapshots released more than 30 days ago, decided deps
+proposals, closed deps attempts, old gc records, blobs nothing kept references,
+store/tmp leftovers older than 1 h, the same trash rule as above, and a budgeted
+(2 GiB) blob integrity scan. Sessions that a running or Unknown publish names, or
+that a snapshot still pins, are kept. Of a session already archived
 (`git-strata archive`) only the blobs go; the archive files stay. data is
 {store: report}; corrupt blobs are listed, never deleted.
 --store --dry-run changes nothing: data is {dry_run: true, preview:
-{keep_secs, floor_secs, sessions[], proposals, attempts, gc_runs, blobs,
-blob_bytes, trash_eligible, trash_young, trash_refused[]}}, an upper bound
+{keep_secs, floor_secs, sessions[], snapshots, proposals, attempts, gc_runs,
+blobs, blob_bytes, trash_eligible, trash_young, trash_refused[]}}, an upper bound
 of what --store would reclaim now. Run it first.
 ";
 
@@ -1176,7 +1178,8 @@ The daemon moves the store rows of sessions removed more than
 store.archive.retention_secs ago (default 7 days) into one file per month of
 removal, <root>/store/archives/YYYY-MM.db, and then gives the store's free pages
 back to the disk. It looks for work every store.archive.interval_secs (default
-1 h). store.archive.enabled = false turns that off; run still works. Archived
+1 h). store.archive.enabled = false turns that off; run still works. A session
+that a snapshot protects waits until the snapshot is released. Archived
 records are never deleted: gc --store removes the file contents of sessions
 removed over 30 days ago, archived or not, and leaves the archive as it is.
 A removed session cannot be restored, archived or not; its id is not used again.
@@ -1211,7 +1214,8 @@ workspace. Works without the daemon.
 CLOSED SESSIONS are found by their exact id, never by ticket or directory.
   data.session.state is open, closed or archived; data.session.retention:
   closed    from reclaimable_from (30 days after it closed) `gc --store` may
-            delete its history, unless it is archived by then
+            delete its history, unless it is archived by then or a snapshot
+            protects it
   archived  the checkpoints and the paths they changed are kept. The rest is not
             (content_pinned false): the daemon drops a base 14 days old that
             nothing else uses, and `gc --store` drops the recorded files
@@ -1315,4 +1319,38 @@ ERRORS (nothing was exported)
   NoSuchPath base_missing        detail.path needs the base, which is gone. Files
                                  `history show` lists do not: name each one
   Corrupt content_mismatch       a stored copy is damaged: tell the human
+";
+
+pub const SNAPSHOT_AFTER: &str = "EXAMPLES
+  git-strata snapshot create --session s-k3q7xm2a --strict --note \"before review\"
+  git-strata snapshot list --session s-k3q7xm2a
+  git-strata snapshot show snap-k3q7xm2a
+  git-strata snapshot drop snap-k3q7xm2a
+
+A snapshot names one version of every repo of a session: workspace generation,
+commit, base and dependency set, and a checkpoint of each tracked repo as it is
+now (an unchanged workspace keeps the one it has, with its message).
+strata reads every repo, reads all of them again, and records the snapshot only
+if no write began in between (Busy workspace_changing after 3 tries). That is two
+reads that agree, not one atomic image of the disk.
+
+An untracked sibling is recorded at its base. If it holds local changes, or a repo
+holds sockets, embedded repositories, special mode bits or a seed file git does
+not ignore, complete is false and warnings says what is missing. --strict refuses
+instead (Dirty snapshot_incomplete). Ignored files and the content of deps dirs and
+seed caches are never part of a snapshot;
+deps.drift says how the dependencies differ from the sealed set.
+
+A snapshot keeps its checkpoints, bases, dependency sets and commits from every
+gc, also after rm or a daemon restart, until you drop it or --keep-days is over
+(released within the hour). While a publish or move that may need it is running
+or Unknown, or its session is Unknown, drop is refused (Busy snapshot_held) and
+an expired one waits. Use one only while its state is ready.
+
+A snapshot can be all that keeps an unpushed commit its session was based on. rm
+then lists it in data.base_rev_snapshot_only with state and expiry; drop lists what
+nothing keeps any more in data.base_rev_unreferenced. To keep it, run
+git branch NAME OID in the main checkout.
+
+Requires the daemon feature snapshot. No TTY or confirmation.
 ";

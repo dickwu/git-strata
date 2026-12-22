@@ -138,6 +138,10 @@ fn method_table_has_the_documented_names() {
             "history_list",
             "history_show",
             "history_diff",
+            "snapshot_create",
+            "snapshot_show",
+            "snapshot_list",
+            "snapshot_drop",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -163,6 +167,8 @@ fn method_table_has_the_documented_names() {
             "history_list",
             "history_show",
             "history_diff",
+            "snapshot_show",
+            "snapshot_list",
         ]
     );
     for m in Method::ALL {
@@ -314,6 +320,51 @@ fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
         let r = rejected(bad);
         assert_eq!(r["id"], 7);
         assert_eq!(rpc_of(&r), "Failed");
+        assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn snapshot_rpc_params_are_closed_and_default_to_a_plain_capture() {
+    let frame = |method: &str, params: Value| json!({"id": 7, "method": method, "params": params});
+    let q = req(frame("snapshot_create", json!({"session":"s-abcdefgh"}))).unwrap();
+    assert!(
+        matches!(q.params, Params::SnapshotCreate(p) if !p.strict && p.ttl_s.is_none() && p.note.is_none())
+    );
+    let all = json!({"session":"s-abcdefgh", "strict":true, "ttl_s":3600, "note":"before review"});
+    let q = req(frame("snapshot_create", all)).unwrap();
+    assert!(
+        matches!(q.params, Params::SnapshotCreate(p) if p.strict && p.ttl_s == Some(3600)
+        && p.note.as_deref() == Some("before review"))
+    );
+    let q = req(frame("snapshot_list", json!({}))).unwrap();
+    assert!(matches!(q.params, Params::SnapshotList(p) if p.session.is_none() && !p.all));
+    for bad in [
+        frame("snapshot_create", json!({})),
+        frame("snapshot_create", json!({"session":"tool"})),
+        frame(
+            "snapshot_create",
+            json!({"session":"s-abcdefgh", "ttl_s":-1}),
+        ),
+        frame(
+            "snapshot_create",
+            json!({"session":"s-abcdefgh", "force":true}),
+        ),
+        frame("snapshot_show", json!({})),
+        frame("snapshot_show", json!({"snapshot":"s-abcdefgh"})),
+        frame(
+            "snapshot_show",
+            json!({"snapshot":"snap-abcdefgh", "all":true}),
+        ),
+        frame("snapshot_list", json!({"session":"snap-abcdefgh"})),
+        frame("snapshot_drop", json!({"snapshot":"snap-ABCDEFGH"})),
+        frame(
+            "snapshot_drop",
+            json!({"snapshot":"snap-abcdefgh", "force":true}),
+        ),
+    ] {
+        let r = rejected(bad.clone());
+        assert_eq!(rpc_of(&r), "Failed", "{bad}");
         assert!(r["error"].get("code").is_none());
     }
 }
@@ -987,10 +1038,11 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         "{features:?}"
     );
     assert_eq!(
-        features.last(),
-        Some(&"daemon_status.stages"),
+        features.get(measured + 9),
+        Some(&"snapshot"),
         "{features:?}"
     );
+    assert_eq!(features.last(), Some(&"snapshot"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

@@ -24,6 +24,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Output: the JSON envelope](#output-the-json-envelope)
 - [Session lifecycle](#session-lifecycle)
 - [Session history](#session-history)
+- [Snapshots](#snapshots)
 - [Seed files (.env)](#seed-files-env)
 - [Dev servers: per-session ports](#dev-servers-per-session-ports)
 - [Headless command sequences](#headless-command-sequences)
@@ -397,6 +398,7 @@ schema v9 and keeps a copy of the old one in `store/backups/`. No older binary
 opens a v9 store: the daemons of 0.3.15 and earlier answer `Corrupt` with
 `reason: "user_version"`, their CLIs `Unsupported` with `reason: "cli_too_old"`
 (before 0.3.3 also `Corrupt`), and the desktop app refuses to roll back to them.
+Dropping every [snapshot](#snapshots) does not change that.
 To go back, stop the daemon, preserve the current database and sidecars, restore
 the compatible `store/backups/store-v<from>-<ns>.db` as described in
 [store recovery](docs/modules/store.md), install matching older CLI and daemon
@@ -815,13 +817,14 @@ git-strata history export 42 --path src/app.ts --to /tmp/from-42
 
 **Closed sessions.** A closed session keeps its checkpoints for a while. Name it by its
 exact id (`--session s-k3q7xm2a`; the id is in the replies of `new` and `publish`): a
-ticket or a directory finds live sessions only, and so does every other command. Reading
-a closed session does not reopen it. `data.session` tells how long it lasts:
+ticket or a directory finds live sessions only. `snapshot list` takes the id too, and so
+does `archive show` once the session is archived; most other commands do not. Reading a
+closed session does not reopen it. `data.session` tells how long it lasts:
 
 | `state` | What is kept |
 | --- | --- |
 | `open` | everything |
-| `closed` | everything, until `gc --store` deletes sessions closed more than 30 days ago (`retention.reclaimable_from`) |
+| `closed` | everything, until `gc --store` deletes sessions closed more than 30 days ago (`retention.reclaimable_from`). A session that a [snapshot](#snapshots) protects stays as long as the snapshot |
 | `archived` | the checkpoints and the paths they changed. By default the daemon archives a session 7 days after it closed (`[store.archive]`), and then nothing holds on to its bases and file contents: the daemon drops a base older than 14 days that nothing else uses, and `gc --store` drops the recorded files |
 
 Content that is gone is reported and never replaced by another version: `show` marks
@@ -831,6 +834,62 @@ A checkpoint whose base is gone cannot be compared any more (`NoSuchPath`,
 session that `gc --store` deleted answers `NoSuchSession` (`no_history`), like an id that
 never existed. One it has only begun to delete answers `history_deleted` instead of
 showing what is left.
+
+## Snapshots
+
+```sh
+git-strata snapshot create --session TICKET --strict --note "before review"
+git-strata snapshot list --session TICKET
+git-strata snapshot show snap-k3q7xm2a
+git-strata snapshot drop snap-k3q7xm2a
+```
+
+A snapshot names one version of every repo of a session: workspace generation,
+commit, base, dependency set and, for each tracked repo, a checkpoint of what is
+in the workspace now. Use it when a review, a test run or a release has to refer
+to exactly that state later. A set of latest checkpoints is not one: each
+checkpoint belongs to a single repo and says nothing about the others.
+
+- **Two reads that agree.** strata reads every repo, then reads all of them
+  again. The snapshot exists only if no write to a captured file began in between; if
+  one did, it starts over, three times in all, and then refuses with `Busy`
+  `workspace_changing`. This is not one atomic image of the disk. strata also trusts
+  what it read of a file until that file is written again, so it can miss a large write
+  that was running during that read, now or for an earlier checkpoint. With `--strict`
+  every repo is read once more at the start, so that a refusal writes nothing.
+- **What it leaves out is named.** An untracked sibling is recorded at its fixed
+  base. If it holds local changes, or a repo holds sockets, embedded
+  repositories, setuid, setgid or sticky bits, or a seed file that git does not
+  ignore, `complete` is `false` and `data.warnings` says what is missing.
+  `--strict` refuses instead (`Dirty` `snapshot_incomplete`). A result for an
+  incomplete snapshot says nothing about the content it left out. Ignored files
+  are never part of a snapshot.
+- **Dependencies.** Each repo records the sealed dependency set, the install
+  inputs, the platform and the toolchain, beside those found in the workspace.
+  `deps.drift` names what no longer matches. The content of deps dirs and seed
+  caches is not read.
+- **Protection.** Until it is released, a snapshot keeps its checkpoints, file
+  contents, bases, dependency sets and commits from every gc and from the
+  archiver, also after `rm`, auto-close and a daemon restart. The commits are
+  kept by `refs/strata/snapshots/<id>` in the main checkouts.
+- **The end.** A snapshot expires after 7 days (`--keep-days`, 1 to 90) and
+  is released within the next hour; `drop` releases it now. While a publish or
+  move that may need it is running or `Unknown`, or its session is `Unknown`, an
+  expired snapshot waits and `drop` is refused (`Busy` `snapshot_held`). Use a
+  snapshot only while its `state` is `ready`.
+- **Unpushed commits.** A session can be based on a commit that was never
+  pushed. After `rm` a snapshot of it may be all that keeps this commit, and git
+  can prune it once the snapshot ends. `rm` names it in
+  `data.base_rev_snapshot_only`, with the snapshots, their state and expiry, and
+  `drop` in `data.base_rev_unreferenced`. After an expiry only the daemon's log
+  (`daemon.err.log`) says so. To keep the commit, run `git branch NAME OID` in
+  the main checkout.
+
+A checkpoint that a snapshot records carries the message `snapshot <id>`, which
+`publish` never uses as a commit subject. An unchanged workspace keeps the
+checkpoint and the message it has. A `checkpoint -m` right after a snapshot finds
+nothing changed and records no message, so give the message first or pass
+`publish -m`.
 
 ## Seed files (.env)
 
@@ -1364,6 +1423,8 @@ staging directory left behind as `PublishStagingLeft` until it is gone
 | `Busy upgrading` with `retry_safe: true` | The CLI retried the refused RPC until its budget expired. Run the same command again. |
 | `Busy` (`lock_wait`, `new`/`add` with `detail.retry_safe`) | the CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`); nothing was created or changed: rerun, or pass `--timeout 0` to keep retrying |
 | `Busy` (`webhook_queue_full` / `webhook_delivery_failed`) | wait before retrying; reuse the event ID for `emit`. See [webhook errors](skills/git-strata/errors.md#outbound-webhooks) |
+| `Busy` (`workspace_changing`) | `snapshot create`: files kept changing during three captures; stop what writes there and run it again |
+| `Busy` (`snapshot_held`) | `snapshot drop`: an unfinished publish or move may need the [snapshot](#snapshots); leave it, it is released after its expiry |
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
@@ -1387,6 +1448,7 @@ staging directory left behind as `PublishStagingLeft` until it is gone
 | `NoMatch` | a `--from` path is not checkpointed; checkpoint, rerun |
 | `NoCommit` | nothing new; not a failure |
 | `Dirty` | `rm` on unpublished work (`detail.repos`, `detail.untracked_repos`, `detail.unresolved`); mark done and tell the human what remains; agents never run `rm --discard` or seek a bypass |
+| `Dirty` (`snapshot_incomplete`) | `snapshot create --strict` would leave out what `detail.uncaptured` names. Never edit or revert a sibling to get past it: tell the human, or drop `--strict` and say what the snapshot does not cover |
 | `OpenFiles` (`caller_cwd`) | run `detail.fix` from outside, preserving its repo/resolution flags; then cd back |
 | `OpenFiles` (`cwd_holders`) | use `--allow-cwd` for your own PID chain; other holders must cd out or be explicitly accepted with `--allow-cwd-holders`; re-enter the workspace after moving |
 | `OpenFiles` (other) | a process holds files (`detail` has pids); stop it only if you started it, retry |
@@ -1540,9 +1602,11 @@ stderr). Before 2026-10-26 nothing emptied `store/trash`.
 Store-wide gc is opt-in: `git-strata gc --store --dry-run` reports what it
 would reclaim (rows and checkpoints of sessions removed more than 30 days
 ago, blobs only they reference, decided deps proposals, closed attempts,
-store/tmp leftovers, old trash) and changes nothing; `git-strata gc --store`
-does it and runs a budgeted blob integrity scan. Nothing runs it
-automatically. Afterwards the [history](#session-history) of those sessions is gone.
+records of snapshots released more than 30 days ago, store/tmp leftovers, old
+trash) and changes nothing; `git-strata gc --store` does it and runs a budgeted
+blob integrity scan. Nothing runs it automatically. Neither gc takes what an
+unreleased [snapshot](#snapshots) keeps, the rows of its session included.
+Afterwards the [history](#session-history) of the deleted sessions is gone.
 Archived sessions keep their checkpoints but lose the recorded file contents.
 
 ### Archived sessions
@@ -1551,7 +1615,8 @@ The store keeps a record of every removed session: its checkpoints, moves and
 publishes. So that the store does not grow with them, the daemon moves the
 records of sessions removed more than 7 days ago into one file per month,
 `<root>/store/archives/YYYY-MM.db`, and gives the freed space back to the disk.
-It looks for work once an hour and archives up to 50 sessions at a time. The
+It looks for work once an hour and archives up to 50 sessions at a time. A session
+that a [snapshot](#snapshots) protects waits until the snapshot is released. The
 `[store.archive]` table changes the times and limits or turns it off
 ([config](docs/config.md)).
 
@@ -1595,6 +1660,8 @@ Flags, defaults and `data` shapes:
 | `push REPO` | only when gated |
 | `sync [--session S] [--repo R]... [--check [--hook]] [--no-fetch] [--resolved PATH \| --keep PATH]... [--target HEAD --generation N] [--accept-diverged] [--allow-cwd] [--allow-cwd-holders] [--timeout SECS] [--progress]` | no (`--accept-diverged` only on the human's say-so) |
 | `assign --file PATH --session S` | no |
+| `snapshot create [--session S] [--strict] [--keep-days N] [--note TEXT]` / `snapshot list [--session S] [--all]` | no |
+| `snapshot show ID` / `snapshot drop ID` | no |
 | `mark --session S done\|active [--note TEXT] [--agent NAME]` | no |
 | `rm --session S [--discard]` | `--discard` only |
 | `gc` | no |

@@ -33,6 +33,7 @@ pub mod reload;
 mod request_ids;
 pub mod resolve;
 pub mod rpc;
+pub mod snapshot;
 pub mod startup;
 pub mod sync_move;
 pub mod track;
@@ -143,6 +144,10 @@ pub const GC_KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 /// of removed sessions) cannot be rebuilt. Only `git-strata gc --store`
 /// runs it.
 pub const STORE_GC_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How long a snapshot protects when `snapshot_create` does not say.
+pub const SNAPSHOT_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// What `snapshot_create` takes as `ttl_s`: one minute to 90 days.
+pub const SNAPSHOT_TTL_S: std::ops::RangeInclusive<u64> = 60..=90 * 24 * 3600;
 /// D1: the system part of the PATH installs and checks run with (launchd
 /// gives a bare PATH). [`install_path_for_home`] puts `~/.bun/bin` in front.
 pub const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
@@ -185,6 +190,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// read-only checkpoint history of an open, closed or archived session.
 /// `daemon_status.stages`: `daemon_status` takes `stages` and then says where
 /// recent work spent its time (`stages.rs`).
+/// `snapshot`: multi-repo snapshots (`snapshot_create`, `snapshot_show`,
+/// `snapshot_list`, `snapshot_drop`), and `snapshots` in the gc reports.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -226,6 +233,7 @@ pub const FEATURES: &[&str] = &[
     "store.archive",
     "session.history",
     "daemon_status.stages",
+    "snapshot",
 ];
 
 /// The launchd label of the agent.

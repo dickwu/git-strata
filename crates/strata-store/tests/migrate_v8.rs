@@ -10,10 +10,13 @@ use support::world::*;
 use support::*;
 
 /// Of v8, and of what came after it.
-const NEW_TABLES: [&str; 3] = [
+const NEW_TABLES: [&str; 6] = [
     "archive_shards",
     "archived_sessions",
     "checkpoint_overlay_refs",
+    "snapshots",
+    "snapshot_repos",
+    "snapshot_pins",
 ];
 
 fn version(db: &Path) -> Value {

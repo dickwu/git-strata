@@ -13,6 +13,7 @@ pub use strata_store::sql::{Connection, OptionalExtension, Value, params};
 use strata_types::{Code, StrataError};
 use tempfile::TempDir;
 
+pub mod snap;
 pub mod world;
 
 pub const CHILD_ENV: &str = "STRATA_STORE_TEST_CHILD";
@@ -167,6 +168,9 @@ INSERT INTO overlay_entries (session, checkpoint, path, kind, blob, from_path, m
   JOIN overlay_entries e ON e.session = r.session AND e.checkpoint = r.source; \
 DROP TRIGGER IF EXISTS overlay_entries_shared_no_delete; \
 DROP TABLE checkpoint_overlay_refs; \
+DROP TABLE IF EXISTS snapshot_pins; \
+DROP TABLE IF EXISTS snapshot_repos; \
+DROP TABLE IF EXISTS snapshots; \
 PRAGMA user_version = 8;";
 
 /// SQL that takes a store of v8 back to v7.

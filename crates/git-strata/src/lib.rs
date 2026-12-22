@@ -26,6 +26,7 @@ mod reload;
 pub mod ro;
 pub mod rpc;
 pub mod show;
+mod snapshot;
 pub mod sync;
 pub mod tty;
 mod wait;
@@ -233,6 +234,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Archive(cmd) => archive::run(&ctx, cmd),
         Cmd::History(cmd) => history::run(&ctx, cmd),
         Cmd::Doctor(args) => doctor::run(&ctx, &args),
+        Cmd::Snapshot(cmd) => snapshot::run(&ctx, cmd),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }

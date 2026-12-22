@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 39 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的，三个 `history_*` 是 Session history 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 43 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的，三个 `history_*` 是 Session history 加的，四个 `snapshot_*` 是快照加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -108,6 +108,10 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `history_list` | 按确切的会话 ID 分页列出检查点；会话可以是打开的、已关闭的或已归档的（见 Session history） | 是 |
 | `history_show` | 一个检查点的元数据与它记录的改动路径，分页 | 是 |
 | `history_diff` | 同一会话两个检查点之间、或检查点与其基线之间的差异；各自从自己的基线重建 | 是 |
+| `snapshot_create` | `session::take_snapshot`：排会话队列，给会话的全部仓库拍一个校验过的快照（见 Snapshots） | 否 |
+| `snapshot_show` | 一个快照的清单、保护状态与占用者 | 是 |
+| `snapshot_list` | 从 store 列出快照 | 是 |
+| `snapshot_drop` | `session::release_snapshot`：排所属会话的队列，删除快照的 refs，再放开它钉住的对象 | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -156,6 +160,10 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `history_list` | `{ "session": SessionId, "repo"?: RepoName\|null, "reasons"?: [ReasonKind], "path"?: RepoPath\|null, "limit"?: u64\|null, "cursor"?: string\|null }` | `{session, checkpoints, next_cursor}`，新的在前；见 Session history |
 | `history_show` | `{ "session": SessionId, "checkpoint": CheckpointId, "limit"?: u64\|null, "cursor"?: string\|null }` | `{session, checkpoint, base_stored, changes, next_cursor}`，`changes` 按路径升序 |
 | `history_diff` | `{ "session": SessionId, "from": CheckpointId\|null, "to": CheckpointId, "paths"?: [RepoPath], "max_files"?: u64\|null, "max_file_bytes"?: u64\|null, "max_text_bytes"?: u64\|null, "cursor"?: string\|null }`；`from` 必须给出，`null` = `to` 的基线 | `{session, repo, from, to, same_base, totals, files, truncated, truncation, limits, next_cursor}` |
+| `snapshot_create` | `{ "session": SessionId, "strict"?: bool, "ttl_s"?: u64\|null, "note"?: string\|null }` | `{snapshot, warnings}`，见 Snapshots |
+| `snapshot_show` | `{ "snapshot": SnapshotId }` | 同 `snapshot_create` |
+| `snapshot_list` | `{ "session"?: SessionId\|null, "all"?: bool }` | `{snapshots: [行]}`，新的在前，见 Snapshots |
+| `snapshot_drop` | `{ "snapshot": SnapshotId }` | `{snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced}`，见 Snapshots |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -525,7 +533,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "session.history", "daemon_status.stages"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "session.history", "daemon_status.stages", "snapshot"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。
 
@@ -641,7 +649,7 @@ daemon 实现 `publish::PublishLocks`（`with_sessions`、`with_repo`），放�
 
 ### 5.9 小时对账与停机
 
-每 `RECONCILE_EVERY`：每个工作区试着占该会话的队列（不等；占不上就跳过，记进 `daemon_status`）。占上之后借 `Tracker` 做一次不依赖事件的冷扫（`unchanged_since` 作保，不是把每个文件再哈希一遍），更新缓存，不写 checkpoint 行——`CheckpointReason` 没有「小时」这一项，不发明 [我的决定 D16]。放开 Tracker，放开队列。然后 gc，规则同 `gc` 方法。与请求共用同一把锁和同一条队列。
+每 `RECONCILE_EVERY`：每个工作区试着占该会话的队列（不等；占不上就跳过，记进 `daemon_status`）。占上之后借 `Tracker` 做一次不依赖事件的冷扫（`unchanged_since` 作保，不是把每个文件再哈希一遍），更新缓存，不写 checkpoint 行——`CheckpointReason` 没有「小时」这一项，不发明 [我的决定 D16]。放开 Tracker，放开队列。然后 gc，规则同 `gc` 方法。每轮对账之前先清扫一次快照（见 Snapshots），结果写进 `daemon_status.reconcile.last` 的 `snapshots`；daemon 开始服务之后马上也清扫一次，这一次的结果不保留，该让人知道的只写进日志。与请求共用同一把锁和同一条队列。
 
 实现（review M1）：`handlers::serve` 在 accept 循环旁边起一条对账线程，与 accept 循环同生同灭，丢 Tracker 之前先 join。线程先做 §5.1 第 13 步（给每个 Active 会话里 tracked 的工作区建 Tracker 并 watch；队列被占的跳过，由持有它的请求自己建），然后每 `Options::reconcile_every`（生产为 `RECONCILE_EVERY`，测试缩短）跑一轮 `Trackers::reconcile_once`：`Locks::try_session` 不等、不排队；占上就 `compute(.., None)`（不带脏集合 = 走全树，事件整段没来也能发现），只更新缓存。每 20 ms 看一次停机标志，停机不等间隔；正在跑的一轮做完（之后的取锁按 D17 失败）。一轮 panic 记进 `daemon_status`，不拖垮 daemon。上一轮结果写进 `daemon_status.reconcile` [实现时补的决定]。同一条线程每 `SEED_REFRESH_EVERY`（2 s）跑一轮种子刷新（session.md "种子刷新"）：对每个会话先只读地 `seeds_due`，有要换的才 `try_session` 再 `refresh_seeds`；错误与 panic 都吞掉，下一轮再试 [实现时补的决定]（2026-10-26）。
 
@@ -664,7 +672,7 @@ When shutting down from a seal, the daemon stops reading requests and allows up 
 **Seal check** (feature `daemon.seal_check`). One predicate, owned by the daemon, decides whether a seal passes. `Drain::seal_check` lists the blockers, and the seal, the `not_idle` refusal and `daemon_status.seal_check` all read it, so `seal_check.idle == true` means a seal would pass at that instant. Once a lease exists nothing new can start, so the answer only moves toward idle. The reply is `{idle, blockers, more}`. `blockers` holds at most 20 entries and `more` counts the rest. Each entry has a `kind`:
 
 - `request`: a write that blocks the lease, with the `inflight` fields `{method, session?, repo?, phase, started_at}`. With `daemon.request_stop` a `grep` or `files` row may also carry `orphaned: true` (its client closed the connection) and `stopping: true` (a drain, handover or shutdown told it to stop); see Orphaned searches.
-- `background_pass`: `{name, started_at}` for an admitted pass. The names are `du_scan`, `old_tree_sweep`, `old_tree_check`, `catch_up`, `reconcile`, `refresh_seeds`, `watch_tracked`, `deps_auto_install`, `periodic_fetch`, `deps_summary`, `config_poll` and `volume_sample`.
+- `background_pass`: `{name, started_at}` for an admitted pass. The names are `du_scan`, `old_tree_sweep`, `old_tree_check`, `catch_up`, `reconcile`, `refresh_seeds`, `watch_tracked`, `deps_auto_install`, `periodic_fetch`, `deps_summary`, `config_poll`, `volume_sample`, `store_archive` and `snapshot_sweep`.
 - `repo_lock`: `{repo, method, session?, since, configured}` for a repo lock held by background work. `configured` is false for a repo a config reload removed, which `holds` omits.
 - `session_queue`: `{session, method, since}` for a session queue place held by background work (`queues[].origin == "background"`).
 
@@ -1991,8 +1999,9 @@ queue, write nothing, and run while requests are parked. The code is `src/histor
 tested by `tests/history.rs`.
 
 `session` is a `SessionId`, never a ticket or a cwd. It may be an open, a closed or an
-archived session. Every other method still answers `NoSuchSession` for a removed one,
-and reading its history does not bring it back.
+archived session. Every other method except `snapshot_list` and `archive_show` still
+refuses a removed one, with `NoSuchSession` or `InvalidInput` `lifecycle`, and reading
+its history does not bring it back.
 
 All three replies carry `session`:
 `{id, ticket, state, repos, created, removed, archived, retention}`, with the times
@@ -2000,7 +2009,7 @@ null when they do not apply. `retention` is null while the session is open.
 
 | `state` | `retention.days` | `retention.reclaimable_from` | `retention.content_pinned` |
 | --- | --- | --- | --- |
-| `closed` | 30 (`STORE_GC_KEEP`) | `removed` + 30 days. From then on `gc --store` may delete the session, unless it was archived first | true |
+| `closed` | 30 (`STORE_GC_KEEP`) | `removed` + 30 days. From then on `gc --store` may delete the session, unless it was archived first or a snapshot pins it | true |
 | `archived` | null, its rows are not deleted | null | false. The daemon's own `gc_repo` takes a base older than 14 days (`GC_KEEP`) that nothing else uses, and `gc --store` takes the recorded files |
 
 - **`history_list`**: `checkpoints: [{id, repo, base, at, reason, entries}]`, newest
@@ -2047,3 +2056,106 @@ must not pass for all there is.
 There is no export method on purpose. `git-strata history export` calls
 `history::export` in its own process (cli.md "Session history"). A daemon that created
 files at a path a client chose would let a sandboxed client write outside its sandbox.
+
+## Snapshots
+
+`snapshot_create`, `snapshot_show`, `snapshot_list` and `snapshot_drop` expose
+the snapshots of `strata-session` (session.md "Snapshots"). Feature `snapshot`
+advertises all four; a daemon without it answers `UnknownMethod`.
+`src/snapshot.rs` adds the session queue, the warm Trackers, the wire shapes and
+the sweep.
+
+- `snapshot_create` waits in the session queue like any other write and runs
+  under it. It uses the live Trackers of the tracked repos, so files that they
+  know are not read from disk again, and puts them back afterwards. An untracked
+  sibling has none and is scanned from the start each time. `ttl_s` is 60 seconds
+  to 90 days (`SNAPSHOT_TTL_S`; otherwise `InvalidInput` `ttl` with `min` and
+  `max`) and defaults to 7 days (`SNAPSHOT_KEEP`). `note` follows the rules of a
+  completion mark's note.
+- `snapshot_show` and `snapshot_list` take no queue and no lock, and work for
+  sessions that were removed. `snapshot_show` reads the refs of the snapshot.
+- `snapshot_drop` waits in the queue of the session that owns the snapshot.
+  Dropping one twice succeeds with `already: true`. One that an unfinished
+  operation holds is refused at once (`Busy` `snapshot_held`).
+- **Cancelling.** A client that goes away does not stop a capture: it runs to its
+  end, and the snapshot is listed. A drop during a capture waits for it, like
+  every write at most `LOCK_WAIT` (30 s, then `Busy` `lock_wait`), and then
+  releases what it made.
+
+**`snapshot`**, in the replies of create and show. Every key is always present;
+one that does not apply is null.
+
+| Key | Meaning |
+| --- | --- |
+| `id`, `session`, `strict`, `note`, `created`, `expires` | The request |
+| `state` | `capturing`, `ready`, `expired`, `releasing` or `released`. `expired` is a ready snapshot past its expiry: it still protects, but do not start work from it |
+| `complete` | Nothing was left out (`Snapshot::is_complete`). Null before the capture verified |
+| `reason`, `released` | Why and when it was given up: `dropped`, `expired`, `failed` or `interrupted` |
+| `capture` | `{started, verified, attempts}`. Null before the capture verified |
+| `repos` | By repo: `SnapshotRepo` (types.md "Snapshots") with `deps.drift` added. Null before the capture verified |
+| `pins` | By repo: `{state, ref, oid}`, where `state` is `held`, `missing`, `moved` (with `actual`) or `unknown` (with `error`). Empty once released |
+| `held_by` | The unfinished operations that keep it from being released |
+
+`snapshot_list` rows have the same keys up to `released`, and `repos` as a list
+of names. Released snapshots are listed only with `all`, until gc deletes them or the
+archiver moves their session.
+
+**`warnings`** of create and show are computed from what is stored, so show
+repeats what create said. Each has `kind`, `repo` and `message`:
+
+- `uncaptured`, with `what` and `count`: the snapshot leaves this content out.
+- `deps_drift`, with `drift`: the sealed dependency set no longer matches.
+- `ref_lost`: the ref of a ready snapshot is missing or moved, so
+  git may collect the commit.
+- `ref_unknown`: the repo could not be asked, for example because it is missing
+  from the config.
+
+**Replies of a release.** `snapshot_drop` answers `{snapshot, session, state,
+reason, already, pending: [{repo, error}], moved: [{repo, oid}],
+base_rev_unreferenced: [{kind, repo, oid}]}`. With something `pending` it is
+still a success, with `state: "releasing"`: every object stays protected and the
+sweep goes on with it. `base_rev_unreferenced` names a commit that no ref
+contains any more, as `rm` does, also when the snapshot's ref was already gone.
+
+**`rm` of a session whose local base only snapshots keep** adds
+`base_rev_snapshot_only: [{kind, repo, oid, snapshots: [{snapshot, state,
+expires}]}]` to its reply. `expires` is null for one that is being taken or
+released: it may go with the next sweep. Without a snapshot the same commit is in
+`base_rev_unreferenced`.
+
+**The sweep** releases expired snapshots, finishes half-done releases and gives
+up captures whose request or daemon ended (`release_if_due`). It runs on the
+reconcile thread, once right after the daemon starts serving and then before
+each hourly pass, so that the gc in that pass can take what it freed. It is not
+part of the startup sequence: many expired snapshots would delay it by a git call per repo.
+Each snapshot is judged under `try_session`; a busy session is skipped, and so
+is a snapshot that an unfinished operation holds. The sweep is the background
+pass `snapshot_sweep` or part of `reconcile`, so it does not start during a
+drain and stops between two snapshots when one begins.
+
+`daemon_status.reconcile.last.snapshots` is the result of the sweep before the
+last pass, `{released, skipped, failed}`:
+
+- `released`: the reply of each release.
+- `skipped`: `{snapshot, session, holder}` when the queue of the session was
+  taken, `{snapshot, session, error}` when the release answered `Busy`, for
+  example because an unfinished operation holds the snapshot.
+- `failed`: the reply of a release that left something `pending`,
+  `{snapshot, session, error}`, or `{error}` when the snapshots could not be
+  listed. A panic in either is such an `error` too (`Unknown` `panicked`), and
+  after one over a snapshot the sweep goes on with the next.
+
+The result is `{panicked: true}` when the sweep panicked anywhere else. The pass
+goes on all the same.
+
+Nobody waits for these results, and that of the sweep at start is not kept. So
+the daemon's log (`Options::alert`) names, once per daemon each: a commit that no
+ref contains any more, a ref that something else moved, and what could not be
+released. A log that cannot be written does not stop the sweep.
+
+**gc.** Every gc keeps what a snapshot pins (store.md "Snapshots (schema v9)").
+`gc{store: true}` reports the released records it deleted as `snapshots`, and
+its dry run counts them.
+
+Tests: `tests/snapshot.rs`, `tests/snapshot_end.rs`, and the parameter cases in
+`tests/rpc.rs`.

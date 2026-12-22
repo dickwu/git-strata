@@ -342,6 +342,10 @@ pub fn compute(ws: &WorkspaceRef, base: &Base, tracker: &mut Tracker, dirty: Opt
 /// 冷扫（§5.5）：不信任何缓存与监听，读遍每个文件的内容，结果就是真相。不写 Store，不写工作区。
 pub fn reconcile_full(ws: &WorkspaceRef, base: &Base) -> Result<Overlay>;
 
+/// 磁盘上有、git 既不跟踪也不忽略的种子文件：它们在排除集合 X 里（§5.1），不进任何 overlay，也没有告警。
+/// session 的快照用它说明自己漏了什么。
+pub fn unignored_seeds(ws: &WorkspaceRef, base: &Base) -> Result<Vec<RepoPath>>;
+
 /// 记一个 checkpoint（§5.6）。tracker 为 None 时冷扫（reconcile_full）；有 tracker 时 Manual、Before* 全扫，ToolCall 增量。
 pub fn checkpoint(ws: &WorkspaceRef, base: &Base, tracker: Option<&mut Tracker>, reason: CheckpointReason) -> Result<Checkpointed>;
 
@@ -552,7 +556,7 @@ M ∪ `I.tracked` 按卷折叠的键集合在 `Tracker` 里（`fold`）：M 的�
 ### 5.2 读一个候选文件
 
 1. A1 = 当前的 `Attrs`。全扫时来自 `walk_with` 的批量读，增量时来自上级目录的单目录列表 `list_dir(ws.root, Some(上级))`。
-2. 缓存作保：`cache[p]` 存在，且 `A1.unchanged_since(&cache[p].attrs)` → blob 取缓存，不读内容（计入 `ScanStats.vouched`）。
+2. 缓存作保：`cache[p]` 存在，且 `A1.unchanged_since(&cache[p].attrs)` → blob 取缓存，不读内容（计入 `ScanStats.vouched`）。批量列目录（`getattrlistbulk`）给出的 mode 不带 setuid、setgid：4755 的文件列成 755（2026-12-21 在本机 APFS 上实测；sticky 位照给）。所以缓存的属性带这两位之一，或者 A1 的 ctime 与缓存的不同（`chmod` 不改 gen count，只改 ctime）时，先用 `attrs_of(ws.root, p)` 重取 A1，再比。
 3. 否则读内容：普通文件用 `apfs::open_rooted_file(ws.root, p)` 逐级 `O_NOFOLLOW`、只读打开，`fstat` 句柄记下它是不是 A1 那个文件（inode 相同），流式算 BLAKE3，16 MiB 及以上每次读 8 MiB、多线程算（不 mmap 工作区里的活文件：别人同时截短它，碰到映射页就是 SIGBUS，整个 daemon 崩掉；读短了由 A2 发现，review P1-10）；符号链接的目标原字节就在 `A1.kind`（`FileKind::Symlink { target }`）里。稀疏文件与大文件一样整份读，空洞读成零，代价与逻辑大小成正比（裁定 T7）。3c 的 `new_hole_above_four_gib_uses_bounded_original_run_work` 一行留给模块文档补定的就是这一条。大文件阈值不影响成员资格（3f:463）。
 4. A2 = `attrs_of(ws.root, p)`。`A2.unchanged_since(&A1)`，并且读的就是 A1 那个文件 → 写缓存。只比较 A1 与 A2 不够：文件在打开之前被挪开、读完之后又挪回来，两次属性一样，读到的却是这期间占着它名字的另一个文件。
 5. 写竞态（裁定 T7）：A1 与 A2 的 kind、inode、size、mode、gen count 有一项不同，或者读的不是 A1 那个文件 → 从第 1 步重来一次；仍然不等 → 用这一次的 blob，路径标 `Unstable`（告警、记进 `unstable`、不写缓存），下一次扫描重扫它。读的时候文件在被写，这一份可能是撕裂的，所以它只出现在 `compute` 的结果里；checkpoint 存下的，总是 store 克隆出的某一刻的完整内容（§5.6 第 5 步；大文件在扫描里就存，文末「Large files」）。
@@ -627,7 +631,7 @@ design §8 的"全量对账"是带着 daemon 的热 `Tracker` 跑 `compute(…, 
 
 全扫不依赖事件：它重读每个候选的属性，一个文件只在这次遍历读到的属性对缓存满足 `Attrs::unchanged_since` 时由缓存作保（gen count 不可得从不作保，apfs.md A6），从不因为"没有收到它的事件"而作保。Addendum 8 要 `Manual` 与 `Before*` 做的 full (cold) scan 就是它：module-rulings「Cold scan」定下，cold 指不依赖事件，不是重读每个文件。本文的"冷扫"另指缓存为空的扫描：`reconcile_full`，以及 `Tracker` 新建或 `reset` 之后的第一次扫描，每个候选都读内容（`stats.cold = true`）。
 
-`compute` 与 `reconcile_full` 的结果相等，靠的是 §4.1 的 gen count 性质：缓存只在 `Attrs::unchanged_since` 成立时作保（kind、inode、size、mode 相同，gen count 可得且相等），这几项都没变，就说明内容没被写过。
+`compute` 与 `reconcile_full` 的结果相等，靠的是 §4.1 的 gen count 性质：缓存只在 `Attrs::unchanged_since` 成立时作保（kind、inode、size、mode 相同，gen count 可得且相等），这几项都没变，就说明内容没被写过（读的时候还没返回的那一次 `write()` 除外，见 apfs.md §4.2 C）。
 
 ### 5.6 `checkpoint`
 
