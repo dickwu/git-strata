@@ -73,6 +73,7 @@ impl ServiceManager for Fake {
 const FAST: WaitPolicy = WaitPolicy {
     interval: Duration::from_millis(5),
     timeout: Duration::from_millis(120),
+    cap: Duration::from_secs(60),
 };
 
 fn home(with_plist: bool) -> tempfile::TempDir {
@@ -128,6 +129,15 @@ fn waiting(errno: i64) -> Result<Value, GuiError> {
         "git-stratad is waiting for its store: open failed",
         json!({ "reason": "store_unavailable", "state": "store_unavailable",
                 "last_error": { "code": "Io", "message": "Operation not permitted", "detail": { "errno": errno } } }),
+    ))
+}
+
+/// The daemon's answer while it opens its store and recovers sessions.
+fn starting() -> Result<Value, GuiError> {
+    Err(GuiError::new(
+        strata_types::Code::Busy,
+        "git-stratad is starting",
+        json!({ "state": "starting", "reason": "starting", "since": 1, "attempts": 0 }),
     ))
 }
 
@@ -351,6 +361,61 @@ fn tcc_then_ready_succeeds() {
 }
 
 #[test]
+fn time_spent_starting_does_not_count_against_the_start_timeout() {
+    let h = home(true);
+    let fake = Arc::new(Fake {
+        loaded: true,
+        ..Fake::default()
+    });
+    let (seen, mut on) = collect();
+    // At least 200 ms of `starting`, against FAST's 120 ms timeout.
+    let mut script = vec![down()];
+    script.extend((0..40).map(|_| starting()));
+    script.push(Ok(json!({})));
+    let started = rt()
+        .block_on(starter(h.path(), fake).start(scripted(script), &mut on))
+        .unwrap();
+    assert!(u128::from(started.waited_ms) > FAST.timeout.as_millis());
+    assert_eq!(seen.lock().unwrap().last(), Some(&Progress::Ready));
+}
+
+/// A daemon that crashes in every start still times out: `starting` answers
+/// are free, but they do not give the budget back.
+#[test]
+fn starting_answers_do_not_reset_the_start_timeout() {
+    let mut up = false;
+    let started = Instant::now();
+    let e = rt()
+        .block_on(wait_ready(
+            || {
+                up = !up;
+                std::future::ready(if up { starting() } else { down() })
+            },
+            FAST,
+            &mut |_| {},
+        ))
+        .unwrap_err();
+    assert_eq!(e.reason(), Some("start_timeout"));
+    assert!(started.elapsed() < FAST.cap, "ended by the timeout");
+}
+
+#[test]
+fn a_daemon_that_never_finishes_starting_ends_at_the_cap() {
+    let policy = WaitPolicy {
+        timeout: Duration::from_millis(20),
+        cap: Duration::from_millis(200),
+        ..FAST
+    };
+    let begun = Instant::now();
+    let e = rt()
+        .block_on(wait_ready(scripted(vec![starting()]), policy, &mut |_| {}))
+        .unwrap_err();
+    assert_eq!(e.code, "Busy");
+    assert_eq!(e.reason(), Some("still_starting"));
+    assert!(begun.elapsed() + policy.interval >= policy.cap);
+}
+
+#[test]
 fn one_start_at_a_time() {
     let h = home(true);
     let fake = Arc::new(Fake {
@@ -364,6 +429,7 @@ fn one_start_at_a_time() {
         WaitPolicy {
             interval: Duration::from_millis(20),
             timeout: Duration::from_millis(300),
+            ..FAST
         },
     ));
     let rt = rt();
@@ -1708,6 +1774,60 @@ fn start_times_out_without_dispatching_when_the_process_never_serves() {
     }
 }
 
+#[test]
+fn an_old_process_that_is_still_starting_is_observed_past_the_timeout() {
+    let h = home(true);
+    let old = OldProcess::new(u32::MAX);
+    let mut on = |_p: Progress| {};
+    let mut script: Vec<_> = (0..40).map(|_| starting()).collect();
+    script.push(Ok(json!({})));
+    let r = rt()
+        .block_on(changed_build_starter(h.path(), old.clone()).start(scripted(script), &mut on))
+        .unwrap();
+    assert_eq!(r.action, Action::Observed);
+    assert_eq!(old.count(Verb::Bootstrap), 0, "{:?}", old.calls());
+}
+
+/// Start holds the lifecycle lock while it watches the old process and while
+/// it waits for the new one, so both use up the same cap.
+#[test]
+fn watching_the_old_process_leaves_the_new_one_the_rest_of_the_cap() {
+    let h = home(true);
+    // Gone by the time the first observation has its answer.
+    let old = OldProcess::new(3);
+    let policy = WaitPolicy {
+        cap: Duration::from_millis(100),
+        ..FAST
+    };
+    let probes = Arc::new(Mutex::new(0));
+    let counted = probes.clone();
+    let probe = move || {
+        let mut n = counted.lock().unwrap();
+        *n += 1;
+        let answer = if *n == 1 { policy.cap } else { Duration::ZERO };
+        async move {
+            tokio::time::sleep(answer).await;
+            starting()
+        }
+    };
+    let e = rt()
+        .block_on(
+            Starter::new(
+                Some(h.path().to_path_buf()),
+                Some(h.path().to_path_buf()),
+                old.clone(),
+                policy,
+            )
+            .with_lifecycle(Arc::new(tokio::sync::Mutex::new(())))
+            .with_build_check(Arc::new(|| true))
+            .start(probe, &mut |_| {}),
+        )
+        .unwrap_err();
+    assert_eq!(e.reason(), Some("still_starting"));
+    assert_eq!(old.count(Verb::Bootstrap), 1, "{:?}", old.calls());
+    assert_eq!(*probes.lock().unwrap(), 2, "one per wait");
+}
+
 /// Codex l2r2 #5: the bundled daemon is replaced by a same-version build
 /// while Start waits for the launch gate. The build check runs once Start
 /// holds the gate (right before dispatch), so the stopped job is
@@ -2128,6 +2248,7 @@ async fn wait_ready_forwards_startup_progress_and_tolerates_older_daemons() {
     let policy = WaitPolicy {
         interval: Duration::from_millis(5),
         timeout: Duration::from_secs(2),
+        ..FAST
     };
     let step = std::sync::atomic::AtomicUsize::new(0);
     let mut seen = Vec::new();

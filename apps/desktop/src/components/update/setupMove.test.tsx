@@ -27,7 +27,7 @@ describe('Move and Setup dialogs', () => {
     expect(move).toMatch(/<div className=\{css\.stack\}>[\s\S]*<\/div>\s*<\/Modal>/);
     expect(setup).toMatch(/\{warning && \(\s*<div className=\{css\.stack\}>/);
     expect(move).toMatch(/<BusyLine>\s*\{cancelling/);
-    expect(setup).toContain('<BusyLine>{progressText(phase)}</BusyLine>');
+    expect(setup).toContain('<BusyLine>{progressText(state)}</BusyLine>');
     // No bare progress paragraph or <output> is left for a running state.
     expect(move).not.toContain('aria-live');
     expect(setup).not.toMatch(/<output>\{progressText/);
@@ -78,6 +78,17 @@ describe('Move and Setup dialogs', () => {
     );
     expect(html).toContain('Set up daemon');
     expect(html).not.toContain('ant-btn-primary');
+  });
+
+  test('a Setup that waits for its Finish click after the panel was opened again blames nothing', () => {
+    // Native code keeps only that it waits, not whether for macOS or for a slow start.
+    const html = renderToStaticMarkup(<SetupDaemon pending />);
+    expect(html).toContain('>Finish setup<');
+    expect(html).toContain('The daemon was not ready yet.');
+    expect(html).not.toContain('is waiting for macOS permission');
+    // Allowing access may still be what is missing.
+    expect(html).toContain('Privacy &amp; Security → Files and Folders');
+    for (const src of [move, setup]) expect(src).toMatch(/pendingCopy\('(move|setup)', pending/);
   });
 
   test('a closed Move dialog is its button only', () => {

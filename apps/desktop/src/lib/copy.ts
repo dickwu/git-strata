@@ -268,6 +268,7 @@ export const copy = {
         `launchd took the start, but the daemon did not answer within ${secs} seconds.`,
       timeoutHint:
         'Its log is `~/Library/Application Support/git-strata/daemon.err.log`. Try again once it settles.',
+      stillStarting: 'The daemon was still starting when the app stopped waiting for it.',
       inFlight: 'A start is already in progress.',
       notMain: 'Start the daemon from the main window.',
     },

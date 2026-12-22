@@ -5,6 +5,7 @@ import type { UseQueryResult } from '@tanstack/react-query';
 import { bytes } from '@/lib/copy';
 import { daemonCopy as t } from '@/lib/daemonCopy';
 import { isLive, scanText, scanView, storageView, volumeView, when } from '@/lib/daemonPanel';
+import { readError } from '@/lib/startupProgress';
 import { projectsView, type ProjectsView } from '@/lib/storagePanel';
 import type { DaemonStatus, DuReply } from '@/lib/types';
 import { isExpectedDaemonRestartError } from '@/lib/update';
@@ -72,8 +73,8 @@ export function StoragePanelContent({
   const storage = live ? storageView(du.data) : null;
   const projects = live ? projectsView(du.data, data?.features) : null;
   const scan = live ? scanView(du.data?.scan, data) : null;
-  const duError =
-    live && du.isError && !(restarting && isExpectedDaemonRestartError(du.error)) ? du.error : null;
+  const failed = live ? readError(du) : null;
+  const duError = restarting && isExpectedDaemonRestartError(failed) ? null : failed;
   return (
     <div className={css.body} data-testid="storage-panel">
       {status.isError && !(restarting && isExpectedDaemonRestartError(status.error)) && (

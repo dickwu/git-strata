@@ -37,6 +37,7 @@ import {
   type StatusBarModel,
   type WarningView,
 } from '@/lib/statusBar';
+import { readError } from '@/lib/startupProgress';
 import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
 import { isExpectedDaemonRestartError } from '@/lib/update';
 import { daemonView } from '@/lib/view';
@@ -682,7 +683,8 @@ export function DaemonStatusContent({
         0 ||
       (busy?.total ?? 0) > 0
     : false;
-  const hasStorage = live && (du.data !== undefined || du.isError || volume !== null);
+  const duError = readError(du);
+  const hasStorage = live && (du.data !== undefined || duError !== null || volume !== null);
   const v = savingsView(du.data);
   const storage = live ? storageView(du.data) : null;
   const scan = live ? scanView(du.data?.scan, data) : null;
@@ -735,8 +737,8 @@ export function DaemonStatusContent({
         <Target name="storage">
           {v && <Savings v={v} tickets={tickets} />}
           {!v && du.isSuccess && <p className={css.note}>{t.savings.unavailable}</p>}
-          {du.isError && !(restarting && isExpectedDaemonRestartError(du.error)) && (
-            <ErrorNote error={du.error} />
+          {duError !== null && !(restarting && isExpectedDaemonRestartError(duError)) && (
+            <ErrorNote error={duError} />
           )}
           {(volume || storage) && (
             <Section title={t.storage.heading}>

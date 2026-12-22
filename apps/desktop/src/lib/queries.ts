@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, type QueryObserverResult } from '@tanstack/react-query';
 import { call, isDaemonDown } from './tauri';
 import { pollPlan, type PollPlan } from './poll';
 import { daemonView } from './view';
@@ -35,11 +35,25 @@ export function useDaemonStatus(interval: number | false) {
   });
 }
 
+/**
+ * A query that has no data yet drops its error each time it reads again. The last answer counts
+ * until the next one, or a starting daemon would be unknown for a moment every second.
+ */
+export function settled<T, E>(
+  last: QueryObserverResult<T, E>,
+  now: QueryObserverResult<T, E>
+): QueryObserverResult<T, E> {
+  return now.isPending && last.isError ? last : now;
+}
+
 /** The poll plan for this render, from the latest daemon_status outcome. */
 export function usePlan(): { plan: PollPlan; status: ReturnType<typeof useDaemonStatus> } {
   const visible = useVisible();
   const [plan, setPlan] = useState<PollPlan>(() => pollPlan({ visible, up: true, legacy: true }));
-  const status = useDaemonStatus(plan.daemonStatus);
+  const read = useDaemonStatus(plan.daemonStatus);
+  const [failed, setFailed] = useState(read);
+  if (read.isError && read.error !== failed.error) setFailed(read);
+  const status = settled(failed, read);
   // Only "daemon_down" counts as down; busy or timed-out replies keep the normal plan.
   const up = !(status.isError && isDaemonDown(status.error));
   const legacy = status.data ? daemonView(status.data).legacy : true;

@@ -505,6 +505,63 @@ test('a restart countdown never pauses for macOS permission; an install countdow
   }
 });
 
+test('a countdown stops while the daemon answers starting, also for a restart', async () => {
+  for (const wire of [{}, { permission_pauses: false as const }]) {
+    const clock = fakeClock();
+    let send!: (state: UpdateState) => void;
+    let finish = () => {};
+    const restart: UpdateClient['restart'] = (_ack, progress) => {
+      send = progress;
+      return new Promise((resolve) => (finish = resolve));
+    };
+    const store = createUpdateStore(fake({ restart }), clock);
+    const pending = store.getState().restart();
+    const waiting = {
+      phase: 'waiting_daemon' as const,
+      since: new Date(clock.now()).toISOString(),
+      ...wire,
+    };
+    send(waiting);
+    clock.advance(140_000);
+    send({ phase: 'waiting_startup', stage: 'Opening store', ...wire });
+    clock.advance(300_000);
+    send({ phase: 'waiting_startup', stage: 'Migrating store schema', ...wire });
+    clock.advance(300_000);
+    expect(store.getState().restartStatus).toBe('expected');
+
+    // It went silent: the ten seconds that were left run on.
+    send(waiting);
+    clock.advance(9_999);
+    expect(store.getState().restartStatus).toBe('expected');
+    clock.advance(1);
+    expect(store.getState().restartStatus).toBe('expired');
+
+    // And answers again: there it is after all.
+    send({ phase: 'waiting_startup', ...wire });
+    clock.advance(300_000);
+    expect(store.getState().restartStatus).toBe('expected');
+    send({ phase: 'startup_pending', ...wire });
+    expect(store.getState().restartStatus).toBeNull();
+    finish();
+    await pending;
+  }
+});
+
+test('a cold reopen finds the native pause of a daemon that is still starting', async () => {
+  const clock = fakeClock();
+  const native: UpdateState = {
+    phase: 'waiting_startup',
+    stage: 'Migrating store schema',
+    start_requested_ms: clock.now(),
+    permission_wait_elapsed_ms: 0,
+  };
+  clock.advance(400_000);
+  const reopened = createUpdateStore(fake({ state: async () => native }), clock);
+  await reopened.getState().refresh();
+  clock.advance(400_000);
+  expect(reopened.getState().restartStatus).toBe('expected');
+});
+
 test('a cold reopen restores the native permission pause and resumes with the same remaining budget', async () => {
   const clock = fakeClock();
   const since = clock.now();

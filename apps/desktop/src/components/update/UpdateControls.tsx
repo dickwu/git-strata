@@ -4,10 +4,10 @@ import { useEffect, useState } from 'react';
 import { App, Button, Modal } from 'antd';
 import { inTauri } from '@/lib/tauri';
 import type { DaemonStatus, GuiError, UpdateState, UpdateTarget } from '@/lib/types';
-import { isProgress, schemaAcknowledgementRequest, useUpdates } from '@/lib/update';
+import { isProgress, pendingPhase, schemaAcknowledgementRequest, useUpdates } from '@/lib/update';
 import { useLoginItem } from '@/lib/loginItem';
 import { drainRefusal } from '@/lib/drainBlockers';
-import { permissionPendingCopy } from '@/lib/updateCopy';
+import { pendingCopy } from '@/lib/updateCopy';
 import { useUpdateSettings } from '@/lib/updateSettings';
 import css from './UpdateDialog.module.css';
 import {
@@ -164,9 +164,9 @@ export function UpdateControls({
     // A refused or timed-out restart changed nothing: offer it again.
     const drainRetry =
       operation?.kind === 'restart' && !operation.running && drainRefusal(operation.error) !== null;
-    // A restart that ended waiting for permission: the next click only finishes it.
-    const permissionRetry =
-      operation?.kind === 'restart' && !operation.running && state.phase === 'permission_pending';
+    // A restart that ended before the daemon was ready: the next click only finishes it.
+    const finish =
+      operation?.kind === 'restart' && !operation.running && pendingPhase(state) !== undefined;
     return (
       <UpdateProgressDialog
         state={state}
@@ -185,7 +185,7 @@ export function UpdateControls({
         }
         updateSkill={updateSkill}
         onRetry={
-          drainRetry || permissionRetry
+          drainRetry || finish
             ? () => {
                 close();
                 setDismissedOperation(undefined);
@@ -198,13 +198,7 @@ export function UpdateControls({
                 }
               : undefined
         }
-        retryLabel={
-          drainRetry
-            ? 'Try again'
-            : permissionRetry
-              ? permissionPendingCopy('restart').action
-              : undefined
-        }
+        retryLabel={drainRetry ? 'Try again' : finish ? pendingCopy('restart').action : undefined}
       />
     );
   }

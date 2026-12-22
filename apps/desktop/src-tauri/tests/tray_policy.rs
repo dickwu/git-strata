@@ -386,6 +386,7 @@ fn warning_classification_including_unknown_and_malformed() {
         "PublishRunning",
         "AnchorNotAdvanced",
         "FetchFailed",
+        "PublishStagingLeft",
         "StaleRefLock",
         "FutureWarning",
     ] {

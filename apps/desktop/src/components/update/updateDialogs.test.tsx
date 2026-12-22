@@ -5,12 +5,7 @@ import { QueryClient, QueryClientProvider, type UseQueryResult } from '@tanstack
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { DaemonStatus, DuReply, UpdateState, UpdateTarget } from '@/lib/types';
 import { releaseNotesUrl, schemaWarning, type UpdateOperation } from '@/lib/update';
-import {
-  DAEMON_LOG,
-  operationErrorCopy,
-  permissionPendingCopy,
-  updateCopy,
-} from '@/lib/updateCopy';
+import { DAEMON_LOG, operationErrorCopy, pendingCopy, updateCopy } from '@/lib/updateCopy';
 import { DaemonStatusContent } from '../DaemonStatusModal';
 import {
   canDismissUpdateProgress,
@@ -111,6 +106,14 @@ const phases = {
   permission_pending: [
     { phase: 'permission_pending' },
     'The daemon is waiting for macOS permission (Files and Folders)',
+  ],
+  waiting_startup: [
+    { phase: 'waiting_startup', stage: 'Migrating store schema' },
+    'The daemon is starting: Migrating store schema…',
+  ],
+  startup_pending: [
+    { phase: 'startup_pending', stage: 'Migrating store schema' },
+    'The daemon is still starting: Migrating store schema',
   ],
   cancelled: [{ phase: 'cancelled' }, 'Update cancelled'],
   not_starting: [{ phase: 'not_starting' }, 'Nothing installed; the daemon is not starting'],
@@ -328,17 +331,89 @@ describe('update progress', () => {
     expect(html).toContain('>Finish restart<');
   });
 
+  test('a daemon that is slow to start is no failure: the dialog can be closed and names the step', () => {
+    const [state] = phases.waiting_startup;
+    const operation: UpdateOperation = { kind: 'restart', state, since: 0, running: true };
+    for (const restartStatus of ['expected', 'unknown'] as const) {
+      expect(canDismissUpdateProgress(state, operation, restartStatus)).toBe(true);
+      const html = renderToStaticMarkup(
+        <UpdateProgressContent
+          {...progress}
+          state={state}
+          operation={operation}
+          restartStatus={restartStatus}
+          onClose={noop}
+        />
+      );
+      expect(html).toContain('role="status"');
+      expect(html).not.toContain('role="alert"');
+      expect(html).toContain(css.pulse);
+      expect(html.match(/You can close this dialog[^<]*/g)).toEqual([
+        'You can close this dialog while the daemon starts.',
+      ]);
+    }
+    // A daemon older than 0.3.15 names no step.
+    expect(updateCopy({ phase: 'waiting_startup' })).toBe('The daemon is starting…');
+    expect(updateCopy({ phase: 'startup_pending' })).toBe('The daemon is still starting');
+  });
+
+  test('a restart that ends while the daemon is still starting offers Finish restart', () => {
+    const [state] = phases.startup_pending;
+    const operation: UpdateOperation = { kind: 'restart', state, since: 0, running: false };
+    expect(canDismissUpdateProgress(state, operation, null)).toBe(true);
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent
+        {...progress}
+        state={state}
+        operation={operation}
+        onClose={noop}
+        onRetry={noop}
+        retryLabel="Finish restart"
+        recovery={{ start: noop, rollback: { version: '0.3.0', run: noop } }}
+      />
+    );
+    expect(html).toContain('role="status"');
+    expect(html).not.toContain('role="alert"');
+    expect(html).not.toContain(css.error);
+    expect(html).toContain('Nothing failed');
+    expect(html).toContain('It does not restart the daemon again.');
+    expect(html).not.toContain('Files and Folders');
+    expect(html).toContain('>Finish restart<');
+    for (const recovery of ['Roll back to', 'Start daemon', 'Copy diagnostics'])
+      expect(html).not.toContain(recovery);
+  });
+
+  test('a phase this window does not know still says something and can be closed', () => {
+    const state = { phase: 'a_later_phase' } as unknown as UpdateState;
+    const operation: UpdateOperation = { kind: 'restart', state, since: 0, running: true };
+    expect(canDismissUpdateProgress(state, operation, null)).toBe(true);
+    expect(canDismissUpdateProgress(state, null, null)).toBe(true);
+    const html = renderToStaticMarkup(
+      <UpdateProgressContent {...progress} state={state} operation={operation} onClose={noop} />
+    );
+    expect(html).toContain('Unknown step (a_later_phase)');
+    expect(html).toContain('>Close<');
+  });
+
   test('restart, Move and Setup each finish a permission wait with their own click', () => {
     for (const [kind, action, again] of [
       ['restart', 'Finish restart', 'It does not restart the daemon again.'],
       ['move', 'Finish move', 'It only checks the daemon again.'],
       ['setup', 'Finish setup', 'It does not set up the daemon again.'],
     ] as const) {
-      const copy = permissionPendingCopy(kind);
+      const copy = pendingCopy(kind, 'permission_pending');
       expect(copy.action).toBe(action);
       expect(copy.hint).toContain('Privacy & Security → Files and Folders');
       expect(copy.hint).toContain(`then click ${action}.`);
       expect(copy.hint).toContain(again);
+
+      // Still starting: the same click, and nothing to allow.
+      const starting = pendingCopy(kind, 'startup_pending');
+      expect(starting.title).toBe('The daemon is still starting.');
+      expect(starting.action).toBe(action);
+      expect(starting.hint).toContain(`click ${action}`);
+      expect(starting.hint).toContain(again);
+      expect(starting.hint).not.toContain('Files and Folders');
     }
   });
 

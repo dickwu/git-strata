@@ -16,6 +16,7 @@
 pub(crate) mod bounded;
 pub mod launchctl;
 pub mod scope;
+pub mod start_wait;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use serde_json::{Value, json};
 use strata_types::Code;
 
 use crate::error::GuiError;
+use crate::service::start_wait::{STARTING_CAP, StartWait};
 use crate::update::Clock;
 
 /// The legacy agent's label (strata_daemon::AGENT_LABEL; the desktop may
@@ -220,7 +222,10 @@ pub struct Started {
 #[derive(Clone, Copy, Debug)]
 pub struct WaitPolicy {
     pub interval: Duration,
+    /// Time without a `starting` answer: no answer, or no store.
     pub timeout: Duration,
+    /// The whole wait, time spent `starting` included.
+    pub cap: Duration,
 }
 
 impl WaitPolicy {
@@ -229,7 +234,25 @@ impl WaitPolicy {
     pub const PRODUCTION: WaitPolicy = WaitPolicy {
         interval: Duration::from_millis(500),
         timeout: Duration::from_secs(30),
+        cap: STARTING_CAP,
     };
+
+    fn wait(&self) -> StartWait {
+        StartWait::new(Instant::now(), self.timeout, self.cap)
+    }
+
+    /// Count a reading of the daemon. An error once no further interval
+    /// fits; `last` words a timeout.
+    fn charge(&self, wait: &mut StartWait, seen: &Seen, last: &Seen) -> Result<(), GuiError> {
+        wait.read(Instant::now(), matches!(seen, Seen::Recovering { .. }));
+        if wait.left() >= self.interval {
+            Ok(())
+        } else if wait.capped() {
+            Err(GuiError::still_starting())
+        } else {
+            Err(GuiError::start_waited(last, self.timeout.as_secs()))
+        }
+    }
 }
 
 /// errno values the daemon's store wait reports while TCC has not decided
@@ -279,8 +302,7 @@ fn classify(res: &Result<Value, GuiError>) -> Seen {
                 .and_then(|v| serde_json::from_value::<StartupProgress>(v.clone()).ok());
             Seen::Recovering { startup_progress }
         }
-        // daemon_down, daemon_timeout, request_in_flight (the window's own
-        // poll got there first) and anything else: keep waiting.
+        // daemon_down, daemon_timeout and anything else: keep waiting.
         _ => Seen::Down,
     }
 }
@@ -328,6 +350,15 @@ impl GuiError {
                 json!({ "reason": "start_timeout", "seconds": secs }),
             ),
         }
+    }
+
+    /// Not a failure: the daemon answers, and it goes on starting.
+    pub(crate) fn still_starting() -> GuiError {
+        GuiError::new(
+            Code::Busy,
+            "the daemon is still starting",
+            json!({ "reason": "still_starting" }),
+        )
     }
 
     pub fn start_in_flight() -> GuiError {
@@ -459,8 +490,8 @@ where
     }
 }
 
-/// Probe until the daemon answers or `policy.timeout` passes. Progress is
-/// sent only when it changes.
+/// Probe until the daemon answers or `policy` runs out. Progress is sent only
+/// when it changes.
 pub async fn wait_ready<F, Fut>(
     mut probe: F,
     policy: WaitPolicy,
@@ -471,6 +502,7 @@ where
     Fut: Future<Output = Result<Value, GuiError>>,
 {
     let started = Instant::now();
+    let mut wait = policy.wait();
     let mut last = Seen::Down;
     let mut sent: Option<Progress> = None;
     let mut send = |p: Progress, progress: &mut (dyn FnMut(Progress) + Send)| {
@@ -499,11 +531,9 @@ where
         // A daemon that has answered once and then drops (a respawn) keeps
         // the more telling earlier reading.
         if seen != Seen::Down {
-            last = seen;
+            last = seen.clone();
         }
-        if started.elapsed() + policy.interval > policy.timeout {
-            return Err(GuiError::start_waited(&last, policy.timeout.as_secs()));
-        }
+        policy.charge(&mut wait, &seen, &last)?;
         tokio::time::sleep(policy.interval).await;
     }
 }
@@ -868,6 +898,7 @@ impl Starter {
             .map_err(|e| GuiError::internal(format!("launchctl call panicked: {e}")))??
         };
         action = launched;
+        let mut policy = self.policy;
         let mut probe = probe;
         if let Some(store) = observing {
             action = Action::Observed;
@@ -877,9 +908,12 @@ impl Starter {
                 dir,
                 baseline: shutdown_baseline,
             };
-            observe_running(&mut probe, self.policy, sm, watched, store).await?;
+            let begun = Instant::now();
+            observe_running(&mut probe, policy, sm, watched, store).await?;
+            // Start holds the lifecycle lock for both waits: one cap.
+            policy.cap = policy.cap.saturating_sub(begun.elapsed());
         }
-        let waited = wait_ready(probe, self.policy, progress).await?;
+        let waited = wait_ready(probe, policy, progress).await?;
         Ok(Started {
             action,
             waited_ms: waited.as_millis() as u64,
@@ -913,10 +947,11 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<Value, GuiError>>,
 {
-    let started = Instant::now();
+    let mut wait = policy.wait();
     let mut store = Some(store);
     loop {
-        if classify(&probe().await) == Seen::Ready {
+        let seen = classify(&probe().await);
+        if seen == Seen::Ready {
             return Ok(());
         }
         let journal = store.take().expect("observing journal");
@@ -951,12 +986,7 @@ where
             Err(e) => return Err(e),
         }
         store = Some(journal);
-        if started.elapsed() + policy.interval > policy.timeout {
-            return Err(GuiError::start_waited(
-                &Seen::Down,
-                policy.timeout.as_secs(),
-            ));
-        }
+        policy.charge(&mut wait, &seen, &Seen::Down)?;
         tokio::time::sleep(policy.interval).await;
     }
 }

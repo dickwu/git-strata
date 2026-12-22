@@ -52,6 +52,8 @@ export const statusBarCopy = {
     catalogGrowth: (n: number | undefined) =>
       n === undefined ? 'The catalog has grown' : `The catalog has ${n} generations`,
     staleRefLock: (repo: string) => `Removed a stale ref lock${repo ? ` · ${repo}` : ''}`,
+    publishStagingLeft: (id: string, path: string) =>
+      `${id ? `Publish ${id}` : 'A publish'} left its staging directory behind${path ? `: ${path}` : ''}`,
     publishRunning: 'A publish is running',
     autoRebaseStuck: (repo: string, session: string | undefined, reason: string) =>
       `Auto-rebase stuck: ${repo}${session ? ` · ${session}` : ''} (${reason.replace(/_/g, ' ') || 'see details'})`,

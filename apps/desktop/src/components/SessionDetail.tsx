@@ -5,6 +5,7 @@ import { compactTime, copy, fullTime } from '@/lib/copy';
 import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
 import { useSession } from '@/lib/queries';
+import { isDaemonStarting } from '@/lib/startupProgress';
 import {
   conflictItems,
   mainEditWarning,
@@ -29,10 +30,13 @@ export function SessionDetailModal({
   id,
   interval,
   daemon,
+  daemonError,
 }: {
   id: string | null;
   interval: number | false;
   daemon?: DaemonStatus;
+  /** Why daemon_status failed, if it did. */
+  daemonError?: unknown;
 }) {
   const openSession = useNav((s) => s.openSession);
   return (
@@ -47,7 +51,7 @@ export function SessionDetailModal({
       classNames={{ body: 'session-modal-body' }}
       title={id && <DetailTitle id={id} interval={interval} />}
     >
-      {id && <DetailBody id={id} interval={interval} daemon={daemon} />}
+      {id && <DetailBody id={id} interval={interval} daemon={daemon} daemonError={daemonError} />}
     </Modal>
   );
 }
@@ -83,12 +87,16 @@ export function DetailBody({
   id,
   interval,
   daemon,
+  daemonError,
 }: {
   id: string;
   interval: number | false;
   daemon?: DaemonStatus;
+  daemonError?: unknown;
 }) {
   const q = useSession(id, interval);
+  // A `starting` answer to this read may be old; daemon_status has the current one.
+  const error = isDaemonStarting(q.error) ? daemonError : q.error;
   const d = sessionDetail(q.data, id, daemon);
   const t = copy.detail;
   const now = new Date(useNow());
@@ -102,8 +110,8 @@ export function DetailBody({
         alignContent: 'start',
       }}
     >
-      {q.isPending && <Spin style={{ justifySelf: 'center', padding: 24 }} />}
-      {q.isError && <ErrorNote error={q.error} />}
+      {!q.data && !error && <Spin style={{ justifySelf: 'center', padding: 24 }} />}
+      {error ? <ErrorNote error={error} /> : null}
       {q.isSuccess && !d && <Empty description={t.notFound} />}
       {d && (
         <>

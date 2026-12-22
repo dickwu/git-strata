@@ -1,7 +1,7 @@
 import { drainErrorCopy, drainingText } from './drainBlockers';
 import { reason } from './tauri';
 import type { UpdateState } from './types';
-import { SCHEMA_ACKNOWLEDGEMENT_REQUIRED, type UpdateOperation } from './update';
+import { SCHEMA_ACKNOWLEDGEMENT_REQUIRED, type PendingPhase, type UpdateOperation } from './update';
 
 export const DAEMON_LOG = '~/Library/Application Support/git-strata/daemon.err.log';
 export const SKILL_COMMAND = 'npx skills update git-strata -g';
@@ -62,6 +62,10 @@ export function updateCopy(
       return PERMISSION_WAIT;
     case 'permission_pending':
       return 'The daemon is waiting for macOS permission (Files and Folders)';
+    case 'waiting_startup':
+      return startupWait(state.stage);
+    case 'startup_pending':
+      return `The daemon is still starting${state.stage ? `: ${state.stage}` : ''}`;
     case 'cancelled':
       return kind === 'restart' ? 'Restart cancelled' : 'Update cancelled';
     case 'not_starting':
@@ -77,6 +81,9 @@ export function updateCopy(
       return 'Install a matching or newer GIT STRATA';
     case 'fence_uncertain':
       return 'Could not confirm the daemon stopped';
+    // Not in a release: updatePhaseContract.test.ts compares the phases of both sides.
+    default:
+      return `Unknown step (${(state as { phase: string }).phase})`;
   }
 }
 
@@ -163,27 +170,48 @@ function formatMb(bytes: number): string {
 /** The wait for the macOS Files and Folders prompt: one line for the update, Move and Setup. */
 export const PERMISSION_WAIT = 'Waiting for macOS permission (Files and Folders)…';
 
-export type PermissionPendingKind = 'restart' | 'move' | 'setup';
+/** The wait for a daemon that opens its store: one line for the update, Move and Setup. */
+export const startupWait = (stage?: string) =>
+  `The daemon is starting${stage ? `: ${stage}` : ''}…`;
+
+export type PendingKind = 'restart' | 'move' | 'setup';
 
 /**
- * A restart, Move or Setup whose budget ended on the macOS permission
- * prompt: what to allow, and the one click that finishes without starting
- * the operation over.
+ * A restart, Move or Setup that ended before the daemon was ready: why, and
+ * the one click that finishes without starting the operation over. Without a
+ * phase the reason is not known (the Daemon panel was opened again since).
  */
-export function permissionPendingCopy(kind: PermissionPendingKind): {
-  action: string;
-  hint: string;
-} {
+export function pendingCopy(
+  kind: PendingKind,
+  phase?: PendingPhase
+): { action: string; title: string; hint: string } {
   const action = { restart: 'Finish restart', move: 'Finish move', setup: 'Finish setup' }[kind];
   const again = {
     restart: 'It does not restart the daemon again.',
     move: 'It only checks the daemon again.',
     setup: 'It does not set up the daemon again.',
   }[kind];
-  return {
-    action,
-    hint: `Allow access in System Settings → Privacy & Security → Files and Folders, then click ${action}. ${again}`,
-  };
+  const where = 'System Settings → Privacy & Security → Files and Folders';
+  switch (phase) {
+    case 'permission_pending':
+      return {
+        action,
+        title: 'The daemon is waiting for macOS permission.',
+        hint: `Allow access in ${where}, then click ${action}. ${again}`,
+      };
+    case 'startup_pending':
+      return {
+        action,
+        title: 'The daemon is still starting.',
+        hint: `Nothing failed: a large store takes longer to open. Later, click ${action}. ${again}`,
+      };
+    default:
+      return {
+        action,
+        title: 'The daemon was not ready yet.',
+        hint: `If macOS asks for access, allow it in ${where}. Then click ${action}. ${again}`,
+      };
+  }
 }
 
 export const DISCARD_STALE_UPDATE = 'Discard stale update';

@@ -5,7 +5,8 @@ import { useRef, useState } from 'react';
 import { drainErrorCopy, drainingText } from '@/lib/drainBlockers';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateState } from '@/lib/types';
-import { PERMISSION_WAIT, permissionPendingCopy } from '@/lib/updateCopy';
+import { pendingPhase } from '@/lib/update';
+import { PERMISSION_WAIT, pendingCopy, startupWait } from '@/lib/updateCopy';
 import { BusyLine } from './BusyLine';
 import css from './UpdateDialog.module.css';
 
@@ -45,6 +46,8 @@ function progressText(state: UpdateState | null): string {
       return 'Waiting for the daemon to answer…';
     case 'waiting_permission':
       return PERMISSION_WAIT;
+    case 'waiting_startup':
+      return startupWait(state.stage);
     default:
       return 'Checking the current LaunchAgent…';
   }
@@ -112,8 +115,9 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
   const repair = incomplete && detail.retry_move !== true;
   const needsServiceExit = repair && detail.confirm_service_exit === true;
   const done = state?.phase === 'done';
-  // The budget ended on the permission prompt; the record stays at its verify phase.
-  const pending = state?.phase === 'permission_pending';
+  // The wait ended before the daemon was ready; the record stays at its verify phase.
+  const pending = pendingPhase(state);
+  const pendingText = pendingCopy('move', pending);
   const cancelled = state?.phase === 'cancelled';
   const restored = state?.phase === 'restored';
   const finished = done || cancelled || restored;
@@ -191,7 +195,7 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
   }
 
   const buttonText = pending
-    ? permissionPendingCopy('move').action
+    ? pendingText.action
     : repair
       ? 'Check repair'
       : review
@@ -235,7 +239,7 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
           ) : (
             <>
               <Button onClick={() => setOpen(false)}>Close</Button>
-              {offersCancelSavedMove({ resume, finished, pending, kind }) && (
+              {offersCancelSavedMove({ resume, finished, pending: !!pending, kind }) && (
                 <Button onClick={() => move('cancel')}>Cancel saved move</Button>
               )}
               {repair && detail.can_resume === true && (
@@ -266,12 +270,7 @@ export function MoveDaemon({ mode, onMoved }: { mode: MoveDaemonMode; onMoved?: 
           {done && <Alert type="success" showIcon title="The app’s daemon is running." />}
           {cancelled && <Alert type="info" showIcon title="The daemon move was cancelled." />}
           {pending && !running && (
-            <Alert
-              type="info"
-              showIcon
-              title="The daemon is waiting for macOS permission."
-              description={permissionPendingCopy('move').hint}
-            />
+            <Alert type="info" showIcon title={pendingText.title} description={pendingText.hint} />
           )}
           {restored && (
             <Alert

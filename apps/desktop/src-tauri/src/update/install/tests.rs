@@ -1,9 +1,13 @@
 use super::*;
+use crate::service::start_wait::STARTING_CAP;
 use crate::update::bundle::{VerifiedBundle, probe_bundle};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 const FROM: &str = "0.3.0";
 const TO: &str = "0.3.1";
+/// The running app ([`FROM`]) records its own compiled schema; the update ([`TO`]) migrates.
+const FROM_SCHEMA: u32 = STORE_SCHEMA;
+const TO_SCHEMA: u32 = STORE_SCHEMA + 1;
 const PID: u32 = 42;
 
 #[derive(Clone, Copy)]
@@ -44,6 +48,10 @@ enum Boot {
     Ready,
     Codesign(u64),
     Permission(u64),
+    /// The process is up at once and answers `starting` for this long.
+    Starting(u64),
+    /// As `Starting`, but then the process is gone for good.
+    Crashes(u64),
     Never,
 }
 
@@ -212,7 +220,7 @@ impl Default for FakeState {
             exchange_refused: false,
             expected_target_recovery: None,
             stop_during_prepare: false,
-            retained_schema: Some(7),
+            retained_schema: Some(FROM_SCHEMA),
             confirmed_schemas: Vec::new(),
             consent: true,
             replace_during_confirmation: None,
@@ -315,7 +323,17 @@ impl Fake {
         if let Some(boot_at) = state.boot_at {
             let ready = match state.boot {
                 Boot::Ready => true,
-                Boot::Codesign(delay) | Boot::Permission(delay) => now >= boot_at + delay,
+                Boot::Codesign(delay) | Boot::Permission(delay) | Boot::Starting(delay) => {
+                    now >= boot_at + delay
+                }
+                Boot::Crashes(delay) => {
+                    if now >= boot_at + delay {
+                        state.pid = None;
+                        state.last_exit = 1;
+                        state.boot = Boot::Never;
+                    }
+                    false
+                }
                 Boot::Never => false,
             };
             if ready {
@@ -346,7 +364,11 @@ impl Fake {
         state.loaded = true;
         state.lease = false;
         state.last_exit = i32::from(matches!(state.boot, Boot::Codesign(_)));
-        state.pid = matches!(state.boot, Boot::Permission(_)).then_some(PID + 10);
+        state.pid = matches!(
+            state.boot,
+            Boot::Permission(_) | Boot::Starting(_) | Boot::Crashes(_)
+        )
+        .then_some(PID + 10);
         state.boot_at = Some(self.seconds());
         if op == "bootstrap" && state.frozen_bootout_after_bootstrap {
             state.frozen_bootout_after_bootstrap = false;
@@ -381,7 +403,11 @@ impl Fake {
     fn info(version: &str) -> BundleInfo {
         BundleInfo {
             version: version.into(),
-            store_schema: if version == FROM { 7 } else { 8 },
+            store_schema: if version == FROM {
+                FROM_SCHEMA
+            } else {
+                TO_SCHEMA
+            },
             downgrade_floor: FROM.into(),
         }
     }
@@ -452,8 +478,8 @@ impl Harness {
             phase: phase.name().into(),
             from: FROM.into(),
             to: TO.into(),
-            from_schema: 7,
-            to_schema: 8,
+            from_schema: FROM_SCHEMA,
+            to_schema: TO_SCHEMA,
             to_floor: FROM.into(),
             from_daemon: predecessor.then_some(DaemonIdentity {
                 pid: PID,
@@ -470,7 +496,7 @@ impl Harness {
 
     async fn install(&self) -> InstallOutcome {
         self.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap()
     }
@@ -798,6 +824,17 @@ impl InstallDaemon for Fake {
                     json!({"reason": "store_unavailable", "last_error": {"detail": {"errno": 13}}}),
                 ));
             }
+            if state.boot_at.is_some() && matches!(state.boot, Boot::Starting(_) | Boot::Crashes(_))
+            {
+                return Err(GuiError::new(
+                    Code::Busy,
+                    "git-stratad is starting",
+                    json!({"reason": "starting", "startup_progress": {
+                        "stage": "migrating_store", "label": "Migrating store schema",
+                        "elapsed_ms": 0, "indeterminate": true,
+                    }}),
+                ));
+            }
             if state.seal_at.is_some_and(|at| self.seconds() > at)
                 && matches!(state.stop, Stop::Loop | Stop::RespawnExitsClean)
             {
@@ -825,7 +862,7 @@ impl InstallDaemon for Fake {
                 "pid": state.answering_pid.unwrap_or(pid),
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
                 "version": state.answering_version.unwrap_or(state.daemon_version),
-                "store_schema": 7,
+                "store_schema": FROM_SCHEMA,
                 "features": features,
                 "inflight": if busy {vec![json!({"phase": "confirming"})]} else {vec![]},
                 "holds": if busy {vec![json!({"origin": "background"})]} else {vec![]},
@@ -1048,7 +1085,7 @@ impl InstallHost for Fake {
         target: &'a BundleInfo,
     ) -> UpdateFuture<'a, Result<bool, GuiError>> {
         Box::pin(async move {
-            assert_eq!(target.store_schema, 8);
+            assert_eq!(target.store_schema, TO_SCHEMA);
             let mut state = self.data();
             self.record(&mut state, "confirm_schema");
             state.confirmed_schemas.push(live_schema);
@@ -1467,7 +1504,7 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
     h.fake.data().config_dir = Some(config.clone());
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1518,7 +1555,7 @@ async fn a_cli_stop_after_the_recovery_start_click_holds() {
     h.fake.data().config_dir = Some(config.clone());
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1557,7 +1594,7 @@ async fn a_cli_stop_during_the_recovery_start_preflight_holds() {
     h.fake.data().config_dir = Some(config.clone());
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1640,7 +1677,7 @@ async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
     let mut states = Vec::new();
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |s| states.push(s))
+            .install(TO, Some(TO_SCHEMA), &mut |s| states.push(s))
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1684,7 +1721,10 @@ async fn preparation_rechecks_the_signed_schema_after_the_daemon_goes_down() {
             f.retained_schema = None;
             f.consent = consent;
         }
-        let outcome = h.coordinator.install(TO, Some(8), &mut |_| {}).await;
+        let outcome = h
+            .coordinator
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
+            .await;
         assert_eq!(h.fake.data().confirmed_schemas, [None]);
         assert!(!h.fake.trace().contains(&"acquire"));
         if consent {
@@ -1742,7 +1782,7 @@ async fn an_unresolved_move_refuses_install_before_preparation() {
         .unwrap();
     let error = h
         .coordinator
-        .install(TO, Some(8), &mut |_| {})
+        .install(TO, Some(TO_SCHEMA), &mut |_| {})
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("update_move_pending"));
@@ -1758,7 +1798,7 @@ async fn renews_drain_and_cancel_releases_the_lease_without_a_seal() {
     let mut requested = false;
     let result = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if let UpdateState::Draining {
                 inflight,
                 background,
@@ -1816,7 +1856,7 @@ async fn soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited() {
     let mut waited = 0;
     let outcome = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if let UpdateState::Draining { waited_s, .. } = state {
                 waited = waited.max(waited_s);
             }
@@ -1991,7 +2031,7 @@ async fn an_install_that_loses_ownership_leaves_the_successors_soft_phase_alone(
     h.fake.data().replace_txn_in_soft_wait = true;
     let error = h
         .coordinator
-        .install(TO, Some(8), &mut |_| {})
+        .install(TO, Some(TO_SCHEMA), &mut |_| {})
         .await
         .unwrap_err();
     assert!(!h.fake.data().replace_txn_in_soft_wait, "replaced");
@@ -2011,7 +2051,7 @@ async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
     let mut requested = false;
     let outcome = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if matches!(state, UpdateState::Draining { .. }) && h.fake.seconds() >= 3 && !requested
             {
                 h.coordinator.cancel().unwrap();
@@ -2037,7 +2077,7 @@ async fn cancelling_with_an_expired_drain_lease_finishes_without_sealing() {
     h.fake.data().drain_busy_until = 90;
     let outcome = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if matches!(state, UpdateState::Draining { .. }) {
                 h.fake.data().lease = false;
                 h.coordinator.cancel().unwrap();
@@ -2241,7 +2281,7 @@ async fn not_serving_accepts_nonzero_exit_and_cancels_by_reenabling() {
         }
         let result = h
             .coordinator
-            .install(TO, Some(8), &mut |state| {
+            .install(TO, Some(TO_SCHEMA), &mut |state| {
                 if cancel && state == UpdateState::Stopping {
                     h.coordinator.cancel().unwrap();
                 }
@@ -2293,7 +2333,7 @@ async fn slow_sealed_cancel_is_saved_then_waits_for_exit_and_kickstarts() {
     let mut saw_slow = false;
     let result = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if !saw_slow && matches!(state, UpdateState::StopDetail { slow: true, .. }) {
                 assert_eq!(h.fake.seconds(), 120);
                 h.coordinator.cancel().unwrap();
@@ -2631,7 +2671,7 @@ async fn failed_bootout_preflight_restores_label_and_relaunch_verifies_daemon() 
     }
     let error = h
         .coordinator
-        .install(TO, Some(8), &mut |_| {})
+        .install(TO, Some(TO_SCHEMA), &mut |_| {})
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("start_timeout"));
@@ -2688,7 +2728,10 @@ async fn outcome_comes_from_verified_files_and_failed_restore_keeps_the_fence() 
             f.swap = swap;
             f.restore_ok = restore;
         }
-        let result = h.coordinator.install(TO, Some(8), &mut |_| {}).await;
+        let result = h
+            .coordinator
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
+            .await;
         if restore {
             assert_eq!(result.unwrap(), outcome);
         } else {
@@ -3172,6 +3215,101 @@ async fn restart_tolerates_one_codesign_exit_and_pauses_the_budget_for_tcc() {
     }
 }
 
+/// The first start of v0.3.15 migrates the store and answers `starting`
+/// until it has finished. However long that takes, the update is not failed
+/// for it.
+#[tokio::test]
+async fn time_spent_starting_does_not_use_up_the_update_start_budget() {
+    let h = Harness::new();
+    h.fake.data().boot = Boot::Starting(300);
+    assert_eq!(h.install().await, InstallOutcome::Relaunch);
+    let installed_at = h.fake.seconds();
+    let mut states = Vec::new();
+    assert_eq!(
+        h.app(TO).reconcile(&mut |s| states.push(s)).await.unwrap(),
+        Some(InstallOutcome::Updated)
+    );
+    assert_eq!(h.fake.seconds() - installed_at, 300);
+    assert_eq!(states.last(), Some(&UpdateState::Done));
+    assert!(h.txn().is_none());
+}
+
+/// The app was quit during the migration and opened again once the start was
+/// older than the whole budget: the daemon's first answer decides.
+#[tokio::test]
+async fn an_app_reopened_while_the_daemon_is_still_starting_keeps_waiting() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingDaemon, false, Some(true));
+    h.coordinator
+        .store
+        .edit_install(&txn, None, |details| {
+            details.start_requested_ms = Some(unix_millis(h.fake.now()));
+            details.loaded_seen = true;
+        })
+        .unwrap();
+    h.boot_as(Boot::Starting(500));
+    h.fake.sleep(Duration::from_secs(400)).await;
+    assert_eq!(h.reconcile().await, InstallOutcome::Updated);
+    assert_eq!(h.fake.seconds(), 500);
+    assert!(h.txn().is_none());
+}
+
+/// The app was opened again while macOS still asked about the volume. The
+/// migration that follows the user's answer is not charged for that time.
+#[tokio::test]
+async fn an_app_reopened_on_the_permission_prompt_waits_for_the_migration_after_it() {
+    let h = Harness::new();
+    let txn = h.record(Phase::WaitingDaemon, false, Some(true));
+    h.coordinator
+        .store
+        .edit_install(&txn, None, |details| {
+            details.start_requested_ms = Some(unix_millis(h.fake.now()));
+            details.loaded_seen = true;
+        })
+        .unwrap();
+    h.boot_as(Boot::Permission(900));
+    h.fake.sleep(Duration::from_secs(400)).await;
+    let mut states = Vec::new();
+    let outcome = h
+        .app(TO)
+        .reconcile(&mut |state| {
+            if state == UpdateState::WaitingPermission {
+                h.fake.data().boot = Boot::Starting(500);
+            }
+            states.push(state);
+        })
+        .await
+        .unwrap();
+    assert!(states.contains(&UpdateState::WaitingPermission));
+    assert_eq!(outcome, Some(InstallOutcome::Updated));
+    assert_eq!(h.fake.seconds(), 500);
+}
+
+/// Only the `starting` answers are free: a daemon that is gone after them
+/// still fails the update, with the same way back as before.
+#[tokio::test]
+async fn a_daemon_that_dies_after_starting_fails_the_update() {
+    let h = Harness::new();
+    h.fake.data().boot = Boot::Crashes(200);
+    assert_eq!(h.install().await, InstallOutcome::Relaunch);
+    let installed_at = h.fake.seconds();
+    let mut failed_at = None;
+    let error = h
+        .app(TO)
+        .reconcile(&mut |state| {
+            if matches!(state, UpdateState::DaemonFailed { .. }) {
+                failed_at = Some(h.fake.seconds());
+            }
+        })
+        .await
+        .unwrap_err();
+    // Its last answer came one second before it was gone.
+    assert_eq!(failed_at, Some(installed_at + 199 + START_BUDGET.as_secs()));
+    assert_eq!(error.detail["reason"], "start_timeout");
+    assert_eq!(error.detail["rollback_path"], "not_serving");
+    assert!(h.txn().is_some());
+}
+
 #[tokio::test]
 async fn restart_timeout_starts_at_bootstrap_and_checks_version_and_launchd_pid() {
     for (boot, pid, version, predecessor, expected) in [
@@ -3293,7 +3431,7 @@ async fn failed_fencing_write_after_disable_restores_the_label_and_leaves_a_reco
         } else {
             h.fake.data().disable = Disable::JournalWriteFails;
             h.coordinator
-                .install(TO, Some(8), &mut |_| {})
+                .install(TO, Some(TO_SCHEMA), &mut |_| {})
                 .await
                 .unwrap_err()
         };
@@ -3673,7 +3811,7 @@ async fn signed_fake_update_drains_over_the_socket_and_finishes_after_relaunch()
 
 #[tokio::test]
 async fn explicit_rollback_restores_only_with_verified_store_schema() {
-    for schema in [7u32, 8] {
+    for schema in [FROM_SCHEMA, TO_SCHEMA] {
         let h = Harness::new();
         let txn = h.record(Phase::WaitingDaemon, false, Some(true));
         {
@@ -3693,7 +3831,7 @@ async fn explicit_rollback_restores_only_with_verified_store_schema() {
         fs::write(&txn.rollback_zip, b"verified old archive fixture").unwrap();
         let app = h.app(TO);
         let result = app.rollback_to_previous(&config, &root, &mut |_| {}).await;
-        if schema == 7 {
+        if schema == FROM_SCHEMA {
             assert!(result.unwrap());
             assert_eq!(
                 h.fake.trace(),
@@ -3719,7 +3857,7 @@ fn prepare_explicit_rollback(h: &Harness, txn: &Txn) -> (PathBuf, PathBuf) {
     fs::write(
         config.join("store_state.json"),
         json!({
-            "root": root, "user_version": 7, "migrated_from": null, "at": "2026-01-01T00:00:00Z"
+            "root": root, "user_version": FROM_SCHEMA, "migrated_from": null, "at": "2026-01-01T00:00:00Z"
         })
         .to_string(),
     )
@@ -4945,7 +5083,7 @@ impl Harness {
         let prepared = coordinator
             .adapters
             .host
-            .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+            .prepare(TO, Some(TO_SCHEMA), Some(FROM_SCHEMA), &zip, &mut |_| {})
             .await?;
         let mut txn = self.record(Phase::Draining, true, None);
         assert!(
@@ -5002,7 +5140,7 @@ async fn a_restart_seal_refused_as_not_idle_is_retried() {
         .coordinator
         .adapters
         .host
-        .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+        .prepare(TO, Some(TO_SCHEMA), Some(FROM_SCHEMA), &zip, &mut |_| {})
         .await
         .unwrap();
     let mut txn = h.record(Phase::Draining, true, None);
@@ -5110,11 +5248,17 @@ impl Harness {
     /// A loaded job whose daemon process waits on the volume-permission
     /// prompt for `seconds`, then serves `TO`.
     fn boot_behind_permission(&self, seconds: u64) {
+        self.boot_as(Boot::Permission(seconds));
+    }
+
+    /// A loaded job whose daemon process, started now, boots as `boot` and
+    /// then serves `TO`.
+    fn boot_as(&self, boot: Boot) {
         let mut f = self.fake.data();
         f.bundle = Some(TO);
         f.daemon_version = TO;
         f.loaded = true;
-        f.boot = Boot::Permission(seconds);
+        f.boot = boot;
         f.pid = Some(PID + 10);
         f.boot_at = Some(self.fake.seconds());
     }
@@ -5178,6 +5322,69 @@ async fn a_permission_wait_without_an_open_transaction_is_bounded() {
         states.last(),
         Some(UpdateState::DaemonFailed { reason }) if reason == "waiting_permission"
     ));
+    drop(scope);
+}
+
+/// The app holds the lifecycle lock for a starting daemon for ten minutes at
+/// most. After that it lets go across every sleep, as on the permission
+/// prompt, but goes on: nothing else would close the update once the daemon
+/// serves.
+#[tokio::test]
+async fn a_starting_wait_lets_go_of_the_lock_at_the_cap_and_goes_on() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.record(Phase::WaitingDaemon, false, Some(true));
+    h.boot_as(Boot::Starting(700));
+    let scope = c.hold().unwrap();
+    h.probe_sleeps();
+    let start = h.fake.seconds();
+    let mut states = Vec::new();
+    c.wait_ready(TO, None, None, false, None, &mut |s| states.push(s))
+        .await
+        .unwrap();
+    assert_eq!(h.fake.seconds() - start, 700);
+    let sleeps = h.sleeps();
+    let held = sleeps.iter().take_while(|free| !**free).count();
+    assert_eq!(held as u64, STARTING_CAP.as_secs());
+    assert!(sleeps[held..].iter().all(|free| *free));
+    assert!(
+        c.lifecycle.try_lock().is_err(),
+        "held again for the next step"
+    );
+    // Said once, not every second.
+    assert_eq!(
+        states[1..],
+        [UpdateState::WaitingStartup {
+            stage: Some("Migrating store schema".into())
+        }]
+    );
+    drop(scope);
+}
+
+/// Without an open transaction nothing may let go of the lock, so the cap
+/// ends the wait. The daemon goes on: that is not a failure.
+#[tokio::test]
+async fn a_starting_wait_without_an_open_transaction_ends_at_the_cap() {
+    let h = Harness::new();
+    let c = &h.coordinator;
+    h.boot_as(Boot::Starting(900));
+    let scope = c.hold().unwrap();
+    h.probe_sleeps();
+    let start = h.fake.seconds();
+    let mut states = Vec::new();
+    let error = c
+        .wait_ready(TO, None, None, false, None, &mut |s| states.push(s))
+        .await
+        .unwrap_err();
+    assert_eq!(error.reason(), Some("still_starting"));
+    assert_eq!(h.fake.seconds() - start, STARTING_CAP.as_secs());
+    assert!(h.sleeps().iter().all(|free| !free), "never let go");
+    assert_eq!(
+        states.last(),
+        Some(&UpdateState::StartupPending {
+            stage: Some("Migrating store schema".into())
+        })
+    );
     drop(scope);
 }
 

@@ -26,18 +26,15 @@ export function DaemonStarting({
   const p = progress ?? parseStartupProgress(error) ?? FALLBACK_PROGRESS;
   const summary = startupProgressSummary(p);
   return (
-    <section
-      className={css.card}
-      role="status"
-      aria-live="polite"
-      data-testid="daemon-starting"
-      data-stage={p.stage}
-    >
+    <section className={css.card} data-testid="daemon-starting" data-stage={p.stage}>
       <div className={css.header}>
         <div className={css.titleGroup}>
           <span className={css.pulse} aria-hidden="true" />
           <span className={css.title}>Daemon starting</span>
-          <span className={css.stage}>{summary.label}</span>
+          {/* Only the stage is live: the figures change on every poll. */}
+          <span className={css.stage} role="status" aria-live="polite">
+            {summary.label}
+          </span>
         </div>
         {summary.countText && <span className={css.figure}>{summary.countText}</span>}
       </div>
@@ -58,14 +55,13 @@ export function DaemonStarting({
   );
 }
 
-/** Compact inline startup progress bar for the Start daemon button row. */
+/** Compact startup bar and figures for the Start daemon button row, which names the stage. */
 export function DaemonStartingInline({ progress }: { progress: StartupProgress }) {
   const p = normalizeStartupProgress(progress) ?? FALLBACK_PROGRESS;
   const summary = startupProgressSummary(p);
   const detail = [summary.countText, summary.metaText].filter(Boolean).join(' · ');
   return (
     <span className={css.inline} data-testid="daemon-starting-inline" data-stage={p.stage}>
-      <span>{summary.label}</span>
       <progress
         className={`${css.track} ${css.inlineTrack}`}
         aria-label={summary.label}

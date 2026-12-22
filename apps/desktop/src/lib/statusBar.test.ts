@@ -210,6 +210,21 @@ describe('warning classification', () => {
     expect(views.slice(5).every((v) => v.cls === 'notice' && v.sev === 'muted')).toBe(true);
   });
 
+  test('a staging directory a publish left is a modal notice that names both', () => {
+    const path = '/Volumes/Work/.strata/sessions/s-1/.strata-publish-tool-42';
+    const left = { PublishStagingLeft: { id: 42, repo: 'tool', path } };
+    expect(classifyWarning(left, NOW)).toMatchObject({
+      cls: 'notice',
+      sev: 'muted',
+      repo: 'tool',
+      text: `Publish 42 left its staging directory behind: ${path}`,
+    });
+    expect(allChips(input(daemon([left])))).toEqual([]);
+    expect(classifyWarning({ PublishStagingLeft: {} }, NOW).text).toBe(
+      'A publish left its staging directory behind'
+    );
+  });
+
   test('malformed and future warning shapes remain safe modal notices', () => {
     for (const w of [null, 42, [], {}, { A: {}, B: {} }, { FutureWarning: null }]) {
       expect(classifyWarning(w, NOW)).toMatchObject({ cls: 'notice', sev: 'muted', raw: w });

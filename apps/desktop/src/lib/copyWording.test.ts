@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { copy } from './copy';
 import { buildEntries } from './palette';
-import { PERMISSION_WAIT, updateCopy } from './updateCopy';
+import { PERMISSION_WAIT, startupWait, updateCopy } from './updateCopy';
 
 const root = join(import.meta.dir, '..');
 const sources = (dir = root): string[] =>
@@ -31,6 +31,17 @@ describe('copy wording', () => {
     for (const f of ['MoveDaemon', 'SetupDaemon'])
       expect(read(`components/update/${f}.tsx`)).toMatch(
         /case 'waiting_permission':\s*return PERMISSION_WAIT;/
+      );
+  });
+
+  test('a starting daemon is one line used by update, Move and Setup', () => {
+    for (const stage of [undefined, 'Opening store']) {
+      expect(startupWait(stage).endsWith('…')).toBe(true);
+      expect(updateCopy({ phase: 'waiting_startup', stage })).toBe(startupWait(stage));
+    }
+    for (const f of ['MoveDaemon', 'SetupDaemon'])
+      expect(read(`components/update/${f}.tsx`)).toMatch(
+        /case 'waiting_startup':\s*return startupWait\(state\.stage\);/
       );
   });
 

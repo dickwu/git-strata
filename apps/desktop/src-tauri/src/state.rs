@@ -105,6 +105,12 @@ impl AppState {
             .poll_read(r)
             .await
     }
+    /// What Start and Setup ask the daemon they wait for. The window polls the
+    /// same status meanwhile. As a poller this joins a read that is out, and
+    /// the window waits for it instead of getting `request_in_flight`.
+    pub async fn probe_status(&self) -> Result<Value, GuiError> {
+        self.poll_read(Read::DaemonStatus).await
+    }
     /// A write is never a tray input. The window refetches after every outcome.
     pub async fn deps_approve(
         &self,

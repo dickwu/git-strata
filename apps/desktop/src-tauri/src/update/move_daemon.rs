@@ -22,7 +22,10 @@ use super::{
 };
 use crate::error::GuiError;
 use crate::service::{
-    AGENT_LABEL, ServiceManager, launchctl::BootoutTarget, plist_for_home, scope,
+    AGENT_LABEL, ServiceManager,
+    launchctl::BootoutTarget,
+    plist_for_home, scope,
+    start_wait::{STARTING_CAP, StartWait},
 };
 
 const INSTALLED_APP: &str = "/Applications/GIT STRATA.app";
@@ -735,11 +738,12 @@ impl MoveDaemon {
                 Ok(())
             }
             // The record stays in `Verify`: the next click only re-verifies.
-            // Never a rollback: the new daemon is ours and waits on the prompt.
-            Err(e) if is_permission_pending(&e) => {
-                record.permission_pending = true;
+            // Never a rollback: the new daemon is ours and waits on the
+            // prompt or is still starting.
+            Err(e) if let Some(state) = pending_state(&e) => {
+                record.permission_pending = state == UpdateState::PermissionPending;
                 self.save(Some(&record))?;
-                progress(UpdateState::PermissionPending);
+                progress(state);
                 Ok(())
             }
             // Codex l3r1 follow-up: an absence launchd could not confirm.
@@ -2005,11 +2009,11 @@ impl MoveDaemon {
     ) -> Result<(), GuiError> {
         let result = self.restore_and_verify(record, progress).await;
         if let Err(e) = result {
-            if is_permission_pending(&e) {
+            if let Some(state) = pending_state(&e) {
                 // The record stays in `VerifyLegacy`: the next click re-verifies.
-                record.permission_pending = true;
+                record.permission_pending = state == UpdateState::PermissionPending;
                 self.save(Some(record))?;
-                progress(UpdateState::PermissionPending);
+                progress(state);
                 return Ok(());
             }
             // Codex l3r1 follow-up: an unconfirmed absence; the record
@@ -2330,7 +2334,7 @@ impl MoveDaemon {
     ) -> Result<(), GuiError> {
         let clock = &self.adapters.clock;
         let since = clock.now();
-        let mut budget = VERIFY_TIMEOUT;
+        let mut wait = StartWait::new(clock.monotonic(), VERIFY_TIMEOUT, STARTING_CAP);
         let mut last_progress = None;
         // Codex l2r1 #9: pending is sticky. It starts set on a Finish move
         // click and is set by the prompt from launchd's process for this
@@ -2340,6 +2344,9 @@ impl MoveDaemon {
         // failure) never turns a pending verification into a timeout, a
         // rollback or `move_incomplete`.
         let mut pending = already_pending;
+        // How a verification that ends pending reports it: what the daemon
+        // last said it was waiting on.
+        let mut pending_on = UpdateState::PermissionPending;
         // Codex l2r2 #8: a reply whose PID still differs from launchd's
         // after a re-read; at the deadline it is the verification's error.
         let mut raced: Option<GuiError> = None;
@@ -2358,10 +2365,10 @@ impl MoveDaemon {
         // is unresolved: it keeps pending as it was, and the deadline takes
         // the confirming read before any timeout or identity error.
         let mut absent = 0_u8;
-        // Bounded (mythos 14b): the permission prompt spends the same budget,
-        // so the command's lifecycle lock is never held without a limit.
+        // Bounded (mythos 14b): the permission prompt spends the same budget
+        // and `starting` has its cap, so the command's lifecycle lock is
+        // never held without a limit.
         loop {
-            let start = clock.monotonic();
             let mut sample_raced = false;
             let job_read = self.job().await;
             if matches!(job_read, Ok(None)) {
@@ -2429,9 +2436,15 @@ impl MoveDaemon {
                                 && (pending || job.as_ref().is_some_and(|job| job.pid.is_some()));
                             UpdateState::WaitingPermission
                         }
-                        Err(_) => {
+                        Err(e) => {
                             pending &= ours;
-                            UpdateState::WaitingDaemon { since }
+                            // Only launchd's process for this program may
+                            // stretch the wait.
+                            UpdateState::waiting_startup(&e)
+                                .filter(|_| {
+                                    ours && job.as_ref().is_some_and(|job| job.pid.is_some())
+                                })
+                                .unwrap_or(UpdateState::WaitingDaemon { since })
                         }
                     }
                 }
@@ -2441,11 +2454,18 @@ impl MoveDaemon {
                 Err(e) => return Err(e),
             };
             race_streak = if sample_raced { race_streak + 1 } else { 0 };
+            wait.read(
+                clock.monotonic(),
+                matches!(state, UpdateState::WaitingStartup { .. }),
+            );
+            if let Some(on) = state.pending() {
+                pending_on = on;
+            }
             if last_progress.as_ref() != Some(&state) {
                 progress(state.clone());
                 last_progress = Some(state);
             }
-            if budget.is_zero() {
+            if wait.left().is_zero() {
                 if absent > 0 {
                     match self.job().await {
                         Ok(None) => return Err(daemon_stopped_during_move()),
@@ -2462,8 +2482,11 @@ impl MoveDaemon {
                 {
                     return Err(e);
                 }
-                if pending {
-                    return Err(permission_pending());
+                if pending || wait.capped() {
+                    return Err(match pending_on {
+                        UpdateState::StartupPending { stage } => startup_pending(stage),
+                        _ => permission_pending(),
+                    });
                 }
                 if let Some(e) = raced {
                     return Err(e);
@@ -2473,8 +2496,7 @@ impl MoveDaemon {
                     "The daemon did not answer within 150 seconds.",
                 ));
             }
-            clock.sleep(budget.min(POLL)).await;
-            budget = budget.saturating_sub(clock.monotonic().saturating_duration_since(start));
+            clock.sleep(wait.left().min(POLL)).await;
         }
     }
 
@@ -3029,6 +3051,29 @@ fn permission_pending() -> GuiError {
 
 fn is_permission_pending(error: &GuiError) -> bool {
     error.reason() == Some(PERMISSION_PENDING)
+}
+
+/// Internal, like [`PERMISSION_PENDING`]: a verify that ended while launchd's
+/// process for the expected program was still starting.
+const STARTUP_PENDING: &str = "move_startup_pending";
+
+fn startup_pending(stage: Option<String>) -> GuiError {
+    GuiError::new(
+        Code::Busy,
+        "The daemon is still starting.",
+        json!({ "reason": STARTUP_PENDING, "stage": stage }),
+    )
+}
+
+/// What a verify that ended pending reports.
+fn pending_state(error: &GuiError) -> Option<UpdateState> {
+    match error.reason()? {
+        PERMISSION_PENDING => Some(UpdateState::PermissionPending),
+        STARTUP_PENDING => Some(UpdateState::StartupPending {
+            stage: error.detail["stage"].as_str().map(str::to_owned),
+        }),
+        _ => None,
+    }
 }
 
 fn tcc_pending(error: &GuiError) -> bool {

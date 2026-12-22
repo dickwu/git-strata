@@ -25,6 +25,7 @@ use super::txn::{
 };
 use super::{Clock, UpdateFuture};
 use crate::error::GuiError;
+use crate::service::start_wait::{STARTING_CAP, StartWait};
 use crate::service::{AGENT_LABEL, Landing, ServiceManager, scope};
 
 const POLL: Duration = Duration::from_secs(1);
@@ -4518,6 +4519,12 @@ impl InstallCoordinator {
         .await
     }
 
+    /// Wait for the daemon to serve, on [`START_BUDGET`]. Two answers use up
+    /// none of it: the permission prompt, and `starting` (`StartWait`). At
+    /// [`STARTING_CAP`] a daemon that is still starting has not failed, and
+    /// nothing but this wait would close the update, so it goes on without
+    /// the lifecycle lock.
+    ///
     /// [`Self::wait_ready`]; `loaded_before`: this flow already verified
     /// the job running or loaded it itself (Codex l2r3 #3: a rollback's
     /// verified handoff, its own bootstrap, `finish_old`'s bootstrap), so
@@ -4545,13 +4552,15 @@ impl InstallCoordinator {
             .map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms))
             .unwrap_or_else(|| clock.now());
         let paused_at = details.permission_wait_elapsed_ms;
-        let mut elapsed = paused_at
-            .map(Duration::from_millis)
-            .unwrap_or_else(|| clock.now().duration_since(since).unwrap_or_default());
-        let mut mark = clock.monotonic();
+        // The time the app was closed is judged by the first answer.
+        let mut wait = StartWait::new(clock.monotonic(), START_BUDGET, STARTING_CAP).resume(
+            Duration::from_millis(paused_at.unwrap_or_default()),
+            match paused_at {
+                Some(_) => Duration::ZERO,
+                None => clock.now().duration_since(since).unwrap_or_default(),
+            },
+        );
         let mut paused = paused_at.is_some();
-        // A permission prompt shown during a bounded (transaction-less) wait.
-        let mut permission_shown = false;
         let mut reason = "start_timeout";
         let mut unloaded = 0_u8;
         let mut healed = false;
@@ -4566,11 +4575,12 @@ impl InstallCoordinator {
             Some(saved) => (!saved.is_empty()).then_some(saved),
             None => self.shutdown_identity().await,
         };
-        progress(if paused {
+        let mut shown = if paused {
             UpdateState::WaitingPermission
         } else {
             UpdateState::WaitingDaemon { since }
-        });
+        };
+        progress(shown.clone());
         loop {
             let job = self.job().await;
             if matches!(&job, Ok(Some(_))) && !seen_loaded {
@@ -4582,10 +4592,11 @@ impl InstallCoordinator {
             }
             let status = self.adapters.daemon.status().await;
             let now = clock.monotonic();
-            if !paused {
-                elapsed = elapsed.saturating_add(now.duration_since(mark));
-            }
-            mark = now;
+            let starting = status
+                .as_ref()
+                .err()
+                .filter(|_| matches!(&job, Ok(Some(job)) if job.pid.is_some()))
+                .and_then(UpdateState::waiting_startup);
 
             let looks_not_serving =
                 matches!(&job, Ok(Some(job)) if job.pid.is_none()) && status.is_err();
@@ -4646,12 +4657,17 @@ impl InstallCoordinator {
                         && (journal.is_some() || self.store.load()?.is_some()) =>
                 {
                     if !paused {
+                        // It answers, so an app opened again on the prompt
+                        // charges nothing for the time it was closed.
+                        wait.read(now, true);
                         if let Some(txn) = &mut journal {
                             self.install_phase(txn, Phase::WaitingPermission, |details| {
-                                details.permission_wait_elapsed_ms = Some(duration_millis(elapsed));
+                                details.permission_wait_elapsed_ms =
+                                    Some(duration_millis(wait.spent()));
                             })?;
                         }
-                        progress(UpdateState::WaitingPermission);
+                        shown = UpdateState::WaitingPermission;
+                        progress(shown.clone());
                     }
                     paused = true;
                     // An unanswered macOS prompt can wait for ever: let go
@@ -4668,10 +4684,6 @@ impl InstallCoordinator {
                     // No open transaction owns the daemon, so nothing may
                     // let go of the lock: the wait is not paused and the
                     // start budget bounds it (Codex r3 #4).
-                    if !permission_shown {
-                        progress(UpdateState::WaitingPermission);
-                        permission_shown = true;
-                    }
                     reason = "waiting_permission";
                     asking = true;
                 }
@@ -4729,22 +4741,46 @@ impl InstallCoordinator {
                     unloaded = 0;
                 }
             }
-            if permission_shown && !asking {
-                permission_shown = false;
-                progress(UpdateState::WaitingDaemon { since });
-            }
             if paused {
                 paused = false;
+                wait.skip(now);
                 if let Some(txn) = &mut journal {
                     self.install_phase(txn, Phase::WaitingDaemon, |details| {
                         details.permission_wait_elapsed_ms = None;
-                        details.start_requested_ms =
-                            Some(unix_millis(clock.now()).saturating_sub(duration_millis(elapsed)));
+                        details.start_requested_ms = Some(
+                            unix_millis(clock.now()).saturating_sub(duration_millis(wait.spent())),
+                        );
                     })?;
                 }
-                progress(UpdateState::WaitingDaemon { since });
             }
-            if elapsed >= START_BUDGET {
+            wait.read(now, starting.is_some());
+            let still_starting = starting.is_some() || wait.capped();
+            let state = match starting {
+                _ if asking => UpdateState::WaitingPermission,
+                Some(starting) => starting,
+                None => UpdateState::WaitingDaemon { since },
+            };
+            if state != shown {
+                shown = state;
+                progress(shown.clone());
+            }
+            if wait.left().is_zero() && still_starting {
+                let ticket = self.let_go()?;
+                if ticket.is_none() {
+                    // No open transaction: as for the prompt above, nothing
+                    // may let go of the lock, so the wait ends here.
+                    progress(
+                        shown
+                            .pending()
+                            .unwrap_or(UpdateState::StartupPending { stage: None }),
+                    );
+                    return Err(GuiError::still_starting());
+                }
+                clock.sleep(POLL).await;
+                self.take_back(ticket).await?;
+                continue;
+            }
+            if wait.left().is_zero() {
                 // Codex l3r3 #3: a frozen CLI stop can land inside the final
                 // status RPC (the poll's job read saw the job, the call
                 // failed), leaving the deadline with no absent read. Confirm
@@ -4775,7 +4811,7 @@ impl InstallCoordinator {
                     json!({ "reason": reason, "rollback_path": rollback_path }),
                 ));
             }
-            clock.sleep(POLL.min(START_BUDGET - elapsed)).await;
+            clock.sleep(POLL.min(wait.left())).await;
         }
     }
 

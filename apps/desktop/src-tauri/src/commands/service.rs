@@ -6,7 +6,6 @@
 use tauri::ipc::Channel;
 use tauri::{State, WebviewWindow};
 
-use crate::daemon::Read;
 use crate::error::GuiError;
 use crate::service::{LegacyAgent, Progress, Started, Starter, main_only};
 use crate::state::AppState;
@@ -34,7 +33,5 @@ pub async fn daemon_start(
         let _ = on_progress.send(p);
     };
     let state = state.inner();
-    starter
-        .start(|| state.read(Read::DaemonStatus), &mut send)
-        .await
+    starter.start(|| state.probe_status(), &mut send).await
 }

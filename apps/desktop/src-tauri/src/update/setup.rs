@@ -16,8 +16,8 @@ use strata_types::{Code, Config, RepoName};
 use tauri::{Manager, WebviewWindow, ipc::Channel};
 
 use super::{bundle::BundleOps, exec::Operation, state::UpdateState};
-use crate::daemon::Read;
 use crate::error::GuiError;
+use crate::service::start_wait::{STARTING_CAP, StartWait};
 use crate::service::{AGENT_LABEL, ServiceManager, launchctl::Launchctl, plist_for_home, scope};
 use crate::socket::socket_for_home;
 use crate::state::AppState;
@@ -27,9 +27,11 @@ const SETUP_BUDGET: Duration = Duration::from_secs(150);
 const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 static SETUP: tokio::sync::Mutex<Option<PendingSetup>> = tokio::sync::Mutex::const_new(None);
 /// The app version of a setup whose verification ended
-/// [`UpdateState::PermissionPending`] (memory only, mythos 14b). The next
-/// Setup re-verifies instead of bootstrapping again.
-static PERMISSION_PENDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// [`UpdateState::PermissionPending`] or [`UpdateState::StartupPending`], and
+/// which of them (memory only, mythos 14b). The next Setup re-verifies
+/// instead of bootstrapping again.
+static VERIFY_PENDING: std::sync::Mutex<Option<(String, UpdateState)>> =
+    std::sync::Mutex::new(None);
 /// A Setup command is running (its whole bounded wait included). Separate
 /// from [`SETUP`] so the window's status poll never contends for that lock.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -38,7 +40,7 @@ static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// a Setup runs or waits for its Finish click, so the panel that owns
 /// **Finish setup** stays mounted after the job loads.
 pub(crate) fn presence() -> Option<bool> {
-    let pending = PERMISSION_PENDING.lock().unwrap().is_some();
+    let pending = VERIFY_PENDING.lock().unwrap().is_some();
     (pending || IN_FLIGHT.load(Ordering::Relaxed)).then_some(pending)
 }
 
@@ -64,6 +66,10 @@ enum Verified {
     /// The budget ended on the permission prompt while launchd runs this
     /// bundle's daemon from this login's plist.
     PermissionPending,
+    /// The cap ended the wait while that daemon was still starting.
+    StartupPending {
+        stage: Option<String>,
+    },
 }
 static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 static NEXT_REVIEW: AtomicUsize = AtomicUsize::new(1);
@@ -650,8 +656,8 @@ pub(crate) async fn run(
         .clone();
     let service = Arc::new(Launchctl::new());
     let version = window.package_info().version.to_string();
-    // A setup that ended waiting for permission: this click only re-verifies
-    // (setup already bootstrapped; `require_fresh` would refuse the loaded job).
+    // A setup that ended pending: this click only re-verifies (setup already
+    // bootstrapped; `require_fresh` would refuse the loaded job).
     // Codex l2r2 #2: the click's view of a recorded CLI stop, taken at
     // entry, before the folder picker; only this observation is lifted.
     let (paths, resume, stop_at_click) = tokio::task::spawn_blocking({
@@ -729,7 +735,7 @@ pub(crate) async fn run(
     verify(window, service, &paths, &version, false, &progress).await
 }
 
-/// Whether this click resumes a permission-pending setup. Only while
+/// Whether this click resumes a pending setup. Only while
 /// launchd still runs this bundle's daemon from this login's plist;
 /// otherwise the pending setup is forgotten and a normal setup runs. The
 /// token is kept through a failed read (Codex l2r1 #9): only a job that
@@ -739,7 +745,7 @@ fn resume_pending(
     paths: &SetupPaths,
     version: &str,
 ) -> Result<bool, GuiError> {
-    let Some(pending) = PERMISSION_PENDING.lock().unwrap().clone() else {
+    let Some((pending, _)) = VERIFY_PENDING.lock().unwrap().clone() else {
         return Ok(false);
     };
     let ours = pending == version
@@ -749,9 +755,18 @@ fn resume_pending(
             Err(error) => return Err(error),
         };
     if !ours {
-        *PERMISSION_PENDING.lock().unwrap() = None;
+        *VERIFY_PENDING.lock().unwrap() = None;
     }
     Ok(ours)
+}
+
+/// Whether the pending setup ended on the permission prompt. One that was
+/// still starting has no prompt to go on waiting for.
+fn ended_on_prompt() -> bool {
+    matches!(
+        &*VERIFY_PENDING.lock().unwrap(),
+        Some((_, UpdateState::PermissionPending))
+    )
 }
 
 /// launchd's job for this login's plist runs the bundled daemon, or is
@@ -776,12 +791,12 @@ async fn verify(
 ) -> Result<(), GuiError> {
     let state = window.state::<AppState>();
     let result = wait_for_daemon(
-        || state.read(Read::DaemonStatus),
+        || state.probe_status(),
         service,
         paths,
         version,
-        SETUP_BUDGET,
-        resumed,
+        StartWait::new(Instant::now(), SETUP_BUDGET, STARTING_CAP),
+        resumed && ended_on_prompt(),
         &|state| {
             let _ = progress.send(state);
         },
@@ -802,23 +817,25 @@ fn settle(result: Result<&Verified, &GuiError>, version: &str) -> UpdateState {
 /// not prove the job changed (a failed launchctl read) keeps the pending
 /// token, so the next click still only re-verifies (Codex l2r1 #9).
 fn settle_after(result: Result<&Verified, &GuiError>, version: &str, resumed: bool) -> UpdateState {
-    let mut pending = PERMISSION_PENDING.lock().unwrap();
-    *pending = None;
-    match result {
-        Ok(Verified::Serving) => UpdateState::Done,
-        Ok(Verified::PermissionPending) => {
-            *pending = Some(version.to_owned());
-            UpdateState::PermissionPending
-        }
+    let mut pending = VERIFY_PENDING.lock().unwrap();
+    let before = pending.take();
+    let state = match result {
+        Ok(Verified::Serving) => return UpdateState::Done,
+        Ok(Verified::PermissionPending) => UpdateState::PermissionPending,
+        Ok(Verified::StartupPending { stage }) => UpdateState::StartupPending {
+            stage: stage.clone(),
+        },
         Err(e) => {
             if resumed && !matches!(e.reason(), Some("setup_verify_timeout" | "foreign_agent")) {
-                *pending = Some(version.to_owned());
+                *pending = before;
             }
-            UpdateState::DaemonFailed {
+            return UpdateState::DaemonFailed {
                 reason: e.reason().unwrap_or("setup_verify").into(),
-            }
+            };
         }
-    }
+    };
+    *pending = Some((version.to_owned(), state.clone()));
+    state
 }
 
 fn verified_daemon(status: &Value, job: &str, version: &str, program: &Path) -> bool {
@@ -860,15 +877,16 @@ fn verification_timeout(last_error: Option<String>) -> GuiError {
     )
 }
 
-/// Bounded (mythos 14b): the permission prompt spends the same budget, so
-/// the command's lifecycle lock is never held without a limit.
+/// Bounded (mythos 14b): the permission prompt spends the same budget and
+/// `starting` has its cap, so the command's lifecycle lock is never held
+/// without a limit.
 async fn wait_for_daemon<F, Fut>(
     daemon_status: F,
     service: Arc<dyn ServiceManager>,
     paths: &SetupPaths,
     version: &str,
-    budget: Duration,
-    resumed: bool,
+    mut wait: StartWait,
+    prompted: bool,
     progress: &(dyn Fn(UpdateState) + Sync),
 ) -> Result<Verified, GuiError>
 where
@@ -879,19 +897,20 @@ where
         since: SystemTime::now(),
     };
     progress(waiting.clone());
-    let mut waiting_for_permission = false;
+    let mut shown = waiting.clone();
     // Sticky (Codex l2r1 #9): once the prompt was seen (or this click
-    // resumes a pending setup), an inconclusive later reply such as `Busy
-    // starting` right after access was allowed does not undo it; launchd's
-    // job is checked at the end.
-    let mut seen_permission = resumed;
-    let mut remaining = budget;
+    // resumes a setup that ended on it), an inconclusive later reply such as
+    // `Busy starting` right after access was allowed does not undo it;
+    // launchd's job is checked at the end.
+    let mut seen_permission = prompted;
+    // What the daemon last said it was waiting on.
+    let mut on = None;
     let program = paths.program();
     let plist = plist_for_home(&paths.home);
     let mut last_error = None;
+    let left = |wait: &StartWait| wait.deadline().saturating_duration_since(Instant::now());
     loop {
-        let started = Instant::now();
-        let Ok(status) = tokio::time::timeout(remaining, daemon_status()).await else {
+        let Ok(status) = tokio::time::timeout(left(&wait), daemon_status()).await else {
             break;
         };
         let permission = status.as_ref().err().is_some_and(|e| {
@@ -901,21 +920,28 @@ where
                     Some(1 | 4 | 13)
                 )
         });
-        if waiting_for_permission != permission {
-            progress(if permission {
-                UpdateState::WaitingPermission
-            } else {
-                waiting.clone()
-            });
-            waiting_for_permission = permission;
+        let says = if permission {
+            Some(UpdateState::WaitingPermission)
+        } else {
+            status.as_ref().err().and_then(UpdateState::waiting_startup)
+        };
+        wait.read(Instant::now(), says.is_some() && !permission);
+        on = if status.is_ok() {
+            None
+        } else {
+            says.clone().or(on)
+        };
+        let show = says.unwrap_or_else(|| waiting.clone());
+        if shown != show {
+            progress(show.clone());
+            shown = show;
         }
         seen_permission |= permission;
         match status {
             Ok(reply) => {
                 let service = service.clone();
                 let job = tokio::task::spawn_blocking(move || service.print(AGENT_LABEL));
-                let budget = remaining.saturating_sub(started.elapsed());
-                let Ok(job) = tokio::time::timeout(budget, job).await else {
+                let Ok(job) = tokio::time::timeout(left(&wait), job).await else {
                     break;
                 };
                 match job.map_err(|e| GuiError::internal(e.to_string()))? {
@@ -936,22 +962,21 @@ where
             Err(e) if e.reason() == Some("store_unavailable") => last_error = Some(e.message),
             Err(_) => {}
         }
-        if remaining <= started.elapsed() {
-            break;
-        }
-        tokio::time::sleep(PROBE_INTERVAL.min(remaining.saturating_sub(started.elapsed()))).await;
-        remaining = remaining.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
+        tokio::time::sleep(PROBE_INTERVAL.min(left(&wait))).await;
+        if left(&wait).is_zero() {
             break;
         }
     }
-    if seen_permission {
+    if seen_permission || (on.is_some() && wait.capped()) {
         let paths = paths.clone();
         let ours = tokio::task::spawn_blocking(move || our_job(service.as_ref(), &paths))
             .await
             .map_err(|e| GuiError::internal(e.to_string()))?;
         if ours? {
-            return Ok(Verified::PermissionPending);
+            return Ok(match on {
+                Some(UpdateState::WaitingStartup { stage }) => Verified::StartupPending { stage },
+                _ => Verified::PermissionPending,
+            });
         }
     }
     Err(verification_timeout(last_error))
@@ -1965,6 +1990,45 @@ mod tests {
         ))
     }
 
+    const STAGE: &str = "Migrating store schema";
+
+    fn starting() -> Result<Value, GuiError> {
+        Err(GuiError::new(
+            Code::Busy,
+            "git-stratad is starting",
+            json!({"reason": "starting", "startup_progress": {"label": STAGE}}),
+        ))
+    }
+
+    fn silent() -> Result<Value, GuiError> {
+        Err(failure(
+            Code::Busy,
+            "daemon_down",
+            "git-stratad is not running",
+        ))
+    }
+
+    fn still_starting() -> Verified {
+        Verified::StartupPending {
+            stage: Some(STAGE.into()),
+        }
+    }
+
+    /// A budget of this many ms, with the cap far away.
+    fn budget(ms: u64) -> StartWait {
+        StartWait::new(
+            Instant::now(),
+            Duration::from_millis(ms),
+            Duration::from_secs(60),
+        )
+    }
+
+    /// A cap of this many ms, with a budget no shorter.
+    fn cap(ms: u64) -> StartWait {
+        let ms = Duration::from_millis(ms);
+        StartWait::new(Instant::now(), ms, ms)
+    }
+
     /// mythos 14b: the permission prompt spends setup's budget. At its end,
     /// with launchd running the bundled daemon from this plist, setup is
     /// pending; once access is allowed, verification finishes.
@@ -1980,7 +2044,7 @@ mod tests {
             fake.clone(),
             &paths,
             "0.3.1",
-            Duration::from_millis(1_200),
+            budget(1_200),
             false,
             &|state| events.lock().unwrap().push(state),
         )
@@ -2003,7 +2067,7 @@ mod tests {
             fake.clone(),
             &paths,
             "0.3.1",
-            Duration::from_millis(1_200),
+            budget(1_200),
             false,
             &|_| {},
         )
@@ -2011,6 +2075,87 @@ mod tests {
         .unwrap();
         assert_eq!(served, Verified::Serving);
         assert!(fake.calls.lock().unwrap().is_empty(), "no launchctl change");
+    }
+
+    /// Opening and checking a store can take longer than the budget: a
+    /// daemon that answers `starting` is working, so setup keeps waiting.
+    #[tokio::test]
+    async fn time_spent_starting_does_not_use_up_the_setup_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _) = fixture(root.path());
+        let polls = AtomicUsize::new(0);
+        let result = wait_for_daemon(
+            || {
+                let up = polls.fetch_add(1, Ordering::Relaxed) >= 3;
+                async move {
+                    if up {
+                        Ok(json!({"version": "0.3.1", "pid": 42}))
+                    } else {
+                        starting()
+                    }
+                }
+            },
+            Arc::new(running(&paths)),
+            &paths,
+            "0.3.1",
+            budget(600),
+            false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, Verified::Serving);
+    }
+
+    /// The cap ends the wait as still starting, not as a failure: the next
+    /// click only re-verifies. That click's silent daemon has failed; there
+    /// is no prompt to wait for.
+    #[tokio::test]
+    async fn a_daemon_still_starting_at_the_cap_leaves_the_setup_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _) = fixture(root.path());
+        let ours = Arc::new(running(&paths));
+        let events = Mutex::new(Vec::new());
+        let wait = async |job: Arc<Fake>, answer: fn() -> Result<Value, GuiError>, wait| {
+            wait_for_daemon(
+                || async move { answer() },
+                job,
+                &paths,
+                "0.3.1",
+                wait,
+                false,
+                &|state| events.lock().unwrap().push(state),
+            )
+            .await
+        };
+        let result = wait(ours.clone(), starting, cap(600)).await.unwrap();
+        assert_eq!(result, still_starting());
+        assert_eq!(
+            events.lock().unwrap().last(),
+            Some(&UpdateState::WaitingStartup {
+                stage: Some(STAGE.into())
+            })
+        );
+        // Another job's `starting` daemon is not this setup's.
+        let foreign = wait(Arc::new(Fake::default()), starting, cap(600)).await;
+        assert_eq!(foreign.unwrap_err().reason(), Some("setup_verify_timeout"));
+        // What the next click finds: a silent daemon.
+        let error = wait(ours.clone(), silent, budget(600)).await.unwrap_err();
+        assert_eq!(error.reason(), Some("setup_verify_timeout"));
+
+        let _serial = PENDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            settle(Ok(&result), "0.3.1"),
+            UpdateState::StartupPending {
+                stage: Some(STAGE.into())
+            }
+        );
+        assert_eq!(presence(), Some(true));
+        assert!(resume_pending(ours.as_ref(), &paths, "0.3.1").unwrap());
+        assert!(!ended_on_prompt());
+        settle_after(Err(&error), "0.3.1", true);
+        assert_eq!(presence(), None, "forgotten");
+        assert!(ours.calls.lock().unwrap().is_empty(), "no launchctl change");
     }
 
     #[tokio::test]
@@ -2022,7 +2167,7 @@ mod tests {
             Arc::new(Fake::default()),
             &paths,
             "0.3.1",
-            Duration::from_millis(600),
+            budget(600),
             false,
             &|_| {},
         )
@@ -2041,6 +2186,7 @@ mod tests {
         let ours = running(&paths);
         let pending = Ok(&Verified::PermissionPending);
         assert_eq!(settle(pending, "0.3.1"), UpdateState::PermissionPending);
+        assert!(ended_on_prompt());
         assert!(resume_pending(&ours, &paths, "0.3.1").unwrap());
         assert!(
             resume_pending(&ours, &paths, "0.3.1").unwrap(),
@@ -2082,69 +2228,77 @@ mod tests {
         settle(Ok(&Verified::Serving), "0.3.1");
     }
 
-    /// Codex l2r1 #9: once the prompt was seen, an inconclusive last poll
-    /// (`Busy starting` right after access was allowed) still ends pending
-    /// while launchd runs the bundled daemon, not in a verify timeout.
+    /// Codex l2r1 #9: once the prompt was seen, an inconclusive last poll (no
+    /// answer, or `Busy starting` right after access was allowed) still ends
+    /// pending while launchd runs the bundled daemon, not in a verify timeout.
     #[tokio::test]
     async fn an_inconclusive_last_poll_keeps_the_setup_pending() {
         let root = tempfile::tempdir().unwrap();
         let (paths, _) = fixture(root.path());
-        let polls = AtomicUsize::new(0);
-        let result = wait_for_daemon(
-            || {
-                let first = polls.fetch_add(1, Ordering::Relaxed) == 0;
-                async move {
-                    if first {
-                        asking()
-                    } else {
-                        Err(failure(Code::Busy, "starting", "starting"))
-                    }
-                }
-            },
-            Arc::new(running(&paths)),
-            &paths,
-            "0.3.1",
-            Duration::from_millis(1_200),
-            false,
-            &|_| {},
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, Verified::PermissionPending);
-        assert!(polls.load(Ordering::Relaxed) > 1);
+        for (answer, wait, pending) in [
+            (
+                silent as fn() -> Result<Value, GuiError>,
+                budget as fn(u64) -> StartWait,
+                Verified::PermissionPending,
+            ),
+            (starting, cap, still_starting()),
+        ] {
+            let polls = AtomicUsize::new(0);
+            let result = wait_for_daemon(
+                || {
+                    let first = polls.fetch_add(1, Ordering::Relaxed) == 0;
+                    async move { if first { asking() } else { answer() } }
+                },
+                Arc::new(running(&paths)),
+                &paths,
+                "0.3.1",
+                wait(1_200),
+                false,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, pending);
+            assert!(polls.load(Ordering::Relaxed) > 1);
+        }
     }
 
     /// A Finish setup click starts from the pending state: replies that never
-    /// show the prompt again (`Busy starting`) still end pending while
-    /// launchd runs the bundled daemon; an inconclusive error keeps the
-    /// token, a proven change forgets it.
+    /// show the prompt again (no answer, or `Busy starting`) still end
+    /// pending while launchd runs the bundled daemon; an inconclusive error
+    /// keeps the token, a proven change forgets it.
     #[tokio::test]
     async fn a_finish_setup_click_keeps_pending_on_inconclusive_reads() {
         let root = tempfile::tempdir().unwrap();
         let (paths, _) = fixture(root.path());
-        let result = wait_for_daemon(
-            || async { Err(failure(Code::Busy, "starting", "starting")) },
-            Arc::new(running(&paths)),
-            &paths,
-            "0.3.1",
-            Duration::from_millis(600),
-            true,
-            &|_| {},
-        )
-        .await
-        .unwrap();
-        assert_eq!(result, Verified::PermissionPending);
+        for (answer, wait, pending) in [
+            (
+                silent as fn() -> Result<Value, GuiError>,
+                budget as fn(u64) -> StartWait,
+                Verified::PermissionPending,
+            ),
+            (starting, cap, still_starting()),
+        ] {
+            let result = wait_for_daemon(
+                || async move { answer() },
+                Arc::new(running(&paths)),
+                &paths,
+                "0.3.1",
+                wait(600),
+                true,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, pending);
+        }
         let _serial = PENDING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let transient = failure(Code::Unknown, "launchctl_failed", "print failed");
         settle(Ok(&Verified::PermissionPending), "0.3.1");
         settle_after(Err(&transient), "0.3.1", true);
         assert_eq!(presence(), Some(true), "kept");
         settle_after(Err(&verification_timeout(None)), "0.3.1", true);
-        assert_eq!(
-            PERMISSION_PENDING.lock().unwrap().clone(),
-            None,
-            "forgotten"
-        );
+        assert_eq!(VERIFY_PENDING.lock().unwrap().clone(), None, "forgotten");
     }
 
     /// launchd shows this login's job for the bundled daemon loaded between
@@ -2173,7 +2327,7 @@ mod tests {
             between.clone(),
             &paths,
             "0.3.1",
-            Duration::from_millis(600),
+            budget(600),
             false,
             &|_| {},
         )

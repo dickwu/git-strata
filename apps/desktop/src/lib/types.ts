@@ -654,6 +654,7 @@ export type InstallEligibility = { version: string } & (
 interface UpdatePresentation {
   transaction_id?: string;
   start_requested_ms?: number;
+  /** Set while the countdown stands still: on the permission prompt, or while the daemon starts. */
   permission_wait_elapsed_ms?: number | null;
   // Restart: the permission prompt spends the budget, so the countdown never pauses.
   permission_pauses?: false;
@@ -671,17 +672,17 @@ interface UpdatePresentation {
     cli?: { path: string; label: 'this app' | `Homebrew formula ${string}` | 'other' }[];
     move_mode?: 'formula' | 'program_missing' | 'resume';
     can_setup?: boolean;
-    /** A Setup ended waiting for macOS permission: its next click is Finish setup. */
+    /** A Setup ended before the daemon was ready: its next click is Finish setup. */
     setup_pending?: boolean;
     can_link_cli?: boolean;
   };
-  /** A Restart ended waiting for macOS permission: Finish restart stays offered after dismissal. */
+  /** A Restart ended before the daemon was ready: Finish restart stays offered after dismissal. */
   restart_pending?: boolean;
   /** A saved Move record (published even when the Versions probe failed). */
   move_pending?: boolean;
   /** Native Setup is running or waits for Finish setup (independent of version_details). */
   setup_active?: boolean;
-  /** That Setup ended waiting for macOS permission: its next click is Finish setup. */
+  /** That Setup ended before the daemon was ready: its next click is Finish setup. */
   setup_pending?: boolean;
   recovery?: { start?: boolean; rollback_version?: string | null };
   /** An unfinished update this app can neither finish nor roll back (the app was replaced from outside), with nothing in flight on the daemon side. */
@@ -728,6 +729,10 @@ export type UpdateState = UpdatePresentation &
     | { phase: 'waiting_permission' }
     // Restart only: its budget ended on the macOS permission prompt (terminal, closable).
     | { phase: 'permission_pending' }
+    // The daemon opens and upgrades its store or recovers sessions; `stage` names the step.
+    | { phase: 'waiting_startup'; stage?: string }
+    // The app stopped waiting for that, and nothing failed (terminal, closable).
+    | { phase: 'startup_pending'; stage?: string }
     | { phase: 'cancelled' }
     | { phase: 'not_starting' }
     | { phase: 'install_failed_unchanged' }

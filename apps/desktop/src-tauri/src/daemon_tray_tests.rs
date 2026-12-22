@@ -144,6 +144,44 @@ async fn pollers_join_but_window_waits_for_its_own_fresh_flight() {
     assert_eq!(state.snapshot().deps.applied_gen, 2);
     assert_eq!(state.snapshot().deps.value.unwrap()["flight"], "fresh");
 }
+/// While Start or Setup waits for the daemon, the window polls the same status
+/// for the startup progress. A refused read would take that away from either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_probe_and_a_window_read_never_refuse_each_other() {
+    let fake = Fake::new();
+    let d = Daemon::new(fake.socket.clone()).with_deadline(Duration::from_secs(1));
+    let state = Arc::new(AppState::new(Some(d)));
+    let probe = || {
+        let state = state.clone();
+        tokio::spawn(async move { state.probe_status().await })
+    };
+    let window = || {
+        let state = state.clone();
+        tokio::spawn(async move { state.read(Read::DaemonStatus).await })
+    };
+
+    let probed = probe();
+    let first = fake.next();
+    let read = window();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(!read.is_finished(), "the window's read was refused");
+    first.reply(json!({"flight": "probe"}));
+    assert_eq!(probed.await.unwrap().unwrap()["flight"], "probe");
+    let second = fake.next();
+    let probed = probe();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    second.reply(json!({"flight": "window"}));
+    assert_eq!(read.await.unwrap().unwrap()["flight"], "window");
+    assert_eq!(probed.await.unwrap().unwrap()["flight"], "window");
+
+    for source in [
+        include_str!("commands/service.rs"),
+        include_str!("update/setup.rs"),
+    ] {
+        assert!(source.contains("|| state.probe_status(),"));
+        assert!(!source.contains("Read::DaemonStatus"));
+    }
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_open_connection_counts_joined_deadlines_for_ten_minutes() {
     for window_started in [false, true] {

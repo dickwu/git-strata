@@ -363,6 +363,12 @@ function classify(
     case 'StaleRefLock':
       view.text = t.warning.staleRefLock(repo ?? '');
       break;
+    case 'PublishStagingLeft':
+      view.text = t.warning.publishStagingLeft(
+        finite(p.id)?.toString() ?? '',
+        string(p.path) ?? ''
+      );
+      break;
     case 'PublishRunning':
       view.text = t.warning.publishRunning;
       break;

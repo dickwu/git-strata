@@ -13,6 +13,14 @@ export function isDaemonStarting(error: unknown): boolean {
   return g.code === 'Busy' && reason(g) === 'starting';
 }
 
+/**
+ * The error of a read other than daemon_status. Only daemon_status says whether the daemon is
+ * starting now: a `starting` answer to another read stays until that read's next poll.
+ */
+export function readError(query: { isError: boolean; error: unknown }): unknown {
+  return query.isError && !isDaemonStarting(query.error) ? query.error : null;
+}
+
 /** Parse optional `detail.startup_progress` from a `Busy` / `starting` error. */
 export function parseStartupProgress(error: unknown): StartupProgress | null {
   if (!isDaemonStarting(error)) return null;

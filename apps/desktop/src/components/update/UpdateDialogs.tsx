@@ -15,6 +15,8 @@ import {
   canCancelUpdate,
   isActive,
   openReleaseUrl,
+  pendingPhase,
+  phaseKind,
   releaseNotesUrl,
   RELEASES_URL,
   SCHEMA_ACKNOWLEDGEMENT_REQUIRED,
@@ -30,7 +32,7 @@ import {
   manualUpdateIntro,
   operationErrorCopy,
   SKILL_COMMAND,
-  permissionPendingCopy,
+  pendingCopy,
   STALE_UPDATE_HINT,
   STALE_UPDATE_REASONS,
   staleUpdateCopy,
@@ -561,6 +563,7 @@ export function UpdateProgressContent({
     (state.phase === 'draining' || state.phase === 'downloading' || slowStop);
   // A slow breathing dot while the update is moving and nothing has failed.
   const working = !failed && isActive(state);
+  const pending = pendingPhase(state);
   const hasActions = Boolean(
     diagnostics || // covers daemon_failed, where the recovery buttons show
     stale ||
@@ -592,7 +595,7 @@ export function UpdateProgressContent({
       {operation?.stopDetail?.close_error != null && (
         <pre className={css.notes}>{JSON.stringify(operation.stopDetail.close_error, null, 2)}</pre>
       )}
-      {(expired || restartStatus === 'unknown') && (
+      {(expired || restartStatus === 'unknown') && state.phase !== 'waiting_startup' && (
         <p>You can close this dialog while GIT STRATA continues checking the restart.</p>
       )}
       {state.phase === 'downloading' && state.pct != null && !error && (
@@ -609,7 +612,12 @@ export function UpdateProgressContent({
       {state.phase === 'waiting_permission' && (
         <p>Allow access in System Settings → Privacy &amp; Security → Files and Folders.</p>
       )}
-      {state.phase === 'permission_pending' && <p>{permissionPendingCopy('restart').hint}</p>}
+      {state.phase === 'waiting_startup' && (
+        <p>
+          A large store can take several minutes. You can close this dialog while the daemon starts.
+        </p>
+      )}
+      {pending && <p>{pendingCopy('restart', pending).hint}</p>}
       {state.phase === 'daemon_failed' && !stale && (
         <>
           <p>{state.reason}</p>
@@ -746,7 +754,10 @@ export function canDismissUpdateProgress(
     restartStatus === 'expired' ||
     restartStatus === 'unknown' ||
     state.phase === 'waiting_permission' ||
-    state.phase === 'permission_pending'
+    state.phase === 'waiting_startup' ||
+    pendingPhase(state) ||
+    // Unknown: nothing on the card can move it on.
+    !phaseKind[state.phase]
   ) {
     return true;
   }

@@ -8,7 +8,7 @@ import { sessionFromUrl, sessionHash, useNav } from '@/stores/nav';
 import { useTheme } from '@/stores/theme';
 import { usePlan, useSessions, useDeps } from '@/lib/queries';
 import { OPEN_EVENT, inTauri } from '@/lib/tauri';
-import { refreshAfter } from '@/lib/refresh';
+import { followDaemonStatus, refreshAfter } from '@/lib/refresh';
 import { openTarget, waitingGroups, unavailableUpstream } from '@/lib/view';
 import type { DaemonStatus, DepsList, StatusReply, UpdateState } from '@/lib/types';
 import { Titlebar } from './Titlebar';
@@ -86,6 +86,8 @@ export function Shell() {
   };
   const versionDetails = versions && { program: versions.program, cli: versions.cli };
   const controls = setupActions(update, refreshDaemon, () => void refreshUpdate());
+
+  useEffect(() => followDaemonStatus(qc), [qc]);
 
   // ⌘K / Ctrl+K opens the palette.
   useEffect(() => {
@@ -170,7 +172,12 @@ export function Shell() {
           />
         )}
       </main>
-      <SessionDetailModal id={session} interval={plan.session} daemon={status.data} />
+      <SessionDetailModal
+        id={session}
+        interval={plan.session}
+        daemon={status.data}
+        daemonError={status.error}
+      />
       <ReviewModal />
       <StatusBar
         status={status}

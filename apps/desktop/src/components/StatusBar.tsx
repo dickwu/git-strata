@@ -22,7 +22,7 @@ import {
 } from '@/lib/statusBar';
 import { progressView, type ProgressView } from '@/lib/progressRows';
 import { asGuiError, call, reason } from '@/lib/tauri';
-import { permissionPendingCopy } from '@/lib/updateCopy';
+import { pendingCopy } from '@/lib/updateCopy';
 import { restartOffer, versionUpdateView } from '@/lib/versionView';
 import type { DaemonStatus, DepsList, StatusReply, UpdateTarget } from '@/lib/types';
 import {
@@ -717,9 +717,7 @@ export function StatusBar({
                   }
                 : undefined
           }
-          restartLabel={
-            restartAction === 'finish' ? permissionPendingCopy('restart').action : undefined
-          }
+          restartLabel={restartAction === 'finish' ? pendingCopy('restart').action : undefined}
           onSettings={() => {
             setVersionOpen(false);
             setUpdateDialog('settings');

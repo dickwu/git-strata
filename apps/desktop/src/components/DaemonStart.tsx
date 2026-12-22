@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { copy } from '@/lib/copy';
 import { downVariant, foreignText, phaseText, startErrorText } from '@/lib/daemonStart';
 import { call } from '@/lib/tauri';
-import type { LegacyAgent } from '@/lib/types';
+import type { LegacyAgent, StartProgress } from '@/lib/types';
 import { useDaemonStart } from '@/stores/daemonStart';
 import { DaemonStartingInline } from './DaemonStarting';
 import { Inline } from './Inline';
@@ -21,6 +21,29 @@ export function useLegacyAgent() {
     retry: false,
     staleTime: 0,
   });
+}
+
+/**
+ * The line beside the Start button. The live region stays mounted and holds only the phase or
+ * stage, so a screen reader hears each one once; the bar's figures change on every poll.
+ */
+export function StartStatus({
+  running,
+  progress,
+}: {
+  running: boolean;
+  progress: StartProgress | null;
+}) {
+  const startup = progress?.phase === 'recovering' ? progress.startup_progress : undefined;
+  return (
+    <span className={css.progress}>
+      {running && <span className={css.pulse} aria-hidden />}
+      <span role="status" aria-live="polite">
+        {running && (startup?.label ?? (progress ? phaseText(progress) : s.phase.kickstart))}
+      </span>
+      {running && startup && <DaemonStartingInline progress={startup} />}
+    </span>
+  );
 }
 
 /**
@@ -42,7 +65,8 @@ export function DaemonStart({ agent }: { agent: LegacyAgent | undefined }) {
     const done = await start();
     if (done) {
       message.success(s.done);
-      await qc.invalidateQueries();
+      // Join the reads that are out: the back end turns an overlapping one away.
+      await qc.invalidateQueries({}, { cancelRefetch: false });
     }
   };
 
@@ -80,20 +104,7 @@ export function DaemonStart({ agent }: { agent: LegacyAgent | undefined }) {
         <Button type="primary" onClick={onStart} loading={running} disabled={running}>
           {err ? s.retry : s.button}
         </Button>
-        <span className={css.progress} role="status" aria-live="polite">
-          {running && (
-            <>
-              <span className={css.pulse} aria-hidden />
-              {progress?.phase === 'recovering' && progress.startup_progress ? (
-                <DaemonStartingInline progress={progress.startup_progress} />
-              ) : progress ? (
-                phaseText(progress)
-              ) : (
-                s.phase.kickstart
-              )}
-            </>
-          )}
-        </span>
+        <StartStatus running={running} progress={progress} />
       </div>
       {err && !running && (
         <div className={css.error} role="alert">

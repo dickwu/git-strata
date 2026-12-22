@@ -10,6 +10,7 @@ use strata_types::{Code, StrataError};
 use tauri::{Manager, WebviewWindow, ipc::Channel};
 
 use crate::error::GuiError;
+use crate::service::start_wait::{STARTING_CAP, StartWait};
 use crate::service::{
     self, AGENT_LABEL, ServiceManager, launchctl, launchctl::Launchctl, plist_for_home, scope,
 };
@@ -43,19 +44,22 @@ type Progress<'a> = dyn FnMut(UpdateState) + Send + 'a;
 pub struct RestartController {
     inspect_bundle: Arc<InspectBundle>,
     phase: Mutex<Option<Phase>>,
-    /// A restart that ended [`UpdateState::PermissionPending`]: the next
-    /// Restart finishes it instead of restarting again (in memory only; a
-    /// relaunched App runs a normal restart).
+    /// A restart that ended [`UpdateState::PermissionPending`] or
+    /// [`UpdateState::StartupPending`]: the next Restart finishes it instead
+    /// of restarting again (in memory only; a relaunched App runs a normal
+    /// restart).
     pending: Mutex<Option<PendingRestart>>,
 }
 
-/// What a permission-pending restart waits for: launchd's process for this
-/// plist and program serving `expected_version` (and, from a daemon that
-/// reports it, the bundle's running-image hash).
+/// What a pending restart waits for: launchd's process for this plist and
+/// program serving `expected_version` (and, from a daemon that reports it,
+/// the bundle's running-image hash).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingRestart {
     expected_version: String,
     cdhash: Option<String>,
+    /// What the daemon was last seen waiting on.
+    state: UpdateState,
 }
 
 /// How a restart's wait for the new daemon ended without an error.
@@ -63,18 +67,19 @@ struct PendingRestart {
 enum Respawned {
     /// The new daemon serves the expected build.
     Serving,
-    /// The budget ran out while launchd's new process `pid` (verified
-    /// against the plist and program) waits on the volume-permission prompt.
-    PermissionPending,
+    /// The wait ran out while launchd's new process (verified against the
+    /// plist and program) waits on the volume-permission prompt or is still
+    /// starting.
+    Pending(UpdateState),
 }
 
 /// What the next Restart found for a [`PendingRestart`].
 enum Pending {
     /// The process serves the expected build: the restart is done.
     Finished,
-    /// It still waits on the permission prompt, or the reads were
-    /// inconclusive: keep it, the next click checks again.
-    Waiting,
+    /// It still waits on the permission prompt or is still starting, or the
+    /// reads were inconclusive: keep it, the next click checks again.
+    Waiting(UpdateState),
     /// Positive evidence it is gone or something else serves: run a normal
     /// restart.
     Gone,
@@ -118,7 +123,8 @@ struct RestartObservation {
     reregister: bool,
     cdhash: Option<String>,
     seal_error: Option<GuiError>,
-    deadline: Instant,
+    /// Counted from the seal.
+    wait: StartWait,
 }
 
 struct BundleDecision {
@@ -174,7 +180,7 @@ impl RestartController {
         }
     }
 
-    /// Whether a permission-pending restart waits for its Finish click. The
+    /// Whether a pending restart waits for its Finish click. The
     /// window reads it so **Finish restart** stays reachable after the
     /// dialog is closed (Codex l2r1 #9).
     pub fn finish_pending(&self) -> bool {
@@ -213,9 +219,9 @@ impl RestartController {
         progress: &mut Progress<'_>,
     ) -> Result<(), GuiError> {
         let flight = self.begin()?;
-        // A restart that ended waiting for permission: once access is
-        // allowed, this click finishes it (no second restart). Asking again
-        // while the prompt is still open is harmless.
+        // A restart that ended pending: once access is allowed or the daemon
+        // has started, this click finishes it (no second restart). Asking
+        // again before that is harmless.
         let pending = self.pending.lock().unwrap().clone();
         if let Some(pending) = pending {
             match pending_state(target, &pending).await {
@@ -224,8 +230,12 @@ impl RestartController {
                     progress(UpdateState::Done);
                     return Ok(());
                 }
-                Pending::Waiting => {
-                    progress(UpdateState::PermissionPending);
+                Pending::Waiting(state) => {
+                    *self.pending.lock().unwrap() = Some(PendingRestart {
+                        state: state.clone(),
+                        ..pending
+                    });
+                    progress(state);
                     return Ok(());
                 }
                 Pending::Gone => *self.pending.lock().unwrap() = None,
@@ -319,13 +329,14 @@ impl RestartController {
             wait_for_respawn(target, &observation, clock, progress).await
         };
         match waited {
-            Ok(Respawned::PermissionPending) => {
+            Ok(Respawned::Pending(state)) => {
                 // Bounded (Codex r3 #4): no stamp; the next Restart finishes.
                 *self.pending.lock().unwrap() = Some(PendingRestart {
                     expected_version: observation.expected_version.clone(),
                     cdhash: observation.cdhash.clone(),
+                    state: state.clone(),
                 });
-                progress(UpdateState::PermissionPending);
+                progress(state);
                 Ok(())
             }
             Ok(Respawned::Serving) => {
@@ -617,7 +628,7 @@ impl RestartController {
                     return Ok(None);
                 }
                 // Mark the expected outage before the daemon can accept the seal.
-                let deadline = clock.monotonic() + RESTART_TIMEOUT;
+                let wait = StartWait::new(clock.monotonic(), RESTART_TIMEOUT, STARTING_CAP);
                 progress(UpdateState::Stopping);
                 let then = if expected.reregister {
                     "stop"
@@ -658,7 +669,7 @@ impl RestartController {
                             reregister: expected.reregister,
                             cdhash: expected.cdhash,
                             seal_error: result.err(),
-                            deadline,
+                            wait,
                         }));
                     }
                 }
@@ -1073,7 +1084,7 @@ impl RestartTarget {
     /// this Restart unloaded it (Restart never unloads or SIGTERMs anything
     /// once its wait began): a 0.3.4–0.3.6 CLI's stop, which records no
     /// intent. Evidence, any of: this wait saw the new process (`seen_new`,
-    /// a reply from a new PID or its volume prompt); the app's own
+    /// a reply from a new PID, `starting` or its volume prompt); the app's own
     /// bootstrap landed and no daemon shut down since
     /// ([`reregister_journal::external_unload`]); or a daemon run ended on
     /// SIGTERM after the wait began (`baseline` is the record then). A
@@ -1165,7 +1176,9 @@ async fn reregister_and_wait(
     progress: &mut Progress<'_>,
 ) -> Result<Respawned, GuiError> {
     progress(UpdateState::StartingDaemon);
-    target.reregister(clock, observation.deadline).await?;
+    target
+        .reregister(clock, observation.wait.deadline())
+        .await?;
     wait_for_respawn(target, observation, clock, progress).await
 }
 
@@ -1178,17 +1191,27 @@ fn permission_shaped(error: &GuiError) -> bool {
         )
 }
 
-/// The next Restart's check of a permission-pending restart: one status
-/// read and launchd's job, never a launchctl change. Only positive evidence
+/// What the daemon's reply says it is waiting on, if it does.
+fn waits_on(reply: &GuiError) -> Option<UpdateState> {
+    if permission_shaped(reply) {
+        Some(UpdateState::WaitingPermission)
+    } else {
+        UpdateState::waiting_startup(reply)
+    }
+}
+
+/// The next Restart's check of a pending restart: one status read and
+/// launchd's job, never a launchctl change. Only positive evidence
 /// forgets it (Codex l2r1 #9): another build answering, or launchd no
 /// longer running the restarted job. A `Busy starting` reply right after
 /// access was allowed, a transient error, an unreadable job or this app's
 /// job loaded between processes (Codex l2r2 #7) keeps it.
 async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pending {
+    let unknown = || Pending::Waiting(pending.state.clone());
     match target.status(RPC_TIMEOUT).await {
         Ok(status) => {
             let Ok(id) = identity(&status) else {
-                return Pending::Waiting;
+                return unknown();
             };
             let other_image = super::registration::reports_running_hash(&status)
                 && matches!(
@@ -1215,16 +1238,18 @@ async fn pending_state(target: &RestartTarget, pending: &PendingRestart) -> Pend
                     Pending::Finished
                 }
                 Err(error) if job_changed(&error) => Pending::Gone,
-                Err(_) => Pending::Waiting,
+                Err(_) => unknown(),
             }
         }
         // The prompt, `Busy starting` or a transient failure: launchd's job
         // decides. Running or awaiting its PID, this app's job is still the
         // restart's target; only an unloaded or changed job is gone.
-        Err(_) => match target.owned_job().await {
-            Ok(OwnedJob::Running(_) | OwnedJob::AwaitingPid) => Pending::Waiting,
+        Err(reply) => match target.owned_job().await {
+            Ok(OwnedJob::Running(_) | OwnedJob::AwaitingPid) => waits_on(&reply)
+                .and_then(|state| state.pending())
+                .map_or_else(unknown, Pending::Waiting),
             Err(error) if job_changed(&error) => Pending::Gone,
-            Err(_) => Pending::Waiting,
+            Err(_) => unknown(),
         },
     }
 }
@@ -1244,14 +1269,16 @@ async fn wait_for_respawn(
     progress: &mut Progress<'_>,
 ) -> Result<Respawned, GuiError> {
     // Bounded (Codex r3 #4): the permission wait no longer suspends the
-    // deadline. A wait that ends on the prompt is PermissionPending.
-    let deadline = observation.deadline;
+    // deadline. A wait that ends on the prompt is PermissionPending. Only a
+    // `starting` answer moves the deadline, up to the cap.
+    let mut wait = observation.wait;
     let waiting = UpdateState::WaitingDaemon { since: clock.now() };
-    let mut permission = false;
+    let mut shown = waiting.clone();
     // Codex l2r2 #7: the prompt was the last conclusive read. A transient
     // error afterwards keeps it (only a reply proves the prompt passed), so
     // a wait that ends on one is still pending.
     let mut prompt = false;
+    let mut pending = None;
     let mut last_mismatch = None;
     let mut mismatched_cdhash: Option<String> = None;
     let mut unloaded = 0_u8;
@@ -1261,6 +1288,9 @@ async fn wait_for_respawn(
     let baseline = target.shutdown_identity().await;
     let mut seen_new = false;
     progress(waiting.clone());
+    // The stop and a re-registration used up the budget.
+    wait.read(clock.monotonic(), false);
+    let mut deadline = wait.deadline();
     loop {
         let left = deadline.saturating_duration_since(clock.monotonic());
         if left.is_zero() {
@@ -1270,20 +1300,22 @@ async fn wait_for_respawn(
         let status = tokio::time::timeout(budget, target.status(budget))
             .await
             .unwrap_or_else(|_| Err(GuiError::timeout("daemon_status", budget.as_secs())));
-        let asking = status.as_ref().is_err_and(permission_shaped);
-        seen_new |= asking;
-        if asking {
-            prompt = true;
+        let on = status.as_ref().err().and_then(waits_on);
+        let asking = on == Some(UpdateState::WaitingPermission);
+        wait.read(clock.monotonic(), on.is_some() && !asking);
+        deadline = wait.deadline();
+        if let Some(state) = &on {
+            seen_new = true;
+            prompt |= asking;
+            pending = state.pending();
         } else if status.is_ok() {
             prompt = false;
+            pending = None;
         }
-        if asking != permission {
-            permission = asking;
-            progress(if asking {
-                UpdateState::WaitingPermission
-            } else {
-                waiting.clone()
-            });
+        let show = on.unwrap_or_else(|| waiting.clone());
+        if show != shown {
+            shown = show.clone();
+            progress(show);
         }
         if clock.monotonic() >= deadline {
             break;
@@ -1352,15 +1384,15 @@ async fn wait_for_respawn(
         let left = deadline.saturating_duration_since(clock.monotonic());
         clock.sleep(left.min(POLL_INTERVAL)).await;
     }
-    if prompt {
-        // The last conclusive read was the permission prompt: a new process
-        // launchd runs from this app's plist and program waits on it, or
-        // (access just allowed) the job is loaded between processes.
+    if let Some(pending) = pending.filter(|_| prompt || wait.capped()) {
+        // The last conclusive read was the permission prompt or `starting`: a
+        // new process launchd runs from this app's plist and program waits on
+        // it, or (access just allowed) the job is loaded between processes.
         match target.owned_job().await {
             Ok(OwnedJob::Running(pid)) if pid != observation.previous.pid => {
-                return Ok(Respawned::PermissionPending);
+                return Ok(Respawned::Pending(pending));
             }
-            Ok(OwnedJob::AwaitingPid) => return Ok(Respawned::PermissionPending),
+            Ok(OwnedJob::AwaitingPid) => return Ok(Respawned::Pending(pending)),
             // Another registration: never pending on it.
             Err(error)
                 if matches!(
@@ -3232,6 +3264,109 @@ mod tests {
         }
     }
 
+    /// The requests of a restart up to its accepted seal.
+    fn sealed() -> Vec<Exchange> {
+        vec![
+            old(None),
+            acquire("first"),
+            old(Some("first")),
+            seal("first", Some(ok(json!({})))),
+        ]
+    }
+
+    /// The first start of v0.3.15 migrates the store and answers `starting`
+    /// until it has finished: a slow start is not a failed restart.
+    #[tokio::test]
+    async fn time_spent_starting_does_not_use_up_the_restart_budget() {
+        let mut script = sealed();
+        script.extend((0..200).map(|_| starting()));
+        script.push(Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)));
+        let socket = FakeSocket::new(script);
+        let mut pids = vec![OLD_PID, OLD_PID, 0, 0];
+        pids.extend([NEW_PID; 201]);
+        let (target, service) = socket.target(&pids, &[false; 2]);
+        let clock = FakeClock::new();
+        let mut events = Vec::new();
+        bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        socket.finish(&service);
+        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 200);
+        assert_eq!(events.last(), Some(&UpdateState::Done));
+        assert!(events.contains(&UpdateState::WaitingStartup {
+            stage: Some(STAGE.into())
+        }));
+    }
+
+    /// The `starting` answers are free; silence after them is not.
+    #[tokio::test]
+    async fn a_daemon_that_stops_answering_after_starting_uses_up_the_budget() {
+        let mut script = sealed();
+        script.extend((0..100).map(|_| starting()));
+        // The last answer comes at 99 s: silent polls from 100 s to 248 s.
+        script.extend((0..149).map(|_| Exchange::disconnected_status()));
+        let socket = FakeSocket::new(script);
+        let mut pids = vec![OLD_PID, OLD_PID, 0, 0];
+        pids.extend([NEW_PID; 249]);
+        let (target, service) = socket.target(&pids, &[false; 2]);
+        let clock = FakeClock::new();
+        let error = bundle(BUNDLE_VERSION, 7)
+            .run(&target, None, &clock, &mut |_| {})
+            .await
+            .unwrap_err();
+        socket.finish(&service);
+        assert_eq!(error.reason(), Some("restart_timeout"));
+        assert_eq!(clock.elapsed.load(Ordering::Relaxed), 249);
+    }
+
+    /// The cap ends the wait as still starting, not as a failure, and the
+    /// next Restart finishes it like one that waited on the prompt.
+    #[tokio::test]
+    async fn a_daemon_still_starting_at_the_cap_leaves_the_restart_pending() {
+        let cap = STARTING_CAP.as_secs();
+        let mut script = sealed();
+        // Up to the cap, then one more for the second click.
+        script.extend((0..cap + 1).map(|_| starting()));
+        script.push(Exchange::disconnected_status());
+        script.push(Exchange::status(status(NEW_PID, BUNDLE_VERSION, None)));
+        let socket = FakeSocket::new(script);
+        let mut pids = vec![OLD_PID, OLD_PID, 0, 0];
+        // One read per poll, one at the cap and one per click.
+        pids.extend(vec![NEW_PID; cap as usize + 4]);
+        let (target, service) = socket.target(&pids, &[false; 2]);
+        let clock = FakeClock::new();
+        let controller = bundle(BUNDLE_VERSION, 7);
+        let still = UpdateState::StartupPending {
+            stage: Some(STAGE.into()),
+        };
+        let mut events = Vec::new();
+        controller
+            .run(&target, None, &clock, &mut |state| events.push(state))
+            .await
+            .unwrap();
+        assert_eq!(clock.elapsed.load(Ordering::Relaxed), cap);
+        assert_eq!(events.last(), Some(&still));
+        assert_eq!(
+            crate::update::registration::read_stamp(&target.login_home),
+            None,
+            "no stamp while pending"
+        );
+        let trace = service.trace.lock().unwrap().clone();
+        // Still starting, then a read that tells nothing, then serving.
+        for expected in [still.clone(), still, UpdateState::Done] {
+            let mut again = Vec::new();
+            controller
+                .run(&target, None, &clock, &mut |state| again.push(state))
+                .await
+                .unwrap();
+            assert_eq!(again, [expected]);
+        }
+        assert_eq!(*service.trace.lock().unwrap(), trace, "no second restart");
+        assert!(controller.pending.lock().unwrap().is_none());
+        socket.finish(&service);
+    }
+
     /// peilin's decision (2026-12-02), Codex r3 #4, mythos slice 14: the
     /// permission wait is bounded. At the deadline, with launchd's new
     /// process verified, the restart ends PermissionPending (no stamp); while
@@ -3327,10 +3462,7 @@ mod tests {
         let (target, service) = socket.target(&[OLD_PID, OLD_PID, 0, 0, NEW_PID], &[false; 2]);
         let clock = FakeClock::new();
         let controller = bundle(BUNDLE_VERSION, 7);
-        *controller.pending.lock().unwrap() = Some(PendingRestart {
-            expected_version: BUNDLE_VERSION.into(),
-            cdhash: None,
-        });
+        *controller.pending.lock().unwrap() = Some(pending_restart());
         let mut events = Vec::new();
         controller
             .run(&target, None, &clock, &mut |state| events.push(state))
@@ -3419,6 +3551,7 @@ mod tests {
         PendingRestart {
             expected_version: BUNDLE_VERSION.into(),
             cdhash: None,
+            state: UpdateState::PermissionPending,
         }
     }
 
@@ -3427,6 +3560,14 @@ mod tests {
             reply: FakeReply::Envelope(reply),
             ..Exchange::disconnected_status()
         }
+    }
+
+    const STAGE: &str = "Migrating store schema";
+
+    fn starting() -> Exchange {
+        let mut reply = refused("starting");
+        reply["error"]["detail"]["startup_progress"] = json!({"label": STAGE});
+        status_reply(reply)
     }
 
     /// Codex l2r1 #9: right after access is allowed the pending process
@@ -3447,7 +3588,7 @@ mod tests {
             .run(&target, None, &clock, &mut |state| first.push(state))
             .await
             .unwrap();
-        assert_eq!(first, [UpdateState::PermissionPending]);
+        assert_eq!(first, [UpdateState::StartupPending { stage: None }]);
         assert!(controller.pending.lock().unwrap().is_some(), "kept");
         let mut second = Vec::new();
         controller

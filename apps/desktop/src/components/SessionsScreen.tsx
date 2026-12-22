@@ -4,6 +4,7 @@ import { Button, Empty, Table, Tag } from 'antd';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { copy } from '@/lib/copy';
 import { Inline } from './Inline';
+import { readError } from '@/lib/startupProgress';
 import type { DaemonStatus, StatusReply } from '@/lib/types';
 import {
   filterRows,
@@ -75,7 +76,7 @@ export function SessionsScreen({
   });
   const filtered = rows.length !== all.length;
   const c = copy.sessions.columns;
-  const error = daemon.isError ? daemon.error : sessions.isError ? sessions.error : null;
+  const error = daemon.isError ? daemon.error : readError(sessions);
   return (
     <>
       <div className="toolbar">
@@ -119,7 +120,7 @@ export function SessionsScreen({
             size="small"
             rowKey="id"
             dataSource={rows}
-            loading={sessions.isPending && !daemon.isError}
+            loading={sessions.data === undefined}
             pagination={false}
             tableLayout="fixed"
             // No scroll.x: fixed columns take 662px and Repos (its tags wrap) gets the rest,

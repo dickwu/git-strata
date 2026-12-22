@@ -4,7 +4,8 @@ import { Alert, Button, Checkbox, Modal } from 'antd';
 import { useState } from 'react';
 import { asGuiError, inTauri, reason } from '@/lib/tauri';
 import type { GuiError, UpdateCommandArgs, UpdateCommandResults, UpdateState } from '@/lib/types';
-import { PERMISSION_WAIT, permissionPendingCopy } from '@/lib/updateCopy';
+import { pendingPhase, type PendingPhase } from '@/lib/update';
+import { PERMISSION_WAIT, pendingCopy, startupWait } from '@/lib/updateCopy';
 import { BusyLine } from './BusyLine';
 import { CliLink } from './CliLink';
 import css from './UpdateDialog.module.css';
@@ -36,14 +37,16 @@ function readWarning(error: GuiError): SchemaWarning | null {
   };
 }
 
-function progressText(phase: UpdateState['phase']): string {
-  switch (phase) {
+function progressText(state: UpdateState): string {
+  switch (state.phase) {
     case 'starting_daemon':
       return 'Starting the daemon…';
     case 'waiting_daemon':
       return 'Waiting for the bundled daemon to answer…';
     case 'waiting_permission':
       return PERMISSION_WAIT;
+    case 'waiting_startup':
+      return startupWait(state.stage);
     default:
       return 'Preparing daemon setup…';
   }
@@ -58,28 +61,29 @@ export function SetupDaemon({
   pending?: boolean;
 } = {}) {
   const [busy, setBusy] = useState(false);
-  const [phase, setPhase] = useState<UpdateState['phase']>('idle');
+  const [state, setState] = useState<UpdateState>({ phase: 'idle' });
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<SchemaWarning | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [done, setDone] = useState(false);
-  // The budget ended on the permission prompt; the next click only re-verifies.
-  const [localPending, setPending] = useState(false);
-  const pending = localPending || nativePending;
+  // The wait ended before the daemon was ready; the next click only re-verifies.
+  const [pendingOn, setPendingOn] = useState<PendingPhase>();
+  const pending = pendingOn !== undefined || nativePending;
+  const pendingText = pendingCopy('setup', pendingOn);
 
   async function setup(review?: SchemaWarning) {
     setBusy(true);
     setError(null);
-    setPhase('idle');
+    setState({ phase: 'idle' });
     setWarning(null);
     try {
       if (!inTauri()) throw new Error('Open GIT STRATA to set up the daemon.');
       const { Channel, invoke } = await import('@tauri-apps/api/core');
       const onProgress = new Channel<UpdateState>();
-      let last = 'idle' as UpdateState['phase'];
+      let ended: PendingPhase | undefined;
       onProgress.onmessage = (update) => {
-        last = update.phase;
-        setPhase(update.phase);
+        ended = pendingPhase(update);
+        setState(update);
       };
       const args: UpdateCommandArgs['daemon_setup'] = {
         onProgress,
@@ -89,8 +93,8 @@ export function SetupDaemon({
         ...args,
         setupReviewId: review?.reviewId,
       });
-      if (last === 'permission_pending') {
-        setPending(true);
+      if (ended) {
+        setPendingOn(ended);
         return;
       }
     } catch (cause) {
@@ -106,7 +110,7 @@ export function SetupDaemon({
       setBusy(false);
     }
     setWarning(null);
-    setPending(false);
+    setPendingOn(undefined);
     setDone(true);
     onReady?.();
   }
@@ -120,17 +124,12 @@ export function SetupDaemon({
         </>
       ) : (
         <Button loading={busy} onClick={() => void setup()}>
-          {pending ? permissionPendingCopy('setup').action : 'Set up daemon'}
+          {pending ? pendingText.action : 'Set up daemon'}
         </Button>
       )}
-      {busy && <BusyLine>{progressText(phase)}</BusyLine>}
+      {busy && <BusyLine>{progressText(state)}</BusyLine>}
       {pending && !busy && !done && (
-        <Alert
-          type="info"
-          showIcon
-          title="The daemon is waiting for macOS permission."
-          description={permissionPendingCopy('setup').hint}
-        />
+        <Alert type="info" showIcon title={pendingText.title} description={pendingText.hint} />
       )}
       {error && <Alert type="error" showIcon title={error} />}
       <Modal

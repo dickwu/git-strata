@@ -1,4 +1,6 @@
 import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import { useDaemonStart } from '@/stores/daemonStart';
+import { isDaemonStarting } from './startupProgress';
 
 /**
  * Refresh `keys` without cancelling anything. Native window reads wait out backend poller
@@ -32,4 +34,23 @@ export async function refreshAfter(
     )
   );
   return after;
+}
+
+/**
+ * Act on daemon_status answers. A daemon that serves ends a failed Start, whatever that said. One
+ * that was starting turned the other reads away too, and they would keep that answer until their
+ * next poll. Returns how to stop.
+ */
+export function followDaemonStatus(qc: QueryClient): () => void {
+  let starting = false;
+  return qc.getQueryCache().subscribe((event) => {
+    if (event.type !== 'updated' || event.query.queryKey[0] !== 'daemonStatus') return;
+    if (event.action.type === 'error') starting ||= isDaemonStarting(event.action.error);
+    if (event.action.type !== 'success') return;
+    const { error, clear } = useDaemonStart.getState();
+    if (error) clear();
+    if (!starting) return;
+    starting = false;
+    void refreshAfter(qc, [['sessions'], ['session'], ['deps']]);
+  });
 }

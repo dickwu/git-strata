@@ -2,8 +2,9 @@ import { describe, expect, test } from 'bun:test';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import type { Outcome } from './approve';
 import type { GuiError } from './types';
+import { useDaemonStart } from '../stores/daemonStart';
 import { useReview } from '../stores/review';
-import { refreshAfter } from './refresh';
+import { followDaemonStatus, refreshAfter } from './refresh';
 
 /** Hand-resolved TanStack reads; refreshAfter must join them without cancelling. */
 function setup() {
@@ -54,6 +55,85 @@ describe('refreshAfter: joins in-flight reads, never cancels them', () => {
     expect(qc.getQueryData(['deps'])).toBe(2);
     expect(qc.getQueryState(['deps'])!.dataUpdatedAt).toBeGreaterThanOrEqual(after);
     unsubscribe();
+  });
+});
+
+describe('followDaemonStatus', () => {
+  const answer = (reason: string): GuiError => ({ code: 'Busy', message: 'm', detail: { reason } });
+
+  /** The reads the window keeps up; each fails with `daemon.answer` until that is null. */
+  function windowReads(first: GuiError) {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const daemon: { answer: GuiError | null } = { answer: first };
+    const reads: string[] = [];
+    const stops = [['daemonStatus'], ['sessions'], ['session', 'S1'], ['deps']].map((queryKey) =>
+      new QueryObserver(qc, {
+        queryKey,
+        queryFn: async () => {
+          reads.push(queryKey[0]);
+          if (daemon.answer) throw daemon.answer;
+          return 'served';
+        },
+      }).subscribe(() => {})
+    );
+    stops.push(followDaemonStatus(qc));
+    return {
+      qc,
+      daemon,
+      reads,
+      poll: () => qc.refetchQueries({ queryKey: ['daemonStatus'] }),
+      stop: () => {
+        stops.forEach((stop) => stop());
+        qc.clear();
+      },
+    };
+  }
+
+  test('the reads a starting daemon turned away are repeated once it serves', async () => {
+    const { qc, daemon, reads, poll, stop } = windowReads(answer('starting'));
+    const others = [['sessions'], ['session', 'S1'], ['deps']];
+    await until(() => others.every((key) => qc.getQueryState(key)?.status === 'error'));
+    await poll();
+    expect(others.every((key) => qc.getQueryState(key)?.status === 'error')).toBe(true);
+
+    daemon.answer = null;
+    await poll();
+    await until(() => others.every((key) => qc.getQueryData(key) === 'served'));
+    await tick();
+    // Once: the next answers are ordinary polls.
+    reads.length = 0;
+    await poll();
+    await poll();
+    await tick();
+    expect(reads).toEqual(['daemonStatus', 'daemonStatus']);
+    stop();
+  });
+
+  test('a daemon that was only slow to answer has nothing repeated', async () => {
+    const { qc, daemon, reads, poll, stop } = windowReads(answer('daemon_timeout'));
+    await until(() => qc.getQueryState(['deps'])?.status === 'error');
+    daemon.answer = null;
+    reads.length = 0;
+    await poll();
+    await tick();
+    expect(reads).toEqual(['daemonStatus']);
+    stop();
+  });
+
+  test('a Start that gave up is forgotten once the daemon serves, also when it gives up later', async () => {
+    const { daemon, poll, stop } = windowReads(answer('daemon_down'));
+    const failed = answer('start_timeout');
+    useDaemonStart.setState({ error: failed });
+    await poll();
+    expect(useDaemonStart.getState().error).toBe(failed);
+
+    daemon.answer = null;
+    await poll();
+    expect(useDaemonStart.getState().error).toBeNull();
+    useDaemonStart.setState({ error: failed });
+    await poll();
+    expect(useDaemonStart.getState().error).toBeNull();
+    stop();
   });
 });
 

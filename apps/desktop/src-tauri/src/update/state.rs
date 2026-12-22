@@ -66,11 +66,25 @@ pub enum UpdateState {
         reason: String,
     },
     WaitingPermission,
+    /// The new daemon answers `starting`: it opens and migrates its store or
+    /// recovers its sessions. Such time uses up no budget (start_wait.rs).
+    WaitingStartup {
+        /// The step the daemon names, when it names one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+    },
     /// Restart only: the budget ran out while the new daemon (launchd's job,
     /// verified) waits on the volume-permission prompt. Terminal and
     /// closable; after the user allows access, Restart again finishes
     /// without another restart (peilin, 2026-12-02; mythos slice 14).
     PermissionPending,
+    /// The wait reached its cap while the new daemon still answered
+    /// `starting`. Not a failure: terminal, closable and finished later, like
+    /// [`Self::PermissionPending`].
+    StartupPending {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stage: Option<String>,
+    },
     Cancelled,
     NotStarting,
     InstallFailedUnchanged,
@@ -92,6 +106,28 @@ impl UpdateState {
             blockers: Vec::new(),
             waited_s: 0,
             hidden: false,
+        }
+    }
+
+    /// [`Self::WaitingStartup`] when `error` is the daemon's `starting`
+    /// answer.
+    pub(super) fn waiting_startup(error: &GuiError) -> Option<Self> {
+        (error.reason() == Some("starting")).then(|| Self::WaitingStartup {
+            stage: error.detail["startup_progress"]["label"]
+                .as_str()
+                .map(str::to_owned),
+        })
+    }
+
+    /// How a wait that ends on this state reports it, when that is not a
+    /// failure: the daemon goes on without the app.
+    pub(super) fn pending(&self) -> Option<Self> {
+        match self {
+            Self::WaitingPermission => Some(Self::PermissionPending),
+            Self::WaitingStartup { stage } => Some(Self::StartupPending {
+                stage: stage.clone(),
+            }),
+            _ => None,
         }
     }
 }
@@ -257,6 +293,73 @@ mod tests {
         }
     }
 
+    /// The time a daemon spends `starting` uses up no budget, Restart's
+    /// included; Restart's permission prompt does.
+    #[test]
+    fn a_starting_daemon_pauses_every_countdown() {
+        for bounded in [false, true] {
+            let view = super::Presentation::default();
+            assert!(view.begin());
+            if bounded {
+                view.bound_permission_wait();
+            }
+            let paused = |phase| {
+                view.progress(phase);
+                assert!(view.expected_restart());
+                let timing = view.0.lock().unwrap().timing.unwrap();
+                timing.paused_elapsed.is_some()
+            };
+            assert!(!paused(UpdateState::Stopping));
+            assert!(paused(UpdateState::WaitingStartup { stage: None }));
+            assert_eq!(paused(UpdateState::WaitingPermission), !bounded);
+            assert!(paused(UpdateState::WaitingStartup { stage: None }));
+            assert!(!paused(UpdateState::WaitingDaemon {
+                since: std::time::SystemTime::now()
+            }));
+        }
+    }
+
+    #[test]
+    fn a_daemon_still_starting_after_a_late_reopen_is_expected_again() {
+        let view = super::Presentation::default();
+        assert!(view.begin());
+        view.restore_timing(super::now_ms().saturating_sub(200_000), None);
+        view.progress(UpdateState::Reconciling);
+        assert!(!view.expected_restart());
+        view.progress(UpdateState::WaitingStartup { stage: None });
+        assert!(view.expected_restart());
+        view.progress(UpdateState::WaitingDaemon {
+            since: std::time::SystemTime::now(),
+        });
+        assert!(view.expected_restart());
+    }
+
+    #[test]
+    fn a_starting_answer_names_its_stage_when_the_daemon_does() {
+        let answer = |detail| {
+            crate::error::GuiError::new(strata_types::Code::Busy, "git-stratad is starting", detail)
+        };
+        for (detail, waiting, pending) in [
+            (
+                json!({"reason": "starting", "startup_progress": {"label": "Scanning sessions"}}),
+                json!({"phase": "waiting_startup", "stage": "Scanning sessions"}),
+                json!({"phase": "startup_pending", "stage": "Scanning sessions"}),
+            ),
+            // Older daemons report no progress.
+            (
+                json!({"reason": "starting"}),
+                json!({"phase": "waiting_startup"}),
+                json!({"phase": "startup_pending"}),
+            ),
+        ] {
+            let state = UpdateState::waiting_startup(&answer(detail)).unwrap();
+            assert_eq!(serde_json::to_value(&state).unwrap(), waiting);
+            assert_eq!(serde_json::to_value(state.pending()).unwrap(), pending);
+        }
+        let waiting_store = answer(json!({"reason": "store_unavailable"}));
+        assert_eq!(UpdateState::waiting_startup(&waiting_store), None);
+    }
+
     #[test]
     fn stopping_details_are_additive() {
         let state = UpdateState::Stopping;
@@ -408,6 +511,25 @@ impl RestartTiming {
             |elapsed| elapsed < 150_000,
         )
     }
+
+    fn paused(self) -> Self {
+        let remaining = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis() as u64;
+        Self {
+            paused_elapsed: self
+                .paused_elapsed
+                .or(Some(150_000u64.saturating_sub(remaining))),
+            ..self
+        }
+    }
+
+    fn resumed(self) -> Self {
+        self.paused_elapsed.map_or(self, |elapsed| {
+            Self::new(now_ms().saturating_sub(elapsed), None)
+        })
+    }
 }
 
 fn now_ms() -> u64 {
@@ -482,29 +604,32 @@ impl Presentation {
                 view.timing = Some(RestartTiming::new(now_ms(), None));
             }
             UpdateState::StartingDaemon => {}
-            UpdateState::WaitingPermission if view.bounded => {}
+            UpdateState::WaitingPermission if view.bounded => {
+                view.timing = view.timing.map(RestartTiming::resumed);
+            }
             UpdateState::WaitingPermission => {
-                if let Some(window) = &mut view.timing {
-                    let remaining = window
-                        .deadline
-                        .saturating_duration_since(std::time::Instant::now())
-                        .as_millis() as u64;
-                    window
-                        .paused_elapsed
-                        .get_or_insert(150_000u64.saturating_sub(remaining));
-                }
+                view.timing = view.timing.map(RestartTiming::paused);
+            }
+            // Free for every operation. A window that ran out before the app
+            // was opened again starts over: the daemon is there after all.
+            UpdateState::WaitingStartup { .. } => {
+                view.timing = view.timing.map(|window| {
+                    if window.expected() {
+                        window.paused()
+                    } else {
+                        RestartTiming::new(window.start_ms, Some(0))
+                    }
+                });
             }
             UpdateState::WaitingDaemon { since } => {
                 let start = since
                     .duration_since(SystemTime::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis() as u64;
-                let timing = view.timing;
-                if let Some(elapsed) = timing.and_then(|t| t.paused_elapsed) {
-                    view.timing = Some(RestartTiming::new(now_ms().saturating_sub(elapsed), None));
-                } else if timing.is_none() {
-                    view.timing = Some(RestartTiming::new(start, None));
-                }
+                view.timing = Some(
+                    view.timing
+                        .map_or_else(|| RestartTiming::new(start, None), RestartTiming::resumed),
+                );
             }
             _ => view.timing = None,
         }
@@ -533,6 +658,7 @@ impl Presentation {
                         | UpdateState::StartingDaemon
                         | UpdateState::WaitingDaemon { .. }
                         | UpdateState::WaitingPermission
+                        | UpdateState::WaitingStartup { .. }
                 )
             ) {
                 view.phase = Some(UpdateState::DaemonFailed {

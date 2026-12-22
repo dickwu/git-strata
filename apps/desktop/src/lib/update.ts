@@ -69,29 +69,51 @@ export function useAppVersion() {
   }).data;
 }
 
-const preUpdate = new Set<UpdateState['phase']>([
-  'idle',
-  'checking',
-  'up_to_date',
-  'available',
-  'check_failed',
-]);
-const active = new Set<UpdateState['phase']>([
-  'confirming',
-  'downloading',
-  'verifying_bundle',
-  'draining',
-  'stopping',
-  'installing',
-  'starting_daemon',
-  'relaunching',
-  'reconciling',
-  'waiting_daemon',
-  'waiting_permission',
-]);
+/** What each phase means for the update card. */
+export const phaseKind: Record<UpdateState['phase'], 'offer' | 'active' | 'ended'> = {
+  idle: 'offer',
+  checking: 'offer',
+  up_to_date: 'offer',
+  available: 'offer',
+  check_failed: 'offer',
+  confirming: 'active',
+  downloading: 'active',
+  verifying_bundle: 'active',
+  draining: 'active',
+  stopping: 'active',
+  stop_detail: 'active',
+  installing: 'active',
+  starting_daemon: 'active',
+  relaunching: 'active',
+  reconciling: 'active',
+  waiting_daemon: 'active',
+  waiting_permission: 'active',
+  waiting_startup: 'active',
+  permission_pending: 'ended',
+  startup_pending: 'ended',
+  done: 'ended',
+  daemon_failed: 'ended',
+  cancelled: 'ended',
+  not_starting: 'ended',
+  install_failed_unchanged: 'ended',
+  restored: 'ended',
+  restore_failed: 'ended',
+  cancel_blocked: 'ended',
+  bootout_failed: 'ended',
+  fence_uncertain: 'ended',
+};
 
-export const isProgress = (state: UpdateState) => !preUpdate.has(state.phase);
-export const isActive = (state: UpdateState) => active.has(state.phase);
+export const isProgress = (state: UpdateState) => phaseKind[state.phase] !== 'offer';
+export const isActive = (state: UpdateState) => phaseKind[state.phase] === 'active';
+
+export type PendingPhase = 'permission_pending' | 'startup_pending';
+
+/** The phase of a Restart, Move or Setup that ended, without a failure, before the daemon was ready. */
+export function pendingPhase(state: UpdateState | null): PendingPhase | undefined {
+  return state?.phase === 'permission_pending' || state?.phase === 'startup_pending'
+    ? state.phase
+    : undefined;
+}
 
 const starting = new Set<UpdateState['phase']>([
   'stopping',
@@ -101,6 +123,7 @@ const starting = new Set<UpdateState['phase']>([
   'reconciling',
   'waiting_daemon',
   'waiting_permission',
+  'waiting_startup',
 ]);
 const START_BUDGET_MS = 150_000;
 
@@ -225,7 +248,13 @@ export function createUpdateStore(ipc: UpdateClient = client, clock = updateCloc
       if (!nativeTiming) {
         // Restart's budget runs through the permission prompt (`permission_pauses: false`).
         const pauses = !('permission_pauses' in state && state.permission_pauses === false);
-        if (state.phase === 'waiting_permission' && pauses) {
+        if (state.phase === 'waiting_startup') {
+          // Free for every operation. A window that ran out starts over: the daemon is there.
+          if (next.pausedAt === undefined) {
+            const deadline = next.deadline > now ? next.deadline : now + START_BUDGET_MS;
+            next = { ...next, deadline, pausedAt: now };
+          }
+        } else if (state.phase === 'waiting_permission' && pauses) {
           if (next.pausedAt === undefined && next.deadline > now) {
             next = { ...next, pausedAt: now };
           }

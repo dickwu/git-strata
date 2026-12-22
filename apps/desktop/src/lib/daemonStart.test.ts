@@ -145,6 +145,11 @@ describe('startErrorText', () => {
     expect(t.title).toContain('30 seconds');
     expect(t.hint).toContain('daemon.err.log');
   });
+  test('still_starting is told in the past: it shows only after the daemon went down again', () => {
+    const t = startErrorText(err({ reason: 'still_starting' }));
+    expect(t.title).toBe('The daemon was still starting when the app stopped waiting for it.');
+    expect(t.hint).toContain('daemon.err.log');
+  });
   test('in-flight, wrong window and unknown errors', () => {
     expect(startErrorText(err({ reason: 'start_in_flight' })).title).toBe(
       copy.start.errors.inFlight
@@ -167,6 +172,7 @@ describe('back-end contract', () => {
       'tcc_pending',
       'store_unavailable',
       'start_timeout',
+      'still_starting',
       'start_in_flight',
       'not_main_window',
     ])

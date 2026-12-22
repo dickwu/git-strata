@@ -90,6 +90,9 @@ export function startErrorText(e: unknown): StartError {
         title: s.errors.timeout(typeof d.seconds === 'number' ? d.seconds : 30),
         hint: s.errors.timeoutHint,
       };
+    // The daemon's own answer is on screen while it starts, so this shows only once it is down.
+    case 'still_starting':
+      return { title: s.errors.stillStarting, hint: s.errors.timeoutHint };
     case 'start_in_flight':
       return { title: s.errors.inFlight };
     case 'not_main_window':
