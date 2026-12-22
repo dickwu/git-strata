@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::*;
+use strata_deps::test_seams::SyncOp;
 use strata_deps::{
     BuildKind, BuildState, Ctx, InstallEnv, attempts, build, clone_into, find_set, key_of,
     test_seams,
@@ -199,7 +200,13 @@ fn build_seals_install_output_without_seed_caches() {
     let rec = fx.store().deps_set(&fx.repo, &id).unwrap().unwrap();
     assert_eq!(rec.origin, DepsOrigin::Build);
     let (files, dirs) = count_tree(&dir);
-    assert_eq!(test_seams::sync_counts(), (files, dirs, 1));
+    let log = test_seams::sync_log();
+    let count = |op| log.iter().filter(|o| **o == op).count() as u64;
+    assert_eq!(count(SyncOp::FlushFile), files);
+    assert_eq!(count(SyncOp::FlushDir), dirs);
+    // The flushed candidate, one barrier, then the rename's full fsync.
+    let end = [SyncOp::Barrier, SyncOp::Full];
+    assert_eq!(log[(files + dirs) as usize..], end);
     assert!(
         attempts(fx.store(), &fx.paths, Some(&fx.repo))
             .unwrap()

@@ -40,7 +40,7 @@ deps 负责依赖集（design §4 的 Deps set）里"算"的那一半：算键�
 | `strata-store` | 依赖集、尝试、提议、主干四类记录的读写，方法名由 module-rulings Addendum 4 定（下面"对 store"）；`Store::deps_dir` 与 `Store::deps_staging_dir` 给出封存目录与暂存目录的路径；`Store::retire_dir`（Addendum 3）把不再需要的暂存原子地挪进 store 的 trash |
 | `blake3` | `inputs_hash`、`set_id` 与文件摘要 |
 | `serde`、`serde_json` | `Proposal`、`RolloutPlan`、`Target` 等类型的 JSON，以及 package manifest 的规范化（§4.4） |
-| `libc` | libproc（`proc_listallpids`、`proc_pidinfo`、`proc_pidfdinfo`、`proc_name`）、`fcntl`（`F_GETPATH`；对 `open_rooted` 取得的句柄做 `F_BARRIERFSYNC`）、`flock`（对 apfs 打开的锁文件句柄，`LOCK_NB` 轮询）、`setpgid`、`killpg`。design §11 第 2 条规定 macOS API 走 `libc`；暂存、封存区、`.locks/` 与调用方目录上的建、开、改名、克隆都经 apfs，deps 自己不做 `*at` 调用（Addendum 8） |
+| `libc` | libproc（`proc_listallpids`、`proc_pidinfo`、`proc_pidfdinfo`、`proc_name`）、`fcntl`（`F_GETPATH`；对 `open_root` 取得的候选根句柄做 `F_BARRIERFSYNC`）、`fsync`（对 `open_rooted` 取得的句柄）、`flock`（对 apfs 打开的锁文件句柄，`LOCK_NB` 轮询）、`setpgid`、`killpg`。design §11 第 2 条规定 macOS API 走 `libc`；暂存、封存区、`.locks/` 与调用方目录上的建、开、改名、克隆都经 apfs，deps 自己不做 `*at` 调用（Addendum 8） |
 
 依赖方向：deps 在第 2 层（types.md §8），只依赖第 0–1 层。它不依赖 overlay，因为漂移比的是安装输入哈希；也不依赖 session、publish、daemon、confirm。daemon 的写锁经 deps 自己定义的 trait `RepoWriteLock` 注入，不需要反向依赖。
 
@@ -87,8 +87,8 @@ deps 负责依赖集（design §4 的 Deps set）里"算"的那一半：算键�
 1. `rename_rooted(root, from, to, RenameMode::Excl)`：封存的 rename，两端都在 `<root>/deps/<repo>/` 这一个根之下（§5.3 第 6 段）；把东西挪进 `discard/`；组装封存候选；把取来的安装输入改名进源码树（§5.4、§5.5）。1e723f2 已有。
 2. `clone_from_rooted(src_root, src: &RepoPath, dst: &Path, kind: CloneKind)`（module-rulings "clone_from_rooted states its source kind"）：认领时 `clone_from_rooted(cfg.path, d, .staging/<a>/seal/d, CloneKind::Dir)`，从主 checkout 克隆依赖目录（§5.4 第 7 步）；冷装时以 `CloneKind::File` 从工作区取安装输入（§5.5 第 5 步）。来源逐级不跟随符号链接，种类不符时在克隆之前拒绝：要 `Dir` 而不是目录 → `NotDirectory`，要 `File` 而是目录 → `IsDirectory`，要 `File` 而是 FIFO、socket、设备 → `NotFile`；来源本身是符号链接时也拒绝（`Dir` 报 `NotDirectory`、`File` 报 `NotFile`，reason symlink）。1e723f2 有这个函数，`CloneKind` 参数在 apfs 的第 2 轮加上，所以这一条仍是上游要求；本轮派发之后提交的 apfs 7ce0610 已照此写出。
 3. rooted 目标操作：`clone_tree_rooted`（冷装的源码树、`clone_into` 写调用方的目录，§5.5、§5.7）、`mkdir_rooted`（暂存目录、`.locks/`、`seal/` 等的父级、空依赖集的目录）、`symlink_rooted`（安装输入里的符号链接）、`create_file_rooted`（`install.log`、建造锁）。1e723f2 已有。
-4. `open_root(root)`：取 `<root>/deps/<repo>/` 的句柄做 `full_fsync`（§5.3 第 6 段、§5.6 第 1 步）。1e723f2 已有。
-5. `classify_io_error(err, side, path)`：本文写"按 types.md §6.3 归类"的地方，deps 自己剩下的系统调用（建造锁的 `flock`、`F_BARRIERFSYNC`）都经它归类。1e723f2 已有。
+4. `open_root(root)`：取 `<root>/deps/<repo>/` 的句柄做 `full_fsync`（§5.3 第 6 段、§5.6 第 1 步），取封存候选根目录的句柄做 `F_BARRIERFSYNC`（§5.3 第 5 段）。1e723f2 已有。
+5. `classify_io_error(err, side, path)`：本文写"按 types.md §6.3 归类"的地方，deps 自己剩下的系统调用（建造锁的 `flock`、`fsync`、`F_BARRIERFSYNC`）都经它归类。1e723f2 已有。
 6. 读：`walk`、`list_dir`、`attrs_of`、`Attrs`、`FileKind`（符号链接带着目标的原字节，从不跟随）、`open_rooted`、`open_rooted_file`（只收普通文件：目录 → `IsDirectory`，符号链接、FIFO、socket、设备 → `NotFile`，FIFO 不阻塞）、`same_volume`、`full_fsync`；有可写 mmap 时 gen count 报告为未知（Addendum 1 T4）。1e723f2 已有。
 7. `nearest_existing_ancestor(path)`：config.md §4.3 的"最近的已存在上级"（Addendum 8 的 M17 一条）。§5.4、§5.5 的跨卷预检是 `same_volume(&nearest_existing_ancestor(<Paths::deps()>)?, …)`，deps 不再自己往上找。1e723f2 已有。
 8. `set_file_meta(file, &FileMeta { clear_flags, mode, mtime })`，作用在目录句柄上（module-rulings "Metadata changes through a handle go through apfs::set_file_meta" 与 "set_file_meta accepts a directory handle"）：封存根目录设成 0555（§5.3 第 6 段），空依赖集的目录同样（§5.6 第 1 步），都是 `FileMeta { clear_flags: false, mode: Some(0o555), mtime: None }`。deps 自己不调 `fchmod`、`fchflags`。1e723f2 还没有，apfs 的第 2 轮加上，所以这一条是上游要求；apfs 7ce0610 已写出 `set_file_meta` 与 `FileMeta { clear_flags, mode, mtime }`，目录句柄照收，调用方里列了 deps 的封存根目录。
@@ -483,9 +483,11 @@ pub mod test_seams {
     /// 每一轮都调用，直到 `reset`：测试让它 panic，模拟 daemon 死在登记提议与写主干记录之间；
     /// 或者让它不经锁直接写主干记录，验证兜底的比较并交换。
     pub fn before_main_cas(hook: Box<dyn FnMut()>);
-    /// 当前线程封存时做过的同步：(做了 F_BARRIERFSYNC 的普通文件数, 目录数, F_FULLFSYNC 次数)。
-    pub fn sync_counts() -> (u64, u64, u64);
-    /// 清掉当前线程的全部注入与计数。
+    /// 封存时做的一次同步：对普通文件、对目录的 fsync，F_BARRIERFSYNC，F_FULLFSYNC。
+    pub enum SyncOp { FlushFile, FlushDir, Barrier, Full }
+    /// 当前线程封存时做过的同步，按先后次序。
+    pub fn sync_log() -> Vec<SyncOp>;
+    /// 清掉当前线程的全部注入与同步记录。
     pub fn reset();
 }
 ```
@@ -661,7 +663,7 @@ module-rulings T8 规定，每次发布的版本号变化不得产生新的依�
 
 ## 5. 流程与算法
 
-记号：【建造锁】是 deps 的建造锁（flock）；【repo 写锁】是 daemon 的 per-repo 写锁，经 `ctx.locks.with_write` 取得；【rename】是原子替换；【同步】是 `F_BARRIERFSYNC` 或 `F_FULLFSYNC`。【checkpoint】不会出现在本模块里：deps 从不写工作区，交换前的 checkpoint 在 `session::move_workspace` 里。
+记号：【建造锁】是 deps 的建造锁（flock）；【repo 写锁】是 daemon 的 per-repo 写锁，经 `ctx.locks.with_write` 取得；【rename】是原子替换；【同步】是 `fsync`、`F_BARRIERFSYNC` 或 `F_FULLFSYNC`。【checkpoint】不会出现在本模块里：deps 从不写工作区，交换前的 checkpoint 在 `session::move_workspace` 里。
 
 ### 5.1 `inputs_hash(cfg, git, root)`
 
@@ -707,11 +709,11 @@ module-rulings T8 规定，每次发布的版本号变化不得产生新的依�
 5. **校验与同步**：对封存候选 `seal/` 做一次 `apfs::walk`（不跟随符号链接）：
    - 只允许目录、属主可读的普通文件，以及按下面规则判定的符号链接 [我的决定：特殊文件与打不开的文件不收]。FIFO、socket、设备文件是 special_file；打不开的普通文件是 unreadable_file。
    - 符号链接（D4，module-rulings T8 I2 裁定）：取链接在仓库布局里的位置 L，从 L 的父目录出发对目标逐段做词法解析：`.` 跳过，`..` 退一级，其它名字进一级。目标是绝对路径，或某一步退到了仓库根之上 → symlink_escapes。没有退出仓库根的一律允许，指向的东西在封存里不存在也允许（悬空）。例如 `node_modules/.bin/tsc → ../typescript/bin/tsc` 解析为 `node_modules/typescript/bin/tsc`，允许；`sidecar/node_modules/cloakbrowser → ../vendor/cloakbrowser` 解析为 `sidecar/vendor/cloakbrowser`，在封存里悬空，在工作区里指向被跟踪的那个目录，允许；`node_modules/x/y → ../../../z` 在第三步退到仓库根之上，拒绝。
-   - 【同步】同一遍里，对每个普通文件和目录用 `apfs::open_rooted(seal, 路径)` 打开（逐级不跟随符号链接），对句柄做 `fcntl(F_BARRIERFSYNC)`：候选的数据与元数据排在之后的 rename 与登记之前落盘 [我的决定，§9]。符号链接不打开，它们的元数据由所在目录的屏障与第 6 段的 `F_FULLFSYNC` 带上。
+   - 【同步】同一遍里，对每个普通文件和目录用 `apfs::open_rooted(seal, 路径)` 打开（逐级不跟随符号链接），对句柄做 `fsync(2)`；整遍走完之后，对 `apfs::open_root(seal)` 的句柄做**一次** `fcntl(F_BARRIERFSYNC)`，它自带的 `fsync` 覆盖候选根目录 [我的决定，§9]。这是 fcntl(2) 给的两阶段写法：逐个 `fsync`，再一个屏障。屏障只保证之后的 rename 不先于候选的内容落盘；"有记录就完整"靠的是逐个 `fsync` 加第 6 段的 `F_FULLFSYNC`。两者都只管已经 `fsync` 出去的 I/O，所以逐个 `fsync` 省不得：省了，断电之后文件名还在、内容却丢了。逐项做屏障不多保证什么，而盘不支持屏障时（例如外接的 USB SSD）每次都与一次 `F_FULLFSYNC` 一样贵。不能用 `File::sync_all`：它在 macOS 上是 `F_FULLFSYNC`。符号链接不打开，它们的元数据由所在目录的 `fsync`、这一次屏障与第 6 段的 `F_FULLFSYNC` 带上。
 6. **封存**，【repo 写锁】`ctx.locks.with_write(repo, …)` 里依次做（Addendum 4"Locks"：rename、设 mode、登记是一个短临界区）：
    1. 【rename】`apfs::rename_rooted(<root>/deps/<repo>, .staging/<a>/seal, <id>, RenameMode::Excl)`：两边都在 `<root>/deps/<repo>/` 之下，逐级不跟随符号链接（Addendum 8）。`seal/` 这时是 0755：把目录改名到另一个父目录要求对它本身有写权限，0555 的目录这样改名会得到 `EACCES`，apfs 报 `ReadOnly`（2026-10-22 本机实测；module-rulings T8 I1 裁定）。`Exists`：第 3 段查过之后才冒出来的目录只能来自外力，尝试记为 failed、候选留在暂存，返回 `Unknown`（reason orphan）。
    2. 用 `apfs::open_rooted(<root>/deps/<repo>, <id>)` 打开封存根目录，对这个目录句柄调 `apfs::set_file_meta(&句柄, &FileMeta { clear_flags: false, mode: Some(0o555), mtime: None })`（module-rulings "set_file_meta accepts a directory handle"；§2 对 apfs 的第 8 条）。只改根目录：依赖目录本身与里面的 mode 不动。clonefile 带着 mode，0555 的 `node_modules` 克隆进工作区后不可写（同日实测）。
-   3. 【同步】对 `apfs::open_root(<root>/deps/<repo>)` 的句柄调 `apfs::full_fsync`：rename 与第 5 段的屏障一起落到介质上（Addendum 3"Durability"）。源一边（`.staging/<a>/`）不另做 [我的决定]：deps 要的只是"有记录就有目录"，记录在这次同步之后才写；目录只有一个名字，断电之后它要么还在暂存里，要么已在 `<id>/`。
+   3. 【同步】对 `apfs::open_root(<root>/deps/<repo>)` 的句柄调 `apfs::full_fsync`：rename 与第 5 段屏障之前的一切一起落到介质上（Addendum 3"Durability"）。源一边（`.staging/<a>/`）不另做 [我的决定]：deps 要的只是"有记录就有目录"，记录在这次同步之后才写；目录只有一个名字，断电之后它要么还在暂存里，要么已在 `<id>/`。
    4. `record_deps_set(set, Adopt 或 Build, Some(a), 当前时间)`：登记依赖集，并在同一事务里把尝试 a 关成 `sealed`。
 
    rename 之后，这几步里任何一步失败都返回 `Unknown`（reason seal_failed）[我的决定]：目录在、记录不在，不可发现（D2），谁都不会认领它，要等 gc 的 1 小时清扫或人来处理，所以得让 status 报出来；尽力把 a 关成 failed，关不上的由下一个建造者当成死掉的关掉。这是 deps 自己的选择，不是错误时序的要求：封存是缓存填充（module-rulings Addendum 6 refinement 4），不算对外可见的写入，封存成功之后的调用方照样可以具名拒绝（§6）。`with_write` 返回 `Busy`（repo 写锁在 daemon 的等待上限内没拿到）时什么都没 rename：认领按 install 之前的具名拒绝处理（拿走暂存、记 refused），返回 `Busy`；冷装已经跑过 install（暂存、尝试记录与 install 都是这次调用写下的），所以这次等 repo 写锁不受等待上限截断（module-rulings "Waits after a call's first visible write are not bounded"）：`with_write` 返回 `Busy` 就再调，直到拿到锁再封存。不再有 10 次上限，也不再因为锁忙返回 `Unknown`（reason seal_busy）。只重试 `Busy`：`with_write` 返回别的码（daemon 关停时的 `ReadOnly`，reason shutting_down，或别的永久拒绝）时什么都没 rename，把尝试关成 failed、错误为 `Unknown`（reason interrupted，`detail.error` 是那个拒绝），暂存原样保留，原样返回锁的错误；D8 让下一个建造者重来一次 [实现时补的决定：review H5，2026-10-23]。这依赖锁序（module-rulings "Lock order, extended"）：建造锁在会话队列与 repo 写锁之前；封存可以持着建造锁等 repo 写锁，没有任何路径持着队列位置或 repo 写锁去等建造锁。已知的调用方都符合：session 的 `new` 在第 9 步、任何锁之前调 `ensure`；approve 在占队列、拿锁之前调 `ensure_target`；`propose` 在第 2 步、拿锁之前建造；publish 的冷装（deps-drift §2.4）在第一轮放开 repo 写锁与会话队列之后、第二轮占队列之前调 `build(ctx, 基线目录, Some(输入快照))`，不持队列与 repo 锁。D8 与 `previous_attempt` 不动。
@@ -992,7 +994,7 @@ cannot reuse it (daemon.md §5).
 | --- | --- | --- |
 | `inputs_hash`、`drift`、`key_of` | O(输入字节 + 目录成员) | tool 小于 20 ms |
 | `ensure` 热路径（依赖集已封存） | 一次 `inputs_hash`、一次缓存命中的 `toolchain`、一次 store 读 | 每个 repo 小于 50 ms，这样 design §8 的"新建会话 < 5 s（tool + 全部兄弟库）"才能成立 |
-| `adopt` | 三次遍历（W1、W2、同步）加每个依赖目录一次 `clone_from_rooted`，O(依赖目录条目数) | 不超过同一目录 `cp -Rc` 用时的 1.5 倍加三次遍历的用时；只在第一代发生一次。同步遍历在本机内置 SSD 上约 18 µs 一个文件（5000 个克隆文件 0.09 s，2026-10-22），tool 的 `node_modules` 约 10.9 万个文件，约 2 s；工作区所在的 USB SSD 待实测 |
+| `adopt` | 三次遍历（W1、W2、同步）加每个依赖目录一次 `clone_from_rooted`，O(依赖目录条目数) | 不超过同一目录 `cp -Rc` 用时的 1.5 倍加三次遍历的用时；只在第一代发生一次。同步遍历是每项一次 `fsync`，外加整个候选一次屏障；用时见 §9"封存前同步候选" |
 | `build` | install 用时，加上 O(条目数) | 由 install 决定；deps 自己的开销小于同一目录 `cp -Rc` 用时的 2 倍加一次同步遍历 |
 | 封存的临界区 | 一次 rename、一次 `set_file_meta`（mode）、一次 `F_FULLFSYNC`、一个 store 写事务 | 小于 50 ms：repo 写锁只被它占这么久 |
 | 等建造锁 | `LOCK_NB` 轮询，间隔 50 ms 起翻倍到 1 s，最多 `InstallEnv.timeout` | 拿到锁的延迟不超过持有者放锁之后 1 s；到时返回 `Busy` |
@@ -1069,7 +1071,7 @@ cannot reuse it (daemon.md §5).
 
 `observe_main` 的失败对调用方只是尽力而为（module-rulings "observe_main is best-effort for its callers"）：具名拒绝什么都没写；`Unknown`（main_not_recorded）留下了提议、主干记录落后。两者都由下一次观察补上，期间 approve 对 `main_tip` 的核对兜住落后的记录（§5.10）。所以 session 的 `new` 与 publish 照常完成，只报一个警告 `ObserveFailed`（detail 带错误），不改会话的生命周期（§2 对 session 的第 4 条、对 publish 的第 3 条），daemon 之后再观察一次。
 
-断电：封存前对候选逐项做了屏障，rename 之后对父目录 `F_FULLFSYNC`，登记随 store 的 `fullfsync` 提交。设备或 USB 桥是否真的把缓存写到介质，deps 管不了（同 store.md §4.6"断电"）。
+断电：封存前对候选逐项 `fsync`，再做一次屏障，rename 之后对父目录 `F_FULLFSYNC`，登记随 store 的 `fullfsync` 提交。设备或 USB 桥是否真的把缓存写到介质，deps 管不了（同 store.md §4.6"断电"）。
 
 ## 7. 测试清单
 
@@ -1085,7 +1087,11 @@ cannot reuse it (daemon.md §5).
 | `toolchain_is_install_program_version` | PATH 上的假 `bun` 打印 `1.3.3`，`install = "bun install --frozen-lockfile"`：toolchain 是 `bun 1.3.3`；程序找不到：`NoSuchPath`，`detail` 带程序名与 PATH；没有 `install`：空串；把假 `bun` 换成打印 `1.3.4` 的新文件后，下一次调用得到 `bun 1.3.4`（缓存按程序文件的身份失效）；stdout 为空时取 stderr 的第一行 | 新增 |
 | `is_input_matches_entries_and_members` | `install_inputs = [package.json, bun.lock, patches]`：`package.json`、`patches`、`patches/a.patch`、`patches/sub/b.patch` 为真；`patches2/a.patch`、`sub/package.json`、`bun.lockb`、`node_modules/x/package.json` 为假；`install_inputs` 为空时任何路径都为假 | 新增 |
 | `open_files_reports_fd_mapping_and_cwd` | 在 dir 下起三个子进程，一个打开 `dir/a/x.js` 不关，一个 mmap `dir/b/y.node`，一个当前目录在 `dir/c`：`open_files(dir)` 恰好返回这三条，hold 依次为 `Fd`、`Mapped`、`Cwd`，pid 与路径正确，command 非空；打开同前缀的 `dir2/x.js` 的进程不出现；子进程退出后返回空；dir 不存在，或 dir 是符号链接：返回空列表 | 新增 |
-| `build_seals_install_output_without_seed_caches` | 假 install 在 staging 里写出 `node_modules/x/index.js`、`node_modules/.cache/y`、`public/pdfium/z.wasm`：`build` 返回的 `DepsSet` 的 `dirs` 为 `[node_modules, public/pdfium]`，`inputs_hash` 等于 `inputs_hash(树)`，toolchain 是假程序的版本；封存目录里有 `x/index.js` 与 `z.wasm`，没有 `node_modules/.cache`；install 的 cwd 是 staging 树的仓库根，PATH 等于 `env.path`，stdin 是 `/dev/null`，环境里没有 `GIT_*`；`.staging/<a>/` 已不在原处，进了 store 的 trash（`retire_dir`）；`find_set` 能找到它；`deps_dir` 根目录的 mode 是 0555，`node_modules` 是 0755；该依赖集有一条 kind 为 build 的尝试，状态 sealed；`test_seams::sync_counts()` 等于（候选里的普通文件数, 目录数, 1） | 新增 |
+| `build_seals_install_output_without_seed_caches` | 假 install 在 staging 里写出 `node_modules/x/index.js`、`node_modules/.cache/y`、`public/pdfium/z.wasm`：`build` 返回的 `DepsSet` 的 `dirs` 为 `[node_modules, public/pdfium]`，`inputs_hash` 等于 `inputs_hash(树)`，toolchain 是假程序的版本；封存目录里有 `x/index.js` 与 `z.wasm`，没有 `node_modules/.cache`；install 的 cwd 是 staging 树的仓库根，PATH 等于 `env.path`，stdin 是 `/dev/null`，环境里没有 `GIT_*`；`.staging/<a>/` 已不在原处，进了 store 的 trash（`retire_dir`）；`find_set` 能找到它；`deps_dir` 根目录的 mode 是 0555，`node_modules` 是 0755；该依赖集有一条 kind 为 build 的尝试，状态 sealed；`test_seams::sync_log()` 是候选里每个普通文件与目录各一次 `fsync`，然后一次屏障、一次 `F_FULLFSYNC` | 新增 |
+| `a_candidate_of_any_size_gets_one_barrier`（`seal.rs` 单元测试，下同） | 0、1、300 个文件的候选：每个普通文件与目录各 `fsync` 一次，屏障恰好一次，而且是最后一个同步 | 新增 |
+| `no_file_is_left_dirty` | 40 个文件写完不关（`mincore` 报有脏页）：`validate_and_sync` 返回之后一个脏页都没有。只做屏障、不逐个 `fsync` 的实现过不了 | 新增 |
+| `a_refused_candidate_names_its_entry_and_gets_no_barrier` | 候选里有 FIFO、属主不可读的文件、绝对的或出仓库根的符号链接：`Unknown`，reason 与 path 指明那一项，没有做屏障 | 新增 |
+| `a_synced_candidate_has_reached_the_drive` | 候选在一个 APFS 磁盘映像上，40 个文件写完不关、还有脏页：`validate_and_sync` 一返回就克隆映像文件，挂上这份克隆，文件的内容与符号链接都完整。证明的是内核已经把整个候选交给了盘；盘自己的缓存在断电时丢不丢不在内，那由第 6 段的 `F_FULLFSYNC` 管。需要 `hdiutil`，带 `#[ignore]` | 新增 |
 | `build_failure_is_unknown_and_keeps_scene` | install 以 3 退出：返回 `Unknown`，`detail` 含 reason install_failed、attempt、staging、command、exit_code 3、log_tail；`tree/` 与 `install.log` 都在；`find_set` 为 None；`attempts` 把它列为 Failed；对同一依赖集再调 `build`，返回 reason previous_attempt 的 `Unknown`（带原 attempt），假 install 的调用次数不变；删掉暂存目录后再 `build`，install 重新运行 | 新增 |
 | `build_timeout_kills_install_group` | `timeout` 为 1 s，install 先起一个睡 60 s 的孙进程，自己也睡：约 1 s 后返回 `Unknown`（reason timeout）；install 和孙进程都已不存在（`kill(pid, 0)` 得到 `ESRCH`）；暂存保留，`attempts` 为 Failed | 新增 |
 | `seal_refuses_when_staging_does_not_match_key` | 四种 install 各配一棵自己的树（四棵树的 `package.json` 各不相同，所以是四个依赖集，互不触发 D8），各跑一次：改写 `bun.lock`（安装输入）；一个依赖目录都不产出；在 `node_modules` 里放一个指向绝对路径的符号链接；在 `node_modules` 里放一个 FIFO。四次都返回 `Unknown`，reason 依次为 inputs_modified、no_deps_dirs、symlink_escapes、special_file；四个 `deps_dir` 都没有出现，`find_set` 都为 None；四个暂存都保留，四条尝试都是 failed，由 `attempts` 报出 | tgrep-core/src/generations/mod.rs::invalid_staged_generation_is_never_published |
@@ -1097,7 +1103,7 @@ cannot reuse it (daemon.md §5).
 | `clone_into_copies_set_dirs_privately` | `clone_into` 到新目录 dst：`set.dirs` 的每一项都在，内容逐字节相同，inode 不同；在 `dst/node_modules` 里写文件、删文件之后，封存目录前后遍历相同，另一份 `clone_into` 的结果也不变；`dst/node_modules` 已存在：返回 `Exists`，什么都没写；`dst/public` 是指向外部目录的符号链接而 `set.dirs` 含 `public/pdfium`：返回 `NotDirectory`，外部目录前后相同；记录在而封存目录被删：返回 `Corrupt` | 新增 |
 | `seal_runs_under_repo_write_lock` | 记录调用的 `RepoWriteLock` 替身：每次封存恰好进入一次；进入时 `.staging/<a>/seal` 在、mode 0755，`deps_dir` 不在，没有依赖集记录；退出时 `deps_dir` 在、根目录 0555、`node_modules` 0755，记录已在、尝试为 sealed；假 install 记下的结束时刻早于进入时刻（install 从不在锁里跑）。替身先返回 3 次 `Busy`：第 4 次封存成功；替身先一直返回 `Busy`、超过等待上限之后才成功：封存仍完成（依赖集 sealed，不是 `Unknown`，没有 seal_busy）。另外核对 gc 的前提：把封存根目录 rename 到另一个父目录得到 `EACCES`，先把它的句柄交给 `apfs::make_removable` 就成功 | 新增 |
 | `build_preflight_and_staging_refusals` | PATH 上没有假 `bun`：`NoSuchPath`；`paths.root` 在另一个卷上（磁盘映像，`#[ignore]`）：`CrossVolume`；两种都没有锁文件、尝试记录与暂存。`build(…, Some(工作区))` 时用 `test_seams::after_attempt_begins` 在尝试开始之后改写工作区的 `bun.lock`：返回 `Drift`，reason inputs_changed，带 expected 与 found；`.staging/<a>/` 已拿走（进了 trash），尝试为 refused，install 没有运行。基线树里被跟踪的 `sub` 是指向 S 之外目录的符号链接，`install_inputs` 含 `sub/package.json`，工作区里的 `sub` 是真目录：`build(…, Some(工作区))` 在 install 之前返回 `NotDirectory`，S 之外的那个目录前后相同，暂存已拿走、尝试为 refused | 新增 |
-| `adopt_matches_inputs_hash_else_refuses` | 主 checkout 的 `package.json`、`bun.lock` 与基线导出相同（只差 `package.json` 的 `version`），有 `node_modules/a/index.js`：`adopt` 成功，`inputs_hash` 等于 `inputs_hash(基线导出)`，`dirs` 为 `[node_modules]`，封存的 `a/index.js` 与主 checkout 的逐字节相同、inode 不同，主 checkout 依赖目录的遍历（含 gen count）前后相同，有一条 kind 为 adopt 的尝试，sealed。主 checkout 的 `bun.lock` 有一行未提交的改动：返回 `Drift`，`detail` 为 reason inputs 加两个哈希；没有尝试记录、没有暂存、没有依赖集记录。主 checkout 没有 `node_modules`：返回 `NoSuchPath`。锁替身对封存返回 `Busy`：`adopt` 返回 `Busy`，暂存已拿走，尝试为 refused。`deps_dirs` 含 `sidecar/node_modules`，主 checkout 的 `sidecar` 是指向仓库外目录的符号链接：`adopt` 返回 `NotDirectory`，没有尝试记录，那个外部目录从未被克隆。主 checkout 的 `node_modules` 是普通文件、socket 或没有写端的 FIFO：`adopt` 都返回 `NotDirectory`（FIFO 那次在 1 秒内），没有尝试记录。用 `test_seams::after_attempt_begins` 在克隆之前把 `node_modules` 换成 socket：返回 `NotDirectory`，暂存已拿走，尝试为 refused | 新增 |
+| `adopt_matches_inputs_hash_else_refuses` | 主 checkout 的 `package.json`、`bun.lock` 与基线导出相同（只差 `package.json` 的 `version`），有 `node_modules/a/index.js`：`adopt` 成功，`inputs_hash` 等于 `inputs_hash(基线导出)`，`dirs` 为 `[node_modules]`，封存的 `a/index.js` 与主 checkout 的逐字节相同、inode 不同，主 checkout 依赖目录的遍历（含 gen count）前后相同，有一条 kind 为 adopt 的尝试，sealed；`test_seams::sync_log()` 的最后两项是一次屏障、一次 `F_FULLFSYNC`，之前有普通文件的 `fsync`，没有别的屏障。主 checkout 的 `bun.lock` 有一行未提交的改动：返回 `Drift`，`detail` 为 reason inputs 加两个哈希；没有尝试记录、没有暂存、没有依赖集记录。主 checkout 没有 `node_modules`：返回 `NoSuchPath`。锁替身对封存返回 `Busy`：`adopt` 返回 `Busy`，暂存已拿走，尝试为 refused。`deps_dirs` 含 `sidecar/node_modules`，主 checkout 的 `sidecar` 是指向仓库外目录的符号链接：`adopt` 返回 `NotDirectory`，没有尝试记录，那个外部目录从未被克隆。主 checkout 的 `node_modules` 是普通文件、socket 或没有写端的 FIFO：`adopt` 都返回 `NotDirectory`（FIFO 那次在 1 秒内），没有尝试记录。用 `test_seams::after_attempt_begins` 在克隆之前把 `node_modules` 换成 socket：返回 `NotDirectory`，暂存已拿走，尝试为 refused | 新增 |
 | `adopt_refuses_when_main_changes_during_clone` | 用 `test_seams::after_attempt_begins` 在尝试开始之后、克隆之前改写主 checkout 的 `node_modules/a/index.js`：返回 `Drift`，reason 为 changed_during_clone，path 为 `node_modules/a/index.js`；没有依赖集记录，暂存已拿走，尝试为 refused；主 checkout 里留着测试写入的新内容，说明 deps 没有碰它。钩子改的是 `node_modules/.cache/…` 时，认领照常成功。去掉钩子后再 `adopt`：成功 | layerfs-project/tests/acquisition_custody.rs::a_changed_row_in_the_window_is_refused_by_its_path |
 | `adopt_refuses_special_files_in_main` | 主 checkout 的 `node_modules/a/` 里有一个没有写端的 FIFO：`adopt` 在 1 秒内返回 `Drift`（reason special_file，path 指向它），FIFO 从未被打开；没有尝试记录，也没有暂存；主 checkout 前后遍历相同 | 新增 |
 | `symlinks_inside_repo_root_are_sealed` | `deps_dirs = [node_modules, sidecar/node_modules]`，仓库跟踪 `sidecar/vendor/cloakbrowser/`。主 checkout 有 `node_modules/.bin/tsc → ../typescript/bin/tsc` 与 `sidecar/node_modules/cloakbrowser → ../vendor/cloakbrowser`：`adopt` 成功，两条链接原样封存（readlink 相同），后者在封存目录里悬空；`clone_into` 到基线导出之后，它解析到导出自己的 `sidecar/vendor/cloakbrowser`，不是主 checkout 的。主 checkout 再加 `node_modules/x/abs → /tmp/elsewhere`，或 `node_modules/x/up → ../../../z`：`adopt` 返回 `Drift`（reason symlink_escapes，path 指向它），没有尝试记录。冷装时假 install 造出这两种链接之一：`Unknown`（reason symlink_escapes），现场保留；只造前两种：封存成功 | 新增 |
@@ -1219,7 +1225,7 @@ git commit -m "feat(deps): open-file scan over fds, mappings and cwd"
 
 **Interfaces:**
 - Consumes: Task 1；`apfs::{walk, attrs_of, open_rooted, open_rooted_file, open_root, same_volume, nearest_existing_ancestor, clone_tree_rooted, clone_from_rooted, mkdir_rooted, symlink_rooted, create_file_rooted, rename_rooted, full_fsync, set_file_meta, classify_io_error}`（`clone_from_rooted` 带 `CloneKind`、`set_file_meta` 收目录句柄，§2 对 apfs 的第 2、8 条）；store 的 `begin_deps_attempt`、`set_deps_attempt_pid`、`end_deps_attempt`、`record_deps_set`、`deps_set`、`deps_attempts`、`Store::deps_dir`、`Store::deps_staging_dir`、`Store::retire_dir`
-- Produces: `Ctx`、`RepoWriteLock`、`key_of`、`find_set`、`build`、`clone_into`、`attempts`、`BuildAttempt`、`BuildKind`、`BuildState`、`test_seams::{after_attempt_begins, sync_counts, reset}`
+- Produces: `Ctx`、`RepoWriteLock`、`key_of`、`find_set`、`build`、`clone_into`、`attempts`、`BuildAttempt`、`BuildKind`、`BuildState`、`test_seams::{after_attempt_begins, sync_log, reset}`
 
 - [ ] **Step 1: 写失败的测试**：`build_seals_install_output_without_seed_caches`、`build_failure_is_unknown_and_keeps_scene`、`build_timeout_kills_install_group`、`seal_refuses_when_staging_does_not_match_key`、`killed_builder_leaves_undiscoverable_staging_and_free_lock`、`failed_or_lockless_builds_never_publish`、`build_lock_is_rooted_and_regular_file_only`、`build_lock_wait_is_bounded`、`orphan_sealed_dir_is_unknown_not_overwritten`、`clone_into_copies_set_dirs_privately`、`seal_runs_under_repo_write_lock`、`build_preflight_and_staging_refusals`
 - [ ] **Step 2: 跑测试，确认失败**
@@ -1231,7 +1237,7 @@ Expected: FAIL（`build`、`clone_into` 等还不存在，编译失败）
   - §4.1 的布局，封存目录的路径取自 `Store::deps_dir`；暂存里不删东西，要去掉的挪进 `discard/`；
   - `key_of`（§3）：`inputs_hash`、`toolchain` 与 `DepsConfigKey::of` 合成一个键，Task 4、5、7 都用它；
   - §5.3 的七段：预检之后经 apfs 的 rooted 操作拿建造锁（每次 `mkdir_rooted` 建 `.locks/`，`open_rooted_file`，缺了就 `create_file_rooted`，`Exists` 时再打开一次；只收普通文件，打不开就报错；`flock(LOCK_EX | LOCK_NB)` 轮询，等满 `InstallEnv.timeout` 返回 `Busy`）；关掉死掉的 running 尝试；孤儿在 repo 写锁之下复查；D8，interrupted 重来一次；`begin_deps_attempt`；install 之前的拒绝先经 `retire_dir` 拿走暂存、再记 refused；
-  - 校验与同步一遍完成（I2 的符号链接规则、属主可读、对 `open_rooted` 的句柄 `F_BARRIERFSYNC`）；`with_write` 里 `rename_rooted` → 对根目录句柄 `set_file_meta`（mode 0555）→ `full_fsync` → `record_deps_set`；冷装遇到 `Busy` 一直重试到拿到锁（module-rulings "Waits after a call's first visible write are not bounded"）；
+  - 校验与同步一遍完成（I2 的符号链接规则、属主可读、对 `open_rooted` 的句柄 `fsync`，走完后一次 `F_BARRIERFSYNC`）；`with_write` 里 `rename_rooted` → 对根目录句柄 `set_file_meta`（mode 0555）→ `full_fsync` → `record_deps_set`；冷装遇到 `Busy` 一直重试到拿到锁（module-rulings "Waits after a call's first visible write are not bounded"）；
   - §5.5 的冷装：预检，staging 里的挪开与放入全走 apfs 的 rooted 操作（Addendum 8），复制后核对哈希，环境删 `GIT_*`，自成进程组并记下 pid，超时先 SIGTERM 再 SIGKILL，日志尾部 8 KiB，install 前后核对哈希；
   - §5.7 的 `clone_into`；
   - `attempts` 用非阻塞 flock 推出 Interrupted，只报暂存还在的尝试。
@@ -1430,7 +1436,7 @@ design.md 标为 [交给构建者]、并且落在本模块的决定：
 | 失败的冷装（D8） | 不自动重来：现场在就返回 previous_attempt，人删掉现场才会重建；唯一的例外是持有者死掉的尝试（reason interrupted），下一个建造者重来一次，连续两次 interrupted 也拒绝 | 不变量 6"不重放"：失败的 install 是只此一份的证据；持有者被杀多半是 daemon 重启，不是 install 本身的问题，重来一次就够，再死一次就该人看（矩阵 3f:554"重启后可重来或清理"） | 2026-10-22 |
 | 建造锁与尝试的顺序 | 预检 → 算 id → 每个 (repo, id) 一个 flock（`FD_CLOEXEC`）→ 写尝试记录；拿锁后先关掉死掉的 running 记录；锁打不开就报错。锁文件 `.locks/<id>.lock` 全走 apfs 的 rooted 操作：每次 `mkdir_rooted` 建 `.locks/`，`open_rooted_file`，缺了就 `create_file_rooted`，`Exists` 时再打开一次；只收普通文件（T8 第 3 轮裁定）。`flock` 带 `LOCK_EX` 与 `LOCK_NB` 轮询，间隔 50 ms 起翻倍、最长 1 s，等满 `InstallEnv.timeout` 返回 `Busy`（reason build_lock_busy） | 尝试记录写在锁里，同一键别的 running 记录一定属于死掉的建造者（T8 I3 裁定）；锁随 daemon 的死亡释放（3f killed_starter 行）；从不无锁建造（3f interrupted 行）。agent 与 daemon 同 uid，`.locks/` 离工作区只有三个 `..`：普通的 `open` 会跟着放进来的符号链接走，遇到 FIFO 会一直阻塞（第 2 轮复审）。不阻塞地等，是因为持着这把 flock 不放的不一定是建造者，install 的时限管不到它（第 3 轮复审 N4，T8 第 4 轮裁定接受）；轮询的间隔是本文定的，拿锁的延迟不超过 1 s | 2026-10-22 |
 | 封存的临界区 | daemon 的写锁经 `Ctx` 里的 `RepoWriteLock` 注入；只包住 rename（空依赖集是 mkdir）、设 mode、`F_FULLFSYNC`、登记；认领与空依赖集拿不到就以 `Busy` 拒绝；冷装已经跑过 install，等锁不受超时截断，直到拿到再封存（module-rulings "Waits after a call's first visible write are not bounded"、"Lock order, extended"） | Addendum 4 要求封存持 repo 写锁，Addendum 3 要求冷装在锁外，只有 deps 自己能在两者之间取锁；跑了几分钟的 install 不该因为一次慢的 fetch（gitio 的 fetch 时限 120 s，长于 daemon 的 30 s 等待上限）就作废 | 2026-10-22 |
-| 封存前同步候选（review 的断电撕裂一条） | 选"同步整棵树"：校验遍历里对每个普通文件与目录做 `F_BARRIERFSYNC`，rename 之后对父目录 `F_FULLFSYNC`；属主打不开的普通文件不收 | Addendum 3"Durability"；撕裂的依赖集会被每个新工作区克隆，而登记过的依赖集只有 gc 能拿走。成本：5000 个克隆出来的文件 0.09 s（2026-10-22 本机内置 SSD 实测，约 18 µs 一个；tool 的 `node_modules` 约 10.9 万个文件，约 2 s；工作区所在的 USB SSD 待首个 spike 实测）。打不开的文件做不了屏障（`O_RDONLY` 与 `O_EVTONLY` 都是 `EACCES`，同日实测） | 2026-10-22 |
+| 封存前同步候选（review 的断电撕裂一条） | 选"同步整棵树"：校验遍历里对每个普通文件与目录做 `fsync`，走完之后对整个候选做一次 `F_BARRIERFSYNC`，rename 之后对父目录 `F_FULLFSYNC`；属主打不开的普通文件不收 | Addendum 3"Durability"；撕裂的依赖集会被每个新工作区克隆，而登记过的依赖集只有 gc 能拿走。原来是逐项做屏障，只在内置 SSD 上量过（约 18 µs 一个）。fcntl(2) 说屏障要硬件支持，只保证 Apple 的 SSD 有；工作区所在的 USB SSD 在 IORegistry 里没有 `Barrier` 特性，一次 `F_BARRIERFSYNC`（50 ms）实测与一次 `F_FULLFSYNC`（46 ms）一样贵：一次 admin 冷装因此跑了 76 分钟以上，`bun install` 早已退出，248 次采样里有 240 次停在屏障里。2026-12-22 在这块盘上（高负载）实测：屏障每个文件 50 到 95 ms、每个目录 47 ms；`fsync` 每个文件 0.02 到 0.07 ms，数据还没写回的最坏情形约 4 ms，目录近乎 0；整个 `validate_and_sync` 走约 1100 项，每项 0.2 到 0.4 ms（机器极忙时 1.2 ms），大半花在遍历与逐级打开上。同日在 APFS 磁盘映像上，同步一返回就克隆映像文件再挂上，看内核交给了盘什么（40 个还有脏页的文件；盘自己的缓存丢不丢不在内）：只做一次屏障，40 个文件名都在、内容全丢；只做 `fsync`，整棵树都不在；逐个 `fsync` 加一次屏障与逐项屏障一样，40 个都完整。打不开的文件做不了同步（`O_RDONLY` 与 `O_EVTONLY` 都是 `EACCES`，2026-10-22 实测） | 2026-10-22；2026-12-22 改为一次屏障 |
 | 孤儿 | `deps_dir` 在、记录不在 → `Unknown`（reason orphan），不动；先在 repo 写锁之下复查。空依赖集的残留是空目录时不算孤儿，查过为空就登记（T8 第 2 轮裁定） | gc 在持有 repo 写锁时删记录、挪目录，锁外可能看到删了一半；真的孤儿来自封存中途崩溃或外力，交给人，或交给 gc 的 1 小时清扫 | 2026-10-22 |
 | 认领前后的一致性检查 | W1 在拿到建造锁之后、尝试开始之前，W2 在克隆之后，按 gen count 等逐条比较；不同就拿走自己的暂存、返回 `Drift`；`ensure` 最多认领 3 次，再冷装 | 目录级的 `clonefile` 不是快照；主 checkout 的 dev-link 随时在写 | 2026-10-22 |
 | 依赖集必须自包含 | 符号链接的规则是 T8 I2 裁定（仓库根以内的相对链接照收，可以悬空）；本文另加：特殊文件与属主打不开的普通文件不收 | 克隆进工作区后不会指回主 checkout（不变量 2）或已删除的 staging；insurance-check 的 sidecar 链接必须能封存，否则每个会话的 `new` 都失败 | 2026-10-22 |
@@ -1459,7 +1465,7 @@ design.md 标为 [交给构建者]、并且落在本模块的决定：
 | 封存等 repo 写锁时的永久拒绝（review H5） | 只重试 `Busy`；别的码（`ReadOnly` shutting_down 等）把尝试关成 failed（reason interrupted），保留暂存，原样返回 [实现时补的决定] | 关停时锁永远拿不到，重试会让 daemon 关不掉；关停与 daemon 被杀是同一类事，D8 的"interrupted 重来一次"正好适用 | 2026-10-23 |
 | 封存后的同步只做目的地一边 | rename 之后只对 `<root>/deps/<repo>/` 调 `apfs::full_fsync`，暂存那一边不做 | deps 只需要"有记录就有目录"，记录在这次同步之后才写；目录只有一个名字，断电之后它要么在暂存里，要么在 `<id>/`；封存的临界区少一次 `F_FULLFSYNC` | 2026-10-22 |
 | `open_files` 的实现 | libproc 扫描 fd、映射段与 cwd；失败返回错误，不返回空列表 | 返回空就是错误地放行，会违反不变量 4；dlopen 的原生模块只能从映射段看到 | 2026-10-22 |
-| 测试注入口 | `test-seams` 特性下的 `test_seams` 模块，按线程生效：打开文件扫描的失败注入、尝试开始之后的钩子、同步计数，以及 `observe_main` 取锁之前（只触发一次）与锁里写主干记录之前（每轮都触发，直到 `reset`）的两个钩子 | Addendum 4"Test seams"；按线程生效，并行的测试互不干扰 | 2026-10-22 |
+| 测试注入口 | `test-seams` 特性下的 `test_seams` 模块，按线程生效：打开文件扫描的失败注入、尝试开始之后的钩子、同步记录，以及 `observe_main` 取锁之前（只触发一次）与锁里写主干记录之前（每轮都触发，直到 `reset`）的两个钩子 | Addendum 4"Test seams"；按线程生效，并行的测试互不干扰 | 2026-10-22 |
 | 借用的错误码 | 见 §6 末段 | `Code` 是封闭的，取最接近的码，用 `detail.reason` 区分；T15 要在 types.md §6.2 补上 | 2026-10-22 |
 | `install` 的切分 | 用 config.md §2.4 的切分函数（`validate_commands` 用的同一个） | 只能有一份切分规则；config.md 还没公开这个函数的名字，T15 要补上 | 待定（config.md） |
 

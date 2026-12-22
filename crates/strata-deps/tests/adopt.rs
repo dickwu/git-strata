@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::*;
+use strata_deps::test_seams::SyncOp;
 use strata_deps::{
     adopt, build, clone_into, find_set, inputs_hash, key_of, nested_seed_caches, test_seams,
 };
@@ -50,7 +51,14 @@ fn adopt_matches_inputs_hash_else_refuses() {
     .unwrap();
     let tree = fx.tree("a");
     let before = apfs_walk(&fx.main, "node_modules");
+    test_seams::reset();
     let set = adopt(&fx.ctx(), &tree).unwrap();
+    // The flushed candidate, one barrier, then the rename's full fsync.
+    let log = test_seams::sync_log();
+    let (flushes, end) = log.split_last_chunk().unwrap();
+    assert!(flushes.contains(&SyncOp::FlushFile), "{log:?}");
+    assert!(!flushes.contains(&SyncOp::Barrier), "{log:?}");
+    assert_eq!(end, &[SyncOp::Barrier, SyncOp::Full]);
     assert_eq!(
         set.inputs_hash,
         inputs_hash(&fx.cfg, &fx.git, &tree).unwrap()

@@ -6,12 +6,16 @@ use std::path::Path;
 
 use strata_types::StrataError;
 
-/// Which kind of sync a seal performed (for `sync_counts`).
-#[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
-pub(crate) enum Sync {
-    BarrierFile,
-    BarrierDir,
+/// One sync a seal performed (for `sync_log`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncOp {
+    /// `fsync` of a regular file of the candidate.
+    FlushFile,
+    /// `fsync` of a directory of the candidate.
+    FlushDir,
+    /// `F_BARRIERFSYNC`.
+    Barrier,
+    /// `F_FULLFSYNC`.
     Full,
 }
 
@@ -22,6 +26,8 @@ mod imp {
 
     use strata_types::StrataError;
 
+    use super::SyncOp;
+
     type Hook = Box<dyn FnMut()>;
 
     thread_local! {
@@ -30,7 +36,7 @@ mod imp {
         pub(super) static BEFORE_MAIN_LOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
         pub(super) static AFTER_BUILD: RefCell<Option<Hook>> = const { RefCell::new(None) };
         pub(super) static BEFORE_MAIN_CAS: RefCell<Option<Hook>> = const { RefCell::new(None) };
-        pub(super) static SYNCS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+        pub(super) static SYNCS: RefCell<Vec<SyncOp>> = const { RefCell::new(Vec::new()) };
         pub(super) static SNAPSHOT_CLONE: RefCell<Option<SnapHook>> = const { RefCell::new(None) };
         pub(super) static SNAPSHOT_HASH_WRONG: Cell<bool> = const { Cell::new(false) };
         pub(super) static BUILD_LOCK_BUSY: RefCell<Option<Hook>> = const { RefCell::new(None) };
@@ -149,17 +155,9 @@ pub(crate) fn snapshot_hash(h: String) -> String {
 }
 
 #[allow(unused_variables)]
-pub(crate) fn count_sync(kind: Sync) {
+pub(crate) fn synced(op: SyncOp) {
     #[cfg(feature = "test-seams")]
-    imp::SYNCS.with(|c| {
-        let (mut f, mut d, mut full) = c.get();
-        match kind {
-            Sync::BarrierFile => f += 1,
-            Sync::BarrierDir => d += 1,
-            Sync::Full => full += 1,
-        }
-        c.set((f, d, full));
-    });
+    imp::SYNCS.with(|s| s.borrow_mut().push(op));
 }
 
 /// Test seams (module-rulings Addendum 4 "Test seams"); per thread.
@@ -169,6 +167,7 @@ pub mod test_seams {
 
     use strata_types::StrataError;
 
+    pub use super::SyncOp;
     use super::imp;
 
     /// Later open-file scans on this thread (`open_files` and the batch scan
@@ -221,20 +220,19 @@ pub mod test_seams {
         imp::SNAPSHOT_HASH_WRONG.with(|c| c.set(true));
     }
 
-    /// Syncs done by this thread's seals: (files with F_BARRIERFSYNC,
-    /// directories with F_BARRIERFSYNC, F_FULLFSYNC calls).
-    pub fn sync_counts() -> (u64, u64, u64) {
-        imp::SYNCS.with(|c| c.get())
+    /// Every sync this thread's seals performed, in order.
+    pub fn sync_log() -> Vec<SyncOp> {
+        imp::SYNCS.with(|s| s.borrow().clone())
     }
 
-    /// Clear every injection and counter of this thread.
+    /// Clear every injection and log of this thread.
     pub fn reset() {
         imp::FAIL_OPEN.with(|f| f.borrow_mut().clear());
         imp::AFTER_ATTEMPT.with(|s| *s.borrow_mut() = None);
         imp::BEFORE_MAIN_LOCK.with(|s| *s.borrow_mut() = None);
         imp::AFTER_BUILD.with(|s| *s.borrow_mut() = None);
         imp::BEFORE_MAIN_CAS.with(|s| *s.borrow_mut() = None);
-        imp::SYNCS.with(|c| c.set((0, 0, 0)));
+        imp::SYNCS.with(|s| s.borrow_mut().clear());
         imp::SNAPSHOT_CLONE.with(|s| *s.borrow_mut() = None);
         imp::SNAPSHOT_HASH_WRONG.with(|c| c.set(false));
         imp::BUILD_LOCK_BUSY.with(|s| *s.borrow_mut() = None);
