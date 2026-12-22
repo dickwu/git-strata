@@ -342,6 +342,10 @@ pub fn compute(ws: &WorkspaceRef, base: &Base, tracker: &mut Tracker, dirty: Opt
 /// 冷扫（§5.5）：不信任何缓存与监听，读遍每个文件的内容，结果就是真相。不写 Store，不写工作区。
 pub fn reconcile_full(ws: &WorkspaceRef, base: &Base) -> Result<Overlay>;
 
+/// 磁盘上有、git 既不跟踪也不忽略的种子文件：它们在排除集合 X 里（§5.1），不进任何 overlay，也没有告警。
+/// session 的快照用它说明自己漏了什么。
+pub fn unignored_seeds(ws: &WorkspaceRef, base: &Base) -> Result<Vec<RepoPath>>;
+
 /// 记一个 checkpoint（§5.6）。tracker 为 None 时冷扫（reconcile_full）；有 tracker 时 Manual、Before* 全扫，ToolCall 增量。
 pub fn checkpoint(ws: &WorkspaceRef, base: &Base, tracker: Option<&mut Tracker>, reason: CheckpointReason) -> Result<Checkpointed>;
 

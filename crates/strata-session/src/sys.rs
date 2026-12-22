@@ -9,7 +9,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 use strata_apfs::{IoSide, classify_io_error};
-use strata_types::SessionId;
+use strata_types::{SessionId, SnapshotId};
 
 use crate::Result;
 
@@ -95,7 +95,6 @@ pub(crate) fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
     })
 }
 
-/// A fresh session id: 40 random bits as `s-` + 8 lowercase base32 chars.
 /// `2 * bytes` lowercase hex digits from arc4random.
 pub(crate) fn random_hex(bytes: usize) -> String {
     let mut b = vec![0u8; bytes];
@@ -111,7 +110,8 @@ pub(crate) fn rp(s: impl Into<String>) -> strata_types::RepoPath {
         .unwrap_or_else(|e| panic!("composed path {s:?} is not a RepoPath: {e:?}"))
 }
 
-pub(crate) fn random_session_id() -> SessionId {
+/// 40 random bits as 8 lowercase base32 chars.
+fn random_base32() -> String {
     let mut b = [0u8; 5];
     // SAFETY: arc4random_buf fills exactly b.len() bytes.
     unsafe { libc::arc4random_buf(b.as_mut_ptr().cast(), b.len()) };
@@ -120,11 +120,22 @@ pub(crate) fn random_session_id() -> SessionId {
         v = (v << 8) | u64::from(x);
     }
     const ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
-    let mut s = String::from("s-");
-    for i in (0..8).rev() {
-        s.push(ALPHA[((v >> (i * 5)) & 31) as usize] as char);
-    }
-    SessionId::try_from(s).expect("generated ids have the session-id form")
+    (0..8)
+        .rev()
+        .map(|i| ALPHA[((v >> (i * 5)) & 31) as usize] as char)
+        .collect()
+}
+
+/// A fresh session id: `s-` and 40 random bits.
+pub(crate) fn random_session_id() -> SessionId {
+    SessionId::try_from(format!("s-{}", random_base32()))
+        .expect("generated ids have the session-id form")
+}
+
+/// A fresh snapshot id: `snap-` and 40 random bits.
+pub(crate) fn random_snapshot_id() -> SnapshotId {
+    SnapshotId::try_from(format!("snap-{}", random_base32()))
+        .expect("generated ids have the snapshot-id form")
 }
 
 #[cfg(test)]
@@ -136,6 +147,7 @@ mod tests {
         for _ in 0..100 {
             let id = random_session_id();
             assert!(crate::ticket::looks_like_session_id(id.as_str()));
+            assert!(random_snapshot_id().as_str().starts_with("snap-"));
         }
     }
 

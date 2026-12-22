@@ -1519,3 +1519,16 @@ deps owns the pieces that make that safe:
   the old-tree worker's phase 2) and `config_epoch(repo)` (how often a reload
   changed the repo's configuration in this process; an old-tree verdict made
   under one epoch is void under another).
+
+### Facts for a snapshot
+
+`facts_of(ctx, tree) -> Result<DepsFacts>` returns what keys the dependency set
+of `tree` now: the install-input hash, the platform, the toolchain and the set
+id they give, as `key_of` computes them. It differs from `key_of` in one case: an
+install program that names no version is a fact and not an error, so `toolchain`
+and `set` are then `None`. A repo without `deps_dirs` has the empty set's facts.
+It writes nothing and does not read the deps dirs.
+
+`strata-session` records it beside the facts of the sealed set
+(`DepsFacts::from(&DepsSet)`), and `SnapshotDeps::drift` names the differences
+(types.md "Snapshots"). Tests: `tests/facts.rs`.
