@@ -38,7 +38,13 @@ impl Default for Live {
     }
 }
 
-type Key = (RepoName, CommitOid, Option<CommitOid>, Option<CommitOid>, String);
+type Key = (
+    RepoName,
+    CommitOid,
+    Option<CommitOid>,
+    Option<CommitOid>,
+    String,
+);
 type DepsKey = (SessionId, BaseGen, u64, strata_types::ProposalId, String);
 #[derive(Clone)]
 struct Graph {
@@ -221,13 +227,23 @@ impl Cache {
         mode: ReadMode,
     ) -> Result<Option<Graph>> {
         let (tip, b) = if mode == ReadMode::Full {
-            let tip = strata_deps::main_tip(&core.snapshot()?.config.repos[repo], &core.snapshot()?.gits[repo])?;
-            let b = strata_publish::merge_base(&core.snapshot()?.gits[repo], &core.snapshot()?.config.repos[repo]).ok();
+            let tip = strata_deps::main_tip(
+                &core.snapshot()?.config.repos[repo],
+                &core.snapshot()?.gits[repo],
+            )?;
+            let b = strata_publish::merge_base(
+                &core.snapshot()?.gits[repo],
+                &core.snapshot()?.config.repos[repo],
+            )
+            .ok();
             self.0
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .tips
-                .insert((repo.clone(), core.cfg_hash(repo)?), (tip.clone(), b.clone()));
+                .insert(
+                    (repo.clone(), core.cfg_hash(repo)?),
+                    (tip.clone(), b.clone()),
+                );
             (tip, b)
         } else {
             let c = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -269,12 +285,15 @@ impl Cache {
         if let Some(tip) = tip {
             // Without B we can prove acceptance on main, but cannot decide
             // an ahead/diverged head. Do not report a guessed ahead count.
-            if b.is_none() && !git.is_ancestor(&ws.head, &tip)? { return Ok(None); }
+            if b.is_none() && !git.is_ancestor(&ws.head, &tip)? {
+                return Ok(None);
+            }
             graph.main = Some(UpstreamMain {
                 tree: git.tree_of(&tip)?,
                 head: tip.clone(),
             });
-            let (base_only, more) = git.base_only(&ws.head, &tip, b.as_ref().unwrap_or(&tip), 1000)?;
+            let (base_only, more) =
+                git.base_only(&ws.head, &tip, b.as_ref().unwrap_or(&tip), 1000)?;
             graph.ahead = base_only.len() as u32;
             graph.capped |= more;
             graph.base_only = base_only.into_iter().take(20).map(|(c, _)| c).collect();
@@ -284,7 +303,6 @@ impl Cache {
                 graph.capped |= count > 1000;
                 graph.diverged = !git.is_ancestor(&ws.head, &tip)?;
                 graph.commits = git.history_between(&ws.head, &tip, 20)?;
-
             }
         }
         let mut c = self.0.lock().unwrap_or_else(|p| p.into_inner());

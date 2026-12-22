@@ -227,7 +227,9 @@ fn edit_notice(repo: &RepoName, u: &RepoUpstream) -> Option<String> {
         let files = edit_paths(&u.overlap_paths, u.overlap_count);
         format!("Overlapping edits in {files}. Plan to merge both changes.")
     };
-    Some(format!("Main at {target} also changed {shared} in {repo}. {warning}"))
+    Some(format!(
+        "Main at {target} also changed {shared} in {repo}. {warning}"
+    ))
 }
 
 fn blocked_reason(repo: &RepoName, u: &RepoUpstream, auto: &UpstreamAuto, done: bool) -> String {

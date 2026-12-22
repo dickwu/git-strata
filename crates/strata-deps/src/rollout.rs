@@ -357,7 +357,10 @@ pub fn plan_rollout(
             };
             let error = |error: StrataError| SkipReason::Error { error };
             if !ctx.git.is_ancestor(&ws.head, &head).map_err(error)? {
-                return Err(SkipReason::BaseAhead { head: ws.head.clone(), target: head.clone() });
+                return Err(SkipReason::BaseAhead {
+                    head: ws.head.clone(),
+                    target: head.clone(),
+                });
             }
             if let Some(reason) = classify_rollout(ctx, s, ws, &p.to_inputs).map_err(error)? {
                 return Err(reason);
@@ -459,7 +462,10 @@ pub fn plan_switch(
             return Err(SkipReason::AlreadyThere);
         }
         if !ctx.git.is_ancestor(&ws.head, &head).map_err(error)? {
-            return Err(SkipReason::BaseAhead { head: ws.head.clone(), target: head.clone() });
+            return Err(SkipReason::BaseAhead {
+                head: ws.head.clone(),
+                target: head.clone(),
+            });
         }
         let to_set = match find_set(ctx.store, &p.repo, &p.to) {
             Ok(Some(set)) => set,
@@ -513,7 +519,10 @@ pub fn record_rollout(store: &Store, plan: &RolloutPlan, moved: &[SessionId]) ->
         && plan.steps.iter().all(|s| match s {
             RolloutStep::Move { session, .. } => moved.contains(session),
             RolloutStep::Skip { reason, .. } => {
-                matches!(reason, SkipReason::Untracked | SkipReason::AlreadyThere | SkipReason::BaseAhead { .. })
+                matches!(
+                    reason,
+                    SkipReason::Untracked | SkipReason::AlreadyThere | SkipReason::BaseAhead { .. }
+                )
             }
         });
     if done {

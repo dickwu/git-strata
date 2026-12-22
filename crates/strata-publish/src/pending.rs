@@ -27,7 +27,12 @@ pub struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     pub fn of(ctx: &'a Ctx<'a>) -> Self {
-        Scope { store: ctx.store, git: ctx.git, repo: ctx.repo, branch: &ctx.cfg.publish.branch }
+        Scope {
+            store: ctx.store,
+            git: ctx.git,
+            repo: ctx.repo,
+            branch: &ctx.cfg.publish.branch,
+        }
     }
 }
 
@@ -48,7 +53,8 @@ fn tip_reaches(git: &Git, r: &str, c: &CommitOid) -> bool {
 
 /// §1.6: `c` is reachable from the publish chain ref or the tracking ref.
 pub fn reachable(sc: Scope, c: &CommitOid) -> bool {
-    tip_reaches(sc.git, &chain_ref(sc.branch), c) || tip_reaches(sc.git, &remote_ref(REMOTE, sc.branch), c)
+    tip_reaches(sc.git, &chain_ref(sc.branch), c)
+        || tip_reaches(sc.git, &remote_ref(REMOTE, sc.branch), c)
 }
 
 /// `c` is reachable from the tracking ref (what was pushed).
@@ -74,7 +80,10 @@ fn validate(sc: Scope, row: RebasePending) -> Option<RebasePending> {
     let mut changed = false;
     if let Some(ph) = row.planned_head.as_deref() {
         let adopt = oid(ph).is_some_and(|c| tip_reaches(sc.git, &chain_ref(sc.branch), &c));
-        if let Err(e) = sc.store.settle_planned(&s, sc.repo, ph, adopt, SystemTime::now()) {
+        if let Err(e) = sc
+            .store
+            .settle_planned(&s, sc.repo, ph, adopt, SystemTime::now())
+        {
             warn("settle_planned", &s, &e);
         }
         changed = true;
@@ -84,7 +93,14 @@ fn validate(sc: Scope, row: RebasePending) -> Option<RebasePending> {
         && !oid(q).is_some_and(|c| reachable(sc, &c))
     {
         tracing::warn!(session = %s, head = q, "rebase_pending: the committed target is unreachable; discarded");
-        if let Err(e) = sc.store.discard_pending_target(&s, sc.repo, row.rev, "stale_target", &json!({ "head": q }), SystemTime::now()) {
+        if let Err(e) = sc.store.discard_pending_target(
+            &s,
+            sc.repo,
+            row.rev,
+            "stale_target",
+            &json!({ "head": q }),
+            SystemTime::now(),
+        ) {
             warn("discard_pending_target", &s, &e);
         }
         return reread(sc, &s);
@@ -95,7 +111,14 @@ fn validate(sc: Scope, row: RebasePending) -> Option<RebasePending> {
 /// Rules 2/3: publish `id` landed `commit` (tree `tree`) for `s`. The plan
 /// is cleared; the commit becomes the committed target unless a committed
 /// target it does not descend from is kept (`RebaseTargetConflict`).
-fn promote_one(sc: Scope, s: &SessionId, id: u64, commit: &CommitOid, tree: &TreeOid, reason: &str) {
+fn promote_one(
+    sc: Scope,
+    s: &SessionId,
+    id: u64,
+    commit: &CommitOid,
+    tree: &TreeOid,
+    reason: &str,
+) {
     let Some(row) = reread(sc, s) else { return };
     let Some(row) = validate(sc, row) else { return };
     if row.planned_publish != Some(id) {
@@ -109,13 +132,22 @@ fn promote_one(sc: Scope, s: &SessionId, id: u64, commit: &CommitOid, tree: &Tre
         tracing::warn!(session = %s, publish = id, kept = ?row.head, "RebaseTargetConflict: the committed target is kept");
     }
     let target = fits.then_some((commit.as_str(), tree.as_str()));
-    if let Err(e) = sc.store.promote_pending(s, sc.repo, row.rev, id, target, reason, SystemTime::now()) {
+    if let Err(e) =
+        sc.store
+            .promote_pending(s, sc.repo, row.rev, id, target, reason, SystemTime::now())
+    {
         warn("promote_pending", s, &e);
     }
 }
 
 /// Rule 2, under the repo lock right after `commit_into` returned Ok.
-pub(crate) fn promote_published(sc: Scope, sessions: &[SessionId], id: u64, commit: &CommitOid, tree: &TreeOid) {
+pub(crate) fn promote_published(
+    sc: Scope,
+    sessions: &[SessionId],
+    id: u64,
+    commit: &CommitOid,
+    tree: &TreeOid,
+) {
     for s in sessions {
         promote_one(sc, s, id, commit, tree, "pending");
     }
@@ -124,14 +156,22 @@ pub(crate) fn promote_published(sc: Scope, sessions: &[SessionId], id: u64, comm
 /// Rules 3/5 for a publish that failed under the repo lock: a promoted
 /// commit is marked `publish_unfinished`; a plan is resolved by the
 /// reachability of `written`, else cleared.
-pub(crate) fn resolve_failed(sc: Scope, sessions: &[SessionId], id: u64, written: Option<&CommitOid>) {
+pub(crate) fn resolve_failed(
+    sc: Scope,
+    sessions: &[SessionId],
+    id: u64,
+    written: Option<&CommitOid>,
+) {
     for s in sessions {
         let Some(row) = reread(sc, s) else { continue };
         if let Some(c) = written
             && row.head.as_deref() == Some(c.as_str())
             && row.planned_publish.is_none()
         {
-            if let Err(e) = sc.store.set_pending_reason(s, sc.repo, row.rev, "publish_unfinished") {
+            if let Err(e) = sc
+                .store
+                .set_pending_reason(s, sc.repo, row.rev, "publish_unfinished")
+            {
                 warn("set_pending_reason", s, &e);
             }
             continue;
@@ -158,7 +198,10 @@ pub(crate) fn mark_unfinished(sc: Scope, sessions: &[SessionId], commit: &Commit
         if row.head.as_deref() != Some(commit.as_str()) {
             continue;
         }
-        if let Err(e) = sc.store.set_pending_reason(s, sc.repo, row.rev, "publish_unfinished") {
+        if let Err(e) = sc
+            .store
+            .set_pending_reason(s, sc.repo, row.rev, "publish_unfinished")
+        {
             warn("set_pending_reason", s, &e);
         }
     }
@@ -176,13 +219,19 @@ pub(crate) fn clear_plan(sc: Scope, s: &SessionId, id: u64) {
 /// outcome, the applied chain-ref change, or the chain commit whose
 /// subject names it.
 fn commit_of(sc: Scope, id: u64, outcome: Option<&Value>) -> Option<CommitOid> {
-    if let Some(c) = outcome.and_then(|o| o.get("commit")).and_then(Value::as_str).and_then(oid) {
+    if let Some(c) = outcome
+        .and_then(|o| o.get("commit"))
+        .and_then(Value::as_str)
+        .and_then(oid)
+    {
         return Some(c);
     }
     if let Ok(changes) = sc.store.ref_changes(id)
-        && let Some(c) = changes
-            .iter()
-            .find(|c| c.op == RefOp::UpdateRef && c.outcome == RefOutcome::Applied && c.ref_name == chain_ref(sc.branch))
+        && let Some(c) = changes.iter().find(|c| {
+            c.op == RefOp::UpdateRef
+                && c.outcome == RefOutcome::Applied
+                && c.ref_name == chain_ref(sc.branch)
+        })
     {
         return Some(c.new.clone());
     }
@@ -191,19 +240,32 @@ fn commit_of(sc: Scope, id: u64, outcome: Option<&Value>) -> Option<CommitOid> {
     let subject = format!("strata publish {id} ({})", sc.repo);
     let identity = format!("{id} ({})", sc.repo);
     let list = sc.git.commits_between_trailers(&anchor, &tip, 500).ok()?;
-    list.iter().find(|c| c.publishes.iter().any(|v| v == &identity))
-        .or_else(|| list.iter().find(|c| c.publishes.is_empty() && c.subject == subject))
+    list.iter()
+        .find(|c| c.publishes.iter().any(|v| v == &identity))
+        .or_else(|| {
+            list.iter()
+                .find(|c| c.publishes.is_empty() && c.subject == subject)
+        })
         .map(|c| c.oid.clone())
 }
 
 /// Rule 4: reconstruct every row of the repo. The caller holds the repo
 /// write lock (daemon start step 10, replay start, T2's try-lock step).
 pub fn reconstruct(sc: Scope) -> Result<()> {
-    let rows: Vec<RebasePending> = sc.store.rebase_pending(None)?.into_iter().filter(|r| r.repo == *sc.repo).collect();
+    let rows: Vec<RebasePending> = sc
+        .store
+        .rebase_pending(None)?
+        .into_iter()
+        .filter(|r| r.repo == *sc.repo)
+        .collect();
     for row in rows {
         let s = row.session.clone();
-        let Some(row) = validate(sc, row) else { continue };
-        let Some(id) = row.planned_publish else { continue };
+        let Some(row) = validate(sc, row) else {
+            continue;
+        };
+        let Some(id) = row.planned_publish else {
+            continue;
+        };
         let rec = match sc.store.publish_record(id) {
             Ok(r) => r,
             Err(e) => {
@@ -211,16 +273,33 @@ pub fn reconstruct(sc: Scope) -> Result<()> {
                 continue;
             }
         };
-        if rec.as_ref().is_some_and(|r| r.phase == PublishPhase::Running) {
+        if rec
+            .as_ref()
+            .is_some_and(|r| r.phase == PublishPhase::Running)
+        {
             continue;
         }
         let outcome = rec.as_ref().and_then(|r| r.outcome.as_ref());
         match commit_of(sc, id, outcome).filter(|c| reachable(sc, c)) {
             Some(c) => {
                 let clean = rec.as_ref().is_some_and(|r| r.phase == PublishPhase::Done)
-                    && outcome.is_some_and(|o| o.get("error").is_none_or(Value::is_null) && o.get("stopped").is_none_or(Value::is_null));
+                    && outcome.is_some_and(|o| {
+                        o.get("error").is_none_or(Value::is_null)
+                            && o.get("stopped").is_none_or(Value::is_null)
+                    });
                 match sc.git.tree_of(&c) {
-                    Ok(t) => promote_one(sc, &s, id, &c, &t, if clean { "pending" } else { "publish_unfinished" }),
+                    Ok(t) => promote_one(
+                        sc,
+                        &s,
+                        id,
+                        &c,
+                        &t,
+                        if clean {
+                            "pending"
+                        } else {
+                            "publish_unfinished"
+                        },
+                    ),
                     Err(e) => warn("tree_of", &s, &e),
                 }
             }
@@ -237,9 +316,22 @@ pub fn reconstruct(sc: Scope) -> Result<()> {
 /// strictly descend from the existing target loses, with a
 /// `RebaseTargetConflict` warning). Returns what was planned, for
 /// [`adopt_replay`].
-pub fn plan_replay(sc: Scope, map: &[(CommitOid, CommitOid)], heads: &[(SessionId, CommitOid)]) -> Result<Vec<ReplayPlan>> {
-    let copy_of = |c: &str| map.iter().find(|(o, _)| o.as_str() == c).map(|(_, n)| n.clone());
-    let rows: Vec<RebasePending> = sc.store.rebase_pending(None)?.into_iter().filter(|r| r.repo == *sc.repo).collect();
+pub fn plan_replay(
+    sc: Scope,
+    map: &[(CommitOid, CommitOid)],
+    heads: &[(SessionId, CommitOid)],
+) -> Result<Vec<ReplayPlan>> {
+    let copy_of = |c: &str| {
+        map.iter()
+            .find(|(o, _)| o.as_str() == c)
+            .map(|(_, n)| n.clone())
+    };
+    let rows: Vec<RebasePending> = sc
+        .store
+        .rebase_pending(None)?
+        .into_iter()
+        .filter(|r| r.repo == *sc.repo)
+        .collect();
     let mut planned: Vec<(SessionId, CommitOid)> = Vec::new();
     for r in &rows {
         if let Some(n) = r.head.as_deref().and_then(copy_of) {
@@ -247,12 +339,19 @@ pub fn plan_replay(sc: Scope, map: &[(CommitOid, CommitOid)], heads: &[(SessionI
         }
     }
     for (s, head) in heads {
-        let Some(e) = copy_of(head.as_str()) else { continue };
+        let Some(e) = copy_of(head.as_str()) else {
+            continue;
+        };
         let existing = planned
             .iter()
             .find(|(p, _)| p == s)
             .map(|(_, n)| n.clone())
-            .or_else(|| rows.iter().find(|r| r.session == *s).and_then(|r| r.head.as_deref()).and_then(oid));
+            .or_else(|| {
+                rows.iter()
+                    .find(|r| r.session == *s)
+                    .and_then(|r| r.head.as_deref())
+                    .and_then(oid)
+            });
         match existing {
             None => planned.push((s.clone(), e)),
             Some(x) if x == e => {}
@@ -269,7 +368,11 @@ pub fn plan_replay(sc: Scope, map: &[(CommitOid, CommitOid)], heads: &[(SessionI
     let mut plans = Vec::new();
     for (s, c) in planned {
         let tree = sc.git.tree_of(&c)?;
-        plans.push(ReplayPlan { session: s, planned_head: c.as_str().to_owned(), planned_tree: tree.as_str().to_owned() });
+        plans.push(ReplayPlan {
+            session: s,
+            planned_head: c.as_str().to_owned(),
+            planned_tree: tree.as_str().to_owned(),
+        });
     }
     sc.store.plan_replay(sc.repo, &plans, SystemTime::now())?;
     Ok(plans)
@@ -279,8 +382,15 @@ pub fn plan_replay(sc: Scope, map: &[(CommitOid, CommitOid)], heads: &[(SessionI
 /// target when the chain reaches it, else it is cleared.
 pub fn adopt_replay(sc: Scope, plans: &[ReplayPlan]) {
     for p in plans {
-        let adopt = oid(&p.planned_head).is_some_and(|c| tip_reaches(sc.git, &chain_ref(sc.branch), &c));
-        if let Err(e) = sc.store.settle_planned(&p.session, sc.repo, &p.planned_head, adopt, SystemTime::now()) {
+        let adopt =
+            oid(&p.planned_head).is_some_and(|c| tip_reaches(sc.git, &chain_ref(sc.branch), &c));
+        if let Err(e) = sc.store.settle_planned(
+            &p.session,
+            sc.repo,
+            &p.planned_head,
+            adopt,
+            SystemTime::now(),
+        ) {
             warn("settle_planned", &p.session, &e);
         }
     }
@@ -361,15 +471,18 @@ pub enum CatchUp {
 /// (daemon.md §3), set from `record_publish` to the publish's close, across
 /// its lock-free gap before its own post-publish rebase.
 pub fn publishing(store: &Store, s: &SessionId) -> Result<bool> {
-    Ok(store
-        .open_publishes()?
-        .iter()
-        .any(|r| r.phase == PublishPhase::Running && r.group.batches.iter().any(|b| &b.session == s)))
+    Ok(store.open_publishes()?.iter().any(|r| {
+        r.phase == PublishPhase::Running && r.group.batches.iter().any(|b| &b.session == s)
+    }))
 }
 
 /// §1.6 staleness, read-only: why the row's target is no longer worth an
 /// attempt, if it is not.
-fn stale(ctx: &Ctx, row: &RebasePending, head: &CommitOid) -> Result<Option<(&'static str, Value)>> {
+fn stale(
+    ctx: &Ctx,
+    row: &RebasePending,
+    head: &CommitOid,
+) -> Result<Option<(&'static str, Value)>> {
     let ws = crate::rebase::workspace(ctx, &row.session)?;
     if ws.base.tree.as_str() != row.from_tree || ws.base.deps.as_str() != row.from_deps {
         let d = json!({ "base": ws.base.tree.as_str(), "deps": ws.base.deps.as_str(), "from": row.from_tree });
@@ -378,7 +491,10 @@ fn stale(ctx: &Ctx, row: &RebasePending, head: &CommitOid) -> Result<Option<(&'s
     if ctx.git.is_ancestor(head, &ws.head).unwrap_or(false)
         && row.to_deps.as_ref().is_none_or(|d| *d == ws.base.deps)
     {
-        return Ok(Some(("already_based", json!({ "head": head.as_str(), "base_head": ws.head.as_str() }))));
+        return Ok(Some((
+            "already_based",
+            json!({ "head": head.as_str(), "base_head": ws.head.as_str() }),
+        )));
     }
     if !reachable(Scope::of(ctx), head) {
         return Ok(Some(("stale_target", json!({ "head": head.as_str() }))));
@@ -491,8 +607,12 @@ pub fn catch_up_with_preview(
     if let Some(p) = prepared {
         preview(&p);
     }
-    let rows: Vec<RebasePending> =
-        ctx.store.rebase_pending(None)?.into_iter().filter(|r| r.repo == *ctx.repo && r.head.is_some()).collect();
+    let rows: Vec<RebasePending> = ctx
+        .store
+        .rebase_pending(None)?
+        .into_iter()
+        .filter(|r| r.repo == *ctx.repo && r.head.is_some())
+        .collect();
     let mut out = Vec::new();
     for row in rows {
         let s = row.session.clone();
@@ -522,7 +642,9 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
     let (Some(head), Some(tree)) = (row.head.as_deref().and_then(oid), row.tree.as_deref()) else {
         return Ok(CatchUp::NotDue);
     };
-    let Ok(tree) = TreeOid::try_from(tree.to_string()) else { return Ok(CatchUp::NotDue) };
+    let Ok(tree) = TreeOid::try_from(tree.to_string()) else {
+        return Ok(CatchUp::NotDue);
+    };
     let wait = backoff(ctx.cfg.rebase.quiet_secs, row.attempts);
     if now < row.last_at + wait && !early_retry(ctx, row, &tree).unwrap_or(false) {
         return Ok(CatchUp::NotDue);
@@ -532,7 +654,14 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
     }
     if let Some((why, detail)) = stale(ctx, row, &head)? {
         tracing::warn!(session = %row.session, repo = %ctx.repo, head = %head, why, "rebase_pending: stale target dropped");
-        ctx.store.discard_pending_target(&row.session, ctx.repo, row.rev, why, &detail, SystemTime::now())?;
+        ctx.store.discard_pending_target(
+            &row.session,
+            ctx.repo,
+            row.rev,
+            why,
+            &detail,
+            SystemTime::now(),
+        )?;
         return Ok(CatchUp::Dropped(why.to_owned()));
     }
     Ok(CatchUp::Attempted(attempt_t2(ctx, row, &head, tree)?))
@@ -542,17 +671,27 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
 /// while it must be. The requirement is the row's `unpushed` flag, which
 /// deferrals never clear (the transient `reason` is checked as well).
 fn needs_push(ctx: &Ctx, row: &RebasePending, head: &CommitOid) -> bool {
-    (row.unpushed || row.reason == "publish_unfinished") && ctx.cfg.publish.push && !pushed(Scope::of(ctx), head)
+    (row.unpushed || row.reason == "publish_unfinished")
+        && ctx.cfg.publish.push
+        && !pushed(Scope::of(ctx), head)
 }
 
 /// Records a non-move outcome of an attempt of `row` (rule 6).
 pub(crate) fn note_outcome(ctx: &Ctx, row: &RebasePending, r: &RebaseReport) {
-    let publish = row.detail.as_ref().and_then(|d| d.get("publish")).cloned().unwrap_or(Value::Null);
+    let publish = row
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("publish"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let (reason, mut detail) = match r {
         RebaseReport::Moved { .. } => return,
         RebaseReport::Deferred { reason, detail, .. } => (reason.clone(), detail.clone()),
         RebaseReport::OpenFiles { detail } => ("open_files".to_owned(), detail.clone()),
-        RebaseReport::Waiting { proposal } => ("deps_changed".to_owned(), json!({ "proposal": proposal.id.to_string() })),
+        RebaseReport::Waiting { proposal } => (
+            "deps_changed".to_owned(),
+            json!({ "proposal": proposal.id.to_string() }),
+        ),
     };
     if !detail.is_object() {
         detail = json!({ "detail": detail });
@@ -561,7 +700,14 @@ pub(crate) fn note_outcome(ctx: &Ctx, row: &RebasePending, r: &RebaseReport) {
         strata_session::conflict_retry::carry(row, &mut detail);
     }
     detail["publish"] = publish;
-    if let Err(e) = ctx.store.defer_pending(&row.session, ctx.repo, row.rev, &reason, &detail, SystemTime::now()) {
+    if let Err(e) = ctx.store.defer_pending(
+        &row.session,
+        ctx.repo,
+        row.rev,
+        &reason,
+        &detail,
+        SystemTime::now(),
+    ) {
         warn("defer_pending", &row.session, &e);
     }
 }

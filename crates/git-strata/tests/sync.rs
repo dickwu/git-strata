@@ -412,7 +412,9 @@ fn hook_distinguishes_shared_files_from_confirmed_overlaps_and_respects_the_latc
     v["repos"]["tool"]["auto"]["reason"] = json!("conflicts");
     v["repos"]["tool"]["overlap_escalation_new"] = json!(true);
     let blocked = reason(&v).unwrap();
-    assert!(blocked.contains("Auto-sync blocked") && blocked.contains("Overlapping edits in src/b"));
+    assert!(
+        blocked.contains("Auto-sync blocked") && blocked.contains("Overlapping edits in src/b")
+    );
     assert_eq!(blocked.matches("git-strata sync").count(), 1);
     v["repos"]["tool"]["auto"]["escalation_new"] = json!(false);
     v["repos"]["tool"]["overlap_escalation_new"] = json!(false);
