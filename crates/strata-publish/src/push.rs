@@ -13,7 +13,8 @@ use strata_deps::{ChainState, PublishChain, publish_chain};
 use strata_gitio::{Git, RefUpdate, remote_ref};
 use strata_store::{PublishPhase, RefChange, RefOp, RefOutcome};
 use strata_types::{
-    Action, Code, CommitOid, ConfirmToken, PushOutcome, ReleaseGroup, RepoConfig, RepoName, SessionId, StrataError,
+    Action, Code, CommitOid, ConfirmToken, PushOutcome, ReleaseGroup, RepoConfig, RepoName,
+    SessionId, StrataError,
 };
 
 use crate::chain::{advance_anchor, anchor_ref, chain_ref, refuse_state};
@@ -69,7 +70,8 @@ fn with_warning(mut e: StrataError, w: Option<&PublishWarning>) -> StrataError {
     let Some(w) = w else { return e };
     let d = e.detail.get_or_insert_with(|| json!({}));
     if let Some(m) = d.as_object_mut() {
-        m.entry("deps_warning").or_insert_with(|| serde_json::to_value(w).unwrap_or(Value::Null));
+        m.entry("deps_warning")
+            .or_insert_with(|| serde_json::to_value(w).unwrap_or(Value::Null));
     }
     e
 }
@@ -79,7 +81,8 @@ fn with_warning(mut e: StrataError, w: Option<&PublishWarning>) -> StrataError {
 fn with_left(mut e: StrataError, w: Option<&PublishWarning>) -> StrataError {
     let Some(w) = w else { return e };
     if let Some(m) = e.detail.get_or_insert_with(|| json!({})).as_object_mut() {
-        m.entry("deps_inputs_left").or_insert_with(|| w.detail.clone());
+        m.entry("deps_inputs_left")
+            .or_insert_with(|| w.detail.clone());
     }
     e
 }
@@ -90,7 +93,12 @@ pub(crate) fn err_json(e: &StrataError) -> Value {
 
 /// An `Unknown` that keeps `cause` (the original code and detail) in
 /// `detail.cause` (§6), plus `extra` fields.
-pub(crate) fn unknown_with(reason: &str, message: impl Into<String>, cause: Option<&StrataError>, extra: Value) -> StrataError {
+pub(crate) fn unknown_with(
+    reason: &str,
+    message: impl Into<String>,
+    cause: Option<&StrataError>,
+    extra: Value,
+) -> StrataError {
     let mut d = json!({ "reason": reason });
     if let Some(c) = cause {
         d["cause"] = err_json(c);
@@ -116,7 +124,10 @@ fn after_write(commit: &CommitOid, e: StrataError) -> StrataError {
     }
     unknown_with(
         "after_commit",
-        format!("{} after the commit was written; the outcome is unknown", e.message),
+        format!(
+            "{} after the commit was written; the outcome is unknown",
+            e.message
+        ),
         Some(&e),
         json!({ "commit": commit.as_str() }),
     )
@@ -147,7 +158,13 @@ fn with_landed(e: StrataError, push: Value, checks_ran: u32) -> StrataError {
 /// the refusal it wraps.
 fn carry(inner: &StrataError, mut extra: Value) -> Value {
     if let (Some(d), Value::Object(m)) = (inner.detail.as_ref(), &mut extra) {
-        for k in ["commit", "push", "checks_ran", "deps_warning", "message_source"] {
+        for k in [
+            "commit",
+            "push",
+            "checks_ran",
+            "deps_warning",
+            "message_source",
+        ] {
             if let Some(v) = d.get(k)
                 && !m.contains_key(k)
             {
@@ -170,7 +187,12 @@ fn carry(inner: &StrataError, mut extra: Value) -> Value {
 /// exactly it, otherwise `NotConfirmed` (`remote_changed`, detail
 /// `confirmed` / `now` redacted) and nothing is pushed. The push then goes to
 /// exactly `url` ([`confirmed_url`]).
-fn confirm_gate(git: &Git, cfg: &RepoConfig, repo: &RepoName, confirm: Option<&ConfirmToken>) -> Result<Option<Action>> {
+fn confirm_gate(
+    git: &Git,
+    cfg: &RepoConfig,
+    repo: &RepoName,
+    confirm: Option<&ConfirmToken>,
+) -> Result<Option<Action>> {
     if !cfg.needs_human_confirm() {
         return Ok(None);
     }
@@ -178,18 +200,28 @@ fn confirm_gate(git: &Git, cfg: &RepoConfig, repo: &RepoName, confirm: Option<&C
     let want = json!({ "kind": "PushDeploy", "repo": repo.as_str(), "branch": branch });
     match confirm {
         Some(t) => match &t.action {
-            Action::PushDeploy { repo: r, branch: b, url } if r == repo && b == branch => {
+            Action::PushDeploy {
+                repo: r,
+                branch: b,
+                url,
+            } if r == repo && b == branch => {
                 let now = git.push_url(REMOTE)?;
                 if *url != now {
                     return Err(remote_changed(url, &now));
                 }
                 Ok(Some(t.action.clone()))
             }
-            _ => Err(StrataError::new(Code::NotConfirmed, "the confirmation is for a different action")
-                .with_detail(json!({ "reason": "action_mismatch", "want": want, "got": t.action }))),
+            _ => Err(StrataError::new(
+                Code::NotConfirmed,
+                "the confirmation is for a different action",
+            )
+            .with_detail(json!({ "reason": "action_mismatch", "want": want, "got": t.action }))),
         },
-        None => Err(StrataError::new(Code::NotConfirmed, format!("pushing {repo} to {branch} needs a confirmation"))
-            .with_detail(json!({ "reason": "missing", "want": want }))),
+        None => Err(StrataError::new(
+            Code::NotConfirmed,
+            format!("pushing {repo} to {branch} needs a confirmation"),
+        )
+        .with_detail(json!({ "reason": "missing", "want": want }))),
     }
 }
 
@@ -224,9 +256,19 @@ fn confirmed_url(confirmed: Option<&Action>) -> Option<&str> {
 /// The chain/anchor transaction after `commit_tree`: the chain moves from
 /// `expected` to `commit`; when `parent` is origin's tip the anchor moves to
 /// `parent` in the same transaction (§5.4).
-fn move_chain(git: &Git, branch: &str, commit: &CommitOid, parent: &CommitOid, expected: Option<&CommitOid>) -> Result<()> {
+fn move_chain(
+    git: &Git,
+    branch: &str,
+    commit: &CommitOid,
+    parent: &CommitOid,
+    expected: Option<&CommitOid>,
+) -> Result<()> {
     seams::fail(git, FailPoint::BeforeRefs)?;
-    let mut ups = vec![RefUpdate::set(chain_ref(branch), commit.clone(), expected.cloned())];
+    let mut ups = vec![RefUpdate::set(
+        chain_ref(branch),
+        commit.clone(),
+        expected.cloned(),
+    )];
     if git.read_ref(&remote_ref(REMOTE, branch))?.as_ref() == Some(parent) {
         let a = git.read_ref(&anchor_ref(branch))?;
         if a.as_ref() != Some(parent) {
@@ -281,7 +323,15 @@ pub fn commit(
     message: &str,
 ) -> Result<CommitOid> {
     let mut written = None;
-    commit_into(git, branch, staged, parent, expected_chain, message, &mut written)
+    commit_into(
+        git,
+        branch,
+        staged,
+        parent,
+        expected_chain,
+        message,
+        &mut written,
+    )
 }
 
 // ---- push (§5.6) ---------------------------------------------------------
@@ -292,13 +342,33 @@ fn send(git: &Git, branch: &str, staging: &Path, url: Option<&str>) -> Result<Pu
     match publish_chain(git, branch)? {
         Some(c) if c.state == ChainState::Leads => {}
         c => {
-            return Err(StrataError::new(Code::NoCommit, "the publish chain does not lead origin; nothing to push")
-                .with_detail(json!({ "branch": branch, "state": c.map(|c| format!("{:?}", c.state)) })));
+            return Err(StrataError::new(
+                Code::NoCommit,
+                "the publish chain does not lead origin; nothing to push",
+            )
+            .with_detail(
+                json!({ "branch": branch, "state": c.map(|c| format!("{:?}", c.state)) }),
+            ));
         }
     }
     match url {
-        Some(u) => git.push_published_to(staging, REMOTE, u, &chain_ref(branch), branch, &anchor_ref(branch), seams::push_timeout(git)),
-        None => git.push_published(staging, REMOTE, &chain_ref(branch), branch, &anchor_ref(branch), seams::push_timeout(git)),
+        Some(u) => git.push_published_to(
+            staging,
+            REMOTE,
+            u,
+            &chain_ref(branch),
+            branch,
+            &anchor_ref(branch),
+            seams::push_timeout(git),
+        ),
+        None => git.push_published(
+            staging,
+            REMOTE,
+            &chain_ref(branch),
+            branch,
+            &anchor_ref(branch),
+            seams::push_timeout(git),
+        ),
     }
 }
 
@@ -308,7 +378,13 @@ fn send(git: &Git, branch: &str, staging: &Path, url: Option<&str>) -> Result<Pu
 /// unrecorded push → `Unknown`. Only `Ok(Pushed)` is returned. `repo` is not
 /// in the §3 list (the action names it); recorded in
 /// docs/impl-progress/publish.md. The caller holds the repo write lock.
-pub fn push(git: &Git, cfg: &RepoConfig, repo: &RepoName, staging: &Path, confirm: Option<ConfirmToken>) -> Result<PushOutcome> {
+pub fn push(
+    git: &Git,
+    cfg: &RepoConfig,
+    repo: &RepoName,
+    staging: &Path,
+    confirm: Option<ConfirmToken>,
+) -> Result<PushOutcome> {
     push_to(git, cfg, repo, staging, confirm, None)
 }
 
@@ -316,7 +392,14 @@ pub fn push(git: &Git, cfg: &RepoConfig, repo: &RepoName, staging: &Path, confir
 /// daemon passes the push URL it recorded with the staging scene, so the
 /// record names the destination the push went to. [实现时补的决定]
 /// (review-4 F1)
-pub fn push_to(git: &Git, cfg: &RepoConfig, repo: &RepoName, staging: &Path, confirm: Option<ConfirmToken>, url: Option<&str>) -> Result<PushOutcome> {
+pub fn push_to(
+    git: &Git,
+    cfg: &RepoConfig,
+    repo: &RepoName,
+    staging: &Path,
+    confirm: Option<ConfirmToken>,
+    url: Option<&str>,
+) -> Result<PushOutcome> {
     let confirmed = confirm_gate(git, cfg, repo, confirm.as_ref())?;
     // Review P1-15: a confirmed push goes to the approved URL; a caller's
     // URL (the scene's) must be that one.
@@ -327,9 +410,17 @@ pub fn push_to(git: &Git, cfg: &RepoConfig, repo: &RepoName, staging: &Path, con
     };
     match send(git, &cfg.publish.branch, staging, url)? {
         PushOutcome::Pushed => Ok(PushOutcome::Pushed),
-        PushOutcome::Refused(m) => Err(StrataError::new(Code::PushRefused, "the remote refused the push")
-            .with_detail(json!({ "kind": "PushRefused", "message": m }))),
-        PushOutcome::Unknown => Err(unknown_with("push_unknown", "the push did not finish; its outcome is unknown", None, json!({}))),
+        PushOutcome::Refused(m) => Err(StrataError::new(
+            Code::PushRefused,
+            "the remote refused the push",
+        )
+        .with_detail(json!({ "kind": "PushRefused", "message": m }))),
+        PushOutcome::Unknown => Err(unknown_with(
+            "push_unknown",
+            "the push did not finish; its outcome is unknown",
+            None,
+            json!({}),
+        )),
     }
 }
 
@@ -354,24 +445,41 @@ fn busy(reason: &str, message: String, id: u64) -> StrataError {
 /// §6: a `Running` row in the same scope (a session of this group, this
 /// repo) or any `Unknown` row of this repo refuses the call. Rows are
 /// never overwritten and never replayed.
-fn refuse_open(ctx: &Ctx, sessions: &BTreeSet<SessionId>, own: Option<u64>, unknown_only: bool) -> Result<()> {
+fn refuse_open(
+    ctx: &Ctx,
+    sessions: &BTreeSet<SessionId>,
+    own: Option<u64>,
+    unknown_only: bool,
+) -> Result<()> {
     for r in ctx.store.open_publishes()? {
         if Some(r.group.id) == own {
             continue;
         }
-        let mine: Vec<_> = r.group.batches.iter().filter(|b| b.repo == *ctx.repo).collect();
+        let mine: Vec<_> = r
+            .group
+            .batches
+            .iter()
+            .filter(|b| b.repo == *ctx.repo)
+            .collect();
         if mine.is_empty() {
             continue;
         }
         if r.phase == PublishPhase::Unknown {
             return Err(busy(
                 "publish_unknown",
-                format!("publish {} of {} has an unknown outcome; see status", r.group.id, ctx.repo),
+                format!(
+                    "publish {} of {} has an unknown outcome; see status",
+                    r.group.id, ctx.repo
+                ),
                 r.group.id,
             ));
         }
         if !unknown_only && mine.iter().any(|b| sessions.contains(&b.session)) {
-            return Err(busy("publish_open", format!("publish {} of {} is still open", r.group.id, ctx.repo), r.group.id));
+            return Err(busy(
+                "publish_open",
+                format!("publish {} of {} is still open", r.group.id, ctx.repo),
+                r.group.id,
+            ));
         }
     }
     Ok(())
@@ -385,7 +493,11 @@ fn report_json(s: &SessionId, r: &RebaseReport) -> Value {
         v["proposal"] = json!(proposal.id);
     }
     // rm-followups §1.7 (C2): the source moved, the deps set did not.
-    if let RebaseReport::Moved { deps_pending: Some(p), .. } = r {
+    if let RebaseReport::Moved {
+        deps_pending: Some(p),
+        ..
+    } = r
+    {
         v["note"] = json!(format!(
             "moved source onto the published tree; deps proposal #{} pending, node_modules is the old set (drift)",
             p.id
@@ -419,7 +531,12 @@ fn close_failed(ctx: &Ctx, id: u64, written: Option<&CommitOid>, e: StrataError)
     }
     let mut o = outcome_base(ctx);
     o["commit"] = json!(written.map(|c| c.as_str()));
-    o["message_source"] = e.detail.as_ref().and_then(|d| d.get("message_source")).cloned().unwrap_or(Value::Null);
+    o["message_source"] = e
+        .detail
+        .as_ref()
+        .and_then(|d| d.get("message_source"))
+        .cloned()
+        .unwrap_or(Value::Null);
     let to = if is_bare_refusal(&e) {
         // Review P0-2 (publish.md D-refused): the remote said no. The
         // commit stays on the local chain and nothing is in flight, so
@@ -449,12 +566,25 @@ fn close_failed(ctx: &Ctx, id: u64, written: Option<&CommitOid>, e: StrataError)
         }
         PublishPhase::Done
     };
-    match ctx.store.set_publish_phase(id, PublishPhase::Running, to, Some(&o), now()) {
+    match ctx
+        .store
+        .set_publish_phase(id, PublishPhase::Running, to, Some(&o), now())
+    {
         Ok(true) => e,
-        Ok(false) => unknown_with("row_moved", "the publish row was not Running when it was closed", Some(&e), carry(&e, json!({ "publish": id }))),
+        Ok(false) => unknown_with(
+            "row_moved",
+            "the publish row was not Running when it was closed",
+            Some(&e),
+            carry(&e, json!({ "publish": id })),
+        ),
         Err(se) => {
             tracing::warn!(publish = id, error = %se.message, "publish row could not be closed");
-            unknown_with("row_not_closed", "the publish row could not be closed", Some(&e), carry(&e, json!({ "publish": id, "store": err_json(&se) })))
+            unknown_with(
+                "row_not_closed",
+                "the publish row could not be closed",
+                Some(&e),
+                carry(&e, json!({ "publish": id, "store": err_json(&se) })),
+            )
         }
     }
 }
@@ -464,15 +594,19 @@ fn close_failed(ctx: &Ctx, id: u64, written: Option<&CommitOid>, e: StrataError)
 /// it carries a `reason` and stays unknown).
 fn is_bare_refusal(e: &StrataError) -> bool {
     e.code == Code::Unknown
-        && e.detail
-            .as_ref()
-            .is_some_and(|d| d.get("kind").and_then(Value::as_str) == Some("PushRefused") && d.get("reason").is_none())
+        && e.detail.as_ref().is_some_and(|d| {
+            d.get("kind").and_then(Value::as_str) == Some("PushRefused")
+                && d.get("reason").is_none()
+        })
 }
 
 /// The commit an `Unknown` row wrote: `outcome.commit`, else the applied
 /// chain-ref update recorded for the row (a row closed by startup has no
 /// outcome).
-fn row_commit_in(store: &strata_store::Store, r: &strata_store::PublishRecord) -> Option<CommitOid> {
+fn row_commit_in(
+    store: &strata_store::Store,
+    r: &strata_store::PublishRecord,
+) -> Option<CommitOid> {
     if let Some(c) = r
         .outcome
         .as_ref()
@@ -482,7 +616,11 @@ fn row_commit_in(store: &strata_store::Store, r: &strata_store::PublishRecord) -
         return CommitOid::try_from(c.to_owned()).ok();
     }
     let changes = store.ref_changes(r.group.id).ok()?;
-    changes.into_iter().rev().find(|c| c.op == RefOp::UpdateRef && c.outcome == RefOutcome::Applied).map(|c| c.new)
+    changes
+        .into_iter()
+        .rev()
+        .find(|c| c.op == RefOp::UpdateRef && c.outcome == RefOutcome::Applied)
+        .map(|c| c.new)
 }
 
 pub(crate) fn row_commit(ctx: &Ctx, r: &strata_store::PublishRecord) -> Option<CommitOid> {
@@ -501,31 +639,53 @@ pub fn reconcile_unknown_at(
     branch: &str,
     tip: &CommitOid,
 ) -> Vec<u64> {
-    let Ok(open) = store.open_publishes() else { return Vec::new() };
+    let Ok(open) = store.open_publishes() else {
+        return Vec::new();
+    };
     let rows: Vec<_> = open
         .into_iter()
-        .filter(|r| r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *repo))
+        .filter(|r| {
+            r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *repo)
+        })
         .collect();
     if rows.is_empty() {
         return Vec::new();
     }
     let mut reconciled = Vec::new();
     for row in &rows {
-        let Some(c) = row_commit_in(store, row) else { continue };
+        let Some(c) = row_commit_in(store, row) else {
+            continue;
+        };
         if !git.is_ancestor(&c, tip).unwrap_or(false) {
             continue;
         }
-        let mut o = row.outcome.clone().filter(Value::is_object).unwrap_or_else(|| outcome_base_for(repo));
+        let mut o = row
+            .outcome
+            .clone()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| outcome_base_for(repo));
         o["commit"] = json!(c.as_str());
         o["push"] = serde_json::to_value(PushOutcome::Pushed).unwrap_or(Value::Null);
         o["reconciled"] = json!({ "remote": tip.as_str(), "branch": branch });
-        match store.set_publish_phase(row.group.id, PublishPhase::Unknown, PublishPhase::Done, Some(&o), now()) {
+        match store.set_publish_phase(
+            row.group.id,
+            PublishPhase::Unknown,
+            PublishPhase::Done,
+            Some(&o),
+            now(),
+        ) {
             Ok(true) => {
-                tracing::info!(publish = row.group.id, commit = c.as_str(), "unknown publish reconciled: the remote has the commit");
+                tracing::info!(
+                    publish = row.group.id,
+                    commit = c.as_str(),
+                    "unknown publish reconciled: the remote has the commit"
+                );
                 reconciled.push(row.group.id);
             }
             Ok(false) => {}
-            Err(e) => tracing::warn!(publish = row.group.id, error = %e.message, "unknown publish not reconciled"),
+            Err(e) => {
+                tracing::warn!(publish = row.group.id, error = %e.message, "unknown publish not reconciled")
+            }
         }
     }
     reconciled
@@ -554,18 +714,24 @@ pub fn reconcile_unknown_from_tracking(
 /// remote stays `Unknown` (status keeps reporting it). Nothing is replayed.
 /// Fetch or git failures leave the rows as they are.
 fn reconcile_unknown(ctx: &Ctx) {
-    let Ok(open) = ctx.store.open_publishes() else { return };
-    if !open
-        .iter()
-        .any(|r| r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *ctx.repo))
-    {
+    let Ok(open) = ctx.store.open_publishes() else {
+        return;
+    };
+    if !open.iter().any(|r| {
+        r.phase == PublishPhase::Unknown && r.group.batches.iter().any(|b| b.repo == *ctx.repo)
+    }) {
         return;
     }
     let branch = &ctx.cfg.publish.branch;
     let r = ctx.locks.with_repo(ctx.repo, &mut || {
         let fetched = ctx.git.fetch(REMOTE, branch);
         if branch == &ctx.cfg.default_branch {
-            let _ = ctx.store.record_fetch(ctx.repo, fetched.is_ok(), fetched.as_ref().err().map(|e| e.message.as_str()), SystemTime::now());
+            let _ = ctx.store.record_fetch(
+                ctx.repo,
+                fetched.is_ok(),
+                fetched.as_ref().err().map(|e| e.message.as_str()),
+                SystemTime::now(),
+            );
         }
         let tip = fetched?;
         let _ = reconcile_unknown_at(ctx.store, ctx.git, ctx.repo, branch, &tip);
@@ -575,7 +741,6 @@ fn reconcile_unknown(ctx: &Ctx) {
         tracing::warn!(repo = %ctx.repo, error = %e.message, "unknown publishes not reconciled");
     }
 }
-
 
 fn record_ref(ctx: &Ctx, change: RefChange) {
     if let Err(e) = ctx.store.record_ref_change(&change) {
@@ -612,8 +777,11 @@ fn locked(
     fetched?;
     advance_anchor(ctx.git, branch)?;
     let chain = publish_chain(ctx.git, branch)?.ok_or_else(|| {
-        StrataError::new(Code::NoSuchBranch, format!("origin/{branch} has not been fetched"))
-            .with_detail(json!({ "branch": branch, "remote": REMOTE }))
+        StrataError::new(
+            Code::NoSuchBranch,
+            format!("origin/{branch} has not been fetched"),
+        )
+        .with_detail(json!({ "branch": branch, "remote": REMOTE }))
     })?;
     refuse_state(&chain)?;
     // D17: B comes from the chain read in this lock.
@@ -625,23 +793,33 @@ fn locked(
     ctx.cfg.validate_commands()?;
     crate::gate::check_with_messages(ctx, group, &base, messages)?;
     let pushing = ctx.cfg.publish.push;
-    let confirmed = if pushing { confirm_gate(ctx.git, ctx.cfg, ctx.repo, confirm)? } else { None };
+    let confirmed = if pushing {
+        confirm_gate(ctx.git, ctx.cfg, ctx.repo, confirm)?
+    } else {
+        None
+    };
     if let (Some(_), Some(shown)) = (&confirmed, shown)
         && *shown != chain.top
     {
-        return Err(StrataError::new(Code::NotConfirmed, "the publish chain moved after it was shown for the confirmation")
-            .with_detail(json!({
-                "reason": "chain_moved",
-                "repo": ctx.repo.as_str(),
-                "confirmed": shown.as_ref().map(|c| c.as_str()),
-                "now": chain.top.as_ref().map(|c| c.as_str()),
-            })));
+        return Err(StrataError::new(
+            Code::NotConfirmed,
+            "the publish chain moved after it was shown for the confirmation",
+        )
+        .with_detail(json!({
+            "reason": "chain_moved",
+            "repo": ctx.repo.as_str(),
+            "confirmed": shown.as_ref().map(|c| c.as_str()),
+            "now": chain.top.as_ref().map(|c| c.as_str()),
+        })));
     }
     let plan = stage::plan(ctx, group, &base)?;
     // Steps 4–5.
     let staged = stage::build(ctx, group, &base, &plan, prep, select)?;
     let dw = staged.deps_warning.clone();
-    after_stage(ctx, group, &chain, &base, confirmed, pushing, staged, written).map_err(|e| with_warning(e, dw.as_ref()))
+    after_stage(
+        ctx, group, &chain, &base, confirmed, pushing, staged, written,
+    )
+    .map_err(|e| with_warning(e, dw.as_ref()))
 }
 
 /// Steps 5 (checks) to 7 of [`locked`], after the layout is staged.
@@ -662,61 +840,107 @@ fn after_stage(
     // Step 6: the first visible write.
     let expected = chain.top.clone();
     let text = ctx.store.publish_record(id)?.and_then(|r| r.message);
-    let chosen = crate::message::Chosen { text, source: crate::message::Source::Legacy };
+    let chosen = crate::message::Chosen {
+        text,
+        source: crate::message::Source::Legacy,
+    };
     let paths = ctx.git.changed_path_count(base, &staged.tree)?;
     let message = chosen.render(group, ctx.repo, paths);
-    let r = commit_into(ctx.git, branch, &staged, base, expected.as_ref(), &message, written);
+    let r = commit_into(
+        ctx.git,
+        branch,
+        &staged,
+        base,
+        expected.as_ref(),
+        &message,
+        written,
+    );
     if let Some(c) = written.as_ref() {
         let head_moved = matches!(&r, Err(e) if e.detail.as_ref().and_then(|d| d.get("reason")) == Some(&json!("head_moved")));
         if r.is_ok() || head_moved {
-            record_ref(ctx, RefChange {
-                at: now(),
-                repo: ctx.repo.clone(),
-                op: RefOp::UpdateRef,
-                ref_name: chain_ref(branch),
-                old: expected.clone(),
-                new: c.clone(),
-                outcome: if head_moved { RefOutcome::HeadMoved } else { RefOutcome::Applied },
-                publish: Some(id),
-                confirmed: None,
-                detail: None,
-            });
+            record_ref(
+                ctx,
+                RefChange {
+                    at: now(),
+                    repo: ctx.repo.clone(),
+                    op: RefOp::UpdateRef,
+                    ref_name: chain_ref(branch),
+                    old: expected.clone(),
+                    new: c.clone(),
+                    outcome: if head_moved {
+                        RefOutcome::HeadMoved
+                    } else {
+                        RefOutcome::Applied
+                    },
+                    publish: Some(id),
+                    confirmed: None,
+                    detail: None,
+                },
+            );
         }
     }
     // Review-3 R3: a failure once the object exists (the chain-ref
     // transaction) still says no push was sent and how many checks ran.
-    let commit = r.map_err(|e| if written.is_some() { with_landed(e, Value::Null, ran.ran) } else { e })?;
+    let commit = r.map_err(|e| {
+        if written.is_some() {
+            with_landed(e, Value::Null, ran.ran)
+        } else {
+            e
+        }
+    })?;
     // rm-followups §1.6 rule 2: under the lock, the commit is each
     // session's committed rebase target.
-    let sessions: Vec<SessionId> = group.batches.iter().map(|b| b.session.clone()).collect::<BTreeSet<_>>().into_iter().collect();
-    crate::pending::promote_published(crate::pending::Scope::of(ctx), &sessions, id, &commit, &staged.tree);
+    let sessions: Vec<SessionId> = group
+        .batches
+        .iter()
+        .map(|b| b.session.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    crate::pending::promote_published(
+        crate::pending::Scope::of(ctx),
+        &sessions,
+        id,
+        &commit,
+        &staged.tree,
+    );
     // Step 7.
-    seams::fail(ctx.git, FailPoint::BeforePush).map_err(|e| with_landed(after_write(&commit, e), Value::Null, ran.ran))?;
+    seams::fail(ctx.git, FailPoint::BeforePush)
+        .map_err(|e| with_landed(after_write(&commit, e), Value::Null, ran.ran))?;
     let push = if pushing {
-        let out = send(ctx.git, branch, &staged.worktree, confirmed_url(confirmed.as_ref()));
+        let out = send(
+            ctx.git,
+            branch,
+            &staged.worktree,
+            confirmed_url(confirmed.as_ref()),
+        );
         let (outcome, detail) = match &out {
             Ok(PushOutcome::Pushed) => (RefOutcome::Pushed, None),
             Ok(PushOutcome::Refused(m)) => (RefOutcome::Refused, Some(m.clone())),
             Ok(PushOutcome::Unknown) => (RefOutcome::Unknown, None),
             Err(e) => (RefOutcome::Unknown, Some(e.message.clone())),
         };
-        record_ref(ctx, RefChange {
-            at: now(),
-            repo: ctx.repo.clone(),
-            op: RefOp::Push,
-            ref_name: format!("refs/heads/{branch}"),
-            old: chain.origin.clone().into(),
-            new: commit.clone(),
-            outcome,
-            publish: Some(id),
-            confirmed: confirmed.clone(),
-            detail,
-        });
+        record_ref(
+            ctx,
+            RefChange {
+                at: now(),
+                repo: ctx.repo.clone(),
+                op: RefOp::Push,
+                ref_name: format!("refs/heads/{branch}"),
+                old: chain.origin.clone().into(),
+                new: commit.clone(),
+                outcome,
+                publish: Some(id),
+                confirmed: confirmed.clone(),
+                detail,
+            },
+        );
         let unknown = || serde_json::to_value(PushOutcome::Unknown).unwrap_or(Value::Null);
         match out.map_err(|e| with_landed(after_write(&commit, e), unknown(), ran.ran))? {
             PushOutcome::Pushed => Some(PushOutcome::Pushed),
             PushOutcome::Refused(m) => {
-                let push = serde_json::to_value(PushOutcome::Refused(m.clone())).unwrap_or(Value::Null);
+                let push =
+                    serde_json::to_value(PushOutcome::Refused(m.clone())).unwrap_or(Value::Null);
                 return Err(StrataError::new(Code::Unknown, "the remote refused the push; the commit stays on the local chain").with_detail(
                     json!({ "kind": "PushRefused", "message": m, "commit": commit.as_str(), "push": push, "checks_ran": ran.ran }),
                 ));
@@ -733,12 +957,21 @@ fn after_stage(
     } else {
         None
     };
-    Ok(Landed { commit, checks_ran: ran.ran, push, staged })
+    Ok(Landed {
+        commit,
+        checks_ran: ran.ran,
+        push,
+        staged,
+    })
 }
 
 /// §3 `publish`: one commit for `ctx.repo`'s batches of `group` (§5.2).
 /// The row id (`record_publish`) is the release id; `group.id` is ignored.
-pub fn publish(ctx: &Ctx, group: &ReleaseGroup, confirm: Option<ConfirmToken>) -> Result<Published> {
+pub fn publish(
+    ctx: &Ctx,
+    group: &ReleaseGroup,
+    confirm: Option<ConfirmToken>,
+) -> Result<Published> {
     publish_bound(ctx, group, confirm, None)
 }
 
@@ -753,7 +986,10 @@ impl Drop for SnapshotGuard<'_> {
     fn drop(&mut self) {
         for r in self.rows.get_mut().drain(..) {
             if !strata_deps::remove_snapshot(self.ctx.deps.paths, self.ctx.repo, r) {
-                tracing::warn!(publish = r, "the install-input snapshot could not be removed");
+                tracing::warn!(
+                    publish = r,
+                    "the install-input snapshot could not be removed"
+                );
             }
         }
     }
@@ -771,20 +1007,38 @@ pub fn publish_bound(
     confirm: Option<ConfirmToken>,
     shown: Option<Option<CommitOid>>,
 ) -> Result<Published> {
-    publish_with_messages(ctx, group, confirm, shown, &crate::message::Messages::default())
+    publish_with_messages(
+        ctx,
+        group,
+        confirm,
+        shown,
+        &crate::message::Messages::default(),
+    )
 }
 
 pub fn publish_with_messages(
-    ctx: &Ctx, group: &ReleaseGroup, confirm: Option<ConfirmToken>, shown: Option<Option<CommitOid>>, messages: &crate::message::Messages,
+    ctx: &Ctx,
+    group: &ReleaseGroup,
+    confirm: Option<ConfirmToken>,
+    shown: Option<Option<CommitOid>>,
+    messages: &crate::message::Messages,
 ) -> Result<Published> {
     messages.validate(group)?;
     let mine = ReleaseGroup {
         id: group.id,
-        batches: group.batches.iter().filter(|b| b.repo == *ctx.repo).cloned().collect(),
+        batches: group
+            .batches
+            .iter()
+            .filter(|b| b.repo == *ctx.repo)
+            .cloned()
+            .collect(),
     };
     if mine.batches.is_empty() {
-        return Err(StrataError::new(Code::InvalidInput, format!("the release group has no batch for {}", ctx.repo))
-            .with_detail(json!({ "reason": "no_batches", "repo": ctx.repo.as_str() })));
+        return Err(StrataError::new(
+            Code::InvalidInput,
+            format!("the release group has no batch for {}", ctx.repo),
+        )
+        .with_detail(json!({ "reason": "no_batches", "repo": ctx.repo.as_str() })));
     }
     let branch = &ctx.cfg.publish.branch;
     // Step 1: outside the lock, before any write.
@@ -801,7 +1055,11 @@ pub fn publish_with_messages(
     let layout = queue.first().expect("non-empty");
     let prep = crate::siblings::prepare(ctx, Some(layout))?;
     if !prep.missing.is_empty() {
-        return Err(crate::siblings::missing_error(ctx.repo, Some(layout), &prep.missing));
+        return Err(crate::siblings::missing_error(
+            ctx.repo,
+            Some(layout),
+            &prep.missing,
+        ));
     }
 
     // Step 2: queue, row, lock; deps-drift §2.1: at most two rounds, the
@@ -810,10 +1068,16 @@ pub fn publish_with_messages(
     let mut message_source = crate::message::Source::Legacy;
     // Unwind safety: whatever R1 snapshot exists is removed when this
     // returns or unwinds (the explicit removals below report what stays).
-    let snaps = SnapshotGuard { ctx, rows: std::cell::RefCell::new(Vec::new()) };
+    let snaps = SnapshotGuard {
+        ctx,
+        rows: std::cell::RefCell::new(Vec::new()),
+    };
     let (id, landed) = loop {
         reconcile_unknown(ctx);
-        let select = Select::Publish { allow_install: installed.is_none(), installed: installed.as_ref() };
+        let select = Select::Publish {
+            allow_install: installed.is_none(),
+            installed: installed.as_ref(),
+        };
         let mut row: Option<u64> = None;
         let mut slot: Option<Result<(u64, Landed)>> = None;
         let q = ctx.locks.with_sessions(&queue, &mut || {
@@ -824,17 +1088,37 @@ pub fn publish_with_messages(
                 })??;
                 let chosen = crate::message::choose(ctx, &mine, messages)?;
                 message_source = chosen.source;
-                let id = ctx.store.record_publish_with_message(&mine, chosen.text.as_deref(), now())?;
+                let id =
+                    ctx.store
+                        .record_publish_with_message(&mine, chosen.text.as_deref(), now())?;
                 row = Some(id);
                 snaps.rows.borrow_mut().push(id);
-                let group = ReleaseGroup { id, batches: mine.batches.clone() };
+                let group = ReleaseGroup {
+                    id,
+                    batches: mine.batches.clone(),
+                };
                 let mut written: Option<CommitOid> = None;
                 let mut inner: Option<Result<Landed>> = None;
                 let r = ctx.locks.with_repo(ctx.repo, &mut || {
-                    let l = locked(ctx, &group, &sessions, confirm.as_ref(), shown.as_ref(), &mut written, &prep, select, messages);
+                    let l = locked(
+                        ctx,
+                        &group,
+                        &sessions,
+                        confirm.as_ref(),
+                        shown.as_ref(),
+                        &mut written,
+                        &prep,
+                        select,
+                        messages,
+                    );
                     if l.is_err() {
                         // rm-followups §1.6 rules 3/5, still under the lock.
-                        crate::pending::resolve_failed(crate::pending::Scope::of(ctx), &queue, id, written.as_ref());
+                        crate::pending::resolve_failed(
+                            crate::pending::Scope::of(ctx),
+                            &queue,
+                            id,
+                            written.as_ref(),
+                        );
                     }
                     inner = Some(l);
                     Ok(())
@@ -842,7 +1126,14 @@ pub fn publish_with_messages(
                 let r = match r {
                     Err(e) => Err(e),
                     Ok(Err(e)) => Err(e),
-                    Ok(Ok(())) => inner.unwrap_or_else(|| Err(unknown_with("lock", "the repo lock never ran", None, json!({})))),
+                    Ok(Ok(())) => inner.unwrap_or_else(|| {
+                        Err(unknown_with(
+                            "lock",
+                            "the repo lock never ran",
+                            None,
+                            json!({}),
+                        ))
+                    }),
                 };
                 match r {
                     Ok(l) => Ok((id, l)),
@@ -853,7 +1144,8 @@ pub fn publish_with_messages(
                             }
                         }
                         let mut e = e;
-                        e.detail.get_or_insert_with(|| json!({}))["message_source"] = json!(chosen.source);
+                        e.detail.get_or_insert_with(|| json!({}))["message_source"] =
+                            json!(chosen.source);
                         Err(close_failed(ctx, id, written.as_ref(), e))
                     }
                 }
@@ -861,12 +1153,27 @@ pub fn publish_with_messages(
             Ok(())
         });
         let r = q.and_then(|q| q).and_then(|()| {
-            slot.take().unwrap_or_else(|| Err(unknown_with("queue", "the session queue never ran", None, json!({}))))
+            slot.take().unwrap_or_else(|| {
+                Err(unknown_with(
+                    "queue",
+                    "the session queue never ran",
+                    None,
+                    json!({}),
+                ))
+            })
         });
         match r {
             Ok(x) => break x,
-            Err(e) if installed.is_none() && crate::deps_select::is_install_needed(&e) && row.is_some() => {
-                installed = Some(crate::deps_select::cold_install(ctx, &e, row.expect("row"))?);
+            Err(e)
+                if installed.is_none()
+                    && crate::deps_select::is_install_needed(&e)
+                    && row.is_some() =>
+            {
+                installed = Some(crate::deps_select::cold_install(
+                    ctx,
+                    &e,
+                    row.expect("row"),
+                )?);
             }
             Err(mut e) => {
                 // §2.2: a snapshot that no cold install uses; what stays
@@ -891,8 +1198,16 @@ pub fn publish_with_messages(
         warnings.extend(installed.as_ref().and_then(|i| i.left.clone()));
         let dw = landed.staged.deps_warning.clone();
         let left = installed.as_ref().and_then(|i| i.left.clone());
-        if let Err(e) = strata_deps::observe_main(ctx.deps, &landed.staged.tree, &landed.commit, &landed.staged.worktree) {
-            warnings.push(PublishWarning { kind: WarningKind::ObserveFailed, detail: err_json(&e) });
+        if let Err(e) = strata_deps::observe_main(
+            ctx.deps,
+            &landed.staged.tree,
+            &landed.commit,
+            &landed.staged.worktree,
+        ) {
+            warnings.push(PublishWarning {
+                kind: WarningKind::ObserveFailed,
+                detail: err_json(&e),
+            });
         }
         // The rebase (§5.8), one session at a time in ascending order, each
         // under its queue place and the lock again; waits here are after the
@@ -912,7 +1227,10 @@ pub fn publish_with_messages(
         })();
 
         if let Err(e) = crate::main_follow::reconcile(ctx) {
-            warnings.push(PublishWarning { kind: WarningKind::ObserveFailed, detail: err_json(&e) });
+            warnings.push(PublishWarning {
+                kind: WarningKind::ObserveFailed,
+                detail: err_json(&e),
+            });
         }
         // Step 9.
         let mut o = outcome_base(ctx);
@@ -922,23 +1240,49 @@ pub fn publish_with_messages(
         o["push"] = serde_json::to_value(&landed.push).unwrap_or(Value::Null);
         o["warnings"] = serde_json::to_value(&warnings).unwrap_or(json!([]));
         o["rebase"] = json!(rebase);
-        o["paths"] = json!(landed.staged.paths.iter().map(|p| p.as_str()).collect::<Vec<_>>());
+        o["paths"] = json!(
+            landed
+                .staged
+                .paths
+                .iter()
+                .map(|p| p.as_str())
+                .collect::<Vec<_>>()
+        );
         let fin = post
             .and_then(|()| seams::fail(ctx.git, FailPoint::BeforeDone))
             .and_then(|()| remove_staged_layout(&landed.staged.worktree));
         if let Err(e) = fin {
             let e = with_left(
-                with_warning(with_landed(after_write(&landed.commit, e), o["push"].clone(), landed.checks_ran), dw.as_ref()),
+                with_warning(
+                    with_landed(
+                        after_write(&landed.commit, e),
+                        o["push"].clone(),
+                        landed.checks_ran,
+                    ),
+                    dw.as_ref(),
+                ),
                 left.as_ref(),
             );
             o["error"] = err_json(&e);
             crate::pending::mark_unfinished(crate::pending::Scope::of(ctx), &queue, &landed.commit);
-            if let Err(se) = ctx.store.set_publish_phase(id, PublishPhase::Running, PublishPhase::Unknown, Some(&o), now()) {
+            if let Err(se) = ctx.store.set_publish_phase(
+                id,
+                PublishPhase::Running,
+                PublishPhase::Unknown,
+                Some(&o),
+                now(),
+            ) {
                 tracing::warn!(publish = id, error = %se.message, "publish row could not be marked unknown");
             }
             return Err(e);
         }
-        match ctx.store.set_publish_phase(id, PublishPhase::Running, PublishPhase::Done, Some(&o), now()) {
+        match ctx.store.set_publish_phase(
+            id,
+            PublishPhase::Running,
+            PublishPhase::Done,
+            Some(&o),
+            now(),
+        ) {
             Ok(true) => {}
             Ok(false) => {
                 return Err(with_left(
@@ -956,12 +1300,27 @@ pub fn publish_with_messages(
             }
             Err(e) => {
                 return Err(with_left(
-                    with_warning(with_landed(after_write(&landed.commit, e), o["push"].clone(), landed.checks_ran), dw.as_ref()),
+                    with_warning(
+                        with_landed(
+                            after_write(&landed.commit, e),
+                            o["push"].clone(),
+                            landed.checks_ran,
+                        ),
+                        dw.as_ref(),
+                    ),
                     left.as_ref(),
                 ));
             }
         }
-        Ok(Published { id, message_source, commit: landed.commit, checks_ran: landed.checks_ran, push: landed.push, warnings, rebases })
+        Ok(Published {
+            id,
+            message_source,
+            commit: landed.commit,
+            checks_ran: landed.checks_ran,
+            push: landed.push,
+            warnings,
+            rebases,
+        })
     })();
     finish.map_err(|mut e: StrataError| {
         e.detail.get_or_insert_with(|| json!({}))["message_source"] = json!(message_source);

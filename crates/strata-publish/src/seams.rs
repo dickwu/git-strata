@@ -174,30 +174,55 @@ mod imp {
             PublishFault::PauseBeforeColdInstall => Point::BeforeColdInstall,
             PublishFault::PauseAfterColdInstall => Point::AfterColdInstall,
             PublishFault::PauseBeforeMainTarget => Point::BeforeMainTarget,
-            PublishFault::PauseDuringPush => return Pause(Some(Inner::Git(git.pause_push_before_send()))),
-            PublishFault::PauseBeforePushRecorded => return Pause(Some(Inner::Git(git.pause_push_before_record()))),
+            PublishFault::PauseDuringPush => {
+                return Pause(Some(Inner::Git(git.pause_push_before_send())));
+            }
+            PublishFault::PauseBeforePushRecorded => {
+                return Pause(Some(Inner::Git(git.pause_push_before_record())));
+            }
         };
         let s = Arc::new(PauseState::default());
-        table().lock().unwrap().entry(key(git)).or_default().pauses.push((point, s.clone()));
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .pauses
+            .push((point, s.clone()));
         Pause(Some(Inner::Own(s)))
     }
 
     /// Make the next publish on `git`'s repository fail once at `at`.
     pub fn fail_once(git: &Git, at: FailPoint) {
-        table().lock().unwrap().entry(key(git)).or_default().fails.push(at);
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .fails
+            .push(at);
     }
 
     /// Override the push timeout for `git`'s repository (`None` restores
     /// the default).
     pub fn set_push_timeout(git: &Git, d: Option<Duration>) {
-        table().lock().unwrap().entry(key(git)).or_default().push_timeout = d;
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .push_timeout = d;
     }
 
     pub(crate) fn hit(git: &Git, p: Point) {
         let s = {
             let mut t = table().lock().unwrap();
-            let Some(a) = t.get_mut(&key(git)) else { return };
-            let Some(i) = a.pauses.iter().position(|(q, _)| *q == p) else { return };
+            let Some(a) = t.get_mut(&key(git)) else {
+                return;
+            };
+            let Some(i) = a.pauses.iter().position(|(q, _)| *q == p) else {
+                return;
+            };
             a.pauses.remove(i).1
         };
         let mut g = s.m.lock().unwrap();
@@ -210,19 +235,30 @@ mod imp {
 
     pub(crate) fn fail(git: &Git, at: FailPoint) -> Result<()> {
         let mut t = table().lock().unwrap();
-        let Some(a) = t.get_mut(&key(git)) else { return Ok(()) };
-        let Some(i) = a.fails.iter().position(|f| *f == at) else { return Ok(()) };
+        let Some(a) = t.get_mut(&key(git)) else {
+            return Ok(());
+        };
+        let Some(i) = a.fails.iter().position(|f| *f == at) else {
+            return Ok(());
+        };
         a.fails.remove(i);
         drop(t);
         if at == FailPoint::ColdInstallPanic {
             panic!("injected panic at {at:?}");
         }
-        Err(StrataError::new(Code::Unknown, format!("injected failure at {at:?}"))
-            .with_detail(json!({ "reason": "injected", "at": format!("{at:?}") })))
+        Err(
+            StrataError::new(Code::Unknown, format!("injected failure at {at:?}"))
+                .with_detail(json!({ "reason": "injected", "at": format!("{at:?}") })),
+        )
     }
 
     pub(crate) fn push_timeout(git: &Git) -> Duration {
-        table().lock().unwrap().get(&key(git)).and_then(|a| a.push_timeout).unwrap_or(PUSH_TIMEOUT)
+        table()
+            .lock()
+            .unwrap()
+            .get(&key(git))
+            .and_then(|a| a.push_timeout)
+            .unwrap_or(PUSH_TIMEOUT)
     }
 }
 
