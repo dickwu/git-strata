@@ -770,6 +770,13 @@ PRAGMA user_version = 9;
     // v10: strict publish plans. `publish_plans` and `publish_plan_repos` are
     // what was reviewed, written once in one transaction. They pin nothing: a
     // plan names checkpoints, and a session that is gone ends it.
+    // `publish_plan_claims` is how far each repo got: one publish at a time may
+    // have a repo, and a commit that is on the chain, or a push that may have
+    // been sent, is never taken back or begun again. While a ref update has no
+    // end, what it was to write stays on record.
+    // `publish_plan_repos_by_plan` is for gc: the engine finds the children of a
+    // deleted row only in an index on exactly the key's columns, and reads the
+    // whole table without one.
     Migration {
         to: 10,
         name: "publish_plans",
@@ -795,6 +802,7 @@ CREATE TABLE publish_plan_repos (
     UNIQUE (plan, seq),
     CHECK (tree <> base_tree)
 ) STRICT;
+CREATE INDEX publish_plan_repos_by_plan ON publish_plan_repos (plan);
 CREATE TRIGGER publish_plans_no_update BEFORE UPDATE ON publish_plans
 BEGIN SELECT RAISE(ABORT, 'immutable: publish_plans'); END;
 CREATE TRIGGER publish_plans_delete_gc_only BEFORE DELETE ON publish_plans
@@ -805,6 +813,50 @@ BEGIN SELECT RAISE(ABORT, 'immutable: publish_plan_repos'); END;
 CREATE TRIGGER publish_plan_repos_delete_gc_only BEFORE DELETE ON publish_plan_repos
 WHEN NOT (SELECT active FROM strata_gc_gate)
 BEGIN SELECT RAISE(ABORT, 'delete outside gc: publish_plan_repos'); END;
+CREATE TABLE publish_plan_claims (
+    plan             TEXT    NOT NULL,
+    repo             TEXT    NOT NULL,
+    publish          INTEGER NOT NULL UNIQUE REFERENCES publishes (id),
+    attempts         INTEGER NOT NULL CHECK (attempts >= 1),
+    commit_state     TEXT    NOT NULL CHECK (commit_state IN ('not_started', 'running', 'done')),
+    ref_state        TEXT    NOT NULL CHECK (ref_state IN ('not_started', 'running', 'done', 'unknown')),
+    push_state       TEXT    NOT NULL CHECK (push_state IN ('not_requested', 'not_started', 'running', 'done', 'rejected', 'unknown')),
+    rebase_state     TEXT    NOT NULL CHECK (rebase_state IN ('not_started', 'running', 'done', 'waiting', 'unknown')),
+    auto_close_state TEXT    NOT NULL CHECK (auto_close_state IN ('not_requested', 'not_started', 'running', 'done', 'waiting')),
+    commit_oid       TEXT    CHECK (commit_oid IS NULL OR (length(commit_oid) = 40 AND commit_oid NOT GLOB '*[^0-9a-f]*')),
+    replaced         TEXT    CHECK (replaced IS NULL OR (length(replaced) = 40 AND replaced NOT GLOB '*[^0-9a-f]*')),
+    push_message     TEXT,
+    claimed_ns       INTEGER NOT NULL,
+    updated_ns       INTEGER NOT NULL,
+    PRIMARY KEY (plan, repo),
+    FOREIGN KEY (plan, repo) REFERENCES publish_plan_repos (plan, repo),
+    CHECK ((commit_state = 'done') = (commit_oid IS NOT NULL)),
+    CHECK (ref_state = 'not_started' OR commit_state = 'done'),
+    CHECK (ref_state = 'done' OR (push_state IN ('not_requested', 'not_started') AND rebase_state = 'not_started')),
+    CHECK (push_message IS NULL OR push_state = 'rejected')
+) STRICT;
+CREATE INDEX publish_plan_claims_by_repo ON publish_plan_claims (repo);
+CREATE TRIGGER publish_plan_claims_insert_guard BEFORE INSERT ON publish_plan_claims
+WHEN (SELECT phase FROM publishes WHERE id = NEW.publish) IS NOT 'running' OR NEW.ref_state IS NOT 'not_started'
+BEGIN SELECT RAISE(ABORT, 'illegal insert: publish_plan_claims'); END;
+CREATE TRIGGER publish_plan_claims_update_guard BEFORE UPDATE ON publish_plan_claims
+WHEN NEW.plan IS NOT OLD.plan OR NEW.repo IS NOT OLD.repo
+  OR (OLD.ref_state = 'done' AND NEW.ref_state IS NOT 'done')
+  OR (OLD.ref_state = 'unknown' AND NEW.ref_state = 'running')
+  OR (OLD.ref_state IS NOT 'not_started' AND NEW.ref_state IS NOT 'not_started'
+      AND (NEW.commit_oid IS NOT OLD.commit_oid OR NEW.replaced IS NOT OLD.replaced))
+  OR (OLD.push_state = 'done' AND NEW.push_state IS NOT 'done')
+  OR (OLD.push_state = 'rejected' AND NEW.push_state NOT IN ('rejected', 'done'))
+  OR (OLD.push_state = 'unknown' AND NEW.push_state = 'running')
+  OR (OLD.push_state IN ('running', 'unknown') AND NEW.push_state IN ('not_started', 'not_requested'))
+  OR (NEW.publish IS NOT OLD.publish AND (OLD.ref_state IS NOT 'not_started' OR NEW.ref_state IS NOT 'not_started'
+      OR (SELECT phase FROM publishes WHERE id = OLD.publish) IS NOT 'done'
+      OR (SELECT phase FROM publishes WHERE id = NEW.publish) IS NOT 'running'))
+BEGIN SELECT RAISE(ABORT, 'illegal update: publish_plan_claims'); END;
+CREATE TRIGGER publish_plan_claims_delete_guard BEFORE DELETE ON publish_plan_claims
+WHEN NOT (SELECT active FROM strata_gc_gate) OR OLD.commit_state = 'running'
+  OR OLD.ref_state IN ('running', 'unknown') OR OLD.push_state IN ('running', 'unknown')
+BEGIN SELECT RAISE(ABORT, 'illegal delete: publish_plan_claims'); END;
 PRAGMA user_version = 10;
 "#,
     },

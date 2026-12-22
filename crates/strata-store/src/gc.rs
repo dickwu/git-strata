@@ -367,8 +367,8 @@ impl<'a> Run<'a> {
         Ok(total)
     }
 
-    /// Publish plans that expired before the retention window. No other table
-    /// names a plan, and the publishes one made stay.
+    /// Publish plans that expired before the retention window, with their
+    /// claims. The publishes they made stay.
     fn delete_plans(&mut self, ids: &[String]) -> Result<()> {
         let op = self.op;
         for chunk in ids.chunks(self.batch as usize) {

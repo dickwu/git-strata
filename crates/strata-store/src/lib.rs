@@ -22,6 +22,7 @@ pub use main_sync::{DepsAuto, DepsAutoState, RepoFetch, SyncReportRow};
 mod archive;
 mod blob;
 mod checkpoints;
+mod claims;
 mod close_guard;
 mod codec;
 mod deps;

@@ -253,6 +253,80 @@ pub(crate) fn check_batches(c: &Connection, op: &'static str, batches: &[Batch])
     Ok(())
 }
 
+/// What a publish row needs of its group and message.
+pub(crate) fn check_publish(group: &ReleaseGroup, message: Option<&str>) -> Result<()> {
+    if message.is_some_and(|m| m.is_empty() || m.len() > 65536 || m.contains('\0')) {
+        return Err(invalid(
+            "message",
+            "publish message must be 1..=65536 bytes without NUL",
+        ));
+    }
+    if group.batches.is_empty() {
+        return Err(invalid("batches", "a publish needs at least one batch"));
+    }
+    for (i, b) in group.batches.iter().enumerate() {
+        if b.paths.is_empty() {
+            return Err(err(
+                Code::InvalidInput,
+                format!("batch {i} has no paths"),
+                json!({ "reason": "paths", "batch": i }),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The row of a publish that starts now, its items, and the rebase it plans.
+/// `group` and `message` have passed [`check_publish`]. The new id.
+pub(crate) fn insert_publish(
+    c: &Connection,
+    op: &'static str,
+    group: &ReleaseGroup,
+    message: Option<&str>,
+    started: i64,
+) -> Result<u64> {
+    check_batches(c, op, &group.batches)?;
+    let q = "SELECT COALESCE(MAX(id), 0) FROM publishes";
+    let top: i64 = c.query_row(q, [], |r| r.get(0)).map_err(w(op))?;
+    let id = top.max(0).checked_add(1);
+    let id = id.ok_or_else(|| too_large("release_group_id"))?;
+    c.execute(
+        "INSERT INTO publishes (id, phase, started_ns, message) VALUES (?1, 'running', ?2, ?3)",
+        params![id, started, message],
+    )
+    .map_err(w(op))?;
+    let mut ins = c
+        .prepare(
+            "INSERT INTO publish_items (publish, batch, item, session, repo, checkpoint, path) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )
+        .map_err(w(op))?;
+    for (bi, b) in group.batches.iter().enumerate() {
+        let cp = int(u64::from(b.checkpoint), "checkpoint")?;
+        for (pi, p) in b.paths.iter().enumerate() {
+            ins.execute(params![
+                id,
+                bi as i64,
+                pi as i64,
+                b.session.as_str(),
+                b.repo.as_str(),
+                cp,
+                p.as_str()
+            ])
+            .map_err(w(op))?;
+        }
+    }
+    // rm-followups §1.6 rule 1: every session pair of the group
+    // plans this publish before any ref moves.
+    let pairs: Vec<(&str, &str)> = group
+        .batches
+        .iter()
+        .map(|b| (b.session.as_str(), b.repo.as_str()))
+        .collect();
+    crate::rm_state::plan_publish(c, op, id, &pairs, started)?;
+    Ok(id as u64)
+}
+
 impl Store {
     pub fn record_publish(&self, group: &ReleaseGroup, at: SystemTime) -> Result<u64> {
         self.record_publish_with_message(group, None, at)
@@ -265,44 +339,10 @@ impl Store {
         at: SystemTime,
     ) -> Result<u64> {
         const OP: &str = "record_publish";
-        if message.is_some_and(|m| m.is_empty() || m.len() > 65536 || m.contains('\0')) {
-            return Err(invalid(
-                "message",
-                "publish message must be 1..=65536 bytes without NUL",
-            ));
-        }
-        if group.batches.is_empty() {
-            return Err(invalid("batches", "a publish needs at least one batch"));
-        }
-        for (i, b) in group.batches.iter().enumerate() {
-            if b.paths.is_empty() {
-                return Err(err(
-                    Code::InvalidInput,
-                    format!("batch {i} has no paths"),
-                    json!({ "reason": "paths", "batch": i }),
-                ));
-            }
-        }
+        check_publish(group, message)?;
         let started = ns(at, "at")?;
         self.write(OP, |c| {
-            check_batches(c, OP, &group.batches)?;
-            let top: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) FROM publishes", [], |r| r.get(0)).map_err(w(OP))?;
-            let id = top.max(0).checked_add(1).ok_or_else(|| too_large("release_group_id"))?;
-            c.execute("INSERT INTO publishes (id, phase, started_ns, message) VALUES (?1, 'running', ?2, ?3)", params![id, started, message]).map_err(w(OP))?;
-            let mut ins = c
-                .prepare("INSERT INTO publish_items (publish, batch, item, session, repo, checkpoint, path) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")
-                .map_err(w(OP))?;
-            for (bi, b) in group.batches.iter().enumerate() {
-                let cp = int(u64::from(b.checkpoint), "checkpoint")?;
-                for (pi, p) in b.paths.iter().enumerate() {
-                    ins.execute(params![id, bi as i64, pi as i64, b.session.as_str(), b.repo.as_str(), cp, p.as_str()]).map_err(w(OP))?;
-                }
-            }
-            // rm-followups §1.6 rule 1: every session pair of the group
-            // plans this publish before any ref moves.
-            let pairs: Vec<(&str, &str)> = group.batches.iter().map(|b| (b.session.as_str(), b.repo.as_str())).collect();
-            crate::rm_state::plan_publish(c, OP, id, &pairs, started)?;
-            Ok(Tx::Commit(id as u64))
+            insert_publish(c, OP, group, message, started).map(Tx::Commit)
         })
     }
 

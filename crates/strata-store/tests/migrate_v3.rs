@@ -18,7 +18,7 @@ use support::world::*;
 use support::*;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/store-v2.db");
-const NEW_TABLES: [&str; 15] = [
+const NEW_TABLES: [&str; 16] = [
     "move_activity",
     "rebase_pending",
     "rm_attempts",
@@ -34,6 +34,7 @@ const NEW_TABLES: [&str; 15] = [
     "snapshot_pins",
     "publish_plans",
     "publish_plan_repos",
+    "publish_plan_claims",
 ];
 
 fn header_u32(db: &Path, off: usize) -> u32 {

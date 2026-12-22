@@ -28,6 +28,7 @@ mod ids;
 mod mark;
 mod model;
 mod plan;
+mod plan_result;
 mod snapshot;
 mod sync;
 pub mod upstream;
@@ -60,6 +61,7 @@ pub use plan::{
     PlanBatch, PlanChange, PlanContent, PlanFile, PlanFileKind, PlanLanded, PlanMessage,
     PlanObject, PlanRepo, PlanSibling, PlanTarget, PublishPlan,
 };
+pub use plan_result::{PlanRepoResult, PlanStep, PlanSteps};
 pub use snapshot::{
     DepsDrift, DepsFacts, Snapshot, SnapshotCapture, SnapshotDeps, SnapshotRepo,
     UNCAPTURED_PATHS_MAX, Uncaptured, UncapturedKind,

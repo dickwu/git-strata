@@ -21,8 +21,9 @@ pub mod world;
 pub const CHILD_ENV: &str = "STRATA_STORE_TEST_CHILD";
 
 /// What migration v10 adds, and the way back to an exact v9 store.
-pub const PLAN_TABLES: [&str; 2] = ["publish_plans", "publish_plan_repos"];
-pub const DROP_V10: &str = "DROP TABLE publish_plan_repos; DROP TABLE publish_plans; ";
+pub const PLAN_TABLES: [&str; 3] = ["publish_plans", "publish_plan_repos", "publish_plan_claims"];
+pub const DROP_V10: &str = "DROP TABLE publish_plan_claims; DROP TABLE publish_plan_repos; \
+                            DROP TABLE publish_plans; ";
 
 /// Spawn window vs. writer opens. On macOS a child being spawned holds a
 /// reference to every parent descriptor, `O_CLOEXEC` ones included, until

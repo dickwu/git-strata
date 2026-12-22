@@ -2476,17 +2476,18 @@ and `tests/snapshots_gc.rs` the pins under gc, a concurrent gc and a restart.
 
 ### Publish plans (schema v10)
 
-Append-only migration 10 (`publish_plans`) adds two STRICT tables, one index
-and four guard triggers. No existing table, row or earlier migration changes.
+Append-only migration 10 (`publish_plans`) adds three STRICT tables, three indexes
+and seven guard triggers. No existing table, row or earlier migration changes.
 
 | Table | One row per | Written | Deleted |
 | --- | --- | --- | --- |
 | `publish_plans` | plan: when it was made, when it expires, and what of the request had `landed` before (JSON, with the proofs) | `record_plan`; immutable | gc, `keep` after it expired |
 | `publish_plan_repos` | repo of a plan that gets a commit: `seq` (publish order), target `branch`, `base` and `base_tree`, the candidate `tree`, and `detail` (JSON: batches with every selected file, origin's tip, diff, message, rules, siblings) | with its plan, in the same transaction; immutable | gc, with its plan |
+| `publish_plan_claims` | repo of a plan that a run has claimed: the `publish` of the last run, `attempts`, one state each for the commit, the chain's ref, the push, the rebase and the close, the commit, what the ref held before (`replaced`) and what the remote said when it rejected the push | `claim_plan_repo`, in the transaction that records the publish; then one `replace_plan_result` per step | gc, with its plan, and never while a step is `running` or `unknown` |
 
-The rows are what a person reviewed, so nothing may touch them afterwards: the
-guards refuse every update, and every delete outside gc. A plan with changed
-facts is a new plan. `tree <> base_tree` is a check: a repo whose candidate
+The first two tables are what a person reviewed, so nothing may touch their rows
+afterwards: the guards refuse every update, and every delete outside gc. A plan
+with changed facts is a new plan. `tree <> base_tree` is a check: a repo whose candidate
 changes nothing is `landed` and has no row.
 
 **A plan keeps nothing alive.** It names sessions and checkpoints without a
@@ -2497,16 +2498,49 @@ plain object in the repo's Git object database that no ref names, so `git gc`
 may drop it. The run stages the tree again from the checkpoints and compares
 the ids.
 
+**A claim is the only permission to publish a repo of a plan.** Its key is `(plan,
+repo)`, and `claim_plan_repo` writes it in the same transaction as the
+`publishes` row, the `publish_items` rows and the planned rebase, before the run
+touches git. All of them, and the `refs_audit` rows that follow, have the number
+in `publish`.
+
+- A repo is free when nobody has claimed it, or when the last run's row is `done`
+  and its ref step is `not_started`: that run put nothing on the chain. The next
+  run takes the claim over, with its own `publish` and one more in `attempts`.
+  Every other claim is refused with `Busy` `plan_claimed` (`plan`, `repo`,
+  `publish`), and nothing is recorded.
+- `replace_plan_result(was, next)` writes over exactly what the caller read and
+  answers `false` when the row says something else by now. A run and a recovery
+  can therefore not undo each other.
+- The update guard holds what must never go back, for any statement. Once the ref
+  step is `done` it stays so. From its start on, the commit and what the ref held
+  before stay too, unless the step turns out never to have happened: they are what
+  is left to find the answer from. A push that is `done` stays so, a `rejected` one
+  can only become `done`, and one that may have been sent (`running`, `unknown`) is
+  never `not_started`. An `unknown` ref or push step is not begun again. A claim
+  passes on only from a publish that is `done` with nothing on the chain, and only
+  to one that is `running`. The checks tie the steps to their order: no ref step
+  without a commit, no push or rebase step before the ref is `done`.
+
 API: `record_plan(plan)`, `publish_plan(id)`, `live_plans(now)` (those not
-expired, newest first) and `no_such_plan(id)`, the refusal for an unknown id.
+expired, and older ones with an unsettled claim, newest first) and
+`no_such_plan(id)`, the refusal for an unknown id. For the claims:
+`claim_plan_repo`, `replace_plan_result`, `plan_results(plan)` and
+`open_plan_results(repo)` (the claims that a look at git can still move on).
 Time is the caller's: the store compares `expires` only with the `now` it is
 given.
 
-gc deletes a plan whose `expires_ns` is older than `keep`. `GcReport.plans` and
-`GcPreview.plans` count them.
+gc deletes a plan whose `expires_ns` is older than `keep`, with its claims. It
+keeps one that has a `running` or `unknown` commit, ref or push step, however old:
+the claim is what is left to find the answer from. `GcReport.plans` and
+`GcPreview.plans` count the plans. Every foreign key of these tables has an index
+on exactly its columns, because Turso reads the whole child table for each deleted
+row without one. `publish_plan_claims_by_repo` serves `open_plan_results`, which is
+asked after every push and fetch of a repo.
 
 Readers of an older schema return `None` or an empty list. The writer's first
 open migrates with the usual verified backup, transaction and schema check
 (§4.4a). Older binaries refuse the store with `Corrupt user_version`.
 `tests/migrate_v10.rs` migrates a populated v9 store and compares every earlier
-row and the final schema; `tests/plans.rs` covers the API, the guards and gc.
+row and the final schema; `tests/plans.rs` and `tests/plan_claims.rs` cover the
+API, the guards and gc.

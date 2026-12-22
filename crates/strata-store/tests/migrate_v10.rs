@@ -81,6 +81,8 @@ fn a_v9_store_reads_as_one_without_plans() {
     let ro = Store::open_read_only(&env.root).unwrap();
     assert!(ro.publish_plan(&plan_id("aaaaaaaa")).unwrap().is_none());
     assert!(ro.live_plans(t(0)).unwrap().is_empty());
+    assert!(ro.plan_results(&plan_id("aaaaaaaa")).unwrap().is_empty());
+    assert!(ro.open_plan_results(&name("app")).unwrap().is_empty());
     assert_eq!(ro.gc_preview(K0, &[]).unwrap().plans, 0);
     drop(ro);
     assert_eq!(version(&env), 9);

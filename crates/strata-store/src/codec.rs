@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use strata_types::StrataError;
+use strata_types::{PlanStep, StrataError};
 
 use crate::errors::{bad_row, invalid_field};
 use crate::Result;
@@ -124,6 +124,10 @@ text_enum!(ProposalStatus, proposal_status_text, proposal_status_of, {
 });
 text_enum!(PublishPhase, publish_phase_text, publish_phase_of, {
     PublishPhase::Running => "running", PublishPhase::Done => "done", PublishPhase::Unknown => "unknown",
+});
+text_enum!(PlanStep, plan_step_text, plan_step_of, {
+    PlanStep::NotRequested => "not_requested", PlanStep::NotStarted => "not_started", PlanStep::Running => "running",
+    PlanStep::Done => "done", PlanStep::Rejected => "rejected", PlanStep::Waiting => "waiting", PlanStep::Unknown => "unknown",
 });
 text_enum!(RefOp, ref_op_text, ref_op_of, { RefOp::UpdateRef => "update_ref", RefOp::Push => "push" });
 text_enum!(RefOutcome, ref_outcome_text, ref_outcome_of, {

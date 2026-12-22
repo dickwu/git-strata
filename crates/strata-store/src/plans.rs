@@ -14,6 +14,7 @@ use strata_types::{
     PublishPlan, StrataError,
 };
 
+use crate::claims::UNSETTLED;
 use crate::codec::{from_json, ns, parse, time, to_json};
 use crate::errors::{NOT_WRITTEN, err, invalid_field, sql, sql_read};
 use crate::records::check_batches;
@@ -131,12 +132,17 @@ fn load(c: &Connection, cond: &str, args: impl Params) -> Result<Vec<PublishPlan
         .collect()
 }
 
-/// Plans that ended before `cutoff` (none before schema v10).
+/// Plans that ended before `cutoff` (none before schema v10), without those
+/// that have an unsettled claim: it is what is left to find out from.
 pub(crate) fn expired_before(c: &Connection, cutoff: i64) -> Result<Vec<String>> {
     if user_version(c)? < V10 {
         return Ok(Vec::new());
     }
-    c.prepare("SELECT id FROM publish_plans WHERE expires_ns < ?1 ORDER BY id")
+    let q = format!(
+        "SELECT id FROM publish_plans WHERE expires_ns < ?1 \
+         AND id NOT IN (SELECT plan FROM publish_plan_claims WHERE {UNSETTLED}) ORDER BY id"
+    );
+    c.prepare(&q)
         .map_err(sql_read)?
         .query_map([cutoff], |r| r.get(0))
         .map_err(sql_read)?
@@ -146,6 +152,7 @@ pub(crate) fn expired_before(c: &Connection, cutoff: i64) -> Result<Vec<String>>
 
 /// One plan's rows, under the gc gate. The count of plans deleted.
 pub(crate) fn delete(c: &Connection, id: &str) -> SqlResult<usize> {
+    c.execute("DELETE FROM publish_plan_claims WHERE plan = ?1", [id])?;
     c.execute("DELETE FROM publish_plan_repos WHERE plan = ?1", [id])?;
     c.execute("DELETE FROM publish_plans WHERE id = ?1", [id])
 }
@@ -212,9 +219,13 @@ impl Store {
         self.read(|c| Ok(load(c, "id = ?1", [id.as_str()])?.pop()))
     }
 
-    /// The plans that may still be run at `now`, newest first.
+    /// The plans that may still be run at `now`, and older ones with a claim
+    /// that nobody has settled, newest first.
     pub fn live_plans(&self, now: SystemTime) -> Result<Vec<PublishPlan>> {
         let now = ns(now, "now")?;
-        self.read(|c| load(c, "expires_ns > ?1", [now]))
+        let cond = format!(
+            "expires_ns > ?1 OR id IN (SELECT plan FROM publish_plan_claims WHERE {UNSETTLED})"
+        );
+        self.read(|c| load(c, &cond, [now]))
     }
 }

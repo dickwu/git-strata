@@ -36,13 +36,10 @@ impl PublishPlan {
         self.repos.iter().find(|r| r.repo == *name)
     }
 
-    /// Every session whose content is in the plan, ascending.
-    pub fn sessions(&self) -> BTreeSet<&SessionId> {
-        self.repos
-            .iter()
-            .flat_map(|r| &r.batches)
-            .map(|b| &b.session)
-            .collect()
+    /// Every session the request names, ascending.
+    pub fn sessions(&self) -> BTreeSet<SessionId> {
+        let batches = self.request().batches.into_iter();
+        batches.map(|b| b.session).collect()
     }
 
     /// All that was asked for: every batch, and each landed selector as one.
@@ -263,7 +260,7 @@ mod tests {
                 "rules": { "publish.push": true },
                 "siblings": [{ "repo": "lib", "session": null, "base": { "repo": "lib", "tree": "5".repeat(40), "deps": "a".repeat(64) } }]
             }],
-            "landed": [{ "repo": "app", "session": "s-bbbbbbbb", "checkpoint": 4, "path": "a.txt", "publish": 3,
+            "landed": [{ "repo": "app", "session": "s-cccccccc", "checkpoint": 4, "path": "a.txt", "publish": 3,
                          "commit": "6".repeat(40), "push": { "kind": "Pushed" } }]
         })
     }
@@ -304,12 +301,13 @@ mod tests {
         assert_eq!(u64::from(group.batches[0].checkpoint), 4);
         let paths: Vec<&str> = group.batches[0].paths.iter().map(|p| p.as_str()).collect();
         assert_eq!(paths, ["src"]);
-        let sessions: Vec<&str> = parsed.sessions().into_iter().map(|s| s.as_str()).collect();
-        assert_eq!(sessions, ["s-aaaaaaaa", "s-bbbbbbbb"]);
 
         // The whole request has what had landed, too.
         let request = parsed.request().batches;
         let paths: Vec<&str> = request.iter().map(|b| b.paths[0].as_str()).collect();
         assert_eq!(paths, ["src", "b.txt", "a.txt"]);
+        let sessions = parsed.sessions();
+        let sessions: Vec<&str> = sessions.iter().map(|s| s.as_str()).collect();
+        assert_eq!(sessions, ["s-aaaaaaaa", "s-bbbbbbbb", "s-cccccccc"]);
     }
 }

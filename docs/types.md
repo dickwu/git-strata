@@ -38,6 +38,7 @@
 | `WorkspaceState` | 结构 | 会话里一个 repo 的工作区 | §4 |
 | `Snapshot` | 结构 | 一个会话全部仓库的一个校验过的版本 | Snapshots |
 | `PublishPlan` | 结构 | 一次先审阅、后执行的发布：每个仓库的候选 tree 与它依据的全部事实 | Publish plans |
+| `PlanRepoResult` | 结构 | 一份计划在一个仓库里做到哪一步：提交、链、推送、rebase、关闭会话各有自己的状态 | Publish plans |
 | `ConfirmToken` | 结构 | 一次人类确认的凭据，一次一用，只在 daemon 内存里 | §4 |
 | `Action` | 枚举 | 需要人类确认的四种动作 | §4 |
 | `Config`、`RepoConfig` | 结构 | 全局配置与每仓库配置 | [config.md](config.md) |
@@ -869,5 +870,44 @@ pub struct PlanLanded {
   (<repo>)`, whose number exists only once the run has started.
 - `PlanRepo::group()` is the release group that stages the repo again: the
   plan's own checkpoints and `paths`, never a newer checkpoint.
+
+`PlanRepoResult` is how far a plan got in one repo. There is one for each repo
+that a run has claimed, written step by step while the repo is published. A later
+run, a status query and a restarted daemon all read it, so none of them guesses
+what an earlier run did ([publish.md](modules/publish.md), "Claims").
+
+```rust
+pub struct PlanRepoResult {
+    pub plan: PlanId,
+    pub repo: RepoName,
+    pub publish: u64,                 // the last one's row, items and ref audit
+    pub attempts: u64,                // publishes begun; only the last delivered
+    pub steps: PlanSteps,
+    pub commit: Option<CommitOid>,    // from the moment the object exists
+    pub replaced: Option<CommitOid>,  // what the chain's ref held before
+    pub push_message: Option<String>, // the remote's words when it rejected the push
+    pub claimed: SystemTime,          // by the last run
+    pub updated: SystemTime,
+}
+pub struct PlanSteps {
+    pub commit: PlanStep,             // the commit object
+    pub chain: PlanStep,              // `ref` in JSON: the publish chain's ref
+    pub push: PlanStep,
+    pub rebase: PlanStep,             // the sessions, moved onto the commit
+    pub auto_close: PlanStep,         // the sessions, closed by the daemon
+}
+pub enum PlanStep {                   // snake_case in JSON
+    NotRequested, NotStarted, Running, Done,
+    Rejected,                         // the push: the remote said no
+    Waiting,                          // rebase and close: put off, tried again later
+    Unknown,                          // begun, and nothing proves how it ended
+}
+```
+
+- **A step answers for itself only.** A rejected or lost push leaves `commit` and
+  `chain` at `Done`.
+- `delivered()`: the chain has the commit. The result keeps that commit for good.
+- `unsettled()`: `commit`, `chain` or `push` is `Running` or `Unknown`, so git or
+  the remote may know more than the result says.
 
 All fields are additive: a reader ignores the ones it does not know.
