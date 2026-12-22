@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 36 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 39 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -105,6 +105,9 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `archive.list` | 从热库索引列出已归档会话（支持 limit/offset/repo，不打开分片） | 是 |
 | `archive.session` | 通过 `ArchivePool` 按需只读打开目标分片并返回会话、检查点与发布记录 | 是 |
 | `archive.run` | 立即执行一批有界冷会话归档并返回批次报告 | 否 |
+| `history_list` | 按确切的会话 ID 分页列出检查点；会话可以是打开的、已关闭的或已归档的（见 Session history） | 是 |
+| `history_show` | 一个检查点的元数据与它记录的改动路径，分页 | 是 |
+| `history_diff` | 同一会话两个检查点之间、或检查点与其基线之间的差异；各自从自己的基线重建 | 是 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -146,6 +149,9 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `webhook_test` | `{name: string}` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}` |
 | `flow_lock` | `{op: "acquire"\|"renew"\|"suspend"\|"release", name, run_id, lease_id?, ttl_s?, flow?, step?, pid?}` | 取得、续租、挂起：锁表项 `{name, run_id, lease_id, flow, step, state, ttl_s, acquired_at, expires_at, holder: {pid}, held_ms}`，取得另带 `reacquired`；释放：`{name, released}` |
 | `flow_locks` | `{}` | `{locks: [锁表项]}`，按 `name` 升序 |
+| `history_list` | `{ "session": SessionId, "repo"?: RepoName\|null, "reasons"?: [ReasonKind], "path"?: RepoPath\|null, "limit"?: u64\|null, "cursor"?: string\|null }` | `{session, checkpoints, next_cursor}`，新的在前；见 Session history |
+| `history_show` | `{ "session": SessionId, "checkpoint": CheckpointId, "limit"?: u64\|null, "cursor"?: string\|null }` | `{session, checkpoint, base_stored, changes, next_cursor}`，`changes` 按路径升序 |
+| `history_diff` | `{ "session": SessionId, "from": CheckpointId\|null, "to": CheckpointId, "paths"?: [RepoPath], "max_files"?: u64\|null, "max_file_bytes"?: u64\|null, "max_text_bytes"?: u64\|null, "cursor"?: string\|null }`；`from` 必须给出，`null` = `to` 的基线 | `{session, repo, from, to, same_base, totals, files, truncated, truncation, limits, next_cursor}` |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -1867,3 +1873,69 @@ During parking or abort replay the object has `id`, `phase` (`park` or
 `waiting_on`. Its `inflight` array uses the existing inflight row shape and
 includes all admitted methods in the parked set. Its `background`
 count includes each admitted background pass through completion.
+
+## Session history
+
+Workers advertising `session.history` answer `history_list`, `history_show` and
+`history_diff`, which read what a session's checkpoints recorded (store.md "Session
+history", overlay.md "Recorded versions"). They take no repo lock, wait in no session
+queue, write nothing, and run while requests are parked. The code is `src/history.rs`,
+tested by `tests/history.rs`.
+
+`session` is a `SessionId`, never a ticket or a cwd. It may be an open, a closed or an
+archived session. Every other method still answers `NoSuchSession` for a removed one,
+and reading its history does not bring it back.
+
+All three replies carry `session`:
+`{id, ticket, state, repos, created, removed, archived, retention}`, with the times
+null when they do not apply. `retention` is null while the session is open.
+
+| `state` | `retention.days` | `retention.reclaimable_from` | `retention.content_pinned` |
+| --- | --- | --- | --- |
+| `closed` | 30 (`STORE_GC_KEEP`) | `removed` + 30 days. From then on `gc --store` may delete the session, unless it was archived first | true |
+| `archived` | null, its rows are not deleted | null | false. The daemon's own `gc_repo` takes a base older than 14 days (`GC_KEEP`) that nothing else uses, and `gc --store` takes the recorded files |
+
+- **`history_list`**: `checkpoints: [{id, repo, base, at, reason, entries}]`, newest
+  first. `repo`, `reasons` (any of them) and `path` (a change at it or under it) filter.
+- **`history_show`**: `checkpoint` as above, `base_stored` (manifest and directory are
+  both there), and `changes`, the recorded entries by path. Each is
+  `{path, kind, from?, blob?, mode}` against the checkpoint's base, and one with content
+  adds `size` and `stored` (null and false: its content is gone).
+- **`history_diff`**: from checkpoint `from`, or with `from: null` from the base of `to`,
+  to checkpoint `to` of the same repo. Each side is rebuilt from its own base. When
+  `same_base` is false, what main changed between the two bases is part of the diff.
+  `from` and `to` in the reply are `{checkpoint, at, base}`. `files`, `totals` and
+  `truncation` are those of overlay.md; `truncated` is `truncation` not being empty, and
+  `limits` are the ones in force.
+
+`next_cursor` is null on the last page. It goes back unchanged as `cursor`, with the
+same session, checkpoints, filters and paths; the limits may differ. These have
+bounds:
+
+| Field | Range | Default |
+| --- | --- | --- |
+| `history_list` `limit` | 1–500 | 50 |
+| `history_show` `limit` | 1–2000 | 200 |
+| `history_diff` `max_files` | 1–2000 | 200 |
+| `history_diff` `max_file_bytes` | 0–16777216 | 1048576 |
+| `history_diff` `max_text_bytes` | 0–4194304 | 262144 |
+
+A number outside is refused, not clamped: a shorter answer than the caller asked for
+must not pass for all there is.
+
+| Code | `detail.reason` | When |
+| --- | --- | --- |
+| `NoSuchSession` | `no_history` | the id never existed, or `gc --store` deleted the session. Nothing is left to tell the two apart, so the message explains both; `detail.retention_days` is 30 |
+| `NoSuchSession` | `history_deleted` | `gc --store` has begun to delete the session (store.md "Session history"), or a session past its retention has no checkpoint at all: gc deletes those before the session, so neither an empty list nor `NoSuchCheckpoint` would be true. `detail.retention_days` is 30 |
+| `NoSuchCheckpoint` | — | the session has no such checkpoint |
+| `NoSuchRepo` | `not_in_session` | `repo` is not one of the session's (`detail.repos`) |
+| `NoSuchPath` | `base_missing` | a base the diff needs is gone; `detail.session_state` |
+| `NoSuchPath` | `not_in_version` | neither version has `detail.path` |
+| `InvalidInput` | `cursor_mismatch`, `cursor_malformed` | the cursor came with other options, or is not one |
+| `InvalidInput` | `limit` | `detail.{field, min, max}` |
+| `InvalidInput` | `repo_mismatch` | `from` and `to` are checkpoints of two repos (`detail.from`, `detail.to`) |
+| `Corrupt` | `content_mismatch`, `archive_session_missing` | stored content or the archive index is damaged |
+
+There is no export method on purpose. `git-strata history export` calls
+`history::export` in its own process (cli.md "Session history"). A daemon that created
+files at a path a client chose would let a sandboxed client write outside its sandbox.

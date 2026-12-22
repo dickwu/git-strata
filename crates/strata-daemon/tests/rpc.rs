@@ -135,6 +135,9 @@ fn method_table_has_the_documented_names() {
             "archive.list",
             "archive.session",
             "archive.run",
+            "history_list",
+            "history_show",
+            "history_diff",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -157,6 +160,9 @@ fn method_table_has_the_documented_names() {
             "archive.stats",
             "archive.list",
             "archive.session",
+            "history_list",
+            "history_show",
+            "history_diff",
         ]
     );
     for m in Method::ALL {
@@ -357,6 +363,59 @@ fn flow_lock_rpc_params_are_closed() {
         assert_eq!(r["id"], 7);
         assert_eq!(rpc_of(&r), "Failed");
         assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn history_rpc_params_are_closed_and_name_the_session_and_both_sides() {
+    assert!(strata_daemon::FEATURES.contains(&"session.history"));
+    let frame = |method: &str, params: Value| json!({"id": 1, "method": method, "params": params});
+    let q = req(frame("history_list", json!({"session":"s-abcdefgh"}))).unwrap();
+    assert_eq!(
+        q.params,
+        Params::HistoryList(rpc::HistoryListParams {
+            session: strata_types::SessionId::try_from("s-abcdefgh".to_string()).unwrap(),
+            repo: None,
+            reasons: vec![],
+            path: None,
+            limit: None,
+            cursor: None,
+        })
+    );
+    // The base is asked for by name: a forgotten `from` is not taken for it.
+    let both = json!({"session":"s-abcdefgh","from":null,"to":7});
+    let q = req(frame("history_diff", both)).unwrap();
+    assert!(
+        matches!(q.params, Params::HistoryDiff(ref p) if p.from.is_none() && p.paths.is_empty())
+    );
+    for bad in [
+        frame("history_list", json!({})),
+        frame("history_list", json!({"session":"PROJ-1"})),
+        frame(
+            "history_list",
+            json!({"session":"s-abcdefgh","reasons":["rebase"]}),
+        ),
+        frame(
+            "history_list",
+            json!({"session":"s-abcdefgh","path":"../x"}),
+        ),
+        frame(
+            "history_list",
+            json!({"session":"s-abcdefgh","ticket":"PROJ-1"}),
+        ),
+        frame("history_show", json!({"session":"s-abcdefgh"})),
+        frame(
+            "history_show",
+            json!({"session":"s-abcdefgh","checkpoint":-1}),
+        ),
+        frame("history_diff", json!({"session":"s-abcdefgh","to":7})),
+        frame("history_diff", json!({"session":"s-abcdefgh","from":3})),
+        frame(
+            "history_diff",
+            json!({"session":"s-abcdefgh","from":3,"to":7,"export":"/tmp/x"}),
+        ),
+    ] {
+        assert_eq!(rpc_of(&rejected(bad.clone())), "Failed", "{bad}");
     }
 }
 
@@ -871,7 +930,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"store.archive"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"store.archive"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 7),
+        Some(&"session.history"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"session.history"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

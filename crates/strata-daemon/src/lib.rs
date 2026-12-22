@@ -23,6 +23,7 @@ pub mod du;
 pub mod fetch_after;
 mod flow_locks;
 pub mod handlers;
+pub mod history;
 pub mod launchd_socket;
 pub mod locks;
 mod notify;
@@ -180,6 +181,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `settle_secs`, claim TTL) and `flow_locks.queues`.
 /// `store.archive`: background cold-session archiving and on-demand lazy archive
 /// shard queries (`archive.stats`, `archive.list`, `archive.session`, `archive.run`).
+/// `session.history`: `history_list`, `history_show` and `history_diff`, the
+/// read-only checkpoint history of an open, closed or archived session.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -219,6 +222,7 @@ pub const FEATURES: &[&str] = &[
     "new.no_seed_caches",
     "flow.queue",
     "store.archive",
+    "session.history",
 ];
 
 /// The launchd label of the agent.

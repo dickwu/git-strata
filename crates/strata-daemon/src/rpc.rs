@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use strata_store::ReasonKind;
 use strata_types::{
     CheckpointId, CheckpointReason, Code, CommitOid, MarkState, ProposalId, ReleaseGroup, RepoName,
     RepoPath, SessionId, StrataError,
@@ -85,6 +86,9 @@ methods! {
     ArchiveList = "archive.list", ro = true;
     ArchiveSession = "archive.session", ro = true;
     ArchiveRun = "archive.run", ro = false;
+    HistoryList = "history_list", ro = true;
+    HistoryShow = "history_show", ro = true;
+    HistoryDiff = "history_diff", ro = true;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -600,6 +604,9 @@ pub enum Params {
     ArchiveList(ArchiveListParams),
     ArchiveSession(ArchiveSessionParams),
     ArchiveRun(ArchiveRunParams),
+    HistoryList(HistoryListParams),
+    HistoryShow(HistoryShowParams),
+    HistoryDiff(HistoryDiffParams),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -628,6 +635,61 @@ pub struct ArchiveRunParams {
     pub max_sessions: Option<usize>,
     #[serde(default)]
     pub compact: Option<bool>,
+}
+
+/// `history_list`: the checkpoints of one session, a page at a time.
+/// `cursor` is the `next_cursor` of the page before; it is only good with
+/// the session and filters it came with.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryListParams {
+    pub session: SessionId,
+    #[serde(default)]
+    pub repo: Option<RepoName>,
+    /// Any of these; empty: every reason.
+    #[serde(default)]
+    pub reasons: Vec<ReasonKind>,
+    /// Only checkpoints that record a change at this path or under it.
+    #[serde(default)]
+    pub path: Option<RepoPath>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `history_show`: one checkpoint and the paths it changed, a page at a time.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryShowParams {
+    pub session: SessionId,
+    pub checkpoint: CheckpointId,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `history_diff`: what changed from checkpoint `from` to checkpoint `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryDiffParams {
+    pub session: SessionId,
+    /// `null`: the base `to` was taken on.
+    #[serde(deserialize_with = "nullable")]
+    pub from: Option<CheckpointId>,
+    pub to: CheckpointId,
+    /// Files, or directories with everything under them; empty: everywhere.
+    #[serde(default)]
+    pub paths: Vec<RepoPath>,
+    #[serde(default)]
+    pub max_files: Option<u64>,
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_text_bytes: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
 }
 
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
@@ -685,6 +747,9 @@ impl Params {
             Method::ArchiveList => typed(v, Params::ArchiveList),
             Method::ArchiveSession => typed(v, Params::ArchiveSession),
             Method::ArchiveRun => typed(v, Params::ArchiveRun),
+            Method::HistoryList => typed(v, Params::HistoryList),
+            Method::HistoryShow => typed(v, Params::HistoryShow),
+            Method::HistoryDiff => typed(v, Params::HistoryDiff),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

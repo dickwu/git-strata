@@ -21,11 +21,11 @@ use crate::startup::Core;
 const POLL_STEP: Duration = Duration::from_millis(50);
 const MAX_EVICT_INTERVAL: Duration = Duration::from_secs(30);
 
-fn fmt_time(t: SystemTime) -> Result<String> {
+pub(crate) fn fmt_time(t: SystemTime) -> Result<String> {
     serde_rfc3339::format(&t).map_err(|e| StrataError::new(Code::Unknown, e))
 }
 
-fn fmt_opt_time(t: Option<SystemTime>) -> Result<Option<String>> {
+pub(crate) fn fmt_opt_time(t: Option<SystemTime>) -> Result<Option<String>> {
     t.map(fmt_time).transpose()
 }
 
@@ -121,7 +121,7 @@ fn session_record_json(rec: &SessionRecord) -> Result<Value> {
     }))
 }
 
-fn checkpoint_json(cp: &CheckpointInfo) -> Result<Value> {
+pub(crate) fn checkpoint_json(cp: &CheckpointInfo) -> Result<Value> {
     Ok(json!({
         "id": cp.id,
         "repo": cp.repo,
