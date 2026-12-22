@@ -1427,7 +1427,10 @@ fn new_with_no_seed_caches_skips_caches_but_keeps_seeds_deps_shadow_git_and_roll
             true,
         )
         .unwrap_err();
-    let _ = err;
+    let detail = err.detail.as_ref().unwrap();
+    assert_eq!(detail["rolled_back"], true, "{err:?}");
+    assert_eq!(detail["phase"], "seed_files", "{err:?}");
+    assert_eq!(detail["repo"], "tool", "{err:?}");
     assert_eq!(
         fx.session_dirs(),
         dirs_before,

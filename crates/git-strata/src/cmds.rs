@@ -194,9 +194,14 @@ pub fn new(
     }
     // `agent` goes only to a daemon that lists `new.agent`; an older one
     // would refuse the unknown field.
-    let mut operation = ctx
-        .begin_call("new", Kind::Write, None)
-        .map_err(CallError::into_error)?;
+    let mut operation = if bases.is_empty() && !no_seed_caches {
+        ctx.begin_call("new", Kind::Write, None)
+    } else {
+        // These flags need a feature, and a probe that timed out says nothing
+        // about it.
+        ctx.begin_gated("new", Kind::Write, None)
+    }
+    .map_err(CallError::into_error)?;
     let status = &operation.status;
     if !bases.is_empty() {
         strata_client::require_feature(status, "new.base")?;

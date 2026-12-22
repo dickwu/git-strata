@@ -260,7 +260,7 @@ that is none of these should `export STRATA_AGENT=<name>` (1-64 of
 pub const NEW_AFTER: &str = "EXAMPLES
   git-strata new PROJ-123 --repo api                  # one workspace
   git-strata new PROJ-123 --repo web --repo api
-  git-strata new PROJ-123 --repo web --no-seed-caches # skip rebuildable seed_caches
+  git-strata new PROJ-123 --repo web --no-seed-caches # skip the build caches
   git-strata new --ticket PROJ-123 --repos tool       # every repo, tool tracked
   STRATA_AGENT=aider git-strata new PROJ-123 --repo web
 
@@ -293,7 +293,8 @@ ERRORS
 
 pub const ADD_AFTER: &str =
     "Gives an existing (active) session workspaces for more repos, tracked, built
-as `new` builds them (base snapshot, worktree, pin, caches, seed files).
+as `new` builds them (base snapshot, worktree, pin, caches, seed files). The
+seed_caches come along even if the session was made with --no-seed-caches.
 
 EXAMPLES
   git-strata add --repo front                     # the session of the cwd

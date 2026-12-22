@@ -63,7 +63,7 @@ pub enum Cmd {
         /// Local revision at or ahead of main (REV for one repo, or R=REV)
         #[arg(long, value_name = "[R=]REV", allow_hyphen_values = true)]
         base: Vec<String>,
-        /// Skip cloning configured rebuildable seed_caches into the new workspaces
+        /// Skip the seed_caches (build caches such as target/): the first build is cold
         #[arg(long)]
         no_seed_caches: bool,
     },

@@ -457,6 +457,28 @@ fn new_agent_is_an_optional_string() {
 }
 
 #[test]
+fn new_no_seed_caches_is_an_optional_bool() {
+    let new = |mut p: Value| {
+        p["ticket"] = Value::Null;
+        p["repos"] = json!(["tool"]);
+        req(json!({ "id": 1, "method": "new", "params": p }))
+    };
+    let skips = |p: Value| match new(p).unwrap().params {
+        Params::New(p) => p.no_seed_caches,
+        other => panic!("{other:?}"),
+    };
+    assert!(!skips(json!({})), "an older CLI sends no such field");
+    assert!(!skips(json!({ "no_seed_caches": false })));
+    assert!(skips(json!({ "no_seed_caches": true })));
+    for bad in [json!("true"), json!(1), Value::Null] {
+        let r = new(json!({ "no_seed_caches": bad }))
+            .expect_err("only a bool is a bool")
+            .0;
+        assert_eq!(rpc_of(&r), "Failed", "{bad}: {r:#}");
+    }
+}
+
+#[test]
 fn too_large_line_is_code_too_large() {
     // The real limit: one byte over MAX_FRAME, then a normal request.
     let mut big = vec![b'x'; MAX_FRAME + 1];

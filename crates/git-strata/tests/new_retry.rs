@@ -225,3 +225,30 @@ fn new_no_seed_caches_requires_daemon_feature_and_omits_field_by_default() {
         "{new_req}"
     );
 }
+
+/// A status probe that timed out says nothing about the daemon's features: a
+/// flag that needs one reports the slow daemon, not one that is too old.
+#[test]
+fn a_slow_status_probe_is_not_a_missing_feature() {
+    std::thread::scope(|scope| {
+        for flag in [&["--no-seed-caches"][..], &["--base", "main"]] {
+            scope.spawn(move || {
+                let h = Home::new();
+                let d = FakeDaemon::start(&h.socket(), |q| {
+                    if q["method"] == "daemon_status" {
+                        let late = Duration::from_millis(500);
+                        std::thread::sleep(git_strata::agent::PROBE_DEADLINE + late);
+                    }
+                    status(q)
+                });
+                let run = h.run(&[&["new", "T-1", "--repo", "tool"], flag].concat());
+                assert_eq!(
+                    (run.err_code().as_str(), run.reason().as_str()),
+                    ("Busy", "client_timeout"),
+                    "{run:?}"
+                );
+                assert!(d.operations().is_empty(), "{:?}", d.requests());
+            });
+        }
+    });
+}

@@ -2554,6 +2554,48 @@ fn new_records_the_agent_and_daemon_status_lists_the_feature() {
     core.close().unwrap();
 }
 
+/// `no_seed_caches` reaches the session layer: the workspace gets its seed
+/// file and no cache. A request without the field gets both.
+#[test]
+fn new_without_seed_caches_over_the_socket() {
+    let mut fx = Dfx::new();
+    let main = fx.main("tool");
+    fx.sb.commit(
+        &main,
+        &[(".gitignore", b"node_modules/\n.cache/\n.env.local\n")],
+        "ignore the env file",
+    );
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    fx.sb.write(&main, ".cache/c.bin", b"cached");
+    fx.sb.write(&main, ".env.local", b"SECRET=1\n");
+    fx.config
+        .repos
+        .get_mut(&repo_name("tool"))
+        .unwrap()
+        .seed_files = Some(rps(&[".env.local"]));
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    serving(&d, || {
+        for (params, cached) in [
+            (
+                json!({ "ticket": null, "repos": ["tool"], "no_seed_caches": true }),
+                false,
+            ),
+            (json!({ "ticket": null, "repos": ["tool"] }), true),
+        ] {
+            let s = ok(call(&sock, "new", params));
+            let path = &s["session"]["manifest"]["repos"]["tool"]["path"];
+            let w = PathBuf::from(path.as_str().unwrap());
+            assert_eq!(w.join(".cache/c.bin").exists(), cached, "{s:#}");
+            assert_eq!(fs::read(w.join(".env.local")).unwrap(), b"SECRET=1\n");
+        }
+    });
+    drop(d);
+    core.close().unwrap();
+}
+
 /// dev-ports: `daemon_status.features` lists `session.ports`; `new` leases
 /// a block; `ports_ensure` returns it unchanged; `ports_reassign` moves it;
 /// after `rm` the lease is gone and neither RPC brings it back.

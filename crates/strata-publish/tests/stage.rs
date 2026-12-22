@@ -1135,106 +1135,81 @@ fn publish_refuses_unacknowledged_move_conflict() {
     run(&fx, &one(&s, &c, &["a"]), &head).unwrap();
 }
 
+/// Three batches on one base tree read its manifest as often as one batch does.
 #[test]
 fn stage_plan_deduplicates_manifest_reads_across_batches_sharing_base_tree() {
+    // Far more files than the other rows a batch reads.
+    const FILES: u64 = 300;
     let fx = Fx::with(&["tool"]);
+    let names: Vec<String> = (0..FILES).map(|i| format!("f{i:03}.txt")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"0\n"[..])).collect();
+    let base = seed(&fx, &files);
+    let edits = ["f000.txt", "f001.txt", "f002.txt"];
+    let batches: Vec<_> = edits
+        .iter()
+        .map(|p| {
+            let s = fx.new_session(&["tool"]);
+            fx.edit(&s, "tool", &[(p, format!("{p}\n").as_bytes())]);
+            batch(&s, "tool", cp(&fx, &s).id, &[p])
+        })
+        .collect();
+    let rows_read = |batches: &[strata_types::Batch]| {
+        let g = group(batches.to_vec());
+        strata_store::sql::reset_query_stats();
+        let staged = run(&fx, &g, &base).unwrap();
+        (staged, strata_store::sql::query_stats().rows)
+    };
+    let (st, one) = rows_read(&batches[..1]);
+    fs::remove_dir_all(st.layout_root()).unwrap();
+    let (staged, three) = rows_read(&batches);
+    assert!(one >= FILES, "the manifest was read: {one} rows");
+    assert!(
+        three < one + FILES,
+        "one batch read {one} rows, three read {three}"
+    );
+    assert_eq!(staged.paths, rps(&edits));
+    for p in edits {
+        assert_eq!(
+            cat(&fx, staged.tree.as_str(), p),
+            format!("{p}\n").as_bytes()
+        );
+    }
+}
+
+/// Each batch is compared with the manifest of its own base tree. With the
+/// older session's, the deletion below would look like no change and the file
+/// would be published again.
+#[test]
+fn batches_on_different_base_trees_merge_against_their_own() {
+    let fx = Fx::with(&["tool"]);
+    seed(&fx, &[("m.txt", b"1\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
+    let s1 = fx.new_session(&["tool"]);
+    fx.edit(&s1, "tool", &[("m.txt", b"one\n2\n3\n4\n5\n6\n7\n8\n9\n")]);
     let base = seed(
         &fx,
         &[
-            (
-                "a.txt", b"a0
-",
-            ),
-            (
-                "b.txt", b"b0
-",
-            ),
-            (
-                "c.txt", b"c0
-",
-            ),
+            ("m.txt", b"1\n2\n3\n4\nfive\n6\n7\n8\n9\n"),
+            ("new.txt", b"new on main\n"),
         ],
     );
-    let s1 = fx.new_session(&["tool"]);
     let s2 = fx.new_session(&["tool"]);
-    let s3 = fx.new_session(&["tool"]);
-    fx.edit(
-        &s1,
-        "tool",
-        &[(
-            "a.txt", b"a1
-",
-        )],
-    );
     fx.edit(
         &s2,
         "tool",
-        &[(
-            "b.txt", b"b1
-",
-        )],
+        &[("m.txt", b"1\n2\n3\n4\nfive\n6\n7\n8\nnine\n")],
     );
-    fx.edit(
-        &s3,
-        "tool",
-        &[(
-            "c.txt", b"c1
-",
-        )],
-    );
-    let c1 = cp(&fx, &s1);
-    let c2 = cp(&fx, &s2);
-    let c3 = cp(&fx, &s3);
-    let rn = repo_name("tool");
-    let g1 = ReleaseGroup {
-        id: 1,
-        batches: vec![strata_types::Batch {
-            session: s1.clone(),
-            repo: rn.clone(),
-            checkpoint: c1.id,
-            paths: rps(&["a.txt"]),
-        }],
-    };
-    let g3 = ReleaseGroup {
-        id: 2,
-        batches: vec![
-            strata_types::Batch {
-                session: s1,
-                repo: rn.clone(),
-                checkpoint: c1.id,
-                paths: rps(&["a.txt"]),
-            },
-            strata_types::Batch {
-                session: s2,
-                repo: rn.clone(),
-                checkpoint: c2.id,
-                paths: rps(&["b.txt"]),
-            },
-            strata_types::Batch {
-                session: s3,
-                repo: rn.clone(),
-                checkpoint: c3.id,
-                paths: rps(&["c.txt"]),
-            },
-        ],
-    };
-    let p1 = run(&fx, &g1, &base).unwrap();
-    let p3 = run(&fx, &g3, &base).unwrap();
-    assert_eq!(p1.paths, rps(&["a.txt"]));
-    assert_eq!(p3.paths, rps(&["a.txt", "b.txt", "c.txt"]));
+    rm(&fx, &s2, "new.txt");
+    let (c1, c2) = (cp(&fx, &s1), cp(&fx, &s2));
+    assert_ne!(c1.base.tree, c2.base.tree);
+    let g = group(vec![
+        batch(&s1, "tool", c1.id, &["m.txt"]),
+        batch(&s2, "tool", c2.id, &["m.txt", "new.txt"]),
+    ]);
+    let staged = run(&fx, &g, &base).unwrap();
+    assert_eq!(staged.paths, rps(&["m.txt", "new.txt"]));
     assert_eq!(
-        cat(&fx, p3.tree.as_str(), "a.txt"),
-        b"a1
-"
+        cat(&fx, staged.tree.as_str(), "m.txt"),
+        b"one\n2\n3\n4\nfive\n6\n7\n8\nnine\n"
     );
-    assert_eq!(
-        cat(&fx, p3.tree.as_str(), "b.txt"),
-        b"b1
-"
-    );
-    assert_eq!(
-        cat(&fx, p3.tree.as_str(), "c.txt"),
-        b"c1
-"
-    );
+    assert!(!has(&fx, staged.tree.as_str(), "new.txt"));
 }
