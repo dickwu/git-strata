@@ -98,6 +98,8 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `snapshot list` | `--session <S>` (also the id of a removed session; default: all), `--all` (also released ones) | no | no | `{snapshots:[{id,session,state,strict,complete,note,created,expires,reason,released,repos:[...]}]}`, newest first |
 | `snapshot drop <ID>` | — | no | no | `{snapshot,session,state,reason,already,pending:[{repo,error}],moved:[{repo,oid}],base_rev_unreferenced:[{kind,repo,oid}]}` |
 | `fork` | `--snapshot <ID>` and `--ticket <T>` (both required), `--no-seed-caches` (as `new`); `--timeout SECS`, `--progress` (as `new`) | no | no | `{manifest,fork:{session,parent,snapshot,state,created,repos:{<repo>:{tracked,head,base,parent_generation,parent_checkpoint?,ref,checkpoint?}}},warnings:[{kind,repo,message,...}]}` ([forks](#forks)) |
+| `compare` | `--parent <S>` (required; also the id of a removed session), `--no-checks` (files and packages only); `--timeout SECS`, `--progress` (as `new`) | no | no | `{parent,groups:[{snapshot,start:{repos:{<repo>:{head,deps,checks}}},forks:[{session,ticket,comparable,differs:[{reason,repo,message}],repos:{<repo>:{totals:{files,added,removed,uncounted},files:[{path,change,from?,added?,removed?}],install_inputs,packages,left_out,deps:{set,drift},checks,omitted?}}}]}],not_compared:[{session,error}],next}` ([compare](#compare-forks)) |
+| `merge` | `--from <S>` (the fork) and `--into <S>` (its parent), both required; `--dry-run`, `--allow-cwd`, `--allow-cwd-holders` (as `sync`) | no | no | `{from,into,dry_run,clean,merge?,snapshot?,repos:{<repo>:{since,fork_from,fork_to?,before?,after?,files:[{path,change,from?}],merged,lww,conflicts:[{path,kind,ours_path,theirs_path,base,ours,theirs,hunks}],install_inputs,now_ignored?,now_visible?,old_tree?,omitted?}},left_out,warnings:[{kind,repo,message,...}],next}` ([merge](#merge-a-fork)) |
 
 Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
 a seal refuse).
@@ -244,7 +246,53 @@ daemon feature `session.fork`.
   (`auto.reason` `held_by_forks`). Leave it so. `sync` would still move the parent. If
   it has to go to a newer main, sync it, take a new snapshot and fork again.
 - Report what each fork is for and what became of it. Removing one that holds
-  unpublished work takes `rm --discard` and the human.
+  unpublished work takes `rm --discard` and the human. That is also so for a fork that
+  was merged.
+
+### Compare forks
+
+`git-strata compare --parent S` lists for every fork what it changed since it was made and
+how its repo's `checks` come out. Requires `session.compare`. It can take as long as all
+the checks of all forks; `--no-checks` is quick.
+
+- Look at `start.repos.<repo>.checks` first. A check that fails there failed before any
+  fork changed anything.
+- Hold results against each other only within one group, and only where `comparable` is
+  true. Otherwise `differs` says what else is different; repeat that when you report.
+- `checks.state: "skipped"` with `reason: "deps_not_sealed"`: the fork changed what its
+  dependencies are installed from. `git-strata deps propose --session <FORK> --repo R
+  --switch` installs and seals them for that fork; then compare again.
+- `seconds` is one run beside other work. Do not call a fork faster because of a small
+  difference; `cpu_seconds` is steadier.
+- It ranks nothing. Pick as you were told to, or report the facts and let the human pick.
+
+### Merge a fork
+
+`git-strata merge --from <FORK> --into <PARENT>` brings the fork's work into its parent, in
+all repos. Requires `session.merge`.
+
+1. Checkpoint in both sessions, and stop what you started that writes to the parent's
+   workspaces, such as a dev server.
+2. `git-strata merge --from F --into P --dry-run`. It writes nothing and succeeds also with
+   conflicts: read `data.clean`.
+3. For each entry of `repos.<repo>.conflicts`: write the version that is wanted into the
+   file in both sessions, or undo the change in one of them. In `hunks`, `ours` is the
+   parent and `theirs` the fork. `occupied` means that the parent has an ignored file
+   there: move it away. Then do step 2 again.
+4. `cd ~ && git-strata merge --from F --into P`, then `cd` back into the workspace: it is a
+   new directory.
+5. Install again if `warnings` has `install_inputs`. Run the checks in the parent. Then
+   `git-strata checkpoint -m "<what the work is>"`: the checkpoint that the merge made is
+   called `merge of <FORK>`, and a publish never quotes that.
+6. Publish from the parent. Merge every fork you want before that: a publish can move the
+   parent to a new base, and then the others cannot be merged (`HeadMoved`
+   `parent_moved`).
+
+An error with `detail.merge` stopped between two repos: `merged` have the merge,
+`not_merged` do not. Once its cause is gone run the same merge again; it does not merge
+anything twice. `status` shows this as `half_merged`. After any other error the parent is
+as it was. `data.snapshot` is the parent before the merge, for 7 days. Merging again later
+brings only what the fork did since.
 
 ## Handoffs
 

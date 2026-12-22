@@ -1178,6 +1178,8 @@ fn one_method_table() {
         "snapshot_list",
         "snapshot_drop",
         "fork",
+        "compare",
+        "merge",
     ] {
         assert!(seen.contains(m), "{m} not found in {seen:?}");
     }

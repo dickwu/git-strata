@@ -1184,5 +1184,83 @@ ERRORS
 
 data: {manifest, fork:{session,parent,snapshot,state,created,repos}, warnings}.
 Close one with git-strata rm --session ID; unpublished changes need --discard and
-the human. Requires the daemon feature session.fork. No TTY or confirmation.
+the human. Next: git-strata compare --parent S, git-strata merge. Requires the
+daemon feature session.fork. No TTY or confirmation.
+";
+
+pub const COMPARE_AFTER: &str = "EXAMPLES
+  git-strata compare --parent s-k3q7xm2a
+  git-strata compare --parent s-k3q7xm2a --no-checks
+
+For every fork of the session that is not removed: the files it changed since it
+was made, with lines added and removed, the packages it changed, and how the
+configured checks of its repos come out. Nothing is ranked, and no workspace is
+written. Each fork is read once at the start, so work in it can go on.
+
+CHECKS
+  Each state is put together in one private directory, with its sealed
+  dependencies and the check_siblings beside it. The state the forks started from
+  is checked first, then each fork, one after the other in that same directory. So
+  a check that failed before is told from one that a fork broke. All checks of a
+  repo run, also after a failure; one that takes 15 minutes is ended. Nothing is
+  installed.
+  checks.state: ran {passed, seconds, cpu_seconds, runs}; not_needed (nothing the
+  checks look at differs from the start); none (none configured); not_asked
+  (--no-checks); skipped {reason, message}.
+  seconds is one run on a machine that does other work too; cpu_seconds is
+  steadier. If speed decides, measure it yourself.
+
+COMPARABLE
+  Forks of one snapshot form a group; results of two groups say nothing about each
+  other. comparable false: differs says why, by repo: other_deps, deps_not_sealed,
+  left_out (content no checkpoint can hold), checks_skipped. not_compared lists
+  the forks that could not be read, such as a busy one.
+
+ERRORS
+  InvalidInput no_forks   the session has no fork that is still there
+  Busy compare_running    another comparison runs its checks; the CLI asks again
+                          until --timeout (default 600 s) is spent
+
+data: {parent, groups:[{snapshot, start, forks:[{session, ticket, comparable,
+differs, repos:{R:{totals, files, install_inputs, packages, left_out, deps,
+checks}}}]}], not_compared, next}. Exit 0 also when a check fails. Pick one, then
+git-strata merge. Requires the daemon feature session.compare. No TTY.
+";
+
+pub const MERGE_AFTER: &str = "EXAMPLES
+  git-strata merge --from fix-a --into s-k3q7xm2a --dry-run
+  cd ~ && git-strata merge --from fix-a --into s-k3q7xm2a
+
+A three-way merge of every repo. The ancestor is the state the fork started from,
+or the state of it that was merged last. What only the fork changed is taken, what
+only the parent changed stays, and what both changed is merged line by line. In
+.strata/lww files that both changed the fork's version wins (listed in lww).
+
+A dry run writes nothing and exits 0, also with conflicts: read data.clean. Without
+it a conflict is Conflict merge_conflicts, and nothing was written either.
+conflicts has path, kind and hunks (base, ours = parent, theirs = fork). Make the
+file the same in both sessions, or undo it in one, and merge again.
+
+Both sessions are checkpointed. Every new workspace is built and verified beside
+the old one, both sessions are looked at again, and then the workspaces are
+replaced, one repo after the other. No step replaces several at once. An error with
+detail.merge stopped in between: run the same merge again, it does the rest. After
+any other error the parent is as it was. data.snapshot is the parent before the
+merge, kept 7 days. Nothing is committed, closed or removed.
+
+Stop what writes to the parent's workspaces, such as a dev server, and run it
+outside them; --allow-cwd and --allow-cwd-holders as for sync. node_modules and
+ignored files stay as they are: warnings says when to install again.
+
+ERRORS
+  HeadMoved parent_moved       the parent has another base than its fork; take a
+                               new snapshot and fork again
+  Busy workspace_changing      a session was written to; stop that, merge again
+  InvalidInput not_a_fork, not_the_parent
+  OpenFiles                    as for sync
+
+data: {from, into, clean, merge, snapshot, repos:{R:{files, merged, lww, conflicts,
+install_inputs}}, warnings, next}. Afterwards run the checks in the parent and
+checkpoint -m with what the work is: a publish does not quote \"merge of S\".
+Requires the daemon feature session.merge. No TTY or confirmation.
 ";

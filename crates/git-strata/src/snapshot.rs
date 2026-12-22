@@ -91,20 +91,20 @@ pub(crate) fn snapshot_id(text: &str) -> Result<SnapshotId> {
     })
 }
 
-/// A snapshot can outlive its session, so an id is taken as it is; only a
-/// ticket needs a live session.
-fn session_id(ctx: &Ctx, selector: &str) -> Result<SessionId> {
+/// A snapshot or a fork can outlive its session, so an id is taken as it is;
+/// only a ticket needs a live session.
+pub(crate) fn session_id(ctx: &Ctx, selector: &str) -> Result<SessionId> {
     match SessionId::try_from(selector.to_owned()) {
         Ok(id) => Ok(id),
         Err(_) => ro::select(&ro::open_store(&ctx.config()?)?, selector),
     }
 }
 
-fn rows<'v>(data: &'v Value, key: &str) -> impl Iterator<Item = &'v Value> {
+pub(crate) fn rows<'v>(data: &'v Value, key: &str) -> impl Iterator<Item = &'v Value> {
     data[key].as_array().into_iter().flatten()
 }
 
-fn text<'v>(row: &'v Value, key: &str) -> &'v str {
+pub(crate) fn text<'v>(row: &'v Value, key: &str) -> &'v str {
     row[key].as_str().unwrap_or("?")
 }
 

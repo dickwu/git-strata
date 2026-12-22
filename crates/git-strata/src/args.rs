@@ -285,7 +285,7 @@ pub enum Cmd {
     /// Configuration
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::CONFIG_AFTER)]
     Config(ConfigCmd),
-    /// Per-workspace dev ports (dev server, tauri-connector) and running with them
+    /// Per-workspace dev ports; run with them
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SESSION_AFTER)]
     Session(SessionCmd),
     /// Local step and review handoffs
@@ -310,6 +310,16 @@ pub enum Cmd {
     /// A new session that starts where a snapshot has another one
     #[command(after_long_help = crate::help::FORK_AFTER)]
     Fork(ForkArgs),
+    /// Compare forks
+    ///
+    /// What each fork of a session changed, and how its checks come out
+    #[command(after_long_help = crate::help::COMPARE_AFTER)]
+    Compare(CompareArgs),
+    /// Merge a fork back
+    ///
+    /// Bring what a fork did into the session it was made from
+    #[command(after_long_help = crate::help::MERGE_AFTER)]
+    Merge(MergeArgs),
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -870,6 +880,31 @@ pub enum SnapshotCmd {
         #[arg(value_name = "SNAPSHOT_ID")]
         id: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct CompareArgs {
+    /// Session the forks were made from: its id, or its ticket while it is live
+    #[arg(long, value_name = "PARENT")]
+    pub parent: String,
+    /// Compare the changes only, and run no checks
+    #[arg(long)]
+    pub no_checks: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MergeArgs {
+    /// Session id or ticket of the fork
+    #[arg(long, value_name = "WINNER")]
+    pub from: String,
+    /// Session id or ticket of the session it was made from
+    #[arg(long, value_name = "PARENT")]
+    pub into: String,
+    /// Say what would change and what conflicts; write nothing
+    #[arg(long)]
+    pub dry_run: bool,
+    #[command(flatten)]
+    pub cwd: CwdArgs,
 }
 
 #[derive(Debug, Args)]

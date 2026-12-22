@@ -80,6 +80,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata snapshot create` / `drop` | `snapshot_create` / `snapshot_drop`（写） | 否 | 否 |
 | `git-strata snapshot show` / `list` | `snapshot_show` / `snapshot_list`（读） | 否 | 否 |
 | `git-strata fork` | `fork`（写） | 否 | 否 |
+| `git-strata compare` | `compare`（写） | 否 | 否 |
+| `git-strata merge` | `merge`（写） | 否 | 否 |
 | `git-strata du [--refresh]` | `du` | 否 | 否 |
 | `git-strata daemon start` | — | 否 | 否 |
 | `git-strata daemon stop` | — | 否 | 否 |
@@ -136,10 +138,12 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata snapshot show` / `drop` | `<SNAPSHOT_ID>` | 形状不对 → `InvalidInput` / `snapshot_id`，不连接；没有这个快照 → `no_such_snapshot` |
 | `git-strata snapshot list` | `[--session S] [--all]`。不给会话 = 全部；会话 id 也可以是已删除的会话，ticket 只认活会话。`--all` 连同已放开的一起列 | — |
 | `git-strata fork` | `--snapshot ID --ticket T [--no-seed-caches]`。两个都必填：几个分叉只有 ticket 能让人分清。记录的 agent 取自 `STRATA_AGENT` 或检测（D36），没有 `--agent` | 缺一 → `InvalidInput` / `args`；快照 id 形状不对 → `InvalidInput` / `snapshot_id`，都不连接 |
+| `git-strata compare` | `--parent S [--no-checks]`。会话 id 也可以是已删除的会话，ticket 只认活会话 | 缺 `--parent` → `InvalidInput` / `args`，不连接 |
+| `git-strata merge` | `--from S --into S [--dry-run] [--allow-cwd] [--allow-cwd-holders]`。两个会话都必填，id 或 ticket；cwd 与 pid 链随请求发出，与 `sync` 相同 | 缺一 → `InvalidInput` / `args`，不连接 |
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`fork`、`gc`、`grep`、`handoff`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata snapshot` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`create` / `drop` / `list` / `show`，或 `emit` / `test`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`fork`、`gc`、`grep`、`handoff`、`help`、`ls`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata snapshot` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`create` / `drop` / `list` / `show`，或 `emit` / `test`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -233,6 +237,8 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `snapshot list` | `{ snapshots: [...] }`，新的在前 | — |
 | `snapshot drop` | `{ snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced }` | 删不掉的 ref 在 `pending`，`state` 停在 `releasing`；三个数组的每一条都在 stderr 写一行 |
 | `fork` | `{ manifest, fork, warnings }`（daemon.md「Forks」） | 每条 `warnings` 在 stderr 写一行 |
+| `compare` | `{ parent, groups, not_compared, next }`（daemon.md「Comparing forks」） | 每个分叉在 stderr 写一行摘要，每条 `differs` 与 `not_compared` 各写一行告警。检查没通过也是退出码 0 |
+| `merge` | `{ from, into, dry_run, clean, merge?, snapshot?, repos, left_out, warnings, next }`（daemon.md「Merging a fork」） | 每个仓库改了几个文件、每个冲突、每条 `warnings` 在 stderr 各写一行。有冲突时 `--dry-run` 成功，`clean` 为 false；否则是 `Conflict` / `merge_conflicts`，同样的内容在 `error.detail` |
 | `gc` | `{}`；`--store` 时 `{ store: GcReport }`；`--store --dry-run` 时 `{ dry_run: true, preview: GcPreview }` | daemon 回复里的 `skipped` 与 `trash`（`removed`、`young`、`refused`、`stuck`）打到 stderr；`--store` 时再打 `trash_refused`、`stuck` 与 `corrupt`（D33） |
 | `du` | daemon `du` 的回复原样（daemon.md §5.12） | — |
 | `daemon start` / `stop` | `{ "already": true }` 或 `{}` | — |
@@ -1016,3 +1022,36 @@ calls the daemon's `fork` and returns the reply as `data` unchanged (daemon.md
 - **stderr.** One `warning:` line per entry of `data.warnings`.
 
 Tests: `tests/fork.rs`.
+
+## Comparing forks
+
+`git-strata compare --parent S [--no-checks]` (`src/compare.rs`) calls the daemon's
+`compare` and returns the reply as `data` unchanged (daemon.md "Comparing forks"). It
+needs no TTY and no confirmation, and does not work without a daemon.
+
+- **Older daemons.** The feature `session.compare` is checked on the same call, like
+  `fork`.
+- **Time.** It takes as long as the checks of every fork, one after the other, and has no
+  deadline. `Busy` `compare_running` is sent again until `--timeout` is spent.
+- **stderr.** A line at the start that the checks run, one line per fork with its totals
+  and how its checks came out, and a `warning:` line per entry of `differs` and
+  `not_compared`.
+
+Tests: `tests/compare.rs`.
+
+## Merging a fork
+
+`git-strata merge --from S --into S [--dry-run]` (`src/merge.rs`) calls the daemon's
+`merge` and returns the reply as `data` unchanged (daemon.md "Merging a fork"). It needs
+no TTY and no confirmation: it writes to a session, never to a branch, and the parent as
+it was before is kept as a snapshot. It does not work without a daemon.
+
+- **Older daemons.** The feature `session.merge` is checked on the same call.
+- **Cwd.** The cwd and the pid chain of the caller go along, with `--allow-cwd` and
+  `--allow-cwd-holders` as for `sync`.
+- **Retries.** None after a refusal, as for `sync`: the caller decides.
+- **stderr.** One line per repo with the number of files, one per conflict, and one
+  `warning:` line per entry of `data.warnings`; the same when the merge ends in
+  `merge_conflicts`.
+
+Tests: `tests/merge.rs`.

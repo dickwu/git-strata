@@ -49,10 +49,11 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy` (`lease_lost`) | Refresh daemon status before retrying. To cancel a sealed hold, reopen the App and resume the move with its recorded lease. |
 | `InvalidInput` (`sealed`) | The requested change conflicts with an existing seal. Wait for a sealed stop or restart to finish. For a sealed hold, reopen the App to finish or cancel the move. |
 | `Busy` (`lock_wait`) with `detail.retry_safe` | From `new`/`add`: a repo lock or the session queue stayed busy and nothing was created or changed (fetch records and tracking refs may have). The CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`; `holder`, `holder_session`, `holder_origin`, `held_ms` name who held it). Rerun the same command, or with `--timeout 0` to keep waiting. |
-| `Busy` (`workspace_changing`) | From `snapshot create`: files kept changing during three captures, so there is no snapshot. `detail.repos` names the repos and the files it knows of. Stop what you started that writes there, such as a dev server or a build, then run it again. |
+| `Busy` (`workspace_changing`) | From `snapshot create` and `merge`: files kept changing while they were read, so there is no snapshot, or nothing was merged there. `detail.repos` names the repos and the files it knows of. Stop what you started that writes there, such as a dev server or a build, then run it again. |
 | `Busy` (`session_changed`) | From `snapshot create`: the session itself changed during the capture. Run it again. |
 | `Busy` (`snapshot_held`) | From `snapshot drop`: `detail.held_by` says what may need the snapshot. For `fork`, one is being made from it: run the drop again shortly. Otherwise a publish or move is running or `Unknown`, or the session is `Unknown`. Leave it then; it is released after its expiry once nothing holds it. |
 | `Busy` (`fork_queue`) with `detail.retry_safe` | From `fork`: the daemon is already making four forks, and the CLI has retried for `--timeout`. Nothing was created. Run it again. |
+| `Busy` (`compare_running`) with `detail.retry_safe` | From `compare`: another comparison runs its checks, and the CLI has retried for `--timeout`. Run it again, or add `--no-checks`. |
 | `HeadMoved` (`snapshot_ref_moved`) | From `snapshot create`: something else changed the snapshot's ref while it was taken. Tell the human; do not touch `refs/strata/*`. |
 | `Busy` (webhook failures) | See [Outbound webhooks](#outbound-webhooks) before retrying. |
 | `Busy` (other) | Repo lock held by another operation; wait and retry later. |
@@ -70,7 +71,10 @@ All three keys are always present; `data` is never null. Branch on
 | `InvalidInput` (`no_such_snapshot`, `snapshot_id`) | The id is wrong, or gc has removed the released record. `git-strata snapshot list --all` shows what is left. |
 | `InvalidInput` (`snapshot_expired`, `snapshot_state`) from `fork` | No work starts from this snapshot any more. Take a new one of the parent session; its state then is what the forks start from. |
 | `InvalidInput` (`snapshot_config`) from `fork` | The repo's `deps_dirs` or `seed_caches` now cover files that the snapshot has (`detail.paths`), so no fork can hold them as recorded. Take a new snapshot of the parent session. |
-| `InvalidInput` (`fork_candidate`) | The session is a fork of `detail.parent`. Edit, test and `checkpoint` in it, but do not try to `publish`, `sync`, `add` or `assign` there: it holds the parent's unpublished work and stays on its base. Do not copy its files into another session to get past this; tell the human what the fork has. |
+| `InvalidInput` (`fork_candidate`) | The session is a fork of `detail.parent`. Edit, test and `checkpoint` in it, but do not try to `publish`, `sync`, `add` or `assign` there: it holds the parent's unpublished work and stays on its base. Its work goes back to the parent with [`git-strata merge`](reference.md#merge-a-fork), and is published from there. Do not copy its files into another session to get past this. |
+| `InvalidInput` (`not_a_fork`, `not_the_parent`) from `merge` | `--from` has to be a fork of `--into`. `detail.parent` names the session it was made from. |
+| `InvalidInput` (`no_forks`) from `compare` | The session has no fork that is still there. |
+| `HeadMoved` (`parent_moved`) from `merge` | The parent was synced or published since the fork was made, and has another base now (`detail.repos`). This fork cannot be merged any more. Take a new snapshot of the parent, fork it, and bring the work over by hand. Tell the human. |
 | `Corrupt` (`fork_state`) | From `fork`: the new workspaces did not hold what the snapshot has (`detail.paths`), and the fork was removed again. Tell the human. |
 | `InvalidInput` (`lifecycle`, `move_awaiting_recover`) from `snapshot create` | The session is not active, or a move of `detail.repo` stopped half way. Run `git-strata status --session S` and tell the human. |
 | `InvalidInput` (`message`) | Use a nonempty publish subject, at most 64 KiB, without control characters or reserved identity trailers. |
@@ -82,6 +86,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Conflict` (`base_diverged`) | Tell the human; chain recovery must precede accepting the dropped base. |
 | `Conflict` (`move_conflict`) | Publish is blocked until the listed workspace conflicts are acknowledged through sync. |
 | `InvalidInput` (`resolved_unchanged`, `resolved_unrelated`, `resolved_overlap_changed`) | Use the saved report: edit the conflict, select a reported path, or undo edits that expanded its overlap. `--keep` explicitly accepts unchanged bytes. |
+| `Conflict` (`merge_conflicts`) from `merge` | Both sessions changed what `detail.repos.<repo>.conflicts` names. Nothing was merged in any repo. Make each file the same in both sessions, or undo it in one, and merge again ([how](reference.md#merge-a-fork)). |
 | `Conflict` (`assigned`) | The path is assigned to another session; only that session may publish it. Do not retry from yours. |
 | `NoCommit` | Nothing new to commit or push. Not a failure to fix. |
 | `Conflict` `replay_conflict` (from `push`) | Origin moved and `detail.commit` of the unpushed chain does not apply onto `detail.origin`. Nothing was written or pushed. Fix the conflicting change in a session and publish, or hand `git-strata chain --repo R ...` to the human. Do not retry the push unchanged. |

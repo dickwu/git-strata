@@ -880,6 +880,70 @@ taken of is the parent; its forks are the candidates.
 
 `git-strata status` shows `forked_from` in a fork and `forks` in its parent.
 
+### Comparing forks
+
+```sh
+git-strata compare --parent TICKET               # files, packages and checks of every fork
+git-strata compare --parent TICKET --no-checks   # files and packages only
+```
+
+`compare` says for every fork of a session what it changed since it was made (files,
+lines, packages) and how the repo's configured `checks` come out. It ranks nothing: you or
+the human pick.
+
+- **The same conditions.** The state that the forks started from is checked first, then
+  each fork, one after the other in one private directory with the same `check_siblings`.
+  So a check that failed before anyone changed anything is told from one that a fork
+  broke. Nothing is installed: a fork that needs dependencies nobody has sealed yet has
+  `checks.state: "skipped"`.
+- **What cannot be compared.** `comparable` is false when results may differ for another
+  reason than the code, and `differs` names it: other dependencies than the start, content
+  that no checkpoint can hold, checks that did not run. Forks of two snapshots are in two
+  `groups`, which say nothing about each other. A fork that is busy or keeps changing is in
+  `not_compared`.
+- **Times.** `seconds` is one run, on a machine that does other work as well.
+  `cpu_seconds` is steadier. If speed decides, measure it yourself.
+- Each fork is read once, at the start, so its agent can go on working. A line of `checks`
+  is ended after 15 minutes. One comparison at a time runs checks (`Busy`
+  `compare_running`, which the CLI retries).
+
+### Merging a fork
+
+```sh
+git-strata merge --from fix-a --into TICKET --dry-run
+cd ~ && git-strata merge --from fix-a --into TICKET
+```
+
+`merge` brings the work of one fork back into its parent, for all repos. It is a three-way
+merge whose ancestor is the state the fork started from: what only the fork changed comes
+over, what only the parent changed stays, and a file that both changed is merged line by
+line. It writes to the parent's workspaces, never to a branch, so it asks for no
+confirmation; publish from the parent as usual afterwards.
+
+- **Conflicts.** Where both changed the same thing, nothing is merged in any repo, and
+  `conflicts` has the path, the kind and the regions (`ours` is the parent, `theirs` the
+  fork). Make the file the same in both sessions, or undo the change in one of them, and
+  merge again. `--dry-run` says all that and writes nothing.
+- **What protects the parent.** Both sessions are checkpointed first. Each new workspace is
+  built and verified beside the old one, both sessions are looked at again, and a write, an
+  open file or a shell in the parent's workspaces stops the merge before anything is
+  replaced. `data.snapshot` keeps the parent as it was for 7 days.
+- **Several repos** are replaced one after the other; no file system swaps several
+  directories at once. If one step fails in between, the error has `detail.merge` with the
+  repos that are merged and those that are not, `status` shows `half_merged`, and the same
+  command run again merges the rest. After an error without `detail.merge` the parent is as
+  it was.
+- **What stays.** `node_modules`, `.env` and every other ignored file of the parent. When
+  the merge changes a lockfile or a manifest, `install_inputs` names it: install again.
+  Stop a dev server that writes into the workspace before you merge.
+- **The same base.** The parent must still be on the base the fork was made on. After a
+  sync or a publish that moved it, `merge` answers `HeadMoved` `parent_moved`: take a new
+  snapshot, fork again and bring the work over by hand. So merge the winner before you
+  publish the parent.
+- **More than once.** A fork can go on and be merged again; only what is new since the last
+  merge comes over. No fork is ever closed or removed by a merge, also not the ones you did
+  not pick.
+
 ## Seed files (.env)
 
 `seed_files` in `config.toml` (default candidates `CLAUDE.md`, `.env`,
@@ -1398,9 +1462,10 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy upgrading` with `retry_safe: true` | The CLI retried the refused RPC until its budget expired. Run the same command again. |
 | `Busy` (`lock_wait`, `new`/`add` with `detail.retry_safe`) | the CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`); nothing was created or changed: rerun, or pass `--timeout 0` to keep retrying |
 | `Busy` (`webhook_queue_full` / `webhook_delivery_failed`) | wait before retrying; reuse the event ID for `emit`. See [webhook errors](skills/git-strata/errors.md#outbound-webhooks) |
-| `Busy` (`workspace_changing`) | `snapshot create`: files kept changing during three captures; stop what writes there and run it again |
+| `Busy` (`workspace_changing`) | `snapshot create`, `merge`: files kept changing while they were read; stop what writes there and run it again |
 | `Busy` (`snapshot_held`) | `snapshot drop`: a fork is being made from the [snapshot](#snapshots) (drop it again afterwards), or an unfinished publish or move may need it; leave it then, it is released after its expiry |
 | `Busy` (`fork_queue`) | the daemon is making four other [forks](#forks), and the CLI has already retried for `--timeout`; nothing was created: run it again |
+| `Busy` (`compare_running`) | another [comparison](#comparing-forks) runs its checks, and the CLI has already retried for `--timeout`; run it again, or pass `--no-checks` |
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
@@ -1410,7 +1475,9 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `NoSuchRepo` | name not in config; `not_in_session`: run `detail.fix` (`git-strata add --session S --repo R`) |
 | `NoSuchBranch` | (`new`) a repo has no `origin/<default_branch>`; tell the human |
 | `InvalidInput` | fix arguments per `detail.reason` (`from_repo_prefix` / `from_path`: rewrite `--from` as `detail.expected` says); `chain_diverged` on a repo without confirmation: `git-strata push REPO` replays it (see [Origin moved](#origin-moved-under-the-unpushed-chain-push-replays)), then rerun; `chain_rewound`, or diverged on a gated repo: human runs `chain`; push-guard reasons above: tell the human |
-| `InvalidInput` (`fork_candidate`) | the session is a [fork](#forks) of `detail.parent`: work and checkpoint in it, but never publish, sync, extend or assign to it |
+| `InvalidInput` (`fork_candidate`) | the session is a [fork](#forks) of `detail.parent`: work and checkpoint in it, but never publish, sync, extend or assign to it; its work goes back to the parent with [`merge`](#merging-a-fork) |
+| `InvalidInput` (`not_a_fork` / `not_the_parent`) | `merge`: `--from` must be a [fork](#forks) of `--into`; `detail.parent` names its parent |
+| `InvalidInput` (`no_forks`) | `compare`: the session has no fork that is still there |
 | `InvalidInput` (`snapshot_config`) | `fork`: the configuration now excludes files that the snapshot has (`detail.paths`); take a new [snapshot](#snapshots) of the parent |
 | `InvalidInput` (`config_rejected`) | fallback when a rejected `config reload` report supplies no reason; otherwise the daemon's reason is forwarded. Inspect `data.reasons` and `data.restart_required` (exit 2) |
 | `InvalidInput` (`recovery_failed`) | a new repo's pending-rebase reconstruction failed before catalog publication; inspect `data.reasons`, resolve the reported failure, then rerun `config reload` |
@@ -1419,6 +1486,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Conflict` (publish) | fix and rerun the same publish (above); `move_conflict` first needs `cd ~ && git-strata sync --session S --repo R --resolved PATH` (or `--keep PATH`), with the report's target/generation when required |
 | `Conflict` (`sync_conflict`) | resolve every reported path with `cd ~ && git-strata sync --session S --repo R --resolved PATH` (or `--keep PATH`) and the supplied target/generation; see the [agent workflow](skills/git-strata/sync.md) |
 | `Conflict` (`base_diverged`) | stop and ask the human to recover the chain; never accept divergence on your own |
+| `Conflict` (`merge_conflicts`) | nothing was [merged](#merging-a-fork); make each path of `detail.repos.<repo>.conflicts` the same in both sessions, or undo it in one, and merge again |
 | `Conflict` (`assigned`) | another session owns the path; do not retry |
 | `NoMatch` | a `--from` path is not checkpointed; checkpoint, rerun |
 | `NoCommit` | nothing new; not a failure |
@@ -1429,6 +1497,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `OpenFiles` (other) | a process holds files (`detail` has pids); stop it only if you started it, retry |
 | `CheckFailed` | the repo's check failed in staging; fix, checkpoint, publish again |
 | `CheckMutates` | config problem; tell the human |
+| `HeadMoved` (`parent_moved`) | `merge`: the parent has left the base its [fork](#forks) was made on; take a new snapshot, fork again and bring the work over by hand |
 | `HeadMoved` | sync: review the fresh report and re-resolve (or deliberately keep) with its binding, at most five retries; other commands: re-read state, do not loop |
 | `PushRefused` | report the remote's words to the human |
 | `Unknown` | outcome uncertain (`push_unknown`, `socket_closed`, `launchctl`): do not retry, `gc` or `rm`; tell the human |
@@ -1547,6 +1616,8 @@ Flags, defaults and `data` shapes:
 | `snapshot create [--session S] [--strict] [--keep-days N] [--note TEXT]` / `snapshot list [--session S] [--all]` | no |
 | `snapshot show ID` / `snapshot drop ID` | no |
 | `fork --snapshot ID --ticket T [--no-seed-caches] [--timeout SECS] [--progress]` | no |
+| `compare --parent S [--no-checks] [--timeout SECS] [--progress]` | no |
+| `merge --from S --into S [--dry-run] [--allow-cwd] [--allow-cwd-holders]` | no |
 | `mark --session S done\|active [--note TEXT] [--agent NAME]` | no |
 | `rm --session S [--discard]` | `--discard` only |
 | `gc` | no |
