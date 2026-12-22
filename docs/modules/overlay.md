@@ -1334,3 +1334,83 @@ move, before any swap.
 using the scan's rooted reads and Git modes. It hashes symlink targets as
 link text, treats an absent file as an absent side and refuses unstable
 reads. The check leaves the tracker, workspace and blob store untouched.
+
+### Recorded versions
+
+`src/version.rs`, `src/version_diff.rs` and `src/export.rs` read what a checkpoint
+recorded. They use no workspace and no tracker, and write nothing to the store.
+Tests: `tests/version_diff.rs`, `tests/export.rs`.
+
+A `Version` is a checkpoint's overlay over the manifest of the base it was taken on.
+What it has at a path is `content(X, q)` of §5.7. `Version::of_base` and
+`Version::of_checkpoint` return `NoSuchPath` (`base_missing`) when the store no
+longer has that manifest. An overlay alone does not say what the rest of the repo
+looked like, and no other base stands in for it.
+
+Single files can be gone too, because an archived session pins nothing (store.md
+"Session history"): `blob_missing` is the checkpoint's own copy, `base_missing` a file
+it did not change. Bytes are checked against their recorded id before they are shown
+or an export gets its name. A difference is `Corrupt` (`content_mismatch`).
+
+**`diff_versions(store, old, new, paths, skip, limits)`** compares two versions of
+one repo path by path. It never compares the two overlays with each other: after a
+base move one entry stands for two different changes, and a path only main touched
+has no entry at all.
+
+1. The candidates are the paths either overlay names and, when the base trees
+   differ, the paths the two manifests do not hold alike. A path changed when its
+   blob or mode differs between the versions.
+2. Renames are paired first by what the overlays recorded (one base path under two
+   names), then by the rules of §5.3 among the remaining deletions and additions.
+3. `paths` keeps the changes at or under each path; either name of a rename counts.
+   A path neither version has is `NoSuchPath` (`not_in_version`).
+4. After the first `skip`, `limits.files` changes are described in path order. The
+   content is `same` (only the path or the mode changed), `text`, `binary`, `symlink`,
+   `omitted` (a limit) or `unavailable` (gone, per side).
+
+| Limit | `CutReason` | What it keeps out |
+| --- | --- | --- |
+| `files` | `file_limit` | the files after it, counted; `next` is the `skip` to go on with |
+| `file_bytes` | `file_too_large` | the content of a file larger than this on either side; it is not read |
+| `text_bytes` | `text_limit` | hunks once the text of the whole result reaches it. Hunks stay whole and in order, `omitted_hunks` counts the rest, and symlink targets count too |
+| fixed | `work_limit` | the content of files whose comparison would take too long. Every byte read and every step of the line search counts towards 10^9 for the whole diff. The search in one file gets at most 5×10^7 steps, and a pair of files at most 400,000 lines |
+
+`totals` counts every changed file that matches `paths`, shown or not. `truncation`
+has one `{reason, count, limit}` for each limit that applied.
+
+**`export_checkpoint(store, cp, req)`** copies files into a new directory.
+
+1. `req.paths` are files of the version, or directories with everything under them. A
+   file the checkpoint has its own copy of does not need the base and is still
+   exported when the base is gone. Any other path needs it: `base_missing`, with that
+   path in `detail.path`.
+2. The content of every selected file is looked up before anything is created. What
+   is missing is `NoSuchPath` (`content_missing`): the first 20 files in
+   `detail.missing`, the number in `detail.missing_total`.
+3. `req.target` is an absolute path to a free name in an existing directory
+   (`NoSuchPath` `target_parent_missing`) outside the store's root and outside
+   `req.protected` (`InvalidInput` `target_protected`). Directories are compared by
+   device and inode, so a symlink or another spelling does not get around it. An export
+   does not take the place of one that is missing right now either: that is compared by
+   its parent, in the same way, and its name, letter case aside.
+4. The copy is built in `.strata-export-<8 hex digits>` beside the target and gets its
+   name with one `RENAME_EXCL`: the target appears complete or not at all, and a name
+   taken meanwhile is `Exists` (`target_exists`). The private directory gets its own
+   name the same way, so a volume without that rename (exFAT) is refused before
+   anything is copied: `Unsupported` (`target_volume`, `detail.fs_type`). Nothing is
+   synced to disk, as with `cp`.
+5. The private directory is in a directory of the user's, where another process can
+   move, replace or delete it. The export keeps it open and compares device and inode
+   before it writes a file and before the last rename. If its path does not lead to it
+   any more, the export stops: `NoSuchPath` (`export_moved`). It looks again after the
+   rename. A directory that was swapped in at that very moment then has the target's
+   name, and the answer is still `export_moved`.
+6. A failure removes the unfinished copy, also when the directory it is in was itself
+   renamed or moved (`F_GETPATH` on the open copy). What has taken its place stays. So
+   does a copy that somebody moved to another directory or gave another name, because
+   they mean to keep it; a removal that has already begun goes on. `detail.leftover` is
+   where the copy is left, or may be when the export cannot tell (its volume is gone).
+   A killed process leaves the copy.
+7. Files are created with mode 0666 or 0777 less the umask. Symlinks are recreated and
+   never followed. Two selected names that the target's volume does not tell apart
+   are `Exists` (`name_clash`).

@@ -56,6 +56,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata status` | `status` | 否 | 否 |
 | `git-strata checkpoint` | `checkpoint` | 否 | 否 |
 | `git-strata restore` | `restore` | 否 | 否 |
+| `git-strata history list` / `show` / `diff` | `history_list` / `history_show` / `history_diff`（读）；daemon 没在听时只读 store | 否 | 否 |
+| `git-strata history export` | 不连 daemon：只读 store，在本进程里建一个新目录 | 否 | 否 |
 | `git-strata grep` | `grep` | 否 | 否 |
 | `git-strata files` | `files` | 否 | 否 |
 | `git-strata diff` | `diff` | 否 | 否 |
@@ -109,6 +111,10 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata ls` | `[--table]`：成功时 stdout 只有表格（D36，对 D19 的修订） | — |
 | `git-strata checkpoint` | `--tool-call [ID]` 与 `-m MSG` 二选一；`ID` 省略或为空时取钩子 stdin JSON 的 `tool_use_id`（§3.5，D22）。`[--session S]`。`--path P` 可重复，P 是工作区里的路径，cli 收成相对该 repo 根的 `RepoPath` | 两个都给，或两个都不给 → `InvalidInput`，`detail.reason = "checkpoint_reason"` |
 | `git-strata restore` | `<checkpoint>`（十进制 `CheckpointId`，超过 `i64::MAX` → `InvalidInput`）`[paths…]` `[--session S]` | 非数字 id → `InvalidInput` |
+| `git-strata history list` | `[--session S] [--repo R] [--reason REASON]... [--path P] [--limit N] [--cursor C]`。S 是确切的 `SessionId`（已关闭、已归档的会话也行），或活会话的 ticket；不给 = cwd 的会话。P 总是从 repo 根写起。`--limit` 1–500，缺省 50 | `--reason` 不是已知的名字 → `args`；cursor 与它原来的会话、过滤条件不符 → `cursor_mismatch`；都是 `InvalidInput`。见下文 Session history |
+| `git-strata history show` | `<checkpoint> [--session S] [--limit N] [--cursor C]`。`--limit` 1–2000，缺省 200 | 非数字 id → `InvalidInput` |
+| `git-strata history diff` | `<from> <to>`，或 `<checkpoint> --base`（与它自己的基线比）。`[--session S] [--path P]... [--max-files N] [--max-file-bytes B] [--max-text-bytes B] [--cursor C]` | `<to>` 与 `--base` 都给或都不给 → `args`；两个 checkpoint 属于不同的 repo → `repo_mismatch`；都是 `InvalidInput` |
+| `git-strata history export` | `<checkpoint> --to DIR --path P... [--session S]`。DIR 是要新建的目录，上级必须存在；相对路径按当前目录 | DIR 已存在 → `Exists` / `target_exists`；上级不存在 → `NoSuchPath` / `target_parent_missing`；DIR 就是 strata 的数据目录、配置目录或某个主 checkout，或者在它们里面 → `InvalidInput` / `target_protected`；拷贝途中 DIR 的上级目录被改名，或没拷完的副本被别的进程动过 → `NoSuchPath` / `export_moved` |
 | `git-strata grep` | `<pattern>`。`[--session S]` 或 `[--all]`。都不给 = cwd 的会话（design §6.3；压过初稿“不给就是全部”，见 §9）。没有 `--repo`，没有 type / encoding / glob 之类的 tgrep 选项（T11） | 空 pattern → `InvalidInput` |
 | `git-strata files` | 可选的一个位置参数 glob，交给 search 的 `files`；不给 = 该视图全部文件（D11）。选择器同 grep。没有别的 flag | — |
 | `git-strata diff` | 三选一：`--base`（缺省，cwd 或 `--session` 相对它钉住的基线）、`--session S`（该会话相对它的基线）、`--between A B`（两个选择器）。`--repo R` 在 `--between` 时必填；否则用 cwd 的 repo。`--session S` 既没有 `--repo` 也不在某个 repo 的工作区里时，cli 扫该会话的全部 repo（8 个线程），取有内容改动或有 checkpoint 的那一个；没有一个合格 → `repo: null`、三个空数组；多于一个 → `InvalidInput`，`detail.reason = "repo"`，`detail.candidates` 列出候选 [实现时补的决定，2026-10-27] | 两种模式同时给 → `InvalidInput`，`detail.reason = "diff_mode"` |
@@ -135,7 +141,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook` 或 `git-strata archive` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，或 `list` / `run` / `show` / `stats`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive` 或 `git-strata history` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，或 `diff` / `export` / `list` / `show`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -209,6 +215,8 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `ls` | `{ "sessions": [{ id, ticket, state, mark?, created, repos, phase? }, …], "source"? }`：全部未 Removed 的会话，按 id 升序，字段同上（没有 `workspaces`）。`source: "local"` 同上。`--table`：`ID  TICKET  STATE  MARK  REPOS  CREATED`（ticket 为空写 `-`，repos 用逗号连），不套信封 | — |
 | `checkpoint` | `{ "checkpoints": [Checkpoint, …] }`，该次工具调用或 `-m` 在每个被记的 repo 上的那一行。幂等命中时就是已有的那几行，不是新 id | — |
 | `restore` | `{ "checkpoint": CheckpointId, "session": SessionId }` | — |
+| `history list` / `show` / `diff` | daemon 的回复原样（daemon.md "Session history"）；daemon 没在听、直接读 store 时形状相同 | 内容已被回收：`show` 的条目 `stored: false`，`diff` 的文件 `content.type = "unavailable"`。被上限截掉的在 `truncation` 里 |
+| `history export` | `{ "session", "checkpoint", "target", "files", "symlinks", "bytes" }`。`target` 是新目录的绝对路径 | —（要么全部导出，要么什么都不留下） |
 | `grep` | `{ "hits": [Hit, …] }`。零命中是 `"hits": []`，`ok` 为 true，不是 `NoMatch`。`hits` 这个键总在 | 前 8000 字节含 NUL 的文件跳过，不进 `hits`。被跳过的放 `skipped: [{ "session", "repo", "path", "code": "Binary" }]`。超过 64 MiB 的同样按条目，`code` 为 `TooLarge`，不读内容。非法 UTF-8 按宽松解码，每个坏序列一个 U+FFFD，不让整条输出失败（D9） |
 | `files` | `{ "paths": [ { "session", "repo", "path" }, … ] }`。没有匹配是空数组 | — |
 | `diff` | `{ "repo": RepoName \| null, "only_a": [FileChange], "only_b": [FileChange], "both": [BothChange] }`。`repo` 是这次比的那个 repo（缺省规则见 §2），`null` 只在 `--session` 缺省扫描没有命中时出现。相对基线时只有 `only_a` 有条目（会话相对基线），`only_b` 与 `both` 为空数组。字节相同的文件不列出 | 二进制或超阈值的条目不带 `preview`，改为 `code`：`Binary` 或 `TooLarge`。调用仍然 `ok` |
@@ -359,7 +367,7 @@ The CLI takes no repo lock or session queue. Status/sync use one deadline across
 1. 解析子命令。未知子命令 → `InvalidInput`，`detail.commands` 见 §3.1。不到第 2 步。
 2. 确认类，以及 D18 的 `resolve` 与 `chain` 的选择：`require_tty`。要确认的 `chain --restore`、`config relax` 也在连接前查 TTY。`publish` 是例外（D23）：总是先连 daemon 发每个批次的 `BeforePublish` checkpoint 与只读的 `publish_plan`，再只对还要提交且要推、要确认的仓库查 TTY；不是 TTY 时同样返回 `NotTty`，不发 `publish`、不弹框、不取凭据（review-3 T4）。TTY 检查失败即返回 `NotTty`，不到第 3 步；计划阶段的 `Busy` 和基线拒绝保留原错误（D23）。`resolve` / `chain` 在这一步之前就拒绝缺选择或两个都给，同样不连接。`chain --restore` 且 `!is_ancestor(o, c)` → `InvalidInput`，`detail.reason = "not_ancestor"`，不连接、不取凭据、不推。
 3. daemon 在听：写一行请求，读一行回答，原样映射到信封（上游的码不变）。`UnknownMethod` / `Failed` 按 D7。
-4. daemon 没在听：`status`、`grep`、`files`、`diff`、`deps list`、`daemon status` 走本地只读路径（§5.1）。其余返回 `error.code = "Busy"`，`detail.reason = "daemon_down"`，`message` 请人先跑 `git-strata daemon start`（agent 只转告，D38）。不新加码（D2）。
+4. daemon 没在听：`status`、`grep`、`files`、`diff`、`deps list`、`daemon status` 走本地只读路径（§5.1），`history` 直接只读 store（见 Session history）。其余返回 `error.code = "Busy"`，`detail.reason = "daemon_down"`，`message` 请人先跑 `git-strata daemon start`（agent 只转告，D38）。不新加码（D2）。
 5. `checkpoint --tool-call ID`：先按 §3.5 查本地。已经都有则返回那几条，不再请 daemon 记第二条。
 
 确认类在第 3 步之前多做一次展示，仍然不发写请求：
@@ -390,6 +398,8 @@ The CLI takes no repo lock or session queue. Status/sync use one deadline across
 本地打开失败（store 打不开、配置缺路径）透传那个码，不改写成 `daemon_down`。`daemon_down` 只表示 socket 连不上。
 
 `session ports` 与 `session exec` 不在这六个命令里，但不论 daemon 在不在跑，都先以读者打开 store 读租约（`Store::dev_port_leases`，不打开 `Sessions`，不写）；租约在就不连 daemon，所以 daemon 停着时已有租约的工作区照样能 `exec`。没有租约（或 `--reassign`）才连 daemon，连不上返回 `daemon_down`（D37）。v1 的 store 当作没有租约。
+
+`history` 也不在这六个命令里：它只以 `Store::open_read_only` 打开 store，不开 `Sessions`、不建 `Git`，因为历史不看任何工作区。
 
 ### 5.2 幂等的检查点
 
@@ -1003,3 +1013,34 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   `data.runs` also has `queue: {lock, position, queue_len, promoted,
   can_claim, ready_at, holder}`. When the table cannot be read both are null
   and `data.locks_error` names the reason.
+
+### Session history
+
+`git-strata history list | show | diff | export` reads what a session's checkpoints
+recorded. The code is `src/history.rs`, tested by `tests/history.rs`.
+
+**Which session.** A `--session` value with the form of a session id is taken as it is,
+whatever became of the session: this is the only way to a closed or an archived one.
+Any other value is a ticket and is looked for among live sessions, as in every other
+command, and without `--session` the cwd's session is used. When a ticket finds
+nothing, the message adds that a closed session is found by its exact id only.
+
+**Where it is read.** list, show and diff ask the daemon. When none is listening, the CLI
+opens the store read only and calls the same functions of `strata_daemon::history`, so
+the reply is the same. A daemon without `session.history` is refused with `Unsupported`
+(`daemon_too_old`) before the request is sent. Any other error is returned as it is.
+
+**`export` never asks the daemon.** The CLI reads the store and creates the files itself:
+they appear only where the caller may write, which holds for an agent in a sandbox and
+for the folder permissions macOS grants to a terminal. It refuses a target that is, or
+is inside, the store's root, the configuration directory or any configured main checkout
+(`target_protected`), and a target that exists in any form (`target_exists`). The
+checks and the one-step rename are overlay.md "Recorded versions". It handles no
+signals: Ctrl-C ends it at once, no target appears, and the unfinished copy stays in
+its `.strata-export-*` directory, as the help says.
+
+`--path` is always a path from the repo's root and is not resolved against the cwd: a
+closed session has no workspace to be in. A trailing `/` is allowed.
+
+None of the four changes a session, a workspace or a checkpoint. `restore` is still the
+only command that puts recorded content back into a workspace, and only into a live one.

@@ -82,15 +82,17 @@ pub(crate) fn pair(
             MODE_FILE | MODE_EXEC => false,
             _ => continue,
         };
-        let Some(g) = by_content.get(&(&e.blob, link)) else {
+        let Some(g) = by_content.get_mut(&(&e.blob, link)) else {
             continue;
         };
         let found = g
             .iter()
-            .find(|n| !taken.contains(*n) && !prefix_related(n.as_str(), v.as_str()));
+            .copied()
+            .find(|n| !prefix_related(n.as_str(), v.as_str()));
         if let Some(n) = found {
-            taken.insert(n);
-            out.insert((*n).clone(), (*v).clone());
+            // Paired names leave the group, so many equal files stay cheap.
+            g.remove(n);
+            out.insert(n.clone(), (*v).clone());
         }
     }
     out

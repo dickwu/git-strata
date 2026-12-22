@@ -64,6 +64,10 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?}` with per-repo `moved`, `source_only`, `up_to_date`, `retained_generated`, `review_required`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
 | `checkpoint` | exactly one of `--tool-call [ID]` (no ID: hook JSON `tool_use_id`) / `-m, --message <MSG>`; `--session <S>`; `--path <P>` (repeatable) | no | repeat of an existing `--tool-call` only | `{checkpoints:[Checkpoint,...]}` |
 | `restore <CHECKPOINT> [PATHS]...` | `--session <S>` | no | no | `{checkpoint,session}` |
+| `history list` | `--session <S>` (an exact id also finds a closed or archived session; a ticket only live ones), `--repo <R>`, `--reason <REASON>` (repeatable or comma separated: `tool_call`, `manual`, `before_publish`, `before_restore`, `before_rollout`, `before_remove`), `--path <P>` (a change at P or under it), `--limit <N>` (1–500, default 50), `--cursor <C>` | no | yes | `{session,checkpoints:[{id,repo,base,at,reason,entries}],next_cursor}`, newest first |
+| `history show <CHECKPOINT>` | `--session <S>`, `--limit <N>` (1–2000, default 200), `--cursor <C>` | no | yes | `{session,checkpoint,base_stored,changes:[{path,kind,from?,mode,blob?,size?,stored?}],next_cursor}` |
+| `history diff <FROM> <TO>` or `history diff <CHECKPOINT> --base` | `--session <S>`, `--path <P>` (repeatable), `--max-files <N>` (1–2000, default 200), `--max-file-bytes <B>` (0–16777216, default 1048576), `--max-text-bytes <B>` (0–4194304, default 262144; 0: no text), `--cursor <C>` | no | yes | `{session,repo,from,to,same_base,totals,files:[{path,kind,from?,old,new,content}],truncated,truncation:[{reason,count,limit}],limits,next_cursor}` |
+| `history export <CHECKPOINT>` | `--to <DIR>` (a new directory; its parent exists), `--path <P>` (at least one, repeatable), `--session <S>` | no | yes | `{session,checkpoint,target,files,symlinks,bytes}` |
 | `grep <PATTERN>` | regex; `--session <S>` or `--all` | no | yes | `{hits:[...],skipped?:[{session,repo,path,code}]}` |
 | `files [GLOB]` | `--session <S>` or `--all` | no | yes | `{paths:[{session,repo,path}]}` |
 | `diff` | mode `--base` (default, this or `--session <S>`'s session vs its base) or `--between <A> <B>` (exclusive with `--base`/`--session`); `--repo <REPO>` (required with `--between`) | no | yes | `{repo,only_a:[{path,kind}],only_b:[],both:[]}` (`repo` null when nothing matched); `--between`: `both:[{path,kind,preview?,code?}]` |
@@ -156,7 +160,7 @@ Fixed `detail.reason` values produced by the CLI: `daemon_down`,
 `unknown_command` (with `detail.commands`), `args`, `repos`, `ticket`,
 `assign_with_from`, `pick`, `stdin`, `not_tty` (code `NotTty`, with
 `detail.command`), `push_unknown`, `launchctl`, `rpc_id`, `unknown_method`,
-`rpc_failed`, `readonly_client`. From `new`: `repo_flags`, `agent`. From `add`: `add_leftover` (code `Exists`). From `rm`: `changed_during_remove` (code `Dirty`). From `session ports` / `session exec`: `reassign_one`, `ambiguous_repo` (with `detail.repos`), `cwd_mismatch`, `tauri_launcher` (with `detail.fix`), `exec`, `unleased` (a `--all` entry, not an error), `already_running` / `foreign` (code `PortInUse`), `port_unidentified` / `port_probe_error` (code `Busy`), `ports_exhausted` (`Busy`; in `session ports` an entry with `"ports": null`, not an error), `lease_changed` (`Busy`, `--reassign`: check again), `not_active` (`NoSuchSession`), `daemon_too_old` / `no_policy` (`Unsupported`: tell the human); a command `exec` cannot find is `NoSuchPath`. From publish: `assigned`, `chain_rewound`,
+`rpc_failed`, `readonly_client`. From `new`: `repo_flags`, `agent`. From `add`: `add_leftover` (code `Exists`). From `rm`: `changed_during_remove` (code `Dirty`). From `session ports` / `session exec`: `reassign_one`, `ambiguous_repo` (with `detail.repos`), `cwd_mismatch`, `tauri_launcher` (with `detail.fix`), `exec`, `unleased` (a `--all` entry, not an error), `already_running` / `foreign` (code `PortInUse`), `port_unidentified` / `port_probe_error` (code `Busy`), `ports_exhausted` (`Busy`; in `session ports` an entry with `"ports": null`, not an error), `lease_changed` (`Busy`, `--reassign`: check again), `not_active` (`NoSuchSession`), `daemon_too_old` / `no_policy` (`Unsupported`: tell the human); a command `exec` cannot find is `NoSuchPath`. From `history export`: `target`, `target_protected`, `paths` (`InvalidInput`), `target_exists`, `name_clash` (`Exists`), `target_parent_missing`, `not_in_version`, `base_missing`, `content_missing` (`NoSuchPath`), `target_volume` (`Unsupported`), `content_mismatch` (`Corrupt`: tell the human). From publish: `assigned`, `chain_rewound`,
 `chain_diverged`, `workspace_changed`, `plan_changed`; from push: `replay_conflict`,
 `replay_deps_unsealed`, `replay_too_long`, `chain_rewound`; from deps:
 `main_moved`; from `config reload`: the daemon rejection reason (e.g. `parse`,
@@ -371,6 +375,18 @@ reply is one envelope when the runner stops; read
   message, not yours). `--tool-call ID` is idempotent per (session, repo, ID):
   every new ID records a row (even with no change), and repeating it returns
   the same rows.
+- `history` is read only: it never changes a session, workspace or checkpoint, and
+  `--path` is always from the repo's root. `data.session.state` is `open`,
+  `closed` or `archived`. For a closed session, `data.session.retention` says from
+  when `gc --store` may delete it (30 days after it closed). An archived one keeps its
+  checkpoints and changed paths, but its bases and file contents may be gone.
+- In `history diff`, `same_base: false` means the session moved to a newer main between
+  the two checkpoints: what main changed is part of the diff. `truncated: true` means
+  a limit left something out. For `file_limit`, go on with `--cursor`. For
+  `file_too_large` or `text_limit`, narrow with `--path` or raise the limit.
+  `work_limit` (the lines take too long to compare) is fixed: narrow with `--path`, or
+  `history export` both files and compare those. A file's `content.type` is `text`,
+  `same`, `binary`, `symlink`, `omitted` or `unavailable`.
 - `diff` lists the changed paths and their kinds against the base, from
   current workspace content, checkpointed or not. `diff --between A B`
   also previews paths both sides changed (`both[].preview`, `Clean` or

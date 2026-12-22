@@ -9,6 +9,7 @@ mod checkpoint;
 mod classify;
 mod compute;
 mod context;
+mod export;
 mod fault;
 mod hash;
 mod inbox;
@@ -21,6 +22,8 @@ mod rename;
 mod restore;
 mod scan;
 mod tracker;
+mod version;
+mod version_diff;
 
 use serde::{Deserialize, Serialize};
 use strata_types::{RepoPath, StrataError};
@@ -29,6 +32,7 @@ pub use checkpoint::{Checkpointed, checkpoint};
 pub use classify::changed as changed_paths;
 pub use compute::{Scan, compute, reconcile_full};
 pub use context::{Base, WorkspaceRef};
+pub use export::{ExportRequest, Exported, export_checkpoint};
 #[cfg(feature = "test-seams")]
 pub use fault::{OverlayFault, inject_fault, release_fault, wait_fault};
 pub use hash::workspace_side;
@@ -48,6 +52,11 @@ pub use rebase::{
 };
 pub use restore::{RestoreRequest, Restored, restore};
 pub use tracker::{Tracker, watch_exclude_paths};
+pub use version::{Gone, Version};
+pub use version_diff::{
+    ChangeKind, ContentChange, Cut, CutReason, DiffLimits, DiffTotals, FileChange, FileSide,
+    TextHunk, VersionDiff, diff_versions,
+};
 
 /// types.md §8 `Result<T>`.
 pub type Result<T> = std::result::Result<T, StrataError>;
@@ -60,6 +69,8 @@ pub const MERGE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 pub const LWW_FILE: &str = ".strata/lww";
 /// Prefix of restore's private staging directory under the session root (§4.2).
 pub const RESTORE_TEMP_PREFIX: &str = ".strata-tmp-restore-";
+/// Prefix of the directory an export builds its copy in, beside its target.
+pub const EXPORT_TEMP_PREFIX: &str = ".strata-export-";
 
 /// Facts status reports (session.md §5.5).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

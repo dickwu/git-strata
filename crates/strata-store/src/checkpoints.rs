@@ -126,7 +126,7 @@ fn validate(cp: &Checkpoint) -> Result<()> {
     Ok(())
 }
 
-struct Head {
+pub(crate) struct Head {
     id: i64,
     repo: String,
     tree: String,
@@ -137,10 +137,10 @@ struct Head {
     entries: i64,
 }
 
-const HEAD_SQL: &str = "SELECT c.id, c.repo, b.tree, b.deps, c.at_ns, c.reason, c.reason_text, c.entries \
+pub(crate) const HEAD_SQL: &str = "SELECT c.id, c.repo, b.tree, b.deps, c.at_ns, c.reason, c.reason_text, c.entries \
      FROM checkpoints c JOIN base_gens b ON b.repo = c.repo AND b.id = c.base_gen";
 
-fn head_of(r: &crate::sql::Row) -> crate::sql::SqlResult<Head> {
+pub(crate) fn head_of(r: &crate::sql::Row) -> crate::sql::SqlResult<Head> {
     Ok(Head {
         id: r.get(0)?,
         repo: r.get(1)?,
@@ -153,7 +153,7 @@ fn head_of(r: &crate::sql::Row) -> crate::sql::SqlResult<Head> {
     })
 }
 
-fn info(h: Head) -> Result<CheckpointInfo> {
+pub(crate) fn info(h: Head) -> Result<CheckpointInfo> {
     let id = seq(h.id, "checkpoint id")?;
     let repo: RepoName = parse(h.repo, "checkpoint repo")?;
     Ok(CheckpointInfo {
@@ -386,25 +386,7 @@ impl Store {
     }
 
     pub fn checkpoint(&self, session: &SessionId, id: CheckpointId) -> Result<Checkpoint> {
-        let raw = u64::from(id) as i64;
-        self.read(|c| {
-            let h = c
-                .query_row(
-                    &format!("{HEAD_SQL} WHERE c.session = ?1 AND c.id = ?2"),
-                    params![session.as_str(), raw],
-                    head_of,
-                )
-                .optional()
-                .map_err(sql_read)?
-                .ok_or_else(|| {
-                    err(
-                        Code::NoSuchCheckpoint,
-                        format!("no checkpoint {id} in session {}", session.as_str()),
-                        json!({ "session": session.as_str(), "checkpoint": u64::from(id) }),
-                    )
-                })?;
-            full(c, session, h)
-        })
+        self.read(|c| checkpoint_on(c, session, id))
     }
 
     pub fn latest_checkpoint(
@@ -533,6 +515,30 @@ fn e_path(_e: &io::Error, cp: &Checkpoint, blob: &BlobId) -> String {
         .find(|e| kind_cols(&e.kind).1 == Some(blob))
         .map(|e| e.path.as_str().to_owned())
         .unwrap_or_default()
+}
+
+pub(crate) fn checkpoint_on(
+    c: &Connection,
+    session: &SessionId,
+    id: CheckpointId,
+) -> Result<Checkpoint> {
+    let raw = u64::from(id) as i64;
+    let h = c
+        .query_row(
+            &format!("{HEAD_SQL} WHERE c.session = ?1 AND c.id = ?2"),
+            params![session.as_str(), raw],
+            head_of,
+        )
+        .optional()
+        .map_err(sql_read)?
+        .ok_or_else(|| {
+            err(
+                Code::NoSuchCheckpoint,
+                format!("no checkpoint {id} in session {}", session.as_str()),
+                json!({ "session": session.as_str(), "checkpoint": u64::from(id) }),
+            )
+        })?;
+    full(c, session, h)
 }
 
 pub(crate) fn list_checkpoints_on(

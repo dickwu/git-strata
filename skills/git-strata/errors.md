@@ -60,7 +60,17 @@ All three keys are always present; `data` is never null. Branch on
 | `NotTty` | Command needs a human at a terminal. Stop; give the exact command to the human. |
 | `NotConfirmed` | Human confirmation failed / was cancelled / expired. Report it; the human reruns. Exception: `detail.reason` `plan_changed` (publish) means no confirmation was attempted and nothing was written: rerun the same command yourself first; if that rerun returns `NotTty`, hand the command to the human. |
 | `AmbiguousMatch` | Ticket matches several sessions or the session has several open runs; choose an ID from `detail.candidates` (`--session` or `--run` respectively). |
-| `NoSuchSession` | Wrong selector, or cwd is not inside a workspace; `cd` into one or pass `--session`. |
+| `NoSuchSession` (`no_history`, `history_deleted`) | `history`: `gc --store` deleted the session, or part of it, 30 days or more after it closed (`no_history`: or the id never existed). Say so; never read another session or the current code instead. |
+| `NoSuchSession` | Wrong selector, or cwd is not inside a workspace; `cd` into one or pass `--session`. A closed session is found only by `git-strata history --session <exact id>`. |
+| `NoSuchCheckpoint` | The session has no such checkpoint: `git-strata history list` shows the ids it has. |
+| `NoSuchPath` (`base_missing`, `content_missing`) | `history`: the recorded content is gone, usually because the session is archived (`detail.session_state`). `history show <CHECKPOINT>` lists what is still `stored: true`; export those files by their exact paths. |
+| `NoSuchPath` (`not_in_version`) | `history`: the checkpoint has nothing at `detail.path`. Paths are from the repo's root. |
+| `Exists` (`target_exists`, `name_clash`) | `history export` creates a new directory only: choose a name that is free. `name_clash`: two selected files have the same name on that volume (letter case); export them separately. |
+| `InvalidInput` (`target_protected`) | `history export` creates nothing in git-strata's data or configuration or in a main checkout: choose another directory. |
+| `NoSuchPath` (`target_parent_missing`) | `history export` creates only the last directory of `--to`: create `detail.path` first. |
+| `NoSuchPath` (`export_moved`) | `history export`: another process renamed the directory `--to` goes in, or moved, replaced or deleted the unfinished copy there, or that volume is gone. Nothing was exported: run it again. `detail.leftover`, on any failed export, is where an unfinished copy is left, or may be if its volume is gone: it could not be removed, or somebody moved or renamed it. |
+| `Unsupported` (`target_volume`) | `history export`: the volume of `--to` (exFAT, some network shares) cannot rename a directory only if the name is free. Export to an APFS volume and copy it from there. |
+| `InvalidInput` (`cursor_mismatch`, `limit`) | `history`: pass a cursor with the options it came with, or leave it out to start over; a limit must be in `detail.min`..`detail.max`. |
 | `NoSuchRepo` | Repo name not in config; check `--repo` / argument. With `detail.reason` `not_in_session`: the session has no workspace of that repo; run `detail.fix` (`git-strata add --session S --repo R`), then retry. |
 | `InvalidInput` (`message`) | Use a nonempty publish subject, at most 64 KiB, without control characters or reserved identity trailers. |
 | `InvalidInput` (`message_repo`) | Every `--message-for R=TEXT` must name a repo selected by the original publish request. A retry may keep overrides for already-landed selected repos. |
@@ -202,7 +212,7 @@ Report the error and any unrecorded checkpoints to the owner. Leave the
 process, socket and lock file alone.
 
 Without the daemon, `handoff` and `flow status` work locally. These also work straight from the store:
-`status`, `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, a
+`status`, `ls`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, a
 repeated `checkpoint --tool-call ID` whose checkpoint already exists, and
 `session ports`/`session exec` of a workspace that already holds its lease. Every
 other command returns `Busy` with `detail.reason = "daemon_down"`.

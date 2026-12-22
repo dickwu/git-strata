@@ -1142,6 +1142,9 @@ pub(crate) fn session_of(p: &Params) -> Option<SessionId> {
         Params::PortsEnsure(p) => Some(p.session.clone()),
         Params::PortsReassign(p) => Some(p.session.clone()),
         Params::ArchiveShow(p) => Some(p.session.clone()),
+        Params::HistoryList(p) => Some(p.session.clone()),
+        Params::HistoryShow(p) => Some(p.session.clone()),
+        Params::HistoryDiff(p) => Some(p.session.clone()),
         _ => None,
     }
 }
@@ -1174,6 +1177,7 @@ pub(crate) fn repo_of(p: &Params) -> Option<RepoName> {
         Params::PortsEnsure(p) => Some(&p.repo),
         Params::PortsReassign(p) => Some(&p.repo),
         Params::ArchiveList(p) => p.repo.as_ref(),
+        Params::HistoryList(p) => p.repo.as_ref(),
         _ => None,
     };
     repo.cloned()
@@ -1773,6 +1777,9 @@ impl<'d, 'a> Server<'d, 'a> {
                 writing();
                 crate::archive::run_once(core, p.retention_secs, p.max_sessions, p.compact)
             }
+            Params::HistoryList(p) => crate::history::list(&core.store, p),
+            Params::HistoryShow(p) => crate::history::show(&core.store, p),
+            Params::HistoryDiff(p) => crate::history::diff(&core.store, p),
             Params::Drain(p) => {
                 // Read before the drain mutex is taken, never under it.
                 let configured = {

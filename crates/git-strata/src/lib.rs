@@ -17,6 +17,7 @@ pub mod envelope;
 mod flow;
 mod handoff;
 mod help;
+mod history;
 pub mod interrupt;
 pub mod launch;
 pub mod local;
@@ -229,6 +230,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Webhook(cmd) => webhook::run(&ctx, cmd),
         Cmd::Flow(cmd) => flow::run(&ctx, cmd),
         Cmd::Archive(cmd) => archive::run(&ctx, cmd),
+        Cmd::History(cmd) => history::run(&ctx, cmd),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }

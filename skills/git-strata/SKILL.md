@@ -44,7 +44,7 @@ When this skill and the binary disagree, the binary wins:
   **Never start, stop or restart the daemon
   yourself**, never run `launchctl` or `brew services`, and never write its
   plist, not even with a temp `HOME`. Without the daemon only `status`,
-  `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, `handoff`, a repeated
+  `ls`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, `handoff`, a repeated
   `checkpoint --tool-call ID`, and `session ports`/`session exec` of a
   workspace that already holds its port lease work; the rest return `Busy` `daemon_down`, and
   edits made meanwhile are not checkpointed (tell the human which).
@@ -83,6 +83,7 @@ git-strata checkpoint -m "only these" --path src/a.ts --path ../web/x.ts
 git-strata status                    # this session (--all: every session)
 git-strata diff                      # this session vs its base
 git-strata grep 'TODO'               # files 'src/**/*.ts' lists paths
+git-strata history list              # checkpoints; history diff 42 57 compares two
 git-strata restore 42                # back to checkpoint 42 (every path)
 git-strata restore 42 src/a.ts       # ... or only the listed paths
 

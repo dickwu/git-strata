@@ -17,7 +17,7 @@ use serde_json::json;
 use strata_apfs::{Attrs, FileKind, FileMeta, RemoveKind, RenameMode, attrs_of};
 use strata_store::{Health, Lifecycle};
 use strata_types::{
-    BaseManifest, BlobId, CheckpointId, CheckpointReason, Code, RepoPath, StrataError,
+    BaseManifest, BlobId, CheckpointId, CheckpointReason, Code, OverlayEntry, RepoPath, StrataError,
 };
 
 use crate::checkpoint::{Guard, finish, give_back, invalid, stable, validate};
@@ -60,23 +60,31 @@ pub struct Restored {
 type SceneNames = BTreeMap<String, (RepoPath, Vec<BlobId>)>;
 
 /// (blob, git mode) at a path; `None` = nothing there.
-type Content = Option<(BlobId, u32)>;
+pub(crate) type Content = Option<(BlobId, u32)>;
 
-/// content(X, q) of §5.7 against the current base manifest M.
-struct View<'a> {
-    x: &'a Overlay,
+/// content(X, q) of §5.7 against the base manifest M that X was taken on.
+pub(crate) struct View<'a> {
+    /// X's entries by path.
+    x: BTreeMap<&'a RepoPath, &'a OverlayEntry>,
     hidden: BTreeSet<&'a RepoPath>,
     m: &'a BaseManifest,
 }
 
 impl<'a> View<'a> {
-    fn new(x: &'a Overlay, m: &'a BaseManifest) -> View<'a> {
-        let hidden = x.entries.iter().filter_map(entry_from).collect();
-        View { x, hidden, m }
+    pub(crate) fn new(x: &'a Overlay, m: &'a BaseManifest) -> View<'a> {
+        View {
+            x: x.entries.iter().map(|e| (&e.path, e)).collect(),
+            hidden: x.entries.iter().filter_map(entry_from).collect(),
+            m,
+        }
     }
 
-    fn content(&self, q: &RepoPath) -> Content {
-        if let Some(e) = self.x.get(q) {
+    pub(crate) fn entry(&self, q: &RepoPath) -> Option<&'a OverlayEntry> {
+        self.x.get(q).copied()
+    }
+
+    pub(crate) fn content(&self, q: &RepoPath) -> Content {
+        if let Some(e) = self.entry(q) {
             return entry_blob(e).map(|b| (b.clone(), e.mode));
         }
         if self.hidden.contains(q) {
@@ -86,22 +94,21 @@ impl<'a> View<'a> {
     }
 
     /// The content comes from M (no entry at `q`): a clone of the base file.
-    fn is_base(&self, q: &RepoPath) -> bool {
-        self.x.get(q).is_none()
+    pub(crate) fn is_base(&self, q: &RepoPath) -> bool {
+        self.entry(q).is_none()
     }
 
     /// Every path with content: M not hidden, plus the live entries.
-    fn live(&self) -> BTreeSet<&'a RepoPath> {
+    pub(crate) fn live(&self) -> BTreeSet<&'a RepoPath> {
         let mut out: BTreeSet<&RepoPath> = self
             .m
             .entries
             .keys()
-            .filter(|p| self.x.get(p).is_none() && !self.hidden.contains(p))
+            .filter(|p| !self.x.contains_key(p) && !self.hidden.contains(p))
             .collect();
         out.extend(
             self.x
-                .entries
-                .iter()
+                .values()
                 .filter(|e| entry_blob(e).is_some())
                 .map(|e| &e.path),
         );
@@ -812,7 +819,8 @@ fn bare_dir_tree(p: &Path) -> bool {
     let Ok(rd) = std::fs::read_dir(p) else {
         return false;
     };
-    rd.into_iter().all(|e| e.is_ok_and(|e| bare_dir_tree(&e.path())))
+    rd.into_iter()
+        .all(|e| e.is_ok_and(|e| bare_dir_tree(&e.path())))
 }
 
 const LOCK_FLAGS: u32 = libc::UF_IMMUTABLE | libc::SF_IMMUTABLE | libc::UF_APPEND | libc::SF_APPEND;

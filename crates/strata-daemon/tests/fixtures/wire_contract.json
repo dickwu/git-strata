@@ -154,5 +154,34 @@
     "retention_secs": 0,
     "max_sessions": 10,
     "compact": false
+  },
+  "history_list": {
+    "session": "s-abcdefgh",
+    "repo": "tool",
+    "reasons": [
+      "tool_call",
+      "before_publish"
+    ],
+    "path": "src/main.rs",
+    "limit": 50,
+    "cursor": null
+  },
+  "history_show": {
+    "session": "s-abcdefgh",
+    "checkpoint": 7,
+    "limit": 200,
+    "cursor": null
+  },
+  "history_diff": {
+    "session": "s-abcdefgh",
+    "from": null,
+    "to": 7,
+    "paths": [
+      "src"
+    ],
+    "max_files": 200,
+    "max_file_bytes": 1048576,
+    "max_text_bytes": 262144,
+    "cursor": null
   }
 }
