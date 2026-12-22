@@ -145,7 +145,7 @@ impl Sessions<'_> {
         for (idx, rec) in sessions.into_iter().enumerate() {
             let step = (idx + 1) as u64;
             let (op, first) = match rec.lifecycle {
-                Lifecycle::Creating => (SceneOp::New, "root"),
+                Lifecycle::Creating => (self.creating_op(&rec.manifest.id), "root"),
                 Lifecycle::Removing => (SceneOp::Remove, "retire"),
                 _ => {
                     on_progress(step, total);

@@ -32,6 +32,8 @@ pub struct Scene {
 #[serde(rename_all = "lowercase")]
 pub enum SceneOp {
     New,
+    /// `new` from a snapshot.
+    Fork,
     Move,
     Remove,
 }
@@ -40,6 +42,7 @@ impl SceneOp {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             SceneOp::New => "new",
+            SceneOp::Fork => "fork",
             SceneOp::Move => "move",
             SceneOp::Remove => "remove",
         }

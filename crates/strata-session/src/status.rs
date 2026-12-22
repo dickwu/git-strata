@@ -14,7 +14,7 @@ use strata_deps::{Drift, OpenFile, Proposal, ProposalState};
 use strata_gitio::MirrorDrift;
 use strata_store::{Health, Lifecycle, MoveState, SessionRecord, WorkspaceRecord};
 use strata_types::{
-    CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, StrataError,
+    CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, SnapshotId, StrataError,
 };
 
 use crate::old_tree::OldTreeMode;
@@ -49,9 +49,24 @@ pub struct SessionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<Scene>,
     pub workspaces: BTreeMap<RepoName, WorkspaceStatus>,
+    /// Set for a fork: what it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ForkedFrom>,
+    /// The forks of this session that are not removed. Main is not followed
+    /// while one of them can still be merged, which one in state Unknown
+    /// cannot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forks: Vec<SessionId>,
     /// rm-followups R2/R3: last rm, interrupted teardown, deferred rebases.
     #[serde(flatten, default)]
     pub rm: RmNotes,
+}
+
+/// Where a fork comes from. Neither has to exist any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkedFrom {
+    pub session: SessionId,
+    pub snapshot: SnapshotId,
 }
 
 /// The session lifecycle (§4.3); the store's `Lifecycle` mirrors it.
@@ -244,6 +259,8 @@ impl Sessions<'_> {
             scene: Option<Scene>,
             rm: RmNotes,
             mark: Option<strata_types::SessionMark>,
+            forked_from: Option<ForkedFrom>,
+            forks: Vec<SessionId>,
         }
         // Ordinal (i, 0): the session's own row, read serially.
         let heads: Vec<Result<Head>> = ids
@@ -256,11 +273,17 @@ impl Sessions<'_> {
                 };
                 let rm = rm_notes(self.store, &self.config.paths.root, &rec)?;
                 let mark = self.store.mark(id)?;
+                let forked_from = self.store.fork_of(id)?.map(|f| ForkedFrom {
+                    session: f.parent,
+                    snapshot: f.snapshot,
+                });
                 Ok(Head {
                     rec,
                     scene,
                     rm,
                     mark,
+                    forked_from,
+                    forks: self.live_forks(id)?,
                 })
             })
             .collect();
@@ -280,7 +303,7 @@ impl Sessions<'_> {
             heads[i]
                 .as_ref()
                 .ok()
-                .map(|h| self.workspace_status(&h.rec, repo, row))
+                .map(|h| self.workspace_status(&h.rec, repo, row, h.forked_from.is_some()))
         });
         let n = tasks.len();
         drop(tasks);
@@ -331,12 +354,26 @@ impl Sessions<'_> {
                     phase: rec.phase.clone(),
                     scene: h.scene,
                     workspaces,
+                    forked_from: h.forked_from,
+                    forks: h.forks,
                     rm: h.rm,
                 }),
             });
         }
         debug_assert_eq!(t, n);
         out
+    }
+
+    /// The forks of `id` that are not removed, oldest first.
+    fn live_forks(&self, id: &SessionId) -> Result<Vec<SessionId>> {
+        let mut live = Vec::new();
+        for fork in self.store.forks_of(id)? {
+            let record = self.store.session(&fork.session)?;
+            if record.is_some_and(|r| r.lifecycle != Lifecycle::Removed) {
+                live.push(fork.session);
+            }
+        }
+        Ok(live)
     }
 
     /// The session's row unless it is missing or Removed.
@@ -352,6 +389,7 @@ impl Sessions<'_> {
         rec: &SessionRecord,
         repo: &RepoName,
         row: &WorkspaceRecord,
+        fork: bool,
     ) -> Result<WorkspaceStatus> {
         let id = &rec.manifest.id;
         let ws = rec.manifest.repos.get(repo).ok_or_else(|| {
@@ -441,8 +479,8 @@ impl Sessions<'_> {
             None
         };
 
-        // 2.5 pending.
-        let pending = if ws.tracked {
+        // 2.5 pending. No approval ever moves a fork.
+        let pending = if ws.tracked && !fork {
             strata_deps::open_proposals(self.store, Some(repo))?
                 .into_iter()
                 .filter(|p| p.state == ProposalState::Pending && p.to != ws.base.deps)

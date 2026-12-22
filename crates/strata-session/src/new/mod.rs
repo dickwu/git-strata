@@ -10,11 +10,12 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use strata_apfs::{FileKind, IoSide, classify_io_error};
+use strata_apfs::{IoSide, classify_io_error};
 use strata_deps::RepoWriteLock;
 use strata_store::{Lifecycle, SeedRow};
 use strata_types::{BaseGen, RepoPath, SessionId, WorkspaceState};
 
+use crate::fork::{ForkStart, vacant};
 use crate::scene::{Scene, SceneOp, cause_of, kept_dirs, unknown_error};
 use crate::seed::{SeedSource, ancestors, drop_connector_files, seed_files, seed_plan};
 use crate::sys::{lstat, rp};
@@ -25,6 +26,23 @@ pub(crate) struct Plan {
     pub(crate) files: Vec<SeedSource>,
     /// Seed caches to clone (tracked repos only).
     pub(crate) caches: Vec<RepoPath>,
+}
+
+/// What the layout of a new session is built from, beside its manifest.
+pub(crate) struct Build<'b> {
+    pub(crate) plans: &'b BTreeMap<RepoName, (BaseGen, Plan)>,
+    pub(crate) no_seed_caches: bool,
+    /// The state its workspaces start from; `None`: their bases as they are.
+    pub(crate) fork: Option<&'b ForkStart<'b>>,
+}
+
+impl Build<'_> {
+    fn op(&self) -> SceneOp {
+        match self.fork {
+            Some(_) => SceneOp::Fork,
+            None => SceneOp::New,
+        }
+    }
 }
 
 /// Background workers cloning seed caches during `new`'s layout (D54).
@@ -237,27 +255,12 @@ impl Sessions<'_> {
                 })
                 .collect(),
         };
-        // rm-followups R1: step 7 again, the row and the two root
-        // directories under `enroll`, so the orphan sweep never sees this
-        // id between them; released right after the mkdirs (layout_steps).
-        observed.step("enroll");
-        self.seams.hit("new.enroll", None)?;
-        // new-lock §2.4a: before the first visible write.
-        self.locks.check_fence(&all)?;
-        let enroll = self.enroll.lock().unwrap_or_else(|p| p.into_inner());
-        self.id_free(&manifest.id)?;
-        if self.catalog.is_some() {
-            self.store.create_session_with_policy(
-                &manifest,
-                SystemTime::now(),
-                self.dev_ports_policy()?,
-            )?;
-        } else {
-            self.store.create_session(&manifest, SystemTime::now())?;
-        }
-
-        // Phase D, steps 12-14.
-        self.build_layout(&manifest, &plans, enroll, &observed, no_seed_caches)?;
+        let build = Build {
+            plans: &plans,
+            no_seed_caches,
+            fork: None,
+        };
+        self.enroll_and_build(&manifest, &build, &observed)?;
 
         // Step 15: observe main; failures are warnings only.
         observed.step("observe");
@@ -268,8 +271,40 @@ impl Sessions<'_> {
         })
     }
 
+    /// §5.1 steps 11-14, for `new` and `fork`: the rows, then the layout.
+    pub(crate) fn enroll_and_build(
+        &self,
+        m: &SessionManifest,
+        build: &Build<'_>,
+        observed: &crate::observe::Observed,
+    ) -> Result<()> {
+        // rm-followups R1: step 7 again, the row and the two root
+        // directories under `enroll`, so the orphan sweep never sees this
+        // id between them; released right after the mkdirs (layout_steps).
+        observed.step("enroll");
+        self.seams.hit("new.enroll", None)?;
+        // new-lock §2.4a: before the first visible write.
+        let repos: Vec<RepoName> = m.repos.keys().cloned().collect();
+        self.locks.check_fence(&repos)?;
+        let enroll = self.enroll.lock().unwrap_or_else(|p| p.into_inner());
+        self.id_free(&m.id)?;
+        let at = SystemTime::now();
+        if let Some(fork) = build.fork {
+            let pin = pin_ref(&m.id);
+            let ports = self.dev_ports_policy()?;
+            self.store
+                .create_fork(m, &fork.snapshot.id, &pin, at, ports)?;
+        } else if self.catalog.is_some() {
+            self.store
+                .create_session_with_policy(m, at, self.dev_ports_policy()?)?;
+        } else {
+            self.store.create_session(m, at)?;
+        }
+        self.build_layout(m, build, enroll, observed)
+    }
+
     /// §5.1 step 10: the seed-file plan and, for tracked repos, the seed caches.
-    fn plan_repo(
+    pub(crate) fn plan_repo(
         &self,
         repo: &RepoName,
         bg: &BaseGen,
@@ -282,26 +317,14 @@ impl Sessions<'_> {
         let files = seed_plan(cfg, git, &cfg.path, &base, tree).map_err(|e| with_repo(e, repo))?;
         let mut caches = Vec::new();
         if tracked {
-            'next: for c in &cfg.seed_caches {
+            for c in &cfg.seed_caches {
                 let src = cfg.path.join(c.as_str());
                 match lstat(&src).map_err(|e| classify_io_error(&e, IoSide::Read, &src))? {
                     Some(m) if m.is_dir() && !m.file_type().is_symlink() => {}
                     _ => continue,
                 }
-                for a in ancestors(c) {
-                    match strata_apfs::attrs_of(&base, &a) {
-                        Ok(at) if matches!(at.kind, FileKind::Dir) => {}
-                        Ok(_) => continue 'next,
-                        Err(e) if e.code == Code::NoSuchPath => break,
-                        Err(e) if e.code == Code::NotDirectory => continue 'next,
-                        Err(e) => return Err(e),
-                    }
-                }
-                match strata_apfs::attrs_of(&base, c) {
-                    Err(e) if e.code == Code::NoSuchPath => caches.push(c.clone()),
-                    Err(e) if e.code == Code::NotDirectory => {}
-                    Err(e) => return Err(e),
-                    Ok(_) => {}
+                if vacant(&base, c)? {
+                    caches.push(c.clone());
                 }
             }
         }
@@ -319,24 +342,28 @@ impl Sessions<'_> {
     fn build_layout(
         &self,
         m: &SessionManifest,
-        plans: &BTreeMap<RepoName, (BaseGen, Plan)>,
+        build: &Build<'_>,
         enroll: MutexGuard<'_, ()>,
         observed: &crate::observe::Observed,
-        no_seed_caches: bool,
     ) -> Result<()> {
         let at = Mutex::new(("root", None::<RepoName>));
         let owned = Mutex::new(Vec::new());
-        match self.layout_steps(m, plans, &at, &owned, enroll, observed, no_seed_caches) {
+        match self.layout_steps(m, build, &at, &owned, enroll, observed) {
             Ok(()) => Ok(()),
             Err(e) if crate::seams::is_stop(&e) => Err(e),
             Err(e) => {
                 let (phase, repo) = at.into_inner().unwrap_or_else(|p| p.into_inner());
-                let unknown = self.new_unknown(m, phase, repo.as_ref(), &e);
+                let unknown = self.new_unknown(build.op(), m, phase, repo.as_ref(), &e);
                 let owned = owned.into_inner().unwrap_or_else(|p| p.into_inner());
                 match self.roll_back_new(m, &owned) {
-                    Ok(not_owned) => {
-                        Err(rolled_back_error(m, phase, repo.as_ref(), &e, &not_owned))
-                    }
+                    Ok(not_owned) => Err(rolled_back_error(
+                        build.op(),
+                        m,
+                        phase,
+                        repo.as_ref(),
+                        &e,
+                        &not_owned,
+                    )),
                     Err(re) if crate::seams::is_stop(&re) => Err(re),
                     Err(_) => Err(self.scene_error_or(&m.id, unknown)),
                 }
@@ -382,6 +409,7 @@ impl Sessions<'_> {
     /// fails too the row stays `Creating`; `recover` marks it next start.
     fn new_unknown(
         &self,
+        op: SceneOp,
         m: &SessionManifest,
         phase: &str,
         repo: Option<&RepoName>,
@@ -395,10 +423,10 @@ impl Sessions<'_> {
                 extra.insert("path".into(), json!(ws.path.display().to_string()));
             }
         }
-        let err = unknown_error(SceneOp::New, &m.id, None, phase, cause_of(e), &kept, extra);
+        let err = unknown_error(op, &m.id, None, phase, cause_of(e), &kept, extra);
         let now = SystemTime::now();
         let scene = Scene {
-            op: SceneOp::New,
+            op,
             session: m.id.clone(),
             repo: repo.cloned(),
             phase: phase.into(),
@@ -418,17 +446,16 @@ impl Sessions<'_> {
         err
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn layout_steps(
         &self,
         m: &SessionManifest,
-        plans: &BTreeMap<RepoName, (BaseGen, Plan)>,
+        build: &Build<'_>,
         at: &Mutex<(&'static str, Option<RepoName>)>,
         owned: &Mutex<Vec<(PathBuf, crate::orphans::Ident)>>,
         enroll: MutexGuard<'_, ()>,
         observed: &crate::observe::Observed,
-        no_seed_caches: bool,
     ) -> Result<()> {
+        let plans = build.plans;
         let id = &m.id;
         let proot = &self.config.paths.root;
         let repos: Vec<RepoName> = m.repos.keys().cloned().collect();
@@ -494,7 +521,7 @@ impl Sessions<'_> {
         // 13.1 and 13.4. Each tracked repo's seed caches are cloned by a
         // background worker as soon as that repo's workspace is cloned
         // (D54), overlapping the other repos' clones only (D56).
-        let wants_cache = |r: &RepoName| !no_seed_caches && m.repos[r].tracked;
+        let wants_cache = |r: &RepoName| !build.no_seed_caches && m.repos[r].tracked;
         let (tx, rx) = std::sync::mpsc::channel::<RepoName>();
         let tx = Mutex::new(Some(tx));
         let rx = Mutex::new(rx);
@@ -504,6 +531,11 @@ impl Sessions<'_> {
             let cfg = self.repo_cfg(r)?;
             let ws = &m.repos[r].path;
             for c in &plans[r].1.caches {
+                if let Some(fork) = build.fork
+                    && !fork.takes(r, ws, c)?
+                {
+                    continue;
+                }
                 if let Some(parent) = ancestors(c).last() {
                     strata_apfs::mkdir_rooted(ws, parent, 0o755, true)?;
                 }
@@ -550,6 +582,9 @@ impl Sessions<'_> {
                     &m.root,
                     &rp(r.as_str()),
                 )?;
+                if let Some(fork) = build.fork {
+                    fork.place(self.store, r, &m.repos[r].path)?;
+                }
                 if wants_cache(r)
                     && let Some(tx) = tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
                 {
@@ -606,10 +641,20 @@ impl Sessions<'_> {
         // 13.5 seed_files
         enter("seed_files")?;
         each("seed_files", &repos, &|r| {
-            let records = seed_files(&plans[r].1.files, &m.repos[r].path)?;
+            let (plan, ws) = (&plans[r].1.files, &m.repos[r].path);
+            let records = match build.fork {
+                Some(fork) => seed_files(&fork.seeds(r, ws, plan)?, ws)?,
+                None => seed_files(plan, ws)?,
+            };
             let rows: Vec<SeedRow> = records.iter().map(SeedRow::from).collect();
             self.store.record_seeds(id, r, &rows)
         })?;
+
+        // The state a fork starts from, proved and recorded.
+        if let Some(fork) = build.fork {
+            enter("fork_state")?;
+            each("fork_state", &repos, &|r| fork.record(self, m, r))?;
+        }
 
         // 14. finalize. new-lock §2.4a: the authorization point; a fence
         // refusal here rolls back (D56) and nothing becomes Active.
@@ -619,6 +664,10 @@ impl Sessions<'_> {
         for rel in [format!("sessions/{id}"), format!("sessions/.repos/{id}")] {
             let fd = strata_apfs::open_rooted(proot, &rp(rel))?;
             strata_apfs::full_fsync(&fd)?;
+        }
+        if build.fork.is_some() {
+            self.store.finish_fork(id)?;
+            return Ok(());
         }
         self.store.set_lifecycle(
             id,
@@ -956,12 +1005,13 @@ pub fn validate_base_rev(rev: &str) -> Result<()> {
     Ok(())
 }
 
-/// D56: the error of a `new` that failed and was rolled back. Nothing of
+/// D56: the error of a `new` or `fork` that failed and was rolled back. Nothing of
 /// the session is left, so the code is the cause's, not `Unknown`, except:
 /// a git timeout is `Busy` (`git_timeout`: the volume stalled, or a macOS
 /// permission prompt is waiting) and a refused access is `ReadOnly`
 /// (`tcc_denied`).
 fn rolled_back_error(
+    op: SceneOp,
     m: &SessionManifest,
     phase: &str,
     repo: Option<&RepoName>,
@@ -998,7 +1048,7 @@ fn rolled_back_error(
     };
     let mut d = serde_json::Map::new();
     d.insert("reason".into(), json!(reason));
-    d.insert("op".into(), json!("new"));
+    d.insert("op".into(), json!(op.as_str()));
     d.insert("session".into(), json!(m.id.as_str()));
     d.insert("phase".into(), json!(phase));
     if let Some(r) = repo {
@@ -1020,7 +1070,8 @@ fn rolled_back_error(
         "nothing kept".to_string()
     } else {
         format!(
-            "left in place (not created by this new; the orphan sweep takes it): {}",
+            "left in place (not created by this {}; the orphan sweep takes it): {}",
+            op.as_str(),
             not_owned
                 .iter()
                 .map(|p| p.display().to_string())
@@ -1031,8 +1082,10 @@ fn rolled_back_error(
     StrataError::new(
         code,
         format!(
-            "new {}: {at} failed: {}; rolled back, {kept}",
-            m.id, e.message
+            "{} {}: {at} failed: {}; rolled back, {kept}",
+            op.as_str(),
+            m.id,
+            e.message
         ),
     )
     .with_detail(serde_json::Value::Object(d))

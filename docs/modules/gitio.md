@@ -255,6 +255,10 @@ impl Git {
     /// NotDirectory（tree_dir 是符号链接或不是目录）；IsDirectory（`.git` 是目录）；
     /// NotFile（`.git` 是符号链接、FIFO、socket 或设备）；Unknown（读不了）。
     pub fn worktree_gitdir(&self, tree_dir: &Path) -> Result<Option<PathBuf>>;
+    /// 把工作区里的 `paths` 按磁盘上的样子放进它自己的 index，被忽略的也放（同 `git add --force`）；index 的其余条目不动。
+    /// 只给还没有人用的新工作区（session 的 fork 用它还原父会话暂存过的文件）。
+    /// Code：InvalidInput（`worktree` 是人的 checkout，detail.reason = "human-worktree"）；Unknown（路径不存在、index 的锁被占着、git 失败）。
+    pub fn track(&self, worktree: &Path, paths: &[RepoPath]) -> Result<()>;
     /// 按检入方向的过滤器把 `paths` 的当前状态写进 staging 树自己的 index，再 write-tree（§5.9）：
     /// 是文件或符号链接的写入，不存在或是目录的删除，其余路径保持 index 原样。
     /// Code：InvalidInput（不是 attach_staging 接到本仓库的 staging 树）；NotFile（FIFO、socket、设备）；Unknown。
@@ -617,6 +621,7 @@ module-rulings Addendum 2 定了接法：**每个会话、每个 repo 一个影�
 | `attach_worktree` 第 2、3 步 | 每次 `move_workspace` | `worktrees/`（不存在时）、`worktrees/<n>/` 与其中的 `commondir`、`gitdir`、`locked`、`HEAD`、`index` | gitio 自己经 apfs 的 rooted 函数写，根是影子仓库目录；`index` 是 `tree_dir/.git/index` 的副本。被换上的符号链接在写之前就得 `NotDirectory`，写不到影子仓库外 |
 | `attach_worktree` 第 3 步的 `read-tree`、`update-index --refresh` | 同上 | git 自己什么都不写：`--git-dir` 是影子仓库，git 只读它，index 在 `tree_dir/.git/` 下。refresh 跑的 clean 过滤器以影子仓库为 `GIT_DIR`：配了 git-lfs 时它按路径往影子仓库的 `lfs/` 下写对象缓存（re-review r4 的 N3；导出时写的是主 checkout 的那份，§5.5 第 4 步），见下面剩下的暴露 (2)。没有 §5.1 关掉的两样时，git 会跑影子仓库 `hooks/` 里的 `post-index-change`，还会在影子仓库里建 `fsmonitor--daemon.ipc`（用户级 `core.fsmonitor = true` 时），两样都实测过 | 影子仓库整个被换成指向别处的链接时，git 读的是链接指向的仓库，仍然只写 `tree_dir/.git/` 下的临时 index |
 | `attach_worktree` 第 5 步 | 同上 | 什么都不写 | `open_rooted` 拿只读句柄再 `fsync` |
+| `track` 的 `update-index --add` | `fork`，会话还没建完、没有交给任何人 | 该工作区管理目录里的 `index`，以及所加文件的 blob | git 自己写，持 `index.lock` |
 | `shadow_drift`（三次子进程）、`is_ignored` 的全局排除文件查询、`read_index` 与 `is_ignored` 的直接读 | status、overlay | 什么都不写 | 只读；读影子仓库 config 的子进程有 10 s 超时（§5.1），直接读都经 `open_rooted_file`，放进来的 FIFO 不会挂住（G11） |
 | ref、reflog、对象、config | — | 一个都不写：pin ref 在主 checkout（§4.1），`update_ref`、`delete_ref` 只对主 checkout 的 common dir；`stage`、`commit_tree` 写主对象库；gitio 没有修影子仓库的函数 | "影子仓库的 `refs/` 被换成符号链接，把一次 ref 更新引进主 checkout"这一类因此不会发生。T13 若决定重新钉住 hooksPath（module-rulings 的 T13 条），gitio 另加一个函数，同样经 rooted 函数、守 git 自己的 `config.lock` 协议：`create_file_rooted(shadow, config.lock)`（`O_EXCL` 就是锁）写好新内容，`rename_rooted(…, RenameMode::Swap)` 与 `config` 对换，再 `remove_rooted` 掉换下来的旧内容（apfs 没有覆盖式的改名，re-review r4）。它只修好被改或被删的钉子，include、`extensions.*`、`config.worktree`、gitfile 或换掉的 hooks 目录造成的失效修不了 |
 

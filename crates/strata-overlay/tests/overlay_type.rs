@@ -126,3 +126,28 @@ fn overlay_validate_rejects_malformed_shapes() {
     assert!(Overlay::empty(base()).is_empty());
     Overlay::empty(base()).validate().unwrap();
 }
+
+/// What `states` leaves out is how a file came to be there.
+#[test]
+fn states_are_equal_exactly_when_the_files_are() {
+    let new = |path: &str, c: char| file(path, EntryKind::Added { blob: blob(c) });
+    let plain = |path: &str, c: char| file(path, EntryKind::Untracked { blob: blob(c) });
+    let moved = ov(vec![renamed("b", "a"), plain("n", 'd')]);
+    let apart = ov(vec![deleted("a"), new("b", 'c'), new("n", 'd')]);
+    assert_eq!(moved.states(), apart.states());
+    let (a, b) = (p("a"), p("b"));
+    assert_eq!(moved.states()[&a], None);
+    assert_eq!(moved.states()[&b], Some((&blob('c'), 0o100644)));
+
+    let mut exec = new("b", 'c');
+    exec.mode = 0o100755;
+    for other in [
+        vec![deleted("a"), new("b", 'd'), new("n", 'd')],
+        vec![deleted("a"), exec, new("n", 'd')],
+        vec![new("b", 'c'), new("n", 'd')],
+        vec![deleted("a"), new("b", 'c')],
+    ] {
+        assert_ne!(moved.states(), ov(other).states());
+    }
+    assert!(ov(vec![]).states().is_empty());
+}

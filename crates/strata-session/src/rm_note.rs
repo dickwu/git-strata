@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strata_store::{
-    Lifecycle, MoveState, RebasePending, RmAttempt, RmOutcome, SessionRecord, Store,
+    FixedBases, Lifecycle, MoveState, RebasePending, RmAttempt, RmOutcome, SessionRecord, Store,
 };
 use strata_types::{Code, RepoName, SessionId, StrataError};
 
@@ -19,6 +19,9 @@ use crate::Result;
 use crate::recover::Leftover;
 use crate::scene::SceneOp;
 use crate::sys::lstat;
+
+/// The reason a pending rebase is given while [`FixedBases::holds`] it.
+pub const HELD_BY_FORKS: &str = "held_by_forks";
 
 /// The R2/R3 additions of one session (additive response fields; all
 /// absent when there is nothing to say).
@@ -378,17 +381,31 @@ pub fn rm_notes(store: &Store, root: &Path, rec: &SessionRecord) -> Result<RmNot
         out.notes.push(interrupted_line(id, &i));
         out.rm_interrupted = Some(i);
     }
-    for p in store.rebase_pending(Some(id))? {
-        out.notes.push(rebase_line(&p));
+    let pending = store.rebase_pending(Some(id))?;
+    let fixed = if pending.is_empty() {
+        FixedBases::default()
+    } else {
+        store.fixed_bases()?
+    };
+    for p in pending {
+        let held = fixed.holds(&p);
+        out.notes
+            .push(if held { held_line(&p) } else { rebase_line(&p) });
+        let holders = p
+            .detail
+            .as_ref()
+            .filter(|_| !held)
+            .and_then(|d| d["holders"].as_array());
         out.rebase_pending.push(RebaseNote {
-            holders: p
-                .detail
-                .as_ref()
-                .and_then(|d| d["holders"].as_array())
+            holders: holders
                 .map(|h| h.iter().take(5).cloned().collect())
                 .unwrap_or_default(),
             repo: p.repo.clone(),
-            reason: p.reason.clone(),
+            reason: if held {
+                HELD_BY_FORKS.into()
+            } else {
+                p.reason.clone()
+            },
             publish: publish_of(&p),
             attempts: p.attempts,
             since: p.first_at,
@@ -416,14 +433,27 @@ fn publish_of(p: &RebasePending) -> Option<u64> {
     }
 }
 
+fn behind(p: &RebasePending) -> String {
+    match publish_of(p) {
+        Some(n) => format!("behind publish {n} of {}", p.repo),
+        None => format!("behind origin of {}", p.repo),
+    }
+}
+
+/// [`FixedBases::holds`] is true of `p`. What stopped its last attempt says
+/// nothing about it now.
+fn held_line(p: &RebasePending) -> String {
+    format!(
+        "{}: auto-rebase waits until the forks of this session are removed",
+        behind(p)
+    )
+}
+
 /// rm-followups §1.6 status: "behind publish N of REPO: auto-rebase
 /// deferred (reason, since HH:MM, attempts k)" for a committed target,
 /// "waiting for publish N of REPO" when only a publish is planned.
 pub(crate) fn rebase_line(p: &RebasePending) -> String {
-    let behind = match publish_of(p) {
-        Some(n) => format!("behind publish {n} of {}", p.repo),
-        None => format!("behind origin of {}", p.repo),
-    };
+    let behind = behind(p);
     if p.head.is_none() {
         return match (p.planned_publish, p.planned_head.is_some()) {
             (Some(n), _) => format!("waiting for publish {n} of {}", p.repo),

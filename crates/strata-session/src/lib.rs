@@ -26,6 +26,7 @@ pub mod conflict_retry;
 pub mod cwd;
 mod dispatch;
 mod failed_move;
+mod fork;
 #[cfg(test)]
 mod lock_tests;
 mod move_workspace;
@@ -55,6 +56,7 @@ pub use activity::{
     idle_activity, idle_activity_scoped, walk_activity, walk_activity_scoped,
 };
 pub use failed_move::{MoveResolution, ResolutionReport};
+pub use fork::{ForkAsk, ForkReport};
 pub use move_workspace::{AUTO_DEFERRED, MoveReport, auto_deferral, conflict_detail};
 pub use new::NewReport;
 pub use new::NewWarning;
@@ -70,8 +72,8 @@ pub use recover::{IntentRef, Leftover, RecoverReport};
 pub use remove::{Regenerable, RemoveReport};
 pub use resolve::{resolve_in, select_in};
 pub use rm_note::{
-    KeptTree, LastRm, RebaseNote, RmInterrupted, RmNotes, leftover_line, local_hhmm, local_hhmmss,
-    rebase_cause, rebase_stuck, removed_leftover_of, removed_leftovers, rm_notes,
+    HELD_BY_FORKS, KeptTree, LastRm, RebaseNote, RmInterrupted, RmNotes, leftover_line, local_hhmm,
+    local_hhmmss, rebase_cause, rebase_stuck, removed_leftover_of, removed_leftovers, rm_notes,
     with_leftover_detail,
 };
 pub use scene::{Scene, SceneOp};
@@ -81,8 +83,8 @@ pub use snapshot::{
     SNAPSHOT_ATTEMPTS, SnapshotAsk, SnapshotRefState, SnapshotRelease, SnapshotTrackers,
 };
 pub use status::{
-    DRIFT_NOTE, DriftStatus, MirrorDriftItem, SessionState, SessionStatus, StatusWarning,
-    WorkspaceHealth, WorkspaceStatus,
+    DRIFT_NOTE, DriftStatus, ForkedFrom, MirrorDriftItem, SessionState, SessionStatus,
+    StatusWarning, WorkspaceHealth, WorkspaceStatus,
 };
 pub use summary::{BehindStatus, SessionSummary, SummarySelect, WorkspaceSummary, summary};
 

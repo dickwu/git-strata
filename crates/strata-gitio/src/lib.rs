@@ -33,6 +33,7 @@ mod seams;
 mod shadow;
 mod stage;
 mod staging;
+mod track;
 mod tree;
 mod upstream;
 mod worktree;

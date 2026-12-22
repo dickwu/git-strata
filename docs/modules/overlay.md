@@ -141,6 +141,9 @@ impl Overlay {
     pub fn hides(&self, path: &RepoPath) -> bool;
     /// 墓碑：Deleted 条目的 path 与 Renamed 条目的 from，按路径排序。
     pub fn tombstones(&self) -> Vec<RepoPath>;
+    /// overlay 点到的每个路径现在是什么：内容与 mode；基线里有、现在没有的文件是 None。
+    /// 同一基线上的两个 overlay 恰好在它相等时代表同一组文件：新文件记成 Added 还是 Untracked、改名怎么配对都不影响。
+    pub fn states(&self) -> BTreeMap<&RepoPath, Option<(&BlobId, u32)>>;
     /// 必须与 path 一起发布或恢复的条目路径（含 path 自己）：改名的另一半，以及类型互换的成组路径（§5.3）。
     /// path 既不是条目的 path 也不是某条 Renamed 的 from 时返回空。
     pub fn paired(&self, path: &RepoPath) -> Vec<RepoPath>;
@@ -345,6 +348,9 @@ pub fn reconcile_full(ws: &WorkspaceRef, base: &Base) -> Result<Overlay>;
 /// 磁盘上有、git 既不跟踪也不忽略的种子文件：它们在排除集合 X 里（§5.1），不进任何 overlay，也没有告警。
 /// session 的快照用它说明自己漏了什么。
 pub fn unignored_seeds(ws: &WorkspaceRef, base: &Base) -> Result<Vec<RepoPath>>;
+
+/// `paths` 里在 `config` 的 deps_dirs 或 seed_caches 之内的那些：任何 checkpoint 都不会记它们。
+pub fn excluded_paths<'p>(config: &RepoConfig, dir: &Path, paths: impl IntoIterator<Item = &'p RepoPath>) -> Vec<&'p RepoPath>;
 
 /// 记一个 checkpoint（§5.6）。tracker 为 None 时冷扫（reconcile_full）；有 tracker 时 Manual、Before* 全扫，ToolCall 增量。
 pub fn checkpoint(ws: &WorkspaceRef, base: &Base, tracker: Option<&mut Tracker>, reason: CheckpointReason) -> Result<Checkpointed>;

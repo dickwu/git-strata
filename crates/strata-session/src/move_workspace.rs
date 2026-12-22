@@ -429,6 +429,13 @@ impl Sessions<'_> {
                 warnings: Vec::new(),
             });
         }
+        // New dependencies for the same tree are all a fork ever takes.
+        if (&old_gen.tree, &from_head) != (&new_base.tree, &head) {
+            self.store.refuse_fork(
+                session,
+                "it keeps the base it was made on, where it is compared with the others",
+            )?;
+        }
         // 5.
         let tree = git.tree_of(&head)?;
         if tree != new_base.tree {

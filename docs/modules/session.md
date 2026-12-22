@@ -396,10 +396,10 @@ pub struct Scene {
     pub error: StrataError,
 }
 
-/// 序列化为小写：`"new"`、`"move"`、`"remove"`，与 Unknown 的 `detail.op` 相同（M19）。
+/// 序列化为小写：`"new"`、`"move"`、`"remove"`、`"fork"`，与 Unknown 的 `detail.op` 相同（M19）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum SceneOp { New, Move, Remove }
+pub enum SceneOp { New, Move, Remove, Fork }
 
 /// move_workspace 的结果（types.md §2.1：所有者 session，使用者 daemon、publish）。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1834,7 +1834,7 @@ say anything.
 | Capture fails or is refused | Released at once, `failed` |
 | A shutdown stops the capture | `releasing`, `failed`; the next sweep deletes its refs and releases it |
 | The daemon or the request dies during the capture | It stays `capturing`; the next sweep releases it, `interrupted` |
-| Drop | Released, `dropped`; `Busy` `snapshot_held` while an unfinished operation may need it (an `Unknown` move only until its session is removed: nothing can settle it after that) |
+| Drop | Released, `dropped`; `Busy` `snapshot_held` while a fork is being made from it or an unfinished operation may need it (an `Unknown` move only until its session is removed: nothing can settle it after that) |
 | Expiry | It protects until a sweep releases it, `expired`; a held one waits for a later sweep |
 | `rm` or auto-close of the session | None: a ready snapshot stays until it is dropped or expires |
 | Restart | None for a ready snapshot; a half-done release is finished by the next sweep |
@@ -1853,3 +1853,74 @@ with the files that changed; none are named when a checkpoint itself gave up) or
 
 Tests: `tests/snapshot_capture.rs`, `tests/snapshot_verify.rs`,
 `tests/snapshot_release.rs` and `tests/snapshot_gc.rs`.
+
+### Forks
+
+A fork is a new session that starts where a snapshot has another one, its
+uncommitted work included (store.md "Schema v10"). `src/fork.rs` supplies the
+state and proves that it arrived; the layout is the one of `new`
+(`enroll_and_build`).
+
+```rust
+pub struct ForkAsk { pub snapshot: SnapshotId, pub ticket: Option<String>, pub agent: Option<AgentName>, pub no_seed_caches: bool }
+pub struct ForkReport { pub manifest: SessionManifest, pub fork: ForkRecord, pub snapshot: Snapshot, pub deps: BTreeMap<RepoName, SnapshotDeps>, pub conflicts: BTreeMap<RepoName, Vec<RepoPath>>, pub seeds_skipped: BTreeMap<RepoName, Vec<RepoPath>> }
+impl Sessions<'_> {
+    pub fn fork(&self, ask: &ForkAsk) -> Result<ForkReport>;
+}
+```
+
+**One source.** Everything comes from what the snapshot keeps: base generations,
+the commits under its refs, and the parent's checkpoints in the store. The
+parent's directories are never read and nothing is fetched. So all forks of one
+snapshot start from the same state, whatever the parent does meanwhile and also
+when it is gone, and nothing git ignores there (`.env`, caches, runtime state)
+can reach a fork.
+
+**`fork`**, in this order:
+
+1. Refuse a snapshot that work may not start from, an invalid ticket and a repo
+   that is not configured.
+2. Per repo: find or build the snapshot's base generation, plan the seed files
+   and caches of the main checkout as `new` does, and read the snapshot's
+   checkpoint. If `deps_dirs` or `seed_caches` cover one of its paths by now, refuse
+   with `InvalidInput` `snapshot_config` (`count`, `paths`): no checkpoint of the
+   fork could hold that path.
+3. `Store::create_fork` writes all rows in one commit. From here on the store
+   holds the snapshot for the fork.
+4. Build the layout as `new` does. On the fresh clone of the base
+   `overlay::project` puts the checkpoint's changes, before any seed. A seed file
+   or cache of the main checkout whose place is taken by then is not copied, and
+   `seeds_skipped` names it.
+5. Phase `fork_state`, per tracked repo: put into the new index (`Git::track`)
+   what the parent had staged, and any file of the snapshot that the exclude rules
+   of today would hide. Then record the checkpoint `snapshot <id>` of the finished
+   workspace and compare it with the snapshot's, path by path, in content and
+   mode. A difference is `Corrupt` `fork_state` with `count` and `paths`. Then
+   compare the dependencies of every repo as the finished workspace and this
+   machine have them with its sealed set (`deps`). Drift is reported, not refused,
+   as in a snapshot.
+6. `Store::finish_fork`.
+
+`conflicts` names the files that the parent still has to merge with main: its last
+move kept its own version of them. They are read from the parent's row, and only
+while its workspace is the one the snapshot was taken of. So files that the parent
+merged after the snapshot are not named, although the snapshot, and with it the fork,
+has them unmerged. The fork's own row has no conflicts, since only the parent can
+settle them.
+
+A failure from step 3 on is rolled back like a failed `new` (D56), and the scene
+and the error say `fork`. The caller holds no queue: nobody else can know the id
+before the reply. Several forks may be made at the same time.
+
+**A fork keeps its base.** `move_workspace*` refuses to take one to another tree
+or commit (`InvalidInput` `fork_candidate`). New dependencies for the same tree
+are allowed.
+
+`SessionStatus` has `forked_from: {session, snapshot}` for a fork, also when both
+are gone, and `forks`, the forks of a session that are not removed, oldest first.
+Both are omitted when there is nothing to say. A fork's `pending` is always empty:
+no approval moves it. A move to main that waits for the forks of its session
+(`FixedBases::holds`) has the reason `held_by_forks` in `rebase_pending`, and
+`notes` says what it waits for instead of what stopped its last attempt.
+
+Tests: `tests/fork.rs` and `tests/fork_failures.rs`.

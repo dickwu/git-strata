@@ -89,6 +89,18 @@ impl Excluded {
     }
 }
 
+/// Those of `paths` that no checkpoint under `config` holds, because they are
+/// in its deps dirs or seed caches. `dir` is on the workspace's volume.
+pub fn excluded_paths<'p>(
+    config: &RepoConfig,
+    dir: &Path,
+    paths: impl IntoIterator<Item = &'p RepoPath>,
+) -> Vec<&'p RepoPath> {
+    let x = Excluded::new(config, Fold::of(dir));
+    let paths = paths.into_iter();
+    paths.filter(|p| x.covers(p.as_str())).collect()
+}
+
 /// `k` equals `x` or starts with `x/` (keys of paths, so prefix-closed).
 pub(crate) fn under(k: &str, x: &str) -> bool {
     k == x || (k.len() > x.len() && k.starts_with(x) && k.as_bytes()[x.len()] == b'/')

@@ -29,7 +29,7 @@ use strata_types::{RepoPath, StrataError};
 pub use checkpoint::{Checkpointed, checkpoint};
 pub use classify::changed as changed_paths;
 pub use compute::{Scan, compute, reconcile_full};
-pub use context::{Base, WorkspaceRef};
+pub use context::{Base, WorkspaceRef, excluded_paths};
 #[cfg(feature = "test-seams")]
 pub use fault::{OverlayFault, inject_fault, release_fault, wait_fault};
 pub use hash::workspace_side;
