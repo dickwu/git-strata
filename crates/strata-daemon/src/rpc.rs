@@ -16,8 +16,8 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use strata_types::{
-    CheckpointId, CheckpointReason, Code, CommitOid, MarkState, ProposalId, ReleaseGroup, RepoName,
-    RepoPath, SessionId, SnapshotId, StrataError,
+    CheckpointId, CheckpointReason, Code, CommitOid, MarkState, PlanId, ProposalId, ReleaseGroup,
+    RepoName, RepoPath, SessionId, SnapshotId, StrataError,
 };
 
 use crate::{ChainChoice, MAX_FRAME, RpcReject};
@@ -89,6 +89,9 @@ methods! {
     SnapshotShow = "snapshot_show", ro = true;
     SnapshotList = "snapshot_list", ro = true;
     SnapshotDrop = "snapshot_drop", ro = false;
+    PublishPrepare = "publish_prepare", ro = false;
+    PublishExecute = "publish_execute", ro = false;
+    PublishStatus = "publish_status", ro = true;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -358,7 +361,8 @@ pub struct RepoOptParams {
 
 /// Review-2 N2: the read-only plan of a `publish` of this group: which
 /// repos it would still commit (`repos`) and which already landed
-/// (`already_published`). Nothing is written.
+/// (`already_published`). Nothing is written. `publish_prepare` takes the same
+/// and keeps what it finds as a strict plan.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishPlanParams {
@@ -608,6 +612,18 @@ pub enum Params {
     SnapshotShow(SnapshotParams),
     SnapshotList(SnapshotListParams),
     SnapshotDrop(SnapshotParams),
+    PublishPrepare(PublishPlanParams),
+    PublishExecute(PlanParams),
+    PublishStatus(PlanParams),
+}
+
+/// `publish_execute` and `publish_status` (feature `publish.strict_plan`): the
+/// plan that a `publish_prepare` made. The id only names it. A push that needs
+/// a human asks for one here as in `publish`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanParams {
+    pub plan: PlanId,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -733,6 +749,9 @@ impl Params {
             Method::SnapshotShow => typed(v, Params::SnapshotShow),
             Method::SnapshotList => typed(v, Params::SnapshotList),
             Method::SnapshotDrop => typed(v, Params::SnapshotDrop),
+            Method::PublishPrepare => typed(v, Params::PublishPrepare),
+            Method::PublishExecute => typed(v, Params::PublishExecute),
+            Method::PublishStatus => typed(v, Params::PublishStatus),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

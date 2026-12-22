@@ -24,8 +24,8 @@ use strata_search::{GrepOpts, Hit, OverlaySource, Search, Which};
 use strata_session::{Layout, SnapshotTrackers};
 use strata_store::PublishPhase;
 use strata_types::{
-    Action, AgentName, BaseGen, Code, CommitOid, RepoConfig, RepoName, RepoPath, SessionId,
-    SessionManifest, StrataError, WorkspaceState,
+    Action, AgentName, BaseGen, Code, CommitOid, ConfirmToken, RepoConfig, RepoName, RepoPath,
+    SessionId, SessionManifest, StrataError, WorkspaceState,
 };
 
 use crate::confirm_flow::{needs_confirm, recheck, require_validated};
@@ -580,6 +580,39 @@ impl<'a> Trackers<'a> {
         json!({ "at": json_of(&SystemTime::now()), "scanned": scanned, "skipped": skipped, "failed": failed, "gc": gc })
     }
 
+    /// What the workspace holds against its base, by a full walk through its
+    /// Tracker. The caller holds `s`'s queue.
+    pub(crate) fn scan(&self, s: &SessionId, repo: &RepoName) -> Result<Overlay> {
+        let core = self.core;
+        let ws = workspace(core, s, repo)?;
+        let base = base_of(core, &ws.base)?;
+        let wref = WorkspaceRef {
+            session: s,
+            repo,
+            root: &ws.path,
+            config: repo_cfg(core, repo)?,
+            git: git_of(core, repo)?,
+            store: &core.store,
+        };
+        let mut t = self.take(s, repo, &ws);
+        let r = strata_overlay::compute(&wref, &base, &mut t.tracker, None);
+        self.put(s, repo, t);
+        r.map(|scan| scan.overlay)
+    }
+
+    /// [`Trackers::scan`] while `s`'s queue is free, else a cold read-only
+    /// walk. Never waits.
+    pub(crate) fn look(&self, s: &SessionId, repo: &RepoName) -> Result<Overlay> {
+        let warm = self
+            .core
+            .locks
+            .try_session(s, "reconcile", || self.scan(s, repo));
+        match warm {
+            Some(Ok(o)) => Ok(o),
+            _ => self.cold(s, repo),
+        }
+    }
+
     fn cold(&self, s: &SessionId, repo: &RepoName) -> Result<Overlay> {
         let ws = workspace(self.core, s, repo)?;
         let base = base_of(self.core, &ws.base)?;
@@ -607,27 +640,7 @@ impl<'a> Trackers<'a> {
 /// only. Never waits for the queue [实现时补的决定].
 impl OverlaySource for Trackers<'_> {
     fn last(&self, session: &SessionId, repo: &RepoName) -> Option<Overlay> {
-        let warm = self.core.locks.try_session(session, "reconcile", || {
-            let core = self.core;
-            let ws = workspace(core, session, repo)?;
-            let base = base_of(core, &ws.base)?;
-            let wref = WorkspaceRef {
-                session,
-                repo,
-                root: &ws.path,
-                config: repo_cfg(core, repo)?,
-                git: git_of(core, repo)?,
-                store: &core.store,
-            };
-            let mut t = self.take(session, repo, &ws);
-            let r = strata_overlay::compute(&wref, &base, &mut t.tracker, None);
-            self.put(session, repo, t);
-            r.map(|scan| scan.overlay)
-        });
-        match warm {
-            Some(Ok(o)) => Some(o),
-            _ => self.cold(session, repo).ok(),
-        }
+        self.look(session, repo).ok()
     }
 
     fn needs_full(&self, session: &SessionId, repo: &RepoName) -> bool {
@@ -1185,6 +1198,10 @@ pub(crate) fn repo_of(p: &Params) -> Option<RepoName> {
             _ => None,
         }
     }
+    fn one_repo(group: &strata_types::ReleaseGroup) -> Option<&RepoName> {
+        let first = group.batches.first().map(|b| &b.repo);
+        first.filter(|repo| group.batches.iter().all(|b| &b.repo == *repo))
+    }
     let repo = match p {
         Params::New(p) => only(&p.repos),
         Params::Add(p) => only(&p.repos),
@@ -1192,12 +1209,8 @@ pub(crate) fn repo_of(p: &Params) -> Option<RepoName> {
         Params::Checkpoint(p) => Some(&p.repo),
         Params::Restore(p) => Some(&p.repo),
         Params::DepsPropose(p) => Some(&p.repo),
-        Params::Publish(p) => p
-            .group
-            .batches
-            .first()
-            .map(|b| &b.repo)
-            .filter(|repo| p.group.batches.iter().all(|b| &b.repo == *repo)),
+        Params::Publish(p) => one_repo(&p.group),
+        Params::PublishPrepare(p) => one_repo(&p.group),
         Params::Push(p) => Some(&p.repo),
         Params::Gc(p) => p.repo.as_ref(),
         Params::ResolveMove(p) => Some(&p.repo),
@@ -1236,6 +1249,10 @@ impl<'d, 'a> Server<'d, 'a> {
 
     pub(crate) fn sessions(&self) -> &strata_session::Sessions<'a> {
         &self.d.sessions
+    }
+
+    pub(crate) fn trackers(&self) -> &'d Trackers<'a> {
+        self.trackers
     }
 
     pub(crate) fn upstream_best_effort(&self, id: &SessionId) -> Option<strata_types::Upstream> {
@@ -1377,7 +1394,12 @@ impl<'d, 'a> Server<'d, 'a> {
         // Even a failed multi-repo operation may already have changed proposals.
         if matches!(
             req.params,
-            Params::Publish(_) | Params::DepsPropose(_) | Params::DepsApprove(_) | Params::Sync(_)
+            Params::Publish(_)
+                | Params::PublishPrepare(_)
+                | Params::PublishExecute(_)
+                | Params::DepsPropose(_)
+                | Params::DepsApprove(_)
+                | Params::Sync(_)
         ) {
             core.notify.hint_proposals();
         }
@@ -1577,6 +1599,12 @@ impl<'d, 'a> Server<'d, 'a> {
                 let subjects = self.publish_preflight(&g, &messages, &already)?;
                 Ok(json!({ "repos": repos, "subjects": subjects, "already_published": already }))
             }
+            Params::PublishPrepare(p) => {
+                let messages = strata_publish::message::Messages { message: p.message.clone(), message_for: p.message_for.clone() };
+                crate::strict_plan::prepare(self, &p.group, &messages)
+            }
+            Params::PublishExecute(p) => crate::strict_plan::execute(self, &p.plan),
+            Params::PublishStatus(p) => crate::strict_plan::status(self, &p.plan),
             Params::Push(p) => self.push(&p.repo, p.shown.as_ref()),
             Params::Assign(p) => {
                 let repo = core.store.publish_record(p.group)?.and_then(|r| {
@@ -2587,7 +2615,7 @@ impl<'d, 'a> Server<'d, 'a> {
         }
     }
 
-    fn with_publish_ctx<T>(
+    pub(crate) fn with_publish_ctx<T>(
         &self,
         repo: &RepoName,
         f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
@@ -2715,26 +2743,7 @@ impl<'d, 'a> Server<'d, 'a> {
             // confirmation, the publish) goes through the decoration below,
             // so what landed before it stays in the envelope.
             let r = (|| {
-                let pinned = core.pinned(&repo)?;
-                let branch = repo_cfg(core, &repo)?.publish.branch.clone();
-                let token = if pinned.push && needs_confirm(&pinned) {
-                    // Review P1-15: the approval names origin's push URL read
-                    // now; publish checks it again under the repo lock.
-                    let url = git_of(core, &repo)?.push_url(resolve::SCENE_REMOTE)?;
-                    Some(require_validated(
-                        &core.confirmer,
-                        Action::PushDeploy {
-                            repo: repo.clone(),
-                            branch,
-                            url,
-                        },
-                    )?)
-                } else {
-                    None
-                };
-                if token.is_some() {
-                    crate::after_confirm(&core.config.paths.root);
-                }
+                let token = self.confirm_push(&repo)?;
                 writing();
                 let bound = token.as_ref().map(|_| shown.get(&repo).cloned().flatten());
                 let res = self.with_publish_ctx(&repo, |ctx| {
@@ -2750,16 +2759,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 res
             })();
             match r {
-                Ok(p) => done.push(json!({
-                    "repo": repo.as_str(),
-                    "id": p.id,
-                    "message_source": p.message_source,
-                    "commit": p.commit.as_str(),
-                    "checks_ran": p.checks_ran,
-                    "push": json_of(&p.push),
-                    "warnings": json_of(&p.warnings),
-                    "rebases": p.rebases.iter().map(|(s, r)| json!({ "session": s.as_str(), "report": json_of(r) })).collect::<Vec<_>>(),
-                })),
+                Ok(p) => done.push(published_json(&repo, &p)),
                 Err(e)
                     if e.code == Code::NoCommit
                         && let Some(v) = group
@@ -2773,36 +2773,63 @@ impl<'d, 'a> Server<'d, 'a> {
                     already.push(v);
                 }
                 Err(e) => {
-                    let e = strata_publish::gate::with_rerun_command(e, requested_group, requested_messages);
+                    let e = strata_publish::gate::with_rerun_command(
+                        e,
+                        requested_group,
+                        requested_messages,
+                    );
                     return Err(self.decorate_publish_error(e, &repo, done, already));
                 }
             }
         }
-        // `publish_bound` has finished its post-publish group rebase here, and
-        // this request holds no queue and no repo lock.
-        let fields = crate::auto_close::after_publish(
-            self,
-            &crate::auto_close::PublishCall {
-                group: requested_group,
-                baselines: &baselines,
-                published: &done,
-                already: &already,
-            },
-        );
-        let upstream: BTreeMap<_, _> = upstream_sessions
-            .iter()
+        Ok(self.published_reply(&crate::auto_close::PublishCall {
+            group: requested_group,
+            baselines: &baselines,
+            published: &done,
+            already: &already,
+        }))
+    }
+
+    /// The approval that `repo`'s push needs, asked for now; `None`: it needs
+    /// none.
+    pub(crate) fn confirm_push(&self, repo: &RepoName) -> Result<Option<ConfirmToken>> {
+        let core = self.core();
+        let pinned = core.pinned(repo)?;
+        let branch = repo_cfg(core, repo)?.publish.branch.clone();
+        if !(pinned.push && needs_confirm(&pinned)) {
+            return Ok(None);
+        }
+        // Review P1-15: the approval names origin's push URL read now;
+        // publish checks it again under the repo lock.
+        let url = git_of(core, repo)?.push_url(resolve::SCENE_REMOTE)?;
+        let repo = repo.clone();
+        let action = Action::PushDeploy { repo, branch, url };
+        let token = require_validated(&core.confirmer, action)?;
+        crate::after_confirm(&core.config.paths.root);
+        Ok(Some(token))
+    }
+
+    /// The reply of a publish that ran to its end: what it did, then the
+    /// auto-close of its sessions. Every publish of the call has finished its
+    /// post-publish rebase here, and this request holds no queue and no repo
+    /// lock.
+    pub(crate) fn published_reply(&self, call: &crate::auto_close::PublishCall<'_>) -> Value {
+        let fields = crate::auto_close::after_publish(self, call);
+        let upstream: BTreeMap<_, _> = call
+            .baselines
+            .keys()
             .filter_map(|s| match fields.before.get(s) {
                 // Closed: the read taken before teardown, or nothing at all.
                 Some(before) => before.clone().map(|u| (s, u)),
                 None => self.upstream_best_effort(s).map(|u| (s, u)),
             })
             .collect();
-        let mut data = json!({ "published": done, "already_published": already });
+        let mut data = json!({ "published": call.published, "already_published": call.already });
         if !upstream.is_empty() {
             data["upstream"] = json_of(&upstream);
         }
         fields.apply(&mut data);
-        Ok(data)
+        data
     }
 
     fn publish_preflight(
@@ -2844,7 +2871,7 @@ impl<'d, 'a> Server<'d, 'a> {
     /// `detail.landed` after a written commit, `published_before` (the
     /// repos of this call that landed) and `already_published` (the repos
     /// skipped as already landed). An `Unknown` is reported.
-    fn decorate_publish_error(
+    pub(crate) fn decorate_publish_error(
         &self,
         mut e: StrataError,
         repo: &RepoName,
@@ -3143,13 +3170,34 @@ fn landed_after_commit(repo: &RepoName, commit: Value, d: &Value) -> Value {
         "message_source": d.get("message_source"), "commit": commit, "checks_ran": checks, "push": push, "warnings": warnings, "rebases": [] })
 }
 
+/// One `published` entry.
+pub(crate) fn published_json(repo: &RepoName, p: &strata_publish::Published) -> Value {
+    let rebases = p
+        .rebases
+        .iter()
+        .map(|(s, r)| json!({ "session": s.as_str(), "report": json_of(r) }));
+    json!({
+        "repo": repo.as_str(),
+        "id": p.id,
+        "message_source": p.message_source,
+        "commit": p.commit.as_str(),
+        "checks_ran": p.checks_ran,
+        "push": json_of(&p.push),
+        "warnings": json_of(&p.warnings),
+        "rebases": rebases.collect::<Vec<_>>(),
+    })
+}
+
+/// A selector whose content has landed, with its `already_published` entry.
+type LandedSelector = (RepoPath, Value);
+
 /// Review-2 N1/N2: the group as `publish` will run it: each batch with the
 /// selectors whose content already landed dropped (`rerun_paths`), batches
 /// left with nothing removed, and the `already_published` entries of the
 /// repos none of whose batches remain. Read-only; `publish` and
 /// `publish_plan` share it, so the cli's TTY gate sees the same repos the
 /// publish will confirm.
-fn group_sources(group: &strata_types::ReleaseGroup) -> Vec<(SessionId, RepoName)> {
+pub(crate) fn group_sources(group: &strata_types::ReleaseGroup) -> Vec<(SessionId, RepoName)> {
     let unique: BTreeSet<(SessionId, RepoName)> = group
         .batches
         .iter()
@@ -3172,7 +3220,7 @@ fn rerun_plan(
     let mut kept = Vec::new();
     let mut landed: BTreeMap<RepoName, Value> = BTreeMap::new();
     for b in &group.batches {
-        let (paths, proof) = rerun_paths(core, rows, b).map_err(|mut e| {
+        let (paths, proofs) = rerun_paths(core, rows, b).map_err(|mut e| {
             // Review-2 N6: nothing is written yet; earlier landings found so far stay visible.
             if let Some(d) = e.detail.get_or_insert_with(|| json!({})).as_object_mut()
                 && !landed.is_empty()
@@ -3186,7 +3234,7 @@ fn rerun_plan(
             e
         })?;
         if paths.is_empty()
-            && let Some(v) = proof
+            && let Some((_, v)) = proofs.into_iter().next()
         {
             landed.insert(b.repo.clone(), refresh_refused(core, b, v));
         } else {
@@ -3203,7 +3251,7 @@ fn rerun_plan(
 }
 
 /// Review-2 N1: which selectors of `b` still go to stage on a re-run, and
-/// the `already_published` entry of the newest proof for those that do not.
+/// for each of the others the `already_published` entry of its newest proof.
 /// Per selector, with stage's own selection rules (`strata_publish::selection::selects`): one
 /// that picks any checkpoint entry (new or changed content, exact path,
 /// rename source or anything under a directory) is kept. One that picks
@@ -3217,31 +3265,27 @@ fn rerun_plan(
 /// [实现时补的决定]. Rename/type pairs are unaffected: a dropped selector
 /// picked no entry. A checkpoint that cannot be read keeps the batch as is
 /// (stage reports it). Read-only; git errors are returned before any write.
-fn rerun_paths(
+pub(crate) fn rerun_paths(
     core: &Core,
     rows: &[strata_store::PublishRecord],
     b: &strata_types::Batch,
-) -> Result<(Vec<RepoPath>, Option<Value>)> {
+) -> Result<(Vec<RepoPath>, Vec<LandedSelector>)> {
     let Ok(cp) = core.store.checkpoint(&b.session, b.checkpoint) else {
-        return Ok((b.paths.clone(), None));
+        return Ok((b.paths.clone(), Vec::new()));
     };
     let mut keep = Vec::new();
-    let mut proof: Option<Value> = None;
+    let mut proofs = Vec::new();
     for p in &b.paths {
         if strata_publish::selection::selects(&cp, p) {
             keep.push(p.clone());
             continue;
         }
         match landed_content(core, rows, b, &cp.base.tree, p)? {
-            Some(v) => {
-                if proof.is_none() {
-                    proof = Some(v);
-                }
-            }
+            Some(v) => proofs.push((p.clone(), v)),
             None => keep.push(p.clone()),
         }
     }
-    Ok((keep, proof))
+    Ok((keep, proofs))
 }
 
 /// The newest `Done` row in which `b`'s session committed files at or under
@@ -3319,7 +3363,10 @@ fn landed_content(
 /// at or under the other: review-2 N1), as an `already_published` entry
 /// `{repo, publish, commit, push}`. Used only after stage said `NoCommit`
 /// (nothing differs from the chain), so no content is lost.
-fn landed_before(rows: &[strata_store::PublishRecord], b: &strata_types::Batch) -> Option<Value> {
+pub(crate) fn landed_before(
+    rows: &[strata_store::PublishRecord],
+    b: &strata_types::Batch,
+) -> Option<Value> {
     use strata_publish::selection::at_or_under;
     rows.iter().rev().find_map(|r| {
         if r.phase != PublishPhase::Done {
@@ -3343,7 +3390,7 @@ fn landed_before(rows: &[strata_store::PublishRecord], b: &strata_types::Batch) 
 /// reached `origin/<publish.branch>` since, it reads `Pushed` with
 /// `landed_later: true`. Read-only; the row is not touched, and any git error
 /// leaves the entry as it was.
-fn refresh_refused(core: &Core, b: &strata_types::Batch, mut entry: Value) -> Value {
+pub(crate) fn refresh_refused(core: &Core, b: &strata_types::Batch, mut entry: Value) -> Value {
     if entry
         .get("push")
         .and_then(|p| p.get("kind"))

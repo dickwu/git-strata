@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 40 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，`snapshot_create` / `snapshot_show` / `snapshot_list` / `snapshot_drop` 是快照加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 43 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，`snapshot_create` / `snapshot_show` / `snapshot_list` / `snapshot_drop` 是快照加的，`publish_prepare` / `publish_execute` / `publish_status` 是严格发布计划加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -109,6 +109,9 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `snapshot_show` | 一个快照的清单、保护状态与占用者 | 是 |
 | `snapshot_list` | 从 store 列出快照 | 是 |
 | `snapshot_drop` | `session::release_snapshot`：排所属会话的队列，删除快照的 refs，再放开它钉住的对象 | 否 |
+| `publish_prepare` | `publish::strict::prepare`：把一个 group 里每个要提交的仓库钉成一份计划并存下；不提交，不动链，不推送（见 Strict publish plans） | 否 |
+| `publish_execute` | 执行一份计划里还没做的部分：逐仓库重新验证，按配置确认、提交、推送。计划 id 不是凭据 | 否 |
+| `publish_status` | 一份计划的内容、有效性与各仓库的执行状态 | 是 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -154,6 +157,9 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `snapshot_show` | `{ "snapshot": SnapshotId }` | 同 `snapshot_create` |
 | `snapshot_list` | `{ "session"?: SessionId\|null, "all"?: bool }` | `{snapshots: [行]}`，新的在前，见 Snapshots |
 | `snapshot_drop` | `{ "snapshot": SnapshotId }` | `{snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced}`，见 Snapshots |
+| `publish_prepare` | `{ "group": ReleaseGroup, "message"?: String, "message_for"?: {RepoName: String} }`（同 `publish_plan`） | 计划文档，见 Strict publish plans |
+| `publish_execute` | `{ "plan": PlanId }` | 同 `publish`，另带 `plan_id` 与 `state` |
+| `publish_status` | `{ "plan": PlanId }` | 计划文档，见 Strict publish plans |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -1605,7 +1611,7 @@ is `{id, kind, origin, repo, session, started, elapsed_ms, step_elapsed_ms}`
 
 | `kind` | Shown while | Fields | Step timer |
 | --- | --- | --- | --- |
-| `move` | a `move_workspace*` runs (session observer). `sync`'s move begins as `sync_one` enters the repo lock; the session layer's move of the same session and repo joins it, so one move is one entry | `cause`: `catch_up`, `publish`, `sync`, `deps` or `replay`, from the method of the request it runs for (background work is `catch_up`); `phase`: `checkpoint`, `prepare`, `recheck`, `swap`, `pin`, `record`, `old_tree`, or null before the checkpoint | the move |
+| `move` | a `move_workspace*` runs (session observer). `sync`'s move begins as `sync_one` enters the repo lock; the session layer's move of the same session and repo joins it, so one move is one entry | `cause`: `catch_up`, `publish`, `sync`, `deps` or `replay`, from the method of the request it runs for (`publish_execute` counts as `publish`, background work is `catch_up`); `phase`: `checkpoint`, `prepare`, `recheck`, `swap`, `pin`, `record`, `old_tree`, or null before the checkpoint | the move |
 | `deps_rollout` | `deps_approve` holds its repo lock for the rollout | `sessions`, `done`; `session` is the one it moves now (null between moves) | from the rollout's start to its first move, then restarted at each session move |
 | `base_build` | a base is registered under the repo lock (session observer) | `tree` | the build |
 | `session_create` | `new` or `add` runs (session observer) | `repos`, `step` (`new`: `head`, `base`, `enroll`, `root`, `workspace`, `seed_caches`, `git`, `pin`, `seed_files`, `finalize`, `observe`; `add`: `head`, `base`, `build`, `record`, `observe`); `repo` is null | restarted at each step |
@@ -1977,3 +1983,77 @@ its dry run counts them.
 
 Tests: `tests/snapshot.rs`, `tests/snapshot_end.rs`, and the parameter cases in
 `tests/rpc.rs`.
+
+## Strict publish plans
+
+`publish_prepare`, `publish_execute` and `publish_status` expose the strict plans
+of `strata-publish` (publish.md "Strict publish plans"). Feature
+`publish.strict_plan` advertises all three; a daemon without it answers
+`UnknownMethod`. `src/strict_plan/` adds the filter for what has landed, the
+stored plan, one run at a time and the wire shapes. `publish` and `publish_plan`
+behave as before.
+
+**`publish_prepare`** drops the selectors whose content has landed, as `publish`
+does, and keeps their proofs. A proof counts while its commit is on the chain or at
+origin; without one the selector is pinned like the others. It then pins the repos
+that are left in name order, each under the queues of its sessions and the repo
+lock, after a fetch. A plan is stored only when every repo could be pinned, and it
+can be run for 24 hours (`PLAN_KEEP`). When everything had landed there is nothing
+to run: the reply has `state: "done"` and the proofs, nothing is stored, and
+`plan_id`, `created` and `expires` are null.
+
+**`publish_status`** waits for no queue and no lock, fetches nothing and writes
+nothing. It also answers for a plan that is running, done or past its expiry,
+until gc deletes the plan (store.md "Publish plans (schema v10)").
+
+**`publish_execute`** delivers what is left:
+
+1. A plan has one run at a time. A second caller gets `Busy` `plan_running` at
+   once and starts nothing.
+2. A repo that has its commit is reported in `already_published` and left alone,
+   also when its push was refused: a run never pushes such a commit again.
+   `git-strata push` does.
+3. A repo whose outcome is not known is looked up at origin. While that proves
+   nothing the answer is `Unknown` `plan_unknown`. No repo of the plan is started,
+   and what is there stays as it is.
+4. Every repo that is left is verified, and so is every repo where all that was
+   asked for had landed. A problem in the last one refuses the run before anyone
+   is asked and before the first commit.
+5. Then repo by repo, in the plan's order: the confirmation of §5.5 if the push
+   needs one, the checks of the plan again under the repo lock, the commit, the
+   push. The id only names the plan. It approves nothing, and an approval given for
+   one run or one repo counts for no other.
+6. The first failure ends the run. Its detail has `published_before` and
+   `already_published` like that of `publish`, `plan`, and in `plan_state` how far
+   the plan is (`state` below). The next `publish_execute` goes on with the repos
+   that have no commit yet, under the same checks.
+7. A run that reaches its end judges the sessions for auto-close, as `publish`
+   does.
+
+**The document** that `publish_prepare` and `publish_status` answer. Every key is
+always present; one that does not apply is null.
+
+| Key | Meaning |
+| --- | --- |
+| `plan_id`, `created`, `expires` | The plan |
+| `state` | How far the runs got: `not_started`, `running`, `partial`, `done` or `unknown`. It does not say whether the rest can run; `validity` does |
+| `validity` | `{ok, problems}`: whether a run could start what is left, by what is known here. Each problem is the refusal a run would give (`code`, `message`, `detail`) with its `repo`. Origin may have moved since, so only a run gives the final answer. Null while the plan runs, while an outcome is not known, and when nothing is left |
+| `repos` | One entry per repo that gets a commit: its `PlanRepo` (types.md "Publish plans"), with the keys below |
+| `repos[].batches[].files`, `repos[].diff` | The first 200 entries each. `files_total` and `diff_total` are exact |
+| `repos[].checks` | `{commands, siblings}`: the commands that will run, and the pinned version of each repo of `check_siblings` |
+| `repos[].confirm` | A run will ask a human before this repo's push |
+| `repos[].execution` | `{state, publish, commit, push}`. `state` is `not_started`, `committed` (the repo does not push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it) or `unknown` |
+| `landed` | The selectors that need no commit: `{repo, session, checkpoint, path, publish, commit, push}` |
+
+| `code`, `detail.reason` | When |
+| --- | --- |
+| `InvalidInput`, `no_such_plan` | No plan has this id: a wrong id, or gc deleted it |
+| `Busy`, `plan_running` | Another call runs the plan (`plan`, `fix`) |
+| `Unknown`, `plan_unknown` | What an earlier run did in a repo is not known (`plan`, `publish`, `commit`, `push`, `fix`) |
+| `HeadMoved`, `plan_target_moved` and `Drift`, `plan_expired` | A pinned fact is another one now (publish.md "Strict publish plans"). The plan stays as it is and is never rebuilt; `fix` is the command that makes a new one |
+
+`publish_prepare` gives the refusals of `publish`, and `Busy`
+`workspace_changing` when a file is written while it is being pinned. The `fix` of
+`baseline_moved` names the `--prepare` command.
+
+Tests: `tests/strict_plan.rs`, and the parameter cases in `tests/rpc.rs`.
