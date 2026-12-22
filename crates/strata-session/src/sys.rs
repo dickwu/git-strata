@@ -24,7 +24,12 @@ pub(crate) fn real_dir_io(p: &Path) -> io::Result<PathBuf> {
     let c = CString::new(p.as_os_str().as_bytes())
         .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
     // SAFETY: c is a valid NUL-terminated string; the fd is closed below.
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -46,7 +51,10 @@ pub(crate) fn real_dir_io(p: &Path) -> io::Result<PathBuf> {
 pub(crate) fn lstat(p: &Path) -> io::Result<Option<Metadata>> {
     match std::fs::symlink_metadata(p) {
         Ok(m) => Ok(Some(m)),
-        Err(e) if e.raw_os_error() == Some(libc::ENOENT) || e.raw_os_error() == Some(libc::ENOTDIR) => {
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOENT)
+                || e.raw_os_error() == Some(libc::ENOTDIR) =>
+        {
             Ok(None)
         }
         Err(e) => Err(e),
@@ -79,7 +87,11 @@ pub(crate) fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
     }
     a.iter().zip(b.iter()).all(|(x, y)| {
         let (x, y) = (x.as_os_str().as_bytes(), y.as_os_str().as_bytes());
-        if fold { x.eq_ignore_ascii_case(y) } else { x == y }
+        if fold {
+            x.eq_ignore_ascii_case(y)
+        } else {
+            x == y
+        }
     })
 }
 
@@ -95,7 +107,8 @@ pub(crate) fn random_hex(bytes: usize) -> String {
 /// A RepoPath from a path this crate composes itself.
 pub(crate) fn rp(s: impl Into<String>) -> strata_types::RepoPath {
     let s = s.into();
-    strata_types::RepoPath::try_from(s.clone()).unwrap_or_else(|e| panic!("composed path {s:?} is not a RepoPath: {e:?}"))
+    strata_types::RepoPath::try_from(s.clone())
+        .unwrap_or_else(|e| panic!("composed path {s:?} is not a RepoPath: {e:?}"))
 }
 
 pub(crate) fn random_session_id() -> SessionId {

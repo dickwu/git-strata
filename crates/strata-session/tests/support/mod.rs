@@ -388,7 +388,10 @@ impl TestLock {
     }
 
     pub fn holds_of(&self, repo: &str) -> usize {
-        self.holds().iter().filter(|h| h.repo.as_str() == repo).count()
+        self.holds()
+            .iter()
+            .filter(|h| h.repo.as_str() == repo)
+            .count()
     }
 
     pub fn set_wait(&self, d: Duration) {
@@ -410,7 +413,10 @@ impl TestLock {
             held = self.cv.wait(held).unwrap();
         }
         held.insert(repo.to_string(), std::thread::current().id());
-        HoldGuard { lock: self, repo: repo.to_string() }
+        HoldGuard {
+            lock: self,
+            repo: repo.to_string(),
+        }
     }
 }
 
@@ -459,21 +465,30 @@ impl TestLock {
         );
         if self.busy_next.load(Ordering::SeqCst) > 0 {
             self.busy_next.fetch_sub(1, Ordering::SeqCst);
-            return Err(StrataError::new(Code::Busy, format!("repo {repo} write lock is busy")));
+            return Err(StrataError::new(
+                Code::Busy,
+                format!("repo {repo} write lock is busy"),
+            ));
         }
         let deadline = std::time::Instant::now() + wait;
         let mut held = self.held.lock().unwrap();
         while held.contains_key(repo.as_str()) {
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(StrataError::new(Code::Busy, format!("repo {repo} write lock is busy")));
+                return Err(StrataError::new(
+                    Code::Busy,
+                    format!("repo {repo} write lock is busy"),
+                ));
             }
             held = self.cv.wait_timeout(held, deadline - now).unwrap().0;
         }
         held.insert(repo.as_str().to_string(), std::thread::current().id());
         drop(held);
         HELD.with(|h| h.borrow_mut().insert(repo.as_str().to_string()));
-        self.holds.lock().unwrap().push(Hold { repo: repo.clone(), thread: std::thread::current().id() });
+        self.holds.lock().unwrap().push(Hold {
+            repo: repo.clone(),
+            thread: std::thread::current().id(),
+        });
         let hook = self.on_enter.lock().unwrap().take();
         if let Some(mut h) = hook {
             h(repo);
@@ -545,7 +560,15 @@ impl Fx {
             repos.insert(repo_name(n), sb.config(&main));
         }
         let root = sb.root.join("strata");
-        let config = Config { paths: Paths { root }, repos, status: Default::default(), dev_ports: Default::default(), publish: Default::default(), webhooks: BTreeMap::new(), store: Default::default() };
+        let config = Config {
+            paths: Paths { root },
+            repos,
+            status: Default::default(),
+            dev_ports: Default::default(),
+            publish: Default::default(),
+            webhooks: BTreeMap::new(),
+            store: Default::default(),
+        };
         Fx::from_parts(sb, config)
     }
 
@@ -554,7 +577,11 @@ impl Fx {
         let checkouts: Vec<&Path> = config.repos.values().map(|r| r.path.as_path()).collect();
         let store = Store::open(&config.paths.root, &checkouts).expect("open store");
         let mut fx = Fx {
-            names: config.repos.keys().map(|r| r.as_str().to_string()).collect(),
+            names: config
+                .repos
+                .keys()
+                .map(|r| r.as_str().to_string())
+                .collect(),
             gits: BTreeMap::new(),
             env: sb.install_env(),
             lock: TestLock::default(),
@@ -577,8 +604,15 @@ impl Fx {
     }
 
     pub fn sessions(&self) -> Sessions<'_> {
-        Sessions::open(&self.config, &self.gits, self.store(), &self.lock, &self.env, &self.before)
-            .expect("Sessions::open")
+        Sessions::open(
+            &self.config,
+            &self.gits,
+            self.store(),
+            &self.lock,
+            &self.env,
+            &self.before,
+        )
+        .expect("Sessions::open")
     }
 
     pub fn store(&self) -> &Store {
@@ -587,12 +621,21 @@ impl Fx {
 
     pub fn close_store(&mut self) {
         let s = self.store.take().expect("store is open");
-        Arc::try_unwrap(s).ok().expect("store still shared").close().unwrap();
+        Arc::try_unwrap(s)
+            .ok()
+            .expect("store still shared")
+            .close()
+            .unwrap();
     }
 
     pub fn reopen_store(&mut self) {
         assert!(self.store.is_none());
-        let checkouts: Vec<&Path> = self.config.repos.values().map(|r| r.path.as_path()).collect();
+        let checkouts: Vec<&Path> = self
+            .config
+            .repos
+            .values()
+            .map(|r| r.path.as_path())
+            .collect();
         // Other test threads fork children (git, install scripts) that hold
         // the old LOCK description between fork and exec, so the flock can
         // read Busy for a moment after close: retry briefly.
@@ -659,7 +702,10 @@ impl Fx {
     /// gitio's fetch writes.
     pub fn refs(&self, repo: &str) -> String {
         self.sb
-            .git(&self.main(repo), &["for-each-ref", "--format=%(refname) %(objectname)"])
+            .git(
+                &self.main(repo),
+                &["for-each-ref", "--format=%(refname) %(objectname)"],
+            )
             .lines()
             .filter(|l| !l.starts_with("refs/strata/remotes/"))
             .collect::<Vec<_>>()
@@ -667,7 +713,14 @@ impl Fx {
     }
 
     pub fn pins(&self, repo: &str) -> String {
-        self.sb.git(&self.main(repo), &["for-each-ref", "--format=%(refname) %(objectname)", "refs/strata/pins/"])
+        self.sb.git(
+            &self.main(repo),
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/strata/pins/",
+            ],
+        )
     }
 
     /// One critical section under `repo`'s lock from the test, with the
@@ -721,8 +774,19 @@ impl MainSnap {
                     continue;
                 }
                 let m = fs::symlink_metadata(&p).unwrap();
-                let bytes = if m.is_file() { fs::read(&p).unwrap_or_default() } else { Vec::new() };
-                out.push((rel, m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), bytes));
+                let bytes = if m.is_file() {
+                    fs::read(&p).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                out.push((
+                    rel,
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    bytes,
+                ));
                 if m.is_dir() {
                     go(base, &p, out);
                 }
@@ -730,7 +794,10 @@ impl MainSnap {
         }
         go(&main, &main, &mut tree);
         tree.sort();
-        let common = sb.git(&main, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let common = sb.git(
+            &main,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        );
         let g = PathBuf::from(common);
         let gitdir = PathBuf::from(sb.git(&main, &["rev-parse", "--absolute-git-dir"]));
         let mut git = Vec::new();
@@ -740,14 +807,28 @@ impl MainSnap {
                 git.push(e);
             }
         }
-        git.push(("config".into(), "file".into(), 0, 0, String::new(), fs::read(g.join("config")).unwrap()));
+        git.push((
+            "config".into(),
+            "file".into(),
+            0,
+            0,
+            String::new(),
+            fs::read(g.join("config")).unwrap(),
+        ));
         let im = fs::metadata(gitdir.join("index")).unwrap();
         MainSnap {
             tree,
             git,
-            index: (im.mtime(), im.mtime_nsec(), fs::read(gitdir.join("index")).unwrap()),
+            index: (
+                im.mtime(),
+                im.mtime_nsec(),
+                fs::read(gitdir.join("index")).unwrap(),
+            ),
             refs: sb
-                .git(&main, &["for-each-ref", "--format=%(refname) %(objectname)"])
+                .git(
+                    &main,
+                    &["for-each-ref", "--format=%(refname) %(objectname)"],
+                )
                 .lines()
                 .filter(|l| !l.starts_with("refs/strata/remotes/"))
                 .collect::<Vec<_>>()
@@ -761,7 +842,10 @@ pub fn sid(s: &str) -> SessionId {
 }
 
 pub fn detail_str<'a>(e: &'a StrataError, key: &str) -> Option<&'a str> {
-    e.detail.as_ref().and_then(|d| d.get(key)).and_then(|v| v.as_str())
+    e.detail
+        .as_ref()
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_str())
 }
 
 pub fn reason(e: &StrataError) -> Option<&str> {
@@ -787,7 +871,11 @@ pub fn snapshot(dir: &Path) -> Vec<Entry> {
             let rel = p.strip_prefix(base).unwrap().to_string_lossy().into_owned();
             let ft = m.file_type();
             let (kind, link, bytes) = if ft.is_symlink() {
-                ("link", fs::read_link(&p).unwrap().to_string_lossy().into_owned(), Vec::new())
+                (
+                    "link",
+                    fs::read_link(&p).unwrap().to_string_lossy().into_owned(),
+                    Vec::new(),
+                )
             } else if ft.is_dir() {
                 ("dir", String::new(), Vec::new())
             } else if ft.is_file() {
@@ -795,7 +883,14 @@ pub fn snapshot(dir: &Path) -> Vec<Entry> {
             } else {
                 ("special", String::new(), Vec::new())
             };
-            out.push((rel, kind.to_string(), if ft.is_dir() { 0 } else { m.len() }, m.permissions().mode(), link, bytes));
+            out.push((
+                rel,
+                kind.to_string(),
+                if ft.is_dir() { 0 } else { m.len() },
+                m.permissions().mode(),
+                link,
+                bytes,
+            ));
             if ft.is_dir() {
                 go(base, &p, out);
             }
@@ -820,7 +915,9 @@ impl DiskImage {
         let mount = sb.root.join(format!("{name}-mnt"));
         fs::create_dir_all(&mount).unwrap();
         let st = Command::new("hdiutil")
-            .args(["create", "-quiet", "-size", "64m", "-fs", fs_type, "-volname", name])
+            .args([
+                "create", "-quiet", "-size", "64m", "-fs", fs_type, "-volname", name,
+            ])
             .arg(&img)
             .status()
             .unwrap();
@@ -831,20 +928,29 @@ impl DiskImage {
             .arg(&img)
             .output()
             .unwrap();
-        assert!(out.status.success(), "hdiutil attach: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "hdiutil attach: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let dev = String::from_utf8_lossy(&out.stdout)
             .lines()
             .next()
             .and_then(|l| l.split_whitespace().next())
             .unwrap()
             .to_string();
-        DiskImage { mount: fs::canonicalize(&mount).unwrap(), dev }
+        DiskImage {
+            mount: fs::canonicalize(&mount).unwrap(),
+            dev,
+        }
     }
 }
 
 impl Drop for DiskImage {
     fn drop(&mut self) {
-        let _ = Command::new("hdiutil").args(["detach", "-force", "-quiet", &self.dev]).status();
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force", "-quiet", &self.dev])
+            .status();
     }
 }
 
@@ -855,7 +961,11 @@ impl Fx {
     pub fn from_parts_unchecked(sb: Sandbox, config: Config) -> Fx {
         let store = Store::open(&config.paths.root, &[]).expect("open store");
         let mut fx = Fx {
-            names: config.repos.keys().map(|r| r.as_str().to_string()).collect(),
+            names: config
+                .repos
+                .keys()
+                .map(|r| r.as_str().to_string())
+                .collect(),
             gits: BTreeMap::new(),
             env: sb.install_env(),
             lock: TestLock::default(),

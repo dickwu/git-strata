@@ -5,8 +5,8 @@ use std::time::{Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath, SessionId,
-    TreeOid,
+    AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
+    SessionId, TreeOid,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,7 +156,9 @@ pub enum Action {
         #[serde(default, serialize_with = "ser_display_url")]
         url: String,
     },
-    DepsApprove { proposal: ProposalId },
+    DepsApprove {
+        proposal: ProposalId,
+    },
     /// `kept_trees`: rm-followups §1.4 G4 item 5, the kept pre-move trees
     /// with a late-write notice the discard also throws away (read before
     /// the prompt and named on it; `rm` binds the token to the same list).
@@ -165,7 +167,9 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         kept_trees: Vec<KeptTreeRef>,
     },
-    ConfigRelax { repo: RepoId },
+    ConfigRelax {
+        repo: RepoId,
+    },
 }
 
 /// A kept pre-move tree named on `rm --discard`'s prompt.
@@ -181,7 +185,9 @@ pub struct KeptTreeRef {
 /// becomes `***`; anything else is kept as is. The binding itself always
 /// compares the full URL. [实现时补的决定] (review P1-15)
 pub fn display_url(url: &str) -> String {
-    let Some(i) = url.find("://") else { return url.to_string() };
+    let Some(i) = url.find("://") else {
+        return url.to_string();
+    };
     let rest = &url[i + 3..];
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     match rest[..end].rfind('@') {

@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering;
 
+use strata_store::Store;
 #[allow(unused_imports)]
 pub use strata_store::sql::{Connection, OptionalExtension, Value, params};
-use strata_store::Store;
 use strata_types::{Code, StrataError};
 use tempfile::TempDir;
 
@@ -43,12 +43,19 @@ pub struct Env {
 }
 
 pub fn env() -> Env {
-    let dir = tempfile::Builder::new().prefix("strata-store-").tempdir().expect("tempdir");
+    let dir = tempfile::Builder::new()
+        .prefix("strata-store-")
+        .tempdir()
+        .expect("tempdir");
     let base = fs::canonicalize(dir.path()).unwrap();
     let root = base.join("strata");
     let checkout = base.join("checkout");
     fs::create_dir(&checkout).unwrap();
-    Env { dir, root, checkout }
+    Env {
+        dir,
+        root,
+        checkout,
+    }
 }
 
 impl Env {
@@ -85,7 +92,8 @@ pub struct Gate(PathBuf);
 impl Gate {
     pub fn store(&self, on: bool, _: Ordering) {
         let c = connect(&self.0);
-        c.execute("UPDATE strata_gc_gate SET active = ?1", [on as i64]).expect("set gc gate");
+        c.execute("UPDATE strata_gc_gate SET active = ?1", [on as i64])
+            .expect("set gc gate");
     }
 }
 
@@ -124,9 +132,17 @@ pub fn raw(db: &Path, gc: bool) -> (Raw, Gate) {
     c.execute_batch("PRAGMA foreign_keys = 1;").unwrap();
     let gate = Gate(db.to_path_buf());
     if gc {
-        c.execute("UPDATE strata_gc_gate SET active = 1", ()).expect("open gc gate");
+        c.execute("UPDATE strata_gc_gate SET active = 1", ())
+            .expect("open gc gate");
     }
-    (Raw { c: Some(c), gate: gate.clone(), opened: true }, gate)
+    (
+        Raw {
+            c: Some(c),
+            gate: gate.clone(),
+            opened: true,
+        },
+        gate,
+    )
 }
 
 /// A read-only raw connection (`PRAGMA query_only`; Turso ignores the
@@ -209,7 +225,14 @@ pub fn listing(dir: &Path) -> Vec<PathBuf> {
 pub fn run_child(test: &str, envs: &[(&str, &str)]) -> std::process::Output {
     let exe = std::env::current_exe().unwrap();
     let mut cmd = Command::new(exe);
-    cmd.args(["--exact", test, "--nocapture", "--test-threads=1", "--include-ignored"]).env(CHILD_ENV, "1");
+    cmd.args([
+        "--exact",
+        test,
+        "--nocapture",
+        "--test-threads=1",
+        "--include-ignored",
+    ])
+    .env(CHILD_ENV, "1");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -236,7 +259,17 @@ impl Image {
         let mount = dir.path().join("mnt");
         fs::create_dir(&mount).unwrap();
         let st = Command::new("hdiutil")
-            .args(["create", "-size", "64m", "-fs", fs_name, "-volname", "STRATATEST", "-type", "UDIF"])
+            .args([
+                "create",
+                "-size",
+                "64m",
+                "-fs",
+                fs_name,
+                "-volname",
+                "STRATATEST",
+                "-type",
+                "UDIF",
+            ])
             .arg(&img)
             .status()
             .unwrap();
@@ -256,6 +289,9 @@ impl Image {
 impl Drop for Image {
     fn drop(&mut self) {
         let _w = spawn_window();
-        let _ = Command::new("hdiutil").args(["detach", "-force"]).arg(&self.mount).status();
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-force"])
+            .arg(&self.mount)
+            .status();
     }
 }

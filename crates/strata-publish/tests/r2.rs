@@ -310,7 +310,10 @@ fn second_publish_uses_b_when_main_tip_does_not_include_first_publish() {
             fx.sb
                 .git(&fx.main("tool"), &["push", "origin", "HEAD:release"]);
             fx.cfg_mut("tool").publish.branch = "release".into();
-            assert!(fx.read_ref("tool", "refs/strata/remotes/origin/release").is_none());
+            assert!(
+                fx.read_ref("tool", "refs/strata/remotes/origin/release")
+                    .is_none()
+            );
         }
         let s = fx.new_session(&["tool"]);
         fx.edit(&s, "tool", &[("first", b"first")]);
