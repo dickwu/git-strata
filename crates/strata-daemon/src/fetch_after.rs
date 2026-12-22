@@ -130,7 +130,9 @@ impl Core {
         branch: &str,
         tip: &CommitOid,
     ) -> Vec<u64> {
-        let ids = strata_publish::reconcile_unknown_at(&self.store, git, repo, branch, tip);
+        let mut ids = self.recover_plans_locked(git, repo, branch);
+        let landed = strata_publish::reconcile_unknown_at(&self.store, git, repo, branch, tip);
+        ids.extend(landed);
         self.clear_unknown_publish_warnings(&ids);
         ids
     }
@@ -144,9 +146,25 @@ impl Core {
         repo: &RepoName,
         branch: &str,
     ) -> Vec<u64> {
-        let ids = strata_publish::reconcile_unknown_from_tracking(&self.store, git, repo, branch);
+        let mut ids = self.recover_plans_locked(git, repo, branch);
+        let landed =
+            strata_publish::reconcile_unknown_from_tracking(&self.store, git, repo, branch);
+        ids.extend(landed);
         self.clear_unknown_publish_warnings(&ids);
         ids
+    }
+
+    /// What strict plans left open in `repo`, settled by their claims, the refs
+    /// here and the ref audit. This comes before the reconciliation by origin's
+    /// tip, which knows nothing of a commit that stayed local. Returns the
+    /// publish rows it closed. Caller holds `repo`'s write lock.
+    fn recover_plans_locked(&self, git: &Git, repo: &RepoName, branch: &str) -> Vec<u64> {
+        strata_publish::strict::recover(strata_publish::pending::Scope {
+            store: &self.store,
+            git,
+            repo,
+            branch,
+        })
     }
 
     /// §5.7 for one repo: take the repo write lock and advance its

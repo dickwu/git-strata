@@ -45,7 +45,10 @@ fn a_plan_is_prepared_read_back_run_once_and_then_only_reported() {
             "{repo:#}"
         );
         assert_eq!(repo["confirm"], false);
-        let idle = json!({ "state": "not_started", "publish": null, "commit": null, "push": null });
+        let idle = json!({
+            "state": "not_started", "publish": null, "commit": null, "push": null,
+            "attempts": 0, "steps": null, "stopped": null, "claimed": null, "updated": null,
+        });
         assert_eq!(repo["execution"], idle);
         assert_eq!(origin(&fx, "tool"), at_origin, "a plan pushes nothing");
         assert_eq!(delivered(&fx, &core, &s, "tool"), before);
@@ -61,8 +64,20 @@ fn a_plan_is_prepared_read_back_run_once_and_then_only_reported() {
         let commit = done["commit"].as_str().unwrap();
         assert_eq!(json!(fx.sb.tree_of(&fx.main("tool"), commit)), repo["tree"]);
         let after = status(server, &plan);
-        let execution = json!({ "state": "pushed", "publish": done["id"], "commit": commit, "push": { "kind": "Pushed" } });
-        assert_eq!(after["repos"][0]["execution"], execution);
+        let mut execution = after["repos"][0]["execution"].clone();
+        for at in ["claimed", "updated"] {
+            assert!(execution[at].take().is_string(), "{at}");
+        }
+        let steps = json!({
+            "commit": "done", "ref": "done", "push": "done", "rebase": "done",
+            "auto_close": "not_requested",
+        });
+        let ended = json!({
+            "state": "pushed", "publish": done["id"], "commit": commit,
+            "push": { "kind": "Pushed" }, "attempts": 1, "steps": steps, "stopped": null,
+            "claimed": null, "updated": null,
+        });
+        assert_eq!(execution, ended);
         assert_eq!(
             (&after["state"], &after["validity"]),
             (&json!("done"), &Value::Null)
@@ -228,6 +243,11 @@ fn two_callers_of_one_plan_get_one_run() {
                 (&now["state"], &now["validity"]),
                 (&json!("running"), &Value::Null)
             );
+            let execution = &now["repos"][0]["execution"];
+            assert_eq!(
+                (&execution["state"], &execution["steps"]["commit"]),
+                (&json!("running"), &json!("running"))
+            );
             first.join().unwrap()
         });
         let published = ok(first)["published"].clone();
@@ -281,6 +301,13 @@ fn a_run_stops_at_a_refused_push_and_the_next_goes_on_behind_it() {
             (&now["state"], &now["validity"]["ok"]),
             (&json!("partial"), &json!(true))
         );
+        // The refusal is the push's alone: the commit is done.
+        let steps = &now["repos"][1]["execution"]["steps"];
+        assert_eq!(
+            (&steps["commit"], &steps["ref"], &steps["push"]),
+            (&json!("done"), &json!("done"), &json!("rejected"))
+        );
+        assert_eq!(now["repos"][2]["execution"]["attempts"], 0);
         assert_eq!(
             (origin(&fx, "front"), origin(&fx, "tool")),
             (front.clone(), tool)

@@ -440,7 +440,7 @@ value; workers should use the accessor for subsequent passes.
 7. 每个 repo `Git::open(主 checkout)`。`repo_id` 撞车 → `NameTaken`，不听 socket。
 8. `Sessions::open` 一次。之后不再开。
 9. `session::recover`。然后才 gc：每个 repo 依次，持该 repo 的写锁调 `gc_repo(repo, GC_KEEP)`，再放开。gc 失败记进告警，不因此不听 socket。
-10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。然后把 `Unknown`（含刚改的）记进内存，供 status。不调用 `git push`，不重放。
+10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。不调用 `git push`，不重放。接着逐仓库拿写锁，先结算严格计划留下的认领（publish.md「Claims」），再按 tracking ref 对账其余的 `Unknown` 行；两者都只读 git 与 store 里的记录，不 fetch。证明不了的仍是 `Unknown`，最后才把它们记进内存告警，供 status。
 11. 隔离区非空，或 `worktrees` 不是目录 → `Quarantine` 告警，stderr 一行。
 12. 然后才 bind socket、听。
 13. 对已有的、tracked 的工作区 `Tracker::new(root, DEFAULT_DIRTY_CAPACITY)` 再 `watch`。
@@ -2011,11 +2011,22 @@ until gc deletes the plan (store.md "Publish plans (schema v10)").
 1. A plan has one run at a time. A second caller gets `Busy` `plan_running` at
    once and starts nothing.
 2. A repo that has its commit is reported in `already_published` and left alone,
-   also when its push was refused: a run never pushes such a commit again.
-   `git-strata push` does.
-3. A repo whose outcome is not known is looked up at origin. While that proves
-   nothing the answer is `Unknown` `plan_unknown`. No repo of the plan is started,
-   and what is there stays as it is.
+   also when its push was refused or never sent: a run never pushes such a commit
+   again. `git-strata push` does. An entry whose push was never sent has `stopped`
+   `Interrupted` beside `push: null`, which alone is a repo that does not push;
+   `publish` and `publish_plan` mark such a commit the same way. Once a push has
+   brought it to origin, the entry reads `Pushed`. A repo has one entry. When
+   several commits had landed, a plan names the newest one, and `publish` names
+   one that was never sent, if there is any. It does so too where the answer would
+   be `NoCommit` because no publish of its session explains another file of the
+   request. When `publish_prepare` refuses a repo, `detail.already_published` names
+   such a commit of it.
+3. What an earlier run left without an end is settled first (publish.md
+   "Claims"): from git, the ref audit and origin, never by doing it again. While
+   that proves nothing the answer is `Unknown` `plan_unknown`. When origin could not
+   be asked (its fetch failed, or another call holds the repo) and nothing here
+   tells, that error is the answer. Either way no repo of the plan is started, and
+   what is there stays as it is.
 4. Every repo that is left is verified, and so is every repo where all that was
    asked for had landed. A problem in the last one refuses the run before anyone
    is asked and before the first commit.
@@ -2030,20 +2041,23 @@ until gc deletes the plan (store.md "Publish plans (schema v10)").
 7. A run that reaches its end judges the sessions for auto-close, as `publish`
    does.
 
-**The document** that `publish_prepare` and `publish_status` answer. Every key is
-always present; one that does not apply is null.
+**The document** that `publish_prepare` and `publish_status` answer. A key that
+does not apply is null. Left out instead are `from` (no rename) and `content` (a
+deletion) of a file, `rules.push_url` of a repo that does not push, the `detail` of
+a problem that has none, and `stopped` and `landed_later` in `landed`.
 
 | Key | Meaning |
 | --- | --- |
 | `plan_id`, `created`, `expires` | The plan |
-| `state` | How far the runs got: `not_started`, `running`, `partial`, `done` or `unknown`. It does not say whether the rest can run; `validity` does |
+| `state` | How far the runs got: `not_started`, `running`, `partial`, `done` (every repo is `committed` or `pushed`) or `unknown`. It does not say whether the rest can run; `validity` does |
 | `validity` | `{ok, problems}`: whether a run could start what is left, by what is known here. Each problem is the refusal a run would give (`code`, `message`, `detail`) with its `repo`. Origin may have moved since, so only a run gives the final answer. Null while the plan runs, while an outcome is not known, and when nothing is left |
 | `repos` | One entry per repo that gets a commit: its `PlanRepo` (types.md "Publish plans"), with the keys below |
 | `repos[].batches[].files`, `repos[].diff` | The first 200 entries each. `files_total` and `diff_total` are exact |
 | `repos[].checks` | `{commands, siblings}`: the commands that will run, and the pinned version of each repo of `check_siblings` |
 | `repos[].confirm` | A run will ask a human before this repo's push |
-| `repos[].execution` | `{state, publish, commit, push}`. `state` is `not_started`, `committed` (the repo does not push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it) or `unknown` |
-| `landed` | The selectors that need no commit: `{repo, session, checkpoint, path, publish, commit, push}` |
+| `repos[].execution` | The repo's claim: `{state, publish, commit, push, attempts, steps, stopped, claimed, updated}`. `state` is `not_started` (a run may start it), `running`, `committed` (the repo does not push), `committed_not_pushed` (the run ended before its push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it) or `unknown`. `attempts` counts the publishes begun for the repo (two for a run that has to install dependencies first), `stopped` is what ended the last one early. Without a claim `attempts` is 0 and the rest is null |
+| `repos[].execution.steps` | `{commit, ref, push, rebase, auto_close}`, each with a state of its own: `not_requested`, `not_started`, `running`, `done`, `rejected`, `waiting` or `unknown`. `rebase` and `auto_close` are looked at again for every answer, because the catch-up moves the sessions and a later push closes them after the run. A step that a dead run was at does not read `running`: it is `unknown`, or `not_started` for the `commit` of a repo where nothing was delivered and for an `auto_close` whose sessions are still open |
+| `landed` | The selectors that need no commit: `{repo, session, checkpoint, path, publish, commit, push}`. `push` is how the commit's push stands by now, with `stopped` and `landed_later` as in `already_published`. A push that was there before the plan is just `Pushed` |
 
 | `code`, `detail.reason` | When |
 | --- | --- |
@@ -2056,4 +2070,21 @@ always present; one that does not apply is null.
 `workspace_changing` when a file is written while it is being pinned. The `fix` of
 `baseline_moved` names the `--prepare` command.
 
-Tests: `tests/strict_plan.rs`, and the parameter cases in `tests/rpc.rs`.
+**A plan keeps its sessions open while it has work left.** The daemon's own close
+refuses with `plan_pending` (`docs/p1-autoclose.md` §2, clause 8) when the session
+is in a plan of which
+
+- a run is going on and has not finished a repo yet,
+- a repo has an outcome that is not known, or
+- a repo has not been published, and the next run could still do it, whether or
+  not the plan has been run before.
+
+Every session of the request counts, also one whose part had landed before. The
+detail has `plan`, `repos`, `state` (`running`, `unknown` or `not_started`) and
+`plans` with all of them. A plan that is done, has expired or no longer matches
+lets go: the run that finishes it judges its sessions again, and so does a later
+push, because a session that was not closed is marked done. `git-strata rm` does
+not ask: who removes the session ends the plan.
+
+Tests: `tests/strict_plan.rs`, `tests/strict_claims.rs` (restarts, a dead run, a lost
+push, the hold), and the parameter cases in `tests/rpc.rs`.

@@ -23,13 +23,25 @@ const LISTED: usize = 200;
 pub(crate) fn status(srv: &Server<'_, '_>, id: &PlanId) -> Result<Value> {
     let core = srv.core();
     let plan = load(core, id)?;
-    let running = core.running_plans.holds(id);
-    let progress = progress::of(core, &plan)?;
+    let (progress, running) = now(core, &plan)?;
     let validity = match running {
         true => Value::Null,
         false => validity(srv, &plan, &progress),
     };
     Ok(document(core, &plan, &progress, running, validity))
+}
+
+/// How far the plan got, and whether a run of it is going on.
+fn now(core: &Core, plan: &PublishPlan) -> Result<(Progress, bool)> {
+    let running = || core.running_plans.holds(&plan.id);
+    if !running() {
+        let progress = progress::of(core, plan, false)?;
+        if !running() {
+            return Ok((progress, false));
+        }
+        // A run began while the claims were read.
+    }
+    Ok((progress::of(core, plan, true)?, true))
 }
 
 /// The stored plan (types.md, "Publish plans") under `plan_id`, with what has
@@ -43,10 +55,10 @@ pub(super) fn document(
 ) -> Value {
     let repos = plan.repos.iter().map(|r| repo(core, r, &progress[&r.repo]));
     let landed = plan.landed.iter().map(|l| {
-        let mut v = json_of(l);
-        if let Some(l) = v.as_object_mut() {
-            l.remove("files");
-        }
+        let mut v = progress::landed(core, l);
+        v["session"] = json!(l.session);
+        v["checkpoint"] = json!(l.checkpoint);
+        v["path"] = json!(l.path);
         v
     });
     json!({
@@ -87,13 +99,7 @@ fn repo(core: &Core, pinned: &PlanRepo, progress: &progress::RepoProgress) -> Va
     v["checks"] = json!({ "commands": pinned.rules.get("checks"), "siblings": siblings });
     let flags = core.pinned(&pinned.repo);
     v["confirm"] = json!(flags.is_ok_and(|f| f.push && needs_confirm(&f)));
-    let entry = &progress.entry;
-    v["execution"] = json!({
-        "state": progress.state,
-        "publish": entry["publish"],
-        "commit": entry["commit"],
-        "push": entry["push"],
-    });
+    v["execution"] = progress.execution.clone();
     v
 }
 
@@ -114,6 +120,18 @@ fn validity(srv: &Server<'_, '_>, plan: &PublishPlan, progress: &Progress) -> Va
     if open.is_empty() || progress.values().any(|p| p.state == State::Unknown) {
         return Value::Null;
     }
+    let problems = problems(srv, plan, progress);
+    let problems: Vec<Value> = problems.iter().map(problem).collect();
+    json!({ "ok": problems.is_empty(), "problems": problems })
+}
+
+/// Why the repos that are left could not run, by what is here.
+pub(super) fn problems(
+    srv: &Server<'_, '_>,
+    plan: &PublishPlan,
+    progress: &Progress,
+) -> Vec<(RepoName, StrataError)> {
+    let open = progress::open(plan, progress);
     let done = progress::done(progress);
     let scan = |s: &SessionId, r: &RepoName| srv.trackers().look(s, r);
     let run = Run {
@@ -129,13 +147,12 @@ fn validity(srv: &Server<'_, '_>, plan: &PublishPlan, progress: &Progress) -> Va
     let problems = check.into_iter().flat_map(|repo| {
         let found = srv.with_publish_ctx(repo, |ctx| Ok(strict::inspect(ctx, &run)));
         let found = found.unwrap_or_else(|e| vec![e]);
-        found.into_iter().map(|e| problem(repo, &e))
+        found.into_iter().map(|e| (repo.clone(), e))
     });
-    let problems: Vec<Value> = problems.collect();
-    json!({ "ok": problems.is_empty(), "problems": problems })
+    problems.collect()
 }
 
-fn problem(repo: &RepoName, e: &StrataError) -> Value {
+fn problem((repo, e): &(RepoName, StrataError)) -> Value {
     let mut v = json_of(e);
     v["repo"] = json!(repo);
     v

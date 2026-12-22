@@ -527,7 +527,7 @@ impl<'r, 'd, 'a> Run<'r, 'd, 'a> {
         }))
     }
 
-    /// Clauses 4, 2, 3, 5, 6, all read fresh under the place. The judge runs only
+    /// Clauses 4, 2, 3, 5, 6, 8, all read fresh under the place. The judge runs only
     /// when all of them pass.
     fn clauses(&self, s: &SessionId, rec: &SessionRecord) -> Result<(Refusals, Option<Upstream>)> {
         let core = self.core;
@@ -565,6 +565,7 @@ impl<'r, 'd, 'a> Run<'r, 'd, 'a> {
             r.add_report(s, repo, &paths);
         }
         r.add_assigned(&strata_publish::assigned_to(&rows, s));
+        r.add_plans(&crate::strict_plan::pending(self.srv, s)?);
         Ok((r, upstream))
     }
 

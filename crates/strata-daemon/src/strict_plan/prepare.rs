@@ -17,7 +17,8 @@ use strata_types::{
 
 use super::{progress, show};
 use crate::handlers::{
-    Server, group_sources, landed_before, refresh_refused, rerun_paths, writing,
+    Server, group_sources, landed_before, never_sent, one_entry, refresh_refused, rerun_paths,
+    writing,
 };
 use crate::startup::Core;
 use crate::{PLAN_KEEP, Result};
@@ -54,13 +55,18 @@ pub(crate) fn prepare(
         writing();
         match srv.with_publish_ctx(repo, |ctx| strict::prepare(ctx, &ask)) {
             Ok(pinned) => repos.push(pinned),
-            Err(e) => match on_the_chain(srv, &rows, &open, repo, &e)? {
-                Some(proofs) => landed.extend(proofs),
-                None => {
+            Err(e) => {
+                let (proofs, all) = match e.code {
+                    Code::NoCommit => on_the_chain(srv, &rows, &open, repo)?,
+                    _ => (Vec::new(), false),
+                };
+                landed.extend(proofs);
+                if !all {
                     let e = gate::with_prepare_command(e, group, messages);
-                    return Err(srv.decorate_publish_error(e, repo, Vec::new(), Vec::new()));
+                    let unsent = unsent_in(core, &landed, repo);
+                    return Err(srv.decorate_publish_error(e, repo, Vec::new(), unsent));
                 }
-            },
+            }
         }
     }
     let created = SystemTime::now();
@@ -76,7 +82,7 @@ pub(crate) fn prepare(
 
 /// Store the finished `plan` and reply with it.
 fn record(core: &Core, plan: &PublishPlan) -> Result<Value> {
-    let progress = progress::of(core, plan)?;
+    let progress = progress::of(core, plan, false)?;
     if plan.repos.is_empty() {
         // Nothing to run, so nothing to keep.
         let mut v = show::document(core, plan, &progress, false, Value::Null);
@@ -125,33 +131,39 @@ fn split(
 /// After a `NoCommit`: the target holds all that `repo`'s batches would commit.
 /// It has landed when earlier publishes of the same sessions put it there, as
 /// for `publish` (review H4); the workspaces may still show it as their own.
+/// The proofs of that, and whether they cover all of it.
 fn on_the_chain(
     srv: &Server<'_, '_>,
     rows: &[PublishRecord],
     open: &ReleaseGroup,
     repo: &RepoName,
-    e: &StrataError,
-) -> Result<Option<Vec<PlanLanded>>> {
-    if e.code != Code::NoCommit {
-        return Ok(None);
-    }
+) -> Result<(Vec<PlanLanded>, bool)> {
     let core = srv.core();
-    let mut landed = Vec::new();
+    let (mut landed, mut all) = (Vec::new(), true);
     for b in open.batches.iter().filter(|b| b.repo == *repo) {
         let Some(proof) = landed_before(rows, b) else {
-            return Ok(None);
+            all = false;
+            continue;
         };
         let cp = core.store.checkpoint(&b.session, b.checkpoint)?;
         for path in &b.paths {
             let files = strict::files(&cp, std::slice::from_ref(path));
             let l = proven(core, b, path.clone(), files, proof.clone())?;
-            if !holds(srv, &l)? {
-                return Ok(None);
+            match holds(srv, &l)? {
+                true => landed.push(l),
+                false => all = false,
             }
-            landed.push(l);
         }
     }
-    Ok(Some(landed))
+    Ok((landed, all))
+}
+
+/// For a refusal in `repo`: the entry of a commit that has some of what was asked
+/// for and was never sent. Nothing else would name it.
+fn unsent_in(core: &Core, landed: &[PlanLanded], repo: &RepoName) -> Vec<Value> {
+    let own = landed.iter().filter(|l| l.repo == *repo);
+    let entry = one_entry(own.map(|l| progress::landed(core, l)));
+    entry.filter(never_sent).into_iter().collect()
 }
 
 /// The rule that every run of the plan applies to its proofs again.

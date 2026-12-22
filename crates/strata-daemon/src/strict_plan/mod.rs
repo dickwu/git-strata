@@ -7,6 +7,7 @@
 //! one in every run.
 
 mod execute;
+mod hold;
 mod prepare;
 mod progress;
 mod show;
@@ -22,6 +23,7 @@ use crate::Result;
 use crate::startup::Core;
 
 pub(crate) use execute::execute;
+pub(crate) use hold::pending;
 pub(crate) use prepare::prepare;
 pub(crate) use show::status;
 
@@ -46,6 +48,10 @@ impl RunningPlans {
 
     fn holds(&self, id: &PlanId) -> bool {
         self.with(|all| all.contains(id))
+    }
+
+    fn ids(&self) -> BTreeSet<PlanId> {
+        self.with(|all| all.clone())
     }
 
     /// `id` is running until the returned value is dropped.

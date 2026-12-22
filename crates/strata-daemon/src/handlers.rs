@@ -20,6 +20,7 @@ use strata_overlay::{
     Base, DEFAULT_DIRTY_CAPACITY, Overlay, RestoreRequest, Tracker, WorkspaceRef,
     watch_exclude_paths,
 };
+use strata_publish::strict::INTERRUPTED;
 use strata_search::{GrepOpts, Hit, OverlaySource, Search, Which};
 use strata_session::{Layout, SnapshotTrackers};
 use strata_store::PublishPhase;
@@ -1593,7 +1594,8 @@ impl<'d, 'a> Server<'d, 'a> {
                 // writing; the cli gates TTY / confirmation on `repos` only.
                 let mut messages = strata_publish::message::Messages { message: p.message.clone(), message_for: p.message_for.clone() };
                 messages.validate(&p.group)?;
-                let (g, already) = rerun_plan(core, &core.store.publishes_for_sources(&group_sources(&p.group))?, &p.group)?;
+                let (g, landed) = rerun_plan(core, &core.store.publishes_for_sources(&group_sources(&p.group))?, &p.group)?;
+                let already = landed_whole(core, &g, &landed);
                 let repos: BTreeSet<RepoName> = g.batches.iter().map(|b| b.repo.clone()).collect();
                 messages.message_for.retain(|repo, _| repos.contains(repo));
                 let subjects = self.publish_preflight(&g, &messages, &already)?;
@@ -2707,7 +2709,8 @@ impl<'d, 'a> Server<'d, 'a> {
             group.batches.iter().map(|b| b.session.clone()).collect();
         let baselines = crate::auto_close::baselines(core, &upstream_sessions);
         let rows = core.store.publishes_for_sources(&group_sources(group))?;
-        let (group, mut already) = rerun_plan(core, &rows, group)?;
+        let (group, landed) = rerun_plan(core, &rows, group)?;
+        let mut already = landed_whole(core, &group, &landed);
         let repos: BTreeSet<RepoName> = group.batches.iter().map(|b| b.repo.clone()).collect();
         // Membership belongs to the original request. A retry may have already
         // landed a repo, whose valid override must not reach the smaller group.
@@ -2762,13 +2765,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 Ok(p) => done.push(published_json(&repo, &p)),
                 Err(e)
                     if e.code == Code::NoCommit
-                        && let Some(v) = group
-                            .batches
-                            .iter()
-                            .filter(|b| b.repo == repo)
-                            .map(|b| landed_before(&rows, b).map(|v| refresh_refused(core, b, v)))
-                            .collect::<Option<Vec<Value>>>()
-                            .and_then(|v| v.into_iter().next_back()) =>
+                        && let Some(v) = landed_in(core, &rows, &group, &landed, &repo) =>
                 {
                     already.push(v);
                 }
@@ -3206,11 +3203,17 @@ pub(crate) fn group_sources(group: &strata_types::ReleaseGroup) -> Vec<(SessionI
     unique.into_iter().collect()
 }
 
+/// What has landed of a release group, by repo: the entry of every proof with
+/// the batch it is for, the last batch first.
+type Landed = BTreeMap<RepoName, Vec<(strata_types::Batch, Value)>>;
+
+/// The batches of `group` that are left to publish, and the proofs of the
+/// others: all of their content has landed.
 fn rerun_plan(
     core: &Core,
     rows: &[strata_store::PublishRecord],
     group: &strata_types::ReleaseGroup,
-) -> Result<(strata_types::ReleaseGroup, Vec<Value>)> {
+) -> Result<(strata_types::ReleaseGroup, Landed)> {
     if group.batches.is_empty() {
         return Err(StrataError::new(
             Code::InvalidInput,
@@ -3218,7 +3221,7 @@ fn rerun_plan(
         ));
     }
     let mut kept = Vec::new();
-    let mut landed: BTreeMap<RepoName, Value> = BTreeMap::new();
+    let mut landed = Landed::new();
     for b in &group.batches {
         let (paths, proofs) = rerun_paths(core, rows, b).map_err(|mut e| {
             // Review-2 N6: nothing is written yet; earlier landings found so far stay visible.
@@ -3226,17 +3229,15 @@ fn rerun_plan(
                 && !landed.is_empty()
                 && !d.contains_key("already_published")
             {
-                d.insert(
-                    "already_published".into(),
-                    Value::Array(landed.values().cloned().collect()),
-                );
+                let entries = landed.values().filter_map(|l| entry_now(core, l));
+                d.insert("already_published".into(), entries.collect());
             }
             e
         })?;
-        if paths.is_empty()
-            && let Some((_, v)) = proofs.into_iter().next()
-        {
-            landed.insert(b.repo.clone(), refresh_refused(core, b, v));
+        if paths.is_empty() && !proofs.is_empty() {
+            let own = proofs.into_iter().map(|(_, v)| (b.clone(), v));
+            let of_repo = landed.entry(b.repo.clone()).or_default();
+            of_repo.splice(0..0, own);
         } else {
             kept.push(strata_types::Batch { paths, ..b.clone() });
         }
@@ -3245,9 +3246,42 @@ fn rerun_plan(
         id: group.id,
         batches: kept,
     };
-    let repos: BTreeSet<RepoName> = group.batches.iter().map(|b| b.repo.clone()).collect();
-    landed.retain(|r, _| !repos.contains(r));
-    Ok((group, landed.into_values().collect()))
+    Ok((group, landed))
+}
+
+/// The entry that stands for a repo, by what is known of origin now.
+fn entry_now(core: &Core, landed: &[(strata_types::Batch, Value)]) -> Option<Value> {
+    let entries = landed.iter().cloned();
+    one_entry(entries.map(|(b, v)| refresh_refused(core, &b, v)))
+}
+
+/// The entries of the repos of which `open` has nothing left to publish.
+fn landed_whole(core: &Core, open: &strata_types::ReleaseGroup, landed: &Landed) -> Vec<Value> {
+    let left = |repo: &RepoName| open.batches.iter().any(|b| b.repo == *repo);
+    let whole = landed.iter().filter(|(repo, _)| !left(repo));
+    whole.filter_map(|(_, l)| entry_now(core, l)).collect()
+}
+
+/// After a `NoCommit` in `repo`: the entry that stands for it, now that origin
+/// was fetched. `open` is what was left to publish, `landed` what was not. A
+/// batch that no publish of its session explains leaves the refusal as it is,
+/// unless a commit beside it was never sent: nothing else would name that one.
+fn landed_in(
+    core: &Core,
+    rows: &[strata_store::PublishRecord],
+    open: &strata_types::ReleaseGroup,
+    landed: &Landed,
+    repo: &RepoName,
+) -> Option<Value> {
+    let own = open.batches.iter().rev().filter(|b| b.repo == *repo);
+    let own: Vec<Option<_>> = own
+        .map(|b| Some((b.clone(), landed_before(rows, b)?)))
+        .collect();
+    let all = own.iter().all(Option::is_some);
+    let dropped = landed.get(repo).into_iter().flatten().cloned();
+    let found: Vec<_> = own.into_iter().flatten().chain(dropped).collect();
+    let entry = entry_now(core, &found)?;
+    (all || never_sent(&entry)).then_some(entry)
 }
 
 /// Review-2 N1: which selectors of `b` still go to stage on a re-run, and
@@ -3349,9 +3383,7 @@ fn landed_content(
             m.get(f.as_str()).map(|i| (i.mode, i.oid.clone()))
         };
         if files.iter().all(|f| key(&now, f) == key(&then, f)) {
-            return Ok(Some(
-                json!({ "repo": b.repo.as_str(), "publish": r.group.id, "commit": commit, "message_source": o.get("message_source"), "push": o.get("push").cloned().unwrap_or(Value::Null) }),
-            ));
+            return Ok(Some(landed_entry(&b.repo, r.group.id, commit, o)));
         }
         return Ok(None);
     }
@@ -3377,26 +3409,52 @@ pub(crate) fn landed_before(
         let covers = r.group.batches.iter().any(|x| {
             x.session == b.session
                 && x.repo == b.repo
-                && b.paths.iter().all(|p| x.paths.iter().any(|q| at_or_under(p.as_str(), q.as_str()) || at_or_under(q.as_str(), p.as_str())))
+                && b.paths.iter().all(|p| {
+                    x.paths.iter().any(|q| {
+                        at_or_under(p.as_str(), q.as_str()) || at_or_under(q.as_str(), p.as_str())
+                    })
+                })
         });
-        covers.then(|| {
-            json!({ "repo": b.repo.as_str(), "publish": r.group.id, "commit": commit, "message_source": o.get("message_source"), "push": o.get("push").cloned().unwrap_or(Value::Null) })
-        })
+        covers.then(|| landed_entry(&b.repo, r.group.id, commit, o))
     })
 }
 
+/// The `already_published` entry of publish `id` by the `outcome` of its row.
+fn landed_entry(repo: &RepoName, id: u64, commit: &str, outcome: &Value) -> Value {
+    let entry = json!({ "repo": repo.as_str(), "publish": id, "commit": commit, "message_source": outcome.get("message_source"), "push": outcome.get("push").cloned().unwrap_or(Value::Null) });
+    with_unsent(entry, outcome["stopped"] == INTERRUPTED)
+}
+
+/// `entry`, with `stopped` when its commit was never sent (`unsent`): the run of
+/// a plan died before the push. `push: null` alone is a repo that does not push.
+pub(crate) fn with_unsent(mut entry: Value, unsent: bool) -> Value {
+    if unsent {
+        entry["stopped"] = json!(INTERRUPTED);
+    }
+    entry
+}
+
+/// Whether `entry` is marked by [`with_unsent`].
+pub(crate) fn never_sent(entry: &Value) -> bool {
+    entry["stopped"] == INTERRUPTED
+}
+
+/// The entry that stands for a repo: the first, unless the commit of another was
+/// never sent. That one must not go unsaid.
+pub(crate) fn one_entry(entries: impl Iterator<Item = Value>) -> Option<Value> {
+    let mut entries: Vec<Value> = entries.collect();
+    let unsent = entries.iter().position(never_sent);
+    (!entries.is_empty()).then(|| entries.swap_remove(unsent.unwrap_or(0)))
+}
+
 /// An `already_published` entry copies its row's `push`, and a later push leaves
-/// `Refused` in place. So when the entry's commit, or its replayed copy, has
-/// reached `origin/<publish.branch>` since, it reads `Pushed` with
-/// `landed_later: true`. Read-only; the row is not touched, and any git error
-/// leaves the entry as it was.
+/// `Refused`, or a push that was never sent ([`with_unsent`]), in place. So when
+/// the entry's commit, or its replayed copy, has reached
+/// `origin/<publish.branch>` since, it reads `Pushed` with `landed_later: true`.
+/// Read-only; the row is not touched, and any git error leaves the entry as it
+/// was.
 pub(crate) fn refresh_refused(core: &Core, b: &strata_types::Batch, mut entry: Value) -> Value {
-    if entry
-        .get("push")
-        .and_then(|p| p.get("kind"))
-        .and_then(Value::as_str)
-        != Some("Refused")
-    {
+    if entry["push"]["kind"] != "Refused" && !never_sent(&entry) {
         return entry;
     }
     let landed = || -> Result<bool> {
@@ -3421,6 +3479,9 @@ pub(crate) fn refresh_refused(core: &Core, b: &strata_types::Batch, mut entry: V
     if landed().unwrap_or(false) {
         entry["push"] = json!({ "kind": "Pushed" });
         entry["landed_later"] = json!(true);
+        if let Some(entry) = entry.as_object_mut() {
+            entry.remove("stopped");
+        }
     }
     entry
 }
