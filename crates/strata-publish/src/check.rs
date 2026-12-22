@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::json;
+use strata_types::stage::Stage;
 use strata_types::{Code, RepoConfig, RepoPath, StrataError};
 
 use crate::Result;
@@ -24,7 +25,8 @@ pub struct ChecksRan {
 fn argv_of(cfg: &RepoConfig, line: &str) -> Result<Vec<String>> {
     let mut one = cfg.clone();
     one.install = Some(line.to_string());
-    one.install_argv()?.ok_or_else(|| StrataError::new(Code::InvalidInput, "empty check command"))
+    one.install_argv()?
+        .ok_or_else(|| StrataError::new(Code::InvalidInput, "empty check command"))
 }
 
 fn tail(bytes: &[u8]) -> String {
@@ -41,9 +43,18 @@ fn tail(bytes: &[u8]) -> String {
 /// Run one check with `cwd` = the staged repo directory, no shell, stdin
 /// closed, stdout and stderr captured together (in order of arrival per
 /// stream; the tail is what the detail keeps).
-fn run_one(argv: &[String], cwd: &Path, tmp: &Path) -> std::io::Result<(Option<i32>, Option<i32>, Vec<u8>)> {
+fn run_one(
+    argv: &[String],
+    cwd: &Path,
+    tmp: &Path,
+) -> std::io::Result<(Option<i32>, Option<i32>, Vec<u8>)> {
+    let _stage = strata_types::stage::start(Stage::Check);
     let mut cmd = Command::new(&argv[0]);
-    cmd.args(&argv[1..]).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.args(&argv[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     // check-tmpdir: a temp dir of this publish's own, so a tool cache that
     // lands in $TMPDIR (phpstan without tmpDir) never holds paths of another
     // session or of an earlier, removed layout.
@@ -80,19 +91,30 @@ pub const CHECK_TMP_DIR: &str = "+tmp";
 /// (an existing one is reused). It leaves with the layout root.
 pub fn check_tmp_dir(staged: &Path) -> std::io::Result<std::path::PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let layout = staged
-        .parent()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "staged path has no parent"))?;
+    let layout = staged.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staged path has no parent",
+        )
+    })?;
     let tmp = layout.join(CHECK_TMP_DIR);
     match std::fs::DirBuilder::new().mode(0o700).create(&tmp) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let m = std::fs::symlink_metadata(&tmp)?;
             if !m.is_dir() {
-                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a directory", tmp.display())));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!("{} is not a directory", tmp.display()),
+                ));
             }
         }
-        Err(e) => return Err(std::io::Error::new(e.kind(), format!("cannot create {}: {e}", tmp.display()))),
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("cannot create {}: {e}", tmp.display()),
+            ));
+        }
     }
     Ok(tmp)
 }
@@ -121,12 +143,17 @@ pub fn check(cfg: &RepoConfig, staged: &Path) -> Result<ChecksRan> {
             Ok((code, signal, out)) => Some(json!({
                 "command": line, "index": index, "exit_code": code, "signal": signal, "output_tail": tail(&out),
             })),
-            Err(e) => Some(json!({ "command": line, "index": index, "exit_code": null, "spawn_error": e.to_string() })),
+            Err(e) => Some(
+                json!({ "command": line, "index": index, "exit_code": null, "spawn_error": e.to_string() }),
+            ),
         };
         if let Some(mut detail) = failed {
             detail["checks_ran"] = json!(ran);
-            let named = StrataError::new(Code::CheckFailed, format!("check `{line}` failed; nothing was committed"))
-                .with_detail(detail);
+            let named = StrataError::new(
+                Code::CheckFailed,
+                format!("check `{line}` failed; nothing was committed"),
+            )
+            .with_detail(detail);
             // §6: a cleanup that fails is `Unknown`; the original code and
             // detail stay in `detail.cause`.
             remove_staged_layout(staged).map_err(|mut u| {
@@ -142,9 +169,14 @@ pub fn check(cfg: &RepoConfig, staged: &Path) -> Result<ChecksRan> {
 
 /// Remove the layout root that holds `staged` (its parent directory).
 pub(crate) fn remove_staged_layout(staged: &Path) -> Result<()> {
-    let layout = staged.parent().ok_or_else(|| StrataError::new(Code::InvalidInput, "staged path has no parent"))?;
+    let layout = staged
+        .parent()
+        .ok_or_else(|| StrataError::new(Code::InvalidInput, "staged path has no parent"))?;
     let (Some(root), Some(name)) = (layout.parent(), layout.file_name()) else {
-        return Err(StrataError::new(Code::InvalidInput, "layout root has no parent"));
+        return Err(StrataError::new(
+            Code::InvalidInput,
+            "layout root has no parent",
+        ));
     };
     let rel = RepoPath::try_from(name.to_string_lossy().into_owned())?;
     remove_layout(root, &rel)

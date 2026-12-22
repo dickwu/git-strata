@@ -44,7 +44,7 @@ When this skill and the binary disagree, the binary wins:
   **Never start, stop or restart the daemon
   yourself**, never run `launchctl` or `brew services`, and never write its
   plist, not even with a temp `HOME`. Without the daemon only `status`,
-  `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, `handoff`, a repeated
+  `ls`, `doctor`, `grep`, `files`, `diff`, `deps list`, `daemon status`, `handoff`, a repeated
   `checkpoint --tool-call ID`, and `session ports`/`session exec` of a
   workspace that already holds its port lease work; the rest return `Busy` `daemon_down`, and
   edits made meanwhile are not checkpointed (tell the human which).
@@ -266,7 +266,11 @@ Unknown help topics return an `InvalidInput` / `help_topic` envelope.
 | `Unknown` | do not retry, `rm` or `gc`; run `status` and tell the human |
 | `Corrupt` | stop and tell the human |
 
-Everything else: [errors.md](errors.md).
+Everything else: [errors.md](errors.md). Not sure what is wrong?
+`git-strata doctor --session S` checks everything your session depends on and
+changes nothing. Each finding has a next step: run it when `next.by` is `agent`,
+and when it is `session_agent` only if the session it names is yours; print a
+`human` step for the human and stop.
 
 ## Hard rules
 

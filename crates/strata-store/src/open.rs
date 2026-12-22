@@ -646,6 +646,12 @@ impl Store {
         let r = self.reader()?;
         quick_check_on(&r)
     }
+
+    /// The schema version the store has on disk: below `LATEST` on a
+    /// read-only handle until the daemon migrates it.
+    pub fn schema_version(&self) -> Result<u32> {
+        self.read(|c| Ok(crate::rm_state::user_version(c)? as u32))
+    }
 }
 
 fn c_or(c: Connection) -> Connection {

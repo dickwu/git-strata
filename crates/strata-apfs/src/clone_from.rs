@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use strata_types::stage::{self, Stage};
 use strata_types::{Code, RepoPath};
 
 use crate::Result;
@@ -26,7 +27,12 @@ pub enum CloneKind {
 
 /// Clone `src_root/src` to `dst`, cloning the object that was opened (never a
 /// symlink's target, at any level).
-pub fn clone_from_rooted(src_root: &Path, src: &RepoPath, dst: &Path, kind: CloneKind) -> Result<()> {
+pub fn clone_from_rooted(
+    src_root: &Path,
+    src: &RepoPath,
+    dst: &Path,
+    kind: CloneKind,
+) -> Result<()> {
     check_root(src_root)?;
     // 1. dst first; the source is not touched on a dst refusal.
     let parent = check_dst(dst)?;
@@ -37,7 +43,9 @@ pub fn clone_from_rooted(src_root: &Path, src: &RepoPath, dst: &Path, kind: Clon
         Ok(fd) => fd,
         Err(e) => {
             return Err(match (kind, e) {
-                (CloneKind::Dir, libc::ELOOP) => errno_error(Code::NotDirectory, e, &r.shown, Some("symlink")),
+                (CloneKind::Dir, libc::ELOOP) => {
+                    errno_error(Code::NotDirectory, e, &r.shown, Some("symlink"))
+                }
                 (CloneKind::Dir, libc::EOPNOTSUPP) => {
                     errno_error(Code::NotDirectory, e, &r.shown, Some("not_a_directory"))
                 }
@@ -50,15 +58,30 @@ pub fn clone_from_rooted(src_root: &Path, src: &RepoPath, dst: &Path, kind: Clon
     match kind {
         CloneKind::File => {
             if sys::is_dir(&st) {
-                return Err(refusal(Code::IsDirectory, &r.shown, "directory", "source is a directory"));
+                return Err(refusal(
+                    Code::IsDirectory,
+                    &r.shown,
+                    "directory",
+                    "source is a directory",
+                ));
             }
             if !sys::is_reg(&st) {
-                return Err(refusal(Code::NotFile, &r.shown, sys::special_reason(&st), "source is not a regular file"));
+                return Err(refusal(
+                    Code::NotFile,
+                    &r.shown,
+                    sys::special_reason(&st),
+                    "source is not a regular file",
+                ));
             }
         }
         CloneKind::Dir => {
             if !sys::is_dir(&st) {
-                return Err(refusal(Code::NotDirectory, &r.shown, "not_a_directory", "source is not a directory"));
+                return Err(refusal(
+                    Code::NotDirectory,
+                    &r.shown,
+                    "not_a_directory",
+                    "source is not a directory",
+                ));
             }
         }
     }
@@ -73,7 +96,12 @@ pub fn clone_from_rooted(src_root: &Path, src: &RepoPath, dst: &Path, kind: Clon
     }
     let caps = crate::volume_caps(&parent)?;
     if caps.clone == Some(false) {
-        let mut e = refusal(Code::Unsupported, dst, "clone_unsupported", "the volume does not support clonefile");
+        let mut e = refusal(
+            Code::Unsupported,
+            dst,
+            "clone_unsupported",
+            "the volume does not support clonefile",
+        );
         set_detail(&mut e, "fs_type", json!(caps.fs_type));
         set_detail(&mut e, "dst_exists", json!(false));
         return Err(e);
@@ -82,7 +110,10 @@ pub fn clone_from_rooted(src_root: &Path, src: &RepoPath, dst: &Path, kind: Clon
     let last = dst.file_name().unwrap_or(dst.as_os_str());
     seams::before_open(r.step, last);
     let cd = sys::cpath(dst).map_err(|e| classify_errno(e, IoSide::Write, dst))?;
-    match sys::retry(|| unsafe { libc::fclonefileat(fd.0, libc::AT_FDCWD, cd.as_ptr(), CLONE_FLAGS) }) {
+    let _stage = stage::start(Stage::Clone);
+    match sys::retry(|| unsafe {
+        libc::fclonefileat(fd.0, libc::AT_FDCWD, cd.as_ptr(), CLONE_FLAGS)
+    }) {
         Ok(_) => Ok(()),
         Err(e) => Err(fill_dst_exists(clone_errno(e, dst), dst)),
     }

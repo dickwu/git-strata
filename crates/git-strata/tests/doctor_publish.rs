@@ -1,0 +1,517 @@
+//! `git-strata doctor` over what is under way: publishes, moves that wait for
+//! one, dependency proposals, and the chain of commits that origin does not
+//! have yet. `doctor_work.rs` has the workspaces.
+
+mod support;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::time::SystemTime;
+
+use serde_json::{Value, json};
+use strata_client::Kind;
+use strata_daemon::startup::Core;
+use strata_store::{DepsAutoState, NewProposal, RefChange, RefOp, RefOutcome};
+use strata_types::{CommitOid, SessionId, serde_rfc3339};
+use support::doctor::*;
+use support::git;
+use support::live::{Live, write};
+
+#[test]
+fn open_publishes_proposals_and_fetches_are_listed_one_by_one() {
+    let lv = Live::with_deps(&["tool"], &[("a.txt", b"one\n")], &["tool"]);
+    add_to_config(&lv, "\n[repo.tool.sync]\ndeps = \"confirm\"\n");
+    lv.serve(|core| {
+        let s = lv.new_session("T-1", "tool");
+        let ws = lv.ws(&s, "tool");
+        write(&ws, "a.txt", b"two\n");
+        lv.run_in(&ws, &["checkpoint", "-m", "work"]).ok();
+        // They stopped before they wrote a commit: there is nothing to push,
+        // and a start of the daemon only makes the first like the second.
+        let running = format!("publish:{}/finished", open_publish(core, &s));
+        let unknown = unknown_publish(core, &s, None);
+        let d = lv.run(&["doctor"]).ok();
+        for (id, reason) in [
+            (running, "publish_interrupted"),
+            (unknown, "publish_unknown"),
+        ] {
+            assert_check(&d, &id, "fail", reason);
+            assert_no_command(&d, &id);
+            let evidence = &check(&d, &id)["evidence"];
+            assert_eq!(evidence["sessions"], json!([s.as_str()]));
+            assert_eq!(evidence["commit"], Value::Null);
+        }
+
+        // A fetch error quotes the remote's URL.
+        let error = "fatal: unable to access 'https://me:ghp_secret@git.example.com/o/r.git/'\nhint: secret";
+        core.store
+            .record_fetch(&rn("tool"), false, Some(error), SystemTime::now())
+            .unwrap();
+        let r = lv.run(&["doctor", "--repo", "tool"]);
+        let d = r.ok();
+        assert_check(&d, "repo:tool/fetch", "warn", "fetch_failed");
+        assert_eq!(
+            check(&d, "repo:tool/fetch")["evidence"]["error"],
+            "fatal: unable to access 'https://git.example.com/***'"
+        );
+        assert!(!r.stdout.contains("secret"), "{}", r.stdout);
+        // The step shows git's own answer; this origin works.
+        let run = run_step(&lv.home, check(&d, "repo:tool/fetch"));
+        assert_eq!(run.code, 0, "{run:?}");
+
+        // Main's new dependencies wait for a human.
+        let decided = format!("proposal:{}/decided", propose_main(&lv, core));
+        let d = lv.run(&["doctor"]).ok();
+        assert_check(&d, &decided, "warn", "awaiting_approval");
+        human_step(&lv.home, &d, &decided);
+    });
+}
+
+/// Only origin having its commit closes a publish of unknown outcome, so the
+/// step is a push where that brings it there, and no command elsewhere.
+#[test]
+fn a_publish_of_unknown_outcome_is_pushed_only_where_that_closes_it() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    lv.serve(|core| {
+        let look = || lv.run(&["doctor", "--json"]).ok();
+        let s = lv.new_session("T-1", "tool");
+        // A row that lost what became of the commit just published.
+        let lost = |rel: &str| {
+            let ws = lv.ws(&s, "tool");
+            write(&ws, rel, b"two\n");
+            let from = format!("{s}:{rel}");
+            lv.run_in(&ws, &["publish", "--from", &from]).ok();
+            let commit = published(&lv);
+            (unknown_publish(core, &s, Some(&commit)), commit)
+        };
+        let (publish, commit) = lost("a.txt");
+        let d = look();
+        assert_check(&d, &publish, "fail", "publish_unknown");
+        assert_eq!(check(&d, &publish)["evidence"]["commit"], commit);
+        assert_step(&d, &publish, "human", "git-strata push tool");
+        run_step(&lv.home, check(&d, &publish)).ok();
+        assert_eq!(find(&look(), &publish), None, "it is closed");
+
+        // A push sends the chain of the configured branch, which may be
+        // another one by now.
+        let (publish, _) = lost("b.txt");
+        let file = lv.home.config_dir().join("config.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let other = config.replace("\nbranch = \"main\"", "\nbranch = \"release\"");
+        assert_ne!(other, config);
+        fs::write(&file, other).unwrap();
+        assert_no_command(&look(), &publish);
+        fs::write(&file, config).unwrap();
+        assert_step(&look(), &publish, "human", "git-strata push tool");
+
+        // Origin moved on: a push replays the commit, and the copy that gets
+        // there is another commit.
+        let pull = ["pull", "-q", "--ff-only", "origin", "main"];
+        git(&lv.main("tool"), lv.home.path(), &pull);
+        advance_main(&lv, core, "tool", "c.txt", b"main\n");
+        let d = look();
+        assert_check(&d, "repo:tool/chain", "fail", "chain_diverged");
+        assert_check(&d, &publish, "fail", "publish_unknown");
+        assert_no_command(&d, &publish);
+        run_step(&lv.home, check(&d, "repo:tool/chain")).ok();
+        let d = look();
+        assert_check(&d, "repo:tool/chain", "pass", "ok");
+        assert_no_command(&d, &publish);
+    });
+}
+
+/// The daemon's next start closes a publish that wrote its commit, if origin
+/// has that by then; else the publish would hold its repo up.
+#[test]
+fn an_interrupted_publish_is_pushed_before_the_daemon_restarts() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    let look = || lv.run(&["doctor", "--json"]).ok();
+    let publish = lv.serve(|core| {
+        let s = lv.new_session("T-1", "tool");
+        write(&lv.ws(&s, "tool"), "a.txt", b"two\n");
+        lv.run(&["publish", "--from", &format!("{s}:a.txt")]).ok();
+        let id = open_publish(core, &s);
+        let wrote = RefChange {
+            at: SystemTime::now(),
+            repo: rn("tool"),
+            op: RefOp::UpdateRef,
+            ref_name: "refs/strata/publish/main".into(),
+            old: None,
+            new: CommitOid::try_from(published(&lv)).unwrap(),
+            outcome: RefOutcome::Applied,
+            publish: Some(id),
+            confirmed: None,
+            detail: None,
+        };
+        core.store.record_ref_change(&wrote).unwrap();
+        let publish = format!("publish:{id}/finished");
+        let d = look();
+        assert_check(&d, &publish, "fail", "publish_interrupted");
+        assert_step(&d, &publish, "human", "git-strata push tool");
+        run_step(&lv.home, check(&d, &publish)).ok();
+        let d = look();
+        assert_check(&d, &publish, "fail", "publish_interrupted");
+        assert_step(&d, &publish, "human", RESTART);
+        publish
+    });
+    await_unlocked(&lv.home);
+    lv.serve(|_| assert_eq!(find(&look(), &publish), None, "it is closed"));
+}
+
+/// Where publishes are pushed, the daemon moves a session onto one only once
+/// origin has it. `sync` moves it to main at once, and main has the commit
+/// unless `pin_unpushed` is off.
+#[test]
+fn a_move_that_waits_for_a_push_is_the_sessions_where_sync_makes_it() {
+    for pinned in [true, false] {
+        let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+        let file = lv.home.config_dir().join("config.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let config = config.replace("\npush = false", "\npush = true");
+        let deps = "\ndeps_dirs = []\n";
+        let pin = format!("{deps}pin_unpushed = {pinned}\n");
+        fs::write(&file, config.replace(deps, &pin)).unwrap();
+        // Origin takes no push.
+        let hook = "tool-origin.git/hooks/pre-receive";
+        write(&lv.sb, hook, b"#!/bin/sh\nexit 1\n");
+        let hook = lv.sb.join(hook);
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        lv.serve(|_| {
+            let look = || lv.run(&["doctor", "--json"]).ok();
+            let s = lv.new_session("T-1", "tool");
+            write(&lv.ws(&s, "tool"), "a.txt", b"two\n");
+            let publish = lv.run(&["publish", "--from", &format!("{s}:a.txt")]);
+            assert_eq!(publish.err_code(), "PushRefused", "{publish:?}");
+            let sync = format!("workspace:{s}/tool/sync");
+            if !pinned {
+                let d = look();
+                assert_check(&d, &sync, "warn", "waiting_for_push");
+                assert_step(&d, &sync, "human", "git-strata push tool");
+                fs::remove_file(&hook).unwrap();
+                run_step(&lv.home, check(&d, &sync)).ok();
+            }
+            let d = look();
+            assert_check(&d, &sync, "warn", "sync_pending");
+            session_step(&lv.home, &d, &sync);
+            assert_check(&look(), &sync, "pass", "ok");
+        });
+    }
+}
+
+/// A push that has to replay the chain moves the sessions onto the copies of
+/// its commits. `sync` does not: it refuses a base that main has not. So a
+/// session in use waits for the daemon.
+#[test]
+fn a_session_in_use_follows_a_replay_with_the_daemon() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    let file = lv.home.config_dir().join("config.toml");
+    let config = fs::read_to_string(&file).unwrap();
+    let config = config.replace("\nquiet_secs = 0\n", "\nquiet_secs = 600\n");
+    fs::write(&file, config).unwrap();
+    lv.serve(|core| {
+        let look = || lv.run(&["doctor", "--json"]).ok();
+        let first = lv.new_session("T-1", "tool");
+        write(&lv.ws(&first, "tool"), "a.txt", b"published\n");
+        lv.run(&["publish", "--from", &format!("{first}:a.txt")])
+            .ok();
+        let later = lv.new_session("T-2", "tool");
+        advance_main(&lv, core, "tool", "b.txt", b"main\n");
+        write(&lv.ws(&later, "tool"), "c.txt", b"just written\n");
+        let push = run_step(&lv.home, check(&look(), "repo:tool/chain")).ok();
+        assert_eq!(push["replayed"]["to"], published(&lv), "{push:#}");
+
+        let sync = format!("workspace:{later}/tool/sync");
+        let d = look();
+        assert_check(&d, &sync, "warn", "sync_pending");
+        agent_step(&lv.home, &d, &sync);
+        let refused = lv.run(&["sync", "--session", later.as_str(), "--repo", "tool"]);
+        assert_eq!(refused.err_code(), "Conflict", "{refused:?}");
+    });
+}
+
+/// A move that waits for other work has a check of its own for that.
+#[test]
+fn a_move_that_waits_for_other_work_is_no_finding() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    lv.serve(|core| {
+        let look = || lv.run(&["doctor", "--json"]).ok();
+        let s = lv.new_session("T-1", "tool");
+        let ws = lv.ws(&s, "tool");
+        write(&ws, "a.txt", b"two\n");
+        lv.run_in(&ws, &["checkpoint", "-m", "work"]).ok();
+        let sync = format!("workspace:{s}/tool/sync");
+        let id = open_publish(core, &s);
+        assert_check(&look(), &sync, "pass", "waiting_for_publish");
+
+        // The publish landed, with other dependencies.
+        let of = |rev: &str| {
+            let rev = format!("HEAD{rev}");
+            git(&lv.main("tool"), lv.home.path(), &["rev-parse", &rev])
+        };
+        let (head, tree) = (of(""), of("^{tree}"));
+        let (repo, target) = (rn("tool"), Some((head.as_str(), tree.as_str())));
+        let row = core.store.rebase_pending_of(&s, &repo).unwrap().unwrap();
+        let (why, at) = ("waiting_install", SystemTime::now());
+        let set = core
+            .store
+            .promote_pending(&s, &repo, row.rev, id, target, why, at);
+        assert!(set.unwrap());
+        assert_check(&look(), &sync, "pass", "waiting_for_install");
+    });
+}
+
+/// Without `deps = "confirm"` the daemon installs main's new dependencies and
+/// moves the sessions itself; nobody has to approve anything.
+#[test]
+fn a_proposal_the_daemon_installs_itself_is_no_finding() {
+    let lv = Live::with_deps(&["tool"], &[("a.txt", b"one\n")], &["tool"]);
+    let look = || lv.run(&["doctor", "--json"]).ok();
+    let set = |core: &Core, id, state, error: Option<Value>| {
+        let at = SystemTime::now();
+        let set = core.store.set_deps_auto(id, state, error.as_ref(), at);
+        set.unwrap();
+    };
+    let (s, id) = lv.serve(|core| {
+        // The first session records which dependencies main has.
+        let s = lv.new_session("T-1", "tool");
+        let id = propose_main(&lv, core);
+        let decided = format!("proposal:{id}/decided");
+        assert_check(&look(), &decided, "pass", "awaiting_install");
+        set(core, id, DepsAutoState::Ready, None);
+        assert_check(&look(), &decided, "pass", "ready");
+
+        let staging = lv.root.join("deps/tool/.staging");
+        let error = json!({
+            "code": "CheckFailed", "message": "bun: secret", "detail": { "staging": staging },
+        });
+        set(core, id, DepsAutoState::InstallFailed, Some(error));
+        let d = look();
+        assert_check(&d, &decided, "fail", "install_failed");
+        let kept = &check(&d, &decided)["evidence"]["staging"];
+        assert!(kept.as_str().unwrap().ends_with("/deps/tool/.staging"));
+        assert!(!d.to_string().contains("secret"), "{d:#}");
+        human_step(&lv.home, &d, &decided);
+        set(core, id, DepsAutoState::Installing, None);
+        (s, id)
+    });
+    let decided = format!("proposal:{id}/decided");
+    // Nobody does it while the daemon is down.
+    assert_blocked(&look(), &decided, "daemon/running");
+    let held = hold_lock(&lv.home);
+    for (list, kind, work) in [
+        ("activity", "kind", "deps_install"),
+        ("activity", "kind", "deps_rollout"),
+        ("inflight", "method", "deps_approve"),
+    ] {
+        let _daemon = fake(&lv.home, json!({ list: [{ kind: work, "repo": "tool" }] }));
+        assert_check(&look(), &decided, "pass", "installing");
+    }
+    drop(held);
+
+    // A session installed the same for itself: the daemon takes that, also
+    // after its own install failed.
+    await_unlocked(&lv.home);
+    lv.serve(|core| {
+        set(core, id, DepsAutoState::InstallFailed, None);
+        write(&lv.ws(&s, "tool"), "package.json", NEW_DEP.as_bytes());
+        let session = ["--session", s.as_str(), "--repo", "tool", "--switch"];
+        lv.run(&[&["deps", "propose"], &session[..]].concat()).ok();
+        assert_check(&look(), &decided, "pass", "ready");
+    });
+}
+
+/// An install that is refused before it begins leaves no record: the daemon
+/// only tries again, every minute.
+#[test]
+fn a_proposal_the_daemon_never_gets_to_install_is_a_finding() {
+    let lv = Live::with_deps(&["tool"], &[("a.txt", b"one\n")], &["tool"]);
+    let id = lv.serve(|core| {
+        lv.new_session("T-1", "tool");
+        let p = core
+            .store
+            .proposal(propose_main(&lv, core))
+            .unwrap()
+            .unwrap();
+        let old = NewProposal {
+            repo: p.repo,
+            origin: p.origin,
+            from: p.from,
+            from_inputs: p.from_inputs,
+            from_head: p.from_head,
+            to: p.to,
+            to_inputs: p.to_inputs,
+            tree: p.tree,
+            head: p.head,
+        };
+        let id = core.store.record_proposal(&old, Some(p.id), long_ago());
+        id.unwrap().unwrap()
+    });
+    let decided = format!("proposal:{id}/decided");
+    let _held = hold_lock(&lv.home);
+    let look = |started: SystemTime, more: Value| {
+        let started = serde_rfc3339::format(&started).unwrap();
+        let mut status = json!({ "started": started });
+        status
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let _daemon = fake(&lv.home, status);
+        lv.run(&["doctor", "--json"]).ok()
+    };
+    // It has not had the time.
+    let d = look(SystemTime::now(), json!({}));
+    assert_check(&d, &decided, "pass", "awaiting_install");
+    let loaded = json!({ "config": { "loaded_at": SystemTime::now() } });
+    let d = look(long_ago(), loaded);
+    assert_check(&d, &decided, "pass", "awaiting_install");
+    // It begins no work while it drains.
+    let d = look(long_ago(), json!({ "draining": { "sealed": false } }));
+    assert_check(&d, &decided, "pass", "awaiting_install");
+    // Its install waits for these.
+    for work in ["publish", "push"] {
+        let row = json!({ "kind": work, "repo": "tool" });
+        let d = look(long_ago(), json!({ "activity": [row] }));
+        assert_check(&d, &decided, "pass", "awaiting_install");
+    }
+
+    let d = look(long_ago(), json!({}));
+    assert_check(&d, &decided, "warn", "install_stalled");
+    let run = format!("git-strata deps approve {id}");
+    assert_eq!(check(&d, &decided)["next"]["run"], run);
+    human_step(&lv.home, &d, &decided);
+}
+
+/// Every command refuses a repo that left the config, so none is offered for
+/// what it still has open. The human may have meant to remove it.
+#[test]
+fn what_a_removed_repo_has_open_needs_the_config() {
+    let lv = Live::with_deps(&["tool", "web"], &[("a.txt", b"one\n")], &["tool"]);
+    lv.serve(|core| {
+        let s = lv.new_session("T-1", "tool,web");
+        let ws = lv.ws(&s, "tool");
+        write(&ws, "a.txt", b"two\n");
+        lv.run_in(&ws, &["checkpoint", "-m", "work"]).ok();
+        let publish = unknown_publish(core, &s, None);
+        let decided = format!("proposal:{}/decided", propose_main(&lv, core));
+
+        let file = lv.home.config_dir().join("config.toml");
+        let config = fs::read_to_string(&file).unwrap();
+        let (before, tool) = config.split_once("\n[repo.tool]").unwrap();
+        let (_, web) = tool.split_once("\n[repo.web]").unwrap();
+        fs::write(&file, format!("{before}\n[repo.web]{web}")).unwrap();
+        let d = lv.run(&["doctor", "--json"]).ok();
+        for (id, reason, how) in [
+            (
+                "repo:tool/checkout",
+                "not_configured",
+                "correct config.toml",
+            ),
+            (&publish, "publish_unknown", "config.toml has no such repo"),
+        ] {
+            assert_check(&d, id, "fail", reason);
+            assert_no_command(&d, id);
+            let note = check(&d, id)["next"]["note"].as_str().unwrap();
+            assert!(note.starts_with(how), "{id}: {note}");
+        }
+        // Nothing waits for its dependencies any more.
+        assert_check(&d, &decided, "pass", "not_configured");
+        assert_status(&d, "repo:web/checkout", "pass");
+    });
+}
+
+#[test]
+fn a_chain_that_origin_does_not_have_is_the_repos_finding() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    lv.serve(|core| {
+        let look = || lv.run(&["doctor", "--json"]).ok();
+        let chain = "repo:tool/chain";
+        // `rel` of the session is published and not pushed, as the last of so
+        // many commits. The session returned was made on it, and main went
+        // past it.
+        let passed_by = |s: &SessionId, rel: &str, ticket: &str, commits: u32| {
+            let ws = lv.ws(s, "tool");
+            write(&ws, rel, b"published\n");
+            let from = format!("{s}:{rel}");
+            lv.run_in(&ws, &["publish", "--from", &from]).ok();
+            let d = look();
+            assert_check(&d, chain, "warn", "unpushed");
+            assert_eq!(check(&d, chain)["evidence"]["commits"], commits);
+            assert_eq!(check(&d, chain)["next"]["by"], "human");
+
+            let later = lv.new_session(ticket, "tool");
+            let sync = format!("workspace:{later}/tool/sync");
+            assert_check(&look(), &sync, "pass", "ok");
+            advance_main(&lv, core, "tool", &format!("{ticket}.txt"), b"main\n");
+            let d = look();
+            assert_check(&d, chain, "fail", "chain_diverged");
+            assert_check(&d, &sync, "fail", "base_diverged");
+            assert_no_command(&d, &sync);
+            (later, sync)
+        };
+        let first = lv.new_session("T-1", "tool");
+        let mut later = first.clone();
+        // Whichever way the human settles the chain, that moves no session: its
+        // agent does it once the human says so, as the note asks.
+        for (choice, status, rel, ticket) in [
+            ("AcceptOriginDrop", "pass", "a.txt", "T-2"),
+            ("AcceptOriginReplay", "warn", "b.txt", "T-3"),
+        ] {
+            let (next, sync) = passed_by(&later, rel, ticket, 1);
+            let settle = json!({ "repo": "tool", "choice": choice });
+            strata_client::call(&lv.home.socket(), "chain_resolve", settle, Kind::Write).unwrap();
+            let d = look();
+            assert_status(&d, chain, status);
+            assert_check(&d, &sync, "fail", "base_diverged");
+            let args = ["sync", "--session", next.as_str(), "--repo", "tool"];
+            lv.run(&[&args[..], &["--accept-diverged"]].concat()).ok();
+            assert_check(&look(), &sync, "pass", "ok");
+            later = next;
+        }
+
+        // Where a push asks for a confirmation, the human decides about the
+        // chain first; elsewhere the push replays it, and moves the session.
+        let (last, sync) = passed_by(&later, "c.txt", "T-4", 2);
+        lv.write_config_guarded(&["tool"]);
+        let d = look();
+        let run = check(&d, chain)["next"]["run"].as_str().unwrap();
+        assert!(run.starts_with("git-strata chain --repo tool "), "{run}");
+        human_step(&lv.home, &d, chain);
+        lv.write_config();
+        let d = look();
+        assert_step(&d, chain, "human", "git-strata push tool");
+        run_step(&lv.home, check(&d, chain)).ok();
+        let d = look();
+        assert_check(&d, chain, "pass", "ok");
+        assert_check(&d, &sync, "pass", "ok");
+
+        // Origin gives up a commit it had.
+        let main = lv.main("tool");
+        let back = ["push", "-q", "--force", "origin", "HEAD:main"];
+        git(&main, lv.home.path(), &back);
+        core.gits[&rn("tool")].fetch("origin", "main").unwrap();
+        let commit = published(&lv);
+        let publish = unknown_publish(core, &first, Some(&commit));
+        let d = look();
+        assert_check(&d, chain, "fail", "chain_rewound");
+        assert_check(&d, &publish, "fail", "publish_unknown");
+        // A push is refused. Of the ways to settle the chain only one brings
+        // the commit back.
+        for id in [chain, &publish] {
+            assert_no_command(&d, id);
+            let note = check(&d, id)["next"]["note"].as_str().unwrap();
+            assert!(note.contains("--restore"), "{id}: {note}");
+            assert_eq!(note.contains("--accept-origin"), id == chain, "{note}");
+        }
+        assert_eq!(lv.run(&["push", "tool"]).code, 1);
+        let restore = json!({ "repo": "tool", "choice": "Restore", "shown": commit });
+        strata_client::call(&lv.home.socket(), "chain_resolve", restore, Kind::Write).unwrap();
+        let d = look();
+        assert_check(&d, chain, "pass", "ok");
+        // Origin has the commit again, so the next publish is not held up.
+        assert_check(&d, &publish, "pass", "landed");
+        write(&lv.ws(&last, "tool"), "d.txt", b"next\n");
+        lv.run(&["publish", "--from", &format!("{last}:d.txt")])
+            .ok();
+        assert_eq!(find(&look(), &publish), None, "it is closed");
+    });
+}

@@ -23,7 +23,10 @@ impl Paths {
         let home = std::env::var_os("HOME")
             .filter(|h| !h.is_empty())
             .map(PathBuf::from)
-            .ok_or_else(|| StrataError::new(Code::InvalidInput, "HOME is not set").with_detail(json!({ "reason": "no_home" })))?;
+            .ok_or_else(|| {
+                StrataError::new(Code::InvalidInput, "HOME is not set")
+                    .with_detail(json!({ "reason": "no_home" }))
+            })?;
         let config_dir = strata_daemon::config_dir_for_home(&home);
         Ok(Paths {
             config_file: config_dir.join("config.toml"),
@@ -39,12 +42,17 @@ impl Paths {
         let text = match std::fs::read_to_string(&self.config_file) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(StrataError::new(Code::NoSuchPath, format!("no config at {}", self.config_file.display()))
-                    .with_detail(json!({ "reason": "no_config", "path": self.config_file.to_string_lossy() })));
+                return Err(StrataError::new(
+                    Code::NoSuchPath,
+                    format!("no config at {}", self.config_file.display()),
+                )
+                .with_detail(
+                    json!({ "reason": "no_config", "path": self.config_file.to_string_lossy() }),
+                ));
             }
             Err(e) => {
                 return Err(StrataError::new(Code::InvalidInput, format!("cannot read {}: {e}", self.config_file.display()))
-                    .with_detail(json!({ "reason": "config_unreadable", "path": self.config_file.to_string_lossy() })));
+                    .with_detail(json!({ "reason": "config_unreadable", "path": self.config_file.to_string_lossy(), "errno": e.raw_os_error() })));
             }
         };
         Config::parse(&text)

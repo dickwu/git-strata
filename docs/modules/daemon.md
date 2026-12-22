@@ -137,7 +137,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `chain_resolve` | `{ "repo": RepoName, "choice": ChainChoice, "shown"?: CommitOid \| null }` | 见 §5.5。`choice` 不是这三个变体名 → RPC `Failed` |
 | `config_reload` | `{}` | ReloadReport，见 Config catalog and reload |
 | `config_relax` | `{ "repo": RepoName, "shown"?: PinnedFlags \| null }` | `{pins_meta, warnings?}`。`shown` 在反序列化时可省略或为 null，但 handler 会以 `InvalidInput shown_required` 拒绝；支持 `config.reload` 的客户端必须发送展示的 flags。没有凭据字段。见 §5.5 |
-| `daemon_status` | `{ "verify": bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
+| `daemon_status` | `{ "verify": bool, "stages"?: bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。`stages` 为真时另带 `stages`（feature `daemon_status.stages`，缺省 false），见 Stage timing。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
 | `du` | `{ "refresh": bool, "cancel": bool }`（都缺省 false；`cancel` 是 feature `du.cancel`） | 见 §5.12 |
 | `ports_ensure` | `{ "session": SessionId, "repo": RepoName }` | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
 | `ports_reassign` | `{ "session": SessionId, "repo": RepoName, "checked": u16 \| null }`（`checked`：cli 查过监听的那个 base，`null` 或缺省 = 它没看到租约；与事务里的租约不同时 `Busy lease_changed`，什么都不动） | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
@@ -481,7 +481,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.stages"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。
 
@@ -656,7 +656,7 @@ R2 old-tree worker (queued items superseded by new-lock: each item is now a clai
 
 **Hold, then restart** (feature `daemon.hold_exit`). A lease sealed with `then: hold` stays held and still serves reads. A second `seal` with `then: restart` on that same lease turns the hold into a restart: the daemon stops serving and exits 75 after closing the store, so launchd's `KeepAlive` starts the binary at the same path. This lets the updater replace the bundle (one atomic rename; the held process keeps running from its old inode) between the two seals, with no `bootout`. No other second seal is accepted (`InvalidInput sealed`): `stop` and `hold` after a hold, or anything after a restart. Older daemons refuse the second seal, so the updater checks the feature first.
 
-**Socket activation** (feature `daemon.socket_activation`, `launchd_socket.rs`). If the launchd job has a `Sockets` entry named `Listener` for the daemon socket, `startup::bind` takes that socket (`launch_activate_socket(3)`, asked once per process; later binds get a `dup` of it) instead of creating one. It is used when it reports the daemon's own socket path or launchd's private path `/var/run/com.apple.launchd.<random>/Listener` (a real launchd binds there first and hands over a listener that reports that path; a path-only match rejected launchd's socket, so the daemon deleted launchd's file and bound its own — found on a real per-user launchd, 2026-11-30); a listener bound at any other path is not adopted. Once adopted, the daemon never unlinks or re-creates the file (`Core::close` and `Waiting::abandon` skip the unlink): launchd keeps the socket open while the daemon restarts, so a client that connects in that window waits in the backlog instead of getting `ENOENT` or `ECONNREFUSED`. With no `Sockets` entry (`ESRCH`: a manual run, tests, an older plist) it binds as before. `daemon.lock` stays the single-instance guard. The `Sockets` entry is **opt-in and off by default** (`plist_text` omits it; `plist_text_with(.., true)` and `git-stratad --print-plist --sockets [BIN]` write it) for now. A real per-user launchd (`user/<uid>` domain, Background session, 2026-11-30, `next-version/progress-drain.md`) showed: the socket survives restarts and a seal stop (same inode), a stopped job stays stopped while idle, and the next connect makes launchd start it again (the first reply may be `Busy starting`); `bootout` leaves the socket file behind and `bootstrap` replaces it. Not yet checked in a GUI (Aqua) session. With it on, the entry is `Sockets` → `Listener` (`SockPathName` = the daemon socket path, `SockPathMode` 384, `SockType` stream, `SockListenBacklog` 1024 (`plist::SOCK_LISTEN_BACKLOG`; the kernel still caps it at `kern.ipc.somaxconn`, 128 by default); XML-escaped, a space in the path is fine) unless the path would not fit `sockaddr_un` (104 bytes), in which case the plist has no `Sockets` and the daemon binds as before. launchd creates the socket but not its directory, so the config directory must exist when the job is loaded (`install_agent_with` and the app's setup create it). Clients that connect while the daemon is down wait in the backlog instead of getting `ECONNREFUSED`: a call without a deadline, or with a budget longer than the restart window, gets its reply (`strata-client` test `a_listening_socket_that_accepts_late_is_a_wait_not_daemon_down`); a shorter budget gets a timeout, not `daemon_down`. A burst of more simultaneous connects than the backlog (128 on a default macOS) still gets `ECONNREFUSED` for the rest.
+**Socket activation** (feature `daemon.socket_activation`, `launchd_socket.rs`). If the launchd job has a `Sockets` entry named `Listener` for the daemon socket, `startup::bind` takes that socket (`launch_activate_socket(3)`, asked once per process; later binds get a `dup` of it) instead of creating one. It is used when it reports the daemon's own socket path or launchd's private path `/var/run/com.apple.launchd.<random>/Listener` (a real launchd binds there first and hands over a listener that reports that path; a path-only match rejected launchd's socket, so the daemon deleted launchd's file and bound its own — found on a real per-user launchd, 2026-11-30); a listener bound at any other path is not adopted. Once adopted, the daemon never unlinks or re-creates the file (`Core::close` and `Waiting::abandon` skip the unlink): launchd keeps the socket open while the daemon restarts, so a client that connects in that window waits in the backlog instead of getting `ENOENT` or `ECONNREFUSED`. With no `Sockets` entry (`ESRCH`: a manual run, tests, an older plist) it binds as before. `daemon.lock` stays the single-instance guard. Because a connect can start the daemon here, a client that must not start one asks `startup::instance_running(lock_path)` first (`F_GETLK`: it reports the lock without taking it, so it never makes a starting daemon find the lock busy); `git-strata doctor` does. The `Sockets` entry is **opt-in and off by default** (`plist_text` omits it; `plist_text_with(.., true)` and `git-stratad --print-plist --sockets [BIN]` write it) for now. A real per-user launchd (`user/<uid>` domain, Background session, 2026-11-30, `next-version/progress-drain.md`) showed: the socket survives restarts and a seal stop (same inode), a stopped job stays stopped while idle, and the next connect makes launchd start it again (the first reply may be `Busy starting`); `bootout` leaves the socket file behind and `bootstrap` replaces it. Not yet checked in a GUI (Aqua) session. With it on, the entry is `Sockets` → `Listener` (`SockPathName` = the daemon socket path, `SockPathMode` 384, `SockType` stream, `SockListenBacklog` 1024 (`plist::SOCK_LISTEN_BACKLOG`; the kernel still caps it at `kern.ipc.somaxconn`, 128 by default); XML-escaped, a space in the path is fine) unless the path would not fit `sockaddr_un` (104 bytes), in which case the plist has no `Sockets` and the daemon binds as before. launchd creates the socket but not its directory, so the config directory must exist when the job is loaded (`install_agent_with` and the app's setup create it). Clients that connect while the daemon is down wait in the backlog instead of getting `ECONNREFUSED`: a call without a deadline, or with a budget longer than the restart window, gets its reply (`strata-client` test `a_listening_socket_that_accepts_late_is_a_wait_not_daemon_down`); a shorter budget gets a timeout, not `daemon_down`. A burst of more simultaneous connects than the backlog (128 on a default macOS) still gets `ECONNREFUSED` for the rest.
 
 **Cancel** (feature `du.cancel`, appended after `daemon_status.progress`). `du{cancel:true}` gives up the pass in flight: the queue empties, the units being measured get their cancel token (they record nothing, as for a hold) and the pass ends when those workers return. Figures already measured stay, with their `as_of`. For `MUTABLE_TTL` (10 min) afterwards a plain read queues nothing (`quiet_until_ms`), so the status bar's next poll does not start the scan again; `refresh:true` ends that quiet at once. The reply is the usual `du` reply plus `cancel: {cancelled, dropped}` (`cancelled` false when no pass ran, `dropped` the queued units removed). It stays a read-only method (`ro`): it only drops cache work, which the next read would redo. Daemons without the feature refuse the field (`deny_unknown_fields`), so the desktop shows Cancel only when `features` has `du.cancel`. Tests: `du::tests::cancel_empties_the_queue_keeps_the_figures_and_quiets_reads`, `tests/rpc.rs du_cancel_is_an_optional_bool`.
 
@@ -1639,6 +1639,56 @@ lock still shows in `holds[]` as `old_tree`, `background`.
 `warning_times` keeps the hold's start for it. Tests shorten the maximum at run
 time with `Locks::set_background_hold_max` (test-seams), not with an `Options`
 field.
+
+## Stage timing
+
+Feature `daemon_status.stages`. `daemon_status {"stages": true}` adds
+`stages`: where requests and background passes spent their time. The field is
+opt-in, so a client that polls the status gets the reply it always got.
+`git-strata doctor` is its client.
+
+| Stage | Timed around |
+| --- | --- |
+| `lock_wait` | the wait for a repo's write lock or a session's queue place (`locks.rs`) |
+| `scan` | an overlay scan, first or repeated (`strata-overlay` `compute.rs`) |
+| `clone` | one `clonefile` (`strata-apfs`) |
+| `hash` | hashing a scan's changed files, and hashing the clone of a file as the store takes it in; content stored from memory is not timed |
+| `store_tx` | one store write transaction, the wait for the writer included |
+| `check` | one command of a repo's `checks` |
+| `git_op` | one git subprocess |
+
+The timers are `strata_types::stage::start(Stage::X)` (types.md, "Stage
+times"); each records into the counters of its thread's operation, and does
+nothing on a thread without one. `activity::enter_request` and
+`enter_background` install the counters beside the request tag, and
+`spawn_pinned` helpers inherit them. Work handed to a pool is timed on the
+thread that waits for it.
+
+Stages nest: a scan includes the git calls and the hashing it does. They
+therefore do not add up to an operation's `elapsed_ms`, and time in none of
+them is not shown.
+
+```json
+{"operations":5,
+ "totals":{"clone":{"count":3,"total_ms":47,"max_ms":40}, "…every stage…":{}},
+ "slow":[{"at":"2026-12-21T22:09:11Z","method":"new","origin":"request","session":null,"repo":"tool",
+   "elapsed_ms":1864,"stages":{"git_op":{"count":43,"total_ms":1051,"max_ms":129}}}],
+ "slow_ms":100,"window_s":600,"truncated":false}
+```
+
+- `operations` and `totals` count since the daemon started. An operation is one
+  request or one pass of `catch_up` or `old_tree_check`; it is counted when it
+  ends, so the asking `daemon_status` is not in its own reply.
+- `slow` lists the operations of the last `window_s` seconds that took
+  `slow_ms` or longer, the slowest first, each with the stages it ran.
+  `session` and `repo` are what the request named or resolved on the way; a
+  publish has the one of its batches, and none when they are of several. At
+  most 50 are kept; `truncated` says one inside the window was pushed out.
+- Everything is in memory, of fixed size, and gone after a restart. The mutex
+  is a leaf, held to add one operation or to copy.
+
+Code: `stages.rs` (`StageLog`, in `Core.stages`; `Subject::of`).
+Tests: `stages::tests` and `tests/stages.rs`.
 
 ## Configuration preflight and upgrade startup
 

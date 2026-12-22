@@ -1147,8 +1147,12 @@ fn one_method_table() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let re = regex::Regex::new(r#"call\(\s*"([a-z_]+)"\s*,[^;]*?Kind::(Read|Write)"#).unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    for e in fs::read_dir(&src).unwrap() {
-        let p = e.unwrap().path();
+    let mut paths = vec![src];
+    while let Some(p) = paths.pop() {
+        if p.is_dir() {
+            paths.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            continue;
+        }
         let text = fs::read_to_string(&p).unwrap();
         for c in re.captures_iter(&text) {
             let m = strata_daemon::rpc::Method::from_name(&c[1])

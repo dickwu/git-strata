@@ -707,6 +707,25 @@ kind in the Mach-O `__TEXT,__strata_build` section of the CLI, daemon, desktop
 executable and fixture worker. The packaging scripts inspect the artifact before
 signing it.
 
+## Stage times
+
+`strata_types::stage` counts where one operation spends its time. It is here,
+in layer 0, because the timers sit in `strata-apfs`, `strata-gitio`,
+`strata-store`, `strata-overlay` and `strata-publish`, and the reader is the
+daemon.
+
+- `Stage`: `LockWait`, `Scan`, `Clone`, `Hash`, `StoreTx`, `Check`, `GitOp`;
+  `name()` is the snake_case wire name and `ALL` the order.
+- `StageTimes`: the counters of one operation (atomics); `get(stage)` returns
+  `StageTime {count, total, max}`.
+- `enter(times)` installs counters on this thread until the returned
+  `StageScope` is dropped, which restores the previous ones. `current()` hands
+  them to a helper thread.
+- `start(stage)` returns a `Timer` that records when it is dropped, also during
+  unwinding. Without counters on the thread it does nothing.
+
+None of these is serialised; daemon.md, "Stage timing", has the wire form.
+
 ## CLI and daemon wire compatibility
 
 `MIN_CLIENT` and `MIN_DAEMON` are 0.3.3 (raised from 0.3.0 in 0.3.4;

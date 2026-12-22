@@ -13,6 +13,7 @@ use strata_types::{Code, RepoName, SessionId, StrataError, serde_rfc3339};
 use crate::Result;
 use crate::locks::BackgroundHolder;
 use crate::rpc::{DrainParams, DrainThen, Params, Request};
+use crate::stages::Subject;
 
 #[path = "dispatcher.rs"]
 mod dispatcher;
@@ -504,9 +505,8 @@ impl Drain {
                 if state.closing {
                     return Err(shutting_down());
                 }
-                let ttl = Duration::from_secs(u64::from(
-                    ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S),
-                ));
+                let ttl =
+                    Duration::from_secs(u64::from(ttl_s.unwrap_or(DEFAULT_TTL_S).min(MAX_TTL_S)));
                 let prepare = state.prepare.insert(Prepare {
                     deadline: Instant::now() + ttl,
                     expires_at: SystemTime::now() + ttl,
@@ -610,9 +610,10 @@ impl Drain {
     pub(crate) fn prepare_status(&self) -> Value {
         let mut state = self.state();
         state.expire();
-        state.prepare.as_ref().map_or(Value::Null, |p| {
-            json!({ "expires_at": serde_rfc3339::format(&p.expires_at).ok() })
-        })
+        state.prepare.as_ref().map_or(
+            Value::Null,
+            |p| json!({ "expires_at": serde_rfc3339::format(&p.expires_at).ok() }),
+        )
     }
 
     pub(crate) fn status(&self) -> (Value, Value, Value) {
@@ -707,6 +708,18 @@ impl Write {
         if let Some(row) = self.drain.state().inflight.get_mut(&self.id) {
             row.repo = Some(repo);
         }
+    }
+
+    /// The session and repo the request's row names by now.
+    pub(crate) fn subject(&self) -> Option<Subject> {
+        self.drain
+            .state()
+            .inflight
+            .get(&self.id)
+            .map(|row| Subject {
+                session: row.session.clone(),
+                repo: row.repo.clone(),
+            })
     }
 }
 

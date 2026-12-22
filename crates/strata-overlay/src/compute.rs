@@ -6,6 +6,7 @@ use std::path::Path;
 use rayon::prelude::*;
 use strata_apfs::{Attrs, FileKind};
 use strata_gitio::IndexInfo;
+use strata_types::stage::{self, Stage};
 use strata_types::{BaseManifest, Code, RepoPath, StrataError};
 
 use crate::classify::{Folds, Raw, changed, classify, present};
@@ -146,6 +147,7 @@ fn read_all(
     files: Vec<(RepoPath, Attrs)>,
     old: &BTreeMap<RepoPath, Cached>,
 ) -> Vec<(RepoPath, Result<Got>)> {
+    let _stage = stage::start(Stage::Hash);
     files
         .into_par_iter()
         .map(|(p, a)| {
@@ -472,6 +474,7 @@ pub(crate) fn begin(
     dirty: Option<&[RepoPath]>,
 ) -> Result<Pass> {
     check_args(ws, base, tracker)?;
+    let _stage = stage::start(Stage::Scan);
     let f = frame(ws, base, &tracker.st)?;
     tracker.inbox.set_x(&f.x);
     let snap = tracker.inbox.take();
@@ -541,6 +544,7 @@ pub(crate) fn rejudge(
     pass: &mut Pass,
     paths: BTreeSet<RepoPath>,
 ) -> Result<()> {
+    let _stage = stage::start(Stage::Scan);
     let mut st = pass.st.clone();
     let mut stats = pass.stats;
     if incremental(ws, base, &mut st, &pass.f, paths, &mut stats)?.is_err() {

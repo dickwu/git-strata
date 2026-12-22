@@ -1656,7 +1656,9 @@ reports:
   `build`, `record` and `observe`.
 
 None of this changes what a call does or returns: no lock, store write or error
-is added. Tests: the `observe` unit tests (nested scopes restore on unwind,
+is added. `spawn_pinned` also hands its workers the stage counters of the
+operation they work for (types.md, "Stage times").
+Tests: the `observe` unit tests (nested scopes restore on unwind,
 `spawn_pinned` workers inherit both values, a nested move joins the open one,
 nothing is called without an observer) and the daemon's `tests/activity.rs`.
 

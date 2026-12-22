@@ -7,6 +7,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use strata_types::stage::{self, Stage};
 use strata_types::{Code, RepoPath, StrataError};
 
 use crate::Result;
@@ -14,7 +15,9 @@ use crate::clone::{CLONE_FLAGS, check_devs, clone_errno};
 use crate::error::{IoSide, classify_errno, errno_error, refusal, set_detail};
 use crate::hooks;
 use crate::meta::{FileMeta, set_file_meta};
-use crate::rooted::{DIR_FLAGS, Resolved, components, dir_open_error, open_final, open_root_fd, openat, resolve};
+use crate::rooted::{
+    DIR_FLAGS, Resolved, components, dir_open_error, open_final, open_root_fd, openat, resolve,
+};
 use crate::sys;
 
 /// Map the errno of a landing `*at` call (write side).
@@ -45,7 +48,11 @@ fn landing_seam(r: &mut Resolved) {
 }
 
 fn src_dev_of(src: &Path, st: &libc::stat) -> Result<i32> {
-    let probe = if sys::is_lnk(st) { src.parent().unwrap_or(Path::new("/")) } else { src };
+    let probe = if sys::is_lnk(st) {
+        src.parent().unwrap_or(Path::new("/"))
+    } else {
+        src
+    };
     sys::real_dev_path(probe).map_err(|e| classify_errno(e, IoSide::Read, src))
 }
 
@@ -59,7 +66,16 @@ fn land_clone(src: &Path, r: &mut Resolved) -> Result<()> {
     let cs = sys::cpath(src).map_err(|e| classify_errno(e, IoSide::Read, src))?;
     let cn = cname(r)?;
     landing_seam(r);
-    match sys::retry(|| unsafe { libc::clonefileat(libc::AT_FDCWD, cs.as_ptr(), r.dir.0, cn.as_ptr(), CLONE_FLAGS) }) {
+    let _stage = stage::start(Stage::Clone);
+    match sys::retry(|| unsafe {
+        libc::clonefileat(
+            libc::AT_FDCWD,
+            cs.as_ptr(),
+            r.dir.0,
+            cn.as_ptr(),
+            CLONE_FLAGS,
+        )
+    }) {
         Ok(_) => Ok(()),
         Err(e) => {
             let mut err = dest_error(e, &r.shown);
@@ -75,10 +91,20 @@ pub fn clone_file_rooted(src: &Path, root: &Path, dst: &RepoPath, mode: Option<u
     crate::rooted::check_root(root)?;
     let st = sys::lstat(src).map_err(|e| classify_errno(e, IoSide::Read, src))?;
     if sys::is_dir(&st) {
-        return Err(refusal(Code::IsDirectory, src, "directory", "source is a directory"));
+        return Err(refusal(
+            Code::IsDirectory,
+            src,
+            "directory",
+            "source is a directory",
+        ));
     }
     if !sys::is_reg(&st) && !sys::is_lnk(&st) {
-        return Err(refusal(Code::NotFile, src, sys::special_reason(&st), "source is not a regular file or symlink"));
+        return Err(refusal(
+            Code::NotFile,
+            src,
+            sys::special_reason(&st),
+            "source is not a regular file or symlink",
+        ));
     }
     let mut r = resolve(root, dst, IoSide::Write, 0)?;
     same_volume_as_parent(src, &st, &r)?;
@@ -88,7 +114,13 @@ pub fn clone_file_rooted(src: &Path, root: &Path, dst: &RepoPath, mode: Option<u
         return Ok(());
     }
     let res = match open_final(&mut r) {
-        Ok(fd) => set_file_meta(&fd.into_file(), &FileMeta { mode: Some(m & 0o777), ..Default::default() }),
+        Ok(fd) => set_file_meta(
+            &fd.into_file(),
+            &FileMeta {
+                mode: Some(m & 0o777),
+                ..Default::default()
+            },
+        ),
         Err(e) => Err(classify_errno(e, IoSide::AfterWrite, &r.shown)),
     };
     res.map_err(|mut e| {
@@ -104,16 +136,31 @@ pub fn clone_tree_rooted(src: &Path, root: &Path, dst: &RepoPath) -> Result<()> 
     crate::rooted::check_root(root)?;
     let st = sys::lstat(src).map_err(|e| classify_errno(e, IoSide::Read, src))?;
     if sys::is_lnk(&st) {
-        return Err(refusal(Code::NotDirectory, src, "symlink", "source is a symlink, not a directory"));
+        return Err(refusal(
+            Code::NotDirectory,
+            src,
+            "symlink",
+            "source is a symlink, not a directory",
+        ));
     }
     if !sys::is_dir(&st) {
-        return Err(refusal(Code::NotDirectory, src, sys::special_reason(&st), "source is not a directory"));
+        return Err(refusal(
+            Code::NotDirectory,
+            src,
+            sys::special_reason(&st),
+            "source is not a directory",
+        ));
     }
     let mut r = resolve(root, dst, IoSide::Write, 0)?;
     if let Ok(rs) = std::fs::canonicalize(src) {
         let parent: PathBuf = sys::fd_path(r.dir.0);
         if parent.starts_with(&rs) {
-            return Err(refusal(Code::InvalidInput, &r.shown, "dst_inside_src", "destination is inside the source"));
+            return Err(refusal(
+                Code::InvalidInput,
+                &r.shown,
+                "dst_inside_src",
+                "destination is inside the source",
+            ));
         }
     }
     same_volume_as_parent(src, &st, &r)?;
@@ -137,7 +184,12 @@ pub fn symlink_rooted(root: &Path, dst: &RepoPath, target: &OsStr) -> Result<()>
     crate::rooted::check_root(root)?;
     let shown = root.join(dst.as_str());
     if target.is_empty() {
-        return Err(refusal(Code::InvalidInput, &shown, "empty_target", "symlink target is empty"));
+        return Err(refusal(
+            Code::InvalidInput,
+            &shown,
+            "empty_target",
+            "symlink target is empty",
+        ));
     }
     let ct = sys::cos(target).map_err(|e| classify_errno(e, IoSide::Write, &shown))?;
     let mut r = resolve(root, dst, IoSide::Write, 0)?;
@@ -203,7 +255,12 @@ pub fn mkdir_rooted(root: &Path, dst: &RepoPath, mode: u32, parents: bool) -> Re
                     set_detail(&mut err, "dst_exists", json!(true));
                     return Err(fail(err, &created));
                 }
-                Err(e) => return Err(fail(dir_open_error(e, Some(dir.0), comp, IoSide::Write, &walked), &created)),
+                Err(e) => {
+                    return Err(fail(
+                        dir_open_error(e, Some(dir.0), comp, IoSide::Write, &walked),
+                        &created,
+                    ));
+                }
             }
         }
     }

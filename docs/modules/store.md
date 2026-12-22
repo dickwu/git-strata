@@ -134,6 +134,9 @@ impl Store {
     /// 是否以只读身份打开。
     pub fn is_read_only(&self) -> bool;
 
+    /// 库现在的 schema 版本（`user_version`）。只读打开接受较旧的版本，写者打开时已迁移到最新。
+    pub fn schema_version(&self) -> Result<u32>;
+
     /// 写者是否已中毒（§6.4）。daemon 把它并进 status；为 true 时只有丢掉这个 Store 重新 open 才能再写。
     pub fn is_poisoned(&self) -> bool;
 

@@ -2,8 +2,10 @@
 //! throw-away HOME under /tmp (the socket path must fit sockaddr_un).
 #![allow(dead_code)]
 
+pub mod doctor;
 pub mod json;
 pub mod live;
+pub mod tree;
 
 use std::fs;
 use std::path::{Path, PathBuf};

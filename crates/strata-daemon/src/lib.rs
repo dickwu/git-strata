@@ -219,6 +219,7 @@ pub const FEATURES: &[&str] = &[
     "new.no_seed_caches",
     "flow.queue",
     "store.archive",
+    "daemon_status.stages",
 ];
 
 /// The launchd label of the agent.
@@ -383,4 +384,5 @@ mod audit;
 pub mod busy;
 pub mod main_sync;
 pub mod periodic_fetch;
+pub mod stages;
 pub mod volume;
