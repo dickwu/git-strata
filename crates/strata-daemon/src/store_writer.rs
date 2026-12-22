@@ -4,10 +4,12 @@
 //! operation, a gc for example, stops every command that has to record
 //! something, `publish` included.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, Thread};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use strata_store::{WriterHold, WriterStatus};
+use strata_store::{Store, WriterHold, WriterStatus};
 use strata_types::serde_rfc3339;
 
 use crate::startup::Core;
@@ -72,20 +74,48 @@ impl Watch {
     }
 }
 
-/// Watches the writer until `stop`.
-pub(crate) fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
-    let mut watch = Watch::default();
-    while !stop() {
-        for line in watch.look(core.store.writer_status()) {
-            core.warnings.log(&line);
-        }
-        std::thread::sleep(POLL);
+/// Lets the watcher look once more and end, also when what it watches panics.
+struct Over<'a>(&'a AtomicBool, Thread);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.unpark();
     }
+}
+
+/// Run `f`, and meanwhile report every slow write to `log`. Around all the
+/// daemon does with the store, because a write can be slow while it starts, and
+/// a stop waits for the one in progress.
+pub(crate) fn watched<T>(store: &Store, log: &(dyn Fn(&str) + Sync), f: impl FnOnce() -> T) -> T {
+    let over = AtomicBool::new(false);
+    thread::scope(|s| {
+        let watcher = s.spawn(|| {
+            let mut watch = Watch::default();
+            loop {
+                let last = over.load(Ordering::SeqCst);
+                for line in watch.look(store.writer_status()) {
+                    log(&line);
+                }
+                if last {
+                    return;
+                }
+                thread::park_timeout(POLL);
+            }
+        });
+        let _over = Over(&over, watcher.thread().clone());
+        f()
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::SystemTime;
+    use std::fs;
+    use std::sync::Mutex;
+    use std::time::{Instant, SystemTime};
+
+    use strata_store::Seam;
+    use strata_types::RepoName;
 
     use super::*;
 
@@ -135,5 +165,41 @@ mod tests {
         assert_eq!(watch.look(at(2, 5, 0)).len(), 1);
         // Both changes at once: the end of one and the start of the next.
         assert_eq!(watch.look(at(3, 6, 0)).len(), 2);
+    }
+
+    /// The write ends right before `watched` does.
+    #[test]
+    fn a_slow_write_has_both_lines_by_the_time_the_watch_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap().join("strata");
+        let store = Store::open(&root, &[]).unwrap();
+        let lines = Mutex::new(Vec::new());
+        let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
+        let write = || {
+            let repo = RepoName::try_from("tool".to_owned()).unwrap();
+            let now = SystemTime::now();
+            store.record_fetch(&repo, true, None, now).unwrap();
+        };
+        store.arm(Seam::PauseBeforeCommit);
+        watched(&store, &log, || {
+            thread::scope(|s| {
+                s.spawn(write);
+                store.wait_paused();
+                let give_up = Instant::now() + Duration::from_secs(60);
+                while lines.lock().unwrap().is_empty() && Instant::now() < give_up {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                store.release();
+            });
+        });
+        let lines = lines.into_inner().unwrap();
+        let [began, ended] = &lines[..] else {
+            panic!("{lines:?}");
+        };
+        let line = "store writer: record_fetch has been writing for ";
+        assert!(began.starts_with(line), "{began}");
+        let line = "store writer: record_fetch ended after about ";
+        assert!(ended.starts_with(line), "{ended}");
+        store.close().unwrap();
     }
 }

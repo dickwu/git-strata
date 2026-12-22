@@ -1943,11 +1943,12 @@ writes wait for their turn. The first three are null while nothing is written;
 the object itself is always there. `Store::writer_status` (store.md §5.15) takes
 no lock, so the reply does not wait for the write it describes.
 
-`store_writer::run`, a thread of `serve`, looks at the same status every 200 ms.
-A write that has had the writer for 5 s gets one line on stderr, and another one
-when it has ended, with its time and the most writes seen waiting. Every batch of
-a gc is a write of its own, so a long gc whose batches are short gets no line
-here.
+`store_writer::watched`, around everything the worker does with the open store,
+looks at the same status every 200 ms, also while the daemon starts and while a
+stop waits for the last write. A write that has had the writer for 5 s gets one
+line on stderr, and another one when it has ended, with its time and the most
+writes seen waiting. Every batch of a gc is a write of its own, so a long gc
+whose batches are short gets no line here.
 
 **Pass log.** git-stratad installs no `tracing` subscriber, so a `tracing` event
 is lost. `pass_log` prints one line on stderr for every pass of gc and of the
@@ -1966,5 +1967,7 @@ A line has the counts of the pass's report that are not zero, or the code, the
 reason and the message of its error, and the time the pass took without the wait
 for the repo lock. `gc <repo>` is `Store::gc_repo`, from the first gc after
 a start, the hourly pass or the `gc` method; `gc --store` and `gc trash` are the
-other two steps of that method. `store archive` is one pass of the archiver, by itself or through
-`archive_run`.
+other two steps of that method. Its first step, the sweep of session directories
+without a session, prints one `gc orphans: …` line for each one it retired or had
+to leave, and nothing otherwise. `store archive` is one pass of the archiver, by
+itself or through `archive_run`.

@@ -1,17 +1,17 @@
 //! What the daemon says about the store's single writer and about gc
-//! (daemon.md, "Store writer and pass log"): `daemon_status.store_writer`, a
-//! stderr line for a write that takes long, and one for every gc pass.
+//! (daemon.md, "Store writer and pass log"): `daemon_status.store_writer`, and a
+//! stderr line for every gc pass.
 
 mod support;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use strata_daemon::handlers::{Server, Trackers};
 use strata_daemon::rpc::parse_request;
-use strata_daemon::startup::{self, Core, Daemon};
+use strata_daemon::startup::{Core, Daemon};
 use strata_store::Seam;
 use strata_types::serde_rfc3339;
 use support::*;
@@ -43,15 +43,6 @@ impl Drop for Release<'_> {
     }
 }
 
-/// Ends `serve`, on a failed assertion too.
-struct Stop<'a>(&'a AtomicBool);
-
-impl Drop for Stop<'_> {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 #[test]
 fn daemon_status_names_the_write_that_has_the_store() {
     let fx = Dfx::new();
@@ -77,47 +68,6 @@ fn daemon_status_names_the_write_that_has_the_store() {
         assert!(w["elapsed_ms"].is_u64(), "{w}");
     });
     assert_eq!(writer(), idle);
-    drop(d);
-    core.close().unwrap();
-}
-
-#[test]
-fn a_write_that_takes_long_is_reported_on_stderr() {
-    let fx = Dfx::new();
-    let core = fx.prepare().unwrap();
-    let d = Daemon::start(&core).unwrap();
-    let listener = startup::bind(&core.opts.socket).unwrap();
-    let stop = AtomicBool::new(false);
-    let about_writer = || -> Vec<String> {
-        let lines = fx.alerts().into_iter();
-        lines.filter(|l| l.contains(" store writer: ")).collect()
-    };
-    thread::scope(|s| {
-        s.spawn(|| strata_daemon::handlers::serve(&d, &listener, &stop).unwrap());
-        let _stop = Stop(&stop);
-        // It writes as well.
-        fx.wait_first_gc("tool");
-        core.store.arm(Seam::PauseBeforeCommit);
-        s.spawn(|| write(&core));
-        core.store.wait_paused();
-        let release = Release(&core);
-        s.spawn(|| write(&core));
-        until("the line about the slow write", || {
-            (!about_writer().is_empty()).then_some(())
-        });
-        drop(release);
-        let lines = until("the line about its end", || {
-            Some(about_writer()).filter(|l| l.len() == 2)
-        });
-        assert!(
-            lines[0].contains("record_fetch has been writing for 5 s"),
-            "{lines:?}"
-        );
-        assert!(
-            lines[1].contains("record_fetch ended after about "),
-            "{lines:?}"
-        );
-    });
     drop(d);
     core.close().unwrap();
 }
@@ -155,9 +105,14 @@ fn every_gc_pass_leaves_a_dated_line() {
         "{hourly:?}"
     );
 
+    // The manual one also sweeps up directories no session has.
+    let orphan = fx.config.paths.root.join("sessions/s-k3q7xm2a");
+    fs::create_dir_all(orphan.join("tool")).unwrap();
     let manual = lines(&|| assert_eq!(gc(&server, json!({ "repo": null }))["ok"], true));
+    let swept = format!("gc orphans: {} is now ", orphan.display());
     assert!(
-        matches!(&manual[..], [a, b] if a.starts_with("gc tool: ") && b.starts_with("gc trash: ")),
+        matches!(&manual[..], [o, a, b] if o.starts_with(&swept)
+            && a.starts_with("gc tool: ") && b.starts_with("gc trash: ")),
         "{manual:?}"
     );
     let store = lines(&|| {

@@ -102,7 +102,8 @@ pub fn serve(
         }
     };
     state.starting();
-    let result = (|| {
+    let log = |line: &str| core.warnings.log(line);
+    let result = crate::store_writer::watched(&core.store, &log, || {
         let Some(daemon) = Daemon::start_with_progress(&core, Some(&state), &stop)? else {
             // Recorded and closed like a SIGTERM while serving.
             core.drain.finish_serving(false);
@@ -119,7 +120,7 @@ pub fn serve(
             None => startup::bind(&core.opts.socket)?,
         };
         crate::handlers::serve(&daemon, &listener, &TERM)
-    })();
+    });
     drop(waiting);
     let closed = core.close();
     result.and(closed)

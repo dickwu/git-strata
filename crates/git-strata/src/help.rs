@@ -764,6 +764,8 @@ path, mount and name under feature daemon_status.volume_name), size-scan counts,
 the daemon's identity. draining, inflight and store_schema are copied when
 reported (feature daemon.drain). handover reports the target worker, parked
 requests and outstanding work when the daemon advertises daemon.handover.
+store_writer {op, since, elapsed_ms, waiting} names the store write that commands
+may be waiting for (feature daemon_status.store_writer).
 
 After editing config.toml, run `git-strata config reload` and check data.repos.
 Restart-only changes and old daemons require an owner restart. start/stop use

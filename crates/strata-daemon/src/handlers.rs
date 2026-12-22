@@ -756,11 +756,6 @@ pub fn serve(
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
         });
-        s.spawn(|| {
-            crate::store_writer::run(d.core, &|| {
-                done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
-            })
-        });
         let r = server.serve(listener, external, &|_| {});
         done.store(true, Ordering::SeqCst);
         r
@@ -1688,10 +1683,11 @@ impl<'d, 'a> Server<'d, 'a> {
                 writing();
                 let sweep = self.d.sessions.sweep_orphans(None);
                 for o in &sweep.retired {
-                    tracing::warn!(path = %o.path.display(), trash = %o.trash.display(), "gc retired an orphan session directory");
+                    let (path, trash) = (o.path.display(), o.trash.display());
+                    core.warnings.log(&format!("gc orphans: {path} is now {trash}"));
                 }
                 for w in &sweep.warnings {
-                    tracing::warn!(error = %w.message, "gc orphan skipped");
+                    core.warnings.log(&format!("gc orphans: {}", pass_log::failure(w)));
                 }
                 let orphans: Vec<Value> =
                     sweep.retired.iter().map(|o| json!({ "path": o.path, "trash": o.trash })).collect();
