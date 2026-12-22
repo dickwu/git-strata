@@ -179,7 +179,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `flow.queue`: FIFO waiter queue on `flow_lock` (`enqueue`, `dequeue`,
 /// `settle_secs`, claim TTL) and `flow_locks.queues`.
 /// `store.archive`: background cold-session archiving and on-demand lazy archive
-/// shard queries (`archive.stats`, `archive.list`, `archive.session`, `archive.run`).
+/// shard queries (`archive_stats`, `archive_list`, `archive_show`, `archive_run`).
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",

@@ -1141,7 +1141,7 @@ pub(crate) fn session_of(p: &Params) -> Option<SessionId> {
         Params::ResolveMove(p) => Some(p.session.clone()),
         Params::PortsEnsure(p) => Some(p.session.clone()),
         Params::PortsReassign(p) => Some(p.session.clone()),
-        Params::ArchiveSession(p) => Some(p.session.clone()),
+        Params::ArchiveShow(p) => Some(p.session.clone()),
         _ => None,
     }
 }
@@ -1768,7 +1768,7 @@ impl<'d, 'a> Server<'d, 'a> {
             Params::FlowLocks(_) => core.flow_locks.list(),
             Params::ArchiveStats(_) => crate::archive::stats(core),
             Params::ArchiveList(p) => crate::archive::list(core, p.limit, p.offset, p.repo.as_ref()),
-            Params::ArchiveSession(p) => crate::archive::session(core, &p.session),
+            Params::ArchiveShow(p) => crate::archive::show(core, &p.session),
             Params::ArchiveRun(p) => {
                 writing();
                 crate::archive::run_once(core, p.retention_secs, p.max_sessions, p.compact)

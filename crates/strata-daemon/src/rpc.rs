@@ -81,10 +81,10 @@ methods! {
     WebhookTest = "webhook_test", ro = false;
     FlowLock = "flow_lock", ro = false;
     FlowLocks = "flow_locks", ro = true;
-    ArchiveStats = "archive.stats", ro = true;
-    ArchiveList = "archive.list", ro = true;
-    ArchiveSession = "archive.session", ro = true;
-    ArchiveRun = "archive.run", ro = false;
+    ArchiveStats = "archive_stats", ro = true;
+    ArchiveList = "archive_list", ro = true;
+    ArchiveShow = "archive_show", ro = true;
+    ArchiveRun = "archive_run", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -598,7 +598,7 @@ pub enum Params {
     FlowLocks(EmptyParams),
     ArchiveStats(EmptyParams),
     ArchiveList(ArchiveListParams),
-    ArchiveSession(ArchiveSessionParams),
+    ArchiveShow(ArchiveShowParams),
     ArchiveRun(ArchiveRunParams),
 }
 
@@ -615,7 +615,7 @@ pub struct ArchiveListParams {
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ArchiveSessionParams {
+pub struct ArchiveShowParams {
     pub session: SessionId,
 }
 
@@ -683,7 +683,7 @@ impl Params {
             Method::FlowLocks => typed(v, Params::FlowLocks),
             Method::ArchiveStats => typed(v, Params::ArchiveStats),
             Method::ArchiveList => typed(v, Params::ArchiveList),
-            Method::ArchiveSession => typed(v, Params::ArchiveSession),
+            Method::ArchiveShow => typed(v, Params::ArchiveShow),
             Method::ArchiveRun => typed(v, Params::ArchiveRun),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;

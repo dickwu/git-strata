@@ -141,16 +141,16 @@
     "pid": 4242
   },
   "flow_locks": {},
-  "archive.stats": {},
-  "archive.list": {
+  "archive_stats": {},
+  "archive_list": {
     "limit": 10,
     "offset": 0,
     "repo": "tool"
   },
-  "archive.session": {
+  "archive_show": {
     "session": "s-abcdefgh"
   },
-  "archive.run": {
+  "archive_run": {
     "retention_secs": 0,
     "max_sessions": 10,
     "compact": false

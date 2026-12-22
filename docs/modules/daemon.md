@@ -101,10 +101,10 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `webhook_test` | 对指定 webhook 做一次签名投递，返回脱敏诊断 | 否 |
 | `flow_lock` | 具名 flow 锁的租约：取得、续租、挂起、释放 | 否 |
 | `flow_locks` | 列出 flow 锁表 | 是 |
-| `archive.stats` | 从热库读取归档分片统计与 `ArchivePool` 已打开分片数（不打开分片） | 是 |
-| `archive.list` | 从热库索引列出已归档会话（支持 limit/offset/repo，不打开分片） | 是 |
-| `archive.session` | 通过 `ArchivePool` 按需只读打开目标分片并返回会话、检查点与发布记录 | 是 |
-| `archive.run` | 立即执行一批有界冷会话归档并返回批次报告 | 否 |
+| `archive_stats` | 从热库读取归档分片统计与 `ArchivePool` 已打开分片数（不打开分片） | 是 |
+| `archive_list` | 从热库索引列出已归档会话（支持 limit/offset/repo，不打开分片） | 是 |
+| `archive_show` | 通过 `ArchivePool` 按需只读打开目标分片并返回会话、检查点与发布记录 | 是 |
+| `archive_run` | 立即执行一批有界冷会话归档并返回批次报告 | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 

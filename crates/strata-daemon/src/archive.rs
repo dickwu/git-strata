@@ -2,7 +2,7 @@
 //!
 //! The daemon never opens archive shard files during startup; `Store` holds an
 //! empty [`ArchivePool`] that opens read-only shard handles lazily when
-//! `archive.session` is requested, and this loop periodically evicts idle
+//! `archive_show` is requested, and this loop periodically evicts idle
 //! handles while running bounded cold-session archive sweeps.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -154,7 +154,7 @@ fn report_json(report: &ArchiveBatchReport, open_shards: usize) -> Value {
     })
 }
 
-/// `archive.stats`: read archive shard metadata from hot `store.db` (opens 0 shards).
+/// `archive_stats`: read archive shard metadata from hot `store.db` (opens 0 shards).
 pub(crate) fn stats(core: &Core) -> Result<Value> {
     let cfg = core.snapshot()?.config.store.archive;
     let stats: ArchiveStats = core.store.archive_stats()?;
@@ -174,7 +174,7 @@ pub(crate) fn stats(core: &Core) -> Result<Value> {
     }))
 }
 
-/// `archive.list`: read archived session summaries from hot `store.db` (opens 0 shards).
+/// `archive_list`: read archived session summaries from hot `store.db` (opens 0 shards).
 pub(crate) fn list(
     core: &Core,
     limit: Option<usize>,
@@ -206,9 +206,9 @@ pub(crate) fn list(
     }))
 }
 
-/// `archive.session`: lazily open only the target session's shard via `ArchivePool`
+/// `archive_show`: lazily open only the target session's shard via `ArchivePool`
 /// and return its session record, checkpoints, and publishes.
-pub(crate) fn session(core: &Core, id: &SessionId) -> Result<Value> {
+pub(crate) fn show(core: &Core, id: &SessionId) -> Result<Value> {
     let Some(rec) = core.store.get_archived_session(id)? else {
         return Err(StrataError::new(
             Code::NoSuchSession,
@@ -225,7 +225,7 @@ pub(crate) fn session(core: &Core, id: &SessionId) -> Result<Value> {
     }))
 }
 
-/// `archive.run`: execute one bounded cold-session archive batch immediately.
+/// `archive_run`: execute one bounded cold-session archive batch immediately.
 pub(crate) fn run_once(
     core: &Core,
     retention_secs: Option<u64>,

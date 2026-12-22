@@ -131,10 +131,10 @@ fn method_table_has_the_documented_names() {
             "webhook_test",
             "flow_lock",
             "flow_locks",
-            "archive.stats",
-            "archive.list",
-            "archive.session",
-            "archive.run",
+            "archive_stats",
+            "archive_list",
+            "archive_show",
+            "archive_run",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -154,9 +154,9 @@ fn method_table_has_the_documented_names() {
             "daemon_status",
             "du",
             "flow_locks",
-            "archive.stats",
-            "archive.list",
-            "archive.session",
+            "archive_stats",
+            "archive_list",
+            "archive_show",
         ]
     );
     for m in Method::ALL {

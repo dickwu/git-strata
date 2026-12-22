@@ -12,7 +12,7 @@ pub(crate) fn run(ctx: &Ctx, cmd: ArchiveCmd) -> Result<Envelope> {
     crate::agent::require_feature(&ctx.paths.socket, "store.archive")?;
     match cmd {
         ArchiveCmd::Stats { json: _ } => {
-            let data = ctx.call("archive.stats", json!({}), Kind::Read)?;
+            let data = ctx.call("archive_stats", json!({}), Kind::Read)?;
             Ok(Envelope::ok(data))
         }
         ArchiveCmd::List {
@@ -31,11 +31,11 @@ pub(crate) fn run(ctx: &Ctx, cmd: ArchiveCmd) -> Result<Envelope> {
             if let Some(repo) = repo {
                 params.insert("repo".into(), json!(repo));
             }
-            let data = ctx.call("archive.list", Value::Object(params), Kind::Read)?;
+            let data = ctx.call("archive_list", Value::Object(params), Kind::Read)?;
             Ok(Envelope::ok(data))
         }
         ArchiveCmd::Show { session, json: _ } => {
-            let data = ctx.call("archive.session", json!({ "session": session }), Kind::Read)?;
+            let data = ctx.call("archive_show", json!({ "session": session }), Kind::Read)?;
             Ok(Envelope::ok(data))
         }
         ArchiveCmd::Run {
@@ -54,7 +54,7 @@ pub(crate) fn run(ctx: &Ctx, cmd: ArchiveCmd) -> Result<Envelope> {
             if no_compact {
                 params.insert("compact".into(), json!(false));
             }
-            let data = ctx.call("archive.run", Value::Object(params), Kind::Write)?;
+            let data = ctx.call("archive_run", Value::Object(params), Kind::Write)?;
             Ok(Envelope::ok(data))
         }
     }

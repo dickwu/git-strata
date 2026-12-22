@@ -1,6 +1,6 @@
 //! Daemon integration tests for store auto-archiving, lazy ArchivePool wiring,
-//! and on-demand RPC archive queries (`archive.stats`, `archive.list`,
-//! `archive.session`, `archive.run`).
+//! and on-demand RPC archive queries (`archive_stats`, `archive_list`,
+//! `archive_show`, `archive_run`).
 
 mod support;
 
@@ -225,26 +225,26 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
             "missing store.archive feature: {features}"
         );
 
-        // archive.stats opens 0 shards.
-        let st = data(call(server, "archive.stats", json!({})));
+        // archive_stats opens 0 shards.
+        let st = data(call(server, "archive_stats", json!({})));
         assert_eq!(st["shard_count"], 2);
         assert_eq!(st["session_count"], 2);
         assert_eq!(st["open_shards"], 0);
         assert_eq!(st["shards"].as_array().unwrap().len(), 2);
 
-        // archive.list reads hot index and opens 0 shards.
+        // archive_list reads hot index and opens 0 shards.
         let list = data(call(
             server,
-            "archive.list",
+            "archive_list",
             json!({ "repo": "tool", "limit": 10 }),
         ));
         assert_eq!(list["open_shards"], 0);
         assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
 
-        // archive.session lazily opens ONLY the target session shard (open_shards == 1).
+        // archive_show lazily opens ONLY the target session shard (open_shards == 1).
         let detail = data(call(
             server,
-            "archive.session",
+            "archive_show",
             json!({ "session": sid_nov.as_str() }),
         ));
         assert_eq!(detail["open_shards"], 1);
@@ -257,12 +257,12 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
 
         // Second shard is still untouched until requested.
         assert_eq!(
-            data(call(server, "archive.stats", json!({})))["open_shards"],
+            data(call(server, "archive_stats", json!({})))["open_shards"],
             1
         );
         let detail2 = data(call(
             server,
-            "archive.session",
+            "archive_show",
             json!({ "session": sid_dec.as_str() }),
         ));
         assert_eq!(detail2["open_shards"], 2);
@@ -271,7 +271,7 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
         // Missing archived session returns NoSuchSession.
         let missing = call(
             server,
-            "archive.session",
+            "archive_show",
             json!({ "session": "s-zzzzzzzz" }),
         );
         assert_eq!(missing["ok"], false);
@@ -338,13 +338,13 @@ fn archive_run_archives_cold_and_skips_active_and_inflight_publishes() {
     serve(&core, |server| {
         let rep = data(call(
             server,
-            "archive.run",
+            "archive_run",
             json!({ "retention_secs": 3600, "compact": false }),
         ));
         assert_eq!(rep["archived_sessions"], 1);
         assert_eq!(rep["open_shards"], 0);
 
-        let list = data(call(server, "archive.list", json!({})));
+        let list = data(call(server, "archive_list", json!({})));
         let ids: Vec<&str> = list["sessions"]
             .as_array()
             .unwrap()
@@ -414,7 +414,7 @@ fn background_auto_archiver_sweeps_after_ready_and_evicts_idle_shards() {
 
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let st = rpc_call("archive.stats", json!({}));
+            let st = rpc_call("archive_stats", json!({}));
             if st["session_count"].as_u64().unwrap_or(0) >= 1 {
                 assert_eq!(st["open_shards"], 0);
                 break;
@@ -426,13 +426,13 @@ fn background_auto_archiver_sweeps_after_ready_and_evicts_idle_shards() {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        let detail = rpc_call("archive.session", json!({ "session": sid.as_str() }));
+        let detail = rpc_call("archive_show", json!({ "session": sid.as_str() }));
         assert_eq!(detail["open_shards"], 1);
         assert_eq!(detail["session"]["manifest"]["ticket"], "BG-1");
 
         let evict_deadline = Instant::now() + Duration::from_secs(8);
         loop {
-            let st = rpc_call("archive.stats", json!({}));
+            let st = rpc_call("archive_stats", json!({}));
             if st["open_shards"].as_u64() == Some(0) {
                 break;
             }
