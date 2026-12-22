@@ -2092,11 +2092,25 @@ mod tests {
         let at = |d: u64, extra: u64| 1_000_000 + d * day + extra;
         assert_eq!(IMMUTABLE_TTL, Duration::from_secs(7 * 24 * 3600));
         for d in [1, 3, 6] {
-            assert_eq!(status(Some(&e), Kind::Immutable, 5, 100, at(d, 0)), Status::Fresh, "{d} days");
+            assert_eq!(
+                status(Some(&e), Kind::Immutable, 5, 100, at(d, 0)),
+                Status::Fresh,
+                "{d} days"
+            );
         }
-        assert_eq!(status(Some(&e), Kind::Immutable, 5, 100, at(7, 1)), Status::Stale);
-        assert_eq!(status(Some(&e), Kind::Immutable, 5, 101, at(0, 1)), Status::Stale, "mtime moved");
-        assert_eq!(status(Some(&e), Kind::Mutable, 5, 100, at(0, 601_000)), Status::Stale);
+        assert_eq!(
+            status(Some(&e), Kind::Immutable, 5, 100, at(7, 1)),
+            Status::Stale
+        );
+        assert_eq!(
+            status(Some(&e), Kind::Immutable, 5, 101, at(0, 1)),
+            Status::Stale,
+            "mtime moved"
+        );
+        assert_eq!(
+            status(Some(&e), Kind::Mutable, 5, 100, at(0, 601_000)),
+            Status::Stale
+        );
     }
 
     /// The same through `report`: after three days only the mutable units
@@ -2110,13 +2124,19 @@ mod tests {
         du.report(true);
         assert!(du.wait_idle(Duration::from_secs(30)));
         let day = 24 * 3600 * 1000u64;
-        let stale_of = |r: &Value, group: &str, name: &str| r[group]["repos"][name]["stale"].as_u64().unwrap_or(0);
+        let stale_of = |r: &Value, group: &str, name: &str| {
+            r[group]["repos"][name]["stale"].as_u64().unwrap_or(0)
+        };
         // Three days on, past the sweep's idle window.
         du.skew_ms.fetch_add(3 * day, Ordering::SeqCst);
         let r = du.report(false);
         assert_eq!(stale_of(&r, "bases", "app"), 0, "{}", r["bases"]);
         assert_eq!(stale_of(&r, "deps", "app"), 0, "{}", r["deps"]);
-        assert!(r["sessions"]["all"]["stale"].as_u64().unwrap_or(0) > 0, "{}", r["sessions"]);
+        assert!(
+            r["sessions"]["all"]["stale"].as_u64().unwrap_or(0) > 0,
+            "{}",
+            r["sessions"]
+        );
         assert!(du.wait_idle(Duration::from_secs(30)));
         // Eight days on: the immutable ones are due too, after the mutable.
         du.skew_ms.fetch_add(5 * day, Ordering::SeqCst);
@@ -2127,8 +2147,14 @@ mod tests {
         let st = du.scan_state();
         let keys: Vec<&String> = st.queue.iter().collect();
         let pos = |p: &str| keys.iter().position(|k| k.starts_with(p));
-        assert!(pos("sessions/").unwrap() < pos("bases/").unwrap(), "{keys:?}");
-        assert!(pos("bases/").unwrap() < pos("store/trash/").unwrap(), "{keys:?}");
+        assert!(
+            pos("sessions/").unwrap() < pos("bases/").unwrap(),
+            "{keys:?}"
+        );
+        assert!(
+            pos("bases/").unwrap() < pos("store/trash/").unwrap(),
+            "{keys:?}"
+        );
     }
 
     #[test]
@@ -2771,11 +2797,20 @@ mod tests {
         du.report(false);
         let st = du.scan_state();
         let keys: Vec<&String> = st.queue.iter().collect();
-        let first = keys.iter().position(|k| k.starts_with("sessions/")).unwrap();
-        let trash = keys.iter().position(|k| k.starts_with("store/trash/")).unwrap();
+        let first = keys
+            .iter()
+            .position(|k| k.starts_with("sessions/"))
+            .unwrap();
+        let trash = keys
+            .iter()
+            .position(|k| k.starts_with("store/trash/"))
+            .unwrap();
         let base = keys.iter().position(|k| k.starts_with("bases/")).unwrap();
         assert!(first < base && base < trash, "{keys:?}");
-        assert_eq!(keys.iter().rposition(|k| k.starts_with("store/trash/")), Some(keys.len() - 1));
+        assert_eq!(
+            keys.iter().rposition(|k| k.starts_with("store/trash/")),
+            Some(keys.len() - 1)
+        );
     }
 
     #[test]
@@ -3127,7 +3162,11 @@ mod tests {
         let c = du.counts();
         assert_eq!(c["paused"], true, "{c}");
         assert_eq!(
-            (c["done"].clone(), c["measured_bytes"].clone(), c["measured_files"].clone()),
+            (
+                c["done"].clone(),
+                c["measured_bytes"].clone(),
+                c["measured_files"].clone()
+            ),
             (json!(0), json!(0), json!(0)),
             "{c}"
         );

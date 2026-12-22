@@ -9,12 +9,12 @@ use strata_store::Store;
 use strata_types::{RepoConfig, RepoName, SessionId, StrataError};
 
 pub mod chain;
-pub mod gate;
-pub mod message;
-pub(crate) mod deps_select;
 pub mod check;
-pub mod pending;
+pub(crate) mod deps_select;
+pub mod gate;
 pub mod main_follow;
+pub mod message;
+pub mod pending;
 pub mod push;
 pub mod rebase;
 pub mod seams;
@@ -28,13 +28,13 @@ pub mod stage;
 
 pub use chain::{advance_anchor, anchor_ref, chain_ref, merge_base};
 pub use check::{CHECK_OUTPUT_TAIL, CHECK_TMP_DIR, ChecksRan, check};
-pub use rebase::{
-    BetweenDiff, HunkPreview, Merge3Preview, MovePolicy, RebaseReport, assign, assigned_to, diff_between, rebase_session,
-    rebase_session_with,
-};
 pub use push::{
-    PublishWarning, Published, WarningKind, commit, publish, publish_bound, publish_with_messages, push, push_to,
-    reconcile_unknown_at, reconcile_unknown_from_tracking, remote_changed,
+    PublishWarning, Published, WarningKind, commit, publish, publish_bound, publish_with_messages,
+    push, push_to, reconcile_unknown_at, reconcile_unknown_from_tracking, remote_changed,
+};
+pub use rebase::{
+    BetweenDiff, HunkPreview, Merge3Preview, MovePolicy, RebaseReport, assign, assigned_to,
+    diff_between, rebase_session, rebase_session_with,
 };
 pub use seams::PUSH_TIMEOUT;
 #[cfg(feature = "test-seams")]
@@ -63,21 +63,33 @@ pub struct Ctx<'a> {
 /// enforce it. The outer `Err` is only a `Busy` before `f` ran.
 pub trait PublishLocks: Sync {
     /// Hold these sessions' queue places (ascending) while `f` runs.
-    fn with_sessions(&self, sessions: &[SessionId], f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
+    fn with_sessions(
+        &self,
+        sessions: &[SessionId],
+        f: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Result<()>>;
     /// Hold `repo`'s write lock while `f` runs.
     fn with_repo(&self, repo: &RepoName, f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
     /// The rebase's take of its sessions' queue places (§5.8): what
     /// `with_sessions` holds plus anything else a workspace move needs
     /// quiet (the daemon's du hold, status-perf D8). A `Busy` is waited
     /// out like the queue's.
-    fn with_rebase_sessions(&self, sessions: &[SessionId], f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>> {
+    fn with_rebase_sessions(
+        &self,
+        sessions: &[SessionId],
+        f: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Result<()>> {
         self.with_sessions(sessions, f)
     }
     /// Whether a `Busy` take is waited out (§5.1 after the first visible
     /// write). `false` for the catch-up pass (rm-followups §1.6 T2), which
     /// never queues behind a request: its `Busy` defers the row.
     /// Effective policy for a check sibling whose raw config comes from Sessions.
-    fn sync_deps(&self, _repo: &RepoName, configured: strata_types::SyncDeps) -> strata_types::SyncDeps {
+    fn sync_deps(
+        &self,
+        _repo: &RepoName,
+        configured: strata_types::SyncDeps,
+    ) -> strata_types::SyncDeps {
         configured
     }
     fn waits(&self) -> bool {

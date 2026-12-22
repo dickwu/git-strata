@@ -187,26 +187,43 @@ impl<'a> PreviewBlobs<'a> {
 }
 
 fn changed_since_scan(root: &Path, p: &RepoPath, why: &str) -> StrataError {
-    StrataError::new(Code::Conflict, format!("{} changed since the scan ({why})", root.join(p.as_str()).display()))
-        .with_detail(json!({ "reason": CHANGED_SINCE_SCAN, "path": p.as_str() }))
+    StrataError::new(
+        Code::Conflict,
+        format!(
+            "{} changed since the scan ({why})",
+            root.join(p.as_str()).display()
+        ),
+    )
+    .with_detail(json!({ "reason": CHANGED_SINCE_SCAN, "path": p.as_str() }))
 }
 
 impl Blobs for PreviewBlobs<'_> {
     fn read(&self, id: &BlobId, max: u64) -> Result<Vec<u8>> {
         match self.store.read_blob(id, max) {
-            Err(e) if e.code == Code::Corrupt
-                && e.detail.as_ref().and_then(|d| d["reason"].as_str()) == Some("blob_missing") => {}
+            Err(e)
+                if e.code == Code::Corrupt
+                    && e.detail.as_ref().and_then(|d| d["reason"].as_str())
+                        == Some("blob_missing") => {}
             r => return r,
         }
         let Some(p) = self.by_id.get(id) else {
-            return Err(StrataError::new(Code::Corrupt, format!("blob {id} is neither stored nor in the overlay")));
+            return Err(StrataError::new(
+                Code::Corrupt,
+                format!("blob {id} is neither stored nor in the overlay"),
+            ));
         };
-        let f = strata_apfs::open_rooted_file(self.root, p).map_err(|e| changed_since_scan(self.root, p, &e.message))?;
+        let f = strata_apfs::open_rooted_file(self.root, p)
+            .map_err(|e| changed_since_scan(self.root, p, &e.message))?;
         let mut out = Vec::new();
-        (&f).take(max + 1).read_to_end(&mut out).map_err(|e| changed_since_scan(self.root, p, &e.to_string()))?;
+        (&f).take(max + 1)
+            .read_to_end(&mut out)
+            .map_err(|e| changed_since_scan(self.root, p, &e.to_string()))?;
         if out.len() as u64 > max {
-            return Err(StrataError::new(Code::TooLarge, format!("{} is more than {max} bytes", p.as_str()))
-                .with_detail(json!({ "limit": "read_max", "max": max })));
+            return Err(StrataError::new(
+                Code::TooLarge,
+                format!("{} is more than {max} bytes", p.as_str()),
+            )
+            .with_detail(json!({ "limit": "read_max", "max": max })));
         }
         if hash_bytes(&out) != *id {
             return Err(changed_since_scan(self.root, p, "its hash differs"));
@@ -487,7 +504,12 @@ pub fn rebase_preview(
     opts: &RebaseOptions,
 ) -> Result<Preview> {
     let (r, merged) = rebase_with(overlay, old, new, blobs, opts)?;
-    Ok(Preview { conflicts: r.conflicts, dropped: r.dropped, lww: r.lww, merged })
+    Ok(Preview {
+        conflicts: r.conflicts,
+        dropped: r.dropped,
+        lww: r.lww,
+        merged,
+    })
 }
 
 /// [`rebase`] over any [`Blobs`]; also the paths merged cleanly.
@@ -709,9 +731,17 @@ pub fn rebase_with(
         .filter(|p| !lww.contains(*p) && !still.contains(p))
         .cloned()
         .collect();
-    let merged = merged.into_iter().filter(|p| !conflicts.contains(p)).collect();
+    let merged = merged
+        .into_iter()
+        .filter(|p| !conflicts.contains(p))
+        .collect();
     Ok((
-        Rebased { overlay: out, conflicts: conflicts.into_iter().collect(), dropped, lww: lww.into_iter().collect() },
+        Rebased {
+            overlay: out,
+            conflicts: conflicts.into_iter().collect(),
+            dropped,
+            lww: lww.into_iter().collect(),
+        },
         merged,
     ))
 }
