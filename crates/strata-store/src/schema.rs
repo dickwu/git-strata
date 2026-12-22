@@ -767,6 +767,81 @@ BEGIN SELECT RAISE(ABORT, 'delete outside release: snapshot_pins'); END;
 PRAGMA user_version = 9;
 "#,
     },
+    // v10: `forks` (the sessions made from a snapshot) and `fork_repos` (where
+    // each of their repos started). The parent and the snapshot are names, not
+    // references: gc may take both while the fork lives. What the fork needs is
+    // its own: its workspace rows keep the base generations, its pin refs keep
+    // the commits, and `checkpoint` is its copy of the state it started from.
+    Migration {
+        to: 10,
+        name: "forks",
+        sql: r#"
+CREATE TABLE forks (
+    session    TEXT    NOT NULL PRIMARY KEY REFERENCES sessions (id),
+    parent     TEXT    NOT NULL CHECK (parent GLOB 's-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]'),
+    snapshot   TEXT    NOT NULL CHECK (snapshot GLOB 'snap-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]'),
+    state      TEXT    NOT NULL CHECK (state IN ('creating', 'ready')),
+    created_ns INTEGER NOT NULL,
+    CHECK (parent <> session)
+) STRICT;
+CREATE INDEX forks_by_parent ON forks (parent, created_ns);
+CREATE INDEX forks_by_snapshot ON forks (snapshot);
+CREATE TABLE fork_repos (
+    session           TEXT    NOT NULL REFERENCES forks (session),
+    repo              TEXT    NOT NULL,
+    tracked           INTEGER NOT NULL CHECK (tracked IN (0, 1)),
+    head              TEXT    NOT NULL CHECK (length(head) = 40 AND head NOT GLOB '*[^0-9a-f]*'),
+    base_tree         TEXT    NOT NULL CHECK (length(base_tree) = 40 AND base_tree NOT GLOB '*[^0-9a-f]*'),
+    base_deps         TEXT    NOT NULL CHECK (length(base_deps) = 64 AND base_deps NOT GLOB '*[^0-9a-f]*'),
+    parent_generation INTEGER NOT NULL CHECK (parent_generation >= 1),
+    parent_checkpoint INTEGER CHECK (parent_checkpoint IS NULL OR parent_checkpoint >= 1),
+    ref_name          TEXT    NOT NULL CHECK (ref_name GLOB 'refs/strata/pins/*'),
+    checkpoint        INTEGER,
+    PRIMARY KEY (session, repo),
+    FOREIGN KEY (session, repo) REFERENCES workspaces (session, repo),
+    FOREIGN KEY (session, checkpoint) REFERENCES checkpoints (session, id),
+    CHECK ((tracked = 1) = (parent_checkpoint IS NOT NULL)),
+    CHECK (tracked = 1 OR checkpoint IS NULL)
+) STRICT;
+CREATE INDEX fork_repos_by_checkpoint ON fork_repos (session, checkpoint);
+CREATE TRIGGER forks_insert_guard BEFORE INSERT ON forks
+WHEN NEW.state <> 'creating' OR (SELECT lifecycle FROM sessions WHERE id = NEW.session) IS NOT 'creating'
+  OR NOT EXISTS (SELECT 1 FROM snapshots n WHERE n.id = NEW.snapshot AND n.session = NEW.parent AND n.state = 'ready')
+BEGIN SELECT RAISE(ABORT, 'illegal insert: forks'); END;
+CREATE TRIGGER forks_update_guard BEFORE UPDATE ON forks
+WHEN NEW.session IS NOT OLD.session OR NEW.parent IS NOT OLD.parent OR NEW.snapshot IS NOT OLD.snapshot
+  OR NEW.created_ns IS NOT OLD.created_ns OR OLD.state <> 'creating' OR NEW.state <> 'ready'
+  OR (SELECT lifecycle FROM sessions WHERE id = NEW.session) IS NOT 'creating'
+  OR EXISTS (SELECT 1 FROM fork_repos r WHERE r.session = NEW.session AND r.tracked = 1 AND r.checkpoint IS NULL)
+  OR (SELECT count(*) FROM fork_repos WHERE session = NEW.session) <> (SELECT count(*) FROM workspaces WHERE session = NEW.session)
+BEGIN SELECT RAISE(ABORT, 'illegal update: forks'); END;
+CREATE TRIGGER forks_delete_gc_only BEFORE DELETE ON forks
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: forks'); END;
+CREATE TRIGGER fork_repos_insert_guard BEFORE INSERT ON fork_repos
+WHEN NEW.checkpoint IS NOT NULL OR (SELECT state FROM forks WHERE session = NEW.session) IS NOT 'creating'
+  OR NOT EXISTS (SELECT 1 FROM snapshot_repos n WHERE n.snapshot = (SELECT snapshot FROM forks WHERE session = NEW.session)
+                   AND n.repo = NEW.repo AND n.tracked = NEW.tracked AND n.head = NEW.head
+                   AND n.base_tree = NEW.base_tree AND n.base_deps = NEW.base_deps
+                   AND n.generation = NEW.parent_generation AND n.checkpoint IS NEW.parent_checkpoint)
+  OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session = NEW.session AND w.repo = NEW.repo
+                   AND w.tracked = NEW.tracked AND w.head = NEW.head AND w.generation = 1
+                   AND w.base_gen = (SELECT id FROM base_gens g WHERE g.repo = NEW.repo AND g.tree = NEW.base_tree AND g.deps = NEW.base_deps))
+BEGIN SELECT RAISE(ABORT, 'illegal insert: fork_repos'); END;
+CREATE TRIGGER fork_repos_update_guard BEFORE UPDATE ON fork_repos
+WHEN NEW.session IS NOT OLD.session OR NEW.repo IS NOT OLD.repo OR NEW.tracked IS NOT OLD.tracked OR NEW.head IS NOT OLD.head
+  OR NEW.base_tree IS NOT OLD.base_tree OR NEW.base_deps IS NOT OLD.base_deps OR NEW.parent_generation IS NOT OLD.parent_generation
+  OR NEW.parent_checkpoint IS NOT OLD.parent_checkpoint OR NEW.ref_name IS NOT OLD.ref_name
+  OR OLD.checkpoint IS NOT NULL OR (SELECT state FROM forks WHERE session = NEW.session) IS NOT 'creating'
+  OR NOT EXISTS (SELECT 1 FROM checkpoints k WHERE k.session = NEW.session AND k.id = NEW.checkpoint AND k.repo = NEW.repo
+                   AND k.base_gen = (SELECT base_gen FROM workspaces w WHERE w.session = NEW.session AND w.repo = NEW.repo))
+BEGIN SELECT RAISE(ABORT, 'illegal update: fork_repos'); END;
+CREATE TRIGGER fork_repos_delete_gc_only BEFORE DELETE ON fork_repos
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: fork_repos'); END;
+PRAGMA user_version = 10;
+"#,
+    },
 ];
 
 /// The oldest schema version this build opens (and migrates from).
@@ -810,10 +885,10 @@ mod tests {
                 m.name
             );
         }
-        assert_eq!(LATEST, 9);
-        assert_eq!(pending(1).count(), 8);
-        assert_eq!(pending(2).count(), 7);
-        assert_eq!(pending(3).count(), 6);
+        assert_eq!(LATEST, 10);
+        assert_eq!(pending(1).count(), 9);
+        assert_eq!(pending(2).count(), 8);
+        assert_eq!(pending(3).count(), 7);
         assert_eq!(pending(LATEST).count(), 0);
         assert!(ddl(1) == BASE_DDL && ddl(2).len() > BASE_DDL.len() && ddl(3).len() > ddl(2).len());
     }

@@ -27,6 +27,7 @@ mod codec;
 mod deps;
 mod devports;
 mod errors;
+mod forks;
 mod gc;
 mod gens;
 mod marks;
@@ -52,6 +53,7 @@ pub use archive::{
 };
 pub use close_guard::{IfUnchanged, PendingKey};
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
+pub use forks::{FixedBases, ForkRecord, ForkRepo, ForkState, not_a_fork};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};

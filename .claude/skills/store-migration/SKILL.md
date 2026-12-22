@@ -24,7 +24,7 @@ A bump is irreversible for users. The daemon migrates the store on its first sta
    - The version a migration ends at: `LATEST` and the `pending(n).count()` values that grow in the `schema.rs` unit test `migrations_are_contiguous_and_set_their_version`, and the expectations in `migrate.rs`, `migrate_v3.rs`, `migrate_v4.rs`, `migrate_v6.rs` and `migrate_v7.rs`.
    - The "newer store is refused" cases in `migrate.rs`, `migrate_v3.rs` and `open.rs`, which set `LATEST + 1` and match the message `older than the store (v<LATEST + 1>)`.
    - Both `NEW_TABLES` lists, in `migrate.rs` and `migrate_v3.rs`, when the migration adds a table.
-   - Test names that carry the number, such as `v3_to_v9_migration_keeps_rows` and `crash_right_after_commit_keeps_v9`.
+   - Test names that carry the number, such as `v3_to_v10_migration_keeps_rows` and `crash_right_after_commit_keeps_v10`.
 
    In `crates/strata-types/src/lib.rs`, set `STORE_SCHEMA` to the new `LATEST` and raise `DOWNGRADE_FLOOR` to the oldest release that can read the newly written store and other persisted files. The release packager reads these values from `print-release-meta` for the signed app. The updater feed copies the bundle's schema number.
 

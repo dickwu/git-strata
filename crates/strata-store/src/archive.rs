@@ -320,8 +320,11 @@ PRAGMA user_version = 8;
 "#;
 
 /// The snapshot records of an archived session are not copied: every one is
-/// released ([`ELIGIBLE_PREDICATE`]), so what it named is no longer kept.
-const HOT_DELETE_TABLES: [(&str, &str); 15] = [
+/// released ([`ELIGIBLE_PREDICATE`]), so what it named is no longer kept. Nor
+/// is where a fork started: its own first checkpoint holds that state.
+const HOT_DELETE_TABLES: [(&str, &str); 17] = [
+    ("fork_repos", "session"),
+    ("forks", "session"),
     ("snapshot_repos", "session"),
     ("snapshots", "session"),
     ("session_marks", "session"),

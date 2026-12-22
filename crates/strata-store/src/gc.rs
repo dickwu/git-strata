@@ -396,8 +396,11 @@ impl<'a> Run<'a> {
         // FK-safe order: v3's move_activity before move_intents, and
         // rebase_pending / rm_attempts before workspaces and sessions. A
         // session here has no `snapshot_pins` row left, and as a removed one
-        // it can never get one: only released snapshots go with it.
-        const TABLES: [(&str, &str); 15] = [
+        // it can never get one: only released snapshots go with it. Forks of
+        // this session name it without a reference and stay as they are.
+        const TABLES: [(&str, &str); 17] = [
+            ("fork_repos", "session"),
+            ("forks", "session"),
             ("snapshot_repos", "session"),
             ("snapshots", "session"),
             ("session_marks", "session"),

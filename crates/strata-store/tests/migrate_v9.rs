@@ -58,8 +58,8 @@ fn version(env: &Env) -> i64 {
         .unwrap()
 }
 
-/// A v8 store: this build's store without the v9 addition, which leaves the
-/// exact v8 schema while v9 is the newest.
+/// A v8 store: this build's store without the v9 and v10 additions, which
+/// leaves the exact v8 schema while v10 is the newest.
 fn v8_store() -> Env {
     let env = env();
     let s = env.open();
@@ -82,6 +82,8 @@ fn v8_store() -> Env {
     bare(&env.db())
         .execute_batch(
             "PRAGMA foreign_keys = 1; \
+             DROP TABLE fork_repos; \
+             DROP TABLE forks; \
              DROP TABLE snapshot_pins; \
              DROP TABLE snapshot_repos; \
              DROP TABLE snapshots; \
@@ -97,10 +99,16 @@ fn v8_to_v9_keeps_every_row_and_ends_at_the_fresh_schema() {
     let before = dump(&env);
     assert!(!before.contains_key("snapshots"));
     env.open().close().unwrap();
-    assert_eq!(version(&env), 9);
+    assert_eq!(version(&env), 10);
 
     let mut after = dump(&env);
-    for table in ["snapshots", "snapshot_repos", "snapshot_pins"] {
+    for table in [
+        "snapshots",
+        "snapshot_repos",
+        "snapshot_pins",
+        "forks",
+        "fork_repos",
+    ] {
         assert_eq!(after.remove(table), Some(vec![]), "{table}");
     }
     for (table, rows) in &before {

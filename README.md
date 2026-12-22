@@ -391,9 +391,10 @@ repeating a `checkpoint --tool-call ID` whose checkpoint already exists.
 Everything else returns `Busy` with `detail.reason = "daemon_down"`.
 
 **Downgrade warning:** the first start of this build migrates the store to
-schema v9 (the archive index and [snapshots](#snapshots)). An older binary
-refuses that store at open with `Corrupt` and `reason: "user_version"`, before
-it reads any row, so dropping every snapshot cannot restore compatibility. To
+schema v10 (the archive index, [snapshots](#snapshots) and [forks](#forks)). An
+older binary refuses that store at open with `Corrupt` and
+`reason: "user_version"`, before it reads any row, so dropping every snapshot
+and removing every fork cannot restore compatibility. To
 roll back, stop the daemon, preserve the
 current database and sidecars, restore a compatible
 `store/backups/store-v<from>-<ns>.db` as described in

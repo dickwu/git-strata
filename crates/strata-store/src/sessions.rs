@@ -534,6 +534,18 @@ impl Store {
         at: SystemTime,
         policy: Option<&crate::DevPortsPolicy>,
     ) -> Result<()> {
+        self.create_session_and(manifest, at, policy, |_| Ok(()))
+    }
+
+    /// The rows of a new session, and in the same commit whatever `then`
+    /// writes for it. `then` sees those rows, and its refusal undoes them.
+    pub(crate) fn create_session_and<T>(
+        &self,
+        manifest: &SessionManifest,
+        at: SystemTime,
+        policy: Option<&crate::DevPortsPolicy>,
+        then: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         const OP: &str = "create_session";
         self.writable()?;
         let id = manifest.id.as_str();
@@ -614,7 +626,7 @@ impl Store {
                 .map_err(w(OP))?;
                 crate::devports::lease_new(c, policy, id, repo).map_err(w(OP))?;
             }
-            Ok(Tx::Commit(()))
+            Ok(Tx::Commit(then(c)?))
         })
     }
 

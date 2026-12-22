@@ -77,7 +77,7 @@ fn pre1_v7_store_opens_with_rows_and_schema_intact() {
         )
         .unwrap();
     store.close().unwrap();
-    assert_eq!(version(&env), 9);
+    assert_eq!(version(&env), 10);
     let fresh = support::env();
     fresh.open().close().unwrap();
     assert_eq!(schema(&env), schema(&fresh));
