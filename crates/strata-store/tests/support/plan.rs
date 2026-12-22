@@ -27,7 +27,6 @@ pub fn app_repo(s: &Store, seen: &SessionRecord) -> PlanRepo {
             session: seen.manifest.id.clone(),
             checkpoint: cp,
             paths: vec![rp("f")],
-            landed: vec![rp("g")],
             head: ws.head.clone(),
             base: ws.base.clone(),
             files: vec![PlanFile {
@@ -73,7 +72,11 @@ pub fn app_repo(s: &Store, seen: &SessionRecord) -> PlanRepo {
 
 /// A plan of `repos` made at 100 s that may run until 200 s.
 pub fn plan(id: &str, repos: Vec<PlanRepo>) -> PublishPlan {
-    let session = repos[0].batches[0].session.clone();
+    let PlanBatch {
+        session,
+        checkpoint,
+        ..
+    } = repos[0].batches[0].clone();
     PublishPlan {
         id: plan_id(id),
         created: t(100),
@@ -82,7 +85,9 @@ pub fn plan(id: &str, repos: Vec<PlanRepo>) -> PublishPlan {
         landed: vec![PlanLanded {
             repo: name("app"),
             session,
+            checkpoint,
             path: rp("g"),
+            files: Vec::new(),
             publish: 7,
             commit: oid('8'),
             push: json!({ "kind": "Pushed" }),

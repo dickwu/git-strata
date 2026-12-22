@@ -1353,6 +1353,11 @@ independent of the main index. `base_only` excludes both B and main_tip.
 `commits_between_trailers` lets Git parse the final Strata-Publish trailer block;
 `changed_path_count` counts the final B/staged-tree diff without rename folding.
 
+`tree_changes(old, new)` lists that diff: per path the git mode and object id on
+each side, `None` where a tree has no file. It reads tree objects only
+(`diff-tree -r --raw --no-renames`), so no attribute, filter or rename detection
+takes part. A strict publish plan keeps the result for review.
+
 
 ## Fixture Git subprocesses
 

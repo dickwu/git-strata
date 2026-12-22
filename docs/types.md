@@ -818,14 +818,13 @@ pub struct PlanRepo {
     pub diff: Vec<PlanChange>,        // `tree` against `target.base_tree`
     pub message: PlanMessage,
     pub rules: BTreeMap<String, Value>,   // the settings a run depends on, by config key
-    pub siblings: Vec<PlanSibling>,   // the repos its checks read at ../<name>
+    pub siblings: Vec<PlanSibling>,   // its `check_siblings`, read at ../<name>
 }
 pub struct PlanBatch {
     pub session: SessionId,
     pub checkpoint: CheckpointId,
     pub paths: Vec<RepoPath>,         // selectors the commit takes
-    pub landed: Vec<RepoPath>,        // selectors whose content had landed
-    pub head: CommitOid,
+    pub head: CommitOid,              // where the workspace stood
     pub base: BaseGen,
     pub files: Vec<PlanFile>,         // what `paths` stood for
 }
@@ -847,7 +846,9 @@ pub struct PlanObject { pub mode: u32, pub oid: String }
 pub struct PlanMessage { pub text: Option<String>, pub source: String }
 pub struct PlanSibling { pub repo: RepoName, pub session: Option<SessionId>, pub base: BaseGen }
 pub struct PlanLanded {
-    pub repo: RepoName, pub session: SessionId, pub path: RepoPath,
+    pub repo: RepoName, pub session: SessionId, pub checkpoint: CheckpointId,
+    pub path: RepoPath,
+    pub files: Vec<PlanFile>,         // what the workspace still held there
     pub publish: u64, pub commit: CommitOid, pub push: Value,
 }
 ```
@@ -855,6 +856,9 @@ pub struct PlanLanded {
 - **Every fact is in the plan.** A run compares each one with what it finds and
   refuses on the first difference. It never fills one in again, so a plan with
   one changed fact is a new plan.
+- **`head` and `base` of a batch** say what `files` were a difference from. The
+  workspace may be moved onto a newer main later. That alone is no difference
+  (publish.md, "A move is no edit").
 - **Both ends of a rename are in `files`:** the new path as `renamed` with
   `from`, the old one as `deleted`. The pairing is information. Two workspaces
   with the same `(path, content)` set are the same source.

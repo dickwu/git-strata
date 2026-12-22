@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strata_types::{
-    Batch, Code, CommitOid, PlanBatch, PlanChange, PlanId, PlanMessage, PlanRepo, PlanSibling,
-    PlanTarget, PublishPlan, StrataError,
+    Code, CommitOid, PlanBatch, PlanChange, PlanId, PlanMessage, PlanRepo, PlanSibling, PlanTarget,
+    PublishPlan, StrataError,
 };
 
 use crate::codec::{from_json, ns, parse, time, to_json};
@@ -193,9 +193,9 @@ impl Store {
         if plan.repos.is_empty() {
             return Err(invalid_field("repos", "a plan needs at least one repo"));
         }
-        let batches: Vec<Batch> = plan.repos.iter().flat_map(|r| r.group().batches).collect();
+        let request = plan.request();
         self.write(OP, |c| {
-            check_batches(c, OP, &batches)?;
+            check_batches(c, OP, &request.batches)?;
             c.execute(
                 "INSERT INTO publish_plans (id, created_ns, expires_ns, landed) VALUES (?1, ?2, ?3, ?4)",
                 params![plan.id.as_str(), created, expires, to_json(&plan.landed, "landed")?],

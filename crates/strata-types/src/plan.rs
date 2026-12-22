@@ -44,6 +44,21 @@ impl PublishPlan {
             .map(|b| &b.session)
             .collect()
     }
+
+    /// All that was asked for: every batch, and each landed selector as one.
+    pub fn request(&self) -> ReleaseGroup {
+        let batches = self.repos.iter().flat_map(|r| r.group().batches);
+        let landed = self.landed.iter().map(|l| Batch {
+            session: l.session.clone(),
+            repo: l.repo.clone(),
+            checkpoint: l.checkpoint,
+            paths: vec![l.path.clone()],
+        });
+        ReleaseGroup {
+            id: 0,
+            batches: batches.chain(landed).collect(),
+        }
+    }
 }
 
 /// One repo of a plan: one commit.
@@ -89,10 +104,6 @@ pub struct PlanBatch {
     /// The selectors the commit takes: files, or directories that stand for
     /// everything below them.
     pub paths: Vec<RepoPath>,
-    /// Selectors whose content had landed. They are not in the commit, and
-    /// new content under one of them still expires the plan.
-    #[serde(default)]
-    pub landed: Vec<RepoPath>,
     /// The commit and base generation the workspace stood on.
     pub head: CommitOid,
     pub base: BaseGen,
@@ -182,12 +193,18 @@ pub struct PlanSibling {
     pub base: BaseGen,
 }
 
-/// One requested selector that needs no commit.
+/// One requested selector that needs no commit. New content under it expires
+/// the plan like a change in a file of a batch does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanLanded {
     pub repo: RepoName,
     pub session: SessionId,
+    pub checkpoint: CheckpointId,
     pub path: RepoPath,
+    /// What the workspace still held against its base there; empty once its
+    /// base has the content too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<PlanFile>,
     /// The publish whose commit holds the content.
     pub publish: u64,
     pub commit: CommitOid,
@@ -226,7 +243,7 @@ mod tests {
                 "repo": "app",
                 "batches": [
                     {
-                        "session": "s-bbbbbbbb", "checkpoint": 4, "paths": ["src"], "landed": ["a.txt"],
+                        "session": "s-bbbbbbbb", "checkpoint": 4, "paths": ["src"],
                         "head": "1".repeat(40), "base": base,
                         "files": [
                             { "path": "src/new", "kind": "renamed", "from": "src/old",
@@ -235,7 +252,7 @@ mod tests {
                         ]
                     },
                     {
-                        "session": "s-aaaaaaaa", "checkpoint": 9, "paths": ["b.txt"], "landed": [],
+                        "session": "s-aaaaaaaa", "checkpoint": 9, "paths": ["b.txt"],
                         "head": "1".repeat(40), "base": base, "files": []
                     }
                 ],
@@ -246,7 +263,7 @@ mod tests {
                 "rules": { "publish.push": true },
                 "siblings": [{ "repo": "lib", "session": null, "base": { "repo": "lib", "tree": "5".repeat(40), "deps": "a".repeat(64) } }]
             }],
-            "landed": [{ "repo": "app", "session": "s-bbbbbbbb", "path": "a.txt", "publish": 3,
+            "landed": [{ "repo": "app", "session": "s-bbbbbbbb", "checkpoint": 4, "path": "a.txt", "publish": 3,
                          "commit": "6".repeat(40), "push": { "kind": "Pushed" } }]
         })
     }
@@ -280,7 +297,7 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_repo_stages_from_its_own_checkpoints_without_what_had_landed() {
+    fn a_plan_repo_stages_from_its_own_checkpoints() {
         let parsed: PublishPlan = serde_json::from_value(plan()).unwrap();
         let group = parsed.repos[0].group();
         assert_eq!(group.batches.len(), 2);
@@ -289,5 +306,10 @@ mod tests {
         assert_eq!(paths, ["src"]);
         let sessions: Vec<&str> = parsed.sessions().into_iter().map(|s| s.as_str()).collect();
         assert_eq!(sessions, ["s-aaaaaaaa", "s-bbbbbbbb"]);
+
+        // The whole request has what had landed, too.
+        let request = parsed.request().batches;
+        let paths: Vec<&str> = request.iter().map(|b| b.paths[0].as_str()).collect();
+        assert_eq!(paths, ["src", "b.txt", "a.txt"]);
     }
 }

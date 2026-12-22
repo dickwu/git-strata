@@ -34,6 +34,7 @@ mod shadow;
 mod stage;
 mod staging;
 mod tree;
+mod tree_diff;
 mod upstream;
 mod worktree;
 
@@ -45,6 +46,7 @@ pub use remote::remote_ref;
 #[cfg(feature = "test-seams")]
 pub use seams::{GitCall, Pause, SyncEvent};
 pub use shadow::{MirrorDrift, Shadow};
+pub use tree_diff::{TreeChange, TreeSide};
 pub use upstream::{CommitSummary, LANDED_COPY_LIMIT, PublishCommit};
 
 pub type Result<T> = std::result::Result<T, StrataError>;

@@ -220,7 +220,7 @@ fn from_of(e: &OverlayEntry) -> Option<String> {
 
 /// The entries of `cp` one selector picks (§5.3): an exact path or rename
 /// source, else everything at or under it as a directory.
-fn hits(cp: &Checkpoint, p: &str) -> Vec<usize> {
+pub(crate) fn hits(cp: &Checkpoint, p: &str) -> Vec<usize> {
     let exact: Vec<usize> = cp
         .entries
         .iter()
@@ -920,6 +920,55 @@ fn clone_own_deps(ctx: &Ctx, id: &strata_types::DepsSetId, worktree: &Path) -> R
     })
 }
 
+/// B as files in `layout`, with a private git dir beside them.
+fn export(ctx: &Ctx, base: &CommitOid, plan: &Plan, layout: &Path) -> Result<(PathBuf, PathBuf)> {
+    let worktree = layout.join(ctx.repo.as_str());
+    let gitdir = layout.join(format!(".git-{}", ctx.repo.as_str()));
+    ctx.git.export_tree(&plan.b_tree, &worktree)?;
+    ctx.git.attach_staging(&worktree, &gitdir, base)?;
+    Ok((worktree, gitdir))
+}
+
+/// The merged paths written over an [`export`] and staged through gitio.
+fn write_tree(
+    ctx: &Ctx,
+    base: &CommitOid,
+    plan: &Plan,
+    worktree: &Path,
+) -> Result<(Vec<RepoPath>, TreeOid)> {
+    let src = Src {
+        store: ctx.store,
+        git: ctx.git,
+    };
+    apply(&src, worktree, &plan.changed)?;
+    let paths: Vec<RepoPath> = plan.changed.keys().cloned().collect();
+    let tree = ctx.git.stage(worktree, &paths)?;
+    if tree == plan.b_tree {
+        return Err(no_commit(base));
+    }
+    Ok((paths, tree))
+}
+
+/// The tree [`build`] makes of `plan`, and only that: no siblings, no
+/// dependencies, no checks. It is made in `dir` under the strata root, which
+/// is removed again; a rest that stays there is the store gc's to sweep.
+pub(crate) fn candidate(
+    ctx: &Ctx,
+    base: &CommitOid,
+    plan: &Plan,
+    dir: &RepoPath,
+) -> Result<TreeOid> {
+    let root = &ctx.deps.paths.root;
+    refuse_symlinks(root, dir)?;
+    strata_apfs::mkdir_rooted(root, dir, 0o755, false)?;
+    let made = export(ctx, base, plan, &root.join(dir.as_str()))
+        .and_then(|(worktree, _)| write_tree(ctx, base, plan, &worktree));
+    if let Err(e) = remove_layout(root, dir) {
+        tracing::warn!(dir = dir.as_str(), error = %e.message, "a candidate directory stays");
+    }
+    made.map(|(_, tree)| tree)
+}
+
 /// Build the layout for `plan` (D4, D12): export B, attach the private git
 /// dir, clone the siblings from the session's pinned bases and the check
 /// siblings the session lacks from their prepared main-tip bases (D21),
@@ -946,10 +995,7 @@ pub(crate) fn build(
     refuse_symlinks(&root, &rel)?;
     strata_apfs::mkdir_rooted(&root, &rel, 0o755, false)?;
     let r = (|| -> Result<Staged> {
-        let worktree = layout.join(ctx.repo.as_str());
-        let gitdir = layout.join(format!(".git-{}", ctx.repo.as_str()));
-        ctx.git.export_tree(&plan.b_tree, &worktree)?;
-        ctx.git.attach_staging(&worktree, &gitdir, base)?;
+        let (worktree, gitdir) = export(ctx, base, plan, &layout)?;
         let mut cloned = BTreeSet::new();
         let rec = ctx.store.session(&plan.layout_session)?;
         let mut own = None;
@@ -990,16 +1036,7 @@ pub(crate) fn build(
         } else {
             None
         };
-        let src = Src {
-            store: ctx.store,
-            git: ctx.git,
-        };
-        apply(&src, &worktree, &plan.changed)?;
-        let paths: Vec<RepoPath> = plan.changed.keys().cloned().collect();
-        let tree = ctx.git.stage(&worktree, &paths)?;
-        if tree == plan.b_tree {
-            return Err(no_commit(base));
-        }
+        let (paths, tree) = write_tree(ctx, base, plan, &worktree)?;
         let mut deps_warning = None;
         if let (true, Some(own), Some(rec)) = (selecting, own.as_ref(), rec.as_ref())
             && let Some(ws) = rec.manifest.repos.get(ctx.repo)

@@ -1,9 +1,9 @@
 //! Chosen publish text is immutable at insertion; generated trailers carry identity.
 use crate::{Ctx, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
-use strata_types::{CheckpointReason, Code, ReleaseGroup, RepoName, StrataError};
+use strata_types::{CheckpointReason, Code, PlanMessage, ReleaseGroup, RepoName, StrataError};
 
 #[derive(Clone, Debug, Default)]
 pub struct Messages {
@@ -61,7 +61,7 @@ pub fn validate(message: &str) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Source {
     Flag,
@@ -72,6 +72,25 @@ pub enum Source {
 pub struct Chosen {
     pub text: Option<String>,
     pub source: Source,
+}
+/// What a strict plan keeps of a choice, and the choice it keeps.
+impl From<Chosen> for PlanMessage {
+    fn from(chosen: Chosen) -> PlanMessage {
+        let source = json!(chosen.source);
+        PlanMessage {
+            text: chosen.text,
+            source: source.as_str().unwrap_or_default().to_owned(),
+        }
+    }
+}
+impl From<&PlanMessage> for Chosen {
+    fn from(pinned: &PlanMessage) -> Chosen {
+        let source = serde_json::from_value(json!(pinned.source));
+        Chosen {
+            text: pinned.text.clone(),
+            source: source.unwrap_or(Source::Legacy),
+        }
+    }
 }
 impl Chosen {
     pub fn subject(&self, id: u64, repo: &RepoName) -> String {
