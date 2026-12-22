@@ -1013,18 +1013,32 @@ fn store_archive_custom_and_validation() {
     assert_eq!(cfg.store.archive.max_open_shards, 2);
     assert_eq!(cfg.store.archive.shard_idle_ttl_secs, 60);
 
-    for bad in [
-        "interval_secs = 0",
-        "compact_min_freelist_ratio = 1.5",
-        "compact_min_freelist_ratio = -0.1",
-        "max_open_shards = 0",
+    for (field, bad) in [
+        ("interval_secs", "interval_secs = 0"),
+        ("max_sessions_per_batch", "max_sessions_per_batch = 0"),
+        (
+            "compact_min_freelist_ratio",
+            "compact_min_freelist_ratio = 1.5",
+        ),
+        (
+            "compact_min_freelist_ratio",
+            "compact_min_freelist_ratio = -0.1",
+        ),
+        (
+            "compact_min_freelist_ratio",
+            "compact_min_freelist_ratio = nan",
+        ),
+        ("max_open_shards", "max_open_shards = 0"),
     ] {
         let bad_toml = format!(
             "[paths]\nroot = \"/tmp/strata\"\n[store.archive]\n{bad}\n[repo.tool]\npath = \"/tmp/repos/tool\"\ndefault_branch = \"main\"\ndeps_dirs = []\n[repo.tool.publish]\nbranch = \"main\"\npush = false\nconfirm = false\n"
         );
-        assert!(
-            parse(&bad_toml).is_err(),
-            "expected validation failure for {bad}"
+        let e = parse(&bad_toml).expect_err(bad);
+        assert_eq!(rule(&e), "V18", "{bad}");
+        assert_eq!(
+            e.detail.as_ref().unwrap()["field"],
+            format!("store.archive.{field}"),
+            "{bad}"
         );
     }
 }

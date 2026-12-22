@@ -167,6 +167,16 @@ impl StoreArchiveConfig {
                 "store.archive.interval_secs must be at least 1",
             ));
         }
+        if self.max_sessions_per_batch == 0 {
+            return Err(violation(
+                Code::InvalidInput,
+                None,
+                "store.archive.max_sessions_per_batch",
+                None,
+                "V18",
+                "store.archive.max_sessions_per_batch must be at least 1; `enabled = false` turns the archiver off",
+            ));
+        }
         if !self.compact_min_freelist_ratio.is_finite()
             || !(0.0..=1.0).contains(&self.compact_min_freelist_ratio)
         {

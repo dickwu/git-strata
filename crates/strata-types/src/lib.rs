@@ -61,8 +61,9 @@ pub const STORE_SCHEMA: u32 = 8;
 
 /// Oldest release that can read the persisted formats this release writes.
 /// The release owner updates it when a change to the store, pins, or config
-/// raises the minimum compatible version.
-pub const DOWNGRADE_FLOOR: &str = "0.3.0";
+/// raises the minimum compatible version. 0.3.15 brought store schema v8,
+/// which every earlier release refuses to open.
+pub const DOWNGRADE_FLOOR: &str = "0.3.15";
 
 /// Wire compatibility floors while both the store schema and config format match.
 /// Raised to 0.3.3 in 0.3.4: earlier releases are not supported on the wire.

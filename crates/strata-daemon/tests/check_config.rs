@@ -208,12 +208,15 @@ fn store_state_is_unchanged_after_cross_volume_rejection() {
 }
 
 fn make_v6_store(fx: &Dfx) {
-    // As in strata-store/tests/migrate_v7.rs, remove the v7 addition to
+    // As in strata-store/tests/migrate_v7.rs, remove what came after v6 to
     // build a v6 fixture that the real store migrator will accept.
     let db = fx.config.paths.root.join("store/store.db");
     let conn = sql::open(&db, sql::Mode::Shared).unwrap();
-    conn.execute_batch("DROP TABLE session_marks; PRAGMA user_version = 6;")
-        .unwrap();
+    conn.execute_batch(
+        "DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; \
+         PRAGMA user_version = 6;",
+    )
+    .unwrap();
     conn.close().unwrap();
 }
 
