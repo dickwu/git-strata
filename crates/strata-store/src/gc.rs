@@ -6,7 +6,7 @@
 //! of mtime and ctime, 1 hour by default) are never touched; (c) blob files
 //! and `store/tmp/` are swept only under L3 exclusive.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ use crate::codec::{from_json, now, ns};
 use crate::errors::{NOT_WRITTEN, PARTIAL, annotate, err, errno, sql, sql_read};
 use crate::open::hex32;
 use crate::seams::Seam;
+use crate::session_rows::delete_some;
 use crate::txn::Tx;
 use crate::{GcPreview, GcReport, Result, StageReport, Store, TrashReport};
 
@@ -27,6 +28,8 @@ const OP_GC: &str = "gc";
 const OP_REPO: &str = "gc_repo";
 const DEFAULT_FLOOR_SECS: u64 = 3600;
 const DEFAULT_SCRUB_BYTES: u64 = 2 << 30;
+/// Rows deleted in one transaction. The engine holds a whole transaction in
+/// memory when it commits, and other writers wait until it has.
 const DEFAULT_BATCH_ROWS: u64 = 10_000;
 
 /// A removed session past keep that no running/unknown publish names.
@@ -123,7 +126,7 @@ impl<'a> Run<'a> {
         let keep_ns = i64::try_from(keep.as_nanos()).unwrap_or(i64::MAX);
         let cutoff = ns(started, "now")?.saturating_sub(keep_ns);
         let floor = Duration::from_secs(st.seams.age_floor().unwrap_or(DEFAULT_FLOOR_SECS));
-        let batch = st.seams.batch_rows().unwrap_or(DEFAULT_BATCH_ROWS).max(1);
+        let batch = st.batch_rows();
         let report = GcReport {
             scope,
             started,
@@ -174,23 +177,9 @@ impl<'a> Run<'a> {
         self.st.root.join(rel.as_str())
     }
 
-    /// One batch: its own write transaction with deletes enabled. The
-    /// `strata_gc_gate` row (Turso has no app-defined functions, so it
-    /// stands in for `strata_gc_active()`) is set inside the transaction
-    /// and cleared again before COMMIT, so no other transaction ever sees
-    /// it on; a rollback restores it too.
+    /// One batch: its own write transaction with deletes enabled.
     fn batch<T>(&self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
-        let op = self.op;
-        self.st.write(op, |c| {
-            c.execute("UPDATE strata_gc_gate SET active = 1", ())
-                .map_err(sqle(op))?;
-            let out = f(c)?;
-            if let Tx::Commit(_) = &out {
-                c.execute("UPDATE strata_gc_gate SET active = 0", ())
-                    .map_err(sqle(op))?;
-            }
-            Ok(out)
-        })
+        self.st.write_deleting(self.op, f)
     }
 
     /// Count one committed batch; `GcPauseAfterBatch` stops here.
@@ -292,10 +281,13 @@ impl<'a> Run<'a> {
             "DELETE FROM gc_runs WHERE id = ?1 AND ended_ns < ?2 AND id NOT IN (SELECT MAX(id) FROM gc_runs GROUP BY scope)",
         )?;
 
-        // 3–4. blobs and tmp under L3 exclusive
+        // 3–4. blobs and tmp under L3 exclusive. What the shards name stays
+        // the same for the whole run (`Store::moving`), and every put waits
+        // for L3: read them before.
+        let archived = st.archived_blobs(cutoff)?;
         {
             let _x = st.blob_gate.write().unwrap_or_else(|p| p.into_inner());
-            self.sweep_blobs()?;
+            self.sweep_blobs(&archived)?;
             self.sweep_tmp()?;
         }
         // 5. trash
@@ -331,68 +323,33 @@ impl<'a> Run<'a> {
         Ok(total)
     }
 
+    /// One session after the other, so that an interrupted gc leaves at most
+    /// one that lacks some checkpoints, and none that lacks a part of one.
     fn delete_sessions(&mut self, r: &[String]) -> Result<()> {
-        // FK-safe order: v3's move_activity before move_intents, and
-        // rebase_pending / rm_attempts before workspaces and sessions.
-        const TABLES: [(&str, &str); 13] = [
-            ("session_marks", "session"),
-            ("overlay_entries", "session"),
-            ("checkpoints", "session"),
-            ("seeds", "session"),
-            ("move_activity", "session"),
-            ("sync_move_history", "session"),
-            ("move_intents", "session"),
-            ("rebase_pending", "session"),
-            ("rm_attempts", "session"),
-            ("dev_ports", "session"),
-            ("sync_report", "session"),
-            ("workspaces", "session"),
-            ("sessions", "id"),
-        ];
         let (cutoff, batch, op) = (self.cutoff, self.batch as i64, self.op);
-        let mut skipped: BTreeSet<&str> = BTreeSet::new();
         let check =
             format!("SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE})");
-        for (table, col) in TABLES {
-            let del = format!(
-                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {col} = ?1 LIMIT ?2)"
-            );
-            for sid in r {
-                if skipped.contains(sid.as_str()) {
-                    continue;
-                }
-                loop {
-                    let k = self.batch(|c| {
-                        let ok: bool = c
-                            .query_row(&check, params![sid, cutoff], |r| r.get(0))
-                            .map_err(sqle(op))?;
-                        if !ok {
-                            return Ok(Tx::Rollback(None));
-                        }
-                        let k = c.execute(&del, params![sid, batch]).map_err(sqle(op))? as u64;
-                        Ok(if k == 0 {
-                            Tx::Rollback(Some(0))
-                        } else {
-                            Tx::Commit(Some(k))
-                        })
-                    })?;
-                    let Some(k) = k else {
-                        skipped.insert(sid.as_str());
-                        break;
-                    };
-                    if k == 0 {
-                        break;
+        for sid in r {
+            loop {
+                let gone = self.batch(|c| {
+                    let ok: bool = c
+                        .query_row(&check, params![sid, cutoff], |r| r.get(0))
+                        .map_err(sqle(op))?;
+                    if !ok {
+                        return Ok(Tx::Rollback(None));
                     }
-                    match table {
-                        "overlay_entries" => self.report.overlay_entries += k,
-                        "checkpoints" => self.report.checkpoints += k,
-                        "sessions" => self.report.sessions += k,
-                        _ => {}
-                    }
-                    self.committed();
-                    if (k as i64) < batch {
-                        break;
-                    }
+                    let gone = delete_some(c, sid, batch).map_err(sqle(op))?;
+                    Ok(Tx::Commit(Some(gone)))
+                })?;
+                let Some(gone) = gone else {
+                    break;
+                };
+                self.report.overlay_entries += gone.entries;
+                self.report.checkpoints += gone.checkpoints;
+                self.report.sessions += u64::from(gone.all);
+                self.committed();
+                if gone.all {
+                    break;
                 }
             }
         }
@@ -470,7 +427,8 @@ impl<'a> Run<'a> {
         }
     }
 
-    fn sweep_blobs(&mut self) -> Result<()> {
+    /// `archived`: what sessions in the archive still name.
+    fn sweep_blobs(&mut self, archived: &HashSet<String>) -> Result<()> {
         let st = self.st;
         let op = self.op;
         // (i) rows nothing references
@@ -483,7 +441,7 @@ impl<'a> Run<'a> {
             q.query_map((), |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql_read)?.collect::<crate::sql::SqlResult<Vec<_>>>().map_err(sql_read)
         })?;
         let mut doomed = Vec::new();
-        for (id, size) in rows {
+        for (id, size) in rows.into_iter().filter(|(id, _)| !archived.contains(id)) {
             let rel = rp(format!("store/blobs/{}/{id}", &id[..2]));
             match strata_apfs::attrs_of(&st.real_root, &rel) {
                 Ok(a) if self.old(&a) => doomed.push((id, size, Some(rel))),
@@ -1163,6 +1121,11 @@ impl Store {
             .collect())
     }
 
+    /// Rows one transaction may delete.
+    pub(crate) fn batch_rows(&self) -> u64 {
+        self.seams.batch_rows().unwrap_or(DEFAULT_BATCH_ROWS).max(1)
+    }
+
     /// Reclaim what nothing references any more (§5.11): removed sessions
     /// past `keep`, decided proposals, closed attempts, old gc records,
     /// unreferenced blobs, stale temp entries and trash; then a budgeted
@@ -1189,6 +1152,8 @@ impl Store {
     ) -> Result<GcReport> {
         self.writable()?;
         let _one = self.begin_gc(OP_GC)?;
+        // Waits at most for the one session the archiver is moving.
+        let _moving = self.moving.lock().unwrap_or_else(|p| p.into_inner());
         let mut run = Run::new(self, OP_GC, None, keep)?;
         run.inline_purge = inline_purge;
         run.refs = self.trash_refs(extra)?;
@@ -1240,7 +1205,8 @@ impl Store {
             gc_runs: runs.len() as u64,
             ..GcPreview::default()
         };
-        for (id, size) in rows {
+        let archived = self.archived_blobs(cutoff)?;
+        for (id, size) in rows.into_iter().filter(|(id, _)| !archived.contains(id)) {
             let rel = rp(format!("store/blobs/{}/{id}", &id[..2]));
             let gone = match strata_apfs::attrs_of(&self.real_root, &rel) {
                 Ok(a) => run.old(&a),

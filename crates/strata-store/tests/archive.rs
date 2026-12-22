@@ -1,177 +1,14 @@
-//! Tests for v7->v8 archive schema, cold-session shard archiver, compaction,
-//! and on-demand LRU lazy read-only ArchivePool.
+//! The archive of removed sessions (store.md §5.13): who may be archived, the
+//! index, lookups through the pool of open shards, and when to compact.
 mod support;
 
-use std::collections::BTreeMap;
 use std::fs;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use strata_store::{ArchiveConfig, Lifecycle, PublishPhase, Store};
-use strata_types::{
-    Batch, CheckpointReason, Code, CommitOid, ReleaseGroup, RepoPath, SessionId, SessionManifest,
-    WorkspaceState,
-};
+use strata_store::{ArchiveConfig, PublishPhase, Store};
+use strata_types::{CheckpointReason, Code};
 use support::world::*;
 use support::*;
-
-fn utc_time(days_since_epoch: u64) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(days_since_epoch * 86_400)
-}
-
-fn make_session(
-    env: &Env,
-    store: &Store,
-    id: &str,
-    ticket: Option<&str>,
-    created: SystemTime,
-) -> SessionId {
-    let sid = SessionId::try_from(id.to_string()).unwrap();
-    let base = gen1();
-    let mut repos = BTreeMap::new();
-    repos.insert(
-        repo(),
-        WorkspaceState {
-            base,
-            head: CommitOid::try_from("3".repeat(40)).unwrap(),
-            path: env.root.join("sessions").join(id).join("app"),
-            tracked: true,
-        },
-    );
-    let manifest = SessionManifest {
-        id: sid.clone(),
-        ticket: ticket.map(String::from),
-        agent: None,
-        root: env.root.join("sessions").join(id),
-        repos,
-    };
-    store.create_session(&manifest, created).unwrap();
-    assert!(
-        store
-            .set_lifecycle(&sid, Lifecycle::Creating, Lifecycle::Active, None, created)
-            .unwrap()
-    );
-    sid
-}
-
-fn remove_session(store: &Store, id: &SessionId, removed_at: SystemTime) {
-    assert!(
-        store
-            .set_lifecycle(id, Lifecycle::Active, Lifecycle::Removing, None, removed_at)
-            .unwrap()
-    );
-    assert!(
-        store
-            .set_lifecycle(
-                id,
-                Lifecycle::Removing,
-                Lifecycle::Removed,
-                None,
-                removed_at
-            )
-            .unwrap()
-    );
-}
-
-fn record_cp(
-    store: &Store,
-    id: &SessionId,
-    call: &str,
-    blob: &strata_types::BlobId,
-    at: SystemTime,
-) -> strata_types::CheckpointId {
-    let base = gen1();
-    store
-        .record_checkpoint(strata_types::Checkpoint {
-            id: cid(1),
-            session: id.clone(),
-            repo: repo(),
-            base,
-            at,
-            reason: CheckpointReason::ToolCall { id: call.into() },
-            entries: vec![added("a.txt", blob)],
-        })
-        .unwrap()
-}
-
-fn record_pub(
-    store: &Store,
-    id: &SessionId,
-    cp: strata_types::CheckpointId,
-    phase: PublishPhase,
-    at: SystemTime,
-) -> u64 {
-    let group = ReleaseGroup {
-        id: 0,
-        batches: vec![Batch {
-            session: id.clone(),
-            repo: repo(),
-            checkpoint: cp,
-            paths: vec![RepoPath::try_from("a.txt".to_string()).unwrap()],
-        }],
-    };
-    let pid = store.record_publish(&group, at).unwrap();
-    match phase {
-        PublishPhase::Running => {}
-        PublishPhase::Done => {
-            store
-                .set_publish_phase(pid, PublishPhase::Running, PublishPhase::Done, None, at)
-                .unwrap();
-        }
-        PublishPhase::Unknown => {
-            store
-                .set_publish_phase(pid, PublishPhase::Running, PublishPhase::Unknown, None, at)
-                .unwrap();
-        }
-    }
-    pid
-}
-
-#[test]
-fn v7_to_v8_migration_adds_archive_index_tables() {
-    let env = env();
-    let store = env.open();
-    world(&env, &store);
-    store.close().unwrap();
-
-    // Strip v8 tables to simulate a v7 store.
-    {
-        let c = bare(&env.db());
-        c.execute_batch(
-            "PRAGMA foreign_keys = 1; \
-             DROP TABLE archived_sessions; \
-             DROP TABLE archive_shards; \
-             PRAGMA user_version = 7;",
-        )
-        .unwrap();
-    }
-
-    // Read-only open works on v7 before migration.
-    let ro = Store::open_read_only(&env.root).unwrap();
-    assert_eq!(ro.archive_open_shard_count(), 0);
-    drop(ro);
-
-    // Writer open migrates v7 -> v8 cleanly.
-    let store = env.open();
-    assert_eq!(store.archive_open_shard_count(), 0);
-    assert!(store.list_archived_sessions(None, 0).unwrap().is_empty());
-    let stats = store.archive_stats().unwrap();
-    assert_eq!(stats.shard_count, 0);
-    assert_eq!(stats.session_count, 0);
-    store.close().unwrap();
-
-    let c = bare(&env.db());
-    assert_eq!(
-        c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        8
-    );
-    assert!(
-        c.query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
-            .optional()
-            .unwrap()
-            .is_none()
-    );
-}
 
 #[test]
 fn archive_respects_eligibility_and_skips_active_young_and_open_publishes() {
@@ -213,7 +50,7 @@ fn archive_respects_eligibility_and_skips_active_young_and_open_publishes() {
         compact: false,
         ..ArchiveConfig::default()
     };
-    let report = store.archive_cold_sessions(&cfg, now).unwrap();
+    let report = store.archive_cold_sessions(&cfg, now, &|| false).unwrap();
     assert_eq!(report.reclaimed_candidates, 1);
     assert_eq!(report.archived_sessions, 1);
     assert!(report.archived_rows > 0);
@@ -294,6 +131,7 @@ fn archive_crash_recovery_is_idempotent() {
                 ..cfg.clone()
             },
             now,
+            &|| false,
         )
         .unwrap();
     assert_eq!(r1.archived_sessions, 1);
@@ -316,7 +154,7 @@ fn archive_crash_recovery_is_idempotent() {
     }
 
     // Re-running archive succeeds cleanly without duplicating rows!
-    let r2 = store.archive_cold_sessions(&cfg, now).unwrap();
+    let r2 = store.archive_cold_sessions(&cfg, now, &|| false).unwrap();
     assert_eq!(r2.archived_sessions, 1);
     assert!(store.session(&s2).unwrap().is_none());
 
@@ -355,6 +193,7 @@ fn open_touches_zero_shards_and_pool_enforces_lru_and_idle_eviction() {
                 ..ArchiveConfig::default()
             },
             now,
+            &|| false,
         )
         .unwrap();
     assert_eq!(report.archived_sessions, 3);
@@ -364,7 +203,16 @@ fn open_touches_zero_shards_and_pool_enforces_lru_and_idle_eviction() {
     // Fresh open MUST open ZERO archive shards!
     let store = env.open();
     assert_eq!(store.archive_open_shard_count(), 0);
-    assert_eq!(store.list_archived_sessions(None, 0).unwrap().len(), 3);
+    let page = |limit, offset| -> Vec<_> {
+        let found = store.list_archived_sessions(limit, offset).unwrap();
+        found.into_iter().map(|s| s.session_id).collect()
+    };
+    // The latest removal first.
+    let all = [&s3, &s2, &s1].map(Clone::clone);
+    assert_eq!(page(None, 0), all);
+    assert_eq!(page(None, 1), all[1..]);
+    assert_eq!(page(Some(1), 1), all[1..2]);
+    assert!(page(Some(2), 3).is_empty());
     assert_eq!(store.archive_stats().unwrap().shard_count, 3);
     assert_eq!(store.archive_open_shard_count(), 0);
 
@@ -457,22 +305,23 @@ fn maybe_compact_hot_respects_thresholds_and_vacuums() {
                 ..ArchiveConfig::default()
             },
             now,
+            &|| false,
         )
         .unwrap();
     assert_eq!(report.archived_sessions, 8);
 
     // Impossible threshold -> does NOT vacuum.
-    assert!(!store.maybe_compact_hot(0.99, u64::MAX).unwrap());
+    assert!(!store.maybe_compact_hot(0.99, u64::MAX, &|| false).unwrap());
 
     // Low threshold -> runs compaction and returns true.
-    let compacted = store.maybe_compact_hot(0.0, 1).unwrap();
+    let compacted = store.maybe_compact_hot(0.0, 1, &|| false).unwrap();
     assert!(
         compacted,
         "expected compaction to run after archiving bulk rows"
     );
 
     // Immediately re-checking should have 0 free pages -> returns false.
-    assert!(!store.maybe_compact_hot(0.0, 1).unwrap());
+    assert!(!store.maybe_compact_hot(0.0, 1, &|| false).unwrap());
 
     // Store remains readable and intact.
     assert_eq!(store.list_archived_sessions(None, 0).unwrap().len(), 8);

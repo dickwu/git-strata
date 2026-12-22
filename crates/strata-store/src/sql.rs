@@ -283,6 +283,18 @@ impl Row {
     pub fn column_count(&self) -> usize {
         self.0.column_count()
     }
+    fn values(&self) -> SqlResult<Vec<Value>> {
+        (0..self.column_count()).map(|i| self.get(i)).collect()
+    }
+}
+
+/// About how many bytes a value takes.
+fn size(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => s.len(),
+        Value::Blob(b) => b.len(),
+        _ => 8,
+    }
 }
 
 pub trait RowIndex {
@@ -361,9 +373,7 @@ pub fn open(path: &Path, mode: Mode) -> SqlResult<Connection> {
         .to_str()
         .ok_or_else(|| Error::Misuse(format!("database path is not UTF-8: {}", path.display())))?;
     #[allow(unused_mut)]
-    let mut b = turso::Builder::new_local(p)
-        .experimental_multiprocess_wal(mode == Mode::Shared)
-        .experimental_vacuum(true);
+    let mut b = turso::Builder::new_local(p).experimental_multiprocess_wal(mode == Mode::Shared);
     #[cfg(feature = "test-seams")]
     {
         b = b.with_io_impl(crate::vfs::io());
@@ -468,6 +478,57 @@ impl Connection {
 
     pub fn busy_timeout(&self, d: Duration) -> SqlResult<()> {
         self.conn.busy_timeout(d)
+    }
+
+    /// Every row of a query, with the values as they are stored.
+    pub(crate) fn rows<P: Params>(&self, sql: &str, p: P) -> SqlResult<Vec<Vec<Value>>> {
+        self.collect(sql, p.values()?, None)?
+            .iter()
+            .map(Row::values)
+            .collect()
+    }
+
+    /// The first rows of a query, about `bytes` of them, and whether these
+    /// are all. The rows after them are not read.
+    pub(crate) fn first_rows<P: Params>(
+        &self,
+        sql: &str,
+        p: P,
+        bytes: usize,
+    ) -> SqlResult<(Vec<Vec<Value>>, bool)> {
+        let bind = p.values()?;
+        block_on(async {
+            let mut st = self.conn.prepare(sql).await?;
+            let mut rows = st.query(bind).await?;
+            let (mut out, mut read) = (Vec::new(), 0);
+            while read < bytes {
+                let Some(row) = rows.next().await? else {
+                    return Ok((out, true));
+                };
+                let row = Row(row).values()?;
+                read += row.iter().map(size).sum::<usize>();
+                out.push(row);
+            }
+            Ok((out, false))
+        })
+    }
+
+    /// The columns of `table`, in their order.
+    pub(crate) fn columns(&self, table: &str) -> SqlResult<Vec<String>> {
+        self.prepare(&format!("PRAGMA table_info({table})"))?
+            .query_map([], |r| r.get(1))?
+            .collect()
+    }
+
+    /// Run one statement once per row of `rows`, prepared once.
+    pub(crate) fn execute_many(&self, sql: &str, rows: &[Vec<Value>]) -> SqlResult<()> {
+        block_on(async {
+            let mut st = self.conn.prepare(sql).await?;
+            for row in rows {
+                st.execute(row.clone()).await?;
+            }
+            Ok(())
+        })
     }
 
     pub fn close(self) -> SqlResult<()> {

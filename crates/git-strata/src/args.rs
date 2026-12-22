@@ -297,7 +297,7 @@ pub enum Cmd {
     /// Run flows (run, status, resume)
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::FLOW_AFTER)]
     Flow(FlowCmd),
-    /// Cold-session store archives
+    /// Archived records of removed sessions
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::ARCHIVE_AFTER)]
     Archive(ArchiveCmd),
 }
@@ -774,13 +774,13 @@ pub fn group_commands(group: &str) -> Option<Vec<String>> {
 
 #[derive(Debug, Subcommand)]
 pub enum ArchiveCmd {
-    /// Show archive shard counts, sizes, and open lazy-pool handles (opens 0 shards)
+    /// Show the archive files, their sizes and session counts
     Stats {
         /// Print the JSON envelope (default)
         #[arg(long)]
         json: bool,
     },
-    /// List archived sessions from the hot store index (opens 0 shards)
+    /// List archived sessions, the latest removal first
     List {
         /// Maximum number of archived sessions to return
         #[arg(long, value_name = "N")]
@@ -788,14 +788,14 @@ pub enum ArchiveCmd {
         /// Number of archived sessions to skip
         #[arg(long, default_value_t = 0, value_name = "N")]
         offset: usize,
-        /// Filter to archived sessions that included this repo
+        /// Only sessions that had a workspace of this repo
         #[arg(long, value_name = "R")]
         repo: Option<String>,
         /// Print the JSON envelope (default)
         #[arg(long)]
         json: bool,
     },
-    /// Lazily load one archived session, its checkpoints, and its publishes
+    /// Show one archived session with its checkpoints and publishes
     Show {
         /// Archived session ID (s-xxxxxxxx)
         #[arg(value_name = "SESSION_ID")]
@@ -804,15 +804,15 @@ pub enum ArchiveCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Run one bounded cold-session archive pass immediately
+    /// Archive removed sessions now instead of at the next interval
     Run {
-        /// Override minimum age in seconds since removal for this pass
+        /// Archive sessions removed at least SECS ago (default: store.archive.retention_secs)
         #[arg(long, value_name = "SECS")]
         retention_secs: Option<u64>,
-        /// Override maximum sessions archived in this pass
+        /// Archive at most N sessions (default: store.archive.max_sessions_per_batch); 0 only compacts
         #[arg(long, value_name = "N")]
         max_sessions: Option<usize>,
-        /// Skip hot store VACUUM compaction check for this pass
+        /// Do not compact the store afterwards
         #[arg(long)]
         no_compact: bool,
         /// Print the JSON envelope (default)

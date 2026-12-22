@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use strata_store::*;
 use strata_types::{
-    BaseGen, BaseManifest, BlobId, Checkpoint, CheckpointId, CheckpointReason, CommitOid, DepsSet,
-    DepsSetId, EntryKind, OverlayEntry, RepoName, RepoPath, SessionId, SessionManifest, TreeOid,
-    WorkspaceState,
+    BaseGen, BaseManifest, Batch, BlobId, Checkpoint, CheckpointId, CheckpointReason, CommitOid,
+    DepsSet, DepsSetId, EntryKind, OverlayEntry, ReleaseGroup, RepoName, RepoPath, SessionId,
+    SessionManifest, TreeOid, WorkspaceState,
 };
 
 use super::{CHILD_ENV, Env};
@@ -83,6 +83,120 @@ pub fn world(env: &Env, s: &Store) {
         s.set_lifecycle(&sid(), Lifecycle::Creating, Lifecycle::Active, None, t(11))
             .unwrap()
     );
+}
+
+/// Midnight UTC, `n` days after 1970-01-01.
+pub fn utc_time(n: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(n * 86_400)
+}
+
+/// An active session with a workspace of `app`.
+pub fn make_session(
+    env: &Env,
+    store: &Store,
+    id: &str,
+    ticket: Option<&str>,
+    created: SystemTime,
+) -> SessionId {
+    let sid = SessionId::try_from(id.to_string()).unwrap();
+    let base = gen1();
+    let mut repos = BTreeMap::new();
+    repos.insert(
+        repo(),
+        WorkspaceState {
+            base,
+            head: CommitOid::try_from("3".repeat(40)).unwrap(),
+            path: env.root.join("sessions").join(id).join("app"),
+            tracked: true,
+        },
+    );
+    let manifest = SessionManifest {
+        id: sid.clone(),
+        ticket: ticket.map(String::from),
+        agent: None,
+        root: env.root.join("sessions").join(id),
+        repos,
+    };
+    store.create_session(&manifest, created).unwrap();
+    assert!(
+        store
+            .set_lifecycle(&sid, Lifecycle::Creating, Lifecycle::Active, None, created)
+            .unwrap()
+    );
+    sid
+}
+
+pub fn remove_session(store: &Store, id: &SessionId, removed_at: SystemTime) {
+    assert!(
+        store
+            .set_lifecycle(id, Lifecycle::Active, Lifecycle::Removing, None, removed_at)
+            .unwrap()
+    );
+    assert!(
+        store
+            .set_lifecycle(
+                id,
+                Lifecycle::Removing,
+                Lifecycle::Removed,
+                None,
+                removed_at
+            )
+            .unwrap()
+    );
+}
+
+pub fn record_cp(
+    store: &Store,
+    id: &SessionId,
+    call: &str,
+    blob: &BlobId,
+    at: SystemTime,
+) -> CheckpointId {
+    let base = gen1();
+    store
+        .record_checkpoint(Checkpoint {
+            id: cid(1),
+            session: id.clone(),
+            repo: repo(),
+            base,
+            at,
+            reason: CheckpointReason::ToolCall { id: call.into() },
+            entries: vec![added("a.txt", blob)],
+        })
+        .unwrap()
+}
+
+pub fn record_pub(
+    store: &Store,
+    id: &SessionId,
+    cp: CheckpointId,
+    phase: PublishPhase,
+    at: SystemTime,
+) -> u64 {
+    let group = ReleaseGroup {
+        id: 0,
+        batches: vec![Batch {
+            session: id.clone(),
+            repo: repo(),
+            checkpoint: cp,
+            paths: vec![RepoPath::try_from("a.txt".to_string()).unwrap()],
+        }],
+    };
+    let pid = store.record_publish(&group, at).unwrap();
+    match phase {
+        PublishPhase::Running => {}
+        PublishPhase::Done => {
+            store
+                .set_publish_phase(pid, PublishPhase::Running, PublishPhase::Done, None, at)
+                .unwrap();
+        }
+        PublishPhase::Unknown => {
+            store
+                .set_publish_phase(pid, PublishPhase::Running, PublishPhase::Unknown, None, at)
+                .unwrap();
+        }
+    }
+    pid
 }
 
 /// A checkpoint of `app` adding `paths` with `blobs`; reason is a tool call

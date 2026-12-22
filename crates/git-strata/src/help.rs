@@ -670,8 +670,9 @@ sessions removed more than 30 days ago (their checkpoints can no longer be
 restored), decided deps proposals, closed deps attempts, old gc records,
 blobs nothing kept references, store/tmp leftovers older than 1 h, the same
 trash rule as above, and a budgeted (2 GiB) blob integrity scan. Sessions a
-running or Unknown publish names are kept. data is {store: report}; corrupt
-blobs are listed, never deleted.
+running or Unknown publish names are kept. Of a session already archived
+(`git-strata archive`) only the blobs go; the archive files stay. data is
+{store: report}; corrupt blobs are listed, never deleted.
 --store --dry-run changes nothing: data is {dry_run: true, preview:
 {keep_secs, floor_secs, sessions[], proposals, attempts, gc_runs, blobs,
 blob_bytes, trash_eligible, trash_young, trash_refused[]}}, an upper bound
@@ -1110,4 +1111,31 @@ pub fn render(words: &[String]) -> crate::Result<String> {
 }
 pub const CONFIG_RELOAD_AFTER: &str = "After editing config.toml, run git-strata config reload. The ordinary JSON envelope's data contains outcome, generation, repos, added, changed, restart_required, pending_relax and reasons. Check membership in repos before using a new repo. No TTY or confirmation is needed. Exit 0: applied/unchanged; 1: argument/transport/output or invalid-report failure; 2: rejected (the daemon reason, or config_rejected); 3: reload_pending (rerun); 4: daemon_too_old. Parse and validation failures preserve data.reasons; unknown outcomes preserve data with invalid_reload_report. Tightenings fence older work; relaxations still require config relax. Repo removal, paths.root, status.parallel, and existing repo identity/exclusion changes require an owner restart.";
 
-pub const ARCHIVE_AFTER: &str = "Inspect cold-session archive shards and trigger bounded archive passes. stats and list read only the hot store index (0 shard files opened); show lazily opens only the target session shard via the daemon LRU pool; run executes one bounded archive batch immediately.";
+pub const ARCHIVE_AFTER: &str = "EXAMPLES
+  git-strata archive list --limit 20
+  git-strata archive show s-k3q7xm2a
+  git-strata archive run --retention-secs 86400
+
+The daemon moves the store rows of sessions removed more than
+store.archive.retention_secs ago (default 7 days) into one file per month of
+removal, <root>/store/archives/YYYY-MM.db, and then gives the store's free pages
+back to the disk. It looks for work every store.archive.interval_secs (default
+1 h). store.archive.enabled = false turns that off; run still works. Archived
+records are never deleted: gc --store removes the file contents of sessions
+removed over 30 days ago, archived or not, and leaves the archive as it is.
+A removed session cannot be restored, archived or not; its id is not used again.
+
+stats and list read an index and open no archive file. list shows the latest
+removal first: {sessions[], open_shards}. show opens the file of one month and
+answers {session, checkpoints, publishes, open_shards}; NoSuchSession: no
+archived session has this id.
+
+run answers {archived_sessions, archived_rows, shards_touched,
+reclaimed_candidates (sessions that were due), vacuumed (the store file was
+compacted), failed[], open_shards}. failed lists what could not be moved, as
+{shard_id, session_id, error}: those sessions stay in the store, whole, and the
+next pass tries them again. Busy gc_running: a gc is running; try again later.
+
+No TTY or confirmation. Requires the daemon feature store.archive; an older
+daemon returns Unsupported with reason daemon_too_old.
+";

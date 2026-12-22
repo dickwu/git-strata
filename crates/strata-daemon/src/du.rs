@@ -290,7 +290,7 @@ pub fn list_units(root: &Path) -> Listing {
                 }
             }
             "tmp" => push("store/tmp".into(), Kind::Mutable, Group::Tmp),
-            n if n.starts_with("store.db") || n == "LOCK" => {
+            n if n.starts_with("store.db") || n == "LOCK" || n == "READERS" => {
                 push(format!("store/{n}"), Kind::Always, Group::Db)
             }
             n => push(format!("store/{n}"), Kind::Mutable, Group::StoreOther),

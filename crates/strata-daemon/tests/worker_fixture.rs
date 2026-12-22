@@ -372,6 +372,8 @@ fn fixture_preflight_rejects_symlinked_startup_paths_before_locking() {
         "daemon/sync",
         "daemon/main-follow",
         "store/tmp",
+        "store/READERS",
+        "store/archives",
         "store/store.db",
         "deps",
         "bases",
@@ -394,10 +396,10 @@ fn fixture_preflight_rejects_symlinked_startup_paths_before_locking() {
 }
 
 /// CR r2 #4: containment below the checked parents. A linked blob shard, a
-/// linked scene directory and a linked scene record are each refused before
+/// linked archive shard, a linked scene directory and a linked scene record are each refused before
 /// the instance lock, and the sibling targets stay untouched.
 #[test]
-fn fixture_preflight_rejects_links_below_blob_and_push_dirs() {
+fn fixture_preflight_rejects_links_below_checked_dirs() {
     let fx = Dfx::new();
     let sibling = tempfile::tempdir_in(fx.sb.root.parent().unwrap()).unwrap();
     let sentinel = sibling.path().join("sentinel");
@@ -407,6 +409,7 @@ fn fixture_preflight_rejects_links_below_blob_and_push_dirs() {
     let root = &fx.config.paths.root;
     for (link, target) in [
         ("store/blobs/ab", sibling.path().to_path_buf()),
+        ("store/archives/2026-01.db", record.clone()),
         ("daemon/push/1-1", sibling.path().to_path_buf()),
         ("daemon/push/1-2/push.json", record.clone()),
     ] {

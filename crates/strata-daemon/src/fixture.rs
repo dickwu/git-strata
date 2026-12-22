@@ -274,6 +274,8 @@ impl WorkerFixture {
             "store/store.db-tshm",
             "store/store.db-journal",
             "store/clean-shutdown",
+            "store/READERS",
+            "store/archives",
             "bases",
             "deps",
             "sessions/.repos",
@@ -296,6 +298,7 @@ impl WorkerFixture {
         // were checked above, so listing them follows no link.
         for (field, dir, record) in [
             ("blob_shard", root.join("store/blobs"), None),
+            ("archive_shard", root.join("store/archives"), None),
             (
                 "push_scene",
                 root.join(crate::resolve::PUSH_SCENES),

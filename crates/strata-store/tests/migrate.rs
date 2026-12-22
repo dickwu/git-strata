@@ -520,7 +520,7 @@ fn child_aborts_after_migration_commit() {
 }
 
 #[test]
-fn crash_right_after_commit_keeps_v7() {
+fn crash_right_after_commit_keeps_v8() {
     let env = v1_env();
     let out = run_child(
         "child_aborts_after_migration_commit",

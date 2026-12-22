@@ -2,10 +2,10 @@
 //! (docs/modules/store.md). One writer process per `<root>` (the daemon);
 //! read-only handles for the CLI and for doctor.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::SystemTime;
 
@@ -20,13 +20,17 @@ mod main_sync;
 pub use main_sync::{DepsAuto, DepsAutoState, RepoFetch, SyncReportRow};
 
 mod archive;
+mod archive_move;
 mod blob;
 mod checkpoints;
 mod close_guard;
 mod codec;
+mod compact;
+mod copy;
 mod deps;
 mod devports;
 mod errors;
+mod gate;
 mod gc;
 mod gens;
 mod marks;
@@ -38,7 +42,9 @@ mod retire;
 mod rm_state;
 mod schema;
 mod seams;
+mod session_rows;
 mod sessions;
+mod shard;
 #[doc(hidden)]
 pub mod sql;
 mod txn;
@@ -46,8 +52,8 @@ mod txn;
 mod vfs;
 
 pub use archive::{
-    ArchiveBatchReport, ArchiveConfig, ArchivePool, ArchiveShardInfo, ArchiveStats,
-    ArchivedSessionSummary, DEFAULT_ARCHIVE_POOL_CAPACITY, DEFAULT_ARCHIVE_POOL_IDLE_TTL,
+    ArchiveBatchReport, ArchiveConfig, ArchiveFailure, ArchiveShardInfo, ArchiveStats,
+    ArchivedSessionSummary,
 };
 pub use close_guard::{IfUnchanged, PendingKey};
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
@@ -60,6 +66,9 @@ pub use seams::{Seam, SyncCounts};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 
+/// Asked again and again during a long background step; `true` ends it early.
+pub type Stop<'a> = &'a (dyn Fn() -> bool + Sync);
+
 /// The store handle. `Send + Sync`; share it behind an `Arc`.
 pub struct Store {
     pub(crate) root: PathBuf,
@@ -68,7 +77,11 @@ pub struct Store {
     pub(crate) read_only: bool,
     /// The writer connection (read-only handles: a query-only connection).
     pub(crate) db: Mutex<Connection>,
+    /// Commits of this handle (`Store::write`), counted under L2.
+    pub(crate) commits: AtomicU64,
     pub(crate) readers: Mutex<Vec<Connection>>,
+    /// Counts the reader connections that are out of the pool.
+    pub(crate) gate: gate::ReaderGate,
     /// L1: the flock on `store/LOCK`, held for the life of the handle.
     #[allow(dead_code)]
     pub(crate) writer_lock: Option<File>,
@@ -76,13 +89,24 @@ pub struct Store {
     /// unlink pass holds it exclusive.
     pub(crate) blob_gate: RwLock<()>,
     pub(crate) gc_running: Mutex<()>,
+    /// Held by a gc for its whole run and by the archiver for one session:
+    /// both delete the rows of removed sessions.
+    pub(crate) moving: Mutex<()>,
+    /// Sessions the archiver could not move, which it tries last.
+    pub(crate) unmoved: Mutex<HashSet<String>>,
+    /// One `maybe_compact_hot` at a time.
+    pub(crate) compacting: Mutex<()>,
     pub(crate) purge: purge::Purge,
     pub(crate) poisoned: AtomicBool,
     pub(crate) seams: seams::Seams,
     /// How new dev-port leases are chosen (the daemon sets it from config).
     pub(crate) dev_ports: Mutex<Option<std::sync::Arc<devports::DevPortsPolicy>>>,
     /// On-demand LRU read-only pool for archive shards (empty on open).
-    pub(crate) archives: archive::ArchivePool,
+    pub(crate) archives: shard::ArchivePool,
+    /// A read-only handle's shared flock on `store/READERS`. The last field:
+    /// it is released after every connection above is closed.
+    #[allow(dead_code)]
+    pub(crate) readers_lock: Option<gate::ReadersLock>,
 }
 
 impl Store {
@@ -156,14 +180,19 @@ impl Store {
     }
 
     pub fn sync_counts(&self) -> SyncCounts {
-        let mut c = self.seams.counts();
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(path) = db.path() {
-            let v = vfs::counters(path);
-            c.wal_full = v.wal_full.load(Ordering::SeqCst);
-            c.wal_normal = v.wal_normal.load(Ordering::SeqCst);
+        db.path()
+            .map_or_else(|| self.seams.counts(), |p| self.wal_syncs(Path::new(p)))
+    }
+
+    /// `sync_counts` with the WAL syncs of the database at `path`.
+    pub fn wal_syncs(&self, path: &Path) -> SyncCounts {
+        let v = vfs::counters(&path.to_string_lossy());
+        SyncCounts {
+            wal_full: v.wal_full.load(Ordering::SeqCst),
+            wal_normal: v.wal_normal.load(Ordering::SeqCst),
+            ..self.seams.counts()
         }
-        c
     }
 
     /// Arm a seam for the next `Store::open` on this thread. Needed for

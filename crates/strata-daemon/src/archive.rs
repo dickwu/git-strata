@@ -1,17 +1,18 @@
-//! Background cold-session auto-archiver and on-demand archive RPC handlers.
+//! The background archiver and the `archive_*` methods (store.md §5.13).
 //!
-//! The daemon never opens archive shard files during startup; `Store` holds an
-//! empty [`ArchivePool`] that opens read-only shard handles lazily when
-//! `archive_show` is requested, and this loop periodically evicts idle
-//! handles while running bounded cold-session archive sweeps.
+//! No shard is opened while the daemon starts: `archive_show` opens the one
+//! it needs, and the loop here closes those that have been idle.
 
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use strata_store::{
-    ArchiveBatchReport, ArchiveConfig, ArchiveShardInfo, ArchiveStats, ArchivedSessionSummary,
-    CheckpointInfo, Health, Lifecycle, PublishPhase, PublishRecord, SessionRecord,
+    ArchiveBatchReport, ArchiveConfig, ArchiveFailure, ArchiveShardInfo, ArchiveStats,
+    ArchivedSessionSummary, CheckpointInfo, Health, Lifecycle, PublishPhase, PublishRecord,
+    SessionRecord,
 };
 use strata_types::{Code, RepoName, SessionId, StoreArchiveConfig, StrataError, serde_rfc3339};
 
@@ -19,6 +20,10 @@ use crate::Result;
 use crate::startup::Core;
 
 const POLL_STEP: Duration = Duration::from_millis(50);
+/// How often the loop looks at the config.
+const CONFIG_POLL: Duration = Duration::from_secs(1);
+/// The next attempt after a pass that a gc kept from running.
+const RETRY: Duration = Duration::from_secs(60);
 const MAX_EVICT_INTERVAL: Duration = Duration::from_secs(30);
 
 fn fmt_time(t: SystemTime) -> Result<String> {
@@ -150,6 +155,7 @@ fn report_json(report: &ArchiveBatchReport, open_shards: usize) -> Value {
         "shards_touched": report.shards_touched,
         "reclaimed_candidates": report.reclaimed_candidates,
         "vacuumed": report.vacuumed,
+        "failed": report.failed,
         "open_shards": open_shards,
     })
 }
@@ -183,21 +189,18 @@ pub(crate) fn list(
 ) -> Result<Value> {
     let rows = match repo {
         None => core.store.list_archived_sessions(limit, offset)?,
-        Some(target) => {
-            let all = core.store.list_archived_sessions(None, 0)?;
-            let iter = all
-                .into_iter()
-                .filter(|s| {
-                    s.repo_key
-                        .as_deref()
-                        .is_some_and(|k| k.split(',').any(|r| r == target.as_str()))
-                })
-                .skip(offset);
-            match limit {
-                Some(n) => iter.take(n).collect(),
-                None => iter.collect(),
-            }
-        }
+        Some(target) => core
+            .store
+            .list_archived_sessions(None, 0)?
+            .into_iter()
+            .filter(|s| {
+                s.repo_key
+                    .as_deref()
+                    .is_some_and(|k| k.split(',').any(|r| r == target.as_str()))
+            })
+            .skip(offset)
+            .take(limit.unwrap_or(usize::MAX))
+            .collect(),
     };
     let sessions = rows.iter().map(summary_json).collect::<Result<Vec<_>>>()?;
     Ok(json!({
@@ -225,7 +228,8 @@ pub(crate) fn show(core: &Core, id: &SessionId) -> Result<Value> {
     }))
 }
 
-/// `archive_run`: execute one bounded cold-session archive batch immediately.
+/// `archive_run`: execute one bounded cold-session archive pass immediately.
+/// It ends early once a drain or shutdown waits.
 pub(crate) fn run_once(
     core: &Core,
     retention_secs: Option<u64>,
@@ -234,9 +238,29 @@ pub(crate) fn run_once(
 ) -> Result<Value> {
     let cfg = core.snapshot()?.config.store.archive;
     let store_cfg = to_store_config(&cfg, retention_secs, max_sessions, compact);
+    let stop = || core.locks.is_shut_down() || core.drain.drain_requested();
     let report = core
         .store
-        .archive_cold_sessions(&store_cfg, SystemTime::now())?;
+        .archive_cold_sessions(&store_cfg, SystemTime::now(), &stop)?;
+    log_report(&report, &mut Told::new());
+    Ok(report_json(&report, core.store.archive_open_shard_count()))
+}
+
+/// The failures that were logged: shard, session and message.
+type Told = HashSet<(Option<String>, Option<String>, String)>;
+
+/// A session or a shard that cannot be archived fails again in every pass,
+/// which is news once.
+fn is_news(f: &ArchiveFailure, told: &mut Told) -> bool {
+    let key = (
+        f.shard_id.clone(),
+        f.session_id.clone(),
+        f.error.message.clone(),
+    );
+    f.shard_id.is_none() || told.insert(key)
+}
+
+fn log_report(report: &ArchiveBatchReport, told: &mut Told) {
     if report.archived_sessions > 0 || report.vacuumed {
         tracing::info!(
             archived_sessions = report.archived_sessions,
@@ -247,20 +271,30 @@ pub(crate) fn run_once(
             "store archive pass completed"
         );
     }
-    Ok(report_json(&report, core.store.archive_open_shard_count()))
+    for f in report.failed.iter().filter(|f| is_news(f, told)) {
+        tracing::warn!(
+            shard = f.shard_id.as_deref(),
+            session = f.session_id.as_deref(),
+            code = ?f.error.code,
+            error = %f.error.message,
+            "store archive pass skipped something; nothing was changed for it"
+        );
+    }
 }
 
+/// `true` as soon as `stop` is, `false` once `dur` is over. The config allows
+/// any number of seconds, so nothing here adds `dur` to a point in time.
 fn sleep_until_stop(dur: Duration, stop: &(dyn Fn() -> bool + Sync)) -> bool {
-    let deadline = Instant::now() + dur;
+    let begun = Instant::now();
     loop {
         if stop() {
             return true;
         }
-        let now = Instant::now();
-        if now >= deadline {
+        let left = dur.saturating_sub(begun.elapsed());
+        if left.is_zero() {
             return false;
         }
-        std::thread::sleep((deadline - now).min(POLL_STEP));
+        std::thread::sleep(left.min(POLL_STEP));
     }
 }
 
@@ -276,68 +310,91 @@ pub(crate) fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
     crate::du::utility_io();
 
     let initial_delay = Duration::from_secs(current_archive_cfg(core).startup_delay_secs);
-    if !initial_delay.is_zero() && sleep_until_stop(initial_delay, stop) {
+    if sleep_until_stop(initial_delay, stop) {
         return;
     }
-
-    let mut last_sweep: Option<Instant> = None;
+    let mut told = Told::new();
+    let mut last_sweep = Instant::now();
+    let mut wait = Duration::ZERO;
     let mut last_evict = Instant::now();
-
     loop {
-        if stop() {
-            return;
-        }
-
+        // Read again every round: a reload may have changed it.
         let cfg = current_archive_cfg(core);
-
         let evict_every =
             Duration::from_secs((cfg.shard_idle_ttl_secs / 2).max(1)).min(MAX_EVICT_INTERVAL);
         if last_evict.elapsed() >= evict_every {
-            let evicted = core.store.evict_idle_archive_shards();
-            if evicted > 0 {
-                tracing::debug!(evicted, "evicted idle archive shard handles");
-            }
+            core.store.evict_idle_archive_shards();
             last_evict = Instant::now();
         }
-
-        let interval = Duration::from_secs(cfg.interval_secs.max(1));
-        if cfg.enabled
-            && last_sweep.is_none_or(|t| t.elapsed() >= interval)
-            && let Some(pass) = core.drain.background("store_archive")
-        {
-            let store_cfg = to_store_config(&cfg, None, None, None);
-            let res = catch_unwind(AssertUnwindSafe(|| {
-                core.store
-                    .archive_cold_sessions(&store_cfg, SystemTime::now())
-            }));
-            drop(pass);
-            last_sweep = Some(Instant::now());
-            match res {
-                Ok(Ok(report)) => {
-                    if report.archived_sessions > 0 || report.vacuumed {
-                        tracing::info!(
-                            archived_sessions = report.archived_sessions,
-                            archived_rows = report.archived_rows,
-                            reclaimed_candidates = report.reclaimed_candidates,
-                            vacuumed = report.vacuumed,
-                            shards = ?report.shards_touched,
-                            "background store archive sweep completed"
-                        );
-                    }
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!(
-                        code = ?e.code,
-                        error = %e.message,
-                        "background store archive sweep failed"
-                    );
-                }
-                Err(_) => {
-                    tracing::warn!("background store archive sweep panicked");
-                }
-            }
+        // A shorter interval counts at once, not after the old one.
+        let interval = Duration::from_secs(cfg.interval_secs);
+        if cfg.enabled && last_sweep.elapsed() >= wait.min(interval) {
+            wait = sweep(core, &cfg, stop, &mut told).unwrap_or(Duration::MAX);
+            last_sweep = Instant::now();
         }
+        if sleep_until_stop(CONFIG_POLL, stop) {
+            return;
+        }
+    }
+}
 
-        std::thread::sleep(POLL_STEP);
+/// One pass. `Some`: it did not get to run; try again after this long.
+fn sweep(
+    core: &Core,
+    cfg: &StoreArchiveConfig,
+    stop: &(dyn Fn() -> bool + Sync),
+    told: &mut Told,
+) -> Option<Duration> {
+    let Some(pass) = core.drain.background("store_archive") else {
+        return Some(CONFIG_POLL);
+    };
+    let draining = pass.yield_flag();
+    let yielding = || stop() || draining.load(Ordering::SeqCst);
+    let store_cfg = to_store_config(cfg, None, None, None);
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        core.store
+            .archive_cold_sessions(&store_cfg, SystemTime::now(), &yielding)
+    }));
+    match res {
+        Ok(Ok(report)) => log_report(&report, told),
+        Ok(Err(e)) if e.code == Code::Busy => return Some(RETRY),
+        Ok(Err(e)) => {
+            tracing::warn!(code = ?e.code, error = %e.message, "background store archive pass failed");
+        }
+        Err(_) => tracing::warn!("background store archive pass panicked"),
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU64;
+
+    use super::*;
+
+    #[test]
+    fn a_wait_can_be_longer_than_the_clock_counts() {
+        let asked = AtomicU64::new(0);
+        let stop = || asked.fetch_add(1, Ordering::SeqCst) == 2;
+        assert!(sleep_until_stop(Duration::from_secs(u64::MAX), &stop));
+        assert!(!sleep_until_stop(Duration::from_millis(1), &|| false));
+    }
+
+    #[test]
+    fn a_failure_that_repeats_is_logged_once() {
+        let failure = |shard: Option<&str>, session: Option<&str>, message: &str| ArchiveFailure {
+            shard_id: shard.map(str::to_string),
+            session_id: session.map(str::to_string),
+            error: StrataError::new(Code::Unknown, message),
+        };
+        let mut told = Told::new();
+        let mut news = |f: &ArchiveFailure| is_news(f, &mut told);
+        let session = failure(Some("2025-01"), Some("s-aaaaaaaa"), "one");
+        assert!(news(&session) && !news(&session));
+        assert!(news(&failure(Some("2025-01"), Some("s-aaaaaaaa"), "two")));
+        assert!(news(&failure(Some("2025-01"), None, "one")));
+        // This passes and comes back.
+        let space = failure(None, None, "too little free disk space");
+        assert!(news(&space) && news(&space));
     }
 }

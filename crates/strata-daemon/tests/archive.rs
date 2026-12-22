@@ -204,6 +204,7 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
                     ..Default::default()
                 },
                 utc_days(20_500),
+                &|| false,
             )
             .unwrap();
         assert_eq!(rep.archived_sessions, 2);
@@ -225,14 +226,14 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
             "missing store.archive feature: {features}"
         );
 
-        // archive_stats opens 0 shards.
+        // The figures come from the index: no shard is opened.
         let st = data(call(server, "archive_stats", json!({})));
         assert_eq!(st["shard_count"], 2);
         assert_eq!(st["session_count"], 2);
         assert_eq!(st["open_shards"], 0);
         assert_eq!(st["shards"].as_array().unwrap().len(), 2);
 
-        // archive_list reads hot index and opens 0 shards.
+        // So does the list.
         let list = data(call(
             server,
             "archive_list",
@@ -241,7 +242,7 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
         assert_eq!(list["open_shards"], 0);
         assert_eq!(list["sessions"].as_array().unwrap().len(), 2);
 
-        // archive_show lazily opens ONLY the target session shard (open_shards == 1).
+        // Showing a session opens its shard and no other.
         let detail = data(call(
             server,
             "archive_show",
@@ -269,11 +270,7 @@ fn daemon_startup_opens_zero_shards_and_lazy_session_opens_only_target_shard() {
         assert_eq!(detail2["session"]["manifest"]["ticket"], "DEC-1");
 
         // Missing archived session returns NoSuchSession.
-        let missing = call(
-            server,
-            "archive_show",
-            json!({ "session": "s-zzzzzzzz" }),
-        );
+        let missing = call(server, "archive_show", json!({ "session": "s-zzzzzzzz" }));
         assert_eq!(missing["ok"], false);
         assert_eq!(missing["error"]["code"], "NoSuchSession");
     });

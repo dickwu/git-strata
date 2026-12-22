@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,18 +21,11 @@ use strata_apfs::{
 use strata_types::{Code, StrataError};
 
 use crate::errors::{self, NOT_WRITTEN, corrupt, err, sql};
+use crate::gate::{ReaderPass, ReadersLock};
 use crate::schema::{APPLICATION_ID, BASE_VERSION, LATEST, ddl, pending};
 use crate::seams::{self, Seam, Seams};
 use crate::{Result, Store};
 
-/// The names `open` accepts in `<root>` when creating a store. Existing
-/// stores skip this check. `daemon` is the daemon's scratch
-/// and kept push scenes (`<root>/daemon/{push,observe,approve}`): without
-/// it, any daemon start after a standalone push or an approve was refused
-/// `NotEmpty` (found with review M6) [实现时补的决定].
-/// Entries a strata root may hold. `search` is the daemon's search index
-/// (strata-search); incident 2026-10-27: a root holding it was refused.
-/// `handoff` holds run directories outside the session worktrees.
 /// Stage of `Store::open_with_hooks` reported to startup progress observers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreOpenStage {
@@ -50,6 +43,14 @@ pub struct StoreOpenEvent {
     pub db_bytes: Option<u64>,
 }
 
+/// The names `open` accepts in `<root>` when creating a store. Existing
+/// stores skip this check. `daemon` is the daemon's scratch
+/// and kept push scenes (`<root>/daemon/{push,observe,approve}`): without
+/// it, any daemon start after a standalone push or an approve was refused
+/// `NotEmpty` (found with review M6) [实现时补的决定].
+/// Entries a strata root may hold. `search` is the daemon's search index
+/// (strata-search); incident 2026-10-27: a root holding it was refused.
+/// `handoff` holds run directories outside the session worktrees.
 pub(crate) const LAYOUT_NAMES: [&str; 7] = [
     "store", "bases", "deps", "sessions", "daemon", "search", "handoff",
 ];
@@ -84,6 +85,61 @@ pub(crate) fn rename_excl(from: &Path, to: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Remove the files the engine keeps next to the database `db`.
+pub(crate) fn remove_sidecars(db: &Path, op: &str) -> Result<()> {
+    for suffix in ["-wal", "-shm", "-tshm"] {
+        let side = PathBuf::from(format!("{}{suffix}", db.display()));
+        match fs::remove_file(&side) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(ioe(&e, IoSide::Write, &side, op)),
+        }
+    }
+    Ok(())
+}
+
+/// A new, empty store database at `path`.
+///
+/// A private file: nobody else knows its name, so no multi-process
+/// coordination (and no `-tshm` file) is needed for it.
+pub(crate) fn create_private(path: &Path, op: &str) -> Result<Connection> {
+    let c = sql::open(path, Mode::Private).map_err(|e| sql(e, op, NOT_WRITTEN))?;
+    let jm: String = c
+        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+        .map_err(|e| sql(e, op, NOT_WRITTEN))?;
+    if jm.to_lowercase() != "wal" {
+        return Err(err(
+            Code::Unsupported,
+            "SQLite would not put the new store in WAL mode",
+            json!({ "setting": "journal_mode", "expected": "wal", "actual": jm }),
+        ));
+    }
+    pin_writer(&c, op)?;
+    c.execute_batch(&format!("BEGIN IMMEDIATE;\n{}\nCOMMIT;", ddl(LATEST)))
+        .map_err(|e| sql(e, op, NOT_WRITTEN))?;
+    Ok(c)
+}
+
+/// Close the private database at `path` and leave everything in that one
+/// file, on disk: the empty sidecars of a temp name must not outlive it.
+pub(crate) fn seal_private(c: Connection, path: &Path, op: &str) -> Result<()> {
+    let ck: Vec<i64> = c
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+            Ok(vec![r.get(0)?, r.get(1)?, r.get(2)?])
+        })
+        .map_err(|e| sql(e, op, NOT_WRITTEN))?;
+    if ck[0] != 0 {
+        return Err(err(
+            Code::Unknown,
+            "the new store's WAL could not be checkpointed",
+            json!({ "op": op, "outcome": NOT_WRITTEN, "checkpoint": ck }),
+        ));
+    }
+    c.close().map_err(|e| sql(e, op, NOT_WRITTEN))?;
+    remove_sidecars(path, op)?;
+    full_sync_path(path, op, NOT_WRITTEN)
 }
 
 fn exists(p: &Path) -> io::Result<bool> {
@@ -260,7 +316,7 @@ pub(crate) fn read_txn<T>(
 }
 
 /// Step 3: re-check identity through SQLite; the schema version.
-fn check_identity(c: &Connection, op: &str) -> Result<u32> {
+pub(crate) fn check_identity(c: &Connection, op: &str) -> Result<u32> {
     let s = |e| sql(e, op, NOT_WRITTEN);
     let app = pragma_text(c, "application_id").map_err(s)?;
     if app != APPLICATION_ID.to_string() {
@@ -353,7 +409,7 @@ fn schema_rows(c: &Connection) -> sql::SqlResult<Vec<SchemaRow>> {
 }
 
 /// Step 5: the schema must equal the pinned DDL of version `v`, row for row.
-fn check_schema(c: &Connection, op: &str, v: u32) -> Result<()> {
+pub(crate) fn check_schema(c: &Connection, op: &str, v: u32) -> Result<()> {
     let mem = sql::open_in_memory().map_err(|e| sql(e, op, NOT_WRITTEN))?;
     mem.execute_batch(&ddl(v))
         .map_err(|e| sql(e, op, NOT_WRITTEN))?;
@@ -376,7 +432,7 @@ fn check_schema(c: &Connection, op: &str, v: u32) -> Result<()> {
     Ok(())
 }
 
-fn quick_check_on(c: &Connection) -> Result<()> {
+pub(crate) fn quick_check_on(c: &Connection) -> Result<()> {
     let mut st = c
         .prepare("PRAGMA quick_check")
         .map_err(|e| sql(e, "quick_check", NOT_WRITTEN))?;
@@ -412,6 +468,8 @@ fn open_reader_conn(db: &Path) -> Result<Connection> {
 pub(crate) struct Reader<'a> {
     store: &'a Store,
     conn: Option<Connection>,
+    /// Given up last, when the connection is back in the pool or closed.
+    _pass: ReaderPass<'a>,
 }
 
 impl Deref for Reader<'_> {
@@ -441,6 +499,7 @@ impl Store {
     }
 
     pub(crate) fn reader(&self) -> Result<Reader<'_>> {
+        let pass = self.gate.enter();
         let pooled = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
         let conn = match pooled {
             Some(c) => c,
@@ -449,12 +508,14 @@ impl Store {
         Ok(Reader {
             store: self,
             conn: Some(c_or(conn)),
+            _pass: pass,
         })
     }
 
     /// Run `f` inside one read transaction on a pooled reader.
     pub(crate) fn read<T>(&self, f: impl Fn(&Connection) -> Result<T>) -> Result<T> {
         let r = self.reader()?;
+        self.seams.pause_if(&Seam::PauseInRead);
         read_txn(&r, "read", f)
     }
 
@@ -574,7 +635,11 @@ impl Store {
                 json!({ "path": db.to_string_lossy() }),
             ));
         }
+        // First: a file this strata cannot read is refused without leaving
+        // anything in its directory.
         check_header(&db)?;
+        // Before SQLite opens the file: a compaction may be replacing it.
+        let readers_lock = ReadersLock::share(&store_dir)?;
         let real_root = retry_eintr(|| fs::canonicalize(root))
             .map_err(|e| ioe(&e, IoSide::Read, root, "open"))?;
         let rdb = real_root.join("store").join("store.db");
@@ -584,7 +649,9 @@ impl Store {
         read_txn(&c, "open", |c| {
             check_identity(c, "open").and_then(|v| check_schema(c, "open", v))
         })?;
-        Ok(new_store(root, real_root, true, c, None))
+        let mut store = new_store(root, real_root, true, c, None);
+        store.readers_lock = readers_lock;
+        Ok(store)
     }
 
     pub fn close(self) -> Result<()> {
@@ -659,21 +726,27 @@ fn new_store(
     db: Connection,
     lock: Option<File>,
 ) -> Store {
-    let archives = crate::archive::ArchivePool::new(real_root.join("store"));
+    let archives = crate::shard::ArchivePool::new(real_root.join("store"));
     Store {
         root: root.to_path_buf(),
         real_root,
         read_only,
         db: Mutex::new(db),
+        commits: AtomicU64::new(0),
         readers: Mutex::new(Vec::new()),
+        gate: Default::default(),
         writer_lock: lock,
         blob_gate: RwLock::new(()),
         gc_running: Mutex::new(()),
+        moving: Mutex::new(()),
+        unmoved: Default::default(),
+        compacting: Mutex::new(()),
         purge: Default::default(),
         poisoned: AtomicBool::new(false),
         seams: Seams::default(),
         dev_ports: Mutex::new(None),
         archives,
+        readers_lock: None,
     }
 }
 
@@ -780,48 +853,7 @@ fn create(
     }
     // 8. temp db
     let tdb = tmp.join(format!("init-{}.db", hex32()));
-    {
-        // A private file: nobody else knows its name, so no multi-process
-        // coordination (and no `-tshm` file) is needed for it.
-        let c = sql::open(&tdb, Mode::Private).map_err(|e| sql(e, "init", NOT_WRITTEN))?;
-        let jm: String = c
-            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
-            .map_err(|e| sql(e, "init", NOT_WRITTEN))?;
-        if jm.to_lowercase() != "wal" {
-            return Err(err(
-                Code::Unsupported,
-                "SQLite would not put the new store in WAL mode",
-                json!({ "setting": "journal_mode", "expected": "wal", "actual": jm }),
-            ));
-        }
-        pin_writer(&c, "init")?;
-        c.execute_batch(&format!("BEGIN IMMEDIATE;\n{}\nCOMMIT;", ddl(LATEST)))
-            .map_err(|e| sql(e, "init", NOT_WRITTEN))?;
-        let ck: Vec<i64> = c
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                Ok(vec![r.get(0)?, r.get(1)?, r.get(2)?])
-            })
-            .map_err(|e| sql(e, "init", NOT_WRITTEN))?;
-        if ck[0] != 0 {
-            return Err(err(
-                Code::Unknown,
-                "the new store's WAL could not be checkpointed",
-                json!({ "op": "init", "outcome": NOT_WRITTEN, "checkpoint": ck }),
-            ));
-        }
-        c.close().map_err(|e| sql(e, "init", NOT_WRITTEN))?;
-    }
-    // Everything is in the main file now; the empty sidecars of the temp
-    // name must not outlive it.
-    for suffix in ["-wal", "-shm", "-tshm"] {
-        let side = PathBuf::from(format!("{}{suffix}", tdb.display()));
-        match fs::remove_file(&side) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(ioe(&e, IoSide::Write, &side, "init")),
-        }
-    }
-    full_sync_path(&tdb, "init", NOT_WRITTEN)?;
+    seal_private(create_private(&tdb, "init")?, &tdb, "init")?;
     if seams::take_next_open(&Seam::InitBeforeRename) {
         return Err(err(
             Code::Unknown,

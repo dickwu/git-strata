@@ -838,6 +838,7 @@ fn gc_refuses_publish_pins_between_batches() {
     let a = session(&env, &s, "aaaaaaaa", &g1);
     let (x, y) = (s.put_bytes(b"x").unwrap(), s.put_bytes(b"y").unwrap());
     let c1 = cp(&s, &a, &g1, manual(), vec![added("f", &x), added("g", &y)]);
+    let c2 = cp(&s, &a, &g1, manual(), vec![added("f", &y)]);
     remove(&s, &a);
     s.arm(Seam::GcBatchRows { rows: 2 });
     s.arm(Seam::GcPauseAfterBatch { n: 1 });
@@ -849,7 +850,7 @@ fn gc_refuses_publish_pins_between_batches() {
             batches: vec![Batch {
                 session: a.clone(),
                 repo: repo("app"),
-                checkpoint: c1,
+                checkpoint: c2,
                 paths: vec![rp("f")],
             }],
         };
@@ -859,8 +860,8 @@ fn gc_refuses_publish_pins_between_batches() {
         );
         assert_eq!(count(&env, "SELECT count(*) FROM publishes"), 0);
         assert_eq!(count(&env, "SELECT count(*) FROM publish_items"), 0);
-        let e = s.checkpoint(&a, c1).unwrap_err();
-        assert_code(&e, Code::Corrupt);
+        assert_code(&s.checkpoint(&a, c1).unwrap_err(), Code::NoSuchCheckpoint);
+        assert_eq!(s.checkpoint(&a, c2).unwrap().entries.len(), 1);
         s.release();
         let r = h.join().unwrap().unwrap();
         assert!(r.error.is_none());
@@ -869,6 +870,51 @@ fn gc_refuses_publish_pins_between_batches() {
     assert!(s.session(&a).unwrap().is_none());
     assert_eq!(count(&env, "SELECT count(*) FROM checkpoints"), 0);
     assert_eq!(count(&env, "SELECT count(*) FROM workspaces"), 0);
+}
+
+/// A gc that is interrupted leaves what can be read, and archived: at most
+/// one session lacks checkpoints, and none lacks a part of one.
+#[test]
+fn an_interrupted_gc_leaves_whole_checkpoints() {
+    let (env, s) = setup();
+    let g1 = g('1', 'a');
+    let x = s.put_bytes(b"x").unwrap();
+    let ids = ["aaaaaaaa", "bbbbbbbb"].map(|id| {
+        let id = session(&env, &s, id, &g1);
+        for _ in 0..3 {
+            cp(&s, &id, &g1, manual(), vec![added("f", &x), added("g", &x)]);
+        }
+        remove(&s, &id);
+        id
+    });
+    s.arm(Seam::GcBatchRows { rows: 2 });
+    (1..=5).for_each(|n| s.arm(Seam::GcPauseAfterBatch { n }));
+    let mut seen = Vec::new();
+    thread::scope(|sc| {
+        let h = sc.spawn(|| s.gc(K0));
+        for _ in 1..=5 {
+            s.wait_paused();
+            seen.push(ids.each_ref().map(|id| {
+                let left = s.checkpoints(id, None).unwrap();
+                let whole = left
+                    .iter()
+                    .filter(|c| s.checkpoint(id, c.id).is_ok_and(|c| c.entries.len() == 2));
+                (s.session(id).unwrap().is_some(), left.len(), whole.count())
+            }));
+            s.release();
+        }
+        let r = h.join().unwrap().unwrap();
+        assert_eq!((r.sessions, r.checkpoints, r.overlay_entries), (2, 6, 12));
+    });
+    let (untouched, gone) = ((true, 3, 3), (false, 0, 0));
+    let expected = [
+        [(true, 2, 2), untouched],
+        [(true, 1, 1), untouched],
+        [gone, untouched],
+        [gone, (true, 2, 2)],
+        [gone, (true, 1, 1)],
+    ];
+    assert_eq!(seen, expected);
 }
 
 #[test]

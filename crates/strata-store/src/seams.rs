@@ -6,6 +6,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// See store.md §3.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,6 +19,8 @@ pub enum Seam {
     AfterCheckpointRow,
     CommitSyncFails,
     PauseBeforeCommit,
+    /// Stop with the next COMMIT done and not yet counted.
+    PauseAfterCommit,
     PauseInPut,
     GcStopAfterRetire {
         n: u64,
@@ -47,6 +50,24 @@ pub enum Seam {
     MigrateCommitSyncFails,
     /// Next open: `process::abort()` right after the migration COMMIT.
     MigrateAbortAfterCommit,
+    /// Stop in the next `Store::read`, with its reader out of the pool.
+    PauseInRead,
+    /// Stop once the compacted copy is written and checked.
+    CompactPauseAfterCopy,
+    /// Stop in the exchange, with writers and readers held back.
+    CompactPauseInExchange,
+    /// `process::abort()` in the exchange after step `n` (compact.rs).
+    CompactAbortAfter {
+        n: u32,
+    },
+    /// The next opening of the file after the exchange fails.
+    CompactReopenFails,
+    /// Panic in the exchange, with the writer connection closed.
+    CompactPanics,
+    /// `process::abort()` with a session copied to its shard, not deleted.
+    ArchiveAbortBeforeDelete,
+    /// Stop with a session copied to its shard, not deleted.
+    ArchivePauseBeforeDelete,
 }
 
 /// See store.md §3.
@@ -57,6 +78,11 @@ pub struct SyncCounts {
     pub blob_barriers: u64,
     pub dir_barriers: u64,
 }
+
+/// How long a thread is held at a pause, and how long a test waits for one.
+/// A test that has failed ends only once its scoped threads have ended, so
+/// neither may wait for good.
+const PAUSE_LIMIT: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct State {
@@ -143,23 +169,31 @@ impl Seams {
         st.paused = true;
         st.released = false;
         self.cv.notify_all();
-        while !st.released {
-            st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
-        }
+        let (mut st, _) = self
+            .cv
+            .wait_timeout_while(st, PAUSE_LIMIT, |st| !st.released)
+            .unwrap_or_else(|p| p.into_inner());
+        let released = std::mem::take(&mut st.released);
         st.paused = false;
-        st.released = false;
-        self.cv.notify_all();
+        drop(st);
+        assert!(released, "nobody released a pause in the store");
     }
 
     pub(crate) fn wait_paused(&self) {
-        let mut st = self.lock();
-        while !st.paused {
-            st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
-        }
+        let (st, _) = self
+            .cv
+            .wait_timeout_while(self.lock(), PAUSE_LIMIT, |st| !st.paused)
+            .unwrap_or_else(|p| p.into_inner());
+        let paused = st.paused;
+        drop(st);
+        assert!(paused, "timed out waiting for a pause in the store");
     }
 
+    /// Ends the pause here and not when the paused thread wakes up, so that a
+    /// `wait_paused` after it waits for the next pause.
     pub(crate) fn release(&self) {
         let mut st = self.lock();
+        st.paused = false;
         st.released = true;
         self.cv.notify_all();
     }

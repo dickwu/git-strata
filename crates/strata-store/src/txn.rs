@@ -77,7 +77,11 @@ impl Store {
             c.fail_next.store(false, Ordering::SeqCst);
         }
         match res {
-            Ok(()) => Ok(v),
+            Ok(()) => {
+                self.seams.pause_if(&Seam::PauseAfterCommit);
+                self.commits.fetch_add(1, Ordering::SeqCst);
+                Ok(v)
+            }
             Err(e) => {
                 let definite = matches!(
                     &e,
@@ -95,6 +99,30 @@ impl Store {
                 }
             }
         }
+    }
+
+    /// `write` with the `*_delete_gc_only` triggers open. The
+    /// `strata_gc_gate` row (Turso has no app-defined functions, so it
+    /// stands in for `strata_gc_active()`) is set inside the transaction and
+    /// cleared again before COMMIT, so no other transaction ever sees it on;
+    /// a rollback restores it too.
+    pub(crate) fn write_deleting<T>(
+        &self,
+        op: &str,
+        f: impl FnOnce(&Connection) -> Result<Tx<T>>,
+    ) -> Result<T> {
+        let gate = |c: &Connection, active: i64| {
+            c.execute("UPDATE strata_gc_gate SET active = ?1", [active])
+                .map_err(|e| sql(e, op, NOT_WRITTEN))
+        };
+        self.write(op, |c| {
+            gate(c, 1)?;
+            let out = f(c)?;
+            if let Tx::Commit(_) = &out {
+                gate(c, 0)?;
+            }
+            Ok(out)
+        })
     }
 
     fn commit_failed(&self, db: &Connection, op: &str, msg: String) -> strata_types::StrataError {
