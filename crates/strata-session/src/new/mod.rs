@@ -496,7 +496,6 @@ impl Sessions<'_> {
         // (D54), overlapping the other repos' clones only (D56).
         let wants_cache = |r: &RepoName| !no_seed_caches && m.repos[r].tracked;
         let (tx, rx) = std::sync::mpsc::channel::<RepoName>();
-        let tx = Mutex::new(Some(tx));
         let rx = Mutex::new(rx);
         let cache_errs: Mutex<BTreeMap<RepoName, StrataError>> = Mutex::new(BTreeMap::new());
         let cache_one = |r: &RepoName| -> Result<()> {
@@ -520,6 +519,10 @@ impl Sessions<'_> {
         enter("workspace")?;
         let abort = std::sync::atomic::AtomicBool::new(false);
         let ws_res = std::thread::scope(|sc| {
+            // The scope waits for the workers, which finish what was sent and
+            // end once the channel closes. Moved in here, `tx` closes it when
+            // this closure ends, by a panic in a clone as well.
+            let tx = tx;
             for _ in 0..CACHE_WORKERS {
                 crate::catalog::spawn_pinned(sc, || {
                     loop {
@@ -550,9 +553,7 @@ impl Sessions<'_> {
                     &m.root,
                     &rp(r.as_str()),
                 )?;
-                if wants_cache(r)
-                    && let Some(tx) = tx.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
-                {
+                if wants_cache(r) {
                     let _ = tx.send(r.clone());
                 }
                 Ok(())
@@ -560,9 +561,6 @@ impl Sessions<'_> {
             if r.is_err() {
                 abort.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            // Closing the channel lets the workers finish what was sent; the
-            // scope joins them.
-            tx.lock().unwrap_or_else(|p| p.into_inner()).take();
             r
         });
         ws_res?;

@@ -822,6 +822,26 @@ fn new_seeds_default_names_only_when_untracked_and_ignored() {
     assert_eq!(fs::read(w.join(".ENV")).unwrap(), b"BASE=1\n");
 }
 
+/// The workers for the seed caches must not go on waiting for work.
+#[test]
+fn a_panic_in_a_workspace_clone_ends_new() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // On a thread of its own, so that a `new` without an end fails the test.
+    std::thread::spawn(move || {
+        let panicked = {
+            let fx = Fx::new();
+            let s = fx.sessions();
+            s.arm(SessionSeam::PanicAt {
+                phase: "new.workspace".into(),
+            });
+            let new = std::panic::AssertUnwindSafe(|| s.new(None, &fx.all()));
+            std::panic::catch_unwind(new).is_err()
+        };
+        let _ = tx.send(panicked);
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(120)), Ok(true));
+}
+
 #[test]
 fn new_clones_seed_caches_as_real_directories() {
     let mut fx = Fx::new();
