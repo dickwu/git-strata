@@ -967,8 +967,9 @@ blocked. flow status needs no daemon.
 
 pub const FLOW_RUN_AFTER: &str = "ORDER
   load, merge, --var/--skip, static checks (F1-F16); --dry-run stops here.
-  Then feature checks (flow.lock for locks, webhook.emit when hooks exist),
-  <root>/handoff/RUN_ID/ with flow/resolved.json, the flow lock, the steps.
+  Then feature checks (flow.lock for locks, flow.queue for --queue,
+  webhook.emit when hooks exist), <root>/handoff/RUN_ID/ with
+  flow/resolved.json, the flow lock, the pre-wait, the steps.
   Progress goes to stderr; stdout is one envelope when the runner stops.
 
 OUTCOMES (data always has run_id, state, handoff_dir, step, events)
@@ -979,6 +980,7 @@ OUTCOMES (data always has run_id, state, handoff_dir, step, events)
                  CheckFailed; detail {step, exit, log}. Other causes
                  (aborted, corrupt_state: Corrupt, engine_error: Unknown):
                  flow_failed with detail.cause
+  canceled       Busy flow_canceled (by git-strata flow cancel)
   SIGINT/SIGTERM park the run (interrupted) and exit 130/143.
   Causes: deps_pending (give the human every detail.commands entry),
   review_blocked (read the round's findings.md), review_rounds_exhausted.
@@ -989,9 +991,17 @@ EXAMPLES
   git-strata flow run release --session PROJ-1 --detach --queue --settle-secs 5
   git-strata flow run release --detach --wait-pid 4242 --settle-secs 5
 
+BACKGROUND AND QUEUE
+  --detach  returns once the background runner has taken over the run; data
+            {run_id, state: queued, pid, log}. After an error with data.run_id
+            the run exists: resume or cancel it, do not start another one.
+  --queue   waits its turn for the flow's lock, in launch order, instead of
+            parking (lock_unavailable). A passed cutoff parks the run
+            (cutoff_while_queued). flow status shows data.queues.
+
 PRE-WAIT (after the lock/queue slot, before step 1; runs in the runner)
-  --wait-pid PID   wait until PID exits (start time checked against PID
-                   reuse), then --settle-secs; stored in run.json for --detach.
+  --wait-pid PID   wait until PID exits (another process that reuses the PID
+                   does not count), then --settle-secs.
   flow `wait_until`: {command, interval_secs=5, settle_secs=0, timeout_secs}
                    poll command until exit 0 stays stable for settle_secs.
   cutoff parks (flow.parked); flow cancel cancels. flow status shows prewait.
@@ -999,10 +1009,12 @@ PRE-WAIT (after the lock/queue slot, before step 1; runs in the runner)
 
 pub const FLOW_STATUS_AFTER: &str =
     "Reads <root>/handoff/*/flow/run.json directly; works without the daemon.
-data.runs: {run_id, flow, state, stale, step, wait, last_event} per run,
-newest first. Variable values are never shown. data.locks comes from the
-daemon along with data.queues (ordered FIFO waiters and lock holders); when
-the daemon cannot be read, data.locks_error is the reason (daemon_down).
+data.runs: {run_id, flow, state, stale, step, wait, prewait, last_event} per
+run, newest first. stale: a queued or running run whose runner is gone; resume
+or cancel it. Variable values are never shown. data.locks and data.queues (the
+runs waiting for each lock, in order) come from the daemon, and so does queue
+{lock, position, holder, ...} of a waiting run. When the daemon cannot be read
+they are null and data.locks_error is the reason (daemon_down).
 ";
 
 pub const FLOW_RESUME_AFTER: &str =
@@ -1010,15 +1022,23 @@ pub const FLOW_RESUME_AFTER: &str =
 Busy flow_running. A stale step whose process group is alive: Busy
 flow_step_still_running (pgid). A finished run: InvalidInput flow_finished.
 --rerun/--skip name the step the run stopped at; --abort ends it as failed.
-Outcomes are the same envelopes as flow run.
+A run started with --queue waits its turn again, unless it still holds the
+lock. Outcomes are the same envelopes as flow run.
   git-strata flow resume r-k3q7xm2abc
   git-strata flow resume r-k3q7xm2abc --skip publish
 ";
 
 pub const FLOW_CANCEL_AFTER: &str =
-    "Dequeues the run from the daemon lock queue if queued, sends SIGTERM to a
-live runner recorded in flow/run.lock, and marks the run canceled. Already
-finished runs (completed, failed, canceled) return InvalidInput flow_finished.
+    "Ends an unfinished run for good, with or without a live runner: it leaves the
+lock queue, its step gets SIGTERM and after 10 s SIGKILL, its locks are
+released, and its state is canceled. Waits up to 20 s for a live runner.
+Canceling a canceled run again succeeds.
+  InvalidInput flow_finished    the run completed or failed
+  Busy flow_step_still_running  its step (detail.pgid) is still alive, so the
+                                run keeps its lock; repeat once it is gone
+  Busy flow_cancel_pending      the runner is still stopping; repeat later
+  Busy daemon_down              only the daemon can free the lock the stopped
+                                run holds; nothing was changed
   git-strata flow cancel r-k3q7xm2abc
 ";
 

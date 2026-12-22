@@ -84,7 +84,7 @@ fn only_absent_or_known_terminal_flow_allows_cleanup() {
             json!({"schema_version":version, "run_id":run.run_id(), "state":state, "seq":4});
         fs::write(run.run_json(), header.to_string()).unwrap();
     };
-    for state in ["waiting_human", "parked", "running"] {
+    for state in ["waiting_human", "parked", "running", "queued"] {
         flow(1, state);
         check(SkipReason::FlowActive);
     }
@@ -115,6 +115,19 @@ fn only_absent_or_known_terminal_flow_allows_cleanup() {
     mkdir(&run.flow());
     flow(1, "completed");
     assert_eq!(sweep(temp.path(), now).pruned, [run.run_id().clone()]);
+}
+
+#[test]
+fn every_final_flow_state_allows_cleanup() {
+    for state in ["completed", "failed", "canceled"] {
+        let (temp, run) = setup();
+        standalone(&run);
+        let now = close(&run) + DAY * 15;
+        let header = json!({"schema_version":1, "run_id":run.run_id(), "state":state, "seq":4});
+        fs::write(run.run_json(), header.to_string()).unwrap();
+        let report = sweep(temp.path(), now);
+        assert_eq!(report.pruned, [run.run_id().clone()], "{state}: {report:?}");
+    }
 }
 
 #[test]

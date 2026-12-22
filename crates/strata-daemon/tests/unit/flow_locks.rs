@@ -796,3 +796,259 @@ fn enqueue_and_dequeue_validate_params() {
     assert_eq!(e.code, Code::InvalidInput);
     assert_eq!(e.detail.unwrap()["reason"], "flow_lock_params");
 }
+
+fn enqueue(locks: &FlowLocks, run: &str) -> Value {
+    call(locks, json!({"op":"enqueue","name":"build","run_id":run})).unwrap()
+}
+
+#[test]
+fn a_dead_head_does_not_block_the_queue_for_its_whole_settle_time() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease_a = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    call(
+        &locks,
+        json!({"op":"enqueue","name":"build","run_id":B,"settle_secs":600}),
+    )
+    .unwrap();
+    enqueue(&locks, C);
+    op(&locks, "release", "build", A, &lease_a).unwrap();
+    assert_eq!(enqueue(&locks, B)["ready_in_ms"], 600_000);
+
+    // B's runner is killed here; C polls on.
+    for _ in 0..5 {
+        fx.clock.advance(Duration::from_secs(10));
+        assert_eq!(enqueue(&locks, C)["position"], 2);
+    }
+    fx.clock.advance(Duration::from_secs(10));
+    let c = enqueue(&locks, C);
+    assert_eq!((&c["position"], &c["can_claim"]), (&json!(1), &json!(true)));
+    acquire(&locks, "build", C).unwrap();
+}
+
+#[test]
+fn a_settling_head_that_polls_keeps_its_place() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease_a = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    call(
+        &locks,
+        json!({"op":"enqueue","name":"build","run_id":B,"settle_secs":600}),
+    )
+    .unwrap();
+    enqueue(&locks, C);
+    op(&locks, "release", "build", A, &lease_a).unwrap();
+    for _ in 0..19 {
+        fx.clock.advance(Duration::from_secs(30));
+        assert_eq!(enqueue(&locks, B)["can_claim"], false);
+        assert_eq!(enqueue(&locks, C)["position"], 2);
+    }
+    fx.clock.advance(Duration::from_secs(30));
+    assert_eq!(enqueue(&locks, B)["can_claim"], true);
+    acquire(&locks, "build", B).unwrap();
+}
+
+#[test]
+fn a_full_lock_table_does_not_cost_the_head_its_place() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease_a = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    enqueue(&locks, B);
+    enqueue(&locks, C);
+    let mut other = Value::Null;
+    for i in 1..CAPACITY {
+        other = acquire(&locks, &format!("lock-{i}"), D).unwrap()["lease_id"].clone();
+    }
+    op(&locks, "release", "build", A, &lease_a).unwrap();
+    acquire(&locks, "one-more", D).unwrap();
+
+    refused(acquire(&locks, "build", B), Code::Busy, "flow_locks_full");
+    let b = enqueue(&locks, B);
+    assert_eq!((&b["position"], &b["can_claim"]), (&json!(1), &json!(true)));
+    assert_eq!(enqueue(&locks, C)["position"], 2);
+    // A lock of another run is released: B, not C, takes the free slot.
+    op(
+        &locks,
+        "release",
+        &format!("lock-{}", CAPACITY - 1),
+        D,
+        &other,
+    )
+    .unwrap();
+    acquire(&locks, "build", B).unwrap();
+}
+
+/// `enqueue` as the CLI sends it, `ago` seconds after the run began to wait.
+fn enqueue_since(fx: &Fx, locks: &FlowLocks, run: &str, ago: u64) -> Value {
+    let since = fx.clock.now() - Duration::from_secs(ago);
+    let ms = since
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    call(
+        locks,
+        json!({"op":"enqueue","name":"build","run_id":run,"queued_at_ms":ms}),
+    )
+    .unwrap()
+}
+
+fn queue(locks: &FlowLocks) -> Vec<String> {
+    let queues = locks.list().unwrap()["queues"].clone();
+    let waiters = queues[0]["waiters"].as_array().cloned();
+    waiters
+        .unwrap_or_default()
+        .iter()
+        .map(|w| w["run_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn waiters_are_ordered_by_when_they_began_to_wait() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease_a = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    // C was launched first, but its runner was slower to start.
+    assert_eq!(enqueue_since(&fx, &locks, D, 3)["position"], 1);
+    let c = enqueue_since(&fx, &locks, C, 5);
+    assert_eq!(c["position"], 1);
+    assert_eq!(
+        serde_rfc3339::parse(c["enqueued_at"].as_str().unwrap()).unwrap(),
+        fx.clock.now() - Duration::from_secs(5)
+    );
+    // The same time: first come, first served. No time: it began just now.
+    assert_eq!(enqueue_since(&fx, &locks, B, 3)["position"], 3);
+    assert_eq!(enqueue(&locks, "r-eeeeeeeeee")["position"], 4);
+    assert_eq!(queue(&locks), [C, D, B, "r-eeeeeeeeee"]);
+
+    // A poll with the same time keeps the place, also when it is late.
+    fx.clock.advance(Duration::from_secs(30));
+    assert_eq!(enqueue_since(&fx, &locks, C, 35)["position"], 1);
+    // A run that was stopped and resumed waits again from the end.
+    assert_eq!(enqueue_since(&fx, &locks, C, 0)["position"], 4);
+    assert_eq!(queue(&locks), [D, B, "r-eeeeeeeeee", C]);
+
+    // A run that comes before a promoted head takes its turn.
+    op(&locks, "release", "build", A, &lease_a).unwrap();
+    assert_eq!(enqueue_since(&fx, &locks, D, 33)["can_claim"], true);
+    assert_eq!(enqueue_since(&fx, &locks, A, 60)["can_claim"], true);
+    let d = enqueue_since(&fx, &locks, D, 33);
+    assert_eq!((&d["position"], &d["promoted"]), (&json!(2), &json!(false)));
+    refused(acquire(&locks, "build", D), Code::Busy, "flow_lock_queued");
+    acquire(&locks, "build", A).unwrap();
+}
+
+#[test]
+fn waiters_keep_their_order_and_settle_time_across_a_daemon_restart() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease_a = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    enqueue_since(&fx, &locks, B, 20);
+    enqueue_since(&fx, &locks, C, 10);
+    op(&locks, "release", "build", A, &lease_a).unwrap();
+    drop(locks);
+
+    // The daemon is back 30 s later, and C happens to poll first.
+    fx.clock.advance(Duration::from_secs(30));
+    let locks = fx.open();
+    fx.clock.advance(Duration::from_secs(60));
+    let c = enqueue_since(&fx, &locks, C, 100);
+    assert_eq!(
+        (&c["position"], &c["can_claim"]),
+        (&json!(1), &json!(false))
+    );
+    refused(
+        acquire(&locks, "build", C),
+        Code::Busy,
+        "flow_lock_settling",
+    );
+    fx.clock.advance(Duration::from_secs(5));
+    let b = enqueue_since(&fx, &locks, B, 115);
+    assert_eq!(
+        (&b["position"], &b["can_claim"]),
+        (&json!(1), &json!(false))
+    );
+    fx.clock.advance(Duration::from_secs(5));
+    assert_eq!(enqueue_since(&fx, &locks, C, 110)["position"], 2);
+    assert_eq!(enqueue_since(&fx, &locks, B, 120)["can_claim"], true);
+    let lease_b = acquire(&locks, "build", B).unwrap()["lease_id"].clone();
+    // Only the first promotions after the start are held back.
+    op(&locks, "release", "build", B, &lease_b).unwrap();
+    assert_eq!(enqueue_since(&fx, &locks, C, 110)["can_claim"], true);
+    drop(locks);
+
+    // When the lock was released is not known any more: it settles from the
+    // start of the daemon.
+    let locks = fx.open();
+    let settle = json!({"op":"enqueue","name":"build","run_id":B,"settle_secs":60});
+    assert_eq!(call(&locks, settle.clone()).unwrap()["ready_in_ms"], 60_000);
+    fx.clock.advance(Duration::from_secs(59));
+    assert_eq!(call(&locks, settle.clone()).unwrap()["ready_in_ms"], 1000);
+    fx.clock.advance(Duration::from_secs(1));
+    assert_eq!(call(&locks, settle).unwrap()["can_claim"], true);
+}
+
+#[test]
+fn a_daemon_that_never_granted_a_lock_has_no_waiters_to_wait_for() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    assert_eq!(enqueue(&locks, B)["can_claim"], true);
+}
+
+#[test]
+fn a_lease_that_ran_out_names_its_run_to_the_waiters() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    let lease_a = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    assert_eq!(enqueue(&locks, B)["lapsed_run"], Value::Null);
+    op(&locks, "release", "build", A, &lease_a).unwrap();
+    assert_eq!(enqueue(&locks, B)["lapsed_run"], Value::Null, "released");
+    acquire(&locks, "build", B).unwrap();
+    // B's runner dies: nobody renews its lease.
+    for _ in 0..4 {
+        fx.clock.advance(Duration::from_secs(30));
+        enqueue(&locks, C);
+    }
+    let c = enqueue(&locks, C);
+    assert_eq!(
+        (&c["can_claim"], &c["lapsed_run"]),
+        (&json!(true), &json!(B))
+    );
+    // C looks at B's step and does not claim yet. Its polls keep its turn.
+    enqueue(&locks, D);
+    for _ in 0..6 {
+        fx.clock.advance(Duration::from_secs(10));
+        let c = enqueue(&locks, C);
+        assert_eq!(
+            (&c["can_claim"], &c["lapsed_run"]),
+            (&json!(true), &json!(B))
+        );
+        assert_eq!(enqueue(&locks, D)["position"], 2);
+    }
+    let lease_c = acquire(&locks, "build", C).unwrap()["lease_id"].clone();
+    op(&locks, "release", "build", C, &lease_c).unwrap();
+    assert_eq!(
+        enqueue(&locks, D)["lapsed_run"],
+        Value::Null,
+        "C released it"
+    );
+    drop(locks);
+
+    // A hold that ends while the daemon is down is a lease that ran out, too.
+    let locks = fx.open();
+    let lease = acquire(&locks, "build", A).unwrap()["lease_id"].clone();
+    op(&locks, "suspend", "build", A, &lease).unwrap();
+    drop(locks);
+    fx.clock.advance(Duration::from_secs(DEFAULT_HOLD_S.into()));
+    let locks = fx.open();
+    assert_eq!(enqueue(&locks, B)["lapsed_run"], A);
+}
+
+#[test]
+fn only_enqueue_takes_a_queue_time() {
+    let fx = Fx::new();
+    let locks = fx.open();
+    for op in ["acquire", "dequeue"] {
+        let params = json!({"op":op,"name":"x","run_id":A,"queued_at_ms":1});
+        refused(call(&locks, params), Code::InvalidInput, "flow_lock_params");
+    }
+}

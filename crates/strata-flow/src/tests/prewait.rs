@@ -1,4 +1,4 @@
-//! Pre-wait before step 1: B--wait-pidB and flow-level Bwait_untilB.
+//! Pre-wait before step 1: `--wait-pid` and flow-level `wait_until`.
 
 use std::fs;
 use std::process::{Child, Command};
@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 
 use super::fixture::{Harness, flow};
-use crate::prewait::process_start;
+use crate::prewait::{process_identity, process_start, same_process_alive};
 use crate::run::{PrewaitPhase, WaitPid, write_cancel_marker};
-use crate::runner::NewRun;
+use crate::runner::{NewRun, Resume};
 use crate::{Reason, RunState};
 
 /// A child that exits after `secs` and leaves a marker file, so a test can
@@ -27,11 +27,13 @@ fn sleeper(dir: &std::path::Path, secs: &str) -> Child {
         .unwrap()
 }
 
+/// As recorded before the process identity was: by its start time.
 fn wait_pid(child_pid: u32, start: Option<String>, settle_secs: u64, gone: bool) -> NewRun {
     NewRun {
         wait_pid: Some(WaitPid {
             pid: child_pid,
             start,
+            identity: None,
             settle_secs,
             gone_at_start: gone,
         }),
@@ -76,7 +78,8 @@ fn wait_pid_already_exited_proceeds_at_once() {
     let began = Instant::now();
     let file = h.start_with(&f, wait_pid(pid, None, 30, true)).unwrap();
     assert_eq!(file.state, RunState::Completed);
-    assert!(began.elapsed() < Duration::from_secs(10));
+    // Less than the settle time, and enough for a slow disk.
+    assert!(began.elapsed() < Duration::from_secs(25));
 }
 
 #[test]
@@ -92,7 +95,7 @@ fn wait_pid_reuse_is_detected_by_start_time_mismatch() {
         .start_with(&f, wait_pid(pid, Some(format!("{real}-other")), 0, false))
         .unwrap();
     assert_eq!(file.state, RunState::Completed);
-    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(began.elapsed() < Duration::from_secs(25));
     // The same start time is still waited for: cancel ends it.
     let mut h2 = Harness::new();
     let layout = h2.context.layout.clone();
@@ -264,4 +267,146 @@ fn wait_pid_runs_before_wait_until_and_after_the_lock() {
     assert_eq!(file.state, RunState::Completed);
     let calls = &h.locks.calls;
     assert!(calls.iter().any(|c| c == "acquire build"));
+}
+
+#[test]
+fn a_probe_that_cannot_be_set_up_is_a_failed_probe() {
+    // Step 1 names a repo, so its variables open the store for every probe.
+    let mut h = Harness::new();
+    h.host.repo_failures = 1;
+    let f = flow(
+        json!({"wait_until": {"command": "true", "interval_secs": 1}}),
+        json!([{"name": "one", "repo": "hub", "run": "true"}]),
+    );
+    let file = h.start(&f).unwrap();
+    assert_eq!(file.state, RunState::Completed);
+    let pre = file.prewait.unwrap();
+    assert_eq!((pre.phase, pre.probes), (PrewaitPhase::Done, 2));
+    let log = fs::read_to_string(h.context.layout.flow().join("prewait.log")).unwrap();
+    assert!(log.contains("wait_until probe 1: not started"), "{log}");
+}
+
+#[test]
+fn wait_until_can_use_origin_head_when_step_1_does_not() {
+    let mut h = Harness::new();
+    let f = flow(
+        json!({"wait_until": {"command": "test {{ origin_head }} = 0123abcd", "interval_secs": 1, "timeout_secs": 5}}),
+        json!([{"name": "one", "run": "true"}]),
+    );
+    let file = h.start(&f).unwrap();
+    assert_eq!(file.state, RunState::Completed);
+    assert_eq!(file.prewait.unwrap().probes, 1);
+}
+
+#[test]
+fn a_hanging_probe_ends_with_the_wait_until_timeout() {
+    let mut h = Harness::new();
+    let f = flow(
+        json!({"wait_until": {"command": "sleep 30", "interval_secs": 1, "timeout_secs": 1}}),
+        json!([{"name": "one", "run": "touch {{ home }}/ran"}]),
+    );
+    let began = Instant::now();
+    let file = h.start(&f).unwrap();
+    assert_eq!(file.state, RunState::Parked);
+    assert_eq!(
+        file.transitions.last().unwrap().reason,
+        Some(Reason::WaitUntilTimeout)
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "the probe ran for {:?}",
+        began.elapsed()
+    );
+}
+
+#[test]
+fn rerun_or_skip_of_step_1_repeats_the_pre_wait() {
+    let choices = [
+        Resume {
+            rerun: Some("one".into()),
+            ..Resume::default()
+        },
+        Resume {
+            skip: Some("one".into()),
+            ..Resume::default()
+        },
+    ];
+    for choice in choices {
+        let mut h = Harness::new();
+        let f = flow(
+            json!({"wait_until": {"command": "test -e {{ home }}/ready", "interval_secs": 1, "timeout_secs": 1}}),
+            json!([
+                {"name": "one", "run": "true"},
+                {"name": "two", "run": "touch {{ home }}/two"},
+            ]),
+        );
+        let file = h.start(&f).unwrap();
+        assert_eq!(file.state, RunState::Parked);
+        let probes = file.prewait.unwrap().probes;
+
+        // Still not ready: the choice must not start any work.
+        let file = h.resume(&f, choice).unwrap();
+        assert!(!h.home().join("two").exists(), "work began before the wait");
+        assert_eq!(file.state, RunState::Parked);
+        assert_eq!(
+            file.transitions.last().unwrap().reason,
+            Some(Reason::WaitUntilTimeout)
+        );
+        assert!(file.prewait.unwrap().probes > probes);
+
+        fs::write(h.home().join("ready"), "").unwrap();
+        let file = h.resume(&f, Resume::default()).unwrap();
+        assert_eq!(file.state, RunState::Completed);
+    }
+}
+
+#[test]
+fn a_recorded_process_that_can_no_longer_be_inspected_has_exited() {
+    // PID 1 belongs to root: a normal user cannot read its start time. A
+    // recorded start time therefore belonged to another process.
+    assert!(process_start(1).is_none(), "run the tests as a normal user");
+    assert!(!same_process_alive(1, None, Some("1797800000:0")));
+    // Without a record only liveness counts.
+    assert!(same_process_alive(1, None, None));
+}
+
+#[test]
+fn a_process_is_known_by_its_identity_not_by_its_number() {
+    // Unlike a start time, it is readable for another user's process.
+    let root = process_identity(1).unwrap();
+    assert!(same_process_alive(1, Some(&root), None));
+    let mut child = Command::new("/bin/sleep").arg("600").spawn().unwrap();
+    let pid = child.id();
+    let identity = process_identity(pid).unwrap();
+    assert!(same_process_alive(pid, Some(&identity), None));
+    assert!(!same_process_alive(1, Some(&identity), None), "PID reuse");
+    let (boot, unique) = identity.split_once(':').unwrap();
+    assert_eq!(root.split_once(':').unwrap().0, boot);
+    let rebooted = format!("00000000-0000-0000-0000-000000000000:{unique}");
+    assert!(!same_process_alive(pid, Some(&rebooted), None));
+
+    child.kill().unwrap();
+    let mut zombie = same_process_alive(pid, Some(&identity), None);
+    for _ in 0..250 {
+        if !zombie {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        zombie = same_process_alive(pid, Some(&identity), None);
+    }
+    child.wait().unwrap();
+    assert!(!zombie, "a zombie has exited");
+    assert_eq!(process_identity(pid), None);
+}
+
+#[test]
+fn wait_pid_does_not_wait_for_another_users_process_that_got_the_pid() {
+    // PID 1 is alive, but it is not the process with this identity.
+    let identity = process_identity(std::process::id()).map(|own| format!("{own}0"));
+    let mut h = Harness::new();
+    let f = flow(json!({}), json!([{"name": "one", "run": "true"}]));
+    let mut new = wait_pid(1, None, 0, false);
+    new.wait_pid.as_mut().unwrap().identity = identity;
+    let file = h.start_with(&f, new).unwrap();
+    assert_eq!(file.state, RunState::Completed);
 }

@@ -312,8 +312,8 @@ fn check_flow(run: &Layout, state: RunState, dry_run: bool) -> Check<Option<File
         return Err(InvalidFlow);
     }
     match header.state.as_str() {
-        "completed" | "failed" => Ok(lock),
-        "waiting_human" | "parked" | "running" => Err(FlowActive),
+        "completed" | "failed" | "canceled" => Ok(lock),
+        "waiting_human" | "parked" | "running" | "queued" => Err(FlowActive),
         _ => Err(InvalidFlow),
     }
 }

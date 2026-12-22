@@ -15,12 +15,11 @@ use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
-use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +29,7 @@ use strata_types::{Code, RunId, SessionId, StrataError};
 
 use crate::cutoff::{Clock, LocalDate};
 use crate::envelope::StepError;
+use crate::prewait::{before_this_boot, process_identity, same_process_alive};
 use crate::state::{EVENT_STEP_COMPLETED, Reason, RunState, check_transition};
 use crate::{Flow, Result, SCHEMA_VERSION};
 
@@ -70,6 +70,31 @@ pub struct RunFile {
     /// a pre-wait, and in files written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prewait: Option<Prewait>,
+    /// The run waits its turn for the flow lock (`--queue`), also when it is
+    /// resumed. Absent for every other run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<Queue>,
+}
+
+/// A run's place in the daemon's FIFO queue for the flow lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Queue {
+    /// How long the lock must have been free before this run takes it.
+    pub settle_secs: u32,
+    /// When this wait began, in milliseconds since 1970. The daemon orders
+    /// waiters by it. Resuming a stopped run begins a new wait.
+    pub since_ms: u64,
+}
+
+impl Queue {
+    pub(crate) fn new(settle_secs: u32, now: SystemTime) -> Self {
+        let since = now.duration_since(SystemTime::UNIX_EPOCH);
+        Self {
+            settle_secs,
+            since_ms: since.map_or(0, |d| d.as_millis() as u64),
+        }
+    }
 }
 
 /// `--wait-pid <pid>`, captured when `flow run` starts.
@@ -80,6 +105,12 @@ pub struct WaitPid {
     /// The process start time at `flow run`; `None` if it had already
     /// exited (then treated as finished) or could not be read.
     pub start: Option<String>,
+    /// [`process_identity`] at `flow run`. `None` if it had already exited, and
+    /// in files written before it was recorded.
+    ///
+    /// [`process_identity`]: crate::prewait::process_identity
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// Seconds to wait after the process exits (`--settle-secs`).
     #[serde(default)]
     pub settle_secs: u64,
@@ -135,6 +166,23 @@ pub struct Prewait {
     /// Exit code of the last `wait_until` probe, if it exited normally.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_exit: Option<i32>,
+}
+
+impl RunFile {
+    /// The process group of the step recorded as running, if it still has
+    /// members. Only the runner that started the group may signal it: the
+    /// number can have been reused since.
+    pub fn live_step(&self) -> Option<i32> {
+        let pgid = self.cursor.pgid?;
+        let running = !self.state.is_terminal() && self.cursor.phase == Phase::Running;
+        (running && group_alive(pgid)).then_some(pgid)
+    }
+}
+
+fn group_alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 impl fmt::Debug for RunFile {
@@ -501,13 +549,45 @@ pub fn frozen(layout: &Layout) -> Result<Flow> {
     serde_json::from_slice(&bytes).map_err(|_| corrupt("the resolved flow is not valid"))
 }
 
+/// What `flow/run.lock` says about the process that took the lock last:
+/// `<pid>\n<process identity>\n`. It outlives that process. v0.3.14 writes
+/// nothing.
+struct Holder {
+    pid: u32,
+    identity: Option<String>,
+}
+
+impl Holder {
+    fn read(file: &File) -> Option<Self> {
+        let mut bytes = [0u8; 128];
+        let n = file.read_at(&mut bytes, 0).ok()?;
+        let text = std::str::from_utf8(&bytes[..n]).ok()?;
+        // Without its newline a line may still be on its way.
+        let mut lines = text.split_inclusive('\n').map(|l| l.strip_suffix('\n'));
+        let pid = lines.next()??.parse().ok().filter(|&pid| pid > 0)?;
+        let identity = lines.next().flatten().map(str::to_owned);
+        Some(Self { pid, identity })
+    }
+
+    /// Not a process that has its PID by now.
+    fn alive(&self) -> bool {
+        same_process_alive(self.pid, self.identity.as_deref(), None)
+    }
+
+    fn before_this_boot(&self) -> bool {
+        self.identity.as_deref().is_some_and(before_this_boot)
+    }
+}
+
 /// The runner's liveness lock, `flow/run.lock` (§4.12): an exclusive flock
 /// held for the runner's whole life. It is opened `O_CLOEXEC`, so children
 /// do not inherit it, and released when this value drops or the process
 /// dies.
 pub struct RunLock {
-    _file: File,
+    file: File,
     path: PathBuf,
+    /// The last runner died with the machine, and its step with it.
+    rebooted: bool,
 }
 
 impl fmt::Debug for RunLock {
@@ -517,10 +597,25 @@ impl fmt::Debug for RunLock {
 }
 
 impl RunLock {
-    /// Take the lock without waiting. Held by another process: `Busy` /
-    /// `flow_running`, because a live runner holds it.
-    /// Creates `flow/` in the existing run directory when it is missing.
+    /// Take the lock without waiting, as the run's runner: the file then
+    /// names this process. Held by another process: `Busy` / `flow_running`,
+    /// because a live runner holds it. Creates `flow/` in the existing run
+    /// directory when it is missing.
     pub fn acquire(layout: &Layout) -> Result<Self> {
+        let lock = Self::hold(layout)?;
+        let pid = std::process::id();
+        let identity = process_identity(pid).map_or_else(String::new, |id| id + "\n");
+        // Best effort: the text only helps others to find the runner.
+        let _ = lock.file.set_len(0);
+        let _ = lock
+            .file
+            .write_all_at(format!("{pid}\n{identity}").as_bytes(), 0);
+        Ok(lock)
+    }
+
+    /// [`acquire`](Self::acquire) for a process that changes the run without
+    /// driving it. The file goes on naming the last runner.
+    pub(crate) fn hold(layout: &Layout) -> Result<Self> {
         directory(&layout.flow())?;
         let path = layout.run_lock();
         let file = OpenOptions::new()
@@ -546,12 +641,12 @@ impl RunLock {
         }
         match file.try_lock() {
             Ok(()) => {
-                let mut file = file;
-                let _ = file.set_len(0);
-                let _ = file.seek(SeekFrom::Start(0));
-                let _ = writeln!(file, "{}", std::process::id());
-                let _ = file.flush();
-                Ok(Self { _file: file, path })
+                let rebooted = Holder::read(&file).is_some_and(|h| h.before_this_boot());
+                Ok(Self {
+                    file,
+                    path,
+                    rebooted,
+                })
             }
             Err(TryLockError::WouldBlock) => Err(StrataError::new(
                 Code::Busy,
@@ -564,23 +659,59 @@ impl RunLock {
         }
     }
 
-    /// Read the PID recorded in `flow/run.lock` if a live runner currently holds
-    /// the flock. Returns `None` when the file is missing, unlocked, or has no PID.
-    pub fn live_pid(layout: &Layout) -> Option<u32> {
-        let file = OpenOptions::new()
+    /// `take`, again for up to a second while something holds the lock:
+    /// `flow status` takes it for a moment to see whether there is a runner.
+    pub(crate) fn patiently(take: impl Fn() -> Result<Self>) -> Result<Self> {
+        let start = Instant::now();
+        loop {
+            match take() {
+                Err(e) if e.code == Code::Busy && start.elapsed() < Duration::from_secs(1) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn probe(layout: &Layout) -> Option<File> {
+        OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(layout.run_lock())
-            .ok()?;
-        match file.try_lock() {
-            Ok(()) => None,
+            .ok()
+    }
+
+    /// The PID of the live runner that holds `flow/run.lock`. `None` when the
+    /// file is missing, unlocked, or does not name the process that wrote it.
+    pub fn live_pid(layout: &Layout) -> Option<u32> {
+        let file = Self::probe(layout)?;
+        match file.try_lock_shared() {
             Err(TryLockError::WouldBlock) => {
-                let mut text = String::new();
-                file.take(32).read_to_string(&mut text).ok()?;
-                text.trim().parse::<u32>().ok().filter(|&pid| pid > 0)
+                Holder::read(&file).filter(Holder::alive).map(|h| h.pid)
             }
-            Err(TryLockError::Error(_)) => None,
+            Ok(()) | Err(TryLockError::Error(_)) => None,
         }
+    }
+
+    /// The PID of the last runner, whether or not it still holds the lock.
+    /// Reads the text only, so it cannot get in the way of a runner that is
+    /// taking the lock.
+    pub fn last_pid(layout: &Layout) -> Option<u32> {
+        Some(Holder::read(&Self::probe(layout)?)?.pid)
+    }
+
+    /// [`RunFile::live_step`] of a run that this process does not drive.
+    /// A step from before a reboot is gone, whatever has its number now.
+    pub fn live_step(layout: &Layout, file: &RunFile) -> Option<i32> {
+        let rebooted = Self::probe(layout)
+            .and_then(|f| Holder::read(&f))
+            .is_some_and(|h| h.before_this_boot());
+        file.live_step().filter(|_| !rebooted)
+    }
+
+    /// The same for the step that the runner before this one left behind.
+    pub(crate) fn step_left(&self, file: &RunFile) -> Option<i32> {
+        file.live_step().filter(|_| !self.rebooted)
     }
 
     fn check(&self, layout: &Layout) -> Result<()> {
@@ -918,6 +1049,7 @@ pub(crate) fn new_run_file_in_state(
         locks: Vec::new(),
         wait: None,
         prewait: None,
+        queue: None,
         transitions: vec![Transition {
             seq: 1,
             from: None,

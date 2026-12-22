@@ -141,7 +141,7 @@ impl Runner<'_, '_> {
                         self.park(Reason::Interrupted, Some(index), |_| {})?;
                         return Ok(Attempted::Settled);
                     }
-                    Acquired::Unavailable => {
+                    Acquired::Unavailable(_) => {
                         log.separator(&format!("{label} not started: lock_unavailable"));
                         let failure = StepFailure {
                             reason: "lock_unavailable",
@@ -486,7 +486,7 @@ impl Runner<'_, '_> {
             file.cursor.pgid = None;
         })?;
         let clock = self.engine.clock;
-        let interrupt = self.engine.interrupt;
+        let interrupt = self.interrupt();
         let limits = self.engine.limits;
         let store = &mut self.store;
         let mut pgid_error = None;

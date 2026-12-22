@@ -326,6 +326,18 @@ fn flow_lock_rpc_params_are_closed() {
         matches!(q.params, Params::FlowLock(p) if p.ttl_s == Some(300) && p.pid == Some(4242)
         && p.flow.as_deref() == Some("release") && p.step.as_deref() == Some("build"))
     );
+    let q = req(frame(
+        "flow_lock",
+        json!({
+            "op":"enqueue", "name":"gwd-release", "run_id":"r-k3q7xm2abc",
+            "settle_secs":5, "queued_at_ms":1766361600000u64
+        }),
+    ))
+    .unwrap();
+    assert!(
+        matches!(q.params, Params::FlowLock(p) if p.settle_secs == Some(5)
+        && p.queued_at_ms == Some(1766361600000))
+    );
     let q = req(frame("flow_locks", json!({}))).unwrap();
     assert!(matches!(q.params, Params::FlowLocks(_)));
     let ok = json!({"op":"acquire", "name":"x", "run_id":"r-k3q7xm2abc"});

@@ -39,7 +39,8 @@ pub(crate) struct Inflight {
     phase: Phase,
     #[serde(with = "serde_rfc3339")]
     started_at: SystemTime,
-    // A legacy lease permits its own controls, sync checks and dry-run GC.
+    // A legacy lease permits its own controls, sync checks, dry-run GC and
+    // flow lock heartbeats.
     // Handover still counts these methods from dispatch to return.
     #[serde(skip)]
     blocks_lease: bool,
@@ -385,6 +386,9 @@ impl Drain {
             Params::Sync(p) => !p.check,
             Params::Gc(p) => !p.dry_run,
             Params::PublishPlan(_) => state.lease.is_none(),
+            // A heartbeat stays in memory unless it changes ttl_s. Without it
+            // a drain longer than the lease gives the lock to another run.
+            Params::FlowLock(p) => p.op != "renew" || p.ttl_s.is_some(),
             _ => true,
         };
         self.admit_locked(

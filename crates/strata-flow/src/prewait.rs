@@ -1,9 +1,10 @@
-//! `--wait-pid <pid>` process identity (§ flow pre-wait).
+//! Process identity, for `--wait-pid <pid>` (§ flow pre-wait) and for the
+//! runner recorded in `flow/run.lock`.
 //!
 //! A PID alone is not enough: the OS reuses PIDs, so a later process with the
-//! same number must never keep a run waiting. At `flow run` time the target's
-//! start time is captured; while waiting, the PID counts as the same process
-//! only while it is alive, not a zombie, and still has that start time.
+//! same number must never keep a run waiting, or be taken for the runner.
+//! [`process_identity`] is what gets recorded. A record without one is
+//! compared by the process's start time.
 
 use std::io;
 
@@ -100,6 +101,93 @@ fn identity(pid: u32) -> Identity {
     }
 }
 
+/// `proc_uniqidentifierinfo` of `<sys/proc_info.h>`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct UniqueId {
+    uuid: [u8; 16],
+    unique_id: u64,
+    parent_unique_id: u64,
+    id_version: i32,
+    original_parent_id_version: i32,
+    reserved: [u64; 2],
+}
+
+#[cfg(target_os = "macos")]
+const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+
+/// What tells the live process `pid` from every other one, before or after
+/// it: `<boot session>:<unique ID>`. The kernel hands out each unique ID once
+/// per boot, keeps it across `exec`, and shows it for every user's processes.
+/// `None` if `pid` has exited or is a zombie.
+#[cfg(target_os = "macos")]
+pub fn process_identity(pid: u32) -> Option<String> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: UniqueId is plain data; zeroed is a valid initial value.
+    let mut info: UniqueId = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<UniqueId>()).ok()?;
+    // SAFETY: the buffer is a UniqueId of exactly `size` bytes.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDUNIQIDENTIFIERINFO,
+            0,
+            (&raw mut info).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    if rc != size {
+        return None;
+    }
+    Some(format!("{}:{}", boot_session()?, info.unique_id))
+}
+
+/// This boot's UUID. Not `kern.boottime`: that moves with every change of
+/// the clock.
+#[cfg(target_os = "macos")]
+fn boot_session() -> Option<String> {
+    let mut uuid = [0u8; 64];
+    let mut len = uuid.len();
+    // SAFETY: the kernel writes at most `len` bytes into the buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            uuid.as_mut_ptr().cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let uuid = std::ffi::CStr::from_bytes_until_nul(uuid.get(..len)?).ok()?;
+    uuid.to_str()
+        .ok()
+        .filter(|u| !u.is_empty())
+        .map(str::to_owned)
+}
+
+/// No such ID here: records are compared by start time.
+#[cfg(not(target_os = "macos"))]
+pub fn process_identity(_pid: u32) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn boot_session() -> Option<String> {
+    None
+}
+
+/// Whether `identity` was recorded before this boot: neither that process nor
+/// anything it started is alive.
+pub(crate) fn before_this_boot(identity: &str) -> bool {
+    match (identity.split_once(':'), boot_session()) {
+        (Some((then, _)), Some(now)) => then != now,
+        _ => false,
+    }
+}
+
 /// The start time of the live process `pid`, or `None` if it has exited
 /// (or is a zombie) or cannot be inspected.
 pub fn process_start(pid: u32) -> Option<String> {
@@ -112,17 +200,21 @@ pub fn process_start(pid: u32) -> Option<String> {
     }
 }
 
-/// Whether `pid` is still the process whose start time was `start`.
-/// Without a recorded start time, only liveness is checked.
-pub fn same_process_alive(pid: u32, start: Option<&str>) -> bool {
+/// Whether `pid` is still the process recorded with this identity or, in a
+/// record without one, this start time. What could be read then and cannot be
+/// read now belonged to another process. Without either, only liveness is
+/// checked.
+pub fn same_process_alive(pid: u32, recorded: Option<&str>, start: Option<&str>) -> bool {
+    if recorded.is_some() {
+        return process_identity(pid).as_deref() == recorded;
+    }
     if !alive(pid) {
         return false;
     }
     match (identity(pid), start) {
         (Identity::Zombie, _) => false,
-        // Alive but uninspectable (another user's process): assume it is
-        // still the same one rather than skipping the wait.
-        (Identity::Unknown, _) | (_, None) => true,
+        (_, None) => true,
+        (Identity::Unknown, Some(_)) => false,
         (Identity::Start(now), Some(start)) => now == start,
     }
 }

@@ -39,7 +39,22 @@ fn every_row_of_the_transition_table_and_nothing_else() {
         Interrupted,
         WaitUntilTimeout,
     ];
-    let states = [Running, WaitingHuman, Parked, Completed, Failed];
+    let unqueued = [
+        CutoffWhileQueued,
+        CutoffPassed,
+        CutoffDayRolled,
+        LockUnavailable,
+        Interrupted,
+    ];
+    let states = [
+        Queued,
+        Running,
+        WaitingHuman,
+        Parked,
+        Completed,
+        Failed,
+        RunState::Canceled,
+    ];
     let reasons = std::iter::once(None).chain(Reason::ALL.iter().copied().map(Some));
     let reasons: Vec<_> = reasons.collect();
     let mut allowed = 0;
@@ -47,12 +62,17 @@ fn every_row_of_the_transition_table_and_nothing_else() {
         for to in states {
             for &reason in &reasons {
                 let expected = match (from, to) {
-                    (None, Running) => reason.is_none(),
+                    (None, Running | Queued) => reason.is_none(),
+                    (Some(Queued), Running) => reason.is_none(),
+                    (Some(Queued), Parked) => reason.is_some_and(|r| unqueued.contains(&r)),
+                    (Some(Queued), Failed) => matches!(reason, Some(EngineError | CorruptState)),
+                    (Some(Completed | Failed | RunState::Canceled), _) => false,
+                    (Some(_), RunState::Canceled) => reason == Some(Reason::Canceled),
                     (Some(Running), Completed) => reason.is_none(),
                     (Some(Running), Failed) => reason.is_some_and(|r| failed.contains(&r)),
                     (Some(Running), WaitingHuman) => reason.is_some_and(|r| waiting.contains(&r)),
                     (Some(Running), Parked) => reason.is_some_and(|r| parked.contains(&r)),
-                    (Some(WaitingHuman | Parked), Running) => reason.is_none(),
+                    (Some(WaitingHuman | Parked), Running | Queued) => reason.is_none(),
                     (Some(WaitingHuman | Parked), Failed) => reason == Some(Aborted),
                     _ => false,
                 };
@@ -69,18 +89,23 @@ fn every_row_of_the_transition_table_and_nothing_else() {
             }
         }
     }
-    // 1 + 1 + 3 + 8 + 7 + 2 + 2.
-    assert_eq!(allowed, 25);
+    // New 2, from queued 1 + 5 + 2, canceled 4, from running 1 + 3 + 8 + 8,
+    // from a stop 4 + 2.
+    assert_eq!(allowed, 40);
 }
 
 #[test]
 fn events_names_and_terminal_states() {
-    assert_eq!(RunState::Running.event(), None);
+    for silent in [RunState::Running, RunState::Queued, RunState::Canceled] {
+        assert_eq!(silent.event(), None);
+    }
     assert_eq!(RunState::WaitingHuman.event(), Some("flow.waiting_human"));
     assert_eq!(RunState::Parked.event(), Some("flow.parked"));
     assert_eq!(RunState::Completed.event(), Some("flow.completed"));
     assert_eq!(RunState::Failed.event(), Some("flow.failed"));
     assert!(RunState::Completed.is_terminal() && RunState::Failed.is_terminal());
+    assert!(RunState::Canceled.is_terminal() && !RunState::Queued.is_terminal());
+    assert!(!RunState::Canceled.is_stopped() && !RunState::Queued.is_stopped());
     assert!(RunState::Parked.is_stopped() && RunState::WaitingHuman.is_stopped());
     assert!(!RunState::Running.is_stopped() && !RunState::Running.is_terminal());
     for &reason in Reason::ALL {

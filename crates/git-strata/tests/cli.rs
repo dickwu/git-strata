@@ -1144,17 +1144,23 @@ fn restore_of_a_symlink_restores_the_link_not_its_target() {
 fn one_method_table() {
     // Every method name the cli sends is one of daemon.md §4's, and its
     // read/write kind agrees with the daemon's table.
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let re = regex::Regex::new(r#"call\(\s*"([a-z_]+)"\s*,[^;]*?Kind::(Read|Write)"#).unwrap();
     let mut seen = std::collections::BTreeSet::new();
-    for e in fs::read_dir(&src).unwrap() {
-        let p = e.unwrap().path();
-        let text = fs::read_to_string(&p).unwrap();
-        for c in re.captures_iter(&text) {
-            let m = strata_daemon::rpc::Method::from_name(&c[1])
-                .unwrap_or_else(|| panic!("{}: {} is not a daemon method", p.display(), &c[1]));
-            assert_eq!(m.is_read_only(), &c[2] == "Read", "{}", &c[1]);
-            seen.insert(c[1].to_string());
+    while let Some(dir) = dirs.pop() {
+        for e in fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                dirs.push(p);
+                continue;
+            }
+            let text = fs::read_to_string(&p).unwrap();
+            for c in re.captures_iter(&text) {
+                let m = strata_daemon::rpc::Method::from_name(&c[1])
+                    .unwrap_or_else(|| panic!("{}: {} is not a daemon method", p.display(), &c[1]));
+                assert_eq!(m.is_read_only(), &c[2] == "Read", "{}", &c[1]);
+                seen.insert(c[1].to_string());
+            }
         }
     }
     for m in [

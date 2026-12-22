@@ -13,6 +13,11 @@
 //! expiry. A file that cannot be read or parsed is never overwritten: every
 //! call refuses with `Corrupt flow_locks_unavailable` and reads the file
 //! again, so repairing or removing it takes effect without a restart.
+//!
+//! The runs that wait for a lock (feature `flow.queue`) are kept in memory
+//! only. They poll, and each poll repeats since when the run has been waiting,
+//! so a restarted daemon finds their order again. It promotes nobody until
+//! they had time to come back.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -41,8 +46,11 @@ pub(crate) const MAX_HOLD_S: u32 = 24 * 3600;
 /// Waiter heartbeat TTL while waiting in a lock's FIFO queue, in seconds.
 pub(crate) const DEFAULT_WAIT_TTL_S: u32 = 60;
 /// Short claim window once a queued waiter is promoted and settled, so a dead
-/// runner never wedges the queue.
+/// runner never wedges the queue. Each poll starts it again.
 pub(crate) const CLAIM_TTL_S: u32 = 15;
+/// After a start, nobody is promoted until this long after the first waiter
+/// polled, in seconds. A runner that finds no daemon tries again within 5 s.
+pub(crate) const REJOIN_S: u32 = 10;
 /// Maximum post-release settle delay in seconds.
 pub(crate) const MAX_SETTLE_S: u32 = 600;
 /// At most this many waiters per named lock queue.
@@ -247,12 +255,17 @@ struct Waiter {
     pid: Option<u32>,
     settle_secs: u32,
     wait_ttl_s: u32,
+    /// Since when it has been waiting: the queue is in this order.
     enqueued_at: SystemTime,
     waiter_deadline: Instant,
     promoted: Option<Promotion>,
 }
 
 impl Waiter {
+    fn claim_window(&self) -> Duration {
+        Duration::from_secs(CLAIM_TTL_S.min(self.wait_ttl_s).into())
+    }
+
     fn view(&self, position: usize, mono: Instant) -> Value {
         let (promoted, can_claim, ready_in_ms, ready_at, claim_expires_at) = match &self.promoted {
             Some(p) => {
@@ -283,64 +296,91 @@ impl Waiter {
     }
 }
 
-#[derive(Default)]
+/// A start that found the lock file of an earlier daemon.
+#[derive(Clone, Copy)]
+struct Reopened {
+    at: Instant,
+    /// The first `enqueue` since then. The socket can open long after `at`.
+    polled: Option<Instant>,
+}
+
+#[derive(Clone, Default)]
 struct Table {
     leases: BTreeMap<String, Lease>,
     /// Per-lock FIFO waiter queues (in-memory; feature `flow.queue`).
     queues: BTreeMap<String, Vec<Waiter>>,
     /// Monotonic time the previous lease for a lock was released or expired.
     last_released: BTreeMap<String, Instant>,
+    /// The run whose lease was the last on a lock and expired without a
+    /// release. Its runner is gone, but its step may still be running.
+    lapsed: BTreeMap<String, RunId>,
+    reopened: Option<Reopened>,
     /// Why the file could not be read; nothing is granted or written meanwhile.
     unavailable: Option<String>,
 }
 
 impl Table {
     fn prune(&mut self, mono: Instant, wall: SystemTime) {
-        let mut expired = Vec::new();
         self.leases.retain(|name, l| {
-            if l.expired(mono, wall) {
-                expired.push(name.clone());
-                false
-            } else {
-                true
+            let expired = l.expired(mono, wall);
+            if expired {
+                self.last_released.insert(name.clone(), mono);
+                self.lapsed.insert(name.clone(), l.run_id.clone());
             }
+            !expired
         });
-        for name in expired {
-            self.last_released.insert(name, mono);
-        }
         for queue in self.queues.values_mut() {
             queue.retain(|w| match &w.promoted {
-                Some(p) => mono < p.claim_deadline,
-                None => mono < w.waiter_deadline,
+                // While the lock settles, its head has to poll like the rest.
+                Some(p) if mono >= p.ready_at => mono < p.claim_deadline,
+                _ => mono < w.waiter_deadline,
             });
         }
         self.queues.retain(|_, q| !q.is_empty());
         self.promote_all(mono, wall);
     }
 
+    /// Whether the run was in the queue.
+    fn leave_queue(&mut self, name: &str, run_id: &RunId) -> bool {
+        let Some(queue) = self.queues.get_mut(name) else {
+            return false;
+        };
+        let before = queue.len();
+        queue.retain(|w| w.run_id != *run_id);
+        let left = queue.len() != before;
+        if queue.is_empty() {
+            self.queues.remove(name);
+        }
+        left
+    }
+
+    /// Gives the head of each queue its turn if the lock is free, and takes it
+    /// back from everyone else.
     fn promote_all(&mut self, mono: Instant, wall: SystemTime) {
+        let rejoined = self
+            .reopened
+            .and_then(|r| r.polled)
+            .map(|t| t + Duration::from_secs(REJOIN_S.into()));
         for (name, queue) in &mut self.queues {
-            if self.leases.contains_key(name) {
-                for w in queue.iter_mut() {
-                    w.promoted = None;
-                }
-                continue;
+            let free = !self.leases.contains_key(name);
+            for w in queue.iter_mut().skip(usize::from(free)) {
+                w.promoted = None;
             }
-            if let Some(head) = queue.first_mut()
+            if free
+                && let Some(head) = queue.first_mut()
                 && head.promoted.is_none()
             {
-                let settle_until = self
-                    .last_released
-                    .get(name)
-                    .map(|&t| t + Duration::from_secs(head.settle_secs.into()))
-                    .unwrap_or(mono);
-                let ready_at = mono.max(settle_until);
+                // An earlier daemon may have seen the release.
+                let released = self.last_released.get(name).copied();
+                let settled = released
+                    .or(self.reopened.map(|r| r.at))
+                    .map(|t| t + Duration::from_secs(head.settle_secs.into()));
+                let ready_at = mono.max(settled.max(rejoined).unwrap_or(mono));
                 let settle_rem = ready_at.saturating_duration_since(mono);
-                let claim_window = Duration::from_secs(CLAIM_TTL_S.min(head.wait_ttl_s).into());
-                let claim_deadline = ready_at + claim_window;
+                let claim_window = head.claim_window();
                 head.promoted = Some(Promotion {
                     ready_at,
-                    claim_deadline,
+                    claim_deadline: ready_at + claim_window,
                     ready_at_wall: wall + settle_rem,
                     claim_expires_at_wall: wall + settle_rem + claim_window,
                 });
@@ -377,6 +417,7 @@ struct Request {
     step: Option<String>,
     pid: Option<u32>,
     settle_secs: Option<u32>,
+    queued_at: Option<SystemTime>,
 }
 
 impl FlowLocks {
@@ -396,7 +437,15 @@ impl FlowLocks {
             clock,
             table: Mutex::default(),
         };
-        locks.load(&mut locks.lock());
+        {
+            let mut table = locks.lock();
+            locks.load(&mut table);
+            // No file: this data never had a lock, so nobody waited for one.
+            table.reopened = locks.path.exists().then(|| Reopened {
+                at: locks.clock.mono(),
+                polled: None,
+            });
+        }
         locks
     }
 
@@ -473,16 +522,15 @@ impl FlowLocks {
         Ok(json!({ "locks": locks, "queues": queues }))
     }
 
-    /// `flow_lock`: one `acquire`, `renew`, `suspend` or `release`.
+    /// `flow_lock`: one `acquire`, `renew`, `suspend`, `release`, `enqueue` or
+    /// `dequeue`.
     pub(crate) fn command(&self, p: &FlowLockParams) -> Result<Value> {
         let req = validate(p)?;
         let mut table = self.lock();
         self.available(&mut table)?;
         let (mono, wall) = self.now();
         table.prune(mono, wall);
-        let before_leases = table.leases.clone();
-        let before_queues = table.queues.clone();
-        let before_released = table.last_released.clone();
+        let before = table.clone();
         let (reply, persist) = match req.op {
             Op::Acquire => acquire(&mut table, req, mono, wall)?,
             Op::Renew => renew(&mut table, req, mono, wall)?,
@@ -493,9 +541,7 @@ impl FlowLocks {
         };
         if persist && let Err(e) = self.persist(&table, mono, wall) {
             // Not durable, so not granted: the table is as it was.
-            table.leases = before_leases;
-            table.queues = before_queues;
-            table.last_released = before_released;
+            *table = before;
             return Err(e);
         }
         Ok(reply)
@@ -565,7 +611,7 @@ fn acquire(
         v["reacquired"] = json!(true);
         return Ok((v, true));
     }
-    if let Some(queue) = table.queues.get_mut(&req.name)
+    if let Some(queue) = table.queues.get(&req.name)
         && let Some(head) = queue.first()
     {
         if head.run_id != req.run_id {
@@ -575,10 +621,6 @@ fn acquire(
             && mono < p.ready_at
         {
             return Err(settling(&req.name, p, mono));
-        }
-        queue.remove(0);
-        if queue.is_empty() {
-            table.queues.remove(&req.name);
         }
     }
     if table.leases.len() >= CAPACITY {
@@ -592,6 +634,8 @@ fn acquire(
             "retry_safe": true,
         })));
     }
+    table.leave_queue(&req.name, &req.run_id);
+    table.lapsed.remove(&req.name);
     let lease = Lease {
         name: req.name.clone(),
         run_id: req.run_id,
@@ -693,13 +737,20 @@ fn enqueue(
             false,
         ));
     }
+    if let Some(reopened) = &mut table.reopened {
+        reopened.polled.get_or_insert(mono);
+    }
     let wait_ttl_s = req.ttl_s.unwrap_or(DEFAULT_WAIT_TTL_S);
     let settle_secs = req.settle_secs.unwrap_or(0);
+    let same =
+        |w: &Waiter| w.run_id == req.run_id && req.queued_at.is_none_or(|at| at == w.enqueued_at);
     let already_queued = table
         .queues
         .get(&req.name)
-        .is_some_and(|q| q.iter().any(|w| w.run_id == req.run_id));
+        .is_some_and(|q| q.iter().any(same));
     if !already_queued {
+        // With another time it stopped waiting and was resumed since.
+        table.leave_queue(&req.name, &req.run_id);
         if !table.queues.contains_key(&req.name) && table.queues.len() >= CAPACITY {
             return Err(StrataError::new(
                 Code::Busy,
@@ -727,16 +778,21 @@ fn enqueue(
                 "retry_safe": true,
             })));
         }
-        queue.push(Waiter {
-            run_id: req.run_id.clone(),
-            flow: req.flow,
-            pid: req.pid,
-            settle_secs,
-            wait_ttl_s,
-            enqueued_at: wall,
-            waiter_deadline: mono + Duration::from_secs(wait_ttl_s.into()),
-            promoted: None,
-        });
+        let enqueued_at = req.queued_at.unwrap_or(wall);
+        let place = queue.iter().position(|w| w.enqueued_at > enqueued_at);
+        queue.insert(
+            place.unwrap_or(queue.len()),
+            Waiter {
+                run_id: req.run_id.clone(),
+                flow: req.flow,
+                pid: req.pid,
+                settle_secs,
+                wait_ttl_s,
+                enqueued_at,
+                waiter_deadline: mono + Duration::from_secs(wait_ttl_s.into()),
+                promoted: None,
+            },
+        );
     } else if let Some(queue) = table.queues.get_mut(&req.name)
         && let Some(waiter) = queue.iter_mut().find(|w| w.run_id == req.run_id)
     {
@@ -753,6 +809,12 @@ fn enqueue(
             waiter.pid = req.pid;
         }
         waiter.waiter_deadline = mono + Duration::from_secs(waiter.wait_ttl_s.into());
+        // It is alive, but may have to wait for the step of a lapsed run.
+        let claim_window = waiter.claim_window();
+        if let Some(p) = &mut waiter.promoted {
+            p.claim_deadline = p.ready_at.max(mono) + claim_window;
+            p.claim_expires_at_wall = wall + p.claim_deadline.saturating_duration_since(mono);
+        }
     }
     table.promote_all(mono, wall);
     let queue = &table.queues[&req.name];
@@ -768,6 +830,7 @@ fn enqueue(
         .leases
         .get(&req.name)
         .map_or(Value::Null, holder_summary);
+    v["lapsed_run"] = json!(table.lapsed.get(&req.name));
     Ok((v, false))
 }
 
@@ -777,15 +840,7 @@ fn dequeue(
     mono: Instant,
     wall: SystemTime,
 ) -> Result<(Value, bool)> {
-    let mut removed = false;
-    if let Some(queue) = table.queues.get_mut(&req.name) {
-        let before = queue.len();
-        queue.retain(|w| w.run_id != req.run_id);
-        removed = queue.len() != before;
-        if queue.is_empty() {
-            table.queues.remove(&req.name);
-        }
-    }
+    let removed = table.leave_queue(&req.name, &req.run_id);
     if removed {
         table.promote_all(mono, wall);
     }
@@ -939,12 +994,20 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
         ("step", p.step.is_some()),
         ("pid", p.pid.is_some()),
         ("settle_secs", p.settle_secs.is_some()),
+        ("queued_at_ms", p.queued_at_ms.is_some()),
     ];
     let allowed: &[&str] = match op {
         Op::Acquire => &["ttl_s", "flow", "step", "pid"],
         Op::Renew | Op::Suspend => &["lease_id", "ttl_s"],
         Op::Release => &["lease_id"],
-        Op::Enqueue => &["ttl_s", "flow", "step", "pid", "settle_secs"],
+        Op::Enqueue => &[
+            "ttl_s",
+            "flow",
+            "step",
+            "pid",
+            "settle_secs",
+            "queued_at_ms",
+        ],
         Op::Dequeue => &[],
     };
     if let Some((field, _)) = given
@@ -1018,6 +1081,9 @@ fn validate(p: &FlowLockParams) -> Result<Request> {
         step: p.step.clone(),
         pid: p.pid,
         settle_secs: p.settle_secs,
+        queued_at: p
+            .queued_at_ms
+            .map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms)),
     })
 }
 
@@ -1050,8 +1116,9 @@ fn read_file(path: &Path) -> std::result::Result<Vec<Record>, String> {
     Ok(body.locks)
 }
 
-/// The leases of a restarted daemon. Every record must be valid: a lock
-/// skipped here could be granted to another run.
+/// The leases of a restarted daemon, also those that ran out in the meantime.
+/// Every record must be valid: a lock skipped here could be granted to
+/// another run.
 fn restore(
     records: Vec<Record>,
     mono: Instant,
@@ -1095,14 +1162,7 @@ fn restore(
             return Err(format!("lock {:?} appears twice", r.name));
         }
     }
-    let mut table = Table {
-        leases,
-        queues: BTreeMap::new(),
-        last_released: BTreeMap::new(),
-        unavailable: None,
-    };
-    table.prune(mono, wall);
-    Ok(table.leases)
+    Ok(leases)
 }
 
 #[cfg(test)]

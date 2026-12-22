@@ -18,11 +18,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use strata_handoff::layout::{OUTPUT, StepPaths, VERDICT, step_dir_name};
@@ -34,10 +34,10 @@ use strata_types::{Code, RepoName, RunId, SessionId, StrataError, serde_rfc3339}
 
 use crate::cutoff::{Clock, Cutoff, CutoffCheck, check_cutoff, step_cutoff};
 use crate::envelope::{HumanGate, Judged, StepError, judge, parse_envelope};
-use crate::exec::{self, After, Limits, Outcome, Program, RunLog, Spec};
+use crate::exec::{self, After, Interrupt, Limits, Outcome, Program, RunLog, Spec};
 use crate::run::{
-    ActionRequired, Cursor, LockRecord, LockScope, LockState, Notifier, Phase, RunFile, RunLock,
-    RunStore, StepRecord, TransitionInfo, Wait, directory, is_cancel_requested,
+    ActionRequired, Cursor, LockRecord, LockScope, LockState, Notifier, Phase, Queue, RunFile,
+    RunLock, RunStore, StepRecord, TransitionInfo, Wait, directory, is_cancel_requested,
     new_run_file_in_state, rename_exclusive, timestamp,
 };
 use crate::template::{render_env, shell_quote, single_quote};
@@ -46,9 +46,13 @@ use crate::{
     render_shell, scan_template,
 };
 
+mod cancel;
 mod gate;
 mod prewait;
+mod queue;
 mod review;
+
+pub use cancel::{cancel_offline, step_still_running};
 
 /// How often a busy named lock is asked for again (§4.9).
 pub const LOCK_RETRY: Duration = Duration::from_secs(5);
@@ -113,10 +117,6 @@ pub struct LockRequest<'a> {
     pub step: Option<&'a str>,
 }
 
-/// The daemon's named locks, supplied by the caller. The engine retries a
-/// `Busy` acquire every [`LOCK_RETRY`] until the wait runs out; it ignores
-/// errors from `suspend` and `release`, because an unrenewed lease expires
-/// by itself.
 /// Queue position and promotion status returned by `Locks::enqueue`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueStatus {
@@ -124,20 +124,29 @@ pub struct QueueStatus {
     pub promoted: bool,
     pub can_claim: bool,
     pub ready_in_ms: Option<u64>,
+    /// The run that lost the lock last, if its lease expired without a
+    /// release: a step of it may still be running.
+    pub lapsed_run: Option<RunId>,
 }
 
+/// The daemon's named locks, supplied by the caller. The engine retries a
+/// `Busy` acquire every [`LOCK_RETRY`] until the wait runs out; it ignores
+/// errors from `suspend` and `release`, because an unrenewed lease expires
+/// by itself. Only [`cancel_offline`] needs its `release`: it frees a
+/// suspended lease, which can have hours left.
 pub trait Locks {
     /// The lease ID, or `None` where no lock service applies.
     fn acquire(&mut self, request: &LockRequest<'_>) -> Result<Option<String>>;
     fn suspend(&mut self, name: &str, lease_id: Option<&str>, hold_secs: u64) -> Result<()>;
     fn release(&mut self, name: &str, lease_id: Option<&str>) -> Result<()>;
     /// Enqueue or heartbeat a waiter in the daemon's FIFO queue (`flow.queue`).
-    fn enqueue(&mut self, _request: &LockRequest<'_>, _settle_secs: u32) -> Result<QueueStatus> {
+    fn enqueue(&mut self, _request: &LockRequest<'_>, _queue: Queue) -> Result<QueueStatus> {
         Ok(QueueStatus {
             position: 1,
             promoted: true,
             can_claim: true,
             ready_in_ms: Some(0),
+            lapsed_run: None,
         })
     }
     /// Remove a waiter from the daemon's FIFO queue (`flow.queue`).
@@ -261,6 +270,11 @@ impl NewRun {
             last_exit: None,
         })
     }
+
+    /// The initial `run.json` queue record, if this run waits in the queue.
+    fn queue(&self, flow: &Flow, now: SystemTime) -> Option<Queue> {
+        (self.queue && flow.lock.is_some()).then(|| Queue::new(self.settle_secs, now))
+    }
 }
 
 /// `flow resume`'s choices. At most one of the three.
@@ -288,7 +302,8 @@ pub fn start(
     let lock = RunLock::acquire(&context.layout)?;
     let now = engine.clock.now();
     let today = engine.clock.local(now)?.date();
-    let initial_state = if new.queue && flow.lock.is_some() {
+    let queue = new.queue(flow, now);
+    let initial_state = if queue.is_some() {
         RunState::Queued
     } else {
         RunState::Running
@@ -302,25 +317,22 @@ pub fn start(
         initial_state,
     );
     file.prewait = new.prewait(flow);
+    file.queue = queue;
     file.session = new.session;
     file.ticket = new.ticket;
     file.skip = new.skip;
     file.vars = flow.vars.clone();
     let store = RunStore::create(&context.layout, &lock, file)?;
     let mut runner = Runner::new(engine, context, flow, store, lock);
-    let acquired = if new.queue && flow.lock.is_some() {
-        runner.acquire_flow_lock_queued(new.settle_secs)?
-    } else {
-        runner.acquire_flow_lock()?
-    };
-    if acquired && runner.prewait()? {
+    if runner.take_flow_lock()? && runner.prewait()? {
         runner.drive()?;
     }
     Ok(runner.store.file().clone())
 }
 
 /// Write an initial `run.json` in `RunState::Queued` before spawning a detached
-/// runner child. Releases `run.lock` on return so the child can take it.
+/// runner child. Releases `run.lock` on return so the child can take it. With
+/// `--queue`, the run has been waiting since now, not since the child's start.
 pub fn prepare_detached(
     clock: &dyn Clock,
     layout: &Layout,
@@ -328,7 +340,7 @@ pub fn prepare_detached(
     new: NewRun,
 ) -> Result<RunFile> {
     check_step_count(flow)?;
-    let lock = RunLock::acquire(layout)?;
+    let lock = RunLock::hold(layout)?;
     let now = clock.now();
     let today = clock.local(now)?.date();
     let mut file = new_run_file_in_state(
@@ -340,6 +352,7 @@ pub fn prepare_detached(
         RunState::Queued,
     );
     file.prewait = new.prewait(flow);
+    file.queue = new.queue(flow, now);
     file.session = new.session;
     file.ticket = new.ticket;
     file.skip = new.skip;
@@ -349,59 +362,24 @@ pub fn prepare_detached(
 }
 
 /// Entrypoint for the detached `git-strata flow _run` child: acquires
-/// `run.lock`, opens the `queued` `run.json`, waits in the FIFO lock queue
-/// (when `queue` is true and the flow declares a lock), transitions to
-/// `running`, and drives the flow.
-pub fn run_detached(
-    engine: &mut Engine<'_>,
-    context: &Context,
-    flow: &Flow,
-    queue: bool,
-    settle_secs: u32,
-) -> Result<RunFile> {
+/// `run.lock`, opens the `queued` `run.json`, takes the flow lock (from the
+/// FIFO queue if `run.json` says so), transitions to `running`, and drives
+/// the flow.
+pub fn run_detached(engine: &mut Engine<'_>, context: &Context, flow: &Flow) -> Result<RunFile> {
     check_step_count(flow)?;
-    let lock = RunLock::acquire(&context.layout)?;
+    let lock = RunLock::patiently(|| RunLock::acquire(&context.layout))?;
     let store = RunStore::open(&context.layout, &lock)?;
     if store.file().state.is_terminal() {
         return Ok(store.file().clone());
     }
     let mut runner = Runner::new(engine, context, flow, store, lock);
     if is_cancel_requested(&context.layout) {
-        runner.cancel(None)?;
+        runner.cancel(None, |_| {})?;
         return Ok(runner.store.file().clone());
     }
-    let acquired = if queue && flow.lock.is_some() {
-        runner.acquire_flow_lock_queued(settle_secs)?
-    } else if runner.acquire_flow_lock()? {
-        if runner.store.file().state == RunState::Queued {
-            runner.enter_running()?;
-        }
-        true
-    } else {
-        false
-    };
-    if acquired && runner.prewait()? {
+    if runner.take_flow_lock()? && runner.prewait()? {
         runner.drive()?;
     }
-    Ok(runner.store.file().clone())
-}
-
-/// Transition an offline (non-running) flow run to `RunState::Canceled` and
-/// release any suspended flow lock.
-pub fn cancel_offline(engine: &mut Engine<'_>, context: &Context, flow: &Flow) -> Result<RunFile> {
-    check_step_count(flow)?;
-    let lock = RunLock::acquire(&context.layout)?;
-    let store = RunStore::open(&context.layout, &lock)?;
-    let file = store.file();
-    if file.state.is_terminal() {
-        return Err(
-            StrataError::new(Code::InvalidInput, "the flow run has already finished").with_detail(
-                json!({"reason": "flow_finished", "run_id": file.run_id, "state": file.state}),
-            ),
-        );
-    }
-    let mut runner = Runner::new(engine, context, flow, store, lock);
-    runner.cancel(None)?;
     Ok(runner.store.file().clone())
 }
 
@@ -492,12 +470,6 @@ fn resume_error(reason: &str, message: &str) -> StrataError {
     StrataError::new(Code::InvalidInput, message).with_detail(json!({"reason": reason}))
 }
 
-fn group_alive(pgid: i32) -> bool {
-    // SAFETY: signal 0 only checks that the group exists.
-    let rc = unsafe { libc::killpg(pgid, 0) };
-    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 /// Why one attempt counts as failed, for the error policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StepFailure {
@@ -515,7 +487,8 @@ enum Attempted {
 
 enum Acquired {
     Lease(Option<String>),
-    Unavailable,
+    /// Refused, and there is no time left to ask again.
+    Unavailable(StrataError),
     Interrupted,
 }
 
@@ -534,7 +507,7 @@ struct Runner<'r, 'a> {
     context: &'r Context,
     flow: &'r Flow,
     store: RunStore,
-    _lock: RunLock,
+    lock: RunLock,
     /// The reason the resumed run had stopped for, until an attempt starts.
     /// The same stop again is not announced a second time (§4.10).
     resumed: Option<Reason>,
@@ -562,7 +535,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             context,
             flow,
             store,
-            _lock: lock,
+            lock,
             resumed: None,
             gate_rerun: None,
             after_human: false,
@@ -581,6 +554,11 @@ impl<'r, 'a> Runner<'r, 'a> {
 
     fn interrupted(&self) -> bool {
         self.engine.interrupt.load(Ordering::SeqCst) || is_cancel_requested(&self.context.layout)
+    }
+
+    /// What ends a command of this run early.
+    fn interrupt(&self) -> Interrupt<'a> {
+        Interrupt::of_run(self.engine.interrupt, self.context.layout.cancel_marker())
     }
 
     fn update<T>(&mut self, change: impl FnOnce(&mut RunFile) -> T) -> Result<T> {
@@ -708,7 +686,7 @@ impl<'r, 'a> Runner<'r, 'a> {
     /// Interrupt, lost lock and cutoff, in that order; `true` once stopped.
     fn stop_before_attempt(&mut self, index: u8, step: &Step) -> Result<bool> {
         if is_cancel_requested(&self.context.layout) {
-            self.cancel(Some(index))?;
+            self.cancel(Some(index), |_| {})?;
             return Ok(true);
         }
         if self.interrupted() {
@@ -716,7 +694,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             return Ok(true);
         }
         if let Some(name) = self.lost_lock() {
-            self.park_lock(Reason::LockLost, &name, Some(index))?;
+            self.park_lock_lost(&name, Some(index))?;
             return Ok(true);
         }
         let cutoff = match step_cutoff(self.flow, step) {
@@ -840,7 +818,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                         self.park(Reason::Interrupted, Some(index), |_| {})?;
                         return Ok(Attempted::Settled);
                     }
-                    Acquired::Unavailable => {
+                    Acquired::Unavailable(_) => {
                         log.separator(&format!("{label} not started: lock_unavailable"));
                         let failure = StepFailure {
                             reason: "lock_unavailable",
@@ -887,7 +865,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         self.resumed = None;
 
         let clock = self.engine.clock;
-        let interrupt = self.engine.interrupt;
+        let interrupt = self.interrupt();
         let limits = self.engine.limits;
         let store = &mut self.store;
         let mut pgid_error = None;
@@ -1080,7 +1058,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             let mut scope = prepared.vars.clone();
             scope.extend(captured.iter().cloned());
             let clock = self.engine.clock;
-            let interrupt = self.engine.interrupt;
+            let interrupt = self.interrupt();
             let store = &mut self.store;
             let mut pgid_error = None;
             let after = exec::capture_after(
@@ -1238,7 +1216,7 @@ impl<'r, 'a> Runner<'r, 'a> {
                     &spec,
                     &format!("{} on_error", step.name),
                     &log,
-                    self.engine.interrupt,
+                    self.interrupt(),
                     |_| {},
                     &self.engine.limits,
                 );
@@ -1414,7 +1392,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             &spec,
             &format!("{} verify", step.name),
             &log,
-            self.engine.interrupt,
+            self.interrupt(),
             |_| {},
             &self.engine.limits,
         )
@@ -1433,16 +1411,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         // runner died (a stale `running` run), or was interrupted while the
         // step ran (`parked`, `interrupted`).
         let unknown = cursor.phase == Phase::Running;
-        if unknown && let Some(pgid) = cursor.pgid.filter(|&pgid| group_alive(pgid)) {
-            return Err(StrataError::new(
-                Code::Busy,
-                "the interrupted step's process group is still running",
-            )
-            .with_detail(json!({
-                "reason": "flow_step_still_running", "run_id": self.run_id(),
-                "step": step.name, "pgid": pgid, "retry_safe": false,
-            })));
-        }
+        self.refuse_live_step()?;
         if cursor.phase == Phase::Done && (options.rerun.is_some() || options.skip.is_some()) {
             return Err(StrataError::new(
                 Code::InvalidInput,
@@ -1451,6 +1420,19 @@ impl<'r, 'a> Runner<'r, 'a> {
             .with_detail(json!({"reason": "flow_resume_step", "step": step.name})));
         }
 
+        if self.file().state == RunState::Queued {
+            // Its runner died before the run started. Record that stop first,
+            // so that the choices apply to it like to any other stopped run.
+            let info = self.stop_info(None, "the runner stopped".into(), self.resume_action());
+            self.stop(
+                RunState::Parked,
+                Some(Reason::Interrupted),
+                true,
+                info,
+                None,
+                |_| {},
+            )?;
+        }
         if self.file().state == RunState::Running {
             if unknown && step.idempotent && !choice {
                 self.update(|file| {
@@ -1513,7 +1495,22 @@ impl<'r, 'a> Runner<'r, 'a> {
             }
         }
 
-        let today = self.engine.clock.local(self.engine.clock.now())?.date();
+        if self.file().state == RunState::Running && self.file().queue.is_some() {
+            // It waits its turn again unless it still holds the lock. Unlike
+            // `stop`, this neither suspends nor releases that.
+            let info = self.stop_info(None, "the runner stopped".into(), self.resume_action());
+            self.store.transition(
+                self.engine.clock,
+                RunState::Parked,
+                Some(Reason::Interrupted),
+                info,
+                true,
+                |_| {},
+            )?;
+        }
+
+        let now = self.engine.clock.now();
+        let today = self.engine.clock.local(now)?.date();
         if !self.file().state.is_stopped() {
             self.update(|file| file.day_anchor = today)?;
         } else {
@@ -1557,14 +1554,20 @@ impl<'r, 'a> Runner<'r, 'a> {
                 step: Some(dir_label(index, &step.name)),
                 ..TransitionInfo::default()
             };
+            let queue = self.file().queue.map(|q| Queue::new(q.settle_secs, now));
             self.store.transition(
                 self.engine.clock,
-                RunState::Running,
+                if queue.is_some() {
+                    RunState::Queued
+                } else {
+                    RunState::Running
+                },
                 None,
                 info,
                 false,
                 |file| {
                     file.day_anchor = today;
+                    file.queue = queue;
                     if !keep_wait {
                         file.wait = None;
                     }
@@ -1588,7 +1591,7 @@ impl<'r, 'a> Runner<'r, 'a> {
             self.resumed = stopped_for;
             self.after_human = phase == Phase::Gate && !skip;
         }
-        if self.acquire_flow_lock()? && self.prewait()? {
+        if self.take_flow_lock()? && self.prewait()? {
             self.drive()?;
         }
         Ok(())
@@ -1610,121 +1613,6 @@ impl<'r, 'a> Runner<'r, 'a> {
         Ok(())
     }
 
-    /// Wait in the daemon's FIFO queue for the flow lock, checking cancel,
-    /// interrupt, and flow cutoff while queued. `false` once stopped.
-    fn acquire_flow_lock_queued(&mut self, settle_secs: u32) -> Result<bool> {
-        let Some(name) = self.flow.lock.clone() else {
-            self.enter_running()?;
-            return Ok(true);
-        };
-        let run_id = self.store.file().run_id.clone();
-        loop {
-            if is_cancel_requested(&self.context.layout) {
-                let _ = self.engine.locks.dequeue(&name, &run_id);
-                self.cancel(None)?;
-                return Ok(false);
-            }
-            if self.interrupted() {
-                let _ = self.engine.locks.dequeue(&name, &run_id);
-                self.park(Reason::Interrupted, None, |_| {})?;
-                return Ok(false);
-            }
-            if let Some(cutoff_str) = &self.flow.cutoff
-                && let Some(cutoff) = Cutoff::parse(cutoff_str)
-                && let Ok(now) = self.engine.clock.local(self.engine.clock.now())
-                && check_cutoff(cutoff, &now, self.store.file().day_anchor) != CutoffCheck::Open
-            {
-                let _ = self.engine.locks.dequeue(&name, &run_id);
-                let info = self.stop_info(
-                    None,
-                    format!("cutoff {cutoff_str} passed while queued for lock `{name}`"),
-                    self.resume_action(),
-                );
-                self.stop(
-                    RunState::Parked,
-                    Some(Reason::CutoffWhileQueued),
-                    false,
-                    info,
-                    None,
-                    |_| {},
-                )?;
-                return Ok(false);
-            }
-            let request = LockRequest {
-                name: &name,
-                scope: LockScope::Flow,
-                run_id: &run_id,
-                flow: &self.flow.name,
-                step: None,
-            };
-            let status = match self.engine.locks.enqueue(&request, settle_secs) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = self.engine.locks.dequeue(&name, &run_id);
-                    self.park_lock(Reason::LockUnavailable, &name, None)?;
-                    return Ok(false);
-                }
-            };
-            if status.can_claim {
-                match self.engine.locks.acquire(&request) {
-                    Ok(lease_id) => {
-                        self.store.transition(
-                            self.engine.clock,
-                            RunState::Running,
-                            None,
-                            TransitionInfo::default(),
-                            false,
-                            |file| {
-                                file.locks.retain(|l| l.scope != LockScope::Flow);
-                                file.locks.push(LockRecord {
-                                    name: name.clone(),
-                                    scope: LockScope::Flow,
-                                    lease_id,
-                                    state: LockState::Active,
-                                });
-                            },
-                        )?;
-                        return Ok(true);
-                    }
-                    Err(e) if e.code == Code::Busy => {
-                        let _ = self.pause(Duration::from_millis(100));
-                        continue;
-                    }
-                    Err(_) => {
-                        let _ = self.engine.locks.dequeue(&name, &run_id);
-                        self.park_lock(Reason::LockUnavailable, &name, None)?;
-                        return Ok(false);
-                    }
-                }
-            }
-            let wait_ms = if status.promoted {
-                status.ready_in_ms.unwrap_or(100).clamp(50, 250)
-            } else {
-                250
-            };
-            let _ = self.pause(Duration::from_millis(wait_ms));
-        }
-    }
-
-    fn cancel(&mut self, index: Option<u8>) -> Result<()> {
-        let info = TransitionInfo {
-            action: None,
-            ..self.stop_info(
-                index,
-                "the flow run was canceled".into(),
-                ActionRequired::default(),
-            )
-        };
-        self.stop(
-            RunState::Canceled,
-            Some(Reason::Canceled),
-            false,
-            info,
-            None,
-            |_| {},
-        )
-    }
-
     /// Take the flow lock (again). `false` once the run is parked for it.
     fn acquire_flow_lock(&mut self) -> Result<bool> {
         let Some(name) = self.flow.lock.clone() else {
@@ -1744,8 +1632,8 @@ impl<'r, 'a> Runner<'r, 'a> {
                 })?;
                 Ok(true)
             }
-            Acquired::Unavailable => {
-                self.park_lock(Reason::LockUnavailable, &name, None)?;
+            Acquired::Unavailable(e) => {
+                self.park_lock_refused(&name, &e)?;
                 Ok(false)
             }
             Acquired::Interrupted => {
@@ -1779,16 +1667,29 @@ impl<'r, 'a> Runner<'r, 'a> {
                         return Acquired::Interrupted;
                     }
                 }
-                Err(_) => return Acquired::Unavailable,
+                Err(e) => return Acquired::Unavailable(e),
             }
         }
     }
 
-    fn park_lock(&mut self, reason: Reason, name: &str, index: Option<u8>) -> Result<()> {
-        let summary = match reason {
-            Reason::LockLost => format!("lock `{name}` was lost"),
-            _ => format!("lock `{name}` is held by another run"),
-        };
+    fn park_lock_lost(&mut self, name: &str, index: Option<u8>) -> Result<()> {
+        let summary = format!("lock `{name}` was lost");
+        self.park_lock(Reason::LockLost, name, index, summary)
+    }
+
+    /// The flow lock was not granted.
+    fn park_lock_refused(&mut self, name: &str, error: &StrataError) -> Result<()> {
+        let summary = lock_refusal(name, error);
+        self.park_lock(Reason::LockUnavailable, name, None, summary)
+    }
+
+    fn park_lock(
+        &mut self,
+        reason: Reason,
+        name: &str,
+        index: Option<u8>,
+        summary: String,
+    ) -> Result<()> {
         let quiet = self.resumed == Some(reason);
         let info = self.stop_info(index, summary, self.resume_action());
         let name = name.to_owned();
@@ -1830,8 +1731,11 @@ impl<'r, 'a> Runner<'r, 'a> {
         index: Option<u8>,
         change: impl FnOnce(&mut RunFile),
     ) -> Result<()> {
-        if reason == Reason::Interrupted && is_cancel_requested(&self.context.layout) {
-            return self.cancel(index);
+        // A cancel that came too late to stop the step: it is applied once the
+        // step is gone, and the lock stays with the run until then.
+        let canceled = reason == Reason::Interrupted && is_cancel_requested(&self.context.layout);
+        if canceled && self.file().live_step().is_none() {
+            return self.cancel(index, change);
         }
         let summary = match reason {
             Reason::Interrupted => "the runner was interrupted".to_owned(),
@@ -2283,6 +2187,11 @@ fn exit_code(outcome: &Outcome) -> Option<i32> {
     }
 }
 
+/// Whether the template names `root`.
+fn names_root(source: &str, root: &str) -> bool {
+    scan_template(source).is_ok_and(|exprs| exprs.iter().any(|e| e.reference.root() == root))
+}
+
 /// Whether any template of the step names `root`.
 fn refers_to(step: &Step, root: &str) -> bool {
     let mut sources: Vec<&str> = Vec::new();
@@ -2293,9 +2202,7 @@ fn refers_to(step: &Step, root: &str) -> bool {
     sources.extend(step.on_error.as_deref());
     sources.extend(step.verify.as_deref());
     sources.extend(step.capture_after.iter().map(|c| c.run.as_str()));
-    let in_templates = sources.into_iter().any(|source| {
-        scan_template(source).is_ok_and(|exprs| exprs.iter().any(|e| e.reference.root() == root))
-    });
+    let in_templates = sources.into_iter().any(|source| names_root(source, root));
     in_templates
         || step.when.as_deref().is_some_and(|when| {
             When::parse(when).is_ok_and(|w| w.references().iter().any(|r| r.root() == root))
@@ -2327,13 +2234,27 @@ fn read_verdict(
 fn failure_summary(index: u8, name: &str, failure: &StepFailure) -> String {
     let mut text = format!("step {} failed: {}", dir_label(index, name), failure.reason);
     if let Some(error) = &failure.error {
-        text.push_str(&format!(" ({}", error.code));
-        if let Some(reason) = &error.reason {
-            text.push_str(&format!(" / {reason}"));
-        }
-        text.push(')');
+        text.push_str(&error_suffix(error));
     }
     text
+}
+
+/// ` (<code> / <reason>)`. An error's message can hold paths and values, and
+/// summaries go to webhooks.
+fn error_suffix(error: &StepError) -> String {
+    match &error.reason {
+        Some(reason) => format!(" ({} / {reason})", error.code),
+        None => format!(" ({})", error.code),
+    }
+}
+
+fn lock_refusal(name: &str, error: &StrataError) -> String {
+    let error = StepError::of_error(error);
+    match error.reason.as_deref() {
+        Some("flow_lock_held") => format!("lock `{name}` is held by another run"),
+        Some("flow_lock_queued") => format!("lock `{name}` is reserved for a queued run"),
+        _ => format!("lock `{name}` was not granted{}", error_suffix(&error)),
+    }
 }
 
 fn gate_summary(label: &str, reason: Reason, gate: &HumanGate) -> String {

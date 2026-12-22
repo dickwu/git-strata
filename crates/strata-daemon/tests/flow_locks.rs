@@ -174,7 +174,7 @@ fn flow_lock_round_trip_on_the_wire() {
 }
 
 #[test]
-fn a_drain_refuses_flow_lock_writes_but_not_the_table() {
+fn a_drain_lets_a_running_step_renew_and_refuses_every_other_lock_change() {
     let fx = Dfx::new();
     let clock = clock();
     let core = start(&fx, &clock);
@@ -186,15 +186,28 @@ fn a_drain_refuses_flow_lock_writes_but_not_the_table() {
         ))["lease_id"]
             .clone();
         let drain = data(call(server, "drain", json!({"on": true})))["lease_id"].clone();
-        refused(
-            &call(
+        // A heartbeat only moves a deadline in memory: refusing it for the
+        // length of a drain would let another run take the lock.
+        for _ in 0..3 {
+            clock.advance(Duration::from_secs(100));
+            let renewed = data(call(
                 server,
                 "flow_lock",
                 json!({"op":"renew","name":"x","run_id":A,"lease_id":lease}),
-            ),
-            "Busy",
-            "draining",
-        );
+            ));
+            assert_eq!(expiry(&renewed), clock.now() + Duration::from_secs(120));
+        }
+        // A renew that changes ttl_s is written to the file.
+        for refused_op in [
+            json!({"op":"renew","name":"x","run_id":A,"lease_id":lease,"ttl_s":300}),
+            json!({"op":"acquire","name":"y","run_id":B}),
+            json!({"op":"suspend","name":"x","run_id":A,"lease_id":lease}),
+            json!({"op":"release","name":"x","run_id":A,"lease_id":lease}),
+            json!({"op":"enqueue","name":"x","run_id":B}),
+            json!({"op":"dequeue","name":"x","run_id":B}),
+        ] {
+            refused(&call(server, "flow_lock", refused_op), "Busy", "draining");
+        }
         assert_eq!(
             data(call(server, "flow_locks", json!({})))["locks"][0]["name"],
             "x"
@@ -207,7 +220,7 @@ fn a_drain_refuses_flow_lock_writes_but_not_the_table() {
         data(call(
             server,
             "flow_lock",
-            json!({"op":"renew","name":"x","run_id":A,"lease_id":lease}),
+            json!({"op":"release","name":"x","run_id":A,"lease_id":lease}),
         ));
     });
 }

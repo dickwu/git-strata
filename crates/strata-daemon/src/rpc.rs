@@ -559,6 +559,10 @@ pub struct FlowLockParams {
     /// Post-release settle delay in seconds for `enqueue` (feature `flow.queue`).
     #[serde(default)]
     pub settle_secs: Option<u32>,
+    /// Since when the run has been waiting, in milliseconds since 1970, for
+    /// `enqueue`: waiters are ordered by it. Default: its first `enqueue`.
+    #[serde(default)]
+    pub queued_at_ms: Option<u64>,
 }
 
 /// The typed params of one request.

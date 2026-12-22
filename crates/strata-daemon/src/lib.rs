@@ -176,8 +176,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// reason `cancelled`.
 /// `webhook.emit`: `webhook_emit`, `webhook_test` and `[webhooks]` configuration.
 /// `flow.lock`: `flow_lock` and `flow_locks`, the named locks of flow runs.
-/// `flow.queue`: FIFO waiter queue on `flow_lock` (`enqueue`, `dequeue`,
-/// `settle_secs`, claim TTL) and `flow_locks.queues`.
+/// `flow.queue`: FIFO waiter queue on `flow_lock` (`enqueue` with
+/// `settle_secs` and `queued_at_ms`, `dequeue`) and `flow_locks.queues`.
 /// `store.archive`: background cold-session archiving and on-demand lazy archive
 /// shard queries (`archive_stats`, `archive_list`, `archive_show`, `archive_run`).
 pub const FEATURES: &[&str] = &[

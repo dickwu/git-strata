@@ -1,6 +1,9 @@
+mod cancel;
+mod detached;
 mod exec;
 mod fixture;
 mod prewait;
+mod queue;
 mod review_gate;
 mod run;
 mod runner;

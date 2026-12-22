@@ -294,7 +294,7 @@ pub enum Cmd {
     /// Send signed webhook events or test a destination
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::WEBHOOK_AFTER)]
     Webhook(WebhookCmd),
-    /// Run flows (run, status, resume)
+    /// Run flows (run, status, resume, cancel)
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::FLOW_AFTER)]
     Flow(FlowCmd),
     /// Archived records of removed sessions
@@ -672,10 +672,6 @@ pub enum FlowCmd {
     DetachedRun {
         #[arg(long, value_name = "RUN_ID")]
         run: String,
-        #[arg(long)]
-        queue: bool,
-        #[arg(long, default_value_t = 0)]
-        settle_secs: u32,
     },
 }
 
@@ -705,13 +701,13 @@ pub struct FlowRunArgs {
     /// Print layers, merged flow and command previews; create and run nothing
     #[arg(long)]
     pub dry_run: bool,
-    /// Run in a setsid-detached background process (<run_dir>/runner.log) and return immediately
+    /// Run in a detached background process (<run_dir>/runner.log) and return once it has begun
     #[arg(long, conflicts_with_all = ["dry_run", "resume"])]
     pub detach: bool,
-    /// Wait in the daemon's FIFO lock queue when the flow lock is busy
+    /// Wait in the daemon's FIFO queue for the flow's lock (needs a flow with `lock`)
     #[arg(long, conflicts_with_all = ["dry_run", "resume"])]
     pub queue: bool,
-    /// Post-release settle delay in seconds when waiting in the lock queue (implies --queue)
+    /// Seconds to wait after the lock is released (implies --queue); with --wait-pid, after that process exits
     #[arg(long, value_name = "SECS", conflicts_with_all = ["dry_run", "resume"])]
     pub settle_secs: Option<u32>,
     /// Before step 1 (after winning the lock queue), wait until this process exits

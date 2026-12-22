@@ -15,14 +15,18 @@
 //!   reason `timeout`.
 //! - **Interrupt.** SIGTERM to the group and up to [`TERM_GRACE`]; no SIGKILL.
 //!   A group that is still there is reported in [`Outcome::group_left`].
+//! - **Cancel** (an [`Interrupt`] of a run that `flow cancel` ends). SIGTERM and
+//!   [`TERM_GRACE`] as well, then SIGKILL, and a wait without a limit: the run
+//!   gives up its locks next, so nothing of it may be left.
 //! - **Exit.** The group is never signalled. If members remain, one `note:`
 //!   line goes to stderr and [`Outcome::group_left`] is set.
 //! - **Pipes.** Once the runner stops watching the group (exit seen, or
 //!   termination finished), the readers get [`READER_GRACE`] to reach EOF.
-//!   Then the runner stops waiting, so a process still holding a pipe cannot
-//!   hang it, and [`Outcome::pipes_open`] is set. Each pipe that is still open
-//!   goes to a detached thread that discards the rest of its output, so the
-//!   writer neither blocks nor gets SIGPIPE.
+//!   Then they take what is in the pipes at that moment, because a slow disk
+//!   can have held them up, and stop waiting, so a process still holding a pipe
+//!   cannot hang the runner. Each pipe that is still open then sets
+//!   [`Outcome::pipes_open`] and goes to a detached thread that discards the
+//!   rest of its output, so the writer neither blocks nor gets SIGPIPE.
 //!
 //! **Limitation.** A descendant that moves itself into another process group
 //! or session (`setpgid`, `setsid`, `set -m` in a shell) is out of reach of
@@ -80,6 +84,7 @@ const GROUP_POLL: Duration = Duration::from_millis(20);
 /// After a normal exit: lets background members that are just exiting (or
 /// zombies awaiting their new parent) leave before the group counts as left.
 const LEFTOVER_SETTLE: Duration = Duration::from_millis(200);
+/// The most a pipe holds on macOS, so one read empties it.
 const READ_CHUNK: usize = 64 * 1024;
 const SHELL: &str = "/bin/sh";
 
@@ -195,6 +200,40 @@ impl Failure {
     }
 }
 
+/// What ends a command early: the caller's flag. For a command of a run, also
+/// whether `flow cancel` asked for it, which leaves a marker file.
+#[derive(Clone, Debug)]
+pub struct Interrupt<'a> {
+    flag: &'a AtomicBool,
+    cancel_marker: Option<PathBuf>,
+}
+
+impl<'a> From<&'a AtomicBool> for Interrupt<'a> {
+    fn from(flag: &'a AtomicBool) -> Self {
+        Self {
+            flag,
+            cancel_marker: None,
+        }
+    }
+}
+
+impl<'a> Interrupt<'a> {
+    pub fn of_run(flag: &'a AtomicBool, cancel_marker: PathBuf) -> Self {
+        Self {
+            flag,
+            cancel_marker: Some(cancel_marker),
+        }
+    }
+
+    fn raised(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    fn canceled(&self) -> bool {
+        self.cancel_marker.as_deref().is_some_and(Path::is_file)
+    }
+}
+
 /// The result of one attempt.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Outcome {
@@ -278,26 +317,27 @@ impl Limits {
 /// `on_spawn` receives the pgid right after the start, before any waiting. If
 /// `interrupt` is already set, nothing starts. Setting it later terminates
 /// the group as described in the module documentation.
-pub fn run(
+pub fn run<'a>(
     spec: &Spec,
     label: &str,
     log: &RunLog,
-    interrupt: &AtomicBool,
+    interrupt: impl Into<Interrupt<'a>>,
     on_spawn: impl FnOnce(i32),
 ) -> Outcome {
     run_with(spec, label, log, interrupt, on_spawn, &Limits::DESIGN)
 }
 
-pub(crate) fn run_with(
+pub(crate) fn run_with<'a>(
     spec: &Spec,
     label: &str,
     log: &RunLog,
-    interrupt: &AtomicBool,
+    interrupt: impl Into<Interrupt<'a>>,
     on_spawn: impl FnOnce(i32),
     limits: &Limits,
 ) -> Outcome {
+    let interrupt = interrupt.into();
     log.separator(label);
-    if interrupt.load(Ordering::SeqCst) {
+    if interrupt.raised() {
         log.separator(&format!("{label}: interrupted before start"));
         return Outcome::not_started(Failure::Interrupted);
     }
@@ -330,7 +370,7 @@ pub(crate) fn run_with(
         let out = s.spawn(move || read_pipe(stdout, log, capture_out, true, stop, limits.poll));
         let err = s.spawn(move || read_pipe(stderr, log, capture_err, false, stop, limits.poll));
         let deadline = started.checked_add(spec.timeout);
-        let (ended, group_left) = watch(&mut child, pgid, deadline, interrupt, limits);
+        let (ended, group_left) = watch(&mut child, pgid, deadline, &interrupt, limits);
         let grace = Instant::now();
         while !(out.is_finished() && err.is_finished()) {
             if grace.elapsed() >= limits.reader_grace {
@@ -339,7 +379,7 @@ pub(crate) fn run_with(
             }
             thread::sleep(GROUP_POLL);
         }
-        // Stopped readers return within one poll interval.
+        // Stopped readers do not wait for output any more.
         let out = out.join().unwrap_or_else(|p| panic::resume_unwind(p));
         let err = err.join().unwrap_or_else(|p| panic::resume_unwind(p));
         (ended, group_left, out, err)
@@ -422,22 +462,23 @@ pub enum After {
 /// step's `cwd` and `env`, labelled `capture_after <name>` in `log`. A
 /// rendering error is returned as is; static validation should have made it
 /// impossible.
-pub fn capture_after(
+pub fn capture_after<'a>(
     entries: &[CaptureAfter],
     vars: &BTreeMap<String, String>,
     cwd: &Path,
     env: &BTreeMap<String, String>,
     log: &RunLog,
-    interrupt: &AtomicBool,
+    interrupt: impl Into<Interrupt<'a>>,
     mut on_spawn: impl FnMut(i32),
 ) -> Result<After> {
+    let interrupt = interrupt.into();
     let mut scope = vars.clone();
     let mut captured = Vec::with_capacity(entries.len());
     for entry in entries {
         let script = render_shell(&entry.run, &scope)?;
         let spec = Spec::for_capture_after(script, cwd.to_path_buf(), env.clone());
         let label = format!("capture_after {}", entry.name);
-        let outcome = run(&spec, &label, log, interrupt, &mut on_spawn);
+        let outcome = run(&spec, &label, log, interrupt.clone(), &mut on_spawn);
         match (&outcome.failure, &outcome.capture) {
             (None, Some(value)) => {
                 scope.insert(entry.name.clone(), value.clone());
@@ -490,7 +531,7 @@ fn watch(
     child: &mut Child,
     pgid: i32,
     deadline: Option<Instant>,
-    interrupt: &AtomicBool,
+    interrupt: &Interrupt<'_>,
     limits: &Limits,
 ) -> (Ended, bool) {
     let ended = loop {
@@ -499,7 +540,7 @@ fn watch(
             Ok(None) => {}
             Err(e) => break Ended::WaitFailed(e.raw_os_error()),
         }
-        if interrupt.load(Ordering::SeqCst) {
+        if interrupt.raised() {
             break Ended::Interrupted;
         }
         let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
@@ -519,26 +560,26 @@ fn watch(
             }
             gone
         }
-        Ended::Interrupted => terminate(child, pgid, false, limits),
-        Ended::TimedOut | Ended::WaitFailed(_) => terminate(child, pgid, true, limits),
+        // The cancel can arrive during the grace period of an interrupt.
+        Ended::Interrupted => {
+            signal_group(child, pgid, libc::SIGTERM, limits.term_grace)
+                || (interrupt.canceled() && signal_group(child, pgid, libc::SIGKILL, Duration::MAX))
+        }
+        Ended::TimedOut | Ended::WaitFailed(_) => {
+            signal_group(child, pgid, libc::SIGTERM, limits.term_grace)
+                || signal_group(child, pgid, libc::SIGKILL, limits.kill_wait)
+        }
     };
     (ended, !gone)
 }
 
-/// SIGTERM, then with `escalate` SIGKILL. Returns whether the group is gone.
-fn terminate(child: &mut Child, pgid: i32, escalate: bool, limits: &Limits) -> bool {
+/// Signal the group, which had members a moment ago. Returns whether it is
+/// gone within `limit`.
+fn signal_group(child: &mut Child, pgid: i32, signal: libc::c_int, limit: Duration) -> bool {
     // SAFETY: signalling the child's own process group. Only this thread
     // reaps the leader, and a pgid is not reused while its group has members.
-    unsafe { libc::killpg(pgid, libc::SIGTERM) };
-    if wait_group(child, pgid, limits.term_grace) {
-        return true;
-    }
-    if !escalate {
-        return false;
-    }
-    // SAFETY: as above; the group still had members a moment ago.
-    unsafe { libc::killpg(pgid, libc::SIGKILL) };
-    wait_group(child, pgid, limits.kill_wait)
+    unsafe { libc::killpg(pgid, signal) };
+    wait_group(child, pgid, limit)
 }
 
 fn group_gone(pgid: i32) -> bool {
@@ -563,11 +604,11 @@ fn wait_group(child: &mut Child, pgid: i32, limit: Duration) -> bool {
 }
 
 #[derive(Default)]
-struct Collected {
-    capture: Vec<u8>,
+pub(crate) struct Collected {
+    pub(crate) capture: Vec<u8>,
     capture_overflow: bool,
     tail: Vec<u8>,
-    abandoned: bool,
+    pub(crate) abandoned: bool,
 }
 
 impl Collected {
@@ -592,8 +633,10 @@ impl Collected {
 }
 
 /// Poll first, so the thread can notice `stop` even while a process outside
-/// the runner's reach keeps the pipe open without writing.
-fn read_pipe<P: Read + AsRawFd + Send + 'static>(
+/// the runner's reach keeps the pipe open without writing. A slow disk can hold
+/// this thread up in [`RunLog`] for longer than the grace, so `stop` does not
+/// mean that all the command wrote has been read.
+pub(crate) fn read_pipe<P: Read + AsRawFd + Send + 'static>(
     mut pipe: P,
     log: &RunLog,
     capture: bool,
@@ -605,8 +648,19 @@ fn read_pipe<P: Read + AsRawFd + Send + 'static>(
     let timeout = i32::try_from(poll.as_millis()).unwrap_or(i32::MAX);
     let mut got = Collected::default();
     let mut buf = vec![0; READ_CHUNK];
+    let mut late_reads = 0;
     loop {
-        if stop.load(Ordering::SeqCst) {
+        let stopped = stop.load(Ordering::SeqCst);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd for a descriptor this thread owns.
+        let rc = unsafe { libc::poll(&mut pfd, 1, if stopped { 0 } else { timeout }) };
+        // After the stop, the first read takes what is there and the second
+        // finds the end, unless a process goes on writing.
+        if stopped && (rc == 0 || late_reads == 2) {
             got.abandoned = true;
             // If the thread cannot start, dropping the closure closes the pipe.
             let _ = thread::Builder::new()
@@ -614,13 +668,6 @@ fn read_pipe<P: Read + AsRawFd + Send + 'static>(
                 .spawn(move || drain(pipe));
             break;
         }
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: one valid pollfd for a descriptor this thread owns.
-        let rc = unsafe { libc::poll(&mut pfd, 1, timeout) };
         if rc == 0 {
             continue;
         }
@@ -633,7 +680,10 @@ fn read_pipe<P: Read + AsRawFd + Send + 'static>(
         // Readable or hung up: read does not block.
         match pipe.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => got.take(&buf[..n], log, capture, tail),
+            Ok(n) => {
+                got.take(&buf[..n], log, capture, tail);
+                late_reads += u8::from(stopped);
+            }
             Err(e)
                 if matches!(
                     e.kind(),

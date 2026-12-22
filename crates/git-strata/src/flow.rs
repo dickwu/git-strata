@@ -14,9 +14,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -24,7 +22,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use strata_flow::cutoff::SystemClock;
-use strata_flow::run::{self as flow_run, NoNotifier, Notice, Notifier, RunFile, RunLock};
+use strata_flow::run::{
+    self as flow_run, LockState, NoNotifier, Notice, Notifier, Queue, RunFile, RunLock,
+};
 use strata_flow::runner::{
     self, Context, Engine, Host, LockRequest, Locks, NewRun, NoLocks, Proposal, ProposalState,
     QueueStatus, RepoPaths, Resume,
@@ -40,8 +40,10 @@ use strata_types::{Code, Config, RepoName, RunId, SessionId, StrataError};
 use crate::args::{FlowCmd, FlowRunArgs};
 use crate::ctx::Ctx;
 use crate::envelope::Envelope;
-use crate::rpc::{CallError, Kind};
+use crate::rpc::{self, CallError, Kind};
 use crate::{Result, handoff, interrupt, ro};
+
+mod detach;
 
 /// A layer file larger than this is refused rather than read.
 const LAYER_MAX_BYTES: u64 = 256 * 1024;
@@ -49,6 +51,12 @@ const LAYER_MAX_BYTES: u64 = 256 * 1024;
 const RENEW_RETRY: Duration = Duration::from_secs(10);
 /// How long one renewal may wait for the daemon.
 const RENEW_BUDGET: Duration = Duration::from_secs(5);
+/// How long one request of the lock queue may take. A daemon that hangs must
+/// not keep a queued run from stopping.
+const QUEUE_BUDGET: Duration = Duration::from_secs(5);
+/// How long `flow cancel` waits for the runner: its step has `TERM_GRACE` to
+/// end before it is killed, and then the runner gives up its locks.
+const CANCEL_WAIT: Duration = strata_flow::exec::TERM_GRACE.saturating_add(Duration::from_secs(10));
 /// How often the heartbeat thread looks at its leases.
 const HEARTBEAT_SLICE: Duration = Duration::from_millis(100);
 /// The daemon's default lease, when a reply does not say.
@@ -69,11 +77,7 @@ pub(crate) fn run(ctx: &Ctx, cmd: FlowCmd) -> Result<Envelope> {
             abort,
         } => resume(ctx, &run, None, Resume { rerun, skip, abort }),
         FlowCmd::Cancel { run } => cancel(ctx, &run),
-        FlowCmd::DetachedRun {
-            run,
-            queue,
-            settle_secs,
-        } => detached_run(ctx, &run, queue, settle_secs),
+        FlowCmd::DetachedRun { run } => detached_run(ctx, &run),
     }
 }
 
@@ -142,6 +146,7 @@ fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
         Some(pid) => Some(strata_flow::run::WaitPid {
             pid,
             start: strata_flow::prewait::process_start(pid),
+            identity: strata_flow::prewait::process_identity(pid),
             settle_secs: u64::from(settle_secs),
             gone_at_start: strata_flow::prewait::process_gone(pid),
         }),
@@ -154,6 +159,16 @@ fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
         );
     }
     let flow = &loaded.assembled.flow;
+    if queue && flow.lock.is_none() {
+        return Err(crate::cmds::invalid(
+            "flow_queue_needs_lock",
+            "--queue and --settle-secs wait for the flow's lock, but this flow has no `lock`",
+        ));
+    }
+    // The delay passes once. With --wait-pid it follows the exit of the
+    // process, unless that is over already.
+    let after_exit = wait_pid.as_ref().is_some_and(|w| !w.gone_at_start);
+    let queue_settle = if after_exit { 0 } else { settle_secs };
     require_features(ctx, &config, flow, queue)?;
     let store = loaded.store?;
     let (layout, manifest, _pruned) = handoff::create_run(
@@ -171,52 +186,12 @@ fn run_flow(ctx: &Ctx, args: FlowRunArgs) -> Result<Envelope> {
         session: loaded.session.clone(),
         ticket: manifest.ticket,
         queue,
-        settle_secs,
+        settle_secs: queue_settle,
         wait_pid,
     };
     if args.detach {
         runner::prepare_detached(&SystemClock, &layout, flow, new)?;
-        let log_path = layout.runner_log();
-        let log_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&log_path)
-            .map_err(io_error)?;
-        let stderr_file = log_file.try_clone().map_err(io_error)?;
-        let exe = std::env::current_exe().map_err(io_error)?;
-        let mut cmd = Command::new(exe);
-        cmd.args(["flow", "_run", "--run", layout.run_id().as_str()]);
-        if queue {
-            cmd.arg("--queue");
-        }
-        if settle_secs > 0 {
-            cmd.args(["--settle-secs", &settle_secs.to_string()]);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(stderr_file));
-        // SAFETY: setsid() is async-signal-safe and detaches the child into its
-        // own session so parent exit or terminal hangup never kills the runner.
-        unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().map_err(io_error)?;
-        return Ok(Envelope::ok(json!({
-            "run_id": layout.run_id(),
-            "flow": flow.name,
-            "state": RunState::Queued.as_str(),
-            "detached": true,
-            "pid": child.id(),
-            "handoff_dir": layout.run_dir(),
-            "log": log_path,
-        })));
+        return Ok(detach::launch(&layout, &flow.name));
     }
     interrupt::install();
     eprintln!(
@@ -662,7 +637,7 @@ fn resume(ctx: &Ctx, id: &str, name: Option<&str>, options: Resume) -> Result<En
             ),
         );
     }
-    require_features(ctx, &config, &flow, false)?;
+    require_features(ctx, &config, &flow, snapshot.queue.is_some())?;
     interrupt::install();
     // Built-ins are supplied again, not persisted: `branch` is the main
     // repo's configured publish branch.
@@ -701,7 +676,7 @@ fn is_refusal(e: &StrataError) -> bool {
 
 // ----- flow _run (detached child) -------------------------------------------
 
-fn detached_run(ctx: &Ctx, id: &str, queue: bool, settle_secs: u32) -> Result<Envelope> {
+fn detached_run(ctx: &Ctx, id: &str) -> Result<Envelope> {
     let config = ctx.config()?;
     let layout = handoff::existing_run(&config.paths.root, parse_run_id(id)?)?;
     let flow = flow_run::frozen(&layout)?;
@@ -713,7 +688,7 @@ fn detached_run(ctx: &Ctx, id: &str, queue: bool, settle_secs: u32) -> Result<En
             "state": snapshot.state.as_str(),
         })));
     }
-    require_features(ctx, &config, &flow, queue)?;
+    require_features(ctx, &config, &flow, snapshot.queue.is_some())?;
     interrupt::install();
     let branch = flow
         .repo
@@ -729,7 +704,7 @@ fn detached_run(ctx: &Ctx, id: &str, queue: bool, settle_secs: u32) -> Result<En
     );
     let session = snapshot.session.clone();
     let result = drive(ctx, &config, &flow, &snapshot.run_id, session, |engine| {
-        runner::run_detached(engine, &context, &flow, queue, settle_secs)
+        runner::run_detached(engine, &context, &flow)
     });
     finish(&context.layout, result, snapshot.seq)
 }
@@ -738,63 +713,74 @@ fn detached_run(ctx: &Ctx, id: &str, queue: bool, settle_secs: u32) -> Result<En
 
 fn cancel(ctx: &Ctx, id: &str) -> Result<Envelope> {
     let config = ctx.config()?;
-    let run_id = parse_run_id(id)?;
-    let layout = handoff::existing_run(&config.paths.root, run_id.clone())?;
+    let layout = handoff::existing_run(&config.paths.root, parse_run_id(id)?)?;
     let flow = flow_run::frozen(&layout)?;
-    let snapshot = RunFile::read(&layout.run_json())?;
-    if snapshot.state.is_terminal() {
+    let file = RunFile::read(&layout.run_json())?;
+    let mut data = json!({
+        "run_id": file.run_id,
+        "flow": flow.name,
+        "state": RunState::Canceled.as_str(),
+        "dequeued": false,
+        "signaled_pid": null,
+        "handoff_dir": layout.run_dir(),
+    });
+    if file.state == RunState::Canceled {
+        return Ok(Envelope::ok(data));
+    }
+    if file.state.is_terminal() {
         return Err(
             StrataError::new(Code::InvalidInput, "the flow run has already finished").with_detail(
-                json!({"reason": "flow_finished", "run_id": snapshot.run_id, "state": snapshot.state}),
+                json!({"reason": "flow_finished", "run_id": file.run_id, "state": file.state}),
             ),
         );
     }
-    flow_run::write_cancel_marker(&layout)?;
-    let mut dequeued = false;
-    if let Some(lock_name) = &flow.lock
-        && let Ok(reply) = ctx.call(
-            "flow_lock",
-            json!({"op": "dequeue", "name": lock_name, "run_id": run_id}),
-            Kind::Write,
-        )
-    {
-        dequeued = reply["dequeued"].as_bool().unwrap_or(false);
+    let runner = RunLock::live_pid(&layout);
+    if runner.is_none() {
+        // What `cancel_offline` would refuse is refused before the marker is
+        // written, or the next resume would act on it.
+        if let Some(pgid) = RunLock::live_step(&layout, &file) {
+            return Err(runner::step_still_running(&file, pgid));
+        }
+        if file.locks.iter().any(|l| l.state == LockState::Suspended) {
+            crate::agent::require_feature(&ctx.paths.socket, "flow.lock")?;
+        }
     }
-    let mut signaled_pid: Option<u32> = None;
-    if let Some(pid) = RunLock::live_pid(&layout) {
-        signaled_pid = Some(pid);
-        // SAFETY: sending SIGTERM to the runner PID recorded in run.lock.
+    flow_run::write_cancel_marker(&layout)?;
+    if let Some(name) = &flow.lock {
+        let left = queue_call(
+            ctx,
+            json!({"op": "dequeue", "name": name, "run_id": file.run_id}),
+        );
+        data["dequeued"] = json!(left.is_ok_and(|reply| reply["dequeued"] == true));
+    }
+    if let Some(pid) = runner {
+        data["signaled_pid"] = json!(pid);
+        // SAFETY: the process holds run.lock and is the one that named itself
+        // in it.
         unsafe {
             libc::kill(pid as libc::pid_t, libc::SIGTERM);
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if RunLock::live_pid(&layout).is_none() {
-                break;
-            }
+        let deadline = Instant::now() + CANCEL_WAIT;
+        while RunLock::live_pid(&layout).is_some() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
     }
-    let current = RunFile::read(&layout.run_json())?;
-    if current.state == RunState::Canceled {
-        return Ok(Envelope::ok(json!({
-            "run_id": current.run_id,
-            "flow": flow.name,
-            "state": RunState::Canceled.as_str(),
-            "dequeued": dequeued,
-            "signaled_pid": signaled_pid,
-            "handoff_dir": layout.run_dir(),
-        })));
+    let file = RunFile::read(&layout.run_json())?;
+    if file.state == RunState::Canceled {
+        return Ok(Envelope::ok(data));
     }
     if RunLock::live_pid(&layout).is_some() {
+        if let Some(pgid) = RunLock::live_step(&layout, &file) {
+            return Err(runner::step_still_running(&file, pgid));
+        }
         return Err(StrataError::new(
             Code::Busy,
             "cancel requested, but the runner has not exited yet",
         )
         .with_detail(json!({
             "reason": "flow_cancel_pending",
-            "run_id": current.run_id,
-            "pid": signaled_pid,
+            "run_id": file.run_id,
+            "pid": runner,
             "retry_safe": true,
         })));
     }
@@ -803,19 +789,12 @@ fn cancel(ctx: &Ctx, id: &str) -> Result<Envelope> {
         .as_ref()
         .and_then(|r| config.repos.get(r))
         .map(|rc| rc.publish.branch.clone());
-    let context = context(ctx, &config, layout, current.session.as_ref(), branch)?;
-    let session = current.session.clone();
-    let updated = drive(ctx, &config, &flow, &current.run_id, session, |engine| {
+    let context = context(ctx, &config, layout, file.session.as_ref(), branch)?;
+    let session = file.session.clone();
+    drive(ctx, &config, &flow, &file.run_id, session, |engine| {
         runner::cancel_offline(engine, &context, &flow)
     })?;
-    Ok(Envelope::ok(json!({
-        "run_id": updated.run_id,
-        "flow": flow.name,
-        "state": updated.state.as_str(),
-        "dequeued": dequeued,
-        "signaled_pid": signaled_pid,
-        "handoff_dir": context.layout.run_dir(),
-    })))
+    Ok(Envelope::ok(data))
 }
 
 // ----- flow status ----------------------------------------------------------
@@ -1025,7 +1004,7 @@ fn run_entry(run: &Layout, file: &RunFile) -> Value {
         "run_id": file.run_id,
         "flow": file.flow,
         "state": file.state.as_str(),
-        "stale": file.state == RunState::Running && !runner_alive(run),
+        "stale": matches!(file.state, RunState::Running | RunState::Queued) && !runner_alive(run),
         "session": file.session,
         "ticket": file.ticket,
         "created": file.created,
@@ -1514,6 +1493,20 @@ impl Heart {
     }
 }
 
+/// `enqueue` or `dequeue`. Repeating one is harmless, so it goes without the
+/// request ID of a write, which the daemon would have to remember for each
+/// poll, and without a probe before it.
+fn queue_call(ctx: &Ctx, params: Value) -> Result<Value> {
+    rpc::call_within(
+        &ctx.paths.socket,
+        "flow_lock",
+        params,
+        Kind::Write,
+        QUEUE_BUDGET,
+    )
+    .map_err(CallError::into_error)
+}
+
 /// The daemon's named locks (§4.9) and the heartbeat thread that renews
 /// every active lease each `ttl_s / 3`.
 struct DaemonLocks {
@@ -1624,33 +1617,34 @@ impl Locks for DaemonLocks {
         self.release_lease(name, lease_id)
     }
 
-    fn enqueue(&mut self, request: &LockRequest<'_>, settle_secs: u32) -> Result<QueueStatus> {
-        let reply = self.ctx.call(
-            "flow_lock",
+    fn enqueue(&mut self, request: &LockRequest<'_>, queue: Queue) -> Result<QueueStatus> {
+        let reply = queue_call(
+            &self.ctx,
             json!({
                 "op": "enqueue",
                 "name": request.name,
                 "run_id": request.run_id,
                 "flow": request.flow,
                 "pid": std::process::id(),
-                "settle_secs": settle_secs,
+                "settle_secs": queue.settle_secs,
+                "queued_at_ms": queue.since_ms,
             }),
-            Kind::Write,
         )?;
+        let lapsed_run = reply["lapsed_run"].as_str().map(str::to_owned);
         Ok(QueueStatus {
             position: reply["position"].as_u64().unwrap_or(1) as usize,
             promoted: reply["promoted"].as_bool().unwrap_or(false),
             can_claim: reply["can_claim"].as_bool().unwrap_or(false),
             ready_in_ms: reply["ready_in_ms"].as_u64(),
+            lapsed_run: lapsed_run.and_then(|id| RunId::try_from(id).ok()),
         })
     }
 
     fn dequeue(&mut self, name: &str, run_id: &RunId) -> Result<()> {
-        let _ = self.ctx.call(
-            "flow_lock",
+        queue_call(
+            &self.ctx,
             json!({"op": "dequeue", "name": name, "run_id": run_id}),
-            Kind::Write,
-        );
+        )?;
         Ok(())
     }
 

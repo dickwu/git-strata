@@ -8,6 +8,7 @@ use strata_handoff::HandoffFile;
 use strata_types::Code;
 
 use crate::cutoff::{Clock, LocalDate};
+use crate::prewait::process_identity;
 use crate::run::{
     ActionRequired, Notify, Phase, RunFile, RunLock, RunStore, TransitionInfo, event_id,
     new_run_file,
@@ -313,6 +314,42 @@ fn one_runner_at_a_time() {
     let other_layout = crate::tests::fixture::layout(&other.0);
     let clock = TestClock::at(2026, 12, 18, 10, 0);
     assert!(RunStore::create(&other_layout, &again, new_file(&clock)).is_err());
+}
+
+#[test]
+fn the_run_lock_names_its_runner() {
+    let dir = TempDir::new("run");
+    let layout = layout(&dir.0);
+    let pid = std::process::id();
+    let identity = process_identity(pid).unwrap();
+    let text = || fs::read_to_string(layout.run_lock()).unwrap();
+    assert_eq!(RunLock::live_pid(&layout), None);
+    assert_eq!(RunLock::last_pid(&layout), None);
+
+    let lock = RunLock::acquire(&layout).unwrap();
+    assert_eq!(text(), format!("{pid}\n{identity}\n"));
+    assert_eq!(RunLock::live_pid(&layout), Some(pid));
+
+    // Any process can hold the lock for a moment. The name in the file counts
+    // only while it is still that process.
+    let named = |text: String| {
+        fs::write(layout.run_lock(), text).unwrap();
+        RunLock::live_pid(&layout)
+    };
+    assert_eq!(named(format!("{pid}\n{identity}0\n")), None, "PID reuse");
+    assert_eq!(named(format!("{pid}\n")), Some(pid), "no identity");
+    assert_eq!(named(String::new()), None, "written by v0.3.14");
+    assert_eq!(named(format!("{pid}")), None, "still being written");
+    assert_eq!(named("0\n".into()), None);
+    drop(lock);
+
+    // `flow cancel` holds the lock too, but it is not the runner.
+    named("4711\nboot:12\n".into());
+    let held = retry_busy(|| RunLock::hold(&layout)).unwrap();
+    assert_eq!(text(), "4711\nboot:12\n");
+    assert_eq!(RunLock::live_pid(&layout), None);
+    assert_eq!(RunLock::last_pid(&layout), Some(4711));
+    drop(held);
 }
 
 #[test]

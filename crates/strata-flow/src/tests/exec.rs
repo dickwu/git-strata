@@ -3,8 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, Permissions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,9 +17,9 @@ use regex::Regex;
 use strata_types::Code;
 
 use crate::exec::{
-    After, CAPTURE_AFTER_TIMEOUT, CAPTURE_MAX_BYTES, Exit, Failure, KILL_WAIT, Limits,
+    After, CAPTURE_AFTER_TIMEOUT, CAPTURE_MAX_BYTES, Exit, Failure, Interrupt, KILL_WAIT, Limits,
     ON_ERROR_TIMEOUT, Outcome, POLL_INTERVAL, Program, READER_GRACE, RunLog, STDOUT_TAIL_BYTES,
-    Spec, TERM_GRACE, capture_after, run, run_with,
+    Spec, TERM_GRACE, capture_after, read_pipe, run, run_with,
 };
 use crate::{CaptureAfter, CaptureMode};
 
@@ -597,6 +601,75 @@ fn interrupt_never_escalates_to_sigkill() {
     );
 }
 
+/// A canceled run gives up its locks, so what an interrupt leaves running is
+/// killed: also when the cancel comes during the grace period.
+#[test]
+fn a_cancel_escalates_to_sigkill() {
+    let dir = TempDir::new();
+    let log = dir.log();
+    let flag = AtomicBool::new(false);
+    let script = "trap 'touch cancel' TERM; echo ready; while :; do sleep 0.1; done";
+    let outcome = thread::scope(|s| {
+        run_with(
+            &shell(script, &dir),
+            "test",
+            &log,
+            Interrupt::of_run(&flag, dir.0.join("cancel")),
+            |_| {
+                s.spawn(|| {
+                    thread::sleep(Duration::from_millis(700));
+                    flag.store(true, Ordering::SeqCst);
+                });
+            },
+            &fast(),
+        )
+    });
+    assert_eq!(outcome.failure, Some(Failure::Interrupted));
+    assert_eq!(outcome.exit, Some(Exit::Signal(libc::SIGKILL)));
+    assert!(!group_exists(outcome.pgid.unwrap()));
+    assert!(!outcome.group_left);
+}
+
+#[test]
+fn a_cancel_waits_until_the_group_is_empty() {
+    let dir = TempDir::new();
+    let log = dir.log();
+    let marker = dir.0.join("cancel");
+    fs::write(&marker, "").unwrap();
+    let (flag, reaping) = (AtomicBool::new(false), AtomicBool::new(false));
+    let limits = Limits {
+        kill_wait: Duration::from_millis(50),
+        ..fast()
+    };
+    let outcome = thread::scope(|s| {
+        run_with(
+            &shell("sleep 600", &dir),
+            "test",
+            &log,
+            Interrupt::of_run(&flag, marker),
+            |pgid| {
+                // A member that outlives SIGKILL until this test reaps it.
+                let mut member = Command::new("/bin/sleep")
+                    .arg("600")
+                    .process_group(pgid)
+                    .spawn()
+                    .unwrap();
+                let (flag, reaping) = (&flag, &reaping);
+                s.spawn(move || {
+                    flag.store(true, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(1500));
+                    reaping.store(true, Ordering::SeqCst);
+                    member.wait().unwrap();
+                });
+            },
+            &limits,
+        )
+    });
+    assert!(reaping.load(Ordering::SeqCst), "returned beside the group");
+    assert_eq!(outcome.failure, Some(Failure::Interrupted));
+    assert!(!outcome.group_left);
+}
+
 #[test]
 fn interrupt_before_start_runs_nothing() {
     let dir = TempDir::new();
@@ -649,6 +722,58 @@ fn normal_exit_leaves_the_group_running() {
     assert!(outcome.group_left && outcome.pipes_open, "{outcome:?}");
     assert!(group_exists(pgid) && !process_gone(first_pid(&outcome)));
     assert!(outcome.elapsed < Duration::from_secs(3), "{outcome:?}");
+}
+
+/// A reader that was held up for longer than its grace, by a slow disk for
+/// example, still takes what the command wrote before it ended.
+#[test]
+fn a_reader_that_is_late_takes_what_is_in_the_pipe() {
+    let dir = TempDir::new();
+    let log = dir.log();
+    let late = AtomicBool::new(true);
+    // The second size is all a pipe holds.
+    for size in [10_000, 64 * 1024] {
+        for held_open in [false, true] {
+            let (pipe, mut writer) = io::pipe().unwrap();
+            writer.write_all(&vec![b'a'; size]).unwrap();
+            let _writer = held_open.then_some(writer);
+            if !held_open {
+                wait_for_hangup(&pipe);
+            }
+            let got = read_pipe(pipe, &log, true, true, &late, fast().poll);
+            assert_eq!(got.capture, vec![b'a'; size]);
+            assert_eq!(got.abandoned, held_open);
+        }
+    }
+    // A process that goes on writing does not hold it up.
+    let (pipe, mut writer) = io::pipe().unwrap();
+    writer.write_all(&[b'a'; 10_000]).unwrap();
+    let more = thread::spawn(move || {
+        for _ in 0..1000 {
+            writer.write_all(&[b'a'; 10_000]).unwrap();
+        }
+    });
+    let got = read_pipe(pipe, &log, true, true, &late, fast().poll);
+    more.join().unwrap();
+    assert!(got.abandoned);
+    assert!((10_000..=2 * 64 * 1024).contains(&got.capture.len()));
+}
+
+/// Until nobody can write to `pipe` any more: a child that another test is
+/// just spawning holds a copy of every descriptor until its exec.
+fn wait_for_hangup(pipe: &io::PipeReader) {
+    let mut pfd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let start = Instant::now();
+    while pfd.revents & libc::POLLHUP == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "still open");
+        // SAFETY: one valid pollfd for a descriptor that outlives the call.
+        unsafe { libc::poll(&mut pfd, 1, 0) };
+        thread::sleep(Duration::from_millis(1));
+    }
 }
 
 /// The documented limit: `set -m` gives the background job its own group,

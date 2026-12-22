@@ -1,10 +1,12 @@
 //! Fakes for the engine's caller-supplied parts, and a harness that runs a
 //! flow in a temporary handoff root.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +18,7 @@ use strata_types::{Code, RepoName, RunId, StrataError};
 
 use crate::cutoff::{Clock, LocalTime};
 use crate::exec::Limits;
-use crate::run::{Notice, Notifier, RunFile};
+use crate::run::{Notice, Notifier, Queue, RunFile};
 use crate::runner::{
     self, Context, Engine, Host, LockRequest, Locks, NewRun, Proposal, ProposalState, RepoPaths,
     Resume,
@@ -240,6 +242,8 @@ pub(super) fn pending_on_disk(disk: &Value, seq: u64, event_id: &str) -> bool {
 
 // ----- locks and host ------------------------------------------------------
 
+type ReleaseHook = Box<dyn FnMut(&str)>;
+
 #[derive(Default)]
 pub(super) struct FakeLocks {
     pub(super) busy: BTreeSet<String>,
@@ -247,6 +251,21 @@ pub(super) struct FakeLocks {
     pub(super) calls: Vec<String>,
     /// Number of `enqueue` polls that report `can_claim: false` before promoting.
     pub(super) queue_waits: usize,
+    /// What the next `enqueue` polls fail with, before any of them succeeds.
+    pub(super) queue_errors: VecDeque<StrataError>,
+    /// Called on every `enqueue`, before it answers.
+    pub(super) on_enqueue: Option<Box<dyn FnMut()>>,
+    /// What the next `release` calls fail with.
+    pub(super) release_errors: VecDeque<StrataError>,
+    /// The run whose lease of the lock expired without a release.
+    pub(super) lapsed_run: Option<RunId>,
+    /// Called with the name of every released lock.
+    pub(super) on_release: Option<ReleaseHook>,
+}
+
+/// What the CLI's lock client returns while the daemon cannot answer.
+pub(super) fn away(reason: &str) -> StrataError {
+    StrataError::new(Code::Busy, "the daemon is away").with_detail(json!({"reason": reason}))
 }
 
 impl Locks for FakeLocks {
@@ -268,16 +287,27 @@ impl Locks for FakeLocks {
     fn release(&mut self, name: &str, lease_id: Option<&str>) -> Result<()> {
         assert_eq!(lease_id, Some(format!("lease-{name}").as_str()));
         self.calls.push(format!("release {name}"));
-        Ok(())
+        if let Some(hook) = &mut self.on_release {
+            hook(name);
+        }
+        self.release_errors.pop_front().map_or(Ok(()), Err)
     }
 
     fn enqueue(
         &mut self,
         request: &LockRequest<'_>,
-        settle_secs: u32,
+        queue: Queue,
     ) -> Result<crate::runner::QueueStatus> {
-        self.calls
-            .push(format!("enqueue {} settle={settle_secs}", request.name));
+        self.calls.push(format!(
+            "enqueue {} settle={}",
+            request.name, queue.settle_secs
+        ));
+        if let Some(hook) = &mut self.on_enqueue {
+            hook();
+        }
+        if let Some(e) = self.queue_errors.pop_front() {
+            return Err(e);
+        }
         if self.queue_waits > 0 {
             self.queue_waits -= 1;
             return Ok(crate::runner::QueueStatus {
@@ -285,6 +315,7 @@ impl Locks for FakeLocks {
                 promoted: false,
                 can_claim: false,
                 ready_in_ms: None,
+                lapsed_run: None,
             });
         }
         Ok(crate::runner::QueueStatus {
@@ -292,6 +323,7 @@ impl Locks for FakeLocks {
             promoted: true,
             can_claim: !self.busy.contains(request.name),
             ready_in_ms: Some(0),
+            lapsed_run: self.lapsed_run.clone(),
         })
     }
 
@@ -313,6 +345,8 @@ pub(super) struct FakeHost {
     pub(super) deps: Vec<Proposal>,
     /// `proposals` fails with this, if set.
     pub(super) deps_down: bool,
+    /// How many `repo_paths` calls fail before one succeeds.
+    pub(super) repo_failures: usize,
 }
 
 impl Host for FakeHost {
@@ -321,6 +355,10 @@ impl Host for FakeHost {
     }
 
     fn repo_paths(&mut self, _repo: &RepoName) -> Result<RepoPaths> {
+        if self.repo_failures > 0 {
+            self.repo_failures -= 1;
+            return Err(StrataError::new(Code::Busy, "store busy"));
+        }
         Ok(RepoPaths {
             workspace: self.workspace.clone(),
             main: self.workspace.join("main"),
@@ -364,6 +402,15 @@ pub(super) fn fast() -> Limits {
         kill_wait: Duration::from_secs(3),
         reader_grace: Duration::from_millis(300),
     }
+}
+
+/// A step that outlived its runner: a process that leads its own group.
+pub(super) fn leftover_step() -> Child {
+    Command::new("/bin/sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap()
 }
 
 /// A flow named `demo` with these steps and top-level fields.
@@ -412,6 +459,7 @@ impl Harness {
                 origin_reads: 0,
                 deps: Vec::new(),
                 deps_down: false,
+                repo_failures: 0,
             },
             interrupt: Arc::new(AtomicBool::new(false)),
             context,
@@ -463,6 +511,46 @@ impl Harness {
         )
         .with_limits(fast());
         runner::resume(&mut engine, &self.context, flow, options)
+    }
+
+    /// What `flow run --detach` does before it starts the child.
+    pub(super) fn prepare_detached(&mut self, flow: &Flow, new: NewRun) -> Result<RunFile> {
+        retry_busy(|| {
+            runner::prepare_detached(&self.clock, &self.context.layout, flow, new.clone())
+        })
+    }
+
+    /// The detached child's whole run.
+    pub(super) fn run_detached(&mut self, flow: &Flow) -> Result<RunFile> {
+        retry_busy(|| self.try_run_detached(flow))
+    }
+
+    /// One attempt, without [`retry_busy`].
+    pub(super) fn try_run_detached(&mut self, flow: &Flow) -> Result<RunFile> {
+        let mut engine = Engine::new(
+            &self.clock,
+            &mut self.notifier,
+            &mut self.locks,
+            &mut self.host,
+            &self.interrupt,
+        )
+        .with_limits(fast());
+        runner::run_detached(&mut engine, &self.context, flow)
+    }
+
+    /// `flow cancel` of a run without a live runner.
+    pub(super) fn cancel_offline(&mut self, flow: &Flow) -> Result<RunFile> {
+        retry_busy(|| {
+            let mut engine = Engine::new(
+                &self.clock,
+                &mut self.notifier,
+                &mut self.locks,
+                &mut self.host,
+                &self.interrupt,
+            )
+            .with_limits(fast());
+            runner::cancel_offline(&mut engine, &self.context, flow)
+        })
     }
 
     pub(super) fn disk(&self) -> Value {

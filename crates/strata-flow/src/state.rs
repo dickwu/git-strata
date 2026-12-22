@@ -1,4 +1,4 @@
-//! The run state machine (§1.4): five states, the closed list of reasons,
+//! The run state machine (§1.4): the states, the closed list of reasons,
 //! and which transitions exist. Every transition is recorded in `run.json`
 //! before its webhook event is sent; see [`crate::run`].
 
@@ -212,7 +212,8 @@ pub fn check_transition(
                     | WaitUntilTimeout
             )
         ),
-        (Some(WaitingHuman | Parked), Running) => reason.is_none(),
+        // `flow resume`; a `--queue` run waits its turn again first.
+        (Some(WaitingHuman | Parked), Running | Queued) => reason.is_none(),
         (Some(WaitingHuman | Parked), Failed) => reason == Some(Aborted),
         _ => false,
     };

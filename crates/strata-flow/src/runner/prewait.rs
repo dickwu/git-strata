@@ -12,8 +12,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::{Duration, Instant};
 
-use crate::cutoff::{Cutoff, CutoffCheck, check_cutoff};
-use crate::exec::{self, Exit, Program, RunLog, Spec};
+use crate::cutoff::{Cutoff, check_cutoff};
+use crate::envelope::StepError;
+use crate::exec::{self, Program, RunLog, Spec};
 use crate::prewait::same_process_alive;
 use crate::run::{PrewaitPhase, timestamp};
 use crate::template::render_env;
@@ -42,9 +43,10 @@ impl Runner<'_, '_> {
         if pre.phase == PrewaitPhase::Done {
             return Ok(true);
         }
-        // Only before step 1 has started.
-        let cursor = &self.file().cursor;
-        if cursor.step != 1 || !self.file().steps.is_empty() {
+        // Only before step 1 has started. `flow resume --rerun` or `--skip`
+        // records the step without starting it.
+        let file = self.file();
+        if file.cursor.step != 1 || file.steps.iter().any(|r| r.attempts > 0) {
             self.set_prewait(PrewaitPhase::Done, Some("step 1 already started".into()))?;
             return Ok(true);
         }
@@ -107,7 +109,6 @@ impl Runner<'_, '_> {
                     "{} (while in the pre-wait before step 1)",
                     super::cutoff_summary(check, cutoff)
                 );
-                let _ = CutoffCheck::Open;
                 return Ok(Some(Halt::Cutoff(reason, summary)));
             }
         }
@@ -116,9 +117,9 @@ impl Runner<'_, '_> {
 
     fn stop_prewait(&mut self, halt: Halt) -> Result<()> {
         match halt {
-            Halt::Cancel => self.cancel(None),
+            Halt::Cancel => self.cancel(None, |_| {}),
             Halt::Interrupted => self.park(Reason::Interrupted, None, |_| {}),
-            Halt::LockLost(name) => self.park_lock(Reason::LockLost, &name, None),
+            Halt::LockLost(name) => self.park_lock_lost(&name, None),
             Halt::Cutoff(reason, summary) => {
                 let info = self.stop_info(None, summary, self.resume_action());
                 self.stop(RunState::Parked, Some(reason), false, info, None, |_| {})
@@ -164,15 +165,15 @@ impl Runner<'_, '_> {
     /// `false` once stopped.
     fn wait_for_pid(&mut self, target: &crate::run::WaitPid, phase: PrewaitPhase) -> Result<bool> {
         let pid = target.pid;
+        let waiting =
+            || same_process_alive(pid, target.identity.as_deref(), target.start.as_deref());
         let mut settling = phase == PrewaitPhase::WaitPidSettle;
         if target.gone_at_start && !settling {
             // Already finished before the run started: proceed without the
             // post-exit settle delay.
             self.log_prewait(&format!("pid {pid} had already exited at flow run"));
         } else if !settling {
-            if (target.start.is_none() && crate::prewait::process_gone(pid))
-                || !same_process_alive(pid, target.start.as_deref())
-            {
+            if !waiting() {
                 self.log_prewait(&format!("pid {pid} has already exited"));
             } else {
                 self.set_prewait(
@@ -185,7 +186,7 @@ impl Runner<'_, '_> {
                         self.stop_prewait(halt)?;
                         return Ok(false);
                     }
-                    if !same_process_alive(pid, target.start.as_deref()) {
+                    if !waiting() {
                         self.log_prewait(&format!("pid {pid} exited (or its PID was reused)"));
                         break;
                     }
@@ -213,8 +214,6 @@ impl Runner<'_, '_> {
     fn wait_until(&mut self, wait: &crate::WaitUntil) -> Result<bool> {
         let interval = Duration::from_secs(wait.interval_secs.max(1));
         let settle = Duration::from_secs(wait.settle_secs);
-        let started = Instant::now();
-        let deadline = wait.timeout_secs.map(|t| started + Duration::from_secs(t));
         self.set_prewait(
             PrewaitPhase::WaitUntil,
             Some("waiting for wait_until to exit 0".into()),
@@ -223,28 +222,34 @@ impl Runner<'_, '_> {
         let log_path = self.context.layout.flow().join("prewait.log");
         let mut stable_since: Option<Instant> = None;
         let mut probes = self.file().prewait.as_ref().map_or(0, |p| p.probes);
+        // From here on: a slow write above must not cost the first probe.
+        let started = Instant::now();
+        let deadline = wait.timeout_secs.map(|t| started + Duration::from_secs(t));
         loop {
             if let Some(halt) = self.prewait_halt()? {
                 self.stop_prewait(halt)?;
                 return Ok(false);
             }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if left == Some(Duration::ZERO) {
                 return self.timeout_prewait(wait.timeout_secs.unwrap_or(0));
             }
-            let spec = self.probe_spec(wait)?;
             probes += 1;
-            let log = RunLog::open(&log_path)?;
-            let outcome = exec::run(
-                &spec,
-                &format!("wait_until probe {probes}"),
-                &log,
-                self.engine.interrupt,
-                |_| {},
-            );
-            let ok = outcome.succeeded();
-            let exit = match outcome.exit {
-                Some(Exit::Code(code)) => Some(code),
-                _ => None,
+            let ready = self
+                .probe_spec(wait, left)
+                .and_then(|spec| Ok((spec, RunLog::open(&log_path)?)));
+            let (ok, exit) = match ready {
+                Ok((spec, log)) => {
+                    let label = format!("wait_until probe {probes}");
+                    let outcome = exec::run(&spec, &label, &log, self.interrupt(), |_| {});
+                    (outcome.succeeded(), super::exit_code(&outcome))
+                }
+                // For example a store that is busy: the next probe may do better.
+                Err(e) => {
+                    let why = super::error_suffix(&StepError::of_error(&e));
+                    self.log_prewait(&format!("wait_until probe {probes}: not started{why}"));
+                    (false, None)
+                }
             };
             self.update(|file| {
                 if let Some(pre) = file.prewait.as_mut() {
@@ -315,9 +320,16 @@ impl Runner<'_, '_> {
 
     /// The probe: the rendered shell command in the run directory, with the
     /// flow's `env` and the runner's own variables, inheriting the runner's
-    /// environment.
-    fn probe_spec(&mut self, wait: &crate::WaitUntil) -> Result<Spec> {
-        let vars = self.step_vars(1, &self.flow.steps[0])?;
+    /// environment. It gets the default step timeout, but no more than what
+    /// is `left` of the wait.
+    fn probe_spec(&mut self, wait: &crate::WaitUntil, left: Option<Duration>) -> Result<Spec> {
+        let mut vars = self.step_vars(1, &self.flow.steps[0])?;
+        let mut templates = std::iter::once(&wait.command).chain(self.flow.env.values());
+        if !vars.contains_key("origin_head")
+            && templates.any(|t| super::names_root(t, "origin_head"))
+        {
+            vars.insert("origin_head".into(), self.engine.host.origin_head()?);
+        }
         let script = render_shell(&wait.command, &vars)?;
         let host = &*self.engine.host;
         let lookup = |name: &str| host.env_var(name);
@@ -337,11 +349,12 @@ impl Runner<'_, '_> {
         if let Some(session) = &file.session {
             env.insert("STRATA_SESSION".into(), session.to_string());
         }
+        let timeout = Duration::from_secs(self.flow.defaults.timeout_secs.max(1));
         Ok(Spec {
             program: Program::Shell(script),
             cwd: self.context.layout.run_dir().to_path_buf(),
             env,
-            timeout: Duration::from_secs(self.flow.defaults.timeout_secs.max(1)),
+            timeout: left.map_or(timeout, |left| timeout.min(left)),
             capture: None,
         })
     }

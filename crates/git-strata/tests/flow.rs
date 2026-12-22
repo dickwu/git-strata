@@ -6,8 +6,11 @@
 mod support;
 
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -461,7 +464,10 @@ fn flow_sources_never_open_a_terminal_and_clap_has_no_bypass() {
     ];
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = vec![crates.join("git-strata/src/flow.rs")];
-    let mut dirs = vec![crates.join("strata-flow/src")];
+    let mut dirs = vec![
+        crates.join("strata-flow/src"),
+        crates.join("git-strata/src/flow"),
+    ];
     while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir).unwrap().flatten() {
             let path = entry.path();
@@ -996,6 +1002,7 @@ fn queue_serializes_detached_runs_fifo_and_status_exposes_queue_and_holder() {
             .find(|e| e["run_id"] == r2)
             .unwrap();
         assert_eq!(r2_entry["state"], "queued");
+        assert_eq!(r2_entry["stale"], false);
         assert_eq!(r2_entry["queue"]["position"], 1);
         assert_eq!(r2_entry["queue"]["holder"]["run_id"], r1);
 
@@ -1180,6 +1187,7 @@ fn wait_pid_waits_until_the_process_exits_then_runs_step_1() {
     assert_eq!(file["prewait"]["phase"], "done");
     assert_eq!(file["prewait"]["wait_pid"]["pid"], child.id());
     assert!(file["prewait"]["wait_pid"]["start"].is_string());
+    assert!(file["prewait"]["wait_pid"]["identity"].is_string());
 }
 
 #[test]
@@ -1310,4 +1318,535 @@ fn wait_until_is_polled_by_the_cli_before_step_1() {
     let file = cli_run_json(&home, out["run_id"].as_str().unwrap());
     assert_eq!(file["prewait"]["phase"], "done");
     assert!(file["prewait"]["probes"].as_u64().unwrap() >= 2);
+}
+
+fn eventually(secs: u64, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while !done() {
+        assert!(Instant::now() < deadline, "not within {secs} s: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A `run.json` of the daemon fixture, whose root is not under HOME.
+fn live_run_json(live: &support::live::Live, run_id: &str) -> Value {
+    let path = live.root.join("handoff").join(run_id).join("flow/run.json");
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn spawn(home: &Home, args: &[&str]) -> Child {
+    home.cmd(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// What the child printed; it has `secs` to finish.
+#[track_caller]
+fn finish(mut child: Child, secs: u64) -> Run {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut finished = false;
+    while !finished && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        finished = child.try_wait().unwrap().is_some();
+    }
+    if !finished {
+        child.kill().unwrap();
+    }
+    let out = Run::from(child.wait_with_output().unwrap());
+    assert!(finished, "still running after {secs} s: {out:?}");
+    out
+}
+
+fn terminate(child: &Child) {
+    // SAFETY: the child was started by this test and not waited for yet.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+}
+
+/// A shell loop that ends once `file` exists, or after 30 s.
+fn until_exists(file: &Path) -> String {
+    format!(
+        "n=0; while [ ! -f '{}' ] && [ $n -lt 300 ]; do sleep 0.1; n=$((n+1)); done",
+        file.display()
+    )
+}
+
+/// The only run under `<root>/handoff`, once its `run.json` exists.
+fn only_run(home: &Home) -> Option<String> {
+    let entries = fs::read_dir(root(home).join("handoff")).ok()?;
+    entries.flatten().find_map(|e| {
+        let written = e.path().join("flow/run.json").is_file();
+        written.then(|| e.file_name().to_string_lossy().into_owned())
+    })
+}
+
+/// Every file of the run's `flow/` directory with its contents.
+fn flow_files(home: &Home, run_id: &str) -> Vec<(String, String)> {
+    let dir = root(home).join("handoff").join(run_id).join("flow");
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, fs::read_to_string(e.path()).unwrap())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// As the runner sees it: also while members are dead but not reaped yet, which
+/// is what `EPERM` means here.
+fn group_alive(pgid: i32) -> bool {
+    // SAFETY: signal 0 only checks that the group exists.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// A fake daemon with a lock queue: `enqueue(n)` is its reply to poll `n`.
+fn queue_daemon(home: &Home, enqueue: impl Fn(usize) -> Value + Send + 'static) -> FakeDaemon {
+    let polls = AtomicUsize::new(0);
+    FakeDaemon::start(&home.socket(), move |q| {
+        let data = match (q["method"].as_str(), q["params"]["op"].as_str()) {
+            (Some("daemon_status"), _) => json!({"features": [
+                "flow.lock", "flow.queue", "envelope.client", "envelope.request_id",
+            ]}),
+            (_, Some("enqueue")) => enqueue(polls.fetch_add(1, Ordering::SeqCst)),
+            (_, Some("acquire")) => json!({
+                "lease_id": "0123456789abcdef0123456789abcdef", "ttl_s": 120,
+            }),
+            _ => json!({}),
+        };
+        json!({"id": q["id"], "ok": true, "data": data})
+    })
+}
+
+fn its_turn(yes: bool) -> Value {
+    json!({
+        "position": 1, "promoted": yes, "can_claim": yes,
+        "ready_in_ms": yes.then_some(0),
+    })
+}
+
+fn enqueues(daemon: &FakeDaemon) -> Vec<Value> {
+    let mut all = daemon.operations();
+    all.retain(|q| q["params"]["op"] == "enqueue");
+    all
+}
+
+/// A flow of one step `one` under the flow lock `rel`.
+fn write_locked_flow(home: &Home, name: &str, run: &str) {
+    let steps = json!([{"name": "one", "run": run}]);
+    write_flow(home, name, flow(name, json!({"lock": "rel"}), steps));
+}
+
+#[test]
+fn a_detached_runner_that_cannot_start_is_reported_and_leaves_a_stale_run() {
+    let home = with_store();
+    write_locked_flow(&home, "bg", "true");
+    // The daemon changes between the parent's look at it and the child's.
+    let probes = AtomicUsize::new(0);
+    let _daemon = FakeDaemon::start(&home.socket(), move |q| {
+        let features = match probes.fetch_add(1, Ordering::SeqCst) {
+            0 => json!(["flow.lock"]),
+            _ => json!([]),
+        };
+        json!({"id": q["id"], "ok": true, "data": {"features": features}})
+    });
+    let r = home.run(&["flow", "run", "bg", "--detach"]);
+    let env = refused(&r, "Unsupported", "daemon_too_old");
+    assert_eq!(env["error"]["detail"]["feature"], "flow.lock");
+    assert_eq!(env["data"]["state"], "queued");
+    let log = fs::read_to_string(env["data"]["log"].as_str().unwrap()).unwrap();
+    assert!(log.contains("daemon_too_old"), "{log}");
+
+    let run_id = env["data"]["run_id"].as_str().unwrap();
+    let status = home.run(&["flow", "status", run_id]).ok();
+    assert_eq!(status["runs"][0]["state"], "queued");
+    assert_eq!(status["runs"][0]["stale"], true);
+    let canceled = home.run(&["flow", "cancel", run_id]).ok();
+    assert_eq!(canceled["state"], "canceled");
+}
+
+#[test]
+fn a_detached_run_does_not_keep_its_launch_session_in_use() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    let started = live.home.path().join("started");
+    let go = live.home.path().join("go");
+    let run = format!("touch '{}'; {}", started.display(), until_exists(&go));
+    write_flow(
+        &live.home,
+        "bg",
+        flow("bg", json!({}), json!([{"name": "work", "run": run}])),
+    );
+    live.serve(|_| {
+        let session = live.new_session("PROJ-7", "tool");
+        let ws = live.ws(&session, "tool");
+        let launched = live.run_in(&ws, &["flow", "run", "bg", "--detach"]).ok();
+        eventually(10, "the step starts", || started.exists());
+        live.run(&["rm", "--session", session.as_str()]).ok();
+        assert!(!ws.exists());
+        fs::write(&go, "").unwrap();
+        let run_id = launched["run_id"].as_str().unwrap();
+        wait_for_state(&live, run_id, &["completed"], Duration::from_secs(15));
+    });
+}
+
+#[test]
+fn a_detached_runner_does_not_keep_the_callers_descriptors_open() {
+    let home = with_store();
+    let go = home.path().join("go");
+    write_flow(
+        &home,
+        "bg",
+        flow(
+            "bg",
+            json!({}),
+            json!([{"name": "work", "run": until_exists(&go)}]),
+        ),
+    );
+    let mut cmd = home.cmd(&["flow", "run", "bg", "--detach"]);
+    // `3>&1`, on the first free descriptor from 3 up.
+    // SAFETY: fcntl is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(|| match libc::fcntl(1, libc::F_DUPFD, 3) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    // Reads stdout until every copy of it is closed.
+    let launched = Run::from(cmd.output().unwrap()).ok();
+    let run_id = launched["run_id"].as_str().unwrap();
+    assert_ne!(
+        run_json(&home, run_id)["state"],
+        "completed",
+        "the caller waited for the whole run"
+    );
+    fs::write(&go, "").unwrap();
+    eventually(15, "the run completes", || {
+        run_json(&home, run_id)["state"] == "completed"
+    });
+}
+
+#[test]
+fn cancel_outlasts_a_step_that_ignores_sigterm_and_can_be_repeated() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    let started = live.home.path().join("started");
+    write_locked_flow(
+        &live.home,
+        "stubborn",
+        &format!(
+            "trap '' TERM; touch '{}'; {}",
+            started.display(),
+            until_exists(&live.home.path().join("never"))
+        ),
+    );
+    live.serve(|_| {
+        let launched = live.run(&["flow", "run", "stubborn", "--detach"]).ok();
+        let run_id = launched["run_id"].as_str().unwrap();
+        let mut pgid = None;
+        eventually(10, "the step ignores SIGTERM", || {
+            pgid = live_run_json(&live, run_id)["cursor"]["pgid"].as_i64();
+            started.exists() && pgid.is_some()
+        });
+        let pgid = pgid.unwrap() as i32;
+        let canceled = live.run(&["flow", "cancel", run_id]).ok();
+        assert_eq!(canceled["state"], "canceled");
+        assert!(!group_alive(pgid), "the step outlived the cancel");
+        let step = live_run_json(&live, run_id)["steps"][0].clone();
+        assert_eq!(step["status"], "failed");
+        assert_eq!(step["reason"], "interrupted");
+        let status = live.run(&["flow", "status", "--all"]).ok();
+        assert_eq!(status["locks"], json!([]));
+
+        let again = live.run(&["flow", "cancel", run_id]).ok();
+        let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert_eq!(again["state"], "canceled");
+        assert_eq!(keys(&again), keys(&canceled));
+        assert_eq!(again["signaled_pid"], Value::Null);
+    });
+}
+
+#[test]
+fn cancel_is_refused_while_the_step_of_a_dead_runner_still_runs() {
+    let home = with_store();
+    let go = home.path().join("go");
+    write_flow(
+        &home,
+        "w",
+        flow(
+            "w",
+            json!({}),
+            json!([{"name": "work", "run": until_exists(&go)}]),
+        ),
+    );
+    let mut runner = home
+        .cmd(&["flow", "run", "w"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut step = None;
+    eventually(20, "the step starts", || {
+        step = only_run(&home).and_then(|id| {
+            let pgid = run_json(&home, &id)["cursor"]["pgid"].as_i64()?;
+            Some((id, pgid as i32))
+        });
+        step.is_some()
+    });
+    let (run_id, pgid) = step.unwrap();
+    runner.kill().unwrap();
+    runner.wait().unwrap();
+
+    let before = flow_files(&home, &run_id);
+    let r = home.run(&["flow", "cancel", &run_id]);
+    let env = refused(&r, "Busy", "flow_step_still_running");
+    assert_eq!(env["error"]["detail"]["pgid"], pgid);
+    assert_eq!(
+        flow_files(&home, &run_id),
+        before,
+        "a refused cancel writes nothing"
+    );
+    // SAFETY: signal 0 only checks that the group exists.
+    assert_eq!(unsafe { libc::killpg(pgid, 0) }, 0, "the step still runs");
+
+    fs::write(&go, "").unwrap();
+    eventually(10, "the step ends", || !group_alive(pgid));
+    let canceled = home.run(&["flow", "cancel", &run_id]).ok();
+    assert_eq!(canceled["state"], "canceled");
+}
+
+#[test]
+fn cancel_needs_the_daemon_to_free_a_suspended_lock() {
+    let home = with_store();
+    write_flow(
+        &home,
+        "g",
+        flow(
+            "g",
+            json!({"lock": "rel", "lock_hold_secs": 600}),
+            json!([step("publish", json!({}))]),
+        ),
+    );
+    script(
+        &home,
+        "publish",
+        &format!(
+            "echo '{}'\nexit 1\n",
+            refusal("NotTty", "not_tty", "publish")
+        ),
+    );
+    let daemon = lock_daemon(&home, false);
+    let r = home.run(&["flow", "run", "g"]);
+    let env = refused(&r, "NotTty", "flow_waiting_human");
+    let run_id = env["data"]["run_id"].as_str().unwrap();
+    drop(daemon);
+
+    let before = flow_files(&home, run_id);
+    let r = home.run(&["flow", "cancel", run_id]);
+    refused(&r, "Busy", "daemon_down");
+    assert_eq!(
+        flow_files(&home, run_id),
+        before,
+        "a refused cancel writes nothing"
+    );
+
+    fs::remove_file(home.socket()).unwrap();
+    let daemon = lock_daemon(&home, false);
+    let canceled = home.run(&["flow", "cancel", run_id]).ok();
+    assert_eq!(canceled["state"], "canceled");
+    let release = daemon.operations().last().unwrap()["params"].clone();
+    assert_eq!(release["op"], "release");
+    assert_eq!(release["lease_id"], "0123456789abcdef0123456789abcdef");
+}
+
+#[test]
+fn queue_options_need_a_flow_lock() {
+    let home = with_store();
+    write_flow(
+        &home,
+        "free",
+        flow("free", json!({}), json!([{"name": "one", "run": "true"}])),
+    );
+    for args in [vec!["--queue"], vec!["--settle-secs", "5"]] {
+        let r = home.run(&[vec!["flow", "run", "free"], args].concat());
+        refused(&r, "InvalidInput", "flow_queue_needs_lock");
+    }
+    assert!(!root(&home).join("handoff").exists());
+}
+
+#[test]
+fn the_settle_time_passes_once() {
+    let home = with_store();
+    write_locked_flow(&home, "q", "true");
+    let polled = home.path().join("polled");
+    // It lives until `flow run` has seen it alive and asks for the lock.
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", &until_exists(&polled)])
+        .spawn()
+        .unwrap();
+    let daemon = queue_daemon(&home, move |_| {
+        fs::write(&polled, "").unwrap();
+        its_turn(true)
+    });
+    let pid = child.id().to_string();
+    let args = [
+        "flow",
+        "run",
+        "q",
+        "--queue",
+        "--wait-pid",
+        &pid,
+        "--settle-secs",
+        "2",
+    ];
+    // It passes after the process, so the lock itself needs none.
+    let run_id = home.run(&args).ok()["run_id"].as_str().unwrap().to_owned();
+    child.wait().unwrap();
+    assert_eq!(
+        run_json(&home, &run_id)["prewait"]["wait_pid"]["settle_secs"],
+        2
+    );
+    // The process is gone from the start: only the lock is left to settle.
+    home.run(&args).ok();
+    let settle: Vec<Value> = enqueues(&daemon)
+        .iter()
+        .map(|q| q["params"]["settle_secs"].clone())
+        .collect();
+    assert_eq!(settle, [0, 2]);
+}
+
+#[test]
+fn a_queue_poll_is_one_plain_request_with_the_time_the_wait_began() {
+    let home = with_store();
+    write_locked_flow(&home, "q", "true");
+    let daemon = queue_daemon(&home, |n| its_turn(n >= 3));
+    let launched = home.run(&["flow", "run", "q", "--detach", "--queue"]).ok();
+    let run_id = launched["run_id"].as_str().unwrap();
+    let since = run_json(&home, run_id)["queue"]["since_ms"].clone();
+    assert!(since.is_u64());
+    eventually(15, "the run completes", || {
+        run_json(&home, run_id)["state"] == "completed"
+    });
+    let requests = daemon.requests();
+    let is_poll = |q: &Value| q["params"]["op"] == "enqueue";
+    let first = requests.iter().position(is_poll).unwrap();
+    let last = requests.iter().rposition(is_poll).unwrap();
+    assert_eq!(last - first, 3, "nothing goes with a poll: {requests:?}");
+    for poll in &requests[first..=last] {
+        assert_eq!(poll["params"]["queued_at_ms"], since, "{poll}");
+        // Repeating a poll is harmless, so the daemon need not remember it.
+        assert_eq!(poll.get("request_id"), None, "{poll}");
+    }
+}
+
+#[test]
+fn a_queued_run_can_be_stopped_while_the_daemon_hangs() {
+    struct Resume(Arc<AtomicBool>);
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let home = with_store();
+    write_locked_flow(&home, "q", "true");
+    let hangs = Arc::new(AtomicBool::new(true));
+    let hung = hangs.clone();
+    let daemon = queue_daemon(&home, move |_| {
+        while hung.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        its_turn(false)
+    });
+    let resume = Resume(hangs);
+    let child = spawn(&home, &["flow", "run", "q", "--queue"]);
+    eventually(15, "the run polls", || !enqueues(&daemon).is_empty());
+    terminate(&child);
+    let out = finish(child, 25);
+    drop(resume);
+    assert_eq!(out.code, 143, "{out:?}");
+    let env = refused(&out, "Busy", "flow_parked");
+    assert_eq!(env["error"]["detail"]["cause"], "interrupted");
+}
+
+#[test]
+fn a_resumed_queue_run_waits_its_turn_again() {
+    let home = with_store();
+    write_locked_flow(&home, "q", "true");
+    let daemon = queue_daemon(&home, |_| its_turn(false));
+    let child = spawn(&home, &["flow", "run", "q", "--queue"]);
+    eventually(15, "the run polls", || !enqueues(&daemon).is_empty());
+    terminate(&child);
+    let env = refused(&finish(child, 15), "Busy", "flow_parked");
+    let run_id = env["data"]["run_id"].as_str().unwrap();
+    let since = enqueues(&daemon)[0]["params"]["queued_at_ms"].clone();
+    drop(daemon);
+
+    fs::remove_file(home.socket()).unwrap();
+    let old = lock_daemon(&home, false);
+    let r = finish(spawn(&home, &["flow", "resume", run_id]), 15);
+    let env = refused(&r, "Unsupported", "daemon_too_old");
+    assert_eq!(env["error"]["detail"]["feature"], "flow.queue");
+    assert_eq!(run_json(&home, run_id)["state"], "parked");
+    drop(old);
+
+    fs::remove_file(home.socket()).unwrap();
+    let daemon = queue_daemon(&home, |_| its_turn(true));
+    let data = home.run(&["flow", "resume", run_id]).ok();
+    assert_eq!(data["state"], "completed");
+    // The time it lay parked does not count.
+    let again = enqueues(&daemon)[0]["params"]["queued_at_ms"].clone();
+    assert!(again.as_u64() > since.as_u64(), "{again} after {since}");
+}
+
+#[test]
+fn queued_runs_start_in_launch_order_across_a_daemon_restart() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
+    let order = live.home.path().join("order.log");
+    let started = live.home.path().join("started");
+    let go = live.home.path().join("go");
+    let say = |what: &str| format!("echo {what} >> '{}'", order.display());
+    let hold = format!(
+        "{}; touch '{}'; {}; {}",
+        say("1-start"),
+        started.display(),
+        until_exists(&go),
+        say("1-end")
+    );
+    write_locked_flow(&live.home, "first", &hold);
+    write_locked_flow(&live.home, "second", &say("2"));
+    write_locked_flow(&live.home, "third", &say("3"));
+    let launch = |name: &str| {
+        let data = live.run(&["flow", "run", name, "--detach", "--queue"]).ok();
+        data["run_id"].as_str().unwrap().to_owned()
+    };
+    let runs = live.serve(|_| {
+        let first = launch("first");
+        eventually(10, "the first step starts", || started.exists());
+        let runs = [first, launch("second"), launch("third")];
+        eventually(10, "both runs are queued", || {
+            let status = live.run(&["flow", "status", "--all"]).ok();
+            status["queues"][0]["waiters"]
+                .as_array()
+                .is_some_and(|w| w.len() == 2)
+        });
+        runs
+    });
+    // Long enough for each of them to find no daemon.
+    std::thread::sleep(Duration::from_secs(3));
+    for run in &runs[1..] {
+        assert_eq!(live_run_json(&live, run)["state"], "queued");
+    }
+    live.serve(|_| {
+        fs::write(&go, "").unwrap();
+        for run in &runs {
+            wait_for_state(&live, run, &["completed"], Duration::from_secs(40));
+        }
+    });
+    let lines = fs::read_to_string(&order).unwrap();
+    assert_eq!(
+        lines.lines().collect::<Vec<_>>(),
+        ["1-start", "1-end", "2", "3"]
+    );
 }
