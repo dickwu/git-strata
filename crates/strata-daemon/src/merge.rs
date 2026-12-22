@@ -45,8 +45,12 @@ pub(crate) fn merge(d: &Daemon<'_>, trackers: &Trackers<'_>, p: &MergeParams) ->
                 d.du.hold_sessions(&[p.into.as_str()], HOLD_WAIT)
             })
             .transpose()?;
+        // Read before, so that no later error can hide what the merge did.
+        let sides = active(d, p)?;
         let merged = with_move_cwd(policy, || {
-            lending(d, trackers, p, |lent| d.sessions.merge_fork(&ask, lent))
+            lending(trackers, sides.as_ref(), |lent| {
+                d.sessions.merge_fork(&ask, lent)
+            })
         });
         // A Tracker knows the workspace it was made for, not the one that is in
         // its place now. After an error either may be there.
@@ -54,10 +58,9 @@ pub(crate) fn merge(d: &Daemon<'_>, trackers: &Trackers<'_>, p: &MergeParams) ->
             Ok(done) => done.replaced(repo),
             Err(_) => !p.dry_run,
         };
-        if let Some(parent) = active(d, p)?.map(|(_, parent)| parent) {
-            for repo in parent.repos.keys().filter(|repo| replaced(repo)) {
-                trackers.restart(&p.into, repo);
-            }
+        let repos = sides.iter().flat_map(|(_, parent)| parent.repos.keys());
+        for repo in repos.filter(|repo| replaced(repo)) {
+            trackers.restart(&p.into, repo);
         }
         merged
     })?;
@@ -74,19 +77,18 @@ fn active(d: &Daemon<'_>, p: &MergeParams) -> Result<Option<(SessionManifest, Se
     Ok(one(&p.from)?.zip(one(&p.into)?))
 }
 
-/// Run `f` with the Trackers of both sessions.
+/// Run `f` with the Trackers of both sessions, which [`active`] found.
 fn lending(
-    d: &Daemon<'_>,
     trackers: &Trackers<'_>,
-    p: &MergeParams,
+    sides: Option<&(SessionManifest, SessionManifest)>,
     f: impl FnOnce(MergeTrackers<'_>) -> Result<MergeReport>,
 ) -> Result<MergeReport> {
-    let Some((fork, parent)) = active(d, p)? else {
+    let Some((fork, parent)) = sides else {
         // Refused in there; a Tracker would outlive the workspace.
         return f(MergeTrackers::default());
     };
-    trackers.lend(&parent, |parent| {
-        trackers.lend(&fork, |fork| f(MergeTrackers { parent, fork }))
+    trackers.lend(parent, |parent| {
+        trackers.lend(fork, |fork| f(MergeTrackers { parent, fork }))
     })
 }
 
@@ -120,26 +122,23 @@ fn refuse_caller(d: &Daemon<'_>, p: &MergeParams) -> Result<()> {
 /// The reply, or `Conflict`, reason `merge_conflicts`, with the same in its
 /// detail. A dry run only tells, so conflicts are no failure of it.
 fn answer(report: MergeReport) -> Result<Value> {
-    let failed = !report.clean && !report.dry_run;
-    let message = failed.then(|| {
-        let repos = report.repos.iter().filter(|(_, r)| !r.conflicts.is_empty());
-        let repos: Vec<&str> = repos.map(|(repo, _)| repo.as_str()).collect();
-        format!(
-            "{} and {} changed the same files in {}; nothing was merged",
-            report.into,
-            report.from,
-            repos.join(", ")
-        )
-    });
-    let mut reply = reply(report);
-    let Some(message) = message else {
-        return Ok(reply);
-    };
-    reply["reason"] = json!("merge_conflicts");
-    if let Some(next) = reply.as_object_mut().and_then(|r| r.remove("next")) {
-        reply["fix"] = next;
+    if report.clean || report.dry_run {
+        return Ok(reply(report));
     }
-    Err(StrataError::new(Code::Conflict, message).with_detail(reply))
+    let repos = report.repos.iter().filter(|(_, r)| !r.conflicts.is_empty());
+    let repos: Vec<&str> = repos.map(|(repo, _)| repo.as_str()).collect();
+    let message = format!(
+        "{} and {} changed the same files in {}; nothing was merged",
+        report.into,
+        report.from,
+        repos.join(", ")
+    );
+    let mut detail = reply(report);
+    detail["reason"] = json!("merge_conflicts");
+    if let Some(next) = detail.as_object_mut().and_then(|d| d.remove("next")) {
+        detail["fix"] = next;
+    }
+    Err(StrataError::new(Code::Conflict, message).with_detail(detail))
 }
 
 /// The report, with long lists cut, `warnings` that say what to look at, and
@@ -147,8 +146,8 @@ fn answer(report: MergeReport) -> Result<Value> {
 fn reply(report: MergeReport) -> Value {
     let (warnings, next) = (warnings(&report), next(&report));
     let mut room = REGIONS_BYTES;
-    let rows = report.repos.iter();
-    let rows = rows.map(|(repo, r)| (repo.to_string(), row(r.clone(), &mut room)));
+    let rows = report.repos.into_iter();
+    let rows = rows.map(|(repo, r)| (repo.to_string(), row(r, &mut room)));
     let rows = Value::Object(rows.collect());
     let mut reply = json_of(&MergeReport {
         repos: Default::default(),
@@ -213,7 +212,9 @@ fn next(report: &MergeReport) -> String {
     } else if report.dry_run {
         format!("git-strata merge --from {from} --into {into}")
     } else if report.snapshot.is_none() {
-        format!("nothing to do: {into} already had all of it")
+        format!(
+            "nothing to do: {from} did nothing that {into} has not got already. What {into} changed back since stays so; a restore of the whole repo to a checkpoint from before the merge undoes the merge"
+        )
     } else {
         format!("run your checks in {into}, checkpoint, then git-strata publish")
     }
