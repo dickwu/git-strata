@@ -70,7 +70,10 @@ pub(crate) fn validate(ws: &WorkspaceRef, base: &Base) -> Result<std::path::Path
         }
     };
     let Some(w) = rec.manifest.repos.get(ws.repo) else {
-        return Err(StrataError::not_in_session(ws.session.as_str(), ws.repo.as_str()));
+        return Err(StrataError::not_in_session(
+            ws.session.as_str(),
+            ws.repo.as_str(),
+        ));
     };
     if !w.tracked {
         return Err(invalid(
