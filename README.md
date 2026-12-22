@@ -941,7 +941,8 @@ confirmation; publish from the parent as usual afterwards.
   it was.
 - **What stays.** `node_modules`, `.env` and every other ignored file of the parent. When
   the merge changes a lockfile or a manifest, `install_inputs` names it: install again.
-  Stop a dev server that writes into the workspace before you merge.
+  Stop a dev server that writes into the workspace before you merge. A file that one of the
+  two only hides, with a new ignore rule for example, is not taken for a deleted one.
 - **The same base.** The parent must still be on the base the fork was made on. After a
   sync or a publish that moved it, `merge` answers `HeadMoved` `parent_moved`: take a new
   snapshot, fork again and bring the work over by hand. So merge the winner before you

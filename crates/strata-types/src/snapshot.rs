@@ -110,6 +110,10 @@ pub enum UncapturedKind {
     /// Files at a path of `seed_files` that git neither tracks nor ignores.
     /// strata copies only ignored ones, so something else made them.
     SeedFiles,
+    /// Files a fork started with, that it changed and that no scan lists any
+    /// more: an ignore rule or a repository of its own covers them, or the
+    /// index lost them. Only a merge and a comparison can tell.
+    Hidden,
 }
 
 /// A repo's dependencies: what its base was sealed with beside what the

@@ -759,7 +759,7 @@ pub struct SnapshotRepo {
     pub deps: SnapshotDeps,
 }
 pub struct Uncaptured { pub kind: UncapturedKind, pub paths: Vec<RepoPath>, pub count: u64 }
-pub enum UncapturedKind { UntrackedChanges, EmbeddedRepos, SpecialFiles, ModeBits, SeedFiles }
+pub enum UncapturedKind { UntrackedChanges, EmbeddedRepos, SpecialFiles, ModeBits, SeedFiles, Hidden }
 pub struct SnapshotDeps { pub sealed: DepsFacts, pub found: DepsFacts }
 pub struct DepsFacts {
     pub set: Option<DepsSetId>,

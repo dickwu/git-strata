@@ -91,7 +91,7 @@ impl Sessions<'_> {
         work: &SnapshotRecord,
         mut trackers: MergeTrackers<'_>,
     ) -> Result<MergeReport> {
-        let fork = self.snapshot_session(work, sides)?;
+        let fork = self.with_hidden(sides, self.snapshot_session(work, sides)?)?;
         // Before the parent is read: whatever is written there from now on is
         // in what is read, or newer than this.
         let baselines = self.baselines(sides, &fork)?;
@@ -249,7 +249,7 @@ impl Sessions<'_> {
         built: &BTreeMap<RepoName, Built<'_>>,
     ) -> Result<()> {
         self.seams.hit("merge.verify", None)?;
-        let now = self.survey_session(&sides.fork, sides, trackers)?;
+        let now = self.survey_fork(sides, trackers)?;
         let mut moved = BTreeMap::new();
         for (repo, was) in &fork.repos {
             let differ = was.changes.differs_from(&now.repos[repo].changes);

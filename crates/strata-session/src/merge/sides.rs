@@ -1,6 +1,7 @@
 //! The two sessions of a merge, and the states their repos are merged from.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,10 +10,11 @@ use strata_overlay::{
     Base, Blobs, Merge, MergeInput, MergeOptions, MergeState, Overlay, PreviewBlobs, merge_states,
 };
 use strata_store::{ForkRecord, ForkState, SessionRecord, SnapshotRecord, not_a_fork};
-use strata_types::{CheckpointId, Code, RepoConfig, RepoName, StrataError, Uncaptured};
+use strata_types::{CheckpointId, Code, RepoConfig, RepoName, RepoPath, StrataError, Uncaptured};
 
 use super::{MergeAsk, occupied};
 use crate::dispatch::each_repo;
+use crate::hidden::{add_hidden, hidden, without};
 use crate::snapshot::{Capture, SnapshotTrackers};
 use crate::{Result, Sessions};
 
@@ -51,6 +53,18 @@ impl Side<'_> {
     pub(super) fn folds_names(&self) -> bool {
         !self.options.volume_case_sensitive
     }
+
+    /// `from`, without the files that the parent, whose workspace is `ws`,
+    /// only hides and the fork worked on. The parent did not delete them, and
+    /// none of its checkpoints has them. What the fork made of them comes as
+    /// new files, which find those of the parent in their place.
+    fn start(&self, ws: &Path, ours: &Overlay, theirs: &Overlay) -> Result<Overlay> {
+        let hidden = hidden(ws, &self.base, &self.from, ours)?;
+        let (was, is) = (self.from.states(), theirs.states());
+        let hidden = hidden.iter().map(|h| &h.entry.path);
+        let worked: BTreeSet<&RepoPath> = hidden.filter(|p| was.get(p) != is.get(p)).collect();
+        Ok(without(&self.from, &worked))
+    }
 }
 
 pub(super) struct Sides<'s> {
@@ -67,6 +81,7 @@ pub(super) struct Seen {
 }
 
 /// One session as it was read.
+#[derive(Default)]
 pub(super) struct Session {
     pub repos: BTreeMap<RepoName, Seen>,
     /// What its workspaces hold and no checkpoint does.
@@ -148,6 +163,37 @@ impl<'a> Sessions<'a> {
         })
     }
 
+    /// Read the fork without writing anything anywhere.
+    pub(super) fn survey_fork(
+        &self,
+        sides: &Sides<'_>,
+        trackers: SnapshotTrackers<'_>,
+    ) -> Result<Session> {
+        let read = self.survey_session(&sides.fork, sides, trackers)?;
+        self.with_hidden(sides, read)
+    }
+
+    /// The fork as it was `read`, with the files it started with, still has,
+    /// and no scan lists any more. It did not delete them. Those it changed
+    /// count as left out: their content is in no checkpoint.
+    pub(super) fn with_hidden(&self, sides: &Sides<'_>, read: Session) -> Result<Session> {
+        let mut out = Session {
+            repos: BTreeMap::new(),
+            left_out: read.left_out,
+        };
+        for (repo, seen) in read.repos {
+            let side = &sides.repos[&repo];
+            let ws = &sides.fork.manifest.repos[&repo].path;
+            let (changes, changed) = add_hidden(ws, &side.base, &side.from, seen.changes)?;
+            out.left_out
+                .entry(repo.clone())
+                .or_default()
+                .extend(changed);
+            out.repos.insert(repo, Seen { changes, ..seen });
+        }
+        Ok(out)
+    }
+
     /// Read a session without writing anything anywhere.
     pub(super) fn survey_session(
         &self,
@@ -155,10 +201,7 @@ impl<'a> Sessions<'a> {
         sides: &Sides<'_>,
         trackers: SnapshotTrackers<'_>,
     ) -> Result<Session> {
-        let mut out = Session {
-            repos: BTreeMap::new(),
-            left_out: BTreeMap::new(),
-        };
+        let mut out = Session::default();
         for (repo, read) in Capture::prepare(self, record, trackers)?.survey()? {
             out.left_out.insert(repo.clone(), read.uncaptured());
             if let Some(side) = sides.repos.get(&repo) {
@@ -181,10 +224,7 @@ impl<'a> Sessions<'a> {
         snapshot: &SnapshotRecord,
         sides: &Sides<'_>,
     ) -> Result<Session> {
-        let mut out = Session {
-            repos: BTreeMap::new(),
-            left_out: BTreeMap::new(),
-        };
+        let mut out = Session::default();
         let repos = snapshot.manifest.iter().flat_map(|m| &m.repos);
         for (repo, held) in repos {
             out.left_out.insert(repo.clone(), held.uncaptured.clone());
@@ -216,14 +256,15 @@ impl<'a> Sessions<'a> {
             let (ours, theirs) = (&parent.repos[repo], &fork.repos[repo]);
             let our_files = self.unstored(&sides.parent, repo, ours);
             let their_files = self.unstored(&sides.fork, repo, theirs);
+            let from = side.start(ws, &ours.changes, &theirs.changes)?;
             let input = MergeInput {
                 base: &side.base,
-                from: self.state(&side.from, None),
+                from: self.state(&from, None),
                 ours: self.state(&ours.changes, our_files.as_ref()),
                 theirs: self.state(&theirs.changes, their_files.as_ref()),
             };
             let merge = merge_states(&input, &side.options)?;
-            occupied::add_to(merge, ws, side.options.volume_case_sensitive)
+            occupied::add_to(merge, ws, side, &ours.changes)
         })?;
         Ok(plans.into_iter().collect())
     }
@@ -280,8 +321,7 @@ fn same_base(fork: &ForkRecord, parent: &SessionRecord) -> Result<()> {
         return Ok(());
     }
     let (session, parent) = (&fork.session, &fork.parent);
-    let names: BTreeSet<&str> = moved.keys().map(|r| r.as_str()).collect();
-    let names: Vec<&str> = names.into_iter().collect();
+    let names: Vec<&str> = moved.keys().map(|r| r.as_str()).collect();
     let message = format!(
         "session {parent} has another base in {} than when {session} was forked from it",
         names.join(", ")

@@ -1401,8 +1401,8 @@ the file now, the three blobs and `hunks` (`ConflictHunk`, at most 4096 bytes a 
 | `binary`, `too_large` | Both changed it, and one of the three is not text, or has more than `MERGE_MAX_BYTES` | None |
 | `type` | Both changed it, and a symlink is involved | None |
 | `file_directory` | A new file would be where `ours` has a directory, or below a file of `ours` | None |
-| `case_fold` | Two names differ only in case, on a volume that does not tell them apart | None |
-| `occupied` | Not found here: the caller adds it when the workspace of `ours` has something at the path that no overlay records, such as a file git ignores | None |
+| `case_fold` | Two names differ only in case, on a volume that does not tell them apart. The caller adds those of a directory that keeps its spelling in the workspace of `ours`, because something no overlay records is left in it | None |
+| `occupied` | Not found here: the caller adds it when the workspace of `ours` has something at the path, or in place of a directory above it, that no overlay records, such as a file git ignores | None |
 
 `state_changes` gives what one state has differently from another, each with its
 `LineCount`, which is `None` for a symlink, for a file above 8 MiB and where

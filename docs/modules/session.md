@@ -1938,7 +1938,8 @@ Tests: `tests/fork.rs` and `tests/fork_failures.rs`.
 `merge_fork` brings what a fork did into the session it was made from. `src/merge/`
 holds it: `sides.rs` the two sessions and the states they are merged from, `occupied.rs`
 what is in the way of a new file, `staging.rs` the new workspaces, `write.rs` the order
-in which they are put in place.
+in which they are put in place. `src/hidden.rs` finds the files that a session has and no
+scan lists.
 
 ```rust
 pub struct MergeAsk { pub from: SessionId, pub into: SessionId, pub dry_run: bool, pub keep: Duration }
@@ -1957,6 +1958,14 @@ changed about the first one stays. A merge that a restore of the whole repo took
 does not count (`MergeRepo::in_effect`, store.md), so its work comes again. What the parent
 undid in any other way stays undone.
 
+**Files no scan lists.** A scan lists what the base has, what the index names and what git
+does not ignore. So a file that is newer than the base leaves that list without being
+deleted, when an ignore rule covers it from now on or its directory becomes a repository of
+its own. Whether a session deleted what it started with is therefore read from its disk.
+A file that the fork still has is no deletion. If the fork changed it since, `left_out`
+names it with the kind `hidden`, because no checkpoint has the change. A file that the
+parent still has, and that the fork worked on, counts as one in the way (step 5).
+
 **Locks.** The caller holds the queues of both sessions. The lock of a repo is taken
 for building its workspace and again for its swap, one repo at a time.
 
@@ -1974,8 +1983,10 @@ for building its workspace and again for its swap, one repo at a time.
    written there from now on is in the capture, or newer than the baseline.
 5. Merge every repo in memory. A new file whose place in the parent's workspace is taken
    by something no checkpoint has, such as a file git ignores, is a conflict
-   (`occupied`). With a conflict in any repo the report says `clean: false`, and no
-   workspace is touched.
+   (`occupied`), unless it is that very file. When such a file keeps a directory on the way
+   whose name differs only in case, the conflict is `case_fold` and `ours_path` names the
+   file. With a conflict in any repo the report says `clean: false`, and no workspace is
+   touched.
 6. `Store::begin_merge`. Then build each workspace that changes beside the one it
    replaces, as a move to the same base: a clone of the live workspace with the merge on
    top (`overlay::project`), its own admin directory and index. A scan compares it with
@@ -2024,7 +2035,7 @@ and of a move (`OpenFiles` and others).
 added to the parent after the fork has no part in it. `left_out` is what the fork's
 workspaces hold and no checkpoint does; it is not merged.
 
-Tests: `tests/merge.rs` and `tests/merge_failures.rs`.
+Tests: `tests/merge.rs`, `tests/merge_failures.rs` and `tests/merge_unseen.rs`.
 
 ### Comparing forks
 

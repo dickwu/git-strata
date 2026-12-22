@@ -283,8 +283,10 @@ all repos. Requires `session.merge`.
    conflicts: read `data.clean`.
 3. For each entry of `repos.<repo>.conflicts`: write the version that is wanted into the
    file in both sessions, or undo the change in one of them. In `hunks`, `ours` is the
-   parent and `theirs` the fork. `occupied` means that the parent has an ignored file
-   there: move it away. Then do step 2 again.
+   parent and `theirs` the fork. `occupied` means that the parent has another file there
+   that git does not list, such as an ignored one: move it away. `case_fold` with an
+   `ours_path` that git ignores means that this file keeps a directory whose name differs
+   in case: move it away too. Then do step 2 again.
 4. `cd ~ && git-strata merge --from F --into P`, then `cd` back into the workspace: it is a
    new directory.
 5. Install again if `warnings` has `install_inputs`. Run the checks in the parent. Then

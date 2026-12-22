@@ -221,7 +221,7 @@ impl Sessions<'_> {
             return self.write_merge(ask, &sides, trackers);
         }
         let parent = self.survey_session(&sides.parent, &sides, trackers.parent)?;
-        let fork = self.survey_session(&sides.fork, &sides, trackers.fork)?;
+        let fork = self.survey_fork(&sides, trackers.fork)?;
         let plan = self
             .plan_merge(&sides, &parent, &fork)
             .map_err(read_twice)?;

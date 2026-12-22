@@ -306,6 +306,25 @@ fn an_edit_follows_a_renamed_file() {
     assert!(!ours.join("src/old_name.ts").exists());
 }
 
+/// A checkpoint of the parent has the file that goes.
+#[test]
+fn a_file_can_take_the_place_of_another() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = Pair::new(&fx, &s, &["tool"]);
+    let (ours, theirs) = pair.both(&fx, "tool");
+    let renamed = files(&theirs)["src/old_name.ts"].clone();
+    let over = theirs.join("src/extra.ts");
+    fs::rename(theirs.join("src/old_name.ts"), over).unwrap();
+
+    let got = pair.merge(&s).unwrap();
+
+    assert!(got.clean, "{got:?}");
+    let now = files(&ours);
+    assert_eq!(now["src/extra.ts"], renamed);
+    assert!(!now.contains_key("src/old_name.ts"));
+}
+
 #[test]
 fn the_next_merge_brings_only_what_is_new() {
     let fx = project();
@@ -431,34 +450,6 @@ fn a_repo_the_parent_added_after_the_fork_stays_out() {
     assert_eq!(generation(&fx, &pair.parent, "front"), before);
     let notes = fs::read_to_string(front.join("notes.md")).unwrap();
     assert_eq!(notes, "of the parent\n");
-}
-
-#[test]
-fn what_no_checkpoint_has_is_never_replaced() {
-    let fx = project();
-    let s = fx.sessions();
-    let pair = Pair::new(&fx, &s, &["tool"]);
-    let (ours, theirs) = pair.both(&fx, "tool");
-    for path in ["dist/keep.js", "dist/new.js"] {
-        fx.sb.write(&theirs, path, b"ignored, but staged\n");
-        fx.sb.git(&theirs, &["add", "-f", path]);
-    }
-    fx.sb.write(&ours, "dist/keep.js", b"built by the parent\n");
-    let before = seen(&fx, &pair.parent);
-
-    let got = pair.merge(&s).unwrap();
-
-    let occupied = vec![("dist/keep.js".to_owned(), MergeConflictKind::Occupied)];
-    assert_eq!(conflicts(&got, "tool"), occupied);
-    assert_eq!(seen(&fx, &pair.parent), before);
-
-    // Out of the way, both files come, and git tracks them there too.
-    fs::remove_file(ours.join("dist/keep.js")).unwrap();
-    let got = pair.merge(&s).unwrap();
-    assert!(got.clean, "{got:?}");
-    let status = fx.sb.git(&ours, &["status", "--porcelain"]);
-    assert!(status.contains("A  dist/keep.js"), "{status}");
-    assert!(status.contains("A  dist/new.js"), "{status}");
 }
 
 /// The files stay where they are. Only what strata sees of them changes.

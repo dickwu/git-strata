@@ -170,18 +170,24 @@ pub(crate) fn named(paths: &[RepoPath], count: u64) -> String {
 /// A warning for each kind of content of `repo` that `what` leaves out.
 pub(crate) fn left_out(repo: &RepoName, uncaptured: &[Uncaptured], what: &str) -> Vec<Value> {
     let row = |u: &Uncaptured| {
-        let content = match u.kind {
-            UncapturedKind::UntrackedChanges => "local changes of this untracked repo",
-            UncapturedKind::EmbeddedRepos => "embedded repositories",
-            UncapturedKind::SpecialFiles => "sockets, FIFOs and devices",
-            UncapturedKind::ModeBits => "setuid, setgid and sticky bits",
-            UncapturedKind::SeedFiles => "seed files that git does not ignore",
-        };
-        let (count, list) = (u.count, named(&u.paths, u.count));
-        let message = format!("{repo}: {what} leaves out {content} ({count}): {list}");
-        json!({ "kind": "uncaptured", "repo": repo, "what": u.kind, "count": count, "message": message })
+        let message = left_out_message(repo, u, what);
+        json!({ "kind": "uncaptured", "repo": repo, "what": u.kind, "count": u.count, "message": message })
     };
     uncaptured.iter().map(row).collect()
+}
+
+/// What [`left_out`] says of one kind of content.
+pub(crate) fn left_out_message(repo: &RepoName, u: &Uncaptured, what: &str) -> String {
+    let content = match u.kind {
+        UncapturedKind::UntrackedChanges => "local changes of this untracked repo",
+        UncapturedKind::EmbeddedRepos => "embedded repositories",
+        UncapturedKind::SpecialFiles => "sockets, FIFOs and devices",
+        UncapturedKind::ModeBits => "setuid, setgid and sticky bits",
+        UncapturedKind::SeedFiles => "seed files that git does not ignore",
+        UncapturedKind::Hidden => "changed files that an ignore rule or a nested repository hides",
+    };
+    let (count, list) = (u.count, named(&u.paths, u.count));
+    format!("{repo}: {what} leaves out {content} ({count}): {list}")
 }
 
 fn drifted(repo: &RepoName, drift: &[DepsDrift]) -> String {
