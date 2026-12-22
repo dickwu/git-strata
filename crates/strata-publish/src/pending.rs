@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use strata_gitio::{Git, remote_ref};
-use strata_store::{PublishPhase, RebasePending, RefOp, RefOutcome, ReplayPlan, Store};
+use strata_store::{
+    PendingSource, PublishPhase, RebasePending, RefOp, RefOutcome, ReplayPlan, Store,
+};
 use strata_types::{BaseGen, Code, CommitOid, RepoName, SessionId, TreeOid};
 
 use crate::rebase::{Attempt, MovePolicy, RebaseReport, deferred};
@@ -314,8 +316,9 @@ pub fn reconstruct(sc: Scope) -> Result<()> {
 /// retargeted to the copy; (b) sessions whose head was replayed are
 /// enrolled: insert-only against committed targets (a copy that does not
 /// strictly descend from the existing target loses, with a
-/// `RebaseTargetConflict` warning). Returns what was planned, for
-/// [`adopt_replay`].
+/// `RebaseTargetConflict` warning). A move that waits for forks counts as no
+/// target, so its session goes with its own commit or not at all. Returns
+/// what was planned, for [`adopt_replay`].
 pub fn plan_replay(
     sc: Scope,
     map: &[(CommitOid, CommitOid)],
@@ -326,11 +329,12 @@ pub fn plan_replay(
             .find(|(o, _)| o.as_str() == c)
             .map(|(_, n)| n.clone())
     };
+    let fixed = sc.store.fixed_bases()?;
     let rows: Vec<RebasePending> = sc
         .store
         .rebase_pending(None)?
         .into_iter()
-        .filter(|r| r.repo == *sc.repo)
+        .filter(|r| r.repo == *sc.repo && !fixed.holds(r))
         .collect();
     let mut planned: Vec<(SessionId, CommitOid)> = Vec::new();
     for r in &rows {
@@ -499,7 +503,7 @@ fn stale(
     if !reachable(Scope::of(ctx), head) {
         return Ok(Some(("stale_target", json!({ "head": head.as_str() }))));
     }
-    if row.source == strata_store::PendingSource::Main && !ctx.git.is_ancestor(&ws.head, head)? {
+    if row.source == PendingSource::Main && !ctx.git.is_ancestor(&ws.head, head)? {
         return Ok(Some((
             "base_ahead",
             json!({"head":head,"base_head":ws.head}),
@@ -645,6 +649,9 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
     let Ok(tree) = TreeOid::try_from(tree.to_string()) else {
         return Ok(CatchUp::NotDue);
     };
+    if ctx.store.fixed_bases()?.holds(row) {
+        return Ok(CatchUp::NotDue);
+    }
     let wait = backoff(ctx.cfg.rebase.quiet_secs, row.attempts);
     if now < row.last_at + wait && !early_retry(ctx, row, &tree).unwrap_or(false) {
         return Ok(CatchUp::NotDue);

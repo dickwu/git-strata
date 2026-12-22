@@ -444,7 +444,7 @@ fn planned_moves(
     for s in &plan.steps {
         match s {
             strata_deps::RolloutStep::Move { session, .. } => moves.push(session.to_string()),
-            strata_deps::RolloutStep::Skip { session, reason } if !settling_skip(reason) => {
+            strata_deps::RolloutStep::Skip { session, reason } if !reason.settles() => {
                 blocked.push((session.to_string(), skip_code(reason).to_string()));
             }
             _ => {}
@@ -457,21 +457,12 @@ fn planned_moves(
     })
 }
 
-/// Skips that still let `record_rollout` mark the proposal Applied.
-fn settling_skip(reason: &strata_deps::SkipReason) -> bool {
-    matches!(
-        reason,
-        strata_deps::SkipReason::Untracked
-            | strata_deps::SkipReason::AlreadyThere
-            | strata_deps::SkipReason::BaseAhead { .. }
-    )
-}
-
 fn skip_code(reason: &strata_deps::SkipReason) -> &'static str {
     match reason {
         strata_deps::SkipReason::BaseAhead { .. } => "BaseAhead",
         strata_deps::SkipReason::Untracked => "Untracked",
         strata_deps::SkipReason::AlreadyThere => "AlreadyThere",
+        strata_deps::SkipReason::Fork { .. } => "Fork",
         strata_deps::SkipReason::NotReady => "NotReady",
         strata_deps::SkipReason::OwnChange { .. } => "OwnChange",
         strata_deps::SkipReason::Drift { .. } => "Drift",
@@ -486,7 +477,8 @@ struct ApprovePreview {
     blocked: Vec<(String, String)>,
 }
 
-/// A skip that leaves the proposal Pending (not Untracked/AlreadyThere/BaseAhead).
+/// A skip that leaves the proposal Pending; the kinds are those of
+/// [`strata_deps::SkipReason::settles`].
 fn blocking_skip(result: &Value) -> bool {
     if result.get("kind").and_then(Value::as_str) != Some("skipped") {
         return false;
@@ -496,7 +488,7 @@ fn blocking_skip(result: &Value) -> bool {
         .and_then(Value::as_str)
         .or_else(|| result.pointer("/detail/kind").and_then(Value::as_str))
         .unwrap_or("");
-    !matches!(kind, "Untracked" | "AlreadyThere" | "BaseAhead")
+    !matches!(kind, "Untracked" | "AlreadyThere" | "BaseAhead" | "Fork")
 }
 
 fn state_kind(proposal: &Value) -> Option<&str> {

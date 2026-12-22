@@ -974,3 +974,26 @@ crate's old-tree guard of every batch session before their queue places:
   `Busy`, `detail = {reason: "lock_wait", lock: {session}, holder: "old_tree",
   holder_session}`, and is deferred exactly like a rebase behind a busy queue
   place.
+
+### Forks
+
+A fork (session.md "Forks") holds work that its parent has not published, and it
+keeps the base it was made on. Two rules follow.
+
+- **Nothing is published from a fork.** `gate::check` refuses a group with a
+  batch of a fork: `InvalidInput`, reason `fork_candidate`, with `session`,
+  `parent` and `snapshot`. The gate runs for the plan, before the confirmation of
+  a publish and again under the repo lock, so no prompt is shown and nothing is
+  written. There is no override.
+- **Nothing automatic moves a fork or its parent.** `main_follow` enrolls no
+  session for which `Store::fixed_bases().is_fixed` is true: a fork, or the parent
+  of one that is `creating` or `active`. A `source=main` row that was there before
+  waits (`CatchUp::NotDue`, `FixedBases::holds`) and is due again when the last
+  fork is gone. Two kinds of row are not held back: that of the parent's own
+  publish, which it asked for, and that of a replay, after which its old commits are
+  on no branch any more. The parent then has another base than its forks. A replay
+  plans the parent by the commit it is on: `plan_replay` leaves out a row that
+  waits, so the parent goes to the copy of that commit and not to the row's target.
+  `settle_auto` does not count forks, since no proposal ever moves one.
+
+Tests: `tests/fork_base.rs`; the daemon's `tests/fork.rs` covers the RPCs.

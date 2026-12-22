@@ -3,6 +3,11 @@ use crate::{Ctx, Result};
 use serde_json::json;
 use strata_types::{Code, CommitOid, ReleaseGroup, StrataError};
 
+/// Why a fork is never a source of a publish: its workspaces hold what its
+/// parent had not published, and a commit would carry that out with it.
+pub const NO_PUBLISH: &str =
+    "it holds unpublished work of that session, so nothing is published from it";
+
 pub fn rerun_command(group: &ReleaseGroup) -> String {
     let mut cmd = String::from("git-strata publish");
     for b in &group.batches {
@@ -99,6 +104,7 @@ pub fn check(ctx: &Ctx, group: &ReleaseGroup, b: &CommitOid) -> Result<()> {
     let main = strata_deps::main_tip(ctx.cfg, ctx.git)?
         .ok_or_else(|| StrataError::new(Code::NoSuchBranch, "main_tip has not been fetched"))?;
     for batch in group.batches.iter().filter(|batch| &batch.repo == ctx.repo) {
+        ctx.store.refuse_fork(&batch.session, NO_PUBLISH)?;
         let session = ctx.store.session(&batch.session)?.ok_or_else(|| {
             StrataError::new(Code::NoSuchSession, format!("no session {}", batch.session))
         })?;
