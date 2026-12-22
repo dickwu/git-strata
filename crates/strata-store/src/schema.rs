@@ -772,6 +772,9 @@ PRAGMA user_version = 9;
     // references: gc may take both while the fork lives. What the fork needs is
     // its own: its workspace rows keep the base generations, its pin refs keep
     // the commits, and `checkpoint` is its copy of the state it started from.
+    // `merges` and `merge_repos` are what came back: a merge belongs to the
+    // parent, and names the fork and the snapshot of the parent before it.
+    // Whether a repo is merged is what the move `move_n` says, not a column.
     Migration {
         to: 10,
         name: "forks",
@@ -839,6 +842,67 @@ BEGIN SELECT RAISE(ABORT, 'illegal update: fork_repos'); END;
 CREATE TRIGGER fork_repos_delete_gc_only BEFORE DELETE ON fork_repos
 WHEN NOT (SELECT active FROM strata_gc_gate)
 BEGIN SELECT RAISE(ABORT, 'delete outside gc: fork_repos'); END;
+CREATE TABLE merges (
+    id         INTEGER PRIMARY KEY CHECK (id >= 1),
+    parent     TEXT    NOT NULL REFERENCES sessions (id),
+    fork       TEXT    NOT NULL CHECK (fork GLOB 's-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]'),
+    snapshot   TEXT    NOT NULL CHECK (snapshot GLOB 'snap-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]'),
+    state      TEXT    NOT NULL CHECK (state IN ('running', 'done', 'stopped')),
+    started_ns INTEGER NOT NULL,
+    ended_ns   INTEGER,
+    CHECK (parent <> fork),
+    CHECK ((state = 'running') = (ended_ns IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX merges_one_running ON merges (parent) WHERE state = 'running';
+CREATE INDEX merges_by_parent ON merges (parent, id);
+CREATE TABLE merge_repos (
+    merge_id  INTEGER NOT NULL REFERENCES merges (id),
+    parent    TEXT    NOT NULL,
+    repo      TEXT    NOT NULL,
+    fork_from INTEGER NOT NULL CHECK (fork_from >= 1),
+    fork_to   INTEGER NOT NULL CHECK (fork_to >= fork_from),
+    ours      INTEGER NOT NULL,
+    changed   INTEGER NOT NULL CHECK (changed IN (0, 1)),
+    move_n    INTEGER,
+    PRIMARY KEY (merge_id, repo),
+    FOREIGN KEY (parent, repo) REFERENCES workspaces (session, repo),
+    FOREIGN KEY (parent, ours) REFERENCES checkpoints (session, id),
+    FOREIGN KEY (parent, repo, move_n) REFERENCES move_intents (session, repo, n),
+    CHECK (changed = 1 OR move_n IS NULL)
+) STRICT;
+CREATE INDEX merge_repos_by_checkpoint ON merge_repos (parent, ours);
+CREATE INDEX merge_repos_by_move ON merge_repos (parent, repo, move_n);
+CREATE TRIGGER merges_insert_guard BEFORE INSERT ON merges
+WHEN NEW.state <> 'running' OR (SELECT lifecycle FROM sessions WHERE id = NEW.parent) IS NOT 'active'
+  OR (SELECT lifecycle FROM sessions WHERE id = NEW.fork) IS NOT 'active'
+  OR NOT EXISTS (SELECT 1 FROM forks f WHERE f.session = NEW.fork AND f.parent = NEW.parent AND f.state = 'ready')
+  OR NOT EXISTS (SELECT 1 FROM snapshots n WHERE n.id = NEW.snapshot AND n.session = NEW.parent AND n.state = 'ready')
+BEGIN SELECT RAISE(ABORT, 'illegal insert: merges'); END;
+CREATE TRIGGER merges_update_guard BEFORE UPDATE ON merges
+WHEN NEW.id IS NOT OLD.id OR NEW.parent IS NOT OLD.parent OR NEW.fork IS NOT OLD.fork OR NEW.snapshot IS NOT OLD.snapshot
+  OR NEW.started_ns IS NOT OLD.started_ns OR OLD.state <> 'running' OR NEW.state = 'running'
+  OR (NEW.state = 'done' AND EXISTS (SELECT 1 FROM merge_repos r WHERE r.merge_id = NEW.id AND r.changed = 1
+        AND (SELECT m.state FROM move_intents m WHERE m.session = r.parent AND m.repo = r.repo AND m.n = r.move_n) IS NOT 'done'))
+BEGIN SELECT RAISE(ABORT, 'illegal update: merges'); END;
+CREATE TRIGGER merges_delete_gc_only BEFORE DELETE ON merges
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: merges'); END;
+CREATE TRIGGER merge_repos_insert_guard BEFORE INSERT ON merge_repos
+WHEN NEW.move_n IS NOT NULL
+  OR NOT EXISTS (SELECT 1 FROM merges g JOIN snapshot_repos n ON n.snapshot = g.snapshot
+                   WHERE g.id = NEW.merge_id AND g.parent = NEW.parent AND g.state = 'running'
+                   AND n.repo = NEW.repo AND n.checkpoint = NEW.ours)
+BEGIN SELECT RAISE(ABORT, 'illegal insert: merge_repos'); END;
+CREATE TRIGGER merge_repos_update_guard BEFORE UPDATE ON merge_repos
+WHEN NEW.merge_id IS NOT OLD.merge_id OR NEW.parent IS NOT OLD.parent OR NEW.repo IS NOT OLD.repo
+  OR NEW.fork_from IS NOT OLD.fork_from OR NEW.fork_to IS NOT OLD.fork_to OR NEW.ours IS NOT OLD.ours
+  OR NEW.changed IS NOT OLD.changed OR OLD.move_n IS NOT NULL
+  OR (SELECT state FROM merges WHERE id = NEW.merge_id) IS NOT 'running'
+  OR (SELECT m.state FROM move_intents m WHERE m.session = NEW.parent AND m.repo = NEW.repo AND m.n = NEW.move_n) IS NOT 'preparing'
+BEGIN SELECT RAISE(ABORT, 'illegal update: merge_repos'); END;
+CREATE TRIGGER merge_repos_delete_gc_only BEFORE DELETE ON merge_repos
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: merge_repos'); END;
 PRAGMA user_version = 10;
 "#,
     },

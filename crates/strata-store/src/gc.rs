@@ -397,8 +397,11 @@ impl<'a> Run<'a> {
         // rebase_pending / rm_attempts before workspaces and sessions. A
         // session here has no `snapshot_pins` row left, and as a removed one
         // it can never get one: only released snapshots go with it. Forks of
-        // this session name it without a reference and stay as they are.
-        const TABLES: [(&str, &str); 17] = [
+        // this session name it without a reference and stay as they are, and so
+        // do merges of this session into another one.
+        const TABLES: [(&str, &str); 19] = [
+            ("merge_repos", "parent"),
+            ("merges", "parent"),
             ("fork_repos", "session"),
             ("forks", "session"),
             ("snapshot_repos", "session"),

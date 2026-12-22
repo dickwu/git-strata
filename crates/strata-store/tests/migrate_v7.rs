@@ -50,7 +50,7 @@ fn v6_to_v7_preserves_checkpoints_and_adds_only_marks() {
     let before = {
         let c = bare(&env.db());
         c.execute_batch("PRAGMA foreign_keys=1;").unwrap();
-        c.execute_batch("DROP TABLE fork_repos; DROP TABLE forks; DROP TABLE snapshot_pins; DROP TABLE snapshot_repos; DROP TABLE snapshots; DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; PRAGMA user_version = 6;")
+        c.execute_batch("DROP TABLE merge_repos; DROP TABLE merges; DROP TABLE fork_repos; DROP TABLE forks; DROP TABLE snapshot_pins; DROP TABLE snapshot_repos; DROP TABLE snapshots; DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; PRAGMA user_version = 6;")
             .unwrap();
         assert_eq!(
             c.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))

@@ -163,7 +163,7 @@ fn fixture_is_a_v1_store() {
 }
 
 /// The tables v2 and v3 add, all empty after migrating a v1 store.
-const NEW_TABLES: [&str; 16] = [
+const NEW_TABLES: [&str; 18] = [
     "dev_ports",
     "move_activity",
     "rebase_pending",
@@ -180,6 +180,8 @@ const NEW_TABLES: [&str; 16] = [
     "snapshot_pins",
     "forks",
     "fork_repos",
+    "merges",
+    "merge_repos",
 ];
 
 #[test]

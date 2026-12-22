@@ -82,6 +82,8 @@ fn v8_store() -> Env {
     bare(&env.db())
         .execute_batch(
             "PRAGMA foreign_keys = 1; \
+             DROP TABLE merge_repos; \
+             DROP TABLE merges; \
              DROP TABLE fork_repos; \
              DROP TABLE forks; \
              DROP TABLE snapshot_pins; \
@@ -108,6 +110,8 @@ fn v8_to_v9_keeps_every_row_and_ends_at_the_fresh_schema() {
         "snapshot_pins",
         "forks",
         "fork_repos",
+        "merges",
+        "merge_repos",
     ] {
         assert_eq!(after.remove(table), Some(vec![]), "{table}");
     }

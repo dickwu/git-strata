@@ -138,6 +138,8 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
         let c = bare(&env.db());
         c.execute_batch(
             "PRAGMA foreign_keys = 1; \
+             DROP TABLE merge_repos; \
+             DROP TABLE merges; \
              DROP TABLE fork_repos; \
              DROP TABLE forks; \
              DROP TABLE snapshot_pins; \

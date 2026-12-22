@@ -213,7 +213,7 @@ fn make_v6_store(fx: &Dfx) {
     let db = fx.config.paths.root.join("store/store.db");
     let conn = sql::open(&db, sql::Mode::Shared).unwrap();
     conn.execute_batch(
-        "DROP TABLE fork_repos; DROP TABLE forks; \
+        "DROP TABLE merge_repos; DROP TABLE merges; DROP TABLE fork_repos; DROP TABLE forks; \
          DROP TABLE snapshot_pins; DROP TABLE snapshot_repos; DROP TABLE snapshots; \
          DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; \
          PRAGMA user_version = 6;",

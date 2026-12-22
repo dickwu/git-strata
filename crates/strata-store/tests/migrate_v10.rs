@@ -1,4 +1,4 @@
-//! The v10 migration adds the fork tables and changes nothing else.
+//! The v10 migration adds the fork and merge tables and changes nothing else.
 mod support;
 
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use support::world::t;
 use support::*;
 
 /// What v10 adds, referring rows first.
-const ADDED: [&str; 2] = ["fork_repos", "forks"];
+const ADDED: [&str; 4] = ["merge_repos", "merges", "fork_repos", "forks"];
 
 type Rows = BTreeMap<String, Vec<String>>;
 
@@ -129,6 +129,7 @@ fn a_v9_store_reads_as_one_without_forks() {
     assert_eq!(ro.fork_of(&parent).unwrap(), None);
     assert!(ro.forks_of(&parent).unwrap().is_empty());
     assert_eq!(ro.fixed_bases().unwrap(), FixedBases::default());
+    assert!(ro.merges_into(&parent).unwrap().is_empty());
     assert!(ro.snapshot_holds(&snap("aaaaaaaa")).unwrap().is_empty());
     let preview = ro.gc_preview(K0, &[]).unwrap();
     assert_eq!(preview.sessions, ["s-bbbbbbbb"]);

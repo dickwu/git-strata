@@ -2474,9 +2474,9 @@ open migrates with the usual verified backup, transaction and schema check
 row and the final schema; `tests/snapshots.rs` covers the states and guards,
 and `tests/snapshots_gc.rs` the pins under gc, a concurrent gc and a restart.
 
-### Schema v10: forks
+### Schema v10: forks and merges
 
-Append-only migration 10 (`forks`) adds two STRICT tables, three indexes and six
+Append-only migration 10 (`forks`) adds four STRICT tables, seven indexes and twelve
 guard triggers. No existing table, row or earlier migration changes, and no
 existing session becomes a fork.
 
@@ -2484,6 +2484,8 @@ existing session becomes a fork.
 | --- | --- | --- | --- |
 | `forks` | session that was made from a snapshot: `parent`, `snapshot`, `state`, `created_ns` | `create_fork`; later only `state`, once | gc, with its session |
 | `fork_repos` | repo of a fork: `tracked`, `head`, base, the parent's `generation` and checkpoint, `ref_name`, and the fork's own `checkpoint` | `create_fork`; `checkpoint` once, by `set_fork_checkpoint` | gc, with its session |
+| `merges` | merge of a fork into its parent, recorded once every repo merged without a conflict: `parent`, `fork`, `snapshot` (the parent as it was before), `state`, `started_ns`, `ended_ns` | `begin_merge`; later only `state` and `ended_ns`, once | gc, with the parent |
+| `merge_repos` | repo that both sessions track, in one merge: the fork's checkpoints `fork_from` and `fork_to`, the parent's checkpoint `ours`, `changed`, and `move_n`, the move that puts the merge in place | `begin_merge`; `move_n` once, by `set_merge_move` | gc, with the parent |
 
 `state` moves from `creating` to `ready` and nowhere else, and only while the
 session is `creating`. The update guard asks for one `fork_repos` row per
@@ -2518,12 +2520,32 @@ fork that is not removed, and `is_fixed` also for the parent of a fork that is
 main in such a session. The refusals are `InvalidInput` with reason
 `fork_candidate`, `not_a_fork` or `fork_manifest`.
 
-gc deletes `fork_repos` and `forks` before the other rows of a session. The
-archiver does not copy them: the first checkpoint of a fork, which it does copy,
-holds the state the fork started from.
+**How far a merge came is read, not claimed.** There is no swap of several workspaces
+at once, so a merge can end with some repos merged and others not. `MergeRepo.merged`
+is true when nothing had to change in the repo, or when the move `move_n` is `done`.
+So it is right after a crash, once `recover` settled the open moves, and after a human
+accepted a move that stopped in its swap. A merge is `running`, then `done` or
+`stopped`; the update guard takes `done` only when every changed repo is merged. One
+parent has at most one `running` merge (a unique index). One that is found `running`
+was cut off: `begin_merge` ends it, since its caller holds the queue of the parent, and
+`end_cut_off_merges` does at daemon start.
 
-Readers of an older schema see no forks. The writer's first open migrates with
+`fork` and `snapshot` are names without a foreign key: the parent's record of what was
+merged outlives both. The insert guards check them against what is there at that
+moment: a `ready` fork of this parent, both sessions `active`, a `ready` snapshot of the
+parent, and in each repo the checkpoint that this snapshot has.
+
+API: `begin_merge(parent, fork, snapshot, steps, at)`, `set_merge_move(id, repo,
+generation)`, `end_merge(id, at)`, `end_cut_off_merges(at)` and `merges_into(parent)`,
+oldest first. An unknown id is `InvalidInput` `no_such_merge`.
+
+gc deletes the rows of forks and merges before the other rows of a session. The
+archiver copies neither: the first checkpoint of a fork, which it does copy, holds the
+state the fork started from, and the checkpoints of a merge say what it did.
+
+Readers of an older schema see no forks and no merges. The writer's first open migrates with
 the usual verified backup, transaction and schema check (§4.4a). Older binaries
 refuse the store with `Corrupt user_version`. `tests/migrate_v10.rs` migrates a
 populated v9 store and compares every earlier row and the final schema;
-`tests/forks.rs` covers the states, the guards, the snapshot's protection and gc.
+`tests/forks.rs` and `tests/merges.rs` cover the states, the guards, the snapshot's
+protection and gc.
