@@ -208,7 +208,7 @@ fn stuck(s: &Value, repo: &str, enabled: bool, now: SystemTime) -> bool {
     ) || ws["health"].as_str().is_some_and(|h| h != "Ok")
         || !ws["scene"].is_null()
         || !s["status"]["scene"].is_null()
-        || u["following"] == false
+        || (u["following"] == false && u["held_by_forks"] != true)
         || u["diverged"] == true
         || long_deferral(&u["auto"], now)
 }
@@ -805,6 +805,16 @@ mod tests {
             .remove("upstream");
         assert_eq!(waiting_at(Some(&sessions), Some(&deps), true, now).len(), 1);
         assert_eq!(waiting_at(None, Some(&deps), true, now).len(), 1);
+    }
+    #[test]
+    fn tray_leaves_out_a_session_that_waits_for_its_forks() {
+        let now = timestamp("2026-11-02T11:00:00Z").unwrap();
+        let (mut s, d) = fixture();
+        s["sessions"][0]["status"]["forks"] = json!(["s-kkkkkkkk"]);
+        s["sessions"][0]["status"]["workspaces"]["tool"]["upstream"]["following"] = json!(false);
+        assert_eq!(waiting_at(Some(&s), Some(&d), true, now).len(), 1);
+        s["sessions"][0]["status"]["workspaces"]["tool"]["upstream"]["held_by_forks"] = json!(true);
+        assert!(waiting_at(Some(&s), Some(&d), true, now).is_empty());
     }
     #[test]
     fn tray_surfaces_all_stuck_states_and_agent_conflicts() {

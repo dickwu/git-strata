@@ -259,16 +259,18 @@ export function conflictItems(
   const auto = u?.auto;
   if (auto?.reason === 'conflicts') {
     const paths = [...new Set(auto.detail?.paths ?? [])];
+    // A session held by its forks gets a `fix` when its own publish cannot move it.
+    const syncs = u?.following !== false || !!u.fix;
     items.push({
       ...common,
       key: `${key}:auto`,
       number: auto.detail?.count ?? paths.length,
       title: w.blocked(behind ?? undefined, u?.capped),
-      reason: u?.following === false ? w.resolve : w.merge,
+      reason: syncs ? w.merge : w.resolve,
       paths,
       since: auto.since,
       attempts: auto.attempts,
-      command: u?.following === false ? undefined : syncCommand(session, repo),
+      command: syncs ? syncCommand(session, repo) : undefined,
     });
   }
   const retained = u?.retained_generated ?? storedGenerated;
@@ -353,7 +355,7 @@ function stuckReason(
   if (state === 'drift') return 'dependency drift';
   if (w && w.health !== 'Ok') return 'needs the human: workspace unhealthy';
   if (w?.scene || s.status.scene) return 'needs the human: scene';
-  if (u?.following === false) return 'needs the human: not following main';
+  if (u?.following === false && !u.held_by_forks) return 'needs the human: not following main';
   if (u?.diverged) return 'needs the human: diverged';
   if (state === 'waiting_human') return 'needs the human';
   if (longDeferral(u?.auto, now)) return 'newer changes not applied for over a day';
@@ -400,6 +402,15 @@ export function waitingGroups(
     const reasons = [
       ...new Set(deferred.map((u) => u?.auto?.reason?.replace(/_/g, ' ')).filter(Boolean)),
     ];
+    const held = states.filter((u) => u?.held_by_forks).length;
+    const progress = [
+      `${moved}/${moved + affected.length} moved`,
+      deferred.length > 0 &&
+        `${deferred.length} deferred${reasons.length ? `: ${reasons.join(', ')}` : ''}`,
+      held > 0 && `${held} held by forks`,
+    ]
+      .filter(Boolean)
+      .join(', ');
     const it: WaitingItem = {
       key: `deps:${p.id}`,
       kind: 'deps',
@@ -415,7 +426,7 @@ export function waitingGroups(
       })),
       mode,
       reason,
-      progress: `${moved}/${moved + affected.length} moved${deferred.length ? `, ${deferred.length} deferred${reasons.length ? `: ${reasons.join(', ')}` : ''}` : ''}`,
+      progress,
     };
     (mode === 'apply' && !reason ? group(p.repo).applying : group(p.repo).items).push(it);
     if (mode === 'apply' && reason)

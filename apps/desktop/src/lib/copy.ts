@@ -176,6 +176,7 @@ export const copy = {
         Untracked: 'Does not track this repo',
         AlreadyThere: 'Already on these dependencies',
         BaseAhead: 'Kept in place to preserve base commits outside the dependency target',
+        Fork: 'A fork keeps the base it was made on',
         NotReady: 'Not ready yet',
         OwnChange: 'Has its own dependency edits',
         Drift: 'Has its own dependency edits',
@@ -341,6 +342,7 @@ export const copy = {
     copyRoot: 'Copy session root',
     copyPath: (repo: string) => `Copy ${repo} path`,
     behindUnchecked: 'Behind not checked yet',
+    heldByForks: 'Does not follow main while it has forks',
   },
   status: {
     live: (ago: string) => `Updated ${ago}`,

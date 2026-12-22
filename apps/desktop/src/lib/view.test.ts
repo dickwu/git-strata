@@ -612,6 +612,21 @@ describe('main-sync waiting groups', () => {
       expect(waitingCount(s, d, capable, now)).toBe(1);
     }
   });
+  test('a session held by its forks is progress, not a reason to act', () => {
+    const { s, d } = pending();
+    const e = s.sessions[0];
+    e.status.workspaces.web.upstream!.following = false;
+    e.status.forks = ['s-kkkkkkkk'];
+    // A repo that never follows main waits for the human, forks or not.
+    expect(waitingCount(s, d, capable, now)).toBe(1);
+    e.status.workspaces.web.upstream!.held_by_forks = true;
+    expect(waitingCount(s, d, capable, now)).toBe(0);
+    const g = waitingGroups(s, d, capable, now)[0];
+    expect(g.items).toHaveLength(0);
+    expect(g.applying[0].progress).toContain(', 1 held by forks');
+    e.status.workspaces.web.upstream!.diverged = true;
+    expect(waitingGroups(s, d, capable, now)[0].items[0].reason).toBe('needs the human: diverged');
+  });
   test('an unhealthy workspace without upstream still needs the human in an apply repo', () => {
     const { s, d } = pending();
     s.sessions[0].status.workspaces.web.health = 'Missing';
@@ -630,6 +645,17 @@ describe('main-sync waiting groups', () => {
     expect(items[0].command).toBe(
       `cd ~ && git-strata sync --session ${e.status.manifest.id} --repo web`
     );
+  });
+  test('a session held by its forks gets a command only for a move of its own', () => {
+    const { s, d } = pending();
+    const e = s.sessions[0];
+    const u = e.status.workspaces.web.upstream!;
+    Object.assign(u, { following: false, held_by_forks: true });
+    u.auto!.reason = 'conflicts';
+    const command = () => waitingGroups(s, d, capable, now)[0].items[0].command;
+    expect(command()).toBeUndefined();
+    u.fix = `cd ~ && git-strata sync --session ${e.status.manifest.id} --repo web`;
+    expect(command()).toBe(u.fix);
   });
   test('a shared file is an advisory, even before an idle preview or with a capped list', () => {
     const { s, d } = pending();

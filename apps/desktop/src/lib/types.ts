@@ -302,6 +302,8 @@ export interface UpstreamRepo {
   unchecked?: boolean;
   capped?: boolean;
   following?: boolean;
+  /** The repo follows main, but this session does not while it has forks. */
+  held_by_forks?: boolean;
   diverged?: boolean;
   unpublished?: boolean;
   main?: { head: string; tree: string } | null;
@@ -407,6 +409,10 @@ export interface SessionEntry {
     workspaces: Record<string, Workspace>;
     scene?: unknown;
     upstream?: Upstream;
+    /** Only on a fork: the session and the snapshot it was made from. */
+    forked_from?: { session: string; snapshot: string };
+    /** Only on a session that has forks which are not removed. */
+    forks?: string[];
   };
 }
 

@@ -124,6 +124,7 @@ export const BENIGN_SKIPS: ReadonlySet<string> = new Set([
   'Untracked',
   'AlreadyThere',
   'BaseAhead',
+  'Fork',
 ]);
 
 export function rowView(row: ApproveRow): RowView {
