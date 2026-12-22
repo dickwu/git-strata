@@ -318,6 +318,18 @@ def corpus(sock, session, other, checkpoint, client, features):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
+    # The archive index of a store whose sessions are all live, so a batch finds
+    # nothing cold.
+    if "store.archive" in features:
+        assert data(call("archive.run"))["archived_sessions"] == 0
+        assert data(call("archive.stats"))["session_count"] == 0
+        assert data(call("archive.list"))["sessions"] == []
+        error(call("archive.session"), "NoSuchSession")
+    else:
+        for name in ("archive.run", "archive.stats", "archive.list", "archive.session"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]
     assert data(call("mark", session=disposable))["mark"]["state"] == "done"
