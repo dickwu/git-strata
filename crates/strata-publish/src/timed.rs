@@ -3,7 +3,8 @@
 //! A publish waits for a check as long as it takes, and asks only how it
 //! ended. A comparison also says what it cost, gives up after a limit, and
 //! puts the next state into the same directory. So a check is a process group
-//! here, and nothing of it is left once there is an answer.
+//! here, and nothing of that group is left once there is an answer. A helper
+//! that made itself a daemon is not in the group. It stays, as after a publish.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -22,6 +23,9 @@ use crate::check::{CHECK_OUTPUT_TAIL, argv_of, private_env, tail};
 const POLL: Duration = Duration::from_millis(20);
 /// How long killed processes get to be gone.
 const GONE_WAIT: Duration = Duration::from_secs(5);
+/// What a check may print before the start of it is dropped. Only the end is
+/// ever shown.
+const OUTPUT_MAX: u64 = 64 * 1024 * 1024;
 
 /// How one check came out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -68,7 +72,11 @@ pub(crate) fn run(
     let argv = argv_of(cfg, line)?;
     let failed =
         |e: io::Error| strata_apfs::classify_io_error(&e, strata_apfs::IoSide::Write, site.output);
-    let out = File::create(site.output).map_err(failed)?;
+    File::create(site.output).map_err(failed)?;
+    // Appending: once the file is cut, the check goes on at its new end.
+    let out = File::options().append(true).open(site.output);
+    let out = out.map_err(failed)?;
+    let printed = out.try_clone().map_err(failed)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(site.cwd)
@@ -107,6 +115,9 @@ pub(crate) fn run(
         timed_out = began.elapsed() >= limit;
         if stopped || timed_out {
             break;
+        }
+        if printed.metadata().is_ok_and(|m| m.len() > OUTPUT_MAX) {
+            let _ = printed.set_len(0);
         }
         std::thread::sleep(POLL);
     }
@@ -236,6 +247,23 @@ mod tests {
         let shown = run.output_tail.unwrap();
         assert!(shown.ends_with("out\nerr\nlast\n"), "{shown}");
         assert_eq!(shown.len(), CHECK_OUTPUT_TAIL);
+    }
+
+    #[test]
+    fn a_check_cannot_fill_the_disk_with_what_it_prints() {
+        let script = format!(
+            "head -c {} /dev/zero; \
+             while [ \"$(stat -f %z +output)\" -gt {OUTPUT_MAX} ]; do sleep 0.1; done; \
+             echo last; exit 3",
+            OUTPUT_MAX + OUTPUT_MAX / 2
+        );
+        let run = Dir::new("much").sh(&script, LONG, &|| false).unwrap();
+        assert_eq!(run.exit_code, Some(3), "{:?}", (run.timed_out, run.seconds));
+        let shown = run.output_tail.unwrap();
+        assert!(
+            shown.ends_with("last\n"),
+            "what came after the cut is there"
+        );
     }
 
     #[test]

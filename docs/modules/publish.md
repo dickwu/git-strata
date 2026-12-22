@@ -1018,9 +1018,10 @@ differs between two of them.
 - `check` runs every line of `checks`, also after one that failed, with the environment
   and the private `TMPDIR` of a publish check. A `CheckRun` says how the line ended, its
   `seconds` and its `cpu_seconds`, the processor time of the check and of the children it
-  waited for. A line runs as a process group and prints to a file. When it ended, took
-  longer than the limit or is stopped, what is left of the group is killed, so nothing of
-  it runs beside the next one.
+  waited for. A line runs as a process group and prints to a file, which starts again when it
+  is longer than 64 MiB, since only its end is shown. When the line ended, took longer than
+  the limit or is stopped, what is left of the group is killed. A helper that made itself a
+  daemon is not in the group any more and stays, as after a publish.
 - Unlike a publish, it does not look whether a check changed tracked files: nothing is
   committed, and the next state gets fresh copies.
 - `clear` removes what a comparison left behind that was cut off. The daemon calls it at
