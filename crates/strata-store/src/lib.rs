@@ -32,6 +32,7 @@ mod gens;
 mod marks;
 mod move_activity;
 mod open;
+mod overlay_refs;
 mod purge;
 mod records;
 mod retire;

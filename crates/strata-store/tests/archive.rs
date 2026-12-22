@@ -4,6 +4,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use strata_store::{ArchiveConfig, Lifecycle, PublishPhase, Store};
@@ -133,11 +134,13 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     world(&env, &store);
     store.close().unwrap();
 
-    // Strip v8 tables to simulate a v7 store.
+    // Strip the v8 and v9 tables to simulate a v7 store.
     {
         let c = bare(&env.db());
         c.execute_batch(
             "PRAGMA foreign_keys = 1; \
+             DROP TRIGGER overlay_entries_shared_no_delete; \
+             DROP TABLE checkpoint_overlay_refs; \
              DROP TABLE archived_sessions; \
              DROP TABLE archive_shards; \
              PRAGMA user_version = 7;",
@@ -150,7 +153,7 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     assert_eq!(ro.archive_open_shard_count(), 0);
     drop(ro);
 
-    // Writer open migrates v7 -> v8 cleanly.
+    // Writer open migrates it cleanly.
     let store = env.open();
     assert_eq!(store.archive_open_shard_count(), 0);
     assert!(store.list_archived_sessions(None, 0).unwrap().is_empty());
@@ -163,7 +166,7 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     assert!(
         c.query_row("PRAGMA foreign_key_check", [], |_| Ok(()))
@@ -255,6 +258,111 @@ fn archive_respects_eligibility_and_skips_active_young_and_open_publishes() {
     assert_eq!(pubs[0].phase, PublishPhase::Done);
     assert_eq!(store.archive_open_shard_count(), 1);
 
+    store.close().unwrap();
+}
+
+/// Headers, entry rows and references in a store or shard.
+fn lists(db: &Path) -> [i64; 3] {
+    let c = ro(db);
+    ["checkpoints", "overlay_entries", "checkpoint_overlay_refs"].map(|table| {
+        c.query_row(&format!("SELECT count(*) FROM {table}"), (), |r| r.get(0))
+            .unwrap()
+    })
+}
+
+/// An entry list goes to the shard once, with the references to it, and a
+/// shard from before v9 takes them too.
+#[test]
+fn shared_lists_are_archived_with_their_references() {
+    let env = env();
+    let store = env.open();
+    world(&env, &store);
+    let blob = store.put_bytes(b"hello archive").unwrap();
+    let (jan, now) = (utc_time(20_103), utc_time(20_162));
+    let archive = |id: &str| {
+        let s = make_session(&env, &store, id, None, jan);
+        for call in ["1", "2", "3"] {
+            record_cp(&store, &s, call, &blob, jan);
+        }
+        assert_eq!(lists(&env.db()), [3, 1, 2]);
+        remove_session(&store, &s, jan);
+        let report = store.archive_cold_sessions(&ArchiveConfig::default(), now);
+        assert_eq!(report.unwrap().archived_sessions, 1);
+        assert_eq!(lists(&env.db()), [0, 0, 0]);
+        s
+    };
+    let shard = env.store_dir().join("archives/2025-01.db");
+    let first = archive("s-firstaaa");
+    assert_eq!(lists(&shard), [3, 1, 2]);
+
+    // What a v8 archiver wrote: each list in full, and no such table.
+    bare(&shard)
+        .execute_batch(
+            "INSERT INTO overlay_entries (session, checkpoint, path, kind, blob, from_path, mode) \
+               SELECT r.session, r.checkpoint, e.path, e.kind, e.blob, e.from_path, e.mode \
+               FROM checkpoint_overlay_refs r \
+               JOIN overlay_entries e ON e.session = r.session AND e.checkpoint = r.source; \
+             DROP TABLE checkpoint_overlay_refs; \
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+    let headers = |s: &SessionId| store.list_archived_checkpoints(s, None).unwrap().len();
+    assert_eq!(headers(&first), 3);
+
+    let second = archive("s-secondaa");
+    assert_eq!(lists(&shard), [6, 4, 2]);
+    let version = ro(&shard).query_row("PRAGMA user_version", (), |r| r.get::<_, i64>(0));
+    assert_eq!(version.unwrap(), 9);
+    assert_eq!((headers(&first), headers(&second)), (3, 3));
+    store.close().unwrap();
+}
+
+/// A crash after the shard's commit leaves the session in both files. The
+/// next run writes every row and reference to the shard once.
+#[test]
+fn a_rerun_after_the_shard_commit_keeps_a_shared_list_once() {
+    let env = env();
+    let store = env.open();
+    world(&env, &store);
+    let blob = store.put_bytes(b"hello archive").unwrap();
+    let (jan, now) = (utc_time(20_103), utc_time(20_162));
+    let s = make_session(&env, &store, "s-crashccc", None, jan);
+    for call in ["1", "2", "3"] {
+        record_cp(&store, &s, call, &blob, jan);
+    }
+    remove_session(&store, &s, jan);
+    store.close().unwrap();
+    let hot = std::fs::read(env.db()).unwrap();
+
+    let archive = |store: &Store| {
+        let report = store.archive_cold_sessions(&ArchiveConfig::default(), now);
+        assert_eq!(report.unwrap().archived_sessions, 1);
+        assert_eq!(lists(&env.db()), [0, 0, 0]);
+    };
+    let store = env.open();
+    archive(&store);
+    store.close().unwrap();
+    // The store as it was before the hot rows went.
+    for e in std::fs::read_dir(env.store_dir()).unwrap() {
+        let p = e.unwrap().path();
+        let db = env.db();
+        let name = db.file_name().unwrap().to_str().unwrap();
+        let sidecar = |f: &str| f.starts_with(name) && f != name;
+        if p.file_name().unwrap().to_str().is_some_and(sidecar) {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    std::fs::write(env.db(), &hot).unwrap();
+
+    let store = env.open();
+    assert_eq!(lists(&env.db()), [3, 1, 2]);
+    archive(&store);
+    assert_eq!(
+        lists(&env.store_dir().join("archives/2025-01.db")),
+        [3, 1, 2]
+    );
+    assert_eq!(store.list_archived_checkpoints(&s, None).unwrap().len(), 3);
+    store.quick_check().unwrap();
     store.close().unwrap();
 }
 

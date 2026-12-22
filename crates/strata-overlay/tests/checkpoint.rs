@@ -263,7 +263,10 @@ fn new_then_deleted_path_leaves_no_entry() {
     assert_eq!(latest_id(&w), top);
     let c = cp(&w, Some(&mut t), tool("c1"));
     assert!(c.checkpoint.entries.is_empty());
-    assert!(c.recorded && c.changed.is_empty(), "a new tool call id records the unchanged state (review M8)");
+    assert!(
+        c.recorded && c.changed.is_empty(),
+        "a new tool call id records the unchanged state (review M8)"
+    );
     assert_eq!(blob_files(&w), blobs, "nothing was stored");
     drop(f);
 
@@ -833,6 +836,11 @@ fn unchanged_checkpoint_is_up_to_date() {
     assert_eq!(c2.changed, vec![rp("a.txt")]);
     let c = cp(&w, Some(&mut t), tool("t3"));
     assert!(c.recorded && c.changed.is_empty());
+    assert_eq!(rows(&w), rows0 + 2);
+    // t3 shares t2's list. It is the workspace's state like any other.
+    let idle = cp(&w, Some(&mut t), manual());
+    assert!(!idle.recorded && idle.changed.is_empty());
+    assert_eq!(idle.checkpoint, c.checkpoint);
     assert_eq!(rows(&w), rows0 + 2);
     // The M8 sequence: replaying the no-op t1 after t2's change still
     // returns t1's own row.

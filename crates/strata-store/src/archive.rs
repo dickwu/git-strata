@@ -224,6 +224,13 @@ CREATE TABLE IF NOT EXISTS overlay_entries (
     PRIMARY KEY (session, checkpoint, path)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS checkpoint_overlay_refs (
+    session    TEXT    NOT NULL,
+    checkpoint INTEGER NOT NULL,
+    source     INTEGER NOT NULL,
+    PRIMARY KEY (session, checkpoint)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS rebase_pending (
     session         TEXT    NOT NULL,
     repo            TEXT    NOT NULL,
@@ -316,11 +323,12 @@ CREATE TABLE IF NOT EXISTS refs_audit (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS refs_audit_by_publish ON refs_audit (publish);
 
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 "#;
 
-const HOT_DELETE_TABLES: [(&str, &str); 13] = [
+const HOT_DELETE_TABLES: [(&str, &str); 14] = [
     ("session_marks", "session"),
+    ("checkpoint_overlay_refs", "session"),
     ("overlay_entries", "session"),
     ("checkpoints", "session"),
     ("seeds", "session"),
@@ -335,7 +343,7 @@ const HOT_DELETE_TABLES: [(&str, &str); 13] = [
     ("sessions", "id"),
 ];
 
-const SESSION_COPY_TABLES: [(&str, &str, &[&str]); 13] = [
+const SESSION_COPY_TABLES: [(&str, &str, &[&str]); 14] = [
     (
         "sessions",
         "id",
@@ -448,6 +456,11 @@ const SESSION_COPY_TABLES: [(&str, &str, &[&str]); 13] = [
             "from_path",
             "mode",
         ],
+    ),
+    (
+        "checkpoint_overlay_refs",
+        "session",
+        &["session", "checkpoint", "source"],
     ),
     (
         "rebase_pending",

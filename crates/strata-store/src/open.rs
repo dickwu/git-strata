@@ -23,7 +23,7 @@ use strata_types::{Code, StrataError};
 use crate::errors::{self, NOT_WRITTEN, corrupt, err, sql};
 use crate::schema::{APPLICATION_ID, BASE_VERSION, LATEST, ddl, pending};
 use crate::seams::{self, Seam, Seams};
-use crate::{Result, Store};
+use crate::{Result, Store, overlay_refs};
 
 /// The names `open` accepts in `<root>` when creating a store. Existing
 /// stores skip this check. `daemon` is the daemon's scratch
@@ -642,9 +642,12 @@ impl Store {
         Ok(())
     }
 
+    /// SQLite's own check, then that every shared entry list is there.
     pub fn quick_check(&self) -> Result<()> {
         let r = self.reader()?;
-        quick_check_on(&r)
+        quick_check_on(&r)?;
+        drop(r);
+        self.read(overlay_refs::verify)
     }
 
     /// The schema version the store has on disk: below `LATEST` on a

@@ -147,7 +147,7 @@ impl Store {
     /// 码：Unknown（写标记失败；连接已经关了，下一次 open 照常跑 quick_check）。
     pub fn close(self) -> Result<()>;
 
-    /// 按需的完整性检查：在一个只读连接上跑 PRAGMA quick_check，供 daemon 的校验命令用（命令名由 daemon.md 定）。
+    /// 按需的完整性检查：在一个只读连接上跑 PRAGMA quick_check，再核对共享的条目列表（§4.4d），供 daemon 的校验命令用（命令名由 daemon.md 定）。
     /// 码：Corrupt（结果不是 ok，detail 带前十条消息）、Unknown。
     pub fn quick_check(&self) -> Result<()>;
 
@@ -895,7 +895,7 @@ impl Store {
 | `SQLITE_DBCONFIG_DEFENSIVE` | 每个连接都开 | 关掉 `writable_schema` 一类改 schema 的后门（沿用 LayerFS 的做法） |
 | `query_only` | 1（读连接） | 读连接写不了 |
 | `application_id` | 1398035009，即 0x53545241（"STRA"） | 建库时写入；在文件头偏移 68，open 靠它认出这是 Store |
-| `user_version` | 7（`schema::LATEST`） | 建库时写入；在文件头偏移 60；旧库由写者 open 前进迁移，v1–v4 SQL 保持冻结；v5 见 Main-sync resolution history and O7 acknowledgement |
+| `user_version` | 9（`schema::LATEST`） | 建库时写入；在文件头偏移 60；旧库由写者 open 前进迁移，v1–v4 SQL 保持冻结；v5 见 Main-sync resolution history and O7 acknowledgement，v9 见 §4.4d |
 
 `wal_autocheckpoint` 保持 SQLite 的缺省值（1000 页），写者提交时自动做；读事务都很短，不会让 WAL 无限增长。
 
@@ -1319,7 +1319,7 @@ CREATE TRIGGER refs_audit_no_delete    BEFORE DELETE ON refs_audit    BEGIN SELE
   - 这些号都只写 1 到 `i64::MAX`（types.md §3）。下一个号会超过 `i64::MAX` 时，写操作在写任何东西之前返回 `TooLarge`（`detail.limit` 指明是哪种号），已存的状态不变，不回绕（3a:590、3a:596）；`AUTOINCREMENT` 的表在分配之前先查 `sqlite_sequence`，因为 SQLite 自己到顶时报的是 `SQLITE_FULL`，不是一个能区分的错误。读回小于 1 的值说明库坏了：store 先检查，返回 `Corrupt`（`bad_row`），不把它交给 `From<i64>`（types.md §3）。
   - `base_gens.id`、`refs_audit.id`、`gc_runs.id` 只在 store 内部用，不出现在公开接口上。
 - **可变的列**只有这些，其余每张表的每一列写入后都不可改（§4.3 的触发器拦）：`sessions` 的 `lifecycle`、`phase`、`scene`、`removed_ns`；`workspaces` 的 `base_gen`、`head`、`generation`、`conflicts`、`health`、`scene`；`move_intents` 的 `state`、`phase`、`conflicts`、`old_tree`、`ended_ns`；`deps_attempts` 的 `state`、`pid`、`ended_ns`、`error`；`deps_proposals` 的 `state`、`tree`、`head`、`superseded_by`、`updated_ns`；`deps_main` 除 `repo` 以外的列；`publishes` 的 `phase`、`ended_ns`、`outcome`（`unknown` / `done` 的行可以只改 `outcome`，阶段与 `ended_ns` 不变，供 `set_publish_outcome` 与 publish.md §5.7 的 `assign`；`running` 的行不能只改 `outcome`）。状态列只能沿 §4.3 的转换图前进。
-- **schema 版本**：`user_version` 取 `BASE_VERSION`（1）到 `LATEST`（6）。比 `LATEST` 新的（新版 git-strata 写的）、比 1 小的、`application_id` 不对、日志模式不是 WAL、schema 文本与该版本的 `ddl(v)` 有任何差别的库一律拒绝打开（`Corrupt`），不修补、不转换；版本号大于 `LATEST` 时消息提示安装写它的那个版本。旧版本由写者 open 按 §4.4a 前进迁移；只读 open 不迁移，按库自己的版本核对 schema 并照常读（v1 的会话 `agent` 读成 `None`）。
+- **schema 版本**：`user_version` 取 `BASE_VERSION`（1）到 `LATEST`（9）。比 `LATEST` 新的（新版 git-strata 写的）、比 1 小的、`application_id` 不对、日志模式不是 WAL、schema 文本与该版本的 `ddl(v)` 有任何差别的库一律拒绝打开（`Corrupt`），不修补、不转换；版本号大于 `LATEST` 时消息提示安装写它的那个版本。旧版本由写者 open 按 §4.4a 前进迁移；只读 open 不迁移，按库自己的版本核对 schema 并照常读（v1 的会话 `agent` 读成 `None`）。
 - **`sessions.agent`**（v2）：创建会话的 AI agent 名，types.md `AgentName`（1 到 64 个 `[A-Za-z0-9._-]`，首字符是字母或数字），`NULL` 表示不知道。CHECK 与 `AgentName` 逐字符一致：Turso 的 `GLOB` 与 `length()` 在内嵌的 NUL 处停下，所以另加 `length(CAST(agent AS BLOB)) = length(agent)`，它同时挡住非 ASCII；两边的一致性由 `agent_column_matches_agent_name_and_is_immutable` 用一张表逐条核对。写入后不可改（触发器 `sessions_agent_guard`，包括 `NULL` → 值）。
 
 - **`dev_ports`**（v2）[实现时补的决定]（2026-10-28，dev-ports 设计）：每个会话工作区一行租约，`base..base+3` 四个端口（web、connector、connector_mcp、aux）。`UNIQUE(base)` 加上 4 对齐，两条租约不可能重叠。分配：在 daemon 设的策略（config.md §2.6 的块）里，从 `fnv1a64("<session>/<repo>")` 对块数取模的位置起环形找（reassign 从旧块之后起），跳过已租的块与旧块，每块的 4 个端口都通过绑定探测（`0.0.0.0`、`[::]`、`127.0.0.1`，`SO_REUSEADDR`；`EAFNOSUPPORT`、`EADDRNOTAVAIL`、`EPROTONOSUPPORT` 当作通过）才用；一次最多探 64 块。写入时机：`create_session` 与 `add_workspaces` 在同一个写事务里给每个新工作区分一块（找不到就不建，从不让 `new` / `add` 失败）；`ensure_dev_ports`、`reassign_dev_ports`。删除时机：`reassign` 删旧行再插新行；`set_lifecycle` 到 `Removed` 时在同一事务里删掉该会话的全部租约。这是 S2"`DELETE` 只来自 gc"的例外：租约是可回收的分配，不是历史；表上没有 gc 守卫触发器，gc 的删除顺序里它排在 `workspaces` 之前（子行先删）。
@@ -1357,9 +1357,9 @@ CREATE TRIGGER refs_audit_no_delete    BEFORE DELETE ON refs_audit    BEGIN SELE
   2. 备份：`PRAGMA wal_checkpoint(TRUNCATE)` 必须返回 busy = 0 且 `-wal` 长度为 0，最多等 5 秒（每 100 ms 再试）；做不到（有读者持着旧快照）→ `Busy`（`migration_backup`，`not_written`），什么都没改，读者结束后重启 daemon 即可。然后建 `store/backups/`（新建时同步 `store/`），`clonefile` 出 `store/backups/store-v<from>-<ns>.db`，对它与目录做 `F_FULLFSYNC`，再不经 SQLite 核对它：魔数、`application_id`、`user_version = from`、页大小 × 页数等于文件长度。任一步失败就删掉这个克隆，`not_written`。
   3. `BEGIN IMMEDIATE`，依次执行待做的迁移，在事务里回读 `user_version` 必须是 `LATEST`，并按 `ddl(LATEST)` 比对 schema；任一不对 → `ROLLBACK`，`not_written`，库仍是旧版本，下次 open 再试。
   4. `COMMIT`。确定的失败（约束、`Busy`）→ `not_written`。其它失败 → `Unknown`（`reason = "migration_commit"`，`outcome = "uncertain"`，`detail` 带 `from`、`to`、`backup`）：新 schema 是否落盘不知道，而 Turso 只在新进程里重跑 WAL 恢复，所以调用方必须退出；daemon 不在进程内重试这个错误（waiting.rs `retryable` 排除它），launchd 重启后的 open 读到的要么是完整的旧版本（再迁移一次），要么是完整的新版本（`uncertain_commit_is_resolved_by_a_fresh_process`）。
-  5. 提交之后尽力做一次 TRUNCATE 检查点，并在 stderr 写一行迁移与备份路径。这一步只整理文件，不是版本的依据：所有 open 都以 PRAGMA 读到的 `user_version`（事务里写下的）为准；检查点没做成时文件头还是旧版本号，那也是 §5.2 第 2 步接受的值。提交之后进程立刻死掉，下次 open 看到的是 v6（LATEST），不再迁移（`crash_right_after_commit_keeps_v6`）。
+  5. 提交之后尽力做一次 TRUNCATE 检查点，并在 stderr 写一行迁移与备份路径。这一步只整理文件，不是版本的依据：所有 open 都以 PRAGMA 读到的 `user_version`（事务里写下的）为准；检查点没做成时文件头还是旧版本号，那也是 §5.2 第 2 步接受的值。提交之后进程立刻死掉，下次 open 看到的是 v9（LATEST），不再迁移（`crash_right_after_commit_keeps_v9`）。
 - **读者与迁移**：已经打开的只读 `Store`（同一进程或另一个进程，例如正在跑的 cli）跨过迁移照常工作。另一个进程迁移之后，Turso 的旧连接在每个显式读事务的第一句碰表的语句上报 `Database schema changed`，直到这个连接执行一句自动提交的语句重新载入 schema；所以 `read_txn` 遇到它时先执行一句自动提交的 `SELECT count(*) FROM sqlite_schema`，再把整个读事务重做一次（只一次）。读函数因此是可重放的（`Fn`）。
-- **恢复到旧版本**：迁移不可逆；旧二进制拒绝高于其支持版本的库（`Corrupt`，`user_version`），v4/v5/v6 不能直接降级。先停稳 daemon，将 `store/store.db` 及它的 `-wal`、`-shm`、`-tshm` 移到一旁保留，再把兼容旧版本的 `store/backups/store-v<from>-<ns>.db` 复制成 `store/store.db`，安装匹配的一对旧 CLI / daemon，移除旧版不支持的 `rebase.quiet_skip`，最后才启动。例：从 v3 直接迁到 v5 的备份是 `store-v3-<ns>.db`，回滚时恢复它，而不是找 v1 备份。main-sync 还会写回 pins 的 `sync_deps`；旧 daemon 不认识此字段，启动前须从每个 pin 移除它，并移除 config.toml 的 `[repo.<name>.sync]` 表。备份之后记录的会话和修改不在恢复的库里（目录可能仍在 `sessions/` 下）；先核对影响并保留当前库，不能把恢复旧库当作合并迁移后的数据。
+- **恢复到旧版本**：迁移不可逆；旧二进制拒绝高于其支持版本的库（`Corrupt`，`user_version`），v4 及以后的版本都不能直接降级。先停稳 daemon，将 `store/store.db` 及它的 `-wal`、`-shm`、`-tshm` 移到一旁保留，再把兼容旧版本的 `store/backups/store-v<from>-<ns>.db` 复制成 `store/store.db`，安装匹配的一对旧 CLI / daemon，移除旧版不支持的 `rebase.quiet_skip`，最后才启动。例：从 v3 直接迁到 v5 的备份是 `store-v3-<ns>.db`，回滚时恢复它，而不是找 v1 备份。main-sync 还会写回 pins 的 `sync_deps`；旧 daemon 不认识此字段，启动前须从每个 pin 移除它，并移除 config.toml 的 `[repo.<name>.sync]` 表。备份之后记录的会话和修改不在恢复的库里（目录可能仍在 `sessions/` 下）；先核对影响并保留当前库，不能把恢复旧库当作合并迁移后的数据。
 
 ### 4.4b Main-sync schema v4 and APIs
 
@@ -1406,7 +1406,7 @@ therefore compare identically. The v3 fixture and its generator are documented i
 Read-only stores are not migrated: v1/v2/v3 readers return no v4-table rows,
 proposal `from_head = None`, and v3 pending rows read as source Publish with no
 `to_deps`. Reader connections continue working across a writer migration. New
-main-sync APIs require at least v4; current writers migrate to v6. Old binaries refuse schemas newer than they understand. `deps_auto` and
+main-sync APIs require at least v4; current writers migrate to `LATEST`. Old binaries refuse schemas newer than they understand. `deps_auto` and
 `sync_report` deletions are intentional exceptions to the history-only GC rule.
 
 ### 4.4c Main-sync schema v5 guards
@@ -1420,6 +1420,64 @@ Preparing/Swapping intent. A retained scene additionally requires its latest
 intent to be Done, Abandoned or Refused; a scene with no intent is refused
 (the latest-state subquery uses `COALESCE(..., '')`). The v5 migration is edited
 in place before release; the subsequent R2 v6 migration is described below.
+
+### 4.4d Shared entry lists (schema v9)
+
+An agent records a checkpoint for every tool call, and most calls leave the
+overlay as it was. Up to v8 each of those checkpoints stored the whole list
+again. Migration 9 (`checkpoint_overlay_refs`) lets it name the checkpoint that
+has the list already:
+
+```sql
+CREATE TABLE checkpoint_overlay_refs (
+    session    TEXT    NOT NULL,
+    checkpoint INTEGER NOT NULL,
+    source     INTEGER NOT NULL,
+    PRIMARY KEY (session, checkpoint),
+    FOREIGN KEY (session, checkpoint) REFERENCES checkpoints (session, id),
+    FOREIGN KEY (session, source) REFERENCES checkpoints (session, id),
+    CHECK (source < checkpoint)
+) STRICT;
+```
+
+- **When.** `record_checkpoint` compares inside its write transaction with the
+  newest checkpoint of the same session and repo, or with the one that shares
+  with. The new checkpoint shares when `base_gen`, the entry count and every
+  column of the sorted list (`path`, `kind`, `blob`, `from_path`, `mode`) are
+  equal. Any other list is stored in full, and later equal ones share that one.
+  Older checkpoints are not searched, so the lists A, B, A are three copies. An
+  empty list has neither rows nor a reference.
+- **What does not change.** Every checkpoint keeps its own id, time, reason and
+  entry count. A replayed tool call returns its first id and writes nothing, the
+  Manual no-op is still overlay's, and blobs are checked and registered as for
+  any checkpoint.
+- **One step.** A source has rows of its own. The insert trigger refuses a source
+  that is itself a reference, is of another session, repo or base generation, or
+  has another entry count. It also refuses a reference for a checkpoint that has
+  rows or is a source, and the CHECK refuses a source that is not older. The
+  table takes no update, and deletes only under the gc gate.
+- **Reading.** Every read of entries goes through `overlay_refs::source`, so
+  whoever loads a checkpoint sees its full list: the paths that changed since the
+  last one, restore, a move's carry, publish. (`git-strata diff` compares two
+  workspaces and loads none.) A reference that breaks these rules is `Corrupt`
+  (`overlay_ref`), a list that lost rows `Corrupt` (`entries_mismatch`): neither
+  is ever an empty or a partial list. `record_checkpoint` reports a broken
+  reference of the checkpoint it compares with, and writes nothing.
+  `quick_check()` checks every reference and every shared list. The check on open
+  is SQLite's own and does not.
+- **Deleting.** Rows only go with their whole session. gc and the archiver delete
+  the references first, then the entries, then the headers, so a gc that stops
+  between two batches leaves no reference without its list. The schema holds them
+  to it: the trigger `overlay_entries_shared_no_delete` refuses to delete rows a
+  reference still leads to, and the foreign key does so for their header. Blobs
+  stay alive through the shared rows. The index on `(session, source)` serves
+  both checks: without it the engine scans the table for every row it deletes.
+- **Archive.** A shard has the same table, and one written by v8 gets it with the
+  next session archived into it. A reader treats a store or shard below v9 as one
+  where every list is its checkpoint's own.
+- **Migration.** v8 → v9 adds the table, its index and the triggers. No row is
+  rewritten, and lists that are already equal stay separate copies
+  (`tests/migrate_v9.rs`).
 
 ### 4.5 不变量
 
@@ -1498,7 +1556,7 @@ store 不覆盖工作区里已有的文件，所以本模块没有"先做 checkp
 
 `close`：取 L2，等进行中的写事务结束；关闭读连接池与写连接（最后一个连接关闭时 SQLite 做检查点，并删掉 -wal 与 -shm）。写者没有中毒时，以 `O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC`、权限 0600 建 `store/clean-shutdown`，对它和 `store/` 做 `F_FULLFSYNC`；标记已经在（不该发生）就留着。最后关掉 LOCK，放开 L1。写标记失败返回 `Unknown`，下一次 `open` 照常跑 quick_check。只读的 Store 只关连接。
 
-`quick_check()`：借一个只读连接跑 `PRAGMA quick_check`；结果不是 `ok` → `Corrupt`（`sqlite`，`detail` 带前十条消息）。它只读，写者与只读的 Store 都能跑。
+`quick_check()`：借一个只读连接跑 `PRAGMA quick_check`；结果不是 `ok` → `Corrupt`（`sqlite`，`detail` 带前十条消息）。然后核对共享的条目列表（§4.4d）：引用不成立 → `Corrupt`（`overlay_ref`），列表缺行 → `Corrupt`（`entries_mismatch`）。它只读，写者与只读的 Store 都能跑。
 
 ### 5.3 `put_blob`、`put_blob_rooted` 与 `put_bytes`
 
@@ -1638,13 +1696,13 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 3. 取 L3 共享锁。对每个被引用的、不同的 blob，在锁 L2 之外 `lstat` 它的文件：不存在 → `Corrupt`（`blob_missing`）；不是普通文件 → `Corrupt`（`blob_type`）；记下大小。L3 共享锁一直持到第 10 步，gc 删不了这些文件，所以第 6 步不用再看文件系统。
 4. 取 L2，`BEGIN IMMEDIATE`。外部进程持着 SQLite 写锁 → `Busy`（`lock = "sqlite"`），不重试，什么都没写（3a:620、3a:659）。
 5. 事务内核对：会话存在且不是 `removed`（否则 `NoSuchSession`）；工作区 (session, repo) 存在（否则 `NoSuchRepo`）且 `tracked = 1`（否则 `InvalidInput`：`tracked = false` 的仓库没有 overlay，T9 增补）；`cp.base` 已登记且属于 `cp.repo`，取得它的 `base_gens.id`（否则 `InvalidInput`）。钩子重放：`reason` 是 `ToolCall { id }`，而同一会话、同一 repo 已有这个工具调用 id 的 checkpoint → `ROLLBACK`，返回已有的 `CheckpointId`。唯一索引 `checkpoints_by_tool_call` 兜底。
-6. 登记 blob：`INSERT … ON CONFLICT (id) DO NOTHING`，已有的行按先到者为准（3a:657）；已有行的大小与第 3 步看到的文件大小不符 → `Corrupt`（`blob_size`）。引用由 store 按条目自己推导、核对，不信任调用方自报（3a:617）。
+6. 登记 blob：`INSERT … ON CONFLICT (id) DO NOTHING`，已有的行按先到者为准（3a:657）；已有行的大小与第 3 步看到的文件大小不符 → `Corrupt`（`blob_size`）。引用由 store 按条目自己推导、核对，不信任调用方自报（3a:617）。然后与这个工作区最新的 checkpoint 比较条目列表（§4.4d）。
 7. 分配序号：该会话的 `COALESCE(MAX(id), 0) + 1`；已到 `i64::MAX` → `ROLLBACK`，`TooLarge`（3a:590、3a:596）。
-8. 插 `checkpoints` 一行（`entries` = 条目数），每个条目插 `overlay_entries` 一行（`Renamed` 的 `from` 写进 `from_path`）。
+8. 插 `checkpoints` 一行（`entries` = 条目数）。第 6 步比较的列表完全相同时，插一行 `checkpoint_overlay_refs`，不插条目；否则每个条目插 `overlay_entries` 一行（`Renamed` 的 `from` 写进 `from_path`）。
 9. `COMMIT`。`synchronous = FULL` 加 `fullfsync = 1`：提交时在 WAL 上做 `F_FULLFSYNC`，返回即持久。提交之前的任何失败，SQLite 回滚整个事务，返回 `Unknown`（`outcome = "not_written"`）或上面各步的码；提交本身的 I/O 错误 → `Unknown`（`outcome = "uncertain"`），写者中毒（§6.4）。
 10. 放开 L2、L3，返回序号。
 
-整个单元在一个事务里：checkpoint 行、全部条目与 blob 登记要么一起出现，要么都不出现（3a:657、3a:658）。L2 里只有 SQL，几毫秒；put 的哈希与同步、对 blob 文件的 `lstat` 都在 L2 之外完成。
+整个单元在一个事务里：checkpoint 行、全部条目（或那一行引用）与 blob 登记要么一起出现，要么都不出现（3a:657、3a:658）。L2 里只有 SQL，几毫秒；put 的哈希与同步、对 blob 文件的 `lstat` 都在 L2 之外完成。
 
 ### 5.9 发布与 ref 审计
 
@@ -1656,7 +1714,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 ### 5.10 读
 
-每个读函数从池里借一个只读连接，在一个读事务里读完，再归还连接（另一个进程刚迁移过 schema 时重做一次，§4.4a）；例如 `checkpoint` 读到的行与全部条目、`session` 读到的会话行、工作区行与种子都来自同一个快照。读从不取 L2，所以写事务进行时读照常完成（3a:620、3d:165）；WAL 之下，新开的读事务看得见全部已提交的写。读回的标识经 `TryFrom` 重新校验，序号先查是否不小于 1，枚举值按对照表转换；任何一项不对 → `Corrupt`（`bad_row`）。`proposals(_, open_only = true)` 在同一个快照里排除提出会话已不存在或已 Removed 的 AwaitingPublish（增补 4）。`checkpoint` 与 `latest_checkpoint` 读到的条目行数不等于 `checkpoints.entries` → `Corrupt`（`entries_mismatch`，`detail` 带期望与实际的条数）：缺了条目的 checkpoint 从不当成完整的快照交出去（module-rulings 的"A Removed session takes no new pins"里的兜底）。
+每个读函数从池里借一个只读连接，在一个读事务里读完，再归还连接（另一个进程刚迁移过 schema 时重做一次，§4.4a）；例如 `checkpoint` 读到的行与全部条目、`session` 读到的会话行、工作区行与种子都来自同一个快照。读从不取 L2，所以写事务进行时读照常完成（3a:620、3d:165）；WAL 之下，新开的读事务看得见全部已提交的写。读回的标识经 `TryFrom` 重新校验，序号先查是否不小于 1，枚举值按对照表转换；任何一项不对 → `Corrupt`（`bad_row`）。`proposals(_, open_only = true)` 在同一个快照里排除提出会话已不存在或已 Removed 的 AwaitingPublish（增补 4）。`checkpoint` 与 `latest_checkpoint` 读到的条目行数不等于 `checkpoints.entries` → `Corrupt`（`entries_mismatch`，`detail` 带期望与实际的条数）：缺了条目的 checkpoint 从不当成完整的快照交出去（module-rulings 的"A Removed session takes no new pins"里的兜底）。共享列表的 checkpoint 先解析引用再读条目，引用不成立 → `Corrupt`（`overlay_ref`，§4.4d）。
 
 ### 5.11 `gc(keep)` 与 `gc_repo(repo, keep)`
 
@@ -1668,7 +1726,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 - **(b) 年龄**：没有行的东西（`store/tmp/` 的条目、没有行的 blob 文件、活路径上没有登记的目录、基线暂存）以及要删的 blob 文件，只有年龄超过下限 1 小时才动；年龄按 mtime 与 ctime 中较晚的那个算（`Attrs::last_changed`）。只看 mtime 是错的：clonefile 复制源文件的 mtime，改名只更新 ctime（2026-10-22 实测：克隆体带着 2020 年的 mtime、ctime 是当下；目录改名之后 mtime 不变、ctime 更新）。trash 的条目按名字里的时刻（改名进来的时间）算。下限与 `keep` 无关 [我的决定]；测试用 `Seam::AgeFloor` 改小它。
 - **(c) 有引用的 generation**：登记过、仍被引用的基线 generation 与依赖集不删（下面的保留集）。
 
-删行一律分批：每批一个写事务，至多 10 000 行 [我的决定]（测试用 `Seam::GcBatchRows` 改小），先删子行再删父行（schema 没有级联，§4.3）；每批开始时打开 `strata_gc_active`，提交后关掉；批与批之间放开 L2，checkpoint 照常进行。每批在自己的写事务里重新核对（裁定 T6）：这一批要删的每一行，第 1 步的保留条件按事务里读到的当前行重算一次，仍然可删才删。第 1 步的快照之后才写下的引用因此在删之前就被看到。`gc_repo` 这边，不持 repo 写锁也能写下钉子的只有 `create_session`（session 遇到 `InvalidInput` 会重试）与 deps 在 `observe_main` 和落地之外的提议写（例如会话的草稿提议）；`begin_move`、`set_deps_main` 与 `promote_proposal` 都在 repo 写锁里跑，`gc_repo` 持着同一把锁，它们不会和它交错。`gc` 这边，R 里的会话都已 Removed：往会话里添行的写（`record_checkpoint`、`begin_move`、`record_seeds`）点名 Removed 的会话都被拒绝，唯一能钉住会话的 `record_publish` 也返回 `NoSuchSession`（module-rulings 的"A Removed session takes no new pins"），所以 R 在快照之后既不会多出行，也不会多出钉子：一个会话的行跨几批删（先条目、再 checkpoint 行……），没有哪个发布能落在两批之间、钉住一个条目已经删掉的会话。重新核对留着兜底：重算之后被钉住的行这一轮不删，它的目录也不挪，下一轮从头算；测试用 `Seam::GcPauseBeforeRows` 停在第一批之前、`Seam::GcPauseAfterBatch` 停在两批之间，在那里写下这样的引用。批提交之后才写下的引用不会指向已删的行：`create_session`、`begin_move` 与 `record_checkpoint` 都要求基线已登记，否则 `InvalidInput`；提议的 `to_set` 与 `deps_main` 不查登记，指向的依赖集若已回收，由 deps 按 deps.md 处理（`deps_set` 读到 `None`）。锁的顺序见本节开头：repo 写锁（`gc_repo`，daemon 持有）→ L3（只在 blob 与 tmp 那几段）→ L2（每批）。
+删行一律分批：每批一个写事务，至多 10 000 行 [我的决定]（测试用 `Seam::GcBatchRows` 改小），先删子行再删父行（schema 没有级联，§4.3；`checkpoint_overlay_refs` 又在条目之前，§4.4d）；每批开始时打开 `strata_gc_active`，提交后关掉；批与批之间放开 L2，checkpoint 照常进行。每批在自己的写事务里重新核对（裁定 T6）：这一批要删的每一行，第 1 步的保留条件按事务里读到的当前行重算一次，仍然可删才删。第 1 步的快照之后才写下的引用因此在删之前就被看到。`gc_repo` 这边，不持 repo 写锁也能写下钉子的只有 `create_session`（session 遇到 `InvalidInput` 会重试）与 deps 在 `observe_main` 和落地之外的提议写（例如会话的草稿提议）；`begin_move`、`set_deps_main` 与 `promote_proposal` 都在 repo 写锁里跑，`gc_repo` 持着同一把锁，它们不会和它交错。`gc` 这边，R 里的会话都已 Removed：往会话里添行的写（`record_checkpoint`、`begin_move`、`record_seeds`）点名 Removed 的会话都被拒绝，唯一能钉住会话的 `record_publish` 也返回 `NoSuchSession`（module-rulings 的"A Removed session takes no new pins"），所以 R 在快照之后既不会多出行，也不会多出钉子：一个会话的行跨几批删（先条目、再 checkpoint 行……），没有哪个发布能落在两批之间、钉住一个条目已经删掉的会话。重新核对留着兜底：重算之后被钉住的行这一轮不删，它的目录也不挪，下一轮从头算；测试用 `Seam::GcPauseBeforeRows` 停在第一批之前、`Seam::GcPauseAfterBatch` 停在两批之间，在那里写下这样的引用。批提交之后才写下的引用不会指向已删的行：`create_session`、`begin_move` 与 `record_checkpoint` 都要求基线已登记，否则 `InvalidInput`；提议的 `to_set` 与 `deps_main` 不查登记，指向的依赖集若已回收，由 deps 按 deps.md 处理（`deps_set` 读到 `None`）。锁的顺序见本节开头：repo 写锁（`gc_repo`，daemon 持有）→ L3（只在 blob 与 tmp 那几段）→ L2（每批）。
 
 `gc(keep)`：
 
@@ -1677,7 +1735,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
    - 可删的提议 D：Applied 或 Superseded、且 `updated_ns < now − keep` 的；以及提出会话属于 R 或已经没有行的 AwaitingPublish（增补 4：随会话一起删）。再做闭包：只要 D 里某条还被 D 外的行经 `superseded_by` 引用，就把它移出 D，直到不动为止。
    - 可删的尝试：Sealed、Refused 且 `ended_ns < now − keep` 的；Failed 且 `ended_ns < now − keep`、而它的 `staging` 已经不在的 [我的决定：暂存还在的 Failed 是现场]。
    - 可删的 gc 记录：`ended_ns < now − keep`、而且不是本 scope 最新的那一行 [我的决定：`last_gc_report` 只要每个 scope 最新的一行]。
-2. **删行**，分批：R 的 `overlay_entries` → `checkpoints` → `seeds` → `move_intents` → `workspaces` → `sessions`；然后 D；然后尝试；然后 gc 记录。D 按引用的顺序删，从不按号：一条提议只在已经没有未删的行经 `superseded_by` 指向它时才删（指向它的行要么已经删了，要么在同一批里），所以每批先挑 D 里没有被剩下的行指向的那些，一条取代链从被取代的一头删起。号的大小说明不了方向：`promote_proposal` 之后，号大的 Pending 可以被号小的行取代，号小的行之后又可以被更新的行取代。同一批里互相引用的行一起删没有问题，外键在 COMMIT 时才检查（延迟外键）。
+2. **删行**，分批：R 的 `checkpoint_overlay_refs`（§4.4d） → `overlay_entries` → `checkpoints` → `seeds` → `move_intents` → `workspaces` → `sessions`；然后 D；然后尝试；然后 gc 记录。D 按引用的顺序删，从不按号：一条提议只在已经没有未删的行经 `superseded_by` 指向它时才删（指向它的行要么已经删了，要么在同一批里），所以每批先挑 D 里没有被剩下的行指向的那些，一条取代链从被取代的一头删起。号的大小说明不了方向：`promote_proposal` 之后，号大的 Pending 可以被号小的行取代，号小的行之后又可以被更新的行取代。同一批里互相引用的行一起删没有问题，外键在 COMMIT 时才检查（延迟外键）。
 3. **blob**，持 L3 独占锁，每批至多 10 000 个：(i) 没有 overlay 条目引用、文件已经不在或年龄超过下限的 `blobs` 行：先删行并提交，再删文件；外键保证被引用的 blob 行删不掉（3a:600）。(ii) 清扫 `blobs/<aa>/`：没有行、年龄超过下限的文件删掉，它们是 put 之后、`record_checkpoint` 之前崩溃留下的孤儿（3a:293）。持独占锁时没有进行中的 put、get 与 `record_checkpoint`，所以一个刚 put、马上要被登记的 blob 不会在这一段里消失；刚 put 完的 blob 又因为年龄（ctime）太小而留着。
 4. **tmp**，持 L3 独占锁：`store/tmp/` 里年龄超过下限的条目删掉（死掉的 put 的克隆体、建库剩下的临时库与探测文件）。每个条目一次 `apfs::remove_tree_rooted(<root>, store/tmp/<名字>)`，不论种类（module-rulings 的"remove_tree_rooted takes any entry kind"）：put 死在第 5 步规整之前，克隆体还带着源的 `uchg`，由 apfs 在删之前清掉；store 自己从不按路径改标志（增补 8、A10）。报告没删干净，或者调用在动手之前就被拒绝，条目留在原处、记进报告的 `stuck`，下一轮再删。
 5. **删 trash**：名字里的时刻早于 `now` 减去年龄下限（缺省 1 小时，与守卫 (b) 同一个值）的条目逐个删 [我的决定：上一版是过了 `keep` 才删；进 trash 的目录都已经没有活记录，留 1 小时，让还在按路径读它的进程（例如对旧树的扫描）有时间读完，也给人一个找回的窗口]。条目用 `apfs::list_dir` 列出，每个条目一次 `apfs::remove_tree_rooted(<root>, store/trash/<名字>)`（增补 8；不论种类，module-rulings 的"remove_tree_rooted takes any entry kind"）。目录自底向上删整棵树：树里的符号链接只删链接本身、不跟随，不跨设备，删之前清掉 `UF_IMMUTABLE` 与 `UF_APPEND`（封存若用了 `chflags uchg`，克隆会把它带过来）、让目录对属主可写（deps 封存的根是 0555，deps.md §4.6）。不是目录的条目（`gc_repo` 第 2 步只挪走、没有准备的符号链接或文件）只删它本身，符号链接从不跟随。返回的报告没删干净（`is_complete()` 为假），或者调用在动手之前就被拒绝，条目都留在 trash 里、路径记进报告的 `stuck`，不让整轮失败，下一轮再删（module-rulings 的"remove_tree_rooted reports, it does not fail"：没删干净的结果是确定的，不是 `Unknown`）。删之前按 §5.11a 的引用集核对（review GS-09，2026-10-27）：行（`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging`）或调用方经 `gc_with(keep, extra)` 传入的路径（及其规范化形式）落在条目之内的，不删，记进报告的 `trash_refused`。`gc(keep)` 即 `gc_with(keep, &[])`。
@@ -1727,7 +1785,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 | `put_blob_rooted` | 同 `put_blob`，另加两次 O(深度) 的逐级打开（`attrs_of` 与 `clone_from_rooted` 各一次） | 每一级一次 `openat`；符号链接不克隆，直接存目标文本 |
 | `get_blob` | O(1) | 零拷贝克隆，不读内容；一次只读查询 |
 | `get_blob_rooted` | O(dst 的深度) | 同 `get_blob`，另加两次逐级打开（`clone_file_rooted` 与 `open_rooted_file` 各一次） |
-| `record_checkpoint` | O(条目数) 次插入、O(不同 blob 数) 次 `lstat`（L2 之外）加 1 次 `F_FULLFSYNC` | L2 只持几毫秒 |
+| `record_checkpoint` | O(条目数) 次插入、O(不同 blob 数) 次 `lstat`（L2 之外）加 1 次 `F_FULLFSYNC` | L2 只持几毫秒；列表与上一个 checkpoint 相同时读一遍它、只插一行引用（§4.4d） |
 | `record_base_gen` | O(清单条目数) | 一个事务；tool 量级（约 1 万个文件）几十毫秒，只在建新基线时 |
 | `checkpoint` 读 | O(条目数) | 一个读事务 |
 | `gc`、`gc_repo` | O(行数 + blob 文件数 + 扫描预算) | 分批，不长时间挡住写；blob 与 tmp 两段持 L3 独占锁，每批至多 10 000 个文件 |
@@ -1736,7 +1794,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 design §8 的验收数字里与 store 有关的是"checkpoint 改 50 个文件 < 200 ms"。store 的份额是 50 次 put（每次一次克隆、一次哈希、两个屏障）加一次 `record_checkpoint`（一次 `F_FULLFSYNC`）。屏障与 `F_FULLFSYNC` 是主要成本，在 USB SSD 上更慢，首个 spike 要实测这个数字。超出预算时回到用户那里决定，store 不悄悄去掉屏障：它们是断电时"行持久则 blob 持久"的唯一保证。put 是线程安全的，overlay 可以并行 put 多个文件。"新建会话 < 5 s"里 store 的份额只是几次登记和一个 `create_session` 事务，毫秒级。
 
-**store.db 会长多大**（估算，首个 spike 实测）：checkpoint 是完整快照（types.md `Checkpoint`），每个 checkpoint 把整个 overlay 写一遍。`overlay_entries` 一行连同它的主键索引与 `by_blob` 索引约 300 字节（会话 id 10 字节、path 约 40 字节、blob 的 64 位十六进制两份）。一个活跃会话每天约 1 000 次工具调用、overlay 平均 50 个文件，就是每天 5 万行、约 15 MB；五个这样的会话，加上保留期内已删除会话的行，store.db 大约在 0.5 到 2 GB 之间。`quick_check` 读整个库：按 USB SSD 约 400 MB/s 估，2 GB 约 5 秒；按 T6 的裁定（fix round 1 之后），它只在上次没有正常关闭时和按需时跑（§5.2），不加在每次启动上。剩下的 spike 项 [我的决定]：首个 spike 用真实会话记录库的增长速度；一周增长超过 1 GB，就回到用户决定要不要把条目按内容去重（`overlay_entries` 拆成去重的条目表，加上每个 checkpoint 到条目的成员表，一条成员行约 20 字节）。去重要升 `user_version`，所以要在第一次发布之前定。
+**store.db 会长多大**：checkpoint 是完整快照（types.md `Checkpoint`）。v8 及以前，每个 checkpoint 把整个 overlay 写一遍。`overlay_entries` 一行连同它的主键索引与 `by_blob` 索引约 300 字节（会话 id 10 字节、path 约 40 字节、blob 的 64 位十六进制两份）。一个活跃会话每天约 1 000 次工具调用、overlay 平均 50 个文件，就是每天 5 万行、约 15 MB；五个这样的会话，加上保留期内已删除会话的行，store.db 大约在 0.5 到 2 GB 之间（估算）。v9 起，列表与同一工作区最新的 checkpoint 相同时只写一行引用（§4.4d），而多数工具调用不改文件。实测（2026-12-21，1 000 条路径、100 次工具调用）：列表不变时，条目行从 100 000 降到 1 000，库的增长从 29.3 MiB 降到 0.45 MiB；每次都改一条路径时仍是每次一整份，29.3 MiB。`quick_check` 读整个库：按 USB SSD 约 400 MB/s 估，2 GB 约 5 秒；按 T6 的裁定（fix round 1 之后），它只在上次没有正常关闭时和按需时跑（§5.2），不加在每次启动上。剩下的 spike 项 [我的决定]：用真实会话记录库的增长速度；v9 之后一周增长仍超过 1 GB，就回到用户决定要不要再按单个条目去重（`overlay_entries` 拆成去重的条目表，加上每个 checkpoint 到条目的成员表，一条成员行约 20 字节），那要再升一次 `user_version`。
 
 ## 6. 失败与恢复
 
@@ -1748,7 +1806,7 @@ design §8 的验收数字里与 store 有关的是"checkpoint 改 50 个文件 
 | --- | --- | --- | --- | --- |
 | `CrossVolume` | open：root 与某个 checkout 不同卷；put、get（含两个 rooted 变体）由 apfs 透传 | 无 | 改 `[paths] root` | 是 |
 | `NotEmpty` | open 建库时 root 里有不属于 strata 的条目 | 无 | 换一个 root，或清空它 | 是 |
-| `Corrupt` | open：文件头、身份、版本、日志模式、schema、quick_check（上次没有正常关闭时）不对，或丢了 store.db；`quick_check()`：结果不是 ok；读：标识、序号或枚举值不合法，`checkpoint`、`latest_checkpoint` 读到的条目行数与 `checkpoints.entries` 不符；blob：文件不在、不是普通文件、长度与登记行不符、重算的哈希不符（只有 `verify_blob` 与 gc 扫描重算）；finish_move 或 resolve_move 的 Accept 找不到意图的目标基线 | 一字不动；put 的长度不符会留下正确的 tmp | 人工检查（status 报出）；store 从不自动修补 | 是 |
+| `Corrupt` | open：文件头、身份、版本、日志模式、schema、quick_check（上次没有正常关闭时）不对，或丢了 store.db；`quick_check()`：结果不是 ok，或共享的条目列表不成立、不完整（§4.4d）；读：标识、序号或枚举值不合法，`checkpoint`、`latest_checkpoint` 读到的条目行数与 `checkpoints.entries` 不符，或共享列表的引用不成立；blob：文件不在、不是普通文件、长度与登记行不符、重算的哈希不符（只有 `verify_blob` 与 gc 扫描重算）；finish_move 或 resolve_move 的 Accept 找不到意图的目标基线 | 一字不动；put 的长度不符会留下正确的 tmp | 人工检查（status 报出）；store 从不自动修补 | 是 |
 | `Busy` | open：另一个写者持有 LOCK；任何写：外部进程持有 SQLite 写锁 | 无，`outcome = "not_written"` | 稍后重试 | 否（types.md 只列了 daemon 的按 repo 写锁） |
 | `ReadOnly` | 只读 Store 上的任何写；只读打开时需要 WAL 恢复；get、`get_blob_rooted` 的 dst 所在目录不可写；retire_dir 的准备或改名得到 `EPERM`、`EACCES` | 无 | 启动 daemon；修正目标 | 否（列的是 cli 与写封存目录的模块） |
 | `Unsupported` | open：卷不支持 clonefile（apfs 透传）；PRAGMA 回读不符 | 无；建库探测失败时删掉自己刚建的空目录 | 换 APFS 卷；换支持这些设置的 SQLite | 否（列的是 apfs、gitio、confirm；回读不符这一项是新增） |
@@ -1774,7 +1832,7 @@ types.md 把 `detail` 的形状交给返回它的模块。store 的 `detail` 都
   - `"uncertain"`：一次 `COMMIT` 的结果不确定（提交时同步或写失败）。那一行在恢复之后可能在、也可能不在。写者中毒（§6.4），status 报出，不重放。
   - `"partial"`：一个多步操作停在中间，已完成的步骤有效（gc 已提交的批次、已挪进 trash 的目录、get 已建出的 dst）。现场保留，status 报出。
   - 同样是 `ENOSPC`：写临时文件时满了是 `not_written`，提交时满了是 `uncertain`。两者都是 `Unknown`，调用方按 `outcome` 区分，永远不把不确定的结果当成确定的容量失败去重放或清理（3c:30）。
-- `Corrupt`：`{"reason": "...", "blob": "...", "expected": "...", "actual": "...", "path": "..."}`。`reason` 取 `application_id`、`user_version`（含比 `LATEST` 新的库）、`journal_mode`、`schema`、`sqlite`、`store_db_missing`、`bad_row`、`entries_mismatch`、`blob_missing`、`blob_type`、`blob_size`、`blob_mismatch`、`base_gen_missing` 之一。
+- `Corrupt`：`{"reason": "...", "blob": "...", "expected": "...", "actual": "...", "path": "..."}`。`reason` 取 `application_id`、`user_version`（含比 `LATEST` 新的库）、`journal_mode`、`schema`、`sqlite`、`store_db_missing`、`bad_row`、`entries_mismatch`、`overlay_ref`、`blob_missing`、`blob_type`、`blob_size`、`blob_mismatch`、`base_gen_missing` 之一。
 - `Busy`：`{"lock": "...", "path": "..."}`，`lock` 是 `store-writer`（LOCK）或 `sqlite`（SQLite 写锁）。迁移前折叠不了 WAL 时是 `{"reason": "migration_backup", "op": "migrate_backup", "outcome": "not_written", "checkpoint": "...", "wal_bytes": n}`（§4.4a）。
 - 迁移（§4.4a）：`op` 是 `migrate` 或 `migrate_backup`；备份核对失败是 `Unknown`（`migration_backup`，`not_written`，带 `path`）；提交结果不确定是 `Unknown`（`migration_commit`，`uncertain`，带 `from`、`to`、`backup`），调用方要退出进程。
 - `Exists`：`{"reason": "...", "path": "...", "attempt": 7, "n": 3}`，按需取用；`reason = "store_row"` 表示撞上的是已有的行。
@@ -1829,7 +1887,7 @@ types.md 把 `detail` 的形状交给返回它的模块。store 的 `detail` 都
 | `open_pins_durable_pragmas` | 写连接回读 `journal_mode = wal`、`synchronous = 2`、`fullfsync = 1`、`checkpoint_fullfsync = 1`、`foreign_keys = 1`、`recursive_triggers = 1`、`trusted_schema = 0`、`busy_timeout = 0`；读连接 `query_only = 1`、`trusted_schema = 0`。strata 只有这一种持久配置，没有 Disposable 档。这是 `checkpoint_write_is_durable_after_crash` 的前置 | layerfs-persistence/tests/sqlite_publication.rs::wal_full_settings_and_unavailable_engine_are_explicit<br>layerfs-persistence/tests/serverless_store.rs::disposable_create_publish_seal_and_reopen_all_layouts<br>layerfs-daemon/tests/r5_10_producer_profile.rs::r5_10_each_mounted_commit_has_one_producer_on_the_one_open_disposable_writer_session |
 | `open_refuses_non_wal_store` | 用原始连接把库改成 `journal_mode = delete`：`open` 返回 `Corrupt`（`journal_mode`），文件字节不变，日志模式仍是 delete | layerfs-persistence/tests/serverless_store.rs::non_wal_store_is_refused_without_conversion |
 | `open_refuses_schema_drift` | 分别删一张表、去掉一个 CHECK 约束、改一列的类型、删一个触发器：`open` 都返回 `Corrupt`（`schema`），文件字节不变，不修补 | layerfs-persistence/tests/history_remediation.rs::reopen_refuses_each_independent_schema_or_binding_corruption<br>layerfs-persistence/tests/old_format_open.rs::a_store_with_any_other_schema_difference_is_still_refused<br>layerfs-project/tests/init_sqlite.rs::a_store_without_acquisition_tables_refuses_init |
-| `open_refuses_unknown_user_version` | `user_version` 改成 0 和 7：`open` 都返回 `Corrupt`（`user_version`），不迁移；版本策略见 §4.4 | layerfs-persistence/tests/sqlite_inode_values.rs::a_store_of_the_value_group_format_is_refused_at_open<br>layerfs-persistence/tests/old_format_open.rs::an_old_format_store_opens_and_records_hints_from_then_on |
+| `open_refuses_unknown_user_version` | `user_version` 改成 0 和 10（`LATEST` 加 1）：`open` 都返回 `Corrupt`（`user_version`），不迁移；版本策略见 §4.4 | layerfs-persistence/tests/sqlite_inode_values.rs::a_store_of_the_value_group_format_is_refused_at_open<br>layerfs-persistence/tests/old_format_open.rs::an_old_format_store_opens_and_records_hints_from_then_on |
 | `open_leaves_unrelated_database_untouched` | `store.db` 的位置上放一个 delete 日志模式的无关 SQLite 库：`open` 返回 `Corrupt`（`application_id`），文件字节与日志模式不变，没有产生 -wal 或 -shm | layerfs-persistence/tests/sqlite_publication.rs::writable_open_does_not_migrate_an_unrelated_database_journal |
 | `second_writer_open_is_busy` | 已有一个写者 `Store`（同一进程里，以及子进程里）时，第二个 `open` 返回 `Busy`（`store-writer`），什么都不写；`open_read_only` 照常成功：Store 只有 daemon 一个写者，cli 只读，没有直连写路径 | layerfs-store-service/tests/kernel_guard.rs::direct_access_is_unsupported_off_linux<br>layerfs-store-service/tests/kernel_guard.rs::direct_access_is_unsupported_on_a_filesystem_outside_the_allowlist |
 | `read_only_open_refuses_every_write` | `open_read_only` 之后取 store 目录的文件列表与字节快照（打开时 SQLite 可能建出 -wal 与 -shm，所以快照在打开之后取，§5.2）；之后每个写函数（put、`record_checkpoint`、`create_session`、`begin_deps_attempt`、`retire_dir`、gc 等）都返回 `ReadOnly`，快照不变；读函数照常 | layerfs-persistence/tests/sqlite_publication.rs::readonly_refusal_and_external_writer_busy_do_not_retry |
@@ -2279,7 +2337,7 @@ design.md 里标 [交给构建者]、落在本模块的事项：
 | trash 何时删（§5.11） | 过了年龄下限（1 小时）就删，不再等 keep | 进 trash 的目录都已没有活记录；留 1 小时让按路径读它的进程读完，也给人一个找回的窗口 | 2026-10-22 |
 | 完整性扫描的预算（§5.11） | 每轮读满 2 GiB 就停，游标存进 `gc_runs` | 不让一轮 gc 读遍整个 blob 存储 | 2026-10-22 |
 | 每个 repo 最新的基线（§5.11） | `gc_repo` 不回收 `created_ns` 最新的那个 generation | 下一个 `new` 多半要用它 | 2026-10-22 |
-| store.db 的增长（§5.12） | spike 项：首个 spike 量出每周增长；超过 1 GB 每周就回到用户，决定要不要把条目按内容去重（升 `user_version`）。`quick_check` 已按 T6 裁定改为只在异常退出之后与按需时跑 | checkpoint 是完整快照，估算在 0.5 到 2 GB 之间；去重要在第一次发布之前定 | 2026-10-22；待 spike |
+| store.db 的增长（§5.12） | v9 起，与上一个 checkpoint 相同的条目列表只存一份（§4.4d）。spike 项仍在：量出每周增长；超过 1 GB 每周就回到用户，决定要不要再按单个条目去重（再升 `user_version`）。`quick_check` 已按 T6 裁定改为只在异常退出之后与按需时跑 | checkpoint 是完整快照，不去重时估算在 0.5 到 2 GB 之间；多数工具调用不改 overlay | 2026-10-22；2026-12-21 改 |
 | 准备过的根目录不还原（§5.11、§6.3） | `gc_repo` 准备好根目录、却没有删它的行时（删行之前崩溃；第 3 步中途停下；删行那一批重新核对时它已被快照之后的引用钉住），根目录的写权限与清掉的标志不还原 | 这几个窗口都小，下一轮重算之后照样回收或者留下；还原要再记一份原来的标志与权限，换不来什么；根目录可写不改变里面任何文件的 mode 与标志 | 2026-10-22 |
 | dev 端口租约（§4.4 `dev_ports`、§4.4a） | 租约放在 store 的 `dev_ports` 表，随 agent-id 的 v1 → v2 一起迁移；分配在 store 的写事务里，探测策略由 daemon 注入；会话 Removed 时释放 | 租约要跨进程唯一、随会话生命周期走；放在同一个库里，`UNIQUE(base)` 与写事务就是锁，不需要另一份文件 | 2026-10-28 |
 | 写者中毒（§6.4） | 提交结果不确定之后，写一律 `Unknown` 直到重开；`is_poisoned()` 报给 daemon | 同步失败之后继续写，可能把没落盘的状态当成已提交 | 2026-10-22 |

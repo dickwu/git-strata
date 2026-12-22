@@ -57,11 +57,16 @@ fn last_name(p: &RepoPath) -> &str {
 }
 
 fn hex32_name(s: &str) -> bool {
-    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn now_ms() -> u128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
 }
 
 fn sqle(op: &'static str) -> impl Fn(crate::sql::Error) -> StrataError {
@@ -78,7 +83,11 @@ fn partial_error(op: &str, e: StrataError) -> StrataError {
         return e;
     }
     let cause = serde_json::to_value(&e).unwrap_or(serde_json::Value::Null);
-    err(Code::Unknown, format!("{op} stopped part way: {}", e.message), json!({ "op": op, "outcome": PARTIAL, "cause": cause }))
+    err(
+        Code::Unknown,
+        format!("{op} stopped part way: {}", e.message),
+        json!({ "op": op, "outcome": PARTIAL, "cause": cause }),
+    )
 }
 
 enum Prep {
@@ -104,7 +113,12 @@ struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
-    fn new(st: &'a Store, op: &'static str, scope: Option<RepoName>, keep: Duration) -> Result<Run<'a>> {
+    fn new(
+        st: &'a Store,
+        op: &'static str,
+        scope: Option<RepoName>,
+        keep: Duration,
+    ) -> Result<Run<'a>> {
         let started = now();
         let keep_ns = i64::try_from(keep.as_nanos()).unwrap_or(i64::MAX);
         let cutoff = ns(started, "now")?.saturating_sub(keep_ns);
@@ -135,7 +149,17 @@ impl<'a> Run<'a> {
             trash_refused: Vec::new(),
             error: None,
         };
-        Ok(Run { st, op, cutoff, floor, batch, batches: 0, report, refs: Vec::new(), inline_purge: true })
+        Ok(Run {
+            st,
+            op,
+            cutoff,
+            floor,
+            batch,
+            batches: 0,
+            report,
+            refs: Vec::new(),
+            inline_purge: true,
+        })
     }
 
     /// Guard (b): old enough to touch.
@@ -158,10 +182,12 @@ impl<'a> Run<'a> {
     fn batch<T>(&self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
         let op = self.op;
         self.st.write(op, |c| {
-            c.execute("UPDATE strata_gc_gate SET active = 1", ()).map_err(sqle(op))?;
+            c.execute("UPDATE strata_gc_gate SET active = 1", ())
+                .map_err(sqle(op))?;
             let out = f(c)?;
             if let Tx::Commit(_) = &out {
-                c.execute("UPDATE strata_gc_gate SET active = 0", ()).map_err(sqle(op))?;
+                c.execute("UPDATE strata_gc_gate SET active = 0", ())
+                    .map_err(sqle(op))?;
             }
             Ok(out)
         })
@@ -171,7 +197,12 @@ impl<'a> Run<'a> {
     fn committed(&mut self) {
         self.batches += 1;
         let n = self.batches;
-        if self.st.seams.take(|s| matches!(s, Seam::GcPauseAfterBatch { n: k } if *k == n).then_some(())).is_some() {
+        if self
+            .st
+            .seams
+            .take(|s| matches!(s, Seam::GcPauseAfterBatch { n: k } if *k == n).then_some(()))
+            .is_some()
+        {
             self.st.seams.pause();
         }
     }
@@ -195,11 +226,16 @@ impl<'a> Run<'a> {
         self.report.ended = now();
         match res {
             Ok(()) => {
-                self.append("complete", cursor.as_deref()).map_err(|e| partial_error(self.op, e))?;
+                self.append("complete", cursor.as_deref())
+                    .map_err(|e| partial_error(self.op, e))?;
                 Ok(self.report)
             }
             Err(e) => {
-                let e = if e.code == Code::Busy { e } else { partial_error(self.op, e) };
+                let e = if e.code == Code::Busy {
+                    e
+                } else {
+                    partial_error(self.op, e)
+                };
                 self.report.error = Some(e.clone());
                 let _ = self.append("partial", cursor.as_deref());
                 Err(e)
@@ -209,11 +245,21 @@ impl<'a> Run<'a> {
 
     fn append(&self, outcome: &str, cursor: Option<&str>) -> Result<()> {
         let op = self.op;
-        let text = serde_json::to_string(&self.report).map_err(|e| err(Code::Unknown, format!("gc report: {e}"), json!({ "op": op })))?;
+        let text = serde_json::to_string(&self.report).map_err(|e| {
+            err(
+                Code::Unknown,
+                format!("gc report: {e}"),
+                json!({ "op": op }),
+            )
+        })?;
         let started = ns(self.report.started, "started")?;
         let ended = ns(self.report.ended, "ended")?;
         let scope = self.report.scope.as_ref().map(|r| r.as_str().to_owned());
-        let cursor = if scope.is_some() { None } else { cursor.map(str::to_owned) };
+        let cursor = if scope.is_some() {
+            None
+        } else {
+            cursor.map(str::to_owned)
+        };
         self.st.write(op, |c| {
             let id: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM gc_runs", (), |r| r.get(0)).map_err(sqle(op))?;
             c.execute(
@@ -271,7 +317,11 @@ impl<'a> Run<'a> {
                 for id in chunk {
                     k += c.execute(q, params![id, cutoff]).map_err(sqle(op))? as u64;
                 }
-                Ok(if k == 0 { Tx::Rollback(0) } else { Tx::Commit(k) })
+                Ok(if k == 0 {
+                    Tx::Rollback(0)
+                } else {
+                    Tx::Commit(k)
+                })
             })?;
             if k > 0 {
                 total += k;
@@ -284,8 +334,11 @@ impl<'a> Run<'a> {
     fn delete_sessions(&mut self, r: &[String]) -> Result<()> {
         // FK-safe order: v3's move_activity before move_intents, and
         // rebase_pending / rm_attempts before workspaces and sessions.
-        const TABLES: [(&str, &str); 13] = [
+        // References before the lists they share: a run that stops in
+        // between leaves none without its list.
+        const TABLES: [(&str, &str); 14] = [
             ("session_marks", "session"),
+            ("checkpoint_overlay_refs", "session"),
             ("overlay_entries", "session"),
             ("checkpoints", "session"),
             ("seeds", "session"),
@@ -301,21 +354,30 @@ impl<'a> Run<'a> {
         ];
         let (cutoff, batch, op) = (self.cutoff, self.batch as i64, self.op);
         let mut skipped: BTreeSet<&str> = BTreeSet::new();
-        let check = format!("SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE})");
+        let check =
+            format!("SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE})");
         for (table, col) in TABLES {
-            let del = format!("DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {col} = ?1 LIMIT ?2)");
+            let del = format!(
+                "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {col} = ?1 LIMIT ?2)"
+            );
             for sid in r {
                 if skipped.contains(sid.as_str()) {
                     continue;
                 }
                 loop {
                     let k = self.batch(|c| {
-                        let ok: bool = c.query_row(&check, params![sid, cutoff], |r| r.get(0)).map_err(sqle(op))?;
+                        let ok: bool = c
+                            .query_row(&check, params![sid, cutoff], |r| r.get(0))
+                            .map_err(sqle(op))?;
                         if !ok {
                             return Ok(Tx::Rollback(None));
                         }
                         let k = c.execute(&del, params![sid, batch]).map_err(sqle(op))? as u64;
-                        Ok(if k == 0 { Tx::Rollback(Some(0)) } else { Tx::Commit(Some(k)) })
+                        Ok(if k == 0 {
+                            Tx::Rollback(Some(0))
+                        } else {
+                            Tx::Commit(Some(k))
+                        })
                     })?;
                     let Some(k) = k else {
                         skipped.insert(sid.as_str());
@@ -367,7 +429,10 @@ impl<'a> Run<'a> {
                         if picked.contains(&x) {
                             continue;
                         }
-                        if referrers.get(&x).is_none_or(|ys| ys.iter().all(|y| picked.contains(y))) {
+                        if referrers
+                            .get(&x)
+                            .is_none_or(|ys| ys.iter().all(|y| picked.contains(y)))
+                        {
                             picked.insert(x);
                             progress = true;
                         }
@@ -381,8 +446,10 @@ impl<'a> Run<'a> {
                     picked = cand;
                 }
                 for x in &picked {
-                    c.execute("DELETE FROM deps_auto WHERE proposal = ?1", [x]).map_err(sqle(op))?;
-                    c.execute("DELETE FROM deps_proposals WHERE id = ?1", [x]).map_err(sqle(op))?;
+                    c.execute("DELETE FROM deps_auto WHERE proposal = ?1", [x])
+                        .map_err(sqle(op))?;
+                    c.execute("DELETE FROM deps_proposals WHERE id = ?1", [x])
+                        .map_err(sqle(op))?;
                 }
                 Ok(Tx::Commit(picked.len() as u64))
             })?;
@@ -465,14 +532,23 @@ impl<'a> Run<'a> {
             }
             for (p, a) in self.list(&fan)? {
                 let name = last_name(&p).to_owned();
-                if !matches!(a.kind, FileKind::File) || !name.starts_with(&fname) || BlobId::try_from(name.clone()).is_err() {
+                if !matches!(a.kind, FileKind::File)
+                    || !name.starts_with(&fname)
+                    || BlobId::try_from(name.clone()).is_err()
+                {
                     continue;
                 }
                 if !self.old(&a) {
                     continue;
                 }
-                let has_row: bool =
-                    st.read(|c| c.query_row("SELECT EXISTS (SELECT 1 FROM blobs WHERE id = ?1)", [&name], |r| r.get(0)).map_err(sql_read))?;
+                let has_row: bool = st.read(|c| {
+                    c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM blobs WHERE id = ?1)",
+                        [&name],
+                        |r| r.get(0),
+                    )
+                    .map_err(sql_read)
+                })?;
                 if has_row {
                     continue;
                 }
@@ -528,12 +604,19 @@ impl<'a> Run<'a> {
         let budget = st.seams.scrub_budget().unwrap_or(DEFAULT_SCRUB_BYTES);
         let from = after.unwrap_or_default();
         let rows: Vec<(String, i64)> = st.read(|c| {
-            let mut q = c.prepare("SELECT id, size FROM blobs WHERE id > ?1 ORDER BY id").map_err(sql_read)?;
-            q.query_map([&from], |r| Ok((r.get(0)?, r.get(1)?))).map_err(sql_read)?.collect::<crate::sql::SqlResult<Vec<_>>>().map_err(sql_read)
+            let mut q = c
+                .prepare("SELECT id, size FROM blobs WHERE id > ?1 ORDER BY id")
+                .map_err(sql_read)?;
+            q.query_map([&from], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(sql_read)?
+                .collect::<crate::sql::SqlResult<Vec<_>>>()
+                .map_err(sql_read)
         })?;
         let mut used = 0u64;
         for (i, (id, size)) in rows.iter().enumerate() {
-            let Ok(bid) = BlobId::try_from(id.clone()) else { continue };
+            let Ok(bid) = BlobId::try_from(id.clone()) else {
+                continue;
+            };
             match st.verify_locked(&bid) {
                 Ok(()) => {}
                 Err(e) if e.code == Code::Corrupt => self.report.corrupt.push(bid),
@@ -572,7 +655,13 @@ impl<'a> Run<'a> {
                 Seam::RetirePrepFails { errno } => Some(*errno),
                 _ => None,
             }) {
-                return Err(errno(n, IoSide::Write, &self.shown(rel), self.op, NOT_WRITTEN));
+                return Err(errno(
+                    n,
+                    IoSide::Write,
+                    &self.shown(rel),
+                    self.op,
+                    NOT_WRITTEN,
+                ));
             }
             strata_apfs::make_removable(&f)
         })();
@@ -596,13 +685,24 @@ impl<'a> Run<'a> {
             Err(e) if e.code == Code::NoSuchPath => return Ok(()),
             Err(e) => return Err(annotate(e, self.op, PARTIAL)),
         }
-        let t = strata_apfs::open_rooted(&st.real_root, &rp("store/trash")).map_err(|e| annotate(e, self.op, PARTIAL))?;
+        let t = strata_apfs::open_rooted(&st.real_root, &rp("store/trash"))
+            .map_err(|e| annotate(e, self.op, PARTIAL))?;
         strata_apfs::full_fsync(&t).map_err(|e| annotate(e, self.op, PARTIAL))?;
         st.seams.dir_barriers.fetch_add(1, Ordering::SeqCst);
         self.report.dirs_retired += 1;
         let n = self.report.dirs_retired;
-        if st.seams.take(|s| matches!(s, Seam::GcStopAfterRetire { n: k } if *k == n).then_some(())).is_some() {
-            return Err(errno(libc::EIO, IoSide::Write, &self.shown(rel), self.op, PARTIAL));
+        if st
+            .seams
+            .take(|s| matches!(s, Seam::GcStopAfterRetire { n: k } if *k == n).then_some(()))
+            .is_some()
+        {
+            return Err(errno(
+                libc::EIO,
+                IoSide::Write,
+                &self.shown(rel),
+                self.op,
+                PARTIAL,
+            ));
         }
         Ok(())
     }
@@ -621,26 +721,46 @@ impl<'a> Run<'a> {
         type Gen = (i64, String, String);
         let (guard, gens, cands, deps_cands) = st.read(|c| {
             let guard = st.owned_paths(c)?;
-            let mut q = c.prepare("SELECT id, tree, deps, created_ns FROM base_gens WHERE repo = ?1 ORDER BY id").map_err(sql_read)?;
+            let mut q = c
+                .prepare(
+                    "SELECT id, tree, deps, created_ns FROM base_gens WHERE repo = ?1 ORDER BY id",
+                )
+                .map_err(sql_read)?;
             let all = q
-                .query_map([r], |x| Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?, x.get::<_, String>(2)?, x.get::<_, i64>(3)?)))
+                .query_map([r], |x| {
+                    Ok((
+                        x.get::<_, i64>(0)?,
+                        x.get::<_, String>(1)?,
+                        x.get::<_, String>(2)?,
+                        x.get::<_, i64>(3)?,
+                    ))
+                })
                 .map_err(sql_read)?
                 .collect::<crate::sql::SqlResult<Vec<_>>>()
                 .map_err(sql_read)?;
             let mut gens: Vec<Gen> = Vec::new();
             let mut cands: Vec<Gen> = Vec::new();
             for (id, tree, deps, created) in all {
-                let pinned: bool = c.query_row(GEN_PINNED, [id], |x| x.get(0)).map_err(sql_read)?;
+                let pinned: bool = c
+                    .query_row(GEN_PINNED, [id], |x| x.get(0))
+                    .map_err(sql_read)?;
                 if !pinned && created < cutoff {
                     cands.push((id, tree.clone(), deps.clone()));
                 }
                 gens.push((id, tree, deps));
             }
-            let mut q = c.prepare("SELECT id FROM deps_sets WHERE repo = ?1 AND sealed_ns < ?2 ORDER BY id").map_err(sql_read)?;
+            let mut q = c
+                .prepare("SELECT id FROM deps_sets WHERE repo = ?1 AND sealed_ns < ?2 ORDER BY id")
+                .map_err(sql_read)?;
             let mut deps_cands = Vec::new();
-            for id in q.query_map(params![r, cutoff], |x| x.get::<_, String>(0)).map_err(sql_read)? {
+            for id in q
+                .query_map(params![r, cutoff], |x| x.get::<_, String>(0))
+                .map_err(sql_read)?
+            {
                 let id = id.map_err(sql_read)?;
-                let other: bool = c.query_row(DEPS_PINNED_OTHER, params![r, id], |x| x.get(0)).map_err(sql_read)?;
+                let other: bool = c
+                    .query_row(DEPS_PINNED_OTHER, params![r, id], |x| x.get(0))
+                    .map_err(sql_read)?;
                 if !other {
                     deps_cands.push(id);
                 }
@@ -663,7 +783,11 @@ impl<'a> Run<'a> {
             }
         }
         let going: BTreeSet<i64> = prepared.iter().map(|(id, _)| *id).collect();
-        let kept_deps: BTreeSet<&str> = gens.iter().filter(|(id, _, _)| !going.contains(id)).map(|(_, _, d)| d.as_str()).collect();
+        let kept_deps: BTreeSet<&str> = gens
+            .iter()
+            .filter(|(id, _, _)| !going.contains(id))
+            .map(|(_, _, d)| d.as_str())
+            .collect();
         let mut prepared_deps: Vec<(String, Option<RepoPath>)> = Vec::new();
         for id in &deps_cands {
             if kept_deps.contains(id.as_str()) {
@@ -687,15 +811,24 @@ impl<'a> Run<'a> {
             let gone = self.batch(|c| {
                 let mut out = Vec::new();
                 for (id, rel) in chunk {
-                    let pinned: bool = c.query_row(GEN_PINNED, [id], |x| x.get(0)).map_err(sqle(op))?;
+                    let pinned: bool = c
+                        .query_row(GEN_PINNED, [id], |x| x.get(0))
+                        .map_err(sqle(op))?;
                     if pinned {
                         continue;
                     }
-                    if c.execute("DELETE FROM base_gens WHERE id = ?1", [id]).map_err(sqle(op))? == 1 {
+                    if c.execute("DELETE FROM base_gens WHERE id = ?1", [id])
+                        .map_err(sqle(op))?
+                        == 1
+                    {
                         out.push(rel.clone());
                     }
                 }
-                Ok(if out.is_empty() { Tx::Rollback(out) } else { Tx::Commit(out) })
+                Ok(if out.is_empty() {
+                    Tx::Rollback(out)
+                } else {
+                    Tx::Commit(out)
+                })
             })?;
             if gone.is_empty() {
                 continue;
@@ -752,18 +885,34 @@ impl<'a> Run<'a> {
             let gone = self.batch(|c| {
                 let mut out = Vec::new();
                 for (id, rel) in chunk {
-                    let other: bool = c.query_row(DEPS_PINNED_OTHER, params![r, id], |x| x.get(0)).map_err(sqle(op))?;
+                    let other: bool = c
+                        .query_row(DEPS_PINNED_OTHER, params![r, id], |x| x.get(0))
+                        .map_err(sqle(op))?;
                     let used: bool = c
-                        .query_row("SELECT EXISTS (SELECT 1 FROM base_gens WHERE repo = ?1 AND deps = ?2)", params![r, id], |x| x.get(0))
+                        .query_row(
+                            "SELECT EXISTS (SELECT 1 FROM base_gens WHERE repo = ?1 AND deps = ?2)",
+                            params![r, id],
+                            |x| x.get(0),
+                        )
                         .map_err(sqle(op))?;
                     if other || used {
                         continue;
                     }
-                    if c.execute("DELETE FROM deps_sets WHERE repo = ?1 AND id = ?2", params![r, id]).map_err(sqle(op))? == 1 {
+                    if c.execute(
+                        "DELETE FROM deps_sets WHERE repo = ?1 AND id = ?2",
+                        params![r, id],
+                    )
+                    .map_err(sqle(op))?
+                        == 1
+                    {
                         out.push(rel.clone());
                     }
                 }
-                Ok(if out.is_empty() { Tx::Rollback(out) } else { Tx::Commit(out) })
+                Ok(if out.is_empty() {
+                    Tx::Rollback(out)
+                } else {
+                    Tx::Commit(out)
+                })
             })?;
             if gone.is_empty() {
                 continue;
@@ -787,7 +936,14 @@ impl<'a> Run<'a> {
         let st = self.st;
         let r = repo.as_str();
         let registered = |q: &str, p: &[&str]| -> Result<bool> {
-            st.read(|c| c.query_row(q, &p.iter().map(|x| x as &dyn ToSql).collect::<Vec<_>>()[..], |x| x.get(0)).map_err(sql_read))
+            st.read(|c| {
+                c.query_row(
+                    q,
+                    &p.iter().map(|x| x as &dyn ToSql).collect::<Vec<_>>()[..],
+                    |x| x.get(0),
+                )
+                .map_err(sql_read)
+            })
         };
         let bases = rp(format!("bases/{r}"));
         if self.real_dir(&bases)? {
@@ -798,7 +954,11 @@ impl<'a> Run<'a> {
                 }
                 if name == ".staging" {
                     for (sp, sa) in self.list(&p)? {
-                        if matches!(sa.kind, FileKind::Dir) && hex32_name(last_name(&sp)) && self.old(&sa) && !guarded(guard, &sp) {
+                        if matches!(sa.kind, FileKind::Dir)
+                            && hex32_name(last_name(&sp))
+                            && self.old(&sa)
+                            && !guarded(guard, &sp)
+                        {
                             self.prep_and_retire(&sp)?;
                         }
                     }
@@ -809,7 +969,8 @@ impl<'a> Run<'a> {
                 }
                 for (dp, da) in self.list(&p)? {
                     let dn = last_name(&dp).to_owned();
-                    if !matches!(da.kind, FileKind::Dir) || DepsSetId::try_from(dn.clone()).is_err() {
+                    if !matches!(da.kind, FileKind::Dir) || DepsSetId::try_from(dn.clone()).is_err()
+                    {
                         continue;
                     }
                     if !self.old(&da) || guarded(guard, &dp) {
@@ -838,7 +999,10 @@ impl<'a> Run<'a> {
                 if !self.old(&a) || guarded(guard, &p) {
                     continue;
                 }
-                if registered("SELECT EXISTS (SELECT 1 FROM deps_sets WHERE repo = ?1 AND id = ?2)", &[r, name.as_str()])? {
+                if registered(
+                    "SELECT EXISTS (SELECT 1 FROM deps_sets WHERE repo = ?1 AND id = ?2)",
+                    &[r, name.as_str()],
+                )? {
                     continue;
                 }
                 self.prep_and_retire(&p)?;
@@ -862,7 +1026,10 @@ fn staging_gone(p: &Path) -> bool {
 /// Step 1 of `gc` (§5.11): removable sessions R, proposals D, closed
 /// attempts and old gc records past the cutoff.
 #[allow(clippy::type_complexity)]
-fn retention(c: &Connection, cutoff: i64) -> Result<(Vec<String>, BTreeSet<i64>, Vec<i64>, Vec<i64>)> {
+fn retention(
+    c: &Connection,
+    cutoff: i64,
+) -> Result<(Vec<String>, BTreeSet<i64>, Vec<i64>, Vec<i64>)> {
     let r = removable_sessions(c, cutoff)?;
     let (_, d) = proposal_set(c, cutoff)?;
     let mut a = c
@@ -872,7 +1039,13 @@ fn retention(c: &Connection, cutoff: i64) -> Result<(Vec<String>, BTreeSet<i64>,
         )
         .map_err(sql_read)?;
     let attempts = a
-        .query_map([cutoff], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
+        .query_map([cutoff], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
         .map_err(sql_read)?
         .collect::<crate::sql::SqlResult<Vec<_>>>()
         .map_err(sql_read)?;
@@ -882,7 +1055,11 @@ fn retention(c: &Connection, cutoff: i64) -> Result<(Vec<String>, BTreeSet<i64>,
              AND id NOT IN (SELECT MAX(id) FROM gc_runs GROUP BY scope) ORDER BY id",
         )
         .map_err(sql_read)?;
-    let runs = g.query_map([cutoff], |r| r.get::<_, i64>(0)).map_err(sql_read)?.collect::<crate::sql::SqlResult<Vec<_>>>().map_err(sql_read)?;
+    let runs = g
+        .query_map([cutoff], |r| r.get::<_, i64>(0))
+        .map_err(sql_read)?
+        .collect::<crate::sql::SqlResult<Vec<_>>>()
+        .map_err(sql_read)?;
     let attempts: Vec<i64> = attempts
         .into_iter()
         .filter(|(_, state, staging)| state != "failed" || staging_gone(Path::new(staging)))
@@ -892,7 +1069,8 @@ fn retention(c: &Connection, cutoff: i64) -> Result<(Vec<String>, BTreeSet<i64>,
 }
 
 fn removable_sessions(c: &Connection, cutoff: i64) -> Result<Vec<String>> {
-    let q = format!("SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {SESSION_GONE} ORDER BY s.id");
+    let q =
+        format!("SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {SESSION_GONE} ORDER BY s.id");
     let mut st = c.prepare(&q).map_err(sql_read)?;
     st.query_map(params![Option::<i64>::None, cutoff], |r| r.get(0))
         .map_err(sql_read)?
@@ -904,15 +1082,29 @@ fn removable_sessions(c: &Connection, cutoff: i64) -> Result<Vec<String>> {
 /// AwaitingPublish whose proposer is gone or reclaimable; minus anything a
 /// kept row reaches through `superseded_by`.
 #[allow(clippy::type_complexity)]
-fn proposal_set(c: &Connection, cutoff: i64) -> Result<(BTreeMap<i64, Option<i64>>, BTreeSet<i64>)> {
+fn proposal_set(
+    c: &Connection,
+    cutoff: i64,
+) -> Result<(BTreeMap<i64, Option<i64>>, BTreeSet<i64>)> {
     let r: BTreeSet<String> = removable_sessions(c, cutoff)?.into_iter().collect();
     let mut q = c.prepare("SELECT id FROM sessions").map_err(sql_read)?;
-    let live: BTreeSet<String> =
-        q.query_map((), |x| x.get(0)).map_err(sql_read)?.collect::<crate::sql::SqlResult<BTreeSet<String>>>().map_err(sql_read)?;
-    let mut q = c.prepare("SELECT id, state, origin_session, superseded_by, updated_ns FROM deps_proposals").map_err(sql_read)?;
+    let live: BTreeSet<String> = q
+        .query_map((), |x| x.get(0))
+        .map_err(sql_read)?
+        .collect::<crate::sql::SqlResult<BTreeSet<String>>>()
+        .map_err(sql_read)?;
+    let mut q = c
+        .prepare("SELECT id, state, origin_session, superseded_by, updated_ns FROM deps_proposals")
+        .map_err(sql_read)?;
     let rows = q
         .query_map((), |x| {
-            Ok((x.get::<_, i64>(0)?, x.get::<_, String>(1)?, x.get::<_, Option<String>>(2)?, x.get::<_, Option<i64>>(3)?, x.get::<_, i64>(4)?))
+            Ok((
+                x.get::<_, i64>(0)?,
+                x.get::<_, String>(1)?,
+                x.get::<_, Option<String>>(2)?,
+                x.get::<_, Option<i64>>(3)?,
+                x.get::<_, i64>(4)?,
+            ))
         })
         .map_err(sql_read)?
         .collect::<crate::sql::SqlResult<Vec<_>>>()
@@ -923,7 +1115,9 @@ fn proposal_set(c: &Connection, cutoff: i64) -> Result<(BTreeMap<i64, Option<i64
         all.insert(id, by);
         let decided = matches!(state.as_str(), "applied" | "superseded") && updated < cutoff;
         let orphaned = state == "awaiting_publish"
-            && origin.as_ref().is_some_and(|o| r.contains(o) || !live.contains(o));
+            && origin
+                .as_ref()
+                .is_some_and(|o| r.contains(o) || !live.contains(o));
         if decided || orphaned {
             d.insert(id);
         }
@@ -955,12 +1149,19 @@ impl Store {
                  UNION ALL SELECT staging FROM deps_attempts WHERE state IN ('running', 'failed')",
             )
             .map_err(sql_read)?;
-        let rows = q.query_map((), |x| x.get::<_, String>(0)).map_err(sql_read)?.collect::<crate::sql::SqlResult<Vec<_>>>().map_err(sql_read)?;
+        let rows = q
+            .query_map((), |x| x.get::<_, String>(0))
+            .map_err(sql_read)?
+            .collect::<crate::sql::SqlResult<Vec<_>>>()
+            .map_err(sql_read)?;
         Ok(rows
             .into_iter()
             .filter_map(|s| {
                 let p = PathBuf::from(s);
-                p.strip_prefix(&self.root).or_else(|_| p.strip_prefix(&self.real_root)).ok().map(Path::to_path_buf)
+                p.strip_prefix(&self.root)
+                    .or_else(|_| p.strip_prefix(&self.real_root))
+                    .ok()
+                    .map(Path::to_path_buf)
             })
             .collect())
     }
@@ -983,7 +1184,12 @@ impl Store {
     /// [`Store::gc_with`]; with `inline_purge = false` its trash step only
     /// stages (`trash_staged`) and the caller's purger deletes, so the gc
     /// lock is not held for the deletion.
-    pub fn gc_with_purge(&self, keep: Duration, extra: &[PathBuf], inline_purge: bool) -> Result<GcReport> {
+    pub fn gc_with_purge(
+        &self,
+        keep: Duration,
+        extra: &[PathBuf],
+        inline_purge: bool,
+    ) -> Result<GcReport> {
         self.writable()?;
         let _one = self.begin_gc(OP_GC)?;
         let mut run = Run::new(self, OP_GC, None, keep)?;
@@ -992,9 +1198,13 @@ impl Store {
         let mut cursor: Option<String> = None;
         let res = self
             .read(|c| {
-                c.query_row("SELECT scrub_after FROM gc_runs WHERE scope IS NULL ORDER BY id DESC LIMIT 1", (), |r| r.get(0))
-                    .optional()
-                    .map_err(sql_read)
+                c.query_row(
+                    "SELECT scrub_after FROM gc_runs WHERE scope IS NULL ORDER BY id DESC LIMIT 1",
+                    (),
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sql_read)
             })
             .map(|v: Option<Option<String>>| cursor = v.flatten())
             .and_then(|()| run.gc_body(&mut cursor));
@@ -1049,7 +1259,9 @@ impl Store {
         let trash = rp("store/trash");
         if run.real_dir(&trash)? {
             for (p, a) in run.list(&trash)? {
-                let named = last_name(&p).split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok());
+                let named = last_name(&p)
+                    .split_once('-')
+                    .and_then(|(ms, _)| ms.parse::<u128>().ok());
                 let old = match named {
                     Some(ms) => now_ms().saturating_sub(ms) >= run.floor.as_millis(),
                     None => run.old(&a),
@@ -1087,7 +1299,12 @@ impl Store {
     /// the global `gc`'s scrub cursor stays where it was.
     pub fn gc_trash(&self, extra: &[PathBuf]) -> Result<TrashReport> {
         let stage = self.trash_stage(extra, false)?;
-        let mut report = TrashReport { removed: 0, young: stage.young, refused: stage.refused, stuck: Vec::new() };
+        let mut report = TrashReport {
+            removed: 0,
+            young: stage.young,
+            refused: stage.refused,
+            stuck: Vec::new(),
+        };
         self.purge_all(&mut report.removed, &mut report.stuck)?;
         Ok(report)
     }
@@ -1112,11 +1329,18 @@ impl Store {
     /// `rm --discard --no-trash`. The reference checks apply as for any
     /// entry; one a row or `extra` names stays in trash and is listed in
     /// `refused`. A path that is not a trash entry is an error.
-    pub fn trash_stage_entries(&self, entries: &[PathBuf], extra: &[PathBuf]) -> Result<StageReport> {
+    pub fn trash_stage_entries(
+        &self,
+        entries: &[PathBuf],
+        extra: &[PathBuf],
+    ) -> Result<StageReport> {
         self.writable()?;
         let mut names = Vec::new();
         for e in entries {
-            let rel = e.strip_prefix(&self.root).ok().and_then(|r| r.strip_prefix("store/trash").ok());
+            let rel = e
+                .strip_prefix(&self.root)
+                .ok()
+                .and_then(|r| r.strip_prefix("store/trash").ok());
             match rel.and_then(|r| r.to_str()) {
                 Some(n) if !n.is_empty() && !n.contains('/') => names.push(n.to_string()),
                 _ => {
@@ -1137,7 +1361,12 @@ impl Store {
 
     /// [`Store::trash_stage`] under a gc lock the caller holds; `only`
     /// limits it to those entry names.
-    fn stage_locked(&self, run: &Run<'_>, refs: &[PathBuf], only: Option<&[String]>) -> Result<StageReport> {
+    fn stage_locked(
+        &self,
+        run: &Run<'_>,
+        refs: &[PathBuf],
+        only: Option<&[String]>,
+    ) -> Result<StageReport> {
         let mut out = StageReport::default();
         let trash = rp("store/trash");
         if !run.real_dir(&trash)? {
@@ -1149,7 +1378,9 @@ impl Store {
             if only.is_some_and(|o| !o.iter().any(|n| n == last_name(&p))) {
                 continue;
             }
-            let named = last_name(&p).split_once('-').and_then(|(ms, _)| ms.parse::<u128>().ok());
+            let named = last_name(&p)
+                .split_once('-')
+                .and_then(|(ms, _)| ms.parse::<u128>().ok());
             let old = match named {
                 Some(ms) => now_ms().saturating_sub(ms) >= run.floor.as_millis(),
                 None => run.old(&a),
@@ -1166,7 +1397,15 @@ impl Store {
                 match std::fs::create_dir(self.real_root.join(crate::purge::PURGE_DIR)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(e) => return Err(errno(e.raw_os_error().unwrap_or(libc::EIO), IoSide::Write, &self.root.join(queue.as_str()), run.op, NOT_WRITTEN)),
+                    Err(e) => {
+                        return Err(errno(
+                            e.raw_os_error().unwrap_or(libc::EIO),
+                            IoSide::Write,
+                            &self.root.join(queue.as_str()),
+                            run.op,
+                            NOT_WRITTEN,
+                        ));
+                    }
                 }
                 made = true;
             }
@@ -1179,7 +1418,8 @@ impl Store {
         }
         if out.staged > 0 {
             for d in [&trash, &queue] {
-                let f = strata_apfs::open_rooted(&self.real_root, d).map_err(|e| annotate(e, run.op, PARTIAL))?;
+                let f = strata_apfs::open_rooted(&self.real_root, d)
+                    .map_err(|e| annotate(e, run.op, PARTIAL))?;
                 strata_apfs::full_fsync(&f).map_err(|e| annotate(e, run.op, PARTIAL))?;
             }
             self.seams.dir_barriers.fetch_add(1, Ordering::SeqCst);
@@ -1193,7 +1433,10 @@ impl Store {
     fn purge_all(&self, removed: &mut u64, stuck: &mut Vec<PathBuf>) -> Result<()> {
         let mut retry = true;
         loop {
-            match self.purge_step(crate::PurgeLimit { retry_stuck: retry, ..Default::default() }) {
+            match self.purge_step(crate::PurgeLimit {
+                retry_stuck: retry,
+                ..Default::default()
+            }) {
                 Ok(step) => {
                     retry = false;
                     *removed += step.entries_removed;
@@ -1244,7 +1487,10 @@ impl Store {
         .map(PathBuf::from)
         .collect();
         refs.extend(extra.iter().cloned());
-        let canon: Vec<PathBuf> = refs.iter().filter_map(|p| std::fs::canonicalize(p).ok()).collect();
+        let canon: Vec<PathBuf> = refs
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .collect();
         refs.extend(canon);
         Ok(refs)
     }
@@ -1253,16 +1499,21 @@ impl Store {
     fn trash_named(&self, refs: &[PathBuf], rel: &RepoPath) -> bool {
         let shown = self.root.join(rel.as_str());
         let real = self.real_root.join(rel.as_str());
-        refs.iter().any(|r| r.starts_with(&shown) || r.starts_with(&real))
+        refs.iter()
+            .any(|r| r.starts_with(&shown) || r.starts_with(&real))
     }
 
     /// The newest gc report of `scope` (`None` = the global `gc`).
     pub fn last_gc_report(&self, scope: Option<&RepoName>) -> Result<Option<GcReport>> {
         let s = scope.map(|r| r.as_str().to_owned());
         let text: Option<String> = self.read(|c| {
-            c.query_row("SELECT report FROM gc_runs WHERE scope IS ?1 ORDER BY id DESC LIMIT 1", [s.clone()], |r| r.get(0))
-                .optional()
-                .map_err(sql_read)
+            c.query_row(
+                "SELECT report FROM gc_runs WHERE scope IS ?1 ORDER BY id DESC LIMIT 1",
+                [s.clone()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(sql_read)
         })?;
         text.map(|t| from_json(&t, "gc_runs.report")).transpose()
     }

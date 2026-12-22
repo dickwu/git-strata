@@ -4,6 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 const FROM: &str = "0.3.0";
 const TO: &str = "0.3.1";
+/// The running app is this build, and the update brings the next schema.
+const FROM_SCHEMA: u32 = STORE_SCHEMA;
+const TO_SCHEMA: u32 = FROM_SCHEMA + 1;
 const PID: u32 = 42;
 
 #[derive(Clone, Copy)]
@@ -212,7 +215,7 @@ impl Default for FakeState {
             exchange_refused: false,
             expected_target_recovery: None,
             stop_during_prepare: false,
-            retained_schema: Some(7),
+            retained_schema: Some(FROM_SCHEMA),
             confirmed_schemas: Vec::new(),
             consent: true,
             replace_during_confirmation: None,
@@ -381,7 +384,11 @@ impl Fake {
     fn info(version: &str) -> BundleInfo {
         BundleInfo {
             version: version.into(),
-            store_schema: if version == FROM { 7 } else { 8 },
+            store_schema: if version == FROM {
+                FROM_SCHEMA
+            } else {
+                TO_SCHEMA
+            },
             downgrade_floor: FROM.into(),
         }
     }
@@ -452,8 +459,8 @@ impl Harness {
             phase: phase.name().into(),
             from: FROM.into(),
             to: TO.into(),
-            from_schema: 7,
-            to_schema: 8,
+            from_schema: FROM_SCHEMA,
+            to_schema: TO_SCHEMA,
             to_floor: FROM.into(),
             from_daemon: predecessor.then_some(DaemonIdentity {
                 pid: PID,
@@ -470,7 +477,7 @@ impl Harness {
 
     async fn install(&self) -> InstallOutcome {
         self.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap()
     }
@@ -825,7 +832,7 @@ impl InstallDaemon for Fake {
                 "pid": state.answering_pid.unwrap_or(pid),
                 "started": strata_types::serde_rfc3339::format(&started).unwrap(),
                 "version": state.answering_version.unwrap_or(state.daemon_version),
-                "store_schema": 7,
+                "store_schema": FROM_SCHEMA,
                 "features": features,
                 "inflight": if busy {vec![json!({"phase": "confirming"})]} else {vec![]},
                 "holds": if busy {vec![json!({"origin": "background"})]} else {vec![]},
@@ -1048,7 +1055,7 @@ impl InstallHost for Fake {
         target: &'a BundleInfo,
     ) -> UpdateFuture<'a, Result<bool, GuiError>> {
         Box::pin(async move {
-            assert_eq!(target.store_schema, 8);
+            assert_eq!(target.store_schema, TO_SCHEMA);
             let mut state = self.data();
             self.record(&mut state, "confirm_schema");
             state.confirmed_schemas.push(live_schema);
@@ -1467,7 +1474,7 @@ async fn a_cli_stop_during_the_relaunch_holds_the_installs_start() {
     h.fake.data().config_dir = Some(config.clone());
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1518,7 +1525,7 @@ async fn a_cli_stop_after_the_recovery_start_click_holds() {
     h.fake.data().config_dir = Some(config.clone());
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1557,7 +1564,7 @@ async fn a_cli_stop_during_the_recovery_start_preflight_holds() {
     h.fake.data().config_dir = Some(config.clone());
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |_| {})
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1640,7 +1647,7 @@ async fn swaps_under_the_fence_and_only_reconcile_clears_the_txn() {
     let mut states = Vec::new();
     assert_eq!(
         h.coordinator
-            .install(TO, Some(8), &mut |s| states.push(s))
+            .install(TO, Some(TO_SCHEMA), &mut |s| states.push(s))
             .await
             .unwrap(),
         InstallOutcome::Relaunch
@@ -1684,7 +1691,10 @@ async fn preparation_rechecks_the_signed_schema_after_the_daemon_goes_down() {
             f.retained_schema = None;
             f.consent = consent;
         }
-        let outcome = h.coordinator.install(TO, Some(8), &mut |_| {}).await;
+        let outcome = h
+            .coordinator
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
+            .await;
         assert_eq!(h.fake.data().confirmed_schemas, [None]);
         assert!(!h.fake.trace().contains(&"acquire"));
         if consent {
@@ -1742,7 +1752,7 @@ async fn an_unresolved_move_refuses_install_before_preparation() {
         .unwrap();
     let error = h
         .coordinator
-        .install(TO, Some(8), &mut |_| {})
+        .install(TO, Some(TO_SCHEMA), &mut |_| {})
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("update_move_pending"));
@@ -1758,7 +1768,7 @@ async fn renews_drain_and_cancel_releases_the_lease_without_a_seal() {
     let mut requested = false;
     let result = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if let UpdateState::Draining {
                 inflight,
                 background,
@@ -1816,7 +1826,7 @@ async fn soft_phase_has_no_time_limit_and_shows_how_long_it_has_waited() {
     let mut waited = 0;
     let outcome = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if let UpdateState::Draining { waited_s, .. } = state {
                 waited = waited.max(waited_s);
             }
@@ -1991,7 +2001,7 @@ async fn an_install_that_loses_ownership_leaves_the_successors_soft_phase_alone(
     h.fake.data().replace_txn_in_soft_wait = true;
     let error = h
         .coordinator
-        .install(TO, Some(8), &mut |_| {})
+        .install(TO, Some(TO_SCHEMA), &mut |_| {})
         .await
         .unwrap_err();
     assert!(!h.fake.data().replace_txn_in_soft_wait, "replaced");
@@ -2011,7 +2021,7 @@ async fn cancel_in_the_soft_phase_ends_it_without_any_lease() {
     let mut requested = false;
     let outcome = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if matches!(state, UpdateState::Draining { .. }) && h.fake.seconds() >= 3 && !requested
             {
                 h.coordinator.cancel().unwrap();
@@ -2037,7 +2047,7 @@ async fn cancelling_with_an_expired_drain_lease_finishes_without_sealing() {
     h.fake.data().drain_busy_until = 90;
     let outcome = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if matches!(state, UpdateState::Draining { .. }) {
                 h.fake.data().lease = false;
                 h.coordinator.cancel().unwrap();
@@ -2241,7 +2251,7 @@ async fn not_serving_accepts_nonzero_exit_and_cancels_by_reenabling() {
         }
         let result = h
             .coordinator
-            .install(TO, Some(8), &mut |state| {
+            .install(TO, Some(TO_SCHEMA), &mut |state| {
                 if cancel && state == UpdateState::Stopping {
                     h.coordinator.cancel().unwrap();
                 }
@@ -2293,7 +2303,7 @@ async fn slow_sealed_cancel_is_saved_then_waits_for_exit_and_kickstarts() {
     let mut saw_slow = false;
     let result = h
         .coordinator
-        .install(TO, Some(8), &mut |state| {
+        .install(TO, Some(TO_SCHEMA), &mut |state| {
             if !saw_slow && matches!(state, UpdateState::StopDetail { slow: true, .. }) {
                 assert_eq!(h.fake.seconds(), 120);
                 h.coordinator.cancel().unwrap();
@@ -2631,7 +2641,7 @@ async fn failed_bootout_preflight_restores_label_and_relaunch_verifies_daemon() 
     }
     let error = h
         .coordinator
-        .install(TO, Some(8), &mut |_| {})
+        .install(TO, Some(TO_SCHEMA), &mut |_| {})
         .await
         .unwrap_err();
     assert_eq!(error.reason(), Some("start_timeout"));
@@ -2688,7 +2698,10 @@ async fn outcome_comes_from_verified_files_and_failed_restore_keeps_the_fence() 
             f.swap = swap;
             f.restore_ok = restore;
         }
-        let result = h.coordinator.install(TO, Some(8), &mut |_| {}).await;
+        let result = h
+            .coordinator
+            .install(TO, Some(TO_SCHEMA), &mut |_| {})
+            .await;
         if restore {
             assert_eq!(result.unwrap(), outcome);
         } else {
@@ -3293,7 +3306,7 @@ async fn failed_fencing_write_after_disable_restores_the_label_and_leaves_a_reco
         } else {
             h.fake.data().disable = Disable::JournalWriteFails;
             h.coordinator
-                .install(TO, Some(8), &mut |_| {})
+                .install(TO, Some(TO_SCHEMA), &mut |_| {})
                 .await
                 .unwrap_err()
         };
@@ -3673,7 +3686,7 @@ async fn signed_fake_update_drains_over_the_socket_and_finishes_after_relaunch()
 
 #[tokio::test]
 async fn explicit_rollback_restores_only_with_verified_store_schema() {
-    for schema in [7u32, 8] {
+    for schema in [FROM_SCHEMA, TO_SCHEMA] {
         let h = Harness::new();
         let txn = h.record(Phase::WaitingDaemon, false, Some(true));
         {
@@ -3693,7 +3706,7 @@ async fn explicit_rollback_restores_only_with_verified_store_schema() {
         fs::write(&txn.rollback_zip, b"verified old archive fixture").unwrap();
         let app = h.app(TO);
         let result = app.rollback_to_previous(&config, &root, &mut |_| {}).await;
-        if schema == 7 {
+        if schema == FROM_SCHEMA {
             assert!(result.unwrap());
             assert_eq!(
                 h.fake.trace(),
@@ -3719,7 +3732,7 @@ fn prepare_explicit_rollback(h: &Harness, txn: &Txn) -> (PathBuf, PathBuf) {
     fs::write(
         config.join("store_state.json"),
         json!({
-            "root": root, "user_version": 7, "migrated_from": null, "at": "2026-01-01T00:00:00Z"
+            "root": root, "user_version": FROM_SCHEMA, "migrated_from": null, "at": "2026-01-01T00:00:00Z"
         })
         .to_string(),
     )
@@ -4945,7 +4958,7 @@ impl Harness {
         let prepared = coordinator
             .adapters
             .host
-            .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+            .prepare(TO, Some(TO_SCHEMA), Some(FROM_SCHEMA), &zip, &mut |_| {})
             .await?;
         let mut txn = self.record(Phase::Draining, true, None);
         assert!(
@@ -5002,7 +5015,7 @@ async fn a_restart_seal_refused_as_not_idle_is_retried() {
         .coordinator
         .adapters
         .host
-        .prepare(TO, Some(8), Some(7), &zip, &mut |_| {})
+        .prepare(TO, Some(TO_SCHEMA), Some(FROM_SCHEMA), &zip, &mut |_| {})
         .await
         .unwrap();
     let mut txn = h.record(Phase::Draining, true, None);
