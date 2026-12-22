@@ -97,7 +97,7 @@ fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], favour_ours: bool) -> Me
     Merge3::Clean(out)
 }
 
-fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
+pub(crate) fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
     lines
         .iter()
         .map(|l| {
@@ -120,7 +120,7 @@ fn whole_file(base: &[u8], ours: &[u8], theirs: &[u8]) -> Merge3 {
 
 /// Lines keep their `\n` (a `\r` stays in the line); a last line without
 /// `\n` counts.
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|&c| c == b'\n').collect()
 }
 
@@ -137,6 +137,12 @@ pub(crate) struct Change {
 /// Minimal line diff (Myers, linear space), with each change group slid
 /// down as far as it goes, then turned into a script.
 pub(crate) fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
+    diff_within(a, b, &mut { u64::MAX }).expect("a search without a limit finishes")
+}
+
+/// [`diff`], or `None` once the search has taken `steps` steps. What it used
+/// is taken off `steps`.
+pub(crate) fn diff_within(a: &[u32], b: &[u32], steps: &mut u64) -> Option<Vec<Change>> {
     let mut ra = vec![false; a.len()];
     let mut rb = vec![false; b.len()];
     let max = a.len() + b.len() + 2;
@@ -153,7 +159,8 @@ pub(crate) fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
         &mut rb,
         &mut vf,
         &mut vb,
-    );
+        steps,
+    )?;
     compact(a, &mut ra);
     compact(b, &mut rb);
     let mut out = Vec::new();
@@ -183,7 +190,7 @@ pub(crate) fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
             chg2: j - sj,
         });
     }
-    out
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -198,7 +205,8 @@ fn compare(
     rb: &mut [bool],
     vf: &mut [isize],
     vb: &mut [isize],
-) {
+    steps: &mut u64,
+) -> Option<()> {
     while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
         a0 += 1;
         b0 += 1;
@@ -209,20 +217,27 @@ fn compare(
     }
     if a0 == a1 {
         rb[b0..b1].iter_mut().for_each(|m| *m = true);
-        return;
+        return Some(());
     }
     if b0 == b1 {
         ra[a0..a1].iter_mut().for_each(|m| *m = true);
-        return;
+        return Some(());
     }
-    let (x, y) = middle_snake(&a[a0..a1], &b[b0..b1], vf, vb);
-    compare(a, b, a0, a0 + x, b0, b0 + y, ra, rb, vf, vb);
-    compare(a, b, a0 + x, a1, b0 + y, b1, ra, rb, vf, vb);
+    let (x, y) = middle_snake(&a[a0..a1], &b[b0..b1], vf, vb, steps)?;
+    compare(a, b, a0, a0 + x, b0, b0 + y, ra, rb, vf, vb, steps)?;
+    compare(a, b, a0 + x, a1, b0 + y, b1, ra, rb, vf, vb, steps)
 }
 
 /// A point on an optimal edit path strictly between the two corners.
 /// Both inputs are non-empty and differ in their first and last elements.
-fn middle_snake(a: &[u32], b: &[u32], vf: &mut [isize], vb: &mut [isize]) -> (usize, usize) {
+/// `None`: `steps` (one per diagonal visited and per line matched on it) ran out.
+fn middle_snake(
+    a: &[u32],
+    b: &[u32],
+    vf: &mut [isize],
+    vb: &mut [isize],
+    steps: &mut u64,
+) -> Option<(usize, usize)> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let delta = n - m;
     let odd = delta & 1 != 0;
@@ -242,14 +257,16 @@ fn middle_snake(a: &[u32], b: &[u32], vf: &mut [isize], vb: &mut [isize]) -> (us
                 vf[at(k - 1)] + 1
             };
             let mut y = x - k;
+            let from = x;
             while x < n && y < m && a[x as usize] == b[y as usize] {
                 x += 1;
                 y += 1;
             }
+            *steps = steps.checked_sub(1 + (x - from) as u64)?;
             vf[at(k)] = x;
             let c = delta - k;
             if odd && c > -d && c < d && x + vb[at(c)] >= n {
-                return (x as usize, y as usize);
+                return Some((x as usize, y as usize));
             }
             k += 2;
         }
@@ -261,14 +278,16 @@ fn middle_snake(a: &[u32], b: &[u32], vf: &mut [isize], vb: &mut [isize]) -> (us
                 vb[at(c - 1)] + 1
             };
             let mut v = u - c;
+            let from = u;
             while u < n && v < m && a[(n - u - 1) as usize] == b[(m - v - 1) as usize] {
                 u += 1;
                 v += 1;
             }
+            *steps = steps.checked_sub(1 + (u - from) as u64)?;
             vb[at(c)] = u;
             let k = delta - c;
             if !odd && k >= -d && k <= d && vf[at(k)] + u >= n {
-                return ((n - u) as usize, (m - v) as usize);
+                return Some(((n - u) as usize, (m - v) as usize));
             }
             c += 2;
         }
