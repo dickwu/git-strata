@@ -303,6 +303,22 @@ pub enum Cmd {
     /// A session's checkpoint history
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::HISTORY_AFTER)]
     History(HistoryCmd),
+    /// Read-only health check
+    #[command(after_long_help = crate::help::DOCTOR_AFTER)]
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Look at this session only: id or ticket
+    #[arg(long, value_name = "S")]
+    pub session: Option<String>,
+    /// Look at this repo only
+    #[arg(long, value_name = "R")]
+    pub repo: Option<String>,
+    /// List every check, also the passed ones, and the whole timing record
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args, Clone, Default)]

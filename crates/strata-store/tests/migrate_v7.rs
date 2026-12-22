@@ -28,7 +28,8 @@ fn v6_to_v7_preserves_checkpoints_and_adds_only_marks() {
     let store = env.open();
     world(&env, &store);
     let blob = store.put_bytes(b"checkpoint content").unwrap();
-    for reason in [
+    // A list of its own for each: a v6 store shares none.
+    for (i, reason) in [
         CheckpointReason::ToolCall {
             id: "call-7".into(),
         },
@@ -39,19 +40,24 @@ fn v6_to_v7_preserves_checkpoints_and_adds_only_marks() {
         CheckpointReason::BeforeRestore,
         CheckpointReason::BeforeRollout,
         CheckpointReason::BeforeRemove,
-    ] {
-        let mut cp = tool_cp("unused", vec![added("file.txt", &blob)]);
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cp = tool_cp("unused", vec![added(&format!("file-{i}.txt"), &blob)]);
         cp.reason = reason;
         store.record_checkpoint(cp).unwrap();
     }
     store.close().unwrap();
-    // Strip only the v7 addition to obtain the exact v6 DDL with populated
+    // Strip only the additions since v6 to obtain the exact v6 DDL with populated
     // checkpoint/overlay tables; no old migration is rewritten for the fixture.
     let before = {
         let c = bare(&env.db());
         c.execute_batch("PRAGMA foreign_keys=1;").unwrap();
-        c.execute_batch("DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; PRAGMA user_version = 6;")
-            .unwrap();
+        c.execute_batch(&format!(
+            "{TO_V8} {TO_V7} DROP TABLE session_marks; PRAGMA user_version = 6;"
+        ))
+        .unwrap();
         assert_eq!(
             c.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
@@ -81,7 +87,7 @@ fn v6_to_v7_preserves_checkpoints_and_adds_only_marks() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     assert_eq!(
         c.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))

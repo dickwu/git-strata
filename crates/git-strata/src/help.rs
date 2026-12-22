@@ -196,7 +196,7 @@ PATHS
 
 DAEMON
   Busy daemon_down: tell the human; retry after they start the daemon.
-  Agents never start/stop it. Without it: status, ls, grep, files, diff, history,
+  Agents never start/stop it. Without it: status, ls, doctor, grep, files, diff, history,
   deps list, daemon status, handoff; repeated checkpoint --tool-call ID; leased session ports/exec.
 
 GATES
@@ -356,6 +356,39 @@ EXAMPLES
 A workspace with health Unknown carries choices [\"abandon\",\"accept\"]: a move
 stopped midway; that is the human's `git-strata resolve`. Works without the daemon.
 --session or --repo with --all is InvalidInput both_selectors.
+";
+
+pub const DOCTOR_AFTER: &str =
+    "Looks and reports; changes nothing. It never starts the daemon, fetches,
+runs gc, repairs or publishes. Works without the daemon.
+
+EXAMPLES
+  git-strata doctor --session PROJ-123   # what did not pass there, the worst first
+  git-strata doctor                      # the same for every session and repo
+  git-strata doctor --repo tool --json   # every check and the whole timing record
+
+DATA {healthy, summary, scope, checks, omitted, timing, elapsed_ms}
+  checks[]: {object, check, status, reason, evidence, next}
+    status  pass | warn (waits for someone) | fail (broken) | unchecked
+    unchecked was not looked at: blocked_by names the check in the way, or
+            timeout_ms is the time it had. It is never a pass.
+    next    {by, run, note}; run is null when no command does it. by is
+            agent: run it; session_agent: it changes the session it names,
+            so run it only if that session is yours; human: hand it over.
+  healthy: every check passed. ok is true whenever doctor itself ran.
+  Without --json at most 20 checks are listed; omitted counts the rest.
+  Evidence hides the home directory, and of a URL everything but the host.
+
+OBJECTS config, daemon, store, publish:N, proposal:N, repo:R, session:S,
+  workspace:S/R. With --session or --repo the two reads of the whole store
+  (store/integrity, store/leftovers) are left out.
+
+TIMING  where the daemon's recent work (10 min) spent its time: lock_wait,
+  scan, clone, hash, store_tx, check, git_op. Stages nest: they do not add up.
+
+--timeout SECS is the time for all checks (default 30, 0 unlimited); one object
+gets at most a third of it.
+ERRORS NoSuchSession, AmbiguousMatch, NoSuchRepo (also not_in_session).
 ";
 
 pub const LS_AFTER: &str = "EXAMPLES

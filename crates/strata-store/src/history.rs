@@ -13,14 +13,14 @@ use serde_json::json;
 use strata_types::{Checkpoint, CheckpointId, Code, RepoName, RepoPath, SessionId, StrataError};
 
 use crate::archive::shard_of;
-use crate::checkpoints::{HEAD_SQL, checkpoint_on, head_of, info};
+use crate::checkpoints::{HEADS, WITH_BASE, checkpoint_on, head_of, info};
 use crate::codec::{int, time};
 use crate::cursor::CursorScope;
 use crate::errors::{corrupt, err, sql_read};
 use crate::open::read_txn;
 use crate::sessions::load_session_by_id;
 use crate::sql::{Connection, OptionalExtension, params};
-use crate::{CheckpointInfo, Lifecycle, Result, SessionRecord, Store};
+use crate::{CheckpointInfo, Lifecycle, Result, SessionRecord, Store, overlay_refs};
 
 /// Where a session's history is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +240,8 @@ fn refuse_partial(c: &Connection, record: &SessionRecord) -> Result<()> {
 }
 
 /// Whether some of a closed session is gone. gc deletes whole checkpoints, the
-/// oldest first, and everything else with the last of them (session_rows.rs).
+/// oldest first but for lists that later ones share, and everything else with
+/// the last of them (session_rows.rs).
 /// Up to 0.3.14 it deleted the changes of all its sessions, then their
 /// checkpoints, then their repos, so one that was interrupted may have left a
 /// checkpoint without some of its changes, or repos without a checkpoint. The
@@ -252,15 +253,15 @@ fn gc_has_begun(c: &Connection, record: &SessionRecord) -> Result<bool> {
         return Ok(true);
     }
     let id = record.manifest.id.as_str();
-    let first: Option<i64> = c
+    let (left, newest): (i64, Option<i64>) = c
         .query_row(
-            "SELECT min(id) FROM checkpoints WHERE session = ?1",
+            "SELECT count(*), max(id) FROM checkpoints WHERE session = ?1",
             [id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(sql_read)?;
-    // Ids count from 1.
-    if first.is_some_and(|n| n > 1) {
+    // They were numbered from 1 without a gap.
+    if newest.is_some_and(|n| left < n) {
         return Ok(true);
     }
     let changed: Option<(i64, i64)> = c
@@ -274,14 +275,47 @@ fn gc_has_begun(c: &Connection, record: &SessionRecord) -> Result<bool> {
     let Some((checkpoint, recorded)) = changed else {
         return Ok(false);
     };
+    let list = overlay_refs::source(c, id, checkpoint)?;
     let left: i64 = c
         .query_row(
             "SELECT count(*) FROM overlay_entries WHERE session = ?1 AND checkpoint = ?2",
-            params![id, checkpoint],
+            params![id, list],
             |r| r.get(0),
         )
         .map_err(sql_read)?;
     Ok(left < recorded)
+}
+
+/// The query of [`page_on`]. It reads checkpoints by primary key, newest
+/// first, and so no further than to the end of the page.
+fn page_sql(c: &Connection, filter: &HistoryFilter) -> Result<String> {
+    let reasons = if filter.reasons.is_empty() {
+        String::new()
+    } else {
+        let names: Vec<String> = filter
+            .reasons
+            .iter()
+            .map(|r| format!("'{}'", r.as_str()))
+            .collect();
+        format!("AND c.reason IN ({})", names.join(", "))
+    };
+    // Left out without a path: the engine would look at every list for it.
+    let changes = if filter.path.is_none() {
+        String::new()
+    } else {
+        let list = overlay_refs::source_expr(c)?;
+        format!(
+            "AND EXISTS (SELECT 1 FROM overlay_entries e \
+                 WHERE e.session = c.session AND e.checkpoint = {list} \
+                 AND (e.path = ?4 OR (e.path > ?5 AND e.path < ?6) \
+                      OR e.from_path = ?4 OR (e.from_path > ?5 AND e.from_path < ?6)))"
+        )
+    };
+    Ok(format!(
+        "{HEADS} INDEXED BY sqlite_autoindex_checkpoints_1 {WITH_BASE} \
+         WHERE c.session = ?1 AND c.id < ?2 AND (?3 IS NULL OR c.repo = ?3) {reasons} {changes} \
+         ORDER BY c.id DESC LIMIT ?7"
+    ))
 }
 
 fn page_on(
@@ -291,29 +325,10 @@ fn page_on(
     before: i64,
     limit: usize,
 ) -> Result<Vec<CheckpointInfo>> {
-    let reasons = if filter.reasons.is_empty() {
-        String::new()
-    } else {
-        let names: Vec<String> = filter
-            .reasons
-            .iter()
-            .map(|r| format!("'{}'", r.as_str()))
-            .collect();
-        format!("AND c.reason IN ({}) ", names.join(", "))
-    };
     let path = filter.path.as_ref().map(RepoPath::as_str);
     // What is under `p` sorts between `p/` and `p0`: `0` follows `/`.
     let under = path.map(|p| (format!("{p}/"), format!("{p}0"))).unzip();
-    let mut st = c
-        .prepare(&format!(
-            "{HEAD_SQL} WHERE c.session = ?1 AND c.id < ?2 AND (?3 IS NULL OR c.repo = ?3) {reasons}\
-             AND (?4 IS NULL OR EXISTS (SELECT 1 FROM overlay_entries e \
-                 WHERE e.session = c.session AND e.checkpoint = c.id \
-                 AND (e.path = ?4 OR (e.path > ?5 AND e.path < ?6) \
-                      OR e.from_path = ?4 OR (e.from_path > ?5 AND e.from_path < ?6)))) \
-             ORDER BY c.id DESC LIMIT ?7"
-        ))
-        .map_err(sql_read)?;
+    let mut st = c.prepare(&page_sql(c, filter)?).map_err(sql_read)?;
     let rows = st
         .query_map(
             params![
@@ -361,6 +376,23 @@ fn not_in_shard(id: &SessionId, shard_id: &str) -> StrataError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::overlay_refs::tests::plan;
+
+    /// A page ends the search, and a list is found from its checkpoint.
+    #[test]
+    fn a_page_reads_checkpoints_in_its_own_order() {
+        let narrow = HistoryFilter {
+            repo: Some(RepoName::try_from("app".to_string()).unwrap()),
+            reasons: [ReasonKind::Manual].into(),
+            path: Some(RepoPath::try_from("a.txt".to_string()).unwrap()),
+        };
+        for filter in [narrow, HistoryFilter::default()] {
+            let steps = plan(|c| page_sql(c, &filter).unwrap());
+            assert!(steps[0].ends_with("(session=? AND id<?)"), "{steps:#?}");
+            let bad = |s: &String| s.ends_with("(session=?)") || s.contains("SORTER");
+            assert!(!steps.iter().any(bad), "{steps:#?}");
+        }
+    }
 
     #[test]
     fn reason_names_are_the_wire_names() {

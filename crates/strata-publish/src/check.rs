@@ -5,6 +5,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use serde_json::json;
+use strata_types::stage::Stage;
 use strata_types::{Code, RepoConfig, RepoPath, StrataError};
 
 use crate::Result;
@@ -48,6 +49,7 @@ fn run_one(
     cwd: &Path,
     tmp: &Path,
 ) -> std::io::Result<(Option<i32>, Option<i32>, Vec<u8>)> {
+    let _stage = strata_types::stage::start(Stage::Check);
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(cwd)

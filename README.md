@@ -35,6 +35,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Confirmation gate (Touch ID / TTY)](#confirmation-gate-touch-id--tty)
 - [Push guards](#push-guards)
 - [Error codes and what to do](#error-codes-and-what-to-do)
+- [Health check (`doctor`)](#health-check-doctor)
 - [Disk usage (`du`)](#disk-usage-du)
 - [Commands](#commands)
 - [License](#license)
@@ -386,19 +387,24 @@ daemon reloads supported `config.toml` changes; after editing, run
 `paths.root`, and `status.parallel` still require an owner restart.
 
 Without a running daemon only these work, read-only, straight from the store:
-`status`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, and
-repeating a `checkpoint --tool-call ID` whose checkpoint already exists.
-Everything else returns `Busy` with `detail.reason = "daemon_down"`.
+`status`, `doctor`, `grep`, `files`, `diff`, `history`, `deps list`,
+`daemon status`, and repeating a `checkpoint --tool-call ID` whose checkpoint
+already exists. Everything else returns `Busy` with
+`detail.reason = "daemon_down"`.
 
-**Downgrade warning:** the first start of 0.3.15 or later migrates the store to
-schema v8 and keeps a copy of the old one in `store/backups/`. No older binary
-opens a v8 store: 0.3.14 and earlier return `Corrupt` with
-`reason: "user_version"`, and the desktop app refuses to roll back to them. To
-go back, stop the daemon, preserve the current database and sidecars, restore
+**Downgrade warning:** the first start of 0.3.16 or later migrates the store to
+schema v9 and keeps a copy of the old one in `store/backups/`. No older binary
+opens a v9 store: the daemons of 0.3.15 and earlier answer `Corrupt` with
+`reason: "user_version"`, their CLIs `Unsupported` with `reason: "cli_too_old"`
+(before 0.3.3 also `Corrupt`), and the desktop app refuses to roll back to them.
+To go back, stop the daemon, preserve the current database and sidecars, restore
 the compatible `store/backups/store-v<from>-<ns>.db` as described in
 [store recovery](docs/modules/store.md), install matching older CLI and daemon
-binaries together with a config they accept (no `[store.archive]` table), then
-start. Work recorded after the backup is absent from the restored store.
+binaries together with a config they accept (before 0.3.15 that means no
+`[store.archive]` table), then start. Work recorded after the backup is absent
+from the restored store. Leave `store/archives/` where it is: 0.3.15 refuses the
+month files 0.3.16 has written to, and 0.3.16 reads them again after the next
+upgrade.
 
 ### Testing daemon changes
 
@@ -1403,6 +1409,68 @@ NoSuchRepo, NoSuchCheckpoint, NoSuchProposal, NoSuchView, NotConfirmed,
 NotTty, OpenFiles, CrossVolume, Drift, CheckFailed, CheckMutates,
 PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
+## Health check (`doctor`)
+
+`git-strata doctor` looks at everything a session depends on and says what is
+wrong and what to do next. It only reads: it never starts the daemon, fetches,
+runs `gc`, repairs or publishes. It also works while the daemon is down or the
+store cannot be opened.
+
+```sh
+git-strata doctor                      # what did not pass, the worst first
+git-strata doctor --session PROJ-123   # one session and its repos
+git-strata doctor --repo tool --json   # every check and the whole timing record
+```
+
+```json
+{"healthy":false,"summary":{"fail":0,"pass":20,"unchecked":0,"warn":1},
+ "scope":{"repo":null,"session":null},
+ "checks":[{"object":"workspace:s-tjdtxvly/tool","check":"sync","status":"warn","reason":"behind_main",
+   "evidence":{"as_of":"2026-12-21T22:09:09Z","commits":2},
+   "next":{"by":"session_agent","run":"cd ~ && git-strata sync --session s-tjdtxvly --repo tool","note":"merges main into the workspace; …"}}],
+ "omitted":0,
+ "timing":{"available":true,"window_s":600,"truncated":false,
+   "slowest":[{"method":"new","repo":"tool","session":null,"elapsed_ms":1864,"longest":{"stage":"git_op","total_ms":1051}}]},
+ "elapsed_ms":317}
+```
+
+- `status` is `pass`, `warn` (something waits for someone), `fail` (something is
+  broken) or `unchecked`. An unchecked item was not looked at and is never a
+  pass: `blocked_by` names the check in the way, or `timeout_ms` is the time it
+  had. `healthy` means every check passed. The envelope's `ok` only says that
+  doctor itself ran.
+- `next.by` says who runs `next.run`: `agent`, any agent; `session_agent`, only
+  the agent that works in the session it names, because it changes that session;
+  `human`, you. `run` is null when no command does it; `note` then says what to
+  do.
+- `evidence` never quotes a file. The home directory is shown as `~`, and of a
+  URL or an ssh remote only the host is left.
+- Without `--json` at most 20 checks are listed and `omitted` counts the rest.
+  `--timeout SECS` is the time for all checks (default 30, 0 unlimited); one
+  object gets at most a third of it, so a hanging disk or daemon does not stop
+  the rest.
+
+| Object | Checks | A finding means |
+| --- | --- | --- |
+| `config` | `readable` | `config.toml` is missing or invalid, or you may not read it |
+| `daemon` | `running`, `version`, `capabilities`, `accepting`, `config`, `warnings` | the daemon is down, older or newer than the CLI, draining, works from another `config.toml`, or warns about something |
+| `store` | `open`, `sessions`, `publishes`, `proposals`, and without `--session` / `--repo` also `integrity` and `leftovers` | the store is missing, it or a list in it cannot be read, or a removed session left its directory |
+| `publish:N` | `finished` | a publish was interrupted or its outcome is unknown |
+| `proposal:N` | `decided` | a dependency proposal waits for approval, or its install failed or does not begin |
+| `repo:R` | `checkout`, `fetch`, `chain` | the main checkout cannot be read, the last fetch failed, or published commits are not on origin |
+| `session:S` | `state`, `leftovers` | a session was left half created or half removed, or a failed `add` left files in it |
+| `workspace:S/R` | `files`, `deps`, `sync`, `trees` | the workspace is incomplete, its dependencies drifted, it is behind main, waits for a push or has conflicts, or an earlier move or restore left a tree |
+
+Only open publishes and proposals are listed one by one. A publish plan is
+computed when it is asked for and never stored, so there is none to report.
+
+`timing` shows where the daemon's operations of the last 10 minutes spent their
+time: `lock_wait`, `scan`, `clone`, `hash`, `store_tx`, `check` and `git_op`.
+Stages nest (a scan includes the hashing it does), so they do not add up to
+`elapsed_ms`. The daemon keeps the totals since it started and its last 50
+operations of 100 ms or more, in memory only. With `--session` or `--repo` only
+the operations that name it are listed; the counts and totals are of all work.
+
 ## Disk usage (`du`)
 
 `git-strata du` reports the data root's size from the daemon's cache in about
@@ -1531,6 +1599,7 @@ Flags, defaults and `data` shapes:
 | `rm --session S [--discard]` | `--discard` only |
 | `gc` | no |
 | `du [--refresh]` | no |
+| `doctor [--session S] [--repo R] [--json] [--timeout SECS]` | no |
 | `daemon start \| stop \| status` | no |
 | `resolve --session S --repo R (--abandon \| --accept)` | yes |
 | `chain --repo R (--accept-origin replay\|drop \| --restore)` | yes |

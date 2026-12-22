@@ -14,6 +14,7 @@ use std::time::SystemTime;
 
 use serde_json::json;
 use strata_apfs::{CloneKind, FileKind, FileMeta, IoSide};
+use strata_types::stage::{self, Stage};
 use strata_types::{BlobId, Code, RepoPath, StrataError};
 
 use crate::errors::{NOT_WRITTEN, PARTIAL, annotate, err, io, sql_read, with};
@@ -23,8 +24,10 @@ use crate::{Result, Store};
 
 /// Attempts at a fresh temp name before giving up (§5.3 step 3).
 const TMP_TRIES: usize = 8;
-/// From this size on, hashing maps the file and uses every core.
-const MMAP_MIN: u64 = 16 << 20;
+/// From this size on, hashing uses every core, on one big read at a time.
+const PARALLEL_MIN: u64 = 16 << 20;
+/// The size of those reads.
+const PARALLEL_CHUNK: usize = 8 << 20;
 /// Extended attributes kept on a blob (§4.6): kernel-managed ones.
 const XATTR_KEEP: [&str; 3] = [
     "com.apple.provenance",
@@ -96,15 +99,12 @@ fn barrier(fd: &impl AsRawFd) -> io::Result<()> {
 }
 
 /// BLAKE3 of a whole open file; holes read as zeros. Returns (hex, size).
+/// Never from a mapping: a block the disk cannot read would raise SIGBUS there
+/// and end the daemon. A read reports it, and the put or the scrub fails.
 fn hash_file(f: &File) -> io::Result<(String, u64)> {
-    let len = f.metadata()?.len();
+    let big = f.metadata()?.len() >= PARALLEL_MIN;
     let mut h = blake3::Hasher::new();
-    if len >= MMAP_MIN {
-        let m = unsafe { memmap2::Mmap::map(f)? };
-        h.update_rayon(&m);
-        return Ok((h.finalize().to_hex().to_string(), m.len() as u64));
-    }
-    let mut buf = vec![0u8; 256 * 1024];
+    let mut buf = vec![0u8; if big { PARALLEL_CHUNK } else { 256 * 1024 }];
     let mut off = 0u64;
     loop {
         let n = match f.read_at(&mut buf, off) {
@@ -113,7 +113,11 @@ fn hash_file(f: &File) -> io::Result<(String, u64)> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        h.update(&buf[..n]);
+        if big {
+            h.update_rayon(&buf[..n]);
+        } else {
+            h.update(&buf[..n]);
+        }
         off += n as u64;
     }
     Ok((h.finalize().to_hex().to_string(), off))
@@ -121,7 +125,7 @@ fn hash_file(f: &File) -> io::Result<(String, u64)> {
 
 fn hash_bytes(b: &[u8]) -> String {
     let mut h = blake3::Hasher::new();
-    if b.len() as u64 >= MMAP_MIN {
+    if b.len() as u64 >= PARALLEL_MIN {
         h.update_rayon(b);
     } else {
         h.update(b);
@@ -295,6 +299,16 @@ impl Store {
         self.finish_put(&tmp)
     }
 
+    /// Store the content of the regular file open as `src`, whatever its path
+    /// names by now (§5.3). `shown` is that path, for messages.
+    pub fn put_open_file(&self, src: &File, shown: &Path) -> Result<BlobId> {
+        self.writable()?;
+        let _gate = self.gate_shared();
+        let (tmp, ()) = self.fresh_tmp(|tmp| strata_apfs::clone_open_file(src, shown, tmp))?;
+        self.seams.pause_if(&Seam::PauseInPut);
+        self.finish_put(&tmp)
+    }
+
     /// Store `bytes` (§5.3 step 10).
     pub fn put_bytes(&self, bytes: &[u8]) -> Result<BlobId> {
         self.writable()?;
@@ -333,8 +347,10 @@ impl Store {
         )
         .map_err(|e| annotate(e, "put", NOT_WRITTEN))?;
         strip_xattrs(&f, tmp)?;
+        let hashing = stage::start(Stage::Hash);
         let (hex, size) =
             hash_file(&f).map_err(|e| io(&e, IoSide::Read, tmp, "put", NOT_WRITTEN))?;
+        drop(hashing);
         self.store_tmp(tmp, &f, blob_id(hex), size)
     }
 
@@ -374,7 +390,14 @@ impl Store {
         match renamed {
             Ok(()) => {
                 let fan = dst.parent().expect("blob path has a fan-out dir");
-                File::open(fan).and_then(|d| barrier(&d)).map_err(|e| {
+                let ordered = match self.seams.take(|s| match s {
+                    Seam::DirBarrierFails { errno } => Some(*errno),
+                    _ => None,
+                }) {
+                    Some(n) => Err(io::Error::from_raw_os_error(n)),
+                    None => File::open(fan).and_then(|d| barrier(&d)),
+                };
+                ordered.map_err(|e| {
                     unknown(
                         "put",
                         crate::errors::UNCERTAIN,

@@ -212,7 +212,7 @@ Report the error and any unrecorded checkpoints to the owner. Leave the
 process, socket and lock file alone.
 
 Without the daemon, `handoff` and `flow status` work locally. These also work straight from the store:
-`status`, `ls`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, a
+`status`, `ls`, `doctor`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, a
 repeated `checkpoint --tool-call ID` whose checkpoint already exists, and
 `session ports`/`session exec` of a workspace that already holds its lease. Every
 other command returns `Busy` with `detail.reason = "daemon_down"`.
@@ -223,6 +223,11 @@ the [0.1.2 release notes](https://github.com/dickwu/git-strata/blob/main/docs/re
 
 ## Troubleshooting
 
+- Not sure what is wrong: `git-strata doctor --session S` checks the config,
+  the daemon, the store and the session's repos and workspaces without changing
+  anything. `next.by` says who runs `next.run`: you (`agent`), you if the
+  session it names is yours (`session_agent`), or the human (print it). See
+  [`doctor` checks](reference.md#doctor-checks).
 - `Busy` `daemon_down`: check `daemon status`; if it is down, tell the human.
   Right after the human started it, the LaunchAgent may still be starting.
 - `InvalidInput` `foreign_home` / `foreign_agent` / `no_plist` from `daemon

@@ -9,6 +9,7 @@ use strata_types::StrataError;
 
 mod attrs;
 mod bulk;
+mod cached;
 mod casefold;
 mod casefold_table;
 mod clone;
@@ -32,10 +33,13 @@ mod walk;
 mod watch;
 
 pub use attrs::{Attrs, FileKind, attrs_of};
+pub use cached::cached_size;
 pub use clone::{clone_file, clone_tree};
-pub use clone_from::{CloneKind, clone_from_rooted};
+pub use clone_from::{CloneKind, clone_from_rooted, clone_open_file};
 pub use meta::{FileMeta, make_removable, set_file_meta};
-pub use remove_tree::{RemoveLimit, RemoveReport, Stuck, StuckReason, remove_tree_rooted, remove_tree_rooted_limited};
+pub use remove_tree::{
+    RemoveLimit, RemoveReport, Stuck, StuckReason, remove_tree_rooted, remove_tree_rooted_limited,
+};
 pub use rooted::{open_root, open_rooted, open_rooted_file};
 pub use rooted_remove::{RemoveKind, remove_rooted};
 pub use rooted_rename::{RenameMode, rename_rooted};
@@ -60,9 +64,9 @@ pub use volume::{
     volume_label, volume_space,
 };
 pub use walk::{Walk, WalkOptions, list_dir, walk, walk_stopped, walk_with, with_walk_stop};
-pub use watch::{WatchEvent, WatchOptions, Watcher, watch, watch_with};
 #[cfg(feature = "test-seams")]
 pub use watch::last_stream_excludes;
+pub use watch::{WatchEvent, WatchOptions, Watcher, watch, watch_with};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 

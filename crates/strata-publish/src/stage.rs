@@ -764,22 +764,27 @@ pub fn layout_of(name: &str) -> Option<(RepoName, u64)> {
     Some((RepoName::try_from(repo.to_owned()).ok()?, id.parse().ok()?))
 }
 
-/// Whether the layout root of `repo`'s publish `group` is still on disk.
-pub(crate) fn left_behind(store: &Store, repo: &RepoName, group: &ReleaseGroup) -> Result<bool> {
+/// The layout root of `repo`'s publish `group`, when it is still on disk.
+pub(crate) fn left_behind(
+    store: &Store,
+    repo: &RepoName,
+    group: &ReleaseGroup,
+) -> Result<Option<PathBuf>> {
     let Some(session) = group.batches.iter().map(|b| &b.session).min() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(rec) = store.session(session)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let layout = rec.manifest.root.join(layout_name(repo, group.id));
     match std::fs::symlink_metadata(&layout) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Ok(_) => Ok(Some(layout)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(StrataError::new(
             Code::Unknown,
             format!("{} could not be read: {e}", layout.display()),
-        )),
+        )
+        .with_detail(json!({ "path": layout.to_string_lossy(), "errno": e.raw_os_error() }))),
     }
 }
 

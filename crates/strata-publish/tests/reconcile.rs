@@ -11,7 +11,9 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 use strata_publish::message::Source;
 use strata_publish::seams::{self, FailPoint, PublishFault};
-use strata_publish::{Published, assign, assigned_to, publish, reconcile_unknown_from_tracking};
+use strata_publish::{
+    Place, Published, assign, assigned_to, place_of, publish, reconcile_unknown_from_tracking,
+};
 use strata_store::{PublishPhase, PublishRecord};
 use strata_types::{Code, CommitOid, PushOutcome, ReleaseGroup, SessionId, StrataError};
 use support::*;
@@ -68,6 +70,11 @@ fn settled(fx: &Fx, id: u64) -> Value {
     r.outcome.expect("an outcome")
 }
 
+/// What a caller that only looks is told of the open row `r`.
+fn place(fx: &Fx, r: &PublishRecord) -> Place {
+    place_of(fx.store(), fx.git_of("tool"), &repo_name("tool"), r).unwrap()
+}
+
 fn git(fx: &Fx, args: &[&str]) -> String {
     fx.sb.git(&fx.main("tool"), args)
 }
@@ -112,14 +119,28 @@ fn message(id: u64, s: &str) -> String {
     format!("a subject\n\nsessions: {s}\npaths: 1\nStrata-Publish: {id} (tool)\n")
 }
 
-/// Another session's publish goes through: nothing blocks the repo.
+/// Another session's publish goes through: nothing blocks the repo. It settles
+/// each open row as [`place_of`] tells from the refs it left.
 fn unblocked(fx: &Fx, file: &str) -> Published {
+    let open = fx.store().open_publishes().unwrap();
     let (_s, g) = edit(fx, &[(file, b"export const next = 1\n")]);
-    run(fx, &g).unwrap_or_else(|e| panic!("the repo is still blocked: {e:?}"))
+    let p = run(fx, &g).unwrap_or_else(|e| panic!("the repo is still blocked: {e:?}"));
+    for r in &open {
+        let o = settled(fx, r.group.id);
+        let found = place(fx, r);
+        let told = if o["push"]["kind"] == "Pushed" {
+            found == Place::Origin
+        } else {
+            matches!(found, Place::Nowhere { .. })
+        };
+        assert!(told, "{found:?}: {o}");
+    }
+    p
 }
 
-/// Another session's publish is refused because row `id` is still open.
-fn blocked(fx: &Fx, file: &str, id: u64) {
+/// Another session's publish is refused because row `id` is still open, for
+/// the reason that [`place_of`] gives.
+fn blocked(fx: &Fx, file: &str, id: u64) -> Place {
     let (_s, g) = edit(fx, &[(file, b"export const next = 1\n")]);
     let e = run(fx, &g).expect_err("the open row blocks the repo");
     assert_eq!(
@@ -128,7 +149,17 @@ fn blocked(fx: &Fx, file: &str, id: u64) {
         "{e:?}"
     );
     assert_eq!(e.detail.as_ref().unwrap()["publish"], id);
-    assert_eq!(row(fx, id).phase, PublishPhase::Unknown);
+    let r = row(fx, id);
+    assert_eq!(r.phase, PublishPhase::Unknown);
+    place(fx, &r)
+}
+
+/// On the chain of `main` only.
+fn on_chain(commit: &CommitOid) -> Place {
+    Place::Chain {
+        branch: "main".into(),
+        commit: commit.clone(),
+    }
 }
 
 /// Someone else lands on origin and the chain is replayed onto it, as
@@ -245,7 +276,10 @@ fn a_staging_directory_left_by_a_failure_keeps_the_row_unknown() {
             )
             .unwrap()
     );
-    blocked(&fx, "src/next.ts", id);
+    assert_eq!(
+        blocked(&fx, "src/next.ts", id),
+        Place::Staging(left.clone())
+    );
     fs::remove_dir(&left).unwrap();
     unblocked(&fx, "src/later.ts");
     let o = settled(&fx, id);
@@ -289,7 +323,7 @@ fn a_crashed_publish_whose_commit_is_on_the_chain_waits_for_origin() {
         .commit(&fx.main("tool"), files, &message(id, s.as_str()));
     git(&fx, &["update-ref", CHAIN, &c]);
     git(&fx, &["update-ref", ANCHOR, &head]);
-    blocked(&fx, "src/next.ts", id);
+    assert_eq!(blocked(&fx, "src/next.ts", id), on_chain(&oid(&c)));
     assert_eq!(row(&fx, id).outcome, None, "the row is untouched");
 
     git(&fx, &["push", "-q", "origin", &format!("{c}:main")]);
@@ -335,7 +369,7 @@ fn a_shallow_history_proves_no_absence() {
     let id = crashed(&fx, &g);
     let shallow = fx.main("tool").join(".git/shallow");
     fs::write(&shallow, format!("{}\n", fx.origin_head("tool", "main"))).unwrap();
-    blocked(&fx, "src/next.ts", id);
+    assert_eq!(blocked(&fx, "src/next.ts", id), Place::Untold);
     fs::remove_file(&shallow).unwrap();
     unblocked(&fx, "src/later.ts");
     assert_eq!(settled(&fx, id)["stopped"], "Interrupted");
@@ -386,7 +420,7 @@ fn a_replayed_copy_settles_the_row_once_origin_has_it() {
     let (_s, _g, id, c) = stuck(&fx, &[("src/index.ts", b"export const a = 9\n")]);
     let copy = replayed(&fx, &c);
     // On the chain only: nothing says that it landed.
-    blocked(&fx, "src/next.ts", id);
+    assert_eq!(blocked(&fx, "src/next.ts", id), on_chain(&c));
     git(&fx, &["push", "-q", "origin", &format!("{copy}:main")]);
     unblocked(&fx, "src/later.ts");
     let o = settled(&fx, id);
@@ -428,13 +462,52 @@ fn a_row_is_judged_on_the_branch_it_was_pushed_to() {
     fx.cfg_mut("tool").publish.branch = "release".into();
     fx.git_of("tool").fetch("origin", "release").unwrap();
     // Not on release, but still on main's chain.
-    blocked(&fx, "src/next.ts", id);
+    assert_eq!(blocked(&fx, "src/next.ts", id), on_chain(&c));
     git(&fx, &["push", "-q", "origin", &format!("{c}:main")]);
     unblocked(&fx, "src/later.ts");
     let o = settled(&fx, id);
     assert_eq!(o["commit"], c.as_str(), "{o}");
     assert_eq!(o["reconciled"]["branch"], "main", "{o}");
     assert_eq!(o["reconciled"]["remote"], c.as_str(), "{o}");
+}
+
+/// The other way out for it: the commit gets to today's branch.
+#[test]
+fn a_commit_merged_into_todays_branch_settles_the_row() {
+    let mut fx = fx();
+    git(&fx, &["push", "-q", "origin", "main:release"]);
+    let (_s, _g, id, c) = stuck(&fx, &[("src/index.ts", b"export const a = 12\n")]);
+    fx.cfg_mut("tool").publish.branch = "release".into();
+    assert_eq!(blocked(&fx, "src/next.ts", id), on_chain(&c));
+    git(&fx, &["push", "-q", "origin", &format!("{c}:release")]);
+    unblocked(&fx, "src/later.ts");
+    let o = settled(&fx, id);
+    assert_eq!(o["commit"], c.as_str(), "{o}");
+    assert_eq!(o["push"]["kind"], "Pushed", "{o}");
+    assert_eq!(o["reconciled"]["branch"], "release", "{o}");
+}
+
+/// Without the branch a row went to there is nothing to read that says whether
+/// the commit got there. The row stays until origin has a branch of that name.
+#[test]
+fn a_row_whose_branch_is_gone_stays_until_origin_has_it_again() {
+    let mut fx = fx();
+    git(&fx, &["push", "-q", "origin", "main:old"]);
+    fx.cfg_mut("tool").publish.branch = "old".into();
+    let (_s, _g, id, c) = stuck(&fx, &[("src/index.ts", b"export const a = 13\n")]);
+    git(&fx, &["update-ref", "-d", "refs/strata/publish/old"]);
+    git(&fx, &["push", "-q", "origin", ":old"]);
+    fx.cfg_mut("tool").publish.branch = "main".into();
+    let gone = Place::Nowhere {
+        branch: Some("old".into()),
+    };
+    assert_eq!(blocked(&fx, "src/next.ts", id), gone);
+    git(&fx, &["push", "-q", "origin", "main:old"]);
+    unblocked(&fx, "src/later.ts");
+    let o = settled(&fx, id);
+    assert_eq!(o["stopped"], "Dropped", "{o}");
+    assert_eq!(o["reconciled"]["commit"], c.as_str(), "{o}");
+    assert_eq!(o["reconciled"]["branch"], "old", "{o}");
 }
 
 // ---- what landed ---------------------------------------------------------

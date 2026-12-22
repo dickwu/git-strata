@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
-use crate::sql::{Connection, OptionalExtension, params};
+use crate::sql::{Connection, OptionalExtension, SqlResult, params};
 use serde_json::json;
 use strata_apfs::IoSide;
 use strata_types::{
@@ -19,7 +19,7 @@ use crate::errors::{
 use crate::seams::Seam;
 use crate::sessions::{base_gen_id, session_lifecycle, workspace};
 use crate::txn::Tx;
-use crate::{CheckpointInfo, Result, Store};
+use crate::{CheckpointInfo, Result, Store, overlay_refs};
 
 const OP: &str = "record_checkpoint";
 const MODES: [u32; 3] = [0o100644, 0o100755, 0o120000];
@@ -137,8 +137,10 @@ pub(crate) struct Head {
     entries: i64,
 }
 
-pub(crate) const HEAD_SQL: &str = "SELECT c.id, c.repo, b.tree, b.deps, c.at_ns, c.reason, c.reason_text, c.entries \
-     FROM checkpoints c JOIN base_gens b ON b.repo = c.repo AND b.id = c.base_gen";
+/// What [`head_of`] reads. An `INDEXED BY` goes between the two parts.
+pub(crate) const HEADS: &str = "SELECT c.id, c.repo, b.tree, b.deps, c.at_ns, c.reason, c.reason_text, c.entries \
+     FROM checkpoints c";
+pub(crate) const WITH_BASE: &str = "JOIN base_gens b ON b.repo = c.repo AND b.id = c.base_gen";
 
 pub(crate) fn head_of(r: &crate::sql::Row) -> crate::sql::SqlResult<Head> {
     Ok(Head {
@@ -171,7 +173,9 @@ pub(crate) fn info(h: Head) -> Result<CheckpointInfo> {
     })
 }
 
-fn entries_of(c: &Connection, session: &str, id: i64) -> Result<Vec<OverlayEntry>> {
+/// The `overlay_entries` rows of checkpoint `id`, in path order. Its list is
+/// at [`overlay_refs::source`].
+pub(crate) fn entries_at(c: &Connection, session: &str, id: i64) -> Result<Vec<OverlayEntry>> {
     let mut st = c
         .prepare("SELECT path, kind, blob, from_path, mode FROM overlay_entries WHERE session = ?1 AND checkpoint = ?2 ORDER BY path")
         .map_err(sql_read)?;
@@ -214,23 +218,24 @@ fn entries_of(c: &Connection, session: &str, id: i64) -> Result<Vec<OverlayEntry
     Ok(out)
 }
 
+pub(crate) fn entries_mismatch(session: &str, id: i64, expected: i64, actual: i64) -> StrataError {
+    err(
+        Code::Corrupt,
+        format!("checkpoint {id} of {session} has {actual} entry rows, its row says {expected}"),
+        json!({ "reason": "entries_mismatch", "session": session, "checkpoint": id,
+                "expected": expected, "actual": actual }),
+    )
+}
+
 fn full(c: &Connection, session: &SessionId, h: Head) -> Result<Checkpoint> {
     let raw_id = h.id;
     let expected = h.entries;
     let i = info(h)?;
-    let entries = entries_of(c, session.as_str(), raw_id)?;
-    if entries.len() as i64 != expected {
-        return Err(err(
-            Code::Corrupt,
-            format!(
-                "checkpoint {} of {} has {} entry rows, its row says {expected}",
-                raw_id,
-                session.as_str(),
-                entries.len()
-            ),
-            json!({ "reason": "entries_mismatch", "session": session.as_str(), "checkpoint": raw_id,
-                    "expected": expected, "actual": entries.len() }),
-        ));
+    let source = overlay_refs::source(c, session.as_str(), raw_id)?;
+    let entries = entries_at(c, session.as_str(), source)?;
+    let found = entries.len() as i64;
+    if found != expected {
+        return Err(entries_mismatch(session.as_str(), raw_id, expected, found));
     }
     Ok(Checkpoint {
         id: i.id,
@@ -241,6 +246,31 @@ fn full(c: &Connection, session: &SessionId, h: Head) -> Result<Checkpoint> {
         reason: i.reason,
         entries,
     })
+}
+
+fn insert_entries(
+    c: &Connection,
+    session: &str,
+    id: i64,
+    entries: &[OverlayEntry],
+) -> SqlResult<()> {
+    let mut ins = c.prepare(
+        "INSERT INTO overlay_entries (session, checkpoint, path, kind, blob, from_path, mode) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for e in entries {
+        let (kind, blob, from) = kind_cols(&e.kind);
+        ins.execute(params![
+            session,
+            id,
+            e.path.as_str(),
+            kind,
+            blob.map(BlobId::as_str),
+            from.map(RepoPath::as_str),
+            e.mode as i64
+        ])?;
+    }
+    Ok(())
 }
 
 impl Store {
@@ -347,6 +377,7 @@ impl Store {
                     ));
                 }
             }
+            let source = overlay_refs::reusable(c, session, repo, base, &cp.entries)?;
             // 7.
             let top: i64 = c
                 .query_row("SELECT COALESCE(MAX(id), 0) FROM checkpoints WHERE session = ?1", [session], |r| r.get(0))
@@ -362,25 +393,11 @@ impl Store {
             if self.seams.hit(&Seam::AfterCheckpointRow) {
                 return Err(errno(5, IoSide::Write, &self.db_path(), OP, NOT_WRITTEN));
             }
-            let mut ins = c
-                .prepare(
-                    "INSERT INTO overlay_entries (session, checkpoint, path, kind, blob, from_path, mode) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                )
-                .map_err(w)?;
-            for e in &cp.entries {
-                let (kind, blob, from) = kind_cols(&e.kind);
-                ins.execute(params![
-                    session,
-                    id,
-                    e.path.as_str(),
-                    kind,
-                    blob.map(BlobId::as_str),
-                    from.map(RepoPath::as_str),
-                    e.mode as i64
-                ])
-                .map_err(w)?;
+            match source {
+                Some(source) => overlay_refs::share(c, session, id, source),
+                None => insert_entries(c, session, id, &cp.entries),
             }
+            .map_err(w)?;
             Ok(Tx::Commit(CheckpointId::try_from(id as u64).map_err(|_| too_large("checkpoint_id"))?))
         })
     }
@@ -398,7 +415,7 @@ impl Store {
             let h = c
                 .query_row(
                     &format!(
-                        "{HEAD_SQL} WHERE c.session = ?1 AND c.repo = ?2 ORDER BY c.id DESC LIMIT 1"
+                        "{HEADS} {WITH_BASE} WHERE c.session = ?1 AND c.repo = ?2 ORDER BY c.id DESC LIMIT 1"
                     ),
                     params![session.as_str(), repo.as_str()],
                     head_of,
@@ -525,7 +542,7 @@ pub(crate) fn checkpoint_on(
     let raw = u64::from(id) as i64;
     let h = c
         .query_row(
-            &format!("{HEAD_SQL} WHERE c.session = ?1 AND c.id = ?2"),
+            &format!("{HEADS} {WITH_BASE} WHERE c.session = ?1 AND c.id = ?2"),
             params![session.as_str(), raw],
             head_of,
         )
@@ -548,7 +565,7 @@ pub(crate) fn list_checkpoints_on(
 ) -> Result<Vec<CheckpointInfo>> {
     let mut st = c
         .prepare(&format!(
-            "{HEAD_SQL} WHERE c.session = ?1 AND (?2 IS NULL OR c.repo = ?2) ORDER BY c.id"
+            "{HEADS} {WITH_BASE} WHERE c.session = ?1 AND (?2 IS NULL OR c.repo = ?2) ORDER BY c.id"
         ))
         .map_err(sql_read)?;
     let rows = st

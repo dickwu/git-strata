@@ -41,9 +41,9 @@ Workspace crate（types.md §8：overlay 在第 2 层，只依赖第 0–1 层�
 | 依赖 | 用途 |
 | --- | --- |
 | `strata-types` | `BaseGen`、`BaseManifest`、`ManifestEntry`、`OverlayEntry`、`EntryKind`、`Checkpoint`、`CheckpointReason`、`CheckpointId`、`BlobId`、`RepoPath`、`RepoName`、`SessionId`、`TreeOid`、`RepoConfig`、`StrataError`、`Code` |
-| `strata-apfs` | `walk_with`、`WalkOptions`（全扫）、`list_dir`（列单个目录：增量扫描、拼写解析、restore 看 T）、`Attrs`（`kind`、`size`、`mode`、`gen_count`、`inode`）、`Attrs::unchanged_since`（缓存作保的唯一判法）、`Attrs::gen_count_known`、`FileKind`、`attrs_of`（点查）；`volume_caps` 与 `VolumeCaps.case_sensitive`（磁盘身份按卷折叠，§5.1）；`case_fold_key`（折叠键，§5.1，Addendum 7）；`watch_with`、`WatchOptions`（`exclude` 只放 `.git`，§5.4）、`Watcher`、`WatchEvent`（脏集合的来源）、`Watcher::flush`（经 `Tracker::flush` 由 daemon 调用，§5.6，Addendum 7、8）；`open_rooted_file`（读内容、读 `.strata/lww`，FIFO 不会挂住）、`open_rooted`（取 T 的句柄）、`open_root`（取 R 自己的句柄）、`full_fsync`（`F_FULLFSYNC`）、`classify_io_error` 与 `IoSide`（overlay 自己在句柄上做的 libc 调用失败时归类 errno）；restore 与 `project` 的写全经 apfs 的 rooted 操作（Addendum 8）：`clone_file_rooted`、`create_file_rooted`、`mkdir_rooted`、`symlink_rooted`、`rename_rooted` 与 `RenameMode { Excl, Swap }`、`remove_rooted` 与 `RemoveKind { File, EmptyDir }`（`EmptyDir` 遇到非空目录返回 `NotEmpty`，module-rulings「NotEmpty from apfs」）。上游要求（apfs 的下一轮）：用测试钉住 `case_fold_key` 的前缀性质 `case_fold_key(a + "/" + b) == case_fold_key(a) + "/" + case_fold_key(b)`（apfs.md §5.8 已写明整条路径的键就是各分量的键用 `/` 拼起来；module-rulings「case_fold_key prefix property」：受限目录与 X 的键前缀范围查找靠它，§5.1）；`set_file_meta(file, &FileMeta { clear_flags, mode, mtime })`（module-rulings「Metadata changes through a handle go through apfs::set_file_meta」：目录句柄也接受，`st_nlink == 1` 只核对非目录（module-rulings「set_file_meta accepts a directory handle」）；别的非普通文件仍是 `NotFile`；普通文件仍要求 `st_nlink == 1`，否则什么都不改，硬链接是 `ReadOnly`、`reason = "hard_link"`；restore 在 T 里、`project` 在 dst 里对句柄的元数据改动都经它，§5.7、§5.12） |
+| `strata-apfs` | `walk_with`、`WalkOptions`（全扫）、`list_dir`（列单个目录：增量扫描、拼写解析、restore 看 T）、`Attrs`（`kind`、`size`、`mode`、`gen_count`、`inode`）、`Attrs::unchanged_since`（缓存作保的唯一判法）、`Attrs::gen_count_known`、`FileKind`、`attrs_of`（点查）；`volume_caps` 与 `VolumeCaps.case_sensitive`（磁盘身份按卷折叠，§5.1）；`case_fold_key`（折叠键，§5.1，Addendum 7）；`watch_with`、`WatchOptions`（`exclude` 只放 `.git`，§5.4）、`Watcher`、`WatchEvent`（脏集合的来源）、`Watcher::flush`（经 `Tracker::flush` 由 daemon 调用，§5.6，Addendum 7、8）；`open_rooted_file`（读内容、读 `.strata/lww`，FIFO 不会挂住）、`cached_size`（大文件有多少在页缓存里，文末「Large files」）、`open_rooted`（取 T 的句柄）、`open_root`（取 R 自己的句柄）、`full_fsync`（`F_FULLFSYNC`）、`classify_io_error` 与 `IoSide`（overlay 自己在句柄上做的 libc 调用失败时归类 errno）；restore 与 `project` 的写全经 apfs 的 rooted 操作（Addendum 8）：`clone_file_rooted`、`create_file_rooted`、`mkdir_rooted`、`symlink_rooted`、`rename_rooted` 与 `RenameMode { Excl, Swap }`、`remove_rooted` 与 `RemoveKind { File, EmptyDir }`（`EmptyDir` 遇到非空目录返回 `NotEmpty`，module-rulings「NotEmpty from apfs」）。上游要求（apfs 的下一轮）：用测试钉住 `case_fold_key` 的前缀性质 `case_fold_key(a + "/" + b) == case_fold_key(a) + "/" + case_fold_key(b)`（apfs.md §5.8 已写明整条路径的键就是各分量的键用 `/` 拼起来；module-rulings「case_fold_key prefix property」：受限目录与 X 的键前缀范围查找靠它，§5.1）；`set_file_meta(file, &FileMeta { clear_flags, mode, mtime })`（module-rulings「Metadata changes through a handle go through apfs::set_file_meta」：目录句柄也接受，`st_nlink == 1` 只核对非目录（module-rulings「set_file_meta accepts a directory handle」）；别的非普通文件仍是 `NotFile`；普通文件仍要求 `st_nlink == 1`，否则什么都不改，硬链接是 `ReadOnly`、`reason = "hard_link"`；restore 在 T 里、`project` 在 dst 里对句柄的元数据改动都经它，§5.7、§5.12） |
 | `strata-gitio` | `Git::read_index(worktree)` 与 `IndexInfo`（`is_tracked` 判 `Added` 还是 `Untracked`；`tracked` 进 §5.1 按卷折叠的键，`ignorecase` 给出 §5.3 只改大小写配对用的 git 折叠；不用 `tracked_under`，它只折叠 ASCII，又跟着 `core.ignorecase`，§5.1）；`Git::is_ignored(worktree, path)`（增量点查与全扫用同一个函数，gitio.md §5.8 第 7 步）；`merge3`、`Merge3`（rebase）；测试的 fixture 还用 `Git::open`（对主 checkout）、`export_tree`、`ensure_shadow`、`attach_worktree` |
-| `strata-store` | `Store` 的 `put_blob_rooted`（Addendum 8：checkpoint 从工作区存 blob，不跟随符号链接；扫描之后换成目录或特殊文件的源，store 在克隆之前就拒绝，§5.6）、`put_blob`（rebase 按 blob 不变量存基线文件）、`put_bytes`、`read_blob`、`verify_blob`、`record_checkpoint`、`checkpoint`、`latest_checkpoint`、`session`、`root`、`get_blob_rooted(id, root, dst)`（「Addendum 8: get_blob_rooted」：restore 往 T、`project` 往 dst 取 blob，从 root 起逐级不跟随符号链接，§5.7、§5.12），overlay 不用按路径写的 `get_blob`；测试的 fixture 还用 `record_deps_set`、`record_base_gen`（连清单一起登记）、`create_session`、`base_dir`、移动意图的 `begin_move` 到 `finish_move`，以及 store 的测试接缝 `Seam`、`arm` |
+| `strata-store` | `Store` 的 `put_open_file`（checkpoint 从工作区存 blob：源由 `open_rooted_file` 打开，不跟随符号链接（Addendum 8）；扫描之后换成目录或特殊文件的源从不克隆，§5.6）、`put_blob_rooted`（rebase 按 blob 不变量存基线文件）、`put_bytes`、`read_blob`、`verify_blob`、`record_checkpoint`、`checkpoint`、`latest_checkpoint`、`session`、`root`、`get_blob_rooted(id, root, dst)`（「Addendum 8: get_blob_rooted」：restore 往 T、`project` 往 dst 取 blob，从 root 起逐级不跟随符号链接，§5.7、§5.12），overlay 不用按路径写的 `get_blob`；测试的 fixture 还用 `record_deps_set`、`record_base_gen`（连清单一起登记）、`create_session`、`base_dir`、移动意图的 `begin_move` 到 `finish_move`，以及 store 的测试接缝 `Seam`、`arm` |
 
 外部 crate：
 
@@ -53,7 +53,7 @@ Workspace crate（types.md §8：overlay 在第 2 层，只依赖第 0–1 层�
 | `libc` | 只用在文件句柄上，apfs 没有包装的：`flistxattr`、`fremovexattr`（清克隆带来的扩展属性）、`fsync`（`F_FULLFSYNC` 用 apfs 的 `full_fsync`）；BSD 标志、mode 与 mtime 一律经 apfs 的 `set_file_meta`，从不自己调 `fchflags`、`fchmod`、`futimens`；句柄来自 apfs 的 `open_root`、`open_rooted`、`open_rooted_file`、`create_file_rooted`。工作区、staging 与基线树上不做任何自己的 `*at` 调用（Addendum 8；design §11 第 2 条：macOS API 走 libc） |
 | `serde` | §3 里出现在 RPC/JSON 上的类型（`Overlay`、`OverlayWarning`、`ScanStats`、`Restored`、`Rebased`） |
 | `serde_json` | `T/plan.json`（§5.7）与错误的 `detail` |
-| `rayon` | checkpoint 并行 `put_blob_rooted`（store.md §5.3：并发的 put 各自克隆、哈希，同一内容只落一份） |
+| `rayon` | 扫描并行读候选文件、算哈希，大文件除外（文末「Large files」）。put 逐个做，不进 rayon 的线程池：put 持着 store 的 L3 共享锁算哈希，池里的线程等结果时会去做别的活，再碰上一个 put 就要第二次取 L3，有 gc 在等时死锁（store.md §5 的 L3） |
 | 开发依赖 `tempfile`、`proptest`、`rusqlite` | 临时工作区；§7 的随机改动序列；`Busy` 测试里持锁的子进程（只在测试里，overlay 的代码不跑 SQL） |
 
 `Git` 句柄的要求：`ws.git` 是对该 repo **主 checkout** 打开的 `Git`（gitio.md §3：`Git::open` 拒绝 strata 的工作区）。overlay 读工作区的 index 与 ignore 规则时把 `ws.root` 作为 worktree 传进去：`git.read_index(ws.root)`、`git.is_ignored(ws.root, p)`。按 Addendum 2，每个会话的每个 repo 有自己的影子仓库（`<paths.root>/sessions/.repos/<session-id>/<repo>.git/`），工作区的 `.git` 是指向其管理目录 `worktrees/<n>/` 的 gitfile；gitio 经这个 gitfile 读管理目录里的 index，影子仓库算本仓库的（gitio.md §5.7 第 2 步的归属核对）。别的仓库的 `Git` 读它得到 `InvalidInput`；index 不存在得到 `Unknown`（`detail.reason = "no-index"`，Addendum 2），从不当作"什么都没跟踪"。`is_ignored` 读的是影子仓库在 `new` 时抄下、会话期间不再改写的 `info/exclude` 镜像，工作区里的 `.gitignore`，以及全局排除文件（gitio.md §5.8 第 4 步）。daemon 对每个 repo 的主 checkout 打开一个 `Git`，交给该 repo 的所有工作区。
@@ -156,7 +156,7 @@ pub enum OverlayWarning {
     /// 发布从不写出这些位。mode 是权限低 12 位的八进制文本，如 "4755"。目录上的这些位不记录、不告警。
     SpecialModeBits { path: RepoPath, mode: String },
     /// 写竞态（§5.2）：读内容期间文件两次都在变，或 gen count 不可得（有可写的 mmap）。
-    /// 这一次的内容是某一刻读到的（checkpoint 存下的总是 put_blob_rooted 克隆出的完整一份），下一次扫描重扫它。
+    /// 这一次的内容是某一刻读到的（checkpoint 存下的总是 store 克隆出的完整一份），下一次扫描重扫它。
     Unstable { path: RepoPath },
     /// FIFO、socket 或设备文件：git 存不了，overlay 从不打开、不记录；它占着的基线路径记为 Deleted。
     SpecialFile { path: RepoPath },
@@ -172,7 +172,7 @@ pub struct ScanStats {
     pub dirs_listed: u64,
     /// 读过属性的条目数。
     pub entries_seen: u64,
-    /// 读了内容来哈希的文件数与字节数（checkpoint 里经 put_blob_rooted 的也算）。
+    /// 读了内容来哈希的文件数与字节数（checkpoint 第 5 步的 put 不算）。
     pub files_hashed: u64,
     pub bytes_hashed: u64,
     /// 属性缓存直接作保、没有读内容的文件数。
@@ -382,6 +382,8 @@ pub enum OverlayFault {
     PauseBeforeTempMeta,
     /// restore 在阶段 C 的第 n 次改名之后停住（§5.7：并发写入与现场）。
     PauseInApply { after: u32 },
+    /// checkpoint 的扫描把不小于 bytes 的文件当作大文件（文末「Large files」）；不停住，一直有效。
+    LargeFrom { bytes: u64 },
 }
 
 #[cfg(feature = "test-seams")]
@@ -423,7 +425,7 @@ pub fn read_candidate(root: &Path, path: &RepoPath) -> Result<ReadProbe>;
 - **`project`**：见 §5.12。`overlay.validate()` 不过，或 dst 不在 `<store.root()>/sessions/` 之下 → `InvalidInput`；dst 不在 → `NoSuchPath`；要删或要替换的路径在 dst 里不在、或者类型不对 → `Corrupt`（dst 不是基线的完整克隆；基线文件缺了是 `Corrupt`，从不当作新文件，Addendum 4）；上级某一级是符号链接 → `NotDirectory`（apfs 透传，dst 之外什么都没写）；store 的 `get_blob_rooted`、`read_blob` 与 apfs 的其它码原样透传。失败时 dst 停在半途：它是调用方的内部 staging，由调用方按 Addendum 3、4、7 的错误时机处理。
 - **`compute`**：见 §5.5。`base.gen.repo != *ws.repo` → `InvalidInput`。工作区目录不在 → `NoSuchPath`；没有 `.git`、index 读不了 → gitio 的码原样透传（`NoSuchPath`、`InvalidInput`、`NotText`、`Unsupported`、`Unknown`，index 不存在是 `Unknown` 的 `no-index`）；目录项不是 UTF-8 → `NotText`；名字超出 macOS 的长度限制 → `InvalidInput`；遍历太深 → `TooLarge`、工作区根在遍历中被换掉 → `Busy`（apfs 的 `too_deep`、`root_changed`，Addendum 8）；`is_ignored` 读不了规则文件、读文件失败 → 按 types.md §6.3 归类（多半是 `Unknown`）。失败时 tracker 的状态不变，脏集合不丢（§6.1）。
 - **`reconcile_full`**：同 `compute`，只是不带 Tracker、从不读缓存。session 用它对一棵不在原位的旧树核对（session.md §5.7 第 19 步），所以 `ws.root` 可以是任何以 gitfile 接到本仓库影子仓库的目录。
-- **`checkpoint`**：见 §5.6。在 `compute` 的码之外：会话不存在或已 `Removed` → `NoSuchSession`；会话里没有这个 repo → `NoSuchRepo`；`base.gen` 不是该工作区在 Store 里记的当前基线 → `InvalidInput`（`detail.reason = "stale_base"`），什么都不写（3f `wrong_root_and_reader_swap_are_rejected` 一行）；`ws.root` 与 Store 里记的工作区路径不是同一个目录 → `InvalidInput`（`detail.reason = "wrong_root"`）；工作区 `tracked = false` → `InvalidInput`（store 也拦）；Store 的 `Busy`、`ReadOnly`、`Corrupt`、`TooLarge`、`Unknown` 原样透传，`put_blob_rooted` 的 `CrossVolume`、`Unsupported`、`InvalidInput` 也一样（它返回的 `NoSuchPath`、`IsDirectory`、`NotFile`、`NotDirectory` 不是失败：扫描之后路径变了，按写竞态重判，§5.6 第 5 步）。checkpoint 的对外写入只有最后记下的那一行，记行是一个事务：之前的失败什么都没写，不写工作区，所以它的任何失败都不留下现场；`Before*` 的行不算对外写入（Addendum 5）。
+- **`checkpoint`**：见 §5.6。在 `compute` 的码之外：会话不存在或已 `Removed` → `NoSuchSession`；会话里没有这个 repo → `NoSuchRepo`；`base.gen` 不是该工作区在 Store 里记的当前基线 → `InvalidInput`（`detail.reason = "stale_base"`），什么都不写（3f `wrong_root_and_reader_swap_are_rejected` 一行）；`ws.root` 与 Store 里记的工作区路径不是同一个目录 → `InvalidInput`（`detail.reason = "wrong_root"`）；工作区 `tracked = false` → `InvalidInput`（store 也拦）；Store 的 `Busy`、`ReadOnly`、`Corrupt`、`TooLarge`、`Unknown` 原样透传，第 5 步的 put 的 `CrossVolume`、`Unsupported`、`InvalidInput` 也一样（取属性或打开时的 `NoSuchPath`、`IsDirectory`、`NotFile`、`NotDirectory` 不是失败：扫描之后路径变了，按写竞态重判，§5.6 第 5 步）。checkpoint 的对外写入只有最后记下的那一行，记行是一个事务：之前的失败什么都没写，不写工作区，所以它的任何失败都不留下现场；`Before*` 的行不算对外写入（Addendum 5）。
 - **`restore`**：见 §5.7。第一次对外写入是第 10 步的 `mkdir T` 与 `plan.json`；`BeforeRestore` 是安全 checkpoint，不算（Addendum 5）。之前只有具名拒绝：`Exists`（T 的位置上是符号链接或文件，`reason = "restore_temp_taken"`）；`Unknown`（T 是证明不了的现场，`detail.reason = "restore_scene"`；或会话的 `lifecycle`、工作区的 `health` 为 `Unknown`，§6.3）；`NoSuchCheckpoint`（store 透传，不包装、不再读别的东西）；`InvalidInput`（目标是别的 repo 的、`ws.root` 不是这个会话的工作区、目标格式坏了、目标与当前基线不同却没给 `target_base`、`target_base` 与目标的基线不符、目标里有落在排除目录下的条目）；`NoSuchPath`（`paths` 里的路径在目标 checkpoint、两边的基线和当前 overlay 里都没有：types.md §6.2 写的是"目标 checkpoint 和基线"，多认当前 overlay 是为了能用路径限定的 restore 撤销 checkpoint 之后新建的文件 [我的决定]；按字节比较，只差大小写时 `detail.on_disk` 给出磁盘上的拼写）；`Exists`（要写的位置或它的某一级上级上有没被记下的东西，§5.7 第 8 步）；`ReadOnly`（要动的文件或目录带不可变标志）；`OpenFiles`（要动的文件有可写的 mmap，gen count 不可得）；`Corrupt`（基线文件不在或大小与清单不符；`verify` 时 blob 或基线文件的内容与地址不符）；`Busy`（`workspace_changed`：扫描之后工作区又被改了，或者第 10 步建 T 时它的位置上已有别的东西，重试即可）；记 `BeforeRestore` 时 `checkpoint` 的全部码（那时已记下的 `BeforeRestore` 留着）。第一次对外写入之后的任何失败：`Unknown`，现场保留（§6.3）。
 - **`rebase`**：见 §5.8。前提：`overlay` 的 blob 都还在 store 里（来自 checkpoint 的已登记；刚 put 的受 store 的 1 小时窗口保护；get、read、verify 按文件工作，Addendum 4）。`overlay.base != old.gen`，或 `old.gen.repo != new.gen.repo` → `InvalidInput`；overlay 不满足 V1–V5 → `InvalidInput`；基线文件不在，或读到的内容与清单不符 → `Corrupt`；会话一侧的 blob 读不出来 → store 透传（`Corrupt`、`TooLarge`、`Unknown`）；合并结果存不进去 → store 透传。单个路径的"太大""二进制""类型不同"，以及目录与文件的前缀冲突（§5.8 第 4a 步），都不是错误，是冲突（记在 `conflicts` 里）。按 blob 不变量存进 store 的基线文件（§5.8 第 5a 步），id 与清单不符 → `Corrupt`。`merge = false` 时不写任何 blob。
 - **`lww_matches`**、**`LwwRules::parse`**：纯函数，不失败。
@@ -447,6 +449,7 @@ pub fn read_candidate(root: &Path, path: &RepoPath) -> Result<ReadProbe>;
 | `fold` | M ∪ `I.tracked` 按卷折叠的键：键 → 确切路径，外加键的有序集合（卷是否区分大小写见 `x`） | §5.1 的候选资格、受限目录与 X 第 3 项；M 的部分每个基线算一次，`I.tracked` 的部分在 index 变了时重算 |
 | `x` | 上一次扫描用的排除集合 X，以及卷是否区分大小写（`apfs::volume_caps(ws.root)`，第一次扫描时读，之后不变） | X 不论因为什么变了都全扫，先把新的 X 交给 inbox（§5.5） |
 | `unstable` | 上一次扫描标为 `Unstable` 的路径 | 下一次扫描必重扫 |
+| `stored` | 这次 checkpoint 的扫描读的时候就存进 store 的文件：`RepoPath` → blob（文末「Large files」） | §5.6 第 5 步不再 put 它们；每次扫描从空开始 |
 | `warnings` | 当前的 `OverlayWarning` | status |
 | `watcher` | `Option<strata_apfs::Watcher>` | 丢弃即停止监听 |
 
@@ -460,7 +463,7 @@ overlay 不建库。它写的东西都经别的模块，或者只在 restore 与
 
 | 数据 | 位置 | 怎么写 | 性质 |
 | --- | --- | --- | --- |
-| blob | store 的 `blobs/` | `put_blob_rooted`（checkpoint）、`put_bytes`（rebase 的合并结果）、`put_blob`（rebase 按 blob 不变量存的基线文件） | 按内容寻址，不可变；没有被 checkpoint 引用的，由 store 的 gc 在 1 小时之后收走 |
+| blob | store 的 `blobs/` | `put_open_file`（checkpoint；符号链接的目标用 `put_bytes`）、`put_bytes`（rebase 的合并结果）、`put_blob_rooted`（rebase 按 blob 不变量存的基线文件） | 按内容寻址，不可变；没有被 checkpoint 引用的，由 store 的 gc 在 1 小时之后收走 |
 | checkpoint 行与条目 | `store.db` | `record_checkpoint` | 只追加；一行对一个 repo；entries 是完整快照，不是增量（types.md §4） |
 | 基线清单 | 不由 overlay 写 | `build_manifest` 只算；session 在 repo 写锁里调 `Store::record_base_gen`，与基线 generation 一起登记（Addendum 3） | 按导出后的字节算（§5.9）；`Base.manifest` 取 store 里登记的那一份 |
 | 工作区文件 | `<会话根>/<repo>/` | 只有 restore 写，经 apfs 的 rooted 操作与 store 的 `get_blob_rooted`、以会话根为根 | 写之前先记 `BeforeRestore`（安全 checkpoint） |
@@ -485,7 +488,7 @@ overlay 不建库。它写的东西都经别的模块，或者只在 restore 与
 | --- | --- | --- |
 | O1 | restore 是 overlay 唯一写工作区的操作（`project` 只写调用方的 staging 树），它在第一次写工作区之前记下 `BeforeRestore`。恢复 `Restored.before`，就回到 restore 之前的状态，包括目标里没有的新文件 | 不变量 1 |
 | O2 | overlay 只写四处：Store（经 store）、`ws.root` 之下、本 repo 的 restore 暂存目录、`project` 的 dst。checkpoint 与 restore 先核对 `ws.root` 与 Store 里记的工作区是同一个目录（dev + inode）；`project` 先核对 dst 在 `<store.root()>/sessions/` 之下；写都经 apfs 的 rooted 操作或 store 的 `get_blob_rooted`，所以写不到主 checkout，也穿不过工作区、会话根与 dst 里的符号链接；句柄上的元数据改动经 `apfs::set_file_meta`，所以也改不到经硬链接连着的别处文件 | 不变量 2 |
-| O3 | 基线目录只读：只以只读方式打开，或作为 `clone_file_rooted`、`put_blob` 的源 | 不变量 5 |
+| O3 | 基线目录只读：只以只读方式打开，或作为 `clone_file_rooted`、`put_blob_rooted` 的源 | 不变量 5 |
 | O4 | 记下的 checkpoint 永不改变；restore 与 rebase 只产生新的 checkpoint 或新的 overlay | 不变量 5 |
 | O5 | 依赖目录、种子缓存、种子文件、`.git` 不进 overlay，restore 从不写它们 | 不变量 4 |
 | O6 | restore 第一次对外写入（`mkdir T` 与 `plan.json`）之后的任何失败都是 `Unknown`：现场保留，不回滚、不重放、不清理。restore 替换或删除的文件先挪进暂存目录，被证明是 `BeforeRestore` 所指内容的副本才删（module-rulings「Proven copies」），所以 restore 期间别的进程写下的内容不会丢 | 不变量 6 |
@@ -529,7 +532,7 @@ M ∪ `I.tracked` 按卷折叠的键集合在 `Tracker` 里（`fold`）：M 的�
 1. 符号链接从不跟随，是叶子。
 2. 目录 d：d 落在 X 之下（按卷折叠）→ 不进。d 不是根而 d 里有名为 `.git` 的项 → 嵌套仓库，`EmbeddedRepo` 告警，按受限目录进入 [我的决定]。`git.is_ignored(ws.root, d)` 为真 → 按上表（按卷折叠），M ∪ `I.tracked` 里有 d 之下的路径就按受限目录进入，否则剪掉（3f:468）。其余的目录正常进入。受限目录里只看键（按卷折叠）在 M ∪ `I.tracked` 里的名字，别的名字不记录、不告警。
 3. 文件或符号链接 p：落在 X 之下（按卷折叠，比如第 3 项的种子文件）→ 跳过。否则，不在受限目录里的 p：键（按卷折叠）在 M ∪ `I.tracked` 的键集合里 → 候选；否则 `git.is_ignored(ws.root, p)` 为真 → 跳过；否则是候选。只认 git 的 ignore 规则，ripgrep 的 `.ignore` 不起作用（3f:175）。
-4. FIFO、socket、设备文件：落在 X 之下的跳过；其余从不打开（FIFO 因此挂不住扫描），`SpecialFile` 告警，也从不成为候选，所以从不交给 `put_blob_rooted`；它占着的 M 路径按"磁盘上没有"处理 [我的决定]。
+4. FIFO、socket、设备文件：落在 X 之下的跳过；其余从不打开（FIFO 因此挂不住扫描），`SpecialFile` 告警，也从不成为候选，所以从不 put；它占着的 M 路径按"磁盘上没有"处理 [我的决定]。
 5. 目录本身从不成为条目：目录的 mode、mtime，以及空目录，都不记录（git 没有目录条目；裁定 T7：空目录不带）。
 
 **名字**：目录项的原生名先转成 `String`，不是 UTF-8 → `NotText`，不做 U+FFFD 替换。APFS 本来就拒绝建这样的名字，2026-10-22 实测返回 `EILSEQ`。然后 `RepoPath::try_from`，它把 NFD 规整为 NFC（types.md §3；APFS 对 NFC/NFD 不敏感，与 git 的 `core.precomposeunicode` 一致）。字面的 `\` 是普通字符，`a\b.txt` 与 `a/b.txt` 是两个路径（3f:440）。
@@ -550,9 +553,9 @@ M ∪ `I.tracked` 按卷折叠的键集合在 `Tracker` 里（`fold`）：M 的�
 
 1. A1 = 当前的 `Attrs`。全扫时来自 `walk_with` 的批量读，增量时来自上级目录的单目录列表 `list_dir(ws.root, Some(上级))`。
 2. 缓存作保：`cache[p]` 存在，且 `A1.unchanged_since(&cache[p].attrs)` → blob 取缓存，不读内容（计入 `ScanStats.vouched`）。
-3. 否则读内容：普通文件用 `apfs::open_rooted_file(ws.root, p)` 逐级 `O_NOFOLLOW`、只读打开，流式算 BLAKE3，16 MiB 及以上每次读 8 MiB、多线程算（不 mmap 工作区里的活文件：别人同时截短它，碰到映射页就是 SIGBUS，整个 daemon 崩掉；读短了由 A2 发现，review P1-10）；符号链接的目标原字节就在 `A1.kind`（`FileKind::Symlink { target }`）里。稀疏文件与大文件一样整份读，空洞读成零，代价与逻辑大小成正比（裁定 T7）。3c 的 `new_hole_above_four_gib_uses_bounded_original_run_work` 一行留给模块文档补定的就是这一条。大文件阈值不影响成员资格（3f:463）。
-4. A2 = `attrs_of(ws.root, p)`。`A2.unchanged_since(&A1)` → 写缓存。
-5. 写竞态（裁定 T7）：A1 与 A2 的 kind、inode、size、mode、gen count 有一项不同 → 从第 1 步重来一次；仍然不等 → 用这一次的 blob，路径标 `Unstable`（告警、记进 `unstable`、不写缓存），下一次扫描重扫它。读的时候文件在被写，这一份可能是撕裂的，所以它只出现在 `compute` 的结果里；checkpoint 存下的，总是 `put_blob_rooted` 克隆出的某一刻的完整内容（§5.6 第 5 步）。
+3. 否则读内容：普通文件用 `apfs::open_rooted_file(ws.root, p)` 逐级 `O_NOFOLLOW`、只读打开，`fstat` 句柄记下它是不是 A1 那个文件（inode 相同），流式算 BLAKE3，16 MiB 及以上每次读 8 MiB、多线程算（不 mmap 工作区里的活文件：别人同时截短它，碰到映射页就是 SIGBUS，整个 daemon 崩掉；读短了由 A2 发现，review P1-10）；符号链接的目标原字节就在 `A1.kind`（`FileKind::Symlink { target }`）里。稀疏文件与大文件一样整份读，空洞读成零，代价与逻辑大小成正比（裁定 T7）。3c 的 `new_hole_above_four_gib_uses_bounded_original_run_work` 一行留给模块文档补定的就是这一条。大文件阈值不影响成员资格（3f:463）。
+4. A2 = `attrs_of(ws.root, p)`。`A2.unchanged_since(&A1)`，并且读的就是 A1 那个文件 → 写缓存。只比较 A1 与 A2 不够：文件在打开之前被挪开、读完之后又挪回来，两次属性一样，读到的却是这期间占着它名字的另一个文件。
+5. 写竞态（裁定 T7）：A1 与 A2 的 kind、inode、size、mode、gen count 有一项不同，或者读的不是 A1 那个文件 → 从第 1 步重来一次；仍然不等 → 用这一次的 blob，路径标 `Unstable`（告警、记进 `unstable`、不写缓存），下一次扫描重扫它。读的时候文件在被写，这一份可能是撕裂的，所以它只出现在 `compute` 的结果里；checkpoint 存下的，总是 store 克隆出的某一刻的完整内容（§5.6 第 5 步；大文件在扫描里就存，文末「Large files」）。
 6. gen count 不可得（`Attrs::gen_count_known()` 为假：有可写的 mmap，apfs 报告为未知，Addendum 1）：照第 3 步读一次，不重来，标 `Unstable`，不写缓存。checkpoint 不强制写回，只保证包含已经写回的内容：`msync` 或 `munmap` 之后的下一次扫描必含（3d:203、3d:268）。
 7. 读之前路径没了或成了目录（`hash.rs` 的 `Got::Gone`：遍历之后、读之前，重取一次属性之后仍读不成；换成 FIFO、设备等特殊文件的走 `Got::Special`，照旧报 `SpecialFile`，不在这一条）：这次当它不在，路径标 `Unstable`（告警、记进 `unstable`），下一次扫描重扫它 [D57，session.md]。成了目录的路径之下的东西这次遍历没有看到，告警是唯一的痕迹：session.md §5.6 第 5.3 步凭它拒绝 `rm`。
 
@@ -637,14 +640,14 @@ design §8 的"全量对账"是带着 daemon 的热 `Tracker` 跑 `compute(…, 
 
    于是一个 `ToolCall` checkpoint 含有这个工具返回之前完成的写入：Edit、Write 点名的路径（经符号链接时连同它指向的路径）由 hint 带来，Bash 等没有路径清单的由全扫看到。工具调用之外的写者（后台进程、上一个 Bash 留下的后台任务）的写入要等它们的事件送达（实测 15 ms 到 3.3 s，apfs.md §5.9），落进其后的第一个 checkpoint，最迟落进下一次全扫；restore 与发布不受影响，它们之前的 `BeforeRestore`、`BeforePublish` 是全扫。代价：全扫是一次 `getattrlistbulk` 遍历，tool 的源码树温热时 0.20 s（apfs.md §5.9），没有路径清单的 `ToolCall` 因此在 tool 上达不到 design §8 的"改 50 个文件 < 200 ms"（§5.13）；module-rulings 的 T13 一条把它列为阶段末尾交给用户的一项，钩子等不等这次 checkpoint 由 daemon 定。
 3. `latest = store.latest_checkpoint(ws.session, ws.repo)`。
-4. **没有变化**：`reason` 是 `Manual`，`latest` 存在，且它的 `base` 与 `entries` 都与这次相同 → 返回 `Checkpointed { checkpoint: latest, recorded: false, .. }`，什么都不写：不 put，也不记行（LayerFS 的 UpToDate；3d:277）。`ToolCall` 没有变化也记一行（不 put 新 blob，条目与 `latest` 相同）[实现时补的决定]（review M8）：cli 的幂等（cli.md §3.5）按 (session, repo, id) 查行，daemon 不在时也一样；不记行的话，之后有变化再重放这个 id，就会拿到别的号（C1 → 无变化的 T1 → 有变化的 T2 → 重放 T1 得到 C2）。同一个 id 第二次由 store 的去重返回已有的那一行，`recorded = false`。没有选另加一张 tool_calls 表：改 schema 会让已有的 store 被拒（没有迁移）。`Before*` 四种原因总是记一行 [我的决定]：调用方需要一个能指认的号（`Restored.before`、session 的 `RemoveReport.checkpoints`）。
-5. **存 blob**：已被 `latest` 引用的 blob 都已登记，跳过。其余每个带 blob 的条目（可以并行）：A1 → `id = store.put_blob_rooted(ws.root, path)`（Addendum 8：从工作区存 blob 从不跟随符号链接）→ A2。`id` 等于条目的 blob 且 `A2.unchanged_since(&A1)` → 通过。否则文件在扫描之后又变了：以这次 put 的结果作为它的内容，按 §5.2 第 5 步的规则重来一次；仍然在变，就保留最后一次的 `id` 并标 `Unstable`。`put_blob_rooted` 返回 `NoSuchPath`、`IsDirectory`、`NotFile` 或 `NotDirectory`（扫描之后路径没了、变成了目录或特殊文件，或者某一级上级换成了符号链接或文件）也是写竞态，不让 checkpoint 失败。遍历从不把特殊文件当候选（§5.1 遍历第 4 条），所以 `NotFile` 只来自扫描之后才换了种类的路径，store 在克隆之前就拒绝它（store.md §5.3）。前三种按 §5.4 拼写解析的第 2、3 步重判这个路径；`NotDirectory` 时，从根起按 §5.4 拼写解析的第 1 步逐级找，取最浅的一个已不是目录的分量 s（符号链接、文件或特殊文件），按 §5.4 的第 2 步重判 s 本身、第 3 步重判 s 之下原来的路径：链接或文件本身与它遮住的基线路径于是在同一个 checkpoint 里一起记下。从工作区存 blob 从不跟随符号链接，会话之外的字节进不了 checkpoint（Addendum 8）。然后更新原始差异、重新分类：条目可能消失，配对可能变化。`put_blob_rooted` 克隆之后只看克隆体，所以记下的永远是某一刻完整的内容，即写入序列的某个前缀，不会撕裂（3d:212）。纯改名的 blob 等于一个基线文件，而基线文件不在 blob 存储里，所以第一次也要 put（是克隆，几乎不占空间）；之后的 checkpoint 因为它已被引用而跳过。
+4. **没有变化**：`reason` 是 `Manual`，`latest` 存在，且它的 `base` 与 `entries` 都与这次相同 → 返回 `Checkpointed { checkpoint: latest, recorded: false, .. }`，什么都不写：不 put，也不记行（LayerFS 的 UpToDate；3d:277）；例外是写过又写回原样的大文件，扫描已经把它存成没人引用的 blob（文末「Large files」）。`ToolCall` 没有变化也记一行（不 put 新 blob，条目与 `latest` 相同）[实现时补的决定]（review M8）：cli 的幂等（cli.md §3.5）按 (session, repo, id) 查行，daemon 不在时也一样；不记行的话，之后有变化再重放这个 id，就会拿到别的号（C1 → 无变化的 T1 → 有变化的 T2 → 重放 T1 得到 C2）。同一个 id 第二次由 store 的去重返回已有的那一行，`recorded = false`。没有选另加一张 tool_calls 表：改 schema 会让已有的 store 被拒（没有迁移）。`Before*` 四种原因总是记一行 [我的决定]：调用方需要一个能指认的号（`Restored.before`、session 的 `RemoveReport.checkpoints`）。
+5. **存 blob**：已被 `latest` 引用的 blob 都已登记，跳过；扫描已经从这条路径存下的大文件也跳过（文末「Large files」）。其余每个带 blob 的条目，逐个：A1 → 普通文件用 `open_rooted_file(ws.root, path)` 打开，`id = store.put_open_file(打开的文件)`；符号链接用 `store.put_bytes` 存 A1 里的目标（Addendum 8：从工作区存 blob 从不跟随符号链接）→ A2。`id` 等于条目的 blob、`A2.unchanged_since(&A1)`，并且打开的就是 A1 那个文件（inode 相同，同 §5.2 第 4 步）→ 通过。否则文件在扫描之后又变了：以这次 put 的结果作为它的内容，按 §5.2 第 5 步的规则重来一次；仍然在变，就保留最后一次的 `id` 并标 `Unstable`。打开返回 `NoSuchPath`、`IsDirectory`、`NotFile` 或 `NotDirectory`（扫描之后路径没了、变成了目录或特殊文件，或者某一级上级换成了符号链接或文件）也是写竞态，不让 checkpoint 失败；A1 已经看出是目录或特殊文件的不打开，算 `IsDirectory` 或 `NotFile`。遍历从不把特殊文件当候选（§5.1 遍历第 4 条），所以 `NotFile` 只来自扫描之后才换了种类的路径。前三种按 §5.4 拼写解析的第 2、3 步重判这个路径；`NotDirectory` 时，从根起按 §5.4 拼写解析的第 1 步逐级找，取最浅的一个已不是目录的分量 s（符号链接、文件或特殊文件），按 §5.4 的第 2 步重判 s 本身、第 3 步重判 s 之下原来的路径：链接或文件本身与它遮住的基线路径于是在同一个 checkpoint 里一起记下。从工作区存 blob 从不跟随符号链接，会话之外的字节进不了 checkpoint（Addendum 8）。然后更新原始差异、重新分类：条目可能消失，配对可能变化。store 克隆之后只看克隆体，所以记下的永远是某一刻完整的内容，即写入序列的某个前缀，不会撕裂（3d:212）。纯改名的 blob 等于一个基线文件，而基线文件不在 blob 存储里，所以第一次也要 put（是克隆，几乎不占空间）；之后的 checkpoint 因为它已被引用而跳过。
 6. **记行**：`store.record_checkpoint(Checkpoint { id: 占位（store 不读）, session, repo, at: 现在, reason, entries, base: base.gen })`。返回的号不大于 `latest` 的号 → 这是 store 对同一个 `ToolCall` id 的去重：取回已有的那一行，`recorded = false`。
 7. 返回 `Checkpointed`，`changed` 是相对 `latest` 的条目差。
 
 第 5、6 步失败时，错误原样返回。`Busy` 是确定的失败：没有半个 checkpoint，工作区不动，重试得到精确的 checkpoint（3d:207、3d:208、3d:210、3d:281）。扫描到的条目路径连同快照一起并回 inbox（3c:43）。已经 put 的 blob 没有行引用，由 store 的 gc 在 1 小时之后收走（store.md §5.11）。`record_checkpoint` 返回 `Unknown` 且 `outcome = "uncertain"` 时，行可能已经写下：overlay 不重试、不探测，原样返回（不变量 6），下一次 checkpoint 由 `latest_checkpoint` 读到实情。
 
-实现可以省掉一部分重复的读：checkpoint 里，一个缓存不能作保的候选如果不在 M 里，或大小与 M 不同，必然是条目，可以跳过 §5.2 的读，直接 put，用 put 的结果作它的 blob。
+有一种重复的读会省掉：checkpoint 的扫描里，一个缓存不能作保的候选如果必然是条目（不在 M 里，或大小与 M 不同），或者几乎必然是（上次扫描之后又被写过），文件不小于 128 MiB，并且大半不在页缓存里，就不按 §5.2 哈希工作区里的文件，而是把扫描打开的这个文件直接 put（`put_open_file`），用 put 的结果作它的 blob，第 5 步不再 put 它；前后两次读属性、重读一次与 `Unstable` 的规则不变。条件与测得的数字见文末的「Large files」。
 
 ### 5.7 `restore`
 
@@ -723,7 +726,7 @@ restore 只在第 10 到 14 步写会话根之下（T 与工作区），次数�
 4. 最终状态：U 里的路径取上面的结果，U 之外的路径就是新基线。
 4a. **前缀冲突** [我的决定]：最终状态里每个活路径带一个来历：S（取自会话一侧：ours、合并结果或 `.lww`）或 B（等于新基线：不在 U 里，或者结果等于 theirs）。两个活路径 a、b，a 是 b 的目录前缀，而两者来历不同，真实目录里就放不下：会话把目录 `d/` 换成了文件 `d`，上游在 `d/` 下加了 `d/new.ts`；或者会话加了 `lib/x.ts`，上游把 `lib` 换成了文件或符号链接。这时保留 S 一侧，B 一侧的那些路径在最终状态里改为不存在（它们都在新清单里，于是成为墓碑），a 与 b 都记进 `conflicts`。会话的改动因此一个不丢，结果满足 V4，`project` 也不会把它当成损坏。两个 S 路径之间不会有这种冲突（它们来自同一个真实工作区），两个 B 路径之间也不会（它们来自同一棵 tree）。
 5. 按 §5.1 的分类与 §5.3 的配对，对 `new.manifest` 重新分类，得到新的条目。新基线里没有的 `Present` 路径，原来的条目是 `Untracked` 的仍是 `Untracked`，否则是 `Added`；改名重新配对，§5.3 第 1 步的两种折叠取 `opts.ignorecase` 与 `opts.volume_case_sensitive` [我的决定：卷是否区分大小写放进选项（`for_move` 从 `apfs::volume_caps(&new.dir)` 读，`for_restore` 由 restore 传入），不让 rebase 自己探卷：rebase 的结果只由参数决定，测试不用磁盘映像就能覆盖两种卷]。结果只按新基线的 tree OID 取键，不复用对旧基线算的任何东西（3c:205）。
-5a. **blob 不变量**（Addendum 7）：新 overlay 里每条带 blob 的条目，blob 必须在 blob 存储里。取自会话一侧的（来自 checkpoint）与合并结果（`put_bytes`）已经在。条目的 blob 等于 `new.manifest[p].blob`、又不是输入 overlay 里的某个 blob 的，可能不在：内容就是新基线的那一份，只因为 mode 不同才留在 overlay 里，比如会话改了可执行位、上游改了内容（`Modified { blob: theirs 的 blob, mode: 0o100755 }`），或者合并结果恰好等于 theirs、又带着会话加的可执行位。按 blob 判，不按条目来自哪一侧判：凡是这样的条目，都用 `store.put_blob(new.dir/p)` 把那个基线文件存进去（基线是 strata 自己的目录，用普通的 `put_blob`，Addendum 8；克隆，几乎不占空间），返回的 id 就是存下的那份字节的 BLAKE3，必须等于清单里的 blob，否则 `Corrupt`：这就是 Addendum 7 要的"先按清单核对，再存"。它与合并结果一样只受 1 小时窗口保护，调用方在同一次操作里用 `project` 把它克隆出去。`merge = false` 时不会有这种条目：每个路径要么离开 overlay，要么取 ours，条目的 blob 都是输入 overlay 里的。
+5a. **blob 不变量**（Addendum 7）：新 overlay 里每条带 blob 的条目，blob 必须在 blob 存储里。取自会话一侧的（来自 checkpoint）与合并结果（`put_bytes`）已经在。条目的 blob 等于 `new.manifest[p].blob`、又不是输入 overlay 里的某个 blob 的，可能不在：内容就是新基线的那一份，只因为 mode 不同才留在 overlay 里，比如会话改了可执行位、上游改了内容（`Modified { blob: theirs 的 blob, mode: 0o100755 }`），或者合并结果恰好等于 theirs、又带着会话加的可执行位。按 blob 判，不按条目来自哪一侧判：凡是这样的条目，都用 `store.put_blob_rooted(new.dir, p)` 把那个基线文件存进去（克隆，几乎不占空间），返回的 id 就是存下的那份字节的 BLAKE3，必须等于清单里的 blob，否则 `Corrupt`：这就是 Addendum 7 要的"先按清单核对，再存"。它与合并结果一样只受 1 小时窗口保护，调用方在同一次操作里用 `project` 把它克隆出去。`merge = false` 时不会有这种条目：每个路径要么离开 overlay，要么取 ours，条目的 blob 都是输入 overlay 里的。
 6. `dropped` = overlay 里原有、不在 `lww` 里、而新 overlay 里既没有条目也不是任何 from 的路径。返回 `Rebased { overlay: Overlay { base: new.gen, .. }, conflicts, dropped, lww }`，三个列表都按路径排序。
 
 两个例子。会话把 `d/` 改名为 `x/`，上游把 `d/` 改名为 `y/`：`d/*` 两边一致（都不存在），`x/*` 上游没碰，于是会话的 `x/*` 成为 `Added`，不冲突（3d:23 一行的理由）。会话把 `f` 改了名，上游改了 `f` 的内容：`f` 一边删、一边改，冲突，保留会话的改名（3d:20 一行的理由）。
@@ -778,7 +781,7 @@ restore 的阶段 C 是同一个算法，落在活的工作区上（§5.7）。�
 | 操作 | 代价 | design §8 |
 | --- | --- | --- |
 | 增量 `compute` | O(脏路径数 × 上级目录的条目数) + O(被读文件的字节数) + O(overlay 的条目数)（分类与配对） | 热路径只读元数据 |
-| `checkpoint`（`ToolCall`，钩子带来路径，有 tracker） | 一次增量扫描 + 每个新 blob 一次 `put_blob_rooted`（克隆加哈希）+ 一个 SQLite 事务 | 改 50 个文件 < 200 ms |
+| `checkpoint`（`ToolCall`，钩子带来路径，有 tracker） | 一次增量扫描 + 每个新 blob 一次 put（克隆加哈希）+ 一个 SQLite 事务 | 改 50 个文件 < 200 ms |
 | `checkpoint`（`Manual`、`Before*`、没有路径清单的 `ToolCall`；有 tracker） | 一次全扫：不依赖事件，缓存作保（tool 的源码树温热 0.20 s，apfs.md §5.9）+ put + 一个事务 | 全量对账 < 3 s；没有路径清单的 `ToolCall` 在 tool 上超出 200 ms（§5.6 第 2 步） |
 | 全量对账 `compute(…, None)`（热缓存） | 一次 `getattrlistbulk` 遍历源码树，剪掉的 ignore 目录不进；缓存作保的文件不读 | tool 源码树 < 3 s |
 | `reconcile_full`（冷） | 遍历，加上读遍候选文件：tool 42.3 MB、staff-api 38.5 MB、admin 30.9 MB（2026-10-22） | 同上的目标同样适用 |
@@ -813,15 +816,16 @@ restore 的阶段 C 是同一个算法，落在活的工作区上（§5.7）。�
 | 特殊文件、嵌套仓库、特殊权限位 | 不是失败：告警 | — | 人看 status |
 | 监听启动失败、事件丢失 | 启动失败由 apfs 透传；丢失不是失败 | `needs_full` | daemon 退化为定时全扫（design §6.2） |
 
-扫描只读工作区、index 与 ignore 规则，失败从不留下任何写入。
+扫描只读工作区、index 与 ignore 规则，失败从不留下任何写入；只有 checkpoint 的扫描可能已经把大文件存成 blob（文末「Large files」），没人引用，1 小时后由 gc 收走。
 
 ### 6.2 checkpoint
 
 | 失败 | Code | 现场 | 恢复 |
 | --- | --- | --- | --- |
 | 会话、repo、tracked、基线或根目录不对 | `NoSuchSession`、`NoSuchRepo`、`InvalidInput`（`stale_base`、`wrong_root`） | 什么都没写 | 调用方换用正确的基线或目录 |
-| `put_blob_rooted` 返回 `NoSuchPath`、`IsDirectory`、`NotFile`、`NotDirectory` | 不是失败：扫描之后路径没了、成了目录或特殊文件，或者某一级上级换成了符号链接或文件；按写竞态重判（§5.6 第 5 步：`NotDirectory` 时重判从根数起最浅的那个已不是目录的分量与它遮住的路径） | — | — |
-| `put_blob_rooted` 的其它失败 | store 透传：`ReadOnly`、`CrossVolume`、`Unsupported`、`InvalidInput`、`Corrupt`、`Unknown` | 已 put 的 blob 没人引用，1 小时后由 gc 收走；扫描到的路径并回 inbox | 重试 |
+| §5.6 第 5 步的 A1 或打开得到 `NoSuchPath`、`IsDirectory`、`NotFile`、`NotDirectory` | 不是失败：扫描之后路径没了、成了目录或特殊文件，或者某一级上级换成了符号链接或文件；按写竞态重判（§5.6 第 5 步：`NotDirectory` 时重判从根数起最浅的那个已不是目录的分量与它遮住的路径） | — | — |
+| 大文件在扫描时 put 失败（文末「Large files」） | 不是失败：stderr 记一行，照 §5.2 读工作区里的文件；条目需要这个 blob 时第 5 步再 put，那时按下一行报。只有 `outcome = "uncertain"` 原样返回：`Unknown` | 同下一行 | 重试 |
+| 第 5 步 put 的其它失败 | store 透传：`ReadOnly`、`CrossVolume`、`Unsupported`、`InvalidInput`、`Corrupt`、`Unknown` | 已 put 的 blob 没人引用，1 小时后由 gc 收走；扫描到的路径并回 inbox | 重试 |
 | `record_checkpoint` 返回 `Busy` | `Busy` | 没有行；同上 | 重试，得到精确的 checkpoint（3d:189） |
 | `record_checkpoint` 返回 `Unknown`，`outcome = "not_written"` | `Unknown` | 没有行 | 重试 |
 | `record_checkpoint` 返回 `Unknown`，`outcome = "uncertain"` | `Unknown` | 行可能已经写下，store 的写者已中毒 | 不重试；daemon 重开 store 之后，`latest_checkpoint` 读到实情 |
@@ -852,7 +856,7 @@ restore 替换或删除的文件，总是先挪进 T，只有字节被证明在 
 | --- | --- | --- | --- |
 | rebase 的参数互相不符，或 overlay 不合 V1–V5 | `InvalidInput` | 无 | 调用方的错误 |
 | 基线目录里的文件不在，或与清单不符（读来合并时，或按 blob 不变量存进 store 时） | `Corrupt`（`detail.path`，期望与实际） | 无 | 基线 generation 被改过，违反不变量 5；人工处理 |
-| `read_blob`、`put_bytes`、`put_blob` 失败 | store 透传 | 已 put 的 blob 没人引用，gc 收走 | 重试 |
+| `read_blob`、`put_bytes`、`put_blob_rooted` 失败 | store 透传 | 已 put 的 blob 没人引用，gc 收走 | 重试 |
 | `build_manifest` 遍历失败 | `NoSuchPath`、`NotText`、`Unsupported`、`TooLarge`、`Busy`、`Unknown` | 无，它不写任何东西 | 由 session 重新导出这棵树 |
 | `project` 失败 | `InvalidInput`、`NoSuchPath`、`NotDirectory`、`Corrupt`，store 与 apfs 的码 | dst 停在半途 | 由调用方按错误时机处理（session.md）：还没有对外写入时，session 用 `store::retire_dir` 退役 staging（会话根下的一级名字，store.md §5.5 的那一行），把意图关成 `MoveState::Refused`，原样返回；之后就是 `Unknown` |
 
@@ -911,6 +915,7 @@ restore 替换或删除的文件，总是先挪进 T，只有字节被证明在 
 | `writes_during_scan_reach_the_next_scan` | 用 `OverlayFault::PauseAfterSnapshot` 停住一次 checkpoint，期间写 50 个文件（其中一个目录下 50 个）并送出它们的事件：这次 checkpoint 不含它们或只含一部分，下一次全部含有，最后 overlay 与 `reconcile_full` 相等；一次判为"无变化"的 checkpoint 与并发写入赛跑，写入总是出现在这一次或下一次里，从不丢；定时全扫进行时到达的事件不丢，扫描失败时快照回到 inbox；`compute` 读一个文件的两次之间每次都被写（`OverlayFault::PauseAfterHash` 每次放开之前写一次）→ 这次的 `warnings` 有 `Unstable`，下一次扫描重读它，`Unstable` 消失 | layerfs-daemon/tests/mounted_install.rs::writes_during_a_commit_stay_live_and_reach_the_next_commit<br>layerfs-daemon/tests/mounted_install.rs::writes_during_a_commit_stay_live_and_reach_the_next_commit_fifty_to_a_directory<br>layerfs-daemon/tests/store_commit.rs::a_mutation_racing_an_unchanged_commit_is_never_lost<br>tgrep-core/src/worktrees/tests.rs::epoch_change_after_preparation_prevents_stale_ready_publication<br>tgrep-core/src/worktrees/tests.rs::serving_verification_yields_to_invalidations_and_fails_closed<br>layerfs-workspace/tests/captured_namespace_order.rs::mutations_published_between_producer_passes_do_not_reach_the_captured_root |
 | `work_grows_with_the_change_not_the_base` | 有 tracker 的工作区里分别改 40、160、640、1600 个文件，每次 checkpoint 的 `files_hashed` 等于改动数，`entries_seen` 与 `dirs_listed` 至多按改动数线性增长；同样的 40 处改动放在 1000 个文件和 100 000 个文件的基线上，增量计数相同；全扫的 `dirs_listed` 等于源码树的目录数，被剪掉的 ignore 目录不算；只有判为改了的文件被读 | layerfs-workspace/tests/captured_namespace_cursor.rs::work_grows_linearly_with_the_change_and_pages_stay_bounded<br>layerfs-workspace/tests/captured_namespace_cursor.rs::work_follows_the_change_and_not_the_installed_base<br>layerfs-daemon/tests/file_digests.rs::a_commit_records_digests_of_followed_fresh_files_only<br>layerfs-content/tests/edit_noop.rs::a_long_equal_prefix_then_a_mismatch_stops_the_comparison_early<br>layerfs-api/tests/sdk_diff_entries.rs::the_same_changes_cost_the_same_in_a_small_and_a_large_tree |
 | `a_file_turned_directory_during_the_scan_is_unstable` | `OverlayFault::PauseBeforeRead` 停在遍历之后、读 `src/lib.rs` 之前，期间把它换成装着 `new.txt` 的目录：这次 `compute` 不含 `src/lib.rs/new.txt`，`warnings` 有 `Unstable { src/lib.rs }`；下一次扫描含 `new.txt`（`Untracked`），告警消失 | — |
+| `a_file_is_not_read_from_the_one_that_has_its_name_for_a_while` | 对 `read_candidate`：打开之前把 `src/lib.rs` 挪开、换上另一个文件，读完内容之后再挪回来，两次属性一样 → 重读一次，`retried = true`、`unstable = false`，blob 是它自己的内容（§5.2 第 4 步） | — |
 | `write_race_retries_then_marks_unstable` | 对 `read_candidate`：`OverlayFault::PauseAfterHash` 停在读完内容之后，期间写一次 → `retried = true`、`unstable = false`，blob 是写入之后的内容；每次重读之前都写 → `retried = true`、`unstable = true`，blob 是最后一次读到的；文件有可写的 mmap（gen count 不可得）→ 只读一次，`retried = false`、`unstable = true`；没有写入 → 两个都是 false | tgrep-core/src/worktrees/tests.rs::managed_verified_read_rejects_restored_mtime_mutation_and_replacement<br>layerfs-workspace/tests/captured_namespace_order.rs::mutations_published_between_producer_passes_do_not_reach_the_captured_root |
 | `mmap_writes_count_once_written_back` | 有可写 mmap 期间 gen count 不可得：扫描照读内容并标 `Unstable`，不写缓存；`msync` 之后的下一次 checkpoint 必含映射里写的字节；`munmap` 之后缓存恢复作保；checkpoint 从不调用 `msync` | layerfs-daemon/tests/mounted_commit.rs::r5_9_stores_through_shared_mappings_are_committed_once_written_back<br>layerfs-daemon/tests/r5_9_dirty_mapping.rs::r5_9_a_still_dirty_mapped_page_is_outside_the_commit_and_in_the_next_after_msync |
 | `checkpoint_is_immutable_and_restorable` | checkpoint 之后继续编辑、再 checkpoint、对它的 overlay 做 rebase：读回的旧 checkpoint 的 base 与 entries 一字不变，restore 它得到当时的树；同一会话连续 5 个增量 checkpoint（包括在一个写入者每两步之间各做一次）都能完整 restore 出各自那一刻；号严格递增，后一个紧接前一个；已被 gc 回收的 checkpoint 读取得 `NoSuchCheckpoint` | layerfs-overlay/tests/captured_namespace.rs::later_active_rows_install_and_close_leave_reader_answers_until_exact_release<br>layerfs-workspace/tests/captured_file_edits.rs::prepare_after_actual_binding_install_rebinds_only_the_retained_original_root<br>layerfs-daemon/tests/mounted_commit.rs::r5_3_commit_captures_what_every_launch_published_whatever_became_of_the_process<br>layerfs-daemon/tests/mounted_commit.rs::r5_8_five_incremental_commits_on_one_mount_each_read_back_completely<br>layerfs-daemon/tests/r5_5_install_survival.rs::r5_5_a_commit_at_each_parked_step_of_a_writer_is_exact_on_the_same_and_a_fresh_mount |
@@ -923,7 +928,9 @@ restore 替换或删除的文件，总是先挪进 T，只有字节被证明在 
 | `git_modes_roundtrip` | 0o100644、0o100755、0o120000 三种条目 checkpoint 再 restore，磁盘上的可执行位与类型都恢复；目录的 mode 与任何 mtime 都不进 checkpoint，restore 写出的文件 mtime 是当前时刻 | layerfs-content/tests/filesystem_attributes.rs::portable_fields_round_trip_and_are_checked |
 | `mixed_text_and_binary_in_one_checkpoint` | 一次 checkpoint 同时记下文本文件、含 NUL 与非 UTF-8 字节的二进制文件和空文件，各自的 blob 与磁盘字节逐一相同；它们在同一个号里一起出现，不会只记下一部分 | sdk/js/test/binary_write.mjs::forms<br>sdk/js/test/binary_write.mjs::applied |
 | `tool_call_checkpoints_take_hints_and_late_events` | `Tracker` 不启动监听，事件由测试交给 inbox；先记一次 checkpoint 让 `Tracker` 热起来（之后 `needs_full()` 为假）。写 `a.ts`、把它交给 `Inbox::hint`、不送事件 → 紧接着的 `ToolCall` checkpoint 含它，`stats.full = false`；`CLAUDE.md` 是指向 `AGENTS.md` 的符号链接，经它改 `AGENTS.md`、只 hint `CLAUDE.md` → 紧接着的 `ToolCall` 含 `AGENTS.md` 的改动，`stats.full = false`；链接指向工作区之外（`../x.md`），或者目标里 `..` 跟在别的分量之后（`x/../AGENTS.md`）时，hint 之后的那次 `ToolCall` 是全扫（`stats.full = true`）；写 `b.ts`、既不 hint 也不送事件，做一次 `ToolCall`（不含它，`stats.full = false`），再把它的事件交给 `Inbox::note` → 下一次 `ToolCall` 含它，`stats.full = false`；在上次扫描以来没动过的目录里写 `quiet/c.ts`、`Inbox::require_full` 之后的 `ToolCall` 含它（`stats.full = true`、`stats.cold = false`）；写完立刻做 `Manual` 与以 `BeforeRestore` 为原因的 checkpoint，不 hint、不送事件 → 都含这次写入，其中一处是同大小改写、用 `utimes` 恢复了 mtime 的文件；这两次都是 `stats.full = true`、`stats.cold = false`，没改过的候选都由缓存作保（`vouched` 等于它们的个数），只有改过的被读；最后启动真实监听，持着 `Tracker` 调 `flush()` 会返回（不死锁）；这一段只断言返回，不等任何事件送达，默认跑的各段都不靠 FSEvents 的送达时间（apfs.md §4.2 F） | 新增（本模块评审 I9、N2、N3；Addendum 8 的 Event flush, amended；「Cold scan」） |
-| `checkpoint_never_captures_through_a_swapped_directory` | `d/y.ts` 改过内容，新内容不在 `latest` 里，所以第 5 步一定要 put 它。`OverlayFault::PauseBeforePut` 停在 `Manual` checkpoint 扫描之后、第 5 步之前，测试把 `d/` 换成指向会话之外一个目录的符号链接，那里有同名、同大小、内容不同的 `y.ts`，再放行 → checkpoint 成功（写竞态，不是失败），这一次就记下 `d` 是一条符号链接条目、`d/` 下的基线文件都是墓碑；两级的情形同理：改过 `a/b/y.ts`，暂停时把 `a` 换成符号链接 → 记下 `a` 一条符号链接条目，`a/` 下的基线文件都是墓碑；blob 存储里没有会话之外那些文件的字节；把这次交换的事件交给 inbox 之后，下一次 checkpoint 与 `reconcile_full` 相同 | 新增（Addendum 8：从工作区存 blob 用 `put_blob_rooted`，从不跟随符号链接） |
+| `checkpoint_never_captures_through_a_swapped_directory` | `d/y.ts` 改过内容，新内容不在 `latest` 里，所以第 5 步一定要 put 它。`OverlayFault::PauseBeforePut` 停在 `Manual` checkpoint 扫描之后、第 5 步之前，测试把 `d/` 换成指向会话之外一个目录的符号链接，那里有同名、同大小、内容不同的 `y.ts`，再放行 → checkpoint 成功（写竞态，不是失败），这一次就记下 `d` 是一条符号链接条目、`d/` 下的基线文件都是墓碑；两级的情形同理：改过 `a/b/y.ts`，暂停时把 `a` 换成符号链接 → 记下 `a` 一条符号链接条目，`a/` 下的基线文件都是墓碑；blob 存储里没有会话之外那些文件的字节；把这次交换的事件交给 inbox 之后，下一次 checkpoint 与 `reconcile_full` 相同 | 新增（Addendum 8：从工作区存 blob 从不跟随符号链接） |
+| `a_put_does_not_vouch_for_another_file_that_had_the_name` | 第一次 put 打开之前文件又被写过，所以 put 两次；第二次打开之前把它挪开、换上另一个文件，克隆之前再挪回来，两次属性一样 → 标 `Unstable`、不写缓存，没有新事件的下一次 checkpoint 记下它自己的内容（§5.6 第 5 步） | — |
+| `a_put_does_not_open_a_fifo_that_took_the_files_place` | 扫描之后把改过的文件换成 FIFO，另有一个线程等在它的写端 → checkpoint 结束时那个线程还在等，put 没有打开过它；条目消失，`SpecialFile` 告警（§5.1 遍历第 4 条、§5.6 第 5 步） | — |
 | `restore_is_itself_checkpointed` | checkpoint 1 之后改几个文件、新建 `new.txt`、删一个基线文件，然后 `restore(1)`：store 里多了一个 `BeforeRestore` checkpoint，号比 1 大，`Restored.before` 就是它，`written` 与 `removed` 列出动过的路径；再 `restore(before)` → 工作区逐字节回到 restore 之前，`new.txt` 回来了，被删的文件仍被删；对这一次 restore 再 restore 一次也成立；checkpoint 1 仍可读、可再 restore（只追加，不覆盖）；成功之后 T 不存在 | 新增<br>tgrep-core/tests/shared_worktrees.rs::repeated_saves_replace_existing_checkpoint_with_latest_overlay |
 | `restore_before_a_rename_brings_back_the_old_name` | checkpoint 1 之后 `mv a.ts b.ts`，restore(1) → `a.ts` 回来，内容是基线的，`b.ts` 不在了，overlay 为空；改名之后又改了内容 → 同样，`BeforeRestore` 里有改过的内容；`core.ignorecase = true` 的 fixture 里 `mv src/Foo.ts src/foo.ts`，restore(1) → 没有 `Exists`，`readdir` 看到的拼写变回 `Foo.ts`；反过来，checkpoint 2 记下改名之后的状态，从改名之前 restore(2) → 拼写变成 `foo.ts`；`paths = None` 只动两边 overlay 里的路径，其余文件的 inode 不变 | 新增（本模块评审 I4） |
 | `restore_paths_select_whole_groups` | 只给 `restore` 一个 `Renamed` 的 from 或 path → 两半一起恢复；给类型互换组里的任一路径 → 整组恢复；给一个目录前缀 → 其下全部；给 checkpoint 之后才新建的文件 → 它被删除；给一个哪里都不认识的路径 → `NoSuchPath`，工作区一字未动，也没有记 `BeforeRestore`；给一个只差大小写的路径（磁盘上与清单里都是 `Foo.ts`，给 `foo.ts`）→ `NoSuchPath`，`detail.on_disk` 是 `Foo.ts`；只点名 `src/new.ts`，而 `src` 现在是一条 `Untracked` 的符号链接 → `src` 随之选中：链接被删掉（它在 `BeforeRestore` 里），`src/` 建成目录，`src/new.ts` 写进去 | 新增（裁定 T7：成对携带；增补裁定：点名改名的任一半即选中整个改名；本模块评审 N6） |
@@ -1264,7 +1271,7 @@ git commit -m "feat(overlay): restore scenes, verification and cross-base projec
 | 大文件阈值（design §7、§12），overlay 这一侧 | 阈值不影响成员资格，超阈值的文件照常进 overlay、整份哈希；rebase 的内容合并上限 `MERGE_MAX_BYTES` 取同一个值 64 MiB，超过就算冲突 | 3f:463：超限的文件绝不能被当成删除；三方合并几十 MB 的文件既慢又少有意义 | 2026-10-22；阈值本身若改，两处一起改 |
 | 属性缓存是否持久化 | 不持久化，daemon 重启后第一次扫描冷扫（§4.1） | 持久化就得证明重启期间没漏掉写入；冷扫 tool 是 42.3 MB，远低于 3 s | 2026-10-22 |
 | 脏集合上限 | `DEFAULT_DIRTY_CAPACITY` = 65 536 项，超过即全扫 | 超过这个量，一次热缓存的全扫并不比逐项处理慢 | 2026-10-22；spike 实测后可调 |
-| 哈希的并行度 | 16 MiB 以下的文件单线程流式哈希，文件之间用 rayon 并行；16 MiB 及以上 mmap 加多线程，与 store 相同 | 与 store 的 put 一致，两边算出的 BLAKE3 恒等 | 2026-10-22 |
+| 哈希的并行度 | 16 MiB 以下的文件单线程流式哈希，文件之间用 rayon 并行；16 MiB 及以上分块读、多线程算（§5.2 第 3 步），与 store 相同 | 与 store 的 put 一致，两边算出的 BLAKE3 恒等 | 2026-10-22 |
 | 每小时全扫要不要偶尔冷扫 | 不做：gen count 抓得住每一次内容写入（§4.1 实测，apfs.md §4.2 C） | design §8："我们不读内容"；冷扫只在没有缓存时发生 | 2026-10-22；spike 若发现 gen count 有漏报，改为每天冷扫一次 |
 
 本文其余标 [我的决定] 的地方，按出现的顺序（design、Addendum 1–8 与其后的裁定都没有定）：
@@ -1414,3 +1421,84 @@ has one `{reason, count, limit}` for each limit that applied.
 7. Files are created with mode 0666 or 0777 less the umask. Symlinks are recreated and
    never followed. Two selected names that the target's volume does not tell apart
    are `Exists` (`name_clash`).
+
+### Large files
+
+A checkpoint needs the content of a changed file twice: for the scan, because
+only the content says whether the path is an entry (§5.2), and for the clone
+the store keeps, because only the clone cannot change any more (store.md §5.3).
+A clone does not share the page cache of the file it was made from, so the
+store reads its clone from disk every time. The scan reads the workspace's file
+from the page cache, and when the file is not there, the disk has to deliver
+the same content twice.
+
+A checkpoint's scan therefore puts a file into the store in place of reading it
+and takes the store's hash, when all of this holds (`store_first`):
+
+- the scan is `checkpoint`'s own: the scans of `compute`, `restore` and
+  `reconcile_full` store nothing;
+- the file has 128 MiB or more;
+- it is an entry for certain (not in the base manifest, or of another size) or
+  nearly so (written since the scan that last saw it);
+- less than half of it is in the page cache (`strata_apfs::cached_size`,
+  apfs.md §5.11).
+
+The scan opens the file as for any read, and the store clones what is open
+(`put_open_file`). The rules of §5.2 are the same: attributes before and after,
+the open file being the one they are about, one more read when that fails, then
+`Unstable`. What was stored counts for the path it was read from and for no
+other, and an unstable read does not count: §5.6 step 5 puts that path again.
+A file with a writable mapping, of which no read is proof, is never stored this
+way. The clone is the safer read of the two. One `write()` moves the gen count
+when it starts and never again, and a clone waits until it is over, while a
+plain read returns whatever is there by then (apfs.md §4.2 C).
+
+When the store refuses the file, the scan says so on stderr and hashes the open
+file as before, and step 5 reports what the store says then. Only a put whose
+outcome is `uncertain` is final: the scan fails, and the checkpoint with it.
+
+These files are read one after another on the calling thread, since the hash of
+one already uses every core. A blob that no entry needs after all (the file was
+written back to what the base has, so that a `Manual` checkpoint may even
+record nothing) is the gc's after its age floor, like the blobs of a checkpoint
+that failed. Tests: `tests/large_puts.rs`.
+
+`tests/large_files.rs` measures what the checkpoint after one change to one
+file costs. It is a benchmark that only prints, so it is ignored by default;
+run it alone and optimized:
+
+```sh
+cargo test --release --locked -p strata-overlay --test large_files -- --ignored --nocapture
+```
+
+The change is always 4 KiB in the middle of the file: written in place while
+the file is in the page cache (`InPlace`) or only on disk (`InPlaceCold`),
+saved as a new file renamed over the old one, or written by writing the whole
+file again. It also prints `None` (no change) and `Same` (the same bytes
+written again), which store nothing. "apart" scans first, so that the scan and
+the store each read the file, as in every checkpoint before; the checkpoint's
+own scan, which then has nothing to read, is not counted. "as it is" is the
+checkpoint as described above. Milliseconds, apart → as it is, each the median
+(min–max) of 5 changes (3 at 1 GiB). A row is one run, in which the two take
+turns; the run at 64 MiB had that as the limit. Apple M4 Pro, the store on an
+external APFS SSD with little else to do, 2026-12-22:
+
+| MiB | `InPlaceCold` | `InPlace` | `Renamed` | `Rewritten` |
+|---|---|---|---|---|
+| 16 | 56 (55–59) → 57 (54–59) | 35 (35–39) → 35 (35–39) | 36 (36–38) → 36 (36–40) | 41 (37–45) → 42 (38–64) |
+| 64 | 173 (171–180) → 93 (92–95) | 108 (99–112) → 106 (99–113) | 109 (103–116) → 115 (106–123) | 110 (109–126) → 117 (113–130) |
+| 128 | 350 (343–371) → 182 (178–194) | 195 (190–206) → 193 (191–208) | 200 (195–216) → 206 (204–231) | 208 (203–218) → 211 (203–227) |
+| 128 | 336 (327–349) → 175 (170–185) | 197 (193–209) → 199 (189–209) | 201 (197–213) → 218 (204–281) | 210 (198–226) → 211 (208–233) |
+| 256 | 678 (668–722) → 348 (347–359) | 389 (373–398) → 394 (373–411) | 400 (394–412) → 401 (382–454) | 463 (381–489) → 462 (426–493) |
+| 256 | 724 (684–792) → 382 (352–399) | 382 (366–420) → 395 (368–423) | 384 (357–389) → 385 (371–394) | 403 (397–435) → 401 (398–450) |
+| 1024 | 2734 (2723–2734) → 1404 (1382–1446) | 1531 (1496–1733) → 1526 (1485–1569) | 1563 (1504–1578) → 1534 (1480–1538) | 1514 (1487–1545) → 1504 (1440–1559) |
+| 1024 | 2661 (2624–2787) → 1355 (1345–1424) | 1472 (1459–1492) → 1506 (1459–1512) | 1530 (1484–1534) → 1789 (1557–1940) | 1719 (1714–1731) → 1572 (1563–1953) |
+
+Where the file is only on disk, reading it once took 47 to 49 % less time in
+every run from 128 MiB up, and half the CPU time. At 64 MiB that was 80 ms; the
+limit is the smallest size tried that saved 100 ms. In the other columns both
+read and hash the same bytes. From the limit up, "as it is" also asks how much
+of the file is in memory, about 5 ms for 256 MiB (apfs.md §5.11). While other
+programs kept the disk busy, all this took up to 3.5 times as long, and reading
+the cold file once saved 37 to 48 %. An internal disk is faster, so the saving
+there is smaller; it was not measured.

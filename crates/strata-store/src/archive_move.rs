@@ -141,7 +141,7 @@ impl Snapshot {
             .collect::<Result<_>>()?;
         let checkpoints = checkpoints(c, id).map_err(sqle)?;
         let entries = count_entries(c, id)?;
-        let expected = checkpoints.iter().map(|(_, n)| n).sum();
+        let expected = checkpoints.iter().map(|cp| cp.entries).sum();
         if entries != expected {
             return Err(incomplete(id, expected, entries));
         }
@@ -350,8 +350,8 @@ impl<'a> Mover<'a> {
                 return Ok(false);
             }
             self.in_shard(|shard| {
-                run.iter().try_for_each(|(cp, _)| {
-                    let bind = [Value::Text(id.to_string()), Value::Integer(*cp)];
+                run.iter().filter(|cp| cp.entries > 0).try_for_each(|cp| {
+                    let bind = [Value::Text(id.to_string()), Value::Integer(cp.id)];
                     let rows = self.store.read(|c| snap.paged.rows(c, &bind))?;
                     shard
                         .execute_many(&snap.paged.insert, &rows)

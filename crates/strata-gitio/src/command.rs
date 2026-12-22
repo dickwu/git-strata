@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use strata_types::Code;
+use strata_types::stage::{self, Stage};
 
 use crate::err::{errd, lossy};
 use crate::seams::Seams;
@@ -118,6 +119,7 @@ pub(crate) fn base_command(extra_env: &[(OsString, Option<OsString>)]) -> Comman
 /// Spawn, feed stdin, collect output, enforce the timeout by killing the
 /// process group. Every spawn is recorded first.
 pub(crate) fn run(seams: &Seams, mut cmd: Command, opts: Opts) -> Result<Out> {
+    let _stage = stage::start(Stage::GitOp);
     if opts.lc_all {
         cmd.env("LC_ALL", "C");
     }

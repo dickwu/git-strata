@@ -531,6 +531,8 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 | 后台 fetch 与 `sync` 的 fetch，只限 `publish.branch` 就是默认分支的 repo | 两种 |
 | `new`、`add` 之后（同一限制），daemon 启动时：只读本地的跟踪 ref | 只有落地 |
 
+`place_of` 给只读的调用者（`git-strata doctor`）同一套判据：不加锁、不联网、不写，只从本地 ref 和 store 说出这一行的 commit 在哪里（`Place`：`Origin`、`Chain { branch, commit }`、`Nowhere`、`Staging(路径)`、`Untold`）。改 `judge` 时一起改它，`tests/reconcile.rs` 核对两者一致。
+
 检查兄弟的 fetch（D21）从不对账。对不上的行仍是 `Unknown`，照旧 `Busy publish_unknown`：commit 还在链上（人用 `git-strata push REPO` 推上去，或用 `chain` 决定）；行所去的分支 fetch 不到；浅克隆里查不到（历史不全，查不到不等于没有）。`UnknownPublish` 告警按 store 里的行现算，行一收就没有。对账不删布局根：行收了而目录还在，由 `PublishStagingLeft` 报出，直到人删掉它。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
 
 deps-drift（§5.2 第 4 步）：

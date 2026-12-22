@@ -9,7 +9,12 @@ use strata_types::{MarkByKind, MarkState, SessionId};
 use support::world::*;
 use support::*;
 
-const NEW_TABLES: [&str; 2] = ["archive_shards", "archived_sessions"];
+/// Of v8, and of what came after it.
+const NEW_TABLES: [&str; 3] = [
+    "archive_shards",
+    "archived_sessions",
+    "checkpoint_overlay_refs",
+];
 
 fn version(db: &Path) -> Value {
     val(&bare(db), "PRAGMA user_version")
@@ -43,8 +48,7 @@ fn schema(db: &Path) -> Vec<String> {
     texts(&bare(db), q)
 }
 
-/// A populated v7 store: a current one without what v8 added. Valid while
-/// v8 is the newest version.
+/// A populated v7 store: a current one without what was added since.
 fn v7_store(env: &Env) -> SessionId {
     let s = env.open();
     world(env, &s);
@@ -57,10 +61,7 @@ fn v7_store(env: &Env) -> SessionId {
     s.set_mark(&sid(), done, Some("ready"), by, t(24)).unwrap();
     s.close().unwrap();
     bare(&env.db())
-        .execute_batch(
-            "PRAGMA foreign_keys = 1; DROP TABLE archived_sessions; DROP TABLE archive_shards; \
-             PRAGMA user_version = 7;",
-        )
+        .execute_batch(&format!("PRAGMA foreign_keys = 1; {TO_V8} {TO_V7}"))
         .unwrap();
     gone
 }
@@ -83,7 +84,7 @@ fn v7_to_v8_keeps_every_row_and_adds_an_empty_index() {
     assert_eq!(version(&env.db()), Value::Integer(7));
 
     env.open().close().unwrap();
-    assert_eq!(version(&env.db()), Value::Integer(8));
+    assert_eq!(version(&env.db()), Value::Integer(9));
     let mut after = dump(&env.db());
     for t in NEW_TABLES {
         assert_eq!(after.remove(t), Some(vec![]), "{t}");

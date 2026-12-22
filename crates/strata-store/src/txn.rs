@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use crate::sql::{Connection, OptionalExtension};
 use serde_json::json;
 use strata_types::Code;
+use strata_types::stage::{self, Stage};
 
 use crate::errors::{NOT_WRITTEN, UNCERTAIN, err, poisoned, read_only_handle, sql, too_large};
 use crate::seams::Seam;
@@ -40,6 +41,7 @@ impl Store {
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
         self.writable()?;
+        let _stage = stage::start(Stage::StoreTx);
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
         // Re-check under L2: another writer may have poisoned us meanwhile.
         if self.poisoned.load(Ordering::SeqCst) {

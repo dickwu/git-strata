@@ -2,12 +2,14 @@
 //! git modes, and the race-safe read A1 → content → A2.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::Path;
 
 use strata_apfs::{Attrs, FileKind, IoSide, attrs_of, classify_io_error, open_rooted_file};
+use strata_store::Store;
+use strata_types::stage::{self, Stage};
 use strata_types::{BlobId, Code, RepoPath, StrataError};
 
 use crate::Result;
@@ -94,6 +96,12 @@ pub(crate) fn is_shape_error(e: &StrataError) -> bool {
     )
 }
 
+/// The blob may be in the store without being durable. Another put would find
+/// it and report success.
+fn uncertain(e: &StrataError) -> bool {
+    e.detail.as_ref().and_then(|d| d["outcome"].as_str()) == Some("uncertain")
+}
+
 /// An attribute-cache entry: `blob` is vouched for while the attrs are unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Cached {
@@ -115,6 +123,8 @@ pub(crate) struct ReadOut {
     pub retried: bool,
     pub unstable: bool,
     pub vouched: bool,
+    /// The blob is in the store: what was hashed is the clone it keeps.
+    pub stored: bool,
     pub hashed: u64,
     pub files_hashed: u64,
 }
@@ -128,18 +138,92 @@ pub(crate) enum Got {
     Special,
 }
 
-fn content(root: &Path, path: &RepoPath, a: &Attrs) -> Result<Option<(BlobId, u64)>> {
-    match &a.kind {
-        FileKind::Symlink { target } => {
-            let b = target.as_os_str().as_bytes();
-            Ok(Some((hash_bytes(b), b.len() as u64)))
+/// What `content` read.
+struct Content {
+    blob: BlobId,
+    size: u64,
+    /// The store has it: what was hashed is the clone the store keeps.
+    stored: bool,
+    /// It is the content of the file the attrs are about (`open_seen`).
+    same: bool,
+}
+
+/// Opens the file at `path`, whose attrs were `a`, and tells whether it is the
+/// one they are about. A file that is moved aside and back has the same attrs
+/// before and after, whatever had its name when this opened it.
+pub(crate) fn open_seen(root: &Path, path: &RepoPath, a: &Attrs) -> Result<(File, bool)> {
+    let f = open_rooted_file(root, path)?;
+    let opened = f
+        .metadata()
+        .map_err(|e| classify_io_error(&e, IoSide::Read, &root.join(path.as_str())))?;
+    let same = opened.ino() == a.inode;
+    Ok((f, same))
+}
+
+/// Puts the open file `f` into the store. `None` when the store refuses: then
+/// there is no blob (at most a temp clone, which a gc removes), and the file
+/// can still be read. When its entry needs the blob, the checkpoint puts it
+/// again and reports what the store says then.
+fn put_open(store: &Store, f: &File, shown: &Path) -> Result<Option<BlobId>> {
+    match store.put_open_file(f, shown) {
+        Ok(blob) => Ok(Some(blob)),
+        Err(e) if uncertain(&e) => Err(e),
+        Err(e) => {
+            // Not `eprintln!`, which panics when it cannot write: the disk that
+            // is too full for the clone may be the log's as well.
+            let _ = writeln!(
+                io::stderr(),
+                "strata-overlay: {}: not stored while it was read: {}",
+                shown.display(),
+                e.message
+            );
+            Ok(None)
         }
-        _ => match open_rooted_file(root, path) {
-            Ok(f) => hash_file(&f, &root.join(path.as_str())).map(Some),
-            Err(e) if is_shape_error(&e) => Ok(None),
-            Err(e) => Err(e),
-        },
     }
+}
+
+/// What is at `path`, whose attrs were `a`. With `store`, a file is hashed
+/// once, as the clone the store keeps.
+fn content(
+    root: &Path,
+    path: &RepoPath,
+    a: &Attrs,
+    store: Option<&Store>,
+) -> Result<Option<Content>> {
+    if let FileKind::Symlink { target } = &a.kind {
+        let b = target.as_os_str().as_bytes();
+        return Ok(Some(Content {
+            blob: hash_bytes(b),
+            size: b.len() as u64,
+            stored: false,
+            same: true,
+        }));
+    }
+    let (f, same) = match open_seen(root, path, a) {
+        Ok(opened) => opened,
+        Err(e) if is_shape_error(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let shown = root.join(path.as_str());
+    let put = match store {
+        Some(store) if same => put_open(store, &f, &shown)?,
+        _ => None,
+    };
+    let stored = put.is_some();
+    let (blob, size) = match put {
+        Some(blob) => (blob, a.size),
+        None => {
+            // The reads without a store are timed together (`read_all`).
+            let _stage = store.map(|_| stage::start(Stage::Hash));
+            hash_file(&f, &shown)?
+        }
+    };
+    Ok(Some(Content {
+        blob,
+        size,
+        stored,
+        same,
+    }))
 }
 
 fn reattr(root: &Path, path: &RepoPath) -> Result<Option<Attrs>> {
@@ -156,7 +240,7 @@ pub fn workspace_side(root: &Path, path: &RepoPath) -> Result<Option<(BlobId, u3
     let Some(attrs) = reattr(root, path)? else {
         return Ok(None);
     };
-    match read_path(root, path, attrs, None)? {
+    match read_path(root, path, attrs, None, None)? {
         Got::File(file) if !file.unstable => Ok(Some((file.blob, file.mode))),
         Got::Gone => Ok(None),
         Got::File(_) | Got::Special => Err(StrataError::new(
@@ -166,12 +250,15 @@ pub fn workspace_side(root: &Path, path: &RepoPath) -> Result<Option<(BlobId, u3
     }
 }
 
-/// §5.2: read one candidate whose first attrs are `a1`.
+/// §5.2: read one candidate whose first attrs are `a1`; with `store`, from
+/// the clone put there (§5.6). Either way the attrs around the read decide,
+/// and whether what was read is the file they are about.
 pub(crate) fn read_path(
     root: &Path,
     path: &RepoPath,
     a1: Attrs,
     cache: Option<&Cached>,
+    store: Option<&Store>,
 ) -> Result<Got> {
     if let Some(c) = cache
         && a1.unchanged_since(&c.attrs)
@@ -186,6 +273,7 @@ pub(crate) fn read_path(
             retried: false,
             unstable: false,
             vouched: true,
+            stored: false,
             hashed: 0,
             files_hashed: 0,
         })));
@@ -201,7 +289,7 @@ pub(crate) fn read_path(
         let Some(mode) = git_mode(&a1) else {
             return Ok(Got::Gone);
         };
-        let Some((blob, size)) = content(root, path, &a1)? else {
+        let Some(read) = content(root, path, &a1, store)? else {
             // The entry changed shape between A1 and open.
             match reattr(root, path)? {
                 Some(a) if !retried => {
@@ -212,7 +300,7 @@ pub(crate) fn read_path(
                 _ => return Ok(Got::Gone),
             }
         };
-        hashed += size;
+        hashed += read.size;
         files += 1;
         fault::after_hash(root, path);
         let Some(a2) = reattr(root, path)? else {
@@ -220,14 +308,15 @@ pub(crate) fn read_path(
         };
         let out = |unstable: bool, retried: bool, cache: Option<Attrs>| {
             Got::File(Box::new(ReadOut {
-                blob: blob.clone(),
+                blob: read.blob.clone(),
                 mode,
-                size,
+                size: read.size,
                 cache,
                 attrs: a2.clone(),
                 retried,
                 unstable,
                 vouched: false,
+                stored: read.stored,
                 hashed,
                 files_hashed: files,
             }))
@@ -236,7 +325,7 @@ pub(crate) fn read_path(
             // Step 6: no gen count, no proof; read once, never cache.
             return Ok(out(true, retried, None));
         }
-        if a2.unchanged_since(&a1) {
+        if read.same && a2.unchanged_since(&a1) {
             return Ok(out(false, retried, Some(a2.clone())));
         }
         if retried {
@@ -261,7 +350,7 @@ pub struct ReadProbe {
 #[cfg(feature = "test-seams")]
 pub fn read_candidate(root: &Path, path: &RepoPath) -> Result<ReadProbe> {
     let a1 = attrs_of(root, path)?;
-    match read_path(root, path, a1, None)? {
+    match read_path(root, path, a1, None, None)? {
         Got::File(o) => Ok(ReadProbe {
             blob: o.blob,
             mode: o.mode,

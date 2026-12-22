@@ -12,6 +12,7 @@ pub mod confirm;
 pub mod ctx;
 mod cwd_guard;
 pub mod devports;
+mod doctor;
 pub mod env;
 pub mod envelope;
 mod flow;
@@ -231,6 +232,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Flow(cmd) => flow::run(&ctx, cmd),
         Cmd::Archive(cmd) => archive::run(&ctx, cmd),
         Cmd::History(cmd) => history::run(&ctx, cmd),
+        Cmd::Doctor(args) => doctor::run(&ctx, &args),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }

@@ -301,7 +301,7 @@ pub fn restore(
     };
 
     // 5. Scan (full, whatever the tracker's events say).
-    let mut pass = begin(ws, base, tracker, None)?;
+    let mut pass = begin(ws, base, tracker, None, false)?;
     let c = settle(base, &mut pass);
 
     let planned = (|| -> Result<Vec<Op>> {

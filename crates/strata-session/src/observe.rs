@@ -11,6 +11,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use strata_types::stage::{self, StageScope, StageTimes};
 use strata_types::{RepoName, SessionId, TreeOid};
 
 /// The request a thread works for: its RPC method, the session the request
@@ -100,16 +101,24 @@ impl Drop for Scope {
 }
 
 /// What [`crate::catalog::spawn_pinned`] hands a scoped helper: the
-/// parent's tag and observer, entered on the helper thread.
-pub(crate) struct Inherited(Option<RequestTag>, Option<Arc<dyn Observer>>);
+/// parent's tag, observer and stage counters, entered on the helper thread.
+pub(crate) struct Inherited {
+    tag: Option<RequestTag>,
+    observer: Option<Arc<dyn Observer>>,
+    stages: Option<Arc<StageTimes>>,
+}
 
 pub(crate) fn inherit() -> Inherited {
-    Inherited(request_tag(), OBSERVER.with(|o| o.borrow().clone()))
+    Inherited {
+        tag: request_tag(),
+        observer: OBSERVER.with(|o| o.borrow().clone()),
+        stages: stage::current(),
+    }
 }
 
 impl Inherited {
-    pub(crate) fn enter(self) -> Scope {
-        enter(self.0, self.1)
+    pub(crate) fn enter(self) -> (Scope, StageScope) {
+        (enter(self.tag, self.observer), stage::enter(self.stages))
     }
 }
 

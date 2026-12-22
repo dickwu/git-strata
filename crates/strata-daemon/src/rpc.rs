@@ -474,6 +474,10 @@ pub struct ChainResolveParams {
 pub struct DaemonStatusParams {
     #[serde(default)]
     pub verify: bool,
+    /// Feature `daemon_status.stages`: add `stages`, where recent work
+    /// spent its time. Off by default, so a status poll stays small.
+    #[serde(default)]
+    pub stages: bool,
 }
 
 /// `du` (§5.12): `refresh` re-sizes every unit in the background.

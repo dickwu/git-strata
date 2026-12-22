@@ -13,6 +13,7 @@ use strata_types::{Code, RepoName, SessionId, StrataError, serde_rfc3339};
 use crate::Result;
 use crate::locks::BackgroundHolder;
 use crate::rpc::{DrainParams, DrainThen, Params, Request};
+use crate::stages::Subject;
 
 #[path = "dispatcher.rs"]
 mod dispatcher;
@@ -711,6 +712,18 @@ impl Write {
         if let Some(row) = self.drain.state().inflight.get_mut(&self.id) {
             row.repo = Some(repo);
         }
+    }
+
+    /// The session and repo the request's row names by now.
+    pub(crate) fn subject(&self) -> Option<Subject> {
+        self.drain
+            .state()
+            .inflight
+            .get(&self.id)
+            .map(|row| Subject {
+                session: row.session.clone(),
+                repo: row.repo.clone(),
+            })
     }
 }
 

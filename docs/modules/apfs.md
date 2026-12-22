@@ -42,7 +42,7 @@ Workspace crate（types.md §8：apfs 在第 1 层，只依赖第 0 层；同层
 
 | 依赖 | 理由 |
 | --- | --- |
-| `libc` | design §11 第 2 条：macOS API 走 libc。用到 `clonefile`、`clonefileat`、`fclonefileat`、`getattrlist`、`getattrlistat`、`fgetattrlist`、`getattrlistbulk`、`openat`、`mkdirat`、`symlinkat`、`readlinkat`、`fstatat`、`fchmodat`、`fchmod`、`fchflags`、`futimens`、`faccessat`、`renameatx_np`、`unlinkat`、`fcntl`（`F_FULLFSYNC`）、`fdopendir` 与 `readdir`（`remove_tree_rooted` 读目录，也可以用 `getattrlistbulk`，构建者选）、`statfs`，测试里另有 `setrlimit`、`mmap`、`utimensat`、`chflags`。2026-10-22 查本机 cargo registry 里的 libc 0.2.191：以上函数和 `RENAME_SWAP`、`RENAME_EXCL`、`F_FULLFSYNC`、`AT_REMOVEDIR`、`O_SYMLINK`、`O_EVTONLY`、`UF_IMMUTABLE`、`UF_APPEND`、`UF_COMPRESSED`、`SF_IMMUTABLE`、`SF_APPEND`、`O_EXEC`、`UTIME_OMIT`、`AT_EACCESS`、`FSOPT_*`、`ATTR_CMN_GEN_COUNT` 都导出了，没有 `CLONE_NOFOLLOW`、`CLONE_NOOWNERCOPY`，这两个常量（0x1、0x2，§4.2 A）由 crate 自己定义。**不用 `fchflagsat`**：SDK 标它 macOS 27.0 起才有，而 design 写的是 macOS 26+，libc 也没导出；清标志一律是 `openat` 取句柄再 `fchflags`（§4.2 H） |
+| `libc` | design §11 第 2 条：macOS API 走 libc。用到 `clonefile`、`clonefileat`、`fclonefileat`、`getattrlist`、`getattrlistat`、`fgetattrlist`、`getattrlistbulk`、`openat`、`mkdirat`、`symlinkat`、`readlinkat`、`fstatat`、`fchmodat`、`fchmod`、`fchflags`、`futimens`、`faccessat`、`renameatx_np`、`unlinkat`、`fcntl`（`F_FULLFSYNC`）、`fdopendir` 与 `readdir`（`remove_tree_rooted` 读目录，也可以用 `getattrlistbulk`，构建者选）、`statfs`、`mmap` 与 `munmap`、`mincore`、`sysconf`（`cached_size`，§5.11），测试里另有 `setrlimit`、`utimensat`、`chflags`。2026-10-22 查本机 cargo registry 里的 libc 0.2.191：以上函数和 `RENAME_SWAP`、`RENAME_EXCL`、`F_FULLFSYNC`、`AT_REMOVEDIR`、`O_SYMLINK`、`O_EVTONLY`、`UF_IMMUTABLE`、`UF_APPEND`、`UF_COMPRESSED`、`SF_IMMUTABLE`、`SF_APPEND`、`O_EXEC`、`UTIME_OMIT`、`AT_EACCESS`、`FSOPT_*`、`ATTR_CMN_GEN_COUNT` 都导出了，没有 `CLONE_NOFOLLOW`、`CLONE_NOOWNERCOPY`，这两个常量（0x1、0x2，§4.2 A）由 crate 自己定义。**不用 `fchflagsat`**：SDK 标它 macOS 27.0 起才有，而 design 写的是 macOS 26+，libc 也没导出；清标志一律是 `openat` 取句柄再 `fchflags`（§4.2 H） |
 | CoreServices 的 FSEvents 与 libdispatch 的绑定 | 直接绑 `FSEventStreamCreate` 一族加一条私有串行 dispatch queue，不经 `notify`：本模块必须拿到每个事件的原始 flags（`MustScanSubDirs` 与 `UserDropped`、`KernelDropped` 的区别，`RootChanged`），不要第三方抽象替它们归类。用哪个绑定 crate 还是手写 `extern "C"`，交给构建者（§9） |
 | `serde_json` | `StrataError.detail` 是 `serde_json::Value`（types.md §6.1），apfs 构造每个错误的 `detail` |
 | `unicode-normalization` | NFC（目录项名字进 `RepoPath`）与 NFD（`case_fold_eq`、`case_fold_key`） |
@@ -53,10 +53,10 @@ Workspace crate（types.md §8：apfs 在第 1 层，只依赖第 0 层；同层
 
 | 调用方 | 用到（增补 8：对工作区、staging、generation 树的写、改名、删除一律经 apfs，调用方不自己写 `*at` 调用） |
 | --- | --- |
-| store | `put_blob_rooted`（overlay 的 checkpoint 捕获进 store，不是 session 的携带）：`attrs_of` 先看种类，文件经 `clone_from_rooted(.., CloneKind::File)` 克隆进 `store/tmp` 再哈希克隆体（检查之后被换成目录 → `IsDirectory`，换成 FIFO、socket、设备 → `NotFile`）；`set_file_meta` 规整 put 的临时克隆（`{ clear_flags, mode: 0600 }`，剥离扩展属性之后 `{ mode: 0444, mtime }`；store 私有区里这是选择，不是强制，裁定 "set_file_meta scope, corrected"）；`get_blob_rooted`：`clone_file_rooted(blob, root, dst, None)`，随后在 `open_rooted_file` 的句柄上 `set_file_meta`（清标志、设 mode 与 mtime；blob 写进工作区、staging 与会话根的唯一入口）；`clone_file`（`put_blob(path)` 与 `get_blob` 的按路径版本，源是 strata 自己的路径；`open` 的 clonefile 探测也用它：在 `store/tmp/` 建一个探测文件、克隆一次、删掉两个文件，克隆得 `Unsupported` 就原样透传）；按路径的 `get_blob`（只给 strata 自己的、不在会话树之下的目的地）克隆之后用 `std` 以 `O_RDONLY \| O_NOFOLLOW \| O_CLOEXEC` 打开 dst，在这个句柄上调 `set_file_meta`：句柄不是 apfs 的 `open_rooted_file` 给的，所以 `set_file_meta` 自己对种类与 `st_nlink` 的核对是唯一把关的一道；`same_volume` 与 `nearest_existing_ancestor`（`open` 的同卷检查）、`classify_io_error`；`retire_dir`：`open_rooted` 取要挪走的目录的句柄 → `make_removable` → `rename_rooted(Excl)` 进 trash → `full_fsync`（对 trash 目录的句柄，同样由 `open_rooted` 取；store 不用 `open_root`）；gc：`make_removable` 预备要挪走的封存目录，`list_dir` 与 `Attrs::last_changed`（清扫活路径与基线暂存、判 1 小时年龄，增补 4），`remove_tree_rooted` 删 trash 与 `store/tmp/` 里的**每个条目**（目录、文件、符号链接，一个调用，调用方不再按路径 `chflags`；返回 `RemoveReport`：`is_complete()` 为假就留着、下一轮再删，不当 `Unknown`），`remove_rooted(.., EmptyDir)` 删清扫之后变空的目录（`NotEmpty` 就跳过）。**`remove_tree_rooted` 只有 store 这一行用** |
+| store | `put_blob_rooted`（从一棵目录树捕获进 store，不是 session 的携带）：`attrs_of` 先看种类，文件经 `clone_from_rooted(.., CloneKind::File)` 克隆进 `store/tmp` 再哈希克隆体（检查之后被换成目录 → `IsDirectory`，换成 FIFO、socket、设备 → `NotFile`）；`put_open_file`（overlay 的 checkpoint）：`clone_open_file` 从调用方打开的句柄克隆；`set_file_meta` 规整 put 的临时克隆（`{ clear_flags, mode: 0600 }`，剥离扩展属性之后 `{ mode: 0444, mtime }`；store 私有区里这是选择，不是强制，裁定 "set_file_meta scope, corrected"）；`get_blob_rooted`：`clone_file_rooted(blob, root, dst, None)`，随后在 `open_rooted_file` 的句柄上 `set_file_meta`（清标志、设 mode 与 mtime；blob 写进工作区、staging 与会话根的唯一入口）；`clone_file`（`put_blob(path)` 与 `get_blob` 的按路径版本，源是 strata 自己的路径；`open` 的 clonefile 探测也用它：在 `store/tmp/` 建一个探测文件、克隆一次、删掉两个文件，克隆得 `Unsupported` 就原样透传）；按路径的 `get_blob`（只给 strata 自己的、不在会话树之下的目的地）克隆之后用 `std` 以 `O_RDONLY \| O_NOFOLLOW \| O_CLOEXEC` 打开 dst，在这个句柄上调 `set_file_meta`：句柄不是 apfs 的 `open_rooted_file` 给的，所以 `set_file_meta` 自己对种类与 `st_nlink` 的核对是唯一把关的一道；`same_volume` 与 `nearest_existing_ancestor`（`open` 的同卷检查）、`classify_io_error`；`retire_dir`：`open_rooted` 取要挪走的目录的句柄 → `make_removable` → `rename_rooted(Excl)` 进 trash → `full_fsync`（对 trash 目录的句柄，同样由 `open_rooted` 取；store 不用 `open_root`）；gc：`make_removable` 预备要挪走的封存目录，`list_dir` 与 `Attrs::last_changed`（清扫活路径与基线暂存、判 1 小时年龄，增补 4），`remove_tree_rooted` 删 trash 与 `store/tmp/` 里的**每个条目**（目录、文件、符号链接，一个调用，调用方不再按路径 `chflags`；返回 `RemoveReport`：`is_complete()` 为假就留着、下一轮再删，不当 `Unknown`），`remove_rooted(.., EmptyDir)` 删清扫之后变空的目录（`NotEmpty` 就跳过）。**`remove_tree_rooted` 只有 store 这一行用** |
 | deps | `clone_from_rooted(.., CloneKind::Dir)`（`adopt`：从主 checkout 认领依赖目录，源不是 strata 自己的目录，所以不用 `clone_tree`）与 `CloneKind::File`（从工作区取安装输入）；`clone_tree_rooted`（staging 的源码树、`clone_into`：克隆进调用方的目录，跨卷时 `CrossVolume`）；`mkdir_rooted`、`create_file_rooted`、`symlink_rooted`（staging 里的安装输入与 `install.log`；建造锁：`mkdir_rooted` 建 `.locks/`，`open_rooted_file`，缺了就 `create_file_rooted`）；`rename_rooted(Excl)`（挪开、组装候选、封存：先改名，后对封存根目录的句柄 `set_file_meta(.., { mode: Some(0o555) })`，空依赖集的根目录同样；deps 自己不调 `fchmod`，裁定 "set_file_meta accepts a directory handle"，§4.2 G、H）；`open_root` 加 `full_fsync`；`walk` 与 `Attrs`（展开安装输入；认领前后的两次遍历）、`attrs_of`、`list_dir`、`open_rooted`（逐级不跟随地读安装输入，取同步与 `set_file_meta` 用的句柄）；`same_volume` 与 `nearest_existing_ancestor`（预检）；`classify_io_error`。**deps 不删东西**：`remove_rooted`、`remove_tree_rooted` 它都用不到（弃置的目录走 `store::retire_dir`） |
 | session | `clone_tree_rooted`（`new` 把整个 base 目录克隆进会话根）；`clone_file_rooted`（种子文件、基线文件）；`mkdir_rooted`（种子缓存、依赖目录的父级）；`move_workspace` 的携带：`clone_from_rooted(.., CloneKind::File \| Dir)`，种类取自遍历，克隆到新树根下的私有临时名，再 `rename_rooted(Excl)` 放到位，**不经 store 的 blob 库**（裁定 "Carry is not a capture"）；种子与携带里的符号链接条目按重建的配方：`attrs_of` 取目标 → `symlink_rooted`，从不克隆（§5.4；session 的 D10）；`rename_rooted(Excl)`（基线改名进 `bases/`、携带的条目放进新树）与 `rename_rooted(Swap)`（交换工作区）；`remove_rooted(.., EmptyDir)`（删自己建的空暂存目录）；`attrs_of`、`list_dir`、`walk_with`（种子与携带的判定、找已有的基线 generation）；`volume_caps`、`same_volume` 与 `nearest_existing_ancestor`（`new` 的预检）；`case_fold_key` 与 `volume_caps` 的 `case_sensitive`（种子落点的磁盘同一性）；`open_root`、`open_rooted` 加 `full_fsync`（交换后同步会话根与父目录）；`classify_io_error`。**session 不删树**：`remove_tree_rooted` 它用不到，退役的树由 store 的 gc 删 |
-| overlay | `walk` / `walk_with`、`WalkOptions`、`list_dir`、`Attrs`、`FileKind`、`attrs_of`、`unchanged_since`、`gen_count_known`；`watch_with`（`exclude` 只放 `.git`）与 `WatchEvent`、`Watcher`、`Watcher::flush`（不是屏障；daemon 经 `Tracker::flush` 调用，从不在回调里）；`volume_caps`（`case_sensitive`：磁盘身份按卷折叠）与 `case_fold_key`（大小写不敏感卷上磁盘拼写的同一性，受限目录的键前缀范围查找用它的路径性质，§5.8）；`open_rooted_file`、`open_rooted`（取临时目录 T 的句柄）、`open_root`、`full_fsync`；`classify_io_error`、`IoSide`。投影与 restore 的写：blob 由 store 的 `get_blob_rooted` 写进临时目录 T（overlay 自己不建 blob 的临时副本），基线文件用 `clone_file_rooted(.., None)` 再在 `open_rooted_file` 的句柄上经 `set_file_meta` 规整（清标志、设 mode 与 mtime；句柄是 FIFO、socket、设备，或 `st_nlink > 1` 的非目录，就什么都不改），overlay 自己再 `rename_rooted(Excl)` 或 `rename_rooted(Swap)` 放进工作区；另有 `mkdir_rooted`、`symlink_rooted`（目标取自 `attrs_of` 读到的符号链接目标）、`create_file_rooted`、`remove_rooted(.., File \| EmptyDir)`（只删自己建的空目录、本次 restore 自己清空的目录，以及证明是留存 checkpoint 里 blob 的逐字节副本的文件；`EmptyDir` 遇到非空目录得 `NotEmpty`，是写竞争，§6） |
+| overlay | `walk` / `walk_with`、`WalkOptions`、`list_dir`、`Attrs`、`FileKind`、`attrs_of`、`unchanged_since`、`gen_count_known`；`watch_with`（`exclude` 只放 `.git`）与 `WatchEvent`、`Watcher`、`Watcher::flush`（不是屏障；daemon 经 `Tracker::flush` 调用，从不在回调里）；`volume_caps`（`case_sensitive`：磁盘身份按卷折叠）与 `case_fold_key`（大小写不敏感卷上磁盘拼写的同一性，受限目录的键前缀范围查找用它的路径性质，§5.8）；`open_rooted_file`、`open_rooted`（取临时目录 T 的句柄）、`open_root`、`full_fsync`；`cached_size`（checkpoint 的扫描问大文件是不是只在磁盘上，§5.11）；`classify_io_error`、`IoSide`。投影与 restore 的写：blob 由 store 的 `get_blob_rooted` 写进临时目录 T（overlay 自己不建 blob 的临时副本），基线文件用 `clone_file_rooted(.., None)` 再在 `open_rooted_file` 的句柄上经 `set_file_meta` 规整（清标志、设 mode 与 mtime；句柄是 FIFO、socket、设备，或 `st_nlink > 1` 的非目录，就什么都不改），overlay 自己再 `rename_rooted(Excl)` 或 `rename_rooted(Swap)` 放进工作区；另有 `mkdir_rooted`、`symlink_rooted`（目标取自 `attrs_of` 读到的符号链接目标）、`create_file_rooted`、`remove_rooted(.., File \| EmptyDir)`（只删自己建的空目录、本次 restore 自己清空的目录，以及证明是留存 checkpoint 里 blob 的逐字节副本的文件；`EmptyDir` 遇到非空目录得 `NotEmpty`，是写竞争，§6） |
 | gitio | 根随场合不同：影子仓库目录（`new` 之后它是 agent 可写的地方，Addendum 8 clarification）里的管理目录 `worktrees/<n>/` 与它里面的四个文件，含 index 的副本：`attrs_of`、`mkdir_rooted`、`create_file_rooted`、`open_rooted`；`tree_dir`：工作区与 staging 树根下的 gitfile（`create_file_rooted`）、attach 的临时 index（`mkdir_rooted`、`open_rooted_file`、`remove_rooted`）；`export_tree` 的 `dst` 的父目录：`mkdir_rooted`、`open_rooted`、`rename_rooted(Excl)`、`remove_rooted(.., File \| EmptyDir)`（只删自己没写成的临时文件和空目录）；`shadow_drift` 读 `hooks/pre-push` 的 `open_rooted_file`；`open_root` 加 `full_fsync`（gitio 的每一次 `F_FULLFSYNC` 都经它）；`classify_io_error` 与 `IoSide`（apfs 给的句柄上的读写失败：写用 `AfterWrite`，读用 `Read`）；`PATH_MAX_BYTES`、`NAME_MAX_UTF16_UNITS`。进程内读文件（工作区或 `dir` 的 `.gitignore`、管理 index、hooks 文件、excludes 文件）走 `open_rooted_file`（FIFO → `NotFile`，不会挂住；裁定 "gitio reads files through apfs"，gitio 下一次修改时落实）。gitio 不用 `remove_tree_rooted`，也不用 `case_fold_eq`：git 身份只折叠 ASCII（§5.8） |
 | search | 读工作区文件的内容与属性：`open_rooted_file`、`attrs_of`、`walk`（具体以 search.md 为准） |
 | daemon | 启停每个 tracked 工作区的 `Watcher`（由 overlay 的 `Tracker` 持有）；启动时用 `volume_caps` 预检；`volume_space` 与 `volume_label`（取样线程每 10 s 量一次数据根，供 `daemon_status.volume`） |
@@ -196,6 +196,8 @@ pub fn open_root(root: &Path) -> Result<File>;
 pub fn open_rooted(root: &Path, path: &RepoPath) -> Result<File>;
 /// 同上，但只接受普通文件：打开后 fstat 确认，目录 → IsDirectory，FIFO、设备 → NotFile。读内容的路径用这个。
 pub fn open_rooted_file(root: &Path, path: &RepoPath) -> Result<File>;
+/// 打开的普通文件 f 有多少字节在页缓存里，精确到页（§5.11）。不读文件，也不改它的 gen count、mtime、ctime。
+pub fn cached_size(f: &File) -> Result<u64>;
 /// `clone_from_rooted` 的调用方说明它要克隆的是什么（裁定 "clone_from_rooted states its source kind"）。调用方的种类来自之前的 `attrs_of` 或遍历，
 /// 到真正打开之间那个路径可能已经被换成别的东西：文件换成目录，`fclonefileat` 就把一整棵树克隆进 `store/tmp`（store 第 2 轮评审的发现）；
 /// FIFO 的句柄交给 `fclonefileat` 只会得到误导的 `EINVAL`。所以 apfs 对钉住的句柄 `fstat`，种类不符就在克隆之前拒绝，什么都不克隆。
@@ -207,7 +209,7 @@ pub enum CloneKind {
     Dir,
 }
 /// 把 src_root 之下的 src 克隆到 dst，`kind` 说明 src 应当是普通文件还是目录：从工作区捕获内容的唯一入口（增补 8）。
-/// store 的 `put_blob_rooted`（overlay 的 checkpoint 捕获进 store）与 session 的携带传 `File`（携带的目录传 `Dir`），deps 的 `adopt` 从主 checkout 认领依赖目录传 `Dir`。
+/// store 的 `put_blob_rooted` 与 session 的携带传 `File`（携带的目录传 `Dir`），deps 的 `adopt` 从主 checkout 认领依赖目录传 `Dir`。
 /// 源这一侧同 `open_rooted`：逐级钉住父目录，最后一个分量 `openat(O_RDONLY | O_NOFOLLOW | O_NONBLOCK)` 取得句柄，`fstat` 核对种类（上面），再 `fclonefileat(句柄, …)` 从句柄克隆。
 /// 所以克隆出来的永远是被打开的那个对象：打开之后路径被换成指向根外的符号链接，也跟不过去（§4.2 A、§7 的交换测试）。
 /// **符号链接不经这里**（两种 `kind` 都拒绝）：它的"内容"是目标，由调用方重建——`attrs_of(src_root, p)` 取目标，`symlink_rooted(dst_root, q, target)`（裁定 "A symlink is recreated, never cloned"）；
@@ -215,6 +217,9 @@ pub enum CloneKind {
 /// dst 是调用方给的任意路径，通常是 strata 自己的目录（store/tmp、携带用的私有临时名、`adopt` 的 staging）：它的祖先里的符号链接由内核照常解析，所以不能指向工作区里面；往工作区里写用 `clone_file_rooted`、`clone_tree_rooted`。
 /// 其余同 `clone_file`、`clone_tree`：同卷检查在 `fclonefileat` 之前（`CrossVolume`，从不复制），dst 已存在（含悬空符号链接）→ Exists，父目录缺失 → NoSuchPath，失败时 dst 不存在。
 pub fn clone_from_rooted(src_root: &Path, src: &RepoPath, dst: &Path, kind: CloneKind) -> Result<()>;
+/// 把已经打开的普通文件 src 克隆到 dst：克隆的是句柄背后的那个文件，不管它的路径这时指向什么。`shown` 就是那个路径，只用在错误信息里。
+/// 给先要核对"打开的是不是我要的那个文件"、再从同一个句柄克隆的调用方（store 的 `put_open_file`）；句柄来自 `open_rooted_file`。dst 与其余的拒绝同 `clone_from_rooted`。
+pub fn clone_open_file(src: &File, shown: &Path, dst: &Path) -> Result<()>;
 
 // ───────────── 在根之下不跟随符号链接地写（增补 3 的目的地变体） ─────────────
 // dst 是 root 之下的相对路径：先逐级 openat(O_DIRECTORY|O_NOFOLLOW) 取得父目录的句柄，再用只带最后一个分量的 *at 调用落地。
@@ -639,6 +644,7 @@ pub mod seams {
 | 克隆出的文件 | 自己的计数，从 1 起，与源无关 |
 | 用 `rename` 盖掉一个文件 | 新 inode，计数很小，可能恰好与旧文件的相同：**不能只比 gen count**，版本的身份是 (inode, gen count) |
 | 共享映射，描述符以写权限打开（`open(O_RDWR)` 加 `mmap(MAP_SHARED)`） | 在整个映射存续期间读出来是 0（`RETURNED` 位仍置），**不论映射的保护位**——`PROT_READ` 的映射一样——**也不论**创建映射的描述符是否已经关闭、映射是否在另一个进程里、有没有发生过一次写。触发条件是描述符的打开方式（这个映射"可能被写"），不是 `PROT_WRITE`。`munmap` 之后值变了（+1；经映射写过则 +2）。所以 0 是"未知"，调用方改用内容哈希；`munmap` 后的变化是保守的变更信号。（初稿写成"`PROT_WRITE` 才触发"，偏窄；评审 M1 用 `O_RDWR` 加 `PROT_READ` 的映射推翻，本轮在本机重测一致，偏安全的一侧） |
+| 一次还没返回的 `write()` | 值在写开始时就变（+1），写完不再变。这期间 `getattrlist` 与 `pread` 都不等它：读到的可以是一半新、一半旧，而前后两次的值相同。`fclonefileat` 等它写完才克隆，克隆体里全是新内容（2026-12-22 在 macOS 27.3 上实测：一次写 512 MiB，写了 5 ms 时读，或者克隆）。所以前后属性相同，只对克隆证明内容是一份完整的 |
 | 不受影响的映射 | `O_RDONLY` 描述符的 `PROT_READ` `MAP_SHARED` 映射：gen count 照常可知；`O_RDONLY` 加 `PROT_WRITE` 加 `MAP_SHARED`：`mmap` 自己就 `EACCES`；所有 `MAP_PRIVATE` 映射（含 `O_RDWR` 描述符上可写的私有映射，它写不进文件）也照常可知 |
 | 目录 | 随目录项的增删改名变（创建、改名、`unlink`、`mkdir`、`rmdir` 各 +1，与目录 mtime 同步），**不随子文件的内容写入变**。所以目录的 gen count 只能说明"名字集合变过没有" |
 | 符号链接、FIFO、socket | 也有计数（≥ 1） |
@@ -863,6 +869,8 @@ store 的 `put_blob` 因此不会把工作区里的符号链接当内容读进 b
 6. 接缝 `before_open(step, dst 的最后一个名字)`（step 接着数：各级父目录、打开终点、这一步），然后 `fclonefileat(fd, AT_FDCWD, dst, CLONE_NOFOLLOW | CLONE_NOOWNERCOPY)`。成功即结束。失败按 §5.2 第 8 步归类（`EXDEV` → `CrossVolume`，`EEXIST` → `Exists`，`ENOENT` → `NoSuchPath`……），再 `lstat(dst)` 填 `detail.dst_exists`。关闭句柄。
 7. 克隆出来的是**句柄背后的那个对象**，不是路径当时指向的东西：打开之后路径被换成符号链接、被换成别的文件，都不影响结果（§4.2 A 的交换测试；种类核对之后换掉的东西同样，因为 `fclonefileat` 用的就是核对过的那个句柄）。所以 store 的 `put_blob_rooted` 对克隆出来的 dst 做哈希，得到的就是被克隆的那一版内容。**符号链接不经这里**：捕获的是内容，符号链接的"内容"是它的目标，调用方重建它——`attrs_of(src_root, p)` 取目标，`symlink_rooted(dst_root, q, target)`（裁定 "A symlink is recreated, never cloned"）；也不能经 `clone_file_rooted` 按路径克隆（它的 src 按路径解析，中间的符号链接内核照常跟随，§4.2 A）。不 `fsync`。
 
+**`clone_open_file(src, shown, dst)`**：源由调用方打开。先做上面的第 1 步，再对 `src` 从第 4 步的 `kind = File` 做到第 7 步；接缝只有 `fclonefileat` 那一次，step 是 0。测试：`tests/clone_open_file.rs`。
+
 **目的地变体**共同的：
 
 1. 把 `dst` 拆成父级分量和最后一个名字，`resolve` 到父目录的句柄 P（`mkdir_rooted(parents = true)` 例外，见下）。
@@ -1074,6 +1082,20 @@ store 的 `put_blob` 因此不会把工作区里的符号链接当内容读进 b
 `usage_of(path)` 量一棵树（或一个文件）：`getattrlistbulk` 带 `FSOPT_ATTR_CMN_EXTENDED`，每项取 `ATTR_FILE_DATALENGTH`（logical）、`ATTR_FILE_DATAALLOCSIZE`（allocated）与 `ATTR_CMNEXT_PRIVATESIZE`（private）。硬链接（链接数 > 1）按 fileid 只算一次；符号链接不跟随；挂载点不进入；深度上限 512。`usage_with(path, stop)` 在目录之间看 `stop`，为真返回 `Busy`（`cancelled`）。路径不在 → `NoSuchPath`。读不了的条目计入 `errors`，不让整次失败。卷不给 private 时 `private = allocated`，`exact = false`。
 
 语义：private 是只属于这个文件的块，共享的 clone extent 一次也不算；allocated 对每个文件各算一次。所以 private ≤ 真实占用 ≤ allocated，`shared = allocated − private`。没有公开的 extent 引用计数 API；`F_LOG2PHYS_EXT` 逐 extent 调用、只给偏移，不用。测试：`tests/usage.rs`（单文件 private = allocated；克隆后 allocated 翻倍、克隆体 private 近零，写 1 MiB 后 private 增长；硬链接一次；符号链接不跟随；取消与不存在的路径）。在 TMPDIR（APFS 内部卷）上跑。
+
+### 5.11 `cached_size`
+
+`cached_size(f)` says how many bytes of an open regular file are in the page
+cache, to the page: what a read gets without the disk. It maps the file
+read-only and asks `mincore(2)`, without touching a page, so a file that is cut
+short meanwhile cannot fault, and a file on disk is not read in. Measured on
+macOS 27.3: about 5 ms for 256 MiB, and the mapping changes neither the gen
+count nor mtime or ctime (§4.2 C: only a *writable* shared mapping hides the gen
+count). Only atime moves, as with a read. A clone has a page cache of its own,
+so it starts at 0 whatever the file it was made from has in memory. What cannot
+be mapped (a directory) is an error. The overlay uses it to tell whether hashing
+a large file twice would read it from disk twice (overlay.md "Large files").
+Tests: `tests/cached.rs`.
 
 ## 6. 失败与恢复
 

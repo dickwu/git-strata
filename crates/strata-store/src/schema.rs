@@ -414,10 +414,11 @@ pub(crate) struct Migration {
 /// CHECK is the `AgentName` alphabet); and `dev_ports`, the per-workspace
 /// dev-port leases (store.md §4.4a: one 4-aligned block `base..base+3`;
 /// `UNIQUE(base)` means no two leases overlap).
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    to: 2,
-    name: "sessions.agent+dev_ports",
-    sql: r#"
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to: 2,
+        name: "sessions.agent+dev_ports",
+        sql: r#"
 ALTER TABLE sessions ADD COLUMN agent TEXT CHECK (agent IS NULL OR (length(agent) BETWEEN 1 AND 64 AND length(CAST(agent AS BLOB)) = length(agent) AND agent GLOB '[A-Za-z0-9]*' AND agent NOT GLOB '*[^A-Za-z0-9._-]*'));
 CREATE TRIGGER sessions_agent_guard BEFORE UPDATE ON sessions WHEN NEW.agent IS NOT OLD.agent BEGIN SELECT RAISE(ABORT, 'immutable: sessions.agent'); END;
 CREATE TABLE dev_ports (
@@ -429,10 +430,11 @@ CREATE TABLE dev_ports (
 ) STRICT;
 PRAGMA user_version = 2;
 "#,
-}, Migration {
-    to: 3,
-    name: "rebase_pending+move_activity+rm_attempts",
-    sql: r#"
+    },
+    Migration {
+        to: 3,
+        name: "rebase_pending+move_activity+rm_attempts",
+        sql: r#"
 CREATE TABLE rm_attempts (
     session     TEXT    PRIMARY KEY NOT NULL REFERENCES sessions (id),
     at_ns       INTEGER NOT NULL,
@@ -477,10 +479,11 @@ CREATE TABLE move_activity (
 ) STRICT;
 PRAGMA user_version = 3;
 "#,
-}, Migration {
-    to: 4,
-    name: "main-sync",
-    sql: r#"
+    },
+    Migration {
+        to: 4,
+        name: "main-sync",
+        sql: r#"
 ALTER TABLE rebase_pending ADD COLUMN source TEXT NOT NULL DEFAULT 'publish' CHECK (source IN ('publish','replay','main'));
 ALTER TABLE rebase_pending ADD COLUMN to_deps TEXT CHECK (to_deps IS NULL OR (length(to_deps) = 64 AND to_deps NOT GLOB '*[^0-9a-f]*'));
 ALTER TABLE deps_proposals ADD COLUMN from_head TEXT CHECK (from_head IS NULL OR (length(from_head) = 40 AND from_head NOT GLOB '*[^0-9a-f]*'));
@@ -655,6 +658,39 @@ CREATE INDEX archived_sessions_by_archived ON archived_sessions (archived_at);
 PRAGMA user_version = 8;
 "#,
     },
+    Migration {
+        to: 9,
+        name: "checkpoint_overlay_refs",
+        sql: r#"
+CREATE TABLE checkpoint_overlay_refs (
+    session    TEXT    NOT NULL,
+    checkpoint INTEGER NOT NULL,
+    source     INTEGER NOT NULL,
+    PRIMARY KEY (session, checkpoint),
+    FOREIGN KEY (session, checkpoint) REFERENCES checkpoints (session, id),
+    FOREIGN KEY (session, source) REFERENCES checkpoints (session, id),
+    CHECK (source < checkpoint)
+) STRICT;
+CREATE INDEX checkpoint_overlay_refs_by_source ON checkpoint_overlay_refs (session, source);
+CREATE TRIGGER checkpoint_overlay_refs_insert_guard BEFORE INSERT ON checkpoint_overlay_refs
+WHEN NOT EXISTS (SELECT 1 FROM checkpoints a JOIN checkpoints b
+                   ON b.session = a.session AND b.repo = a.repo AND b.base_gen = a.base_gen AND b.entries = a.entries
+                 WHERE a.session = NEW.session AND a.id = NEW.checkpoint AND b.id = NEW.source AND a.entries > 0)
+  OR EXISTS (SELECT 1 FROM checkpoint_overlay_refs r WHERE r.session = NEW.session AND r.checkpoint = NEW.source)
+  OR EXISTS (SELECT 1 FROM checkpoint_overlay_refs r WHERE r.session = NEW.session AND r.source = NEW.checkpoint)
+  OR EXISTS (SELECT 1 FROM overlay_entries e WHERE e.session = NEW.session AND e.checkpoint = NEW.checkpoint)
+BEGIN SELECT RAISE(ABORT, 'illegal insert: checkpoint_overlay_refs'); END;
+CREATE TRIGGER checkpoint_overlay_refs_no_update BEFORE UPDATE ON checkpoint_overlay_refs
+BEGIN SELECT RAISE(ABORT, 'immutable: checkpoint_overlay_refs'); END;
+CREATE TRIGGER checkpoint_overlay_refs_delete_gc_only BEFORE DELETE ON checkpoint_overlay_refs
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: checkpoint_overlay_refs'); END;
+CREATE TRIGGER overlay_entries_shared_no_delete BEFORE DELETE ON overlay_entries
+WHEN EXISTS (SELECT 1 FROM checkpoint_overlay_refs r WHERE r.session = OLD.session AND r.source = OLD.checkpoint)
+BEGIN SELECT RAISE(ABORT, 'delete of a shared list: overlay_entries'); END;
+PRAGMA user_version = 9;
+"#,
+    },
 ];
 
 /// The oldest schema version this build opens (and migrates from).
@@ -690,12 +726,18 @@ mod tests {
         assert!(BASE_DDL.contains("PRAGMA user_version = 1;"));
         for (i, m) in MIGRATIONS.iter().enumerate() {
             assert_eq!(m.to, BASE_VERSION + 1 + i as u32, "{}", m.name);
-            assert!(m.sql.trim_end().ends_with(&format!("PRAGMA user_version = {};", m.to)), "{}", m.name);
+            assert!(
+                m.sql
+                    .trim_end()
+                    .ends_with(&format!("PRAGMA user_version = {};", m.to)),
+                "{}",
+                m.name
+            );
         }
-        assert_eq!(LATEST, 8);
-        assert_eq!(pending(1).count(), 7);
-        assert_eq!(pending(2).count(), 6);
-        assert_eq!(pending(3).count(), 5);
+        assert_eq!(LATEST, 9);
+        assert_eq!(pending(1).count(), 8);
+        assert_eq!(pending(2).count(), 7);
+        assert_eq!(pending(3).count(), 6);
         assert_eq!(pending(LATEST).count(), 0);
         assert!(ddl(1) == BASE_DDL && ddl(2).len() > BASE_DDL.len() && ddl(3).len() > ddl(2).len());
     }

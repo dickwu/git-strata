@@ -153,7 +153,7 @@ fn every_row_of_a_session_moves_to_its_shard() {
     let blob = s.put_bytes(b"content").unwrap();
     let sid = fill_every_table(&env, &s, "s-fullaaaa", &blob);
     let before = rows_of(&env.db(), &sid);
-    assert_eq!(before.len(), 14, "13 tables of its own and publish_items");
+    assert_eq!(before.len(), 15, "14 tables of its own and publish_items");
     let rows: usize = before.values().map(BTreeSet::len).sum();
 
     let report = pass(&s);
@@ -391,7 +391,7 @@ fn a_damaged_shard_holds_up_only_its_own_month() {
     let garbage: &[u8] = b"this file is not a database, and it must stay as it is";
     let other_version = |p: &Path| {
         bare(p)
-            .execute_batch("CREATE TABLE t (x); PRAGMA user_version = 9")
+            .execute_batch("CREATE TABLE t (x); PRAGMA user_version = 10")
             .unwrap();
     };
     let damage: [&dyn Fn(&Path); 2] = [&|p| fs::write(p, garbage).unwrap(), &other_version];
@@ -591,16 +591,15 @@ fn a_pass_ends_at_its_limit_and_when_it_is_stopped() {
 
 /// A large session is copied and deleted in many transactions. What a stop
 /// (or a crash) leaves in the store can be read, and a later pass ends it.
-#[test]
-fn a_large_session_moves_in_small_transactions() {
+fn moves_in_small_transactions(content: fn(&str) -> &str, passes: &[(u64, u64, &[u64])]) {
     let env = env();
     let s = env.open();
     world(&env, &s);
     // Two of these checkpoints make a transaction.
     s.arm(Seam::GcBatchRows { rows: 4 });
-    let blob = s.put_bytes(b"content").unwrap();
     let sid = make_session(&env, &s, "s-largeaaa", None, utc_time(JAN));
     for call in ["1", "2", "3", "4", "5"] {
+        let blob = s.put_bytes(content(call).as_bytes()).unwrap();
         record_cp(&s, &sid, call, &blob, utc_time(JAN));
     }
     remove_session(&s, &sid, utc_time(JAN));
@@ -621,15 +620,19 @@ fn a_large_session_moves_in_small_transactions() {
             .collect();
         (counts(&r), left, s.is_archived(&sid).unwrap())
     };
-    let all = vec![1, 2, 3, 4, 5];
-    // Between two transactions of the copy.
-    assert_eq!(pass_until(1), ((0, 0), all.clone(), false));
-    assert_eq!(pass_until(2), ((0, 0), all, false));
-    assert_eq!(rows_of(&env.db(), &sid), before);
-    // The session is in the index, and a part of it is still in the store.
-    assert_eq!(pass_until(3), ((1, 0), vec![3, 4, 5], true));
-    assert_eq!(rows_of(&shard(&env, "2025-01"), &sid), before);
-    assert_eq!(pass_until(1), ((0, 0), vec![5], true));
+    let mut indexed = false;
+    for (until, archived, left) in passes {
+        indexed |= *archived == 1;
+        assert_eq!(pass_until(*until), ((*archived, 0), left.to_vec(), indexed));
+        if indexed {
+            // A part of it is still in the store.
+            assert_eq!(rows_of(&shard(&env, "2025-01"), &sid), before);
+            s.quick_check().unwrap();
+        } else {
+            // Stopped between two transactions of the copy.
+            assert_eq!(rows_of(&env.db(), &sid), before);
+        }
+    }
     assert!(s.session(&sid).unwrap().is_some());
 
     assert_eq!(counts(&pass(&s)), (0, 0));
@@ -639,6 +642,24 @@ fn a_large_session_moves_in_small_transactions() {
     let rows = before.values().map(BTreeSet::len).sum::<usize>() as u64;
     assert_eq!((stats.session_count, stats.row_count), (1, rows));
     s.close().unwrap();
+}
+
+#[test]
+fn a_large_session_moves_in_small_transactions() {
+    let passes: [(u64, u64, &[u64]); 4] = [
+        (1, 0, &[1, 2, 3, 4, 5]),
+        (2, 0, &[1, 2, 3, 4, 5]),
+        (3, 1, &[3, 4, 5]),
+        (1, 0, &[5]),
+    ];
+    moves_in_small_transactions(|call| call, &passes);
+}
+
+/// The first checkpoint has the list of all of them, so it goes with the last.
+#[test]
+fn a_large_session_with_a_shared_list_moves_in_small_transactions() {
+    let passes: [(u64, u64, &[u64]); 2] = [(1, 0, &[1, 2, 3, 4, 5]), (2, 1, &[1, 4, 5])];
+    moves_in_small_transactions(|_| "content", &passes);
 }
 
 #[test]

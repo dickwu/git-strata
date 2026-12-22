@@ -5,6 +5,7 @@ mod support;
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use strata_store::{
@@ -288,6 +289,67 @@ fn filters_pick_by_reason_and_by_changed_path() {
         repo: Some(repo()),
     };
     assert_eq!(walk(&store, &sid(), &both, 10), [1]);
+}
+
+/// The checkpoints of `s` that a few paths find.
+fn by_paths(store: &Store, s: &SessionId) -> [Vec<u64>; 4] {
+    ["dir", "gone.txt", "other.txt", "absent"].map(|p| {
+        let only = HistoryFilter {
+            path: Some(rp(p)),
+            ..Default::default()
+        };
+        walk(store, s, &only, 2)
+    })
+}
+
+/// Checkpoints 1 to 3 and 5 to 6 share a list, 4 has another one.
+fn shared_lists(env: &Env, store: &Store) -> (SessionId, [Vec<u64>; 4]) {
+    world(env, store);
+    let s = session(env, store, "s-sharedaa");
+    let blob = store.put_bytes(b"x").unwrap();
+    for n in 1..=6 {
+        let entries = match n {
+            4 => vec![added("other.txt", &blob)],
+            _ => vec![added("dir/a.txt", &blob), deleted("gone.txt")],
+        };
+        assert_eq!(record(store, &s, manual("m"), entries), n);
+    }
+    let same = vec![6, 5, 3, 2, 1];
+    (s, [same.clone(), same, vec![4], vec![]])
+}
+
+fn references(db: &Path) -> Value {
+    val(&ro(db), "SELECT count(*) FROM checkpoint_overlay_refs")
+}
+
+#[test]
+fn a_path_finds_every_checkpoint_of_a_shared_list() {
+    let env = env();
+    let store = env.open();
+    let (s, found) = shared_lists(&env, &store);
+    assert_eq!(references(&env.db()), Value::Integer(3));
+    assert_eq!(by_paths(&store, &s), found, "open");
+    close(&store, &s, t(100));
+    assert_eq!(by_paths(&store, &s), found, "closed");
+    assert_eq!(archive(&store, t(200)), 1);
+    let shard = env.store_dir().join("archives/1970-01.db");
+    assert_eq!(references(&shard), Value::Integer(3));
+    assert_eq!(by_paths(&store, &s), found, "archived");
+    // As 0.3.15 wrote it.
+    store.configure_archive_pool(0, Duration::ZERO);
+    bare(&shard).execute_batch(TO_V8).unwrap();
+    assert_eq!(by_paths(&store, &s), found, "in a shard of v8");
+}
+
+#[test]
+fn a_path_finds_the_lists_of_a_store_from_before_they_were_shared() {
+    let env = env();
+    let store = env.open();
+    let (s, found) = shared_lists(&env, &store);
+    store.close().unwrap();
+    bare(&env.db()).execute_batch(TO_V8).unwrap();
+    let old = Store::open_read_only(&env.root).unwrap();
+    assert_eq!(by_paths(&old, &s), found);
 }
 
 #[test]
@@ -678,9 +740,7 @@ fn a_store_from_before_archives_reads_without_its_index() {
     record(&store, &sid(), manual("m"), vec![]);
     store.close().unwrap();
     bare(&env.db())
-        .execute_batch(
-            "PRAGMA foreign_keys = 1; DROP TABLE archived_sessions; DROP TABLE archive_shards; PRAGMA user_version = 7;",
-        )
+        .execute_batch(&format!("PRAGMA foreign_keys = 1; {TO_V8} {TO_V7}"))
         .unwrap();
 
     let ro = Store::open_read_only(&env.root).unwrap();

@@ -24,7 +24,7 @@ use crate::errors::{self, NOT_WRITTEN, corrupt, err, sql};
 use crate::gate::{ReaderPass, ReadersLock};
 use crate::schema::{APPLICATION_ID, BASE_VERSION, LATEST, ddl, pending};
 use crate::seams::{self, Seam, Seams};
-use crate::{Result, Store};
+use crate::{Result, Store, overlay_refs};
 
 /// Stage of `Store::open_with_hooks` reported to startup progress observers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -709,9 +709,18 @@ impl Store {
         Ok(())
     }
 
+    /// SQLite's own check, then that every shared entry list is there.
     pub fn quick_check(&self) -> Result<()> {
         let r = self.reader()?;
-        quick_check_on(&r)
+        quick_check_on(&r)?;
+        drop(r);
+        self.read(overlay_refs::verify)
+    }
+
+    /// The schema version the store has on disk: below `LATEST` on a
+    /// read-only handle until the daemon migrates it.
+    pub fn schema_version(&self) -> Result<u32> {
+        self.read(|c| Ok(crate::rm_state::user_version(c)? as u32))
     }
 }
 

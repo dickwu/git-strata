@@ -81,6 +81,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata rm` | `rm` | `--discard` 时是 | `RemoveDiscard` |
 | `git-strata gc` | `gc` | 否 | 否 |
 | `git-strata du [--refresh]` | `du` | 否 | 否 |
+| `git-strata doctor` | 只读：daemon 持有实例锁时 `daemon_status`，其余只读 store、本地 ref 与文件系统（见 Doctor） | 否 | 否 |
 | `git-strata daemon start` | — | 否 | 否 |
 | `git-strata daemon stop` | — | 否 | 否 |
 | `git-strata daemon status` | `daemon_status` | 否 | 否 |
@@ -134,6 +135,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata gc` | 无 | — |
 | `git-strata du` | `--refresh` | 缺省 false：只返回缓存，过期的单元在后台重算；true：后台把全部单元重算一遍，立即返回 |
 | `git-strata archive` | `stats`；`list [--limit N] [--offset N] [--repo R]`；`show SESSION_ID`；`run [--retention-secs S] [--max-sessions N] [--no-compact]`。都接受 `--json`（缺省就是信封）。`run` 省略的值取 `[store.archive]`；`--max-sessions 0` 只压缩 | 不是会话 id → RPC `Failed`；没有归档 → `NoSuchSession` |
+| `git-strata doctor` | `[--session S] [--repo R] [--json] [--timeout SECS]`。`--session` / `--repo` 只看该会话 / repo；`--json` 列出全部检查与完整计时；`--timeout` 是全部检查的时间预算，缺省 30 s，0 = 不限 | 会话对不上透传 `NoSuchSession` / `AmbiguousMatch`；未知 repo 透传 `NoSuchRepo`；repo 不在该会话里 → `NoSuchRepo`，`detail.reason = "not_in_session"` |
 | `git-strata resolve` | `--session S --repo R`，以及 `--abandon` 与 `--accept` 恰好一个。没有缺省 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接 |
 | `git-strata chain` | `--repo R`，以及恰好一个：`--accept-origin replay`、`--accept-origin drop`、`--restore`。没有缺省。`--restore` 在 `!is_ancestor(o, c)` 时不连接、不推 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接。不能快进 → `InvalidInput`，`detail.reason = "not_ancestor"`，在任何 push 之前 |
 | `git-strata config reload` | 无参数 | 旧 daemon 返回 Unsupported daemon_too_old（退出 4），不发未知 RPC |
@@ -141,7 +143,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive` 或 `git-strata history` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，或 `diff` / `export` / `list` / `show`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive` 或 `git-strata history` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，或 `diff` / `export` / `list` / `show`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -289,7 +291,7 @@ pub enum DiffPreview {
 - `running`：daemon 是否在听 socket。没在跑时 cli 本地造这份对象，`running` 为 false，`holders` 与 `unknown_publishes` 为空数组，不假装知道锁。
 - `session`：cwd 能解析出会话才有，否则省略。daemon 回答了时，这个查找（读 config、开 store）放在另一个线程里，最多等 2 秒（`STATUS_LOOKUP_WAIT`）；超时就省略 `session`，加 `"session_lookup": "timed_out"`，信封照常 `ok`。SessionStart 钩子不会因为 store 一时读不动而卡住。daemon 没在跑时直接查。
 - `holders`：谁持着哪把 repo 写锁、从什么时候起。daemon 在跑时由 `daemon_status` 填。
-- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
+- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "session.history", "daemon_status.stages"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
 - `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon.handover` 时，CLI 会原样透传 `handover`。空闲时该字段为 null。暂停写请求时可看到交接 ID、阶段、目标 PID、排队数，以及尚在执行的请求和后台任务数。
@@ -874,6 +876,199 @@ the caller directly.
 
 - `gc --purge-now`：只用于普通全局 `gc`（与 `--store`、`--dry-run` 互斥，clap 在解析时拒绝；daemon 对 `store`、repo、`dry_run` 同时给出时回 `InvalidInput`，`reason = purge_now_scope`）。守卫只去掉 1 小时年龄下限；`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging` 与 git 链接（alternates、worktree 的 gitdir 与 commondir）点名的条目照旧留下。参数只在给出时才发送：旧 daemon 的 `deny_unknown_fields` 会拒绝它，不会悄悄退回成不带 `--purge-now` 的 gc。`gc` 现在只把够老的条目改名进 `store/trash-purge/`，立刻返回 `trash = { removed: 0, staged, young, refused, stuck, purge }`；删除由 daemon 的清理线程在后台做（store.md §5.11c），进度看 `daemon status` 的 `purge`。
 - `rm --session S --discard --no-trash`：`--no-trash` 要求 `--discard`（clap `requires`），同样要 TTY（`require_tty_for("rm --discard --no-trash")`，非 TTY 回 `NotTty`，不连接 daemon）与 `--discard` 原有的确认。daemon 在 remove 成功之后，把这次 retire 的目录（`trash` 与 `orphans[].trash`）用 `trash_stage_entries` 改名进清理队列，不看年龄，引用检查照旧；某个条目仍被点名则留在 trash 并列在 `no_trash.refused`，gc 正在跑（`Busy`）则 `no_trash.error` 说明，条目留在 trash 由之后的 gc 处理，remove 本身已完成。
+
+## Doctor
+
+`git-strata doctor` (`src/doctor/`) reads what a session depends on and
+reports it as checks. The user-facing description and the list of reasons are
+in `skills/git-strata/reference.md`, "`doctor` checks".
+
+**It changes nothing.**
+
+- It asks the daemon for `daemon_status` and no other method: `status`,
+  `publish_plan`, `grep` and `files` queue work or build an index.
+- It connects only while a process holds the daemon's instance lock
+  (`strata_daemon::startup::instance_running`, `F_GETLK`, which does not take
+  it). With the launchd `Sockets` entry launchd owns the socket and starts
+  `git-stratad` for the first client, so a socket that accepts is no proof that
+  a daemon runs, and a connect would start one.
+- The store is opened read-only (`Store::open_read_only`). The database is not
+  written. As for every command that reads the store, three files beside it are
+  created when they are missing: `READERS` (empty), whose shared lock keeps a
+  compaction away until doctor ends (store.md §5.14), the engine's log (empty)
+  and its `-tshm` file, the memory in which readers note themselves.
+  `Sessions` is never opened: a second one reports a move in flight as
+  interrupted (§5.1).
+- Main's position is the tracking ref the daemon's last fetch left
+  (`refs/strata/remotes/origin/<branch>`). Evidence says when that was
+  (`as_of`, `ok_at`); nothing is fetched to find out.
+
+**Checks.** Each has `object`, `check`, `status`, `reason`, `evidence` and
+`next`; `<object>/<check>` is its id. What was not looked at is `unchecked`
+with `blocked_by` (the id of the check in the way) or `timeout_ms`, and never
+`pass`. `healthy` is "every check passed", so one unchecked item is enough to
+make it false. The envelope is `ok: true` whenever doctor ran; `ok: false` is
+left for arguments it cannot use.
+
+**Probes** (`probe.rs`). Each object is looked at on its own thread, at most
+`status.parallel` at once, for at most a third of the budget and never beyond
+its end. A thread out of time is left behind, because a wedged volume blocks a
+read for good; it only reads, and ends with the process. A probe names the
+checks it owes up front. One it did not report is `unchecked`/`timeout` when
+the time ran out, else `fail`: `no_thread` when the system gave the probe none,
+which another run may get, and `probe_panicked` or `not_reported` for a bug in
+doctor. Each
+list of the store (sessions, publishes, proposals) is a probe of its own, so a
+slow one keeps no other back, and so is each open publish and proposal, as
+judging one reads the store and may ask the daemon again. The files in the
+config directory are read before any probe and without a limit.
+
+**A daemon that is not ready.** One that starts, upgrades or waits for the
+store's volume holds its lock and refuses with `starting`, `upgrading` or
+`store_unavailable`. That refusal is the reason of `daemon/running`, and no
+step restarts the daemon then: a restart would cut off a migration and does
+not mount a volume.
+
+**`store/integrity`** (`quick_check`) holds one read snapshot while it runs,
+and a migration gives up when a reader stays. So it runs only when the store
+has this CLI's schema and the daemon either answered or does not run; else it
+is blocked by `store/open` or `daemon/running`.
+
+**Work under way.** A `running` publish, a `creating` session or a `preparing`
+move in the store is either happening or was interrupted. It may have begun
+after the daemon was asked, so one answer that does not list it (`activity`,
+`inflight`) proves nothing. Doctor then asks again and reads the row again: it
+is interrupted when the second answer does not list it either and the row is
+still open. When the daemon does not answer that time, the check is blocked
+and `daemon/running` says so, whatever another probe was answered since.
+
+The step for an interrupted move, creation or removal is starting the daemon
+(again), whose startup settles it (`Sessions::recover`). A move that had not
+swapped the trees is cleared, and one that had goes to `resolve`; until then
+no other move of the workspace begins, so its `trees` check blocks `deps` and
+`sync`. A session is marked `unknown`, and a person discards it. For a publish
+see below. No startup settles these two: a restore that stopped, which is run
+again first, and only if it refuses does a person clear its directory; and
+what a failed `add` left, which goes with the session (`add` refuses the repo
+while its place is taken).
+
+**Records that change meanwhile.** The daemon goes on working while doctor
+reads. A workspace probe that found something reads its session once more. If
+the session was moved since, the probe takes its checks back and looks at the
+new record, and what it has no time left for is unchecked. If the session is
+gone or being removed, it only takes them back.
+
+**A publish nobody works on** is still `running` in the store
+(`publish_interrupted`) or already `unknown` (`publish_unknown`). A running one
+holds up its own sessions only: `publish`, `rm` and `resolve` refuse them,
+`sync` waits, and the daemon puts off their moves. An unknown one keeps its
+repo from taking any other until it is settled (publish.md §6). Any publish to
+the repo fetches and settles first, so only what that leaves open is a finding.
+A running one is never settled: the daemon's next start makes it unknown.
+`strata_publish::place_of` reads where the commit is from the same refs and
+records as the settlement does, and the step depends on that:
+
+- Only on the chain of `publish.branch`: whatever settles the chain settles the
+  publish, so it gets the step of the repo's `chain` check. A push that has to
+  replay the chain sends a copy, which counts. A running one is pushed first and
+  the daemon restarted after that.
+- Only on the chain of another branch, as `publish.branch` has changed since
+  (`evidence.branch`): no push sends that chain, and no command is given. The
+  human sets `publish.branch` back and pushes, or merges the commit into the
+  branch it names now: the settlement takes the commit on any branch of origin.
+- On neither, but the checkout's history is shallow or the failed publish could
+  not remove its staging directory (`evidence.staging`): the settlement leaves
+  such a row open, and the note says what is in the way.
+- On neither, and the records of an unknown one name another branch than
+  `publish.branch` does now (`evidence.branch`): a warning. The settlement has
+  to read that branch and leaves the row open where origin lost it. Doctor
+  cannot tell, as it only knows what was last fetched.
+- On origin (`landed`), or on neither, which includes a publish that had no
+  commit yet (`not_landed`): no finding for an unknown one, and the daemon's
+  restart for a running one.
+
+`daemon/warnings` leaves the daemon's `UnknownPublish` to these checks.
+
+While the checkout cannot be read nobody can tell, so the check is blocked by
+`repo:R/checkout`. No command is offered for a repo that left the config either,
+as every one refuses it. The human may have removed the repo on purpose.
+
+**Not findings.** A fetch still recorded as `fetching`, or a round skipped for
+other work, did not fail, and a repo that no session has was never fetched. A
+pending proposal of a repo with `deps = "apply"` is the daemon's to install;
+only `deps = "confirm"`, in the config or in the pins, makes it wait for a
+human. The daemon looks for such a proposal every minute, and one that three
+rounds left alone is a finding after all (`install_stalled`): an install that
+is refused before it begins is recorded nowhere. It is none while a publish, a
+push or an approval has the repo, as the install waits for these. Once the set
+is installed, whoever did it, the daemon goes on from there (`ready`), also
+after its own install failed. Nothing waits for a proposal of a repo that left
+the config. A repo with `follow_main = false` is not behind. The old tree of a
+finished move is normal while a process is in it and is stale after two of the
+daemon's hourly sweeps, unless the store has marked it as holding something
+the workspace has not.
+
+**A move the daemon put off** (`rebase_pending`) is a finding once it could
+happen: not while its publish has no commit yet (`waiting_for_publish`), nor
+while the new dependencies are missing (`waiting_for_install`), which have
+checks of their own. `sync` makes the move at once where it gets to that
+commit. It goes to main's tip, which with `pin_unpushed` is the top of the
+publish chain, pushed or not. Where `sync` does not get there and the repo
+pushes its publishes, the daemon waits for origin to have the commit, and the
+step is the human's push (`waiting_for_push`). `sync` also refuses a workspace
+whose own commit is not on main (`base_diverged`). After a push that replayed
+that commit, only the daemon moves the session to the copy, once nobody works in
+it, and the step is `status`.
+
+**A base that is not on main** (`base_diverged`) comes from a chain that main
+went past. The chain comes first, and that is the human's. A push that replays
+it moves its sessions too. `chain` moves none, whatever the choice; the session
+then needs `sync --accept-diverged`, which its agent may run only when the human
+says so.
+
+**Steps** (`step.rs`). `next.by` has three values. `agent` steps look, or
+apply the config a human wrote; any agent may run them. `session_agent` steps
+(`sync`, `sync --resolved`, `deps propose --switch`) change a session, so only
+the agent that works in it may (skill, hard rule 2). Everything that asks for
+a terminal, touches the daemon or needs the checkout's credentials is
+`human`. Every step is one enum value. One test puts every command through the
+real argument parser; another has the list of commands an agent may get, and
+whatever is not on it has to be the human's. `tests/doctor.rs` (the contract
+and the daemon), `tests/doctor_work.rs` (sessions and workspaces) and
+`tests/doctor_publish.rs` (publishes, proposals and the chain) run the steps
+that act on a session or a repo. One that changes something ends its finding,
+or stops with `NotTty` where it asks a human; `status` and `git fetch
+--dry-run` only show something. What `resolve` sends after the confirmation is
+sent by the test, to see that the daemon takes doctor's choice. `daemon start`,
+`daemon stop`, `daemon status` and `gc` are compared as text only: a test must
+not reach a real daemon.
+
+**Redaction** (`report.rs`). Evidence is structured fields, never a file's
+content. Of an error only its first line is kept. In every string the home
+directory becomes `~` where a path starts with it, also by its name on the
+data volume (`/System/Volumes/Data/…`). A URL keeps its scheme and host, and
+an ssh remote its host: `user@host:path`, or `host:path` where the path has a
+`/`. Both go up to the next space, and 300 characters are the limit. In
+`next.run` only the home directory is replaced,
+so that the command still runs. A probe that panics prints nothing, because
+the text of a panic may quote what was read: `probe_panicked` has the place in
+the source as its evidence.
+
+**Scope.** `--session` leaves out other sessions and repos, `--repo` other
+repos and the sessions that have not got it (so also what a failed `add` of it
+left in one of those). Either also leaves out `store/integrity`
+(`quick_check`) and `store/leftovers`, which read the whole store. With
+`--session` and a store or session that cannot be read, no repo is looked at:
+nobody can say which it has. "Pending plans" are dependency proposals, planned
+publishes a session waits for, and open publishes; a `publish_plan` is
+computed on request and never stored.
+
+**Timing** is `daemon_status {stages: true}` (daemon.md, "Stage timing"), sent
+only to a daemon that lists `daemon_status.stages`. A scoped run lists the
+operations that name its session or repo; an operation that names none (a `new`
+of two repos, a background pass) is only in an unscoped run. The counts and
+totals are the daemon's, since it started, and are not scoped; so the default
+form leaves them out and says `truncated` instead.
 
 ## Flows
 

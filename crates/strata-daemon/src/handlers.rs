@@ -33,6 +33,7 @@ use crate::fetch_after::{alert_attach, report_guard_disabled};
 use crate::locks::{self, RequestScope};
 use crate::resolve;
 use crate::rpc::{Params, Reply, Request};
+use crate::stages::Subject;
 use crate::startup::{Core, Daemon};
 use crate::track::{self, drop_tracker, prepare_tool_call};
 use crate::{DaemonWarning, GC_KEEP, Result, RpcReject, STORE_GC_KEEP};
@@ -848,7 +849,7 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
     };
     let _catalog = core.admit();
     // Status-bar §11.2: its moves and base builds show in `activity`.
-    let _observe = crate::activity::enter_background(core);
+    let _observe = crate::activity::enter_background(core, "catch_up");
     let mut out = Vec::new();
     for repo in core
         .snapshot()
@@ -987,7 +988,7 @@ fn old_tree_loop_with_retry(
             let _catalog = d.core.admit();
             after_admit();
             // §3.5: the claim shows as an `old_tree_check` activity.
-            let _observe = crate::activity::enter_background(d.core);
+            let _observe = crate::activity::enter_background(d.core, "old_tree_check");
             let key = claim.key.clone();
             let (claim_path, claim_ino) = (claim.path.clone(), claim.ino);
             let locks = WorkerLocks { core: d.core };
@@ -1343,7 +1344,12 @@ impl<'d, 'a> Server<'d, 'a> {
         WRITING.with(|w| w.set(false));
         let r = catch_unwind(AssertUnwindSafe(|| {
             let _catalog = core.catalog.enter(|c| c.generation);
-            let _observe = crate::activity::enter_request(core, name, session.clone());
+            let _observe = crate::activity::enter_request(
+                core,
+                name,
+                session.clone(),
+                Subject::of(&req.params),
+            );
             self.dispatch(&req.params)
         }));
         // Even a failed multi-repo operation may already have changed proposals.
@@ -1754,7 +1760,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 Ok(reply)
             }
             Params::ConfigReload(_) => Ok(json_of(&core.request_reload(crate::reload::RELOAD_WAIT)?)),
-            Params::DaemonStatus(p) => self.d.daemon_status(p.verify),
+            Params::DaemonStatus(p) => self.d.daemon_status_for(p),
             Params::WebhookEmit(p) => {
                 if !p.dry_run {
                     writing();

@@ -128,6 +128,14 @@ fn assert_healthy(env: &Env, s: Store) {
 fn a_compacted_store_keeps_every_row_and_opens_again() {
     let env = env();
     let s = holey(&env);
+    // The second one shares the list of the first.
+    let blob = s.put_bytes(b"kept").unwrap();
+    for call in ["1", "2"] {
+        s.record_checkpoint(tool_cp(call, vec![added("a.txt", &blob)]))
+            .unwrap();
+    }
+    let shared = "SELECT count(*) FROM checkpoint_overlay_refs";
+    assert_eq!(val(&ro(&env.db()), shared), Value::Integer(1));
     // The attempts 1 to 7 are gone. Their numbers must not be given out again.
     bare(&env.db())
         .execute_batch("INSERT INTO sqlite_sequence (name, seq) VALUES ('deps_attempts', 7)")
@@ -149,6 +157,7 @@ fn a_compacted_store_keeps_every_row_and_opens_again() {
     // The first release candidate left a store here that nothing could open.
     let ro = Store::open_read_only(&env.root).unwrap();
     assert!(has(&ro, &sid()));
+    assert_eq!(ro.checkpoint(&sid(), cid(2)).unwrap().entries.len(), 1);
     drop(ro);
     let s = env.open();
     make_free_pages(&env, &s, "s-gonebbbb");

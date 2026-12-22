@@ -183,6 +183,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// shard queries (`archive_stats`, `archive_list`, `archive_show`, `archive_run`).
 /// `session.history`: `history_list`, `history_show` and `history_diff`, the
 /// read-only checkpoint history of an open, closed or archived session.
+/// `daemon_status.stages`: `daemon_status` takes `stages` and then says where
+/// recent work spent its time (`stages.rs`).
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -223,6 +225,7 @@ pub const FEATURES: &[&str] = &[
     "flow.queue",
     "store.archive",
     "session.history",
+    "daemon_status.stages",
 ];
 
 /// The launchd label of the agent.
@@ -395,4 +398,5 @@ mod audit;
 pub mod busy;
 pub mod main_sync;
 pub mod periodic_fetch;
+pub mod stages;
 pub mod volume;
