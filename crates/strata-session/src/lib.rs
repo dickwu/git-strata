@@ -22,6 +22,7 @@ mod activity;
 mod base;
 mod carry;
 pub mod catalog;
+mod compare;
 pub mod conflict_retry;
 pub mod cwd;
 mod dispatch;
@@ -29,6 +30,7 @@ mod failed_move;
 mod fork;
 #[cfg(test)]
 mod lock_tests;
+mod merge;
 mod move_workspace;
 mod new;
 mod no_wait;
@@ -55,8 +57,12 @@ pub use activity::{
     Activity, Idle, activity_scope, baseline_of, busy_reason, changed_since, holders_json,
     idle_activity, idle_activity_scoped, walk_activity, walk_activity_scoped,
 };
+pub use compare::{RepoState, RepoWork, WorkState, WorkedFile};
 pub use failed_move::{MoveResolution, ResolutionReport};
 pub use fork::{ForkAsk, ForkReport};
+pub use merge::{
+    FileChange, MergeAsk, MergeReport, MergeSince, MergeTrackers, MergedFile, RepoMerge,
+};
 pub use move_workspace::{AUTO_DEFERRED, MoveReport, auto_deferral, conflict_detail};
 pub use new::NewReport;
 pub use new::NewWarning;
@@ -83,7 +89,7 @@ pub use snapshot::{
     SNAPSHOT_ATTEMPTS, SnapshotAsk, SnapshotRefState, SnapshotRelease, SnapshotTrackers,
 };
 pub use status::{
-    DRIFT_NOTE, DriftStatus, ForkedFrom, MirrorDriftItem, SessionState, SessionStatus,
+    DRIFT_NOTE, DriftStatus, ForkedFrom, HalfMerge, MirrorDriftItem, SessionState, SessionStatus,
     StatusWarning, WorkspaceHealth, WorkspaceStatus,
 };
 pub use summary::{BehindStatus, SessionSummary, SummarySelect, WorkspaceSummary, summary};

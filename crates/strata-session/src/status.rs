@@ -12,7 +12,9 @@ use serde_json::json;
 use strata_apfs::{IoSide, classify_io_error};
 use strata_deps::{Drift, OpenFile, Proposal, ProposalState};
 use strata_gitio::MirrorDrift;
-use strata_store::{Health, Lifecycle, MoveState, SessionRecord, WorkspaceRecord};
+use strata_store::{
+    Health, Lifecycle, MergeProgress, MergeRecord, MoveState, SessionRecord, WorkspaceRecord,
+};
 use strata_types::{
     CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, SnapshotId, StrataError,
 };
@@ -57,6 +59,9 @@ pub struct SessionStatus {
     /// cannot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forks: Vec<SessionId>,
+    /// The last merge into this session, when it stopped between two repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_merged: Option<HalfMerge>,
     /// rm-followups R2/R3: last rm, interrupted teardown, deferred rebases.
     #[serde(flatten, default)]
     pub rm: RmNotes,
@@ -67,6 +72,19 @@ pub struct SessionStatus {
 pub struct ForkedFrom {
     pub session: SessionId,
     pub snapshot: SnapshotId,
+}
+
+/// A merge that put some repos in place and not the others.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HalfMerge {
+    /// The fork that is half merged.
+    pub from: SessionId,
+    /// The session as it was before.
+    pub snapshot: SnapshotId,
+    pub merged: Vec<RepoName>,
+    pub not_merged: Vec<RepoName>,
+    /// What merges the rest.
+    pub fix: String,
 }
 
 /// The session lifecycle (§4.3); the store's `Lifecycle` mirrors it.
@@ -261,6 +279,7 @@ impl Sessions<'_> {
             mark: Option<strata_types::SessionMark>,
             forked_from: Option<ForkedFrom>,
             forks: Vec<SessionId>,
+            half_merged: Option<HalfMerge>,
         }
         // Ordinal (i, 0): the session's own row, read serially.
         let heads: Vec<Result<Head>> = ids
@@ -277,13 +296,15 @@ impl Sessions<'_> {
                     session: f.parent,
                     snapshot: f.snapshot,
                 });
+                let forks = self.live_forks(id)?;
                 Ok(Head {
                     rec,
                     scene,
                     rm,
                     mark,
                     forked_from,
-                    forks: self.live_forks(id)?,
+                    half_merged: self.half_merged(id, &forks)?,
+                    forks,
                 })
             })
             .collect();
@@ -356,6 +377,7 @@ impl Sessions<'_> {
                     workspaces,
                     forked_from: h.forked_from,
                     forks: h.forks,
+                    half_merged: h.half_merged,
                     rm: h.rm,
                 }),
             });
@@ -374,6 +396,30 @@ impl Sessions<'_> {
             }
         }
         Ok(live)
+    }
+
+    /// The last merge into `id` when it stopped between two repos, and its
+    /// fork is still there to merge the rest from.
+    fn half_merged(&self, id: &SessionId, forks: &[SessionId]) -> Result<Option<HalfMerge>> {
+        if forks.is_empty() {
+            return Ok(None);
+        }
+        let last = self.store.merges_into(id)?.pop();
+        let stopped =
+            |m: &MergeRecord| m.state == MergeProgress::Stopped && forks.contains(&m.fork);
+        let Some(last) = last.filter(stopped) else {
+            return Ok(None);
+        };
+        let changed = last.repos.into_iter().filter(|(_, r)| r.step.changed);
+        let (merged, left): (Vec<_>, Vec<_>) = changed.partition(|(_, r)| r.merged);
+        let names = |rows: Vec<(RepoName, _)>| rows.into_iter().map(|(repo, _)| repo).collect();
+        Ok((!merged.is_empty() && !left.is_empty()).then(|| HalfMerge {
+            fix: format!("git-strata merge --from {} --into {id}", last.fork),
+            from: last.fork,
+            snapshot: last.snapshot,
+            merged: names(merged),
+            not_merged: names(left),
+        }))
     }
 
     /// The session's row unless it is missing or Removed.

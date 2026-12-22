@@ -166,22 +166,14 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
     if !req.check
         && !req.allow_cwd
         && let Some(cwd) = &req.caller_cwd
+        && let Some(ws) = strata_session::cwd::caller_in(&core.store, &rec.manifest, &repos, cwd)?
     {
-        let intents = core.store.move_intents(&req.session)?;
-        for repo in &repos {
-            let ws = &rec.manifest.repos[repo];
-            let in_old = intents.iter().filter(|i| &i.repo == repo).any(|i| {
-                strata_session::cwd::inside(cwd, i.old_tree.as_ref().unwrap_or(&i.staging))
-            });
-            if strata_session::cwd::inside(cwd, &ws.path) || in_old {
-                return Err(strata_session::cwd::refuse_caller(
-                    cwd,
-                    req.session.as_str(),
-                    &ws.path,
-                    &json!(req),
-                ));
-            }
-        }
+        return Err(strata_session::cwd::refuse_caller(
+            cwd,
+            req.session.as_str(),
+            ws,
+            &json!(req),
+        ));
     }
     // new-lock §3.4, §15.6: one blocking old-tree guard for the whole
     // request, registered before any queue or lock (no admission deadline).

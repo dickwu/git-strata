@@ -322,9 +322,7 @@ impl ForkStart<'_> {
     }
 
     fn verify(&self, repo: &RepoName, want: &Overlay, got: &Overlay) -> Result<()> {
-        let (a, b) = (want.states(), got.states());
-        let paths: BTreeSet<&RepoPath> = a.keys().chain(b.keys()).copied().collect();
-        let differ: Vec<&RepoPath> = paths.into_iter().filter(|p| a.get(p) != b.get(p)).collect();
+        let differ = want.differs_from(got);
         if differ.is_empty() {
             return Ok(());
         }

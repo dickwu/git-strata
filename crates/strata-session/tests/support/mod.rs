@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod fork;
+pub mod merge;
 pub mod snap;
 
 use std::ffi::OsStr;

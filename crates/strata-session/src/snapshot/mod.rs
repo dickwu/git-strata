@@ -31,14 +31,16 @@ use strata_types::{
 use crate::seams::is_stop;
 use crate::status::no_such_session;
 use crate::{Result, Sessions};
-use capture::{Capture, Read};
+use capture::Read;
+
+pub(crate) use capture::Capture;
 
 pub use release::{SnapshotRefState, SnapshotRelease};
 
 /// Captures tried before a workspace that keeps changing is refused.
 pub const SNAPSHOT_ATTEMPTS: u32 = 3;
 /// The wait before the second attempt; it doubles for the next one.
-const RETRY_AFTER: Duration = Duration::from_millis(100);
+pub(crate) const RETRY_AFTER: Duration = Duration::from_millis(100);
 
 /// What a caller asks for.
 #[derive(Clone, Debug)]
@@ -103,7 +105,7 @@ impl Sessions<'_> {
     ) -> Result<SnapshotRecord> {
         self.refuse_if_shut_down()?;
         validate_mark_note(ask.note.as_deref())?;
-        let seen = self.snapshot_source(&ask.session)?;
+        let seen = self.active_session(&ask.session, "a snapshot")?;
         let repos: Vec<RepoName> = seen.manifest.repos.keys().cloned().collect();
         self.locks.check_fence(&repos)?;
         let capture = Capture::prepare(self, &seen, trackers)?;
@@ -197,8 +199,8 @@ impl Sessions<'_> {
         }
     }
 
-    /// The record of an active session, as `begin_snapshot` compares it.
-    fn snapshot_source(&self, id: &SessionId) -> Result<SessionRecord> {
+    /// The record of an active session, which `what` needs.
+    pub(crate) fn active_session(&self, id: &SessionId, what: &str) -> Result<SessionRecord> {
         let rec = match self.store.session(id)? {
             Some(r) if r.lifecycle != Lifecycle::Removed => r,
             _ => return Err(no_such_session(id.as_str())),
@@ -218,7 +220,7 @@ impl Sessions<'_> {
                 let lifecycle = format!("{other:?}").to_lowercase();
                 Err(StrataError::new(
                     Code::InvalidInput,
-                    format!("session {id} is {lifecycle}; a snapshot needs an active session"),
+                    format!("session {id} is {lifecycle}; {what} needs an active session"),
                 )
                 .with_detail(json!({
                     "reason": "lifecycle",

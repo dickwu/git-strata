@@ -76,8 +76,19 @@ pub fn take_while(
     s: &Sessions<'_>,
     ask: &SnapshotAsk,
     phases: &[&str],
-    mut meddle: impl FnMut(usize),
+    meddle: impl FnMut(usize),
 ) -> Result<SnapshotRecord> {
+    while_paused(s, phases, || take(s, ask), meddle)
+}
+
+/// Do `work`, and call `meddle(n)` while it waits at `phases[n]`, one phase
+/// after the other.
+pub fn while_paused<T: Send + std::fmt::Debug>(
+    s: &Sessions<'_>,
+    phases: &[&str],
+    work: impl FnOnce() -> T + Send,
+    mut meddle: impl FnMut(usize),
+) -> T {
     let pause = |phase: &str| {
         s.arm(SessionSeam::PauseAt {
             phase: phase.into(),
@@ -86,17 +97,14 @@ pub fn take_while(
     pause(phases[0]);
     std::thread::scope(|scope| {
         let _go_on = Unpause(s);
-        let capture = scope.spawn(|| take(s, ask));
+        let work = scope.spawn(work);
         for (n, phase) in phases.iter().enumerate() {
             let start = Instant::now();
             while !s.wait_paused_timeout(Duration::from_millis(200)) {
-                if capture.is_finished() {
-                    panic!(
-                        "the capture ended before {phase}: {:?}",
-                        capture.join().unwrap()
-                    );
+                if work.is_finished() {
+                    panic!("it ended before {phase}: {:?}", work.join().unwrap());
                 }
-                assert!(start.elapsed() < REACH, "the capture never reached {phase}");
+                assert!(start.elapsed() < REACH, "it never reached {phase}");
             }
             meddle(n);
             if let Some(next) = phases.get(n + 1) {
@@ -104,7 +112,7 @@ pub fn take_while(
             }
             s.release();
         }
-        capture.join().unwrap()
+        work.join().unwrap()
     })
 }
 

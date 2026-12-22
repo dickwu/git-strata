@@ -249,6 +249,29 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_of_a_merge_is_told_from_every_other_manual_one() {
+        let fork = SessionId::try_from("s-k3q7xm2a".to_owned()).unwrap();
+        let merge = CheckpointReason::merge(&fork);
+        assert_eq!(merge.merged_fork(), Some(fork));
+        assert_eq!(merge.snapshot_id(), None);
+        for message in [
+            "s-k3q7xm2a",
+            "merge of",
+            "merge of the parser",
+            "merge of s-k3q7xm2a and more",
+        ] {
+            let reason = CheckpointReason::Manual {
+                message: message.into(),
+            };
+            assert_eq!(reason.merged_fork(), None, "{message:?}");
+            assert!(!reason.is_own(), "{message:?}");
+        }
+        let id = SnapshotId::try_from("snap-k3q7xm2a".to_owned()).unwrap();
+        assert!(merge.is_own() && CheckpointReason::snapshot(&id).is_own());
+        assert!(!CheckpointReason::BeforePublish.is_own());
+    }
+
+    #[test]
     fn uncaptured_caps_the_paths_and_keeps_the_count() {
         let path = |i: usize| RepoPath::try_from(format!("f{i:04}")).unwrap();
         assert_eq!(Uncaptured::of(UncapturedKind::SpecialFiles, []), None);

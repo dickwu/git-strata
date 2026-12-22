@@ -1924,3 +1924,112 @@ no approval moves it. A move to main that waits for the forks of its session
 `notes` says what it waits for instead of what stopped its last attempt.
 
 Tests: `tests/fork.rs` and `tests/fork_failures.rs`.
+
+### Merging a fork
+
+`merge_fork` brings what a fork did into the session it was made from. `src/merge/`
+holds it: `sides.rs` the two sessions and the states they are merged from, `occupied.rs`
+what is in the way of a new file, `staging.rs` the new workspaces, `write.rs` the order
+in which they are put in place.
+
+```rust
+pub struct MergeAsk { pub from: SessionId, pub into: SessionId, pub dry_run: bool, pub keep: Duration }
+pub struct MergeTrackers<'t> { pub parent: SnapshotTrackers<'t>, pub fork: SnapshotTrackers<'t> }
+impl Sessions<'_> {
+    pub fn merge_fork(&self, ask: &MergeAsk, trackers: MergeTrackers<'_>) -> Result<MergeReport>;
+}
+```
+
+**Three sides.** Each repo is a three-way merge (overlay.md "Three-way merge") with the
+parent as `ours` and the fork as `theirs`. The ancestor is the state the fork started
+from (`since: "fork"`), so only what the fork did comes over, and what the parent did
+meanwhile stays. After a merge the ancestor is the state of the fork that was merged
+last (`since: "merge"`): a second merge brings only what is new, and what the parent
+changed about the first one stays. If the parent was restored since, that may have
+taken the first merge back, and all of the fork's work counts again.
+
+**Locks.** The caller holds the queues of both sessions. The lock of a repo is taken
+for building its workspace and again for its swap, one repo at a time.
+
+**`merge_fork`**, in this order:
+
+1. Refuse two sessions that are not both active, a `from` that is no finished fork of
+   `into`, and a parent that has another base tree or `head` in a tracked repo than the
+   fork (`HeadMoved` `parent_moved`). What the parent changed could then not be told from
+   what came with its new base.
+2. A dry run reads both sessions, merges in memory and reports. It writes nothing, not
+   even a checkpoint.
+3. Capture the fork as a snapshot. It is released at the end.
+4. For each repo in which the fork did anything, take the activity baseline of the
+   parent's workspace. Then capture the parent (`before merging <fork>`). Whatever is
+   written there from now on is in the capture, or newer than the baseline.
+5. Merge every repo in memory. A new file whose place in the parent's workspace is taken
+   by something no checkpoint has, such as a file git ignores, is a conflict
+   (`occupied`). With a conflict in any repo the report says `clean: false`, and no
+   workspace is touched.
+6. `Store::begin_merge`. Then build each workspace that changes beside the one it
+   replaces, as a move to the same base: a clone of the live workspace with the merge on
+   top (`overlay::project`), its own admin directory and index. A scan compares it with
+   the merge, path by path (`Corrupt` `merge_state`).
+7. Look at both sessions again. The fork must be as it was captured. With several repos,
+   every workspace of the parent is checked for open files, for shells and for writes
+   after the baseline, so that a merge which cannot finish does not begin.
+8. Swap, one repo after the other, each after that same check under its repo lock. It is
+   the swap of `move_workspace`: move intent, old tree and late-write protection
+   included.
+9. `Store::end_merge`, and a checkpoint `merge of <fork>` in each repo that changed.
+
+**What stays.** The new workspace is a clone of the live one. So `node_modules`, `.env`
+and build caches are in it as the session left them, and a file that the merge does not
+touch keeps its times. For the same reason no directory is exempt from the late-write
+check: a dev server that keeps writing into the workspace has to stop first.
+`install_inputs` names what dependencies are installed from and changed. When the merge
+changes ignore rules, `now_ignored` and `now_visible` name the untracked files whose
+standing changed; the files are as they were. What an earlier sync left open
+(`conflicts`, `retained_generated`) stays open.
+
+**Failures.** An error without `detail.merge` left the parent as it was: what was built
+is gone, and the capture of the parent is released. Only after an uncertain one (`Unknown`,
+such as a full disk) what was built for that repo stays, as after any move. The next move
+of the workspace or the next start collects it, and the capture goes once it expires. An
+error with `detail.merge: {id, merged, not_merged, snapshot, next}` came after the first
+swap began. The repos in
+`merged` have the merge and the others do not, nothing is rolled back, and the same merge
+run again brings the rest. The capture of the parent then stays for `keep`, as it does
+after a merge that replaced a workspace. A failed checkpoint after the swap is only a
+warning.
+
+**Restart.** `recover` settles the move that was cut off like any other: before the swap
+its staging is collected, in the swap the workspace is `Unknown` until a human resolves
+it. Then `Store::end_cut_off_merges` ends the merge. While the last merge into a session
+is in place in some of its repos and not in others, and the fork is still there,
+`SessionStatus` has `half_merged: {from, snapshot, merged, not_merged, fix}`.
+
+**Refusals** (`code` / `detail.reason`): `NoSuchSession` for a session that is unknown or
+removed; `InvalidInput` / `not_a_fork`, `not_the_parent`, `fork_state` or `lifecycle`;
+`HeadMoved` / `parent_moved`; `Busy` / `workspace_changing`, for a write to either session
+that was found; `Corrupt` / `merge_state` or `checkpoint_missing`; and those of a snapshot
+and of a move (`OpenFiles` and others).
+
+`MergeReport` names every repo that both sessions track, changed or not. A repo that was
+added to the parent after the fork has no part in it. `left_out` is what the fork's
+workspaces hold and no checkpoint does; it is not merged.
+
+Tests: `tests/merge.rs` and `tests/merge_failures.rs`.
+
+### Comparing forks
+
+`src/compare.rs` says what a fork did since it was made, for the daemon's `compare`:
+
+- `fork_start(fork)` is the state a finished fork started from, read from its own first
+  checkpoint. `snapshot_state(record)` is the state a snapshot holds. Both are a
+  `WorkState`: by repo the base, the `head` and the changes on top, which is enough to
+  build the workspaces again.
+- `work_since(start, now)` gives by repo the `files` that differ, with the lines added
+  and removed, the `install_inputs` among them and what these mean in `packages`
+  (deps.md §5.13a).
+
+Both ends come from the store. No workspace is read, so an answer cannot mix two
+moments.
+
+Tests: `tests/compare.rs`.

@@ -9,15 +9,18 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strata_apfs::RenameMode;
+use strata_deps::OpenFile;
+use strata_gitio::Git;
 use strata_overlay::{Base, Overlay, RebaseOptions, WorkspaceRef};
-use strata_store::{Health, Lifecycle, MoveIntent, MoveState};
+use strata_store::{Health, Lifecycle, MoveBaseline, MoveIntent, MoveState};
 use strata_types::{
-    BaseGen, CheckpointId, CheckpointReason, Code, CommitOid, OverlayEntry, RepoConfig, RepoId,
-    RepoName, RepoPath, RetainedGenerated, SessionId, StrataError,
+    BaseGen, CheckpointId, CheckpointReason, Code, CommitOid, DepsSetId, OverlayEntry, RepoConfig,
+    RepoId, RepoName, RepoPath, RetainedGenerated, SessionId, StrataError,
 };
 
 use crate::carry::{Carried, Carry};
 use crate::new::pin_ref;
+use crate::observe::Observed;
 use crate::scene::{Scene, SceneOp, cause_of, unknown_error};
 use crate::seams::is_stop;
 use crate::status::{no_such_session, non_empty_dir};
@@ -63,7 +66,7 @@ fn obj(v: Value) -> Map<String, Value> {
     }
 }
 
-fn set_detail(e: &mut StrataError, key: &str, v: Value) {
+pub(crate) fn set_detail(e: &mut StrataError, key: &str, v: Value) {
     match &mut e.detail {
         Some(Value::Object(m)) => {
             m.insert(key.into(), v);
@@ -77,7 +80,7 @@ fn exists(p: &Path) -> bool {
 }
 
 /// Removes the in-progress mark on return, including on a panic.
-struct LiveMove<'s> {
+pub(crate) struct LiveMove<'s> {
     set: &'s std::sync::Mutex<BTreeSet<(SessionId, RepoName)>>,
     key: (SessionId, RepoName),
 }
@@ -92,12 +95,54 @@ impl Drop for LiveMove<'_> {
 }
 
 /// One move in progress: what the failure paths need.
-struct Mv<'m> {
-    session: &'m SessionId,
-    name: &'m RepoName,
-    n: u64,
-    staging: PathBuf,
-    shadow_dir: PathBuf,
+pub(crate) struct Mv<'m> {
+    pub(crate) session: &'m SessionId,
+    pub(crate) name: &'m RepoName,
+    pub(crate) n: u64,
+    pub(crate) staging: PathBuf,
+    pub(crate) shadow_dir: PathBuf,
+}
+
+/// A move whose staging is built. What is left is to look at the workspace
+/// once more ([`Sessions::recheck`]) and to swap ([`Sessions::swap_in`]).
+pub(crate) struct Prepared<'p> {
+    pub(crate) mv: Mv<'p>,
+    pub(crate) cfg: &'p RepoConfig,
+    pub(crate) git: &'p Git,
+    pub(crate) ws: PathBuf,
+    pub(crate) root: PathBuf,
+    /// The staging's name in `root`.
+    pub(crate) sname: String,
+    /// The admin dir of the generation that is replaced.
+    pub(crate) old_admin: PathBuf,
+    pub(crate) old: Base,
+    pub(crate) from_head: CommitOid,
+    pub(crate) to: BaseGen,
+    pub(crate) head: CommitOid,
+    /// The workspace's changes in the checkpoint taken before the move.
+    pub(crate) entries: Vec<OverlayEntry>,
+    pub(crate) deps_dirs: Vec<RepoPath>,
+    pub(crate) ignorecase: bool,
+    /// What the workspace has to say about the move once it is in place.
+    pub(crate) conflicts: Vec<RepoPath>,
+    /// Ignored entries that stay in the old tree, and those that were taken
+    /// over. No record of these: judged by the start of the move.
+    pub(crate) uncarried: Vec<RepoPath>,
+    pub(crate) carried: Option<Carried>,
+    pub(crate) consume: Option<u64>,
+    pub(crate) started: SystemTime,
+    /// What nothing in the workspace may be newer than, except in an
+    /// `Explicit` move.
+    pub(crate) baseline: Option<&'p MoveBaseline>,
+    /// With a baseline: an agent asked for the move, not the daemon.
+    pub(crate) agent: bool,
+    pub(crate) _live: LiveMove<'p>,
+}
+
+/// The tree a swap replaced, while something in it is still needed.
+pub(crate) struct Swapped {
+    pub(crate) old_tree: Option<PathBuf>,
+    pub(crate) old_holders: Vec<OpenFile>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,6 +176,19 @@ impl Sessions<'_> {
             .lock()
             .unwrap_or_else(|x| x.into_inner())
             .contains(&(session.clone(), repo.clone()))
+    }
+
+    /// Mark a move of `repo` as one this process works on.
+    pub(crate) fn live_move(&self, session: &SessionId, repo: &RepoName) -> LiveMove<'_> {
+        let key = (session.clone(), repo.clone());
+        self.live_moves
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .insert(key.clone());
+        LiveMove {
+            set: &self.live_moves,
+            key,
+        }
     }
 
     /// §5.7. The caller holds `repo`'s write lock and built `new_base`.
@@ -501,44 +559,7 @@ impl Sessions<'_> {
             return Err(open_files_error(&ws.path, holders));
         }
         // 9.
-        let intents: Vec<MoveIntent> = self
-            .store
-            .move_intents(session)?
-            .into_iter()
-            .filter(|i| i.repo == name)
-            .collect();
-        for i in &intents {
-            if i.state == MoveState::Swapping {
-                return Err(invalid(
-                    "move_awaiting_recover",
-                    format!(
-                        "move {} of {session}/{name} stopped in its swap; it waits for recover",
-                        i.n
-                    ),
-                    obj(json!({ "n": i.n, "staging": i.staging })),
-                ));
-            }
-        }
-        for i in &intents {
-            match i.state {
-                MoveState::Preparing => {
-                    self.collect_leftover(&i.staging, &shadow_dir, i.n)?;
-                    self.store.set_move_state(
-                        session,
-                        &name,
-                        i.n,
-                        MoveState::Preparing,
-                        MoveState::Abandoned,
-                        None,
-                        SystemTime::now(),
-                    )?;
-                }
-                MoveState::Abandoned if exists(&i.staging) => {
-                    self.collect_leftover(&i.staging, &shadow_dir, i.n)?;
-                }
-                _ => {}
-            }
-        }
+        self.collect_stopped_moves(session, &name, &shadow_dir)?;
 
         // ---- Phase B: the bases.
         let old = self.base_of(&old_gen)?;
@@ -616,14 +637,7 @@ impl Sessions<'_> {
 
         // ---- Phase D: the intent and the staging.
         // 12.
-        self.live_moves
-            .lock()
-            .unwrap_or_else(|x| x.into_inner())
-            .insert((session.clone(), name.clone()));
-        let _live = LiveMove {
-            set: &self.live_moves,
-            key: (session.clone(), name.clone()),
-        };
+        let live = self.live_move(session, &name);
         let sname = format!("{MOVE_STAGING_PREFIX}{name}-{}", random_hex(8));
         let staging = root.join(&sname);
         let started = SystemTime::now();
@@ -708,64 +722,184 @@ impl Sessions<'_> {
             Ok(x) => x,
             Err(e) => return Err(self.prepare_failed(&mv, "prepare", e)),
         };
+        let p = Prepared {
+            mv,
+            cfg,
+            git,
+            ws: ws.path.clone(),
+            root,
+            sname,
+            old_admin,
+            old,
+            from_head,
+            to: new_base,
+            head,
+            entries: cp.entries,
+            deps_dirs: d,
+            ignorecase,
+            conflicts: rebased.conflicts,
+            uncarried,
+            carried: Some(carried),
+            consume,
+            started,
+            baseline: auto,
+            agent: agent.is_some(),
+            _live: live,
+        };
+        self.recheck(&p, &observed)
+            .map_err(|e| self.prepare_failed(&p.mv, "recheck", e))?;
+        let Swapped {
+            old_tree,
+            old_holders,
+        } = self.swap_in(&p, &observed)?;
+        Ok(MoveReport {
+            session: session.clone(),
+            repo: name.clone(),
+            from: old_gen,
+            from_head: p.from_head,
+            to: p.to,
+            head: p.head,
+            checkpoint: Some(cp.id),
+            dropped: rebased.dropped,
+            conflicts: p.conflicts,
+            retained_generated,
+            lww: rebased.lww,
+            uncarried: p.uncarried,
+            warnings: crate::cwd::held_warnings(old_tree.as_deref(), &old_holders),
+            old_tree,
+        })
+    }
 
-        // 14. recheck.
-        let rechecked = (|| -> Result<Vec<strata_deps::OpenFile>> {
-            observed.step("recheck");
-            self.store.set_move_phase(session, &name, n, "recheck")?;
-            self.seams.hit("move.recheck", Some(&name))?;
-            if let Some(b) = auto {
-                // G4 step 14, an early-out only: G2's walk again, then one
-                // scan of the whole workspace and the staging.
-                let changed = match crate::activity::changed_since(&ws.path, b) {
-                    Ok(v) => v,
-                    Err(e) if crate::activity::stopped(&e) => return Err(e),
-                    Err(e) => vec![format!("(walk error: {})", e.message)],
-                };
-                if !changed.is_empty() {
-                    let shown: Vec<&String> = changed.iter().take(20).collect();
-                    return Err(auto_defer(
-                        "changed_during_move",
-                        json!({ "paths": shown, "count": changed.len() }),
-                    ));
+    /// §5.7 step 9: take away what earlier moves of `repo` left behind. One
+    /// that stopped in its swap waits for `recover`.
+    pub(crate) fn collect_stopped_moves(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        shadow_dir: &Path,
+    ) -> Result<()> {
+        let intents: Vec<MoveIntent> = self
+            .store
+            .move_intents(session)?
+            .into_iter()
+            .filter(|i| i.repo == *repo)
+            .collect();
+        for i in &intents {
+            if i.state == MoveState::Swapping {
+                return Err(invalid(
+                    "move_awaiting_recover",
+                    format!(
+                        "move {} of {session}/{repo} stopped in its swap; it waits for recover",
+                        i.n
+                    ),
+                    obj(json!({ "n": i.n, "staging": i.staging })),
+                ));
+            }
+        }
+        for i in &intents {
+            match i.state {
+                MoveState::Preparing => {
+                    self.collect_leftover(&i.staging, shadow_dir, i.n)?;
+                    self.store.set_move_state(
+                        session,
+                        repo,
+                        i.n,
+                        MoveState::Preparing,
+                        MoveState::Abandoned,
+                        None,
+                        SystemTime::now(),
+                    )?;
                 }
-                if agent.is_none() {
-                    let mut h = strata_deps::open_files(&ws.path)?;
-                    h.extend(strata_deps::open_files(&staging)?);
-                    return Ok(h);
+                MoveState::Abandoned if exists(&i.staging) => {
+                    self.collect_leftover(&i.staging, shadow_dir, i.n)?;
                 }
+                _ => {}
             }
-            let mut h = held_dirs(&ws.path, &d, auto.is_none() || agent.is_some())?;
-            h.extend(held_dirs(&staging, &d, auto.is_none() || agent.is_some())?);
-            Ok(h)
-        })();
-        match rechecked {
-            Ok(h) if h.is_empty() => {}
-            Ok(h) if auto.is_some() && agent.is_none() => {
-                let e = open_files_error(&ws.path, h);
-                let e = auto_defer("open_files", e.detail.unwrap_or(Value::Null));
-                return Err(self.prepare_failed(&mv, "recheck", e));
+        }
+        Ok(())
+    }
+
+    /// §5.7 step 14: nothing was written to the workspace since the baseline,
+    /// and nothing holds what the swap replaces. The caller holds the repo's
+    /// lock, and gives a refusal to `prepare_failed`.
+    pub(crate) fn recheck(&self, p: &Prepared<'_>, observed: &Observed) -> Result<()> {
+        let (ws, staging, d) = (&p.ws, &p.mv.staging, &p.deps_dirs);
+        observed.step("recheck");
+        self.store
+            .set_move_phase(p.mv.session, p.mv.name, p.mv.n, "recheck")?;
+        self.seams.hit("move.recheck", Some(p.mv.name))?;
+        if let Some(b) = p.baseline {
+            // G4 step 14, an early-out only: G2's walk again, then one
+            // scan of the whole workspace and the staging.
+            let changed = match crate::activity::changed_since(ws, b) {
+                Ok(v) => v,
+                Err(e) if crate::activity::stopped(&e) => return Err(e),
+                Err(e) => vec![format!("(walk error: {})", e.message)],
+            };
+            if !changed.is_empty() {
+                let shown: Vec<&String> = changed.iter().take(20).collect();
+                return Err(auto_defer(
+                    "changed_during_move",
+                    json!({ "paths": shown, "count": changed.len() }),
+                ));
             }
-            Ok(h) => {
-                return Err(self.prepare_failed(&mv, "recheck", open_files_error(&ws.path, h)));
+            if !p.agent {
+                let mut h = strata_deps::open_files(ws)?;
+                h.extend(strata_deps::open_files(staging)?);
+                if h.is_empty() {
+                    return Ok(());
+                }
+                let e = open_files_error(ws, h);
+                return Err(auto_defer("open_files", e.detail.unwrap_or(Value::Null)));
             }
-            Err(e) => return Err(self.prepare_failed(&mv, "recheck", e)),
+        }
+        let mut h = held_dirs(ws, d, true)?;
+        h.extend(held_dirs(staging, d, true)?);
+        if !h.is_empty() {
+            return Err(open_files_error(ws, h));
         }
         // Final Explicit/Agent cwd check, under the lock immediately before
         // making the intent Swapping. Any refusal still cleans up preparation.
-        if (auto.is_none() || agent.is_some())
-            && let Err(e) = crate::cwd::check_holders(&ws.path)
-        {
-            return Err(self.prepare_failed(&mv, "recheck", e));
-        }
+        crate::cwd::check_holders(ws)
+    }
+
+    /// §5.7 steps 15 to 20: put the staging in place, and judge the tree it
+    /// replaced. The caller holds the repo's lock and has just rechecked.
+    pub(crate) fn swap_in(&self, p: &Prepared<'_>, observed: &Observed) -> Result<Swapped> {
+        let Prepared {
+            mv,
+            cfg,
+            git,
+            ws,
+            root,
+            sname,
+            old_admin,
+            old,
+            from_head,
+            to: new_base,
+            head,
+            entries,
+            deps_dirs: d,
+            conflicts,
+            uncarried,
+            started,
+            ..
+        } = p;
+        let Mv {
+            session,
+            name,
+            staging,
+            ..
+        } = mv;
+        let n = mv.n;
         // 15.
         match self.store.set_move_state(
             session,
-            &name,
+            name,
             n,
             MoveState::Preparing,
             MoveState::Swapping,
-            Some(&rebased.conflicts),
+            Some(conflicts),
             SystemTime::now(),
         ) {
             Ok(true) => {}
@@ -775,54 +909,54 @@ impl Sessions<'_> {
                     format!("move {n} of {session}/{name} left Preparing meanwhile"),
                 )
                 .with_detail(json!({ "reason": "intent_changed", "n": n }));
-                return Err(self.prepare_failed(&mv, "recheck", e));
+                return Err(self.prepare_failed(mv, "recheck", e));
             }
-            Err(e) => return Err(self.prepare_failed(&mv, "recheck", e)),
+            Err(e) => return Err(self.prepare_failed(mv, "recheck", e)),
         }
 
         // ---- Phase E: the swap.
         let mut phase = "swap";
         let swapped = (|| -> Result<()> {
             observed.step("swap");
-            self.store.set_move_phase(session, &name, n, "swap")?;
-            self.seams.hit("move.swap", Some(&name))?;
+            self.store.set_move_phase(session, name, n, "swap")?;
+            self.seams.hit("move.swap", Some(name))?;
             strata_apfs::rename_rooted(
-                &root,
+                root,
                 &rp(sname.clone()),
                 &rp(name.as_str()),
                 RenameMode::Swap,
             )?;
-            strata_apfs::full_fsync(&strata_apfs::open_root(&root)?)?;
+            strata_apfs::full_fsync(&strata_apfs::open_root(root)?)?;
             phase = "pin";
             observed.step("pin");
-            self.store.set_move_phase(session, &name, n, "pin")?;
-            self.seams.hit("move.pin", Some(&name))?;
-            git.update_ref(&pin_ref(session), &head, Some(&from_head))?;
+            self.store.set_move_phase(session, name, n, "pin")?;
+            self.seams.hit("move.pin", Some(name))?;
+            git.update_ref(&pin_ref(session), head, Some(from_head))?;
             phase = "record";
             observed.step("record");
-            self.store.set_move_phase(session, &name, n, "record")?;
-            self.seams.hit("move.record", Some(&name))?;
+            self.store.set_move_phase(session, name, n, "record")?;
+            self.seams.hit("move.record", Some(name))?;
             self.store.finish_move_consuming(
                 session,
-                &name,
+                name,
                 n,
-                &rebased.conflicts,
+                conflicts,
                 SystemTime::now(),
-                consume,
+                p.consume,
             )
         })();
         if let Err(e) = swapped {
             if is_stop(&e) {
                 return Err(e);
             }
-            let kept = vec![ws.path.clone(), staging.clone()];
+            let kept = vec![ws.clone(), staging.clone()];
             let mut extra = Map::new();
             extra.insert("repo".into(), json!(name.as_str()));
             extra.insert("n".into(), json!(n));
             let err = unknown_error(
                 SceneOp::Move,
                 session,
-                Some(&name),
+                Some(name),
                 phase,
                 cause_of(&e),
                 &kept,
@@ -830,15 +964,15 @@ impl Sessions<'_> {
             );
             let scene = Scene {
                 op: SceneOp::Move,
-                session: session.clone(),
-                repo: Some(name.clone()),
+                session: (*session).clone(),
+                repo: Some((*name).clone()),
                 phase: phase.to_string(),
                 at: SystemTime::now(),
                 kept,
                 error: err.clone(),
             };
             if let Ok(v) = serde_json::to_value(&scene) {
-                let _ = self.store.fail_move(session, &name, n, &v, scene.at);
+                let _ = self.store.fail_move(session, name, n, &v, scene.at);
             }
             return Err(err);
         }
@@ -847,11 +981,11 @@ impl Sessions<'_> {
         // `old_tree` and status.
         observed.step("old_tree");
         let mut old_holders = Vec::new();
-        let old_tree = match self.seams.hit("move.old_tree", Some(&name)) {
+        let old_tree = match self.seams.hit("move.old_tree", Some(name)) {
             Err(e) if is_stop(&e) => return Err(e),
             Err(_) => Some(staging.clone()),
             Ok(()) => {
-                let held = match strata_deps::open_files(&staging) {
+                let held = match strata_deps::open_files(staging) {
                     Ok(holders) => {
                         old_holders = holders;
                         !old_holders.is_empty()
@@ -864,10 +998,10 @@ impl Sessions<'_> {
                 // also held to the activity baseline; a change (or a walk
                 // error) keeps it for good, with the late-write notice.
                 let mut unjudged = false;
-                let late = match auto {
+                let late = match p.baseline {
                     None => false,
                     Some(b) => {
-                        let v = match crate::activity::changed_since(&staging, b) {
+                        let v = match crate::activity::changed_since(staging, b) {
                             Ok(v) => v,
                             Err(e) if crate::activity::stopped(&e) => {
                                 unjudged = true;
@@ -877,8 +1011,8 @@ impl Sessions<'_> {
                         };
                         if !v.is_empty() {
                             let moved = MoveIntent {
-                                session: session.clone(),
-                                repo: name.clone(),
+                                session: (*session).clone(),
+                                repo: (*name).clone(),
                                 n,
                                 to: new_base.clone(),
                                 head: head.clone(),
@@ -887,7 +1021,7 @@ impl Sessions<'_> {
                                 state: MoveState::Done,
                                 conflicts: None,
                                 old_tree: None,
-                                started,
+                                started: *started,
                                 ended: Some(SystemTime::now()),
                             };
                             self.late_notice(&moved, &v, "late_writes");
@@ -897,27 +1031,27 @@ impl Sessions<'_> {
                 };
                 let unchanged = !unjudged
                     && !late
-                    && self.tree_matches(session, &name, cfg, &staging, &old, &cp.entries)
+                    && self.tree_matches(session, name, cfg, staging, old, entries)
                     && untouched(
-                        &staging,
-                        &old,
-                        &cp.entries,
-                        &d,
+                        staging,
+                        old,
+                        entries,
+                        d,
                         cfg,
-                        ignorecase,
-                        Some(&carried),
-                        started,
+                        p.ignorecase,
+                        p.carried.as_ref(),
+                        *started,
                     );
                 unjudged |= strata_apfs::walk_stopped();
                 if !held && unchanged && !unjudged && uncarried.is_empty() {
-                    let gone = self.store.retire_dir(&staging).is_ok() && {
-                        let _ = self.retire_present(&old_admin);
+                    let gone = self.store.retire_dir(staging).is_ok() && {
+                        let _ = self.retire_present(old_admin);
                         true
                     };
                     if gone { None } else { Some(staging.clone()) }
                 } else {
                     if !uncarried.is_empty() || (!unjudged && !unchanged) {
-                        let _ = self.store.set_old_tree(session, &name, n, &staging);
+                        let _ = self.store.set_old_tree(session, name, n, staging);
                     }
                     Some(staging.clone())
                 }
@@ -926,7 +1060,7 @@ impl Sessions<'_> {
         // 20. earlier trees kept only because they were held (status-perf
         // A1; new-lock §15.5: inline, a foreground judgement).
         if let Ok(all) = self.store.move_intents(session) {
-            for i in all.iter().filter(|i| i.repo == name) {
+            for i in all.iter().filter(|i| i.repo == **name) {
                 if i.n == n || i.state != MoveState::Done || i.old_tree.is_some() {
                     continue;
                 }
@@ -934,26 +1068,14 @@ impl Sessions<'_> {
             }
         }
         // new-lock §3.3: only this repo's trees changed.
-        self.forget_old_trees_of(session, &name);
+        self.forget_old_trees_of(session, name);
         // G4 item 4: every `Auto` tree still kept gets its next Q pass;
         // invalidating verdicts above preserves other repos' queued retries.
         self.queue_auto_trees(session);
 
-        Ok(MoveReport {
-            session: session.clone(),
-            repo: name,
-            from: old_gen,
-            from_head,
-            to: new_base,
-            head,
-            checkpoint: Some(cp.id),
-            dropped: rebased.dropped,
-            conflicts: rebased.conflicts,
-            retained_generated,
-            lww: rebased.lww,
-            uncarried,
-            warnings: crate::cwd::held_warnings(old_tree.as_deref(), &old_holders),
+        Ok(Swapped {
             old_tree,
+            old_holders,
         })
     }
 
@@ -1074,13 +1196,7 @@ impl Sessions<'_> {
         if !self.tree_matches(&i.session, &i.repo, cfg, &path, &base, &cp.entries) {
             return Ok(false);
         }
-        let mut dset: BTreeSet<RepoPath> = cfg.deps_dirs.iter().cloned().collect();
-        for deps in [&cp.base.deps, &i.to.deps] {
-            if let Some(set) = strata_deps::find_set(self.store, &i.repo, deps)? {
-                dset.extend(set.dirs.iter().cloned());
-            }
-        }
-        let d: Vec<RepoPath> = dset.into_iter().collect();
+        let d = self.deps_dirs(&i.repo, cfg, &[&cp.base.deps, &i.to.deps])?;
         let fold = self
             .git(&i.repo)?
             .read_index(&path)
@@ -1102,6 +1218,23 @@ impl Sessions<'_> {
             carried.as_ref(),
             i.started,
         ))
+    }
+
+    /// Every directory that dependencies are in: the configured ones, and
+    /// those of the sets `deps`.
+    pub(crate) fn deps_dirs(
+        &self,
+        repo: &RepoName,
+        cfg: &RepoConfig,
+        deps: &[&DepsSetId],
+    ) -> Result<Vec<RepoPath>> {
+        let mut dirs: BTreeSet<RepoPath> = cfg.deps_dirs.iter().cloned().collect();
+        for deps in deps {
+            if let Some(set) = strata_deps::find_set(self.store, repo, deps)? {
+                dirs.extend(set.dirs.iter().cloned());
+            }
+        }
+        Ok(dirs.into_iter().collect())
     }
 
     /// Retire `p` unless it is already gone.
@@ -1155,7 +1288,7 @@ impl Sessions<'_> {
     /// §5.7 "第 13 步的失败": a named code refuses the move (staging taken
     /// away, intent Refused); an Unknown, or a failed take-away, leaves the
     /// staging and the Preparing intent for a later collection.
-    fn prepare_failed(&self, mv: &Mv<'_>, phase: &str, e: StrataError) -> StrataError {
+    pub(crate) fn prepare_failed(&self, mv: &Mv<'_>, phase: &str, e: StrataError) -> StrataError {
         if is_stop(&e) {
             return e;
         }
@@ -1322,7 +1455,7 @@ fn sorted(mut v: Vec<OverlayEntry>) -> Vec<OverlayEntry> {
 }
 
 /// Open files under each existing `dir/<d>`.
-fn held_dirs(dir: &Path, d: &[RepoPath], defer_cwd: bool) -> Result<Vec<strata_deps::OpenFile>> {
+pub(crate) fn held_dirs(dir: &Path, d: &[RepoPath], defer_cwd: bool) -> Result<Vec<OpenFile>> {
     let mut out = Vec::new();
     for p in d {
         let full = dir.join(p.as_str());
@@ -1376,7 +1509,7 @@ pub fn auto_deferral(e: &StrataError) -> Option<(String, Value)> {
     Some((reason, d["defer"]["detail"].clone()))
 }
 
-fn open_files_error(ws: &Path, holders: Vec<strata_deps::OpenFile>) -> StrataError {
+pub(crate) fn open_files_error(ws: &Path, holders: Vec<OpenFile>) -> StrataError {
     let pids: BTreeSet<i32> = holders.iter().map(|h| h.pid).collect();
     StrataError::new(
         Code::OpenFiles,

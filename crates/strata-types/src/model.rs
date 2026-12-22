@@ -81,6 +81,7 @@ pub enum CheckpointReason {
 }
 
 const SNAPSHOT_MESSAGE: &str = "snapshot ";
+const MERGE_MESSAGE: &str = "merge of ";
 
 impl CheckpointReason {
     /// The reason of a checkpoint a snapshot records. It is a manual one, so
@@ -91,13 +92,34 @@ impl CheckpointReason {
         }
     }
 
-    /// The snapshot that recorded this checkpoint. Its message is strata's
-    /// own and says nothing about the work, so no publish may quote it.
+    /// The snapshot that recorded this checkpoint.
     pub fn snapshot_id(&self) -> Option<SnapshotId> {
         let Self::Manual { message } = self else {
             return None;
         };
         SnapshotId::try_from(message.strip_prefix(SNAPSHOT_MESSAGE)?.to_owned()).ok()
+    }
+
+    /// The reason of the first checkpoint after a merge of `fork`. A manual
+    /// one, like [`CheckpointReason::snapshot`].
+    pub fn merge(fork: &SessionId) -> Self {
+        Self::Manual {
+            message: format!("{MERGE_MESSAGE}{fork}"),
+        }
+    }
+
+    /// The fork whose merge recorded this checkpoint.
+    pub fn merged_fork(&self) -> Option<SessionId> {
+        let Self::Manual { message } = self else {
+            return None;
+        };
+        SessionId::try_from(message.strip_prefix(MERGE_MESSAGE)?.to_owned()).ok()
+    }
+
+    /// Whether the message is strata's own. It says nothing about the work, so
+    /// no publish may quote it.
+    pub fn is_own(&self) -> bool {
+        self.snapshot_id().is_some() || self.merged_fork().is_some()
     }
 }
 

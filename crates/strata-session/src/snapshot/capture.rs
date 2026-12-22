@@ -61,9 +61,9 @@ struct Source<'a, 't> {
 }
 
 /// What one read of a workspace saw.
-pub(super) struct Read {
+pub(crate) struct Read {
     /// Against the base, by path.
-    entries: Vec<OverlayEntry>,
+    pub(crate) entries: Vec<OverlayEntry>,
     pub(super) left_out: LeftOut,
     /// Files that were written while they were read, or that a process has
     /// mapped writable: no content is proven for them.
@@ -75,7 +75,7 @@ pub(super) struct Read {
 }
 
 impl Read {
-    pub(super) fn uncaptured(&self) -> Vec<Uncaptured> {
+    pub(crate) fn uncaptured(&self) -> Vec<Uncaptured> {
         self.left_out
             .iter()
             .filter_map(|(kind, paths)| Uncaptured::of(*kind, paths.iter().cloned()))
@@ -135,7 +135,7 @@ fn still_changing(e: &StrataError) -> bool {
 }
 
 /// Every workspace of one session.
-pub(super) struct Capture<'a, 't> {
+pub(crate) struct Capture<'a, 't> {
     sessions: &'a Sessions<'a>,
     seen: &'a SessionRecord,
     repos: Vec<RepoName>,
@@ -145,7 +145,7 @@ pub(super) struct Capture<'a, 't> {
 impl<'a, 't> Capture<'a, 't> {
     /// Check that every workspace is one strata can answer for. Writes
     /// nothing.
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         sessions: &'a Sessions<'a>,
         seen: &'a SessionRecord,
         mut trackers: SnapshotTrackers<'t>,
@@ -196,7 +196,7 @@ impl<'a, 't> Capture<'a, 't> {
     }
 
     /// Read every repo without writing anything anywhere.
-    pub(super) fn survey(&self) -> Result<BTreeMap<RepoName, Read>> {
+    pub(crate) fn survey(&self) -> Result<BTreeMap<RepoName, Read>> {
         self.each("snapshot.survey", |repo, src| self.read(repo, src))
     }
 

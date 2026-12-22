@@ -5,7 +5,7 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use strata_deps::{Hold, OpenFile};
-use strata_types::{Code, RepoName, RepoPath, StrataError};
+use strata_types::{Code, RepoName, RepoPath, SessionManifest, StrataError};
 
 #[derive(Clone, Debug, Default)]
 pub struct MoveCwd {
@@ -81,13 +81,31 @@ pub fn inside(cwd: &Path, root: &Path) -> bool {
     }
 }
 
+/// The workspace of `manifest`, one of `repos`, that `cwd` is in. The tree a
+/// move replaced counts as the workspace that is there now.
+pub fn caller_in<'m>(
+    store: &strata_store::Store,
+    manifest: &'m SessionManifest,
+    repos: &[RepoName],
+    cwd: &Path,
+) -> Result<Option<&'m Path>> {
+    let intents = store.move_intents(&manifest.id)?;
+    let found = repos.iter().find_map(|repo| {
+        let ws = &manifest.repos.get(repo)?.path;
+        let mut old = intents.iter().filter(|i| i.repo == *repo);
+        let in_old = old.any(|i| inside(cwd, i.old_tree.as_ref().unwrap_or(&i.staging)));
+        (inside(cwd, ws) || in_old).then_some(ws.as_path())
+    });
+    Ok(found)
+}
+
 pub fn refuse_caller(
     cwd: &Path,
     session: &str,
     workspace: &Path,
     request: &serde_json::Value,
 ) -> StrataError {
-    let mut fix = format!("cd ~ && git-strata sync --session {session}");
+    let mut fix = format!("git-strata sync --session {session}");
     for (field, flag) in [
         ("repos", "--repo"),
         ("resolved", "--resolved"),
@@ -117,14 +135,26 @@ pub fn refuse_caller(
             fix.push_str(&format!(" {flag}"));
         }
     }
+    refuse_caller_in(cwd, session, workspace, "sync", &fix)
+}
+
+/// The caller stands in a workspace that `what` may replace. `again` is the
+/// command to run from somewhere else.
+pub fn refuse_caller_in(
+    cwd: &Path,
+    session: &str,
+    workspace: &Path,
+    what: &str,
+    again: &str,
+) -> StrataError {
     StrataError::new(
         Code::OpenFiles,
-        "the caller's cwd is in a workspace that sync may replace",
+        format!("the caller's cwd is in a workspace that {what} may replace"),
     )
     .with_detail(
         json!({"reason":"caller_cwd", "session":session,"workspace":workspace,
             "cwd":std::fs::canonicalize(cwd).unwrap_or_else(|_|cwd.to_path_buf()),
-            "fix":fix}),
+            "fix":format!("cd ~ && {again}")}),
     )
 }
 

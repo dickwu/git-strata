@@ -183,7 +183,7 @@ pub fn choose(ctx: &Ctx, group: &ReleaseGroup, messages: &Messages) -> Result<Ch
             if u64::from(cp.id) <= after || u64::from(cp.id) > through {
                 continue;
             }
-            if cp.reason.snapshot_id().is_some() {
+            if cp.reason.is_own() {
                 continue;
             }
             if let CheckpointReason::Manual { message } = cp.reason {
