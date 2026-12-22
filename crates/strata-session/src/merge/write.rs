@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use strata_overlay::{Merge, WorkspaceRef};
@@ -42,11 +42,6 @@ struct Progress {
 fn lend<'b>(trackers: &'b mut SnapshotTrackers<'_>) -> SnapshotTrackers<'b> {
     let each = trackers.iter_mut();
     each.map(|(repo, t)| (repo.clone(), &mut **t)).collect()
-}
-
-fn is_lock_wait(e: &StrataError) -> bool {
-    let reason = e.detail.as_ref().map(|d| &d["reason"]);
-    e.code == Code::Busy && reason == Some(&json!("lock_wait"))
 }
 
 impl Sessions<'_> {
@@ -300,29 +295,25 @@ impl Sessions<'_> {
         let p = &built.prepared;
         let mv = &p.mv;
         let observed = moving(mv.session, mv.name);
-        let until = Instant::now() + LOCK_PATIENCE;
-        loop {
-            let mut began = false;
-            let swapped = self.with_lock(mv.name, || {
-                began = true;
-                let ready = self.seams.hit("merge.swap", Some(mv.name));
-                ready
-                    .and_then(|()| self.recheck(p, &observed))
-                    .map_err(|e| self.prepare_failed(mv, "recheck", e))?;
-                done.swapping = true;
-                self.swap_in(p, &observed)
-            });
-            match swapped {
-                // The rest of a merge that is half in place is worth a wait.
-                Err(e) if !began => {
-                    let waits = done.swapping && is_lock_wait(&e) && Instant::now() < until;
-                    if !waits {
-                        return Err(self.prepare_failed(mv, "recheck", e));
-                    }
-                }
-                swapped => return swapped,
+        // The rest of a merge that is half in place is worth a longer wait.
+        let patience = done.swapping.then_some(LOCK_PATIENCE);
+        let mut began = false;
+        let swapped = self.with_lock_for(mv.name, patience, || {
+            began = true;
+            let ready = self.seams.hit("merge.swap", Some(mv.name));
+            ready
+                .and_then(|()| self.recheck(p, &observed))
+                .map_err(|e| self.prepare_failed(mv, "recheck", e))?;
+            done.swapping = true;
+            self.swap_in(p, &observed)
+        });
+        swapped.map_err(|e| {
+            if began {
+                e
+            } else {
+                self.prepare_failed(mv, "recheck", e)
             }
-        }
+        })
     }
 
     /// Take away what was built and will not be used. Only directories of the

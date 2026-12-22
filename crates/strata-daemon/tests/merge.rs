@@ -6,7 +6,6 @@
 mod support;
 
 use std::fs;
-use std::time::Duration;
 
 use serde_json::{Value, json};
 use strata_daemon::handlers::Server;
@@ -323,7 +322,7 @@ fn a_merge_keeps_both_sessions_to_itself() {
         std::thread::scope(|s| {
             let _go_on = Unpause(d);
             let merge = s.spawn(|| pair.merge(&Server::new(d, trackers)));
-            assert!(d.sessions.wait_paused_timeout(Duration::from_secs(60)));
+            assert!(d.sessions.wait_paused_timeout(LONG));
             for id in [&pair.parent, &pair.fork] {
                 let ask = json!({ "session": id, "repo": "tool", "paths": [], "reason": { "kind": "Manual", "message": "work" } });
                 let no = call(server, "checkpoint", ask);
@@ -333,6 +332,71 @@ fn a_merge_keeps_both_sessions_to_itself() {
             ok(merge.join().unwrap());
         });
         assert!(ws(&core, &pair.parent, "tool").join("new.txt").exists());
+    });
+}
+
+/// Up to its first swap a merge has changed nothing. So it waits for a repo
+/// that something else writes to as long as any request, and gives up.
+#[test]
+fn a_busy_repo_ends_a_merge_that_has_changed_nothing() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, trackers, server| {
+        let pair = Pair::new(&core, server, &["tool"]);
+        put(&core, &pair.fork, "tool", "new.txt", "from the fork\n");
+        let phase = "merge.verify".into();
+        d.sessions.arm(SessionSeam::PauseAt { phase });
+        let no = std::thread::scope(|s| {
+            let _go_on = Unpause(d);
+            let merge = s.spawn(|| pair.merge(&Server::new(d, trackers)));
+            assert!(d.sessions.wait_paused_timeout(LONG));
+            let busy = holding(s, |hold| core.locks.with_repo(&repo_name("tool"), hold));
+            d.sessions.release();
+            let no = merge.join().unwrap();
+            drop(busy);
+            no
+        });
+        assert_eq!(refused(&no), ("Busy", "lock_wait"), "{no:#}");
+        assert_eq!(no["error"]["detail"].get("merge"), None, "{no:#}");
+        let tool = ws(&core, &pair.parent, "tool");
+        assert!(!tool.join("new.txt").exists());
+        let beside = fs::read_dir(tool.parent().unwrap()).unwrap();
+        let beside: Vec<_> = beside.map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(beside, ["tool"], "what was built is gone");
+        ok(pair.merge(server));
+        assert!(tool.join("new.txt").exists());
+    });
+}
+
+/// With one workspace replaced, the others are worth a longer wait than half a
+/// merge is.
+#[test]
+fn a_busy_repo_does_not_end_a_merge_halfway() {
+    let fx = Dfx::with(&["tool", "front"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, trackers, server| {
+        let pair = Pair::new(&core, server, &["tool", "front"]);
+        for repo in ["tool", "front"] {
+            put(&core, &pair.fork, repo, "new.txt", "from the fork\n");
+        }
+        let new = |repo: &str| ws(&core, &pair.parent, repo).join("new.txt").exists();
+        let phase = "merge.swap@front".into();
+        d.sessions.arm(SessionSeam::PauseAt { phase });
+        std::thread::scope(|s| {
+            let _go_on = Unpause(d);
+            let merge = s.spawn(|| pair.merge(&Server::new(d, trackers)));
+            assert!(d.sessions.wait_paused_timeout(LONG));
+            let busy = holding(s, |hold| core.locks.with_repo(&repo_name("tool"), hold));
+            d.sessions.release();
+            until("the first repo was not merged", || new("front"));
+            std::thread::sleep(fx.lock_wait * 4);
+            let waits = !merge.is_finished();
+            drop(busy);
+            ok(merge.join().unwrap());
+            assert!(waits, "it did not wait for the lock");
+        });
+        assert_eq!((new("front"), new("tool")), (true, true));
+        assert_eq!(status(server, &pair.parent).get("half_merged"), None);
     });
 }
 

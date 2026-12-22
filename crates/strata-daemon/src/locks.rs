@@ -284,6 +284,8 @@ enum Take<'a> {
     /// A request's take: its first is bounded by the lock wait, later ones
     /// and any after a visible write wait without bound.
     Request,
+    /// A request's take that waits at most this long, wherever it stands.
+    Within(Duration),
     /// Only if free right now; the holder shows as this label.
     Try(&'a str),
     /// Like `Try`, the label naming this request's session too.
@@ -717,6 +719,18 @@ impl Locks {
         self.repo_take(repo, Take::Request, false, f)
     }
 
+    /// [`Locks::with_repo`] that waits at most `patience`, or the lock wait
+    /// without one, also after the request's first lock and after a write.
+    pub fn with_repo_within<T>(
+        &self,
+        repo: &RepoName,
+        patience: Option<Duration>,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let wait = patience.unwrap_or(self.wait);
+        self.repo_take(repo, Take::Within(wait), false, f)
+    }
+
     /// rm-followups §1.6 T2: [`Locks::with_repo`] only if the lock is free
     /// right now; else `Busy` (`reason: "lock_wait"`), nothing ran. The
     /// holder shows as `holder` (`catch_up`).
@@ -792,6 +806,7 @@ impl Locks {
         }
         let (bound, mut holder) = match take {
             Take::Request => (take_bound(self.wait), self.holder_now()),
+            Take::Within(wait) => (Some(wait), self.holder_now()),
             Take::Try(m) => (Some(Duration::ZERO), self.holder_as(m)),
             Take::TryAs(m) => (Some(Duration::ZERO), self.holder(m.into(), ctx_method().1)),
             Take::Abortable(m, _) => (Some(self.wait), self.holder_as(m)),
@@ -811,7 +826,16 @@ impl Locks {
                 _ => Ok(()),
             };
             fifo.acquire(bound, &self.closed, holder, check)
-                .map_err(|e| self.take_error(e, json!({ "repo": repo.as_str() }), t0.elapsed()))?;
+                .map_err(|e| {
+                    let late = matches!((&e, take), (TakeError::Timeout(_), Take::Within(_)));
+                    let mut e = self.take_error(e, json!({ "repo": repo.as_str() }), t0.elapsed());
+                    if late {
+                        // The request may have written elsewhere before.
+                        let waited = t0.elapsed().as_millis();
+                        e.message = format!("waited {waited} ms for the write lock of {repo}");
+                    }
+                    e
+                })?;
         }
         let _locked = request_phase(Phase::Locked);
         CTX.with(|c| {
@@ -1247,6 +1271,15 @@ impl strata_deps::RepoWriteLock for Locks {
             Ok(()) => Ok(inner.unwrap_or(Ok(()))),
             Err(e) => Err(e),
         }
+    }
+
+    fn with_write_for(
+        &self,
+        repo: &RepoName,
+        patience: Option<Duration>,
+        f: &mut dyn FnMut() -> strata_deps::Result<()>,
+    ) -> strata_deps::Result<strata_deps::Result<()>> {
+        self.with_repo_within(repo, patience, || Ok(f()))
     }
 
     fn try_write(

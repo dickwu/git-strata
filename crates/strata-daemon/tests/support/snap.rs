@@ -3,7 +3,9 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::AtomicBool;
-use std::time::SystemTime;
+use std::sync::mpsc::{Sender, channel};
+use std::thread::Scope;
+use std::time::{Instant, SystemTime};
 
 use serde_json::{Value, json};
 use strata_daemon::handlers::{self, Server, Trackers};
@@ -134,6 +136,37 @@ pub fn quiet() -> Value {
 /// A clock at which every snapshot of the default lifetime has expired.
 pub fn after_expiry() -> SystemTime {
     SystemTime::now() + strata_daemon::SNAPSHOT_KEEP + Duration::from_secs(1)
+}
+
+/// Longer than anything a test waits for takes on a busy machine.
+pub const LONG: Duration = Duration::from_secs(60);
+
+pub fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let end = Instant::now() + LONG;
+    while !done() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Something else holds what `take` takes, from now until what this returns is
+/// dropped. `take` runs what it is given while it has it.
+pub fn holding<'s>(
+    s: &'s Scope<'s, '_>,
+    take: impl FnOnce(&dyn Fn() -> strata_daemon::Result<()>) -> strata_daemon::Result<()> + Send + 's,
+) -> Sender<()> {
+    let (held, is_held) = channel();
+    let (done, is_done) = channel::<()>();
+    s.spawn(move || {
+        let hold = || {
+            held.send(()).unwrap();
+            let _ = is_done.recv();
+            Ok(())
+        };
+        take(&hold).unwrap();
+    });
+    is_held.recv().unwrap();
+    done
 }
 
 /// Whatever happens to the test, a request waiting at a seam goes on.

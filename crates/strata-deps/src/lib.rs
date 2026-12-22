@@ -78,6 +78,16 @@ pub trait RepoWriteLock: Sync {
     /// returns. The outer `Err` is only `Busy` (the bounded wait expired and
     /// `f` did not run); `Ok` carries `f`'s result.
     fn with_write(&self, repo: &RepoName, f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
+    /// [`RepoWriteLock::with_write`] that waits at most `patience`, or the usual
+    /// bound without one, whatever the caller took or wrote before.
+    fn with_write_for(
+        &self,
+        repo: &RepoName,
+        _patience: Option<Duration>,
+        f: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Result<()>> {
+        self.with_write(repo, f)
+    }
     /// Cleanup only: delete a session pin after a committed removal or failed
     /// new/add. This never authorizes new work and is exempt from policy fences.
     fn with_cleanup(

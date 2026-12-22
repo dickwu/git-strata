@@ -4,6 +4,7 @@
 //! [`RepoWriteLock::try_write`] (`Busy` when held) while it runs.
 
 use std::cell::Cell;
+use std::time::Duration;
 
 use strata_deps::RepoWriteLock;
 use strata_types::RepoName;
@@ -39,6 +40,19 @@ impl RepoWriteLock for SessionLock<'_> {
             self.0.try_write(repo, f)
         } else {
             self.0.with_write(repo, f)
+        }
+    }
+
+    fn with_write_for(
+        &self,
+        repo: &RepoName,
+        patience: Option<Duration>,
+        f: &mut dyn FnMut() -> strata_deps::Result<()>,
+    ) -> strata_deps::Result<strata_deps::Result<()>> {
+        if NO_WAIT.with(Cell::get) {
+            self.0.try_write(repo, f)
+        } else {
+            self.0.with_write_for(repo, patience, f)
         }
     }
 

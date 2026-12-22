@@ -1996,7 +1996,8 @@ for building its workspace and again for its swap, one repo at a time.
    after the baseline, so that a merge which cannot finish does not begin.
 8. Swap, one repo after the other, each after that same check under its repo lock. It is
    the swap of `move_workspace`: move intent, old tree and late-write protection
-   included.
+   included. The first one waits for its lock like any request (`Busy` `lock_wait`), and
+   the others up to 10 minutes, because stopping there would leave half a merge.
 9. `Store::end_merge`, and a checkpoint `merge of <fork>` in each repo that changed.
 
 **What stays.** The new workspace is a clone of the live one. So `node_modules`, `.env`

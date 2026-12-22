@@ -312,6 +312,22 @@ impl<'a> Sessions<'a> {
         Ok(out.expect("with_write ran the closure"))
     }
 
+    /// [`Sessions::with_lock`] that waits at most `patience`, or the usual bound
+    /// without one, also for a request that already took another lock.
+    pub(crate) fn with_lock_for<T>(
+        &self,
+        repo: &RepoName,
+        patience: Option<Duration>,
+        mut f: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let mut out: Option<T> = None;
+        self.locks.with_write_for(repo, patience, &mut || {
+            out = Some(f()?);
+            Ok(())
+        })??;
+        Ok(out.expect("with_write_for ran the closure"))
+    }
+
     /// new-lock §2.4a: where a repo-lock take was removed, shutdown still
     /// refuses exactly as the closed lock did (`ReadOnly` `shutting_down`).
     pub(crate) fn refuse_if_shut_down(&self) -> Result<()> {

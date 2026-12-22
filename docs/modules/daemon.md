@@ -2103,7 +2103,9 @@ the reply.
   wait for them, for a running publish of the parent and for the old-tree worker counts
   toward one `LOCK_WAIT`. A dry run takes them as well. Repo locks are taken one at a time;
   once a workspace was replaced, the merge waits up to 10 minutes for the next one instead
-  of `LOCK_WAIT`, because stopping there would leave it half done.
+  of `LOCK_WAIT`, because stopping there would leave it half done. Both limits hold although
+  the request has its queue places by then (`Locks::with_repo_within`, which
+  `RepoWriteLock::with_write_for` calls).
 - **Shells and open files.** `cwd`, `caller_pids`, `allow_cwd` and `allow_cwd_holders` are
   those of `sync`. A caller that stands in any tracked workspace of the parent is refused
   (`OpenFiles` `caller_cwd`), also when the merge would not change that one; a dry run is

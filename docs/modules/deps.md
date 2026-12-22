@@ -156,6 +156,9 @@ pub trait RepoWriteLock: Sync {
     /// 外层的 Err 只有 `Busy`：有界等待（daemon 定，缺省 30 s）之后仍没拿到锁，`f` 没有运行。Ok 里是 `f` 的结果。
     /// deps 从不在持有它时再调它，也从不在持有它时等建造锁（D6）；调用方持着它时不调用会自己取它的函数（§2 对 session 的第 2 条）。
     fn with_write(&self, repo: &RepoName, f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
+    /// 同 `with_write`，但最多等 `patience`（`None` 为缺省上限），不论调用方之前拿过什么锁、写过什么。
+    /// deps 不用它；session 的合并用它（session.md「Merging a fork」）。缺省实现就是 `with_write`。
+    fn with_write_for(&self, repo: &RepoName, patience: Option<Duration>, f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
 }
 
 /// 运行 `install` 和 `<程序> --version` 的环境。
