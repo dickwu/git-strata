@@ -23,6 +23,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Paths](#paths)
 - [Output: the JSON envelope](#output-the-json-envelope)
 - [Session lifecycle](#session-lifecycle)
+- [Session history](#session-history)
 - [Seed files (.env)](#seed-files-env)
 - [Dev servers: per-session ports](#dev-servers-per-session-ports)
 - [Headless command sequences](#headless-command-sequences)
@@ -385,7 +386,7 @@ daemon reloads supported `config.toml` changes; after editing, run
 `paths.root`, and `status.parallel` still require an owner restart.
 
 Without a running daemon only these work, read-only, straight from the store:
-`status`, `grep`, `files`, `diff`, `deps list`, `daemon status`, and
+`status`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, and
 repeating a `checkpoint --tool-call ID` whose checkpoint already exists.
 Everything else returns `Busy` with `detail.reason = "daemon_down"`.
 
@@ -591,7 +592,8 @@ By default, each call prints exactly one compact JSON line on stdout:
 4. **`status`, `diff`, `grep`, `files`** inspect. `--all` / `--session S`
    read other sessions. There is no `search` command: `grep` searches
    content, `files` lists paths by glob.
-5. **`restore CHECKPOINT [PATHS]`** rolls back.
+5. **`restore CHECKPOINT [PATHS]`** rolls back. `history` lists the checkpoints
+   there are and shows what they hold ([Session history](#session-history)).
 6. **`publish --from SESSION:PATH ...`** commits onto each repo's publish
    branch (after taking a fresh `BeforePublish` checkpoint of each batch).
 7. **`push REPO`** pushes the publish chain, only when the human asked.
@@ -768,6 +770,55 @@ example the publish merged it with origin's changes in the same file). The
 second rule needs that publish's base already built (rm never builds one) and
 counts in `detail.landed.<repo>.rebased` / `rebased_onto`. Everything else
 makes `rm` refuse with `Dirty` and nothing is removed.
+
+## Session history
+
+`git-strata history` reads what a session's checkpoints recorded. It changes no
+session, workspace or checkpoint, and it works without the daemon.
+
+```sh
+git-strata history list                       # this session's checkpoints, newest first
+git-strata history list --repo web --path src/app.ts --reason manual
+git-strata history show 42                    # what checkpoint 42 recorded
+git-strata history diff 42 57 --path src      # what changed from 42 to 57
+git-strata history diff 57 --base             # 57 against the base it was taken on
+git-strata history export 42 --path src/app.ts --to /tmp/from-42
+```
+
+- **Pages.** `list`, `show` and `diff` return one page. Pass `data.next_cursor` as
+  `--cursor` with the same options to go on; it is null on the last page. Checkpoints
+  recorded meanwhile do not shift the pages.
+- **`diff` compares whole versions.** Each side is rebuilt from its own base, so two
+  checkpoints compare correctly even when the session moved to a newer main between
+  them. `data.same_base` is then false, and what main changed is part of the diff.
+- **Nothing is cut silently.** `data.truncated` and `data.truncation` say what a limit
+  left out (more files, a large file, too much text), and `data.totals` always counts
+  every changed file. The limits are `--max-files`, `--max-file-bytes` and
+  `--max-text-bytes`.
+- **`export` writes a new directory.** The directory must not exist yet, and it cannot
+  be inside git-strata's data or a main checkout. It appears complete or not at all,
+  and nothing that exists is written to. An export that is interrupted leaves a
+  `.strata-export-*` directory beside it, which you can delete. To put files back into
+  a live workspace, use `restore`.
+
+**Closed sessions.** A closed session keeps its checkpoints for a while. Name it by its
+exact id (`--session s-k3q7xm2a`; the id is in the replies of `new` and `publish`): a
+ticket or a directory finds live sessions only, and so does every other command. Reading
+a closed session does not reopen it. `data.session` tells how long it lasts:
+
+| `state` | What is kept |
+| --- | --- |
+| `open` | everything |
+| `closed` | everything, until `gc --store` deletes sessions closed more than 30 days ago (`retention.reclaimable_from`) |
+| `archived` | the checkpoints and the paths they changed. By default the daemon archives a session 7 days after it closed (`[store.archive]`), and then nothing holds on to its bases and file contents: the daemon drops a base older than 14 days that nothing else uses, and `gc --store` drops the recorded files |
+
+Content that is gone is reported and never replaced by another version: `show` marks
+the change `stored: false`, `diff` marks the file `unavailable`, and `export` refuses it.
+A checkpoint whose base is gone cannot be compared any more (`NoSuchPath`,
+`base_missing`), but the files `show` lists with `stored: true` can still be exported. A
+session that `gc --store` deleted answers `NoSuchSession` (`no_history`), like an id that
+never existed. One it has only begun to delete answers `history_deleted` instead of
+showing what is left.
 
 ## Seed files (.env)
 
@@ -1292,8 +1343,11 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
 | `AmbiguousMatch` | ticket matches several sessions or a session has several open handoffs; use an ID from `detail.candidates` (`from_repo`: a `--from` path is in several repos; rerun with one of `detail.expected`, the `S:REPO:PATH` form) |
 | `NoSuchSession` (`stale_cwd`) | cwd is in a staging/old tree; cd to `detail.workspace` |
+| `NoSuchSession` (`no_history` / `history_deleted`) | `history`: `gc --store` deleted the session, or part of it, 30 days or more after it closed (`no_history`: or the id never existed); do not read another session instead |
 | `NoSuchSession` | cd into a workspace or pass `--session` |
 | `NoSuchRepo` | name not in config; `not_in_session`: run `detail.fix` (`git-strata add --session S --repo R`) |
+| `NoSuchPath` (`base_missing` / `content_missing`) | `history`: the recorded content is gone; `history show` lists what is still `stored`, and those files can be exported by their exact paths |
+| `Unsupported` (`target_volume`) | `history export`: the target's volume (exFAT, some network shares) has no safe rename; export to an APFS volume and copy from there |
 | `NoSuchBranch` | (`new`) a repo has no `origin/<default_branch>`; tell the human |
 | `InvalidInput` | fix arguments per `detail.reason` (`from_repo_prefix` / `from_path`: rewrite `--from` as `detail.expected` says); `chain_diverged` on a repo without confirmation: `git-strata push REPO` replays it (see [Origin moved](#origin-moved-under-the-unpushed-chain-push-replays)), then rerun; `chain_rewound`, or diverged on a gated repo: human runs `chain`; push-guard reasons above: tell the human |
 | `InvalidInput` (`config_rejected`) | fallback when a rejected `config reload` report supplies no reason; otherwise the daemon's reason is forwarded. Inspect `data.reasons` and `data.restart_required` (exit 2) |
@@ -1400,7 +1454,8 @@ would reclaim (rows and checkpoints of sessions removed more than 30 days
 ago, blobs only they reference, decided deps proposals, closed attempts,
 store/tmp leftovers, old trash) and changes nothing; `git-strata gc --store`
 does it and runs a budgeted blob integrity scan. Nothing runs it
-automatically.
+automatically. Afterwards the [history](#session-history) of those sessions is gone.
+Archived sessions keep their checkpoints but lose the recorded file contents.
 
 ## Commands
 
@@ -1416,6 +1471,10 @@ Flags, defaults and `data` shapes:
 | `status [--session S \| --all] [--brief] [--timeout SECS] [--progress]` | no |
 | `checkpoint (--tool-call [ID] \| -m MSG) [--session S] [--path P]...` | no |
 | `restore CHECKPOINT [PATHS]... [--session S]` | no |
+| `history list [--session S] [--repo R] [--reason REASON]... [--path P] [--limit N] [--cursor C]` | no |
+| `history show CHECKPOINT [--session S] [--limit N] [--cursor C]` | no |
+| `history diff (FROM TO \| CHECKPOINT --base) [--session S] [--path P]... [--max-files N] [--max-file-bytes B] [--max-text-bytes B] [--cursor C]` | no |
+| `history export CHECKPOINT --to DIR --path P... [--session S]` | no |
 | `grep PATTERN [--session S \| --all]` | no |
 | `files [GLOB] [--session S \| --all]` | no |
 | `diff [--base \| --session S \| --between A B] [--repo R]` | no |
