@@ -400,9 +400,11 @@ size); `shared` = allocated - private. A unit's real cost lies between
 session shares its blocks, and Time Machine snapshots can hold freed blocks.
 `savings.live` = logical - private of live sessions; `savings.cumulative`
 counts only sessions recorded since `since` (earlier: unknown).
-Only `--refresh` measures trash. `unmeasured` counts the trash entries without a
-size, which every figure leaves out; no scan is coming for them, so do not wait
-for it to drop. Without the feature `du.trash_on_request` they count as `pending`.
+Only `--refresh` measures trash (what it could not measure is tried again after
+10 min). `unmeasured` counts the trash entries without a size, which every figure
+leaves out; no scan is coming for them, so do not wait for it to drop. Trash sizes
+do not expire, so the `as_of` of `total` and `store.all` ignores them. Without the
+feature `du.trash_on_request` they count as `pending`.
 `store.trash.eligible` is what `git-strata gc` would try to delete; agents do
 not run `gc` unless asked. `gc` only renames eligible trash into
 `store/trash-purge`; the daemon deletes in the background (`daemon status`

@@ -1428,11 +1428,13 @@ them, except entries a session, workspace, deps staging, move intent,
 alternates file or worktree link still names (reported as refused on
 stderr). Before 2026-10-26 nothing emptied `store/trash`.
 
-Only `--refresh` measures trash. What `rm` and `gc` put there keeps its size if
-that was still up to date; any other entry counts as `unmeasured`, and every
-figure leaves it out, `reclaim_min` and `reclaim_max` too. Daemons that do not
-list the feature `du.trash_on_request` measure new trash on the next read and all
-of it again every 7 days.
+Only `--refresh` measures trash, and what it could not measure is tried again
+after 10 minutes. What `rm` and `gc` put there keeps its size if that was still up
+to date; any other entry counts as `unmeasured`, and every figure leaves it out,
+`reclaim_min` and `reclaim_max` too. Trash sizes do not expire, so the `as_of` of
+`total` and `store.all` ignores them. Daemons that do not list the feature
+`du.trash_on_request` measure new trash on the next read and all of it again every
+7 days.
 
 Store-wide gc is opt-in: `git-strata gc --store --dry-run` reports what it
 would reclaim (rows and checkpoints of sessions removed more than 30 days

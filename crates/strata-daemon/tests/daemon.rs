@@ -8,6 +8,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::macos::fs::FileTimesExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2219,6 +2220,13 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
     fs::write(old.join("x/f"), vec![7u8; 100_000]).unwrap();
     serving(&d, || {
         let id = new_session(&sock);
+        // An hour old: what the refresh finds is not its first size.
+        for dir in ["sessions", "sessions/.repos"] {
+            let dir = fs::File::open(root.join(dir).join(id.as_str())).unwrap();
+            let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            let times = fs::FileTimes::new().set_created(hour_ago);
+            dir.set_times(times).unwrap();
+        }
         let wait_idle = || {
             wait_for("du pass", || {
                 let r = ok(call(&sock, "du", json!({})));

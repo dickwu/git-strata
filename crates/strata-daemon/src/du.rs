@@ -10,7 +10,7 @@
 //! | `store/store.db*`, `store/LOCK` | live: sized on every call (a few files) |
 //! | `store/blobs/<shard>`, `bases/<repo>/<tree>`, `deps/<repo>/<set>` | immutable: valid while the unit root's inode and mtime are unchanged, for at most a week ([`IMMUTABLE_TTL`]; only `private` can drift) |
 //! | `store/tmp`, `bases|deps/<repo>/.<name>`, `sessions/<sid>`, `sessions/.repos/<sid>` | mutable: also stale after ten minutes |
-//! | `store/trash/<entry>`, `store/trash-purge/<entry>` | trash: valid as long as the entry is there, and sized only by a refresh |
+//! | `store/trash/<entry>`, `store/trash-purge/<entry>` | trash: valid as long as the entry is there, and sized only when a refresh asks for it |
 //!
 //! `report` lists the units (one readdir per directory level, one lstat per
 //! unit, two for trash without figures), answers from the cache with an as-of
@@ -19,10 +19,11 @@
 //! at the default I/O and QoS priority ([`worker_io`]), cancelled when the
 //! daemon stops.
 //!
-//! Trash is large and nobody reads it any more, so a plain read never walks
-//! it. `rm` and gc put a directory there with one rename, and its figures
-//! move with it if they were still fresh ([`Du::carry`]). An entry without
-//! figures counts as `unmeasured`, never as `pending`.
+//! Trash is large and nobody reads it any more, so a plain read walks none of
+//! it but what a refresh failed to measure. `rm` and gc put a directory there
+//! with one rename, and its figures move with it if they were still right
+//! ([`Du::carry`]). An entry without figures counts as `unmeasured`, never as
+//! `pending`.
 //!
 //! Session savings: what full copies would occupy (logical) minus what the
 //! session owns alone (private). `sessions.jsonl` gets one line per session
@@ -88,8 +89,11 @@ pub const SWEEP_IDLE: Duration = Duration::from_secs(120);
 pub const GC_COMMAND: &str = "git-strata gc";
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    since_epoch_ms(SystemTime::now())
+}
+
+fn since_epoch_ms(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
 }
@@ -154,7 +158,7 @@ pub struct Entry {
     /// Inode and mtime of the unit root when its scan started.
     pub ino: u64,
     pub mtime_ns: i64,
-    /// When its scan started (ms since the epoch).
+    /// When its scan ended (ms since the epoch), after `took_ms`.
     pub as_of_ms: u64,
     pub took_ms: u64,
     /// Inode and mtime of the only directory in a base tree's unit: the
@@ -174,6 +178,33 @@ impl Entry {
             ..self
         });
         std::iter::once(self).chain(child)
+    }
+}
+
+/// A directory in the trash that has no figures.
+struct Retired {
+    key: String,
+    mtime_ns: i64,
+    born_ms: u64,
+    retired_ms: u64,
+}
+
+impl Retired {
+    /// Whether `e`, the directory's figures from when it was a unit of `kind`,
+    /// were still right when it was retired.
+    fn keeps(&self, e: &Entry, kind: Kind) -> bool {
+        let mutable = kind == Kind::Mutable;
+        // Every publish and every move makes names in a session's root, so its
+        // mtime tells nothing about the figures.
+        let mtime_ns = if mutable { e.mtime_ns } else { self.mtime_ns };
+        if status(Some(e), kind, e.ino, mtime_ns, self.retired_ms) != Status::Fresh {
+            return false;
+        }
+        // Sized right after `new` and never again, a session would pass for
+        // almost empty: it needs figures from the second half of its life.
+        let measured = e.as_of_ms.saturating_sub(e.took_ms);
+        let missed = self.retired_ms.saturating_sub(measured);
+        !mutable || missed <= measured.saturating_sub(self.born_ms)
     }
 }
 
@@ -244,7 +275,7 @@ pub enum Status {
     Fresh,
     Stale,
     Pending,
-    /// Trash without figures: only a refresh measures it.
+    /// Trash without figures, measured only when a refresh asks for it.
     Unmeasured,
 }
 
@@ -382,13 +413,12 @@ pub fn list_units(root: &Path) -> Listing {
 
 /// Inode and mtime (ns) of `p`, not following a symlink.
 fn stat(p: &Path) -> std::io::Result<(u64, i64)> {
-    let m = fs::symlink_metadata(p)?;
-    Ok((
-        m.ino(),
-        m.mtime()
-            .saturating_mul(1_000_000_000)
-            .saturating_add(m.mtime_nsec()),
-    ))
+    Ok(identity(&fs::symlink_metadata(p)?))
+}
+
+fn identity(m: &fs::Metadata) -> (u64, i64) {
+    let ns = m.mtime().saturating_mul(1_000_000_000);
+    (m.ino(), ns.saturating_add(m.mtime_nsec()))
 }
 
 /// Inode and mtime of the only directory in the base tree unit `key` at `path`,
@@ -966,13 +996,14 @@ impl Du {
         // Review P1-4: lock order is `recorded` → `scan` → `cache`; the
         // queue is read before the cache lock, never inside it. A unit gone
         // is no longer unresolved.
-        let (queued, retry_later, idle) = {
+        let (queued, failed, retry_later, idle) = {
             let mut st = self.scan_state();
             let idle = st.idle_until_ms.is_some_and(|t| now < t);
             let ScanState {
                 unresolved, queued, ..
             } = &mut *st;
             unresolved.retain(|k, _| keep(k, queued));
+            let failed: HashSet<String> = unresolved.keys().cloned().collect();
             // Codex l2r2 #10: failed recently, retried on a refresh or
             // after FAILED_RETRY, not by every ordinary read.
             let retry_later: HashSet<String> = unresolved
@@ -980,7 +1011,7 @@ impl Du {
                 .filter(|(_, (_, at))| now.saturating_sub(*at) < FAILED_RETRY.as_millis() as u64)
                 .map(|(k, _)| k.clone())
                 .collect();
-            (queued.clone(), retry_later, idle)
+            (queued.clone(), failed, retry_later, idle)
         };
         {
             let mut cache = lock(&self.cache);
@@ -1024,7 +1055,8 @@ impl Du {
                     // Codex l3r1 #7: right after a sweep only never-measured
                     // units go; stale ones wait for the idle window's end.
                     let wanted = match s {
-                        Status::Fresh | Status::Unmeasured => false,
+                        // A refresh asked for it and could not measure it.
+                        Status::Fresh | Status::Unmeasured => !idle && failed.contains(&u.key),
                         Status::Stale => !idle,
                         Status::Pending => true,
                     };
@@ -1078,7 +1110,12 @@ impl Du {
             Group::Purge,
             Group::StoreOther,
         ] {
-            store.merge(&get(&g));
+            let mut sum = get(&g);
+            if matches!(g, Group::Trash | Group::Purge) {
+                // Months old and still right. `total` would keep that date.
+                sum.oldest = None;
+            }
+            store.merge(&sum);
         }
         let mut total = store.clone();
         let mut bases = serde_json::Map::new();
@@ -1360,17 +1397,23 @@ impl Du {
 
     /// Give the trash entries `keys` that have no figures those their directory
     /// had before the rename, under its old name or in the trash before gc
-    /// queued it for deletion. A rename keeps inode and mtime. Figures that were
-    /// no longer fresh when the directory was retired stay behind: a session
-    /// sized right after `new` would pass for almost empty.
+    /// queued it for deletion, if they were still right ([`Retired::keeps`]).
+    /// A rename keeps inode, mtime and birth time.
     fn carry(&self, units: &mut BTreeMap<String, Entry>, keys: impl Iterator<Item = String>) {
         let now = self.clock_ms();
         let mut moved = HashMap::new();
         for key in keys.filter(|k| !units.contains_key(k)) {
-            if let Ok((ino, mtime)) = stat(&self.root.join(&key)) {
-                let retired = now.saturating_sub(trash_age_ms(&self.root, &key, now));
-                moved.insert(ino, (key, mtime, retired));
-            }
+            let Ok(m) = fs::symlink_metadata(self.root.join(&key)) else {
+                continue;
+            };
+            let (ino, mtime_ns) = identity(&m);
+            let retired = Retired {
+                mtime_ns,
+                born_ms: m.created().map_or(u64::MAX, since_epoch_ms),
+                retired_ms: now.saturating_sub(trash_age_ms(&self.root, &key, now)),
+                key,
+            };
+            moved.insert(ino, retired);
         }
         if moved.is_empty() {
             return;
@@ -1378,10 +1421,10 @@ impl Du {
         let mut carried = Vec::new();
         for (old, e) in units.iter() {
             for e in e.measured() {
-                if let Some((key, mtime, retired)) = moved.get(&e.ino)
-                    && status(Some(&e), Kind::of(old), e.ino, *mtime, *retired) == Status::Fresh
+                if let Some(dir) = moved.get(&e.ino)
+                    && dir.keeps(&e, Kind::of(old))
                 {
-                    carried.push((key.clone(), e));
+                    carried.push((dir.key.clone(), e));
                 }
             }
         }
@@ -1895,14 +1938,17 @@ impl Du {
     /// Drop `key`'s cached figures (and its unresolved failure) because its
     /// root is gone (`ENOENT`), unless a hold cancelled the scan: the check
     /// and the removal are one `scan` critical section, like the insert.
-    /// False when cancelled.
+    /// False when cancelled. The figures of what gc may have renamed are left
+    /// to the next `report`, which finds the new name for them or drops them.
     fn forget_unless_cancelled(&self, key: &str, cancel: &AtomicBool) -> bool {
         let mut st = self.scan_state();
         if cancel.load(Ordering::SeqCst) {
             return false;
         }
         st.unresolved.remove(key);
-        lock(&self.cache).units.remove(key);
+        if !matches!(Kind::of(key), Kind::Immutable | Kind::Trash) {
+            lock(&self.cache).units.remove(key);
+        }
         true
     }
 
@@ -2041,6 +2087,8 @@ type PassWalk = dyn Fn(&Path, &dyn Fn() -> bool) -> crate::Result<Usage> + Send 
 
 #[cfg(test)]
 mod tests {
+    use std::os::macos::fs::FileTimesExt;
+
     use super::*;
 
     fn tmp() -> (tempfile::TempDir, PathBuf) {
@@ -2085,6 +2133,14 @@ mod tests {
         fs::create_dir_all(root.join("store/trash")).unwrap();
         fs::rename(root.join(key), root.join(&to)).unwrap();
         to
+    }
+
+    /// Make the directory `key` an hour old.
+    fn age(root: &Path, key: &str) {
+        let hour_ago = SystemTime::now() - Duration::from_secs(3600);
+        let times = fs::FileTimes::new().set_created(hour_ago);
+        let dir = fs::File::open(root.join(key)).unwrap();
+        dir.set_times(times).unwrap();
     }
 
     /// The logical size on record for `key`.
@@ -2345,10 +2401,25 @@ mod tests {
 
         du.report(true);
         assert!(du.wait_idle(Duration::from_secs(30)));
-        // Two months on the figures are as good as new.
+        let trash = du.report(false)["store"]["trash"].clone();
+        assert_eq!(trash["eligible"]["logical"], 40_000, "{trash}");
+        assert_eq!(trash["young"]["logical"], 20_000, "{trash}");
+        // Two months on the figures are as good as new, and only theirs is
+        // the old date.
         let days = 60 * 24 * 3600 * 1000;
         du.skew_ms.fetch_add(days, Ordering::SeqCst);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
         let r = du.report(false);
+        assert_eq!(r["total"]["stale"], 0, "{r}");
+        let as_of = |figures: &Value| {
+            let at = figures["as_of"].as_str().unwrap();
+            strata_types::serde_rfc3339::parse(at).unwrap()
+        };
+        let moved = Duration::from_millis(days / 2);
+        for sum in [&r["store"]["all"], &r["total"]] {
+            assert!(as_of(sum) > as_of(&r["store"]["trash"]) + moved, "{sum}");
+        }
         let trash = &r["store"]["trash"];
         assert_eq!(trash["unmeasured"], 0, "{trash}");
         assert_eq!(trash["stale"], 0, "{trash}");
@@ -2361,6 +2432,44 @@ mod tests {
         assert!(du.wait_idle(Duration::from_secs(30)));
     }
 
+    /// What could not be measured is tried again after `FAILED_RETRY` by a
+    /// plain read, also what such a read would not have queued by itself: trash,
+    /// and a unit whose older figures are still fresh.
+    #[test]
+    fn a_failed_measurement_is_retried_whatever_the_unit() {
+        let (_td, root) = tmp();
+        layout(&root);
+        let du = Du::open(&root);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let fail = |_: &Path, _: &dyn Fn() -> bool| -> crate::Result<Usage> {
+            Err(strata_types::StrataError::new(
+                strata_types::Code::Unknown,
+                "EIO",
+            ))
+        };
+        let trash: Vec<Unit> = list_units(&root)
+            .units
+            .into_iter()
+            .filter(|u| u.kind == Kind::Trash)
+            .collect();
+        let (failed, other, base) = (&trash[0].key, &trash[1].key, "bases/app/t1");
+        for key in [failed, base] {
+            du.scan_unit_using(key, &AtomicBool::new(false), &fail);
+        }
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert_eq!(units_of(&du.scan_json()["unresolved"]), [base, failed]);
+
+        let later = FAILED_RETRY + Duration::from_secs(60);
+        du.skew_ms.store(later.as_millis() as u64, Ordering::SeqCst);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        assert!(units_of(&du.scan_json()["unresolved"]).is_empty());
+        assert!(size_of(&du, failed).is_some());
+        assert_eq!(size_of(&du, other), None, "nobody asked for this one");
+    }
+
     /// A directory keeps its figures when `rm` or gc renames it into the
     /// trash, and again when gc queues it for deletion. A base generation is
     /// one level below its unit.
@@ -2368,11 +2477,17 @@ mod tests {
     fn figures_follow_a_directory_into_the_trash() {
         let (_td, root) = tmp();
         layout(&root);
+        age(&root, "sessions/s-aaaaaaaa");
+        age(&root, "sessions/.repos/s-aaaaaaaa");
         let du = Du::open(&root);
         du.report(false);
         assert!(du.wait_idle(Duration::from_secs(30)));
         let measured = lock(&du.cache).units.clone();
 
+        // As a publish does in the session's root.
+        let staging = root.join("sessions/s-aaaaaaaa/.strata-publish-app-1");
+        fs::create_dir(&staging).unwrap();
+        fs::remove_dir(&staging).unwrap();
         let workspaces = retire(&root, "sessions/s-aaaaaaaa", now_ms());
         let shadows = retire(&root, "sessions/.repos/s-aaaaaaaa", now_ms());
         du.on_remove("s-aaaaaaaa", &[root.join(&workspaces), root.join(&shadows)]);
@@ -2382,6 +2497,9 @@ mod tests {
         let deps = retire(&root, "deps/app/s1", now_ms());
         let base = retire(&root, "bases/app/t1/d1", now_ms());
         fs::remove_dir(root.join("bases/app/t1")).unwrap();
+        // A sweep that had them queued finds them gone.
+        du.scan_unit("deps/app/s1");
+        du.scan_unit("bases/app/t1");
         let r = du.report(false);
         // The two entries of `layout` were in the trash from the start.
         assert_eq!(r["store"]["trash"]["unmeasured"], 2, "{r}");
@@ -2397,23 +2515,51 @@ mod tests {
         assert_eq!(r["store"]["trash_purge"]["unmeasured"], 0, "{r}");
         assert_eq!(size_of(&du, &queued), Some(1000));
         assert_eq!(size_of(&du, &deps), None);
+        assert_eq!(size_of(&du, "deps/app/s1"), None);
         assert!(du.wait_idle(Duration::from_secs(30)));
     }
 
-    /// Figures that had expired when the directory was retired say nothing
-    /// about what is in the trash: a session sized right after `new` was
-    /// almost empty then. How long ago the directory was retired is no
-    /// matter. A base tree with several generations has no figures for one.
+    /// A session measured right after `new` was almost empty then. Unless it
+    /// went right away, that is not its size in the trash, however fresh.
+    #[test]
+    fn the_first_figures_of_a_session_do_not_follow_into_the_trash() {
+        let (_td, root) = tmp();
+        let keys = ["sessions/s-aaaaaaaa", "sessions/s-bbbbbbbb"];
+        for key in keys {
+            file(&root.join(key).join("app/f"), 3000);
+        }
+        age(&root, keys[1]);
+        let du = Du::open(&root);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let minutes = |n: u64| now_ms() + n * 60_000;
+        du.skew_ms.store(8 * 60_000, Ordering::SeqCst);
+        let [young, old] = keys.map(|key| {
+            let trash = retire(&root, key, minutes(8));
+            du.on_remove(session_of(key).unwrap(), &[root.join(&trash)]);
+            trash
+        });
+        assert_eq!(size_of(&du, &young), None);
+        assert_eq!(size_of(&du, &old), Some(3000));
+    }
+
+    /// Figures that had expired when the directory was retired, or that are from
+    /// before its root changed, say nothing about what is in the trash. How long
+    /// ago the directory was retired is no matter. A base tree with several
+    /// generations has no figures for one.
     #[test]
     fn expired_figures_do_not_follow_into_the_trash() {
         let (_td, root) = tmp();
         layout(&root);
+        age(&root, "sessions/s-aaaaaaaa");
         file(&root.join("bases/app/t2/d1/f"), 10);
         file(&root.join("bases/app/t2/d2/f"), 20);
         file(&root.join("deps/app/s2/f"), 40);
+        file(&root.join("deps/app/s3/f"), 80);
         let du = Du::open(&root);
         du.report(false);
         assert!(du.wait_idle(Duration::from_secs(30)));
+        file(&root.join("deps/app/s3/late"), 80);
         let after = |ttl: Duration| now_ms() + ttl.as_millis() as u64 + 60_000;
         du.skew_ms
             .store(after(IMMUTABLE_TTL) - now_ms(), Ordering::SeqCst);
@@ -2422,11 +2568,13 @@ mod tests {
         du.on_remove("s-aaaaaaaa", &[root.join(&session)]);
         let early = retire(&root, "deps/app/s1", after(MUTABLE_TTL));
         let late = retire(&root, "deps/app/s2", after(IMMUTABLE_TTL));
+        let changed = retire(&root, "deps/app/s3", now_ms());
         let one_of_two = retire(&root, "bases/app/t2/d1", now_ms());
         du.report(false);
         assert_eq!(size_of(&du, &session), None);
         assert_eq!(size_of(&du, &early), Some(1000));
         assert_eq!(size_of(&du, &late), None);
+        assert_eq!(size_of(&du, &changed), None);
         assert_eq!(size_of(&du, &one_of_two), None);
         assert!(du.wait_idle(Duration::from_secs(30)));
     }
@@ -2441,6 +2589,7 @@ mod tests {
         for n in 0..N {
             file(&root.join(format!("deps/app/s{n}/f")), 100);
             file(&root.join(format!("sessions/{}/app/f", sid(n))), 100);
+            age(&root, &format!("sessions/{}", sid(n)));
         }
         let du = Du::open(&root);
         du.report(false);
