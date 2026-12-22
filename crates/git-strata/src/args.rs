@@ -300,6 +300,9 @@ pub enum Cmd {
     /// Cold-session store archives
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::ARCHIVE_AFTER)]
     Archive(ArchiveCmd),
+    /// A session's checkpoint history
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::HISTORY_AFTER)]
+    History(HistoryCmd),
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -818,5 +821,95 @@ pub enum ArchiveCmd {
         /// Print the JSON envelope (default)
         #[arg(long)]
         json: bool,
+    },
+}
+
+fn reason_names() -> clap::builder::PossibleValuesParser {
+    strata_store::ReasonKind::ALL.map(|r| r.as_str()).into()
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HistoryCmd {
+    /// A session's checkpoints, newest first, a page at a time
+    #[command(after_long_help = crate::help::HISTORY_LIST_AFTER)]
+    List {
+        /// Session id (also of a closed or archived session), or a live session's ticket (default: cwd's session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Only checkpoints of this repo
+        #[arg(long, value_name = "R")]
+        repo: Option<String>,
+        /// Only checkpoints made for one of these (repeatable or comma separated)
+        #[arg(long = "reason", value_delimiter = ',', value_name = "REASON", value_parser = reason_names())]
+        reasons: Vec<String>,
+        /// Only checkpoints with a change at P or under it (P from the repo's root)
+        #[arg(long, value_name = "P")]
+        path: Option<String>,
+        /// Checkpoints in a page
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+        /// data.next_cursor of the page before, with the same session and filters
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// One checkpoint: its reason, its base and the paths it changed
+    #[command(after_long_help = crate::help::HISTORY_SHOW_AFTER)]
+    Show {
+        /// Checkpoint id
+        checkpoint: String,
+        /// Session id (also of a closed or archived session), or a live session's ticket (default: cwd's session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Changed paths in a page
+        #[arg(long, value_name = "N")]
+        limit: Option<u64>,
+        /// data.next_cursor of the page before
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// What changed from one checkpoint to another, or since a checkpoint's base
+    #[command(after_long_help = crate::help::HISTORY_DIFF_AFTER)]
+    Diff {
+        /// Checkpoint to compare from (with --base: the only one)
+        from: String,
+        /// Checkpoint to compare to, of the same repo
+        #[arg(required_unless_present = "base", conflicts_with = "base")]
+        to: Option<String>,
+        /// Compare one checkpoint with the base it was taken on
+        #[arg(long)]
+        base: bool,
+        /// Session id (also of a closed or archived session), or a live session's ticket (default: cwd's session)
+        #[arg(long)]
+        session: Option<String>,
+        /// Only changes at P or under it (from the repo's root; repeatable)
+        #[arg(long = "path", value_name = "P")]
+        paths: Vec<String>,
+        /// Changed files in a page
+        #[arg(long, value_name = "N")]
+        max_files: Option<u64>,
+        /// Compare no lines of a file larger than this
+        #[arg(long, value_name = "BYTES")]
+        max_file_bytes: Option<u64>,
+        /// Diff text in the whole reply (0: only what changed, no text)
+        #[arg(long, value_name = "BYTES")]
+        max_text_bytes: Option<u64>,
+        /// data.next_cursor of the page before, with the same checkpoints and paths
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Copy files of a checkpoint into a new directory
+    #[command(after_long_help = crate::help::HISTORY_EXPORT_AFTER)]
+    Export {
+        /// Checkpoint id
+        checkpoint: String,
+        /// The directory to create; its parent must exist
+        #[arg(long, value_name = "DIR")]
+        to: String,
+        /// A file, or a directory with everything under it (from the repo's root; repeatable)
+        #[arg(long = "path", value_name = "P", required = true)]
+        paths: Vec<String>,
+        /// Session id (also of a closed or archived session), or a live session's ticket (default: cwd's session)
+        #[arg(long)]
+        session: Option<String>,
     },
 }

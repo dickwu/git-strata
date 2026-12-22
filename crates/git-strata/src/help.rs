@@ -101,7 +101,8 @@ const OUTPUT: &str = "OUTPUT
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
-  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook/flow) or \"args\".
+  detail.commands, and detail.group inside
+  deps/daemon/config/session/handoff/webhook/flow/archive/history) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -195,7 +196,7 @@ PATHS
 
 DAEMON
   Busy daemon_down: tell the human; retry after they start the daemon.
-  Agents never start/stop it. Without it: status, ls, grep, files, diff,
+  Agents never start/stop it. Without it: status, ls, grep, files, diff, history,
   deps list, daemon status, handoff; repeated checkpoint --tool-call ID; leased session ports/exec.
 
 GATES
@@ -221,7 +222,7 @@ ERRORS
 
 TOPICS
   git-strata help gate | push-guards | errors | errors-publish | output | headless
-  git-strata help sync-ack; git-strata help <command...>
+    | sync-ack | <command...>
 ";
 
 // Base safety lives in the publish error topic to keep command help bounded.
@@ -1111,3 +1112,124 @@ pub fn render(words: &[String]) -> crate::Result<String> {
 pub const CONFIG_RELOAD_AFTER: &str = "After editing config.toml, run git-strata config reload. The ordinary JSON envelope's data contains outcome, generation, repos, added, changed, restart_required, pending_relax and reasons. Check membership in repos before using a new repo. No TTY or confirmation is needed. Exit 0: applied/unchanged; 1: argument/transport/output or invalid-report failure; 2: rejected (the daemon reason, or config_rejected); 3: reload_pending (rerun); 4: daemon_too_old. Parse and validation failures preserve data.reasons; unknown outcomes preserve data with invalid_reload_report. Tightenings fence older work; relaxations still require config relax. Repo removal, paths.root, status.parallel, and existing repo identity/exclusion changes require an owner restart.";
 
 pub const ARCHIVE_AFTER: &str = "Inspect cold-session archive shards and trigger bounded archive passes. stats and list read only the hot store index (0 shard files opened); show lazily opens only the target session shard via the daemon LRU pool; run executes one bounded archive batch immediately.";
+
+pub const HISTORY_AFTER: &str = "EXAMPLES
+  git-strata history list                        # this session's checkpoints
+  git-strata history show 42                     # what checkpoint 42 recorded
+  git-strata history diff 42 57 --path src       # from 42 to 57, under src
+  git-strata history diff 57 --base              # 57 against its own base
+  git-strata history export 42 --path src/a.ts --to /tmp/from-42
+  git-strata history list --session s-k3q7xm2a   # also after it closed
+
+Read only: no session, workspace or checkpoint changes, and a closed session
+stays closed. `git-strata restore` is what puts a checkpoint back into a live
+workspace. Works without the daemon.
+
+CLOSED SESSIONS are found by their exact id, never by ticket or directory.
+  data.session.state is open, closed or archived; data.session.retention:
+  closed    from reclaimable_from (30 days after it closed) `gc --store` may
+            delete its history, unless it is archived by then
+  archived  the checkpoints and the paths they changed are kept. The rest is not
+            (content_pinned false): the daemon drops a base 14 days old that
+            nothing else uses, and `gc --store` drops the recorded files
+
+ERRORS
+  NoSuchSession no_history       never existed, or gc --store deleted it
+  NoSuchSession history_deleted  gc --store has begun to delete it
+  NoSuchCheckpoint               the session has no such checkpoint
+  NoSuchPath base_missing        the base is gone: no diff; export still gives the
+                                 files `history show` lists with stored true
+  NoSuchPath not_in_version      detail.path is not in the checkpoint
+  InvalidInput cursor_mismatch   pass a cursor with the options it came with
+  InvalidInput limit             outside detail.min..detail.max
+  Unsupported daemon_too_old     the daemon has no session.history (list, show,
+                                 diff)
+Content that is gone is reported, never replaced by another version.
+";
+
+pub const HISTORY_LIST_AFTER: &str = "EXAMPLES
+  git-strata history list --limit 20
+  git-strata history list --repo web --path src/app.ts --reason manual,before_publish
+
+DATA {session, checkpoints:[{id, repo, base, at, reason, entries}], next_cursor}
+Newest first. next_cursor is null on the last page. Otherwise pass it as
+--cursor with the same session, --repo, --reason and --path; --limit may
+differ. Checkpoints recorded meanwhile do not shift the pages.
+--limit is 1 to 500 (default 50).
+A checkpoint records every change since its base, not since the checkpoint
+before it: --path finds each one in which P differs from the base.
+";
+
+pub const HISTORY_SHOW_AFTER: &str = "DATA {session, checkpoint, base_stored, changes, next_cursor}
+changes, by path: {path, kind, from, mode, blob, size, stored}. kind is Added,
+Modified, Deleted, Renamed (from) or Untracked, against the checkpoint's base.
+stored false (size null): the content is gone. base_stored false: the base is.
+--limit is 1 to 2000 (default 200); go on with --cursor data.next_cursor.
+";
+
+pub const HISTORY_DIFF_AFTER: &str = "EXAMPLES
+  git-strata history diff 42 57
+  git-strata history diff 57 --base --path src --path README.md
+  git-strata history diff 42 57 --max-text-bytes 0     # what changed, no text
+
+DATA {session, repo, from, to, same_base, totals, files, truncated, truncation,
+limits, next_cursor}
+Each side is rebuilt from its own base. When same_base is false, what main
+changed between the two bases is therefore part of the diff.
+
+files, by path: {path, kind, from, old, new, content}. kind is Added, Modified,
+Deleted or Renamed (from); old and new are {blob, mode, size} or null.
+content.type:
+  text         hunks [{old_start, old_lines, new_start, new_lines, text}],
+               added, removed, omitted_hunks, lossy (bytes that are not UTF-8)
+  same         only the path or the mode changed
+  binary       no text to compare
+  symlink      old, new: the targets (null: not a symlink on that side)
+  omitted      reason: the limit that left it out
+  unavailable  old, new: blob_missing or base_missing, the content is gone
+
+LIMITS
+  --max-files is 1 to 2000 (default 200)
+  --max-file-bytes is 0 to 16777216 (default 1048576)
+  --max-text-bytes is 0 to 4194304 (default 262144)
+truncated true: something was left out, listed in truncation [{reason, count,
+limit}]. totals always count every changed file.
+  file_limit      more files follow: go on with --cursor data.next_cursor
+  file_too_large  or text_limit: raise the limit, or narrow with --path
+  work_limit      fixed, the lines take too long to compare: narrow with --path,
+                  or export both files and compare those
+
+ERRORS InvalidInput repo_mismatch (detail.from, detail.to: the repos).
+";
+
+pub const HISTORY_EXPORT_AFTER: &str = "EXAMPLES
+  git-strata history export 42 --path src/a.ts --path docs --to /tmp/from-42
+
+Creates DIR and puts each file at its path from the repo's root. DIR must not
+exist; nothing that exists is written to, and a failed export leaves no DIR.
+Every file is checked against the content the checkpoint recorded. Runs in
+this process, with your permissions, and needs no daemon. If it is interrupted
+(Ctrl-C), a .strata-export-* directory stays beside where DIR would be: delete it.
+
+DATA {session, checkpoint, target, files, symlinks, bytes}
+
+ERRORS (nothing was exported)
+  Exists target_exists           choose a DIR that does not exist
+  NoSuchPath target_parent_missing
+                                 create the directory DIR goes in first
+  Unsupported target_volume      DIR's volume (exFAT, some network shares) cannot
+                                 give DIR its name safely: export to an APFS
+                                 volume and copy it from there
+  Exists name_clash              two files have one name on DIR's volume
+                                 (letter case): export them separately
+  InvalidInput target_protected  DIR is in git-strata's data or configuration,
+                                 or in a main checkout: choose another place
+  NoSuchPath export_moved        another process moved the unfinished copy or the
+                                 directory it was in, or the volume is gone: run
+                                 it again
+  NoSuchPath not_in_version      detail.path is not in the checkpoint
+  NoSuchPath content_missing     detail.missing: files whose content is gone
+  NoSuchPath base_missing        detail.path needs the base, which is gone. Files
+                                 `history show` lists do not: name each one
+  Corrupt content_mismatch       a stored copy is damaged: tell the human
+";
