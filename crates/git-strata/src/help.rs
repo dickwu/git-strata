@@ -1248,9 +1248,10 @@ file the same in both sessions, or undo it in one, and merge again.
 Both sessions are checkpointed. Every new workspace is built and verified beside
 the old one, both sessions are looked at again, and then the workspaces are
 replaced, one repo after the other. No step replaces several at once. An error with
-detail.merge stopped in between: run the same merge again, it does the rest. After
-any other error the parent is as it was. data.snapshot is the parent before the
-merge, kept 7 days. Nothing is committed, closed or removed.
+detail.merge stopped in between: run the same merge again, it does the rest. If that
+names a repo as uncertain, the human runs git-strata resolve first. After any other
+error the parent is as it was. data.snapshot is the parent before the merge, kept 7
+days. Nothing is committed, closed or removed.
 
 Stop what writes to the parent's workspaces, such as a dev server, and run it
 outside them; --allow-cwd and --allow-cwd-holders as for sync. node_modules and

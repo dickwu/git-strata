@@ -931,14 +931,16 @@ confirmation; publish from the parent as usual afterwards.
   fork). Make the file the same in both sessions, or undo the change in one of them, and
   merge again. `--dry-run` says all that and writes nothing.
 - **What protects the parent.** Both sessions are checkpointed first. Each new workspace is
-  built and verified beside the old one, both sessions are looked at again, and a write, an
-  open file or a shell in the parent's workspaces stops the merge before anything is
-  replaced. `data.snapshot` keeps the parent as it was for 7 days.
+  built and verified beside the old one, and both sessions are looked at again. A workspace
+  is not replaced when something was written to it meanwhile, when a shell stands in it, or
+  when a process has a file of its dependency directories open. Other open files do not
+  stop a merge. `data.snapshot` keeps the parent as it was for 7 days.
 - **Several repos** are replaced one after the other; no file system swaps several
   directories at once. If one step fails in between, the error has `detail.merge` with the
   repos that are merged and those that are not, `status` shows `half_merged`, and the same
-  command run again merges the rest. After an error without `detail.merge` the parent is as
-  it was.
+  command run again merges the rest. A repo in `uncertain` may or may not have the merge: a
+  human has to look at it first (`git-strata resolve`). After an error without
+  `detail.merge` the parent is as it was.
 - **What stays.** `node_modules`, `.env` and every other ignored file of the parent. When
   the merge changes a lockfile or a manifest, `install_inputs` names it: install again.
   Stop a dev server that writes into the workspace before you merge. A file that one of the

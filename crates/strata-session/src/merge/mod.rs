@@ -40,6 +40,9 @@ use sides::{Session, Sides};
 use crate::snapshot::SnapshotTrackers;
 use crate::{Result, Sessions};
 
+/// How many paths a refusal names per repo.
+const PATHS_MAX: usize = 20;
+
 /// What a caller asks for.
 #[derive(Clone, Debug)]
 pub struct MergeAsk {
@@ -177,8 +180,17 @@ impl MergeReport {
     }
 }
 
+/// `paths` as [`changing`] names them.
+fn listed(paths: &[&RepoPath]) -> Value {
+    json!({ "count": paths.len(), "paths": &paths[..paths.len().min(PATHS_MAX)] })
+}
+
 /// Files of a session were written while they were read.
-fn changing(session: &SessionId, repos: &BTreeMap<RepoName, Value>) -> StrataError {
+fn changing(
+    session: &SessionId,
+    repos: impl IntoIterator<Item = (RepoName, Value)>,
+) -> StrataError {
+    let repos: BTreeMap<RepoName, Value> = repos.into_iter().collect();
     let names: Vec<&str> = repos.keys().map(|r| r.as_str()).collect();
     let message = format!(
         "{} of session {session} changed during the merge, and nothing was merged there; stop what writes to it and run the merge again",

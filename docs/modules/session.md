@@ -1990,7 +1990,9 @@ for building its workspace and again for its swap, one repo at a time.
 6. `Store::begin_merge`. Then build each workspace that changes beside the one it
    replaces, as a move to the same base: a clone of the live workspace with the merge on
    top (`overlay::project`), its own admin directory and index. A scan compares it with
-   the merge, path by path (`Corrupt` `merge_state`).
+   the merge, path by path. What the merge brought and is not there is `Corrupt`
+   `merge_state`. Any other difference was written to the workspace after the capture
+   (`Busy` `workspace_changing`).
 7. Look at both sessions again. The fork must be as it was captured. With several repos,
    every workspace of the parent is checked for open files, for shells and for writes
    after the baseline, so that a merge which cannot finish does not begin.
@@ -2013,18 +2015,24 @@ standing changed; the files are as they were. What an earlier sync left open
 is gone, and the capture of the parent is released. Only after an uncertain one (`Unknown`,
 such as a full disk) what was built for that repo stays, as after any move. The next move
 of the workspace or the next start collects it, and the capture goes once it expires. An
-error with `detail.merge: {id, merged, not_merged, snapshot, next}` came after the first
-swap began. The repos in
-`merged` have the merge and the others do not, nothing is rolled back, and the same merge
+error with `detail.merge: {id, merged, not_merged, uncertain?, snapshot, next}` came after
+the first swap began. The repos in `merged` have the merge and those in `not_merged` do not.
+`uncertain` is a repo whose swap failed halfway: nobody knows which tree is in place until a
+human looked and settled the move (`resolve`). Nothing is rolled back, and the same merge
 run again brings the rest. The capture of the parent then stays for `keep`, as it does
 after a merge that replaced a workspace. A failed checkpoint after the swap is only a
 warning.
 
 **Restart.** `recover` settles the move that was cut off like any other: before the swap
 its staging is collected, in the swap the workspace is `Unknown` until a human resolves
-it. Then `Store::end_cut_off_merges` ends the merge. While the last merge into a session
-is in place in some of its repos and not in others, and the fork is still there,
-`SessionStatus` has `half_merged: {from, snapshot, merged, not_merged, fix}`.
+it. Then `Store::end_cut_off_merges` ends the merge.
+
+**Half a merge.** `SessionStatus` has `half_merged: {from, snapshot, merged, not_merged,
+fix}` while the last merge of a fork stopped with some repos missing and others in place.
+Those may have come with an earlier run that stopped as well; `snapshot` is the parent
+before the first of them. It is gone once the merge is finished, the fork is removed, a
+restore took back what was in place, or the parent has another base, since then nothing can
+finish it.
 
 **Refusals** (`code` / `detail.reason`): `NoSuchSession` for a session that is unknown or
 removed; `InvalidInput` / `not_a_fork`, `not_the_parent`, `fork_state` or `lifecycle`;

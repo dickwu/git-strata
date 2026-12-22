@@ -298,9 +298,14 @@ all repos. Requires `session.merge`.
 
 An error with `detail.merge` stopped between two repos: `merged` have the merge,
 `not_merged` do not. Once its cause is gone run the same merge again; it does not merge
-anything twice. `status` shows this as `half_merged`. After any other error the parent is
-as it was. `data.snapshot` is the parent before the merge, for 7 days. Merging again later
-brings only what the fork did since.
+anything twice. `status` shows this as `half_merged`. With `detail.merge.uncertain` nobody
+knows whether that repo has the merge: stop, and hand `detail.merge.next` to the human.
+After any other error the parent is as it was. `data.snapshot` is the parent before the
+merge, for 7 days.
+
+Merging again later brings only what the fork did since. What you undid in the parent by
+hand, or with a `restore` of single paths, stays undone. A `restore` of the whole repo to a
+checkpoint from before the merge takes the merge back, and the next one brings it again.
 
 ## Handoffs
 

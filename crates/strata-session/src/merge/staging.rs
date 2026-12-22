@@ -15,12 +15,10 @@ use strata_store::{MoveActivityPolicy, MoveBaseline, WorkspaceRecord};
 use strata_types::{Code, EntryKind, OverlayEntry, RepoName, RepoPath, StrataError};
 
 use super::sides::{Side, Sides};
+use super::{PATHS_MAX, changing, listed};
 use crate::move_workspace::{Mv, Prepared, held_dirs, open_files_error};
 use crate::sys::{random_hex, rp};
 use crate::{MOVE_STAGING_PREFIX, Result, Sessions};
-
-/// How many paths a refusal names.
-const PATHS_MAX: usize = 20;
 
 /// The merge of one repo, ready to be swapped in.
 pub(super) struct Built<'p> {
@@ -77,7 +75,9 @@ impl<'a> Sessions<'a> {
             Some(baseline),
             MoveActivityPolicy::Agent,
         )?;
-        let old_admin = shadow_dir.join("worktrees");
+        let old_admin = shadow_dir
+            .join("worktrees")
+            .join(row.generation.to_string());
         let prepared = Prepared {
             mv: Mv {
                 session: &parent.id,
@@ -91,14 +91,14 @@ impl<'a> Sessions<'a> {
             ws: ws.path.clone(),
             root: parent.root.clone(),
             sname,
-            old_admin: old_admin.join(row.generation.to_string()),
+            old_admin,
             old: side.base.clone(),
             from_head: ws.head.clone(),
             to: ws.base.clone(),
             head: ws.head.clone(),
             entries: entries.to_vec(),
             deps_dirs,
-            ignorecase: side.git.read_index(&ws.path)?.ignorecase,
+            ignorecase: side.options.ignorecase,
             // What an earlier sync left open is still open.
             conflicts: row.conflicts.clone(),
             uncarried: Vec::new(),
@@ -164,8 +164,13 @@ impl<'a> Sessions<'a> {
             git: side.git,
             store: self.store,
         };
-        let staged = merge.overlay.entries.iter();
-        let staged = staged.filter(|e| matches!(e.kind, EntryKind::Added { .. }));
+        let index = side.git.read_index(&p.ws)?;
+        let staged = merge.overlay.entries.iter().filter(|e| match &e.kind {
+            EntryKind::Added { .. } => true,
+            // An entry does not say whether the new name of a file is staged.
+            EntryKind::Renamed { .. } => index.is_tracked(&e.path),
+            _ => false,
+        });
         let staged: Vec<RepoPath> = staged.map(|e| e.path.clone()).collect();
         side.git.track(staging, &staged)?;
         let mut tracker = Tracker::new(staging, DEFAULT_DIRTY_CAPACITY);
@@ -190,7 +195,7 @@ impl<'a> Sessions<'a> {
 
         let have = seen.states();
         let mut out = Shown::default();
-        let mut differ = Vec::new();
+        let (mut differ, mut late) = (Vec::new(), Vec::new());
         for path in merge.overlay.differs_from(&seen) {
             match (want.get(path), have.get(path)) {
                 _ if brought.contains_key(path) => differ.push(path),
@@ -198,8 +203,14 @@ impl<'a> Sessions<'a> {
                     out.now_ignored.push(path.clone());
                 }
                 (None, Some(Some(_))) => out.now_visible.push(path.clone()),
-                _ => differ.push(path),
+                _ => late.push(path),
             }
+        }
+        // What the merge leaves alone is in the clone as the workspace had it.
+        // Another state than the captured one was written in between.
+        if !late.is_empty() {
+            let changed = (p.mv.name.clone(), listed(&late));
+            return Err(changing(p.mv.session, [changed]));
         }
         if differ.is_empty() {
             return Ok(out);

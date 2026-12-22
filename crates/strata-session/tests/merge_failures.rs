@@ -16,7 +16,7 @@ use strata_session::{MoveResolution, SessionSeam, Sessions, StatusWarning, Works
 use strata_store::{MergeProgress, SnapshotState};
 use strata_types::{Code, StrataError};
 use support::fork::files;
-use support::merge::{Pair, names, project, seen, text};
+use support::merge::{Pair, advance, names, project, restore, seen, text};
 use support::snap::{self, while_paused};
 use support::*;
 
@@ -58,7 +58,8 @@ fn fail_at(s: &Sessions<'_>, phase: &str, errno: i32) {
     });
 }
 
-/// What an error says about a merge that was under way.
+/// What an error says about a merge that was under way: the repos that have
+/// it, and those that do not.
 fn stopped(e: &StrataError) -> (Vec<String>, Vec<String>) {
     let merge = &e.detail.as_ref().unwrap()["merge"];
     let list = |key: &str| serde_json::from_value(merge[key].clone()).unwrap();
@@ -231,6 +232,12 @@ fn a_write_to_the_parent_before_it_is_cloned_stops_the_merge() {
     gives_way_to("merge.build", "src/index.ts", false);
 }
 
+/// The parent had changed the file before. The capture has what it was then.
+#[test]
+fn a_write_to_the_work_of_the_parent_stops_the_merge() {
+    gives_way_to("merge.build", "src/so_far.ts", false);
+}
+
 #[test]
 fn a_write_to_the_parent_after_it_was_cloned_stops_the_merge() {
     gives_way_to("merge.verify", "src/index.ts", false);
@@ -383,6 +390,54 @@ fn a_merge_that_stops_between_two_repos_goes_on_with_the_next_run() {
     assert_eq!(s.status(&pair.parent).unwrap().half_merged, None);
 }
 
+/// `status` tells of half a merge until the rest came or the first half went.
+#[test]
+fn half_a_merge_is_shown_for_as_long_as_it_is_one() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = worked(&fx, &s, &REPOS);
+    let half = || s.status(&pair.parent).unwrap().half_merged;
+    let fails = |phase: &str| {
+        fail_at(&s, phase, CERTAIN);
+        pair.merge(&s).unwrap_err();
+    };
+    let front = [fx.rn("front")];
+    fails("merge.swap@tool");
+    let first = half().unwrap();
+    // The next run does not come as far, and has nothing to bring in `front`.
+    fails("merge.build@tool");
+    assert_eq!(half().as_ref(), Some(&first));
+
+    // The fork went on in `front`, which has the first part only.
+    let more = pair.both(&fx, "front").1.join("src/more.ts");
+    fs::write(more, "more\n").unwrap();
+    fails("merge.swap@front");
+    let now = half().unwrap();
+    assert_eq!((&now.from, &now.snapshot), (&first.from, &first.snapshot));
+    assert_eq!(now.merged, front);
+    assert_eq!(now.not_merged, [fx.rn("front"), fx.rn("tool")]);
+
+    let before = pair.records(&fx)[0].repos[&front[0]].step.ours;
+    restore(&fx, &pair.parent, "front", before, None);
+    assert!(!is_merged(&fx, &pair, "front"));
+    assert_eq!(half(), None);
+}
+
+/// The same merge is refused then, so nobody is sent to run it.
+#[test]
+fn half_a_merge_is_not_shown_on_another_base() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = worked(&fx, &s, &REPOS);
+    fail_at(&s, "merge.swap@tool", CERTAIN);
+    pair.merge(&s).unwrap_err();
+    assert!(s.status(&pair.parent).unwrap().half_merged.is_some());
+    let (base, head) = advance(&fx, &s, "tool", &[("src/up.ts", b"upstream\n")]);
+    let id = fx.gits[&fx.rn("tool")].repo_id();
+    s.move_workspace(&pair.parent, &id, base, head).unwrap();
+    assert_eq!(s.status(&pair.parent).unwrap().half_merged, None);
+}
+
 /// A failed swap is left as it is, for a human to say what is true, and the
 /// repos after it are not touched.
 fn fails_in_the_swap(phase: &str, choice: MoveResolution) {
@@ -392,7 +447,11 @@ fn fails_in_the_swap(phase: &str, choice: MoveResolution) {
     fail_at(&s, phase, UNCERTAIN);
     let e = pair.merge(&s).unwrap_err();
     assert_eq!(e.code, Code::Unknown, "{phase}: {e:?}");
-    assert_eq!(stopped(&e), (vec![], owned(&REPOS)), "{phase}");
+    assert_eq!(stopped(&e), (vec![], owned(&["tool"])), "{phase}");
+    let told = &e.detail.as_ref().unwrap()["merge"];
+    assert_eq!(told["uncertain"], "front", "{phase}: {e:?}");
+    let next = told["next"].as_str().unwrap();
+    assert!(next.contains("git-strata resolve"), "{phase}: {next}");
     let health = |repo: &str| s.status(&pair.parent).unwrap().workspaces[&fx.rn(repo)].health;
     assert_eq!(health("front"), WorkspaceHealth::Unknown, "{phase}");
     assert_eq!(health("tool"), WorkspaceHealth::Ok, "{phase}");

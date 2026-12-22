@@ -76,6 +76,8 @@ All three keys are always present; `data` is never null. Branch on
 | `InvalidInput` (`no_forks`) from `compare` | The session has no fork that is still there. |
 | `HeadMoved` (`parent_moved`) from `merge` | The parent was synced or published since the fork was made, and has another base now (`detail.repos`). This fork cannot be merged any more. Take a new snapshot of the parent, fork it, and bring the work over by hand. Tell the human. |
 | `Corrupt` (`fork_state`) | From `fork`: the new workspaces did not hold what the snapshot has (`detail.paths`), and the fork was removed again. Tell the human. |
+| `Corrupt` (`merge_state`) | From `merge`: the new workspace of `detail.repo` did not hold what the merge should give (`detail.paths`), and it was not put in place. Tell the human. |
+| any code with `detail.merge` | `merge` stopped between two repos. `detail.merge.next` says how it goes on; with `detail.merge.uncertain` that starts with the human ([how](reference.md#merge-a-fork)). |
 | `InvalidInput` (`lifecycle`, `move_awaiting_recover`) from `snapshot create` | The session is not active, or a move of `detail.repo` stopped half way. Run `git-strata status --session S` and tell the human. |
 | `InvalidInput` (`message`) | Use a nonempty publish subject, at most 64 KiB, without control characters or reserved identity trailers. |
 | `InvalidInput` (`message_repo`) | Every `--message-for R=TEXT` must name a repo selected by the original publish request. A retry may keep overrides for already-landed selected repos. |

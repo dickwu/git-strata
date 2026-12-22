@@ -37,9 +37,9 @@ pub(super) struct Side<'s> {
     pub base: Base,
     pub since: MergeSince,
     pub fork_from: CheckpointId,
+    pub options: MergeOptions,
     /// The fork's changes at `fork_from`.
     from: Overlay,
-    options: MergeOptions,
 }
 
 impl Side<'_> {

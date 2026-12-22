@@ -7,16 +7,18 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use strata_overlay::{Merge, WorkspaceRef};
-use strata_store::{ActivityScope, MergeStep, MoveBaseline, ReleaseReason, SnapshotRecord};
+use strata_store::{
+    ActivityScope, MergeStep, MoveBaseline, MoveState, ReleaseReason, SnapshotRecord,
+};
 use strata_types::{CheckpointId, CheckpointReason, Code, RepoName, SessionId, StrataError};
 
 use super::sides::{Session, Sides};
 use super::staging::{Built, Shown};
-use super::{MergeAsk, MergeReport, MergeTrackers, changing, report};
+use super::{MergeAsk, MergeReport, MergeTrackers, changing, listed, report};
 use crate::activity::{baseline_of, walk_activity_scoped};
 use crate::cwd::held_warnings;
 use crate::dispatch::each_repo;
-use crate::move_workspace::{Swapped, auto_deferral, set_detail};
+use crate::move_workspace::{Mv, Swapped, auto_deferral, set_detail};
 use crate::observe::{Observed, Work};
 use crate::seams::is_stop;
 use crate::snapshot::{RETRY_AFTER, SNAPSHOT_ATTEMPTS, SnapshotAsk, SnapshotTrackers};
@@ -27,15 +29,21 @@ const FORK_KEEP: Duration = Duration::from_secs(3600);
 /// How long a merge that has replaced a workspace waits for a repo that
 /// something else holds.
 const LOCK_PATIENCE: Duration = Duration::from_secs(600);
-/// How many paths a refusal names per repo.
-const PATHS_MAX: usize = 20;
 
 /// How far a merge came.
 #[derive(Default)]
 struct Progress {
-    /// A workspace of the parent was replaced, or may have been.
-    swapping: bool,
     merged: BTreeMap<RepoName, (Swapped, Shown)>,
+    /// The swap of this one failed halfway: nobody knows which tree is in
+    /// place until a human looked.
+    uncertain: Option<RepoName>,
+}
+
+impl Progress {
+    /// A workspace of the parent was replaced, or may have been.
+    fn touched(&self) -> bool {
+        !self.merged.is_empty() || self.uncertain.is_some()
+    }
 }
 
 /// The same trackers for one more reader.
@@ -100,10 +108,10 @@ impl Sessions<'_> {
         if out.as_ref().is_err_and(is_stop) {
             return out;
         }
-        if !done.swapping {
+        if !done.touched() {
             let _ = self.release_snapshot(id, ReleaseReason::Dropped);
         }
-        let snapshot = done.swapping.then(|| id.clone());
+        let snapshot = done.touched().then(|| id.clone());
         out.map(|report| MergeReport { snapshot, ..report })
     }
 
@@ -188,10 +196,7 @@ impl Sessions<'_> {
                 if attempt == SNAPSHOT_ATTEMPTS {
                     let path = late.strip_prefix(ws).unwrap_or(late);
                     let changed = json!({ "count": 1, "paths": [path] });
-                    return Err(changing(
-                        &parent.id,
-                        &BTreeMap::from([(repo.clone(), changed)]),
-                    ));
+                    return Err(changing(&parent.id, [(repo.clone(), changed)]));
                 }
                 std::thread::sleep(RETRY_AFTER * attempt);
                 attempt += 1;
@@ -249,15 +254,11 @@ impl Sessions<'_> {
         for (repo, was) in &fork.repos {
             let differ = was.changes.differs_from(&now.repos[repo].changes);
             if !differ.is_empty() {
-                let paths = &differ[..differ.len().min(PATHS_MAX)];
-                moved.insert(
-                    repo.clone(),
-                    json!({ "count": differ.len(), "paths": paths }),
-                );
+                moved.insert(repo.clone(), listed(&differ));
             }
         }
         if !moved.is_empty() {
-            return Err(changing(&ask.from, &moved));
+            return Err(changing(&ask.from, moved));
         }
         // A single workspace is looked at right before its swap.
         if built.len() > 1 {
@@ -296,7 +297,7 @@ impl Sessions<'_> {
         let mv = &p.mv;
         let observed = moving(mv.session, mv.name);
         // The rest of a merge that is half in place is worth a longer wait.
-        let patience = done.swapping.then_some(LOCK_PATIENCE);
+        let patience = done.touched().then_some(LOCK_PATIENCE);
         let mut began = false;
         let swapped = self.with_lock_for(mv.name, patience, || {
             began = true;
@@ -304,8 +305,8 @@ impl Sessions<'_> {
             ready
                 .and_then(|()| self.recheck(p, &observed))
                 .map_err(|e| self.prepare_failed(mv, "recheck", e))?;
-            done.swapping = true;
             self.swap_in(p, &observed)
+                .inspect_err(|_| done.uncertain = self.uncertain(mv))
         });
         swapped.map_err(|e| {
             if began {
@@ -314,6 +315,16 @@ impl Sessions<'_> {
                 self.prepare_failed(mv, "recheck", e)
             }
         })
+    }
+
+    /// The repo of `mv`, whose swap failed, unless the move was called off
+    /// before anything was swapped.
+    fn uncertain(&self, mv: &Mv<'_>) -> Option<RepoName> {
+        let moves = self.store.move_intents(mv.session).unwrap_or_default();
+        let at = moves.iter().find(|i| i.repo == *mv.name && i.n == mv.n);
+        let called_off =
+            at.is_some_and(|i| matches!(i.state, MoveState::Preparing | MoveState::Refused));
+        (!called_off).then(|| mv.name.clone())
     }
 
     /// Take away what was built and will not be used. Only directories of the
@@ -417,7 +428,7 @@ fn steps_of(report: &MergeReport) -> Result<BTreeMap<RepoName, MergeStep>> {
 fn late_write(e: StrataError, parent: &SessionId, repo: &RepoName) -> StrataError {
     match auto_deferral(&e) {
         Some((reason, changed)) if reason == "changed_during_move" => {
-            changing(parent, &BTreeMap::from([(repo.clone(), changed)]))
+            changing(parent, [(repo.clone(), changed)])
         }
         _ => e,
     }
@@ -432,20 +443,32 @@ fn stopped(
     report: &MergeReport,
     done: &Progress,
 ) -> StrataError {
-    if !done.swapping {
+    if !done.touched() {
         return e;
     }
     let changes = report.repos.iter().filter(|(_, r)| !r.files.is_empty());
     let (merged, left): (Vec<&RepoName>, Vec<&RepoName>) = changes
         .map(|(repo, _)| repo)
+        .filter(|repo| done.uncertain.as_ref() != Some(*repo))
         .partition(|repo| done.merged.contains_key(*repo));
-    let detail = json!({
+    let first = match &done.uncertain {
+        Some(repo) => format!(
+            "nobody knows whether {repo} has the merge: let a human look at both trees and run git-strata resolve --session {} --repo {repo} --accept or --abandon",
+            report.into
+        ),
+        None => "once the cause is gone".to_owned(),
+    };
+    let mut detail = json!({
         "id": id,
         "merged": merged,
         "not_merged": left,
         "snapshot": before.request.id,
-        "next": "once the cause is gone, run the same merge again; what is merged is not merged twice",
+        "next": format!("{first}, then run the same merge again; what is merged is not merged twice"),
     });
+    if let Some(repo) = &done.uncertain {
+        detail["uncertain"] = json!(repo);
+    }
     set_detail(&mut e, "merge", detail);
+    e.message = format!("the merge stopped between two repos: {}", e.message);
     e
 }
