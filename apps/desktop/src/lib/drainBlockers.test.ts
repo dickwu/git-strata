@@ -48,6 +48,10 @@ test('blockers read as names with their age in minutes once a minute has passed'
   );
 });
 
+test('the snapshot sweep has a name', () => {
+  expect(passName('snapshot_sweep')).toBe('snapshot release');
+});
+
 test('an unknown pass shows its raw name and an unknown kind does not throw', () => {
   expect(passName('future_pass')).toBe('future_pass');
   const odd = { kind: 'something_new' } as unknown as Blocker;
