@@ -15,7 +15,7 @@ use strata_types::{
     SessionManifest, TreeOid, WorkspaceState,
 };
 
-use super::{CHILD_ENV, Env};
+use super::{CHILD_ENV, Connection, Env, bare};
 
 pub fn repo() -> RepoName {
     RepoName::try_from("app".to_string()).unwrap()
@@ -226,6 +226,76 @@ pub fn deleted(p: &str) -> OverlayEntry {
         kind: EntryKind::Deleted,
         mode: 0,
     }
+}
+
+/// `child(from)` refers to `parent(to)`.
+#[derive(Debug, Default)]
+pub struct ForeignKey {
+    pub child: String,
+    pub from: Vec<String>,
+    pub parent: String,
+    pub to: Vec<String>,
+}
+
+/// Every foreign key of the store.
+pub fn foreign_keys(c: &Connection) -> Vec<ForeignKey> {
+    let q = "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name";
+    let tables: Vec<String> = c
+        .prepare(q)
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|name| name.unwrap())
+        .collect();
+    let mut keys = Vec::new();
+    for child in tables {
+        let mut of_child: BTreeMap<i64, ForeignKey> = BTreeMap::new();
+        c.prepare(&format!("PRAGMA foreign_key_list({child})"))
+            .unwrap()
+            .query_map([], |r| {
+                let key = of_child.entry(r.get(0)?).or_default();
+                key.child = child.clone();
+                key.parent = r.get(2)?;
+                key.from.push(r.get(3)?);
+                key.to.push(r.get(4)?);
+                Ok(())
+            })
+            .unwrap()
+            .for_each(|r| r.unwrap());
+        keys.extend(of_child.into_values());
+    }
+    keys
+}
+
+/// Rows of the store that refer to one that is not there. Turso has no
+/// `foreign_key_check`.
+pub fn orphans(env: &Env) -> Vec<String> {
+    let c = bare(&env.db());
+    let count = |key: &ForeignKey| -> i64 {
+        let ForeignKey {
+            child,
+            from,
+            parent,
+            to,
+        } = key;
+        let pairs = from.iter().zip(to);
+        let same: Vec<String> = pairs.map(|(f, t)| format!("p.{t} = c.{f}")).collect();
+        let set: Vec<String> = from.iter().map(|f| format!("c.{f} IS NOT NULL")).collect();
+        let q = format!(
+            "SELECT count(*) FROM {child} c WHERE {} \
+             AND NOT EXISTS (SELECT 1 FROM {parent} p WHERE {})",
+            set.join(" AND "),
+            same.join(" AND ")
+        );
+        c.query_row(&q, [], |r| r.get(0)).unwrap()
+    };
+    let keys = foreign_keys(&c);
+    assert!(keys.len() > 20, "{keys:?}");
+    keys.iter()
+        .map(|k| (count(k), k))
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, k)| format!("{n} {} without {}", k.child, k.parent))
+        .collect()
 }
 
 /// A child process re-running `test` of this binary, with piped stdio.

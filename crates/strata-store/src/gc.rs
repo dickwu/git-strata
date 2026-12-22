@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sql::{Connection, OptionalExtension, ToSql, params};
+use crate::sql::{Connection, OptionalExtension, SqlResult, ToSql, params};
 use serde_json::json;
 use strata_apfs::{Attrs, FileKind, IoSide, RemoveKind, RenameMode};
 use strata_types::{BlobId, Code, DepsSetId, RepoName, RepoPath, StrataError, TreeOid};
@@ -182,6 +182,11 @@ impl<'a> Run<'a> {
         self.st.write_deleting(self.op, f)
     }
 
+    /// `batch` for an `f` that deletes or checks the child rows itself.
+    fn batch_no_fk<T>(&self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
+        self.st.write_deleting_no_fk(self.op, f)
+    }
+
     /// Count one committed batch; `GcPauseAfterBatch` stops here.
     fn committed(&mut self) {
         self.batches += 1;
@@ -331,7 +336,7 @@ impl<'a> Run<'a> {
             format!("SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE})");
         for sid in r {
             loop {
-                let gone = self.batch(|c| {
+                let gone = self.batch_no_fk(|c| {
                     let ok: bool = c
                         .query_row(&check, params![sid, cutoff], |r| r.get(0))
                         .map_err(sqle(op))?;
@@ -803,36 +808,13 @@ impl<'a> Run<'a> {
         })?;
         let batch = self.batch as i64;
         for tree in &trees {
-            loop {
-                let step = self.batch(|c| {
-                    let used: bool = c
-                        .query_row("SELECT EXISTS (SELECT 1 FROM base_gens WHERE repo = ?1 AND tree = ?2)", params![r, tree], |x| x.get(0))
-                        .map_err(sqle(op))?;
-                    if used {
-                        return Ok(Tx::Rollback(None));
-                    }
-                    let k = c
-                        .execute(
-                            "DELETE FROM manifest_entries WHERE rowid IN \
-                             (SELECT rowid FROM manifest_entries WHERE repo = ?1 AND tree = ?2 LIMIT ?3)",
-                            params![r, tree, batch],
-                        )
-                        .map_err(sqle(op))?;
-                    if k > 0 {
-                        return Ok(Tx::Commit(Some(false)));
-                    }
-                    let k = c.execute("DELETE FROM base_trees WHERE repo = ?1 AND tree = ?2", params![r, tree]).map_err(sqle(op))?;
-                    Ok(if k == 1 { Tx::Commit(Some(true)) } else { Tx::Rollback(None) })
-                })?;
-                match step {
-                    None => break,
-                    Some(done) => {
-                        self.committed();
-                        if done {
-                            self.report.base_trees += 1;
-                            break;
-                        }
-                    }
+            while let Some(whole) =
+                self.batch_no_fk(|c| delete_tree(c, r, tree, batch).map_err(sqle(op)))?
+            {
+                self.committed();
+                if whole {
+                    self.report.base_trees += 1;
+                    break;
                 }
             }
         }
@@ -965,6 +947,33 @@ impl<'a> Run<'a> {
         }
         Ok(())
     }
+}
+
+/// Delete at most `batch` files of a tree that no generation uses, and the
+/// tree itself (`true`) once none is left. `None`: it is used again, or gone.
+/// The two queries stand in for the engine's checks, so they have to stay in
+/// the transaction that deletes.
+fn delete_tree(c: &Connection, repo: &str, tree: &str, batch: i64) -> SqlResult<Tx<Option<bool>>> {
+    let any = |table: &str| -> SqlResult<bool> {
+        let q = format!("SELECT EXISTS (SELECT 1 FROM {table} WHERE repo = ?1 AND tree = ?2)");
+        c.query_row(&q, params![repo, tree], |r| r.get(0))
+    };
+    if any("base_gens")? {
+        return Ok(Tx::Rollback(None));
+    }
+    c.execute(
+        "DELETE FROM manifest_entries WHERE rowid IN \
+         (SELECT rowid FROM manifest_entries WHERE repo = ?1 AND tree = ?2 LIMIT ?3)",
+        params![repo, tree, batch],
+    )?;
+    if any("manifest_entries")? {
+        return Ok(Tx::Commit(Some(false)));
+    }
+    let q = "DELETE FROM base_trees WHERE repo = ?1 AND tree = ?2";
+    Ok(match c.execute(q, params![repo, tree])? {
+        0 => Tx::Rollback(None),
+        _ => Tx::Commit(Some(true)),
+    })
 }
 
 /// Guard (a): `rel` is, contains, or lies inside a path an open intent or a

@@ -349,7 +349,7 @@ pub(crate) fn check_identity(c: &Connection, op: &str) -> Result<u32> {
 }
 
 /// Set and read back one pragma; mismatch → `Unsupported`.
-fn pin(c: &Connection, name: &str, set: &str, expect: &str, op: &str) -> Result<()> {
+pub(crate) fn pin(c: &Connection, name: &str, set: &str, expect: &str, op: &str) -> Result<()> {
     c.execute_batch(&format!("PRAGMA {name} = {set}"))
         .map_err(|e| sql(e, op, NOT_WRITTEN))?;
     let got = pragma_text(c, name).map_err(|e| sql(e, op, NOT_WRITTEN))?;

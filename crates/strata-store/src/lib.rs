@@ -195,6 +195,13 @@ impl Store {
         }
     }
 
+    /// Reads of `store.db` and its WAL so far, by any connection of this
+    /// process.
+    pub fn db_reads(&self) -> u64 {
+        let v = vfs::counters(&self.db_path().to_string_lossy());
+        v.reads.load(Ordering::SeqCst)
+    }
+
     /// Arm a seam for the next `Store::open` on this thread. Needed for
     /// `InitBeforeRename`, which fires while the store is being created and
     /// no `Store` exists yet to call `arm` on.

@@ -758,6 +758,8 @@ pub enum Seam {
     CommitSyncFails,
     /// 停住：下一个写事务执行完全部语句之后、COMMIT 之前停住，直到 release。
     PauseBeforeCommit,
+    /// 下一次 write_deleting_no_fk 结束时当作外键检查设不回去：写者中毒。
+    ForeignKeysStayOff,
     /// 停住：下一次 put 建好临时克隆之后、改名进 blobs/ 之前停住，直到 release；这期间它一直持有 L3 共享锁。
     PauseInPut,
     /// 下一次 gc 或 gc_repo 在挪完第 n 个目录之后以 I/O 错误中止。
@@ -884,6 +886,8 @@ impl Store {
 | `fullfsync` | 1 | `Unsupported` |
 | `checkpoint_fullfsync` | 1 | `Unsupported` |
 | `foreign_keys` | 1 | `Unsupported` |
+
+`foreign_keys` 有一处例外：`write_deleting_no_fk`（§5.11）在自己的那一个写事务里把它设成 0。事务不论怎样结束（提交、回滚、出错、panic），放开 L2 之前都设回 1 并回读；设不回去就让写者中毒（§6.4），此后的写都被拒绝。
 
 下面几项是 [我的决定]：
 
@@ -1289,7 +1293,7 @@ CREATE TRIGGER refs_audit_no_delete    BEFORE DELETE ON refs_audit    BEGIN SELE
 
 表的说明：
 
-- **没有 `ON DELETE CASCADE`**：外键都是默认的 NO ACTION，父行还有子行就删不掉。gc 因此总是先删子行、分批删（§5.11），一条 DELETE 不会悄悄级联出几百万行，也不会超过每批的上限。
+- **没有 `ON DELETE CASCADE`**：外键都是默认的 NO ACTION，父行还有子行就删不掉（§5.11 里不用引擎检查的两类删除自己保证这一点）。gc 因此总是先删子行、分批删（§5.11），一条 DELETE 不会悄悄级联出几百万行，也不会超过每批的上限。
 - **复合外键保证 repo 一致**：`workspaces` 与 `checkpoints` 用 `(repo, base_gen)` 引用 `base_gens (repo, id)`，所以一个工作区或 checkpoint 钉住的基线一定属于同一个 repo；store 在写之前也先核对，给出 `InvalidInput` [我的决定：两者都做，外键兜底，核对给出能区分的码]。
 - **意图与尝试只记键，不引用基线** [我的决定]：`move_intents` 用 `to_tree`、`to_deps` 两列记目标，不是外键。结束了的意图是历史，不该把基线钉到会话被回收为止；还在进行或成了现场的意图钉住目标，由 gc 的保留集负责（§5.11）。
 - **提议的 `superseded_by` 是延迟外键**：`record_proposal` 先把位置上的旧行改成 Superseded（指向新号），再以这个显式的号插入新行，外键在 COMMIT 时检查。新号取 `sqlite_sequence` 里的值加 1（没有这一行时取 1），这是 store 内部的事，deps 从不读 `sqlite_sequence`（增补 4）。以显式的号插入之后，`AUTOINCREMENT` 照样把 `sqlite_sequence` 推到这个号，被 gc 删掉的号不会再发出去（实测）。
@@ -1670,6 +1674,8 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 删行一律分批：每批一个写事务，约 10 000 行 [我的决定]（测试用 `Seam::GcBatchRows` 改小；一个 checkpoint 的条目从不拆到两批里，所以大的 checkpoint 会超过这个数），先删子行再删父行（schema 没有级联，§4.3）；每批开始时打开 `strata_gc_active`，提交后关掉；批与批之间放开 L2，checkpoint 照常进行。每批在自己的写事务里重新核对（裁定 T6）：这一批要删的每一行，第 1 步的保留条件按事务里读到的当前行重算一次，仍然可删才删。第 1 步的快照之后才写下的引用因此在删之前就被看到。`gc_repo` 这边，不持 repo 写锁也能写下钉子的只有 `create_session`（session 遇到 `InvalidInput` 会重试）与 deps 在 `observe_main` 和落地之外的提议写（例如会话的草稿提议）；`begin_move`、`set_deps_main` 与 `promote_proposal` 都在 repo 写锁里跑，`gc_repo` 持着同一把锁，它们不会和它交错。`gc` 这边，R 里的会话都已 Removed：往会话里添行的写（`record_checkpoint`、`begin_move`、`record_seeds`）点名 Removed 的会话都被拒绝，唯一能钉住会话的 `record_publish` 也返回 `NoSuchSession`（module-rulings 的"A Removed session takes no new pins"），所以 R 在快照之后既不会多出行，也不会多出钉子：一个会话的行可以跨几批删，没有哪个发布能落在两批之间、钉住一个 checkpoint 已经删掉的会话。重新核对留着兜底：重算之后被钉住的行这一轮不删，它的目录也不挪，下一轮从头算；测试用 `Seam::GcPauseBeforeRows` 停在第一批之前、`Seam::GcPauseAfterBatch` 停在两批之间，在那里写下这样的引用。批提交之后才写下的引用不会指向已删的行：`create_session`、`begin_move` 与 `record_checkpoint` 都要求基线已登记，否则 `InvalidInput`；提议的 `to_set` 与 `deps_main` 不查登记，指向的依赖集若已回收，由 deps 按 deps.md 处理（`deps_set` 读到 `None`）。锁的顺序见本节开头：repo 写锁（`gc_repo`，daemon 持有）→ L3（只在 blob 与 tmp 那几段）→ L2（每批）。
 
+**删会话的行与基线清单时不用引擎的外键检查** [我的决定]（`write_deleting_no_fk`；归档搬走会话时也这样删，§5.13）。引擎每删一行父行，都要到子表里找还引用它的行。子表上没有恰好建在外键那几列上的索引时（多一列也不行；引用自己的表有索引也不用），它就持着 L2 把整张子表读一遍：删一个小的基线清单要读完所有 repo 的 `manifest_entries`，删一个 checkpoint 要读完所有会话的 `overlay_entries`。这两类删除因此自己保证不留下没有父行的行，而且都在删父行的那个事务里：会话的行照 `SESSION_TABLES` 从子到父删净；基线清单先核对没有 generation 引用它，等 `manifest_entries` 里查不到它的条目了，才删 `base_trees` 那一行。基线 generation、依赖集、blob、提议与尝试照旧由引擎检查：前三者有对得上的索引，删 blob 还要靠它兜底。哪些外键会引出全表扫描，由测试 `the_foreign_keys_that_need_a_scan_are_known` 逐条列死：迁移添了新的一条，就给它建索引，或者也照这样删。
+
 `gc(keep)`：
 
 1. **保留集**，在一个读快照里算：
@@ -1710,7 +1716,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
    - 被钉住的基线 generation：任何工作区行引用的；任何留着的 checkpoint 行引用的，包括 removed 而还没过 keep、也还没归档（§5.13）的会话的 checkpoint（S10；增补 5：每个留着的 checkpoint 的 `BaseGen` 都算引用，跨基线的 restore 因此总能找到目标基线目录，design §7）；Preparing、Swapping、Unknown 的意图的目标 (to_tree, to_deps)；该 repo 里 `created_ns` 最新的那一个 [我的决定：下一个 `new` 多半要用它，回收掉就得重新导出、重新认领依赖]。`gc` 先跑过，已经回收的会话不再钉住任何东西。
    - 被钉住的依赖集：留下的基线 generation 引用的；Pending 提议的 `to_set`；提出会话还有行的 AwaitingPublish 提议的 `to_set`；`deps_main.set_id`（deps.md §4.6）。`from_set` 不钉：仍钉着它的会话已经由工作区行保住了。
 2. **候选与准备**：没被钉住、且 `created_ns < now − keep` 的基线 generation 是候选。改名进 trash 之前先准备每个候选的根目录（增补 6，同 `retire_dir` 第 3 步）：`apfs::open_rooted(<root>, 相对路径)`，不存在（`NoSuchPath`）就只删行；是目录就把这个句柄交给 `apfs::make_removable`（清掉 `UF_IMMUTABLE` 与 `UF_APPEND`，再给属主补上写权限）；最后一级不是目录（例如被换成了符号链接，apfs 不打开它）就不准备，改名只挪这个条目本身；上级里有符号链接（`NotDirectory`，`reason = symlink`）算准备失败。准备失败的候选这一轮不回收：行与目录都留着，路径记进报告的 `stuck`，下一轮再试；这不算中途失败。基线这一步做完，再定依赖集的候选：没被钉住（留下的基线 generation，含准备失败的，引用的仍被钉住）、且 `sealed_ns < now − keep` 的依赖集，同样先准备根目录（deps 封存的根是 0555，deps.md §4.6）。
-3. **删行**，分批，只删第 2 步准备好了的：基线 generation 行；然后已没有 generation 引用、且 `created_ns < now − keep` 的基线清单（先删 `manifest_entries` 再删 `base_trees`）；然后依赖集行。每批照上面的规则在事务里重新核对第 1 步的钉子：快照之后有工作区、checkpoint 或意图指向的 generation，有 Pending 或 AwaitingPublish 提议的 `to_set`、`deps_main` 或留下的 generation 指向的依赖集，这一轮不删行，第 4 步也不挪它的目录；它的根目录已经准备过，照 §6.3 留着可写，不还原。
+3. **删行**，分批，只删第 2 步准备好了的：基线 generation 行；然后已没有 generation 引用、且 `created_ns < now − keep` 的基线清单（先分批删 `manifest_entries`，`base_trees` 那一行与最后一批条目在同一个事务里删）；然后依赖集行。每批照上面的规则在事务里重新核对第 1 步的钉子：快照之后有工作区、checkpoint 或意图指向的 generation，有 Pending 或 AwaitingPublish 提议的 `to_set`、`deps_main` 或留下的 generation 指向的依赖集，这一轮不删行，第 4 步也不挪它的目录；它的根目录已经准备过，照 §6.3 留着可写，不还原。
 4. **挪目录**：第 3 步删了行的每个目录用 `apfs::rename_rooted(<root>, 相对路径, store/trash/<now 毫秒>-<随机>, RenameMode::Excl)` 改名进 trash，再对 `store/trash/` 的句柄做 `apfs::full_fsync`（只同步 trash 一侧，理由同 §5.5 第 4 步：掉电之后目录若还在原路径，它就是一个没有登记的目录，第 5 步在下一轮收走）；目录已经不在（`NoSuchPath`）就跳过。先准备、再删行、再改名：准备失败时行没删，不会有目录因为权限留在活路径上而行已经没了。准备之后改名仍然失败（例如 I/O 错误），或在删行与改名之间崩溃，留下的是一个准备好了、没有登记的目录：第 5 步在下一轮过了年龄下限收走它（准备时的 chmod 刷新了它的 ctime）。
 5. **清扫活路径**：用 `apfs::list_dir` 逐级列出 `bases/`、`bases/<repo>/`、`bases/<repo>/<tree>/`、`bases/<repo>/.staging/`、`deps/`、`deps/<repo>/`（每项带 `Attrs`，不跟随符号链接）。形状是 `bases/<repo>/<tree>/<deps>` 或 `deps/<repo>/<deps>`、每一级都能解析成对应的键、却没有登记、年龄超过下限、又不受守卫 (a) 保护的目录 → 照第 2 步准备（失败记进 `stuck`），再照第 4 步改名进 trash；之后变空的 `bases/<repo>/<tree>/` 用 `apfs::remove_rooted(<root>, 相对路径, RemoveKind::EmptyDir)` 删掉，不空就留着。基线暂存同样清扫：`bases/<repo>/.staging/<hex>`（`retire_dir` 第 7 行的形状）、年龄超过下限、又不受守卫 (a) 保护的目录 → 照第 2 步准备，再照第 4 步改名进 trash；`bases/<repo>/.staging/` 本身从不删（建造者在锁外往里建新的暂存）。别的名字解析不成键的条目（`deps/<repo>/.staging`、`.locks`、gitio 导出留下的 `.export-*` 临时目录、别的模块以 `.` 开头的临时目录）一概不进，符号链接一律不进；`<root>/sessions/` 从来不进（裁定 T5：中断的导出保留它的临时目录，由 status 报出）。
 6. 追加一行 `gc_runs`（`scope = repo`），返回报告。
@@ -1730,7 +1736,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 | `record_checkpoint` | O(条目数) 次插入、O(不同 blob 数) 次 `lstat`（L2 之外）加 1 次 `F_FULLFSYNC` | L2 只持几毫秒 |
 | `record_base_gen` | O(清单条目数) | 一个事务；tool 量级（约 1 万个文件）几十毫秒，只在建新基线时 |
 | `checkpoint` 读 | O(条目数) | 一个读事务 |
-| `gc`、`gc_repo` | O(行数 + blob 文件数 + 扫描预算) | 分批，不长时间挡住写；blob 与 tmp 两段持 L3 独占锁，每批至多 10 000 个文件 |
+| `gc`、`gc_repo` | O(行数 + blob 文件数 + 扫描预算) | 分批，不长时间挡住写：一批读多少页只取决于它删哪些行，与库里别的行有多少无关；blob 与 tmp 两段持 L3 独占锁，每批至多 10 000 个文件 |
 | `open`（已有的库） | O(schema)；上次没有正常关闭时加 `quick_check` 的 O(库大小) | 只在 daemon 启动时 |
 | `quick_check()` | O(库大小) | 按需 |
 
@@ -1766,7 +1772,8 @@ move intent, and whose id is not in the index yet.
 3. `F_FULLFSYNC` the shard and `store/archives/`.
 4. In one transaction of `store.db`, check that the session is still eligible
    and that its rows are still those of step 1, add it to the index, and begin
-   to delete its rows from `SESSION_TABLES` with the gc gate open.
+   to delete its rows from `SESSION_TABLES` with the gc gate open and without the
+   engine's foreign-key checks, as gc does (§5.11).
 5. Delete the rows that are left.
 
 Until step 4 commits the session is whole in `store.db`, and the copy counts for
@@ -2071,6 +2078,14 @@ types.md 把 `detail` 的形状交给返回它的模块。store 的 `detail` 都
 | `gc_rechecks_pins_written_after_its_snapshot` | 两个不是最新的基线 generation G1、G2 与一个依赖集 S 都没被引用、过了 keep；`GcPauseBeforeRows` 让 `gc_repo` 停在准备好根目录之后、第一批删行之前，另一个线程这时用 `create_session` 建一个基于 G1 的工作区，用 `begin_move` 写一条目标是 G2 的意图，用 `set_deps_main` 把主干指向 S（后两者在真实调用里持 repo 写锁，不会与 `gc_repo` 交错；这里直接调用，测的是重新核对这道兜底）；放行之后这一轮照常完成（`outcome = 'complete'`、没有错误），G1、G2、S 的行与目录都在、没有进 trash；G1 的根原先是 0555，之后对属主可写（准备过的根目录不还原）；意图关成 Refused、主干改指别处之后，下一轮回收 G2 与 S | 新增 |
 | `gc_refuses_publish_pins_between_batches` | 会话 S 已 Removed、过了 keep，有两个 checkpoint，条目各两条与一条；`GcBatchRows { rows: 2 }` 与 `GcPauseAfterBatch { n: 1 }` 让 `gc` 删完 S 的第一个 checkpoint 那一批之后停住：另一个线程这时 `record_publish` 一个点名 (S, 2) 的发布，返回 `NoSuchSession`，`publishes` 与 `publish_items` 都没有多出行；停在同一处时 `checkpoint(S, 1)` 返回 `NoSuchCheckpoint`，`checkpoint(S, 2)` 仍读得出全部条目；放行之后这一轮照常完成（`outcome = 'complete'`），S 的 checkpoint、工作区与会话行都不在了 | 新增 |
 | `an_interrupted_gc_leaves_whole_checkpoints` | 几个已 Removed、过了 keep 的会话，在每一批之后停一次：最多一个会话缺了 checkpoint，留着的每个 checkpoint 都读得出全部条目（§5.11 `gc` 第 2 步） | 新增 |
+| `deleting_a_small_tree_does_not_read_the_other_trees` | `gc_repo` 删一个 20 个文件的过期清单时读多少页（插桩的 VFS 数主文件与 WAL 上的 `pread`）：别的 repo 有 50 000 行清单条目时，比只有 1 行时至多多出 50 页（§5.11） | 新增 |
+| `deleting_a_small_session_does_not_read_the_other_sessions` | 同上，归档与 `gc` 各删一个有两个 checkpoint 的会话，每批一个 checkpoint；多出来的 50 000 行是另一个会话的条目 | 新增 |
+| `the_foreign_keys_that_need_a_scan_are_known` | 从 schema 读出每个外键与每个索引，列出引擎只能用全表扫描检查的外键（没有恰好建在那几列上的完整索引，或引用自己的表），与写死的 12 条相同 | 新增 |
+| `a_tree_goes_with_the_last_of_its_files` | 三个过期清单各 0、10、25 个文件，每批 10 行，在每批之后停一次：`base_trees` 那一行与最后一批条目同时消失，不早也不晚；没有哪一行缺父行 | 新增 |
+| `a_tree_that_is_used_again_during_a_gc_stays` | 两个过期清单，`gc_repo` 删完第一个之后停住，这时给第二个登记一个 generation：放行之后它的清单完整地留着，没有哪一行缺父行 | 新增 |
+| `no_delete_leaves_a_row_without_its_parent` | 归档与 `gc` 各处理一个在每张表里都有行的会话之后，照 schema 逐个外键查询，没有哪一行缺父行；手工删掉 `archive_shards` 之后，同样的查询报出 `archived_sessions` | 新增 |
+| `the_checks_are_off_for_one_delete_however_it_ends` | `write_deleting_no_fk` 里 `foreign_keys` 是 0；提交、回滚、出错、panic、上一个写事务没有关掉、COMMIT 失败之后都回到 1，缺父行的插入又被拒绝 | 新增 |
+| `nobody_writes_once_the_checks_stay_off` | `ForeignKeysStayOff`：这次删除本身成功，此后的写返回 `Unknown`（`poisoned`） | 新增 |
 | `gc_retires_stale_base_staging` | `bases/<repo>/.staging/` 下放一个过了年龄下限的暂存（里面有 `tree/` 与 gitio 的 `.export-tree-<nonce>/`）和一个刚建的暂存：`gc_repo` 把旧的挪进 trash（`dirs_retired` 加 1），刚建的原样；名字不是 32 位小写十六进制的条目、`deps/<repo>/.staging/` 下的东西都原样；`bases/<repo>/.staging/` 变空之后也不删。暂存被挪走之后，用它的路径做的改名（建造者登记时的那一步）得到 `NoSuchPath`，`bases/<repo>/<tree>/` 下没有出现任何东西 | 新增 |
 | `gc_sweeps_stale_temp_entries` | `store/tmp/` 里放三个过了年龄下限的条目：死掉的 put 留下的克隆体（带着源的 `uchg`：put 停在第 5 步规整之前）、建库剩下的临时库、一个不是 store 建的目录（里面有文件）；`gc` 之后这三个都不在，`tmp_removed` 是 3；没过下限的克隆体留着。第四个条目是一个在 `store/tmp/` 之外还有一个硬链接、又带着 `uchg` 的文件（先建链接、再加标志）：它留在原处，`stuck` 里只有它，两个名字上的 `uchg` 都还在（apfs 只在没有别的名字的 inode 上清标志） | 新增 |
 | `gc_deletes_supersede_chains_across_batches` | `promote_proposal` 让一条号小的提议取代号大的 Pending，再由一条更新的 Pending 取代这条号小的，链里两个方向的引用都有；都决定了、过了 keep，`GcBatchRows { rows: 1 }` 让每批只删一行：gc 删完整条链，没有一批在 COMMIT 时撞上外键；被留下的提议经 `superseded_by` 引用的行留着 | 新增 |
@@ -2083,7 +2098,7 @@ types.md 把 `detail` 的形状交给返回它的模块。store 的 `detail` 都
 | `corrupt_blob_is_reported_never_overwritten` | 已存 blob 被改坏（长度不变）：gc 的完整性扫描把它列进 `corrupt` 并原样保留；同内容再 put 不覆盖它；人把正确的字节写回之后，`verify_blob` 通过，下一轮扫描不再报 | tgrep-core/tests/generations.rs::malformed_metadata_is_rejected_without_overwriting_generation |
 | `gc_report_persisted_for_status` | `gc` 与 `gc_repo` 返回的报告与 `last_gc_report(scope)` 读回的相同，重开之后仍能读到；中途停下的一轮（`GcStopAfterRetire`）以 `outcome = 'partial'`、带 `error` 写进 `gc_runs`，`last_gc_report` 读得到它；旧的 gc 记录过了 keep 被删，每个 scope 最新的一行留着 | 新增 |
 
-覆盖：目标模块为 store 的 56 行（3a 45、3c 4、3d 5、3f 2）加裁定改归 store 的 3c L139，共 57 行，全部出现在上表的来源栏里；另引用理由点名 store 的 `—` 行 15 条（3a 2、3b 4、3c 6、3d 2、3e 1），其中 3c:47（`captured_reader_preserves_sealed_bytes_across_install_and_blocks_failed_fold`，理由写"被引用的 blob 由 store 引用计数 gc 保留"）在本轮补引到 `gc_keeps_referenced_generations`。上表共 122 个测试，其中新增 76 个。3b 的 `layerfs-telemetry/tests/platform.rs::retention_expiry_open_reader_and_deletion_failure` 理由写明"不以此为依据"，所以 gc 保留期的测试记为新增。上一版的 `base_gen_requires_registered_tree_and_deps` 改为 `base_gen_requires_registered_deps`：清单不再单独登记，而是随 `record_base_gen` 一起写（M13）。
+覆盖：目标模块为 store 的 56 行（3a 45、3c 4、3d 5、3f 2）加裁定改归 store 的 3c L139，共 57 行，全部出现在上表的来源栏里；另引用理由点名 store 的 `—` 行 15 条（3a 2、3b 4、3c 6、3d 2、3e 1），其中 3c:47（`captured_reader_preserves_sealed_bytes_across_install_and_blocks_failed_fold`，理由写"被引用的 blob 由 store 引用计数 gc 保留"）在本轮补引到 `gc_keeps_referenced_generations`。上表共 131 个测试，其中新增 85 个。3b 的 `layerfs-telemetry/tests/platform.rs::retention_expiry_open_reader_and_deletion_failure` 理由写明"不以此为依据"，所以 gc 保留期的测试记为新增。上一版的 `base_gen_requires_registered_tree_and_deps` 改为 `base_gen_requires_registered_deps`：清单不再单独登记，而是随 `record_base_gen` 一起写（M13）。
 
 ## 8. 实现任务（TDD）
 

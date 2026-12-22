@@ -224,7 +224,7 @@ pub(crate) fn delete_moved(store: &Store, stop: Stop<'_>) -> Result<()> {
             if stop() {
                 return Ok(());
             }
-            done = store.write_deleting(OP, |c| {
+            done = store.write_deleting_no_fk(OP, |c| {
                 let gone = delete_some(c, &id, store.batch_rows() as i64).map_err(sqle)?;
                 Ok(Tx::Commit(gone.all))
             })?;
@@ -287,7 +287,7 @@ impl<'a> Mover<'a> {
             std::process::abort();
         }
         self.store.seams.pause_if(&Seam::ArchivePauseBeforeDelete);
-        let moved = self.store.write_deleting(OP, |c| {
+        let moved = self.store.write_deleting_no_fk(OP, |c| {
             if !eligible(c, id, cutoff)? || snap.differs_from(c, id)?.is_some() {
                 return Ok(Tx::Rollback(None));
             }

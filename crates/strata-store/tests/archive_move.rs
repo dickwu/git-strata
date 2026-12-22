@@ -174,6 +174,30 @@ fn every_row_of_a_session_moves_to_its_shard() {
     s.close().unwrap();
 }
 
+/// The engine does not check these deletes (`Store::write_deleting_no_fk`).
+#[test]
+fn no_delete_leaves_a_row_without_its_parent() {
+    let env = env();
+    let s = env.open();
+    world(&env, &s);
+    // One checkpoint makes a transaction.
+    s.arm(Seam::GcBatchRows { rows: 2 });
+    let blob = s.put_bytes(b"content").unwrap();
+    fill_every_table(&env, &s, "s-archived", &blob);
+    assert_eq!(counts(&pass(&s)), (1, 0));
+    assert_eq!(orphans(&env), [""; 0]);
+    fill_every_table(&env, &s, "s-deletedd", &blob);
+    let r = s.gc(Duration::ZERO).unwrap();
+    assert_eq!((r.sessions, r.checkpoints), (1, 2), "{r:?}");
+    assert_eq!(orphans(&env), [""; 0]);
+
+    // One that is there is found.
+    let c = bare(&env.db());
+    c.execute("DELETE FROM archive_shards", ()).unwrap();
+    let found = "1 archived_sessions without archive_shards";
+    assert_eq!(orphans(&env), [found]);
+}
+
 /// The child dies with the copy committed and nothing deleted.
 #[test]
 fn a_crash_before_the_delete_neither_loses_nor_doubles_a_session() {
@@ -619,6 +643,7 @@ fn a_large_session_moves_in_small_transactions() {
             .iter()
             .map(|c| s.checkpoint(&sid, c.id).expect("whole").id.into())
             .collect();
+        assert_eq!(orphans(&env), [""; 0]);
         (counts(&r), left, s.is_archived(&sid).unwrap())
     };
     let all = vec![1, 2, 3, 4, 5];

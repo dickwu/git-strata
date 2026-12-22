@@ -1,7 +1,9 @@
 //! Test-seams only: an instrumented Turso I/O backend. It wraps the
-//! platform I/O and, for every WAL file (`<db>-wal`), counts `sync` calls by
-//! kind (F_FULLFSYNC vs plain fsync) and can fail the next one
-//! (`Seam::CommitSyncFails`). Everything else is forwarded untouched.
+//! platform I/O. For every database (`<name>.db` and its `-wal`) it counts
+//! reads, which is how a test sees that a statement scanned a table. For
+//! every WAL file it counts `sync` calls by kind (F_FULLFSYNC vs plain fsync)
+//! and can fail the next one (`Seam::CommitSyncFails`). Everything else is
+//! forwarded untouched.
 
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -9,13 +11,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use turso::core::io::{FileId, FileSyncType, SharedWalLockKind, SharedWalMappedRegion};
-use turso::core::{Buffer, Clock, Completion, File, MemoryIO, MonotonicInstant, OpenFlags, PlatformIO, WallClockInstant, IO};
+use turso::core::{
+    Buffer, Clock, Completion, File, IO, MemoryIO, MonotonicInstant, OpenFlags, PlatformIO,
+    WallClockInstant,
+};
 
 type TResult<T> = std::result::Result<T, turso::core::LimboError>;
 
 /// Per-database counters, keyed by the main database's path.
 #[derive(Default)]
 pub(crate) struct Counters {
+    /// `pread` calls on the main file and on the WAL.
+    pub(crate) reads: AtomicU64,
     pub(crate) wal_full: AtomicU64,
     pub(crate) wal_normal: AtomicU64,
     pub(crate) fail_next: AtomicBool,
@@ -28,13 +35,23 @@ fn registry() -> &'static Mutex<HashMap<String, Arc<Counters>>> {
 
 /// The counters for the database at `path` (`Connection::path()`).
 pub(crate) fn counters(path: &str) -> Arc<Counters> {
-    registry().lock().unwrap_or_else(|p| p.into_inner()).entry(path.to_string()).or_default().clone()
+    registry()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entry(path.to_string())
+        .or_default()
+        .clone()
 }
 
 /// The process-wide instrumented I/O.
 pub(crate) fn io() -> Arc<dyn IO> {
     static IO_: OnceLock<Arc<InstrIo>> = OnceLock::new();
-    IO_.get_or_init(|| Arc::new(InstrIo { base: Arc::new(PlatformIO::new().expect("platform io")) })).clone()
+    IO_.get_or_init(|| {
+        Arc::new(InstrIo {
+            base: Arc::new(PlatformIO::new().expect("platform io")),
+        })
+    })
+    .clone()
 }
 
 struct InstrIo {
@@ -43,10 +60,16 @@ struct InstrIo {
 
 impl InstrIo {
     fn wrap(&self, path: &str, f: Arc<dyn File>) -> Arc<dyn File> {
-        match path.strip_suffix("-wal") {
-            Some(db) => Arc::new(InstrFile { inner: f, ctr: counters(db) }),
-            None => f,
-        }
+        let (db, wal) = match path.strip_suffix("-wal") {
+            Some(db) => (db, true),
+            None if path.ends_with(".db") => (path, false),
+            None => return f,
+        };
+        Arc::new(InstrFile {
+            inner: f,
+            ctr: counters(db),
+            wal,
+        })
     }
 }
 
@@ -111,6 +134,7 @@ impl IO for InstrIo {
 struct InstrFile {
     inner: Arc<dyn File>,
     ctr: Arc<Counters>,
+    wal: bool,
 }
 
 impl File for InstrFile {
@@ -121,6 +145,7 @@ impl File for InstrFile {
         self.inner.unlock_file()
     }
     fn pread(&self, pos: u64, c: Completion) -> TResult<Completion> {
+        self.ctr.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.pread(pos, c)
     }
     fn pwrite(&self, pos: u64, b: Arc<Buffer>, c: Completion) -> TResult<Completion> {
@@ -130,8 +155,14 @@ impl File for InstrFile {
         self.inner.pwritev(pos, b, c)
     }
     fn sync(&self, c: Completion, t: FileSyncType) -> TResult<Completion> {
+        if !self.wal {
+            return self.inner.sync(c, t);
+        }
         if self.ctr.fail_next.swap(false, Ordering::SeqCst) {
-            return Err(turso::core::io_error(std::io::Error::from_raw_os_error(libc::EIO), "sync"));
+            return Err(turso::core::io_error(
+                std::io::Error::from_raw_os_error(libc::EIO),
+                "sync",
+            ));
         }
         match t {
             FileSyncType::FullFsync => self.ctr.wal_full.fetch_add(1, Ordering::SeqCst),
@@ -160,8 +191,13 @@ impl File for InstrFile {
     fn shared_wal_probe_exclusive_byte(&self, o: u64, k: SharedWalLockKind) -> TResult<bool> {
         self.inner.shared_wal_probe_exclusive_byte(o, k)
     }
-    fn shared_wal_probe_exclusive_while_shared_byte(&self, o: u64, k: SharedWalLockKind) -> TResult<bool> {
-        self.inner.shared_wal_probe_exclusive_while_shared_byte(o, k)
+    fn shared_wal_probe_exclusive_while_shared_byte(
+        &self,
+        o: u64,
+        k: SharedWalLockKind,
+    ) -> TResult<bool> {
+        self.inner
+            .shared_wal_probe_exclusive_while_shared_byte(o, k)
     }
     fn shared_wal_unlock_byte(&self, o: u64, k: SharedWalLockKind) -> TResult<()> {
         self.inner.shared_wal_unlock_byte(o, k)

@@ -1,6 +1,7 @@
 //! The write-transaction helper (store.md §5.1, §6.4): L2, `BEGIN IMMEDIATE`,
 //! commit classification and writer poisoning; store-assigned sequence numbers.
 
+use std::sync::MutexGuard;
 use std::sync::atomic::Ordering;
 
 use crate::sql::{Connection, OptionalExtension};
@@ -8,6 +9,7 @@ use serde_json::json;
 use strata_types::Code;
 
 use crate::errors::{NOT_WRITTEN, UNCERTAIN, err, poisoned, read_only_handle, sql, too_large};
+use crate::open::pin;
 use crate::seams::Seam;
 use crate::{Result, Store};
 
@@ -30,6 +32,19 @@ impl Store {
         Ok(())
     }
 
+    /// L2, with its connection ready for a new transaction.
+    fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>> {
+        self.writable()?;
+        let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        // Re-check under L2: another writer may have poisoned us meanwhile.
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(poisoned());
+        }
+        // A previous failure left a transaction open; never build on it.
+        rollback(&db);
+        Ok(db)
+    }
+
     /// Run `f` in one `BEGIN IMMEDIATE` write transaction under L2.
     /// Statement errors inside `f` roll back (`outcome = not_written`); an
     /// I/O error on COMMIT itself is `Unknown` / `uncertain` and poisons
@@ -39,27 +54,27 @@ impl Store {
         op: &str,
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
-        self.writable()?;
-        let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
-        // Re-check under L2: another writer may have poisoned us meanwhile.
-        if self.poisoned.load(Ordering::SeqCst) {
-            return Err(poisoned());
-        }
-        if !db.is_autocommit() {
-            // A previous failure left a transaction open; never build on it.
-            let _ = db.execute_batch("ROLLBACK");
-        }
+        let db = self.lock_writer()?;
+        self.write_on(&db, op, f)
+    }
+
+    fn write_on<T>(
+        &self,
+        db: &Connection,
+        op: &str,
+        f: impl FnOnce(&Connection) -> Result<Tx<T>>,
+    ) -> Result<T> {
         db.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| sql(e, op, NOT_WRITTEN))?;
-        let out = f(&db);
+        let out = f(db);
         let v = match out {
             Ok(Tx::Commit(v)) => v,
             Ok(Tx::Rollback(v)) => {
-                rollback(&db);
+                rollback(db);
                 return Ok(v);
             }
             Err(e) => {
-                rollback(&db);
+                rollback(db);
                 return Err(e);
             }
         };
@@ -92,37 +107,37 @@ impl Store {
                 if definite {
                     // Deferred FK violation or lock: the engine left the
                     // transaction open and nothing reached the WAL.
-                    rollback(&db);
+                    rollback(db);
                     Err(sql(e, op, NOT_WRITTEN))
                 } else {
-                    Err(self.commit_failed(&db, op, e.to_string()))
+                    Err(self.commit_failed(db, op, e.to_string()))
                 }
             }
         }
     }
 
-    /// `write` with the `*_delete_gc_only` triggers open. The
-    /// `strata_gc_gate` row (Turso has no app-defined functions, so it
-    /// stands in for `strata_gc_active()`) is set inside the transaction and
-    /// cleared again before COMMIT, so no other transaction ever sees it on;
-    /// a rollback restores it too.
+    /// `write` with the `*_delete_gc_only` triggers open.
     pub(crate) fn write_deleting<T>(
         &self,
         op: &str,
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
-        let gate = |c: &Connection, active: i64| {
-            c.execute("UPDATE strata_gc_gate SET active = ?1", [active])
-                .map_err(|e| sql(e, op, NOT_WRITTEN))
-        };
-        self.write(op, |c| {
-            gate(c, 1)?;
-            let out = f(c)?;
-            if let Tx::Commit(_) = &out {
-                gate(c, 0)?;
-            }
-            Ok(out)
-        })
+        self.write(op, |c| with_gc_gate(c, op, f))
+    }
+
+    /// `write_deleting` without the engine's foreign-key checks. For a deleted
+    /// row the engine looks for rows that refer to it, and without an index on
+    /// exactly the columns of the foreign key it reads the whole table. So `f`
+    /// has to delete every such row itself, or see that there is none.
+    pub(crate) fn write_deleting_no_fk<T>(
+        &self,
+        op: &str,
+        f: impl FnOnce(&Connection) -> Result<Tx<T>>,
+    ) -> Result<T> {
+        let db = self.lock_writer()?;
+        // Declared after `db`, so dropped before L2 is released.
+        let _off = ForeignKeysOff::new(self, &db, op)?;
+        self.write_on(&db, op, |c| with_gc_gate(c, op, f))
     }
 
     fn commit_failed(&self, db: &Connection, op: &str, msg: String) -> strata_types::StrataError {
@@ -142,6 +157,56 @@ fn rollback(db: &Connection) {
     }
 }
 
+/// `f` with the `*_delete_gc_only` triggers open. The `strata_gc_gate` row
+/// (Turso has no app-defined functions, so it stands in for
+/// `strata_gc_active()`) is set inside the transaction and cleared again
+/// before COMMIT, so no other transaction ever sees it on; a rollback
+/// restores it too.
+fn with_gc_gate<T>(
+    c: &Connection,
+    op: &str,
+    f: impl FnOnce(&Connection) -> Result<Tx<T>>,
+) -> Result<Tx<T>> {
+    let gate = |active: i64| {
+        c.execute("UPDATE strata_gc_gate SET active = ?1", [active])
+            .map_err(|e| sql(e, op, NOT_WRITTEN))
+    };
+    gate(1)?;
+    let out = f(c)?;
+    if let Tx::Commit(_) = &out {
+        gate(0)?;
+    }
+    Ok(out)
+}
+
+/// `foreign_keys = 0` on the writer connection until this is dropped, however
+/// that comes about.
+struct ForeignKeysOff<'a> {
+    st: &'a Store,
+    db: &'a Connection,
+}
+
+impl<'a> ForeignKeysOff<'a> {
+    fn new(st: &'a Store, db: &'a Connection, op: &str) -> Result<Self> {
+        // Built first, so that a pragma that fails half way is undone too.
+        let off = ForeignKeysOff { st, db };
+        pin(db, "foreign_keys", "0", "0", op)?;
+        Ok(off)
+    }
+}
+
+impl Drop for ForeignKeysOff<'_> {
+    fn drop(&mut self) {
+        // Inside a transaction the engine ignores the pragma.
+        rollback(self.db);
+        let stuck = self.st.seams.hit(&Seam::ForeignKeysStayOff);
+        if stuck || pin(self.db, "foreign_keys", "1", "1", "foreign_keys").is_err() {
+            // Nobody may write without the checks by accident.
+            self.st.poisoned.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The next AUTOINCREMENT value for `table` (never reused, §4.4); at the
 /// top of i64 → `TooLarge` with `limit`.
 pub(crate) fn next_seq(c: &Connection, table: &str, limit: &str, op: &str) -> Result<i64> {
@@ -158,4 +223,83 @@ pub(crate) fn next_seq(c: &Connection, table: &str, limit: &str, op: &str) -> Re
         .map_err(|e| sql(e, op, NOT_WRITTEN))?;
     let top = cur.unwrap_or(0).max(max.unwrap_or(0)).max(0);
     top.checked_add(1).ok_or_else(|| too_large(limit))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Store::open(&dir.path().join("strata"), &[]).unwrap();
+        (dir, st)
+    }
+
+    #[test]
+    fn the_checks_are_off_for_one_delete_however_it_ends() {
+        let (_dir, st) = store();
+        let delete = |end: fn(i64) -> Tx<i64>| {
+            let checks = |c: &Connection| {
+                c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                    .map_err(|e| sql(e, "t", NOT_WRITTEN))
+            };
+            st.write_deleting_no_fk("t", |c| checks(c).map(end))
+                .unwrap()
+        };
+        let back_on = |after: &str| {
+            let now = st.debug_pragma(true, "foreign_keys").unwrap();
+            assert_eq!(now, "1", "after {after}");
+        };
+        let no_session = "INSERT INTO rm_attempts VALUES ('s-nosession', 1, 'refused', '{}')";
+        let enforced = |after: &str| {
+            back_on(after);
+            let e = st
+                .write("t", |c| {
+                    c.execute(no_session, ())
+                        .map_err(|e| sql(e, "t", NOT_WRITTEN))?;
+                    Ok(Tx::Commit(()))
+                })
+                .unwrap_err();
+            assert!(e.message.contains("FOREIGN KEY"), "after {after}: {e:?}");
+        };
+
+        assert_eq!(delete(Tx::Commit), 0);
+        enforced("a commit");
+        assert_eq!(delete(Tx::Rollback), 0);
+        enforced("a rollback");
+        st.write_deleting_no_fk::<()>("t", |_| Err(too_large("t")))
+            .unwrap_err();
+        enforced("an error");
+        catch_unwind(AssertUnwindSafe(|| {
+            st.write_deleting_no_fk::<()>("t", |_| panic!("in a delete"))
+        }))
+        .unwrap_err();
+        enforced("a panic");
+        // This one leaves its transaction open, and in there the engine
+        // ignores the pragma.
+        catch_unwind(AssertUnwindSafe(|| {
+            st.write::<()>("t", |_| panic!("in a write"))
+        }))
+        .unwrap_err();
+        assert_eq!(delete(Tx::Commit), 0);
+        enforced("a transaction that was left open");
+
+        st.seams.arm(Seam::CommitSyncFails);
+        st.write_deleting_no_fk("t", |_| Ok(Tx::Commit(())))
+            .unwrap_err();
+        assert!(st.is_poisoned());
+        back_on("a COMMIT that failed");
+    }
+
+    #[test]
+    fn nobody_writes_once_the_checks_stay_off() {
+        let (_dir, st) = store();
+        st.seams.arm(Seam::ForeignKeysStayOff);
+        st.write_deleting_no_fk("t", |_| Ok(Tx::Commit(())))
+            .unwrap();
+        let e = st.write("t", |_| Ok(Tx::Commit(()))).unwrap_err();
+        assert_eq!(e.detail.unwrap()["reason"], "poisoned");
+    }
 }

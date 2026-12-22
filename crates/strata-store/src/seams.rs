@@ -18,6 +18,8 @@ pub enum Seam {
     InitBeforeRename,
     AfterCheckpointRow,
     CommitSyncFails,
+    /// `foreign_keys` cannot be switched on again after a delete without it.
+    ForeignKeysStayOff,
     PauseBeforeCommit,
     /// Stop with the next COMMIT done and not yet counted.
     PauseAfterCommit,
