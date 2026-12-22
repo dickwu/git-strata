@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 40 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，`snapshot_create` / `snapshot_show` / `snapshot_list` / `snapshot_drop` 是快照加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 41 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，`snapshot_create` / `snapshot_show` / `snapshot_list` / `snapshot_drop` 是快照加的，`fork` 是分叉加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -109,6 +109,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `snapshot_show` | 一个快照的清单、保护状态与占用者 | 是 |
 | `snapshot_list` | 从 store 列出快照 | 是 |
 | `snapshot_drop` | `session::release_snapshot`：排所属会话的队列，删除快照的 refs，再放开它钉住的对象 | 否 |
+| `fork` | `session::fork`：从一个快照建一个新会话；不排会话队列，同时最多建 4 个（见 Forks） | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -154,6 +155,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `snapshot_show` | `{ "snapshot": SnapshotId }` | 同 `snapshot_create` |
 | `snapshot_list` | `{ "session"?: SessionId\|null, "all"?: bool }` | `{snapshots: [行]}`，新的在前，见 Snapshots |
 | `snapshot_drop` | `{ "snapshot": SnapshotId }` | `{snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced}`，见 Snapshots |
+| `fork` | `{ "snapshot": SnapshotId, "ticket"?: string\|null, "agent"?: string\|null, "no_seed_caches"?: bool }` | `{manifest, fork, warnings}`，见 Forks |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -1977,3 +1979,47 @@ its dry run counts them.
 
 Tests: `tests/snapshot.rs`, `tests/snapshot_end.rs`, and the parameter cases in
 `tests/rpc.rs`.
+
+## Forks
+
+`fork` makes a session from a snapshot (session.md "Forks"). Feature
+`session.fork` advertises it; a daemon without it answers `UnknownMethod`.
+`src/fork.rs` bounds how many are made at once and shapes the reply.
+
+- It waits in no session queue: nobody knows the new session before the reply,
+  and the store holds the snapshot. At most 4 forks are made at the same time
+  (`FORKS_AT_ONCE`), since each clones every repo of the snapshot. A request
+  waits up to `LOCK_WAIT` (30 s) for a place; then `Busy`, reason `fork_queue`,
+  with `limit` and `retry_safe: true`. Nothing was created by then. A daemon that
+  is closing answers `ReadOnly` `shutting_down` at once.
+- `ticket` and `agent` follow the rules of `new`.
+- **Reply.** `manifest` is that of the new session. `fork` is the store's record:
+  `{session, parent, snapshot, state, created, repos}`, with `{tracked, head, base,
+  parent_generation, parent_checkpoint?, ref, checkpoint?}` for each repo.
+  `warnings` has `{kind, repo, message}` and more by kind: `uncaptured` as in the
+  snapshot, since what that left out is not in the fork; `deps_drift` (`drift`),
+  measured in the finished fork; `conflicts` (`count`, `paths`), files the parent
+  has not merged with main; `seeds_skipped` (`paths`), seeds of the main checkout
+  that were not copied.
+
+**What a fork is refused.** `publish`, `publish_plan`, `sync` without `check`,
+`add` and `assign` answer `InvalidInput` with reason `fork_candidate` and the
+`session`, `parent` and `snapshot`, before anything is written.
+
+**What passes it by.** Main is never followed for a fork, nor for a session that
+has one: `sync --check` and `status` report `following: false`, and their `behind`
+still counts. The parent's row also has `held_by_forks: true`, which tells it from a
+repo that is configured not to follow main. Neither has a `fix`, with one exception:
+a move that the parent's own publish or a replay asked for is not held back, and
+while it is pending the parent's `fix` is the sync that ends it. A deps rollout skips
+forks, a push reports no rebase for them, and a completion mark on a fork closes
+nothing. A move to main that was due
+before the session had a fork waits (`FixedBases::holds`): `auto` has the state
+`waiting` and the reason `held_by_forks`, without the `detail` of its last attempt.
+It is not escalated to the Stop hook and gives no `AutoRebaseStuck`. Auto-close still
+reads the stored reason, so a conflict that stopped the move keeps the session open.
+
+**`status`** has `forked_from: {session, snapshot}` for a fork and `forks: [id]`
+for a parent.
+
+Tests: `tests/fork.rs`, and the unit tests in `src/fork.rs`.

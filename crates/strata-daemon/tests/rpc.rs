@@ -139,6 +139,7 @@ fn method_table_has_the_documented_names() {
             "snapshot_show",
             "snapshot_list",
             "snapshot_drop",
+            "fork",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -303,6 +304,30 @@ fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
         assert_eq!(r["id"], 7);
         assert_eq!(rpc_of(&r), "Failed");
         assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn fork_params_name_a_snapshot_and_nothing_of_its_parent() {
+    let frame = |params: Value| json!({"id": 7, "method": "fork", "params": params});
+    let q = req(frame(json!({"snapshot":"snap-abcdefgh"}))).unwrap();
+    assert!(
+        matches!(q.params, Params::Fork(p) if p.ticket.is_none() && p.agent.is_none() && !p.no_seed_caches)
+    );
+    let all = json!({"snapshot":"snap-abcdefgh", "ticket":"try-a", "agent":"codex", "no_seed_caches":true});
+    let q = req(frame(all)).unwrap();
+    assert!(
+        matches!(q.params, Params::Fork(p) if p.ticket.as_deref() == Some("try-a")
+        && p.agent.as_deref() == Some("codex") && p.no_seed_caches)
+    );
+    for bad in [
+        json!({}),
+        json!({"snapshot":"s-abcdefgh"}),
+        json!({"snapshot":"snap-abcdefgh", "session":"s-abcdefgh"}),
+        json!({"snapshot":"snap-abcdefgh", "repos":["tool"]}),
+    ] {
+        let r = rejected(frame(bad.clone()));
+        assert_eq!(rpc_of(&r), "Failed", "{bad}");
     }
 }
 
@@ -927,7 +952,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"snapshot"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"snapshot"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 8),
+        Some(&"session.fork"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"session.fork"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

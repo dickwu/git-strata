@@ -1316,8 +1316,9 @@ impl<'d, 'a> Server<'d, 'a> {
             core.upstream.hand_back(core, &id, &mut upstream)?;
         }
         let mut base_warnings = Vec::new();
+        let publishable = core.store.fork_of(&id)?.is_none();
         for (repo, u) in &upstream.repos {
-            if u.ahead > 0 && core.store.has_checkpoints(&id, repo)? {
+            if publishable && u.ahead > 0 && core.store.has_checkpoints(&id, repo)? {
                 base_warnings.push(format!(
                     "{repo}: base commits not on origin: publish will refuse until they are pushed"
                 ));
@@ -1418,7 +1419,11 @@ impl<'d, 'a> Server<'d, 'a> {
         let core = self.core();
         match p {
             Params::New(p) => self.new_session(p.ticket.as_deref(), &p.repos, p.only, p.agent.clone(), &p.base, p.no_seed_caches),
-            Params::Add(p) => self.add_repos(&p.session, &p.repos),
+            Params::Fork(p) => crate::fork::create(self.d, p),
+            Params::Add(p) => {
+                core.store.refuse_fork(&p.session, "it has the repos of its snapshot and takes no others")?;
+                self.add_repos(&p.session, &p.repos)
+            }
             Params::Status(p) if p.summary || p.workspaces => {
                 self.status_summary(p.cwd.as_deref(), p.session.as_deref(), p.all, p.chains, p.summary, p.workspaces)
             }
@@ -1433,6 +1438,7 @@ impl<'d, 'a> Server<'d, 'a> {
                     return Err(StrataError::new(Code::InvalidInput, "--hook requires --check"));
                 }
                 let id = self.sync_session(p)?;
+                core.store.refuse_fork(&id, "it keeps the base it was made on; for a newer one, sync that session and fork a new snapshot of it")?;
                 locks::request_session(id.clone());
                 let req = strata_types::SyncRequest {
                     session: id.clone(),
@@ -1579,6 +1585,7 @@ impl<'d, 'a> Server<'d, 'a> {
             }
             Params::Push(p) => self.push(&p.repo, p.shown.as_ref()),
             Params::Assign(p) => {
+                core.store.refuse_fork(&p.session, strata_publish::gate::NO_PUBLISH)?;
                 let repo = core.store.publish_record(p.group)?.and_then(|r| {
                     r.group.batches.iter().find(|b| b.session == p.session).or(r.group.batches.first()).map(|b| b.repo.clone())
                 });
@@ -1925,18 +1932,7 @@ impl<'d, 'a> Server<'d, 'a> {
         ) {
             Ok(r) => r,
             Err(e) => {
-                for r in repos {
-                    if let Some(c) = core
-                        .snapshot()
-                        .expect("operation pinned")
-                        .config
-                        .repos
-                        .get(r)
-                        && alert_attach(&core.warnings, &c.path, &e)
-                    {
-                        break;
-                    }
-                }
+                alert_failed_attach(core, repos, &e);
                 return Err(e);
             }
         };
@@ -3446,6 +3442,18 @@ impl strata_publish::PublishLocks for PublishLocksNoWait<'_> {
 
     fn waits(&self) -> bool {
         false
+    }
+}
+
+/// [`alert_attach`] for the first of `repos` that has a main checkout.
+pub(crate) fn alert_failed_attach<'r>(
+    core: &Core,
+    repos: impl IntoIterator<Item = &'r RepoName>,
+    e: &StrataError,
+) {
+    let config = &core.snapshot().expect("operation pinned").config;
+    if let Some(c) = repos.into_iter().find_map(|r| config.repos.get(r)) {
+        alert_attach(&core.warnings, &c.path, e);
     }
 }
 

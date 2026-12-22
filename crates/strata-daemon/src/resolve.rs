@@ -1171,13 +1171,17 @@ pub(crate) fn push_replaying(
     r.map(|_| tip)
 }
 
-/// Every live session's workspace head of `repo`.
+/// Every live session's workspace head of `repo`, except those of forks,
+/// which stay on the commit they were made on.
 fn session_heads(core: &Core, repo: &RepoName) -> Result<Vec<(SessionId, CommitOid)>> {
+    let fixed = core.store.fixed_bases()?;
     Ok(core
         .store
         .sessions()?
         .into_iter()
-        .filter(|r| r.lifecycle != strata_store::Lifecycle::Removed)
+        .filter(|r| {
+            r.lifecycle != strata_store::Lifecycle::Removed && !fixed.is_fork(&r.manifest.id)
+        })
         .filter_map(|r| {
             r.manifest
                 .repos

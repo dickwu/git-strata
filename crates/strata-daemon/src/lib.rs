@@ -22,6 +22,7 @@ mod drain;
 pub mod du;
 pub mod fetch_after;
 mod flow_locks;
+mod fork;
 pub mod handlers;
 pub mod launchd_socket;
 pub mod locks;
@@ -227,6 +228,7 @@ pub const FEATURES: &[&str] = &[
     "flow.queue",
     "store.archive",
     "snapshot",
+    "session.fork",
 ];
 
 /// The launchd label of the agent.

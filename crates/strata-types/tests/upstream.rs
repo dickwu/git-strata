@@ -12,6 +12,7 @@ fn upstream_optional_fields_omit_and_round_trip() {
     let value = serde_json::to_value(&row).unwrap();
     assert!(value.get("behind").is_none());
     for key in [
+        "held_by_forks",
         "main",
         "deps",
         "auto",
@@ -33,6 +34,7 @@ fn upstream_optional_fields_omit_and_round_trip() {
         assert!(value.get(key).is_none(), "{key}");
     }
     let mut row = row;
+    row.held_by_forks = true;
     row.behind = Some(0);
     row.unpublished = Some(false);
     row.conflicts = vec![RepoPath::try_from("generated.json".to_string()).unwrap()];

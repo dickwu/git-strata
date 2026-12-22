@@ -337,12 +337,26 @@ def corpus(sock, session, other, checkpoint, client, features):
         assert set(made["repos"]) == set(made["pins"]) == {"front", "tool"}, made
         assert data(call("snapshot_show", snapshot=made["id"]))["snapshot"] == made
         assert [row["id"] for row in data(call("snapshot_list"))["snapshots"]] == [made["id"]]
+        # A fork starts where the snapshot has its parent, and is not published.
+        if "session.fork" in features:
+            forked = data(call("fork", snapshot=made["id"]))
+            child, fork = forked["manifest"]["id"], forked["fork"]
+            assert (fork["parent"], fork["state"]) == (session, "ready"), fork
+            assert {name: repo["head"] for name, repo in fork["repos"].items()} \
+                == {name: repo["head"] for name, repo in made["repos"].items()}, fork
+            error(rpc(sock, "sync", {"cwd": None, "session": child, "check": False}, client),
+                  "InvalidInput", "fork_candidate")
+            # It holds the parent's unpublished edits, so it is not removed without --discard.
+            error(rpc(sock, "rm", {"session": child, "discard": False}, client), "Dirty")
         dropped = data(call("snapshot_drop", snapshot=made["id"]))
         assert dropped["state"] == "released" and dropped["pending"] == [], dropped
     else:
         for name in ("snapshot_create", "snapshot_show", "snapshot_list", "snapshot_drop"):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+    if "session.fork" not in features:
+        reply = call("fork")
+        assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]

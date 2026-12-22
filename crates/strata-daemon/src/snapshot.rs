@@ -15,8 +15,8 @@ use strata_store::{
     no_such_snapshot,
 };
 use strata_types::{
-    Code, CommitOid, DepsDrift, RepoName, Snapshot, SnapshotId, StrataError, Uncaptured,
-    UncapturedKind, serde_rfc3339,
+    Code, CommitOid, DepsDrift, RepoName, RepoPath, Snapshot, SnapshotDeps, SnapshotId,
+    StrataError, Uncaptured, UncapturedKind, serde_rfc3339,
 };
 
 use crate::handlers::{Trackers, json_of, writing};
@@ -24,7 +24,7 @@ use crate::rpc::{SnapshotCreateParams, SnapshotListParams};
 use crate::startup::{Core, Daemon};
 use crate::{Result, SNAPSHOT_KEEP, SNAPSHOT_TTL_S, locks};
 
-/// How many left-out paths a warning names; the snapshot lists more.
+/// How many paths the message of a warning names.
 const NAMED_PATHS: usize = 3;
 
 fn keep(ttl_s: Option<u64>) -> Result<Duration> {
@@ -133,26 +133,44 @@ fn ref_warning(repo: &RepoName, pin: &SnapshotPin, state: &SnapshotRefState) -> 
 
 /// What a reader of the manifest must not overlook.
 fn manifest_warnings(m: &Snapshot) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (repo, r) in &m.repos {
-        out.extend(r.uncaptured.iter().map(|u| {
-            json!({
-                "kind": "uncaptured",
-                "repo": repo,
-                "what": u.kind,
-                "count": u.count,
-                "message": left_out(repo, u),
-            })
-        }));
-        let drift = r.deps.drift();
-        if !drift.is_empty() {
-            let message = drifted(repo, &drift);
-            out.push(
-                json!({ "kind": "deps_drift", "repo": repo, "drift": drift, "message": message }),
-            );
-        }
-    }
-    out
+    let repos = m.repos.iter();
+    repos
+        .flat_map(|(repo, r)| repo_warnings(repo, &r.uncaptured, &r.deps))
+        .collect()
+}
+
+pub(crate) fn repo_warnings(
+    repo: &RepoName,
+    uncaptured: &[Uncaptured],
+    deps: &SnapshotDeps,
+) -> Vec<Value> {
+    let left_out = uncaptured.iter().map(|u| {
+        json!({
+            "kind": "uncaptured",
+            "repo": repo,
+            "what": u.kind,
+            "count": u.count,
+            "message": left_out(repo, u),
+        })
+    });
+    let drift = deps.drift();
+    let drift = (!drift.is_empty()).then(|| {
+        let message = drifted(repo, &drift);
+        json!({ "kind": "deps_drift", "repo": repo, "drift": drift, "message": message })
+    });
+    left_out.chain(drift).collect()
+}
+
+/// The first [`NAMED_PATHS`] of `count` paths.
+pub(crate) fn named(paths: &[RepoPath], count: u64) -> String {
+    let named = paths.iter().take(NAMED_PATHS).map(|p| p.as_str());
+    let named = named.collect::<Vec<_>>();
+    let more = if count > named.len() as u64 {
+        ", ..."
+    } else {
+        ""
+    };
+    format!("{}{more}", named.join(", "))
 }
 
 fn left_out(repo: &RepoName, u: &Uncaptured) -> String {
@@ -163,19 +181,8 @@ fn left_out(repo: &RepoName, u: &Uncaptured) -> String {
         UncapturedKind::ModeBits => "setuid, setgid and sticky bits",
         UncapturedKind::SeedFiles => "seed files that git does not ignore",
     };
-    let named: Vec<&str> = u
-        .paths
-        .iter()
-        .take(NAMED_PATHS)
-        .map(|p| p.as_str())
-        .collect();
-    let more = if u.count > named.len() as u64 {
-        ", ..."
-    } else {
-        ""
-    };
-    let (count, named) = (u.count, named.join(", "));
-    format!("{repo}: the snapshot leaves out {what} ({count}): {named}{more}")
+    let (count, named) = (u.count, named(&u.paths, u.count));
+    format!("{repo}: the snapshot leaves out {what} ({count}): {named}")
 }
 
 fn drifted(repo: &RepoName, drift: &[DepsDrift]) -> String {

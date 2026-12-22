@@ -89,6 +89,7 @@ methods! {
     SnapshotShow = "snapshot_show", ro = true;
     SnapshotList = "snapshot_list", ro = true;
     SnapshotDrop = "snapshot_drop", ro = false;
+    Fork = "fork", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -608,6 +609,7 @@ pub enum Params {
     SnapshotShow(SnapshotParams),
     SnapshotList(SnapshotListParams),
     SnapshotDrop(SnapshotParams),
+    Fork(ForkParams),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -674,6 +676,21 @@ pub struct SnapshotListParams {
     pub all: bool,
 }
 
+/// `fork` (feature `session.fork`): a new session that starts from what a
+/// snapshot has of another one.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkParams {
+    pub snapshot: SnapshotId,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// As in [`NewParams::agent`].
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub no_seed_caches: bool,
+}
+
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
     serde_json::from_value::<T>(v)
         .map(wrap)
@@ -733,6 +750,7 @@ impl Params {
             Method::SnapshotShow => typed(v, Params::SnapshotShow),
             Method::SnapshotList => typed(v, Params::SnapshotList),
             Method::SnapshotDrop => typed(v, Params::SnapshotDrop),
+            Method::Fork => typed(v, Params::Fork),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

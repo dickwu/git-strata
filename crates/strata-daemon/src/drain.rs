@@ -804,7 +804,7 @@ fn sealed() -> StrataError {
     refusal(Code::InvalidInput, "sealed", "the drain lease is sealed")
 }
 
-fn shutting_down() -> StrataError {
+pub(crate) fn shutting_down() -> StrataError {
     refusal(
         Code::ReadOnly,
         "shutting_down",

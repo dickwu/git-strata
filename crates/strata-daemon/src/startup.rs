@@ -799,6 +799,7 @@ pub struct Daemon<'a> {
     reconcile: Mutex<Value>,
     /// §5.12: the du cache and its background pass (stopped on drop).
     pub du: crate::du::DuHandle,
+    pub(crate) making: crate::fork::Making,
 }
 
 impl<'a> Daemon<'a> {
@@ -994,6 +995,7 @@ impl<'a> Daemon<'a> {
             fd_errors: std::sync::atomic::AtomicU64::new(0),
             reconcile: Mutex::new(json!({ "runs": 0, "last": null })),
             du: crate::du::Du::open_guarded(&core.config.paths.root, core.drain.clone()),
+            making: crate::fork::Making::default(),
         })
     }
 
@@ -1252,9 +1254,10 @@ impl<'a> Daemon<'a> {
             .collect();
         warnings.extend(self.core.locks.long_waits());
         let pending = self.core.store.rebase_pending(None).unwrap_or_default();
+        let fixed = self.core.store.fixed_bases().unwrap_or_default();
         for p in pending
             .iter()
-            .filter(|p| strata_session::rebase_stuck(p, SystemTime::now()))
+            .filter(|p| !fixed.holds(p) && strata_session::rebase_stuck(p, SystemTime::now()))
         {
             warnings.push(DaemonWarning::AutoRebaseStuck {
                 session: p.session.clone(),

@@ -1464,6 +1464,39 @@ fn headless_push_replays_a_diverged_chain_then_pushes() {
     core.close().unwrap();
 }
 
+/// After a replay the old commits are on no branch any more, so a session on
+/// them follows even while it has a fork. The fork stays on its commit.
+#[test]
+fn a_replay_moves_a_parent_and_not_its_fork() {
+    let fx = request_fx();
+    let ch = Chain::new(&fx);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let sock = fx.socket();
+    serving(&d, || {
+        let parent = new_session(&sock);
+        let snap = ok(call(&sock, "snapshot_create", json!({ "session": parent })));
+        let ask = json!({ "snapshot": snap["snapshot"]["id"] });
+        let made = ok(call(&sock, "fork", ask));
+        let fork: SessionId = serde_json::from_value(made["fork"]["session"].clone()).unwrap();
+        ch.advance_origin(&fx, &[("o.txt", b"o\n")]);
+        let r = ok(call(&sock, "push", json!({ "repo": "tool" })));
+        let moved = r["rebases"].as_array().unwrap();
+        assert_eq!(moved.len(), 1, "{r:#}");
+        assert_eq!(moved[0]["session"], json!(parent), "{r:#}");
+        let head = |s: &SessionId| {
+            let row = core.store.session(s).unwrap().unwrap();
+            json!(row.manifest.repos[&repo_name("tool")].head)
+        };
+        assert_eq!(
+            (head(&parent), head(&fork)),
+            (r["commit"].clone(), json!(ch.c))
+        );
+    });
+    drop(d);
+    core.close().unwrap();
+}
+
 /// The unpushed chain does not apply onto the new origin: `Conflict`
 /// (`replay_conflict`) with the commit that failed; chain, anchor and
 /// origin unchanged, no transaction, no push. A failing check after a

@@ -170,5 +170,11 @@
   },
   "snapshot_drop": {
     "snapshot": "snap-abcdefgh"
+  },
+  "fork": {
+    "snapshot": "snap-abcdefgh",
+    "ticket": "contract-fork",
+    "agent": "contract",
+    "no_seed_caches": true
   }
 }

@@ -31,6 +31,9 @@ pub struct RepoUpstream {
     #[serde(default)]
     pub ahead: u32,
     pub following: bool,
+    /// The repo follows main, but this session does not while it has forks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held_by_forks: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub behind: Option<u32>,
     pub capped: bool,
