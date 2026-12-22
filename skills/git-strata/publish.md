@@ -85,6 +85,44 @@ Between sessions, who resolves a conflicted path can be decided with
 SESSION`); other sessions then get `Conflict` `assigned` for it and must not
 retry.
 
+## Reviewed publishes: plans
+
+When the human wants to see a change before it is published, or has to run the
+publish of a guarded repo, give them a plan instead of a `publish --from`
+command: what they approve is then exactly what gets published.
+
+1. `git-strata publish --prepare --from "${S}:PATH" ... -m "subject"` returns
+   `data.plan_id` and, per entry of `data.repos`, `target.base`, `tree`, `diff`,
+   `batches[].files`, `message`, `rules` and `checks`. Nothing is committed,
+   checked or pushed. Run the repo's checks yourself first: a plan does not.
+2. Tell the human the plan ID, what is in it and how to read the whole change:
+   `git -C <main checkout> diff <target.base> <tree>`. Leave the selected paths
+   alone from now on: an edit ends the plan, and so does a new commit on the target
+   branch. A sync of the workspace does not, except in a repo of `check_siblings`:
+   the checks read the version it had.
+3. `git-strata publish --plan PLAN_ID` commits that tree, or refuses. If it says
+   `NotTty`, hand that command to the human. A plan ID approves nothing, and the
+   human is asked in every run.
+4. The reply is that of `publish` (`data.commits`, `data.pushes`,
+   `data.already_published`, `data.auto_close`) with `data.plan_id` and
+   `data.state`, also when a run stops after some repos got their commit.
+
+- `HeadMoved` `plan_target_moved` and `Drift` `plan_expired` (`detail.why`): the
+  plan no longer holds and that repo got no commit. Run `detail.fix` for a new
+  plan and have it reviewed again. Never treat a new plan as approved because the
+  old one was.
+- A plan of several repos stops at the first failure. `error.detail.repo` names
+  the repo. Run the same plan again once the reason is gone: repos that have their
+  commit are left alone, and a refused push is not repeated (`git-strata push
+  REPO` is the human's step for a guarded repo).
+- `Busy` `plan_running`: another call runs it. `Unknown` `plan_unknown`: nobody
+  knows yet what an earlier run did in `detail.repo`. Do not publish the same
+  change another way; tell the human.
+- `git-strata publish status PLAN_ID` shows the plan, `data.validity`
+  (`{ok, problems}`, or null when nothing is left to run) and
+  `repos[].execution`. It needs no TTY and starts nothing.
+- A plan can be run for 24 hours.
+
 ## Confirmation gate
 
 A repo needs confirmation when `publish.confirm` is true (the pinned flag in

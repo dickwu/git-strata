@@ -244,6 +244,7 @@ Unknown help topics return an `InvalidInput` / `help_topic` envelope.
 | `Busy client_timeout` | back off before retrying; nothing was changed by that request |
 | `Unknown client_timeout` | it may still run; inspect status; do not retry, gc, or rm |
 | `HeadMoved baseline_moved` | rerun the exact `publish --from …` command in `detail.fix` to checkpoint against the new baseline |
+| `HeadMoved plan_target_moved` / `Drift plan_expired` | the reviewed plan no longer holds and that repo got no commit: run `detail.fix` for a new plan and have it reviewed again ([publish.md](publish.md#reviewed-publishes-plans)) |
 | `OpenFiles caller_cwd` | run `detail.fix` from outside, preserving its repo/resolution flags; then cd back |
 | `OpenFiles cwd_holders` | `--allow-cwd` accepts your own PID chain's stale cwd; other holders must cd out or be explicitly accepted with `--allow-cwd-holders` |
 | `Busy pins_tightened` | rerun the command once on the new catalog; do not loop inside the old operation |
@@ -326,6 +327,11 @@ checkpoint subjects in the unpublished window are used; tool-call IDs and
 snapshots are excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
+
+When the human wants to review a change before it is published, make a plan:
+`publish --prepare --from "${S}:PATH"` pins it and publishes nothing, and
+`publish --plan PLAN_ID` then publishes exactly that or refuses. A plan ID is no
+approval: hand a `NotTty` to the human ([publish.md](publish.md#reviewed-publishes-plans)).
 
 The Stop hook can name files that main and the session both changed.
 Review those files early. If it reports overlapping edits, plan to merge

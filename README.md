@@ -32,6 +32,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Flows](#flows)
 - [Release builds from a session](#release-builds-from-a-session)
 - [Publish conflicts: fix and rerun](#publish-conflicts-fix-and-rerun)
+- [Strict publish plans](#strict-publish-plans)
 - [Confirmation gate (Touch ID / TTY)](#confirmation-gate-touch-id--tty)
 - [Push guards](#push-guards)
 - [Error codes and what to do](#error-codes-and-what-to-do)
@@ -391,11 +392,11 @@ repeating a `checkpoint --tool-call ID` whose checkpoint already exists.
 Everything else returns `Busy` with `detail.reason = "daemon_down"`.
 
 **Downgrade warning:** the first start of this build migrates the store to
-schema v10 (the archive index, [snapshots](#snapshots) and strict publish
-plans). An older binary refuses that store at open with `Corrupt` and `reason:
-"user_version"`, before it reads any row, so dropping every snapshot cannot
-restore compatibility. To roll back, stop the daemon, preserve the
-current database and sidecars, restore a compatible
+schema v10 (the archive index, [snapshots](#snapshots) and [strict publish
+plans](#strict-publish-plans)). An older binary refuses that store at open with
+`Corrupt` and `reason: "user_version"`, before it reads any row, so dropping
+every snapshot cannot restore compatibility. To roll back, stop the daemon,
+preserve the current database and sidecars, restore a compatible
 `store/backups/store-v<from>-<ns>.db` as described in
 [store recovery](docs/modules/store.md), install matching older CLI and daemon
 binaries together with a config they accept, then start. Work recorded after the
@@ -946,7 +947,8 @@ git-strata publish --from "${S}:src/a.ts" --from "${S}:src/lib"
 
 Use `git-strata publish --dry-run --from "${S}:src/a.ts"` to checkpoint the
 selected content and see which repos a publish would commit. The CLI returns
-the daemon's plan before confirmation, commit or push.
+the daemon's plan before confirmation, commit or push. To fix the content too, so
+that somebody can review it first, use a [strict publish plan](#strict-publish-plans).
 
 `diff --session S` outside a workspace and without `--repo` compares the one
 repo of S that has changes or checkpoints (`data.repo`); if several do, it is
@@ -1141,6 +1143,53 @@ No human is needed unless `detail.reason` is `assigned`.
 
 `Conflict` with reason `assigned`: the path belongs to another session
 (`git-strata assign` / `publish --assign`); do not retry from yours.
+
+## Strict publish plans
+
+`publish --from` commits what is in the workspace when it runs. When somebody has
+to see a change before it is published, make a plan of it, review the plan, and
+publish exactly that:
+
+```sh
+git-strata publish --prepare --from "${S}:src/lib" --from "${S}:admin:src/a.ts" -m "fix: ..."
+#  -> data.plan_id = P. data.repos[] has, per repo, the selected files, the target
+#     commit (target.base), the candidate tree (tree), its diff, the message, the
+#     settings and the checks
+git -C <main checkout> diff <target.base> <tree>   # one repo's whole change
+git-strata publish --plan P                        # commits that very tree, or refuses
+git-strata publish status P                        # the plan, whether it can still run, how far it got
+```
+
+- **`--prepare` delivers nothing.** It takes the checkpoints `publish` takes,
+  fetches origin and builds the tree each repo would commit. It makes no commit,
+  moves no publish chain, pushes nothing and runs no checks. A directory stands for
+  the files that are under it now. What had landed already is listed in
+  `data.landed` with its commit.
+- **A run publishes the reviewed tree or nothing.** Under the repo lock, after a
+  fetch, it reads every pinned fact again: the target, each selected file (content,
+  mode, symlink target, deletion, rename), new files under a selected directory, the
+  settings and the versions of the repos in `check_siblings`. It stages from the
+  plan's checkpoints, never from the workspace, and commits only if the staged tree
+  is the reviewed one. A newer checkpoint of the same content is no difference. Nor
+  is a workspace that the daemon or `sync` moved onto a newer main, except the
+  session's copy of a repo in `check_siblings`: the checks read the version it had.
+- **A plan is never adapted.** When something moved, that repo gets no commit. The
+  refusal is `HeadMoved` `plan_target_moved` (the target branch has other commits)
+  or `Drift` `plan_expired` with `detail.why` and what differs, and `detail.fix` is
+  the command that makes a new plan. Review that one again.
+- **A plan ID approves nothing.** A push that needs a human asks for one in every
+  run ([Confirmation gate](#confirmation-gate-touch-id--tty)). Without a terminal
+  the answer is `NotTty`; an agent hands the command to the human.
+- **Several repos.** A run checks everything that is left before it asks anyone or
+  commits anything. Then it publishes repo by repo and stops at the first failure.
+  Run the same plan again to go on with the repos that were not started. Those that
+  have their commit are listed in `data.already_published` and left alone. A
+  refused push is not repeated either; `git-strata push REPO` sends that commit.
+- **Lifetime.** A plan can be run for 24 hours. `publish status` works after that,
+  after the publish and after the session is gone, until `gc --store` removes the
+  plan 30 days after its expiry.
+
+`publish --from` and `publish --dry-run` work as before and need no plan.
 
 ## Origin moved under the unpushed chain: push replays
 
@@ -1344,6 +1393,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy` (`webhook_queue_full` / `webhook_delivery_failed`) | wait before retrying; reuse the event ID for `emit`. See [webhook errors](skills/git-strata/errors.md#outbound-webhooks) |
 | `Busy` (`workspace_changing`) | `snapshot create`: files kept changing during three captures; stop what writes there and run it again |
 | `Busy` (`snapshot_held`) | `snapshot drop`: an unfinished publish or move may need the [snapshot](#snapshots); leave it, it is released after its expiry |
+| `Busy` (`plan_running`) | another call runs this [publish plan](#strict-publish-plans); read `git-strata publish status ID` |
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
@@ -1370,9 +1420,10 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `OpenFiles` (other) | a process holds files (`detail` has pids); stop it only if you started it, retry |
 | `CheckFailed` | the repo's check failed in staging; fix, checkpoint, publish again |
 | `CheckMutates` | config problem; tell the human |
+| `HeadMoved` (`plan_target_moved`) / `Drift` (`plan_expired`) | the [publish plan](#strict-publish-plans) no longer holds (`detail.why`); nothing was committed in `detail.repo`. Run `detail.fix` for a new plan and have it reviewed again |
 | `HeadMoved` | sync: review the fresh report and re-resolve (or deliberately keep) with its binding, at most five retries; other commands: re-read state, do not loop |
 | `PushRefused` | report the remote's words to the human |
-| `Unknown` | outcome uncertain (`push_unknown`, `socket_closed`, `launchctl`): do not retry, `gc` or `rm`; tell the human |
+| `Unknown` | outcome uncertain (`push_unknown`, `plan_unknown`, `socket_closed`, `launchctl`): do not retry, `gc` or `rm`; tell the human |
 | `Binary` / `TooLarge` | per-entry markers in `diff` / `grep`; not a call failure |
 | `Corrupt` | store damage; stop, tell the human |
 | `PortInUse` | `already_running`: reuse the server this workspace already runs; `foreign`: run `detail.fix` (`session ports --reassign`) for your own session, then `exec` again |
@@ -1482,6 +1533,8 @@ Flags, defaults and `data` shapes:
 | `deps propose [--session S] [--repo R] [--switch] [--allow-cwd] [--allow-cwd-holders]` / `deps list [--repo R]` | no |
 | `deps approve ID [--sessions S,S] [--allow-cwd] [--allow-cwd-holders]` | yes |
 | `publish [--dry-run] --from S:PATH...` / `publish --assign FILE SESSION` | only when gated |
+| `publish --prepare --from S:PATH...` / `publish status PLAN_ID` | no |
+| `publish --plan PLAN_ID` | only when gated |
 | `push REPO` | only when gated |
 | `sync [--session S] [--repo R]... [--check [--hook]] [--no-fetch] [--resolved PATH \| --keep PATH]... [--target HEAD --generation N] [--accept-diverged] [--allow-cwd] [--allow-cwd-holders] [--timeout SECS] [--progress]` | no (`--accept-diverged` only on the human's say-so) |
 | `assign --file PATH --session S` | no |

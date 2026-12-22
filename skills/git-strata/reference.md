@@ -8,7 +8,7 @@ is not running.
 
 `git-strata help [TOPIC|COMMAND…]`, when available in the installed binary,
 prints text without environment setup. Topics: gate, push-guards, errors,
-errors-publish, output, headless,
+errors-publish, publish-plans, output, headless,
 sync-ack. Each command/topic is at most 4 KiB, except `rm --help`
 (at most 8 KiB, for the per-reason auto-close recovery map); the index is at most 1.5 KiB.
 Unknown topics return an `InvalidInput` / `help_topic` envelope.
@@ -72,6 +72,9 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `deps list` | `--repo <R>` | no | yes | `{proposals:[...]}`; daemon rows carry effective pinned `mode: "apply" \| "confirm"` |
 | `publish --dry-run` | `--from <S:[REPO:]PATH>` (repeatable) | no | no | Checkpoints the selected content and returns the plan with `repos`, `subjects` and `already_published` before confirmation, commit or push. |
 | `publish` | `--from <S:PATH>` or `--from <S:REPO:PATH>` (repeatable; none = interactive on a TTY, else `InvalidInput` `no_batch`); `--assign <FILE> <SESSION>`; `-m TEXT` and `--message-for REPO=TEXT` repeat as paragraphs | when a repo it will still commit pushes and needs confirmation. A guarded repo is exempt only when the content check proves its selected paths already landed; a session still on its old base (its rebase is `Waiting` on a deps proposal) still counts, so it can need a TTY and confirmation even though nothing new would be committed. If the daemon's own replan needs a guarded repo outside the set the CLI's TTY check covered (history changed between the plan and the publish), publish returns `NotConfirmed` with `detail.reason` `plan_changed` before prompting or writing anything (`data.already_published` still lists repos that landed earlier): rerun the same command | no | `{commits:{<repo>:oid},message_source:{<repo>:source},checks_ran,waiting:[],pushes:[{repo,outcome}],already_published:[{repo,publish,commit,push}],closed,auto_close:{closed,reasons[],sessions}}`; `closed` and `auto_close` say whether the publish closed the session (SKILL.md step 8); a re-run whose `already_published` entry has a `Refused` push is `ok:false` `PushRefused` with `detail.fix` `git-strata push REPO`; on `Conflict`, `error.detail.repo` is the stopped repo and `data` keeps the repos that landed |
+| `publish --prepare` | `--from`, `-m`, `--message-for` as for `publish` | no | no | The plan: `{plan_id,state,created,expires,validity:{ok,problems}\|null,repos:[{repo,batches:[{session,checkpoint,paths,head,base,files,files_total}],target:{branch,base,base_tree,origin},tree,diff:[{path,old,new}],diff_total,message:{text,source},rules,checks:{commands,siblings},confirm,execution:{state,publish,commit,push}}],landed:[{repo,session,checkpoint,path,publish,commit,push}]}`. Lists stop at 200 entries; the totals are exact. `plan_id` is null when everything had landed. See [publish.md](publish.md#reviewed-publishes-plans) |
+| `publish --plan <ID>` | none | when a repo that was not started yet pushes and needs confirmation, in every run | no | As `publish`, with `plan_id` and `state`, also when the run stopped half way |
+| `publish status <ID>` | — | no | no | As `publish --prepare`. `state`: `not_started`, `running`, `partial`, `done` or `unknown`. `execution.state`: `not_started`, `committed` (the repo does not push), `pushed`, `rejected` (committed, the remote refused) or `unknown` |
 | `push <REPO>` | — | when the repo needs confirmation | no | `PushOutcome` `{kind,message}`; also `closed` and `auto_close` when a done-marked session of the repo has an entry (a push can close it, SKILL.md step 8); for a repo without confirmation also `commit`, `replayed` (`{from,to,onto,commits,checks_ran}` or null), `rebases`, `warnings`: it fetches and replays a diverged chain onto origin first (`Conflict` `replay_conflict` / `CheckFailed` / `replay_deps_unsealed`: nothing written or pushed) |
 | `assign` | `--file <PATH> --session <S>` (both required) | no | no | `{}` |
 | `mark` | `--session <S>` (required), `done [--note TEXT]` or `active`, `[--agent NAME]` | no | no | `{session, mark}`; asks nothing, and a done session can be auto-closed later (`git-strata mark --help`); requires `session.mark`; note 1–2000 UTF-8 bytes, tab/newline allowed; active clears metadata |
@@ -151,13 +154,15 @@ Fixed `detail.reason` values produced by the CLI: `daemon_down`,
 `client_timeout` (`Busy` for reads/incomplete requests, `Unknown` for complete writes),
 `timeout` (invalid timeout), `help_topic` (unknown help topic), `stale_cwd`,
 `caller_cwd`, `cwd_holders`, `socket_closed`, `both_selectors`, `checkpoint_reason`, `diff_mode`,
-`no_batch`, `no_choice`, `both_choices`, `not_ancestor`, `no_plist`, `snapshot_id`,
+`no_batch`, `no_choice`, `both_choices`, `not_ancestor`, `no_plist`, `snapshot_id`, `plan_id`,
 `foreign_home`, `foreign_agent`,
 `unknown_command` (with `detail.commands`), `args`, `repos`, `ticket`,
 `assign_with_from`, `pick`, `stdin`, `not_tty` (code `NotTty`, with
 `detail.command`), `push_unknown`, `launchctl`, `rpc_id`, `unknown_method`,
 `rpc_failed`, `readonly_client`. From `new`: `repo_flags`, `agent`. From `add`: `add_leftover` (code `Exists`). From `rm`: `changed_during_remove` (code `Dirty`). From `session ports` / `session exec`: `reassign_one`, `ambiguous_repo` (with `detail.repos`), `cwd_mismatch`, `tauri_launcher` (with `detail.fix`), `exec`, `unleased` (a `--all` entry, not an error), `already_running` / `foreign` (code `PortInUse`), `port_unidentified` / `port_probe_error` (code `Busy`), `ports_exhausted` (`Busy`; in `session ports` an entry with `"ports": null`, not an error), `lease_changed` (`Busy`, `--reassign`: check again), `not_active` (`NoSuchSession`), `daemon_too_old` / `no_policy` (`Unsupported`: tell the human); a command `exec` cannot find is `NoSuchPath`. From publish: `assigned`, `chain_rewound`,
-`chain_diverged`, `workspace_changed`, `plan_changed`; from push: `replay_conflict`,
+`chain_diverged`, `workspace_changed`, `plan_changed`; from a publish plan: `no_such_plan`,
+`plan_running`, `plan_target_moved`, `plan_expired` (with `detail.why`), `plan_unknown`,
+`workspace_changing`; from push: `replay_conflict`,
 `replay_deps_unsealed`, `replay_too_long`, `chain_rewound`; from deps:
 `main_moved`; from `config reload`: the daemon rejection reason (e.g. `parse`,
 `invalid_config`, `restart_required`, `stale_rows`, `spawn_failed`, `recovery_failed`

@@ -101,7 +101,7 @@ const OUTPUT: &str = "OUTPUT
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
-  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook/flow/snapshot) or \"args\".
+  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook/flow/snapshot/publish) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -439,7 +439,6 @@ pub const PUBLISH: &str = "Checkpoint each --from batch and commit its current c
 pub const PUBLISH_AFTER: &str = concat!(
     "EXAMPLES
   git-strata publish --from s-k3q7xm2a:src/a.ts --from s-k3q7xm2a:src
-  git-strata publish --assign src/a.ts s-k3q7xm2a   # same as `assign`
 
 Agents always pass --from SESSION:PATH (repo path, or a directory). Without
 --from it is interactive on a TTY and InvalidInput no_batch otherwise.
@@ -450,28 +449,27 @@ In zsh write \"${S}:path\", not \"$S:path\" ($S:t, $S:h, ... are modifiers).
   api/app/x.php in session S is --from S:app/x.php. The repo is the
   workspace that has PATH (on disk or in its base). When several do, the one
   whose checkpoints in S changed PATH is taken. To name the repo outright:
-    --from S:REPO:PATH      e.g. --from S:admin:src/a.ts
+  --from S:REPO:PATH, e.g. S:admin:src/a.ts.
   The text between the first and second ':' is REPO only when it is one of
   S's repos; otherwise all after the first ':' is PATH (so a PATH that
   starts with <repo>: is written S:<repo>:<repo>:...).
   Path errors come before any TTY check and send nothing:
-  InvalidInput from_syntax       no ':', empty session, not a repo path
-  InvalidInput from_repo_prefix  PATH starts with a repo name; rerun with
-                                 error.detail.expected
-  InvalidInput from_path         no workspace has PATH (detail.repos), or
-                                 S:REPO:PATH and REPO's workspace lacks it
-  AmbiguousMatch from_repo       several have it and not exactly one
-                                 changed it (detail.candidates, changed_in);
-                                 rerun with one of detail.expected
-                                 (S:REPO:PATH)
+  InvalidInput from_syntax: no ':', empty session, not a repo path
+  InvalidInput from_repo_prefix: PATH starts with a repo name; rerun with
+    error.detail.expected
+  InvalidInput from_path: no workspace has PATH (detail.repos), or
+    S:REPO:PATH and REPO's workspace lacks it
+  AmbiguousMatch from_repo: several have it and not exactly one changed it
+    (detail.candidates, changed_in); rerun with one of detail.expected
+    (S:REPO:PATH)
 
 DURATION
   Wait for the JSON reply through checks, commit, push and rebase. Remote
   hooks get 120 s (then Unknown push_unknown). Do not interrupt or rerun.
 
 RELEASE BUILDS
-  Publish and push, then build in the main checkout after git pull --ff-only
-  and verifying HEAD equals data.commits.<repo>. See README.md.
+  After the push, git pull --ff-only in the main checkout, verify that HEAD
+  equals data.commits.<repo>, and build there. See README.md.
 
 DATA
   {commits:{<repo>:oid}, message_source:{<repo>:flag|checkpoints|legacy}, checks_ran, waiting:[], pushes:[{repo, outcome}],
@@ -482,11 +480,11 @@ CONFLICT LOOP (no human needed unless reason is assigned)
      committed there), error.detail.conflicts lists paths and hunks;
      data.commits / data.pushes hold repos that already landed.
   2. Fix those paths in that repo's workspace.
-  3. Rerun the SAME publish command. Landed paths show up in
-     data.already_published and are not committed again.
-  4. Repeat while another repo conflicts.
+  3. Rerun the SAME publish command, until no repo conflicts. Landed paths
+     show up in data.already_published and are not committed again.
 
 Other errors: git-strata help errors-publish
+Review before publishing (--prepare, --plan): git-strata help publish-plans
 
 ",
     gate_brief!(
@@ -494,6 +492,19 @@ Other errors: git-strata help errors-publish
     ),
     "\nDo not use git push. Full rules: git-strata help push-guards\n"
 );
+
+pub const PUBLISH_STATUS_AFTER: &str = "EXAMPLE
+  git-strata publish status plan-k3q7xm2a
+
+data is the plan with data.state (not_started, running, partial, done,
+unknown), data.validity ({ok, problems}, or null when nothing is left to run)
+and, per repo, execution: {state, publish, commit, push}. execution.state is
+not_started, committed (the repo does not push), pushed, rejected (committed,
+and the remote refused the push) or unknown.
+
+Fetches nothing and starts nothing. No TTY or confirmation.
+Making and running a plan: git-strata help publish-plans
+";
 
 pub const PUSH: &str = "Push a repo's publish chain to origin.
 
@@ -1057,11 +1068,58 @@ const ERRORS_PUBLISH: &str = concat!(
                      the human
 "
 );
+const PUBLISH_PLANS: &str = "PUBLISH PLANS (review first, then publish exactly that)
+  1. git-strata publish --prepare --from S:PATH [-m TEXT]
+     Pins what this publish would commit: data.plan_id, and per repo the files,
+     the target (target.base), the candidate tree (tree), its diff, the message,
+     the settings and the checks. Nothing is committed, checked or pushed.
+     To read the whole change in the main checkout:
+       git diff <target.base> <tree>
+  2. Review it, and leave the selected paths alone until it is published. An edit
+     ends the plan. A sync of the workspace does not, except in a repo of
+     check_siblings: the checks read the version it had.
+  3. git-strata publish --plan PLAN_ID
+     Commits that very tree, or nothing. The output is that of publish, with
+     data.plan_id and data.state (partial, done, ...).
+
+  git-strata publish status PLAN_ID
+     The plan again, with data.state, repos[].execution (state, commit, push)
+     and data.validity: {ok, problems}, whether the rest can still run by what
+     is known here. It fetches nothing and needs no TTY.
+
+A PLAN ID APPROVES NOTHING
+  A push that needs a human asks for one in every run: git-strata help gate.
+  NotTty: stop and give the human the exact command.
+
+WHAT ENDS A PLAN (nothing was committed in detail.repo)
+  HeadMoved plan_target_moved  the target branch has other commits now
+  Drift plan_expired  detail.why says what is another one now:
+    source_changed       a selected path, or a new file in a selected directory
+    config_changed       branch, push, confirm, checks, install (detail.fields)
+    check_sibling_moved  another repo that the checks read
+    session_removed, landed_commit_gone, candidate_mismatch
+    ttl                  24 hours are over
+  A plan is never adapted. Run detail.fix for a new one and review that.
+
+RUNS
+  A run checks everything that is left before it asks or commits anything, and
+  stops at the first failure. Run the same plan again to go on: a repo that has
+  its commit is in data.already_published and is left alone.
+  PushRefused          the commit stays; a plan never pushes it again. Hand
+                       git-strata push REPO to the human
+  Busy plan_running    another call is running it: read publish status
+  Unknown plan_unknown  what an earlier run did in detail.repo is not known. Do
+                       not prepare the same change again; tell the human
+  InvalidInput no_such_plan  a wrong id, or gc deleted the plan
+
+Needs the daemon feature publish.strict_plan (else Unsupported daemon_too_old).
+";
 const TOPICS: &[(&str, &str)] = &[
     ("gate", gate_text!()),
     ("push-guards", push_guard_text!()),
     ("errors", ERRORS),
     ("errors-publish", ERRORS_PUBLISH),
+    ("publish-plans", PUBLISH_PLANS),
     ("output", OUTPUT),
     ("headless", HEADLESS),
     ("sync-ack", SYNC_ACK),

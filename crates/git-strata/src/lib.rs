@@ -20,6 +20,7 @@ mod help;
 pub mod interrupt;
 pub mod launch;
 pub mod local;
+mod publish_plan;
 mod reload;
 pub mod ro;
 pub mod rpc;
@@ -235,12 +236,22 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }
         Cmd::Push { repo } => c::push(&ctx, &repo),
+        Cmd::Publish { cmd: Some(cmd), .. } => publish_plan::run(&ctx, cmd),
+        Cmd::Publish { plan: Some(id), .. } => publish_plan::execute(&ctx, &id),
+        Cmd::Publish {
+            prepare: true,
+            from,
+            message,
+            message_for,
+            ..
+        } => publish_plan::prepare(&ctx, &from, &message, &message_for),
         Cmd::Publish {
             from,
             dry_run,
             assign,
             message,
             message_for,
+            ..
         } => c::publish(
             &ctx,
             &from,
