@@ -822,6 +822,32 @@ pub(crate) fn utc_year_month(timestamp_ns: i64) -> String {
     format!("{y:04}-{m:02}")
 }
 
+/// The shard holding archived session `id` (id, path under `store/`) and when
+/// it was archived. A read-only handle may be on a store older than v8, which
+/// has no archive index and no archived session.
+pub(crate) fn shard_of(c: &Connection, id: &SessionId) -> Result<Option<(String, String, i64)>> {
+    let indexed: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'archived_sessions'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(sql_read)?;
+    if indexed == 0 {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT a.shard_id, s.rel_path, a.archived_at \
+         FROM archived_sessions a \
+         JOIN archive_shards s ON s.shard_id = a.shard_id \
+         WHERE a.session_id = ?1",
+        [id.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(sql_read)
+}
+
 fn placeholders(start: usize, n: usize) -> String {
     (start..start + n)
         .map(|i| format!("?{i}"))
@@ -1649,18 +1675,8 @@ impl Store {
     }
 
     fn lookup_archived_shard(&self, id: &SessionId) -> Result<Option<(String, String)>> {
-        self.read(|c| {
-            c.query_row(
-                "SELECT a.shard_id, s.rel_path \
-                 FROM archived_sessions a \
-                 JOIN archive_shards s ON s.shard_id = a.shard_id \
-                 WHERE a.session_id = ?1",
-                [id.as_str()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(sql_read)
-        })
+        let found = self.read(|c| shard_of(c, id))?;
+        Ok(found.map(|(shard_id, rel_path, _)| (shard_id, rel_path)))
     }
 
     pub fn get_archived_session(&self, id: &SessionId) -> Result<Option<SessionRecord>> {

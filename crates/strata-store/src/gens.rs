@@ -49,6 +49,15 @@ fn load_manifest(
     Ok(Some(rows))
 }
 
+fn has_gen_on(c: &Connection, repo: &RepoName, tree: &TreeOid) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM base_gens WHERE repo = ?1 AND tree = ?2)",
+        params![repo.as_str(), tree.as_str()],
+        |r| r.get(0),
+    )
+    .map_err(sql_read)
+}
+
 impl Store {
     pub fn record_base_gen(
         &self,
@@ -149,10 +158,20 @@ impl Store {
         })
     }
 
+    /// `None` also while gc deletes the manifest: that takes several steps,
+    /// after the last generation on the tree is gone.
     pub fn manifest(&self, repo: &RepoName, tree: &TreeOid) -> Result<Option<BaseManifest>> {
         self.read(|c| {
-            let Some(rows) = load_manifest(c, repo.as_str(), tree.as_str())? else {
-                return Ok(None);
+            let rows = match load_manifest(c, repo.as_str(), tree.as_str()) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Ok(None),
+                Err(e)
+                    if e.detail.as_ref().is_some_and(|d| d["reason"] == "bad_row")
+                        && !has_gen_on(c, repo, tree)? =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
             };
             let mut entries = BTreeMap::new();
             for (path, blob, mode, size) in rows {

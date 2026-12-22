@@ -24,11 +24,13 @@ mod blob;
 mod checkpoints;
 mod close_guard;
 mod codec;
+mod cursor;
 mod deps;
 mod devports;
 mod errors;
 mod gc;
 mod gens;
+mod history;
 mod marks;
 mod move_activity;
 mod open;
@@ -50,7 +52,9 @@ pub use archive::{
     ArchivedSessionSummary, DEFAULT_ARCHIVE_POOL_CAPACITY, DEFAULT_ARCHIVE_POOL_IDLE_TTL,
 };
 pub use close_guard::{IfUnchanged, PendingKey};
+pub use cursor::CursorScope;
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
+pub use history::{HistoryFilter, HistoryPage, HistorySession, HistoryState, ReasonKind};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};

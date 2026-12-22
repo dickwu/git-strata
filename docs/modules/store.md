@@ -2402,3 +2402,79 @@ retained `old_tree` (`None` = none recorded), and its `move_activity` row still
 has this `baseline`. Otherwise, or when a notice is already there (the first
 notice stands), it rolls back and returns `false`; on a schema older than v3 it
 returns `false` as well.
+
+### Session history
+
+`src/history.rs` and `src/cursor.rs`, tested by `tests/history.rs`. No schema
+change; the store stays v8.
+
+`Store::history_page(id, filter, cursor, limit)` and
+`Store::history_checkpoint(id, checkpoint)` read the checkpoints of the session
+with exactly this id. One read transaction looks for it in `sessions` and in
+`archived_sessions`, so a session that is being archived is found in one of the two.
+The index names a session once its shard has all of it. A removed session that both
+have is therefore read from the shard: the store has only what is left of the move.
+`HistorySession.state` says where the rows are:
+
+| `HistoryState` | Its rows | The bases and blobs its checkpoints need |
+| --- | --- | --- |
+| `Open` | in the store | pinned |
+| `Closed` (lifecycle `Removed`) | in the store, until `gc` deletes sessions removed longer ago than its `keep` | pinned by those rows |
+| `Archived { at }` | in the shard, read through `ArchivePool` | not pinned: `gc_repo` may take the bases and `gc` the blobs |
+
+Choosing a session to work on still leaves removed ones out, and nothing here
+writes or changes a lifecycle. A session `gc` deleted leaves no trace, so it gets
+the same `no_history` as an id that never existed. A store older than v8, opened
+read only, has no archive index and no archived session.
+
+`gc` deletes a session in several transactions (§5.11): its entries, then its
+checkpoints, both from the oldest on, then its workspaces, and its own row last. A read
+in between, or after a gc that failed part way, would show a rest as if it were the
+whole history, and the archiver would move that rest to a shard for good. So the lookup
+of a removed session first looks for what gc takes first. It answers `history_deleted`
+when
+
+- the oldest checkpoint that has entries lacks some of them,
+- the oldest checkpoint is not number 1, or
+- the session has no repo.
+
+Nothing but gc deletes those rows. Between the last checkpoint and the first workspace
+the rest looks like a session that never had a checkpoint. The store does not know how
+long sessions are kept, so it answers with an empty page or `NoSuchCheckpoint`, and the
+daemon turns that into `history_deleted` when gc may have been there (daemon.md
+"Session history").
+
+`Store::manifest` treats a base the same way: `gc_repo` deletes a manifest in steps
+after the last generation on its tree is gone. A manifest that is short of entries is
+`None` when no generation names its tree, and `Corrupt` when one does. Damage that the
+engine reports is `Corrupt` either way.
+
+**Pages** list checkpoints by id, newest first. `HistoryFilter` narrows them to
+one repo, to any of several `ReasonKind`s, and to a path: a checkpoint matches when
+it records a change at that path or under it, the old path of a rename included. A
+checkpoint records every change since its base, not since the checkpoint before it.
+No index serves the path filter: a path that matches nothing reads all recorded
+entries of the session.
+
+**The cursor** is `1-<key>-<digest>`. `key` is the last id on the page, and the
+next page starts below it. Ids only grow and survive archiving, so pages neither
+repeat nor skip a checkpoint while others are recorded or the session is archived
+between two calls. The digest is 16 hex digits of BLAKE3 over the key, the session,
+the filters and the order (`CursorScope`). A cursor from another listing is refused
+instead of giving rows that look right. The page size is not part of it. The digest
+prevents mix-ups; it is no secret and protects nothing.
+
+`Store::blob_size(id)` and `Store::open_blob(id)` answer `None` for a blob the store
+does not have, which is an ordinary answer for an archived session. A handle from
+`open_blob` stays readable if a gc unlinks the blob afterwards. Its bytes are not
+verified; the reader does that.
+
+| Code | `detail.reason` | When |
+| --- | --- | --- |
+| `NoSuchSession` | `no_history` | no such id, open, closed or archived |
+| `NoSuchSession` | `history_deleted` | gc has begun to delete the session |
+| `NoSuchRepo` | `not_in_session` | the filter names a repo the session does not have: `{session, repo, repos}`. No `fix`: adding the repo would not give the session a past in it |
+| `NoSuchCheckpoint` | — | the session has no such checkpoint |
+| `InvalidInput` | `cursor_mismatch` | the cursor belongs to another listing |
+| `InvalidInput` | `cursor_malformed` | it is not a cursor |
+| `Corrupt` | `archive_session_missing` | the archive index names a shard that does not have the session |

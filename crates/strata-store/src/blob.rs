@@ -563,6 +563,44 @@ impl Store {
         Ok(out)
     }
 
+    /// [`Store::locate`] with `None` for a blob the store does not have, for
+    /// readers that no row protects from a gc.
+    fn find(&self, id: &BlobId) -> Result<Option<(PathBuf, u64)>> {
+        match self.locate(id) {
+            Err(e)
+                if e.detail
+                    .as_ref()
+                    .is_some_and(|d| d["reason"] == "blob_missing") =>
+            {
+                Ok(None)
+            }
+            found => found.map(Some),
+        }
+    }
+
+    /// Blob `id`'s size; `None` when the store does not have it (any more).
+    pub fn blob_size(&self, id: &BlobId) -> Result<Option<u64>> {
+        let _gate = self.gate_shared();
+        Ok(self.find(id)?.map(|(_, size)| size))
+    }
+
+    /// Blob `id` open for reading (its bytes unverified, §5.4); `None` when
+    /// the store does not have it (any more). The handle stays good if a gc
+    /// unlinks the blob meanwhile.
+    pub fn open_blob(&self, id: &BlobId) -> Result<Option<File>> {
+        let _gate = self.gate_shared();
+        let Some((p, _)) = self.find(id)? else {
+            return Ok(None);
+        };
+        match open_nofollow(&p, false) {
+            Ok(f) => Ok(Some(f)),
+            // The gate holds off this process's gc only; a reader may be in
+            // another process than the daemon.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io(&e, IoSide::Read, &p, "read", NOT_WRITTEN)),
+        }
+    }
+
     /// Recompute blob `id`'s BLAKE3 (§5.4). Never modifies anything.
     pub fn verify_blob(&self, id: &BlobId) -> Result<()> {
         let _gate = self.gate_shared();
