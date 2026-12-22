@@ -1090,6 +1090,7 @@ impl Store {
                 if lc != "active" {
                     return Err(lifecycle_err(id, &lc, "active"));
                 }
+                crate::forks::refuse_held_move(c, id, repo, ni)?;
             }
             let k = c
                 .execute(

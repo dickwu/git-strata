@@ -2515,10 +2515,17 @@ API: `create_fork(manifest, snapshot, ref_name, at, policy)`,
 `fork_of(session)`, `forks_of(parent)` (oldest first, removed ones included until
 gc takes them), `refuse_fork(session, why)` and `fixed_bases()`. The last one
 answers for every caller that moves sessions by itself: `is_fork` is true for a
-fork that is not removed, and `is_fixed` also for the parent of a fork that is
-`creating` or `active`. `holds(row)` is true of a `rebase_pending` row that goes to
-main in such a session. The refusals are `InvalidInput` with reason
-`fork_candidate`, `not_a_fork` or `fork_manifest`.
+fork that is not removed, and `is_fixed` also for the parent of a fork that can
+still be merged into it. Such a fork is `creating` or `active`, and the parent stands
+on the tree and the commit that they share in every tracked repo. `holds(row)` is true
+of a `rebase_pending` row that goes to main in such a session. The refusals are
+`InvalidInput` with reason `fork_candidate`, `not_a_fork` or `fork_manifest`.
+
+**No race with a move.** A move to main can have begun before the fork was made, and
+its caller cannot know of the fork. So `set_move_state` asks again in the commit that
+lets the swap begin, and refuses the move of a session that is held by then (`Busy`
+`held_by_forks`). `create_fork` commits before or after that. A move that keeps the tree
+and the commit goes on, such as that of a merge, and so does one that somebody asked for.
 
 **How far a merge came is read, not claimed.** There is no swap of several workspaces
 at once, so a merge can end with some repos merged and others not. `MergeRepo.merged`

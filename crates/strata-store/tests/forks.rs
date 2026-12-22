@@ -5,7 +5,7 @@ mod support;
 use std::time::SystemTime;
 
 use strata_store::*;
-use strata_types::{CheckpointId, Code};
+use strata_types::{BaseGen, CheckpointId, Code};
 use support::fork::*;
 use support::snap::*;
 use support::world::t;
@@ -109,6 +109,82 @@ fn forks_of_one_snapshot_are_listed_by_parent() {
     assert_reason(&e, Code::InvalidInput, "fork_candidate");
     s.refuse_fork(parent, "no").unwrap();
     assert_eq!(s.forks_of(parent).unwrap().len(), 2, "until gc");
+}
+
+/// What a parent is held for is that its forks can come back. Once it stands
+/// on another commit or tree in one repo, none of them can.
+#[test]
+fn a_parent_that_left_the_shared_base_is_not_held() {
+    let env = env();
+    let s = env.open();
+    let seen = parent(&env, &s);
+    let (id, made) = (&seen.manifest.id, fork(&env, &s, "bbbbbbbb").session);
+    let held = || {
+        let all = s.fixed_bases().unwrap();
+        (all.is_fork(&made), all.is_fixed(id))
+    };
+    let other_deps = BaseGen {
+        deps: deps_id('b'),
+        ..base("app", '1')
+    };
+    register(&s, &other_deps, 5);
+    move_to(&s, &seen, &other_deps, 'c');
+    assert_eq!(held(), (true, true), "the same files on other dependencies");
+
+    move_to(&s, &seen, &base("app", '1'), 'e');
+    assert_eq!(held(), (true, false), "another commit of the same tree");
+    move_to(&s, &seen, &base("app", '1'), 'c');
+    assert_eq!(held(), (true, true));
+    register(&s, &base("app", '2'), 6);
+    move_to(&s, &seen, &base("app", '2'), 'c');
+    assert_eq!(held(), (true, false), "another tree");
+}
+
+/// A move to a newer main can have begun before the fork was made. It ends
+/// where it would take the parent away from the base they share.
+#[test]
+fn a_move_that_began_before_the_fork_stops_at_the_swap() {
+    use MoveActivityPolicy::{Agent, Auto};
+    let env = env();
+    let s = env.open();
+    let seen = parent(&env, &s);
+    let (id, app) = (&seen.manifest.id, name("app"));
+    let (old, new) = (base("app", '1'), base("app", '2'));
+    register(&s, &new, 5);
+    assert!(
+        s.enroll_main(id, &app, &old, &oid('e'), &new.tree, None, t(15))
+            .unwrap()
+    );
+    let begin = |to: &BaseGen, head, policy| {
+        let stage = seen.manifest.root.join("stage");
+        let baseline = MoveBaseline {
+            scope: ActivityScope::default(),
+            m0_ns: 1,
+            t0_ns: 2,
+            root_names: Vec::new(),
+            entries: 0,
+        };
+        let (head, baseline) = (oid(head), Some(&baseline));
+        s.begin_move_with_policy(id, &app, to, &head, &stage, t(20), baseline, policy)
+            .unwrap()
+    };
+    let set = |n, to| {
+        let conflicts = (to == MoveState::Swapping).then_some(&[][..]);
+        s.set_move_state(id, &app, n, MoveState::Preparing, to, conflicts, t(21))
+    };
+
+    let n = begin(&new, 'e', Auto);
+    fork(&env, &s, "bbbbbbbb");
+    let e = set(n, MoveState::Swapping).unwrap_err();
+    assert_reason(&e, Code::Busy, "held_by_forks");
+    assert!(set(n, MoveState::Abandoned).unwrap(), "it never swapped");
+
+    // Other dependencies keep the base, and what somebody asks for is not held.
+    for (to, head, policy) in [(&old, 'c', Auto), (&new, 'e', Agent)] {
+        let n = begin(to, head, policy);
+        assert!(set(n, MoveState::Swapping).unwrap(), "{policy:?}");
+        s.finish_move(id, &app, n, &[], t(22)).unwrap();
+    }
 }
 
 #[test]

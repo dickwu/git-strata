@@ -103,8 +103,8 @@ impl FixedBases {
         self.is_fork(session) || self.parents.contains(session)
     }
 
-    /// `row` is a move to a newer main, which waits until the forks of its
-    /// session are gone. Nothing is wrong, and nobody has to act.
+    /// `row` is a move to a newer main, which waits until no fork can be merged
+    /// into its session any more. Nothing is wrong, and nobody has to act.
     pub fn holds(&self, row: &RebasePending) -> bool {
         row.source == PendingSource::Main && self.is_fixed(&row.session)
     }
@@ -243,6 +243,89 @@ pub(crate) fn being_built(c: &Connection, id: &SnapshotId) -> Result<Vec<Session
         .into_iter()
         .map(|s| parse(s, "session id"))
         .collect()
+}
+
+/// Which sessions keep their base. A fork does until it is removed. A parent
+/// does for a fork that can still be merged: one that is being made or in use,
+/// while the parent stands on the tree and the commit they share in every repo.
+fn fixed(c: &Connection) -> Result<FixedBases> {
+    if user_version(c)? < V10 {
+        return Ok(FixedBases::default());
+    }
+    let left: BTreeSet<String> = c
+        .prepare(
+            "SELECT DISTINCT f.session FROM forks f JOIN fork_repos r ON r.session = f.session \
+             LEFT JOIN workspaces w ON w.session = f.parent AND w.repo = r.repo AND w.tracked = 1 \
+             LEFT JOIN base_gens g ON g.repo = w.repo AND g.id = w.base_gen \
+             WHERE r.tracked = 1 AND (w.head IS NOT r.head OR g.tree IS NOT r.base_tree)",
+        )
+        .map_err(sql_read)?
+        .query_map([], |r| r.get(0))
+        .map_err(sql_read)?
+        .collect::<SqlResult<_>>()
+        .map_err(sql_read)?;
+    let rows: Vec<(String, String, String)> = c
+        .prepare(
+            "SELECT f.session, f.parent, s.lifecycle FROM forks f JOIN sessions s ON s.id = f.session \
+             WHERE s.lifecycle <> 'removed'",
+        )
+        .map_err(sql_read)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .map_err(sql_read)?
+        .collect::<SqlResult<_>>()
+        .map_err(sql_read)?;
+    let mut out = FixedBases::default();
+    for (session, parent, lifecycle) in rows {
+        let used = matches!(
+            lifecycle_of(&lifecycle)?,
+            Lifecycle::Creating | Lifecycle::Active
+        );
+        if used && !left.contains(&session) {
+            out.parents.insert(parse(parent, "session id")?);
+        }
+        out.forks.insert(parse(session, "session id")?);
+    }
+    Ok(out)
+}
+
+/// `Busy`, reason `held_by_forks`, for a move to a newer main that is about to
+/// replace a workspace. It may have begun before the fork was made, and is
+/// refused in the commit that would let it go on. A move that keeps the tree
+/// and the commit, such as that of a merge, goes on, and so does one that
+/// somebody asked for.
+pub(crate) fn refuse_held_move(
+    c: &Connection,
+    session: &str,
+    repo: &str,
+    generation: i64,
+) -> Result<()> {
+    if user_version(c)? < V10 {
+        return Ok(());
+    }
+    let leaves: Option<i64> = c
+        .query_row(
+            "SELECT m.n FROM move_intents m \
+             JOIN move_activity a ON a.session = m.session AND a.repo = m.repo AND a.n = m.n \
+             JOIN rebase_pending p ON p.session = m.session AND p.repo = m.repo \
+             JOIN workspaces w ON w.session = m.session AND w.repo = m.repo \
+             JOIN base_gens g ON g.repo = w.repo AND g.id = w.base_gen \
+             WHERE m.session = ?1 AND m.repo = ?2 AND m.n = ?3 AND a.policy = 'auto' AND p.source = 'main' \
+               AND (m.to_tree <> g.tree OR m.head <> w.head)",
+            params![session, repo, generation],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(sql_read)?;
+    if leaves.is_none() || !fixed(c)?.is_fixed(&parse(session.to_owned(), "session id")?) {
+        return Ok(());
+    }
+    Err(err(
+        Code::Busy,
+        format!(
+            "{repo} of session {session} keeps its base while a fork can be merged into the session"
+        ),
+        json!({ "reason": "held_by_forks", "session": session, "repo": repo }),
+    ))
 }
 
 // --------------------------------------------------------------- writes
@@ -407,31 +490,6 @@ impl Store {
     /// Which sessions keep their base. A fork that was cut off while it was
     /// being created keeps its own, and no longer that of its parent.
     pub fn fixed_bases(&self) -> Result<FixedBases> {
-        self.read(|c| {
-            if user_version(c)? < V10 {
-                return Ok(FixedBases::default());
-            }
-            let rows: Vec<(String, String, String)> = c
-                .prepare(
-                    "SELECT f.session, f.parent, s.lifecycle FROM forks f JOIN sessions s ON s.id = f.session \
-                     WHERE s.lifecycle <> 'removed'",
-                )
-                .map_err(sql_read)?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(sql_read)?
-                .collect::<SqlResult<_>>()
-                .map_err(sql_read)?;
-            let mut out = FixedBases::default();
-            for (session, parent, lifecycle) in rows {
-                out.forks.insert(parse(session, "session id")?);
-                if matches!(
-                    lifecycle_of(&lifecycle)?,
-                    Lifecycle::Creating | Lifecycle::Active
-                ) {
-                    out.parents.insert(parse(parent, "session id")?);
-                }
-            }
-            Ok(out)
-        })
+        self.read(fixed)
     }
 }
