@@ -800,6 +800,8 @@ pub struct Daemon<'a> {
     /// §5.12: the du cache and its background pass (stopped on drop).
     pub du: crate::du::DuHandle,
     pub(crate) making: crate::fork::Making,
+    /// Held by the one comparison that runs checks.
+    pub(crate) comparing: Mutex<()>,
 }
 
 impl<'a> Daemon<'a> {
@@ -857,6 +859,12 @@ impl<'a> Daemon<'a> {
         })?;
         for p in &recovered.orphans_retired {
             tracing::warn!(path = %p.display(), "recover retired an orphan session directory");
+        }
+        // Every open move is settled now, so the store can tell how far a
+        // merge got that the last daemon was cut off in.
+        core.store.end_cut_off_merges(started)?;
+        if let Err(e) = strata_publish::Bench::clear(&core.config.paths.root) {
+            tracing::warn!(error = %e.message, "a cut-off comparison left its directory behind");
         }
         // status-perf A1: status reads old-tree verdicts the `old-tree`
         // thread makes (started by `serve`, so after this recover).
@@ -996,6 +1004,7 @@ impl<'a> Daemon<'a> {
             reconcile: Mutex::new(json!({ "runs": 0, "last": null })),
             du: crate::du::Du::open_guarded(&core.config.paths.root, core.drain.clone()),
             making: crate::fork::Making::default(),
+            comparing: Mutex::new(()),
         })
     }
 

@@ -455,7 +455,7 @@ impl<'a> Trackers<'a> {
 
     /// After an accepted move (the caller holds `s`'s queue): reset the
     /// Tracker, then watch again (§5.5 `resolve_move`).
-    fn restart(&self, s: &SessionId, repo: &RepoName) {
+    pub(crate) fn restart(&self, s: &SessionId, repo: &RepoName) {
         let old = guard(&self.map).remove(&(s.clone(), repo.clone()));
         if let Some(mut t) = old {
             t.tracker.reset();
@@ -710,8 +710,8 @@ fn trash_refs(core: &Core) -> Vec<PathBuf> {
 
 /// The handlers over one running [`Daemon`].
 pub struct Server<'d, 'a> {
-    d: &'d Daemon<'a>,
-    trackers: &'d Trackers<'a>,
+    pub(crate) d: &'d Daemon<'a>,
+    pub(crate) trackers: &'d Trackers<'a>,
     search: Search<'d>,
 }
 
@@ -1174,6 +1174,8 @@ pub(crate) fn session_of(p: &Params) -> Option<SessionId> {
         Params::ArchiveSession(p) => Some(p.session.clone()),
         Params::SnapshotCreate(p) => Some(p.session.clone()),
         Params::SnapshotList(p) => p.session.clone(),
+        Params::Compare(p) => Some(p.parent.clone()),
+        Params::Merge(p) => Some(p.into.clone()),
         _ => None,
     }
 }
@@ -1420,6 +1422,8 @@ impl<'d, 'a> Server<'d, 'a> {
         match p {
             Params::New(p) => self.new_session(p.ticket.as_deref(), &p.repos, p.only, p.agent.clone(), &p.base, p.no_seed_caches),
             Params::Fork(p) => crate::fork::create(self.d, p),
+            Params::Compare(p) => crate::compare::compare(self, p),
+            Params::Merge(p) => crate::merge::merge(self.d, self.trackers, p),
             Params::Add(p) => {
                 core.store.refuse_fork(&p.session, "it has the repos of its snapshot and takes no others")?;
                 self.add_repos(&p.session, &p.repos)
@@ -2583,7 +2587,7 @@ impl<'d, 'a> Server<'d, 'a> {
         }
     }
 
-    fn with_publish_ctx<T>(
+    pub(crate) fn with_publish_ctx<T>(
         &self,
         repo: &RepoName,
         f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,

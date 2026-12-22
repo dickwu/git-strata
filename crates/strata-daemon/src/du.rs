@@ -9,7 +9,7 @@
 //! |---|---|
 //! | `store/store.db*`, `store/LOCK` | live: sized on every call (a few files) |
 //! | `store/blobs/<shard>`, `store/trash/<entry>`, `bases/<repo>/<tree>`, `deps/<repo>/<set>` | immutable: valid while the unit root's inode and mtime are unchanged, for at most a week ([`IMMUTABLE_TTL`]; only `private` can drift) |
-//! | `store/tmp`, `bases|deps/<repo>/.<name>`, `sessions/<sid>`, `sessions/.repos/<sid>` | mutable: also stale after ten minutes |
+//! | `store/tmp`, `bases|deps/<repo>/.<name>`, `sessions/<sid>`, `sessions/.repos/<sid>`, `sessions/.strata-compare` | mutable: also stale after ten minutes |
 //!
 //! `report` lists the units (one readdir per directory level, one lstat per
 //! unit), answers from the cache with an as-of time per figure and queues
@@ -323,11 +323,13 @@ pub fn list_units(root: &Path) -> Listing {
                 );
             }
         } else {
-            push(
-                format!("sessions/{n}"),
-                Kind::Mutable,
-                Group::Session(n.clone()),
-            );
+            let key = format!("sessions/{n}");
+            let group = if key == strata_publish::BENCH_DIR {
+                Group::Tmp
+            } else {
+                Group::Session(n)
+            };
+            push(key, Kind::Mutable, group);
         }
     }
     Listing {
@@ -612,14 +614,15 @@ pub fn checkout_key(repo: &str) -> String {
 }
 
 /// The session a unit key belongs to: the first path component after
-/// `sessions/.repos/` or `sessions/` (`.repos` itself is no session).
+/// `sessions/.repos/` or `sessions/`. A name with a dot in front is strata's
+/// own directory (`.repos`, the place of a comparison) and no session.
 /// The one decoder for keys → sessions (recording, removal, holds).
 pub fn session_of(key: &str) -> Option<&str> {
     let rest = key
         .strip_prefix("sessions/.repos/")
         .or_else(|| key.strip_prefix("sessions/"))?;
     let sid = rest.split('/').next().unwrap_or("");
-    (!sid.is_empty() && sid != ".repos").then_some(sid)
+    (!sid.is_empty() && !sid.starts_with('.')).then_some(sid)
 }
 
 /// A write's hold on its sessions' du units (status-perf D8); released on
@@ -1998,6 +2001,25 @@ mod tests {
         );
     }
 
+    /// Where a comparison runs its checks counts as temporary, and never as a
+    /// session, whose first line in `sessions.jsonl` would stay for good.
+    #[test]
+    fn the_place_of_a_comparison_is_no_session() {
+        let (_td, root) = tmp();
+        layout(&root);
+        file(&root.join(strata_publish::BENCH_DIR).join("app/f"), 5000);
+        let du = Du::open(&root);
+        du.report(false);
+        assert!(du.wait_idle(Duration::from_secs(30)));
+        let r = du.report(false);
+        assert_eq!(r["store"]["tmp"]["logical"], 5010, "{r}");
+        let sessions: Vec<&Value> = r["sessions"]["list"].as_array().unwrap().iter().collect();
+        assert_eq!(sessions.len(), 1, "{r}");
+        assert_eq!(sessions[0]["session"], "s-aaaaaaaa");
+        let recorded: Vec<String> = du.records().into_iter().map(|r| r.session).collect();
+        assert_eq!(recorded, ["s-aaaaaaaa"]);
+    }
+
     #[test]
     fn purge_queue_is_listed_and_sized_apart_from_trash() {
         let (_td, root) = tmp();
@@ -2203,6 +2225,7 @@ mod tests {
         assert_eq!(session_of("sessions/s-a/app"), Some("s-a"));
         assert_eq!(session_of("sessions/.repos/s-a/app.git"), Some("s-a"));
         assert_eq!(session_of("sessions/.repos"), None);
+        assert_eq!(session_of(strata_publish::BENCH_DIR), None);
         assert_eq!(session_of("sessions/"), None);
         assert_eq!(session_of("store/tmp"), None);
         assert_eq!(session_of("bases/app/t1"), None);

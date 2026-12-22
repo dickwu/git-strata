@@ -346,6 +346,16 @@ def corpus(sock, session, other, checkpoint, client, features):
                 == {name: repo["head"] for name, repo in made["repos"].items()}, fork
             error(rpc(sock, "sync", {"cwd": None, "session": child, "check": False}, client),
                   "InvalidInput", "fork_candidate")
+            # It did nothing yet, so there is nothing to tell and nothing to merge.
+            if "session.compare" in features:
+                [group] = data(call("compare"))["groups"]
+                assert group["snapshot"] == made["id"], group
+                assert [row["session"] for row in group["forks"]] == [child], group
+            if "session.merge" in features:
+                plan = data(call("merge", **{"from": child}))
+                assert plan["clean"] is True and plan["dry_run"] is True, plan
+                error(rpc(sock, "merge", {"from": child, "into": other, "dry_run": True}, client),
+                      "InvalidInput", "not_the_parent")
             # It holds the parent's unpublished edits, so it is not removed without --discard.
             error(rpc(sock, "rm", {"session": child, "discard": False}, client), "Dirty")
         dropped = data(call("snapshot_drop", snapshot=made["id"]))
@@ -354,9 +364,10 @@ def corpus(sock, session, other, checkpoint, client, features):
         for name in ("snapshot_create", "snapshot_show", "snapshot_list", "snapshot_drop"):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
-    if "session.fork" not in features:
-        reply = call("fork")
-        assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+    for name in ("fork", "compare", "merge"):
+        if f"session.{name}" not in features:
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]

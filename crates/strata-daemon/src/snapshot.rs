@@ -144,21 +144,15 @@ pub(crate) fn repo_warnings(
     uncaptured: &[Uncaptured],
     deps: &SnapshotDeps,
 ) -> Vec<Value> {
-    let left_out = uncaptured.iter().map(|u| {
-        json!({
-            "kind": "uncaptured",
-            "repo": repo,
-            "what": u.kind,
-            "count": u.count,
-            "message": left_out(repo, u),
-        })
-    });
+    let mut found = left_out(repo, uncaptured, "the snapshot");
     let drift = deps.drift();
-    let drift = (!drift.is_empty()).then(|| {
+    if !drift.is_empty() {
         let message = drifted(repo, &drift);
-        json!({ "kind": "deps_drift", "repo": repo, "drift": drift, "message": message })
-    });
-    left_out.chain(drift).collect()
+        found.push(
+            json!({ "kind": "deps_drift", "repo": repo, "drift": drift, "message": message }),
+        );
+    }
+    found
 }
 
 /// The first [`NAMED_PATHS`] of `count` paths.
@@ -173,16 +167,21 @@ pub(crate) fn named(paths: &[RepoPath], count: u64) -> String {
     format!("{}{more}", named.join(", "))
 }
 
-fn left_out(repo: &RepoName, u: &Uncaptured) -> String {
-    let what = match u.kind {
-        UncapturedKind::UntrackedChanges => "local changes of this untracked repo",
-        UncapturedKind::EmbeddedRepos => "embedded repositories",
-        UncapturedKind::SpecialFiles => "sockets, FIFOs and devices",
-        UncapturedKind::ModeBits => "setuid, setgid and sticky bits",
-        UncapturedKind::SeedFiles => "seed files that git does not ignore",
+/// A warning for each kind of content of `repo` that `what` leaves out.
+pub(crate) fn left_out(repo: &RepoName, uncaptured: &[Uncaptured], what: &str) -> Vec<Value> {
+    let row = |u: &Uncaptured| {
+        let content = match u.kind {
+            UncapturedKind::UntrackedChanges => "local changes of this untracked repo",
+            UncapturedKind::EmbeddedRepos => "embedded repositories",
+            UncapturedKind::SpecialFiles => "sockets, FIFOs and devices",
+            UncapturedKind::ModeBits => "setuid, setgid and sticky bits",
+            UncapturedKind::SeedFiles => "seed files that git does not ignore",
+        };
+        let (count, list) = (u.count, named(&u.paths, u.count));
+        let message = format!("{repo}: {what} leaves out {content} ({count}): {list}");
+        json!({ "kind": "uncaptured", "repo": repo, "what": u.kind, "count": count, "message": message })
     };
-    let (count, named) = (u.count, named(&u.paths, u.count));
-    format!("{repo}: the snapshot leaves out {what} ({count}): {named}")
+    uncaptured.iter().map(row).collect()
 }
 
 fn drifted(repo: &RepoName, drift: &[DepsDrift]) -> String {
@@ -251,6 +250,24 @@ pub(crate) fn only_keepers(
 
 // ---- methods ---------------------------------------------------------------
 
+/// Take the snapshot that `ask` describes, with the warm Trackers of its
+/// session. The caller holds the session's queue.
+pub(crate) fn take(
+    d: &Daemon<'_>,
+    trackers: &Trackers<'_>,
+    ask: &SnapshotAsk,
+) -> Result<SnapshotRecord> {
+    let take = |lent: SnapshotTrackers<'_>| {
+        writing();
+        d.sessions.take_snapshot(ask, lent)
+    };
+    match d.core.store.session(&ask.session)? {
+        Some(s) if s.lifecycle == Lifecycle::Active => trackers.lend(&s.manifest, take),
+        // Refused in there; a Tracker would outlive the workspace.
+        _ => take(SnapshotTrackers::new()),
+    }
+}
+
 pub(crate) fn create(
     d: &Daemon<'_>,
     trackers: &Trackers<'_>,
@@ -264,15 +281,7 @@ pub(crate) fn create(
     };
     let locks = &d.core.locks;
     locks.with_sessions(std::slice::from_ref(&p.session), || {
-        let take = |lent: SnapshotTrackers<'_>| {
-            writing();
-            d.sessions.take_snapshot(&ask, lent)
-        };
-        let record = match d.core.store.session(&p.session)? {
-            Some(s) if s.lifecycle == Lifecycle::Active => trackers.lend(&s.manifest, take)?,
-            // Refused in there; a Tracker would outlive the workspace.
-            _ => take(SnapshotTrackers::new())?,
-        };
+        let record = take(d, trackers, &ask)?;
         detail(d, &record)
     })
 }
@@ -333,7 +342,7 @@ fn tell_released(core: &Core, r: &SnapshotRelease) {
 
 /// `f`, with a panic in it as its error: a bug that one snapshot meets does not
 /// keep the next one from ending.
-fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
         let e = StrataError::new(Code::Unknown, "it panicked");
         Err(e.with_detail(json!({ "reason": "panicked" })))

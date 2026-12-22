@@ -140,6 +140,8 @@ fn method_table_has_the_documented_names() {
             "snapshot_list",
             "snapshot_drop",
             "fork",
+            "compare",
+            "merge",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -327,6 +329,49 @@ fn fork_params_name_a_snapshot_and_nothing_of_its_parent() {
         json!({"snapshot":"snap-abcdefgh", "repos":["tool"]}),
     ] {
         let r = rejected(frame(bad.clone()));
+        assert_eq!(rpc_of(&r), "Failed", "{bad}");
+    }
+}
+
+#[test]
+fn compare_and_merge_params_are_closed_and_default_to_the_careful_choice() {
+    let frame = |method: &str, params: Value| json!({"id": 7, "method": method, "params": params});
+    let q = req(frame("compare", json!({"parent":"s-abcdefgh"}))).unwrap();
+    assert!(matches!(q.params, Params::Compare(p) if !p.no_checks));
+    let q = req(frame(
+        "compare",
+        json!({"parent":"s-abcdefgh", "no_checks":true}),
+    ))
+    .unwrap();
+    assert!(matches!(q.params, Params::Compare(p) if p.no_checks));
+
+    let ends = json!({"from":"s-bcdefghi", "into":"s-abcdefgh"});
+    let q = req(frame("merge", ends)).unwrap();
+    assert!(
+        matches!(q.params, Params::Merge(p) if p.from.as_str() == "s-bcdefghi"
+        && p.into.as_str() == "s-abcdefgh" && !p.dry_run && p.cwd.is_none()
+        && p.caller_pids.is_empty() && !p.allow_cwd && !p.allow_cwd_holders)
+    );
+    let all = json!({"from":"s-bcdefghi", "into":"s-abcdefgh", "dry_run":true, "cwd":"/",
+        "caller_pids":[1], "allow_cwd":true, "allow_cwd_holders":true});
+    let q = req(frame("merge", all)).unwrap();
+    assert!(
+        matches!(q.params, Params::Merge(p) if p.dry_run && p.cwd.is_some()
+        && p.caller_pids == [1] && p.allow_cwd && p.allow_cwd_holders)
+    );
+
+    for bad in [
+        frame("compare", json!({})),
+        frame("compare", json!({"parent":"snap-abcdefgh"})),
+        frame("compare", json!({"parent":"s-abcdefgh", "forks":[]})),
+        frame("merge", json!({"from":"s-bcdefghi"})),
+        frame("merge", json!({"into":"s-abcdefgh"})),
+        frame(
+            "merge",
+            json!({"from":"s-bcdefghi", "into":"s-abcdefgh", "force":true}),
+        ),
+    ] {
+        let r = rejected(bad.clone());
         assert_eq!(rpc_of(&r), "Failed", "{bad}");
     }
 }
@@ -957,7 +1002,17 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"session.fork"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"session.fork"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 9),
+        Some(&"session.compare"),
+        "{features:?}"
+    );
+    assert_eq!(
+        features.get(measured + 10),
+        Some(&"session.merge"),
+        "{features:?}"
+    );
+    assert_eq!(features.last(), Some(&"session.merge"), "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

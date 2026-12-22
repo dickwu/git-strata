@@ -176,5 +176,20 @@
     "ticket": "contract-fork",
     "agent": "contract",
     "no_seed_caches": true
+  },
+  "compare": {
+    "parent": "s-abcdefgh",
+    "no_checks": true
+  },
+  "merge": {
+    "from": "s-bcdefghi",
+    "into": "s-abcdefgh",
+    "dry_run": true,
+    "cwd": "/",
+    "caller_pids": [
+      1
+    ],
+    "allow_cwd": true,
+    "allow_cwd_holders": true
   }
 }

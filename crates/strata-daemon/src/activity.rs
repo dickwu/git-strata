@@ -26,6 +26,7 @@ pub enum Cause {
     Sync,
     Deps,
     Replay,
+    Merge,
 }
 
 impl Cause {
@@ -35,6 +36,7 @@ impl Cause {
             Some("sync") => Cause::Sync,
             Some("deps_approve" | "deps_propose") => Cause::Deps,
             Some("push" | "chain_resolve") => Cause::Replay,
+            Some("merge") => Cause::Merge,
             _ => Cause::CatchUp,
         }
     }
@@ -46,6 +48,7 @@ impl Cause {
             Cause::Sync => "sync",
             Cause::Deps => "deps",
             Cause::Replay => "replay",
+            Cause::Merge => "merge",
         }
     }
 }

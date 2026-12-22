@@ -122,15 +122,28 @@ pub fn with_queue_guarded<T>(
     session: &SessionId,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    with_queues_guarded(core, sessions, session, std::slice::from_ref(session), f)
+}
+
+/// [`with_queue_guarded`] of `session` for a step that reads other sessions
+/// too: `f` runs under the queue places of all of `ids`.
+pub(crate) fn with_queues_guarded<T>(
+    core: &Core,
+    sessions: &strata_session::Sessions<'_>,
+    session: &SessionId,
+    ids: &[SessionId],
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
     let _catalog = core.admit();
     let deadline = Instant::now() + core.locks.wait();
     let Some(_guard) = sessions.old_tree_guard(std::slice::from_ref(session), Some(deadline))
     else {
         return Err(deadline_refusal(session));
     };
-    guarded_until(
+    all_until(
         &core.locks,
         session,
+        ids,
         deadline,
         || publishing(core, session),
         f,
@@ -153,13 +166,26 @@ pub fn guarded_until<T>(
     locks: &Locks,
     session: &SessionId,
     deadline: Instant,
+    flag: impl FnMut() -> Result<bool>,
+    f: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let ids = std::slice::from_ref(session);
+    all_until(locks, session, ids, deadline, flag, f)
+}
+
+/// [`guarded_until`] with the queue places of all of `ids`.
+fn all_until<T>(
+    locks: &Locks,
+    session: &SessionId,
+    ids: &[SessionId],
+    deadline: Instant,
     mut flag: impl FnMut() -> Result<bool>,
     f: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let mut f = Some(f);
     loop {
         wait_flag_until(session, deadline, &mut flag)?;
-        let r = locks.with_sessions_until(std::slice::from_ref(session), deadline, || {
+        let r = locks.with_sessions_until(ids, deadline, || {
             if flag()? {
                 return Ok(None);
             }

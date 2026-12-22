@@ -17,6 +17,7 @@ mod auto_close;
 pub mod catalog;
 mod cdhash;
 pub mod client;
+mod compare;
 pub mod confirm_flow;
 mod drain;
 pub mod du;
@@ -26,6 +27,7 @@ mod fork;
 pub mod handlers;
 pub mod launchd_socket;
 pub mod locks;
+mod merge;
 mod notify;
 pub mod plist;
 pub mod purge;
@@ -229,6 +231,8 @@ pub const FEATURES: &[&str] = &[
     "store.archive",
     "snapshot",
     "session.fork",
+    "session.compare",
+    "session.merge",
 ];
 
 /// The launchd label of the agent.
