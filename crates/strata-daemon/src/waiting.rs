@@ -220,10 +220,29 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// The first stage an attempt reports. It can still stop on the volume as the
+/// last attempt did, so it does not end `store_unavailable`.
+pub(crate) const OPENING_STORE: &str = "opening_store";
+
 struct WaitInner {
     started_at: Instant,
     value: Value,
     progress: Option<StartupProgress>,
+}
+
+impl WaitInner {
+    /// From `store_unavailable` back to `starting`. The time spent waiting
+    /// for the store is not part of the startup that goes on now.
+    fn resume(&mut self) {
+        if self.value["state"] != "store_unavailable" {
+            return;
+        }
+        self.value["state"] = json!("starting");
+        if let Some(o) = self.value.as_object_mut() {
+            o.remove("next_retry_in_ms");
+        }
+        self.started_at = Instant::now();
+    }
 }
 
 /// What the waiting socket answers with; shared with `main`'s loop.
@@ -233,7 +252,7 @@ pub struct WaitState(Arc<Mutex<WaitInner>>);
 impl Default for WaitState {
     fn default() -> Self {
         let progress = StartupProgress {
-            stage: "opening_store".to_owned(),
+            stage: OPENING_STORE.to_owned(),
             label: "Opening store".to_owned(),
             current: None,
             total: None,
@@ -251,7 +270,8 @@ impl Default for WaitState {
 }
 
 impl WaitState {
-    /// Update the live startup progress snapshot.
+    /// Update the live startup progress snapshot. A stage past
+    /// [`OPENING_STORE`] shows that the store is available again.
     pub fn set_progress(
         &self,
         stage: impl Into<String>,
@@ -261,7 +281,11 @@ impl WaitState {
         detail: Option<String>,
         indeterminate: bool,
     ) {
+        let stage = stage.into();
         let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if stage != OPENING_STORE {
+            inner.resume();
+        }
         let percent = match (indeterminate, current, total) {
             (false, Some(c), Some(t)) if t > 0 => {
                 Some(((c.saturating_mul(100)) / t).min(100) as u8)
@@ -269,7 +293,7 @@ impl WaitState {
             _ => None,
         };
         inner.progress = Some(StartupProgress {
-            stage: stage.into(),
+            stage,
             label: label.into(),
             current,
             total,
@@ -292,11 +316,7 @@ impl WaitState {
 
     /// The store opened; the rest of startup (recover, gc) is running.
     pub fn starting(&self) {
-        let mut inner = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        inner.value["state"] = json!("starting");
-        if let Some(o) = inner.value.as_object_mut() {
-            o.remove("next_retry_in_ms");
-        }
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).resume();
     }
 
     pub fn snapshot(&self) -> Value {
@@ -639,6 +659,48 @@ mod tests {
         let l = w.finish().expect("listener back");
         assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
         drop(l);
+    }
+
+    /// The volume came back: an attempt past opening the store is starting,
+    /// and its progress shows instead of the old error and retry time.
+    #[test]
+    fn an_attempt_past_opening_the_store_is_starting_again() {
+        let state = WaitState::default();
+        let report = |stage: &str| {
+            state.set_progress(stage, "label", None, None, None, true);
+            state.error().detail.unwrap()
+        };
+        let earlier = |by: Duration| state.0.lock().unwrap().started_at -= by;
+        earlier(Duration::from_secs(600));
+        state.failed(&io_err(libc::EPERM), 3, Duration::from_secs(4));
+
+        // The open itself can still wait for the same macOS prompt.
+        let d = report("opening_store");
+        assert_eq!(d["reason"], "store_unavailable", "{d}");
+        assert_eq!(d["next_retry_in_ms"], 4000, "{d}");
+        assert!(d.get("startup_progress").is_none(), "{d}");
+
+        let d = report("quick_check");
+        assert_eq!(d["reason"], "starting", "{d}");
+        assert_eq!(d["state"], "starting", "{d}");
+        assert_eq!(d["startup_progress"]["stage"], "quick_check", "{d}");
+        assert!(d.get("next_retry_in_ms").is_none(), "{d}");
+        assert_eq!(d["attempts"], 3, "{d}");
+        assert_eq!(d["last_error"]["detail"]["errno"], libc::EPERM, "{d}");
+        let elapsed = |d: &Value| d["startup_progress"]["elapsed_ms"].as_u64().unwrap();
+        assert!(elapsed(&d) < 60_000, "the wait is not part of it: {d}");
+
+        // The clock restarted once, not at every stage.
+        earlier(Duration::from_secs(60));
+        state.starting();
+        assert!(elapsed(&report("scanning_sessions")) >= 60_000);
+
+        // The attempt can still fail, for example on a repository.
+        state.failed(&io_err(libc::EINTR), 4, Duration::from_secs(8));
+        let d = state.error().detail.unwrap();
+        assert_eq!(d["reason"], "store_unavailable", "{d}");
+        assert_eq!(d["next_retry_in_ms"], 8000, "{d}");
+        assert!(d.get("startup_progress").is_none(), "{d}");
     }
 
     #[test]

@@ -1588,6 +1588,29 @@ fn recover_sweeps_after_unknown_rewrite() {
     assert!(session_root(&fx, &creating).is_dir() && repos_dir(&fx, &creating).is_dir());
 }
 
+/// Only step 1 counts sessions. The steps after it, down to the orphan sweep,
+/// run once the last count is out, so nobody sees 100% while recover works.
+#[test]
+fn recover_reports_each_session_and_then_work_without_a_count() {
+    let mut fx = Fx::with(&["tool"]);
+    {
+        let s = fx.sessions();
+        new_all(&fx, &s);
+        new_all(&fx, &s);
+    }
+    let d = orphan(&fx, "s-k3q7xm2a");
+    fx.close_store();
+    fx.reopen_store();
+    let s = fx.sessions();
+    let mut seen = Vec::new();
+    let rep = s
+        .recover_with_progress(|scanned, total| seen.push((scanned, total, d.exists())))
+        .unwrap();
+    assert!(rep.errors.is_empty(), "{:?}", rep.errors);
+    assert_eq!(seen, [(0, 2, true), (1, 2, true), (0, 0, true)]);
+    assert!(!d.exists());
+}
+
 /// impl-p3 review: a `.repos/<id>` created by someone else between the
 /// parent mkdir and the leaf mkdir fails `new` (exclusive leaf) and is
 /// never retired by its rollback: it is named in `not_owned`.

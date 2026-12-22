@@ -57,6 +57,7 @@ pub fn serve(
             None
         }
     };
+    let stop = || TERM.load(Ordering::SeqCst);
     let got = waiting::wait_until(
         || {
             startup::prepare_locked_with_progress(
@@ -68,7 +69,7 @@ pub fn serve(
             )
         },
         Policy::PRODUCTION,
-        &|| TERM.load(Ordering::SeqCst),
+        &stop,
         &|line| alert(line),
         &mut |e, n, wait| {
             state.failed(e, n, wait);
@@ -102,7 +103,11 @@ pub fn serve(
     };
     state.starting();
     let result = (|| {
-        let daemon = Daemon::start_with_progress(&core, Some(&state))?;
+        let Some(daemon) = Daemon::start_with_progress(&core, Some(&state), &stop)? else {
+            // Recorded and closed like a SIGTERM while serving.
+            core.drain.finish_serving(false);
+            return Ok(());
+        };
         // session.md D53: back-to-back `new`/`add` reuse a fetch younger
         // than this (publish fetches for itself). Tests keep the default 0.
         daemon

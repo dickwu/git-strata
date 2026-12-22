@@ -398,16 +398,13 @@ fn read_config(opts: &Options) -> Result<(String, Config)> {
     Ok((text, config))
 }
 
-/// Steps 3–7 under an instance lock the caller already holds. The lock
-/// moves into the [`Core`] only on success; on an error it stays in
-/// `instance`, so `main` can retry without letting another daemon in
-/// (§5.1a, waiting for the store).
+/// One stage of opening the store, for the waiting socket.
 fn report_store_open(progress: &crate::waiting::WaitState, event: StoreOpenEvent) {
     let detail = event
         .db_bytes
         .map(|b| format!("{} store.db", crate::waiting::format_bytes(b)));
     let (stage, label) = match event.stage {
-        StoreOpenStage::OpeningStore => ("opening_store", "Opening store"),
+        StoreOpenStage::OpeningStore => (crate::waiting::OPENING_STORE, "Opening store"),
         StoreOpenStage::CheckingSchema => ("checking_schema", "Checking store schema"),
         StoreOpenStage::QuickCheck => ("quick_check", "Checking store integrity"),
         StoreOpenStage::Migrating => ("migrating", "Migrating store schema"),
@@ -415,6 +412,10 @@ fn report_store_open(progress: &crate::waiting::WaitState, event: StoreOpenEvent
     progress.set_progress(stage, label, None, None, detail, true);
 }
 
+/// Steps 3–7 under an instance lock the caller already holds. The lock
+/// moves into the [`Core`] only on success; on an error it stays in
+/// `instance`, so `main` can retry without letting another daemon in
+/// (§5.1a, waiting for the store).
 pub fn prepare_locked(
     opts: Options,
     confirmer: Confirmer,
@@ -486,18 +487,6 @@ pub fn prepare_locked_with_progress(
     let mut gits = BTreeMap::new();
     let mut ids: BTreeMap<RepoId, RepoName> = BTreeMap::new();
     let repo_total = config.repos.len() as u64;
-    if let Some(p) = progress
-        && repo_total > 0
-    {
-        p.set_progress(
-            "opening_repos",
-            "Opening repositories",
-            Some(0),
-            Some(repo_total),
-            None,
-            false,
-        );
-    }
     for (idx, (name, rc)) in config.repos.iter().enumerate() {
         if let Some(p) = progress {
             p.set_progress(
@@ -520,16 +509,17 @@ pub fn prepare_locked_with_progress(
         }
         ids.insert(id, name.clone());
         gits.insert(name.clone(), git);
-        if let Some(p) = progress {
-            p.set_progress(
-                "opening_repos",
-                "Opening repositories",
-                Some((idx + 1) as u64),
-                Some(repo_total),
-                Some(name.as_str().to_owned()),
-                false,
-            );
-        }
+    }
+    // The work from here until recover reports has no count.
+    if let Some(p) = progress {
+        p.set_progress(
+            "opening_repos",
+            "Opening repositories",
+            None,
+            None,
+            None,
+            true,
+        );
     }
     let locks = Locks::new(config.repos.keys().cloned(), opts.lock_wait);
     locks.set_store(store.clone());
@@ -804,13 +794,20 @@ pub struct Daemon<'a> {
 impl<'a> Daemon<'a> {
     /// Steps 8–11.
     pub fn start(core: &'a Core) -> Result<Daemon<'a>> {
-        Self::start_with_progress(core, None)
+        let daemon = Self::start_with_progress(core, None, &|| false)?;
+        Ok(daemon.expect("nothing stops it"))
     }
 
+    /// `stop` is asked between stages (§5.1a). Once it is true the start ends
+    /// there with `None`, and the caller closes the core.
     pub fn start_with_progress(
         core: &'a Core,
         progress: Option<&crate::waiting::WaitState>,
-    ) -> Result<Daemon<'a>> {
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Option<Daemon<'a>>> {
+        if stop() {
+            return Ok(None);
+        }
         let _admission = core.admit();
         // Review P1-5: a ref transaction killed between prepare and commit
         // (SIGKILL, power loss, our own killpg) leaves `refs/strata/*.lock`;
@@ -862,29 +859,23 @@ impl<'a> Daemon<'a> {
         sessions.set_old_tree_mode(strata_session::OldTreeMode::Deferred);
         let reconcile_total = (core.config.repos.len() + core.gits.len()) as u64;
         let mut reconcile_done: u64 = 0;
-        if let Some(p) = progress
-            && reconcile_total > 0
-        {
-            p.set_progress(
-                "reconciling",
-                "Reconciling repositories",
-                Some(0),
-                Some(reconcile_total),
-                None,
-                false,
-            );
-        }
-        for repo in core.config.repos.keys() {
+        let reconciling = |counted: Option<(u64, &RepoName)>| {
             if let Some(p) = progress {
                 p.set_progress(
                     "reconciling",
                     "Reconciling repositories",
-                    Some(reconcile_done),
-                    Some(reconcile_total),
-                    Some(repo.as_str().to_owned()),
-                    false,
+                    counted.map(|(done, _)| done),
+                    counted.map(|_| reconcile_total),
+                    counted.map(|(_, repo)| repo.as_str().to_owned()),
+                    counted.is_none(),
                 );
             }
+        };
+        for repo in core.config.repos.keys() {
+            if stop() {
+                return Ok(None);
+            }
+            reconciling(Some((reconcile_done, repo)));
             if let Err(e) = core
                 .locks
                 .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
@@ -894,21 +885,14 @@ impl<'a> Daemon<'a> {
                 });
             }
             reconcile_done += 1;
-            if let Some(p) = progress {
-                p.set_progress(
-                    "reconciling",
-                    "Reconciling repositories",
-                    Some(reconcile_done),
-                    Some(reconcile_total),
-                    Some(repo.as_str().to_owned()),
-                    false,
-                );
-            }
         }
-        // 10. Running → Unknown, then reconcile any Unknown row whose commit is
-        // already on the local tracking ref of origin/<publish.branch> (no
-        // network at startup, so offline remotes never block). Report every
-        // remaining Unknown. No push, no replay.
+        if stop() {
+            return Ok(None);
+        }
+        // 10. Running → Unknown, then settle every Unknown row whose commit is
+        // already on a local tracking ref (no network at startup, so offline
+        // remotes never block). `daemon_status` reports the rest. No push, no
+        // replay.
         let now = SystemTime::now();
         for rec in core.store.open_publishes()? {
             let id = rec.group.id;
@@ -926,23 +910,18 @@ impl<'a> Daemon<'a> {
             let Some(rc) = core.config.repos.get(repo) else {
                 continue;
             };
+            reconciling(Some((reconcile_done, repo)));
             let _ = core.locks.with_repo(repo, || {
                 core.reconcile_unknown_from_tracking_locked(git, repo, &rc.publish.branch);
                 Ok(())
             });
             reconcile_done += 1;
-            if let Some(p) = progress {
-                p.set_progress(
-                    "reconciling",
-                    "Reconciling repositories",
-                    Some(reconcile_done),
-                    Some(reconcile_total),
-                    Some(repo.as_str().to_owned()),
-                    false,
-                );
-            }
         }
+        reconciling(None);
         core.report_left_staging();
+        if stop() {
+            return Ok(None);
+        }
         // rm-followups §1.6 rule 4: each repo's rebase_pending rows are
         // reconstructed under its write lock (no publish runs yet).
         for (repo, git) in core.gits.iter() {
@@ -980,7 +959,7 @@ impl<'a> Daemon<'a> {
         if let Some(p) = progress {
             p.set_progress("ready", "Ready", Some(1), Some(1), None, false);
         }
-        Ok(Daemon {
+        Ok(Some(Daemon {
             core,
             sessions,
             recovered,
@@ -989,7 +968,7 @@ impl<'a> Daemon<'a> {
             fd_errors: std::sync::atomic::AtomicU64::new(0),
             reconcile: Mutex::new(json!({ "runs": 0, "last": null })),
             du: crate::du::Du::open_guarded(&core.config.paths.root, core.drain.clone()),
-        })
+        }))
     }
 
     /// `config_relax`, then the newly pinned `rm.regenerable` goes to
@@ -1600,6 +1579,56 @@ mod progress_tests {
         assert_eq!(rows[1]["cancel"], Value::Null);
         assert!(rows[1]["elapsed_ms"].as_u64().unwrap() >= 89_000);
         assert!(progress_rows(&json!({}), None).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod store_open_tests {
+    use super::*;
+    use crate::waiting::{WaitState, format_bytes};
+
+    /// Written by 0.2.1; 0.3.14 still used this schema.
+    const V7: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../strata-store/tests/fixtures/store-v7-turso-pre1.db"
+    );
+
+    #[test]
+    fn opening_an_older_store_reports_every_stage_up_to_the_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = fs::canonicalize(dir.path()).unwrap();
+        let root = config_dir.join("strata");
+        // A new store for its layout, with the older database in it.
+        Store::open(&root, &[]).unwrap().close().unwrap();
+        let db = root.join("store/store.db");
+        for suffix in ["-wal", "-shm", "-tshm"] {
+            let _ = fs::remove_file(format!("{}{suffix}", db.display()));
+        }
+        fs::copy(V7, &db).unwrap();
+
+        let state = WaitState::default();
+        let mut seen = Vec::new();
+        store_state::open_with_progress(&config_dir, &root, &[], |event| {
+            report_store_open(&state, event);
+            seen.push(state.snapshot()["startup_progress"].clone());
+        })
+        .unwrap()
+        .close()
+        .unwrap();
+        let stages: Vec<_> = seen.iter().map(|p| &p["stage"]).collect();
+        let want = [
+            "opening_store",
+            "checking_schema",
+            "quick_check",
+            "migrating",
+        ];
+        assert_eq!(stages, want);
+        assert_eq!(seen[3]["label"], "Migrating store schema");
+        let size = format_bytes(fs::metadata(V7).unwrap().len());
+        for p in &seen {
+            assert_eq!(p["detail"], format!("{size} store.db"), "{p}");
+            assert_eq!(p["indeterminate"], true, "{p}");
+        }
     }
 }
 

@@ -1,0 +1,38 @@
+{
+  "counted": {
+    "code": "Busy",
+    "message": "git-stratad is starting",
+    "detail": {
+      "reason": "starting",
+      "state": "starting",
+      "since": 1787000000,
+      "attempts": 0,
+      "startup_progress": {
+        "stage": "opening_repos",
+        "label": "Opening repositories",
+        "current": 1,
+        "total": 2,
+        "percent": 50,
+        "detail": "tool",
+        "elapsed_ms": 65000,
+        "indeterminate": false
+      }
+    }
+  },
+  "uncounted": {
+    "code": "Busy",
+    "message": "git-stratad is starting",
+    "detail": {
+      "reason": "starting",
+      "state": "starting",
+      "since": 1787000000,
+      "attempts": 0,
+      "startup_progress": {
+        "stage": "scanning_sessions",
+        "label": "Scanning sessions",
+        "elapsed_ms": 65000,
+        "indeterminate": true
+      }
+    }
+  }
+}

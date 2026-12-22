@@ -2,17 +2,20 @@
 
 mod support;
 
+use std::cell::Cell;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use strata_daemon::DaemonWarning;
 use strata_daemon::startup::{self, Daemon};
+use strata_daemon::waiting::{self, WaitState};
 use strata_store::PublishPhase;
 use strata_types::Code;
 use support::*;
@@ -880,4 +883,131 @@ fn startup_with_unreachable_remote_does_not_block_or_fail() {
     assert_eq!(push_calls(&core), Vec::<String>::new());
     drop(d);
     core.close().unwrap();
+}
+
+/// daemon.md §5.1a: a stop seen between two stages ends the start there. The
+/// core still closes, and the next start works.
+#[test]
+fn a_stop_between_startup_stages_ends_the_start_there() {
+    let fx = Dfx::with(&["app", "tool"]);
+    let mut stops = 0;
+    loop {
+        let core = fx.prepare().unwrap();
+        let checks = Cell::new(0);
+        let stop = || checks.replace(checks.get() + 1) == stops;
+        let started = Daemon::start_with_progress(&core, None, &stop)
+            .unwrap()
+            .is_some();
+        core.close().unwrap();
+        if started {
+            break;
+        }
+        assert_eq!(checks.get(), stops + 1, "it went on after the stop");
+        stops += 1;
+    }
+    // At the top, before each repo's gc, before step 10, before the
+    // rebase_pending rows.
+    assert_eq!(stops, 5);
+}
+
+/// Start as `worker::serve` does. The errors are what the socket answers at
+/// every point a test can reach: before a repo is opened, at each stop check,
+/// and at the end.
+fn answers_while_starting() -> Vec<Value> {
+    let fx = Dfx::with(&["app", "tool"]);
+    fx.seed_pins();
+    let opts = fx.options();
+    let fixture = opts.fixture.clone().unwrap();
+    let mut instance = Some(startup::take_instance(&opts).unwrap());
+    let state = WaitState::default();
+    let waiting = waiting::answer_early(&opts.socket, &state).unwrap();
+
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let ask = {
+        let (socket, answers) = (opts.socket.clone(), answers.clone());
+        move || {
+            let reply = call(&socket, r#"{"id":1,"method":"daemon_status","params":{}}"#);
+            answers.lock().unwrap().push(reply["error"].clone());
+        }
+    };
+    let ask_first = ask.clone();
+    let core = startup::prepare_locked_with_progress(
+        opts,
+        fx.confirmer(vec![]).0,
+        &move |repo: &Path| {
+            ask_first();
+            fixture.open_git(repo)
+        },
+        &mut instance,
+        Some(&state),
+    )
+    .unwrap();
+    state.starting();
+    let stop = || {
+        ask();
+        false
+    };
+    let daemon = Daemon::start_with_progress(&core, Some(&state), &stop).unwrap();
+    assert!(daemon.is_some());
+    ask();
+    drop(daemon);
+    drop(waiting);
+    core.close().unwrap();
+    let answers = answers.lock().unwrap();
+    answers.clone()
+}
+
+/// A count is out before its work starts and gone once the counted part is
+/// done, so a full bar always means ready.
+#[test]
+fn startup_progress_is_full_only_when_ready() {
+    let seen: Vec<_> = answers_while_starting()
+        .iter()
+        .map(|answer| {
+            let p = &answer["detail"]["startup_progress"];
+            ["stage", "detail", "current", "total", "percent"].map(|key| p[key].clone())
+        })
+        .collect();
+    let want = json!([
+        ["opening_repos", "app", 0, 2, 0],
+        ["opening_repos", "tool", 1, 2, 50],
+        // Next: stale ref locks.
+        ["opening_repos", null, null, null, null],
+        // Recover is over, app's gc is next.
+        ["scanning_sessions", null, null, null, null],
+        ["reconciling", "app", 0, 4, 0],
+        ["reconciling", "tool", 1, 4, 25],
+        // Next: the rebase_pending rows.
+        ["reconciling", null, null, null, null],
+        ["ready", null, 1, 1, 100],
+    ]);
+    assert_eq!(json!(seen), want);
+}
+
+/// The desktop app parses the same file
+/// (apps/desktop/src/lib/startupProgressContract.test.ts).
+#[test]
+fn startup_progress_is_what_the_app_reads() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../apps/desktop/src-tauri/tests/fixtures/startup_progress.json");
+    let fixture: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    let answers = answers_while_starting();
+    for (name, want) in fixture.as_object().unwrap() {
+        let stage = |answer: &Value| {
+            let p = &answer["detail"]["startup_progress"];
+            (p["stage"].clone(), p["current"].clone())
+        };
+        let mut got = answers
+            .iter()
+            .find(|answer| stage(answer) == stage(want))
+            .unwrap_or_else(|| panic!("{name}: {answers:?}"))
+            .clone();
+        // The two figures that depend on the clock.
+        for at in ["/detail/since", "/detail/startup_progress/elapsed_ms"] {
+            let value = got.pointer_mut(at).unwrap();
+            assert!(value.is_u64(), "{name} {at}: {value}");
+            *value = want.pointer(at).unwrap().clone();
+        }
+        assert_eq!(got, *want, "{name}");
+    }
 }

@@ -129,8 +129,9 @@ impl Sessions<'_> {
         self.recover_with_progress(|_, _| {})
     }
 
-    /// Like [`recover`](Self::recover), reporting `(scanned, total)` sessions
-    /// as Step 1 walks the store's sessions.
+    /// Like [`recover`](Self::recover). `on_progress` gets `(scanned, total)`
+    /// before each session of step 1, then `(0, 0)` once: the steps after it
+    /// have no count.
     pub fn recover_with_progress(
         &self,
         mut on_progress: impl FnMut(u64, u64),
@@ -141,16 +142,12 @@ impl Sessions<'_> {
         // Step 1: Creating and Removing sessions become Unknown.
         let sessions = self.store.sessions()?;
         let total = sessions.len() as u64;
-        on_progress(0, total);
-        for (idx, rec) in sessions.into_iter().enumerate() {
-            let step = (idx + 1) as u64;
+        for (scanned, rec) in (0..).zip(sessions) {
+            on_progress(scanned, total);
             let (op, first) = match rec.lifecycle {
                 Lifecycle::Creating => (SceneOp::New, "root"),
                 Lifecycle::Removing => (SceneOp::Remove, "retire"),
-                _ => {
-                    on_progress(step, total);
-                    continue;
-                }
+                _ => continue,
             };
             let id = rec.manifest.id.clone();
             let phase = rec.phase.clone().unwrap_or_else(|| first.to_string());
@@ -187,8 +184,8 @@ impl Sessions<'_> {
                 ),
                 Err(e) => rep.errors.push(e),
             }
-            on_progress(step, total);
         }
+        on_progress(0, 0);
 
         // Step 2: open move intents. Preparing ones never reached the swap:
         // their staging goes, the intent is Abandoned. Swapping ones may
