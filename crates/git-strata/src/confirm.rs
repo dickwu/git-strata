@@ -1260,27 +1260,26 @@ fn bare_refusal(e: &StrataError) -> bool {
         })
 }
 
-/// The `PushRefused` of a repo an earlier publish landed and whose push was
-/// refused. Its row stays `Done`, so a re-run cannot clear it and `detail.fix`
-/// names what can. The daemon has already refreshed the entry: a `Refused` here
+/// The `PushRefused` of a repo an earlier publish landed (`entry` of
+/// `already_published`, or of a plan's `landed`) and whose push was refused, or
+/// was never sent (`push_not_sent`: the run of a plan died before it). Its row
+/// stays `Done`, so a re-run cannot clear it and `detail.fix` names what can.
+/// The daemon has already refreshed the entry: a `Refused` or `Interrupted` here
 /// is a commit still unpushed.
-fn refused_already(already: &[Value]) -> Option<StrataError> {
-    already.iter().find_map(|a| {
-        let push = a
-            .get("push")
-            .filter(|o| o.get("kind").and_then(Value::as_str) == Some("Refused"))?;
-        let repo = a.get("repo").and_then(Value::as_str).unwrap_or_default();
-        Some(
-            StrataError::new(
-                Code::PushRefused,
-                push.get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("refused")
-                    .to_string(),
-            )
-            .with_detail(json!({ "repo": repo, "fix": format!("git-strata push {repo}") })),
-        )
-    })
+pub(crate) fn unpushed(entry: &Value) -> Option<StrataError> {
+    let repo = entry["repo"].as_str().unwrap_or_default();
+    let mut detail = json!({ "repo": repo, "fix": format!("git-strata push {repo}") });
+    let push = &entry["push"];
+    let message = if push["kind"] == "Refused" {
+        push["message"].as_str().unwrap_or("refused").to_owned()
+    } else if entry["stopped"] == strata_publish::strict::INTERRUPTED {
+        detail["reason"] = json!("push_not_sent");
+        detail["commit"] = entry["commit"].clone();
+        format!("the run that committed {repo} died before its push: nothing was sent")
+    } else {
+        return None;
+    };
+    Some(StrataError::new(Code::PushRefused, message).with_detail(detail))
 }
 
 /// `{commits, checks_ran, waiting, pushes, already_published}`; `ok` only
@@ -1377,7 +1376,7 @@ fn publish_envelope(
     if !sources.is_empty() {
         data["message_source"] = json!(sources);
     }
-    match failed.or(bad).or_else(|| refused_already(already)) {
+    match failed.or(bad).or_else(|| already.iter().find_map(unpushed)) {
         Some(e) => Envelope::err_with(e, data),
         None => Envelope::ok(data),
     }

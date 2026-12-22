@@ -4,10 +4,13 @@
 mod support;
 
 use std::fs;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use strata_daemon::seams::Verdict;
+use strata_publish::seams::{self, FailPoint};
+use strata_types::RepoName;
 use support::live::{Live, write};
 use support::{FakeDaemon, Home, Run};
 
@@ -37,6 +40,22 @@ fn planned(live: &Live, repo: &str) -> (std::path::PathBuf, String, Value) {
 
 fn id(plan: &Value) -> &str {
     plan["plan_id"].as_str().unwrap_or_else(|| panic!("{plan}"))
+}
+
+/// What `args` tells a human whose stderr is a terminal.
+fn told(live: &Live, args: &[&str]) -> String {
+    let (master, slave) = support::pty();
+    let mut c = live.home.cmd(args);
+    c.stdout(Stdio::null()).stderr(Stdio::from(slave));
+    let mut child = c.spawn().expect("spawn git-strata");
+    // It holds a copy of the terminal, and the read ends with the last one.
+    drop(c);
+    let mut said = Vec::new();
+    // A terminal may end with an error; what was read before it is in `said`.
+    let _ = fs::File::from(master).read_to_end(&mut said);
+    let said = String::from_utf8(said).unwrap().replace("\r\n", "\n");
+    assert!(child.wait().unwrap().success(), "{args:?}: {said}");
+    said
 }
 
 #[test]
@@ -88,8 +107,15 @@ fn a_plan_is_prepared_shown_and_published() {
         assert_eq!(again["already_published"][0]["commit"], json!(commit));
         assert_eq!(core.store.publishes().unwrap().len(), 1);
         let now = quiet(&live.run(&["publish", "status", id(&plan)]));
-        assert_eq!(now["repos"][0]["execution"]["state"], "committed");
-        assert_eq!(now["repos"][0]["execution"]["commit"], json!(commit));
+        let execution = &now["repos"][0]["execution"];
+        assert_eq!(execution["state"], "committed");
+        assert_eq!(execution["commit"], json!(commit));
+        assert_eq!(execution["attempts"], 1, "the second call was no run");
+        let steps = json!({
+            "commit": "done", "ref": "done", "push": "not_requested",
+            "rebase": "done", "auto_close": "not_requested",
+        });
+        assert_eq!(execution["steps"], steps);
     });
 }
 
@@ -172,6 +198,20 @@ fn guarded() -> Live {
     live
 }
 
+/// `app` pushes, and nobody is asked.
+fn unguarded() -> Live {
+    let live = guarded();
+    let config = live.home.config_dir().join("config.toml");
+    let mut text = fs::read_to_string(&config).unwrap();
+    for key in ["deploy_on_push", "confirm"] {
+        let on = format!("{key} = true");
+        assert_eq!(text.matches(&on).count(), 1, "{text}");
+        text = text.replace(&on, &format!("{key} = false"));
+    }
+    fs::write(&config, text).unwrap();
+    live
+}
+
 fn origin(live: &Live) -> String {
     let dir = live.sb.join("app-origin.git");
     support::git(&dir, live.home.path(), &["rev-parse", "main"])
@@ -223,6 +263,57 @@ fn a_plan_id_does_not_stand_for_the_human() {
         let again = quiet(&live.run(&run));
         assert_eq!(again["already_published"][0]["repo"], "app");
         assert_eq!(prompts.shown().len(), 2);
+        let shown = told(&live, &["publish", "status", id(&plan)]);
+        let steps = "commit done, ref done, push done, rebase done, auto_close not_requested";
+        for said in ["app (pushed): ", &format!("\n  steps: {steps}\n")] {
+            assert!(shown.contains(said), "{said}: {shown}");
+        }
+    });
+}
+
+/// The daemon goes on after a run of it died, and the next call finds the
+/// commit. It is not at origin, so that is no success.
+#[test]
+fn a_commit_whose_push_was_never_sent_is_no_success() {
+    let live = unguarded();
+    live.serve(|core| {
+        let (_, from, plan) = planned(&live, "app");
+        let before = origin(&live);
+        let app = RepoName::try_from("app".to_owned()).unwrap();
+        seams::crash_once(&core.gits[&app], FailPoint::BeforePush);
+        let run = ["publish", "--plan", id(&plan)];
+        assert_eq!(live.run(&run).err_code(), "Unknown");
+
+        let again = live.run(&run);
+        assert_eq!(again.err_code(), "PushRefused", "{again:?}");
+        assert_eq!(again.reason(), "push_not_sent");
+        let reply = again.env();
+        let (detail, data) = (&reply["error"]["detail"], &reply["data"]);
+        assert_eq!(detail["repo"], "app");
+        assert_eq!(detail["commit"], data["already_published"][0]["commit"]);
+        assert_eq!(data["state"], "partial");
+        assert_eq!(origin(&live), before);
+
+        // There is nothing left to plan either, and the answer is the same.
+        let prepare = ["publish", "--prepare", "--from", &from];
+        let nothing = live.run(&prepare);
+        assert_eq!(nothing.err_code(), "PushRefused", "{nothing:?}");
+        assert_eq!(nothing.reason(), "push_not_sent");
+        let nothing = nothing.env();
+        assert_eq!(nothing["error"]["detail"], *detail);
+        assert_eq!(nothing["data"]["plan_id"], Value::Null);
+        assert_eq!(nothing["data"]["landed"][0]["commit"], detail["commit"]);
+
+        // `fix` is what is left to do.
+        let fix = words(detail["fix"].as_str().unwrap());
+        assert_eq!(fix, ["git-strata", "push", "app"]);
+        live.run(&["push", "app"]).ok();
+        assert_eq!(json!(origin(&live)), detail["commit"]);
+        let done = quiet(&live.run(&run));
+        assert_eq!(done["state"], "done");
+        assert_eq!(done["already_published"][0]["push"]["kind"], "Pushed");
+        let landed = &quiet(&live.run(&prepare))["landed"][0];
+        assert_eq!(landed["push"]["kind"], "Pushed", "{landed:#}");
     });
 }
 

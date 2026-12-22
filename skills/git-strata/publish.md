@@ -115,12 +115,25 @@ command: what they approve is then exactly what gets published.
   the repo. Run the same plan again once the reason is gone: repos that have their
   commit are left alone, and a refused push is not repeated (`git-strata push
   REPO` is the human's step for a guarded repo).
+- `PushRefused` `push_not_sent`: an earlier run died between the commit and the
+  push of `detail.repo`. The commit is only on the local chain. Do not publish the
+  change again; hand `detail.fix` (`git-strata push REPO`) to the human. If that
+  answers `NoCommit`, the commit was dropped from the chain: prepare a new plan.
+  `--prepare` gives this answer too, when all of the change is in such a commit
+  already (`data.plan_id` is null).
 - `Busy` `plan_running`: another call runs it. `Unknown` `plan_unknown`: nobody
   knows yet what an earlier run did in `detail.repo`. Do not publish the same
   change another way; tell the human.
 - `git-strata publish status PLAN_ID` shows the plan, `data.validity`
   (`{ok, problems}`, or null when nothing is left to run) and
-  `repos[].execution`. It needs no TTY and starts nothing.
+  `repos[].execution`. It needs no TTY and starts nothing. After a crash, a
+  timeout or a lost reply, read it before anything else: `execution.state`
+  `committed_not_pushed` and `rejected` mean that the commit exists and only its
+  push is missing (`git-strata push REPO`), and `not_started` that running the plan
+  again is safe. So it is for `unknown`: the run asks origin and starts nothing
+  while the answer is open.
+- Until a plan is finished or can no longer run, the sessions it names do not
+  close by themselves (`plan_pending`).
 - A plan can be run for 24 hours.
 
 ## Confirmation gate
@@ -229,6 +242,11 @@ rule: the README's [Confirmation gate](https://github.com/dickwu/git-strata/blob
     `cd ~ && git-strata sync --session S --repo <detail.repo>` reports it
     again; resolve it as that says, or run `git-strata rm --session S` if you
     no longer want the sync.
+  - `plan_pending`: publish plan `detail.plan` names this session and has not
+    published `detail.repos`. With `detail.state` `not_started`, run
+    `git-strata publish --plan <detail.plan>` (a `NotTty` goes to the human); if
+    nobody wants that plan any more, run `git-strata rm --session S`. With
+    `running`, another call is at it. With `unknown`, tell the human.
   - `busy`: another operation had the session, nothing was judged or marked;
     run `git-strata rm --session S` when it is done, or publish again.
   - `extended`: a repo was added to this session while this call ran: nothing

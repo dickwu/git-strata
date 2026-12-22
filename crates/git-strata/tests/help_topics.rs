@@ -218,6 +218,7 @@ fn mark_help_says_a_done_session_can_close() {
         "no command cancels a draft",
         "`conflicts` with `detail.report` true: your `sync` left a conflict",
         "`cd ~ && git-strata sync --session S --repo <detail.repo>` reports it again",
+        "`plan_pending`: publish plan `detail.plan` names this session",
         "`busy`: another operation had the session",
         "`extended`: a repo was added",
         "If `mark.written` is `false` and `mark.skipped` is not `unchanged`",

@@ -155,6 +155,11 @@ git-strata push api
     `cd ~ && git-strata sync --session S --repo <detail.repo>` reports it
     again; resolve it as that says, or run `git-strata rm --session S` if you
     no longer want the sync.
+  - `plan_pending`: publish plan `detail.plan` names this session and has not
+    published `detail.repos`. With `detail.state` `not_started`, run
+    `git-strata publish --plan <detail.plan>` (a `NotTty` goes to the human); if
+    nobody wants that plan any more, run `git-strata rm --session S`. With
+    `running`, another call is at it. With `unknown`, tell the human.
   - `busy`: another operation had the session, nothing was judged or marked;
     run `git-strata rm --session S` when it is done, or publish again.
   - `extended`: a repo was added to this session while this call ran: nothing

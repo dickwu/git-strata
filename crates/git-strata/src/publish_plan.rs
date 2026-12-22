@@ -17,6 +17,9 @@ use crate::{Result, confirm, show};
 
 const FEATURE: &str = "publish.strict_plan";
 
+/// `execution.steps`, in the order a run takes them.
+const STEPS: [&str; 5] = ["commit", "ref", "push", "rebase", "auto_close"];
+
 pub(crate) fn run(ctx: &Ctx, cmd: PublishCmd) -> Result<Envelope> {
     let PublishCmd::Status { plan } = cmd;
     let plan = read(ctx, &plan_id(&plan)?)?;
@@ -55,7 +58,13 @@ pub(crate) fn prepare(
             eprintln!("to publish it: git-strata publish --plan {id}");
         }
     }
-    Ok(Envelope::ok(plan))
+    // That nothing is left to plan is no success while a commit of it is not at
+    // origin: the answer is the one of `publish`.
+    let missing = || rows(&plan, "landed").find_map(confirm::unpushed);
+    match plan["plan_id"].is_null().then(missing).flatten() {
+        Some(e) => Ok(Envelope::err_with(e, plan)),
+        None => Ok(Envelope::ok(plan)),
+    }
 }
 
 /// `publish --plan ID`. A repo that still gets a push which a human confirms
@@ -181,25 +190,39 @@ fn configured<'c>(config: &'c Config, row: &Value) -> Option<(&'c RepoName, &'c 
 }
 
 fn say(config: &Config, plan: &Value) {
-    if plan["plan_id"].is_string() {
-        eprintln!(
-            "plan {}: {}, can be run until {}",
-            text(plan, "plan_id"),
-            text(plan, "state"),
-            text(plan, "expires"),
-        );
-    } else {
-        eprintln!("nothing to publish: all of it has landed");
-    }
+    eprintln!("{}", headline(plan));
     for row in rows(plan, "repos") {
         say_repo(config, row);
     }
     for l in rows(plan, "landed") {
-        let (repo, path) = (text(l, "repo"), text(l, "path"));
-        eprintln!("{repo}: {path} landed before, in {}", text(l, "commit"));
+        eprintln!("{}", landed_line(l));
     }
     for p in rows(&plan["validity"], "problems") {
         eprintln!("cannot run: {}: {}", text(p, "repo"), text(p, "message"));
+    }
+}
+
+fn headline(plan: &Value) -> String {
+    if plan["plan_id"].is_string() {
+        let [id, state, until] = ["plan_id", "state", "expires"].map(|key| text(plan, key));
+        return format!("plan {id}: {state}, can be run until {until}");
+    }
+    let missing = rows(plan, "landed").any(|l| confirm::unpushed(l).is_some());
+    let all = if missing {
+        "has a commit"
+    } else {
+        "has landed"
+    };
+    format!("nothing to publish: all of it {all}")
+}
+
+fn landed_line(l: &Value) -> String {
+    let [repo, path, commit] = ["repo", "path", "commit"].map(|key| text(l, key));
+    match confirm::unpushed(l) {
+        Some(_) => {
+            format!("{repo}: {path} is in {commit}, which is not at origin: git-strata push {repo}")
+        }
+        None => format!("{repo}: {path} landed before, in {commit}"),
     }
 }
 
@@ -214,6 +237,11 @@ fn say_repo(config: &Config, row: &Value) {
         row["diff_total"],
         text(target, "branch"),
     );
+    let execution = &row["execution"];
+    if execution["state"] != "not_started" {
+        let steps = STEPS.map(|step| format!("{step} {}", text(&execution["steps"], step)));
+        eprintln!("  steps: {}", steps.join(", "));
+    }
     let message = row["message"]["text"].as_str().unwrap_or_default();
     if let Some(subject) = message.lines().next() {
         eprintln!("  commit: {}", escaped(subject));
@@ -240,6 +268,30 @@ fn say_repo(config: &Config, row: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_landed_says_what_origin_lacks() {
+        let told = |more: Value| {
+            let mut l = json!({ "repo": "app", "path": "a.txt", "commit": "abc", "push": null });
+            let more = more.as_object().unwrap().clone();
+            l.as_object_mut().unwrap().extend(more);
+            let line = landed_line(&l);
+            (headline(&json!({ "plan_id": null, "landed": [l] })), line)
+        };
+        let there = (
+            "nothing to publish: all of it has landed".to_owned(),
+            "app: a.txt landed before, in abc".to_owned(),
+        );
+        assert_eq!(told(json!({})), there, "a repo that does not push");
+        assert_eq!(told(json!({ "push": { "kind": "Pushed" } })), there);
+        let missing = (
+            "nothing to publish: all of it has a commit".to_owned(),
+            "app: a.txt is in abc, which is not at origin: git-strata push app".to_owned(),
+        );
+        assert_eq!(told(json!({ "stopped": "Interrupted" })), missing);
+        let refused = json!({ "kind": "Refused", "message": "denied" });
+        assert_eq!(told(json!({ "push": refused })), missing);
+    }
 
     #[test]
     fn a_name_cannot_rewrite_what_is_approved() {

@@ -498,9 +498,20 @@ pub const PUBLISH_STATUS_AFTER: &str = "EXAMPLE
 
 data is the plan with data.state (not_started, running, partial, done,
 unknown), data.validity ({ok, problems}, or null when nothing is left to run)
-and, per repo, execution: {state, publish, commit, push}. execution.state is
-not_started, committed (the repo does not push), pushed, rejected (committed,
-and the remote refused the push) or unknown.
+and, per repo, execution: {state, publish, commit, push, attempts, steps,
+stopped, claimed, updated}.
+
+execution.state is one of
+  not_started           a run may start the repo
+  running               a run has it now
+  committed             done: the repo does not push
+  committed_not_pushed  the run ended before its push: git-strata push REPO
+  pushed                done
+  rejected              committed, and the remote refused the push
+  unknown               a run ended and nothing proves what it did
+execution.steps has commit, ref, push, rebase and auto_close, each not_requested,
+not_started, running, done, rejected, waiting or unknown. The daemon catches up
+on a rebase or auto_close that is waiting.
 
 Fetches nothing and starts nothing. No TTY or confirmation.
 Making and running a plan: git-strata help publish-plans
@@ -629,6 +640,11 @@ stayed open:
   `cd ~ && git-strata sync --session S --repo <detail.repo>` reports it
   again; resolve it as that says, or run `git-strata rm --session S` if you
   no longer want the sync.
+- `plan_pending`: publish plan `detail.plan` names this session and has not
+  published `detail.repos`. With `detail.state` `not_started`, run
+  `git-strata publish --plan <detail.plan>` (a `NotTty` goes to the human); if
+  nobody wants that plan any more, run `git-strata rm --session S`. With
+  `running`, another call is at it. With `unknown`, tell the human.
 - `busy`: another operation had the session, nothing was judged or marked;
   run `git-strata rm --session S` when it is done, or publish again.
 - `extended`: a repo was added to this session while this call ran: nothing
@@ -1075,6 +1091,8 @@ const PUBLISH_PLANS: &str = "PUBLISH PLANS (review first, then publish exactly t
      the settings and the checks. Nothing is committed, checked or pushed.
      To read the whole change in the main checkout:
        git diff <target.base> <tree>
+     data.plan_id is null when all of it has a commit already. If the push of
+     one was refused or never sent, the answer is PushRefused (see RUNS).
   2. Review it, and leave the selected paths alone until it is published. An edit
      ends the plan. A sync of the workspace does not, except in a repo of
      check_siblings: the checks read the version it had.
@@ -1083,9 +1101,9 @@ const PUBLISH_PLANS: &str = "PUBLISH PLANS (review first, then publish exactly t
      data.plan_id and data.state (partial, done, ...).
 
   git-strata publish status PLAN_ID
-     The plan again, with data.state, repos[].execution (state, commit, push)
-     and data.validity: {ok, problems}, whether the rest can still run by what
-     is known here. It fetches nothing and needs no TTY.
+     The plan again, with data.state, repos[].execution (state, steps, commit,
+     push) and data.validity: {ok, problems}, whether the rest can still run by
+     what is known here. It fetches nothing and needs no TTY.
 
 A PLAN ID APPROVES NOTHING
   A push that needs a human asks for one in every run: git-strata help gate.
@@ -1104,12 +1122,17 @@ WHAT ENDS A PLAN (nothing was committed in detail.repo)
 RUNS
   A run checks everything that is left before it asks or commits anything, and
   stops at the first failure. Run the same plan again to go on: a repo that has
-  its commit is in data.already_published and is left alone.
-  PushRefused          the commit stays; a plan never pushes it again. Hand
-                       git-strata push REPO to the human
+  its commit is in data.already_published and is left alone. After a crash
+  that holds too: every step is recorded before git or the remote can see it.
+  Until a plan is finished or can no longer run, the sessions it names do not
+  close by themselves (auto_close reason plan_pending).
+  PushRefused          the commit stays, and a plan never pushes it again: the
+                       remote refused it, or (push_not_sent) an earlier run died
+                       before its push. Hand git-strata push REPO to the human
   Busy plan_running    another call is running it: read publish status
-  Unknown plan_unknown  what an earlier run did in detail.repo is not known. Do
-                       not prepare the same change again; tell the human
+  Unknown plan_unknown  what an earlier run did in detail.repo is not known, and
+                       origin did not tell. Do not prepare the same change
+                       again; tell the human
   InvalidInput no_such_plan  a wrong id, or gc deleted the plan
 
 Needs the daemon feature publish.strict_plan (else Unsupported daemon_too_old).

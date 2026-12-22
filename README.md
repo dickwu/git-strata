@@ -646,6 +646,11 @@ By default, each call prints exactly one compact JSON line on stdout:
      `cd ~ && git-strata sync --session S --repo <detail.repo>` reports it
      again; resolve it as that says, or run `git-strata rm --session S` if you
      no longer want the sync.
+   - `plan_pending`: publish plan `detail.plan` names this session and has not
+     published `detail.repos`. With `detail.state` `not_started`, run
+     `git-strata publish --plan <detail.plan>` (a `NotTty` goes to the human); if
+     nobody wants that plan any more, run `git-strata rm --session S`. With
+     `running`, another call is at it. With `unknown`, tell the human.
    - `busy`: another operation had the session, nothing was judged or marked;
      run `git-strata rm --session S` when it is done, or publish again.
    - `extended`: a repo was added to this session while this call ran: nothing
@@ -1185,9 +1190,24 @@ git-strata publish status P                        # the plan, whether it can st
   Run the same plan again to go on with the repos that were not started. Those that
   have their commit are listed in `data.already_published` and left alone. A
   refused push is not repeated either; `git-strata push REPO` sends that commit.
+- **Crashes.** A run claims each repo in the store and records every step (commit,
+  publish chain, push, rebase, auto-close) before git or origin can see it. After a
+  crash or a lost push reply, run the plan again (this asks origin) or restart the
+  daemon: it finds out from the claim, git and origin what happened. A repo that got
+  its commit is never committed or pushed again; one where nothing was delivered can
+  run again. What nothing proves stays `unknown` and stops the plan, with all
+  evidence kept. `publish status` shows it per repo in `execution.state` and
+  `execution.steps`.
+- **A commit without its push.** A run that died between the two leaves
+  `committed_not_pushed`. Running the plan again answers `PushRefused`
+  `push_not_sent`, and so does preparing or publishing the same change once more.
+  `git-strata push REPO` sends the commit; so does the next publish that pushes the
+  repo.
+- **Sessions stay open** while a plan that names them still has something to publish
+  and can run (`plan_pending` in `data.auto_close`).
 - **Lifetime.** A plan can be run for 24 hours. `publish status` works after that,
   after the publish and after the session is gone, until `gc --store` removes the
-  plan 30 days after its expiry.
+  plan 30 days after its expiry. A plan with an `unknown` outcome is kept.
 
 `publish --from` and `publish --dry-run` work as before and need no plan.
 
@@ -1422,6 +1442,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `CheckMutates` | config problem; tell the human |
 | `HeadMoved` (`plan_target_moved`) / `Drift` (`plan_expired`) | the [publish plan](#strict-publish-plans) no longer holds (`detail.why`); nothing was committed in `detail.repo`. Run `detail.fix` for a new plan and have it reviewed again |
 | `HeadMoved` | sync: review the fresh report and re-resolve (or deliberately keep) with its binding, at most five retries; other commands: re-read state, do not loop |
+| `PushRefused` (`push_not_sent`) | the run of a [publish plan](#strict-publish-plans) died between its commit and its push; hand `detail.fix` (`git-strata push REPO`) to the human |
 | `PushRefused` | report the remote's words to the human |
 | `Unknown` | outcome uncertain (`push_unknown`, `plan_unknown`, `socket_closed`, `launchctl`): do not retry, `gc` or `rm`; tell the human |
 | `Binary` / `TooLarge` | per-entry markers in `diff` / `grep`; not a call failure |
