@@ -293,6 +293,43 @@ fn what_makes_results_incomparable_is_named() {
     });
 }
 
+/// The way out that `deps_not_sealed` names. Each fork moves itself to the
+/// dependencies it asks for, on the tree it began with, also where a sibling
+/// asked for the same ones before it.
+#[test]
+fn a_fork_that_switched_its_dependencies_is_checked_with_them() {
+    let fx = checked(&["tool"], &["true"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let parent = session(server);
+        let snap = create(server, &parent);
+        let forks = ["a", "b"].map(|t| fork(server, &snap, t));
+        let base = |id: &SessionId| {
+            let session = core.store.session(id).unwrap().unwrap();
+            session.manifest.repos[&repo_name("tool")].base.clone()
+        };
+        let start = base(&parent);
+        for id in &forks {
+            put(&core, id, "tool", "package.json", NEW_DEP);
+            let ask = json!({ "session": id, "repo": "tool", "switch": true });
+            let told = ok(call(server, "deps_propose", ask));
+            assert_eq!(told["switched"][0]["kind"], "moved", "{told:#}");
+            assert_eq!(told["proposal"]["origin"]["session"], json!(id));
+            assert_eq!(told["proposal"]["to"], json!(base(id).deps));
+            assert_eq!(base(id).tree, start.tree);
+            assert_ne!(base(id).deps, start.deps);
+        }
+        assert_eq!(base(&parent), start);
+
+        let told = compare(server, &parent);
+        for id in &forks {
+            let fork = row(&told, id);
+            assert_eq!(reasons(&fork), ["other_deps"], "{fork:#}");
+            assert_eq!(passed(&fork, "tool"), [true]);
+        }
+    });
+}
+
 #[test]
 fn forks_of_two_snapshots_are_two_groups() {
     let fx = Dfx::new();
