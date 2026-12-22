@@ -24,6 +24,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Output: the JSON envelope](#output-the-json-envelope)
 - [Session lifecycle](#session-lifecycle)
 - [Snapshots](#snapshots)
+- [Forks](#forks)
 - [Seed files (.env)](#seed-files-env)
 - [Dev servers: per-session ports](#dev-servers-per-session-ports)
 - [Headless command sequences](#headless-command-sequences)
@@ -746,7 +747,9 @@ until a repo can specify trusted commands, required inputs and output checks.
 **Syncing main explicitly.** `git-strata sync --check` inspects local upstream;
 `cd ~ && git-strata sync --session S --repo R` fetches and attempts a move. A non-following upstream
 entry has `following:false` and no sync `fix`; ignore its behind count and only
-acknowledge named workspace conflicts. A plain sync returns `not_following`.
+acknowledge named workspace conflicts. A plain sync returns `not_following`. An entry
+that also has `held_by_forks:true` belongs to a session with [forks](#forks), and a
+plain sync moves that one.
 On a sync conflict, resolve paths with the report's `--target` / `--generation`.
 A partial reply makes no move and lists remaining conflicts plus
 `detail.resolved` / `detail.kept`. Choices are not saved for automatic reuse:
@@ -807,10 +810,11 @@ checkpoint belongs to a single repo and says nothing about the others.
   archiver, also after `rm`, auto-close and a daemon restart. The commits are
   kept by `refs/strata/snapshots/<id>` in the main checkouts.
 - **The end.** A snapshot expires after 7 days (`--keep-days`, 1 to 90) and
-  is released within the next hour; `drop` releases it now. While a publish or
-  move that may need it is running or `Unknown`, or its session is `Unknown`, an
-  expired snapshot waits and `drop` is refused (`Busy` `snapshot_held`). Use a
-  snapshot only while its `state` is `ready`.
+  is released within the next hour; `drop` releases it now. While a
+  [fork](#forks) is being made from it, a publish or move that may need it is
+  running or `Unknown`, or its session is `Unknown`, an expired snapshot waits and
+  `drop` is refused (`Busy` `snapshot_held`). Use a snapshot only while its
+  `state` is `ready`.
 - **Unpushed commits.** A session can be based on a commit that was never
   pushed. After `rm` a snapshot of it may be all that keeps this commit, and git
   can prune it once the snapshot ends. `rm` names it in
@@ -824,6 +828,57 @@ A checkpoint that a snapshot records carries the message `snapshot <id>`, which
 checkpoint and the message it has. A `checkpoint -m` right after a snapshot finds
 nothing changed and records no message, so give the message first or pass
 `publish -m`.
+
+## Forks
+
+```sh
+git-strata snapshot create --session TICKET --note "two ways to fix it"
+git-strata fork --snapshot snap-k3q7xm2a --ticket fix-a
+git-strata fork --snapshot snap-k3q7xm2a --ticket fix-b
+```
+
+A fork is a new session that starts where a [snapshot](#snapshots) has another
+one, uncommitted work included. Use forks to try several ways forward from the
+same unfinished state, each with its own agent. The session that the snapshot was
+taken of is the parent; its forks are the candidates.
+
+- **The same start.** Every fork of a snapshot gets the repos, commits, bases
+  and changes of the snapshot. The parent's directories are not read, so what the
+  parent did since is in no fork. strata reads each finished workspace back and
+  removes the fork again if a tracked repo does not hold exactly what the
+  snapshot has (`Corrupt` `fork_state`). If the configuration has put a changed
+  file of the snapshot into `deps_dirs` or `seed_caches` since, no fork can be
+  made (`InvalidInput` `snapshot_config`): take a new snapshot.
+- **Independent from then on.** A fork has its own workspaces, shadow git, pins,
+  dev ports and checkpoints. What one candidate does is seen by no other and not
+  by the parent. A fork stays whole when its parent is removed, its snapshot is
+  dropped and gc has run.
+- **What does not come along.** Files that git ignores, such as `.env`, caches
+  and runtime state, are never copied from the parent. Seed files and seed caches
+  come from the main checkout, as for `new` (`--no-seed-caches` leaves the caches
+  out). Where the snapshot has a file of its own, that one stays (warning
+  `seeds_skipped`). What the snapshot itself left out (`complete: false`) is
+  missing in the fork too, and `data.warnings` names it. So it does with files that
+  the parent has not merged with main yet (`conflicts`), and with dependencies of
+  the fork that do not match its sealed set (`deps_drift`).
+- **A fixed base.** Candidates are compared on the base they share, so a fork
+  never follows main. `sync`, `add` and `publish` refuse it with `InvalidInput`
+  `fork_candidate`: its workspaces hold work that the parent has not published,
+  and a publish would carry that out. New dependencies on the same base are
+  possible (`deps propose --switch`).
+- **The parent holds still too.** While a session has a fork, it does not follow
+  main by itself. `status` says `following: false` and `held_by_forks: true`, and a
+  move that was already due waits. Its own `sync`, `publish` and `deps approve` still
+  work and move it, and so does a `push` that replays the commits it is based on.
+  To continue on a newer main, sync the parent, take a new snapshot and fork that.
+  A fork in state `Unknown` does not hold its parent.
+- **How many.** The daemon makes four forks at a time. A fifth waits, and the CLI
+  asks again until `--timeout` is spent (`Busy` `fork_queue`).
+- **The end.** Nothing closes a fork by itself. `git-strata rm --session ID`
+  removes one; if it holds unpublished work, that needs `--discard` and with it
+  the human.
+
+`git-strata status` shows `forked_from` in a fork and `forks` in its parent.
 
 ## Seed files (.env)
 
@@ -1344,7 +1399,8 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy` (`lock_wait`, `new`/`add` with `detail.retry_safe`) | the CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`); nothing was created or changed: rerun, or pass `--timeout 0` to keep retrying |
 | `Busy` (`webhook_queue_full` / `webhook_delivery_failed`) | wait before retrying; reuse the event ID for `emit`. See [webhook errors](skills/git-strata/errors.md#outbound-webhooks) |
 | `Busy` (`workspace_changing`) | `snapshot create`: files kept changing during three captures; stop what writes there and run it again |
-| `Busy` (`snapshot_held`) | `snapshot drop`: an unfinished publish or move may need the [snapshot](#snapshots); leave it, it is released after its expiry |
+| `Busy` (`snapshot_held`) | `snapshot drop`: a fork is being made from the [snapshot](#snapshots) (drop it again afterwards), or an unfinished publish or move may need it; leave it then, it is released after its expiry |
+| `Busy` (`fork_queue`) | the daemon is making four other [forks](#forks), and the CLI has already retried for `--timeout`; nothing was created: run it again |
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
@@ -1354,6 +1410,8 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `NoSuchRepo` | name not in config; `not_in_session`: run `detail.fix` (`git-strata add --session S --repo R`) |
 | `NoSuchBranch` | (`new`) a repo has no `origin/<default_branch>`; tell the human |
 | `InvalidInput` | fix arguments per `detail.reason` (`from_repo_prefix` / `from_path`: rewrite `--from` as `detail.expected` says); `chain_diverged` on a repo without confirmation: `git-strata push REPO` replays it (see [Origin moved](#origin-moved-under-the-unpushed-chain-push-replays)), then rerun; `chain_rewound`, or diverged on a gated repo: human runs `chain`; push-guard reasons above: tell the human |
+| `InvalidInput` (`fork_candidate`) | the session is a [fork](#forks) of `detail.parent`: work and checkpoint in it, but never publish, sync, extend or assign to it |
+| `InvalidInput` (`snapshot_config`) | `fork`: the configuration now excludes files that the snapshot has (`detail.paths`); take a new [snapshot](#snapshots) of the parent |
 | `InvalidInput` (`config_rejected`) | fallback when a rejected `config reload` report supplies no reason; otherwise the daemon's reason is forwarded. Inspect `data.reasons` and `data.restart_required` (exit 2) |
 | `InvalidInput` (`recovery_failed`) | a new repo's pending-rebase reconstruction failed before catalog publication; inspect `data.reasons`, resolve the reported failure, then rerun `config reload` |
 | `InvalidInput` (`shown_required`) | use a CLI that sends the displayed flags with `config relax` |
@@ -1488,6 +1546,7 @@ Flags, defaults and `data` shapes:
 | `assign --file PATH --session S` | no |
 | `snapshot create [--session S] [--strict] [--keep-days N] [--note TEXT]` / `snapshot list [--session S] [--all]` | no |
 | `snapshot show ID` / `snapshot drop ID` | no |
+| `fork --snapshot ID --ticket T [--no-seed-caches] [--timeout SECS] [--progress]` | no |
 | `mark --session S done\|active [--note TEXT] [--agent NAME]` | no |
 | `rm --session S [--discard]` | `--discard` only |
 | `gc` | no |

@@ -64,7 +64,7 @@ fn absolute(p: &str) -> PathBuf {
     }
 }
 
-fn sid(v: &Value) -> Option<SessionId> {
+pub(crate) fn sid(v: &Value) -> Option<SessionId> {
     v.as_str()
         .and_then(|s| SessionId::try_from(s.to_string()).ok())
 }

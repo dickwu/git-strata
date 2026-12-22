@@ -330,7 +330,7 @@ fn should_retry(method: &str, e: &StrataError, wait_startup: bool) -> bool {
         // `socket_closed` is retry_safe only when the CLI sent a
         // request_id (ctx.rs `ambiguous_is_retry_safe`).
         Some("upgrading" | "request_in_flight") => detail["retry_safe"] == true,
-        _ => matches!(method, "new" | "add") && detail["retry_safe"] == true,
+        _ => matches!(method, "new" | "add" | "fork") && detail["retry_safe"] == true,
     }
 }
 
@@ -375,6 +375,13 @@ fn holder_line(method: &str, waited: Duration, e: &StrataError) -> Option<String
                 "waiting ({}s): {method}; daemon {}",
                 waited.as_secs(),
                 d["reason"].as_str()?
+            ));
+        }
+        "fork_queue" => {
+            return Some(format!(
+                "waiting ({}s): {method}; {} other forks are being created",
+                waited.as_secs(),
+                d["limit"].as_u64()?
             ));
         }
         "lock_wait" => {}
@@ -760,6 +767,7 @@ mod tests {
             .with_detail(json!({"reason":"future_pre_write_refusal","retry_safe":true}));
         assert!(should_retry("new", &another_certified_reason, false));
         assert!(should_retry("add", &another_certified_reason, false));
+        assert!(should_retry("fork", &another_certified_reason, false));
         assert!(!should_retry("publish", &another_certified_reason, false));
         let clock = Fake::default();
         let mut calls = 0;

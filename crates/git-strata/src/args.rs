@@ -88,7 +88,7 @@ pub enum Cmd {
         #[arg(long)]
         brief: bool,
     },
-    /// List live sessions from the store (id, ticket, state, mark, repos, created)
+    /// List live sessions from the store
     #[command(after_long_help = crate::help::LS_AFTER)]
     Ls {
         /// A table for people instead of the envelope (errors stay envelopes)
@@ -305,6 +305,11 @@ pub enum Cmd {
     /// Verified versions of all repos of a session, kept from gc
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SNAPSHOT_AFTER)]
     Snapshot(SnapshotCmd),
+    /// Fork a snapshot
+    ///
+    /// A new session that starts where a snapshot has another one
+    #[command(after_long_help = crate::help::FORK_AFTER)]
+    Fork(ForkArgs),
 }
 
 #[derive(Debug, Args, Clone, Default)]
@@ -865,4 +870,17 @@ pub enum SnapshotCmd {
         #[arg(value_name = "SNAPSHOT_ID")]
         id: String,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct ForkArgs {
+    /// What it starts from; `git-strata snapshot create` prints the id
+    #[arg(long, value_name = "SNAPSHOT_ID")]
+    pub snapshot: String,
+    /// Ticket name of the new session
+    #[arg(long, value_name = "NAME")]
+    pub ticket: String,
+    /// Skip cloning configured rebuildable seed_caches into the new workspaces
+    #[arg(long)]
+    pub no_seed_caches: bool,
 }

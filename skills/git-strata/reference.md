@@ -97,6 +97,7 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `snapshot show <ID>` | — | no | no | As `snapshot create` |
 | `snapshot list` | `--session <S>` (also the id of a removed session; default: all), `--all` (also released ones) | no | no | `{snapshots:[{id,session,state,strict,complete,note,created,expires,reason,released,repos:[...]}]}`, newest first |
 | `snapshot drop <ID>` | — | no | no | `{snapshot,session,state,reason,already,pending:[{repo,error}],moved:[{repo,oid}],base_rev_unreferenced:[{kind,repo,oid}]}` |
+| `fork` | `--snapshot <ID>` and `--ticket <T>` (both required), `--no-seed-caches` (as `new`); `--timeout SECS`, `--progress` (as `new`) | no | no | `{manifest,fork:{session,parent,snapshot,state,created,repos:{<repo>:{tracked,head,base,parent_generation,parent_checkpoint?,ref,checkpoint?}}},warnings:[{kind,repo,message,...}]}` ([forks](#forks)) |
 
 Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
 a seal refuse).
@@ -213,6 +214,37 @@ Requires the daemon feature `snapshot`.
 - An unchanged workspace keeps its latest checkpoint and that one's message. A
   `checkpoint -m` right after a snapshot usually finds nothing changed and
   records no message. Give the message first, or use `publish -m`.
+
+## Forks
+
+`git-strata fork --snapshot ID --ticket T` makes a new session that starts where
+the snapshot has its session, uncommitted changes included. Use it to try several
+ways forward from one unfinished state, each in a fork of its own. Requires the
+daemon feature `session.fork`.
+
+- Take one snapshot and make every fork from it. Then all candidates start equal,
+  whatever the parent does meanwhile. Check `complete` first: what the snapshot
+  left out is not in the forks (`warnings`, kind `uncaptured`).
+- Read the other `warnings` too. `conflicts` names files the parent has not merged
+  with main yet: the fork has the parent's version, and main's changes to them are
+  missing. Files it merged after the snapshot are not named; a new snapshot has the
+  merged versions. `deps_drift` says that the installed dependencies do not match the
+  fork's inputs or this machine, so a failing test may be about them.
+- Work in `data.manifest.repos.<repo>.path`, as after `new`. Nothing in a fork
+  reaches the parent or another fork.
+- Ignored files of the parent are not there. `.env` and other seed files and the
+  build caches come from the main checkout. A `seeds_skipped` warning names one
+  that was not copied because the snapshot has something in its place. Dependency
+  directories are fresh clones of the sealed set, and dev ports are the fork's own.
+- A fork stays on its base. `sync`, `add`, `publish` and `assign` are refused
+  (`InvalidInput` `fork_candidate`). `deps propose --switch` works. `status` shows
+  `forked_from`, and `forks` in the parent.
+- While a fork is there, its parent does not follow main by itself: its repos have
+  `following: false` and `held_by_forks: true`, and a pending move waits
+  (`auto.reason` `held_by_forks`). Leave it so. `sync` would still move the parent. If
+  it has to go to a newer main, sync it, take a new snapshot and fork again.
+- Report what each fork is for and what became of it. Removing one that holds
+  unpublished work takes `rm --discard` and the human.
 
 ## Handoffs
 

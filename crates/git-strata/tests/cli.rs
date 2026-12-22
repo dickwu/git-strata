@@ -1177,6 +1177,7 @@ fn one_method_table() {
         "snapshot_show",
         "snapshot_list",
         "snapshot_drop",
+        "fork",
     ] {
         assert!(seen.contains(m), "{m} not found in {seen:?}");
     }

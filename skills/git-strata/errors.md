@@ -51,7 +51,8 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy` (`lock_wait`) with `detail.retry_safe` | From `new`/`add`: a repo lock or the session queue stayed busy and nothing was created or changed (fetch records and tracking refs may have). The CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`; `holder`, `holder_session`, `holder_origin`, `held_ms` name who held it). Rerun the same command, or with `--timeout 0` to keep waiting. |
 | `Busy` (`workspace_changing`) | From `snapshot create`: files kept changing during three captures, so there is no snapshot. `detail.repos` names the repos and the files it knows of. Stop what you started that writes there, such as a dev server or a build, then run it again. |
 | `Busy` (`session_changed`) | From `snapshot create`: the session itself changed during the capture. Run it again. |
-| `Busy` (`snapshot_held`) | From `snapshot drop`: a publish or move that may need the snapshot is running or `Unknown`, or its session is `Unknown` (`detail.held_by`). Leave it; it is released after its expiry once nothing holds it. |
+| `Busy` (`snapshot_held`) | From `snapshot drop`: `detail.held_by` says what may need the snapshot. For `fork`, one is being made from it: run the drop again shortly. Otherwise a publish or move is running or `Unknown`, or the session is `Unknown`. Leave it then; it is released after its expiry once nothing holds it. |
+| `Busy` (`fork_queue`) with `detail.retry_safe` | From `fork`: the daemon is already making four forks, and the CLI has retried for `--timeout`. Nothing was created. Run it again. |
 | `HeadMoved` (`snapshot_ref_moved`) | From `snapshot create`: something else changed the snapshot's ref while it was taken. Tell the human; do not touch `refs/strata/*`. |
 | `Busy` (webhook failures) | See [Outbound webhooks](#outbound-webhooks) before retrying. |
 | `Busy` (other) | Repo lock held by another operation; wait and retry later. |
@@ -67,6 +68,10 @@ All three keys are always present; `data` is never null. Branch on
 | `NoSuchSession` | Wrong selector, or cwd is not inside a workspace; `cd` into one or pass `--session`. |
 | `NoSuchRepo` | Repo name not in config; check `--repo` / argument. With `detail.reason` `not_in_session`: the session has no workspace of that repo; run `detail.fix` (`git-strata add --session S --repo R`), then retry. |
 | `InvalidInput` (`no_such_snapshot`, `snapshot_id`) | The id is wrong, or gc has removed the released record. `git-strata snapshot list --all` shows what is left. |
+| `InvalidInput` (`snapshot_expired`, `snapshot_state`) from `fork` | No work starts from this snapshot any more. Take a new one of the parent session; its state then is what the forks start from. |
+| `InvalidInput` (`snapshot_config`) from `fork` | The repo's `deps_dirs` or `seed_caches` now cover files that the snapshot has (`detail.paths`), so no fork can hold them as recorded. Take a new snapshot of the parent session. |
+| `InvalidInput` (`fork_candidate`) | The session is a fork of `detail.parent`. Edit, test and `checkpoint` in it, but do not try to `publish`, `sync`, `add` or `assign` there: it holds the parent's unpublished work and stays on its base. Do not copy its files into another session to get past this; tell the human what the fork has. |
+| `Corrupt` (`fork_state`) | From `fork`: the new workspaces did not hold what the snapshot has (`detail.paths`), and the fork was removed again. Tell the human. |
 | `InvalidInput` (`lifecycle`, `move_awaiting_recover`) from `snapshot create` | The session is not active, or a move of `detail.repo` stopped half way. Run `git-strata status --session S` and tell the human. |
 | `InvalidInput` (`message`) | Use a nonempty publish subject, at most 64 KiB, without control characters or reserved identity trailers. |
 | `InvalidInput` (`message_repo`) | Every `--message-for R=TEXT` must name a repo selected by the original publish request. A retry may keep overrides for already-landed selected repos. |

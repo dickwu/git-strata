@@ -187,7 +187,7 @@ const SYNC_ACK: &str = "SYNC ACKNOWLEDGEMENT
 ";
 
 pub const TOP: &str = "OUTPUT
-  Default: JSON on stdout; notices on stderr. Exit 0/1. See git-strata help output
+  JSON on stdout; notices on stderr. Exit 0/1. See git-strata help output
 
 PATHS
   Config/pins/socket: ~/Library/Application Support/git-strata/ ($HOME only).
@@ -207,7 +207,7 @@ GATES
 
 HEADLESS FLOW
   new --repo R; edit; checkpoint -m TEXT; diff; publish --from S:PATH.
-  A full publish closes the session; otherwise read data.auto_close, which says what is left. Full example: git-strata help headless
+  A full publish closes the session; otherwise read data.auto_close, which says what is left. See: git-strata help headless
   Sync from outside: cd ~ && git-strata sync --session S; then cd back.
   Do not use git push. See: git-strata help push-guards
 
@@ -1136,9 +1136,10 @@ deps.drift says how the dependencies differ from the sealed set.
 
 A snapshot keeps its checkpoints, bases, dependency sets and commits from every
 gc, also after rm or a daemon restart, until you drop it or --keep-days is over
-(released within the hour). While a publish or move that may need it is running
-or Unknown, or its session is Unknown, drop is refused (Busy snapshot_held) and
-an expired one waits. Use one only while its state is ready.
+(released within the hour). While a fork is being made from it, a publish or move
+that may need it is running or Unknown, or its session is Unknown, drop is refused
+(Busy snapshot_held) and an expired one waits. Use one only while its state is
+ready.
 
 A snapshot can be all that keeps an unpushed commit its session was based on. rm
 then lists it in data.base_rev_snapshot_only with state and expiry; drop lists what
@@ -1146,4 +1147,42 @@ nothing keeps any more in data.base_rev_unreferenced. To keep it, run
 git branch NAME OID in the main checkout.
 
 Requires the daemon feature snapshot. No TTY or confirmation.
+";
+
+pub const FORK_AFTER: &str = "EXAMPLES
+  git-strata snapshot create --session s-k3q7xm2a --note \"two ways to fix it\"
+  git-strata fork --snapshot snap-k3q7xm2a --ticket fix-a
+  git-strata fork --snapshot snap-k3q7xm2a --ticket fix-b
+
+A fork is a new session with the repos of the snapshot, each on the same commit
+and base and with the same uncommitted changes. Forks of one snapshot start equal
+and are independent: own workspaces, shadow git, pins, dev ports and checkpoints.
+The parent's directories are not read, so what it changed since the snapshot is
+not in a fork, and a fork stays whole when the parent and the snapshot are gone.
+
+Files git ignores (.env, caches, runtime state) never come from the parent.
+seed_files and seed_caches come from the main checkout, as for new; one the
+snapshot has something in place of is not copied (warning seeds_skipped). What the
+snapshot left out (complete false) is missing in the fork too: see warnings.
+
+A FORK KEEPS ITS BASE. It never follows main; sync, add and publish refuse it with
+InvalidInput fork_candidate, because its workspaces hold what the parent has not
+published. deps propose --switch works, on the same base. While a fork is there,
+the parent does not follow main by itself either. Its own sync and publish, deps
+approve and a push that replays its commits still move it. To work on a newer main:
+sync the parent, take a new snapshot, fork.
+
+ERRORS
+  InvalidInput no_such_snapshot   find the id: git-strata snapshot list --all
+  InvalidInput snapshot_expired, snapshot_state, snapshot_config
+                       take a new snapshot; for the last one the config excludes
+                       files by now that the snapshot has changed
+  Busy fork_queue   4 forks are being created; the CLI asks again until --timeout
+                    (default 600 s) is spent
+  Corrupt fork_state   the new workspaces did not match the snapshot and were
+                       removed again; tell the human
+
+data: {manifest, fork:{session,parent,snapshot,state,created,repos}, warnings}.
+Close one with git-strata rm --session ID; unpublished changes need --discard and
+the human. Requires the daemon feature session.fork. No TTY or confirmation.
 ";

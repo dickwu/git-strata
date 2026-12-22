@@ -23,7 +23,10 @@ pub(crate) fn run(ctx: &Ctx, cmd: SnapshotCmd) -> Result<Envelope> {
             note,
         } => {
             strata_types::validate_mark_note(note.as_deref())?;
-            let call = supported(ctx.begin_gated("snapshot_create", Kind::Write, None))?;
+            let call = supported(
+                ctx.begin_gated("snapshot_create", Kind::Write, None),
+                "snapshot",
+            )?;
             let store = ro::open_store(&ctx.config()?)?;
             let (session, _) = ro::session_or_cwd(&store, session.as_deref())?;
             let ttl_s = keep_days.map(|days| days * DAY_S);
@@ -34,20 +37,29 @@ pub(crate) fn run(ctx: &Ctx, cmd: SnapshotCmd) -> Result<Envelope> {
         }
         SnapshotCmd::Show { id } => {
             let id = snapshot_id(&id)?;
-            let call = supported(ctx.begin_gated("snapshot_show", Kind::Read, None))?;
+            let call = supported(
+                ctx.begin_gated("snapshot_show", Kind::Read, None),
+                "snapshot",
+            )?;
             let data = send(call, &json!({ "snapshot": id }))?;
             warn(&data);
             Ok(Envelope::ok(data))
         }
         SnapshotCmd::List { session, all } => {
-            let call = supported(ctx.begin_gated("snapshot_list", Kind::Read, None))?;
+            let call = supported(
+                ctx.begin_gated("snapshot_list", Kind::Read, None),
+                "snapshot",
+            )?;
             let session = session.map(|s| session_id(ctx, &s)).transpose()?;
             let data = send(call, &json!({ "session": session, "all": all }))?;
             Ok(Envelope::ok(data))
         }
         SnapshotCmd::Drop { id } => {
             let id = snapshot_id(&id)?;
-            let call = supported(ctx.begin_gated("snapshot_drop", Kind::Write, None))?;
+            let call = supported(
+                ctx.begin_gated("snapshot_drop", Kind::Write, None),
+                "snapshot",
+            )?;
             let data = send(call, &json!({ "snapshot": id }))?;
             say_what_is_left(&data);
             Ok(Envelope::ok(data))
@@ -55,21 +67,22 @@ pub(crate) fn run(ctx: &Ctx, cmd: SnapshotCmd) -> Result<Envelope> {
     }
 }
 
-/// The call, once the daemon said that it takes snapshots. That question and
+/// The call, once the daemon said that it has `feature`. That question and
 /// the request share `--wait` and one retry budget.
-fn supported(
-    call: std::result::Result<NegotiatedCall<'_>, CallError>,
-) -> Result<NegotiatedCall<'_>> {
+pub(crate) fn supported<'c>(
+    call: std::result::Result<NegotiatedCall<'c>, CallError>,
+    feature: &str,
+) -> Result<NegotiatedCall<'c>> {
     let call = call.map_err(CallError::into_error)?;
-    strata_client::require_feature(&call.status, "snapshot")?;
+    strata_client::require_feature(&call.status, feature)?;
     Ok(call)
 }
 
-fn send(mut call: NegotiatedCall<'_>, params: &Value) -> Result<Value> {
+pub(crate) fn send(mut call: NegotiatedCall<'_>, params: &Value) -> Result<Value> {
     call.send(params).map_err(CallError::into_error)
 }
 
-fn snapshot_id(text: &str) -> Result<SnapshotId> {
+pub(crate) fn snapshot_id(text: &str) -> Result<SnapshotId> {
     SnapshotId::try_from(text.to_owned()).map_err(|_| {
         invalid(
             "snapshot_id",
@@ -95,7 +108,7 @@ fn text<'v>(row: &'v Value, key: &str) -> &'v str {
     row[key].as_str().unwrap_or("?")
 }
 
-fn warn(data: &Value) {
+pub(crate) fn warn(data: &Value) {
     for w in rows(data, "warnings") {
         eprintln!("warning: {}", text(w, "message"));
     }
