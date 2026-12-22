@@ -158,15 +158,16 @@ pub fn check(ctx: &Ctx, group: &ReleaseGroup, b: &CommitOid) -> Result<()> {
 
 /// [`check`] for the run of a plan. It commits what the checkpoints hold
 /// against the bases they were made from, and moves the workspaces onto that
-/// commit from wherever they are by now. One that is gone is not looked at.
+/// commit from wherever they are by now. A session that is gone is passed over:
+/// it ends the plan, wherever it stood.
 pub(crate) fn check_pinned(ctx: &Ctx, batches: &[PlanBatch], b: &CommitOid) -> Result<()> {
     let main = main_tip(ctx)?;
     for PlanBatch { session, head, .. } in batches {
+        let Some(ws) = crate::strict::workspace(ctx, session)? else {
+            continue;
+        };
         on_main(ctx, session, head, b, &main)?;
-        let record = ctx.store.session(session)?;
-        if let Some(ws) = record.and_then(|r| r.manifest.repos.get(ctx.repo).cloned()) {
-            on_main(ctx, session, &ws.head, b, &main)?;
-        }
+        on_main(ctx, session, &ws.head, b, &main)?;
     }
     Ok(())
 }

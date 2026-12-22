@@ -104,10 +104,7 @@ fn settled(srv: &Server<'_, '_>, plan: &PublishPlan) -> Result<Progress> {
     }
     for repo in &open {
         writing();
-        srv.with_publish_ctx(repo, |ctx| {
-            strict::settle(ctx);
-            Ok(())
-        })?;
+        srv.with_publish_ctx(repo, |ctx| strict::settle(ctx, plan))?;
     }
     core.sync_unknown_publish_warnings();
     let progress = progress::of(core, plan)?;

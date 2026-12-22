@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 use strata_publish::message::Messages;
 use strata_publish::strict::refusal;
 use strata_types::{
-    Action, Code, ConfirmToken, PlanFileKind, PlanLanded, PlanRepo, PushOutcome, StrataError,
+    Action, Code, ConfirmToken, PlanFileKind, PlanId, PlanLanded, PlanRepo, PublishPlan,
+    PushOutcome, StrataError,
 };
 use support::*;
 use world::{
@@ -343,6 +344,10 @@ fn an_unpushed_publish_of_another_session_moves_the_target_too() {
         let repo = prepare(&fx, TOOL, request).unwrap();
         plan(vec![repo], Vec::new())
     });
+    let theirs = PublishPlan {
+        id: PlanId::try_from("plan-bbbbbbbb".to_owned()).unwrap(),
+        ..theirs
+    };
 
     let first = publish(&fx, TOOL, &theirs, &[]).unwrap();
     assert_eq!(first.push, None);
@@ -437,6 +442,7 @@ fn a_plan_runs_out() {
     let fx = fx();
     let (_, request) = edited(&fx, TOOL, "src/index.ts", b"mine\n");
     let mut plan = plan(vec![prepare(&fx, TOOL, &request).unwrap()], Vec::new());
+    plan.created -= Duration::from_secs(3600);
     plan.expires = SystemTime::now() - Duration::from_secs(1);
     expired(&verify(&fx, TOOL, &plan, &[]).unwrap_err(), "ttl");
     let e = publish(&fx, TOOL, &plan, &[]).unwrap_err();
@@ -449,16 +455,7 @@ fn a_session_that_is_gone_expires_the_plan() {
     let fx = fx();
     let (gone, request) = edited(&fx, TOOL, "src/index.ts", b"mine\n");
     let plan = plan(vec![prepare(&fx, TOOL, &request).unwrap()], Vec::new());
-    let action = Action::RemoveDiscard {
-        session: gone.clone(),
-        kept_trees: Vec::new(),
-    };
-    let token = ConfirmToken {
-        action,
-        issued: Instant::now(),
-        nonce: 1,
-    };
-    fx.sessions().remove(&gone, true, Some(token)).unwrap();
+    world::remove(&fx, &gone);
     let e = verify(&fx, TOOL, &plan, &[]).unwrap_err();
     expired(&e, "session_removed");
     assert_eq!(detail_str(&e, "session"), Some(gone.as_str()));

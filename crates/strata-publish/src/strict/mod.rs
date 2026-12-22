@@ -6,21 +6,31 @@
 //! or it refuses and names what moved. A changed fact is never filled in: the
 //! way on is a new plan and a new review.
 
+mod claim;
 mod hold;
 mod landed;
 mod prepare;
+mod recover;
 mod source;
 
-use strata_overlay::Overlay;
-use strata_types::{RepoName, SessionId};
+use std::time::SystemTime;
 
-use crate::push::{reconcile_unknown, unknown_with};
+use strata_overlay::Overlay;
+use strata_store::PublishPhase;
+use strata_types::{Code, PlanRepoResult, PublishPlan, RepoName, SessionId};
+
+use crate::pending::Scope;
+use crate::push::{fetch_branch, fetch_target, unknown_with};
 use crate::{Ctx, Result};
 
 pub use hold::{Run, inspect, publish, refusal, verify};
 pub use landed::landed;
 pub use prepare::{Ask, prepare};
+pub use recover::{INTERRUPTED, push_json, recover};
 pub use source::files;
+
+pub(crate) use claim::{Claim, rebased};
+pub(crate) use prepare::workspace;
 
 /// The command that makes a plan; every refusal of one names it as its `fix`.
 pub const PREPARE: &str = "git-strata publish --prepare";
@@ -29,10 +39,51 @@ pub const PREPARE: &str = "git-strata publish --prepare";
 /// full scan. Called with the session's queue place held.
 pub type Scan<'a> = &'a dyn Fn(&SessionId, &RepoName) -> Result<Overlay>;
 
-/// Look at origin again for the publishes of `ctx.repo` whose outcome nobody
-/// knows. One whose commit is there now closes; nothing is sent or replayed.
-pub fn settle(ctx: &Ctx) {
-    reconcile_unknown(ctx);
+/// Find out what became of `plan` in `ctx.repo`, for a caller that no other
+/// run of the plan goes on beside: a publish of it that still runs was left by
+/// a run that died. origin is asked for the branch the plan pushes to, and when
+/// that one is gone, for the one the repo publishes to by now; nothing is sent
+/// or done again. An error: origin was not asked, and what is here does not
+/// tell. `Ok` with the claim still open: origin does not tell either.
+pub fn settle(ctx: &Ctx, plan: &PublishPlan) -> Result<()> {
+    let claim = || -> Result<Option<PlanRepoResult>> {
+        let mut claims = ctx.store.plan_results(&plan.id)?.into_iter();
+        Ok(claims.find(|c| c.repo == *ctx.repo))
+    };
+    let (Some(pinned), Some(left)) = (plan.repo(ctx.repo), claim()?) else {
+        return Ok(());
+    };
+    let (from, to) = (PublishPhase::Running, PublishPhase::Unknown);
+    let at = SystemTime::now();
+    ctx.store
+        .set_publish_phase(left.publish, from, to, None, at)?;
+    let asked = ctx.locks.with_repo(ctx.repo, &mut || {
+        let gone = |r: &Result<()>| matches!(r, Err(e) if e.code == Code::NoSuchBranch);
+        let own = fetch_branch(ctx, &pinned.target.branch);
+        let fetched = if gone(&own) { fetch_target(ctx) } else { own };
+        recover(Scope::of(ctx));
+        // That there is no such branch is what origin answers.
+        if gone(&fetched) { Ok(()) } else { fetched }
+    });
+    match claim()? {
+        Some(open) if open.unsettled() => asked?,
+        _ => Ok(()),
+    }
+}
+
+/// [`recover`], when the repo has something open.
+fn recover_now(ctx: &Ctx) {
+    let open = ctx.store.open_plan_results(ctx.repo);
+    if open.is_ok_and(|open| open.is_empty()) {
+        return;
+    }
+    let locked = ctx.locks.with_repo(ctx.repo, &mut || {
+        recover(Scope::of(ctx));
+        Ok(())
+    });
+    if let Err(e) | Ok(Err(e)) = locked {
+        tracing::warn!(repo = %ctx.repo, error = %e.message, "plan claims not settled");
+    }
 }
 
 /// `f` with the queue places of `sessions` and the repo's write lock held.

@@ -45,7 +45,11 @@ pub(crate) enum Point {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailPoint {
     BeforeRefs,
+    /// The chain has the commit, and nothing has recorded that.
+    AfterRefs,
     BeforePush,
+    /// The push has its answer, and nothing has recorded it.
+    AfterPush,
     BeforeDone,
     /// Before each session's post-publish rebase.
     BeforeRebase,
@@ -152,6 +156,7 @@ mod imp {
     struct Armed {
         pauses: Vec<(Point, Arc<PauseState>)>,
         fails: Vec<FailPoint>,
+        crashes: Vec<FailPoint>,
         push_timeout: Option<Duration>,
     }
 
@@ -203,6 +208,19 @@ mod imp {
             .push(at);
     }
 
+    /// Panic once at `at` in the next publish on `git`'s repository: a daemon
+    /// that dies there. What the publish had written by then is all that is
+    /// left of it.
+    pub fn crash_once(git: &Git, at: FailPoint) {
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .crashes
+            .push(at);
+    }
+
     /// Override the push timeout for `git`'s repository (`None` restores
     /// the default).
     pub fn set_push_timeout(git: &Git, d: Option<Duration>) {
@@ -238,12 +256,16 @@ mod imp {
         let Some(a) = t.get_mut(&key(git)) else {
             return Ok(());
         };
-        let Some(i) = a.fails.iter().position(|f| *f == at) else {
+        let crash = a.crashes.iter().position(|f| *f == at);
+        if let Some(i) = crash {
+            a.crashes.remove(i);
+        } else if let Some(i) = a.fails.iter().position(|f| *f == at) {
+            a.fails.remove(i);
+        } else {
             return Ok(());
-        };
-        a.fails.remove(i);
+        }
         drop(t);
-        if at == FailPoint::ColdInstallPanic {
+        if crash.is_some() || at == FailPoint::ColdInstallPanic {
             panic!("injected panic at {at:?}");
         }
         Err(
@@ -263,7 +285,7 @@ mod imp {
 }
 
 #[cfg(feature = "test-seams")]
-pub use imp::{Pause, PublishFault, fail_once, pause, set_push_timeout};
+pub use imp::{Pause, PublishFault, crash_once, fail_once, pause, set_push_timeout};
 #[cfg(feature = "test-seams")]
 pub(crate) use imp::{fail, hit, push_timeout};
 

@@ -517,7 +517,7 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 | 检查要的兄弟补不上（D21） | `InvalidInput`（`siblings_missing`）。`detail`：`repo`、`session`（L）、`missing[]`（`repo`、`why` 为 `main_tip_unavailable` / `base_unavailable` / `base_collected` / `clone_failed`、`next`、`cause`）、`fix` = `git-strata add --session <L> --repo …` | 第 1 步拒绝时无行、无目录；第 4 步拒绝时目录已删完，行按 D16 收成 `Done`。兄弟的锚点前移若已完成，那是做完的副作用 |
 | 等兄弟的 repo 锁超时 | `Busy`，`detail.sibling` | 无行、无目录 |
 
-`Unknown` 的行挡住这个 repo 的下一次发布，直到它对上账（D19）：每次发布在第 2 步之前，拿 repo 写锁 fetch 一次，行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新）已在 `origin/<branch>` 里 → 行收成 `Done`，`push = Pushed`，`reconciled = { remote, branch }`。不在远端 → 行仍 `Unknown`，照旧 `Busy publish_unknown`；人用 `git-strata push REPO` 把链推上去，或后台/其他操作 fetch 到含该 commit 的 `origin/<branch>`（及启动时本地 tracking ref 已含该 commit）时都会自动对账收行并立即清除内存里的 `UnknownPublish` 告警。什么都不重放。fetch 或 git 失败时行不动。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
+`Unknown` 的行挡住这个 repo 的下一次发布，直到它对上账（D19）：每次发布在第 2 步之前，拿 repo 写锁 fetch 一次，行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新）已在 `origin/<branch>` 里 → 行收成 `Done`，`push = Pushed`，`reconciled = { remote, branch }`。不在远端 → 行仍 `Unknown`，照旧 `Busy publish_unknown`；人用 `git-strata push REPO` 把链推上去，或后台/其他操作 fetch 到含该 commit 的 `origin/<branch>`（及启动时本地 tracking ref 已含该 commit）时都会自动对账收行并立即清除内存里的 `UnknownPublish` 告警。什么都不重放。fetch 或 git 失败时行不动。不挡住别的 repo。严格计划留下的行先按它的认领结算（「Claims」）：没动到链的收成 `Done`、`commit: null`，commit 已在链上但没推的收成 `Done`、`push: null`。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
 
 deps-drift（§5.2 第 4 步）：
 
@@ -1066,3 +1066,71 @@ take a workspace off a commit that left main, with what only that commit holds.
 [实现时补的决定] A plan pins the deps set of a check sibling with its tree, because
 the checks read both. A plan therefore expires when a sibling only got new
 dependencies.
+
+### Claims
+
+A run of a strict plan claims a repo before it touches git, and writes down every
+step (`PlanRepoResult`, [types.md](../types.md) "Publish plans"; the table is in
+[store.md](store.md) "Publish plans (schema v10)"). An ordinary publish has no
+claim, and nothing here applies to it. The order for one repo:
+
+1. The publish row, its items, the planned rebase and the claim, in one
+   transaction; `commit` is `running`. A repo that another run has, or that has
+   its commit, is refused with `Busy` `plan_claimed`. A session that went while a
+   human was asked is `session_removed` here too, and nothing is written.
+2. Staging, the comparison with the reviewed tree, and the checks.
+3. `commit_tree`. Then `commit` `done` with the id and with what the chain's ref
+   holds (`replaced`), and `ref` `running`. If that cannot be written, no ref moves.
+4. The ref transaction and its audit row, then `ref` `done`. If that cannot be
+   written, the run ends without a push.
+5. `push` `running`. If that cannot be written, nothing is sent. The push and its
+   audit row, then `done`, `rejected` with the remote's words, or `unknown`. A repo
+   with `push = false` is `not_requested` from the start.
+6. `rebase` `running`; the sessions move; then `done`, `waiting` when one stayed
+   where it was (the catch-up moves it later), or `unknown` when it failed halfway.
+7. The publish row closes. The daemon records `auto_close`.
+
+A step is in the store before git or the remote can see it, so a crash leaves at
+most one step to find out about. No step writes over another one's answer: a
+rejected or lost push leaves the commit `done`.
+
+**`strict::recover`** finds it out, under the repo lock and without a fetch. It
+reads git and writes only to the store, and it leaves a row that is `Running`
+alone.
+
+| Step without an end | Proof | It becomes |
+| --- | --- | --- |
+| `ref` | the chain or origin's tracking ref contains the commit or a replayed copy of it, or the audit says `applied` | `done` |
+| `ref` | the chain's ref still is `replaced`, or the audit says `head_moved` | `not_started`, like `commit`: nothing was delivered, and a run may claim the repo again |
+| `push` | the tracking ref of the plan's branch, or of the branch the repo publishes to by now, contains the commit or a replayed copy of it, or the audit says `pushed` | `done` |
+| `push` | the audit says `refused` | `rejected` |
+| either | none of these | `unknown`, with all that is known about it |
+
+- A push that was `rejected` or never sent becomes `done` when a later push of the
+  repo brings the commit to origin: `git-strata push`, or any publish, whose push
+  sends the whole chain.
+- The row closes `Done` once `commit`, `ref` and `push` all have an end, with
+  `outcome.commit`, `outcome.push`, `outcome.recovered` (the steps), and
+  `outcome.stopped` `Interrupted` or `PushRefused`. Until then it stays `Unknown`
+  and holds up the repo's next publish like any such row (§6).
+- `recover` runs before each reconciliation of the repo's `Unknown` rows (after a
+  fetch or a push, and when the daemon starts), after the push of any publish, and
+  at the end of every run.
+- `strict::settle` comes before a plan goes on. Its caller holds the only run of
+  the plan, so a row that is still `Running` belongs to a run that died, and it
+  becomes `Unknown` first. Origin is asked for the plan's own branch, also when the
+  repo publishes to another one by now. When that branch is gone, it is asked for the
+  one the repo publishes to. Nothing is sent or done again. An error says that origin
+  was not asked (the fetch failed, or the repo lock was taken) and that the claim is
+  still open. That origin has no such branch is an answer and no error: the claim ends
+  by what else is known, or stays `unknown`.
+
+A plan never makes a second commit for a repo and never sends a push twice. A
+commit that did not get to origin goes out with the next push of the repo
+(`git-strata push REPO`). `git-strata chain --accept-origin drop` takes it off the
+chain with the others. The claim still says that it was delivered, so the plan does
+not publish the repo again: whoever drops the commit and wants the change after all
+prepares a new plan.
+
+Tests: `tests/strict_claims.rs` with crashes at `seams::FailPoint`, and the rules of
+the table in `src/strict/recover.rs`.

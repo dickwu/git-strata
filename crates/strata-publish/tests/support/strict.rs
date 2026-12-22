@@ -3,18 +3,23 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use strata_overlay::{Base, Overlay, WorkspaceRef, reconcile_full};
 use strata_publish::message::Messages;
+use strata_publish::pending::{self, Scope};
 use strata_publish::strict::{self, Ask, Run};
 use strata_publish::{Published, RebaseReport, Result};
+use strata_store::PublishPhase;
 use strata_types::{
-    CommitOid, ConfirmToken, PlanId, PlanLanded, PlanRepo, PublishPlan, ReleaseGroup, RepoName,
-    SessionId, StrataError,
+    Action, CommitOid, ConfirmToken, PlanId, PlanLanded, PlanRepo, PublishPlan, PushOutcome,
+    ReleaseGroup, RepoName, SessionId, StrataError,
 };
 
 use crate::support::*;
@@ -85,6 +90,13 @@ pub fn plan(repos: Vec<PlanRepo>, landed: Vec<PlanLanded>) -> PublishPlan {
     }
 }
 
+/// A run claims its repo of the plan, so the plan has to be in the store.
+pub fn record(fx: &Fx, plan: &PublishPlan) {
+    if fx.store().publish_plan(&plan.id).unwrap().is_none() {
+        fx.store().record_plan(plan).unwrap();
+    }
+}
+
 /// `f` with the run of `plan` in `repo` after the repos in `done`.
 fn with_run<T>(
     fx: &Fx,
@@ -123,6 +135,7 @@ pub fn publish_confirmed(
     done: &[&str],
     confirm: Option<ConfirmToken>,
 ) -> Result<Published> {
+    record(fx, plan);
     with_run(fx, repo, plan, done, scan_held, |ctx, run| {
         strict::publish(ctx, run, confirm, None)
     })
@@ -139,6 +152,20 @@ pub fn edited(fx: &Fx, repo: &str, path: &str, content: &[u8]) -> (SessionId, Re
     let cp = fx.checkpoint(&session, repo);
     let batch = batch(&session, repo, cp.id, &[path]);
     (session, group(vec![batch]))
+}
+
+/// Take `session` down, with everything that it has not published.
+pub fn remove(fx: &Fx, session: &SessionId) {
+    let action = Action::RemoveDiscard {
+        session: session.clone(),
+        kept_trees: Vec::new(),
+    };
+    let token = ConfirmToken {
+        action,
+        issued: Instant::now(),
+        nonce: 1,
+    };
+    fx.sessions().remove(session, true, Some(token)).unwrap();
 }
 
 /// Move `session`'s workspace of `repo` onto origin's tip, as the daemon does
@@ -206,4 +233,83 @@ pub fn paths(e: &StrataError) -> Vec<String> {
     let paths = detail["paths"].as_array().expect("detail.paths");
     let paths = paths.iter().map(|p| p.as_str().unwrap().to_owned());
     paths.collect()
+}
+
+/// What the runs of `repo` left open, settled by what is here.
+pub fn recover(fx: &Fx, repo: &str) -> Vec<u64> {
+    strict::recover(scope(fx, &fx.rn(repo)))
+}
+
+fn scope<'a>(fx: &'a Fx, repo: &'a RepoName) -> Scope<'a> {
+    Scope {
+        store: fx.store(),
+        git: fx.git_of(repo.as_str()),
+        repo,
+        branch: "main",
+    }
+}
+
+pub fn settle(fx: &Fx, repo: &str, plan: &PublishPlan) -> Result<()> {
+    with_run(fx, repo, plan, &[], scan, |ctx, run| {
+        strict::settle(ctx, run.plan)
+    })
+}
+
+/// What a daemon that starts does about `repo` (daemon.md, step 10): whatever
+/// still runs belongs to a dead one, and nobody holds a lock.
+pub fn restart(fx: &mut Fx, repo: &str) -> Vec<u64> {
+    fx.forget_locks();
+    fx.close_store();
+    fx.reopen_store();
+    fx.reopen_gits();
+    for row in fx.store().open_publishes().unwrap() {
+        if row.phase == PublishPhase::Running {
+            let (from, to) = (PublishPhase::Running, PublishPhase::Unknown);
+            let at = SystemTime::now();
+            let left = fx
+                .store()
+                .set_publish_phase(row.group.id, from, to, None, at);
+            assert!(left.unwrap());
+        }
+    }
+    let closed = recover(fx, repo);
+    pending::reconstruct(scope(fx, &fx.rn(repo))).unwrap();
+    closed
+}
+
+/// How often git ran one of `subs` in `repo` since the last question.
+pub fn ran(fx: &Fx, repo: &str, subs: &[&str]) -> usize {
+    let calls = fx.git_of(repo).take_git_calls();
+    let asked = |arg: &OsString| subs.iter().any(|sub| arg == sub);
+    calls.iter().filter(|c| c.args.iter().any(asked)).count()
+}
+
+fn hook_file(fx: &Fx, repo: &str) -> PathBuf {
+    let origin = fx.sb.root.join(format!("{repo}-origin.git"));
+    origin.join("hooks/pre-receive")
+}
+
+/// origin runs `body` before it takes a push.
+pub fn hook(fx: &Fx, repo: &str, body: &str) {
+    let file = hook_file(fx, repo);
+    fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+pub fn unhook(fx: &Fx, repo: &str) {
+    fs::remove_file(hook_file(fx, repo)).unwrap();
+}
+
+/// Somebody pushes the chain up to `commit`: `git-strata push`.
+pub fn push_chain(fx: &Fx, repo: &str, commit: &CommitOid) {
+    let (git, name) = (fx.git_of(repo), fx.rn(repo));
+    let dir = fx.sb.root.join(format!("push-{}", random_tag()));
+    let staging = dir.join(repo);
+    fs::create_dir_all(&dir).unwrap();
+    git.export_tree(&git.tree_of(commit).unwrap(), &staging)
+        .unwrap();
+    git.attach_staging(&staging, &dir.join(format!(".git-{repo}")), commit)
+        .unwrap();
+    let sent = strata_publish::push(git, &fx.config.repos[&name], &name, &staging, None);
+    assert_eq!(sent.unwrap(), PushOutcome::Pushed);
 }

@@ -94,7 +94,7 @@ fn pin(
 }
 
 /// `session`'s workspace of `ctx.repo`; `None` once it has none, or is gone.
-pub(super) fn workspace(ctx: &Ctx, session: &SessionId) -> Result<Option<WorkspaceState>> {
+pub(crate) fn workspace(ctx: &Ctx, session: &SessionId) -> Result<Option<WorkspaceState>> {
     let gone = [Lifecycle::Removing, Lifecycle::Removed];
     let record = ctx.store.session(session)?;
     let record = record.filter(|r| !gone.contains(&r.lifecycle));

@@ -104,7 +104,9 @@ fn local_tips(ctx: &Ctx, pinned: &PlanRepo) -> Result<Prepared> {
 }
 
 /// Commit `ctx.repo`'s candidate and push it when the repo pushes: the same
-/// steps, checks and confirmation as any publish, held to the plan.
+/// steps, checks and confirmation as any publish, held to the plan. The run
+/// claims the repo first and writes down every step; what it could not finish
+/// is settled as far as git proves it.
 pub fn publish(
     ctx: &Ctx,
     run: &Run,
@@ -112,7 +114,10 @@ pub fn publish(
     shown: Option<Option<CommitOid>>,
 ) -> Result<Published> {
     let group = run.pinned(ctx)?.group();
-    push::publish_with(ctx, &group, confirm, shown, &Messages::default(), Some(run))
+    let published =
+        push::publish_with(ctx, &group, confirm, shown, &Messages::default(), Some(run));
+    super::recover_now(ctx);
+    published
 }
 
 fn own_sessions(pinned: &PlanRepo) -> BTreeSet<SessionId> {
@@ -261,12 +266,10 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// The workspaces: still there, with the same content in every selected
-    /// path and nothing new under a selector.
-    fn sources(&self, ctx: &Ctx) -> Result<()> {
+    /// Every session that the plan publishes from still has its workspace.
+    pub(super) fn present(&self, ctx: &Ctx) -> Result<()> {
         let own = self.plan.repo(ctx.repo);
-        let batches = own.map_or(&[][..], |r| &r.batches);
-        for batch in batches {
+        for batch in own.map_or(&[][..], |r| &r.batches) {
             let session = &batch.session;
             if prepare::workspace(ctx, session)?.is_none() {
                 let message = format!(
@@ -277,8 +280,16 @@ impl Run<'_> {
                 return Err(self.expired(ctx, "session_removed", message, extra));
             }
         }
+        Ok(())
+    }
+
+    /// The workspaces: still there, with the same content in every selected
+    /// path and nothing new under a selector.
+    fn sources(&self, ctx: &Ctx) -> Result<()> {
+        self.present(ctx)?;
+        let own = self.plan.repo(ctx.repo);
         let pinned = source::Pinned {
-            batches,
+            batches: own.map_or(&[][..], |r| &r.batches),
             landed: &self.plan.landed,
             tree: own.map(|r| &r.tree),
         };

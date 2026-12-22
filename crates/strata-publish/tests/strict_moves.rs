@@ -292,21 +292,26 @@ fn what_a_plan_is_a_difference_from_belongs_to_main() {
     off_main(&publish(&fx, TOOL, &plan, &[]).unwrap_err());
 }
 
-#[test]
-fn a_run_takes_no_workspace_off_a_commit_that_left_main() {
-    let mut fx = fx();
+/// A plan whose session has published something else since, and that commit was
+/// dropped: the target is what it was, and only the workspace still has the
+/// content. The session, the plan and the dropped commit.
+fn left_behind(fx: &mut Fx) -> (SessionId, PublishPlan, CommitOid) {
     fx.cfg_mut(TOOL).publish.push = false;
-    let (session, request) = edited(&fx, TOOL, "src/mine", b"mine\n");
-    let plan = plan(vec![prepare(&fx, TOOL, &request).unwrap()], Vec::new());
-
-    // The session publishes something else, and that commit is dropped: the
-    // target is what it was, and only the workspace still has the content.
+    let (session, request) = edited(fx, TOOL, "src/mine", b"mine\n");
+    let plan = plan(vec![prepare(fx, TOOL, &request).unwrap()], Vec::new());
+    world::record(fx, &plan);
     fx.edit(&session, TOOL, &[("src/other", b"other\n")]);
     let cp = fx.checkpoint(&session, TOOL);
     let other = group(vec![batch(&session, TOOL, cp.id, &["src/other"])]);
-    let (dropped, _) = already_landed(&fx, &other);
+    let (dropped, _) = already_landed(fx, &other);
     fx.sb.git(&fx.main(TOOL), &["update-ref", "-d", CHAIN]);
+    (session, plan, dropped)
+}
 
+#[test]
+fn a_run_takes_no_workspace_off_a_commit_that_left_main() {
+    let mut fx = fx();
+    let (session, plan, dropped) = left_behind(&mut fx);
     let before = delivered(&fx, TOOL);
     let mut refused = inspect(&fx, TOOL, &plan, &[]);
     refused.push(verify(&fx, TOOL, &plan, &[]).unwrap_err());
@@ -319,4 +324,17 @@ fn a_run_takes_no_workspace_off_a_commit_that_left_main() {
     assert_eq!(delivered(&fx, TOOL), before);
     let kept = fs::read(fx.ws(&session, TOOL).join("src/other")).unwrap();
     assert_eq!(kept, b"other\n");
+}
+
+/// Where a session stood is no question any more once it is gone.
+#[test]
+fn a_session_that_is_gone_is_told_so_wherever_it_stood() {
+    let mut fx = fx();
+    let (gone, plan, _) = left_behind(&mut fx);
+    world::remove(&fx, &gone);
+    let mut refused = inspect(&fx, TOOL, &plan, &[]);
+    refused.push(verify(&fx, TOOL, &plan, &[]).unwrap_err());
+    refused.push(publish(&fx, TOOL, &plan, &[]).unwrap_err());
+    let told: Vec<&str> = refused.iter().map(why).collect();
+    assert_eq!(told, ["session_removed"; 3], "{refused:?}");
 }

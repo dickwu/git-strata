@@ -465,7 +465,9 @@ fn no_flag_or_env_bypass() {
 
 #[test]
 fn injected_failure_after_commit_is_unknown() {
-    for at in [FailPoint::BeforeRefs, FailPoint::BeforePush, FailPoint::BeforeDone] {
+    let points =
+        [FailPoint::BeforeRefs, FailPoint::AfterRefs, FailPoint::BeforePush, FailPoint::AfterPush, FailPoint::BeforeDone];
+    for at in points {
         let fx = fx();
         let origin = fx.origin_head("tool", "main");
         let (s, g) = edit(&fx, "src/index.ts", b"export const a = 8\n");
@@ -485,10 +487,14 @@ fn injected_failure_after_commit_is_unknown() {
                 assert_eq!(ran(&cs, "push"), 0);
                 assert_eq!(fx.origin_head("tool", "main"), origin);
             }
-            FailPoint::BeforePush => {
+            FailPoint::AfterRefs | FailPoint::BeforePush => {
                 assert_eq!(fx.read_ref("tool", CHAIN).unwrap(), c);
                 assert_eq!(ran(&cs, "push"), 0);
                 assert_eq!(fx.origin_head("tool", "main"), origin);
+            }
+            FailPoint::AfterPush => {
+                assert_eq!(ran(&cs, "push"), 1);
+                assert_eq!(fx.origin_head("tool", "main"), c);
             }
             FailPoint::BeforeDone => {
                 assert_eq!(fx.origin_head("tool", "main"), c);

@@ -13,8 +13,8 @@ use strata_deps::{ChainState, PublishChain, publish_chain};
 use strata_gitio::{Git, RefUpdate, remote_ref};
 use strata_store::{PublishPhase, RefChange, RefOp, RefOutcome};
 use strata_types::{
-    Action, Code, CommitOid, ConfirmToken, PushOutcome, ReleaseGroup, RepoConfig, RepoName,
-    SessionId, StrataError,
+    Action, Code, CommitOid, ConfirmToken, PlanStep, PushOutcome, ReleaseGroup, RepoConfig,
+    RepoName, SessionId, StrataError,
 };
 
 use crate::chain::{advance_anchor, anchor_ref, chain_ref, refuse_state};
@@ -287,11 +287,13 @@ fn move_chain(
         } else {
             after_write(commit, e)
         }
-    })
+    })?;
+    seams::fail(git, FailPoint::AfterRefs)
 }
 
-/// `commit_tree`, then the transaction. `written` is set as soon as the
-/// object exists, so the caller can report it on `Unknown`.
+/// `commit_tree`, then the transaction. `written` hears of the object as soon
+/// as it exists, so the caller can report it on `Unknown`; when `written`
+/// fails, no ref moves.
 fn commit_into(
     git: &Git,
     branch: &str,
@@ -299,11 +301,11 @@ fn commit_into(
     parent: &CommitOid,
     expected: Option<&CommitOid>,
     message: &str,
-    written: &mut Option<CommitOid>,
+    written: &mut dyn FnMut(&CommitOid) -> Result<()>,
 ) -> Result<CommitOid> {
     seams::hit(git, Point::BeforeCommit);
     let c = git.commit_tree(&staged.tree, parent, message)?;
-    *written = Some(c.clone());
+    written(&c)?;
     seams::hit(git, Point::AfterCommit);
     move_chain(git, branch, &c, parent, expected)?;
     Ok(c)
@@ -323,7 +325,6 @@ pub fn commit(
     expected_chain: Option<&CommitOid>,
     message: &str,
 ) -> Result<CommitOid> {
-    let mut written = None;
     commit_into(
         git,
         branch,
@@ -331,7 +332,7 @@ pub fn commit(
         parent,
         expected_chain,
         message,
-        &mut written,
+        &mut |_| Ok(()),
     )
 }
 
@@ -507,7 +508,7 @@ fn report_json(s: &SessionId, r: &RebaseReport) -> Value {
     v
 }
 
-fn outcome_base_for(repo: &RepoName) -> Value {
+pub(crate) fn outcome_base_for(repo: &RepoName) -> Value {
     json!({ "repo": repo.as_str(), "commit": null, "checks_ran": null, "push": null, "warnings": [], "rebase": [] })
 }
 
@@ -747,6 +748,8 @@ pub(crate) fn reconcile_unknown(ctx: &Ctx) {
                 SystemTime::now(),
             );
         }
+        // First by the claims of the plans: they also tell what stayed local.
+        strict::recover(crate::pending::Scope::of(ctx));
         let tip = fetched?;
         let _ = reconcile_unknown_at(ctx.store, ctx.git, ctx.repo, branch, &tip);
         Ok(())
@@ -764,9 +767,13 @@ fn record_ref(ctx: &Ctx, change: RefChange) {
 
 /// Fetch the publish branch. The caller holds the repo write lock.
 pub(crate) fn fetch_target(ctx: &Ctx) -> Result<()> {
-    let branch = &ctx.cfg.publish.branch;
+    fetch_branch(ctx, &ctx.cfg.publish.branch)
+}
+
+/// Fetch `branch`. The caller holds the repo write lock.
+pub(crate) fn fetch_branch(ctx: &Ctx, branch: &str) -> Result<()> {
     let fetched = ctx.git.fetch(REMOTE, branch);
-    if branch == &ctx.cfg.default_branch {
+    if branch == ctx.cfg.default_branch {
         let _ = ctx.store.record_fetch(
             ctx.repo,
             fetched.is_ok(),
@@ -818,7 +825,8 @@ pub(crate) fn own_batches(ctx: &Ctx, group: &ReleaseGroup) -> Result<ReleaseGrou
 }
 
 /// Steps 2 (inside the lock) to 7. `written` is set once `commit_tree`
-/// returned.
+/// returned and the claim of a strict plan names the commit; until then no ref
+/// can name it either.
 #[allow(clippy::too_many_arguments)]
 fn locked(
     ctx: &Ctx,
@@ -871,8 +879,13 @@ fn locked(
         run.hold_candidate(ctx, &staged)?;
     }
     let dw = staged.deps_warning.clone();
+    let claim = strict::Claim {
+        ctx,
+        run: strict,
+        id: group.id,
+    };
     after_stage(
-        ctx, group, &chain, &base, confirmed, pushing, staged, written,
+        ctx, group, &chain, &base, confirmed, pushing, staged, claim, written,
     )
     .map_err(|e| with_warning(e, dw.as_ref()))
 }
@@ -887,6 +900,7 @@ fn after_stage(
     confirmed: Option<Action>,
     pushing: bool,
     staged: Staged,
+    claim: strict::Claim,
     written: &mut Option<CommitOid>,
 ) -> Result<Landed> {
     let branch = &ctx.cfg.publish.branch;
@@ -908,7 +922,11 @@ fn after_stage(
         base,
         expected.as_ref(),
         &message,
-        written,
+        &mut |c| {
+            claim.committed(c, expected.as_ref())?;
+            *written = Some(c.clone());
+            Ok(())
+        },
     );
     if let Some(c) = written.as_ref() {
         let head_moved = matches!(&r, Err(e) if e.detail.as_ref().and_then(|d| d.get("reason")) == Some(&json!("head_moved")));
@@ -943,6 +961,8 @@ fn after_stage(
             e
         }
     })?;
+    let unsent = |e| with_landed(after_write(&commit, e), Value::Null, ran.ran);
+    claim.chained().map_err(unsent)?;
     // rm-followups §1.6 rule 2: under the lock, the commit is each
     // session's committed rebase target.
     let sessions: Vec<SessionId> = group
@@ -960,15 +980,18 @@ fn after_stage(
         &staged.tree,
     );
     // Step 7.
-    seams::fail(ctx.git, FailPoint::BeforePush)
-        .map_err(|e| with_landed(after_write(&commit, e), Value::Null, ran.ran))?;
+    seams::fail(ctx.git, FailPoint::BeforePush).map_err(unsent)?;
     let push = if pushing {
+        claim.pushing().map_err(unsent)?;
         let out = send(
             ctx.git,
             branch,
             &staged.worktree,
             confirmed_url(confirmed.as_ref()),
         );
+        let unknown = || serde_json::to_value(PushOutcome::Unknown).unwrap_or(Value::Null);
+        let unheard = |e| with_landed(after_write(&commit, e), unknown(), ran.ran);
+        seams::fail(ctx.git, FailPoint::AfterPush).map_err(unheard)?;
         let (outcome, detail) = match &out {
             Ok(PushOutcome::Pushed) => (RefOutcome::Pushed, None),
             Ok(PushOutcome::Refused(m)) => (RefOutcome::Refused, Some(m.clone())),
@@ -990,8 +1013,13 @@ fn after_stage(
                 detail,
             },
         );
-        let unknown = || serde_json::to_value(PushOutcome::Unknown).unwrap_or(Value::Null);
-        match out.map_err(|e| with_landed(after_write(&commit, e), unknown(), ran.ran))? {
+        claim.pushed(&out);
+        if matches!(out, Ok(PushOutcome::Pushed)) {
+            // It sent the whole chain, with the commits of plans whose own
+            // push never went out or was refused.
+            strict::recover(crate::pending::Scope::of(ctx));
+        }
+        match out.map_err(unheard)? {
             PushOutcome::Pushed => Some(PushOutcome::Pushed),
             PushOutcome::Refused(m) => {
                 let push =
@@ -1148,9 +1176,11 @@ pub(crate) fn publish_with(
                     }
                 };
                 message_source = chosen.source;
-                let id =
-                    ctx.store
-                        .record_publish_with_message(&mine, chosen.text.as_deref(), now())?;
+                let text = chosen.text.as_deref();
+                let id = match strict {
+                    Some(run) => run.claim(ctx, &mine, text)?,
+                    None => ctx.store.record_publish_with_message(&mine, text, now())?,
+                };
                 row = Some(id);
                 snaps.rows.borrow_mut().push(id);
                 let group = ReleaseGroup {
@@ -1276,6 +1306,12 @@ pub(crate) fn publish_with(
         // rest and the row goes `Unknown` (the commit stays the success).
         let mut rebase: Vec<Value> = Vec::new();
         let mut rebases: Vec<(SessionId, RebaseReport)> = Vec::new();
+        let claim = strict::Claim {
+            ctx,
+            run: strict,
+            id,
+        };
+        claim.rebase(PlanStep::Running);
         let post = (|| -> Result<()> {
             for s in &queue {
                 seams::fail(ctx.git, FailPoint::BeforeRebase)?;
@@ -1286,6 +1322,7 @@ pub(crate) fn publish_with(
             }
             Ok(())
         })();
+        claim.rebase(strict::rebased(&post, &rebases));
 
         if let Err(e) = crate::main_follow::reconcile(ctx) {
             warnings.push(PublishWarning {
