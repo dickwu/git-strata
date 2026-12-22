@@ -1953,8 +1953,9 @@ parent as `ours` and the fork as `theirs`. The ancestor is the state the fork st
 from (`since: "fork"`), so only what the fork did comes over, and what the parent did
 meanwhile stays. After a merge the ancestor is the state of the fork that was merged
 last (`since: "merge"`): a second merge brings only what is new, and what the parent
-changed about the first one stays. If the parent was restored since, that may have
-taken the first merge back, and all of the fork's work counts again.
+changed about the first one stays. A merge that a restore of the whole repo took back
+does not count (`MergeRepo::in_effect`, store.md), so its work comes again. What the parent
+undid in any other way stays undone.
 
 **Locks.** The caller holds the queues of both sessions. The lock of a repo is taken
 for building its workspace and again for its swap, one repo at a time.

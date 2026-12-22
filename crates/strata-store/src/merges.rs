@@ -5,6 +5,10 @@
 //! some repos merged and others not. A repo is merged when the move that put
 //! its new tree in place is done, or when there was nothing to bring. Both are
 //! read from the rows of the moves, and no column claims it a second time.
+//!
+//! A restore of a whole repo can take a merge back, or return one it took back
+//! before. Which restores did is recorded, because no state says it: a file
+//! that is as it was before the merge may have been put back on purpose.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -13,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strata_types::{CheckpointId, Code, RepoName, SessionId, SnapshotId, StrataError};
 
-use crate::codec::{int, ns, opt_time, parse, seq, time};
+use crate::codec::{from_json, int, ns, opt_time, parse, seq, time, to_json};
 use crate::errors::{NOT_WRITTEN, bad_row, err, sql, sql_read, too_large};
 use crate::forks::V10;
 use crate::rm_state::user_version;
@@ -43,7 +47,7 @@ pub struct MergeStep {
     pub changed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeRepo {
     #[serde(flatten)]
     pub step: MergeStep,
@@ -52,6 +56,25 @@ pub struct MergeRepo {
     pub generation: Option<u64>,
     /// Nothing had to change, or that move is done.
     pub merged: bool,
+    /// The checkpoints before the restores that took the merge out of the
+    /// workspace and put it back in, in turns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverts: Vec<CheckpointId>,
+}
+
+impl MergeRepo {
+    /// Whether the parent has the merge: it was made, and no restore of the
+    /// repo went back to before it.
+    pub fn in_effect(&self) -> bool {
+        self.merged && self.reverts.len().is_multiple_of(2)
+    }
+
+    /// Whether the parent's checkpoint `at` has the merge, provided that it
+    /// was made at all.
+    fn is_in(&self, at: CheckpointId) -> bool {
+        let earlier = self.reverts.iter().filter(|b| **b < at).count();
+        at > self.step.ours && earlier.is_multiple_of(2)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,13 +91,6 @@ pub struct MergeRecord {
     pub ended: Option<SystemTime>,
     /// The repos that both sessions track.
     pub repos: BTreeMap<RepoName, MergeRepo>,
-}
-
-impl MergeRecord {
-    /// Whether every repo is merged.
-    fn is_whole(&self) -> bool {
-        self.repos.values().all(|r| r.merged)
-    }
 }
 
 fn w(op: &'static str) -> impl Fn(crate::sql::Error) -> StrataError + Copy {
@@ -109,30 +125,29 @@ fn head_row(r: &Row) -> SqlResult<Head> {
 }
 
 fn load_repos(c: &Connection, id: i64) -> Result<BTreeMap<RepoName, MergeRepo>> {
-    type Repo = (String, i64, i64, i64, i64, Option<i64>, Option<String>);
+    type Repo = (
+        (String, i64, i64, i64, i64),
+        (Option<i64>, String, Option<String>),
+    );
     let rows: Vec<Repo> = c
         .prepare(
-            "SELECT r.repo, r.fork_from, r.fork_to, r.ours, r.changed, r.move_n, \
+            "SELECT r.repo, r.fork_from, r.fork_to, r.ours, r.changed, r.move_n, r.reverts, \
                (SELECT m.state FROM move_intents m WHERE m.session = r.parent AND m.repo = r.repo AND m.n = r.move_n) \
              FROM merge_repos r WHERE r.merge_id = ?1 ORDER BY r.repo",
         )
         .map_err(sql_read)?
         .query_map([id], |r| {
             Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?),
+                (r.get(5)?, r.get(6)?, r.get(7)?),
             ))
         })
         .map_err(sql_read)?
         .collect::<SqlResult<_>>()
         .map_err(sql_read)?;
     let repos = rows.into_iter();
-    let repos = repos.map(|(repo, from, to, ours, changed, n, moved)| {
+    let repos = repos.map(|((repo, from, to, ours, changed), (n, reverts, moved))| {
+        let reverts: Vec<i64> = from_json(&reverts, "merge_repos.reverts")?;
         let step = MergeStep {
             fork_from: from.into(),
             fork_to: to.into(),
@@ -143,6 +158,7 @@ fn load_repos(c: &Connection, id: i64) -> Result<BTreeMap<RepoName, MergeRepo>> 
             step,
             generation: n.map(|n| seq(n, "generation")).transpose()?,
             merged: !step.changed || moved.as_deref() == Some("done"),
+            reverts: reverts.into_iter().map(CheckpointId::from).collect(),
         };
         Ok((parse(repo, "repo")?, row))
     });
@@ -192,7 +208,7 @@ fn existing(c: &Connection, id: u64) -> Result<MergeRecord> {
 
 /// End a running merge. What it came to is read from its moves.
 fn end(c: &Connection, op: &'static str, merge: MergeRecord, at: i64) -> Result<MergeRecord> {
-    let (state, text) = if merge.is_whole() {
+    let (state, text) = if merge.repos.values().all(|r| r.merged) {
         (MergeProgress::Done, "done")
     } else {
         (MergeProgress::Stopped, "stopped")
@@ -287,6 +303,40 @@ impl Store {
         self.write(OP, |c| {
             let merge = existing(c, id)?;
             Ok(Tx::Commit(end(c, OP, merge, at)?))
+        })
+    }
+
+    /// All of `repo` in `session` is about to go back to the checkpoint
+    /// `target`; `before` is the one that was just made of it. A merge that
+    /// `target` does not have leaves the workspace, and one it has returns.
+    ///
+    /// Call it before the first file changes. When the restore stops halfway,
+    /// a merge then counts as taken back that is still there in part. Bringing
+    /// it again changes nothing where it is; the other way round, what is gone
+    /// would never come again.
+    pub fn note_restore(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        target: CheckpointId,
+        before: CheckpointId,
+    ) -> Result<()> {
+        const OP: &str = "note_restore";
+        self.write(OP, |c| {
+            for merge in select(c, "parent = ?1", session.as_str())? {
+                let row = merge.repos.get(repo);
+                let Some(row) = row.filter(|r| r.is_in(target) != r.is_in(before)) else {
+                    continue;
+                };
+                let reverts = row.reverts.iter().chain([&before]).map(|b| b.get());
+                let reverts = to_json(&reverts.collect::<Vec<_>>(), "merge_repos.reverts")?;
+                c.execute(
+                    "UPDATE merge_repos SET reverts = ?3 WHERE merge_id = ?1 AND repo = ?2",
+                    params![int(merge.id, "merge")?, repo.as_str(), reverts],
+                )
+                .map_err(w(OP))?;
+            }
+            Ok(Tx::Commit(()))
         })
     }
 

@@ -1237,7 +1237,8 @@ pub const MERGE_AFTER: &str = "EXAMPLES
 A three-way merge of every repo. The ancestor is the state the fork started from,
 or the state of it that was merged last. What only the fork changed is taken, what
 only the parent changed stays, and what both changed is merged line by line. In
-.strata/lww files that both changed the fork's version wins (listed in lww).
+.strata/lww files that both changed the fork's version wins (listed in lww). What you
+undid of an earlier merge stays undone, unless a restore of the whole repo took it back.
 
 A dry run writes nothing and exits 0, also with conflicts: read data.clean. Without
 it a conflict is Conflict merge_conflicts, and nothing was written either.

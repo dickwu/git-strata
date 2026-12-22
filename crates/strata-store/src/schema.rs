@@ -775,6 +775,8 @@ PRAGMA user_version = 9;
     // `merges` and `merge_repos` are what came back: a merge belongs to the
     // parent, and names the fork and the snapshot of the parent before it.
     // Whether a repo is merged is what the move `move_n` says, not a column.
+    // `reverts` are the `before_restore` checkpoints of the restores that took
+    // the merge out of the workspace and put it back in, in turns.
     Migration {
         to: 10,
         name: "forks",
@@ -864,6 +866,7 @@ CREATE TABLE merge_repos (
     ours      INTEGER NOT NULL,
     changed   INTEGER NOT NULL CHECK (changed IN (0, 1)),
     move_n    INTEGER,
+    reverts   TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(reverts) AND json_type(reverts) = 'array'),
     PRIMARY KEY (merge_id, repo),
     FOREIGN KEY (parent, repo) REFERENCES workspaces (session, repo),
     FOREIGN KEY (parent, ours) REFERENCES checkpoints (session, id),
@@ -888,7 +891,7 @@ CREATE TRIGGER merges_delete_gc_only BEFORE DELETE ON merges
 WHEN NOT (SELECT active FROM strata_gc_gate)
 BEGIN SELECT RAISE(ABORT, 'delete outside gc: merges'); END;
 CREATE TRIGGER merge_repos_insert_guard BEFORE INSERT ON merge_repos
-WHEN NEW.move_n IS NOT NULL
+WHEN NEW.move_n IS NOT NULL OR NEW.reverts <> '[]'
   OR NOT EXISTS (SELECT 1 FROM merges g JOIN snapshot_repos n ON n.snapshot = g.snapshot
                    WHERE g.id = NEW.merge_id AND g.parent = NEW.parent AND g.state = 'running'
                    AND n.repo = NEW.repo AND n.checkpoint = NEW.ours)
@@ -896,9 +899,11 @@ BEGIN SELECT RAISE(ABORT, 'illegal insert: merge_repos'); END;
 CREATE TRIGGER merge_repos_update_guard BEFORE UPDATE ON merge_repos
 WHEN NEW.merge_id IS NOT OLD.merge_id OR NEW.parent IS NOT OLD.parent OR NEW.repo IS NOT OLD.repo
   OR NEW.fork_from IS NOT OLD.fork_from OR NEW.fork_to IS NOT OLD.fork_to OR NEW.ours IS NOT OLD.ours
-  OR NEW.changed IS NOT OLD.changed OR OLD.move_n IS NOT NULL
-  OR (SELECT state FROM merges WHERE id = NEW.merge_id) IS NOT 'running'
-  OR (SELECT m.state FROM move_intents m WHERE m.session = NEW.parent AND m.repo = NEW.repo AND m.n = NEW.move_n) IS NOT 'preparing'
+  OR NEW.changed IS NOT OLD.changed OR (NEW.move_n IS OLD.move_n) = (NEW.reverts = OLD.reverts)
+  OR (NEW.reverts <> OLD.reverts AND json_array_length(NEW.reverts) <> json_array_length(OLD.reverts) + 1)
+  OR (NEW.move_n IS NOT OLD.move_n AND (OLD.move_n IS NOT NULL
+        OR (SELECT state FROM merges WHERE id = NEW.merge_id) IS NOT 'running'
+        OR (SELECT m.state FROM move_intents m WHERE m.session = NEW.parent AND m.repo = NEW.repo AND m.n = NEW.move_n) IS NOT 'preparing'))
 BEGIN SELECT RAISE(ABORT, 'illegal update: merge_repos'); END;
 CREATE TRIGGER merge_repos_delete_gc_only BEFORE DELETE ON merge_repos
 WHEN NOT (SELECT active FROM strata_gc_gate)

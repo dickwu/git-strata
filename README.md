@@ -947,8 +947,10 @@ confirmation; publish from the parent as usual afterwards.
   snapshot, fork again and bring the work over by hand. So merge the winner before you
   publish the parent.
 - **More than once.** A fork can go on and be merged again; only what is new since the last
-  merge comes over. No fork is ever closed or removed by a merge, also not the ones you did
-  not pick.
+  merge comes over, and what you changed about the first one stays. To take a merge back,
+  restore the whole repo to a checkpoint from before it: the next merge then brings that
+  work again. No fork is ever closed or removed by a merge, also not the ones you did not
+  pick.
 
 ## Seed files (.env)
 

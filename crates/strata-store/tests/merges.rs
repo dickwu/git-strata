@@ -5,7 +5,7 @@ mod support;
 use std::collections::BTreeMap;
 
 use strata_store::*;
-use strata_types::{Code, SessionId};
+use strata_types::{CheckpointId, Code, SessionId};
 use support::fork::{copy_state, fork, parent};
 use support::snap::*;
 use support::world::t;
@@ -68,6 +68,18 @@ impl Pair {
         );
     }
 
+    /// A merge from the first to the last commit.
+    fn merge(&self, s: &Store, step: MergeStep) -> MergeRecord {
+        let merge = self.begin(s, step).unwrap();
+        if step.changed {
+            let n = self.open_move(s, &merge);
+            self.set(s, n, MoveState::Swapping);
+            s.finish_move(self.id(), &name("app"), n, &[], t(22))
+                .unwrap();
+        }
+        s.end_merge(merge.id, t(121)).unwrap()
+    }
+
     fn last(&self, s: &Store) -> MergeRecord {
         s.merges_into(self.id()).unwrap().pop().unwrap()
     }
@@ -84,6 +96,7 @@ fn a_repo_is_merged_once_its_move_is_done() {
         step: p.step,
         generation: None,
         merged: false,
+        reverts: Vec::new(),
     };
     let running = MergeRecord {
         id: 1,
@@ -93,7 +106,7 @@ fn a_repo_is_merged_once_its_move_is_done() {
         state: MergeProgress::Running,
         started: t(120),
         ended: None,
-        repos: BTreeMap::from([(name("app"), row)]),
+        repos: BTreeMap::from([(name("app"), row.clone())]),
     };
     assert_eq!(merge, running);
 
@@ -131,6 +144,65 @@ fn a_merge_that_changes_nothing_is_done_without_a_move() {
     assert!(merge.repos[&name("app")].merged);
     let done = s.end_merge(merge.id, t(121)).unwrap();
     assert_eq!(done.state, MergeProgress::Done);
+}
+
+/// A restore of the repo to a checkpoint from before a merge takes the merge
+/// out of the workspace, and one to a checkpoint that has it returns it.
+#[test]
+fn a_restore_decides_which_merges_are_in_effect() {
+    let env = env();
+    let s = env.open();
+    let p = pair(&env, &s);
+    let (app, record) = (name("app"), |bytes: &[u8]| checkpoint(&s, &p.parent, bytes));
+    let first = p.merge(&s, p.step);
+    assert!(first.repos[&app].in_effect());
+    let merged = record(b"merged");
+    // The second merge finds nothing new, and does not change the workspace.
+    let now = s.session(p.id()).unwrap().unwrap();
+    ready(&s, "dddddddd", &now, merged);
+    let same = MergeStep {
+        ours: merged,
+        changed: false,
+        ..p.step
+    };
+    let steps = BTreeMap::from([(app.clone(), same)]);
+    let second = s
+        .begin_merge(p.id(), &p.fork, &snap("dddddddd"), &steps, t(130))
+        .unwrap();
+    s.end_merge(second.id, t(131)).unwrap();
+
+    let in_effect = || -> Vec<bool> {
+        let all = s.merges_into(p.id()).unwrap();
+        all.iter().map(|m| m.repos[&app].in_effect()).collect()
+    };
+    // Returns the checkpoint that was made before the restore.
+    let restore = |target: CheckpointId| {
+        let before = record(b"before");
+        s.note_restore(p.id(), &app, target, before).unwrap();
+        before
+    };
+    assert_eq!(in_effect(), [true, true]);
+    let had_both = restore(p.step.ours);
+    assert_eq!(in_effect(), [false, false]);
+    let had_none = record(b"without them");
+    restore(p.step.ours);
+    assert_eq!(in_effect(), [false, false], "it was gone already");
+
+    restore(merged);
+    assert_eq!(in_effect(), [true, false], "from between the two");
+    restore(had_both);
+    assert_eq!(in_effect(), [true, true]);
+    restore(had_none);
+    assert_eq!(in_effect(), [false, false], "newer than both, without them");
+    let last = p.last(&s).repos[&app].clone();
+    assert_eq!(last.reverts.len(), 3);
+    assert!(last.merged, "that it was made stays");
+
+    // Another repo, and a session nothing was merged into, are not touched.
+    s.note_restore(p.id(), &name("lib"), merged, had_none)
+        .unwrap();
+    s.note_restore(&p.fork, &app, merged, had_none).unwrap();
+    assert_eq!(p.last(&s).repos[&app], last);
 }
 
 #[test]
@@ -295,11 +367,23 @@ fn triggers_refuse_every_other_change() {
         "UPDATE merge_repos SET changed = 0 WHERE merge_id = 2",
         "UPDATE merge_repos SET move_n = 2 WHERE merge_id = 2",
         "UPDATE merge_repos SET move_n = 2 WHERE merge_id = 1",
+        // one restore at a time, and none is forgotten
+        "UPDATE merge_repos SET reverts = '3' WHERE merge_id = 1",
+        "UPDATE merge_repos SET reverts = '[3, 4]' WHERE merge_id = 1",
+        "UPDATE merge_repos SET reverts = '[3]', fork_to = 9 WHERE merge_id = 1",
+        "UPDATE merge_repos SET reverts = '[3]', move_n = NULL WHERE merge_id = 2",
+        "UPDATE merge_repos SET reverts = reverts WHERE merge_id = 1",
         "DELETE FROM merge_repos",
         "DELETE FROM merges",
     ] {
         c.execute(sql, ()).expect_err(sql);
     }
+    let note = |reverts: &str| {
+        let sql = format!("UPDATE merge_repos SET reverts = '{reverts}' WHERE merge_id = 1");
+        c.execute(&sql, ())
+    };
+    assert_eq!(note("[3]").unwrap(), 1);
+    note("[]").expect_err("a forgotten restore");
     drop(c);
 
     // gc may not take a move or a checkpoint that a merge names before it

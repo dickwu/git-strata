@@ -9,9 +9,7 @@ use strata_overlay::{
     Base, Blobs, Merge, MergeInput, MergeOptions, MergeState, Overlay, PreviewBlobs, merge_states,
 };
 use strata_store::{ForkRecord, ForkState, SessionRecord, SnapshotRecord, not_a_fork};
-use strata_types::{
-    CheckpointId, CheckpointReason, Code, RepoConfig, RepoName, StrataError, Uncaptured,
-};
+use strata_types::{CheckpointId, Code, RepoConfig, RepoName, StrataError, Uncaptured};
 
 use super::{MergeAsk, occupied};
 use crate::dispatch::each_repo;
@@ -133,9 +131,8 @@ impl<'a> Sessions<'a> {
 
     /// The checkpoint of the fork that its work in `repo` is measured from:
     /// what was merged last, so that a second merge brings only what is new
-    /// and what the parent changed about the first one stays. A restore of the
-    /// parent since then may have taken that merge back, and then all of the
-    /// fork's work counts again.
+    /// and what the parent changed about the first one stays. A merge that a
+    /// restore took back does not count, and what it brought comes again.
     fn merged_last(
         &self,
         fork: &ForkRecord,
@@ -144,18 +141,10 @@ impl<'a> Sessions<'a> {
     ) -> Result<(CheckpointId, MergeSince)> {
         let merges = self.store.merges_into(&fork.parent)?.into_iter().rev();
         let mut merges = merges.filter(|m| m.fork == fork.session);
-        let last = merges.find_map(|m| m.repos.get(repo).filter(|r| r.merged).map(|r| r.step));
-        let Some(last) = last else {
-            return Ok((start, MergeSince::Fork));
-        };
-        let checkpoints = self.store.checkpoints(&fork.parent, Some(repo))?;
-        let restored = checkpoints
-            .iter()
-            .any(|c| c.id > last.ours && c.reason == CheckpointReason::BeforeRestore);
-        Ok(if restored {
-            (start, MergeSince::Fork)
-        } else {
-            (last.fork_to, MergeSince::Merge)
+        let last = merges.find_map(|m| m.repos.get(repo).filter(|r| r.in_effect()).map(|r| r.step));
+        Ok(match last {
+            Some(last) => (last.fork_to, MergeSince::Merge),
+            None => (start, MergeSince::Fork),
         })
     }
 

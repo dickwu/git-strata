@@ -8,57 +8,16 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
-use strata_overlay::{Base, MergeConflictKind, RestoreRequest, WorkspaceRef};
-use strata_session::{FileChange, MergeAsk, MergeReport, MergeSince, MergeTrackers, SessionState};
+use strata_overlay::MergeConflictKind;
+use strata_session::{MergeAsk, MergeSince, MergeTrackers, SessionState};
 use strata_store::{MergeProgress, SnapshotState};
-use strata_types::{CheckpointId, CheckpointReason, Code, SessionId, StrataError};
+use strata_types::{CheckpointReason, Code, SessionId, StrataError};
 use support::fork::files;
-use support::merge::{Pair, advance, generation, names, project, seen, text};
+use support::merge::{
+    Pair, advance, changes, conflicts, generation, names, project, restore, seen, text,
+};
 use support::snap::{self, session, ws};
 use support::*;
-
-/// Every file a merge changes in one repo of the parent, and how.
-fn changes(report: &MergeReport, repo: &str) -> Vec<String> {
-    let files = report.repos[&repo_name(repo)].files.iter();
-    let each = files.map(|f| match (f.change, &f.from) {
-        (FileChange::Renamed, Some(from)) => format!("{} was {from}", f.path),
-        (change, _) => format!("{} {change:?}", f.path),
-    });
-    each.collect()
-}
-
-fn conflicts(report: &MergeReport, repo: &str) -> Vec<(String, MergeConflictKind)> {
-    let conflicts = report.repos[&repo_name(repo)].conflicts.iter();
-    conflicts.map(|c| (c.path.to_string(), c.kind)).collect()
-}
-
-/// Put one repo of a session back to a checkpoint.
-fn restore(fx: &Fx, id: &SessionId, repo: &str, target: CheckpointId) {
-    let rn = fx.rn(repo);
-    let record = fx.store().session(id).unwrap().unwrap();
-    let at = &record.manifest.repos[&rn];
-    let manifest = fx.store().manifest(&rn, &at.base.tree).unwrap().unwrap();
-    let base = Base {
-        r#gen: at.base.clone(),
-        manifest: manifest.into(),
-        dir: fx.store().base_dir(&at.base),
-    };
-    let ws = WorkspaceRef {
-        session: id,
-        repo: &rn,
-        root: &at.path,
-        config: &fx.config.repos[&rn],
-        git: &fx.gits[&rn],
-        store: fx.store(),
-    };
-    let ask = RestoreRequest {
-        target,
-        target_base: None,
-        paths: None,
-        verify: false,
-    };
-    strata_overlay::restore(&ws, &base, None, &ask).unwrap();
-}
 
 fn mtime(p: &Path) -> (i64, i64) {
     let meta = fs::symlink_metadata(p).unwrap();
@@ -389,13 +348,37 @@ fn a_merge_can_be_taken_back_and_made_again() {
     assert_ne!(after, before);
 
     let back_to = first.repos[&fx.rn("tool")].before.unwrap();
-    restore(&fx, &pair.parent, "tool", back_to);
+    restore(&fx, &pair.parent, "tool", back_to, None);
     assert_eq!(files(&ours), before);
 
     // Measured from the last merge there would be nothing to bring.
     let again = pair.merge(&s).unwrap();
     assert_eq!(again.repos[&fx.rn("tool")].since, MergeSince::Fork);
     assert_eq!(files(&ours), after);
+}
+
+/// Putting single files back is an edit, and no reason to bring them again.
+#[test]
+fn what_the_parent_undoes_stays_undone() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = Pair::new(&fx, &s, &["tool"]);
+    let (ours, theirs) = pair.both(&fx, "tool");
+    fs::write(theirs.join("src/new.ts"), "new\n").unwrap();
+    fs::remove_file(theirs.join("src/gone.ts")).unwrap();
+    let first = pair.merge(&s).unwrap();
+    let before = first.repos[&fx.rn("tool")].before.unwrap();
+    let gone = rps(&["src/gone.ts"]);
+    restore(&fx, &pair.parent, "tool", before, Some(&gone));
+    fs::write(theirs.join("src/second.ts"), "second\n").unwrap();
+
+    let second = pair.merge(&s).unwrap();
+
+    assert_eq!(changes(&second, "tool"), ["src/second.ts Added"]);
+    assert_eq!(second.repos[&fx.rn("tool")].since, MergeSince::Merge);
+    let now = files(&ours);
+    assert_eq!(now["src/gone.ts"], "gone\n");
+    assert_eq!(now["src/new.ts"], "new\n");
 }
 
 #[test]

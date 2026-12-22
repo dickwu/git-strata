@@ -2485,7 +2485,7 @@ existing session becomes a fork.
 | `forks` | session that was made from a snapshot: `parent`, `snapshot`, `state`, `created_ns` | `create_fork`; later only `state`, once | gc, with its session |
 | `fork_repos` | repo of a fork: `tracked`, `head`, base, the parent's `generation` and checkpoint, `ref_name`, and the fork's own `checkpoint` | `create_fork`; `checkpoint` once, by `set_fork_checkpoint` | gc, with its session |
 | `merges` | merge of a fork into its parent, recorded once every repo merged without a conflict: `parent`, `fork`, `snapshot` (the parent as it was before), `state`, `started_ns`, `ended_ns` | `begin_merge`; later only `state` and `ended_ns`, once | gc, with the parent |
-| `merge_repos` | repo that both sessions track, in one merge: the fork's checkpoints `fork_from` and `fork_to`, the parent's checkpoint `ours`, `changed`, and `move_n`, the move that puts the merge in place | `begin_merge`; `move_n` once, by `set_merge_move` | gc, with the parent |
+| `merge_repos` | repo that both sessions track, in one merge: the fork's checkpoints `fork_from` and `fork_to`, the parent's checkpoint `ours`, `changed`, `move_n`, the move that puts the merge in place, and `reverts` | `begin_merge`; `move_n` once, by `set_merge_move`; `reverts` one longer each time, by `note_restore` | gc, with the parent |
 
 `state` moves from `creating` to `ready` and nowhere else, and only while the
 session is `creating`. The update guard asks for one `fork_repos` row per
@@ -2537,14 +2537,25 @@ parent has at most one `running` merge (a unique index). One that is found `runn
 was cut off: `begin_merge` ends it, since its caller holds the queue of the parent, and
 `end_cut_off_merges` does at daemon start.
 
+**A restore can take a merge back.** Nothing in a workspace says that it did: a file that
+is as it was before the merge may have been put back on purpose. So a restore of a whole
+repo is recorded. `reverts` is a JSON array of the `before_restore` checkpoints of the
+restores that took the merge out of the workspace and put it back in, in turns. A merge is
+in effect (`MergeRepo::in_effect`) when it was made and the list has an even length.
+`note_restore(session, repo, target, before)` adds `before` where the target and the state
+before the restore differ in having the merge. overlay calls it before the first file
+changes. A restore that stops halfway then leaves a merge that counts as taken back and is
+there in part, and merging it again changes nothing where it is.
+
 `fork` and `snapshot` are names without a foreign key: the parent's record of what was
 merged outlives both. The insert guards check them against what is there at that
 moment: a `ready` fork of this parent, both sessions `active`, a `ready` snapshot of the
 parent, and in each repo the checkpoint that this snapshot has.
 
 API: `begin_merge(parent, fork, snapshot, steps, at)`, `set_merge_move(id, repo,
-generation)`, `end_merge(id, at)`, `end_cut_off_merges(at)` and `merges_into(parent)`,
-oldest first. An unknown id is `InvalidInput` `no_such_merge`.
+generation)`, `note_restore(session, repo, target, before)`, `end_merge(id, at)`,
+`end_cut_off_merges(at)` and `merges_into(parent)`, oldest first. An unknown id is
+`InvalidInput` `no_such_merge`.
 
 gc deletes the rows of forks and merges before the other rows of a session. The
 archiver copies neither: the first checkpoint of a fork, which it does copy, holds the

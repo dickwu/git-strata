@@ -399,6 +399,13 @@ pub fn restore(
         }
     };
 
+    // The files are still as they were: from here on the store takes the merges
+    // the target does not have for taken back.
+    if req.paths.is_none() {
+        ws.store
+            .note_restore(ws.session, ws.repo, target.id, before)?;
+    }
+
     // 10-14. Apply.
     let mut a = Apply {
         ws_root: ws.root,
