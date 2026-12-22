@@ -15,6 +15,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+use strata_confirm::seams::Verdict;
 use strata_notify::PostResult::Http;
 use support::Dfx;
 
@@ -81,6 +82,10 @@ impl Fixture {
     }
 
     fn core(&mut self) -> Core {
+        self.core_with(vec![])
+    }
+
+    fn core_with(&mut self, verdicts: Vec<Verdict>) -> Core {
         let repo = self.fx.sb.path("tool");
         fs::create_dir_all(&repo).unwrap();
         self.fx.sb.git(&repo, &["init", "-q"]);
@@ -102,12 +107,24 @@ impl Fixture {
             webhook_transport: self.transport.clone(),
             background_main_sync: false,
             alert: Arc::new(move |line| alerts.lock().unwrap().push(line.to_owned())),
+            install_path: self.fx.sb.install_path(),
             ..worker.options()
         };
-        startup::prepare(opts, self.fx.confirmer(vec![]).0, &move |path| {
-            worker.open_git(path)
-        })
-        .unwrap()
+        // A sibling test's child can briefly hold a copy of the lock that a
+        // closed core has released, so retry the start as `Dfx::prepare` does.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let (confirmer, worker) = (self.fx.confirmer(verdicts.clone()).0, worker.clone());
+            match startup::prepare(opts.clone(), confirmer, &move |path| worker.open_git(path)) {
+                Err(e)
+                    if support::reason(&e) == Some("daemon_running")
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                core => return core.unwrap(),
+            }
+        }
     }
 
     fn fields(&self, id: &str) -> EventFields {

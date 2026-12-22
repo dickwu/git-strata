@@ -6,8 +6,12 @@
 //! - applied: the proposal is Applied. An automatic apply (sync.deps = apply)
 //!   records its decision in deps_auto; any other Applied row was applied by
 //!   deps approve, or by confirm mode when no session was left to move.
-//! - approved: Applied without an automatic decision.
-//! - rejected: Superseded (replaced by a newer proposal, D10).
+//! - approved: Applied without an automatic decision. The store keeps no
+//!   approval record: when the automatic path finishes what an approval
+//!   left Pending, only applied is sent.
+//! - rejected: Superseded (replaced by a newer proposal, D10) after it was
+//!   Pending. Nobody was asked to approve a draft, so one superseded before
+//!   that is only recorded.
 //!
 //! Upgrade safety: each repo keeps a durable baseline marker and, per
 //! proposal, the terminal state already handled. The first scan of a repo
@@ -15,7 +19,10 @@
 //! every lifecycle subscriber opted out) records every existing terminal
 //! state without emitting. A proposal first seen later without a record was
 //! created after the baseline, so its terminal state is a new transition.
+//! The record goes once store gc has deleted the proposal: IDs are never
+//! reused.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::time::{Instant, SystemTime};
 
@@ -30,6 +37,7 @@ pub(super) const REJECTED: &str = "deps.proposal_rejected";
 pub(super) const APPLIED: &str = "deps.proposal_applied";
 const EVENTS: [&str; 3] = [APPROVED, REJECTED, APPLIED];
 
+const MARK_PREFIX: &str = "deps-life:p:";
 const APPLIED_MARK: u64 = 2;
 const SUPERSEDED_MARK: u64 = 3;
 
@@ -55,6 +63,15 @@ pub(super) struct Scanner {
     paused_seen: bool,
 }
 
+/// How the scan of one repo ended.
+enum Scan {
+    Done,
+    /// Nobody subscribes, and the opt-out is on record.
+    Paused,
+    /// A stop or a drain came first. What is left has no mark yet.
+    Yielded,
+}
+
 impl Scanner {
     pub(super) fn poll(
         &mut self,
@@ -78,10 +95,13 @@ impl Scanner {
         if !active && !self.paused_seen && ((!first && !paused) || !notify.lock().has_cursors()) {
             return;
         }
-        let retry = || {
+        let keep_opt_out = || {
             if paused || !active {
                 notify.lifecycle_paused.store(true, Ordering::Release);
             }
+        };
+        let retry = || {
+            keep_opt_out();
             notify.hint_proposals();
         };
         let Some(pass) = core.drain.background("webhook_proposal_lifecycle") else {
@@ -89,16 +109,19 @@ impl Scanner {
             return;
         };
         if notify.lock().unavailable {
+            keep_opt_out();
             return;
         }
+        let yielding = || stop() || pass.should_yield();
         let mut deferred = false;
         for repo in config.repos.keys() {
-            if stop() || pass.should_yield() {
-                retry();
-                break;
-            }
-            match scan_repo(core, config, repo, active, paused) {
-                Ok(pending_pause) => deferred |= pending_pause,
+            match scan_repo(core, config, repo, active, paused, &yielding) {
+                Ok(Scan::Done) => {}
+                Ok(Scan::Paused) => deferred = true,
+                Ok(Scan::Yielded) => {
+                    retry();
+                    break;
+                }
                 // Never expose store diagnostics, payloads or config values.
                 Err(result) => tracing::warn!(result),
             }
@@ -106,6 +129,12 @@ impl Scanner {
         // An opt-out seen while nobody subscribed stays pending until a
         // subscriber returns, so the gap is baselined rather than replayed.
         self.paused_seen = deferred;
+        if active
+            && !yielding()
+            && let Err(result) = prune(core)
+        {
+            tracing::warn!(result);
+        }
     }
 }
 
@@ -115,7 +144,11 @@ fn scan_repo(
     repo: &RepoName,
     active: bool,
     paused: bool,
-) -> Result<bool, &'static str> {
+    yielding: &dyn Fn() -> bool,
+) -> Result<Scan, &'static str> {
+    if yielding() {
+        return Ok(Scan::Yielded);
+    }
     let notify = &core.notify;
     let base = format!("deps-life:{repo}:baseline");
     let pause_key = format!("deps-life:{repo}:paused");
@@ -131,7 +164,11 @@ fn scan_repo(
         if baselined && (paused || cursor(&pause_key) != Some(1)) {
             save(&pause_key, 1)?;
         }
-        return Ok(baselined && cursor(&pause_key) == Some(1));
+        return Ok(if baselined && cursor(&pause_key) == Some(1) {
+            Scan::Paused
+        } else {
+            Scan::Done
+        });
     }
     let resuming = paused || cursor(&pause_key) == Some(1);
     let rows = core
@@ -139,16 +176,18 @@ fn scan_repo(
         .proposals(Some(repo), false)
         .map_err(|_| "webhook_proposal_read_failed")?;
     if !baselined || resuming {
-        for row in &rows {
-            if let Some(mark) = terminal(row) {
-                save(&mark_key(row), mark)?;
-            }
-        }
+        let marks = rows
+            .iter()
+            .filter_map(|row| Some((mark_key(row), terminal(row)?)));
+        notify
+            .lock()
+            .set_cursors(marks, notify.now())
+            .map_err(|_| "webhook_cursor_write_failed")?;
         save(&base, 1)?;
         if cursor(&pause_key) == Some(1) {
             save(&pause_key, 0)?;
         }
-        return Ok(false);
+        return Ok(Scan::Done);
     }
     let mut mode = None;
     for row in &rows {
@@ -157,10 +196,14 @@ fn scan_repo(
         if cursor(&key) == Some(mark) {
             continue;
         }
+        if yielding() {
+            return Ok(Scan::Yielded);
+        }
         let mode = match mode {
             Some(mode) => mode,
             None => {
-                let m = match core.effective_sync_deps(repo) {
+                // This thread has no admission, so not Core's lookup.
+                let m = match core.pins.effective_sync_deps(repo) {
                     SyncDeps::Apply => "apply",
                     SyncDeps::Confirm => "confirm",
                 };
@@ -179,11 +222,28 @@ fn scan_repo(
         // decision, including dropped and rate_limited).
         save(&key, mark)?;
     }
-    Ok(false)
+    Ok(Scan::Done)
+}
+
+/// Drop the marks of deleted proposals. This reads every repo: one that left
+/// the config keeps its proposals and may come back.
+fn prune(core: &Core) -> Result<(), &'static str> {
+    let rows = core
+        .store
+        .proposals(None, false)
+        .map_err(|_| "webhook_proposal_read_failed")?;
+    let live: BTreeSet<u64> = rows.iter().map(|row| row.id.get()).collect();
+    core.notify.lock().retain_cursors(|key| {
+        // A repo named "p" has its own two markers under the same prefix.
+        key.strip_prefix(MARK_PREFIX)
+            .and_then(|id| id.parse::<u64>().ok())
+            .is_none_or(|id| live.contains(&id))
+    });
+    Ok(())
 }
 
 fn mark_key(row: &ProposalRecord) -> String {
-    format!("deps-life:p:{}", row.id.get())
+    format!("{MARK_PREFIX}{}", row.id.get())
 }
 
 fn terminal(row: &ProposalRecord) -> Option<u64> {
@@ -196,6 +256,8 @@ fn terminal(row: &ProposalRecord) -> Option<u64> {
 
 fn events_for(core: &Core, row: &ProposalRecord) -> Result<&'static [&'static str], &'static str> {
     match row.status {
+        // Only a draft has no target: a proposal gets one with Pending.
+        ProposalStatus::Superseded if row.tree.is_none() => Ok(&[]),
         ProposalStatus::Superseded => Ok(&[REJECTED]),
         ProposalStatus::Applied => {
             let auto = core

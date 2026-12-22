@@ -155,6 +155,9 @@ pub(super) struct Outbox {
     // more work. In particular, don't turn a failed end write into a POST.
     dirty: bool,
     next_expiry: Option<SystemTime>,
+    /// Test only: appends so far, each with its own fsync.
+    #[cfg(test)]
+    pub syncs: usize,
 }
 
 impl Outbox {
@@ -319,7 +322,16 @@ impl Outbox {
     }
 
     fn append(&mut self, entry: Entry) -> io::Result<()> {
-        let mut bytes = line(entry)?;
+        self.append_all([entry])
+    }
+
+    /// One write and one sync, however many entries.
+    fn append_all(&mut self, entries: impl IntoIterator<Item = Entry>) -> io::Result<()> {
+        let lines = entries
+            .into_iter()
+            .map(line)
+            .collect::<io::Result<Vec<_>>>()?;
+        let mut bytes = lines.concat();
         let mut file = self.file(true)?;
         let len = file.metadata()?.len();
         if len != 0 {
@@ -332,10 +344,14 @@ impl Outbox {
         }
         file.write_all(&bytes)?;
         file.sync_all()?;
+        #[cfg(test)]
+        {
+            self.syncs += 1;
+        }
         if len == 0 {
             self.sync_dir()?;
         }
-        self.lines += 1;
+        self.lines += lines.len();
         Ok(())
     }
 
@@ -348,17 +364,34 @@ impl Outbox {
     }
 
     pub fn set_cursor(&mut self, key: &str, value: u64, at: SystemTime) -> io::Result<()> {
-        if self.cursor(key) == Some(value) {
+        self.set_cursors([(key.to_owned(), value)], at)
+    }
+
+    /// Several cursors in one append. After a crash, replay may have only some
+    /// of them, so a cursor that vouches for others goes in a later append.
+    pub fn set_cursors(
+        &mut self,
+        values: impl IntoIterator<Item = (String, u64)>,
+        at: SystemTime,
+    ) -> io::Result<()> {
+        let changed: Vec<_> = values
+            .into_iter()
+            .filter(|(key, value)| self.cursor(key) != Some(*value))
+            .map(|(key, value)| Cursor { at, key, value })
+            .collect();
+        if changed.is_empty() {
             return Ok(());
         }
-        let cursor = Cursor {
-            at,
-            key: key.into(),
-            value,
-        };
-        self.append(Entry::Cursor(cursor.clone()))?;
-        self.cursors.insert(cursor.key.clone(), cursor);
+        self.append_all(changed.iter().cloned().map(Entry::Cursor))?;
+        self.cursors
+            .extend(changed.into_iter().map(|c| (c.key.clone(), c)));
         Ok(())
+    }
+
+    /// Only the next compaction takes the dropped ones out of the journal; a
+    /// restart before it reads them back.
+    pub fn retain_cursors(&mut self, keep: impl Fn(&str) -> bool) {
+        self.cursors.retain(|key, _| keep(key));
     }
 
     pub fn put(&mut self, job: &Job) -> io::Result<()> {
