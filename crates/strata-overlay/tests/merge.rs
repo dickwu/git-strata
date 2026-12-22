@@ -613,6 +613,25 @@ fn a_rename_that_a_change_cannot_follow() {
     );
 }
 
+/// With two files of one content, the sides can differ in which of them became
+/// the new one. The files they come to are what counts.
+#[test]
+fn twins_that_both_sides_moved_are_no_conflict() {
+    let w = World::with(|m| {
+        put(m, "a.txt", &lines(20, &[]));
+        put(m, "twin.txt", &lines(20, &[]));
+    });
+    let from = state(&w, &[]);
+    let both = state(&w, &[("new.txt", Was("a.txt")), ("twin.txt", Gone)]);
+    for old in ["a.txt", "twin.txt"] {
+        let one = state(&w, &[("new.txt", Was(old))]);
+        for sides in [[&from, &both, &one], [&from, &one, &both]] {
+            let (_, made) = clean(&w, sides);
+            assert_eq!(made.keys().collect::<Vec<_>>(), ["new.txt"], "{old}");
+        }
+    }
+}
+
 /// Two empty files being equal says nothing about one being the other.
 #[test]
 fn empty_files_are_not_renamed() {

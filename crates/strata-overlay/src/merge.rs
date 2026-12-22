@@ -252,18 +252,9 @@ impl<'a> View<'a> {
         let mut raw = BTreeMap::new();
         for p in paths {
             let state = self.at(p);
-            if state == side(from, p) {
-                continue;
+            if state != side(from, p) {
+                raw.insert(p.clone(), raw_of(state, self.staged(p)));
             }
-            let state = match state {
-                None => Raw::Absent,
-                Some((blob, mode)) => Raw::Present {
-                    blob,
-                    mode,
-                    staged: self.staged(p),
-                },
-            };
-            raw.insert(p.clone(), state);
         }
         raw
     }
@@ -448,7 +439,7 @@ impl Merger<'_> {
     }
 
     /// `old` was moved by one side or by both. When nothing is decided here,
-    /// its two names are judged as the two paths they are.
+    /// its names are judged as the paths they are.
     fn renamed(
         &mut self,
         old: &RepoPath,
@@ -461,6 +452,12 @@ impl Merger<'_> {
             ours: by_ours.map_or(old, |m| &m.to),
             theirs: by_theirs.map_or(old, |m| &m.to),
         };
+        // Of several files with one content, each side may have moved another
+        // one. Where both came to the same files, that does not matter.
+        let agree = |p: &RepoPath| self.ours.at(p) == self.theirs.at(p);
+        if [at.from, at.ours, at.theirs].into_iter().all(agree) {
+            return Ok(());
+        }
         // `still` is the file on the side that did not move it, `taken` what
         // that side has at the new name.
         let (still, moved, taken) = match (by_ours, by_theirs) {
@@ -706,17 +703,7 @@ impl Merger<'_> {
     fn finish(mut self, onto: &BaseGen) -> Result<Merge> {
         let changes = |of: &BaseManifest| {
             let differ = self.fin.iter().filter(|(p, state)| side(of, p) != **state);
-            let raw = differ.map(|(p, state)| {
-                let raw = match state {
-                    None => Raw::Absent,
-                    Some((blob, mode)) => Raw::Present {
-                        blob: blob.clone(),
-                        mode: *mode,
-                        staged: self.staged(p),
-                    },
-                };
-                (p.clone(), raw)
-            });
+            let raw = differ.map(|(p, state)| (p.clone(), raw_of(state.clone(), self.staged(p))));
             classify(onto, of, &raw.collect(), self.opts.folds())
         };
         let overlay = changes(&self.ours.base.manifest);
@@ -761,6 +748,14 @@ impl Merger<'_> {
 
 fn blob_of(state: Side) -> Option<BlobId> {
     state.map(|(blob, _)| blob)
+}
+
+/// `state` as a difference. `staged`: the index has the file.
+fn raw_of(state: Side, staged: bool) -> Raw {
+    match state {
+        None => Raw::Absent,
+        Some((blob, mode)) => Raw::Present { blob, mode, staged },
+    }
 }
 
 /// The path itself and every directory it is in.
