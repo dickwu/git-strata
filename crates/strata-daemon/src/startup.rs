@@ -876,9 +876,10 @@ impl<'a> Daemon<'a> {
                 return Ok(None);
             }
             reconciling(Some((reconcile_done, repo)));
+            // Nobody else writes yet, so it goes easy on nobody.
             if let Err(e) = core
                 .locks
-                .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
+                .with_repo(repo, || core.store.gc_repo_alone(repo, GC_KEEP).map(|_| ()))
             {
                 core.warnings.add(DaemonWarning::VerifyFailed {
                     message: format!("gc {repo}: {}", e.message),

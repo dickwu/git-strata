@@ -87,5 +87,5 @@
 | [publish.md](modules/publish.md) | 37 | 0 |
 | [search.md](modules/search.md) | 10 | 10 |
 | [session.md](modules/session.md) | 35 | 0 |
-| [store.md](modules/store.md) | 86 | 86 |
-| 合计 | 481 | 367 |
+| [store.md](modules/store.md) | 97 | 97 |
+| 合计 | 492 | 378 |

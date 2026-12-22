@@ -1,14 +1,15 @@
-//! Deletes without the engine's foreign-key checks (store.md §5.1, §5.11).
-//! For every deleted row the engine looks for rows that still refer to it, and
-//! without an index on exactly the columns of the foreign key it reads the
-//! whole table for that.
+//! How gc and the archiver delete rows (store.md §5.11): without the engine's
+//! foreign-key checks, and without keeping other writers waiting. For every
+//! deleted row the engine looks for rows that still refer to it, and without an
+//! index on exactly the columns of the foreign key it reads the whole table for
+//! that.
 mod support;
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use strata_store::{ArchiveConfig, Seam, Store};
-use strata_types::{BaseGen, TreeOid};
+use strata_store::{ArchiveConfig, GcReport, Result, Seam, Store};
+use strata_types::{BaseGen, BlobId, Checkpoint, CheckpointReason, SessionId, TreeOid};
 use support::world::*;
 use support::*;
 
@@ -285,4 +286,169 @@ fn the_foreign_keys_that_need_a_scan_are_known() {
         .collect();
     scanned.sort();
     assert_eq!(scanned, SCANNED);
+}
+
+/// The transactions of a gc follow each other closely, and the lock they take
+/// is not fair: a write that waits for it would mostly lose.
+#[test]
+fn a_write_that_waits_goes_before_the_next_batch() {
+    let env = env();
+    let s = env.open();
+    world(&env, &s);
+    let blob = s.put_bytes(b"content").unwrap();
+    let old = make_session(&env, &s, "s-deletedd", None, utc_time(JAN));
+    for call in ["1", "2", "3", "4"] {
+        record_cp(&s, &old, call, &blob, utc_time(JAN));
+    }
+    remove_session(&s, &old, utc_time(JAN));
+    // One of them makes a transaction.
+    s.arm(Seam::GcBatchRows { rows: 2 });
+    s.arm(Seam::GcPauseAfterBatch { n: 1 });
+    thread::scope(|sc| {
+        let gc = sc.spawn(|| s.gc(Duration::ZERO));
+        s.wait_paused();
+        // The second batch stops with the lock in its hand.
+        s.arm(Seam::PauseBeforeCommit);
+        s.arm(Seam::GcPauseAfterBatch { n: 3 });
+        s.release();
+        s.wait_paused();
+        let write = sc.spawn(|| record_cp(&s, &sid(), "call", &blob, utc_time(JAN)));
+        let begun = Instant::now();
+        while s.waiting_writers() == 0 {
+            assert!(begun.elapsed() < Duration::from_secs(60), "nobody waits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        s.release();
+        s.wait_paused();
+        assert_eq!(checkpoints_left(&s, &sid()), [1]);
+        assert_eq!(checkpoints_left(&s, &old), [1]);
+        s.release();
+        write.join().unwrap();
+        assert_eq!(gc.join().unwrap().unwrap().sessions, 1);
+    });
+}
+
+/// How many files each checkpoint has that session `id` has left. Reading one
+/// that lacks some of them is an error.
+fn checkpoints_left(s: &Store, id: &SessionId) -> Vec<usize> {
+    let left = s.checkpoints(id, None).unwrap();
+    left.iter()
+        .map(|c| s.checkpoint(id, c.id).unwrap().entries.len())
+        .collect()
+}
+
+/// A checkpoint of `files` files.
+fn large_cp(s: &Store, id: &SessionId, blob: &BlobId, files: usize) {
+    let cp = Checkpoint {
+        id: cid(1),
+        session: id.clone(),
+        repo: repo(),
+        base: gen1(),
+        at: utc_time(JAN),
+        reason: CheckpointReason::Manual {
+            message: "large".into(),
+        },
+        entries: (0..files).map(|i| added(&format!("f{i}"), blob)).collect(),
+    };
+    s.record_checkpoint(cp).unwrap();
+}
+
+/// Run `gc`, and `act` while it pauses after its first transaction.
+fn after_one_batch(s: &Store, gc: fn(&Store) -> Result<GcReport>, act: impl FnOnce()) -> GcReport {
+    s.arm(Seam::GcPauseAfterBatch { n: 1 });
+    thread::scope(|sc| {
+        let gc = sc.spawn(|| gc(s));
+        s.wait_paused();
+        act();
+        s.release();
+        gc.join().unwrap().unwrap()
+    })
+}
+
+#[test]
+fn a_run_begins_with_a_thousand_rows_and_whole_checkpoints() {
+    let env = env();
+    let s = env.open();
+    world(&env, &s);
+    let blob = s.put_bytes(b"content").unwrap();
+    let [archived, deleted] = ["s-archived", "s-deletedd"].map(|id| {
+        let id = make_session(&env, &s, id, None, utc_time(JAN));
+        for files in [700, 700, 1_500, 10] {
+            large_cp(&s, &id, &blob, files);
+        }
+        id
+    });
+    fill(&env, |c| tree(c, "app", '2', 2_500));
+
+    let r = after_one_batch(
+        &s,
+        |s| s.gc_repo(&repo(), Duration::ZERO),
+        || assert_eq!(trees(&env), [('1', 0), ('2', 1_500)]),
+    );
+    assert_eq!(r.base_trees, 1, "{r:?}");
+    remove_session(&s, &deleted, utc_time(JAN));
+    let r = after_one_batch(
+        &s,
+        |s| s.gc(Duration::ZERO),
+        || assert_eq!(checkpoints_left(&s, &deleted), [1_500, 10]),
+    );
+    assert_eq!(r.sessions, 1, "{r:?}");
+
+    // The first rows go together with the entry in the index of the archive.
+    remove_session(&s, &archived, utc_time(JAN));
+    let cfg = ArchiveConfig {
+        retention_secs: 86_400,
+        ..ArchiveConfig::default()
+    };
+    let begun = || s.is_archived(&archived).unwrap();
+    s.archive_cold_sessions(&cfg, utc_time(NOW), &begun)
+        .unwrap();
+    assert_eq!(checkpoints_left(&s, &archived), [1_500, 10]);
+}
+
+/// It holds the lock of its repo, and commands give up on that after 30 s.
+#[test]
+fn a_gc_of_one_repo_hurries_after_ten_seconds() {
+    let env = env();
+    let s = env.open();
+    fill(&env, |c| tree(c, "app", '2', 8_000));
+    // Without hurry it deletes 1,000 files, at most 2,000 and at most 4,000,
+    // so it gets to a fourth batch, where nobody releases it.
+    s.arm(Seam::GcPauseAfterBatch { n: 4 });
+    let r = after_one_batch(
+        &s,
+        |s| s.gc_repo(&repo(), Duration::ZERO),
+        || thread::sleep(Duration::from_secs(10)),
+    );
+    assert_eq!(r.base_trees, 1, "{r:?}");
+}
+
+/// The daemon serves nobody before the first gc of each repo is done, and
+/// every put and checkpoint waits until a gc is done with the blobs.
+#[test]
+fn what_everybody_waits_for_is_deleted_in_large_batches() {
+    let env = env();
+    let s = env.open();
+    fill(&env, |c| {
+        tree(c, "app", '2', 1_500);
+        let q = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) \
+                 INSERT INTO blobs SELECT printf('%064d', i), 1, 1 FROM n";
+        assert_eq!(c.execute(q, ()).unwrap(), 1_500);
+    });
+    let r = after_one_batch(
+        &s,
+        |s| s.gc_repo_alone(&repo(), Duration::ZERO),
+        || assert_eq!(trees(&env), []),
+    );
+    assert_eq!(r.base_trees, 1, "{r:?}");
+    let r = after_one_batch(
+        &s,
+        |s| s.gc(Duration::ZERO),
+        || {
+            let blobs = "SELECT count(*) FROM blobs";
+            let left: Vec<i64> = query(&bare(&env.db()), blobs, |r| r.get(0));
+            assert_eq!(left, [0]);
+        },
+    );
+    assert_eq!(r.blobs, 1_500, "{r:?}");
 }

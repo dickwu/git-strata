@@ -22,6 +22,7 @@ use serde_json::json;
 use strata_types::{Code, StrataError};
 
 use crate::errors::{NOT_WRITTEN, err, sql};
+use crate::pace::{MOST, Pace};
 use crate::seams::Seam;
 use crate::session_rows::{Checkpoint, PAGED, SESSION_TABLES, checkpoints, delete_some, runs};
 use crate::sql::{Connection, SqlResult, Value, params};
@@ -218,14 +219,16 @@ pub(crate) fn delete_moved(store: &Store, stop: Stop<'_>) -> Result<()> {
         .and_then(|mut st| st.query_map([], |r| r.get(0))?.collect::<SqlResult<_>>())
         .map_err(sqle)
     })?;
+    let mut pace = Pace::new(store);
     for id in left {
         let mut done = false;
         while !done {
             if stop() {
                 return Ok(());
             }
-            done = store.write_deleting_no_fk(OP, |c| {
-                let gone = delete_some(c, &id, store.batch_rows() as i64).map_err(sqle)?;
+            let batch = pace.rows();
+            done = store.write_deleting_no_fk(OP, &mut pace, |c| {
+                let gone = delete_some(c, &id, batch).map_err(sqle)?;
                 Ok(Tx::Commit(gone.all))
             })?;
         }
@@ -239,6 +242,7 @@ pub(crate) struct Mover<'a> {
     shard: Connection,
     pub(crate) shard_id: String,
     path: PathBuf,
+    /// Rows in one transaction of the shard.
     batch: i64,
 }
 
@@ -262,7 +266,7 @@ impl<'a> Mover<'a> {
             shard: shard::open_for_write(shard_id, &path)?,
             shard_id: shard_id.to_string(),
             path,
-            batch: store.batch_rows() as i64,
+            batch: store.seams.batch_rows().unwrap_or(MOST).max(1) as i64,
         })
     }
 
@@ -287,13 +291,15 @@ impl<'a> Mover<'a> {
             std::process::abort();
         }
         self.store.seams.pause_if(&Seam::ArchivePauseBeforeDelete);
-        let moved = self.store.write_deleting_no_fk(OP, |c| {
+        let mut pace = Pace::new(self.store);
+        let batch = pace.rows();
+        let moved = self.store.write_deleting_no_fk(OP, &mut pace, |c| {
             if !eligible(c, id, cutoff)? || snap.differs_from(c, id)?.is_some() {
                 return Ok(Tx::Rollback(None));
             }
             let rows = snap.moved_rows();
             self.index(c, id, now_ns, rows, size)?;
-            delete_some(c, id, self.batch).map_err(sqle)?;
+            delete_some(c, id, batch).map_err(sqle)?;
             Ok(Tx::Commit(Some(rows as u64)))
         })?;
         if moved.is_none() {

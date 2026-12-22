@@ -10,6 +10,7 @@ use strata_types::Code;
 
 use crate::errors::{NOT_WRITTEN, UNCERTAIN, err, poisoned, read_only_handle, sql, too_large};
 use crate::open::pin;
+use crate::pace::Pace;
 use crate::seams::Seam;
 use crate::{Result, Store};
 
@@ -35,7 +36,9 @@ impl Store {
     /// L2, with its connection ready for a new transaction.
     fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>> {
         self.writable()?;
+        let waiting = self.waiters.enter();
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        drop(waiting);
         // Re-check under L2: another writer may have poisoned us meanwhile.
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(poisoned());
@@ -116,13 +119,21 @@ impl Store {
         }
     }
 
+    /// `f` under L2, once those that wait for it had their turn.
+    fn paced<T>(&self, pace: &mut Pace, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        pace.yield_to(&self.waiters);
+        let db = self.lock_writer()?;
+        pace.hold(&db, f)
+    }
+
     /// `write` with the `*_delete_gc_only` triggers open.
     pub(crate) fn write_deleting<T>(
         &self,
         op: &str,
+        pace: &mut Pace,
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
-        self.write(op, |c| with_gc_gate(c, op, f))
+        self.paced(pace, |db| self.write_on(db, op, |c| with_gc_gate(c, op, f)))
     }
 
     /// `write_deleting` without the engine's foreign-key checks. For a deleted
@@ -132,12 +143,13 @@ impl Store {
     pub(crate) fn write_deleting_no_fk<T>(
         &self,
         op: &str,
+        pace: &mut Pace,
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
-        let db = self.lock_writer()?;
-        // Declared after `db`, so dropped before L2 is released.
-        let _off = ForeignKeysOff::new(self, &db, op)?;
-        self.write_on(&db, op, |c| with_gc_gate(c, op, f))
+        self.paced(pace, |db| {
+            let _off = ForeignKeysOff::new(self, db, op)?;
+            self.write_on(db, op, |c| with_gc_gate(c, op, f))
+        })
     }
 
     fn commit_failed(&self, db: &Connection, op: &str, msg: String) -> strata_types::StrataError {
@@ -230,6 +242,9 @@ pub(crate) fn next_seq(c: &Connection, table: &str, limit: &str, op: &str) -> Re
 #[cfg(test)]
 mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Barrier;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     use super::*;
 
@@ -243,7 +258,7 @@ mod tests {
     fn the_checks_are_off_for_one_delete_however_it_ends() {
         let (_dir, st) = store();
         let delete = |end: fn(i64) -> Tx<i64>| {
-            st.write_deleting_no_fk("t", |c| {
+            st.write_deleting_no_fk("t", &mut Pace::new(&st), |c| {
                 c.query_row("PRAGMA foreign_keys", [], |r| r.get(0))
                     .map(end)
                     .map_err(|e| sql(e, "t", NOT_WRITTEN))
@@ -271,11 +286,11 @@ mod tests {
         enforced("a commit");
         assert_eq!(delete(Tx::Rollback), 0);
         enforced("a rollback");
-        st.write_deleting_no_fk::<()>("t", |_| Err(too_large("t")))
+        st.write_deleting_no_fk::<()>("t", &mut Pace::new(&st), |_| Err(too_large("t")))
             .unwrap_err();
         enforced("an error");
         catch_unwind(AssertUnwindSafe(|| {
-            st.write_deleting_no_fk::<()>("t", |_| panic!("in a delete"))
+            st.write_deleting_no_fk::<()>("t", &mut Pace::new(&st), |_| panic!("in a delete"))
         }))
         .unwrap_err();
         enforced("a panic");
@@ -289,7 +304,7 @@ mod tests {
         enforced("a transaction that was left open");
 
         st.seams.arm(Seam::CommitSyncFails);
-        st.write_deleting_no_fk("t", |_| Ok(Tx::Commit(())))
+        st.write_deleting_no_fk("t", &mut Pace::new(&st), |_| Ok(Tx::Commit(())))
             .unwrap_err();
         assert!(st.is_poisoned());
         back_on("a COMMIT that failed");
@@ -299,9 +314,59 @@ mod tests {
     fn nobody_writes_once_the_checks_stay_off() {
         let (_dir, st) = store();
         st.seams.arm(Seam::ForeignKeysStayOff);
-        st.write_deleting_no_fk("t", |_| Ok(Tx::Commit(())))
+        st.write_deleting_no_fk("t", &mut Pace::new(&st), |_| Ok(Tx::Commit(())))
             .unwrap();
         let e = st.write("t", |_| Ok(Tx::Commit(()))).unwrap_err();
         assert_eq!(e.detail.unwrap()["reason"], "poisoned");
+    }
+
+    #[test]
+    fn both_kinds_of_delete_let_others_go_first() {
+        let (_dir, st) = store();
+        let waiting = |_: &Connection| Ok(Tx::Rollback(st.waiters.count()));
+        let lets_others_go_first = |delete: &(dyn Fn(&mut Pace) -> Result<usize> + Sync)| {
+            let other = st.waiters.enter();
+            let called = Barrier::new(2);
+            thread::scope(|sc| {
+                let delete = sc.spawn(|| {
+                    called.wait();
+                    delete(&mut Pace::new(&st)).unwrap()
+                });
+                let begun = Instant::now();
+                called.wait();
+                thread::sleep(Duration::from_millis(50));
+                drop(other);
+                // If this thread was held up, the delete has rightly given up.
+                let in_time = begun.elapsed() < Duration::from_secs(2);
+                assert!(delete.join().unwrap() == 0 || !in_time);
+            });
+        };
+        lets_others_go_first(&|pace| st.write_deleting("t", pace, waiting));
+        lets_others_go_first(&|pace| st.write_deleting_no_fk("t", pace, waiting));
+    }
+
+    #[test]
+    fn whoever_waits_for_the_writer_is_counted() {
+        let (_dir, st) = store();
+        let wait_for = |n: usize| {
+            let begun = Instant::now();
+            while st.waiters.count() != n {
+                assert!(begun.elapsed() < Duration::from_secs(60), "never {n}");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let nothing = |_: &Connection| Ok(Tx::Commit(()));
+        let busy = st.db.lock().unwrap();
+        thread::scope(|sc| {
+            sc.spawn(|| {
+                st.write_deleting("t", &mut Pace::new(&st), nothing)
+                    .unwrap()
+            });
+            wait_for(1);
+            sc.spawn(|| st.write("t", nothing).unwrap());
+            wait_for(2);
+            drop(busy);
+        });
+        assert_eq!(st.waiters.count(), 0);
     }
 }

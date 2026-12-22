@@ -36,6 +36,7 @@ mod gens;
 mod marks;
 mod move_activity;
 mod open;
+mod pace;
 mod purge;
 mod records;
 mod retire;
@@ -77,6 +78,7 @@ pub struct Store {
     pub(crate) read_only: bool,
     /// The writer connection (read-only handles: a query-only connection).
     pub(crate) db: Mutex<Connection>,
+    pub(crate) waiters: pace::Waiters,
     /// Commits of this handle (`Store::write`), counted under L2.
     pub(crate) commits: AtomicU64,
     pub(crate) readers: Mutex<Vec<Connection>>,
@@ -200,6 +202,11 @@ impl Store {
     pub fn db_reads(&self) -> u64 {
         let v = vfs::counters(&self.db_path().to_string_lossy());
         v.reads.load(Ordering::SeqCst)
+    }
+
+    /// Threads that wait for the writer connection.
+    pub fn waiting_writers(&self) -> usize {
+        self.waiters.count()
     }
 
     /// Arm a seam for the next `Store::open` on this thread. Needed for

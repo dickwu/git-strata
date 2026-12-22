@@ -19,7 +19,7 @@ cli 只在连不上 socket 时自己打开 `Sessions`（只读）。daemon 在�
 
 | 模块 | daemon 调用的 | 不调用的 |
 | --- | --- | --- |
-| store @08ffa53 | `Store::open(root, checkouts)`、`open_read_only`（cli 在 daemon 不在时）、`is_poisoned`、`close`、`quick_check`、`open_publishes`、`gc_repo`、`last_gc_report` | 不写 SQL，不把钉住的三个 flag 放进 store |
+| store @08ffa53 | `Store::open(root, checkouts)`、`open_read_only`（cli 在 daemon 不在时）、`is_poisoned`、`close`、`quick_check`、`open_publishes`、`gc_repo`、`gc_repo_alone`（启动时）、`last_gc_report` | 不写 SQL，不把钉住的三个 flag 放进 store |
 | session @a324f9c | `Sessions::open` 一次；`new`、`remove`、`ensure_base`、`ensure_base_for`、`move_workspace`、`resolve_failed_move`、`status`、`recover`、`leftovers`、`select`、`resolve` | 调 `new`、`remove`、`ensure_base`、`ensure_base_for`、`resolve_failed_move` 时不持有 repo 写锁（它们自己取，锁不可重入） |
 | deps @dafdefc | `ensure`、`build`、`ensure_target`、`observe_main`、`publish_chain`、`main_tip`、`propose`、`plan_rollout`、`record_rollout`、`open_proposals`、`get_proposal`、`open_files`；实现 `RepoWriteLock`，给出 `InstallEnv` | 不在持有队列或 repo 锁时等建造锁 |
 | gitio @1cd5ac5 | 每个 repo 一个 `Git::open`（主 checkout）；`fetch`、`read_ref`、`update_ref`、`merge_base`、`is_ancestor`、`push`、`shadow_drift`、`shadow_at` | 不调用 `Git::command`（crate 私有）。不修影子仓库 |
@@ -437,7 +437,7 @@ value; workers should use the accessor for subsequent passes.
 6. `Store::open(paths.store(), checkouts)`，`checkouts` 是配置里的主 checkout。它自己看 `store/clean-shutdown`：标记不在就跑 `quick_check`，不是 `ok` 则返回 `Corrupt`。daemon 不另跑，返回 `Corrupt` 就不听 socket。不建 `daemon.clean`。
 7. 每个 repo `Git::open(主 checkout)`。`repo_id` 撞车 → `NameTaken`，不听 socket。
 8. `Sessions::open` 一次。之后不再开。
-9. `session::recover`。然后才 gc：每个 repo 依次，持该 repo 的写锁调 `gc_repo(repo, GC_KEEP)`，再放开。gc 失败记进告警，不因此不听 socket。
+9. `session::recover`。然后才 gc：每个 repo 依次，持该 repo 的写锁调 `gc_repo_alone(repo, GC_KEEP)`（这时还没有别人写，不用让谁先进，store.md §5），再放开。gc 失败记进告警，不因此不听 socket。
 10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。然后逐个 repo 用本地的跟踪 ref 核对 `Unknown` 行（publish.md §6，不联网，只能证明落地）；剩下的由 `daemon_status` 从 store 报出。再看一遍没移除的会话的根目录，把发布已不在跑的 `.strata-publish-<repo>-<id>` 报成 `PublishStagingLeft`。不调用 `git push`，不重放。
 11. 隔离区非空，或 `worktrees` 不是目录 → `Quarantine` 告警，stderr 一行。
 12. 然后才 bind socket、听。
@@ -1914,12 +1914,15 @@ next ones `interval_secs`. The thread looks at the config every second, so a
 reload of `[store.archive]` (config.md §2.8) counts at once: a shorter interval
 does not wait for the old one to end, and `enabled = false` stops the passes.
 It also closes the shards that `archive_show` opened and nobody uses any more.
+The thread runs at normal priority, although nobody waits for its result:
+while it deletes rows, every other write to the store waits for it. Copying to
+the shards and compaction run on the same thread, at the same priority.
 
 A pass is a background pass (`store_archive`): it does not start while a drain
 lease exists, and a drain or a shutdown ends it after the transaction that is
-running. When it finds a gc running it tries again after a minute. What a pass
-could not move is logged as a warning, once for each session or shard: it fails
-again in every pass.
+running or waits for its turn. When it finds a gc running it tries again after a
+minute. What a pass could not move is logged as a warning, once for each session
+or shard: it fails again in every pass.
 
 The feature `store.archive` announces the four `archive_*` methods and the
 `[store.archive]` table. `archive_run` is a write method; it runs one pass on the

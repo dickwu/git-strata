@@ -75,7 +75,7 @@ apfs.md（@1e723f2，module-rulings 的"apfs names committed at sdd/task-4 1e723
 | deps | `deps_dir`、`deps_staging_dir`、增补 4 定名的八个写方法与五个读方法 |
 | session | `base_dir`、`record_base_gen`、`has_base_gen`、`manifest`、`retire_dir`（含第 7 行的基线暂存）；会话、工作区、种子、意图的写与读（§3 的"会话与工作区"一组）。投影写工作区经 overlay（增补 3"Projection"）。种子从主 checkout 克隆（session.md §5.3），携带经 `clone_from_rooted`（module-rulings 的"Carry is not a capture"），都不经 blob 存储，所以 session 不调 `put_blob_rooted` 与按路径的 `get_blob`；往会话树里写 blob 内容时用 `get_blob_rooted`（增补 8，session.md @853fdf8 里没有这样的地方） |
 | publish | `record_publish`、`set_publish_phase`、`record_ref_change`、`ref_changes`、`publish_record`、checkpoint 的读、`read_blob` |
-| daemon | `open`、`close`、`is_poisoned`、`quick_check`、`manifest`（组成 overlay 的 `Base`，overlay.md §2）、`gc`、`gc_repo`、`last_gc_report`、`open_publishes`，以及 status 要的读 |
+| daemon | `open`、`close`、`is_poisoned`、`quick_check`、`manifest`（组成 overlay 的 `Base`，overlay.md §2）、`gc`、`gc_repo`、`gc_repo_alone`、`last_gc_report`、`open_publishes`，以及 status 要的读 |
 | cli | daemon 不在时用 `open_read_only` 加读（design §5） |
 
 search 不直接调用，它从 overlay 拿 `Overlay`；层次上允许，search.md 需要时可以读。
@@ -476,6 +476,9 @@ impl Store {
     /// 码：ReadOnly、Busy、Unknown（同 gc）。
     pub fn gc_repo(&self, repo: &RepoName, keep: Duration) -> Result<GcReport>;
 
+    /// 同 `gc_repo`，给还没有别人写的时候用（daemon 启动时）：大家都在等它做完，所以谁也不让，从头就每批 10 000 行。
+    pub fn gc_repo_alone(&self, repo: &RepoName, keep: Duration) -> Result<GcReport>;
+
     /// 最近一次 gc（scope 为 None）或某个 repo 的 gc_repo 的报告，含中途停下的那一轮。status 用它报出损坏的 blob。
     /// 码：Corrupt、Unknown。
     pub fn last_gc_report(&self, scope: Option<&RepoName>) -> Result<Option<GcReport>>;
@@ -772,7 +775,7 @@ pub enum Seam {
     ScrubBudget { bytes: u64 },
     /// 下一次准备 generation 根目录（清标志、补属主写权限，§5.5、§5.11）时返回这个 errno。
     RetirePrepFails { errno: i32 },
-    /// 之后 gc 每批删的行数上限改为这么多（缺省 10 000），用来造出跨批的情形。
+    /// 之后 gc 与归档每批固定删这么多行（缺省从 1 000 起，按用时调整，§5.11），用来造出跨批的情形。
     GcBatchRows { rows: u64 },
     /// 停住：下一次 gc 或 gc_repo 算完保留集（gc_repo 还已准备好根目录）之后、第一批删行之前停住，直到 release。
     GcPauseBeforeRows,
@@ -834,7 +837,7 @@ impl Store {
 | `retire_dir` | session（会话根、影子仓库、暂存与旧树、旧管理目录、基线暂存）、deps（暂存，可选） | 把目录改名进 trash |
 | `record_checkpoint`、`checkpoint`、`latest_checkpoint`、`checkpoints` | overlay；publish、session、daemon 读 | checkpoint |
 | `record_publish`、`set_publish_phase`、`publish_record`、`open_publishes`、`record_ref_change`、`ref_changes` | publish；daemon（`open_publishes`） | 发布记录与 ref 审计 |
-| `gc`、`gc_repo`、`last_gc_report` | daemon（`recover` 之后；`gc_repo` 持该 repo 的写锁） | 回收 |
+| `gc`、`gc_repo`、`gc_repo_alone`、`last_gc_report` | daemon（`recover` 之后；`gc_repo` 与 `gc_repo_alone` 持该 repo 的写锁） | 回收 |
 
 与上一版相比，这一轮改名或新增、供 deps 与 session 的修订轮使用的方法：`record_base_gen` 改为连清单一起登记（删去 `record_manifest`）；`set_workspace_base` 由 `begin_move`、`set_move_phase`、`set_move_state`、`finish_move`、`fail_move`、`set_old_tree` 取代；`set_lifecycle` 多了 `scene`；新增 `set_session_phase`、`move_intents`、`open_move_intents`、`deps_staging_dir`、`is_poisoned`、`gc_repo`；`record_seeds` 改为按路径的行；deps 的写与读用增补 4 定的名字；`set_deps_main` 改为比较并交换，多一个 `expected`，返回是否写成和现有的行（增补 7）；新增 `put_blob_rooted`，工作区里的捕获都改用它（增补 8）；新增 `get_blob_rooted`，写进会话树的 blob 都改用它（增补 8"get_blob_rooted"）；`retire_dir` 多了第 7 行（基线暂存，module-rulings 的"Base generations are built outside the lock"）；新增 `resolve_move`，`set_move_state` 多了 `conflicts`，`MoveIntent` 多了 `conflicts`（module-rulings 的"Move conflicts persist on the intent"）。
 
@@ -1455,7 +1458,7 @@ in place before release; the subsequent R2 v6 migration is described below.
 store 里的锁（daemon 按 repo 的写锁在 store 之外）：
 
 - **L1 写者守卫**：`<root>/store/LOCK` 以 `O_CREAT | O_RDWR | O_CLOEXEC` 打开，`flock(LOCK_EX | LOCK_NB)`。`open` 取得，`Store` 析构时放开；进程被杀时由内核释放。`O_CLOEXEC` 让 deps 的冷装、publish 的检查这些子进程拿不到这个描述符，daemon 死了锁就放开（增补 4）。
-- **L2 写锁**：`db` 的 `Mutex`，包住每个写事务。事务里只做 SQL；哈希、克隆、同步、对 blob 文件的 `lstat` 都在锁外。同一进程里的第二个写事务在这把 Mutex 上等，不返回 `Busy`：`Busy` 只来自另一个进程，它持有 LOCK（`open`）或 SQLite 的写锁（写事务）。
+- **L2 写锁**：`db` 的 `Mutex`，包住每个写事务。事务里只做 SQL；哈希、克隆、同步、对 blob 文件的 `lstat` 都在锁外。同一进程里的第二个写事务在这把 Mutex 上等，不返回 `Busy`：`Busy` 只来自另一个进程，它持有 LOCK（`open`）或 SQLite 的写锁（写事务）。这把 Mutex 不公平：刚放开又马上来取的线程，能一直把等着的挤在外面。所以 gc 与归档的删行事务取 L2 之前，先让已经在等 L2 的线程进去（`pace.rs`；压缩在等时不算），每个事务最多等 2 秒。`gc_repo` 整轮都持着 repo 写锁，而命令等这把锁至多 30 秒（daemon 的 `LOCK_WAIT`）；磁盘慢时，这样礼让会让一轮多花几倍的时间，所以它开始 10 秒之后就赶着做完：每批 10 000 行，每次最多等 0.1 秒，也不比上一批持 L2 的时间长。大家反正都在等它做完时，gc 从不这样等，每批也是 10 000 行：持着 L3 时（每个 put 与 checkpoint 都要 L3），以及 daemon 启动、还没开始服务时（`gc_repo_alone`）。
 - **L3 blob 闸门**：`RwLock<()>`。put（从建临时克隆起到最后的改名）、get、read、verify、`record_checkpoint`（从核对 blob 文件起到提交）持共享锁；gc 清扫 `store/tmp/` 与 `blobs/`、删除 blob 文件的那几段持独占锁（增补 4"gc guards"）。一个调用只取一次，持有时从不再取：std 的 `RwLock` 读锁不可重入，前面排着等独占锁的 gc 时，第二次取读锁会死锁。
 - **顺序**：repo 写锁在 L3 之前，L3 在 L2 之前（增补 4）。L1 在 Store 的整个生命里持有，不参与这个顺序。压缩先取 `store/READERS` 的独占锁（§5.14），再取 L2；有写事务占着 L2 超过 500 毫秒时，先放开 `READERS`，让只读打开继续。持 L2 时从不去取 L3，也从不只读打开 store；持 L3 时从不去取 repo 写锁，所以不会死锁。
 - SQLite 自己的锁：写事务一律 `BEGIN IMMEDIATE`。读不取 L2：每个读函数从连接池借一个只读连接，在一个读事务里读完。
@@ -1664,7 +1667,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 ### 5.11 `gc(keep)` 与 `gc_repo(repo, keep)`
 
-只有写者能跑（只读 → `ReadOnly`）。daemon 在 `recover` 之后调用：先 `gc`，再对每个 repo 持该 repo 的写锁调 `gc_repo`，一次一个（增补 4 的 T13 一条）。`now` 每轮只取一次。
+只有写者能跑（只读 → `ReadOnly`）。daemon 启动时，在 `recover` 之后对每个 repo 持该 repo 的写锁调 `gc_repo_alone`，一次一个（增补 4 的 T13 一条）；之后的对账与 `gc` 方法同样持锁调 `gc_repo`。`gc` 只在 `gc --store` 时跑，在各 repo 之后。`now` 每轮只取一次。
 
 三条守卫（增补 4"gc guards"），两个方法都遵守：
 
@@ -1672,7 +1675,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 - **(b) 年龄**：没有行的东西（`store/tmp/` 的条目、没有行的 blob 文件、活路径上没有登记的目录、基线暂存）以及要删的 blob 文件，只有年龄超过下限 1 小时才动；年龄按 mtime 与 ctime 中较晚的那个算（`Attrs::last_changed`）。只看 mtime 是错的：clonefile 复制源文件的 mtime，改名只更新 ctime（2026-10-22 实测：克隆体带着 2020 年的 mtime、ctime 是当下；目录改名之后 mtime 不变、ctime 更新）。trash 的条目按名字里的时刻（改名进来的时间）算。下限与 `keep` 无关 [我的决定]；测试用 `Seam::AgeFloor` 改小它。
 - **(c) 有引用的 generation**：登记过、仍被引用的基线 generation 与依赖集不删（下面的保留集）。
 
-删行一律分批：每批一个写事务，约 10 000 行 [我的决定]（测试用 `Seam::GcBatchRows` 改小；一个 checkpoint 的条目从不拆到两批里，所以大的 checkpoint 会超过这个数），先删子行再删父行（schema 没有级联，§4.3）；每批开始时打开 `strata_gc_active`，提交后关掉；批与批之间放开 L2，checkpoint 照常进行。每批在自己的写事务里重新核对（裁定 T6）：这一批要删的每一行，第 1 步的保留条件按事务里读到的当前行重算一次，仍然可删才删。第 1 步的快照之后才写下的引用因此在删之前就被看到。`gc_repo` 这边，不持 repo 写锁也能写下钉子的只有 `create_session`（session 遇到 `InvalidInput` 会重试）与 deps 在 `observe_main` 和落地之外的提议写（例如会话的草稿提议）；`begin_move`、`set_deps_main` 与 `promote_proposal` 都在 repo 写锁里跑，`gc_repo` 持着同一把锁，它们不会和它交错。`gc` 这边，R 里的会话都已 Removed：往会话里添行的写（`record_checkpoint`、`begin_move`、`record_seeds`）点名 Removed 的会话都被拒绝，唯一能钉住会话的 `record_publish` 也返回 `NoSuchSession`（module-rulings 的"A Removed session takes no new pins"），所以 R 在快照之后既不会多出行，也不会多出钉子：一个会话的行可以跨几批删，没有哪个发布能落在两批之间、钉住一个 checkpoint 已经删掉的会话。重新核对留着兜底：重算之后被钉住的行这一轮不删，它的目录也不挪，下一轮从头算；测试用 `Seam::GcPauseBeforeRows` 停在第一批之前、`Seam::GcPauseAfterBatch` 停在两批之间，在那里写下这样的引用。批提交之后才写下的引用不会指向已删的行：`create_session`、`begin_move` 与 `record_checkpoint` 都要求基线已登记，否则 `InvalidInput`；提议的 `to_set` 与 `deps_main` 不查登记，指向的依赖集若已回收，由 deps 按 deps.md 处理（`deps_set` 读到 `None`）。锁的顺序见本节开头：repo 写锁（`gc_repo`，daemon 持有）→ L3（只在 blob 与 tmp 那几段）→ L2（每批）。
+删行一律分批，每批一个写事务，先删子行再删父行（schema 没有级联，§4.3）。一轮的第一批 1 000 行，以后每批的行数按上一批持 L2 的时间（COMMIT 也算在内）调整，目标是 0.1 秒左右：最少 1 000 行，最多 10 000 行，一次至多翻倍 [我的决定]（`pace.rs`；测试用 `Seam::GcBatchRows` 固定成更小的数）。一个 checkpoint 的条目从不拆到两批里，所以大的 checkpoint 会超过这个数。`gc_repo` 开始 10 秒之后、`gc` 持着 L3 时、daemon 启动时，每批直接取 10 000 行（见本节开头）。磁盘慢到一次 COMMIT 就要 0.1 秒以上时，每批停在 1 000 行：别的写每次等得短了，`gc` 与归档的总时间却更长，而 `gc` 整轮都占着 `gc_running` 与 `moving`，这期间 `gc_repo` 与归档得到 `Busy`。每批开始时打开 `strata_gc_active`，提交后关掉；批与批之间放开 L2，让等着的写先进去（见本节开头），checkpoint 照常进行。每批在自己的写事务里重新核对（裁定 T6）：这一批要删的每一行，第 1 步的保留条件按事务里读到的当前行重算一次，仍然可删才删。第 1 步的快照之后才写下的引用因此在删之前就被看到。`gc_repo` 这边，不持 repo 写锁也能写下钉子的只有 `create_session`（session 遇到 `InvalidInput` 会重试）与 deps 在 `observe_main` 和落地之外的提议写（例如会话的草稿提议）；`begin_move`、`set_deps_main` 与 `promote_proposal` 都在 repo 写锁里跑，`gc_repo` 持着同一把锁，它们不会和它交错。`gc` 这边，R 里的会话都已 Removed：往会话里添行的写（`record_checkpoint`、`begin_move`、`record_seeds`）点名 Removed 的会话都被拒绝，唯一能钉住会话的 `record_publish` 也返回 `NoSuchSession`（module-rulings 的"A Removed session takes no new pins"），所以 R 在快照之后既不会多出行，也不会多出钉子：一个会话的行可以跨几批删，没有哪个发布能落在两批之间、钉住一个 checkpoint 已经删掉的会话。重新核对留着兜底：重算之后被钉住的行这一轮不删，它的目录也不挪，下一轮从头算；测试用 `Seam::GcPauseBeforeRows` 停在第一批之前、`Seam::GcPauseAfterBatch` 停在两批之间，在那里写下这样的引用。批提交之后才写下的引用不会指向已删的行：`create_session`、`begin_move` 与 `record_checkpoint` 都要求基线已登记，否则 `InvalidInput`；提议的 `to_set` 与 `deps_main` 不查登记，指向的依赖集若已回收，由 deps 按 deps.md 处理（`deps_set` 读到 `None`）。锁的顺序见本节开头：repo 写锁（`gc_repo`，daemon 持有）→ L3（只在 blob 与 tmp 那几段）→ L2（每批）。
 
 **删会话的行与基线清单时不用引擎的外键检查** [我的决定]（`write_deleting_no_fk`；归档搬走会话时也这样删，§5.13）。引擎每删一行父行，都要到子表里找还引用它的行。子表上没有恰好建在外键那几列上的索引时（多一列也不行；引用自己的表有索引也不用），它就持着 L2 把整张子表读一遍：删一个小的基线清单要读完所有 repo 的 `manifest_entries`，删一个 checkpoint 要读完所有会话的 `overlay_entries`。这两类删除因此自己保证不留下没有父行的行，而且都在删父行的那个事务里：会话的行照 `SESSION_TABLES` 从子到父删净；基线清单先核对没有 generation 引用它，等 `manifest_entries` 里查不到它的条目了，才删 `base_trees` 那一行。基线 generation、依赖集、blob、提议与尝试照旧由引擎检查：前三者有对得上的索引，删 blob 还要靠它兜底。哪些外键会引出全表扫描，由测试 `the_foreign_keys_that_need_a_scan_are_known` 逐条列死：迁移添了新的一条，就给它建索引，或者也照这样删。已经这样删的两类没有引擎兜底，所以引用 `sessions` 或 `base_trees` 的表也由测试列死：迁移添了一张，对应的删除就得连它一起处理，有索引也一样。
 
@@ -1723,7 +1726,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 为什么分 repo、为什么持锁：session 与 deps 都在该 repo 的写锁里把目录改名进 `bases/`、`deps/` 并登记，`gc_repo` 在同一把锁里做决定、挪目录，两者不会交错（增补 4）；年龄守卫是第二道防线。基线在锁外建，建造中的暂存只有年龄守卫护着（守卫 (a) 末尾）。
 
-中途失败：任何一步 I/O 失败就停下。已提交的批次有效，已经挪进 trash 的目录留在 trash 里；store 尽力追加一行 `outcome = 'partial'` 的 `gc_runs`（报告里带 `error`），然后返回 `Unknown`（`outcome = "partial"`）。写者已中毒或库本身写不进去时，就只有返回值。daemon 把返回的错误留在内存里并在 status 里报出；重启之后 `last_gc_report` 读得到记下的那一轮（M9）。下一轮从头算保留集、接着做，不回滚、不重放已删的东西。
+中途失败：任何一步 I/O 失败就停下。已提交的批次有效，已经挪进 trash 的目录留在 trash 里；store 尽力追加一行 `outcome = 'partial'` 的 `gc_runs`（报告里带 `error`），然后返回 `Unknown`（`outcome = "partial"`）。写者已中毒或库本身写不进去时，就只有返回值。daemon 把返回的错误留在内存里并在 status 里报出；重启之后 `last_gc_report` 读得到记下的那一轮（M9）。下一轮从头算保留集、接着做，不回滚、不重放已删的东西。停在两批之间时，超过 1 000 个文件的清单可能只删了一部分：下一轮删完它之前，读它、或者再给它登记 generation，得到 `Corrupt`（`bad_row`）。
 
 ### 5.12 复杂度与验收数字
 
@@ -1736,7 +1739,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 | `record_checkpoint` | O(条目数) 次插入、O(不同 blob 数) 次 `lstat`（L2 之外）加 1 次 `F_FULLFSYNC` | L2 只持几毫秒 |
 | `record_base_gen` | O(清单条目数) | 一个事务；tool 量级（约 1 万个文件）几十毫秒，只在建新基线时 |
 | `checkpoint` 读 | O(条目数) | 一个读事务 |
-| `gc`、`gc_repo` | O(行数 + blob 文件数 + 扫描预算) | 分批，不长时间挡住写：删会话与基线清单时，读多少页只取决于删哪些行，与库里别的行有多少无关；有几种行每删一行还要读遍一两张小表：blob 是 `sync_report`，基线 generation 是 `move_intents`，依赖集是 `deps_proposals`，提议是 `deps_proposals` 与 `deps_auto`；删一行 `gc_runs` 要读遍它自己，它每跑一轮 `gc_repo` 多一行，只有 `gc` 删，所以隔得越久才跑 `gc`，这一步越慢；blob 与 tmp 两段持 L3 独占锁，每批至多 10 000 个文件 |
+| `gc`、`gc_repo` | O(行数 + blob 文件数 + 扫描预算) | 分批，不长时间挡住写：每批以持 L2 0.1 秒为目标，§5.11 的几种例外除外（磁盘慢时，一次 COMMIT 就可能更久）。删会话与基线清单时，读多少页只取决于删哪些行，与库里别的行有多少无关；有几种行每删一行还要读遍一两张小表：blob 是 `sync_report`，基线 generation 是 `move_intents`，依赖集是 `deps_proposals`，提议是 `deps_proposals` 与 `deps_auto`；删一行 `gc_runs` 要读遍它自己，它每跑一轮 `gc_repo` 多一行，只有 `gc` 删，所以隔得越久才跑 `gc`，这一步越慢；blob 与 tmp 两段持 L3 独占锁，每批至多 10 000 个文件 |
 | `open`（已有的库） | O(schema)；上次没有正常关闭时加 `quick_check` 的 O(库大小) | 只在 daemon 启动时 |
 | `quick_check()` | O(库大小) | 按需 |
 
@@ -1783,10 +1786,13 @@ with deleting them. `publishes`, `publish_items` and `refs_audit` rows are
 copied, never deleted from `store.db`. A session that changed in between stays
 for the next pass, and its copy is deleted.
 
-Steps 2 and 5 handle about 10 000 rows per transaction, as gc does, and always
-whole checkpoints, so that a session that is half deleted can still be read. The
-engine holds a whole transaction in memory when it commits, and every other
-writer waits for the one that is running on `store.db`.
+Step 2 handles about 10 000 rows per transaction, because the engine holds a
+whole transaction in memory when it commits. Every other writer waits for the
+transactions of steps 4 and 5, so these delete as little at a time as those of
+gc and let waiting writers go first in the same way (§5.11). The one of step 4
+also compares the rows and counts the checkpoint entries of the whole session,
+however large it is. All of them take whole checkpoints, so that a session that
+is half deleted can still be read.
 
 What cannot be moved is listed in the report's `failed` as
 `{shard_id, session_id, error}`, stays as it was, and does not end the pass.
@@ -2087,6 +2093,17 @@ types.md 把 `detail` 的形状交给返回它的模块。store 的 `detail` 都
 | `no_delete_leaves_a_row_without_its_parent` | 归档与 `gc` 各处理一个在每张表里都有行的会话之后，照 schema 逐个外键查询，没有哪一行缺父行；手工删掉 `archive_shards` 之后，同样的查询报出 `archived_sessions` | 新增 |
 | `the_checks_are_off_for_one_delete_however_it_ends` | `write_deleting_no_fk` 里 `foreign_keys` 是 0；提交、回滚、出错、panic、上一个写事务没有关掉、COMMIT 失败之后都回到 1，缺父行的插入又被拒绝 | 新增 |
 | `nobody_writes_once_the_checks_stay_off` | `ForeignKeysStayOff` 在设回之前先开一个事务，引擎就不理会这次设置：删除本身成功，此后的写返回 `Unknown`（`poisoned`） | 新增 |
+| `a_write_that_waits_goes_before_the_next_batch` | `gc` 每批删一个 checkpoint，第二批停在 COMMIT 之前，这时另一个线程给别的会话写一个 checkpoint，在 L2 上等：放行之后，第三批提交时这个 checkpoint 已经在了 | 新增 |
+| `a_run_begins_with_a_thousand_rows_and_whole_checkpoints` | 不设 `GcBatchRows`：`gc_repo` 的第一批删掉一个 2 500 个文件的清单里的 1 000 个；`gc` 与归档的第一批都删掉一个会话最旧的两个各 700 个文件的 checkpoint，后面 1 500 个文件与 10 个文件的两个还读得出全部条目 | 新增 |
+| `a_transaction_is_timed_and_its_rows_are_counted` | 一个事务改了多少行（由引擎数）、持了 L2 多久，都记下来：超过 0.1 秒的一批之后，下一批的行数变小 | 新增 |
+| `a_transaction_is_fitted_to_the_time_the_last_one_took` | 按上一批的行数与持 L2 的时间算出下一批的行数：0.1 秒为目标，1 000 到 10 000 行，至多翻倍；行数不满的一批只有慢了才算数；`GcBatchRows` 设的数不变；赶着做完的一轮每批 10 000 行 | 新增 |
+| `a_list_is_taken_in_parts_of_the_current_size` | 一串要删的 id 按当时的行数一段一段取，取到最后一个为止 | 新增 |
+| `a_run_goes_on_once_nobody_waits` | 等 L2 的线程都进去了，删行的一方马上接着跑 | 新增 |
+| `a_run_does_not_wait_for_ever` | 一直有人等时，每次最多等 2 秒；`gc_repo` 开始 10 秒之后最多等 0.1 秒，也不比上一批持 L2 的时间长；大家都在等它做完时不等 | 新增 |
+| `a_gc_of_one_repo_hurries_after_ten_seconds` | `gc_repo` 删一个 8 000 个文件的清单，第一批之后停 10 秒：一共不到四批就删完 | 新增 |
+| `what_everybody_waits_for_is_deleted_in_large_batches` | 一个 1 500 个文件的清单、1 500 个没有引用的 blob：`gc_repo_alone` 与 `gc` 各用一批就删完 | 新增 |
+| `both_kinds_of_delete_let_others_go_first` | `write_deleting` 与 `write_deleting_no_fk` 都等到没有线程在等 L2 才开始 | 新增 |
+| `whoever_waits_for_the_writer_is_counted` | L2 被占着时，等它的写与删都算在内；进去之后就不算了 | 新增 |
 | `gc_retires_stale_base_staging` | `bases/<repo>/.staging/` 下放一个过了年龄下限的暂存（里面有 `tree/` 与 gitio 的 `.export-tree-<nonce>/`）和一个刚建的暂存：`gc_repo` 把旧的挪进 trash（`dirs_retired` 加 1），刚建的原样；名字不是 32 位小写十六进制的条目、`deps/<repo>/.staging/` 下的东西都原样；`bases/<repo>/.staging/` 变空之后也不删。暂存被挪走之后，用它的路径做的改名（建造者登记时的那一步）得到 `NoSuchPath`，`bases/<repo>/<tree>/` 下没有出现任何东西 | 新增 |
 | `gc_sweeps_stale_temp_entries` | `store/tmp/` 里放三个过了年龄下限的条目：死掉的 put 留下的克隆体（带着源的 `uchg`：put 停在第 5 步规整之前）、建库剩下的临时库、一个不是 store 建的目录（里面有文件）；`gc` 之后这三个都不在，`tmp_removed` 是 3；没过下限的克隆体留着。第四个条目是一个在 `store/tmp/` 之外还有一个硬链接、又带着 `uchg` 的文件（先建链接、再加标志）：它留在原处，`stuck` 里只有它，两个名字上的 `uchg` 都还在（apfs 只在没有别的名字的 inode 上清标志） | 新增 |
 | `gc_deletes_supersede_chains_across_batches` | `promote_proposal` 让一条号小的提议取代号大的 Pending，再由一条更新的 Pending 取代这条号小的，链里两个方向的引用都有；都决定了、过了 keep，`GcBatchRows { rows: 1 }` 让每批只删一行：gc 删完整条链，没有一批在 COMMIT 时撞上外键；被留下的提议经 `superseded_by` 引用的行留着 | 新增 |
@@ -2099,7 +2116,7 @@ types.md 把 `detail` 的形状交给返回它的模块。store 的 `detail` 都
 | `corrupt_blob_is_reported_never_overwritten` | 已存 blob 被改坏（长度不变）：gc 的完整性扫描把它列进 `corrupt` 并原样保留；同内容再 put 不覆盖它；人把正确的字节写回之后，`verify_blob` 通过，下一轮扫描不再报 | tgrep-core/tests/generations.rs::malformed_metadata_is_rejected_without_overwriting_generation |
 | `gc_report_persisted_for_status` | `gc` 与 `gc_repo` 返回的报告与 `last_gc_report(scope)` 读回的相同，重开之后仍能读到；中途停下的一轮（`GcStopAfterRetire`）以 `outcome = 'partial'`、带 `error` 写进 `gc_runs`，`last_gc_report` 读得到它；旧的 gc 记录过了 keep 被删，每个 scope 最新的一行留着 | 新增 |
 
-覆盖：目标模块为 store 的 56 行（3a 45、3c 4、3d 5、3f 2）加裁定改归 store 的 3c L139，共 57 行，全部出现在上表的来源栏里；另引用理由点名 store 的 `—` 行 15 条（3a 2、3b 4、3c 6、3d 2、3e 1），其中 3c:47（`captured_reader_preserves_sealed_bytes_across_install_and_blocks_failed_fold`，理由写"被引用的 blob 由 store 引用计数 gc 保留"）在本轮补引到 `gc_keeps_referenced_generations`。上表共 132 个测试，其中新增 86 个。3b 的 `layerfs-telemetry/tests/platform.rs::retention_expiry_open_reader_and_deletion_failure` 理由写明"不以此为依据"，所以 gc 保留期的测试记为新增。上一版的 `base_gen_requires_registered_tree_and_deps` 改为 `base_gen_requires_registered_deps`：清单不再单独登记，而是随 `record_base_gen` 一起写（M13）。
+覆盖：目标模块为 store 的 56 行（3a 45、3c 4、3d 5、3f 2）加裁定改归 store 的 3c L139，共 57 行，全部出现在上表的来源栏里；另引用理由点名 store 的 `—` 行 15 条（3a 2、3b 4、3c 6、3d 2、3e 1），其中 3c:47（`captured_reader_preserves_sealed_bytes_across_install_and_blocks_failed_fold`，理由写"被引用的 blob 由 store 引用计数 gc 保留"）在本轮补引到 `gc_keeps_referenced_generations`。上表共 143 个测试，其中新增 97 个。3b 的 `layerfs-telemetry/tests/platform.rs::retention_expiry_open_reader_and_deletion_failure` 理由写明"不以此为依据"，所以 gc 保留期的测试记为新增。上一版的 `base_gen_requires_registered_tree_and_deps` 改为 `base_gen_requires_registered_deps`：清单不再单独登记，而是随 `record_base_gen` 一起写（M13）。
 
 ## 8. 实现任务（TDD）
 
@@ -2428,7 +2445,7 @@ design.md 里标 [交给构建者]、落在本模块的事项：
 | `retire_dir` 的持久（§5.5） | 改名之后只对 trash 目录 `F_FULLFSYNC`，源父目录不同步；`gc_repo` 挪目录同样 | 增补 3"Durability"：要扛住断电的目录改名用 F_FULLFSYNC，调用方之后提交的行不会比改名先落盘。源父目录那一侧保证的是"原路径上已经没有它"，store 用不着：掉电之后目录在原路径或在 trash 都合法（§6.3） | 2026-10-22 |
 | gc 守卫 (a) 的范围（§5.11） | 除非终态的意图与尝试外，Unknown 的意图与 Failed 的尝试点名的路径也不碰 | 它们是现场（不变量 6） | 2026-10-22 |
 | 年龄下限与 keep 无关（§5.11） | 固定 1 小时，测试用 `AgeFloor` 改 | 它保护的是 put、改名与登记之间的窗口，与保留期无关 | 2026-10-22 |
-| gc 分批（§5.11） | 每批一个写事务，至多 10 000 行或 10 000 个文件，先子后父 | 不长时间挡住 checkpoint；schema 没有级联 | 2026-10-22 |
+| gc 分批（§5.11） | 每批一个写事务，至多 10 000 行或 10 000 个文件，先子后父；2026-12-22 起行数按用时在 1 000 与 10 000 之间调整，批与批之间让等着的写先进去；`gc_repo` 开始 10 秒之后、持着 L3 时、daemon 启动时例外（§5 的 L2 一条） | 不长时间挡住 checkpoint；schema 没有级联；repo 写锁与 L3 也不能因此持得太久 | 2026-10-22；2026-12-22 |
 | Done 的发布不钉东西（§5.11） | 只有 Running 与 Unknown 的发布钉住它批次里的会话 | Done 之后内容已在 git 里（commit 与 `refs_audit` 记着）；design §7 的"发布记录"由 T15 按增补 4 改写 | 2026-10-22；待 T15 |
 | Failed 的尝试（§5.11） | 暂存还在时，行与暂存都留着 | 暂存是现场 | 2026-10-22 |
 | 旧的 gc 记录（§5.11） | 过了 keep 就删，每个 scope 最新的一行留着 | `last_gc_report` 只要每个 scope 最新的一行 | 2026-10-22 |
