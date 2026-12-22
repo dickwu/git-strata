@@ -19,7 +19,9 @@ use strata_types::{BlobId, Code, DepsSetId, RepoName, RepoPath, StrataError, Tre
 use crate::codec::{from_json, now, ns};
 use crate::errors::{NOT_WRITTEN, PARTIAL, annotate, err, errno, sql, sql_read};
 use crate::open::hex32;
+use crate::rm_state::user_version;
 use crate::seams::Seam;
+use crate::snapshots::{SESSION_UNPINNED, V9, released_before};
 use crate::txn::Tx;
 use crate::{GcPreview, GcReport, Result, StageReport, Store, TrashReport};
 
@@ -29,7 +31,8 @@ const DEFAULT_FLOOR_SECS: u64 = 3600;
 const DEFAULT_SCRUB_BYTES: u64 = 2 << 30;
 const DEFAULT_BATCH_ROWS: u64 = 10_000;
 
-/// A removed session past keep that no running/unknown publish names.
+/// A removed session past keep that no running/unknown publish names. The
+/// queries use [`session_gone`], which adds the snapshot pins.
 const SESSION_GONE: &str = "s.lifecycle = 'removed' AND s.removed_ns IS NOT NULL AND s.removed_ns < ?2 \
      AND NOT EXISTS (SELECT 1 FROM publish_items pi JOIN publishes p ON p.id = pi.publish \
                      WHERE pi.session = s.id AND p.phase IN ('running', 'unknown'))";
@@ -40,6 +43,7 @@ const GEN_PINNED: &str = "SELECT EXISTS (SELECT 1 FROM base_gens g WHERE g.id = 
     OR EXISTS (SELECT 1 FROM checkpoints k WHERE k.repo = g.repo AND k.base_gen = g.id) \
     OR EXISTS (SELECT 1 FROM move_intents m WHERE m.repo = g.repo AND m.to_tree = g.tree AND m.to_deps = g.deps \
                AND m.state IN ('preparing', 'swapping', 'unknown')) \
+    OR EXISTS (SELECT 1 FROM snapshot_pins sp WHERE sp.repo = g.repo AND sp.base_gen = g.id) \
     OR g.id = (SELECT g2.id FROM base_gens g2 WHERE g2.repo = g.repo ORDER BY g2.created_ns DESC, g2.id DESC LIMIT 1)))";
 
 /// A deps set pinned by a proposal or by deps_main (not by generations).
@@ -47,6 +51,32 @@ const DEPS_PINNED_OTHER: &str = "SELECT \
        EXISTS (SELECT 1 FROM deps_proposals p WHERE p.repo = ?1 AND p.to_set = ?2 AND (p.state = 'pending' \
                OR (p.state = 'awaiting_publish' AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = p.origin_session)))) \
     OR EXISTS (SELECT 1 FROM deps_main m WHERE m.repo = ?1 AND m.set_id = ?2)";
+
+/// [`SESSION_GONE`], and no snapshot pins the session. A read-only handle may
+/// be on a store from before the pins (`gc_preview`).
+fn session_gone(c: &Connection) -> Result<String> {
+    if user_version(c)? < V9 {
+        return Ok(SESSION_GONE.to_owned());
+    }
+    Ok(format!("{SESSION_GONE} AND {SESSION_UNPINNED}"))
+}
+
+/// How many released snapshot records a store-wide gc deletes: those past
+/// `cutoff`, and every one of a session that goes.
+fn released_going(c: &Connection, cutoff: i64) -> Result<u64> {
+    if user_version(c)? < V9 {
+        return Ok(0);
+    }
+    let gone = session_gone(c)?;
+    let q = format!(
+        "SELECT count(*) FROM snapshots n WHERE n.state = 'released' AND (n.released_ns < ?2 \
+         OR n.session IN (SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {gone}))"
+    );
+    let n: i64 = c
+        .query_row(&q, params![Option::<i64>::None, cutoff], |r| r.get(0))
+        .map_err(sql_read)?;
+    Ok(n.max(0) as u64)
+}
 
 fn rp(s: impl Into<String>) -> RepoPath {
     RepoPath::try_from(s.into()).expect("internal store path")
@@ -132,6 +162,7 @@ impl<'a> Run<'a> {
             sessions: 0,
             checkpoints: 0,
             overlay_entries: 0,
+            snapshots: 0,
             proposals: 0,
             attempts: 0,
             base_gens: 0,
@@ -278,9 +309,11 @@ impl<'a> Run<'a> {
         let cutoff = self.cutoff;
         // 1. the retention set, from one snapshot
         let (r, d, attempts, runs) = st.read(|c| retention(c, cutoff))?;
+        let released = st.read(|c| released_before(c, cutoff))?;
         st.seams.pause_if(&Seam::GcPauseBeforeRows);
 
         // 2. rows, in reference order
+        self.delete_snapshots(&released)?;
         self.delete_sessions(&r)?;
         self.delete_proposals(&d)?;
         self.report.attempts += self.delete_ids(
@@ -331,10 +364,42 @@ impl<'a> Run<'a> {
         Ok(total)
     }
 
+    /// Released snapshot records past keep. Their pins went with the release,
+    /// so nothing hangs on them.
+    fn delete_snapshots(&mut self, ids: &[String]) -> Result<()> {
+        let op = self.op;
+        for chunk in ids.chunks(self.batch as usize) {
+            let k = self.batch(|c| {
+                let mut k = 0u64;
+                for id in chunk {
+                    c.execute("DELETE FROM snapshot_repos WHERE snapshot = ?1", [id])
+                        .map_err(sqle(op))?;
+                    k += c
+                        .execute("DELETE FROM snapshots WHERE id = ?1", [id])
+                        .map_err(sqle(op))? as u64;
+                }
+                Ok(if k == 0 {
+                    Tx::Rollback(0)
+                } else {
+                    Tx::Commit(k)
+                })
+            })?;
+            if k > 0 {
+                self.report.snapshots += k;
+                self.committed();
+            }
+        }
+        Ok(())
+    }
+
     fn delete_sessions(&mut self, r: &[String]) -> Result<()> {
         // FK-safe order: v3's move_activity before move_intents, and
-        // rebase_pending / rm_attempts before workspaces and sessions.
-        const TABLES: [(&str, &str); 13] = [
+        // rebase_pending / rm_attempts before workspaces and sessions. A
+        // session here has no `snapshot_pins` row left, and as a removed one
+        // it can never get one: only released snapshots go with it.
+        const TABLES: [(&str, &str); 15] = [
+            ("snapshot_repos", "session"),
+            ("snapshots", "session"),
             ("session_marks", "session"),
             ("overlay_entries", "session"),
             ("checkpoints", "session"),
@@ -351,8 +416,9 @@ impl<'a> Run<'a> {
         ];
         let (cutoff, batch, op) = (self.cutoff, self.batch as i64, self.op);
         let mut skipped: BTreeSet<&str> = BTreeSet::new();
-        let check =
-            format!("SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE})");
+        let check = format!(
+            "SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE} AND {SESSION_UNPINNED})"
+        );
         for (table, col) in TABLES {
             let del = format!(
                 "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {col} = ?1 LIMIT ?2)"
@@ -386,6 +452,7 @@ impl<'a> Run<'a> {
                     match table {
                         "overlay_entries" => self.report.overlay_entries += k,
                         "checkpoints" => self.report.checkpoints += k,
+                        "snapshots" => self.report.snapshots += k,
                         "sessions" => self.report.sessions += k,
                         _ => {}
                     }
@@ -1066,8 +1133,10 @@ fn retention(
 }
 
 fn removable_sessions(c: &Connection, cutoff: i64) -> Result<Vec<String>> {
-    let q =
-        format!("SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {SESSION_GONE} ORDER BY s.id");
+    let q = format!(
+        "SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {} ORDER BY s.id",
+        session_gone(c)?
+    );
     let mut st = c.prepare(&q).map_err(sql_read)?;
     st.query_map(params![Option::<i64>::None, cutoff], |r| r.get(0))
         .map_err(sql_read)?
@@ -1209,21 +1278,24 @@ impl Store {
     }
 
     /// What [`Store::gc_with`] would reclaim now, writing nothing (the
-    /// `gc --store --dry-run` preview; store.md §5.11b). Counts are read
-    /// from one snapshot and are an upper bound: each batch re-checks.
+    /// `gc --store --dry-run` preview; store.md §5.11b). All row counts but
+    /// that of the blobs are read from one snapshot, and every count is an
+    /// upper bound: each batch re-checks.
     /// Blobs count those no kept session's entry references whose file is
     /// missing or past the age floor; trash follows `gc_trash`'s rules.
     pub fn gc_preview(&self, keep: Duration, extra: &[PathBuf]) -> Result<GcPreview> {
         let run = Run::new(self, OP_GC, None, keep)?;
         let cutoff = run.cutoff;
-        let (r, d, attempts, runs) = self.read(|c| retention(c, cutoff))?;
+        let ((r, d, attempts, runs), snapshots) =
+            self.read(|c| Ok((retention(c, cutoff)?, released_going(c, cutoff)?)))?;
         let rows: Vec<(String, i64)> = self.read(|c| {
             let reports = if crate::rm_state::user_version(c)? >= crate::rm_state::V4 {
                 "AND NOT EXISTS (SELECT 1 FROM sync_report r WHERE r.ours_blob = b.id)"
             } else { "" };
+            let gone = session_gone(c)?;
             let q = format!(
                 "SELECT b.id, b.size FROM blobs b WHERE NOT EXISTS (SELECT 1 FROM overlay_entries o WHERE o.blob = b.id \
-                 AND o.session NOT IN (SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {SESSION_GONE})) {reports} ORDER BY b.id"
+                 AND o.session NOT IN (SELECT s.id FROM sessions s WHERE ?1 IS NULL AND {gone})) {reports} ORDER BY b.id"
             );
             let mut q = c.prepare(&q).map_err(sql_read)?;
             q.query_map(params![Option::<i64>::None, cutoff], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -1235,6 +1307,7 @@ impl Store {
             keep_secs: keep.as_secs(),
             floor_secs: run.floor.as_secs(),
             sessions: r,
+            snapshots,
             proposals: d.len() as u64,
             attempts: attempts.len() as u64,
             gc_runs: runs.len() as u64,

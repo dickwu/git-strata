@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
-    SessionId, TreeOid,
+    SessionId, SnapshotId, TreeOid,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -78,6 +78,27 @@ pub enum CheckpointReason {
     BeforeRestore,
     BeforeRollout,
     BeforeRemove,
+}
+
+const SNAPSHOT_MESSAGE: &str = "snapshot ";
+
+impl CheckpointReason {
+    /// The reason of a checkpoint a snapshot records. It is a manual one, so
+    /// the store and every earlier reader take it as it is.
+    pub fn snapshot(id: &SnapshotId) -> Self {
+        Self::Manual {
+            message: format!("{SNAPSHOT_MESSAGE}{id}"),
+        }
+    }
+
+    /// The snapshot that recorded this checkpoint. Its message is strata's
+    /// own and says nothing about the work, so no publish may quote it.
+    pub fn snapshot_id(&self) -> Option<SnapshotId> {
+        let Self::Manual { message } = self else {
+            return None;
+        };
+        SnapshotId::try_from(message.strip_prefix(SNAPSHOT_MESSAGE)?.to_owned()).ok()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

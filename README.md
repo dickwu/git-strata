@@ -389,11 +389,11 @@ Without a running daemon only these work, read-only, straight from the store:
 repeating a `checkpoint --tool-call ID` whose checkpoint already exists.
 Everything else returns `Busy` with `detail.reason = "daemon_down"`.
 
-**Downgrade warning:** a store written by this build (schema v7 whose
-`session_marks.by_kind` CHECK includes `'daemon'`) is not openable by an older
-binary: at open the schema is compared row for row and a mismatch returns
-`Corrupt` with `reason: "schema"` before any mark is read, so clearing daemon
-marks cannot restore compatibility. To roll back, stop the daemon, preserve the
+**Downgrade warning:** the first start of this build migrates the store to
+schema v9 (the archive index and [snapshots](#snapshots)). An older binary
+refuses that store at open with `Corrupt` and `reason: "user_version"`, before
+it reads any row, so dropping every snapshot cannot restore compatibility. To
+roll back, stop the daemon, preserve the
 current database and sidecars, restore a compatible
 `store/backups/store-v<from>-<ns>.db` as described in
 [store recovery](docs/modules/store.md), install matching older CLI and daemon

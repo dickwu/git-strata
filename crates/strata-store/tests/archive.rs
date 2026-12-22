@@ -133,11 +133,14 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     world(&env, &store);
     store.close().unwrap();
 
-    // Strip v8 tables to simulate a v7 store.
+    // Strip the v8 and v9 tables to simulate a v7 store.
     {
         let c = bare(&env.db());
         c.execute_batch(
             "PRAGMA foreign_keys = 1; \
+             DROP TABLE snapshot_pins; \
+             DROP TABLE snapshot_repos; \
+             DROP TABLE snapshots; \
              DROP TABLE archived_sessions; \
              DROP TABLE archive_shards; \
              PRAGMA user_version = 7;",
@@ -150,7 +153,7 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     assert_eq!(ro.archive_open_shard_count(), 0);
     drop(ro);
 
-    // Writer open migrates v7 -> v8 cleanly.
+    // Writer open migrates v7 -> v8 (and on to the latest) cleanly.
     let store = env.open();
     assert_eq!(store.archive_open_shard_count(), 0);
     assert!(store.list_archived_sessions(None, 0).unwrap().is_empty());
@@ -163,7 +166,7 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        8
+        9
     );
     assert!(
         c.query_row("PRAGMA foreign_key_check", [], |_| Ok(()))

@@ -319,7 +319,11 @@ CREATE INDEX IF NOT EXISTS refs_audit_by_publish ON refs_audit (publish);
 PRAGMA user_version = 8;
 "#;
 
-const HOT_DELETE_TABLES: [(&str, &str); 13] = [
+/// The snapshot records of an archived session are not copied: every one is
+/// released ([`ELIGIBLE_PREDICATE`]), so what it named is no longer kept.
+const HOT_DELETE_TABLES: [(&str, &str); 15] = [
+    ("snapshot_repos", "session"),
+    ("snapshots", "session"),
     ("session_marks", "session"),
     ("overlay_entries", "session"),
     ("checkpoints", "session"),
@@ -543,7 +547,8 @@ const ELIGIBLE_PREDICATE: &str = "s.lifecycle = 'removed' \
     AND NOT EXISTS ( \
         SELECT 1 FROM move_intents m \
         WHERE m.session = s.id AND m.state IN ('preparing', 'swapping', 'unknown') \
-    )";
+    ) \
+    AND NOT EXISTS (SELECT 1 FROM snapshot_pins sp WHERE sp.session = s.id)";
 
 struct ShardEntry {
     shard_id: String,

@@ -39,6 +39,7 @@ mod rm_state;
 mod schema;
 mod seams;
 mod sessions;
+mod snapshots;
 #[doc(hidden)]
 pub mod sql;
 mod txn;
@@ -57,6 +58,10 @@ pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
 pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
 #[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
+pub use snapshots::{
+    ReleaseReason, SNAPSHOT_REF_PREFIX, SnapshotHold, SnapshotPin, SnapshotRecord, SnapshotRequest,
+    SnapshotState, no_such_snapshot, snapshot_ref,
+};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 
@@ -441,8 +446,12 @@ pub struct TrashReport {
 pub struct GcPreview {
     pub keep_secs: u64,
     pub floor_secs: u64,
-    /// Removed sessions past keep that no running/unknown publish names.
+    /// Removed sessions past keep that no running/unknown publish names and
+    /// no unreleased snapshot pins.
     pub sessions: Vec<String>,
+    /// Released snapshot records past keep, or of a session in `sessions`.
+    #[serde(default)]
+    pub snapshots: u64,
     pub proposals: u64,
     pub attempts: u64,
     pub gc_runs: u64,
@@ -471,6 +480,9 @@ pub struct GcReport {
     pub sessions: u64,
     pub checkpoints: u64,
     pub overlay_entries: u64,
+    /// Released snapshot records. An unreleased one is never collected.
+    #[serde(default)]
+    pub snapshots: u64,
     pub proposals: u64,
     pub attempts: u64,
     pub base_gens: u64,

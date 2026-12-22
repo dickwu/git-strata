@@ -248,6 +248,45 @@ impl std::fmt::Display for RunId {
     }
 }
 
+/// A snapshot's id: `snap-` followed by eight lowercase base32 characters.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct SnapshotId(String);
+
+impl SnapshotId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for SnapshotId {
+    type Error = StrataError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let Some(rest) = value.strip_prefix("snap-") else {
+            return Err(invalid("snapshot id must start with snap-"));
+        };
+        if !base32_ok(rest, 8) {
+            return Err(invalid(
+                "snapshot id must be snap- plus 8 lowercase base32 characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<SnapshotId> for String {
+    fn from(value: SnapshotId) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for SnapshotId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 macro_rules! hex_id {
     ($name:ident, $len:literal, $what:literal) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -405,7 +444,7 @@ impl std::fmt::Display for ViewId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Code, RunId};
+    use crate::{Code, RunId, SnapshotId};
 
     #[test]
     fn run_id_round_trips_as_a_plain_string() {
@@ -444,6 +483,32 @@ mod tests {
                 serde_json::from_value::<RunId>(raw.into()).is_err(),
                 "{raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn snapshot_id_is_snap_plus_eight_base32_characters() {
+        for raw in ["snap-abcdefgh", "snap-az234567"] {
+            let id = SnapshotId::try_from(raw.to_owned()).unwrap();
+            assert_eq!((id.as_str(), id.to_string().as_str()), (raw, raw));
+            let json = serde_json::to_value(&id).unwrap();
+            assert_eq!(json, raw);
+            assert_eq!(serde_json::from_value::<SnapshotId>(json).unwrap(), id);
+            assert_eq!(String::from(id), raw);
+        }
+        for raw in [
+            "abcdefgh",
+            "s-abcdefgh",
+            "Snap-abcdefgh",
+            "snap-abcdefg",
+            "snap-abcdefghi",
+            "snap-abcdefgH",
+            "snap-abcdefg1",
+            "snap-abcdefg/",
+            "snap-abcdefgh\n",
+        ] {
+            let err = SnapshotId::try_from(raw.to_owned()).unwrap_err();
+            assert_eq!(err.code, Code::InvalidInput, "{raw:?}");
         }
     }
 }

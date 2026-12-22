@@ -13,6 +13,7 @@ pub use strata_store::sql::{Connection, OptionalExtension, Value, params};
 use strata_types::{Code, StrataError};
 use tempfile::TempDir;
 
+pub mod snap;
 pub mod world;
 
 pub const CHILD_ENV: &str = "STRATA_STORE_TEST_CHILD";
