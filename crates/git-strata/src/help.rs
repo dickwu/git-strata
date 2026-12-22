@@ -684,9 +684,11 @@ pub const DU_AFTER: &str =
     "Read-only. Answers from the daemon's size cache in about a second; every
 figure has as_of (when its measurement finished) and stale/pending counts.
 Units not fresh (missing, inode/mtime changed, or older than 10 min for tmp,
-sessions and dot-dirs, 24 h for bases/deps snapshots, blob shards and trash
-entries) are re-sized in the background (4 threads, utility I/O). store.db* is sized
-every call. --refresh re-sizes everything in the background; poll `du` until
+sessions and dot-dirs, 7 days for bases/deps snapshots and blob shards) are
+re-sized in the background. store.db* is sized every call. Trash is sized only
+by --refresh; what rm and gc put there keeps a size that was still fresh.
+Entries without one count as unmeasured, not pending, and no figure includes
+them. --refresh re-sizes everything in the background; poll `du` until
 scan.running is false, then scan.last_full.started at or after your request
 confirms the sweep. scan.running stays true while a refresh is owed, also
 while an update, restart or move holds the scan back (scan.paused is true
@@ -724,7 +726,7 @@ DATA
   savings.live: logical - private of live sessions. savings.cumulative: from
   sessions created/removed since `since`; earlier sessions are unknown.
   trash.eligible is what `git-strata gc` would try to delete (it may still
-  refuse referenced entries).
+  refuse referenced entries); reclaim_min/max cover its measured entries.
 
 EXAMPLES
   git-strata du             # cached figures, queue what is stale

@@ -439,7 +439,7 @@ interface, not the current tray's read transport.
   - "For each repo, removes base generations and dependency sets older than 14 days that no session uses (moved to trash first)."（`gc_repo(GC_KEEP)`，GC_KEEP = 14 天，在仓库锁内）
   - 全局 gc 另加："Then empties trash entries older than 1 hour that nothing points to."（`gc_trash`，TRASH_FLOOR = 1 小时）
   - "The daemon already removes old base generations and dependency sets on its own at startup and every hour. Trash is only emptied when you run this."（自动的只有 `gc_repo`：startup.rs:392-396、reconcile handlers.rs:228-236；`gc_trash` 只在手动全局 gc 里跑，handlers.rs:587-594）。单仓库入口只用第一句的前半，不提 trash。
-  - 预计可回收：du 的 `reclaim_min`–`reclaim_max` 与 `as_of`；写明是估计。
+  - 预计可回收：du 的 `reclaim_min`–`reclaim_max` 与 `as_of`；写明是估计。只含量过的条目，`unmeasured` 是没算进去的条目数。
 - 单仓库 gc（`gc{repo}`）与全局 gc 分两个入口；结果展示 daemon 返回的回收量与逐仓库结果。
 
 ### 5.6 首次使用引导（D1）
@@ -1461,7 +1461,10 @@ cumulative savings bound, even when current figures are exact; it keeps recorded
 counts, removed/unmeasured counts and creation/copy timing. Trash gives its entry counts
 and eligibility, `No trash entries reported.` when du reports zero entries (not "empty":
 du also reports zero for a trash directory it could not read), and
-`Trash measurements are not available yet.` only while du has given no trash counts. The
+`Trash measurements are not available yet.` only while du has given no trash counts. Trash that
+has no size (`unmeasured`, feature `du.trash_on_request`) reads `not measured` instead of a zero
+and never `(measuring)`, since no scan is coming; a note gives the number of such entries and
+the command that measures them, `git-strata du --refresh`, which the app does not run. The
 scan section shows
 done/queued counts and historical measuring errors on 0.2.2, or active/done/queued counts and
 current unresolved units/errors/timestamps on P-b. The daemon section provides health,

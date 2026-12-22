@@ -2235,7 +2235,8 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
             .iter()
             .find(|s| s["session"] == json!(id.as_str()))
             .unwrap_or_else(|| panic!("{r:#}"));
-        assert!(s["logical"].as_u64().unwrap() > 0, "{s}");
+        let size = s["logical"].as_u64().unwrap();
+        assert!(size > 0, "{s}");
         assert!(s["as_of"].is_string());
         assert!(
             s["create_ms"].is_u64(),
@@ -2249,6 +2250,7 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
             "{t}"
         );
         assert_eq!(t["gc"], json!("git-strata gc"));
+        let trashed = t["logical"].as_u64().unwrap();
         assert_eq!(r["savings"]["cumulative"]["sessions"], json!(1), "{r:#}");
 
         ok(call(
@@ -2266,6 +2268,10 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
             "{r:#}"
         );
         assert_eq!(r["savings"]["cumulative"]["removed"], json!(1), "{r:#}");
+        // The session's directories took their figures into the trash.
+        let t = &r["store"]["trash"];
+        assert_eq!(t["logical"], json!(trashed + size), "{t}");
+        assert_eq!(t["unmeasured"], json!(0), "{t}");
 
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         // next-gc: gc only stages (O(1) renames); the purger thread deletes

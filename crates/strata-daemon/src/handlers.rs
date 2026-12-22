@@ -1662,12 +1662,13 @@ impl<'d, 'a> Server<'d, 'a> {
                         .collect();
                     if let Value::Object(m) = &mut pv {
                         m.insert("orphans".into(), json!(orphans));
-                        // next-gc: the queue gc already staged, with sizes from
-                        // du's cache (a scan may still be pending: `pending`).
+                        // next-gc: the queue gc already staged, with the sizes du
+                        // has of it (none for the `unmeasured` entries).
                         let q = self.d.du.report(false)["store"]["trash_purge"].clone();
                         m.insert("trash_purge".into(), json!({
                             "entries": q["entries"], "logical": q["logical"],
                             "allocated": q["allocated"], "pending": q["pending"],
+                            "unmeasured": q["unmeasured"],
                         }));
                     }
                     return Ok(json!({ "dry_run": true, "preview": pv }));
@@ -1999,7 +2000,7 @@ impl<'d, 'a> Server<'d, 'a> {
             for w in &r.warnings {
                 tracing::warn!(session = %s, error = %w.message, "rm orphan sweep");
             }
-            self.d.du.on_remove(s.as_str());
+            self.d.du.on_remove(s.as_str(), &r.trash);
             Ok(r)
         });
         (removed, upstream)

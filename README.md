@@ -1366,8 +1366,8 @@ at or after your request confirms the sweep. `running` stays true while a
 refresh is owed, also while an update, restart or move holds the scan back
 (`data.scan.paused` is true then). A cancel or a daemon restart ends the scan
 without that sweep. Every figure carries `as_of`
-(when its measurement finished) plus `stale` / `pending` unit counts. Read-only; needs
-the daemon.
+(when its measurement finished) plus `stale` / `pending` / `unmeasured` unit counts.
+Read-only; needs the daemon.
 
 `data.scan` reports the background pass: `running` (a pass runs or a full
 sweep is owed), `paused` (none runs now, yet a sweep is owed or units wait;
@@ -1422,6 +1422,12 @@ Trash: `store.trash.eligible` = entries older than 1 h, with
 them, except entries a session, workspace, deps staging, move intent,
 alternates file or worktree link still names (reported as refused on
 stderr). Before 2026-10-26 nothing emptied `store/trash`.
+
+Only `--refresh` measures trash. What `rm` and `gc` put there keeps its size if
+that was still up to date; any other entry counts as `unmeasured`, and every
+figure leaves it out, `reclaim_min` and `reclaim_max` too. Daemons that do not
+list the feature `du.trash_on_request` measure new trash on the next read and all
+of it again every 7 days.
 
 Store-wide gc is opt-in: `git-strata gc --store --dry-run` reports what it
 would reclaim (rows and checkpoints of sessions removed more than 30 days

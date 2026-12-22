@@ -141,6 +141,8 @@ fn added() -> Vec<(&'static str, &'static str, Value)> {
         ),
         ("du", "scan.active", json!(4)),
         ("du", "scan.unresolved", json!([])),
+        ("du", "total.unmeasured", json!(4)),
+        ("du", "store.trash.unmeasured", json!(4)),
     ]
 }
 

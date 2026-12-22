@@ -237,6 +237,8 @@ export interface FigJson {
   complete?: boolean;
   pending?: number;
   stale?: number;
+  /** Trash entries left out of the figures: only `du --refresh` measures them. */
+  unmeasured?: number;
   as_of?: string | null;
 }
 
@@ -260,12 +262,13 @@ interface StoreJson {
 
 /**
  * `ok`: a lower bound over fresh measurements; `measuring`: some units are not sized yet or
- * are being re-sized; `unavailable`: some file reported no private size, so no bound holds.
+ * are being re-sized; `unmeasured`: nothing in it has a size and nobody asked for one;
+ * `unavailable`: some file reported no private size, so no bound holds.
  */
-export type FigureState = 'ok' | 'measuring' | 'unavailable';
+export type FigureState = 'ok' | 'measuring' | 'unmeasured' | 'unavailable';
 
 export interface Figure {
-  /** Private bytes ("at least"); null when `unavailable`. */
+  /** Private bytes ("at least"); null when `unmeasured` or `unavailable`. */
   bytes: number | null;
   state: FigureState;
   /** The oldest measurement behind the figure. */
@@ -283,7 +286,15 @@ export interface StorageView {
   allocated: number | null;
   logical: number | null;
   /** What gc may empty; null from a daemon that does not report trash eligibility. */
-  trash: { entries: number; eligible: number; young: number; floorSecs: number; gc: string } | null;
+  trash: {
+    entries: number;
+    eligible: number;
+    young: number;
+    /** Entries the trash figure leaves out. */
+    unmeasured: number;
+    floorSecs: number;
+    gc: string;
+  } | null;
 }
 
 export function figure(f: FigJson | undefined): Figure | null {
@@ -292,7 +303,10 @@ export function figure(f: FigJson | undefined): Figure | null {
   const asOf = typeof f.as_of === 'string' ? f.as_of : null;
   if (f.exact === false) return { bytes: null, state: 'unavailable', asOf };
   const measuring = f.complete === false || (num(f.pending) ?? 0) > 0 || (num(f.stale) ?? 0) > 0;
-  return { bytes, state: measuring ? 'measuring' : 'ok', asOf };
+  if (measuring) return { bytes, state: 'measuring', asOf };
+  if (asOf === null && (num(f.unmeasured) ?? 0) > 0)
+    return { bytes: null, state: 'unmeasured', asOf };
+  return { bytes, state: 'ok', asOf };
 }
 
 /** Units' figures summed, flags combined as du.rs `Agg::merge` does. */
@@ -324,7 +338,7 @@ function trashView(tr: TrashJson | undefined): StorageView['trash'] {
   if (!tr || entries === null || eligible === null || floorSecs === null) return null;
   if (typeof tr.gc !== 'string' || tr.gc === '') return null;
   const young = num(tr.young?.entries) ?? Math.max(0, entries - eligible);
-  return { entries, eligible, young, floorSecs, gc: tr.gc };
+  return { entries, eligible, young, unmeasured: num(tr.unmeasured) ?? 0, floorSecs, gc: tr.gc };
 }
 
 /** null: no `du` reply yet, or one without a total. */

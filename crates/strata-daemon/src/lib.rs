@@ -184,6 +184,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// shard queries (`archive_stats`, `archive_list`, `archive_show`, `archive_run`).
 /// `daemon_status.store_writer`: which write has the store to itself, since
 /// when, and how many wait for it.
+/// `du.trash_on_request`: `du` measures trash only when asked to `refresh`.
+/// Every figure has `unmeasured`, the trash entries it leaves out.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -224,6 +226,7 @@ pub const FEATURES: &[&str] = &[
     "flow.queue",
     "store.archive",
     "daemon_status.store_writer",
+    "du.trash_on_request",
 ];
 
 /// The launchd label of the agent.

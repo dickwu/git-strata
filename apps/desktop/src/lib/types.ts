@@ -532,6 +532,8 @@ export interface Usage {
   complete: boolean;
   pending: number;
   units: number;
+  /** Trash entries these figures leave out (feature `du.trash_on_request`). */
+  unmeasured?: number;
 }
 
 /** One live session in `du` (daemon.md §5.12). */
