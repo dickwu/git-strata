@@ -745,6 +745,7 @@ fn new_store(
         poisoned: AtomicBool::new(false),
         seams: Seams::default(),
         dev_ports: Mutex::new(None),
+        writer: Default::default(),
         archives,
         readers_lock: None,
     }

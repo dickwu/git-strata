@@ -106,6 +106,13 @@ blocker) `orphaned: true` once its client has closed the connection, and `stoppi
 drain, handover or daemon shutdown told that orphaned request to stop. Such a row stays until its handler returns. A request
 whose client is still connected is never stopped.
 
+Workers with `daemon_status.store_writer` also return `data.store_writer`
+(`{op, since, elapsed_ms, waiting}`): the store operation every other write waits
+for, and how many do. Read it when commands hang: a large `elapsed_ms` with
+`waiting` above 0 is a slow daemon operation such as `gc_repo`, not a fault of
+your command. Wait, or tell the human; do not repeat the command. `op`, `since`
+and `elapsed_ms` are null while nothing is written.
+
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
 requests, and `waiting_on` lists inflight work and counts background passes.

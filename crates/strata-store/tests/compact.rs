@@ -478,6 +478,7 @@ fn opens_and_reads_wait_for_the_exchange() {
         move || compact(&s).unwrap()
     });
     s.wait_paused();
+    assert_eq!(s.writer_status().hold.unwrap().op, "compact");
     let root = env.root.clone();
     let open = thread::spawn(move || has(&Store::open_read_only(&root).unwrap(), &sid()));
     let read = thread::spawn({

@@ -134,6 +134,11 @@ fn added() -> Vec<(&'static str, &'static str, Value)> {
             json!({ "running": false, "active": 0, "queued": 0, "done": 0, "full": false, "unresolved_n": 0 }),
         ),
         ("daemon_status", "progress", json!([])),
+        (
+            "daemon_status",
+            "store_writer",
+            json!({ "op": null, "since": null, "elapsed_ms": null, "waiting": 0 }),
+        ),
         ("du", "scan.active", json!(4)),
         ("du", "scan.unresolved", json!([])),
     ]

@@ -301,12 +301,9 @@ fn quarantine_is_an_alert() {
         "{w}"
     );
     let alerts = fx.alerts();
-    assert_eq!(
-        alerts.iter().filter(|l| l.contains("quarantine")).count(),
-        1,
-        "{alerts:?}"
-    );
-    assert!(alerts[0].contains(entry.to_str().unwrap()));
+    let quarantine: Vec<_> = alerts.iter().filter(|l| l.contains("quarantine")).collect();
+    assert_eq!(quarantine.len(), 1, "{alerts:?}");
+    assert!(quarantine[0].contains(entry.to_str().unwrap()));
     // No gc, worktree prune or commit ran in that shadow repository.
     let touched = calls_mention(&core, shadow.to_str().unwrap());
     for t in &touched {

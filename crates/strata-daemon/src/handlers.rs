@@ -31,11 +31,12 @@ use strata_types::{
 use crate::confirm_flow::{needs_confirm, recheck, require_validated};
 use crate::fetch_after::{alert_attach, report_guard_disabled};
 use crate::locks::{self, RequestScope};
+use crate::pass_log;
 use crate::resolve;
 use crate::rpc::{Params, Reply, Request};
 use crate::startup::{Core, Daemon};
 use crate::track::{self, drop_tracker, prepare_tool_call};
-use crate::{DaemonWarning, GC_KEEP, Result, RpcReject, STORE_GC_KEEP};
+use crate::{DaemonWarning, Result, RpcReject, STORE_GC_KEEP};
 
 thread_local! {
     /// The handler is about to call (or is inside) a lower-layer function
@@ -546,11 +547,8 @@ impl<'a> Trackers<'a> {
             if core.locks.is_shut_down() {
                 break;
             }
-            match core
-                .locks
-                .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
-            {
-                Ok(()) => gc.push(json!({ "repo": repo.as_str(), "ok": true })),
+            match pass_log::gc_repo(core, repo) {
+                Ok(_) => gc.push(json!({ "repo": repo.as_str(), "ok": true })),
                 Err(e) => {
                     gc.push(json!({ "repo": repo.as_str(), "ok": false, "error": json_of(&e) }))
                 }
@@ -754,6 +752,11 @@ pub fn serve(
         });
         s.spawn(|| {
             crate::archive::run(d.core, &|| {
+                done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
+            })
+        });
+        s.spawn(|| {
+            crate::store_writer::run(d.core, &|| {
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
         });
@@ -1692,10 +1695,8 @@ impl<'d, 'a> Server<'d, 'a> {
                 let mut done = Vec::new();
                 let mut skipped = Vec::new();
                 for repo in repos {
-                    match core.locks.with_repo(&repo, || {
-                        writing();
-                        core.store.gc_repo(&repo, GC_KEEP)
-                    }) {
+                    writing();
+                    match pass_log::gc_repo(core, &repo) {
                         Ok(rep) => done.push(json!({ "repo": repo.as_str(), "report": json_of(&rep) })),
                         Err(e) if e.code == Code::Busy => {
                             skipped.push(json!({ "repo": repo.as_str(), "error": json_of(&e) }))
@@ -1711,7 +1712,9 @@ impl<'d, 'a> Server<'d, 'a> {
                     writing();
                     // next-gc: the trash step only stages; the purger thread
                     // deletes (no gc lock held for the deletion).
-                    let rep = core.store.gc_with_purge(STORE_GC_KEEP, &trash_refs(core), false)?;
+                    let rep = pass_log::logged(core, "gc --store", || {
+                        core.store.gc_with_purge(STORE_GC_KEEP, &trash_refs(core), false)
+                    })?;
                     core.purger.kick();
                     return Ok(json!({
                         "done": done,
@@ -1726,7 +1729,9 @@ impl<'d, 'a> Server<'d, 'a> {
                     writing();
                     // next-gc: O(1) renames into store/trash-purge/, then the
                     // purger thread deletes without a repo or gc lock.
-                    let st = core.store.trash_stage(&trash_refs(core), p.purge_now)?;
+                    let st = pass_log::logged(core, "gc trash", || {
+                        core.store.trash_stage(&trash_refs(core), p.purge_now)
+                    })?;
                     core.purger.kick();
                     Some(json!({
                         "removed": 0,

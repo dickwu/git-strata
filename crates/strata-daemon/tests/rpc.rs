@@ -905,7 +905,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"store.archive"),
         "{features:?}"
     );
-    assert_eq!(features.last(), Some(&"store.archive"), "{features:?}");
+    assert_eq!(
+        features.get(measured + 7),
+        Some(&"daemon_status.store_writer"),
+        "{features:?}"
+    );
+    assert_eq!(features.len(), measured + 8, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

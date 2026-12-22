@@ -34,6 +34,12 @@
   },
   "started": "2026-01-01T00:00:00Z",
   "store_schema": 7,
+  "store_writer": {
+    "elapsed_ms": null,
+    "op": null,
+    "since": null,
+    "waiting": 0
+  },
   "verify": null,
   "version": "0.2.2",
   "volume": {

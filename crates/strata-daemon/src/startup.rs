@@ -32,7 +32,7 @@ use crate::confirm_flow::{self, Pins};
 use crate::drain::{self, Drain, ShutdownMode};
 use crate::locks::Locks;
 use crate::rpc::{self, Reply, Request};
-use crate::{DaemonWarning, GC_KEEP, LOCK_WAIT, PinnedFlags, Result};
+use crate::{DaemonWarning, LOCK_WAIT, PinnedFlags, Result};
 
 #[path = "store_state.rs"]
 mod store_state;
@@ -231,6 +231,15 @@ impl Warnings {
     /// Print one line for the human without a warning entry.
     pub fn alert_once(&self, line: &str) {
         (self.alert)(line);
+    }
+
+    /// Print one line about background work with the time in front, which
+    /// launchd does not add to what it keeps of stderr.
+    pub(crate) fn log(&self, line: &str) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let secs = Duration::from_secs(now.map_or(0, |d| d.as_secs()));
+        let at = strata_types::serde_rfc3339::format(&(SystemTime::UNIX_EPOCH + secs));
+        (self.alert)(&format!("{} {line}", at.unwrap_or_default()));
     }
 
     /// Print `line` the first time `key` is seen; true when printed.
@@ -876,10 +885,7 @@ impl<'a> Daemon<'a> {
                 return Ok(None);
             }
             reconciling(Some((reconcile_done, repo)));
-            if let Err(e) = core
-                .locks
-                .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
-            {
+            if let Err(e) = crate::pass_log::gc_repo(core, repo) {
                 core.warnings.add(DaemonWarning::VerifyFailed {
                     message: format!("gc {repo}: {}", e.message),
                 });
@@ -1308,6 +1314,7 @@ impl<'a> Daemon<'a> {
             "verify": verify_result,
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "purge": crate::purge::status(self.core),
+            "store_writer": crate::store_writer::status(self.core),
             "features": crate::FEATURES,
             "draining": draining,
             "drain_prepare": self.core.drain.prepare_status(),
