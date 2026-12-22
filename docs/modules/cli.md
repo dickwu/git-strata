@@ -77,6 +77,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata mark` | `mark` | 否 | 否 |
 | `git-strata rm` | `rm` | `--discard` 时是 | `RemoveDiscard` |
 | `git-strata gc` | `gc` | 否 | 否 |
+| `git-strata snapshot create` / `drop` | `snapshot_create` / `snapshot_drop`（写） | 否 | 否 |
+| `git-strata snapshot show` / `list` | `snapshot_show` / `snapshot_list`（读） | 否 | 否 |
 | `git-strata du [--refresh]` | `du` | 否 | 否 |
 | `git-strata daemon start` | — | 否 | 否 |
 | `git-strata daemon stop` | — | 否 | 否 |
@@ -129,10 +131,13 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata chain` | `--repo R`，以及恰好一个：`--accept-origin replay`、`--accept-origin drop`、`--restore`。没有缺省。`--restore` 在 `!is_ancestor(o, c)` 时不连接、不推 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接。不能快进 → `InvalidInput`，`detail.reason = "not_ancestor"`，在任何 push 之前 |
 | `git-strata config reload` | 无参数 | 旧 daemon 返回 Unsupported daemon_too_old（退出 4），不发未知 RPC |
 | `git-strata config relax` | `<repo>` | 未知 repo 透传 `NoSuchRepo`。文件变了不会自己跑这条命令 |
+| `git-strata snapshot create` | `[--session S] [--strict] [--keep-days N] [--note TEXT]`。不给会话 = cwd 的会话；`N` 是 1 到 90，缺省 7 | `N` 越界 → `InvalidInput` / `args`；`--note` 不合规 → `InvalidInput` / `note`，都在连 daemon 之前 |
+| `git-strata snapshot show` / `drop` | `<SNAPSHOT_ID>` | 形状不对 → `InvalidInput` / `snapshot_id`，不连接；没有这个快照 → `no_such_snapshot` |
+| `git-strata snapshot list` | `[--session S] [--all]`。不给会话 = 全部；会话 id 也可以是已删除的会话，ticket 只认活会话。`--all` 连同已放开的一起列 | — |
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`handoff`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，或 `emit` / `test`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`du`、`files`、`gc`、`grep`、`handoff`、`help`、`ls`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata snapshot` 或 `git-strata webhook` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`create` / `drop` / `list` / `show`，或 `emit` / `test`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -222,6 +227,9 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
 | `assign` | `{}` | — |
 | `rm` | `RemoveReport` | — |
+| `snapshot create` / `show` | `{ snapshot, warnings }`（daemon.md「Snapshots」） | 每条 `warnings` 在 stderr 写一行 |
+| `snapshot list` | `{ snapshots: [...] }`，新的在前 | — |
+| `snapshot drop` | `{ snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced }` | 删不掉的 ref 在 `pending`，`state` 停在 `releasing`；三个数组的每一条都在 stderr 写一行 |
 | `gc` | `{}`；`--store` 时 `{ store: GcReport }`；`--store --dry-run` 时 `{ dry_run: true, preview: GcPreview }` | daemon 回复里的 `skipped` 与 `trash`（`removed`、`young`、`refused`、`stuck`）打到 stderr；`--store` 时再打 `trash_refused`、`stuck` 与 `corrupt`（D33） |
 | `du` | daemon `du` 的回复原样（daemon.md §5.12） | — |
 | `daemon start` / `stop` | `{ "already": true }` 或 `{}` | — |
@@ -962,3 +970,30 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   it is the error). `data.locks` is the daemon's lock table without lease
   IDs; when it cannot be read it is null and `data.locks_error` names the
   reason.
+
+## Snapshots
+
+`git-strata snapshot create|show|list|drop` (`src/snapshot.rs`) calls the
+daemon's `snapshot_*` methods and returns the reply as `data` unchanged
+(daemon.md "Snapshots"). None of them needs a TTY or a confirmation, and none
+works without a daemon.
+
+- **Older daemons.** Every subcommand checks for the feature `snapshot` first.
+  Without it the answer is `Unsupported` `daemon_too_old` with
+  `detail.feature`, and nothing else was sent. That question and the request are
+  one call (`Ctx::begin_gated`, like `mark`), so `--wait` and the retry budget
+  cover both.
+- **Checked locally.** `--keep-days`, `--note` and the shape of a snapshot id
+  are refused before the daemon is asked. `--keep-days N` is sent as `ttl_s`.
+- **Selecting.** `create` resolves an id, a ticket or the cwd like other
+  commands. `list --session` takes a valid session id as it is, because a
+  snapshot can outlive its session; only a ticket needs a live one.
+- **stderr.** `create` and `show` print one `warning:` line per entry of
+  `data.warnings`. `drop` names refs it could not delete yet, refs that something
+  else moved, and commits that no ref contains any more. The JSON has the same
+  facts.
+- `create` can take as long as reading every workspace of the session twice, or
+  three times with `--strict`, and waits in the session queue. Like other writes
+  it has no deadline.
+
+Tests: `tests/snapshot.rs`.

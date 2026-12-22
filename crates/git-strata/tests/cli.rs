@@ -1145,7 +1145,8 @@ fn one_method_table() {
     // Every method name the cli sends is one of daemon.md §4's, and its
     // read/write kind agrees with the daemon's table.
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let re = regex::Regex::new(r#"call\(\s*"([a-z_]+)"\s*,[^;]*?Kind::(Read|Write)"#).unwrap();
+    let re =
+        regex::Regex::new(r#"(?:call|gated)\(\s*"([a-z_]+)"\s*,[^;]*?Kind::(Read|Write)"#).unwrap();
     let mut seen = std::collections::BTreeSet::new();
     for e in fs::read_dir(&src).unwrap() {
         let p = e.unwrap().path();
@@ -1171,6 +1172,11 @@ fn one_method_table() {
         "daemon_status",
         "publish",
         "push",
+        "mark",
+        "snapshot_create",
+        "snapshot_show",
+        "snapshot_list",
+        "snapshot_drop",
     ] {
         assert!(seen.contains(m), "{m} not found in {seen:?}");
     }

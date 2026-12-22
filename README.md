@@ -23,6 +23,7 @@ agents with `npx skills add`, see [Agent skill](#agent-skill)).
 - [Paths](#paths)
 - [Output: the JSON envelope](#output-the-json-envelope)
 - [Session lifecycle](#session-lifecycle)
+- [Snapshots](#snapshots)
 - [Seed files (.env)](#seed-files-env)
 - [Dev servers: per-session ports](#dev-servers-per-session-ports)
 - [Headless command sequences](#headless-command-sequences)
@@ -769,6 +770,60 @@ second rule needs that publish's base already built (rm never builds one) and
 counts in `detail.landed.<repo>.rebased` / `rebased_onto`. Everything else
 makes `rm` refuse with `Dirty` and nothing is removed.
 
+## Snapshots
+
+```sh
+git-strata snapshot create --session TICKET --strict --note "before review"
+git-strata snapshot list --session TICKET
+git-strata snapshot show snap-k3q7xm2a
+git-strata snapshot drop snap-k3q7xm2a
+```
+
+A snapshot names one version of every repo of a session: workspace generation,
+commit, base, dependency set and, for each tracked repo, a checkpoint of what is
+in the workspace now. Use it when a review, a test run or a release has to refer
+to exactly that state later. A set of latest checkpoints is not one: each
+checkpoint belongs to a single repo and says nothing about the others.
+
+- **Two reads that agree.** strata reads every repo, then reads all of them
+  again. The snapshot exists only if no captured file was written in between; if one
+  was, it starts over, three times in all, and then refuses with `Busy`
+  `workspace_changing`. This is not one atomic image of the disk. `--strict`
+  reads every repo once more before that, so that a refusal writes nothing.
+- **What it leaves out is named.** An untracked sibling is recorded at its fixed
+  base. If it holds local changes, or a repo holds sockets, embedded
+  repositories, setuid, setgid or sticky bits, or a seed file that git does not
+  ignore, `complete` is `false` and `data.warnings` says what is missing.
+  `--strict` refuses instead (`Dirty` `snapshot_incomplete`). A result for an
+  incomplete snapshot says nothing about the content it left out. Ignored files
+  are never part of a snapshot.
+- **Dependencies.** Each repo records the sealed dependency set, the install
+  inputs, the platform and the toolchain, beside those found in the workspace.
+  `deps.drift` names what no longer matches. The content of deps dirs and seed
+  caches is not read.
+- **Protection.** Until it is released, a snapshot keeps its checkpoints, file
+  contents, bases, dependency sets and commits from every gc and from the
+  archiver, also after `rm`, auto-close and a daemon restart. The commits are
+  kept by `refs/strata/snapshots/<id>` in the main checkouts.
+- **The end.** A snapshot expires after 7 days (`--keep-days`, 1 to 90) and
+  is released within the next hour; `drop` releases it now. While a publish or
+  move that may need it is running or `Unknown`, or its session is `Unknown`, an
+  expired snapshot waits and `drop` is refused (`Busy` `snapshot_held`). Use a
+  snapshot only while its `state` is `ready`.
+- **Unpushed commits.** A session can be based on a commit that was never
+  pushed. After `rm` a snapshot of it may be all that keeps this commit, and git
+  can prune it once the snapshot ends. `rm` names it in
+  `data.base_rev_snapshot_only`, with the snapshots, their state and expiry, and
+  `drop` in `data.base_rev_unreferenced`. After an expiry only the daemon's log
+  (`daemon.err.log`) says so. To keep the commit, run `git branch NAME OID` in
+  the main checkout.
+
+A checkpoint that a snapshot records carries the message `snapshot <id>`, which
+`publish` never uses as a commit subject. An unchanged workspace keeps the
+checkpoint and the message it has. A `checkpoint -m` right after a snapshot finds
+nothing changed and records no message, so give the message first or pass
+`publish -m`.
+
 ## Seed files (.env)
 
 `seed_files` in `config.toml` (default candidates `CLAUDE.md`, `.env`,
@@ -1287,6 +1342,8 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `Busy upgrading` with `retry_safe: true` | The CLI retried the refused RPC until its budget expired. Run the same command again. |
 | `Busy` (`lock_wait`, `new`/`add` with `detail.retry_safe`) | the CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`); nothing was created or changed: rerun, or pass `--timeout 0` to keep retrying |
 | `Busy` (`webhook_queue_full` / `webhook_delivery_failed`) | wait before retrying; reuse the event ID for `emit`. See [webhook errors](skills/git-strata/errors.md#outbound-webhooks) |
+| `Busy` (`workspace_changing`) | `snapshot create`: files kept changing during three captures; stop what writes there and run it again |
+| `Busy` (`snapshot_held`) | `snapshot drop`: an unfinished publish or move may need the [snapshot](#snapshots); leave it, it is released after its expiry |
 | `Busy` (other) | repo lock held; wait, retry later |
 | `NotTty` | hand the exact command to the human |
 | `NotConfirmed` | report; the human reruns (`plan_changed`: rerun once yourself) |
@@ -1307,6 +1364,7 @@ staging scene is listed by `daemon status` as `UnknownPush`.
 | `NoMatch` | a `--from` path is not checkpointed; checkpoint, rerun |
 | `NoCommit` | nothing new; not a failure |
 | `Dirty` | `rm` on unpublished work (`detail.repos`, `detail.untracked_repos`, `detail.unresolved`); mark done and tell the human what remains; agents never run `rm --discard` or seek a bypass |
+| `Dirty` (`snapshot_incomplete`) | `snapshot create --strict` would leave out what `detail.uncaptured` names. Never edit or revert a sibling to get past it: tell the human, or drop `--strict` and say what the snapshot does not cover |
 | `OpenFiles` (`caller_cwd`) | run `detail.fix` from outside, preserving its repo/resolution flags; then cd back |
 | `OpenFiles` (`cwd_holders`) | use `--allow-cwd` for your own PID chain; other holders must cd out or be explicitly accepted with `--allow-cwd-holders`; re-enter the workspace after moving |
 | `OpenFiles` (other) | a process holds files (`detail` has pids); stop it only if you started it, retry |
@@ -1398,9 +1456,11 @@ stderr). Before 2026-10-26 nothing emptied `store/trash`.
 Store-wide gc is opt-in: `git-strata gc --store --dry-run` reports what it
 would reclaim (rows and checkpoints of sessions removed more than 30 days
 ago, blobs only they reference, decided deps proposals, closed attempts,
-store/tmp leftovers, old trash) and changes nothing; `git-strata gc --store`
-does it and runs a budgeted blob integrity scan. Nothing runs it
-automatically.
+records of snapshots released more than 30 days ago, store/tmp leftovers, old
+trash) and changes nothing; `git-strata gc --store` does it and runs a budgeted
+blob integrity scan. Neither gc takes what an unreleased
+[snapshot](#snapshots) keeps, the rows of its session included. Nothing runs the
+store-wide gc automatically.
 
 ## Commands
 
@@ -1425,6 +1485,8 @@ Flags, defaults and `data` shapes:
 | `push REPO` | only when gated |
 | `sync [--session S] [--repo R]... [--check [--hook]] [--no-fetch] [--resolved PATH \| --keep PATH]... [--target HEAD --generation N] [--accept-diverged] [--allow-cwd] [--allow-cwd-holders] [--timeout SECS] [--progress]` | no (`--accept-diverged` only on the human's say-so) |
 | `assign --file PATH --session S` | no |
+| `snapshot create [--session S] [--strict] [--keep-days N] [--note TEXT]` / `snapshot list [--session S] [--all]` | no |
+| `snapshot show ID` / `snapshot drop ID` | no |
 | `mark --session S done\|active [--note TEXT] [--agent NAME]` | no |
 | `rm --session S [--discard]` | `--discard` only |
 | `gc` | no |
