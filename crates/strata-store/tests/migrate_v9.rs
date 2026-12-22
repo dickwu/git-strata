@@ -1,65 +1,15 @@
 //! The v9 migration adds the three snapshot tables and changes nothing else.
 mod support;
 
-use std::collections::BTreeMap;
-
 use strata_store::{Lifecycle, Store};
 use strata_types::{MarkByKind, MarkState};
+use support::schema::{dump, schema, version};
 use support::snap::{K0, advance, capture, repos, request, session_id, snap};
 use support::world::*;
 use support::*;
 
-type Rows = BTreeMap<String, Vec<String>>;
-
-/// Every row of every table, by table.
-fn dump(env: &Env) -> Rows {
-    let c = bare(&env.db());
-    let names: Vec<String> = c
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    names
-        .into_iter()
-        .map(|table| {
-            let mut q = c.prepare(&format!("SELECT * FROM {table}")).unwrap();
-            let columns = q.column_count().unwrap();
-            let mut rows: Vec<String> = q
-                .query_map([], |r| {
-                    (0..columns)
-                        .map(|i| r.get::<_, Value>(i).map(|v| format!("{v:?}")))
-                        .collect::<Result<Vec<_>, _>>()
-                        .map(|v| v.join("|"))
-                })
-                .unwrap()
-                .collect::<Result<_, _>>()
-                .unwrap();
-            rows.sort();
-            (table, rows)
-        })
-        .collect()
-}
-
-fn schema(env: &Env) -> Vec<(String, String, Option<String>)> {
-    bare(&env.db())
-        .prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-fn version(env: &Env) -> i64 {
-    let c = bare(&env.db());
-    c.query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap()
-}
-
-/// A v8 store: this build's store without the v9 addition, which leaves the
-/// exact v8 schema while v9 is the newest.
+/// A v8 store: this build's store without the additions since, which leaves
+/// the exact v8 schema as long as each of them can be dropped again.
 fn v8_store() -> Env {
     let env = env();
     let s = env.open();
@@ -79,29 +29,31 @@ fn v8_store() -> Env {
     advance(&s, &old, Lifecycle::Active, Lifecycle::Removing);
     advance(&s, &old, Lifecycle::Removing, Lifecycle::Removed);
     s.close().unwrap();
-    bare(&env.db())
-        .execute_batch(
-            "PRAGMA foreign_keys = 1; \
+    let c = bare(&env.db());
+    c.execute_batch(DROP_V10).unwrap();
+    c.execute_batch(
+        "PRAGMA foreign_keys = 1; \
              DROP TABLE snapshot_pins; \
              DROP TABLE snapshot_repos; \
              DROP TABLE snapshots; \
              PRAGMA user_version = 8;",
-        )
-        .unwrap();
+    )
+    .unwrap();
     env
 }
 
 #[test]
-fn v8_to_v9_keeps_every_row_and_ends_at_the_fresh_schema() {
+fn v8_to_v10_keeps_every_row_and_ends_at_the_fresh_schema() {
     let env = v8_store();
     let before = dump(&env);
     assert!(!before.contains_key("snapshots"));
     env.open().close().unwrap();
-    assert_eq!(version(&env), 9);
+    assert_eq!(version(&env), 10);
 
     let mut after = dump(&env);
-    for table in ["snapshots", "snapshot_repos", "snapshot_pins"] {
-        assert_eq!(after.remove(table), Some(vec![]), "{table}");
+    let added = ["snapshots", "snapshot_repos", "snapshot_pins"];
+    for table in added.iter().chain(&PLAN_TABLES) {
+        assert_eq!(after.remove(*table), Some(vec![]), "{table}");
     }
     for (table, rows) in &before {
         assert_eq!(&after[table], rows, "{table}");

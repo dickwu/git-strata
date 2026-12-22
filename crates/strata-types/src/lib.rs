@@ -27,6 +27,7 @@ mod error;
 mod ids;
 mod mark;
 mod model;
+mod plan;
 mod snapshot;
 mod sync;
 pub mod upstream;
@@ -46,14 +47,18 @@ pub use config::{
 };
 pub use error::{Code, StrataError};
 pub use ids::{
-    AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
-    RunId, SessionId, SnapshotId, TreeOid, ViewId, WebhookName,
+    AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, PlanId, ProposalId, RepoId, RepoName,
+    RepoPath, RunId, SessionId, SnapshotId, TreeOid, ViewId, WebhookName,
 };
 pub use mark::{MarkBy, MarkByKind, MarkState, SessionMark, validate_mark_note};
 pub use model::{
     Action, BaseGen, BaseManifest, Batch, Checkpoint, CheckpointReason, ConfirmToken, DepsSet,
     EntryKind, KeptTreeRef, ManifestEntry, OverlayEntry, PublishTarget, PushOutcome, ReleaseGroup,
     SessionManifest, WorkspaceState, display_url,
+};
+pub use plan::{
+    PlanBatch, PlanChange, PlanContent, PlanFile, PlanFileKind, PlanLanded, PlanMessage,
+    PlanObject, PlanRepo, PlanSibling, PlanTarget, PublishPlan,
 };
 pub use snapshot::{
     DepsDrift, DepsFacts, Snapshot, SnapshotCapture, SnapshotDeps, SnapshotRepo,
@@ -62,7 +67,7 @@ pub use snapshot::{
 
 /// Latest supported store schema. The author of a store migration bumps this
 /// alongside `strata-store`'s `schema::LATEST`.
-pub const STORE_SCHEMA: u32 = 9;
+pub const STORE_SCHEMA: u32 = 10;
 
 /// Oldest release that can read the persisted formats this release writes.
 /// The release owner updates it when a change to the store, pins, or config

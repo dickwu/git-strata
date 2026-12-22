@@ -209,6 +209,50 @@ fn pairing_ok(op: RefOp, outcome: RefOutcome) -> bool {
     }
 }
 
+/// Every batch names a session that exists and a checkpoint of it for the
+/// batch's repo.
+pub(crate) fn check_batches(c: &Connection, op: &'static str, batches: &[Batch]) -> Result<()> {
+    for (i, b) in batches.iter().enumerate() {
+        let sid = b.session.as_str();
+        match session_lifecycle(c, sid).map_err(w(op))? {
+            None => return Err(no_such_session(sid)),
+            Some(lc) if lc == "removed" => return Err(no_such_session(sid)),
+            Some(_) => {}
+        }
+        let cp = int(u64::from(b.checkpoint), "checkpoint")?;
+        let repo: Option<String> = c
+            .query_row(
+                "SELECT repo FROM checkpoints WHERE session = ?1 AND id = ?2",
+                params![sid, cp],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(w(op))?;
+        match repo {
+            None => {
+                return Err(err(
+                    Code::NoSuchCheckpoint,
+                    format!("no checkpoint {} in session {sid}", b.checkpoint),
+                    json!({ "session": sid, "checkpoint": u64::from(b.checkpoint), "batch": i }),
+                ));
+            }
+            Some(r) if r != b.repo.as_str() => {
+                return Err(err(
+                    Code::InvalidInput,
+                    format!(
+                        "checkpoint {} of {sid} is for {r}, batch {i} says {}",
+                        b.checkpoint,
+                        b.repo.as_str()
+                    ),
+                    json!({ "reason": "checkpoint_repo", "batch": i, "repo": b.repo.as_str(), "checkpoint_repo": r }),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn record_publish(&self, group: &ReleaseGroup, at: SystemTime) -> Result<u64> {
         self.record_publish_with_message(group, None, at)
@@ -241,36 +285,7 @@ impl Store {
         }
         let started = ns(at, "at")?;
         self.write(OP, |c| {
-            for (i, b) in group.batches.iter().enumerate() {
-                let sid = b.session.as_str();
-                match session_lifecycle(c, sid).map_err(w(OP))? {
-                    None => return Err(no_such_session(sid)),
-                    Some(lc) if lc == "removed" => return Err(no_such_session(sid)),
-                    Some(_) => {}
-                }
-                let cp = int(u64::from(b.checkpoint), "checkpoint")?;
-                let repo: Option<String> = c
-                    .query_row("SELECT repo FROM checkpoints WHERE session = ?1 AND id = ?2", params![sid, cp], |r| r.get(0))
-                    .optional()
-                    .map_err(w(OP))?;
-                match repo {
-                    None => {
-                        return Err(err(
-                            Code::NoSuchCheckpoint,
-                            format!("no checkpoint {} in session {sid}", b.checkpoint),
-                            json!({ "session": sid, "checkpoint": u64::from(b.checkpoint), "batch": i }),
-                        ));
-                    }
-                    Some(r) if r != b.repo.as_str() => {
-                        return Err(err(
-                            Code::InvalidInput,
-                            format!("checkpoint {} of {sid} is for {r}, batch {i} says {}", b.checkpoint, b.repo.as_str()),
-                            json!({ "reason": "checkpoint_repo", "batch": i, "repo": b.repo.as_str(), "checkpoint_repo": r }),
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
+            check_batches(c, OP, &group.batches)?;
             let top: i64 = c.query_row("SELECT COALESCE(MAX(id), 0) FROM publishes", [], |r| r.get(0)).map_err(w(OP))?;
             let id = top.max(0).checked_add(1).ok_or_else(|| too_large("release_group_id"))?;
             c.execute("INSERT INTO publishes (id, phase, started_ns, message) VALUES (?1, 'running', ?2, ?3)", params![id, started, message]).map_err(w(OP))?;

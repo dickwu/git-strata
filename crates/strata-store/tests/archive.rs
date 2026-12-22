@@ -133,9 +133,10 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     world(&env, &store);
     store.close().unwrap();
 
-    // Strip the v8 and v9 tables to simulate a v7 store.
+    // Strip the v8 to v10 tables to simulate a v7 store.
     {
         let c = bare(&env.db());
+        c.execute_batch(DROP_V10).unwrap();
         c.execute_batch(
             "PRAGMA foreign_keys = 1; \
              DROP TABLE snapshot_pins; \
@@ -166,7 +167,7 @@ fn v7_to_v8_migration_adds_archive_index_tables() {
     assert_eq!(
         c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
             .unwrap(),
-        9
+        10
     );
     assert!(
         c.query_row("PRAGMA foreign_key_check", [], |_| Ok(()))

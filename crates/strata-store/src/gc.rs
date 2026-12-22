@@ -23,7 +23,7 @@ use crate::rm_state::user_version;
 use crate::seams::Seam;
 use crate::snapshots::{SESSION_UNPINNED, V9, released_before};
 use crate::txn::Tx;
-use crate::{GcPreview, GcReport, Result, StageReport, Store, TrashReport};
+use crate::{GcPreview, GcReport, Result, StageReport, Store, TrashReport, plans};
 
 const OP_GC: &str = "gc";
 const OP_REPO: &str = "gc_repo";
@@ -163,6 +163,7 @@ impl<'a> Run<'a> {
             checkpoints: 0,
             overlay_entries: 0,
             snapshots: 0,
+            plans: 0,
             proposals: 0,
             attempts: 0,
             base_gens: 0,
@@ -310,9 +311,11 @@ impl<'a> Run<'a> {
         // 1. the retention set, from one snapshot
         let (r, d, attempts, runs) = st.read(|c| retention(c, cutoff))?;
         let released = st.read(|c| released_before(c, cutoff))?;
+        let plans = st.read(|c| plans::expired_before(c, cutoff))?;
         st.seams.pause_if(&Seam::GcPauseBeforeRows);
 
         // 2. rows, in reference order
+        self.delete_plans(&plans)?;
         self.delete_snapshots(&released)?;
         self.delete_sessions(&r)?;
         self.delete_proposals(&d)?;
@@ -362,6 +365,30 @@ impl<'a> Run<'a> {
             }
         }
         Ok(total)
+    }
+
+    /// Publish plans that expired before the retention window. No other table
+    /// names a plan, and the publishes one made stay.
+    fn delete_plans(&mut self, ids: &[String]) -> Result<()> {
+        let op = self.op;
+        for chunk in ids.chunks(self.batch as usize) {
+            let k = self.batch(|c| {
+                let mut k = 0u64;
+                for id in chunk {
+                    k += plans::delete(c, id).map_err(sqle(op))? as u64;
+                }
+                Ok(if k == 0 {
+                    Tx::Rollback(0)
+                } else {
+                    Tx::Commit(k)
+                })
+            })?;
+            if k > 0 {
+                self.report.plans += k;
+                self.committed();
+            }
+        }
+        Ok(())
     }
 
     /// Released snapshot records past keep. Their pins went with the release,
@@ -1286,8 +1313,13 @@ impl Store {
     pub fn gc_preview(&self, keep: Duration, extra: &[PathBuf]) -> Result<GcPreview> {
         let run = Run::new(self, OP_GC, None, keep)?;
         let cutoff = run.cutoff;
-        let ((r, d, attempts, runs), snapshots) =
-            self.read(|c| Ok((retention(c, cutoff)?, released_going(c, cutoff)?)))?;
+        let ((r, d, attempts, runs), snapshots, plans) = self.read(|c| {
+            Ok((
+                retention(c, cutoff)?,
+                released_going(c, cutoff)?,
+                plans::expired_before(c, cutoff)?.len() as u64,
+            ))
+        })?;
         let rows: Vec<(String, i64)> = self.read(|c| {
             let reports = if crate::rm_state::user_version(c)? >= crate::rm_state::V4 {
                 "AND NOT EXISTS (SELECT 1 FROM sync_report r WHERE r.ours_blob = b.id)"
@@ -1308,6 +1340,7 @@ impl Store {
             floor_secs: run.floor.as_secs(),
             sessions: r,
             snapshots,
+            plans,
             proposals: d.len() as u64,
             attempts: attempts.len() as u64,
             gc_runs: runs.len() as u64,

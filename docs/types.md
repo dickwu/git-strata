@@ -21,6 +21,7 @@
 | `ProposalId` | 标识 | 依赖变更提议的序号（u64） | §3 |
 | `ViewId` | 标识 | 检索视图的 id，由 search 生成 | §3 |
 | `SnapshotId` | 标识 | 快照 id，生成，`snap-` + 8 位 base32 | Snapshots |
+| `PlanId` | 标识 | 发布计划 id，生成，`plan-` + 8 位 base32 | Publish plans |
 | `BaseGen` | 结构 | 基线 generation：repo + tree + 依赖集 | §4 |
 | `DepsSet` | 结构 | 封存在 Store 里的依赖集 | §4 |
 | `BaseManifest` | 结构 | 基线清单：一个 tree 的全部文件，只记内容 | §4 |
@@ -36,6 +37,7 @@
 | `SessionManifest` | 结构 | 会话清单 | §4 |
 | `WorkspaceState` | 结构 | 会话里一个 repo 的工作区 | §4 |
 | `Snapshot` | 结构 | 一个会话全部仓库的一个校验过的版本 | Snapshots |
+| `PublishPlan` | 结构 | 一次先审阅、后执行的发布：每个仓库的候选 tree 与它依据的全部事实 | Publish plans |
 | `ConfirmToken` | 结构 | 一次人类确认的凭据，一次一用，只在 daemon 内存里 | §4 |
 | `Action` | 枚举 | 需要人类确认的四种动作 | §4 |
 | `Config`、`RepoConfig` | 结构 | 全局配置与每仓库配置 | [config.md](config.md) |
@@ -789,5 +791,79 @@ pub enum DepsDrift { Inputs, Platform, Toolchain, ToolchainUnknown, Config }
   `config` means that the facts agree but the repo's deps settings now key
   another set. The deps dirs themselves are never read, so a snapshot means the
   sealed set.
+
+All fields are additive: a reader ignores the ones it does not know.
+
+## Publish plans
+
+`PublishPlan` is what `publish --prepare` pinned for a person to review and a
+later `publish --plan` to deliver ([publish.md](modules/publish.md), "Strict
+publish plans"). `PlanId` is `plan-` plus eight lowercase base32 characters. It
+is a name, not a credential: whoever knows it can read the plan, and a push that
+needs a human needs one no less.
+
+```rust
+pub struct PublishPlan {
+    pub id: PlanId,
+    pub created: SystemTime,
+    pub expires: SystemTime,          // from here on no repo of it is started
+    pub repos: Vec<PlanRepo>,         // those that get a commit, in publish order
+    pub landed: Vec<PlanLanded>,      // what was asked for and had landed before
+}
+pub struct PlanRepo {
+    pub repo: RepoName,
+    pub batches: Vec<PlanBatch>,
+    pub target: PlanTarget,
+    pub tree: TreeOid,                // the candidate, the only tree it commits
+    pub diff: Vec<PlanChange>,        // `tree` against `target.base_tree`
+    pub message: PlanMessage,
+    pub rules: BTreeMap<String, Value>,   // the settings a run depends on, by config key
+    pub siblings: Vec<PlanSibling>,   // the repos its checks read at ../<name>
+}
+pub struct PlanBatch {
+    pub session: SessionId,
+    pub checkpoint: CheckpointId,
+    pub paths: Vec<RepoPath>,         // selectors the commit takes
+    pub landed: Vec<RepoPath>,        // selectors whose content had landed
+    pub head: CommitOid,
+    pub base: BaseGen,
+    pub files: Vec<PlanFile>,         // what `paths` stood for
+}
+pub struct PlanFile {
+    pub path: RepoPath,
+    pub kind: PlanFileKind,           // added, modified, deleted, renamed
+    pub from: Option<RepoPath>,       // renamed: the old path
+    pub content: Option<PlanContent>, // None for a deletion
+}
+pub struct PlanContent { pub mode: u32, pub blob: BlobId }
+pub struct PlanTarget {
+    pub branch: String,
+    pub base: CommitOid,              // the parent of the commit
+    pub base_tree: TreeOid,
+    pub origin: CommitOid,            // origin's tip when the plan was made
+}
+pub struct PlanChange { pub path: String, pub old: Option<PlanObject>, pub new: Option<PlanObject> }
+pub struct PlanObject { pub mode: u32, pub oid: String }
+pub struct PlanMessage { pub text: Option<String>, pub source: String }
+pub struct PlanSibling { pub repo: RepoName, pub session: Option<SessionId>, pub base: BaseGen }
+pub struct PlanLanded {
+    pub repo: RepoName, pub session: SessionId, pub path: RepoPath,
+    pub publish: u64, pub commit: CommitOid, pub push: Value,
+}
+```
+
+- **Every fact is in the plan.** A run compares each one with what it finds and
+  refuses on the first difference. It never fills one in again, so a plan with
+  one changed fact is a new plan.
+- **Both ends of a rename are in `files`:** the new path as `renamed` with
+  `from`, the old one as `deleted`. The pairing is information. Two workspaces
+  with the same `(path, content)` set are the same source.
+- **Modes are git's**, written in octal as strings (`"100755"`). The bytes of a
+  symlink (`120000`) are its target. `blob` is the store's name for the bytes;
+  `diff` carries git's object ids.
+- **`message.text: null`** stands for the generated `strata publish <id>
+  (<repo>)`, whose number exists only once the run has started.
+- `PlanRepo::group()` is the release group that stages the repo again: the
+  plan's own checkpoints and `paths`, never a newer checkpoint.
 
 All fields are additive: a reader ignores the ones it does not know.
