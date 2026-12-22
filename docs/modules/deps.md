@@ -980,6 +980,12 @@ read receives the remaining worker deadline, and parsing checks it between input
 blob IDs, including companion manifests; later polls and source-only commits can reuse the result.
 No store, checkout, install or network mutation occurs.
 
+`changes_between(changed, read)` gives the same `Changes` for two states that are not
+commits, such as a fork at its start and now. The caller names the install inputs that
+differ and supplies their content in either state: `Content::Is`, `Absent`, or `Unread`
+for a file above the limit or no regular file, which sets `truncated`. It runs in the
+caller's thread, without the worker, its budgets or the cache.
+
 The daemon's `deps_list` omits `changes` on enrichment failure. For rows without `from_head`,
 one shared 16-unit legacy-attribution budget per call charges each legacy proposal and each
 eligible workspace inspected; exhaustion omits enrichment rather than selecting a partial
