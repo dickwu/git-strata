@@ -67,7 +67,7 @@ impl Sessions<'_> {
         })
     }
 
-    /// Step 7's check: no row, and neither `sessions/<id>` nor
+    /// Step 7's check: no row, not archived, and neither `sessions/<id>` nor
     /// `sessions/.repos/<id>` exists. `new` runs it again under `enroll`
     /// (rm-followups R1).
     pub(crate) fn id_free(&self, id: &SessionId) -> Result<()> {
@@ -77,6 +77,12 @@ impl Sessions<'_> {
                 format!("session {id} already has a store row"),
             )
             .with_detail(json!({ "session": id.as_str(), "reason": "store_row" })));
+        }
+        if self.store.is_archived(id)? {
+            return Err(
+                StrataError::new(Code::Exists, format!("session {id} is in the archive"))
+                    .with_detail(json!({ "session": id.as_str(), "reason": "archived" })),
+            );
         }
         let sessions = self.config.paths.root.join("sessions");
         for p in [

@@ -10,7 +10,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use strata_overlay::{Base, WorkspaceRef};
@@ -380,6 +380,24 @@ fn removed_session_id_never_resolves_or_reissued() {
     assert_eq!(reason(&e), Some("store_row"));
     assert_eq!(fx.session_dirs(), dirs, "the directory is not reused");
     assert_eq!(lifecycle(&fx, &id), Lifecycle::Removed);
+
+    // Its row leaves with the archive; the id stays taken.
+    let all = strata_store::ArchiveConfig {
+        retention_secs: 0,
+        ..Default::default()
+    };
+    let later = SystemTime::now() + Duration::from_secs(1);
+    let report = fx
+        .store()
+        .archive_cold_sessions(&all, later, &|| false)
+        .unwrap();
+    assert_eq!(report.archived_sessions, 1, "{report:?}");
+    fs::remove_dir_all(fx.root().join("sessions").join(id.as_str())).unwrap();
+    s.set_next_id(id.clone());
+    let e = s.new(None, &fx.all()).unwrap_err();
+    assert_eq!(e.code, Code::Exists, "{e:?}");
+    assert_eq!(reason(&e), Some("archived"));
+    assert_eq!(fx.session_rows(), 0);
 }
 
 #[test]
