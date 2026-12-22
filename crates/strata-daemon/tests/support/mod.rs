@@ -346,6 +346,7 @@ echo "installed"
 // ---- store, the repo write lock double, the BeforeCheckpoint double ----
 
 pub mod close;
+pub mod snap;
 
 /// `package.json` with a second dependency: a deps draft's input.
 pub const NEW_DEP: &str = r#"{

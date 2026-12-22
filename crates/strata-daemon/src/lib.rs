@@ -32,6 +32,7 @@ pub mod reload;
 mod request_ids;
 pub mod resolve;
 pub mod rpc;
+pub mod snapshot;
 pub mod startup;
 pub mod sync_move;
 pub mod track;
@@ -142,6 +143,10 @@ pub const GC_KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 /// of removed sessions) cannot be rebuilt. Only `git-strata gc --store`
 /// runs it.
 pub const STORE_GC_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How long a snapshot protects when `snapshot_create` does not say.
+pub const SNAPSHOT_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// What `snapshot_create` takes as `ttl_s`: one minute to 90 days.
+pub const SNAPSHOT_TTL_S: std::ops::RangeInclusive<u64> = 60..=90 * 24 * 3600;
 /// D1: the system part of the PATH installs and checks run with (launchd
 /// gives a bare PATH). [`install_path_for_home`] puts `~/.bun/bin` in front.
 pub const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
@@ -180,6 +185,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `settle_secs`, claim TTL) and `flow_locks.queues`.
 /// `store.archive`: background cold-session archiving and on-demand lazy archive
 /// shard queries (`archive.stats`, `archive.list`, `archive.session`, `archive.run`).
+/// `snapshot`: multi-repo snapshots (`snapshot_create`, `snapshot_show`,
+/// `snapshot_list`, `snapshot_drop`), and `snapshots` in the gc reports.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -219,6 +226,7 @@ pub const FEATURES: &[&str] = &[
     "new.no_seed_caches",
     "flow.queue",
     "store.archive",
+    "snapshot",
 ];
 
 /// The launchd label of the agent.

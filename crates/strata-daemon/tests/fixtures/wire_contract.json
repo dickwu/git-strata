@@ -154,5 +154,21 @@
     "retention_secs": 0,
     "max_sessions": 10,
     "compact": false
+  },
+  "snapshot_create": {
+    "session": "s-abcdefgh",
+    "strict": true,
+    "ttl_s": 3600,
+    "note": "before review"
+  },
+  "snapshot_show": {
+    "snapshot": "snap-abcdefgh"
+  },
+  "snapshot_list": {
+    "session": "s-abcdefgh",
+    "all": true
+  },
+  "snapshot_drop": {
+    "snapshot": "snap-abcdefgh"
   }
 }

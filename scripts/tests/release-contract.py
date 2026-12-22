@@ -330,6 +330,20 @@ def corpus(sock, session, other, checkpoint, client, features):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 
+    # Snapshots: a strict one of both tracked repos, read back, listed and dropped.
+    if "snapshot" in features:
+        made = data(call("snapshot_create"))["snapshot"]
+        assert made["state"] == "ready" and made["complete"] is True, made
+        assert set(made["repos"]) == set(made["pins"]) == {"front", "tool"}, made
+        assert data(call("snapshot_show", snapshot=made["id"]))["snapshot"] == made
+        assert [row["id"] for row in data(call("snapshot_list"))["snapshots"]] == [made["id"]]
+        dropped = data(call("snapshot_drop", snapshot=made["id"]))
+        assert dropped["state"] == "released" and dropped["pending"] == [], dropped
+    else:
+        for name in ("snapshot_create", "snapshot_show", "snapshot_list", "snapshot_drop"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
     disposable = data(call("new", ticket="corpus", repos=["tool"], only=True))["session"]["manifest"]["id"]
     assert "front" in data(call("add", session=disposable))["report"]["added"]
     assert data(call("mark", session=disposable))["mark"]["state"] == "done"
