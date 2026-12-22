@@ -241,10 +241,15 @@ daemon feature `session.fork`.
 - A fork stays on its base. `sync`, `add`, `publish` and `assign` are refused
   (`InvalidInput` `fork_candidate`). `deps propose --switch` works. `status` shows
   `forked_from`, and `forks` in the parent.
-- While a fork is there, its parent does not follow main by itself: its repos have
-  `following: false` and `held_by_forks: true`, and a pending move waits
-  (`auto.reason` `held_by_forks`). Leave it so. `sync` would still move the parent. If
-  it has to go to a newer main, sync it, take a new snapshot and fork again.
+- While a fork can still be merged, its parent does not follow main by itself: its
+  repos have `following: false` and `held_by_forks: true`, and a pending move to main
+  waits (`auto.reason` `held_by_forks`). Leave it so. A `sync` of the parent would move
+  it, and no fork it has by then can be merged any more (`forks_left` in the reply). If
+  it has to go to a newer main, merge what is wanted first, then sync it, take a new
+  snapshot and fork again.
+- `parent_closed`, `parent_moved` and `parent_leaving` in `warnings` say that the new
+  fork can be compared but not merged, at once or as soon as the parent has moved to
+  what it published. For one that can be merged, fork a new snapshot of the parent.
 - Report what each fork is for and what became of it. Removing one that holds
   unpublished work takes `rm --discard` and the human. That is also so for a fork that
   was merged.

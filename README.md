@@ -866,17 +866,24 @@ taken of is the parent; its forks are the candidates.
   `fork_candidate`: its workspaces hold work that the parent has not published,
   and a publish would carry that out. New dependencies on the same base are
   possible (`deps propose --switch`).
-- **The parent holds still too.** While a session has a fork, it does not follow
-  main by itself. `status` says `following: false` and `held_by_forks: true`, and a
-  move that was already due waits. Its own `sync`, `publish` and `deps approve` still
-  work and move it, and so does a `push` that replays the commits it is based on.
-  To continue on a newer main, sync the parent, take a new snapshot and fork that.
-  A fork in state `Unknown` does not hold its parent.
+- **The parent holds still too.** As long as a fork can be merged into a session, it
+  does not follow main by itself. `status` says `following: false` and
+  `held_by_forks: true`, and a move to main that was already due waits. Its own `sync`,
+  `publish` and `deps approve` still work and move it, and so does a `push` that replays
+  the commits it is based on. The forks it had then can be compared and no longer
+  merged; `sync` names them in `forks_left`. So merge what you want to keep before you
+  sync, then take a new snapshot and fork that. A fork in state `Unknown` does not hold
+  its parent.
+- **No way back.** A fork of an old snapshot is made even if it can only be compared.
+  `data.warnings` says so: the parent is closed (`parent_closed`), has left the base of
+  the snapshot (`parent_moved`), or still has to move to what it published
+  (`parent_leaving`).
 - **How many.** The daemon makes four forks at a time. A fifth waits, and the CLI
   asks again until `--timeout` is spent (`Busy` `fork_queue`).
-- **The end.** Nothing closes a fork by itself. `git-strata rm --session ID`
-  removes one; if it holds unpublished work, that needs `--discard` and with it
-  the human.
+- **The end.** Nothing closes a fork by itself, and no push of another session closes
+  a parent that is marked done while a fork can be merged into it. `git-strata rm
+  --session ID` removes a fork; if it holds unpublished work, that needs `--discard`
+  and with it the human.
 
 `git-strata status` shows `forked_from` in a fork and `forks` in its parent.
 

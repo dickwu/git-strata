@@ -122,7 +122,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | method | params | data |
 | --- | --- | --- |
 | `new` | `{ "ticket": string\|null, "repos": [RepoName], "only"?: bool, "agent"?: string\|null, "base"?: {RepoName: string} }` | `NewReport`。`only` 为真时会话只有 `repos` 这些工作区（session.md D51）；缺省为假，cli 只在 `--repo` 时才发这个字段，好让新 cli 也能用旧 daemon。`agent`（D38）是创建会话的 AI agent 名；缺省或 null 表示不知道；在调 session 之前按 types.md `AgentName` 校验，不合法 → `InvalidInput`（`detail.reason = "agent"`），什么都不写；不是字符串 → RPC `Failed`。它进会话清单的 `agent`，`new` 的回复与 `status` 里都在 `manifest.agent`（没有就省略这个键）。cli 只在 `daemon_status.features` 含 `"new.agent"` 时才发这个字段。`base` 缺省为空，只有 `new.base` feature 可用时才发送，按 session.md 的 local-base 规则校验 |
-| `sync` | `SyncParams {session?, cwd?, repos?, check?, fetch?, resolved?, keep?, target?, generation?, accept_diverged?, hook?, caller_pids?, allow_cwd?, allow_cwd_holders?}`（非 check 映射为 `SyncRequest`） | check: `{session, upstream, base_warnings}`；否则 `{session, fetched, repos, next, upstream?}`; non-check moves, report persistence and legacy conflict acknowledgement (see Main-sync non-check handler) |
+| `sync` | `SyncParams {session?, cwd?, repos?, check?, fetch?, resolved?, keep?, target?, generation?, accept_diverged?, hook?, caller_pids?, allow_cwd?, allow_cwd_holders?}`（非 check 映射为 `SyncRequest`） | check: `{session, upstream, base_warnings}`；否则 `{session, fetched, repos, next, upstream?, forks_left?}`; non-check moves, report persistence and legacy conflict acknowledgement (see Main-sync non-check handler) |
 | `add` | `{ "session": SessionId, "repos": [RepoName] }` | `{ report: AddReport, anchor_unknown }`（session.md D52） |
 | `status` | `{ "cwd": string\|null, "session": string\|null, "all": bool, "chains"?: bool, "summary"?: bool, "workspaces"?: bool }` | 见 §5.4；`chains` 缺省 false。`summary: true`（status-perf C）：只读 store，回 `{ sessions: [SessionSummary] }`（cli.md §3.2 `status --brief`），按 id 升序，选择优先级同普通 status（`all` > `session` > `cwd` > 全部）；不 stat 工作区、不跑 git、不走旧树，不进池。`workspaces: true` 给每个会话带上 `workspaces`，只在 `summary` 时合法，否则 `InvalidInput`（`workspaces_without_summary`）；`summary` 与 `chains: true` 同给 → `InvalidInput`（`summary_with_chains`）。旧 daemon 不认识这两个字段，以 RPC `Failed`「unknown field」拒绝，cli 读 store 回退 |
 | `checkpoint` | `{ "session", "repo", "reason": CheckpointReason, "paths": [RepoPath] }` | `Checkpointed`；`paths` 可空 |
@@ -2004,24 +2004,36 @@ Tests: `tests/snapshot.rs`, `tests/snapshot_end.rs`, and the parameter cases in
   snapshot, since what that left out is not in the fork; `deps_drift` (`drift`),
   measured in the finished fork; `conflicts` (`count`, `paths`), files the parent
   has not merged with main; `seeds_skipped` (`paths`), seeds of the main checkout
-  that were not copied.
+  that were not copied. `parent_closed`, `parent_moved` and `parent_leaving` have `repos`
+  in place of `repo`: why the fork cannot be merged, or will not be able to
+  (`ForkReport.parent`).
 
 **What a fork is refused.** `publish`, `publish_plan`, `sync` without `check`,
 `add` and `assign` answer `InvalidInput` with reason `fork_candidate` and the
 `session`, `parent` and `snapshot`, before anything is written.
 
-**What passes it by.** Main is never followed for a fork, nor for a session that
-has one: `sync --check` and `status` report `following: false`, and their `behind`
-still counts. The parent's row also has `held_by_forks: true`, which tells it from a
-repo that is configured not to follow main. Neither has a `fix`, with one exception:
-a move that the parent's own publish or a replay asked for is not held back, and
-while it is pending the parent's `fix` is the sync that ends it. A deps rollout skips
-forks, a push reports no rebase for them, and a completion mark on a fork closes
-nothing. A move to main that was due
-before the session had a fork waits (`FixedBases::holds`): `auto` has the state
-`waiting` and the reason `held_by_forks`, without the `detail` of its last attempt.
-It is not escalated to the Stop hook and gives no `AutoRebaseStuck`. Auto-close still
-reads the stored reason, so a conflict that stopped the move keeps the session open.
+**What passes it by.** Main is never followed for a fork, nor for a session that a
+fork can still be merged into: `sync --check` and `status` report `following: false`,
+and their `behind` still counts. The parent's row also has `held_by_forks: true`,
+which tells it from a repo that is configured not to follow main. Neither has a
+`fix`, with one exception: a move that the parent's own publish or a replay asked for
+is not held back, and while it is pending the parent's `fix` is the sync that ends it.
+A deps rollout skips forks, a push reports no rebase for them, and a completion mark
+on a fork closes nothing.
+
+A move to main that was due before the session had a fork waits (`FixedBases::holds`):
+`auto` has the state `waiting` and the reason `held_by_forks`, without the `detail` of
+its last attempt. It is not escalated to the Stop hook and gives no `AutoRebaseStuck`.
+Auto-close still reads the stored reason, so a conflict that stopped the move keeps the
+session open. After a push or a publish of another session, auto-close does not judge a
+done-marked session that a fork can still be merged into. Its own full publish closes it
+as always.
+
+**A `sync` of the parent** goes through. It takes the session off the base that it shares
+with its forks, so none of them can be merged any more. The reply names those that could
+be merged before in `forks_left: [id]`, and `next` says so too. Without such a fork the
+field is absent. When a sync of several repos moved some and failed in the next, the field
+is in the error's detail, beside `done`.
 
 **`status`** has `forked_from: {session, snapshot}` for a fork and `forks: [id]`
 for a parent.

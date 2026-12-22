@@ -22,12 +22,15 @@ use serde_json::json;
 use strata_apfs::FileKind;
 use strata_deps::RepoWriteLock;
 use strata_overlay::{DEFAULT_DIRTY_CAPACITY, Overlay, Tracker, WorkspaceRef};
-use strata_store::{ForkRecord, Store, WorkspaceRecord, no_such_snapshot};
+use strata_store::{
+    ForkRecord, Lifecycle, MoveState, PendingSource, Store, WorkspaceRecord, no_such_snapshot,
+};
 use strata_types::{
     AgentName, CheckpointReason, Code, EntryKind, RepoName, RepoPath, SessionId, SessionManifest,
     Snapshot, SnapshotDeps, SnapshotId, StrataError, WorkspaceState,
 };
 
+use crate::merge::left_base;
 use crate::new::Build;
 use crate::scene::SceneOp;
 use crate::seed::{SeedSource, ancestors};
@@ -63,6 +66,20 @@ pub struct ForkReport {
     /// Seed files and caches of the main checkout that were not copied,
     /// because the state the fork starts from has something in their place.
     pub seeds_skipped: BTreeMap<RepoName, Vec<RepoPath>>,
+    pub parent: ParentNow,
+}
+
+/// What keeps a new fork from being merged into the session it was made from,
+/// at once or before long. It can be compared all the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentNow {
+    /// The session takes no work any more.
+    pub closed: bool,
+    /// Where it no longer stands on the base it shares with the fork.
+    pub moved: Vec<RepoName>,
+    /// Where it leaves that base once it moves to what it published itself.
+    /// Only a move to a newer main waits for the fork.
+    pub leaving: Vec<RepoName>,
 }
 
 impl Sessions<'_> {
@@ -150,8 +167,10 @@ impl Sessions<'_> {
         };
         self.enroll_and_build(&manifest, &build, &observed)?;
         let fork = self.store.fork_of(&id)?;
+        let fork = fork.ok_or_else(|| strata_store::not_a_fork(&id))?;
         Ok(ForkReport {
-            fork: fork.ok_or_else(|| strata_store::not_a_fork(&id))?,
+            parent: self.parent_now(&fork)?,
+            fork,
             manifest,
             snapshot: from.clone(),
             deps: start.deps.into_inner().unwrap_or_else(|p| p.into_inner()),
@@ -205,6 +224,36 @@ impl Sessions<'_> {
         let rows = parent.workspaces.into_iter();
         let rows = rows.filter(|(repo, w)| !w.conflicts.is_empty() && same(repo, w));
         Ok(rows.map(|(repo, w)| (repo, w.conflicts)).collect())
+    }
+
+    /// The parent of `fork`, once the fork keeps it from following main.
+    fn parent_now(&self, fork: &ForkRecord) -> Result<ParentNow> {
+        let parent = self.store.session(&fork.parent)?;
+        let Some(parent) = parent.filter(|p| p.lifecycle == Lifecycle::Active) else {
+            return Ok(ParentNow {
+                closed: true,
+                ..ParentNow::default()
+            });
+        };
+        let left = left_base(fork, &parent).into_keys().cloned();
+        // A swap that has begun is not stopped by the fork any more.
+        let swaps = self.store.move_intents(&fork.parent)?.into_iter();
+        let swaps = swaps.filter(|i| {
+            let at = fork.repos.get(&i.repo).filter(|at| at.tracked);
+            i.state == MoveState::Swapping
+                && at.is_some_and(|at| (&i.to.tree, &i.head) != (&at.base.tree, &at.head))
+        });
+        let moved: BTreeSet<RepoName> = left.chain(swaps.map(|i| i.repo)).collect();
+        let due = self.store.rebase_pending(Some(&fork.parent))?.into_iter();
+        let due = due.filter(|row| {
+            let tracked = fork.repos.get(&row.repo).is_some_and(|at| at.tracked);
+            row.source != PendingSource::Main && tracked && !moved.contains(&row.repo)
+        });
+        Ok(ParentNow {
+            closed: false,
+            leaving: due.map(|row| row.repo).collect(),
+            moved: moved.into_iter().collect(),
+        })
     }
 
     /// What a session still `Creating` was being made by.

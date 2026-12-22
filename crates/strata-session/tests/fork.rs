@@ -9,7 +9,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use strata_session::{Layout, SessionState, Sessions};
+use strata_session::{Layout, ParentNow, SessionState, Sessions};
 use strata_store::{ForkState, SnapshotHold};
 use strata_types::{
     BaseGen, Code, CommitOid, DepsDrift, EntryKind, SessionId, StrataError, UncapturedKind,
@@ -512,6 +512,49 @@ fn files_the_parent_has_yet_to_merge_are_named() {
         later.conflicts.is_empty(),
         "the parent is on another base now"
     );
+}
+
+/// A fork can be made of any snapshot. Whether its parent can still take its
+/// work is said at once, not when it is merged.
+#[test]
+fn a_fork_says_what_keeps_it_from_being_merged() {
+    let fx = Fx::with(&["tool"]);
+    let s = fx.sessions();
+    let (tool, main) = (fx.rn("tool"), fx.main("tool"));
+    let parent = session(&fx, &s, &["tool"]);
+    let snapshot = take(&s, &snap::ask(&parent)).unwrap().request.id;
+    let now = || fork(&s, &snapshot).unwrap().parent;
+    assert_eq!(now(), ParentNow::default());
+
+    // Only a move to a newer main waits for a fork.
+    let head = fx.sb.commit(&main, &[("up.txt", b"up\n")], "next");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    let head = CommitOid::try_from(head).unwrap();
+    let base = s.ensure_base(&tool, &head).unwrap();
+    let plan = strata_store::ReplayPlan {
+        session: parent.clone(),
+        planned_head: head.to_string(),
+        planned_tree: base.tree.to_string(),
+    };
+    let at = std::time::SystemTime::now();
+    fx.store().plan_replay(&tool, &[plan], at).unwrap();
+    let leaving = ParentNow {
+        leaving: vec![tool.clone()],
+        ..ParentNow::default()
+    };
+    assert_eq!(now(), leaving);
+
+    let repo = fx.gits[&tool].repo_id();
+    s.move_workspace(&parent, &repo, base, head).unwrap();
+    let moved = ParentNow {
+        moved: vec![tool.clone()],
+        ..ParentNow::default()
+    };
+    assert_eq!(now(), moved);
+
+    discard(&s, &parent);
+    let closed = now();
+    assert!(closed.closed && closed.moved.is_empty(), "{closed:?}");
 }
 
 /// A checkpoint never holds what the configuration excludes, so the start of

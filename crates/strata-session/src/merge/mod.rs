@@ -34,6 +34,7 @@ use strata_types::{
 };
 
 pub use sides::MergeSince;
+pub(crate) use sides::left_base;
 use sides::{Session, Sides};
 
 use crate::snapshot::SnapshotTrackers;

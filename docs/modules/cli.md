@@ -161,7 +161,8 @@ base/head/generation. A bound request mixing legacy-only and report paths return
 `resolved_unrelated`; use two calls. The CLI forwards non-check requests to the daemon; it does
 not implement moves locally. `sync --check` returns `{session, upstream}` from local refs/store
 and exits zero even when upstream is not clean. An older daemon's `unknown_method` becomes
-`Unsupported reason=daemon_too_old`.
+`Unsupported reason=daemon_too_old`. A move that takes a session off the base of its forks
+names them in `forks_left`, and `next` says so (daemon.md "Forks").
 
 For `retained_generated`, regenerate each listed file against the current
 base and verify it before running the repo's `fix`. A current base can

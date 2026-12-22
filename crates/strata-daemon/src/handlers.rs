@@ -1442,7 +1442,7 @@ impl<'d, 'a> Server<'d, 'a> {
                     return Err(StrataError::new(Code::InvalidInput, "--hook requires --check"));
                 }
                 let id = self.sync_session(p)?;
-                core.store.refuse_fork(&id, "it keeps the base it was made on; for a newer one, sync that session and fork a new snapshot of it")?;
+                core.store.refuse_fork(&id, "it keeps the base it was made on; for a newer one, sync that session and fork a new snapshot of it, but the forks it has now can then no longer be merged into it")?;
                 locks::request_session(id.clone());
                 let req = strata_types::SyncRequest {
                     session: id.clone(),

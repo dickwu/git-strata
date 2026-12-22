@@ -13,12 +13,14 @@ use strata_apfs::{IoSide, classify_io_error};
 use strata_deps::{Drift, OpenFile, Proposal, ProposalState};
 use strata_gitio::MirrorDrift;
 use strata_store::{
-    Health, Lifecycle, MergeProgress, MergeRecord, MoveState, SessionRecord, WorkspaceRecord,
+    ForkRecord, ForkState, Health, Lifecycle, MergeProgress, MergeRecord, MoveState, SessionRecord,
+    WorkspaceRecord,
 };
 use strata_types::{
     CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, SnapshotId, StrataError,
 };
 
+use crate::merge::left_base;
 use crate::old_tree::OldTreeMode;
 use crate::rm_note::{RmNotes, rm_notes};
 use crate::scene::{Scene, scene_of};
@@ -296,7 +298,11 @@ impl Sessions<'_> {
                     session: f.parent,
                     snapshot: f.snapshot,
                 });
-                let forks = self.live_forks(id)?;
+                let forks: Vec<SessionId> = self
+                    .live_forks(id)?
+                    .into_iter()
+                    .map(|f| f.session)
+                    .collect();
                 Ok(Head {
                     rec,
                     scene,
@@ -387,15 +393,24 @@ impl Sessions<'_> {
     }
 
     /// The forks of `id` that are not removed, oldest first.
-    fn live_forks(&self, id: &SessionId) -> Result<Vec<SessionId>> {
+    fn live_forks(&self, id: &SessionId) -> Result<Vec<ForkRecord>> {
         let mut live = Vec::new();
         for fork in self.store.forks_of(id)? {
             let record = self.store.session(&fork.session)?;
             if record.is_some_and(|r| r.lifecycle != Lifecycle::Removed) {
-                live.push(fork.session);
+                live.push(fork);
             }
         }
         Ok(live)
+    }
+
+    /// The forks that can be merged into `id` as long as it keeps its base.
+    pub fn mergeable_forks(&self, id: &SessionId) -> Result<Vec<SessionId>> {
+        let parent = self.live_session(id)?;
+        let forks = self.live_forks(id)?.into_iter();
+        let there =
+            forks.filter(|f| f.state == ForkState::Ready && left_base(f, &parent).is_empty());
+        Ok(there.map(|f| f.session).collect())
     }
 
     /// The last merge into `id` when it stopped between two repos, and its

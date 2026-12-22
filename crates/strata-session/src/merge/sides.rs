@@ -264,20 +264,29 @@ impl<'a> Sessions<'a> {
     }
 }
 
+/// The repos where `parent` no longer stands on what `fork` started from.
+pub(crate) fn left_base<'f>(
+    fork: &'f ForkRecord,
+    parent: &SessionRecord,
+) -> BTreeMap<&'f RepoName, Value> {
+    let tracked = fork.repos.iter().filter(|(_, r)| r.tracked);
+    let left = tracked.filter_map(|(repo, from)| {
+        let now = parent.manifest.repos.get(repo).filter(|ws| ws.tracked);
+        if now.is_some_and(|ws| ws.base.tree == from.base.tree && ws.head == from.head) {
+            return None;
+        }
+        let now = now.map(|ws| json!({ "tree": ws.base.tree, "head": ws.head }));
+        let started = json!({ "tree": from.base.tree, "head": from.head });
+        Some((repo, json!({ "fork": started, "parent": now })))
+    });
+    left.collect()
+}
+
 /// The fork, the state it started from and the parent are changes of one
 /// tree. Once the parent stands on another one, what the parent changed can no
 /// longer be told from what came with that base.
 fn same_base(fork: &ForkRecord, parent: &SessionRecord) -> Result<()> {
-    let mut moved: BTreeMap<&RepoName, Value> = BTreeMap::new();
-    for (repo, from) in fork.repos.iter().filter(|(_, r)| r.tracked) {
-        let now = parent.manifest.repos.get(repo).filter(|ws| ws.tracked);
-        let same = now.is_some_and(|ws| ws.base.tree == from.base.tree && ws.head == from.head);
-        if !same {
-            let now = now.map(|ws| json!({ "tree": ws.base.tree, "head": ws.head }));
-            let started = json!({ "tree": from.base.tree, "head": from.head });
-            moved.insert(repo, json!({ "fork": started, "parent": now }));
-        }
-    }
+    let moved = left_base(fork, parent);
     if moved.is_empty() {
         return Ok(());
     }

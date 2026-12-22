@@ -59,7 +59,7 @@ pub use activity::{
 };
 pub use compare::{RepoState, RepoWork, WorkState, WorkedFile};
 pub use failed_move::{MoveResolution, ResolutionReport};
-pub use fork::{ForkAsk, ForkReport};
+pub use fork::{ForkAsk, ForkReport, ParentNow};
 pub use merge::{
     FileChange, MergeAsk, MergeReport, MergeSince, MergeTrackers, MergedFile, RepoMerge,
 };

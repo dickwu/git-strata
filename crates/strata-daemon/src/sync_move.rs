@@ -182,6 +182,7 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
         .old_tree_guard(std::slice::from_ref(&req.session), None);
     let mut fetched = BTreeMap::new();
     let mut done = BTreeMap::new();
+    let forks = d.sessions.mergeable_forks(&req.session)?;
     crate::handlers::writing();
     for repo in &repos {
         if !named.is_empty() {
@@ -254,8 +255,12 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
                 done.insert(repo.clone(), v);
             }
             Err(mut e) => {
+                let left = forks_left(d, &req.session, forks);
                 if let Some(Value::Object(detail)) = &mut e.detail {
                     detail.insert("done".into(), json!(done));
+                    if !left.is_empty() {
+                        detail.insert("forks_left".into(), json!(left));
+                    }
                 }
                 return Err(e);
             }
@@ -269,7 +274,32 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
     } else {
         steps.join(" ")
     };
-    Ok(json!({"session":req.session,"fetched":fetched,"repos":done,"next":next}))
+    let mut reply = json!({"session":req.session,"fetched":fetched,"repos":done,"next":next});
+    let left = forks_left(d, &req.session, forks);
+    if !left.is_empty() {
+        let names: Vec<&str> = left.iter().map(|s| s.as_str()).collect();
+        reply["forks_left"] = json!(left);
+        reply["next"] = json!(format!(
+            "{}. No merge into {} is possible any more from its forks {}: it has left the base they share",
+            next.trim_end_matches('.'),
+            req.session,
+            names.join(", ")
+        ));
+    }
+    Ok(reply)
+}
+
+/// Those of `forks` that the session can no longer take back. What moved is
+/// done, so an error here only means that nobody is told.
+fn forks_left(d: &Daemon<'_>, session: &SessionId, forks: Vec<SessionId>) -> Vec<SessionId> {
+    if forks.is_empty() {
+        return forks;
+    }
+    let Ok(still) = d.sessions.mergeable_forks(session) else {
+        return Vec::new();
+    };
+    let left = forks.into_iter().filter(|fork| !still.contains(fork));
+    left.collect()
 }
 
 fn regeneration_step(

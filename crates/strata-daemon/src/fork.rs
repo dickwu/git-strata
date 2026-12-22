@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use strata_session::{ForkAsk, ForkReport};
-use strata_types::{AgentName, Code, StrataError};
+use strata_types::{AgentName, Code, RepoName, StrataError};
 
 use crate::drain::shutting_down;
 use crate::handlers::{alert_failed_attach, json_of, writing};
@@ -101,8 +101,45 @@ pub(crate) fn create(d: &Daemon<'_>, p: &ForkParams) -> Result<Value> {
     Ok(reply(&made))
 }
 
+/// What keeps the fork from being merged. It is made all the same, because it
+/// can be compared.
+fn no_way_back(made: &ForkReport) -> Vec<Value> {
+    let (parent, snapshot) = (&made.fork.parent, &made.fork.snapshot);
+    let now = &made.parent;
+    let names = |repos: &[RepoName]| {
+        let names: Vec<&str> = repos.iter().map(|r| r.as_str()).collect();
+        names.join(", ")
+    };
+    let mut told = Vec::new();
+    let mut tell = |kind: &str, repos: &[RepoName], message: String| {
+        told.push(json!({ "kind": kind, "repos": repos, "message": message }));
+    };
+    if now.closed {
+        let message = format!(
+            "session {parent} is closed: this fork can be compared with others of {snapshot}, and not merged"
+        );
+        tell("parent_closed", &[], message);
+    }
+    if !now.moved.is_empty() {
+        let message = format!(
+            "session {parent} has left the base that {snapshot} has of {}: this fork can be compared, and not merged. For one that can be merged, take a new snapshot of {parent}",
+            names(&now.moved)
+        );
+        tell("parent_moved", &now.moved, message);
+    }
+    if !now.leaving.is_empty() {
+        let message = format!(
+            "session {parent} still has to move to what it published in {}: from then on this fork can be compared, and not merged",
+            names(&now.leaving)
+        );
+        tell("parent_leaving", &now.leaving, message);
+    }
+    told
+}
+
 /// `{manifest, fork, warnings}`. The warnings name what the parent had and the
-/// fork does not, and what is not as it looks in the fork.
+/// fork does not, what is not as it looks in the fork, and what keeps it from
+/// being merged.
 fn reply(made: &ForkReport) -> Value {
     let from = made.snapshot.repos.iter();
     let from = from.flat_map(|(repo, r)| repo_warnings(repo, &r.uncaptured, &made.deps[repo]));
@@ -116,7 +153,8 @@ fn reply(made: &ForkReport) -> Value {
         let message = format!("{repo}: not copied from the main checkout, because the snapshot has something in its place: {list}");
         json!({ "kind": "seeds_skipped", "repo": repo, "paths": paths, "message": message })
     });
-    let warnings: Vec<Value> = from.chain(unmerged).chain(skipped).collect();
+    let warnings = from.chain(unmerged).chain(skipped);
+    let warnings: Vec<Value> = warnings.chain(no_way_back(made)).collect();
     json!({ "manifest": json_of(&made.manifest), "fork": json_of(&made.fork), "warnings": warnings })
 }
 

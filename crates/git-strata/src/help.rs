@@ -1167,10 +1167,12 @@ snapshot left out (complete false) is missing in the fork too: see warnings.
 
 A FORK KEEPS ITS BASE. It never follows main; sync, add and publish refuse it with
 InvalidInput fork_candidate, because its workspaces hold what the parent has not
-published. deps propose --switch works, on the same base. While a fork is there,
+published. deps propose --switch works, on the same base. While a fork can be merged,
 the parent does not follow main by itself either. Its own sync and publish, deps
-approve and a push that replays its commits still move it. To work on a newer main:
-sync the parent, take a new snapshot, fork.
+approve and a push that replays its commits still move it, and then none of the forks
+it has can be merged any more (sync names them in forks_left). To work on a newer
+main: merge what you want, sync the parent, take a new snapshot, fork. Warnings
+parent_closed, parent_moved and parent_leaving: this fork can only be compared.
 
 ERRORS
   InvalidInput no_such_snapshot   find the id: git-strata snapshot list --all

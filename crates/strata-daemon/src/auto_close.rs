@@ -286,7 +286,8 @@ fn is_done(core: &Core, s: &SessionId) -> Result<bool> {
 
 /// The live done-marked sessions holding any of `repos`, in id order, with the
 /// manifest clause 0b compares against. Candidates only: nothing is decided here.
-/// A fork is none: no publish ever takes its work.
+/// A fork is none: no publish ever takes its work. Nor is a session that a fork
+/// can still be merged into.
 fn done_marked(
     core: &Core,
     repos: &BTreeSet<RepoName>,
@@ -300,7 +301,7 @@ fn done_marked(
     for rec in core.store.sessions()? {
         let id = &rec.manifest.id;
         if rec.lifecycle == Lifecycle::Removed
-            || fixed.is_fork(id)
+            || fixed.is_fixed(id)
             || not.contains(id)
             || !rec.manifest.repos.keys().any(|r| repos.contains(r))
             || !is_done(core, id)?
