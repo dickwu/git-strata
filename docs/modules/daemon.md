@@ -2027,7 +2027,8 @@ its last attempt. It is not escalated to the Stop hook and gives no `AutoRebaseS
 Auto-close still reads the stored reason, so a conflict that stopped the move keeps the
 session open. After a push or a publish of another session, auto-close does not judge a
 done-marked session that a fork can still be merged into. Its own full publish closes it
-as always.
+as always. A fork that is made while such a close is under way can still lose its parent,
+which the trash keeps; the reply then has the warning `parent_closed` as a rule.
 
 **A `sync` of the parent** goes through. It takes the session off the base that it shares
 with its forks, so none of them can be merged any more. The reply names those that could

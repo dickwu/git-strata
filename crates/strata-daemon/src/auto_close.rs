@@ -501,6 +501,10 @@ impl<'r, 'd, 'a> Run<'r, 'd, 'a> {
             tracing::debug!(session = %s, "auto-close: the mark went after the enumeration");
             return Ok(Step::Dropped);
         }
+        if !in_group && core.store.fixed_bases()?.is_fixed(s) {
+            tracing::debug!(session = %s, "auto-close: it was forked after the enumeration");
+            return Ok(Step::Dropped);
+        }
         if rec.lifecycle != Lifecycle::Active {
             let detail = json!({ "state": lifecycle_name(rec.lifecycle) });
             return Ok(Step::Judged(Outcome::open(

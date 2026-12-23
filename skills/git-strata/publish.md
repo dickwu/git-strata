@@ -202,7 +202,8 @@ rule: the README's [Confirmation gate](https://github.com/dickwu/git-strata/blob
   reasons are in this reply only: act on them now. Never `rm --discard`.
 - A done session, marked by anyone, is closed by the daemon on a later publish
   or push of its repos once everything has landed, unless one of its repos has
-  `publish.auto_close = false`. To keep a session, or its workspace, run
+  `publish.auto_close = false` or a fork can still be merged into it. To keep a
+  session, or its workspace, run
   `git-strata mark --session S active`: it clears the mark, note and
   attribution. A successful publish reply without `data.auto_close` comes from
   a daemon that lacks the `publish.auto_close` feature: mark the session done

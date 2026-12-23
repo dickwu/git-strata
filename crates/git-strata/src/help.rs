@@ -553,10 +553,11 @@ pub const MARK_AFTER: &str = "EXAMPLES
 A full publish closes its session by itself. When it stays open, the reply says
 why. A done session, marked by anyone, is closed by the daemon on a later publish
 or push of its repos once everything has landed, unless one of its repos has
-publish.auto_close = false: its workspace goes to the trash (recoverable until
-trash gc) and its checkpoints stay. To keep a session, mark it active: that clears
-the mark, note and attribution. The mark command itself changes no files,
-checkpoints or lifecycle. Only Active/Unknown sessions may be marked. No TTY or confirmation.
+publish.auto_close = false or a fork can still be merged into it: its workspace
+goes to the trash (recoverable until trash gc) and its checkpoints stay. To keep a
+session, mark it active: that clears the mark, note and attribution. The mark
+command itself changes no files, checkpoints or lifecycle. Only Active/Unknown
+sessions may be marked. No TTY or confirmation.
 Requires the daemon feature session.mark; an older daemon returns Unsupported
 with reason daemon_too_old. Notes are 1–2000 UTF-8 bytes; tab and newline are
 allowed, other characters below 0x20 are refused. Active takes no note.

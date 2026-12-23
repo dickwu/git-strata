@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use strata_confirm::seams::Verdict;
 use strata_daemon::handlers::Server;
 use strata_daemon::startup::{Core, Daemon};
+use strata_session::SessionSeam;
 use strata_store::{Lifecycle, ReplayPlan};
 use strata_types::SessionId;
 use support::snap::*;
@@ -604,11 +605,11 @@ fn auto_close_leaves_a_fork_alone() {
 fn auto_close_spares_a_parent_that_a_fork_can_be_merged_into() {
     let fx = support::close::opted_in(&["tool"]);
     let core = fx.prepare().unwrap();
-    with_server(&core, |_, _, server| {
+    with_server(&core, |d, _, server| {
         let parent = session(server);
-        let id = fork(server, &parent);
         let done = json!({ "session": parent, "state": "done", "agent": "codex" });
         ok(call(server, "mark", done));
+        let snap = create(server, &parent);
         let state = || core.store.session(&parent).unwrap().unwrap().lifecycle;
         let push = |path: &str| {
             let other = session(server);
@@ -616,9 +617,24 @@ fn auto_close_spares_a_parent_that_a_fork_can_be_merged_into() {
             let out = support::close::publish(server, &core, &other, "tool", &[path]);
             ok(out)
         };
-        let out = push("one.txt");
-        assert_eq!(state(), Lifecycle::Active, "{out:#}");
-        assert!(!out.to_string().contains(parent.as_str()), "{out:#}");
+        let spared = |out: &Value| {
+            assert_eq!(state(), Lifecycle::Active, "{out:#}");
+            assert!(!out.to_string().contains(parent.as_str()), "{out:#}");
+        };
+
+        // The fork is made after the push listed the sessions it may close.
+        let phase = "auto_close.after_enumerate".to_owned();
+        d.sessions.arm(SessionSeam::PauseAt { phase });
+        let (id, out) = std::thread::scope(|scope| {
+            let pushing = scope.spawn(|| push("one.txt"));
+            let paused = d.sessions.wait_paused_timeout(Duration::from_secs(300));
+            let made = call(server, "fork", one(&snap));
+            d.sessions.release();
+            assert!(paused);
+            (id_of(&ok(made)), pushing.join().unwrap())
+        });
+        spared(&out);
+        spared(&push("again.txt"));
 
         let ask = json!({ "session": id, "discard": false });
         ok(call(server, "rm", ask));
