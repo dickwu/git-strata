@@ -234,7 +234,13 @@ fn siblings_are_put_beside_the_repo_if_they_are_built() {
 
     let (deps, sessions) = (f.deps_ctx("tool"), f.sessions());
     let ctx = f.ctx(&deps, &sessions);
-    let (refs, installs) = (f.main_snap("admin"), f.sb.install_count());
+    let known = || {
+        let main = remote_ref("origin", "main");
+        f.git_of("admin").read_ref(&main).unwrap()
+    };
+    let tip = known().unwrap();
+    assert_ne!(tip.as_str(), f.origin_head("admin", "main"));
+    let (main, installs) = (f.main_snap("admin"), f.sb.install_count());
     let e = ready_siblings(&ctx, &at).unwrap_err();
     assert_eq!(
         (e.code, reason(&e)),
@@ -243,17 +249,12 @@ fn siblings_are_put_beside_the_repo_if_they_are_built() {
     let detail = e.detail.unwrap();
     assert_eq!(detail["missing"], serde_json::json!(["admin"]));
     assert_eq!(detail["fix"], "git-strata new --repo admin");
-    assert_eq!(f.main_snap("admin"), refs, "nothing is fetched");
+    assert_eq!(f.main_snap("admin"), main);
     assert_eq!(f.sb.install_count(), installs);
 
-    let tip = f
-        .git_of("admin")
-        .read_ref(&remote_ref("origin", "main"))
-        .unwrap()
-        .unwrap();
-    assert_ne!(tip.as_str(), f.origin_head("admin", "main"));
     let base = sessions.ensure_base(&admin, &tip).unwrap();
     let ready = ready_siblings(&ctx, &at).unwrap();
+    assert_eq!(known(), Some(tip), "nothing is fetched");
     assert_eq!(ready.len(), 1);
     assert_eq!(ready[0].src, f.store().base_dir(&base));
     let bench = Bench::open(&f.root()).unwrap();
