@@ -2118,7 +2118,8 @@ the reply.
 - **Not cancelled.** A client that goes away does not stop a merge, and a drain waits for
   it. `daemon_status.activity` shows its moves with the cause `merge`.
 - **At start** the daemon ends the merges that were cut off, once `recover` has settled the
-  open moves. `status` has `half_merged` for a parent that is merged in some repos only.
+  open moves. `status` has `half_merged` for a parent that is merged in some repos only, and
+  names the repo that a human has to settle first (`uncertain`).
 
 **Reply.**
 

@@ -490,16 +490,28 @@ fn fails_in_the_swap(phase: &str, choice: MoveResolution) {
     assert_eq!(health("front"), WorkspaceHealth::Unknown, "{phase}");
     assert_eq!(health("tool"), WorkspaceHealth::Ok, "{phase}");
     assert!(!is_merged(&fx, &pair, "tool"), "{phase}");
+    let half = || s.status(&pair.parent).unwrap().half_merged;
+    let now = half().unwrap();
+    let not_yet = (vec![], vec![fx.rn("tool")], Some(fx.rn("front")));
+    assert_eq!((now.merged, now.not_merged, now.uncertain), not_yet);
+    assert_eq!(now.snapshot, pair.records(&fx)[0].snapshot, "{phase}");
+    let resolve = "git-strata resolve --session";
+    assert!(now.fix.starts_with("ask the human"), "{}", now.fix);
+    assert!(now.fix.contains(resolve), "{}", now.fix);
 
     // Until then no merge touches it.
     let e = pair.merge(&s).unwrap_err();
     assert_eq!(e.code, Code::Unknown, "{phase}: {e:?}");
+    assert_eq!(half().unwrap().uncertain, Some(fx.rn("front")), "{phase}");
 
     s.resolve_failed_move(&pair.parent, &fx.rn("front"), choice)
         .unwrap();
     let accepted = matches!(choice, MoveResolution::Accept);
     let record = &pair.records(&fx)[0];
     assert_eq!(record.repos[&fx.rn("front")].merged, accepted, "{phase}");
+    let now = half().map(|h| (h.merged, h.not_merged, h.uncertain));
+    let front_only = (vec![fx.rn("front")], vec![fx.rn("tool")], None);
+    assert_eq!(now, accepted.then_some(front_only), "{phase}");
     let rest = pair.merge(&s).unwrap();
     let front = &rest.repos[&fx.rn("front")].files;
     assert_eq!(front.is_empty(), accepted, "{phase}: {front:?}");

@@ -86,7 +86,11 @@ pub struct HalfMerge {
     pub snapshot: SnapshotId,
     pub merged: Vec<RepoName>,
     pub not_merged: Vec<RepoName>,
-    /// What merges the rest.
+    /// The swap of this one failed halfway. No merge is made before a human
+    /// said which workspace is the right one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain: Option<RepoName>,
+    /// What merges the rest, or what comes before that.
     pub fix: String,
 }
 
@@ -424,40 +428,53 @@ impl Sessions<'_> {
         let merges = self.store.merges_into(id)?;
         let mut told = BTreeSet::new();
         let last_of_each = merges.iter().rev().filter(|m| told.insert(&m.fork));
-        let mut stopped = last_of_each.filter(|m| m.state == MergeProgress::Stopped);
-        Ok(stopped.find_map(|last| {
-            let fork = forks.iter().find(|f| f.session == last.fork)?;
-            if !left_base(fork, into).is_empty() {
-                return None;
+        for last in last_of_each.filter(|m| m.state == MergeProgress::Stopped) {
+            let fork = forks.iter().find(|f| f.session == last.fork);
+            if !fork.is_some_and(|f| left_base(f, into).is_empty()) {
+                continue;
             }
+            let left = last.repos.iter();
+            let left = left.filter(|(_, r)| r.step.changed && !r.merged);
+            let left: BTreeMap<_, _> = left.map(|(repo, r)| (repo, r.generation)).collect();
+            let moves = self.store.move_intents(id)?.into_iter();
+            let uncertain = moves
+                .filter(|m| matches!(m.state, MoveState::Swapping | MoveState::Unknown))
+                .find(|m| left.get(&m.repo) == Some(&Some(m.n)))
+                .map(|m| m.repo);
+            let mut snapshot = uncertain.as_ref().map(|_| last.snapshot.clone());
             // A run that failed before its first swap says nothing about the
             // repos that an earlier one merged.
             let runs = merges.iter().rev().filter(|m| m.fork == last.fork);
-            let runs = runs.take_while(|m| m.state != MergeProgress::Done);
-            let (mut merged, mut snapshot) = (BTreeSet::new(), None);
-            for run in runs {
-                let there = run
-                    .repos
-                    .iter()
-                    .filter(|(_, r)| r.step.changed && r.in_effect());
-                for (repo, _) in there {
+            let mut merged = BTreeSet::new();
+            for run in runs.take_while(|m| m.state != MergeProgress::Done) {
+                let there = run.repos.iter();
+                for (repo, _) in there.filter(|(_, r)| r.step.changed && r.in_effect()) {
                     merged.insert(repo.clone());
                     snapshot = Some(run.snapshot.clone());
                 }
             }
-            let left = last
-                .repos
-                .iter()
-                .filter(|(_, r)| r.step.changed && !r.merged);
-            let left: Vec<RepoName> = left.map(|(repo, _)| repo.clone()).collect();
-            Some(HalfMerge {
-                fix: format!("git-strata merge --from {} --into {id}", last.fork),
+            let Some(snapshot) = snapshot.filter(|_| !left.is_empty()) else {
+                continue;
+            };
+            let merge = format!("git-strata merge --from {} --into {id}", last.fork);
+            let fix = match &uncertain {
+                Some(repo) => format!(
+                    "ask the human to look at both trees of {repo} and run git-strata resolve --session {id} --repo {repo} --accept or --abandon, then {merge}"
+                ),
+                None => merge,
+            };
+            let not_merged = left.into_keys();
+            let not_merged = not_merged.filter(|repo| Some(*repo) != uncertain.as_ref());
+            return Ok(Some(HalfMerge {
                 from: last.fork.clone(),
-                snapshot: snapshot.filter(|_| !left.is_empty())?,
+                snapshot,
                 merged: merged.into_iter().collect(),
-                not_merged: left,
-            })
-        }))
+                not_merged: not_merged.cloned().collect(),
+                uncertain,
+                fix,
+            }));
+        }
+        Ok(None)
     }
 
     /// The session's row unless it is missing or Removed.

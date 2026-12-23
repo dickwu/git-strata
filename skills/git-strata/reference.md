@@ -302,8 +302,9 @@ all repos. Requires `session.merge`.
 
 An error with `detail.merge` stopped between two repos: `merged` have the merge,
 `not_merged` do not. Once its cause is gone run the same merge again; it does not merge
-anything twice. `status` shows this as `half_merged`. With `detail.merge.uncertain` nobody
-knows whether that repo has the merge: stop, and hand `detail.merge.next` to the human.
+anything twice. `status` shows this as `half_merged`. With `uncertain` in either of them
+nobody knows whether that repo has the merge: stop, and hand `detail.merge.next`, or
+`half_merged.fix`, to the human.
 After any other error the parent is as it was. `data.snapshot` is the parent before the
 merge, for 7 days.
 

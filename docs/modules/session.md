@@ -2029,11 +2029,12 @@ its staging is collected, in the swap the workspace is `Unknown` until a human r
 it. Then `Store::end_cut_off_merges` ends the merge.
 
 **Half a merge.** `SessionStatus` has `half_merged: {from, snapshot, merged, not_merged,
-fix}` while the last merge of a fork stopped with some repos missing and others in place.
-Those may have come with an earlier run that stopped as well; `snapshot` is the parent
-before the first of them. It is gone once the merge is finished, the fork is removed, a
-restore took back what was in place, or the parent has another base, since then nothing can
-finish it.
+uncertain?, fix}` while the last merge of a fork stopped with some repos missing and others
+in place. Those may have come with an earlier run that stopped as well; `snapshot` is the
+parent before the first of them. `uncertain` is a repo whose swap failed halfway and is not
+settled. No merge is made before it is, so `fix` then begins with the `resolve` of a human.
+All of it is gone once the merge is finished, the fork is removed, a restore took back what
+was in place, or the parent has another base, since then nothing can finish it.
 
 **Refusals** (`code` / `detail.reason`): `NoSuchSession` for a session that is unknown or
 removed; `InvalidInput` / `not_a_fork`, `not_the_parent`, `fork_state` or `lifecycle`;

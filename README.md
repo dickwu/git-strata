@@ -940,9 +940,9 @@ confirmation; publish from the parent as usual afterwards.
 - **Several repos** are replaced one after the other; no file system swaps several
   directories at once. If one step fails in between, the error has `detail.merge` with the
   repos that are merged and those that are not, `status` shows `half_merged`, and the same
-  command run again merges the rest. A repo in `uncertain` may or may not have the merge: a
-  human has to look at it first (`git-strata resolve`). After an error without
-  `detail.merge` the parent is as it was.
+  command run again merges the rest. A repo in `uncertain`, which both name, may or may not
+  have the merge: a human has to look at it first (`git-strata resolve`). After an error
+  without `detail.merge` the parent is as it was.
 - **What stays.** `node_modules`, `.env` and every other ignored file of the parent. When
   the merge changes a lockfile or a manifest, `install_inputs` names it: install again.
   Stop a dev server that writes into the workspace before you merge. A file that one of the
