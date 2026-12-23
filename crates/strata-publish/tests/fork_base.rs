@@ -145,12 +145,11 @@ fn a_move_that_a_fork_overtakes_is_given_up() {
         assert!(paused);
         (moving.join().unwrap(), making.join().unwrap())
     });
-    let [(who, Ok(pending::CatchUp::Attempted(RebaseReport::Deferred { detail, .. })))] = &done[..]
+    let [(who, Ok(pending::CatchUp::Attempted(RebaseReport::Deferred { reason, .. })))] = &done[..]
     else {
         panic!("{done:?}")
     };
-    assert_eq!(who, &parent);
-    assert_eq!(detail["detail"]["reason"], "held_by_forks", "{detail}");
+    assert_eq!((who, reason.as_str()), (&parent, "held_by_forks"));
     assert_eq!((head(&f, &parent), snapshot(&ws)), (was, files));
     let intents = f.store().move_intents(&parent).unwrap();
     assert!(

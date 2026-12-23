@@ -145,17 +145,19 @@ fn a_parent_that_left_the_shared_base_is_not_held() {
 #[test]
 fn a_move_that_began_before_the_fork_stops_at_the_swap() {
     use MoveActivityPolicy::{Agent, Auto};
-    let env = env();
-    let s = env.open();
-    let seen = parent(&env, &s);
-    let (id, app) = (&seen.manifest.id, name("app"));
     let (old, new) = (base("app", '1'), base("app", '2'));
-    register(&s, &new, 5);
-    assert!(
-        s.enroll_main(id, &app, &old, &oid('e'), &new.tree, None, t(15))
-            .unwrap()
-    );
-    let begin = |to: &BaseGen, head, policy| {
+    // What comes of the swap to `to` and `head`, while a move to the commit `e`
+    // of main waits.
+    let swaps = |to: &BaseGen, head, policy| {
+        let env = env();
+        let s = env.open();
+        let seen = parent(&env, &s);
+        let (id, app) = (&seen.manifest.id, name("app"));
+        register(&s, &new, 5);
+        assert!(
+            s.enroll_main(id, &app, &old, &oid('e'), &new.tree, None, t(15))
+                .unwrap()
+        );
         let stage = seen.manifest.root.join("stage");
         let baseline = MoveBaseline {
             scope: ActivityScope::default(),
@@ -165,25 +167,26 @@ fn a_move_that_began_before_the_fork_stops_at_the_swap() {
             entries: 0,
         };
         let (head, baseline) = (oid(head), Some(&baseline));
-        s.begin_move_with_policy(id, &app, to, &head, &stage, t(20), baseline, policy)
-            .unwrap()
-    };
-    let set = |n, to| {
-        let conflicts = (to == MoveState::Swapping).then_some(&[][..]);
-        s.set_move_state(id, &app, n, MoveState::Preparing, to, conflicts, t(21))
+        let n = s
+            .begin_move_with_policy(id, &app, to, &head, &stage, t(20), baseline, policy)
+            .unwrap();
+        fork(&env, &s, "bbbbbbbb");
+        let set = |to, conflicts| {
+            s.set_move_state(id, &app, n, MoveState::Preparing, to, conflicts, t(21))
+        };
+        let swapping = set(MoveState::Swapping, Some(&[]));
+        if swapping.is_err() {
+            assert!(set(MoveState::Abandoned, None).unwrap(), "not swapped");
+        }
+        swapping
     };
 
-    let n = begin(&new, 'e', Auto);
-    fork(&env, &s, "bbbbbbbb");
-    let e = set(n, MoveState::Swapping).unwrap_err();
+    let e = swaps(&new, 'e', Auto).unwrap_err();
     assert_reason(&e, Code::Busy, "held_by_forks");
-    assert!(set(n, MoveState::Abandoned).unwrap(), "it never swapped");
-
-    // Other dependencies keep the base, and what somebody asks for is not held.
-    for (to, head, policy) in [(&old, 'c', Auto), (&new, 'e', Agent)] {
-        let n = begin(to, head, policy);
-        assert!(set(n, MoveState::Swapping).unwrap(), "{policy:?}");
-        s.finish_move(id, &app, n, &[], t(22)).unwrap();
+    // Other dependencies keep the base, what somebody asks for is not held, and
+    // another commit than the one that waits is the session's own publish.
+    for (to, head, policy) in [(&old, 'c', Auto), (&new, 'e', Agent), (&new, 'f', Auto)] {
+        assert!(swaps(to, head, policy).unwrap(), "{head} {policy:?}");
     }
 }
 

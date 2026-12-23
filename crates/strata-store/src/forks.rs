@@ -292,7 +292,8 @@ fn fixed(c: &Connection) -> Result<FixedBases> {
 /// replace a workspace. It may have begun before the fork was made, and is
 /// refused in the commit that would let it go on. A move that keeps the tree
 /// and the commit, such as that of a merge, goes on, and so does one that
-/// somebody asked for.
+/// somebody asked for, or one to another commit than the row that waits for
+/// main: that is the session's own publish.
 pub(crate) fn refuse_held_move(
     c: &Connection,
     session: &str,
@@ -310,7 +311,7 @@ pub(crate) fn refuse_held_move(
              JOIN workspaces w ON w.session = m.session AND w.repo = m.repo \
              JOIN base_gens g ON g.repo = w.repo AND g.id = w.base_gen \
              WHERE m.session = ?1 AND m.repo = ?2 AND m.n = ?3 AND a.policy = 'auto' AND p.source = 'main' \
-               AND (m.to_tree <> g.tree OR m.head <> w.head)",
+               AND p.head = m.head AND (m.to_tree <> g.tree OR m.head <> w.head)",
             params![session, repo, generation],
             |r| r.get(0),
         )
