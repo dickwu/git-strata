@@ -1029,10 +1029,12 @@ path differs between two states, and none sees what those of another repo left b
 - `check` runs every line of `checks`, also after one that failed, with the environment
   and the private `TMPDIR` of a publish check. A `CheckRun` says how the line ended, its
   `seconds` and its `cpu_seconds`, the processor time of the check and of the children it
-  waited for. A line runs as a process group and prints to a file, which starts again when it
-  is longer than 64 MiB, since only its end is shown. When the line ended, took longer than
-  the limit or is stopped, what is left of the group is killed. A helper that made itself a
-  daemon is not in the group any more and stays, as after a publish.
+  waited for. A line runs as a process group and prints to a new file. When that takes more than
+  64 MiB on disk its start is given back (`F_PUNCHHOLE`), since only the end is shown. When
+  the line ended, took longer than the limit or is stopped, what is left of the group is
+  killed. A helper that made itself a daemon is not in the group any more and stays, as after
+  a publish. If the next state's checks ask it, it can answer for the state that started it.
+  So a check that uses one, such as a build server, should end it.
 - Unlike a publish, it does not look whether a check changed tracked files: nothing is
   committed, and the next state gets fresh copies.
 - The place goes with the `Bench`, however that ends. `clear` removes what a daemon that was

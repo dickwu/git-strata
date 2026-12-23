@@ -8,6 +8,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
@@ -23,9 +24,12 @@ use crate::check::{CHECK_OUTPUT_TAIL, argv_of, private_env, tail};
 const POLL: Duration = Duration::from_millis(20);
 /// How long killed processes get to be gone.
 const GONE_WAIT: Duration = Duration::from_secs(5);
-/// What a check may print before the start of it is dropped. Only the end is
-/// ever shown.
+/// How much of what a check prints is on disk before the start of it goes. Only
+/// the end is ever shown.
 const OUTPUT_MAX: u64 = 64 * 1024 * 1024;
+/// At least this much stays, and what goes is a multiple of it. A file system
+/// gives back whole blocks only.
+const OUTPUT_KEPT: u64 = 1024 * 1024;
 
 /// How one check came out.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -72,17 +76,16 @@ pub(crate) fn run(
     let argv = argv_of(cfg, line)?;
     let failed =
         |e: io::Error| strata_apfs::classify_io_error(&e, strata_apfs::IoSide::Write, site.output);
-    File::create(site.output).map_err(failed)?;
-    // Appending: once the file is cut, the check goes on at its new end.
-    let out = File::options().append(true).open(site.output);
-    let out = out.map_err(failed)?;
-    let printed = out.try_clone().map_err(failed)?;
+    // A new file, and not the old one made empty: a process that an earlier check
+    // left behind may still print to that. If it stays, the next line fails.
+    let _ = std::fs::remove_file(site.output);
+    let printed = File::create_new(site.output).map_err(failed)?;
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .current_dir(site.cwd)
         .stdin(Stdio::null())
-        .stdout(out.try_clone().map_err(failed)?)
-        .stderr(out)
+        .stdout(printed.try_clone().map_err(failed)?)
+        .stderr(printed.try_clone().map_err(failed)?)
         .process_group(0);
     private_env(&mut cmd, site.tmp);
 
@@ -110,14 +113,19 @@ pub(crate) fn run(
     };
     let group = child.id() as libc::pid_t;
     let (mut stopped, mut timed_out) = (false, false);
+    let mut dropped = 0;
     while !has_ended(group) {
         stopped = stop();
         timed_out = began.elapsed() >= limit;
         if stopped || timed_out {
             break;
         }
-        if printed.metadata().is_ok_and(|m| m.len() > OUTPUT_MAX) {
-            let _ = printed.set_len(0);
+        let length = printed.metadata().map_or(0, |m| m.len());
+        if length.saturating_sub(dropped) > OUTPUT_MAX {
+            let start = (length / OUTPUT_KEPT - 1) * OUTPUT_KEPT;
+            if drop_start(&printed, start).is_ok() {
+                dropped = start;
+            }
         }
         std::thread::sleep(POLL);
     }
@@ -135,6 +143,22 @@ pub(crate) fn run(
 
 fn seconds(d: Duration) -> f64 {
     (d.as_secs_f64() * 1000.0).round() / 1000.0
+}
+
+/// Give back the space on disk of the first `length` bytes. The file is as long
+/// as before, so nothing that the check prints meanwhile can get lost.
+fn drop_start(file: &File, length: u64) -> io::Result<()> {
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: 0,
+        fp_length: length as libc::off_t,
+    };
+    // SAFETY: the descriptor is open, and `hole` outlives the call.
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } {
+        -1 => Err(io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the leader of a group has ended. It is not reaped yet, so its id
@@ -190,6 +214,8 @@ fn last_output(output: &Path) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
 
     const LONG: Duration = Duration::from_secs(60);
@@ -249,21 +275,44 @@ mod tests {
         assert_eq!(shown.len(), CHECK_OUTPUT_TAIL);
     }
 
+    /// The start goes once a line more than the most is there. The check waits
+    /// for that, and what it printed right before is still shown.
     #[test]
     fn a_check_cannot_fill_the_disk_with_what_it_prints() {
         let script = format!(
-            "head -c {} /dev/zero; \
-             while [ \"$(stat -f %z +output)\" -gt {OUTPUT_MAX} ]; do sleep 0.1; done; \
-             echo last; exit 3",
-            OUTPUT_MAX + OUTPUT_MAX / 2
+            "yes | head -c {OUTPUT_MAX}; echo before; \
+             while [ \"$(head -c 1 +output)\" = y ]; do sleep 0.1; done; \
+             echo last; exit 3"
         );
-        let run = Dir::new("much").sh(&script, LONG, &|| false).unwrap();
+        let dir = Dir::new("much");
+        let run = dir.sh(&script, LONG, &|| false).unwrap();
         assert_eq!(run.exit_code, Some(3), "{:?}", (run.timed_out, run.seconds));
         let shown = run.output_tail.unwrap();
-        assert!(
-            shown.ends_with("last\n"),
-            "what came after the cut is there"
-        );
+        assert!(shown.ends_with("y\nbefore\nlast\n"), "{shown}");
+        let on_disk = std::fs::metadata(dir.0.join("+output")).unwrap().blocks() * 512;
+        assert!(on_disk <= 3 * OUTPUT_KEPT, "{on_disk}");
+    }
+
+    /// A helper that made itself a daemon is not ended with its check.
+    #[test]
+    fn what_an_earlier_check_left_behind_is_not_in_the_output() {
+        let dir = Dir::new("left");
+        // The check ends once its helper is out of its group and has printed.
+        let helper = r#"exec perl -MPOSIX -e '
+            if (fork) { select undef, undef, undef, 0.05 until -e "beats"; exit }
+            setsid;
+            for (1 .. 400) {
+                syswrite STDOUT, "noise\n" x 2000;
+                open F, ">>", "beats"; syswrite F, "."; close F;
+                exit if -e "stop";
+                select undef, undef, undef, 0.05;
+            }'"#;
+        assert!(dir.sh(helper, LONG, &|| false).unwrap().passed);
+        let script = "for i in 1 2; do rm -f beats; while [ ! -s beats ]; do sleep 0.05; done; done; echo mine; exit 1";
+        let run = dir.sh(script, LONG, &|| false).unwrap();
+        std::fs::write(dir.0.join("stop"), "").unwrap();
+        assert_eq!(run.exit_code, Some(1), "{:?}", (run.timed_out, run.seconds));
+        assert_eq!(run.output_tail.as_deref(), Some("mine\n"));
     }
 
     #[test]
