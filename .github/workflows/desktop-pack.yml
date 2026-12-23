@@ -117,7 +117,7 @@ jobs:
         run: apps/desktop/pack/import-identity.sh --restore
 
       - name: Upload the DMG and pack record
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-pack-${{ env.SIGNING }}-arm64
           path: |
@@ -139,7 +139,7 @@ jobs:
         with:
           sparse-checkout: apps/desktop/pack
 
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: desktop-pack-${{ env.SIGNING }}-arm64
           path: pack-in
@@ -149,7 +149,7 @@ jobs:
 
       - name: Upload the smoke record
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: desktop-pack-smoke-${{ env.SIGNING }}-${{ matrix.os }}
           path: smoke-out/

@@ -348,7 +348,7 @@ jobs:
           [[ "$("$macos/git-strata" --version)" == *"$VERSION"* ]]
           test -f "pack-out/GIT STRATA.app/Contents/Resources/config.toml"
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: release-${{ steps.version.outputs.version }}-arm64
           path: dist/
@@ -387,7 +387,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: release-${{ needs.build.outputs.version }}-arm64
           path: dist
