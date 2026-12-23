@@ -318,13 +318,11 @@ struct Moved {
     certain: bool,
 }
 
-/// The files of `from` that a side moved, by their old path. Empty files are
-/// left out: that two of them are equal says nothing.
-fn moves(
-    from: &BaseManifest,
-    raw: &BTreeMap<RepoPath, Raw>,
-    folds: Folds,
-) -> BTreeMap<RepoPath, Moved> {
+/// The files of `from` that a side moved, by their old path.
+type Moves = BTreeMap<RepoPath, Moved>;
+
+/// Empty files are left out: that two of them are equal says nothing.
+fn moves(from: &BaseManifest, raw: &BTreeMap<RepoPath, Raw>, folds: Folds) -> Moves {
     let empty = hash_bytes(b"");
     let mut gone: BTreeMap<&BlobId, u32> = BTreeMap::new();
     let mut here: BTreeMap<&BlobId, u32> = BTreeMap::new();
@@ -401,7 +399,7 @@ pub fn merge_states(input: &MergeInput<'_>, opts: &MergeOptions) -> Result<Merge
     let (ours_moved, theirs_moved) = (moved(&m.ours), moved(&m.theirs));
     let olds: BTreeSet<&RepoPath> = ours_moved.keys().chain(theirs_moved.keys()).collect();
     for old in olds {
-        m.renamed(old, ours_moved.get(old), theirs_moved.get(old))?;
+        m.renamed(old, &ours_moved, &theirs_moved)?;
     }
     for p in &paths {
         if !m.fin.contains_key(p) {
@@ -440,13 +438,9 @@ impl Merger<'_> {
 
     /// `old` was moved by one side or by both. When nothing is decided here,
     /// its names are judged as the paths they are.
-    fn renamed(
-        &mut self,
-        old: &RepoPath,
-        by_ours: Option<&Moved>,
-        by_theirs: Option<&Moved>,
-    ) -> Result<()> {
+    fn renamed(&mut self, old: &RepoPath, ours: &Moves, theirs: &Moves) -> Result<()> {
         use MergeConflictKind::{RenameDelete, RenameModify, RenameRename};
+        let (by_ours, by_theirs) = (ours.get(old), theirs.get(old));
         let at = At {
             from: old,
             ours: by_ours.map_or(old, |m| &m.to),
@@ -458,10 +452,15 @@ impl Merger<'_> {
         if [at.from, at.ours, at.theirs].into_iter().all(agree) {
             return Ok(());
         }
+        // One side has the file under the new name of the other one as well. That
+        // is a copy, unless the side moved another file there.
+        let copied =
+            |to: &RepoPath, moved: &Moves| agree(to) && moved.values().all(|m| m.to != *to);
         // `still` is the file on the side that did not move it, `taken` what
         // that side has at the new name.
         let (still, moved, taken) = match (by_ours, by_theirs) {
             (Some(a), Some(b)) if a.to == b.to => return self.follow(at, &a.to),
+            (Some(a), Some(b)) if copied(&b.to, ours) || copied(&a.to, theirs) => return Ok(()),
             (Some(_), Some(_)) => {
                 self.conflict(RenameRename, at, Vec::new());
                 return Ok(());

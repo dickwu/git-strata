@@ -632,6 +632,50 @@ fn twins_that_both_sides_moved_are_no_conflict() {
     }
 }
 
+/// A side that moved a file and has a copy of it has two new files with one
+/// content. Which of them counts as the moved one depends on their names.
+#[test]
+fn a_copy_beside_the_moved_file_is_no_conflict() {
+    let w = world();
+    let from = state(&w, &[]);
+    let moved = state(&w, &[("m.txt", Was("a.txt"))]);
+    for copy in ["copy.txt", "z.txt"] {
+        let same = lines(20, &[]);
+        let copied = state(&w, &[("m.txt", Was("a.txt")), (copy, Has(&same))]);
+        for sides in [[&from, &moved, &copied], [&from, &copied, &moved]] {
+            let (_, made) = clean(&w, sides);
+            assert_eq!(made.get("a.txt"), None, "{copy}");
+            for there in ["m.txt", copy] {
+                assert_eq!(made.get(there), Some(&text(&same)), "{copy}: {there}");
+            }
+        }
+    }
+}
+
+/// The same names, but the second one is another file that this side moved. So
+/// the other side did something else with one of the two.
+#[test]
+fn a_twin_beside_the_moved_file_is_no_copy() {
+    let w = World::with(|m| {
+        put(m, "a.txt", &lines(20, &[]));
+        put(m, "twin.txt", &lines(20, &[]));
+    });
+    let from = state(&w, &[]);
+    let both_to = |one, other| state(&w, &[(one, Was("a.txt")), (other, Was("twin.txt"))]);
+    let both = both_to("k.txt", "m.txt");
+    let one = state(&w, &[("m.txt", Was("a.txt")), ("twin.txt", Gone)]);
+    let elsewhere = both_to("m.txt", "n.txt");
+    let cases: [(_, &[&str]); 2] = [(&one, &["a.txt"]), (&elsewhere, &["a.txt", "twin.txt"])];
+    for (other, paths) in cases {
+        for sides in [[&from, &both, other], [&from, other, &both]] {
+            let found = merge(&w, sides).conflicts;
+            let found: Vec<_> = found.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+            let wanted = paths.iter().map(|p| (*p, MergeConflictKind::RenameRename));
+            assert_eq!(found, wanted.collect::<Vec<_>>());
+        }
+    }
+}
+
 /// Two empty files being equal says nothing about one being the other.
 #[test]
 fn empty_files_are_not_renamed() {
