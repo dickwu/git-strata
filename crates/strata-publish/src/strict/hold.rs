@@ -7,8 +7,8 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 use strata_deps::PublishChain;
 use strata_types::{
-    BaseGen, Code, CommitOid, ConfirmToken, PlanRepo, PlanSibling, PublishPlan, RepoName,
-    SessionId, StrataError, serde_rfc3339,
+    BaseGen, Code, CommitOid, ConfirmToken, PlanLanded, PlanRepo, PlanSibling, PublishPlan,
+    RepoName, SessionId, StrataError, serde_rfc3339,
 };
 
 use super::{PREPARE, Scan, landed, locked, prepare, source};
@@ -26,8 +26,10 @@ const EXPIRED: &str = "plan_expired";
 /// One call that executes a plan.
 pub struct Run<'a> {
     pub plan: &'a PublishPlan,
-    /// The repos of the plan that have their commit by now.
+    /// The repos of the plan that a run has made its commit in by now.
     pub done: &'a BTreeSet<RepoName>,
+    /// Those of them whose commit was dropped since: a new plan has them again.
+    pub dropped: &'a BTreeSet<RepoName>,
     pub scan: Scan<'a>,
 }
 
@@ -372,28 +374,29 @@ impl Run<'_> {
 
     /// The request again, without the repos that have their commit.
     fn fix(&self) -> String {
-        let open: Vec<&PlanRepo> = self
-            .plan
-            .repos
-            .iter()
-            .filter(|r| !self.done.contains(&r.repo))
-            .collect();
-        let pinned = open.iter().flat_map(|r| {
-            let batches = r.batches.iter();
-            batches.flat_map(|b| b.paths.iter().map(|p| (&b.session, &r.repo, p)))
-        });
-        let landed = self
-            .plan
-            .landed
-            .iter()
-            .map(|l| (&l.session, &l.repo, &l.path));
-        let selectors: Vec<gate::Selector> = pinned.chain(landed).collect();
-        let given = open.iter().filter(|r| r.message.source == "flag");
-        let given = given.filter_map(|r| Some((r.repo.clone(), r.message.text.clone()?)));
-        let messages = Messages {
-            message: None,
-            message_for: given.collect(),
-        };
-        gate::command(PREPARE, &selectors, &messages)
+        let has = |r: &RepoName| self.done.contains(r) && !self.dropped.contains(r);
+        let repos = self.plan.repos.iter();
+        let open: Vec<&PlanRepo> = repos.filter(|r| !has(&r.repo)).collect();
+        prepare_again(&open, &self.plan.landed)
     }
+}
+
+/// The command that asks for a plan of `repos` and `landed` once more.
+pub fn prepare_again<'a>(
+    repos: &[&'a PlanRepo],
+    landed: impl IntoIterator<Item = &'a PlanLanded>,
+) -> String {
+    let pinned = repos.iter().flat_map(|r| {
+        let batches = r.batches.iter();
+        batches.flat_map(|b| b.paths.iter().map(|p| (&b.session, &r.repo, p)))
+    });
+    let landed = landed.into_iter().map(|l| (&l.session, &l.repo, &l.path));
+    let selectors: Vec<gate::Selector> = pinned.chain(landed).collect();
+    let given = repos.iter().filter(|r| r.message.source == "flag");
+    let given = given.filter_map(|r| Some((r.repo.clone(), r.message.text.clone()?)));
+    let messages = Messages {
+        message: None,
+        message_for: given.collect(),
+    };
+    gate::command(PREPARE, &selectors, &messages)
 }

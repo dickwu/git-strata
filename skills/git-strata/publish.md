@@ -121,6 +121,12 @@ command: what they approve is then exactly what gets published.
   answers `NoCommit`, the commit was dropped from the chain: prepare a new plan.
   `--prepare` gives this answer too, when all of the change is in such a commit
   already (`data.plan_id` is null).
+- `PushRefused` `commit_dropped`: a human took the commit of `detail.repo` off the
+  chain, so there is nothing to push. If the change is still wanted, run
+  `detail.fix` for a new plan and have it reviewed. If the commit waits on another
+  branch of origin, such as an open pull request, do not: strata does not fetch
+  that branch, and a new plan would publish the change twice. If you do not know,
+  ask the human.
 - `Busy` `plan_running`: another call runs it. `Unknown` `plan_unknown`: nobody
   knows yet what an earlier run did in `detail.repo`. Do not publish the same
   change another way; tell the human.
@@ -131,9 +137,8 @@ command: what they approve is then exactly what gets published.
   `committed_not_pushed` and `rejected` mean that the commit exists and only its
   push is missing (`git-strata push REPO`), and `not_started` that running the plan
   again is safe. So it is for `unknown`: the run asks origin and starts nothing
-  while the answer is open. `rejected` with `execution.stopped` `Dropped`: a human
-  took the commit off the chain, so there is nothing to push. Prepare a new plan if
-  the change is still wanted.
+  while the answer is open. A `committed_not_pushed` or `rejected` commit with
+  `execution.stopped` `Dropped` is the one of `commit_dropped`: do not push it.
 - Until a plan is finished or can no longer run, the sessions it names do not
   close by themselves (`plan_pending`).
 - A plan can be run for 24 hours.

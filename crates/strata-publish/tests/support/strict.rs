@@ -112,6 +112,7 @@ fn with_run<T>(
     let run = Run {
         plan,
         done: &done,
+        dropped: &BTreeSet::new(),
         scan: &|session, repo| scan(fx, session, repo),
     };
     f(&fx.ctx(&deps, &sessions), &run)

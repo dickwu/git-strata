@@ -43,6 +43,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Unknown` (`plan_unknown`) | Nobody knows yet what an earlier run of the plan did in `detail.repo`; origin was asked and proved nothing. No repo of the plan was started. Do not publish the same change another way. Tell the human. |
 | `Busy` or a fetch error with `detail.plan_state` `unknown` | The same, and origin could not even be asked. Nothing was started. Run the same `publish --plan` again once that is over. |
 | `PushRefused` (`push_not_sent`) | The run of a publish plan died between the commit and the push of `detail.repo`: nothing was sent, and the commit is only on the local chain. Do not publish the change again. Hand `detail.fix` (`git-strata push REPO`) to the human. |
+| `PushRefused` (`commit_dropped`) | A human took the commit that a publish plan made in `detail.repo` off the chain before it was at origin, so there is nothing to push. If the change is still wanted and is in no open pull request, run `detail.fix` for a new plan and have it reviewed. |
 | `InvalidInput` (`no_such_plan`, `plan_id`) | The id is wrong, or gc has removed the plan. |
 | `HeadMoved baseline_moved` | The checkpoint baseline tree no longer equals the workspace head's tree. Rerun the exact `publish --from …` command in `detail.fix`; do not treat this as a sync conflict. |
 | `OpenFiles caller_cwd` | Nothing moved; run `detail.fix` from outside, preserving its repo/resolution flags, then cd back to the workspace path. |

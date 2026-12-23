@@ -5,12 +5,16 @@ mod support;
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use strata_client::Kind;
 use strata_daemon::seams::Verdict;
 use strata_publish::seams::{self, FailPoint};
 use strata_types::RepoName;
+use support::doctor::advance_main;
 use support::live::{Live, write};
 use support::{FakeDaemon, Home, Run};
 
@@ -314,6 +318,51 @@ fn a_commit_whose_push_was_never_sent_is_no_success() {
         assert_eq!(done["already_published"][0]["push"]["kind"], "Pushed");
         let landed = &quiet(&live.run(&prepare))["landed"][0];
         assert_eq!(landed["push"]["kind"], "Pushed", "{landed:#}");
+    });
+}
+
+/// Nobody answered the push, origin went on without the commit, and a human took
+/// it off the chain. There is nothing to push any more, and `fix` plans the
+/// change again.
+#[test]
+fn a_dropped_commit_is_planned_again_and_not_pushed() {
+    let live = unguarded();
+    let on_push = |body: &str| {
+        let hook = live.sb.join("app-origin.git/hooks/pre-receive");
+        fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    live.serve(|core| {
+        let (_, _, plan) = planned(&live, "app");
+        let run = ["publish", "--plan", id(&plan)];
+        let git = &core.gits[&RepoName::try_from("app".to_owned()).unwrap()];
+        let started = Instant::now();
+        on_push("sleep 2\nexit 1");
+        seams::set_push_timeout(git, Some(Duration::from_millis(300)));
+        let lost = live.run(&run);
+        assert_eq!(lost.err_code(), "Unknown", "{lost:?}");
+        assert_eq!(lost.reason(), "push_unknown");
+        seams::set_push_timeout(git, None);
+        std::thread::sleep(Duration::from_secs(3).saturating_sub(started.elapsed()));
+        on_push("exit 0");
+        advance_main(&live, core, "app", "b.txt", b"theirs\n");
+        let drop = json!({ "repo": "app", "choice": "AcceptOriginDrop" });
+        strata_client::call(&live.home.socket(), "chain_resolve", drop, Kind::Write).unwrap();
+
+        let refused = live.run(&run);
+        assert_eq!(refused.err_code(), "PushRefused", "{refused:?}");
+        assert_eq!(refused.reason(), "commit_dropped");
+        let reply = refused.env();
+        let (detail, data) = (&reply["error"]["detail"], &reply["data"]);
+        assert_eq!(detail["repo"], "app");
+        assert_eq!(detail["commit"], data["already_published"][0]["commit"]);
+        let fix = words(detail["fix"].as_str().unwrap());
+        let fix: Vec<&str> = fix.iter().map(String::as_str).collect();
+        assert_eq!(fix[..3], ["git-strata", "publish", "--prepare"]);
+        let next = quiet(&live.run(&fix[1..]));
+        assert_eq!(next["repos"][0]["message"]["text"], "ship it");
+        let done = quiet(&live.run(&["publish", "--plan", id(&next)]));
+        assert_eq!(done["commits"]["app"], json!(origin(&live)));
     });
 }
 

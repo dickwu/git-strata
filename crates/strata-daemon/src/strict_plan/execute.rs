@@ -39,7 +39,7 @@ fn run(srv: &Server<'_, '_>, plan: &PublishPlan) -> Result<Value> {
     let core = srv.core();
     let baselines = auto_close::baselines(core, &plan.sessions());
     let progress = settled(srv, plan)?;
-    let mut done = progress::done(&progress);
+    let (mut done, dropped) = (progress::done(&progress), progress::dropped(&progress));
     let already = already(core, plan, &progress);
     let open = progress::open(plan, &progress);
     let scan = |s: &SessionId, r: &RepoName| srv.trackers().scan(s, r);
@@ -50,6 +50,7 @@ fn run(srv: &Server<'_, '_>, plan: &PublishPlan) -> Result<Value> {
         let run = Run {
             plan,
             done: &done,
+            dropped: &dropped,
             scan: &scan,
         };
         let checked = srv.with_publish_ctx(repo, |ctx| strict::verify(ctx, &run));
@@ -60,6 +61,7 @@ fn run(srv: &Server<'_, '_>, plan: &PublishPlan) -> Result<Value> {
         let run = Run {
             plan,
             done: &done,
+            dropped: &dropped,
             scan: &scan,
         };
         match deliver(srv, &run, repo) {
@@ -144,6 +146,9 @@ fn already(core: &Core, plan: &PublishPlan, progress: &Progress) -> Vec<Value> {
             *held = l;
         }
     }
-    let landed = newest.into_values().map(|l| progress::landed(core, l));
+    let landed = newest.into_values().map(|l| {
+        let row = core.store.publish_record(l.publish).ok().flatten();
+        progress::or_dropped(core, plan, &l.repo, row.as_ref(), progress::landed(core, l))
+    });
     done.chain(landed).collect()
 }

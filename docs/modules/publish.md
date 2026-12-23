@@ -533,7 +533,7 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 | 后台 fetch 与 `sync` 的 fetch，只限 `publish.branch` 就是默认分支的 repo | 两种 |
 | `new`、`add` 之后（同一限制），daemon 启动时：只读本地的跟踪 ref | 只有落地 |
 
-`place_of` 给只读的调用者（`git-strata doctor`）同一套判据：不加锁、不联网、不写，只从本地 ref 和 store 说出这一行的 commit 在哪里（`Place`：`Origin`、`Chain { branch, commit }`、`Nowhere`、`Staging(路径)`、`Untold`）。改 `judge` 时一起改它，`tests/reconcile.rs` 核对两者一致。
+`place_of` 给只读的调用者（`git-strata doctor`；daemon 也用它看严格计划里没推上去的 commit 是否已被人拿掉，那时行已经收了）同一套判据：不加锁、不联网、不写，只从本地 ref 和 store 说出这一行的 commit 在哪里（`Place`：`Origin`、`Chain { branch, commit }`、`Nowhere`、`Staging(路径)`（只对没收的行）、`Untold`）。改 `judge` 时一起改它，`tests/reconcile.rs` 核对两者一致。
 
 检查兄弟的 fetch（D21）从不对账。对不上的行仍是 `Unknown`，照旧 `Busy publish_unknown`：commit 还在链上（人用 `git-strata push REPO` 推上去，或用 `chain` 决定）；行所去的分支 fetch 不到；浅克隆里查不到（历史不全，查不到不等于没有）。`UnknownPublish` 告警按 store 里的行现算，行一收就没有。对账不删布局根：行收了而目录还在，由 `PublishStagingLeft` 报出，直到人删掉它。不挡住别的 repo。会话删除是否被挡由 session 定，本文不代它拒绝 `rm`。
 
@@ -1135,11 +1135,16 @@ reads more of origin, and it alone can prove that a commit did not land.
   repo brings the commit to origin: `git-strata push`, or any publish, whose push
   sends the whole chain.
 - The row closes `Done` once `commit`, `ref` and `push` all have an end, with
-  `outcome.commit`, `outcome.push`, `outcome.recovered` (the steps), and
-  `outcome.stopped` `Interrupted` or `PushRefused`. Until then it stays `Unknown`
-  and holds up the repo's next publish like any such row (§6). So does the row of
-  a run that wrote no commit and could not remove its staging directory, until the
-  directory is gone. A row that §6 closed keeps the outcome it got there.
+  `outcome.commit`, `outcome.push` and `outcome.recovered` (the steps).
+  `outcome.stopped` is `PushRefused`, `Interrupted` for a commit that was never
+  sent, or, for a run that delivered nothing, the code of its error (`Interrupted`
+  when it could record none). `ended` stays the time at which the run stopped, as
+  in §6: an assignment made since then is not one that this publish ends. For a run
+  that died while the daemon lived on, it is the time of the last step it wrote.
+  Until all three have an end, the row stays `Unknown` and holds up the repo's next
+  publish like any such row (§6). So does the row of a run that wrote no commit and
+  could not remove its staging directory, until the directory is gone. A row that
+  §6 closed keeps the outcome it got there.
 - `recover` is part of each reconciliation of the repo's `Unknown` rows (before a
   publish, after a fetch or a push, and when the daemon starts): it runs first,
   and once more when a row was closed. It also runs after the push of any publish

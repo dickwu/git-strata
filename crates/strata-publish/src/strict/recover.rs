@@ -18,12 +18,15 @@ use strata_types::{Code, PlanRepo, PlanRepoResult, PlanStep, PlanSteps, PushOutc
 use super::landed::on_ref;
 use crate::pending::Scope;
 use crate::push::outcome_base_for;
-use crate::reconcile::{proven, staging_left};
+use crate::reconcile::{close, proven, staging_left, stopped_by};
 use crate::{Result, chain_ref};
 
 /// `outcome.stopped` of a publish whose run died before it was through: before
 /// the chain had its commit, or before the push went out.
 pub const INTERRUPTED: &str = "Interrupted";
+/// `outcome.stopped` of a publish whose commit a human took off the chain
+/// before origin had it.
+pub const DROPPED: &str = "Dropped";
 
 /// `push_message` of a push that nobody answered and that did not land.
 const LOST: &str = "neither origin nor the publish chain has the commit any more; \
@@ -79,13 +82,7 @@ fn settle_claim(sc: Scope, claim: &PlanRepoResult) -> Result<Option<u64>> {
         return Ok(None);
     }
     let outcome = outcome(&row, pinned, &now);
-    let closed = sc.store.set_publish_phase(
-        claim.publish,
-        PublishPhase::Unknown,
-        PublishPhase::Done,
-        Some(&outcome),
-        SystemTime::now(),
-    )?;
+    let closed = close(sc.store, &row, &outcome)?;
     Ok(closed.then_some(claim.publish))
 }
 
@@ -214,7 +211,9 @@ fn outcome(row: &PublishRecord, pinned: &PlanRepo, now: &PlanRepoResult) -> Valu
     if now.steps.push == PlanStep::Rejected {
         o["stopped"] = json!(Code::PushRefused.as_str());
         o["message"] = json!(now.push_message);
-    } else if now.steps.push == PlanStep::NotStarted || !now.delivered() {
+    } else if !now.delivered() {
+        o["stopped"] = json!(stopped_by(&o));
+    } else if now.steps.push == PlanStep::NotStarted {
         o["stopped"] = json!(INTERRUPTED);
     }
     o

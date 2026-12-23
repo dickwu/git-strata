@@ -54,8 +54,8 @@ pub(super) fn document(
     validity: Value,
 ) -> Value {
     let repos = plan.repos.iter().map(|r| repo(core, r, &progress[&r.repo]));
-    let landed = plan.landed.iter().map(|l| {
-        let mut v = progress::landed(core, l);
+    let entries = progress::all_landed(core, plan);
+    let landed = plan.landed.iter().zip(entries).map(|(l, mut v)| {
         v["session"] = json!(l.session);
         v["checkpoint"] = json!(l.checkpoint);
         v["path"] = json!(l.path);
@@ -132,11 +132,12 @@ pub(super) fn problems(
     progress: &Progress,
 ) -> Vec<(RepoName, StrataError)> {
     let open = progress::open(plan, progress);
-    let done = progress::done(progress);
+    let (done, dropped) = (progress::done(progress), progress::dropped(progress));
     let scan = |s: &SessionId, r: &RepoName| srv.trackers().look(s, r);
     let run = Run {
         plan,
         done: &done,
+        dropped: &dropped,
         scan: &scan,
     };
     let mut check = progress::to_check(plan, &open);

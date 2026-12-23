@@ -13,8 +13,6 @@ mod prepare;
 mod recover;
 mod source;
 
-use std::time::SystemTime;
-
 use strata_overlay::Overlay;
 use strata_store::PublishPhase;
 use strata_types::{Code, PlanRepoResult, PublishPlan, RepoName, SessionId};
@@ -24,10 +22,10 @@ use crate::push::{fetch_branch, unknown_with};
 use crate::reconcile::{Tip, settle_or_warn};
 use crate::{Ctx, Result};
 
-pub use hold::{Run, inspect, publish, refusal, verify};
+pub use hold::{Run, inspect, prepare_again, publish, refusal, verify};
 pub use landed::landed;
 pub use prepare::{Ask, prepare};
-pub use recover::{INTERRUPTED, push_json, recover};
+pub use recover::{DROPPED, INTERRUPTED, push_json, recover};
 pub use source::files;
 
 pub(crate) use claim::{Claim, rebased};
@@ -54,10 +52,11 @@ pub fn settle(ctx: &Ctx, plan: &PublishPlan) -> Result<()> {
     let (Some(pinned), Some(left)) = (plan.repo(ctx.repo), claim()?) else {
         return Ok(());
     };
+    // Such a run ended with the last step it wrote, not now: an assignment made
+    // since then is not one it can end.
     let (from, to) = (PublishPhase::Running, PublishPhase::Unknown);
-    let at = SystemTime::now();
     ctx.store
-        .set_publish_phase(left.publish, from, to, None, at)?;
+        .set_publish_phase(left.publish, from, to, None, left.updated)?;
     let asked = ctx.locks.with_repo(ctx.repo, &mut || {
         let today = &ctx.cfg.publish.branch;
         let gone = |r: &Result<Tip>| matches!(r, Err(e) if e.code == Code::NoSuchBranch);

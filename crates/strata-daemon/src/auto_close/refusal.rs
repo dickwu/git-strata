@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
+use strata_publish::strict::DROPPED;
 use strata_store::RebasePending;
 use strata_types::{Code, ReleaseGroup, RepoName, SessionId, StrataError, Upstream};
 
@@ -153,7 +154,8 @@ impl Refusals {
     }
 
     /// Clause 5: this call's `already_published` entries of the session's repos.
-    /// A refused entry fails clause 4 first, so this comes after it.
+    /// A refused entry fails clause 4 first, so this comes after it. A commit
+    /// that was dropped has no push to wait for.
     pub(super) fn add_refused_pushes(
         &mut self,
         group: &ReleaseGroup,
@@ -167,8 +169,9 @@ impl Refusals {
                 .iter()
                 .any(|b| &b.session == s && b.repo.as_str() == repo);
             let push = entry.get("push").unwrap_or(&Value::Null);
-            let refused =
-                !push.is_null() && push.get("kind").and_then(Value::as_str) != Some("Pushed");
+            let refused = !push.is_null()
+                && push.get("kind").and_then(Value::as_str) != Some("Pushed")
+                && entry["stopped"] != DROPPED;
             if mine && refused {
                 self.add(
                     "push_refused",

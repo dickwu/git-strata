@@ -9,6 +9,7 @@ use std::io::BufRead;
 use serde_json::{Value, json};
 use strata_gitio::Git;
 use strata_publish::message::Messages;
+use strata_publish::strict::{DROPPED, INTERRUPTED};
 use strata_store::Store;
 use strata_types::{
     CheckpointId, Code, Config, ProposalId, RepoName, RepoPath, SessionId, StrataError,
@@ -1252,19 +1253,31 @@ fn bare_refusal(e: &StrataError) -> bool {
         })
 }
 
+/// `detail.reason` of a commit that was taken off the chain.
+const COMMIT_DROPPED: &str = "commit_dropped";
+
 /// The `PushRefused` of a repo an earlier publish landed (`entry` of
 /// `already_published`, or of a plan's `landed`) and whose push was refused, or
 /// was never sent (`push_not_sent`: the run of a plan died before it). Its row
 /// stays `Done`, so a re-run cannot clear it and `detail.fix` names what can.
 /// The daemon has already refreshed the entry: a `Refused` or `Interrupted` here
-/// is a commit still unpushed.
+/// is a commit still unpushed. One that was taken off the chain
+/// (`commit_dropped`) cannot be pushed any more, and the entry's `fix` plans the
+/// change again.
 pub(crate) fn unpushed(entry: &Value) -> Option<StrataError> {
     let repo = entry["repo"].as_str().unwrap_or_default();
     let mut detail = json!({ "repo": repo, "fix": format!("git-strata push {repo}") });
     let push = &entry["push"];
-    let message = if push["kind"] == "Refused" {
+    let message = if entry["stopped"] == DROPPED {
+        detail["reason"] = json!(COMMIT_DROPPED);
+        detail["commit"] = entry["commit"].clone();
+        detail["fix"] = entry["fix"].clone();
+        format!(
+            "the commit of {repo} was taken off the chain before origin had it: there is nothing to push"
+        )
+    } else if push["kind"] == "Refused" {
         push["message"].as_str().unwrap_or("refused").to_owned()
-    } else if entry["stopped"] == strata_publish::strict::INTERRUPTED {
+    } else if entry["stopped"] == INTERRUPTED {
         detail["reason"] = json!("push_not_sent");
         detail["commit"] = entry["commit"].clone();
         format!("the run that committed {repo} died before its push: nothing was sent")
@@ -1368,7 +1381,14 @@ fn publish_envelope(
     if !sources.is_empty() {
         data["message_source"] = json!(sources);
     }
-    match failed.or(bad).or_else(|| already.iter().find_map(unpushed)) {
+    // A dropped commit is named from now on, whatever anybody does. One that can
+    // still be pushed must not go unsaid for it.
+    let dropped = |e: &StrataError| {
+        let detail = e.detail.as_ref();
+        detail.is_some_and(|d| d["reason"] == COMMIT_DROPPED)
+    };
+    let unpushed = already.iter().filter_map(unpushed).min_by_key(dropped);
+    match failed.or(bad).or(unpushed) {
         Some(e) => Envelope::err_with(e, data),
         None => Envelope::ok(data),
     }
@@ -1441,9 +1461,8 @@ fn waiting_proposals(config: &Config, repos: &[String]) -> Vec<Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn cli_publish_reply_carries_upstream() {
-        let config = Config {
+    fn config() -> Config {
+        Config {
             paths: strata_types::Paths {
                 root: std::path::PathBuf::from("/unused"),
             },
@@ -1453,7 +1472,12 @@ mod tests {
             publish: Default::default(),
             webhooks: BTreeMap::new(),
             store: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn cli_publish_reply_carries_upstream() {
+        let config = config();
         let upstream = json!({ "s-abcdefgh": { "clean": false, "repos": {} } });
         for kind in ["Pushed", "Refused", "Unknown"] {
             let published =
@@ -1464,6 +1488,32 @@ mod tests {
             assert_eq!(envelope.data["upstream"], upstream);
             assert_eq!(envelope.ok, ok);
             assert_eq!(serde_json::to_value(&envelope.error).unwrap(), error);
+        }
+    }
+
+    /// Whether its push was refused or never sent, a dropped commit has no way to
+    /// origin. It is in every answer from now on, so another one that can still be
+    /// pushed goes first.
+    #[test]
+    fn a_dropped_commit_is_not_pushed_and_hides_no_other() {
+        let refused = json!({ "kind": "Refused", "message": "denied" });
+        let other = json!({ "repo": "web", "commit": "def", "push": refused });
+        for push in [refused.clone(), Value::Null] {
+            let dropped = json!({
+                "repo": "tool", "commit": "abc", "push": push, "stopped": "Dropped", "fix": "again",
+            });
+            let answer = |already: &[Value]| {
+                let envelope = publish_envelope(&config(), &[], already, None);
+                let e = envelope.error.expect("an error");
+                assert_eq!(e.code, Code::PushRefused);
+                e.detail.expect("a detail")
+            };
+            let detail = json!({
+                "repo": "tool", "commit": "abc", "reason": "commit_dropped", "fix": "again",
+            });
+            assert_eq!(answer(std::slice::from_ref(&dropped)), detail, "{push}");
+            let first = json!({ "repo": "web", "fix": "git-strata push web" });
+            assert_eq!(answer(&[dropped, other.clone()]), first, "{push}");
         }
     }
 

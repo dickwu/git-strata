@@ -81,12 +81,29 @@ pub(crate) fn staging_left(
     repo: &RepoName,
     r: &PublishRecord,
 ) -> Result<Option<PathBuf>> {
+    let open = r.phase != PublishPhase::Done;
     let failed = r.outcome.as_ref().is_some_and(|o| o.get("error").is_some());
-    if failed && row_commit(store, r).is_none() {
+    if open && failed && row_commit(store, r).is_none() {
         stage::left_behind(store, repo, &r.group)
     } else {
         Ok(None)
     }
+}
+
+/// Close the open row `r` with `outcome`; whether this closed it. The publish
+/// ended when it stopped, not now: an assignment made since then is not one it
+/// can end.
+pub(crate) fn close(store: &Store, r: &PublishRecord, outcome: &Value) -> Result<bool> {
+    let at = r.ended.unwrap_or_else(SystemTime::now);
+    let (from, to) = (PublishPhase::Unknown, PublishPhase::Done);
+    store.set_publish_phase(r.group.id, from, to, Some(outcome), at)
+}
+
+/// `outcome.stopped` of a publish that left no commit: the code of the error it
+/// recorded, if it could record one.
+pub(crate) fn stopped_by(outcome: &Value) -> &str {
+    let code = outcome["error"]["code"].as_str();
+    code.unwrap_or(strict::INTERRUPTED)
 }
 
 /// The branch the row's records name: `publish.branch` when it ran.
@@ -226,16 +243,12 @@ impl<'a> Refs<'a> {
         if staging_left(self.store, self.repo, r)?.is_some() {
             return Ok(None);
         }
-        let stopped = if chained.is_some() {
-            "Dropped"
-        } else {
-            let error = r.outcome.as_ref().and_then(|o| o.get("error"));
-            let code = error.and_then(|e| e.get("code"));
-            code.and_then(Value::as_str).unwrap_or("Interrupted")
-        };
         let mut o = self.outcome(r);
+        o["stopped"] = match chained {
+            Some(_) => json!(strict::DROPPED),
+            None => json!(stopped_by(&o)),
+        };
         o["commit"] = Value::Null;
-        o["stopped"] = json!(stopped);
         o["reconciled"] = json!({
             "remote": at.1.as_str(),
             "branch": at.0,
@@ -336,16 +349,11 @@ impl<'a> Refs<'a> {
         let Some(o) = self.judge(r)? else {
             return Ok(false);
         };
-        let id = r.group.id;
-        // The publish ended when it stopped, not now: an assignment made
-        // since then is not one it can end.
-        let at = r.ended.unwrap_or_else(SystemTime::now);
-        let (from, to) = (PublishPhase::Unknown, PublishPhase::Done);
-        if !self.store.set_publish_phase(id, from, to, Some(&o), at)? {
+        if !close(self.store, r, &o)? {
             return Ok(false);
         }
         let (stopped, proof) = (o["stopped"].as_str(), &o["reconciled"]);
-        tracing::info!(publish = id, stopped, %proof, "unknown publish settled");
+        tracing::info!(publish = r.group.id, stopped, %proof, "unknown publish settled");
         Ok(true)
     }
 }
@@ -373,7 +381,8 @@ pub enum Place {
 /// What [`reconcile_unknown_at`] has to go by for `r`, an open publish of
 /// `repo`, for a caller that only looks: it takes no lock, fetches nothing and
 /// writes nothing. A `Running` row is read like the `Unknown` one a start of the
-/// daemon turns it into.
+/// daemon turns it into. The commit of a closed row that is `Nowhere` was taken
+/// off the chain by the human.
 pub fn place_of(store: &Store, git: &Git, repo: &RepoName, r: &PublishRecord) -> Result<Place> {
     // The branch only matters for what was read from origin just now.
     Refs::read(store, git, repo, "", &[])?.place(r)

@@ -1432,6 +1432,13 @@ git-strata publish status P                        # the plan, whether it can st
   `push_not_sent`, and so does preparing or publishing the same change once more.
   `git-strata push REPO` sends the commit; so does the next publish that pushes the
   repo.
+- **A commit that was dropped.** When a human took the commit off the chain before
+  origin had it (`git-strata chain --repo REPO --accept-origin drop`), nothing is
+  left to push. Running the plan again answers `PushRefused` `commit_dropped`, and
+  `detail.fix` makes a new plan of what that repo lost. Strata fetches only the
+  default branch and `publish.branch`, so a commit that waits on another branch of
+  origin, such as an open pull request, counts as dropped too: do not plan that
+  change again.
 - **Sessions stay open** while a plan that names them still has something to publish
   and can run (`plan_pending` in `data.auto_close`).
 - **Lifetime.** A plan can be run for 24 hours. `publish status` works after that,
@@ -1686,6 +1693,7 @@ staging directory left behind as `PublishStagingLeft` until it is gone
 | `HeadMoved` (`parent_moved`) | `merge`: the parent has left the base its [fork](#forks) was made on; take a new snapshot, fork again and bring the work over by hand |
 | `HeadMoved` | sync: review the fresh report and re-resolve (or deliberately keep) with its binding, at most five retries; other commands: re-read state, do not loop |
 | `PushRefused` (`push_not_sent`) | the run of a [publish plan](#strict-publish-plans) died between its commit and its push; hand `detail.fix` (`git-strata push REPO`) to the human |
+| `PushRefused` (`commit_dropped`) | a human took the commit of a [publish plan](#strict-publish-plans) off the chain before it was at origin, so there is nothing to push. If the change is still wanted and is in no open pull request, run `detail.fix` for a new plan and have it reviewed |
 | `PushRefused` | report the remote's words to the human |
 | `Unknown` | outcome uncertain (`push_unknown`, `plan_unknown`, `socket_closed`, `launchctl`): do not retry, `gc` or `rm`; tell the human |
 | `Binary` / `TooLarge` | per-entry markers in `diff` / `grep`; not a call failure |

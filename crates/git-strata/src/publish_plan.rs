@@ -5,6 +5,7 @@
 //! what is about to be approved. An id approves nothing.
 
 use serde_json::{Value, json};
+use strata_publish::strict::DROPPED;
 use strata_types::{Config, PlanId, RepoConfig, RepoName, StrataError};
 
 use crate::args::PublishCmd;
@@ -218,6 +219,11 @@ fn headline(plan: &Value) -> String {
 
 fn landed_line(l: &Value) -> String {
     let [repo, path, commit] = ["repo", "path", "commit"].map(|key| text(l, key));
+    if l["stopped"] == DROPPED {
+        return format!(
+            "{repo}: {path} was in {commit}, which was taken off the chain before origin had it: publish it with a new plan"
+        );
+    }
     match confirm::unpushed(l) {
         Some(_) => {
             format!("{repo}: {path} is in {commit}, which is not at origin: git-strata push {repo}")
@@ -291,6 +297,9 @@ mod tests {
         assert_eq!(told(json!({ "stopped": "Interrupted" })), missing);
         let refused = json!({ "kind": "Refused", "message": "denied" });
         assert_eq!(told(json!({ "push": refused })), missing);
+        let (_, dropped) = told(json!({ "push": refused, "stopped": "Dropped" }));
+        let want = "app: a.txt was in abc, which was taken off the chain before origin had it: publish it with a new plan";
+        assert_eq!(dropped, want);
     }
 
     #[test]

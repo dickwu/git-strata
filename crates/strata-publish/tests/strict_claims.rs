@@ -15,7 +15,7 @@ use strata_publish::Published;
 use strata_publish::seams::{self, FailPoint, PublishFault};
 use strata_store::{PublishPhase, PublishRecord, RefOp, RefOutcome};
 use strata_types::PlanStep::{self, Done, NotRequested, NotStarted, Rejected, Unknown, Waiting};
-use strata_types::{Code, PlanRepoResult, PublishPlan, PushOutcome, StrataError};
+use strata_types::{Code, PlanRepoResult, PublishPlan, PushOutcome, ReleaseGroup, StrataError};
 use support::*;
 use world::{edited, plan, prepare, publish, ran, recover, settle};
 
@@ -371,6 +371,39 @@ fn a_commit_that_was_dropped_ends_the_push_nobody_answered() {
     never_again(&fx, &plan, "plan_claimed");
 }
 
+/// The run ended when it stopped, however late its outcome is known: it does not
+/// end an assignment that was made in between. Nobody answered its push, or it
+/// died and the daemon went on.
+#[test]
+fn a_late_answer_does_not_end_an_assignment_made_after_the_run() {
+    let stops: [fn(&Fx, &PublishPlan); 2] = [
+        |fx, plan| drop(lost(fx, plan)),
+        |fx, plan| {
+            die(fx, plan, FailPoint::BeforePush);
+            fx.forget_locks();
+        },
+    ];
+    for stop in stops {
+        let fx = fx();
+        let edits: [&[u8]; 2] = [b"first\n", b"second\n"];
+        let [(_, first), (loser, second)] = edits.map(|c| edited(&fx, TOOL, "src/index.ts", c));
+        ordinary(&fx, &first).unwrap();
+        let conflict = ordinary(&fx, &second).unwrap_err().detail.unwrap();
+        let conflict = conflict["publish"].as_u64().unwrap();
+        let plan = planned(&fx);
+        stop(&fx, &plan);
+
+        let (path, assigned) = (rp("src/index.ts"), SystemTime::now());
+        strata_publish::assign(fx.store(), conflict, &path, loser.clone()).unwrap();
+        world::push_chain(&fx, TOOL, &claim(&fx, &plan).commit.unwrap());
+        settle(&fx, TOOL, &plan).unwrap();
+        assert_eq!(outcome(&fx, &plan)["paths"], json!(["src/index.ts"]));
+        assert!(row(&fx, &plan).ended.expect("ended") <= assigned);
+        let left = strata_publish::assigned_to(&fx.store().publishes().unwrap(), &loser);
+        assert_eq!(left[&fx.rn(TOOL)], ["src/index.ts"]);
+    }
+}
+
 /// Any publish of the repo reads origin before it asks for open rows, so it
 /// settles the claim of a plan that nobody runs again.
 #[test]
@@ -429,6 +462,7 @@ fn a_staging_directory_that_is_left_keeps_the_row_open() {
     assert_eq!(recover(&fx, TOOL), [id]);
     let left = outcome(&fx, &plan);
     assert_eq!(left["error"]["detail"]["reason"], "cleanup", "{left:#}");
+    assert_eq!(left["stopped"], "Unknown", "the error's code: {left:#}");
     publish(&fx, TOOL, &plan, &[]).unwrap();
     assert_eq!(steps(&fx, &plan), [Done; 4]);
 }
@@ -462,10 +496,14 @@ fn a_rejected_push_leaves_the_commit_for_a_later_one() {
 /// sends all of that.
 fn overtake(fx: &Fx) {
     let (_, request) = edited(fx, TOOL, "src/other.ts", b"other\n");
-    let deps = fx.deps_ctx(TOOL);
-    let sessions = fx.sessions();
-    let theirs = strata_publish::publish(&fx.ctx(&deps, &sessions), &request, None).unwrap();
+    let theirs = ordinary(fx, &request).unwrap();
     assert_eq!(theirs.push, Some(PushOutcome::Pushed));
+}
+
+/// A publish without a plan.
+fn ordinary(fx: &Fx, request: &ReleaseGroup) -> strata_publish::Result<Published> {
+    let (deps, sessions) = (fx.deps_ctx(TOOL), fx.sessions());
+    strata_publish::publish(&fx.ctx(&deps, &sessions), request, None)
 }
 
 #[test]

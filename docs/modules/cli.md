@@ -249,7 +249,7 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `handoff prune` | `{pruned, would_prune, skipped: [{path, reason}]}`；前两个分别为实删和预览的 run ID 数组 | 直接删除，不进 trash；成功也要检查 `skipped` |
 | `webhook emit` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}`；只有 `--dry-run` 带 `body`（JSON 对象） | 看每个 `state`，包括 `rejected` |
 | `webhook test` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}`；失败也保留 daemon 给的脱敏诊断 | — |
-| `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`；带 `stopped: "Interrupted"` 的条目（计划的那次运行在推送之前中断，见「Publish plans」）同样如此，`detail.reason` 是 `push_not_sent`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
+| `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`；带 `stopped: "Interrupted"` 的条目（计划的那次运行在推送之前中断，见「Publish plans」）同样如此，`detail.reason` 是 `push_not_sent`；`--plan` 带 `stopped: "Dropped"` 的条目（commit 已被人从链上拿掉）也是，`detail.reason` 是 `commit_dropped`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
 | `publish --prepare` / `publish status` | daemon.md「Strict publish plans」的计划文档 | stderr 是终端时另打一份摘要 |
 | `publish --plan` | 同 `publish`，另带 `plan_id` 与 `state` | 之前已经提交的仓库在 `already_published` |
 | `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
@@ -933,6 +933,14 @@ the caller directly.
   `PushRefused` `push_not_sent` with `repo`, `commit` and `fix` (`git-strata push
   REPO`), for `publish` as well as for `--plan`, until the commit is at origin.
   The entries of `data.landed` are marked in the same way.
+- **A commit that was dropped.** When a human took a plan's commit off the chain
+  (`chain --accept-origin drop`) before origin had it, its entry has `stopped`
+  `Dropped`, whether the push was refused, never sent or never answered.
+  `git-strata push` would have nothing to send, so the answer of `--plan` is
+  `PushRefused` `commit_dropped` with `repo`, `commit` and the entry's `fix`, a
+  `publish --prepare` of what the repo lost. A dropped commit stays in the answers
+  of its plan, so one that can still be pushed is named before it. The entries of
+  `data.landed` are marked too, without `fix`.
 - **`status ID`** returns the plan as `data`. It succeeds for a plan that is over
   or can no longer run; `data.state` and `data.validity` say so. How far each repo
   got is `execution` with its `steps`, as the daemon has recorded it: asking again

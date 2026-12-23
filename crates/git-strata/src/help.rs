@@ -543,9 +543,10 @@ execution.state is one of
   committed             done: the repo does not push
   committed_not_pushed  the run ended before its push: git-strata push REPO
   pushed                done
-  rejected              committed, and the remote refused the push. With
-                        stopped Dropped: a human took the commit off the chain
+  rejected              committed, and the remote refused the push
   unknown               a run ended and nothing proves what it did
+execution.stopped is Dropped when a human took the commit off the chain: there is
+nothing to push then.
 execution.steps has commit, ref, push, rebase and auto_close, each not_requested,
 not_started, running, done, rejected, waiting or unknown. The daemon catches up
 on a rebase or auto_close that is waiting.
@@ -1193,6 +1194,9 @@ RUNS
   PushRefused          the commit stays, and a plan never pushes it again: the
                        remote refused it, or (push_not_sent) an earlier run died
                        before its push. Hand git-strata push REPO to the human
+  PushRefused commit_dropped  a human took the commit off the chain: nothing is
+                       left to push. Run detail.fix if the change is still wanted
+                       and is in no open pull request
   Busy plan_running    another call is running it: read publish status
   Unknown plan_unknown  what an earlier run did in detail.repo is not known, and
                        origin did not tell. Do not prepare the same change

@@ -7,15 +7,16 @@ use std::time::SystemTime;
 
 use serde::Serialize;
 use serde_json::{Value, json};
-use strata_publish::strict::{INTERRUPTED, push_json};
-use strata_store::{Lifecycle, PublishPhase};
+use strata_publish::strict::{DROPPED, INTERRUPTED, prepare_again, push_json};
+use strata_publish::{Place, place_of};
+use strata_store::{Lifecycle, PublishPhase, PublishRecord};
 use strata_types::{
     Batch, Code, PlanLanded, PlanRepo, PlanRepoResult, PlanStep, PlanSteps, PublishPlan, RepoName,
     serde_rfc3339,
 };
 
 use crate::Result;
-use crate::handlers::{git_of, refresh_refused, with_unsent};
+use crate::handlers::{git_of, never_sent, refresh_refused, with_unsent};
 use crate::startup::Core;
 
 /// How far the runs got in one repo.
@@ -76,7 +77,7 @@ pub(super) fn of(core: &Core, plan: &PublishPlan, live: bool) -> Result<Progress
     let repos = plan.repos.iter().map(|pinned| {
         let claim = claims.iter().find(|c| c.repo == pinned.repo);
         let progress = match claim {
-            Some(claim) => claimed(core, pinned, claim, live)?,
+            Some(claim) => claimed(core, plan, pinned, claim, live)?,
             None => RepoProgress::unclaimed(),
         };
         Ok((pinned.repo.clone(), progress))
@@ -86,14 +87,23 @@ pub(super) fn of(core: &Core, plan: &PublishPlan, live: bool) -> Result<Progress
 
 fn claimed(
     core: &Core,
+    plan: &PublishPlan,
     pinned: &PlanRepo,
     claim: &PlanRepoResult,
     live: bool,
 ) -> Result<RepoProgress> {
     let row = core.store.publish_record(claim.publish)?;
     let phase = row.as_ref().map_or(PublishPhase::Unknown, |r| r.phase);
-    let outcome = row.and_then(|r| r.outcome).unwrap_or(Value::Null);
     let entry = entry(core, pinned, claim);
+    let entry = or_dropped(core, plan, &pinned.repo, row.as_ref(), entry);
+    let outcome = row.and_then(|r| r.outcome).unwrap_or(Value::Null);
+    // Whether the commit was dropped is asked anew for every answer: the row may
+    // say so, and somebody may have brought it to origin since.
+    let stopped = match &outcome["stopped"] {
+        _ if entry["stopped"] == DROPPED => &entry["stopped"],
+        told if *told == DROPPED => &Value::Null,
+        told => told,
+    };
     let state = match state(&claim.steps, phase, live) {
         // Somebody else's push has landed it since.
         State::Rejected | State::CommittedNotPushed if entry["push"]["kind"] == "Pushed" => {
@@ -108,7 +118,7 @@ fn claimed(
         "push": entry["push"],
         "attempts": claim.attempts,
         "steps": steps(core, pinned, claim, state, live)?,
-        "stopped": outcome["stopped"],
+        "stopped": stopped,
         "claimed": serde_rfc3339::format(&claim.claimed).ok(),
         "updated": serde_rfc3339::format(&claim.updated).ok(),
     });
@@ -147,6 +157,60 @@ fn entry(core: &Core, pinned: &PlanRepo, claim: &PlanRepoResult) -> Value {
         Some(batch) => refresh_refused(core, batch, entry),
         None => entry,
     }
+}
+
+/// `entry`, whose commit publish `row` made in `repo`, marked when that commit was
+/// dropped. What is left then is a new plan.
+pub(super) fn or_dropped(
+    core: &Core,
+    plan: &PublishPlan,
+    repo: &RepoName,
+    row: Option<&PublishRecord>,
+    mut entry: Value,
+) -> Value {
+    if is_dropped(core, repo, row, &entry) {
+        entry["stopped"] = json!(DROPPED);
+        entry["fix"] = json!(again(plan, repo));
+    }
+    entry
+}
+
+/// Whether no push can send the commit of `entry`, which publish `row` made in
+/// `repo`: origin does not have it, and a human took it off the chain. A git that
+/// does not tell proves nothing.
+fn is_dropped(core: &Core, repo: &RepoName, row: Option<&PublishRecord>, entry: &Value) -> bool {
+    let unpushed = entry["push"]["kind"] == "Refused" || never_sent(entry);
+    let gone = |row| {
+        let place = git_of(core, repo).and_then(|git| place_of(&core.store, git, repo, row));
+        matches!(place, Ok(Place::Nowhere { .. }))
+    };
+    unpushed && row.is_some_and(gone)
+}
+
+/// The command for a new plan of what `plan` lost with the chain of `repo`: its
+/// own commit, and what was not at origin yet when the plan found it there.
+fn again(plan: &PublishPlan, repo: &RepoName) -> String {
+    let own: Vec<&PlanRepo> = plan.repo(repo).into_iter().collect();
+    let found = plan.landed.iter().filter(|l| l.repo == *repo);
+    prepare_again(&own, found.filter(|l| l.push["kind"] != "Pushed"))
+}
+
+/// The entries of all that had landed when the plan was made, in its order. A
+/// plan can have many files of one publish, and git is asked about its commit once.
+pub(super) fn all_landed(core: &Core, plan: &PublishPlan) -> Vec<Value> {
+    let mut dropped = BTreeMap::new();
+    let entries = plan.landed.iter().map(|l| {
+        let mut entry = landed(core, l);
+        let gone = dropped.entry(l.publish).or_insert_with(|| {
+            let row = core.store.publish_record(l.publish).ok().flatten();
+            is_dropped(core, &l.repo, row.as_ref(), &entry)
+        });
+        if *gone {
+            entry["stopped"] = json!(DROPPED);
+        }
+        entry
+    });
+    entries.collect()
 }
 
 /// The entry of content that had landed when the plan was made, with its push as
@@ -315,8 +379,16 @@ pub(super) fn closed(pinned: &PlanRepo, sessions: &Value) -> PlanStep {
 }
 
 pub(super) fn done(progress: &Progress) -> BTreeSet<RepoName> {
-    let done = progress.iter().filter(|(_, p)| p.is_done());
-    done.map(|(repo, _)| repo.clone()).collect()
+    repos(progress, RepoProgress::is_done)
+}
+
+pub(super) fn dropped(progress: &Progress) -> BTreeSet<RepoName> {
+    repos(progress, |p| p.entry["stopped"] == DROPPED)
+}
+
+fn repos(progress: &Progress, are: impl Fn(&RepoProgress) -> bool) -> BTreeSet<RepoName> {
+    let found = progress.iter().filter(|(_, p)| are(p));
+    found.map(|(repo, _)| repo.clone()).collect()
 }
 
 /// The repos a run may start, in the plan's order.

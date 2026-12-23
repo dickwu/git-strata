@@ -7,6 +7,7 @@
 mod plans;
 mod support;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -530,13 +531,15 @@ fn a_push_without_an_answer_stops_the_plan_until_origin_tells() {
     });
 }
 
-/// Someone else's commit lands on `repo`'s origin, and the daemon gets to see it.
-fn land(fx: &Dfx, core: &Core, repo: &str) {
+/// Someone else's commit of `file` lands on `repo`'s origin, and the daemon gets
+/// to see it.
+fn land(fx: &Dfx, core: &Core, repo: &str, file: &str, content: &str) {
     let scratch = fx.sb.path(&format!("land-{repo}"));
     let dir = fx.sb.path(&format!("{repo}-origin.git"));
     let (dir, to) = (dir.to_str().unwrap(), scratch.to_str().unwrap());
     fx.sb.git(&fx.sb.root, &["clone", "-q", dir, to]);
-    fx.sb.commit(&scratch, &[("README", b"theirs\n")], "theirs");
+    let files = [(file, content.as_bytes())];
+    fx.sb.commit(&scratch, &files, "theirs");
     fx.sb.git(&scratch, &["push", "-q", "origin", "HEAD:main"]);
     core.gits[&repo_name(repo)].fetch("origin", "main").unwrap();
 }
@@ -556,7 +559,7 @@ fn a_dropped_commit_neither_stops_its_plan_nor_holds_its_session() {
         assert_eq!(refused(&lost), ("Unknown", "push_unknown"), "{lost:#}");
         assert_eq!(states(server, &plan), ["unknown", "not_started"]);
 
-        land(&fx, &core, "front");
+        land(&fx, &core, "front", "README", "theirs\n");
         let drop = json!({ "repo": "front", "choice": "AcceptOriginDrop" });
         ok(call(server, "chain_resolve", drop));
         assert_eq!(states(server, &plan), ["rejected", "not_started"]);
@@ -569,12 +572,159 @@ fn a_dropped_commit_neither_stops_its_plan_nor_holds_its_session() {
         let out = ok(execute(server, &plan));
         assert_eq!(out["published"][0]["repo"], "tool", "{out:#}");
         assert_eq!(out["state"], "partial", "{out:#}");
-        assert_eq!(already(&out, "front")["push"]["kind"], "Refused");
+        let dropped = already(&out, "front");
+        assert_eq!(dropped["push"]["kind"], "Refused", "{dropped:#}");
         assert_eq!((sent(&core, "front"), landed(&fx, "tool")), (0, 1));
+
+        // No push is to come for it: the way on is a new plan, and auto-close
+        // does not wait for one.
+        assert_eq!(dropped["stopped"], "Dropped", "{dropped:#}");
+        let from = format!("'{}:front:{FILE}'", sessions[0]);
+        let fix = format!("git-strata publish --prepare --from {from}");
+        assert_eq!(dropped["fix"], fix, "{dropped:#}");
+        let open = &out["auto_close"]["sessions"][sessions[0].as_str()];
+        let reasons = open["reasons"].as_array().unwrap();
+        assert!(!reasons.contains(&json!("push_refused")), "{open:#}");
 
         // Nothing of the plan is left, so its session may go.
         let closed = judged(&core, server, &sessions[0], "front");
         assert_eq!(closed["closed"], true, "{closed:#}");
+
+        // Somebody brings the commit to origin after all, and it is not dropped.
+        pick(&fx, &core, "front", left["commit"].as_str().unwrap());
+        let now = execution(server, &plan);
+        let told = (&now["state"], &now["push"]["kind"], &now["stopped"]);
+        let want = (&json!("pushed"), &json!("Pushed"), &Value::Null);
+        assert_eq!(told, want, "{now:#}");
+    });
+}
+
+/// `commit` of `repo` lands on origin as a copy with the same message, made in
+/// the clone that [`land`] left.
+fn pick(fx: &Dfx, core: &Core, repo: &str, commit: &str) {
+    let clone = fx.sb.path(&format!("land-{repo}"));
+    let show = ["log", "-1", "--format=%B", commit];
+    let message = fx.sb.git(&fx.main(repo), &show);
+    fx.sb
+        .git(&clone, &["pull", "-q", "--ff-only", "origin", "main"]);
+    fx.sb.commit(&clone, &[], &message);
+    fx.sb.git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    core.gits[&repo_name(repo)].fetch("origin", "main").unwrap();
+}
+
+/// What the command `fix` asks a new plan for.
+fn asks_for(fix: &Value) -> BTreeSet<&str> {
+    let mut words = fix.as_str().expect("a command").split(" --from ");
+    assert_eq!(words.next(), Some("git-strata publish --prepare"), "{fix}");
+    words.collect()
+}
+
+/// origin refused every push of `front`, and a human then takes its commits off
+/// the chain. Each plan that has one of them says that nothing is left to push,
+/// and asks for a new plan of what it had there.
+#[test]
+fn a_refused_commit_that_was_dropped_is_planned_again() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let s = new_only(server, &["front", "tool"]);
+        write(&core, &s, "front", "planned\n");
+        write(&core, &s, "tool", "planned\n");
+        std::fs::write(ws(&core, &s, "front").join(FIRST), "planned\n").unwrap();
+        let plan = |parts: &[(&str, &[&str])]| {
+            let part = |(repo, paths): &(&str, &[&str])| {
+                batch(&s, repo, checkpoint(&core, &s, repo).id, paths)
+            };
+            let ask = json!({ "group": group(parts.iter().map(part).collect()) });
+            ok(call(server, "publish_prepare", ask))
+        };
+        let both: [(&str, &[&str]); 2] = [("front", &[FILE, FIRST]), ("tool", &[FILE])];
+
+        refuse_pushes(&fx, "front", true);
+        let below = plan(&[("front", &[FILE])]);
+        refused(&execute(server, &below));
+        assert_eq!(states(server, &below), ["rejected"]);
+        // This one adds a commit to it, and stops there.
+        let above = plan(&both);
+        refused(&execute(server, &above));
+        assert_eq!(states(server, &above), ["rejected", "not_started"]);
+        // This one finds the two, and publishes the rest.
+        let beside = plan(&both);
+        let out = ok(execute(server, &beside));
+        assert_eq!(out["published"][0]["repo"], "tool", "{out:#}");
+        assert_eq!(already(&out, "front")["stopped"], Value::Null, "{out:#}");
+        refuse_pushes(&fx, "front", false);
+
+        land(&fx, &core, "front", "README", "theirs\n");
+        let drop = json!({ "repo": "front", "choice": "AcceptOriginDrop" });
+        ok(call(server, "chain_resolve", drop));
+        let [file, first, tool] = [("front", FILE), ("front", FIRST), ("tool", FILE)]
+            .map(|(repo, path)| format!("'{s}:{repo}:{path}'"));
+        let dropped = |entry: &Value, lost: &[&str]| {
+            assert_eq!(entry["stopped"], "Dropped", "{entry:#}");
+            assert_eq!(asks_for(&entry["fix"]), lost.iter().copied().collect());
+        };
+        sent(&core, "front");
+        dropped(&already(&ok(execute(server, &below)), "front"), &[&file]);
+        dropped(
+            &already(&ok(execute(server, &beside)), "front"),
+            &[&file, &first],
+        );
+        assert_eq!(execution(server, &below)["stopped"], "Dropped");
+        let found = &status(server, &beside)["landed"];
+        let stopped = found.as_array().unwrap().iter().map(|l| &l["stopped"]);
+        assert_eq!(stopped.collect::<Vec<_>>(), ["Dropped"; 2], "{found:#}");
+        // `tool` has moved on since `above` was made: a new plan has both.
+        let moved = execute(server, &above);
+        assert_eq!(
+            refused(&moved),
+            ("HeadMoved", "plan_target_moved"),
+            "{moved:#}"
+        );
+        let detail = &moved["error"]["detail"];
+        let want = [&file, &first, &tool].map(String::as_str);
+        assert_eq!(asks_for(&detail["fix"]), want.into(), "{detail:#}");
+        dropped(&detail["already_published"][0], &[&file, &first]);
+        assert_eq!(sent(&core, "front"), 0);
+
+        // The session still has all of it.
+        let again = plan(&both[..1]);
+        assert_eq!(again["repos"][0]["diff_total"], 2, "{again:#}");
+        ok(execute(server, &again));
+        assert_eq!(landed(&fx, "front"), 2);
+    });
+}
+
+/// The same, but a human brought the content of the commit to origin some other
+/// way first. The checks of `tool` read `front` as main has it, and that is what
+/// the plan put there.
+#[test]
+fn a_dropped_commit_does_not_stop_the_checks_that_read_its_repo() {
+    let mut fx = opted_in(&["front", "tool"]);
+    let tool = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
+    tool.checks = vec![format!("grep -qx planned ../front/{FILE}")];
+    tool.check_siblings = vec![repo_name("front")];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let sessions = [new_only(server, &["front"]), new_only(server, &["tool"])];
+        write(&core, &sessions[0], "front", "planned\n");
+        write(&core, &sessions[1], "tool", "planned\n");
+        let plan = plan_of(&core, server, &sessions);
+        refuse_pushes(&fx, "front", true);
+        refused(&execute(server, &plan));
+        refuse_pushes(&fx, "front", false);
+
+        land(&fx, &core, "front", FILE, "planned\n");
+        let drop = json!({ "repo": "front", "choice": "AcceptOriginDrop" });
+        ok(call(server, "chain_resolve", drop));
+        assert_eq!(states(server, &plan), ["rejected", "not_started"]);
+        let valid = &status(server, &plan)["validity"];
+        assert_eq!(valid["ok"], true, "{valid:#}");
+        let out = ok(execute(server, &plan));
+        assert_eq!(out["published"][0]["checks_ran"], 1, "{out:#}");
+        assert_eq!(already(&out, "front")["stopped"], "Dropped", "{out:#}");
+        assert_eq!((landed(&fx, "front"), landed(&fx, "tool")), (1, 1));
     });
 }
 

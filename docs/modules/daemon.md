@@ -2255,12 +2255,20 @@ until gc deletes the plan (store.md "Schema v10").
    again. `git-strata push` does. An entry whose push was never sent has `stopped`
    `Interrupted` beside `push: null`, which alone is a repo that does not push;
    `publish` and `publish_plan` mark such a commit the same way. Once a push has
-   brought it to origin, the entry reads `Pushed`. A repo has one entry. When
-   several commits had landed, a plan names the newest one, and `publish` names
-   one that was never sent, if there is any. It does so too where the answer would
-   be `NoCommit` because no publish of its session explains another file of the
-   request. When `publish_prepare` refuses a repo, `detail.already_published` names
-   such a commit of it.
+   brought it to origin, the entry reads `Pushed`. A commit that a human took off
+   the chain before origin had it has `stopped` `Dropped`, however its push ended.
+   There is nothing to push then. Origin means the branches that strata fetches
+   (`default_branch` and `publish.branch`): a commit that waits on another one, such
+   as an open pull request, counts as dropped too. This is asked anew for every
+   answer, so the mark goes once origin has the commit. The entry's `fix` is the
+   command that plans again what the repo lost: the plan's own commit there, and
+   what had landed without being pushed when the plan was made. The `fix` of a
+   refusal has that repo as well, and auto-close does not list the entry as
+   `push_refused`. A repo has one entry. When several commits had landed, a plan
+   names the newest one, and `publish` names one that was never sent, if there is
+   any. It does so too where the answer would be `NoCommit` because no publish of
+   its session explains another file of the request. When `publish_prepare` refuses
+   a repo, `detail.already_published` names such a commit of it.
 3. What an earlier run left without an end is settled first (publish.md
    "Claims"): from git, the ref audit and origin, never by doing it again. While
    that proves nothing the answer is `Unknown` `plan_unknown`. When origin could not
@@ -2295,9 +2303,9 @@ a problem that has none, and `stopped` and `landed_later` in `landed`.
 | `repos[].batches[].files`, `repos[].diff` | The first 200 entries each. `files_total` and `diff_total` are exact |
 | `repos[].checks` | `{commands, siblings}`: the commands that will run, and the pinned version of each repo of `check_siblings` |
 | `repos[].confirm` | A run will ask a human before this repo's push |
-| `repos[].execution` | The repo's claim: `{state, publish, commit, push, attempts, steps, stopped, claimed, updated}`. `state` is `not_started` (a run may start it), `running`, `committed` (the repo does not push), `committed_not_pushed` (the run ended before its push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it; with `stopped` `Dropped`, nobody answered the push and the commit was taken off the chain since) or `unknown`. `attempts` counts the publishes begun for the repo (two for a run that has to install dependencies first), `stopped` is what ended the last one early. Without a claim `attempts` is 0 and the rest is null |
+| `repos[].execution` | The repo's claim: `{state, publish, commit, push, attempts, steps, stopped, claimed, updated}`. `state` is `not_started` (a run may start it), `running`, `committed` (the repo does not push), `committed_not_pushed` (the run ended before its push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it) or `unknown`. `attempts` counts the publishes begun for the repo (two for a run that has to install dependencies first), `stopped` is what ended the last one early, or `Dropped` when the commit of a `committed_not_pushed` or `rejected` repo was taken off the chain since. Without a claim `attempts` is 0 and the rest is null |
 | `repos[].execution.steps` | `{commit, ref, push, rebase, auto_close}`, each with a state of its own: `not_requested`, `not_started`, `running`, `done`, `rejected`, `waiting` or `unknown`. `rebase` and `auto_close` are looked at again for every answer, because the catch-up moves the sessions and a later push closes them after the run. A step that a dead run was at does not read `running`: it is `unknown`, or `not_started` for the `commit` of a repo where nothing was delivered and for an `auto_close` whose sessions are still open |
-| `landed` | The selectors that need no commit: `{repo, session, checkpoint, path, publish, commit, push}`. `push` is how the commit's push stands by now, with `stopped` and `landed_later` as in `already_published`. A push that was there before the plan is just `Pushed` |
+| `landed` | The selectors that need no commit: `{repo, session, checkpoint, path, publish, commit, push}`. `push` is how the commit's push stands by now, with `stopped` and `landed_later` as in `already_published` (without `fix`). A push that was there before the plan is just `Pushed` |
 
 | `code`, `detail.reason` | When |
 | --- | --- |
