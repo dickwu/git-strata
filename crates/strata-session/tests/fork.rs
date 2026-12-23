@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use strata_session::{Layout, ParentNow, SessionState, Sessions};
-use strata_store::{ForkState, SnapshotHold};
+use strata_store::{ForkState, PublishPhase, SnapshotHold};
 use strata_types::{
-    BaseGen, Code, CommitOid, DepsDrift, EntryKind, SessionId, StrataError, UncapturedKind,
+    BaseGen, Batch, Code, CommitOid, DepsDrift, EntryKind, ReleaseGroup, SessionId, StrataError,
+    UncapturedKind,
 };
 use support::fork::{ask, discard, files, fork, start_of};
 use support::snap::{self, session, take, ws};
@@ -476,21 +477,28 @@ fn dependencies_are_compared_again_in_the_finished_fork() {
     );
 }
 
+/// Commit a change of `file` to main, and build the base of that commit.
+fn newer_main(fx: &Fx, s: &Sessions<'_>, file: &str) -> (CommitOid, BaseGen) {
+    let main = fx.main("tool");
+    let head = fx.sb.commit(&main, &[(file, b"main's\n")], "next");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    let head = CommitOid::try_from(head).unwrap();
+    let base = s.ensure_base(&fx.rn("tool"), &head).unwrap();
+    (head, base)
+}
+
 /// The parent moved to a newer main and kept its version of a file. Until it
 /// merges the two, main's change is missing in every fork of it as well.
 #[test]
 fn files_the_parent_has_yet_to_merge_are_named() {
     let fx = Fx::with(&["tool"]);
     let s = fx.sessions();
-    let (tool, main) = (fx.rn("tool"), fx.main("tool"));
+    let tool = fx.rn("tool");
     let parent = session(&fx, &s, &["tool"]);
     let file = ws(&fx, &parent, "tool").join("src/index.ts");
     fs::write(file, "the parent's\n").unwrap();
     let follow = |file: &str| {
-        let head = fx.sb.commit(&main, &[(file, b"main's\n")], "next");
-        fx.sb.git(&main, &["push", "-q", "origin", "main"]);
-        let head = CommitOid::try_from(head).unwrap();
-        let base = s.ensure_base(&tool, &head).unwrap();
+        let (head, base) = newer_main(&fx, &s, file);
         let repo = fx.gits.get(&tool).unwrap().repo_id();
         s.move_workspace(&parent, &repo, base, head).unwrap()
     };
@@ -520,28 +528,53 @@ fn files_the_parent_has_yet_to_merge_are_named() {
 fn a_fork_says_what_keeps_it_from_being_merged() {
     let fx = Fx::with(&["tool"]);
     let s = fx.sessions();
-    let (tool, main) = (fx.rn("tool"), fx.main("tool"));
+    let tool = fx.rn("tool");
     let parent = session(&fx, &s, &["tool"]);
     let snapshot = take(&s, &snap::ask(&parent)).unwrap().request.id;
     let now = || fork(&s, &snapshot).unwrap().parent;
     assert_eq!(now(), ParentNow::default());
 
-    // Only a move to a newer main waits for a fork.
-    let head = fx.sb.commit(&main, &[("up.txt", b"up\n")], "next");
-    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
-    let head = CommitOid::try_from(head).unwrap();
-    let base = s.ensure_base(&tool, &head).unwrap();
+    // Only a move to a newer main waits for a fork, as long as nothing else is
+    // about to move the parent.
+    let (head, base) = newer_main(&fx, &s, "up.txt");
+    let store = fx.store();
+    let record = store.session(&parent).unwrap().unwrap();
+    let from = &record.manifest.repos[&tool].base;
+    let at = std::time::SystemTime::now();
+    let due = store.enroll_main(&parent, &tool, from, &head, &base.tree, None, at);
+    assert!(due.unwrap());
+    assert_eq!(now(), ParentNow::default());
+    let checkpoint = store.snapshot(&snapshot).unwrap().unwrap().manifest;
+    let checkpoint = checkpoint.unwrap().repos[&tool].checkpoint.unwrap();
+    let batch = Batch {
+        session: parent.clone(),
+        repo: tool.clone(),
+        checkpoint,
+        paths: rps(&["src/index.ts"]),
+    };
+    let group = ReleaseGroup {
+        id: 0,
+        batches: vec![batch],
+    };
+    let publish = store.record_publish(&group, at).unwrap();
+    let leaving = ParentNow {
+        leaving: vec![tool.clone()],
+        ..ParentNow::default()
+    };
+    assert_eq!(now(), leaving, "it publishes");
+    let (running, done) = (PublishPhase::Running, PublishPhase::Done);
+    let ended = store.set_publish_phase(publish, running, done, None, at);
+    assert!(ended.unwrap());
+    let cleared = store.clear_planned_publish(&parent, &tool, publish);
+    assert!(cleared.unwrap());
+    assert_eq!(now(), ParentNow::default(), "nothing came of it");
+
     let plan = strata_store::ReplayPlan {
         session: parent.clone(),
         planned_head: head.to_string(),
         planned_tree: base.tree.to_string(),
     };
-    let at = std::time::SystemTime::now();
-    fx.store().plan_replay(&tool, &[plan], at).unwrap();
-    let leaving = ParentNow {
-        leaving: vec![tool.clone()],
-        ..ParentNow::default()
-    };
+    store.plan_replay(&tool, &[plan], at).unwrap();
     assert_eq!(now(), leaving);
 
     let repo = fx.gits[&tool].repo_id();
@@ -555,6 +588,31 @@ fn a_fork_says_what_keeps_it_from_being_merged() {
     discard(&s, &parent);
     let closed = now();
     assert!(closed.closed && closed.moved.is_empty(), "{closed:?}");
+}
+
+/// A sync reads its session first and moves it later. The forks it names are
+/// those there are by then.
+#[test]
+fn a_parent_leaves_the_forks_behind_that_it_has_when_it_moves() {
+    let fx = Fx::with(&["tool"]);
+    let s = fx.sessions();
+    let tool = fx.rn("tool");
+    let parent = session(&fx, &s, &["tool"]);
+    let snapshot = take(&s, &snap::ask(&parent)).unwrap().request.id;
+    let make = || fork(&s, &snapshot).unwrap().manifest.id;
+    let now = || fx.store().session(&parent).unwrap().unwrap();
+    let removed = make();
+    let before = now();
+    let later = make();
+    discard(&s, &removed);
+    assert_eq!(s.forks_left(&before).unwrap(), [], "it stands where it did");
+
+    let (head, base) = newer_main(&fx, &s, "up.txt");
+    let repo = fx.gits[&tool].repo_id();
+    s.move_workspace(&parent, &repo, base, head).unwrap();
+    assert_eq!(s.forks_left(&before).unwrap(), [later]);
+    let after = now();
+    assert_eq!(s.forks_left(&after).unwrap(), [], "that was before");
 }
 
 /// A checkpoint never holds what the configuration excludes, so the start of

@@ -1173,7 +1173,8 @@ the parent does not follow main by itself either. Its own sync and publish, deps
 approve and a push that replays its commits still move it, and then none of the forks
 it has can be merged any more (sync names them in forks_left). To work on a newer
 main: merge what you want, sync the parent, take a new snapshot, fork. Warnings
-parent_closed, parent_moved and parent_leaving: this fork can only be compared.
+parent_closed and parent_moved: this fork can only be compared. parent_leaving: it can
+be merged only until the parent has moved to what it published.
 
 ERRORS
   InvalidInput no_such_snapshot   find the id: git-strata snapshot list --all

@@ -247,7 +247,10 @@ impl Sessions<'_> {
         let due = self.store.rebase_pending(Some(&fork.parent))?.into_iter();
         let due = due.filter(|row| {
             let tracked = fork.repos.get(&row.repo).is_some_and(|at| at.tracked);
-            row.source != PendingSource::Main && tracked && !moved.contains(&row.repo)
+            // A publish or a replay under way takes over a row that waits.
+            let planned = row.planned_publish.is_some() || row.planned_head.is_some();
+            let waits = row.source == PendingSource::Main && !planned;
+            tracked && !waits && !moved.contains(&row.repo)
         });
         Ok(ParentNow {
             closed: false,

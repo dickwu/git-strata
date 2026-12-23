@@ -13,8 +13,7 @@ use strata_apfs::{IoSide, classify_io_error};
 use strata_deps::{Drift, OpenFile, Proposal, ProposalState};
 use strata_gitio::MirrorDrift;
 use strata_store::{
-    ForkRecord, ForkState, Health, Lifecycle, MergeProgress, MoveState, SessionRecord,
-    WorkspaceRecord,
+    ForkRecord, Health, Lifecycle, MergeProgress, MoveState, SessionRecord, WorkspaceRecord,
 };
 use strata_types::{
     CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, SnapshotId, StrataError,
@@ -300,7 +299,7 @@ impl Sessions<'_> {
                     session: f.parent,
                     snapshot: f.snapshot,
                 });
-                let forks = self.live_forks(id)?;
+                let forks = self.forks_in(id, |l| l != Lifecycle::Removed)?;
                 Ok(Head {
                     half_merged: self.half_merged(&rec, &forks)?,
                     rec,
@@ -390,25 +389,28 @@ impl Sessions<'_> {
         out
     }
 
-    /// The forks of `id` that are not removed, oldest first.
-    fn live_forks(&self, id: &SessionId) -> Result<Vec<ForkRecord>> {
-        let mut live = Vec::new();
+    /// The forks of `id` whose lifecycle is one `of` these, oldest first.
+    fn forks_in(&self, id: &SessionId, of: impl Fn(Lifecycle) -> bool) -> Result<Vec<ForkRecord>> {
+        let mut found = Vec::new();
         for fork in self.store.forks_of(id)? {
             let record = self.store.session(&fork.session)?;
-            if record.is_some_and(|r| r.lifecycle != Lifecycle::Removed) {
-                live.push(fork);
+            if record.is_some_and(|r| of(r.lifecycle)) {
+                found.push(fork);
             }
         }
-        Ok(live)
+        Ok(found)
     }
 
-    /// The forks that can be merged into `id` as long as it keeps its base.
-    pub fn mergeable_forks(&self, id: &SessionId) -> Result<Vec<SessionId>> {
-        let parent = self.live_session(id)?;
-        let forks = self.live_forks(id)?.into_iter();
-        let there =
-            forks.filter(|f| f.state == ForkState::Ready && left_base(f, &parent).is_empty());
-        Ok(there.map(|f| f.session).collect())
+    /// The forks that could be merged into the session when it was as in
+    /// `before`, and no longer can, because it has left the base they share.
+    pub fn forks_left(&self, before: &SessionRecord) -> Result<Vec<SessionId>> {
+        let id = &before.manifest.id;
+        let now = self.live_session(id)?;
+        let used = |l| matches!(l, Lifecycle::Creating | Lifecycle::Active);
+        let forks = self.forks_in(id, used)?.into_iter();
+        let left =
+            forks.filter(|f| left_base(f, before).is_empty() && !left_base(f, &now).is_empty());
+        Ok(left.map(|f| f.session).collect())
     }
 
     /// The fork, of those in `forks`, whose work `into` has in some repos and

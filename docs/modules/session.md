@@ -1867,7 +1867,7 @@ pub struct ForkReport { pub manifest: SessionManifest, pub fork: ForkRecord, pub
 pub struct ParentNow { pub closed: bool, pub moved: Vec<RepoName>, pub leaving: Vec<RepoName> }
 impl Sessions<'_> {
     pub fn fork(&self, ask: &ForkAsk) -> Result<ForkReport>;
-    pub fn mergeable_forks(&self, id: &SessionId) -> Result<Vec<SessionId>>;
+    pub fn forks_left(&self, before: &SessionRecord) -> Result<Vec<SessionId>>;
 }
 ```
 
@@ -1911,9 +1911,9 @@ has them unmerged. The fork's own row has no conflicts, since only the parent ca
 settle them.
 
 `parent` says what keeps the fork from being merged into the session it was made from: that
-one is `closed`, it has another base by now in the repos `moved`, or it gets one in those
-of `leaving` once it moves to what it published itself. The fork is made all the same,
-because it can be compared.
+one is `closed`, it has another base by now in the repos `moved`, or it is about to get one
+in those of `leaving`, because it publishes or has yet to move to what it published. The
+fork is made all the same, because it can be compared.
 
 A failure from step 3 on is rolled back like a failed `new` (D56), and the scene
 and the error say `fork`. The caller holds no queue: nobody else can know the id
@@ -1922,7 +1922,8 @@ before the reply. Several forks may be made at the same time.
 **A fork keeps its base.** `move_workspace*` refuses to take one to another tree
 or commit (`InvalidInput` `fork_candidate`). New dependencies for the same tree
 are allowed. Its parent can be moved, and then no longer takes the fork back:
-`mergeable_forks(id)` lists the forks that `id` can still take back.
+`forks_left(before)` lists the forks that the session could take back as it was in the
+record `before`, and cannot any more.
 
 `SessionStatus` has `forked_from: {session, snapshot}` for a fork, also when both
 are gone, and `forks`, the forks of a session that are not removed, oldest first.
