@@ -9,7 +9,7 @@
 use std::time::SystemTime;
 
 use serde_json::json;
-use strata_apfs::RemoveKind;
+use strata_apfs::{FileKind, RemoveKind};
 use strata_overlay::{DEFAULT_DIRTY_CAPACITY, Merge, Overlay, Tracker, WorkspaceRef};
 use strata_store::{MoveActivityPolicy, MoveBaseline, WorkspaceRecord};
 use strata_types::{Code, EntryKind, OverlayEntry, RepoName, RepoPath, StrataError};
@@ -171,6 +171,12 @@ impl<'a> Sessions<'a> {
             EntryKind::Renamed { .. } => index.is_tracked(&e.path),
             _ => false,
         });
+        // One that is gone went after the capture. That is told below.
+        let is_there = |path: &RepoPath| {
+            strata_apfs::attrs_of(staging, path)
+                .is_ok_and(|a| matches!(a.kind, FileKind::File | FileKind::Symlink { .. }))
+        };
+        let staged = staged.filter(|e| is_there(&e.path));
         let staged: Vec<RepoPath> = staged.map(|e| e.path.clone()).collect();
         side.git.track(staging, &staged)?;
         let mut tracker = Tracker::new(staging, DEFAULT_DIRTY_CAPACITY);
@@ -199,7 +205,7 @@ impl<'a> Sessions<'a> {
         for path in merge.overlay.differs_from(&seen) {
             match (want.get(path), have.get(path)) {
                 _ if brought.contains_key(path) => differ.push(path),
-                (Some(Some(_)), None) if strata_apfs::attrs_of(staging, path).is_ok() => {
+                (Some(Some(_)), None) if is_there(path) => {
                     out.now_ignored.push(path.clone());
                 }
                 (None, Some(Some(_))) => out.now_visible.push(path.clone()),

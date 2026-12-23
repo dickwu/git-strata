@@ -258,6 +258,40 @@ fn a_write_to_the_fork_stops_the_merge() {
     gives_way_to("merge.verify", "src/later.ts", true);
 }
 
+/// Git was told to add the file, so the new workspace would have to have it
+/// staged.
+#[test]
+fn a_late_deletion_stops_the_merge() {
+    for a_directory_comes in [false, true] {
+        let fx = project();
+        let s = fx.sessions();
+        let pair = worked(&fx, &s, &["tool"]);
+        let ours = pair.both(&fx, "tool").0;
+        let added = ours.join("src/added.ts");
+        fs::write(&added, "added\n").unwrap();
+        fx.sb.git(&ours, &["add", "src/added.ts"]);
+
+        let e = while_paused(
+            &s,
+            &["merge.prepare"],
+            || pair.merge(&s).unwrap_err(),
+            |_| {
+                fs::remove_file(&added).unwrap();
+                if a_directory_comes {
+                    fx.sb.write(&added, "inside.ts", b"inside\n");
+                }
+            },
+        );
+
+        assert_eq!(e.code, Code::Busy, "{e:?}");
+        assert_eq!(reason(&e), Some("workspace_changing"), "{e:?}");
+        assert!(!is_merged(&fx, &pair, "tool") && !added.is_file());
+        pair.merge(&s).unwrap();
+        assert!(is_merged(&fx, &pair, "tool") && !added.is_file());
+        assert_eq!(added.exists(), a_directory_comes);
+    }
+}
+
 /// A write that comes even later is in the tree that was replaced, and that
 /// tree stays.
 #[test]
