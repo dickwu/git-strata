@@ -8,7 +8,8 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::json;
 use strata_daemon::PinnedFlags;
-use strata_types::{Code, Config, RepoName, StrataError};
+use strata_daemon::confirm_flow::{flags_of, tighten, unpinned};
+use strata_types::{Code, Config, RepoName, StrataError, SyncDeps};
 
 use crate::Result;
 
@@ -31,8 +32,11 @@ pub fn require_tty() -> Result<()> {
     if stdin_is_tty() {
         Ok(())
     } else {
-        Err(StrataError::new(Code::NotTty, "this command asks a human to confirm; run it in a terminal")
-            .with_detail(json!({ "reason": "not_tty" })))
+        Err(StrataError::new(
+            Code::NotTty,
+            "this command asks a human to confirm; run it in a terminal",
+        )
+        .with_detail(json!({ "reason": "not_tty" })))
     }
 }
 
@@ -86,7 +90,9 @@ impl Pins {
     /// unknown repo / unreadable config, asks: the daemon pins such a repo
     /// with `confirm = true` until `config relax`.
     pub fn needs_confirm(&self, config: Option<&Config>, repo: &RepoName) -> bool {
-        let file = config.and_then(|c| c.repos.get(repo)).map(|rc| rc.needs_human_confirm());
+        let file = config
+            .and_then(|c| c.repos.get(repo))
+            .map(|rc| rc.needs_human_confirm());
         match (self.pinned(repo), file) {
             (Some(Some(p)), Some(f)) => p.confirm || f,
             _ => true,
@@ -95,13 +101,33 @@ impl Pins {
 
     /// Whether a publish of `repo` pushes (pin or file; unknown pushes).
     pub fn pushes(&self, config: Option<&Config>, repo: &RepoName) -> bool {
-        let file = config.and_then(|c| c.repos.get(repo)).map(|rc| rc.publish.push);
+        let file = config
+            .and_then(|c| c.repos.get(repo))
+            .map(|rc| rc.publish.push);
         match (self.pinned(repo), file) {
             (None, _) => true,
             (_, None) => true,
             (Some(Some(p)), Some(f)) => p.push || f,
             (Some(None), Some(f)) => f,
         }
+    }
+
+    /// The flags the daemon goes by for `repo`: the stricter of its pin and
+    /// the file, or what it pins for a repo without a pin. `None` when the
+    /// config has no such repo or the pins cannot be read.
+    pub fn effective(&self, config: &Config, repo: &RepoName) -> Option<PinnedFlags> {
+        let file = flags_of(config.repos.get(repo)?);
+        Some(match self.pinned(repo)? {
+            Some(pin) => tighten(&pin, &file),
+            None => unpinned(&file),
+        })
+    }
+
+    /// Who settles `repo`'s dependency proposals: the daemon by itself only
+    /// when both the pin and the file say `apply`, else a human.
+    pub fn sync_deps(&self, config: &Config, repo: &RepoName) -> SyncDeps {
+        let flags = self.effective(config, repo);
+        flags.and_then(|f| f.sync_deps).unwrap_or(SyncDeps::Confirm)
     }
 }
 
@@ -124,7 +150,12 @@ mod tests {
         assert!(Pins::Missing.needs_confirm(Some(&c), &app));
         assert!(Pins::Read(BTreeMap::new()).needs_confirm(Some(&c), &app));
         assert!(Pins::Unreadable.needs_confirm(Some(&c), &app));
-        let open = PinnedFlags { deploy_on_push: false, confirm: false, push: true, ..Default::default() };
+        let open = PinnedFlags {
+            deploy_on_push: false,
+            confirm: false,
+            push: true,
+            ..Default::default()
+        };
         let pinned = Pins::Read([(app.clone(), open)].into_iter().collect());
         assert!(!pinned.needs_confirm(Some(&c), &app));
         assert!(pinned.needs_confirm(Some(&config(true)), &app));
@@ -133,11 +164,79 @@ mod tests {
     fn sync_confirmation_does_not_gate_publish_tty() {
         let app = strata_types::RepoName::try_from("app".to_string()).unwrap();
         let c = config(false);
-        for mode in [strata_types::SyncDeps::Apply, strata_types::SyncDeps::Confirm] {
-            let flags = PinnedFlags { confirm: false, push: true, sync_deps: Some(mode), ..Default::default() };
+        for mode in [
+            strata_types::SyncDeps::Apply,
+            strata_types::SyncDeps::Confirm,
+        ] {
+            let flags = PinnedFlags {
+                confirm: false,
+                push: true,
+                sync_deps: Some(mode),
+                ..Default::default()
+            };
             let pins = Pins::Read([(app.clone(), flags)].into_iter().collect());
             assert!(!pins.needs_confirm(Some(&c), &app));
         }
     }
 
+    /// The daemon pushes only where the pin and the file both say so, and a
+    /// repo without a pin is pinned as the file has it.
+    #[test]
+    fn a_push_needs_the_pin_and_the_file() {
+        let app = RepoName::try_from("app".to_string()).unwrap();
+        let pinned = |push| {
+            let flags = PinnedFlags {
+                push,
+                ..Default::default()
+            };
+            Pins::Read([(app.clone(), flags)].into_iter().collect())
+        };
+        let file = |push| {
+            let mut c = config(false);
+            c.repos.get_mut(&app).unwrap().publish.push = push;
+            c
+        };
+        let push = |pins: Pins, c: &Config| pins.effective(c, &app).map(|f| f.push);
+        assert_eq!(push(pinned(true), &file(true)), Some(true));
+        assert_eq!(push(pinned(false), &file(true)), Some(false));
+        assert_eq!(push(pinned(true), &file(false)), Some(false));
+        assert_eq!(push(Pins::Missing, &file(true)), Some(true));
+        assert_eq!(push(Pins::Unreadable, &file(true)), None);
+    }
+
+    /// Only a pin and a file that both say `apply` leave it to the daemon.
+    #[test]
+    fn proposals_are_the_humans_unless_both_sides_say_apply() {
+        use strata_types::SyncDeps::{Apply, Confirm};
+        let app = RepoName::try_from("app".to_string()).unwrap();
+        let with_file = |mode| {
+            let mut c = config(false);
+            c.repos.get_mut(&app).unwrap().sync.deps = mode;
+            c
+        };
+        let pinned = |mode| {
+            let flags = PinnedFlags {
+                sync_deps: mode,
+                ..Default::default()
+            };
+            Pins::Read([(app.clone(), flags)].into_iter().collect())
+        };
+        for (pins, file, who) in [
+            (pinned(Some(Apply)), Apply, Apply),
+            (pinned(Some(Apply)), Confirm, Confirm),
+            (pinned(Some(Confirm)), Apply, Confirm),
+            // A pin from before the flag existed leaves it to the file.
+            (pinned(None), Apply, Apply),
+            (Pins::Missing, Apply, Confirm),
+            (Pins::Read(BTreeMap::new()), Apply, Confirm),
+            (Pins::Unreadable, Apply, Confirm),
+        ] {
+            assert_eq!(pins.sync_deps(&with_file(file), &app), who, "{file:?}");
+        }
+        let gone = RepoName::try_from("gone".to_string()).unwrap();
+        assert_eq!(
+            pinned(Some(Apply)).sync_deps(&with_file(Apply), &gone),
+            Confirm
+        );
+    }
 }

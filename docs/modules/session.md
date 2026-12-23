@@ -943,7 +943,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
    - 克隆把源的 `uchg`、`uappnd` 旗标与扩展属性原样带到临时名上（apfs 不清旗标）。`Attrs` 不带旗标，第 2 步看不出来；带 `uchg` 或 `uappnd` 的条目在放到位的那次改名上得 `EPERM`，apfs 归为 `ReadOnly`，按第 13 步的具名失败处理：移动被拒绝，暂存退役（临时名在暂存里一起退役，store 的 gc 用 `remove_tree_rooted` 清掉旗标再删），`detail.path` 指出这个条目。session 不替人清旗标 [我的决定 D34]。session 自己也从不改任何条目的 mode 与 mtime：种子、基线暂存、移动暂存与携带都是克隆或新建，元数据照来源。所以 module-rulings "Metadata changes through a handle go through apfs::set_file_meta" 不涉及 session 自己的写，session 不调 `set_file_meta`。
 3. 嵌套在依赖目录里的种子缓存（`deps::nested_seed_caches(cfg)`，如 `node_modules/.cache`）在第 1 步被剪掉了，单独按第 2 步的规则携带。依赖目录本身来自新依赖集，不携带；dev-link 下一次运行时会重新镜像 `node_modules/@inter/*`。
 
-携带不进 blob store [我的决定 D34]：被 ignore 的内容可能是几百 GB 的构建产物，逐个文件存成 blob 再取回来，要把它们全部读一遍、算一遍哈希，还把构建产物塞进 blob store。module-rulings "Carry is not a capture" 改正了增补 8 把"session 的携带"列在 `put_blob_rooted` 之下的说法：携带是把旧工作区的条目克隆进新树，不是往 store 里捕获；`put_blob_rooted` 的调用方只是往 store 里捕获的（overlay 的 checkpoint）。从工作区读时不跟随符号链接，由 `clone_from_rooted` 与 `attrs_of` 本身保证。
+携带不进 blob store [我的决定 D34]：被 ignore 的内容可能是几百 GB 的构建产物，逐个文件存成 blob 再取回来，要把它们全部读一遍、算一遍哈希，还把构建产物塞进 blob store。module-rulings "Carry is not a capture" 改正了增补 8 把"session 的携带"列在 `put_blob_rooted` 之下的说法：携带是把旧工作区的条目克隆进新树，不是往 store 里捕获；`put_blob_rooted` 的调用方只是往 store 里捕获的（见 store.md §3 的调用方表）。从工作区读时不跟随符号链接，由 `clone_from_rooted` 与 `attrs_of` 本身保证。
 
 复杂度（review M14）：遍历是 O(依赖目录与整块克隆的目录之外的条目数)，tool 约 4.2K 个源码文件；整块克隆在内核里按条目数线性，主要是 `src-tauri/target`：tool 的约 76 万个条目，`cp -Rc` 实测几秒（2026-10-21，本机 USB SSD 上约 200 GB 的 `target`）。design §8 写"依赖 rollout = 克隆 + rename，秒级"；对带着这种目录的工作区，"秒级"取决于这一次克隆，首个 spike 实测之后修正（`move_workspace_seconds_warm`）。不用改名来携带：改名会把目录从旧树里搬走，交换之前的具名拒绝或崩溃就得把它搬回去，而搬回去之前，旧工作区已经少了一块，那是对外可见的改动。
 
@@ -1656,7 +1656,9 @@ reports:
   `build`, `record` and `observe`.
 
 None of this changes what a call does or returns: no lock, store write or error
-is added. Tests: the `observe` unit tests (nested scopes restore on unwind,
+is added. `spawn_pinned` also hands its workers the stage counters of the
+operation they work for (types.md, "Stage times").
+Tests: the `observe` unit tests (nested scopes restore on unwind,
 `spawn_pinned` workers inherit both values, a nested move joins the open one,
 nothing is called without an observer) and the daemon's `tests/activity.rs`.
 
@@ -1757,3 +1759,107 @@ holding no lock.
 Tests: `tests/old_tree_claim.rs` (phases, 2N and 2′, tokens, guards, queue
 rules), `tests/move_workspace.rs` and `tests/slim_and_add.rs`; the daemon's
 `tests/new_lock.rs` and `tests/old_tree_yield.rs`.
+
+### Snapshots
+
+A snapshot is one verified version of every repo of an active session, kept
+until it is dropped or expires (types.md "Snapshots", store.md "Snapshots
+(schema v9)"). `src/snapshot/` holds the flow: `capture.rs` reads the
+workspaces, `release.rs` gives a snapshot up.
+
+```rust
+pub struct SnapshotAsk { pub session: SessionId, pub strict: bool, pub note: Option<String>, pub keep: Duration }
+pub type SnapshotTrackers<'t> = BTreeMap<RepoName, &'t mut Tracker>;    // a repo without one starts cold
+impl Sessions<'_> {
+    pub fn take_snapshot(&self, ask: &SnapshotAsk, trackers: SnapshotTrackers<'_>) -> Result<SnapshotRecord>;
+    pub fn release_snapshot(&self, id: &SnapshotId, reason: ReleaseReason) -> Result<SnapshotRelease>;
+    pub fn due_snapshots(&self, now: SystemTime) -> Result<Vec<(SnapshotId, SessionId)>>;
+    pub fn release_if_due(&self, id: &SnapshotId, now: SystemTime) -> Result<Option<SnapshotRelease>>;
+    pub fn snapshot_refs(&self, record: &SnapshotRecord) -> BTreeMap<RepoName, SnapshotRefState>;
+}
+```
+
+**Locks.** The caller holds the session queue for `take_snapshot`,
+`release_snapshot` and `release_if_due`. That excludes strata's own moves,
+`add`, `rm` and checkpoints of the session, so what is left to detect is an
+edit from outside. No repo lock is taken: like the session pins (new-lock §2.3
+and §2.7), a snapshot ref is written under git's own ref lock.
+
+**`take_snapshot`**, in this order:
+
+1. Refuse a session that is not active, and check every workspace: healthy, no
+   move stopped in its swap, no interrupted restore, `head`'s tree equal to the
+   base's tree, and the sealed dependency set on record. Nothing is written.
+2. With `strict`, read every repo and refuse (`Dirty` `snapshot_incomplete`) if
+   the manifest would have to leave anything out. Still nothing is written.
+3. `Store::begin_snapshot` pins every base generation and commit.
+4. Create `refs/strata/snapshots/<id>` at each `head`, create-only.
+5. First read: a `Manual` checkpoint of each tracked repo (`snapshot <id>`; an
+   unchanged workspace keeps its latest one and that one's message) and a scan of
+   each untracked sibling, which is never checkpointed. `strict` is checked again.
+6. Second read of every repo with the same Trackers, and of its ref. The reads
+   agree when the entries, the left-out paths and the dependency facts are
+   equal and the second pass had to read no file. A Tracker reads a file again
+   only when its attributes or generation count say that it was written, so
+   agreement proves that every captured file held its captured content at the
+   moment between the two passes, in every repo at once, with the exception
+   below. A rewrite with the same bytes counts as a change.
+7. When they do not agree, repeat steps 5 and 6: `SNAPSHOT_ATTEMPTS` (3) times
+   in all, after 100 ms and then 200 ms. Then `Busy` `workspace_changing`.
+8. `Store::finish_snapshot` compares the session's rows once more and writes
+   the manifest. Only now is it visible.
+
+A failure after step 3 is undone at once by a release with reason `failed`,
+and the original error is returned. When a ref could not be deleted, the
+snapshot stays `releasing` and the error carries `detail.snapshot_left`.
+Checkpoints that the capture recorded stay in the session, as any others do.
+
+What this does not prove: a volume-wide instant. One `write()` that is running
+while its file is read can go unnoticed: it moves the generation count when it
+starts and never again, and a read does not wait for it (apfs.md §4.2 C). A file
+that the read finds changed is cloned, and a clone waits until the write is
+over. But when the read finds only what the base or the latest checkpoint has,
+nothing is cloned, and the snapshot keeps the old content although the second
+read agrees. Only a read during that call misses it, but that read can be older
+than the capture: a lent Tracker keeps what an earlier checkpoint, reconcile or
+search read, and trusts it until the file is written again. Files that a process
+has mapped writable give no proof at all, so they count as changing. Deps dirs and
+seed caches are not read, whether or not git ignores them; the manifest names
+the sealed set and flags drift.
+
+**`release_snapshot`** is `begin_release`, then the ref of each repo, then
+`finish_release`. It can be repeated and goes on where the last one stopped. A
+ref is deleted only at the snapshot's own commit: one that someone moved is
+left alone and reported in `moved`. A ref that cannot be deleted is `pending`
+and keeps the snapshot `releasing` with every pin in place; so does a repo
+missing from the config. `unreferenced` names commits that no ref contains any
+more, as `rm` does for a local base. It does so even when the snapshot's ref was
+gone before: the release that deleted it may have been cut off before it could
+say anything.
+
+**When a snapshot ends.**
+
+| Event | Effect |
+| --- | --- |
+| Capture fails or is refused | Released at once, `failed` |
+| A shutdown stops the capture | `releasing`, `failed`; the next sweep deletes its refs and releases it |
+| The daemon or the request dies during the capture | It stays `capturing`; the next sweep releases it, `interrupted` |
+| Drop | Released, `dropped`; `Busy` `snapshot_held` while an unfinished operation may need it (an `Unknown` move only until its session is removed: nothing can settle it after that) |
+| Expiry | It protects until a sweep releases it, `expired`; a held one waits for a later sweep |
+| `rm` or auto-close of the session | None: a ready snapshot stays until it is dropped or expires |
+| Restart | None for a ready snapshot; a half-done release is finished by the next sweep |
+
+`due_snapshots` lists what a sweep has to look at. A capture that is still
+running is listed too, so only `release_if_due`, under the session queue, may
+decide: whoever holds the queue knows that no capture runs.
+
+**Refusals** (`code` / `detail.reason`): `Dirty` / `snapshot_incomplete`
+(`uncaptured` by repo); `Busy` / `workspace_changing` (`attempts`, and `repos`
+with the files that changed; none are named when a checkpoint itself gave up) or
+`session_changed`; `HeadMoved` / `snapshot_ref_moved`; `InvalidInput` /
+`lifecycle`, `move_awaiting_recover` or `note`; `Unknown` / `session_unknown`,
+`workspace_unknown` or `restore_scene`; `NoSuchPath` / `workspace_missing`;
+`Corrupt` / `head_tree` or `deps_set_missing`; `NoSuchSession`.
+
+Tests: `tests/snapshot_capture.rs`, `tests/snapshot_verify.rs`,
+`tests/snapshot_release.rs` and `tests/snapshot_gc.rs`.

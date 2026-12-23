@@ -64,6 +64,10 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?}` with per-repo `moved`, `source_only`, `up_to_date`, `retained_generated`, `review_required`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
 | `checkpoint` | exactly one of `--tool-call [ID]` (no ID: hook JSON `tool_use_id`) / `-m, --message <MSG>`; `--session <S>`; `--path <P>` (repeatable) | no | repeat of an existing `--tool-call` only | `{checkpoints:[Checkpoint,...]}` |
 | `restore <CHECKPOINT> [PATHS]...` | `--session <S>` | no | no | `{checkpoint,session}` |
+| `history list` | `--session <S>` (an exact id also finds a closed or archived session; a ticket only live ones), `--repo <R>`, `--reason <REASON>` (repeatable or comma separated: `tool_call`, `manual`, `before_publish`, `before_restore`, `before_rollout`, `before_remove`), `--path <P>` (a change at P or under it), `--limit <N>` (1–500, default 50), `--cursor <C>` | no | yes | `{session,checkpoints:[{id,repo,base,at,reason,entries}],next_cursor}`, newest first |
+| `history show <CHECKPOINT>` | `--session <S>`, `--limit <N>` (1–2000, default 200), `--cursor <C>` | no | yes | `{session,checkpoint,base_stored,changes:[{path,kind,from?,mode,blob?,size?,stored?}],next_cursor}` |
+| `history diff <FROM> <TO>` or `history diff <CHECKPOINT> --base` | `--session <S>`, `--path <P>` (repeatable), `--max-files <N>` (1–2000, default 200), `--max-file-bytes <B>` (0–16777216, default 1048576), `--max-text-bytes <B>` (0–4194304, default 262144; 0: no text), `--cursor <C>` | no | yes | `{session,repo,from,to,same_base,totals,files:[{path,kind,from?,old,new,content}],truncated,truncation:[{reason,count,limit}],limits,next_cursor}` |
+| `history export <CHECKPOINT>` | `--to <DIR>` (a new directory; its parent exists), `--path <P>` (at least one, repeatable), `--session <S>` | no | yes | `{session,checkpoint,target,files,symlinks,bytes}` |
 | `grep <PATTERN>` | regex; `--session <S>` or `--all` | no | yes | `{hits:[...],skipped?:[{session,repo,path,code}]}` |
 | `files [GLOB]` | `--session <S>` or `--all` | no | yes | `{paths:[{session,repo,path}]}` |
 | `diff` | mode `--base` (default, this or `--session <S>`'s session vs its base) or `--between <A> <B>` (exclusive with `--base`/`--session`); `--repo <REPO>` (required with `--between`) | no | yes | `{repo,only_a:[{path,kind}],only_b:[],both:[]}` (`repo` null when nothing matched); `--between`: `both:[{path,kind,preview?,code?}]` |
@@ -75,9 +79,10 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `push <REPO>` | — | when the repo needs confirmation | no | `PushOutcome` `{kind,message}`; also `closed` and `auto_close` when a done-marked session of the repo has an entry (a push can close it, SKILL.md step 8); for a repo without confirmation also `commit`, `replayed` (`{from,to,onto,commits,checks_ran}` or null), `rebases`, `warnings`: it fetches and replays a diverged chain onto origin first (`Conflict` `replay_conflict` / `CheckFailed` / `replay_deps_unsealed`: nothing written or pushed) |
 | `assign` | `--file <PATH> --session <S>` (both required) | no | no | `{}` |
 | `mark` | `--session <S>` (required), `done [--note TEXT]` or `active`, `[--agent NAME]` | no | no | `{session, mark}`; asks nothing, and a done session can be auto-closed later (`git-strata mark --help`); requires `session.mark`; note 1–2000 UTF-8 bytes, tab/newline allowed; active clears metadata |
-| `rm` | `--session <S>` (required), `--discard` | `--discard`: yes + confirm | no | `RemoveReport` (`data.regenerable`: paths kept under the pinned `rm.regenerable`); A full publish closes the session; run this when `data.auto_close` says it is yours. `Dirty`: mark done and report unpublished work; nothing removed, `detail.repos` / `untracked_repos` / `unresolved`; `Dirty` `changed_during_remove`: retry |
-| `gc` | `--store` (also the store-wide gc: sessions removed over 30 days ago, their checkpoints and blobs, decided proposals, store/tmp, blob scrub; of archived sessions only the blobs), `--dry-run` (with `--store`: report only). Plain `gc` also empties `store/trash` entries older than 1 h that nothing names; refused/stuck on stderr. Agents run it only when the human asks, never after `Unknown` | no | no | `{}`; `--store`: `{store: report}`; `--store --dry-run`: `{dry_run:true,preview:{...}}` |
+| `rm` | `--session <S>` (required), `--discard` | `--discard`: yes + confirm | no | `RemoveReport` (`data.regenerable`: paths kept under the pinned `rm.regenerable`); A full publish closes the session; run this when `data.auto_close` says it is yours. `Dirty`: mark done and report unpublished work; nothing removed, `detail.repos` / `untracked_repos` / `unresolved`; `Dirty` `changed_during_remove`: retry. `data.base_rev_unreferenced:[{kind,repo,oid}]`: no ref contains the local commit the session was based on any more; `data.base_rev_snapshot_only:[{kind,repo,oid,snapshots:[{snapshot,state,expires?}]}]`: only [snapshots](#snapshots) still keep it. Tell the human about either |
+| `gc` | `--store` (also the store-wide gc: sessions removed over 30 days ago, their checkpoints and blobs, decided proposals, records of snapshots released over 30 days ago, store/tmp, blob scrub; of archived sessions only the blobs; what an unreleased snapshot pins stays, its session included), `--dry-run` (with `--store`: report only). Plain `gc` also empties `store/trash` entries older than 1 h that nothing names; refused/stuck on stderr. Agents run it only when the human asks, never after `Unknown` | no | no | `{}`; `--store`: `{store: report}`; `--store --dry-run`: `{dry_run:true,preview:{...}}` |
 | `du` | `--refresh` (re-size everything in the background; returns at once) | no | no | `{root,now,total,store{all,db,blobs,tmp,other,trash{...,entries,eligible{entries,reclaim_min,reclaim_max},young,floor_secs,gc}},bases{all,repos},deps{all,repos},sessions{all,list[{session,savings,...}]},savings{live,cumulative},scan{running,paused,started,active,done,queued,full,failed,unresolved,last_full},took_ms}`; `scan.unresolved`: one `{unit,error,at}` per unit whose last measurement failed (`failed` is the history); every figure `{logical,allocated,private,shared,files,exact,errors,units,stale,pending,unmeasured,complete,as_of}` |
+| `doctor` | `--session <S>`, `--repo <R>`, `--json` (every check, also the passed ones, and the whole timing record), `--timeout SECS` (default 30, 0 unlimited) | no | yes | `{healthy,summary:{pass,warn,fail,unchecked},scope:{session,repo},checks:[{object,check,status,reason,evidence,next,blocked_by?,timeout_ms?}],omitted,timing,elapsed_ms}`; read-only; see [`doctor` checks](#doctor-checks) |
 | `daemon start` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after bootstrapping an unloaded agent or kickstarting a loaded, stopped agent. `{already:true}` if running. `Unsupported` with `detail.reason = "agent_disabled"` means the human should open GIT STRATA to finish the update if one is in progress. |
 | `daemon stop` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after launchd confirms the service is unloaded. `{already:true}` if already unloaded. A stop that went ahead of an app launch still in flight (bounded at 75 s) adds `ahead_of_launch`, `rebootouts` and maybe `launch_child_running`. |
 | `daemon status` | — | no | yes | `{running,socket,session?,holders:[],unknown_publishes:[],alerts:[],alerts_at?:[],pins_meta?:{},config?:{generation,hash,loaded_at,last_attempt,restart_required},version?,pid?,started?,activity?:[],busy?:{total,recent,truncated},volume?:{free,size,as_of,path?,mount?,name?}\|null,scan?:{running,active,queued,done,full,unresolved_n}}` |
@@ -97,6 +102,10 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `archive run` | `--retention-secs <S>`, `--max-sessions <N>` (0 only compacts), `--no-compact`. The daemon does this once an hour by itself; run it only when the human asks | no | no | `{archived_sessions,archived_rows,shards_touched,reclaimed_candidates,vacuumed,failed:[{shard_id,session_id,error}],open_shards}`; the sessions in `failed` stay in the store, whole |
 | `session ports` | `--session <S>`, `--repo <R>` (defaults: cwd's session; cwd's repo, else every repo), or `--all` (read-only, every live workspace; unleased ones show `ports: null`, `reason: "unleased"`); `--check` (who listens on each port); `--reassign` (move exactly one workspace's lease to another block) | no | yes when the lease exists | `{leases:[{session,repo,path,tauri_app_root,ports:{web,connector,connector_mcp,aux},env:{...},check?}]}` |
 | `session exec -- <CMD>...` | `--session <S>`, `--repo <R>` (exactly one workspace), `--tauri` (add `--config $STRATA_TAURI_DEV_CONFIG` to `tauri dev`), `--no-check` | no | yes when the lease exists | none: the process becomes `<CMD>` (its output and exit code) with the lease env set |
+| `snapshot create` | `--session <S>` (default: cwd's session), `--strict` (refuse if anything would be left out), `--keep-days <N>` (1 to 90, default 7), `--note <TEXT>` (1–2000 UTF-8 bytes) | no | no | `{snapshot:{id,session,state,strict,complete,note,created,expires,reason,released,capture,repos,pins,held_by},warnings:[{kind,repo,message,...}]}` ([snapshots](#snapshots)) |
+| `snapshot show <ID>` | — | no | no | As `snapshot create` |
+| `snapshot list` | `--session <S>` (also the id of a removed session; default: all), `--all` (also released ones) | no | no | `{snapshots:[{id,session,state,strict,complete,note,created,expires,reason,released,repos:[...]}]}`, newest first |
+| `snapshot drop <ID>` | — | no | no | `{snapshot,session,state,reason,already,pending:[{repo,error}],moved:[{repo,oid}],base_rev_unreferenced:[{kind,repo,oid}]}` |
 
 Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
 a seal refuse).
@@ -158,12 +167,12 @@ Fixed `detail.reason` values produced by the CLI: `daemon_down`,
 `client_timeout` (`Busy` for reads/incomplete requests, `Unknown` for complete writes),
 `timeout` (invalid timeout), `help_topic` (unknown help topic), `stale_cwd`,
 `caller_cwd`, `cwd_holders`, `socket_closed`, `both_selectors`, `checkpoint_reason`, `diff_mode`,
-`no_batch`, `no_choice`, `both_choices`, `not_ancestor`, `no_plist`,
+`no_batch`, `no_choice`, `both_choices`, `not_ancestor`, `no_plist`, `snapshot_id`,
 `foreign_home`, `foreign_agent`,
 `unknown_command` (with `detail.commands`), `args`, `repos`, `ticket`,
 `assign_with_from`, `pick`, `stdin`, `not_tty` (code `NotTty`, with
 `detail.command`), `push_unknown`, `launchctl`, `rpc_id`, `unknown_method`,
-`rpc_failed`, `readonly_client`. From `new`: `repo_flags`, `agent`. From `add`: `add_leftover` (code `Exists`). From `rm`: `changed_during_remove` (code `Dirty`). From `session ports` / `session exec`: `reassign_one`, `ambiguous_repo` (with `detail.repos`), `cwd_mismatch`, `tauri_launcher` (with `detail.fix`), `exec`, `unleased` (a `--all` entry, not an error), `already_running` / `foreign` (code `PortInUse`), `port_unidentified` / `port_probe_error` (code `Busy`), `ports_exhausted` (`Busy`; in `session ports` an entry with `"ports": null`, not an error), `lease_changed` (`Busy`, `--reassign`: check again), `not_active` (`NoSuchSession`), `daemon_too_old` / `no_policy` (`Unsupported`: tell the human); a command `exec` cannot find is `NoSuchPath`. From publish: `assigned`, `chain_rewound`,
+`rpc_failed`, `readonly_client`. From `new`: `repo_flags`, `agent`. From `add`: `add_leftover` (code `Exists`). From `rm`: `changed_during_remove` (code `Dirty`). From `session ports` / `session exec`: `reassign_one`, `ambiguous_repo` (with `detail.repos`), `cwd_mismatch`, `tauri_launcher` (with `detail.fix`), `exec`, `unleased` (a `--all` entry, not an error), `already_running` / `foreign` (code `PortInUse`), `port_unidentified` / `port_probe_error` (code `Busy`), `ports_exhausted` (`Busy`; in `session ports` an entry with `"ports": null`, not an error), `lease_changed` (`Busy`, `--reassign`: check again), `not_active` (`NoSuchSession`), `daemon_too_old` / `no_policy` (`Unsupported`: tell the human); a command `exec` cannot find is `NoSuchPath`. From `history export`: `target`, `target_protected`, `paths` (`InvalidInput`), `target_exists`, `name_clash` (`Exists`), `target_parent_missing`, `not_in_version`, `base_missing`, `content_missing` (`NoSuchPath`), `target_volume` (`Unsupported`), `content_mismatch` (`Corrupt`: tell the human). From publish: `assigned`, `chain_rewound`,
 `chain_diverged`, `workspace_changed`, `plan_changed`; from push: `replay_conflict`,
 `replay_deps_unsealed`, `replay_too_long`, `chain_rewound`; from deps:
 `main_moved`; from `config reload`: the daemon rejection reason (e.g. `parse`,
@@ -186,6 +195,40 @@ NoSuchSession, NoSuchRepo, NoSuchCheckpoint, NoSuchProposal, NoSuchView,
 NotConfirmed, NotTty, OpenFiles, CrossVolume, Drift, CheckFailed,
 CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
+
+## Snapshots
+
+`git-strata snapshot create` records one verified version of every repo of a
+session, so that a review or a test result can name exactly what it was about.
+Requires the daemon feature `snapshot`.
+
+- `repos.<repo>`: `{tracked,generation,head,base,checkpoint?,uncaptured,deps}`.
+  A tracked repo has a new `checkpoint` (or its latest, if nothing changed). An
+  untracked sibling has none: it stands at its base.
+- `complete` is false when a workspace held something the snapshot leaves out.
+  `uncaptured` lists it as `{kind,paths,count}`, with kind `untracked_changes`,
+  `embedded_repos`, `special_files`, `mode_bits` or `seed_files` (a seed file
+  that git does not ignore); `warnings` says it in words.
+  Never report a result for an incomplete snapshot as covering that content.
+- `deps.drift` names what no longer matches the sealed dependency set: `inputs`,
+  `platform`, `toolchain`, `toolchain_unknown` or `config`. Empty means a match.
+- Use a snapshot only while `state` is `ready`. The others are `capturing`,
+  `expired`, `releasing` and `released`. `pins.<repo>.state` is `held` when git
+  still keeps the commit.
+- It keeps its checkpoints, bases, dependency sets and commits from every gc,
+  also after `rm`, until it is dropped or expires. Drop what you no longer need.
+- `create` reads every workspace twice, and with `--strict` three times, so it can
+  take a while. If your tool timeout kills it, the daemon still finishes. If the
+  daemon goes away before it answers (`daemon_down`, `socket_closed`), the snapshot
+  may exist all the same. Look at `snapshot list` before you run it again.
+- `snapshot drop` with something in `pending` succeeded only in part: `state` is
+  `releasing`, everything stays protected, and the daemon tries again within the
+  hour. A repo that is missing from the config stays `pending` until it is back.
+- `base_rev_unreferenced` in the reply of a drop names a commit that nothing keeps
+  any more. Tell the human, who can keep it with `git branch NAME OID`.
+- An unchanged workspace keeps its latest checkpoint and that one's message. A
+  `checkpoint -m` right after a snapshot usually finds nothing changed and
+  records no message. Give the message first, or use `publish -m`.
 
 ## Handoffs
 
@@ -378,6 +421,18 @@ reply is one envelope when the runner stops; read
   message, not yours). `--tool-call ID` is idempotent per (session, repo, ID):
   every new ID records a row (even with no change), and repeating it returns
   the same rows.
+- `history` is read only: it never changes a session, workspace or checkpoint, and
+  `--path` is always from the repo's root. `data.session.state` is `open`,
+  `closed` or `archived`. For a closed session, `data.session.retention` says from
+  when `gc --store` may delete it (30 days after it closed). An archived one keeps its
+  checkpoints and changed paths, but its bases and file contents may be gone.
+- In `history diff`, `same_base: false` means the session moved to a newer main between
+  the two checkpoints: what main changed is part of the diff. `truncated: true` means
+  a limit left something out. For `file_limit`, go on with `--cursor`. For
+  `file_too_large` or `text_limit`, narrow with `--path` or raise the limit.
+  `work_limit` (the lines take too long to compare) is fixed: narrow with `--path`, or
+  `history export` both files and compare those. A file's `content.type` is `text`,
+  `same`, `binary`, `symlink`, `omitted` or `unavailable`.
 - `diff` lists the changed paths and their kinds against the base, from
   current workspace content, checkpointed or not. `diff --between A B`
   also previews paths both sides changed (`both[].preview`, `Clean` or
@@ -388,6 +443,73 @@ reply is one envelope when the runner stops; read
   or oversized files are listed in `data.skipped`.
 
 Sync replies, resolution flags and every sync reason: [sync.md](sync.md).
+
+## `doctor` checks
+
+`git-strata doctor` reads and reports; it changes nothing, starts nothing and
+works without the daemon. `ok` is true whenever doctor ran: read
+`data.healthy` and `data.checks`. Pass your own `--session S`: without it the
+findings of every session are listed. Without `--json` only what did not pass
+is listed, the worst first, at most 20 (`omitted` counts the rest).
+
+- `status`: `pass`, `warn` (waits for someone), `fail` (broken), `unchecked`
+  (not looked at, never a pass: `blocked_by` names the check in the way,
+  `timeout_ms` is the time it had).
+- `next`: `{by, run, note}`, null on a `pass` and on a blocked check. `by` is
+  - `agent`: run it;
+  - `session_agent`: it changes the session it names. Run it when that session
+    is yours; for any other session tell the human;
+  - `human`: print `run` (or `note` when `run` is null) for the human and stop.
+- A `pass` can have a reason too: work under way (`running`, `creating`,
+  `adding`, `removing`, `moving`, `restoring`, `installing`,
+  `fetch_unfinished`, `old_tree_kept`), something that comes by itself
+  (`awaiting_install`, `ready`, `awaiting_publish`, `waiting_for_publish`,
+  `waiting_for_install`, and on a publish of unknown outcome `landed`, origin
+  has its commit, or `not_landed`, nothing was sent: the next publish to the
+  repo closes both) or nothing to check (`not_tracked`, `not_following`,
+  `no_deps`, `no_fetch_recorded`, `never_fetched`, `nothing_published`,
+  `not_compared`, and `not_configured` on a proposal: its repo left the
+  config).
+
+| Object | Check | Reasons that are no pass |
+| --- | --- | --- |
+| `config` | `readable` | `no_config`; `invalid_input` with `evidence.position`, or `rule`, `repo` and `field` |
+| `daemon` | `running` | `daemon_down`, `not_answering`, `timeout`, `lock_unreadable`; there but not ready, so not to be restarted: `starting`, `upgrading`, `store_unavailable` |
+| | `version`, `capabilities` | `daemon_older`, `cli_older`, `daemon_too_old`, `client_too_old`, `store_schema_older`, `features_missing` |
+| | `accepting` | `draining`, `sealed` (the app's update or move) |
+| | `config` | `not_applied` (run `config reload`), `restart_required` |
+| | `warnings` | `daemon_warns`: `evidence.warnings`; the text is in `daemon status`. An `UnknownPublish` is left to `publish:N` |
+| `store` | `open` | `store_missing` (none was made yet, or its volume is not mounted), `store_db_missing` (the data is there, the database is gone), `store_not_migrated`, `cli_too_old`, `store_compacting` (for a moment: run doctor again), or `Corrupt`'s reason |
+| | `integrity`, `leftovers` | a failed `quick_check`; `removed_session_dirs` (both only without `--session` / `--repo`) |
+| `publish:N` | `finished` | `publish_interrupted`, `publish_unknown`: do not publish again, tell the human. What ends it depends on where its commit is: a push, `chain`, a restart of the daemon, or something no command does. `next` says which |
+| `proposal:N` | `decided` | `awaiting_approval` (repos with `deps = "confirm"`), `install_failed`, `install_stalled` (the daemon does not get to install it) |
+| `repo:R` | `checkout` | `not_configured`, or git's reason |
+| | `fetch` | `fetch_failed`, `no_tracking_ref` |
+| | `chain` | `unpushed`, `chain_diverged`, `chain_rewound`, `no_tracking_ref` |
+| `session:S` | `state` | `create_interrupted`, `rm_interrupted`, `state_unknown` |
+| | `leftovers` | `add_leftover`: what a failed `add` left |
+| `workspace:S/R` | `files` | `workspace_missing`, `git_file_missing`, `shadow_missing`, `shadow_invalid`, `move_failed` |
+| | `deps` | `deps_drift`, `deps_set_missing` |
+| | `sync` | `behind_main`, `sync_conflicts` (regenerate `evidence.generated`, [sync.md](sync.md)), `sync_pending`, `sync_stuck`, `waiting_for_push` (neither the daemon nor `sync` moves the session before the human's push), `base_diverged` (the chain comes first) |
+| | `trees` | `old_tree_kept` (stale), `old_tree_changed`, `move_leftover`, `move_interrupted` (no other move begins before the human's step, so it blocks `deps` and `sync`), `restore_interrupted` |
+
+A read that fails is a `fail` with that error's own reason and `evidence.code`;
+`unreadable` means the user may not read the path. On any check,
+`probe_panicked` and `not_reported` are bugs in doctor, and `no_thread` means
+that the system was too busy to look: run it again. A session that is being
+created or removed has no workspace checks. With `--repo R` only the sessions
+that have R are looked at.
+
+`timing` (daemons with feature `daemon_status.stages`) says where the daemon's
+work of the last 10 minutes spent its time: `lock_wait`, `scan`, `clone`,
+`hash`, `store_tx`, `check`, `git_op`. Stages nest, so they do not add up to
+`elapsed_ms`. By default it is `{available, window_s, truncated, slowest}`: the
+three slowest operations with their `longest` stage; `truncated` means the
+daemon had more slow ones than it keeps. With `--json` it is the daemon's whole
+record: every kept operation in `slow`, and `operations` and `totals`, which
+count all work since the daemon started. `--session` / `--repo` list only
+operations that name it. Without the feature or an answer it is
+`{available:false, blocked_by | timeout_ms | error}`.
 
 ## `du` figures
 

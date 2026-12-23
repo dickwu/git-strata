@@ -1,8 +1,9 @@
 //! §5.6 `checkpoint`: scan, store the blobs the latest checkpoint does not
-//! already reference (with `put_blob_rooted` as the storing hasher and the
-//! write-race rules), record one row.
+//! already reference (with the store's put as the storing hasher and the
+//! write-race rules; the scan stores large files itself), record one row.
 
 use std::collections::BTreeSet;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::time::SystemTime;
 
@@ -16,7 +17,7 @@ use strata_types::{
 use crate::classify::{changed, present};
 use crate::compute::{Pass, begin, push_warn, rejudge, settle};
 use crate::context::{Base, WorkspaceRef};
-use crate::hash::{Cached, git_mode, is_shape_error};
+use crate::hash::{Cached, git_mode, is_shape_error, open_seen};
 use crate::inbox::Snapshot;
 use crate::overlay::Overlay;
 use crate::tracker::Tracker;
@@ -70,7 +71,10 @@ pub(crate) fn validate(ws: &WorkspaceRef, base: &Base) -> Result<std::path::Path
         }
     };
     let Some(w) = rec.manifest.repos.get(ws.repo) else {
-        return Err(StrataError::not_in_session(ws.session.as_str(), ws.repo.as_str()));
+        return Err(StrataError::not_in_session(
+            ws.session.as_str(),
+            ws.repo.as_str(),
+        ));
     };
     if !w.tracked {
         return Err(invalid(
@@ -158,6 +162,18 @@ fn shape<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Stores what is at `p`, whose attrs were `a`: its blob, and whether that is
+/// the content of the file they are about (`open_seen`).
+fn put_seen(ws: &WorkspaceRef, p: &RepoPath, a: &Attrs) -> Result<(BlobId, bool)> {
+    if let FileKind::Symlink { target } = &a.kind {
+        let id = ws.store.put_bytes(target.as_os_str().as_bytes())?;
+        return Ok((id, true));
+    }
+    let (f, same) = open_seen(ws.root, p, a)?;
+    let id = ws.store.put_open_file(&f, &ws.root.join(p.as_str()))?;
+    Ok((id, same))
+}
+
 /// §5.6 step 5 for one path: A1 → put → A2, once more when it raced.
 fn put_one(ws: &WorkspaceRef, p: &RepoPath, blob: &BlobId) -> Result<Put> {
     let mut last = None;
@@ -165,7 +181,11 @@ fn put_one(ws: &WorkspaceRef, p: &RepoPath, blob: &BlobId) -> Result<Put> {
         let Some(a1) = shape(attrs_of(ws.root, p))? else {
             return Ok(Put::Race);
         };
-        let Some(id) = shape(ws.store.put_blob_rooted(ws.root, p))? else {
+        // The attrs tell it: a FIFO or a device is never opened (§5.1).
+        if git_mode(&a1).is_none() {
+            return Ok(Put::Race);
+        }
+        let Some((id, same)) = shape(put_seen(ws, p, &a1))? else {
             return Ok(Put::Race);
         };
         let Some(a2) = shape(attrs_of(ws.root, p))? else {
@@ -174,7 +194,7 @@ fn put_one(ws: &WorkspaceRef, p: &RepoPath, blob: &BlobId) -> Result<Put> {
         if git_mode(&a2).is_none() {
             return Ok(Put::Race);
         }
-        let ok = stable(&a1, &a2);
+        let ok = same && stable(&a1, &a2);
         if attempt == 0 && ok && id == *blob {
             return Ok(Put::Same);
         }
@@ -234,8 +254,9 @@ fn take_put(base: &Base, pass: &mut Pass, p: &RepoPath, id: BlobId, attrs: Attrs
     }
 }
 
-/// §5.6 step 5: store every blob `stored` lacks; raced paths are judged
-/// again and the overlay reclassified until every entry's blob is stored.
+/// §5.6 step 5: put every entry whose blob `stored` lacks, unless the scan
+/// stored it from that very path; raced paths are judged again and the overlay
+/// reclassified until every entry's blob is stored.
 fn put_blobs(
     ws: &WorkspaceRef,
     base: &Base,
@@ -248,7 +269,7 @@ fn put_blobs(
             .entries
             .iter()
             .filter_map(|e| blob_of(e).map(|b| (e.path.clone(), b.clone())))
-            .filter(|(_, b)| !stored.contains(b))
+            .filter(|(p, b)| !stored.contains(b) && pass.st.stored.get(p) != Some(b))
             .collect();
         if todo.is_empty() {
             return Ok(overlay);
@@ -303,7 +324,7 @@ pub fn checkpoint(
         CheckpointReason::ToolCall { .. } => Some(&[]),
         _ => None,
     };
-    let mut pass = begin(ws, base, tracker, dirty)?;
+    let mut pass = begin(ws, base, tracker, dirty, true)?;
     match finish(ws, base, &mut pass, reason, None) {
         Ok(out) => {
             tracker.st = pass.st;

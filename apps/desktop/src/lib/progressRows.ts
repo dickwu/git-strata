@@ -26,6 +26,7 @@ const KIND_LABEL: Record<string, string> = {
   deps_summary: 'Summarizing dependencies',
   config_poll: 'Reading config',
   volume_sample: 'Checking free space',
+  snapshot_sweep: 'Releasing snapshots',
   update_download: 'Downloading update',
   update_drain: 'Waiting for daemon work',
 };

@@ -76,6 +76,35 @@ fn write_race_retries_then_marks_unstable() {
 }
 
 #[test]
+fn a_file_is_not_read_from_the_one_that_has_its_name_for_a_while() {
+    // Moved aside before it is opened and back before its second look, a file
+    // has the same attrs both times. What was read belongs to another one.
+    let w = World::new();
+    let p = rp("src/lib.rs");
+    let (at, aside) = (w.ws.join(p.as_str()), w.tmp.join("aside.rs"));
+    let pause = || OverlayFault::PauseAfterHash { path: p.clone() };
+    let replace = || {
+        std::fs::rename(&at, &aside).unwrap();
+        w.write(p.as_str(), b"pub fn other() {}\n");
+    };
+    let put_back = || std::fs::rename(&aside, &at).unwrap();
+    inject_fault(&w.ws, OverlayFault::PauseBeforeRead { path: p.clone() });
+    inject_fault(&w.ws, pause());
+    thread::scope(|s| {
+        let h = s.spawn(|| read_candidate(&w.ws, &p).unwrap());
+        assert!(wait_fault(&w.ws).is_some());
+        replace();
+        release_fault(&w.ws);
+        assert_eq!(wait_fault(&w.ws), Some(pause()));
+        put_back();
+        release_fault(&w.ws);
+        let r = h.join().unwrap();
+        assert!(r.retried && !r.unstable, "{r:?}");
+        assert_eq!(r.blob.as_str(), blake3_hex(b"pub fn a() {}\n"));
+    });
+}
+
+#[test]
 fn a_file_turned_directory_during_the_scan_is_unstable() {
     // The walk sees src/lib.rs as a file; before its read it becomes a
     // directory holding new.txt, which this scan never walks.
@@ -83,7 +112,10 @@ fn a_file_turned_directory_during_the_scan_is_unstable() {
     let p = rp("src/lib.rs");
     let mut t = Tracker::new(&w.ws, DEFAULT_DIRTY_CAPACITY);
     inject_fault(&w.ws, OverlayFault::PauseBeforeRead { path: p.clone() });
-    let (ws, pause) = (w.ws.clone(), OverlayFault::PauseBeforeRead { path: p.clone() });
+    let (ws, pause) = (
+        w.ws.clone(),
+        OverlayFault::PauseBeforeRead { path: p.clone() },
+    );
     let s = thread::scope(|s| {
         let h = s.spawn(move || {
             assert_eq!(wait_fault(&ws), Some(pause));

@@ -169,6 +169,30 @@ impl InstanceLock {
     }
 }
 
+/// Whether a process holds the instance lock at `path`, asked without taking
+/// it: `F_GETLK` reports a conflicting `flock`, so a daemon that starts at
+/// this moment never finds the lock busy because of the question. No file
+/// means no daemon ran under this HOME.
+///
+/// A client that must not start the daemon asks this before it connects:
+/// with the launchd `Sockets` entry, connecting to a stopped daemon starts it.
+pub fn instance_running(path: &Path) -> io::Result<bool> {
+    let file = match retry_eintr(|| File::open(path)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    // SAFETY: a zeroed flock is the whole file from offset 0.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    // SAFETY: F_GETLK only fills `lock`, for a descriptor this function owns.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(matches!(lock.l_type, libc::F_RDLCK | libc::F_WRLCK))
+}
+
 fn make_private_dir(dir: &Path) -> Result<()> {
     match retry_eintr(|| {
         fs::DirBuilder::new()
@@ -347,6 +371,8 @@ pub struct Core {
     pub main_sync: crate::main_sync::State,
     /// `daemon_status.busy`: the `Busy` replies requests got.
     pub busy: crate::busy::BusyLog,
+    /// `daemon_status.stages`: where requests and passes spent their time.
+    pub stages: crate::stages::StageLog,
     /// `request-ids.jsonl`: replies of writes sent with a `request_id`.
     pub(crate) request_ids: crate::request_ids::RequestIds,
     pub(crate) notify: crate::notify::Notifier,
@@ -564,6 +590,7 @@ pub fn prepare_locked_with_progress(
     let volume = crate::volume::Volume::start_guarded(&config.paths.root, drain.clone());
     Ok(Core {
         busy: Default::default(),
+        stages: Default::default(),
         request_ids: crate::request_ids::RequestIds::open(&opts.config_dir),
         notify: crate::notify::Notifier::open(&opts),
         flow_locks: crate::flow_locks::FlowLocks::open(&opts),
@@ -1179,12 +1206,21 @@ impl<'a> Daemon<'a> {
     /// methods answer `Failed` until Task 6 wires them.
     pub fn handle(&self, req: Request) -> Reply {
         match &req.params {
-            rpc::Params::DaemonStatus(p) => match self.daemon_status(p.verify) {
+            rpc::Params::DaemonStatus(p) => match self.daemon_status_for(p) {
                 Ok(v) => Reply::ok(&req.id, v),
                 Err(e) => Reply::error(&req.id, &e),
             },
             _ => Reply::rejected(&req.id, crate::RpcReject::Failed, "not served yet"),
         }
+    }
+
+    /// `daemon_status` as a client asked for it.
+    pub(crate) fn daemon_status_for(&self, p: &rpc::DaemonStatusParams) -> Result<Value> {
+        let mut status = self.daemon_status(p.verify)?;
+        if p.stages {
+            status["stages"] = self.core.stages.json();
+        }
+        Ok(status)
     }
 
     /// `daemon_status`: holds, queues, the daemon's warnings; never waits.

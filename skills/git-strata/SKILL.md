@@ -2,7 +2,7 @@
 name: git-strata
 description: Use when working in a repo managed by git-strata (macOS), when the cwd is inside a git-strata session workspace (`<root>/sessions/<id>/<repo>`, default root ~/.strata), or when the user asks to start, checkpoint, diff, restore, sync with main, publish, push or remove a git-strata session, or to run a dev server on per-session ports. Gives each agent session its own isolated APFS-cloned workspace over a shared base snapshot. Covers the CLI loop (new, checkpoint, sync --check, publish, which closes a fully landed session), the JSON envelope and error codes, main-sync conflict resolution, and the commands an agent must hand to a human. For any agent that runs shell commands (Claude Code, Codex, Cursor and others).
 license: MIT OR Apache-2.0
-compatibility: macOS 13+ on APFS. Upgrade the CLI and daemon together until hosted C1 passes. Wire floors are 0.3.3 (earlier CLIs and daemons are refused) while store and config formats match; R2 features require R2 or later. The store is schema v8 since 0.3.15; no CLI or daemon before 0.3.15 opens it. Only a human starts the daemon.
+compatibility: macOS 13+ on APFS. Upgrade the CLI and daemon together until hosted C1 passes. Wire floors are 0.3.3 (earlier CLIs and daemons are refused) while store and config formats match; R2 features require R2 or later. The store is schema v9 since 0.3.16; no CLI or daemon before 0.3.16 opens it. Only a human starts the daemon.
 ---
 
 # git-strata
@@ -44,7 +44,7 @@ When this skill and the binary disagree, the binary wins:
   **Never start, stop or restart the daemon
   yourself**, never run `launchctl` or `brew services`, and never write its
   plist, not even with a temp `HOME`. Without the daemon only `status`,
-  `ls`, `grep`, `files`, `diff`, `deps list`, `daemon status`, `handoff`, a repeated
+  `ls`, `doctor`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, `handoff`, a repeated
   `checkpoint --tool-call ID`, and `session ports`/`session exec` of a
   workspace that already holds its port lease work; the rest return `Busy` `daemon_down`, and
   edits made meanwhile are not checkpointed (tell the human which).
@@ -83,6 +83,7 @@ git-strata checkpoint -m "only these" --path src/a.ts --path ../web/x.ts
 git-strata status                    # this session (--all: every session)
 git-strata diff                      # this session vs its base
 git-strata grep 'TODO'               # files 'src/**/*.ts' lists paths
+git-strata history list              # checkpoints; history diff 42 57 compares two
 git-strata restore 42                # back to checkpoint 42 (every path)
 git-strata restore 42 src/a.ts       # ... or only the listed paths
 
@@ -266,7 +267,11 @@ Unknown help topics return an `InvalidInput` / `help_topic` envelope.
 | `Unknown` | do not retry, `rm` or `gc`; run `status` and tell the human |
 | `Corrupt` | stop and tell the human |
 
-Everything else: [errors.md](errors.md).
+Everything else: [errors.md](errors.md). Not sure what is wrong?
+`git-strata doctor --session S` checks everything your session depends on and
+changes nothing. Each finding has a next step: run it when `next.by` is `agent`,
+and when it is `session_agent` only if the session it names is yours; print a
+`human` step for the human and stop.
 
 ## Hard rules
 
@@ -322,8 +327,8 @@ Everything else: [errors.md](errors.md).
 
 `publish -m "subject"` overrides the commit message (`-m` repeats as paragraphs;
 `--message-for REPO=TEXT` overrides one repo). Otherwise the latest manual
-checkpoint subjects in the unpublished window are used; tool-call IDs are
-excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
+checkpoint subjects in the unpublished window are used; tool-call IDs and
+snapshots are excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
 

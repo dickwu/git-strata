@@ -14,6 +14,7 @@
 //!   that tip: such a push can no longer land either.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde_json::{Value, json};
@@ -197,7 +198,7 @@ impl<'a> Refs<'a> {
         let error = r.outcome.as_ref().and_then(|o| o.get("error"));
         if known.is_none()
             && error.is_some()
-            && stage::left_behind(self.store, self.repo, &r.group)?
+            && stage::left_behind(self.store, self.repo, &r.group)?.is_some()
         {
             return Ok(None);
         }
@@ -216,6 +217,63 @@ impl<'a> Refs<'a> {
             "commit": known.as_ref().map(|c| c.as_str()),
         });
         Ok(Some(o))
+    }
+
+    /// [`place_of`] `r`: what `judge` goes by, in the same order.
+    fn place(&self, r: &PublishRecord) -> Result<Place> {
+        let id = r.group.id;
+        let changes = self.store.ref_changes(id)?;
+        let nowhere = || Place::Nowhere {
+            branch: recorded_branch(&changes).map(str::to_owned),
+        };
+        let Some(batch) = r.group.batches.iter().find(|b| b.repo == *self.repo) else {
+            return Ok(nowhere());
+        };
+        let session = &batch.session;
+        let known = outcome_commit(r).or_else(|| chained(&changes));
+        let on = |branch: &String, commit: &CommitOid| Place::Chain {
+            branch: branch.clone(),
+            commit: commit.clone(),
+        };
+        if let Some(c) = &known {
+            for (_, tip) in &self.origin {
+                if self.carried(id, session, c, tip)?.is_some() {
+                    return Ok(Place::Origin);
+                }
+            }
+            for (branch, top) in &self.chains {
+                if self.carried(id, session, c, top)?.is_some() {
+                    return Ok(on(branch, c));
+                }
+            }
+        }
+        let tips = self.origin.iter().chain(&self.chains);
+        let tips: Vec<&CommitOid> = tips.map(|(_, tip)| tip).collect();
+        let Some(written) = self.git.publish_commits(id, self.repo, session, &tips)? else {
+            return Ok(Place::Untold);
+        };
+        for found in &written {
+            for (_, tip) in &self.origin {
+                if holds(self.git, tip, found)? {
+                    return Ok(Place::Origin);
+                }
+            }
+        }
+        for found in &written {
+            for (branch, top) in &self.chains {
+                if holds(self.git, top, found)? {
+                    return Ok(on(branch, found));
+                }
+            }
+        }
+        let failed = r.outcome.as_ref().is_some_and(|o| o.get("error").is_some());
+        if known.is_none()
+            && failed
+            && let Some(dir) = stage::left_behind(self.store, self.repo, &r.group)?
+        {
+            return Ok(Place::Staging(dir));
+        }
+        Ok(nowhere())
     }
 
     fn outcome(&self, r: &PublishRecord) -> Value {
@@ -269,6 +327,35 @@ impl<'a> Refs<'a> {
         tracing::info!(publish = id, stopped, %proof, "unknown publish settled");
         Ok(true)
     }
+}
+
+/// Where the commit of an open publish is, by the local refs alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// On origin as last fetched, itself or as the copy a replay made of it:
+    /// the next look settles the row.
+    Origin,
+    /// Only on the publish chain of `branch`: the row stays until origin has it
+    /// too, or the human takes it off the chain.
+    Chain { branch: String, commit: CommitOid },
+    /// On neither: the next publish settles the row, as it reads origin first,
+    /// `branch` included: the one the records name, if they name any. While
+    /// origin has no such branch, nothing is proven and the row stays.
+    Nowhere { branch: Option<String> },
+    /// The same, but the publish could not remove this staging directory, and
+    /// the row stays until that is gone.
+    Staging(PathBuf),
+    /// Not found, which proves nothing: the history is shallow.
+    Untold,
+}
+
+/// What [`reconcile_unknown_at`] has to go by for `r`, an open publish of
+/// `repo`, for a caller that only looks: it takes no lock, fetches nothing and
+/// writes nothing. A `Running` row is read like the `Unknown` one a start of the
+/// daemon turns it into.
+pub fn place_of(store: &Store, git: &Git, repo: &RepoName, r: &PublishRecord) -> Result<Place> {
+    // The branch only matters for what was read from origin just now.
+    Refs::read(store, git, repo, "", &[])?.place(r)
 }
 
 /// Close every `Unknown` row of `repo` whose outcome is proven; the ids closed.

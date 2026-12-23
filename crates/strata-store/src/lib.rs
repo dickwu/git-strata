@@ -27,15 +27,18 @@ mod close_guard;
 mod codec;
 mod compact;
 mod copy;
+mod cursor;
 mod deps;
 mod devports;
 mod errors;
 mod gate;
 mod gc;
 mod gens;
+mod history;
 mod marks;
 mod move_activity;
 mod open;
+mod overlay_refs;
 mod pace;
 mod purge;
 mod records;
@@ -46,6 +49,7 @@ mod seams;
 mod session_rows;
 mod sessions;
 mod shard;
+mod snapshots;
 #[doc(hidden)]
 pub mod sql;
 mod txn;
@@ -58,13 +62,19 @@ pub use archive::{
     ArchivedSessionSummary,
 };
 pub use close_guard::{IfUnchanged, PendingKey};
+pub use cursor::CursorScope;
 pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_probe};
+pub use history::{HistoryFilter, HistoryPage, HistorySession, HistoryState, ReasonKind};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
 pub use rm_state::{PendingChange, PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
 #[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
+pub use snapshots::{
+    ReleaseReason, SNAPSHOT_REF_PREFIX, SnapshotHold, SnapshotPin, SnapshotRecord, SnapshotRequest,
+    SnapshotState, no_such_snapshot, snapshot_ref,
+};
 pub use writer::{WriterHold, WriterStatus};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
@@ -488,8 +498,12 @@ pub struct TrashReport {
 pub struct GcPreview {
     pub keep_secs: u64,
     pub floor_secs: u64,
-    /// Removed sessions past keep that no running/unknown publish names.
+    /// Removed sessions past keep that no running/unknown publish names and
+    /// no unreleased snapshot pins.
     pub sessions: Vec<String>,
+    /// Released snapshot records past keep, or of a session in `sessions`.
+    #[serde(default)]
+    pub snapshots: u64,
     pub proposals: u64,
     pub attempts: u64,
     pub gc_runs: u64,
@@ -518,6 +532,9 @@ pub struct GcReport {
     pub sessions: u64,
     pub checkpoints: u64,
     pub overlay_entries: u64,
+    /// Released snapshot records. An unreleased one is never collected.
+    #[serde(default)]
+    pub snapshots: u64,
     pub proposals: u64,
     pub attempts: u64,
     pub base_gens: u64,

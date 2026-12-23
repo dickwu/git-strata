@@ -414,10 +414,11 @@ pub(crate) struct Migration {
 /// CHECK is the `AgentName` alphabet); and `dev_ports`, the per-workspace
 /// dev-port leases (store.md §4.4a: one 4-aligned block `base..base+3`;
 /// `UNIQUE(base)` means no two leases overlap).
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    to: 2,
-    name: "sessions.agent+dev_ports",
-    sql: r#"
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        to: 2,
+        name: "sessions.agent+dev_ports",
+        sql: r#"
 ALTER TABLE sessions ADD COLUMN agent TEXT CHECK (agent IS NULL OR (length(agent) BETWEEN 1 AND 64 AND length(CAST(agent AS BLOB)) = length(agent) AND agent GLOB '[A-Za-z0-9]*' AND agent NOT GLOB '*[^A-Za-z0-9._-]*'));
 CREATE TRIGGER sessions_agent_guard BEFORE UPDATE ON sessions WHEN NEW.agent IS NOT OLD.agent BEGIN SELECT RAISE(ABORT, 'immutable: sessions.agent'); END;
 CREATE TABLE dev_ports (
@@ -429,10 +430,11 @@ CREATE TABLE dev_ports (
 ) STRICT;
 PRAGMA user_version = 2;
 "#,
-}, Migration {
-    to: 3,
-    name: "rebase_pending+move_activity+rm_attempts",
-    sql: r#"
+    },
+    Migration {
+        to: 3,
+        name: "rebase_pending+move_activity+rm_attempts",
+        sql: r#"
 CREATE TABLE rm_attempts (
     session     TEXT    PRIMARY KEY NOT NULL REFERENCES sessions (id),
     at_ns       INTEGER NOT NULL,
@@ -477,10 +479,11 @@ CREATE TABLE move_activity (
 ) STRICT;
 PRAGMA user_version = 3;
 "#,
-}, Migration {
-    to: 4,
-    name: "main-sync",
-    sql: r#"
+    },
+    Migration {
+        to: 4,
+        name: "main-sync",
+        sql: r#"
 ALTER TABLE rebase_pending ADD COLUMN source TEXT NOT NULL DEFAULT 'publish' CHECK (source IN ('publish','replay','main'));
 ALTER TABLE rebase_pending ADD COLUMN to_deps TEXT CHECK (to_deps IS NULL OR (length(to_deps) = 64 AND to_deps NOT GLOB '*[^0-9a-f]*'));
 ALTER TABLE deps_proposals ADD COLUMN from_head TEXT CHECK (from_head IS NULL OR (length(from_head) = 40 AND from_head NOT GLOB '*[^0-9a-f]*'));
@@ -655,6 +658,142 @@ CREATE INDEX archived_sessions_by_archived ON archived_sessions (archived_at);
 PRAGMA user_version = 8;
 "#,
     },
+    // v9: `checkpoint_overlay_refs`: a checkpoint can share the entry list of an
+    // earlier one. `snapshots` (the request and its life), `snapshot_repos` (what
+    // was captured, written once with the verdict) and `snapshot_pins` (what is
+    // protected now; gone once released). The pins reference the base generation
+    // and the checkpoint, so no gc can drop either under them.
+    Migration {
+        to: 9,
+        name: "checkpoint_overlay_refs+snapshots",
+        sql: r#"
+CREATE TABLE checkpoint_overlay_refs (
+    session    TEXT    NOT NULL,
+    checkpoint INTEGER NOT NULL,
+    source     INTEGER NOT NULL,
+    PRIMARY KEY (session, checkpoint),
+    FOREIGN KEY (session, checkpoint) REFERENCES checkpoints (session, id),
+    FOREIGN KEY (session, source) REFERENCES checkpoints (session, id),
+    CHECK (source < checkpoint)
+) STRICT;
+CREATE INDEX checkpoint_overlay_refs_by_source ON checkpoint_overlay_refs (session, source);
+CREATE TRIGGER checkpoint_overlay_refs_insert_guard BEFORE INSERT ON checkpoint_overlay_refs
+WHEN NOT EXISTS (SELECT 1 FROM checkpoints a JOIN checkpoints b
+                   ON b.session = a.session AND b.repo = a.repo AND b.base_gen = a.base_gen AND b.entries = a.entries
+                 WHERE a.session = NEW.session AND a.id = NEW.checkpoint AND b.id = NEW.source AND a.entries > 0)
+  OR EXISTS (SELECT 1 FROM checkpoint_overlay_refs r WHERE r.session = NEW.session AND r.checkpoint = NEW.source)
+  OR EXISTS (SELECT 1 FROM checkpoint_overlay_refs r WHERE r.session = NEW.session AND r.source = NEW.checkpoint)
+  OR EXISTS (SELECT 1 FROM overlay_entries e WHERE e.session = NEW.session AND e.checkpoint = NEW.checkpoint)
+BEGIN SELECT RAISE(ABORT, 'illegal insert: checkpoint_overlay_refs'); END;
+CREATE TRIGGER checkpoint_overlay_refs_no_update BEFORE UPDATE ON checkpoint_overlay_refs
+BEGIN SELECT RAISE(ABORT, 'immutable: checkpoint_overlay_refs'); END;
+CREATE TRIGGER checkpoint_overlay_refs_delete_gc_only BEFORE DELETE ON checkpoint_overlay_refs
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: checkpoint_overlay_refs'); END;
+CREATE TRIGGER overlay_entries_shared_no_delete BEFORE DELETE ON overlay_entries
+WHEN EXISTS (SELECT 1 FROM checkpoint_overlay_refs r WHERE r.session = OLD.session AND r.source = OLD.checkpoint)
+BEGIN SELECT RAISE(ABORT, 'delete of a shared list: overlay_entries'); END;
+CREATE TABLE snapshots (
+    id              TEXT    NOT NULL PRIMARY KEY CHECK (id GLOB 'snap-[a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7][a-z2-7]'),
+    session         TEXT    NOT NULL REFERENCES sessions (id),
+    state           TEXT    NOT NULL CHECK (state IN ('capturing', 'ready', 'releasing', 'released')),
+    strict          INTEGER NOT NULL CHECK (strict IN (0, 1)),
+    note            TEXT    CHECK (note IS NULL OR length(CAST(note AS BLOB)) BETWEEN 1 AND 2000),
+    created_ns      INTEGER NOT NULL,
+    expires_ns      INTEGER NOT NULL,
+    scan_started_ns INTEGER,
+    verified_ns     INTEGER,
+    attempts        INTEGER CHECK (attempts IS NULL OR attempts >= 1),
+    release_reason  TEXT    CHECK (release_reason IS NULL OR release_reason IN ('dropped', 'expired', 'failed', 'interrupted')),
+    released_ns     INTEGER,
+    UNIQUE (id, session),
+    CHECK (expires_ns > created_ns),
+    CHECK ((verified_ns IS NULL) = (scan_started_ns IS NULL)),
+    CHECK ((verified_ns IS NULL) = (attempts IS NULL)),
+    CHECK (state <> 'capturing' OR verified_ns IS NULL),
+    CHECK (state <> 'ready' OR verified_ns IS NOT NULL),
+    CHECK ((state IN ('releasing', 'released') AND release_reason IS NOT NULL) OR (state NOT IN ('releasing', 'released') AND release_reason IS NULL)),
+    CHECK ((state = 'released') = (released_ns IS NOT NULL))
+) STRICT;
+CREATE INDEX snapshots_by_session ON snapshots (session, created_ns);
+CREATE TABLE snapshot_repos (
+    snapshot   TEXT    NOT NULL,
+    session    TEXT    NOT NULL,
+    repo       TEXT    NOT NULL,
+    tracked    INTEGER NOT NULL CHECK (tracked IN (0, 1)),
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    head       TEXT    NOT NULL CHECK (length(head) = 40 AND head NOT GLOB '*[^0-9a-f]*'),
+    base_tree  TEXT    NOT NULL CHECK (length(base_tree) = 40 AND base_tree NOT GLOB '*[^0-9a-f]*'),
+    base_deps  TEXT    NOT NULL CHECK (length(base_deps) = 64 AND base_deps NOT GLOB '*[^0-9a-f]*'),
+    checkpoint INTEGER CHECK (checkpoint IS NULL OR checkpoint >= 1),
+    uncaptured TEXT    NOT NULL CHECK (json_valid(uncaptured) AND json_type(uncaptured) = 'array'),
+    deps       TEXT    NOT NULL CHECK (json_valid(deps) AND json_type(deps) = 'object'),
+    PRIMARY KEY (snapshot, repo),
+    FOREIGN KEY (snapshot, session) REFERENCES snapshots (id, session),
+    CHECK ((tracked = 1) = (checkpoint IS NOT NULL))
+) STRICT;
+CREATE TABLE snapshot_pins (
+    snapshot   TEXT    NOT NULL,
+    session    TEXT    NOT NULL,
+    repo       TEXT    NOT NULL,
+    base_gen   INTEGER NOT NULL,
+    checkpoint INTEGER,
+    ref_name   TEXT    NOT NULL CHECK (ref_name GLOB 'refs/strata/snapshots/*'),
+    ref_oid    TEXT    NOT NULL CHECK (length(ref_oid) = 40 AND ref_oid NOT GLOB '*[^0-9a-f]*'),
+    PRIMARY KEY (snapshot, repo),
+    FOREIGN KEY (snapshot, session) REFERENCES snapshots (id, session),
+    FOREIGN KEY (repo, base_gen) REFERENCES base_gens (repo, id),
+    FOREIGN KEY (session, checkpoint) REFERENCES checkpoints (session, id)
+) STRICT;
+CREATE INDEX snapshot_pins_by_base_gen ON snapshot_pins (repo, base_gen);
+CREATE INDEX snapshot_pins_by_checkpoint ON snapshot_pins (session, checkpoint);
+CREATE TRIGGER snapshots_insert_guard BEFORE INSERT ON snapshots
+WHEN NEW.state <> 'capturing' OR (SELECT lifecycle FROM sessions WHERE id = NEW.session) IS NOT 'active'
+BEGIN SELECT RAISE(ABORT, 'illegal insert: snapshots'); END;
+CREATE TRIGGER snapshots_update_guard BEFORE UPDATE ON snapshots
+WHEN NEW.id IS NOT OLD.id OR NEW.session IS NOT OLD.session OR NEW.strict IS NOT OLD.strict OR NEW.note IS NOT OLD.note
+  OR NEW.created_ns IS NOT OLD.created_ns OR NEW.expires_ns IS NOT OLD.expires_ns
+  OR ((NEW.scan_started_ns IS NOT OLD.scan_started_ns OR NEW.verified_ns IS NOT OLD.verified_ns OR NEW.attempts IS NOT OLD.attempts)
+      AND NEW.state <> 'ready')
+  OR (NEW.release_reason IS NOT OLD.release_reason AND NEW.state <> 'releasing')
+  OR NOT ((OLD.state = 'capturing' AND NEW.state = 'ready'
+           AND EXISTS (SELECT 1 FROM snapshot_repos WHERE snapshot = NEW.id)
+           AND (SELECT count(*) FROM snapshot_repos WHERE snapshot = NEW.id) = (SELECT count(*) FROM snapshot_pins WHERE snapshot = NEW.id))
+       OR (OLD.state IN ('capturing', 'ready') AND NEW.state = 'releasing')
+       OR (OLD.state = 'releasing' AND NEW.state = 'released'
+           AND NOT EXISTS (SELECT 1 FROM snapshot_pins WHERE snapshot = NEW.id)))
+BEGIN SELECT RAISE(ABORT, 'illegal update: snapshots'); END;
+CREATE TRIGGER snapshots_delete_gc_only BEFORE DELETE ON snapshots
+WHEN NOT (SELECT active FROM strata_gc_gate) OR OLD.state <> 'released'
+BEGIN SELECT RAISE(ABORT, 'delete outside gc or before release: snapshots'); END;
+CREATE TRIGGER snapshot_repos_insert_guard BEFORE INSERT ON snapshot_repos
+WHEN (SELECT state FROM snapshots WHERE id = NEW.snapshot) IS NOT 'capturing'
+  OR NOT EXISTS (SELECT 1 FROM snapshot_pins p WHERE p.snapshot = NEW.snapshot AND p.repo = NEW.repo
+                   AND p.ref_oid = NEW.head AND p.checkpoint IS NEW.checkpoint)
+BEGIN SELECT RAISE(ABORT, 'illegal insert: snapshot_repos'); END;
+CREATE TRIGGER snapshot_repos_no_update BEFORE UPDATE ON snapshot_repos
+BEGIN SELECT RAISE(ABORT, 'immutable: snapshot_repos'); END;
+CREATE TRIGGER snapshot_repos_delete_gc_only BEFORE DELETE ON snapshot_repos
+WHEN NOT (SELECT active FROM strata_gc_gate)
+BEGIN SELECT RAISE(ABORT, 'delete outside gc: snapshot_repos'); END;
+CREATE TRIGGER snapshot_pins_insert_guard BEFORE INSERT ON snapshot_pins
+WHEN NEW.checkpoint IS NOT NULL OR (SELECT state FROM snapshots WHERE id = NEW.snapshot) IS NOT 'capturing'
+  OR NOT EXISTS (SELECT 1 FROM workspaces w WHERE w.session = NEW.session AND w.repo = NEW.repo
+                   AND w.base_gen = NEW.base_gen AND w.head = NEW.ref_oid)
+BEGIN SELECT RAISE(ABORT, 'illegal insert: snapshot_pins'); END;
+CREATE TRIGGER snapshot_pins_update_guard BEFORE UPDATE ON snapshot_pins
+WHEN NEW.snapshot IS NOT OLD.snapshot OR NEW.session IS NOT OLD.session OR NEW.repo IS NOT OLD.repo
+  OR NEW.base_gen IS NOT OLD.base_gen OR NEW.ref_name IS NOT OLD.ref_name OR NEW.ref_oid IS NOT OLD.ref_oid
+  OR OLD.checkpoint IS NOT NULL OR (SELECT state FROM snapshots WHERE id = NEW.snapshot) IS NOT 'capturing'
+  OR NOT EXISTS (SELECT 1 FROM checkpoints k WHERE k.session = NEW.session AND k.id = NEW.checkpoint
+                   AND k.repo = NEW.repo AND k.base_gen = NEW.base_gen)
+BEGIN SELECT RAISE(ABORT, 'illegal update: snapshot_pins'); END;
+CREATE TRIGGER snapshot_pins_delete_guard BEFORE DELETE ON snapshot_pins
+WHEN (SELECT state FROM snapshots WHERE id = OLD.snapshot) IS NOT 'releasing'
+BEGIN SELECT RAISE(ABORT, 'delete outside release: snapshot_pins'); END;
+PRAGMA user_version = 9;
+"#,
+    },
 ];
 
 /// The oldest schema version this build opens (and migrates from).
@@ -690,12 +829,18 @@ mod tests {
         assert!(BASE_DDL.contains("PRAGMA user_version = 1;"));
         for (i, m) in MIGRATIONS.iter().enumerate() {
             assert_eq!(m.to, BASE_VERSION + 1 + i as u32, "{}", m.name);
-            assert!(m.sql.trim_end().ends_with(&format!("PRAGMA user_version = {};", m.to)), "{}", m.name);
+            assert!(
+                m.sql
+                    .trim_end()
+                    .ends_with(&format!("PRAGMA user_version = {};", m.to)),
+                "{}",
+                m.name
+            );
         }
-        assert_eq!(LATEST, 8);
-        assert_eq!(pending(1).count(), 7);
-        assert_eq!(pending(2).count(), 6);
-        assert_eq!(pending(3).count(), 5);
+        assert_eq!(LATEST, 9);
+        assert_eq!(pending(1).count(), 8);
+        assert_eq!(pending(2).count(), 7);
+        assert_eq!(pending(3).count(), 6);
         assert_eq!(pending(LATEST).count(), 0);
         assert!(ddl(1) == BASE_DDL && ddl(2).len() > BASE_DDL.len() && ddl(3).len() > ddl(2).len());
     }

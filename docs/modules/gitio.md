@@ -1353,6 +1353,15 @@ independent of the main index. `base_only` excludes both B and main_tip.
 `commits_between_trailers` lets Git parse the final Strata-Publish trailer block;
 `changed_path_count` counts the final B/staged-tree diff without rename folding.
 
+### Line diff
+
+`line_diff(old, new, steps)` (`src/textdiff.rs`) turns the Myers script `merge3` uses
+into unified hunks: three lines of context, the numbers of an `@@` header, bodies as
+`git diff` prints them, `\ No newline at end of file` included. It returns `None` when
+the two texts have more than 400,000 lines together or the search needs more than
+`steps` steps. The steps it used are taken off `steps`, so several calls can share one
+budget. `merge3` searches without a limit, as before.
+
 
 ## Fixture Git subprocesses
 

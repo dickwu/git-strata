@@ -4,8 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rayon::prelude::*;
-use strata_apfs::{Attrs, FileKind};
+use strata_apfs::{Attrs, FileKind, cached_size, open_rooted_file};
 use strata_gitio::IndexInfo;
+use strata_types::stage::{self, Stage};
 use strata_types::{BaseManifest, Code, RepoPath, StrataError};
 
 use crate::classify::{Folds, Raw, changed, classify, present};
@@ -16,6 +17,9 @@ use crate::overlay::Overlay;
 use crate::scan::{Ctx, Keys, XSet, file_candidate, restricted_at, walk_tree};
 use crate::tracker::{State, Tracker};
 use crate::{DEFAULT_DIRTY_CAPACITY, OverlayWarning, Result, ScanStats};
+
+/// From this size on a checkpoint's scan may store a file as it reads it.
+const STORE_FIRST_MIN: u64 = 128 << 20;
 
 /// What `compute` returns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,6 +48,8 @@ pub(crate) struct Frame {
     pub keys: Keys,
     pub x: XSet,
     pub volume_cs: bool,
+    /// A checkpoint's scan: it may store what it reads (§5.6).
+    pub storing: bool,
 }
 
 pub(crate) fn frame(ws: &WorkspaceRef, base: &Base, st: &State) -> Result<Frame> {
@@ -65,6 +71,7 @@ pub(crate) fn frame(ws: &WorkspaceRef, base: &Base, st: &State) -> Result<Frame>
         keys,
         x,
         volume_cs,
+        storing: false,
     })
 }
 
@@ -94,6 +101,10 @@ fn absorb(
                             blob: o.blob.clone(),
                         },
                     );
+                }
+                // Not when it changed under the read: the put looks again.
+                if o.stored && !o.unstable {
+                    st.stored.insert(p.clone(), o.blob.clone());
                 }
                 if o.unstable {
                     st.unstable.insert(p.clone());
@@ -141,18 +152,60 @@ fn absorb(
     Ok(on_disk)
 }
 
-fn read_all(
+/// Whether a checkpoint stores this file as it reads it, so that its content
+/// is read and hashed once (§5.6 step 2). That pays where the content is on
+/// disk: the store reads its clone from there in any case. The blob is for
+/// nothing unless the file is an entry, so it has to be one for certain (not
+/// in the base, or of another size) or nearly so (written since `old`).
+fn store_first(
     root: &Path,
+    m: &BaseManifest,
+    p: &RepoPath,
+    a: &Attrs,
+    old: &BTreeMap<RepoPath, Cached>,
+) -> bool {
+    // Without a gen count no read is proof: the checkpoint puts it again.
+    if a.kind != FileKind::File
+        || a.size < crate::fault::large_from(root).unwrap_or(STORE_FIRST_MIN)
+        || !a.gen_count_known()
+    {
+        return false;
+    }
+    let seen = old.get(p).map(|c| &c.attrs);
+    let vouched = seen.is_some_and(|s| a.unchanged_since(s));
+    let entry = m.entries.get(p).is_none_or(|e| e.size != a.size);
+    let written = seen.is_some_and(|s| (s.inode, s.gen_count) != (a.inode, a.gen_count));
+    if vouched || !(entry || written) {
+        return false;
+    }
+    // One that cannot be asked about is read as ever, and that read tells why.
+    let cached = open_rooted_file(root, p).and_then(|f| cached_size(&f));
+    cached.is_ok_and(|n| n < a.size / 2)
+}
+
+fn read_all(
+    ws: &WorkspaceRef,
+    base: &Base,
+    f: &Frame,
     files: Vec<(RepoPath, Attrs)>,
     old: &BTreeMap<RepoPath, Cached>,
 ) -> Vec<(RepoPath, Result<Got>)> {
-    files
-        .into_par_iter()
-        .map(|(p, a)| {
-            let got = read_path(root, &p, a, old.get(&p));
-            (p, got)
-        })
-        .collect()
+    let read = |(p, a): (RepoPath, Attrs), store| {
+        let got = read_path(ws.root, &p, a, old.get(&p), store);
+        (p, got)
+    };
+    let (large, rest): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .partition(|(p, a)| f.storing && store_first(ws.root, &base.manifest, p, a, old));
+    // One at a time, on this thread: hashing one uses every core already, and
+    // a pool thread that waits for the hash of one put could begin another,
+    // which stops for good at the store's blob gate once a gc waits there.
+    let mut reads: Vec<_> = large.into_iter().map(|x| read(x, Some(ws.store))).collect();
+    if !rest.is_empty() {
+        let _stage = stage::start(Stage::Hash);
+        reads.par_extend(rest.into_par_iter().map(|x| read(x, None)));
+    }
+    reads
 }
 
 fn warn_found(st: &mut State, special: Vec<RepoPath>, embedded: Vec<RepoPath>) {
@@ -191,7 +244,7 @@ fn full_scan(
     stats.dirs_listed += found.dirs;
     stats.entries_seen += found.seen;
     let old = std::mem::take(&mut st.cache);
-    let reads = read_all(ws.root, found.files, &old);
+    let reads = read_all(ws, base, f, found.files, &old);
     st.raw.clear();
     st.warn.clear();
     st.unstable.clear();
@@ -392,7 +445,7 @@ fn incremental(
         }
         st.warn.retain(|w, _| !under(&fold.key(w.as_str()), &kp));
         st.unstable.retain(|u| !under(&fold.key(u.as_str()), &kp));
-        let reads = read_all(ws.root, files, &prior);
+        let reads = read_all(ws, base, f, files, &prior);
         let on_disk = absorb(st, m, &f.info, reads, stats)?;
         warn_found(st, special, embedded);
         for o in &old {
@@ -416,7 +469,7 @@ pub fn compute(
     tracker: &mut Tracker,
     dirty: Option<&[RepoPath]>,
 ) -> Result<Scan> {
-    let mut pass = begin(ws, base, tracker, dirty)?;
+    let mut pass = begin(ws, base, tracker, dirty, false)?;
     let overlay = settle(base, &mut pass);
     let changed = changed(tracker.st.last.as_ref(), &overlay);
     tracker.st = pass.st;
@@ -464,15 +517,21 @@ pub(crate) struct Pass {
 }
 
 /// §5.5 steps 1-4 on a copy of the tracker's state. On failure the snapshot
-/// is merged back and the tracker is unchanged.
+/// is merged back and the tracker is unchanged. With `storing` the scan puts
+/// large entries into the store as it reads them.
 pub(crate) fn begin(
     ws: &WorkspaceRef,
     base: &Base,
     tracker: &mut Tracker,
     dirty: Option<&[RepoPath]>,
+    storing: bool,
 ) -> Result<Pass> {
     check_args(ws, base, tracker)?;
-    let f = frame(ws, base, &tracker.st)?;
+    let _stage = stage::start(Stage::Scan);
+    let f = Frame {
+        storing,
+        ..frame(ws, base, &tracker.st)?
+    };
     tracker.inbox.set_x(&f.x);
     let snap = tracker.inbox.take();
     crate::fault::after_snapshot(ws.root);
@@ -505,7 +564,11 @@ fn run(
         cold,
         ..Default::default()
     };
-    let mut st = old.clone();
+    let fresh = || State {
+        stored: BTreeMap::new(),
+        ..old.clone()
+    };
+    let mut st = fresh();
     let mut go_full = full;
     if !full {
         let mut set: BTreeSet<RepoPath> = BTreeSet::new();
@@ -518,7 +581,7 @@ fn run(
         }
         if incremental(ws, base, &mut st, f, set, &mut stats)?.is_err() {
             go_full = true;
-            st = old.clone();
+            st = fresh();
             stats = ScanStats {
                 full: true,
                 cold,
@@ -541,6 +604,7 @@ pub(crate) fn rejudge(
     pass: &mut Pass,
     paths: BTreeSet<RepoPath>,
 ) -> Result<()> {
+    let _stage = stage::start(Stage::Scan);
     let mut st = pass.st.clone();
     let mut stats = pass.stats;
     if incremental(ws, base, &mut st, &pass.f, paths, &mut stats)?.is_err() {

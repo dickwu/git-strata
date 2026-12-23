@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use strata_apfs::{CloneKind, FileKind, RenameMode};
 use strata_store::{AttemptKind, Store};
-use strata_types::{Code, DepsSet, DepsSetId, RepoName, RepoPath, StrataError};
+use strata_types::{Code, DepsFacts, DepsSet, DepsSetId, RepoName, RepoPath, StrataError};
 
 use crate::inputs::{Member, input_members, resolve_program, sanitize};
 use crate::layout::{Layout, Staging, join, reason, rp, unknown};
@@ -31,6 +31,35 @@ pub fn key_of(ctx: &Ctx, tree: &Path) -> Result<(String, DepsSetId)> {
     let h = inputs_hash(ctx.cfg, ctx.git, tree)?;
     let id = set_id(&h, &platform(), &tc, &config);
     Ok((h, id))
+}
+
+/// The facts that key the deps set of `tree` now ([`key_of`]'s, for a
+/// snapshot to record). An install program that names no version is a fact
+/// too: `toolchain` and `set` are then `None`, where `key_of` fails.
+pub fn facts_of(ctx: &Ctx, tree: &Path) -> Result<DepsFacts> {
+    let platform = platform();
+    if ctx.cfg.deps_dirs.is_empty() {
+        let inputs_hash = empty_inputs_hash();
+        let set = set_id(&inputs_hash, &platform, "", &DepsConfigKey::empty());
+        return Ok(DepsFacts {
+            set: Some(set),
+            inputs_hash,
+            platform,
+            toolchain: Some(String::new()),
+        });
+    }
+    let config = DepsConfigKey::of(ctx.cfg)?;
+    let toolchain = toolchain(ctx.cfg, ctx.env).ok();
+    let inputs_hash = inputs_hash(ctx.cfg, ctx.git, tree)?;
+    let set = toolchain
+        .as_deref()
+        .map(|tc| set_id(&inputs_hash, &platform, tc, &config));
+    Ok(DepsFacts {
+        set,
+        inputs_hash,
+        platform,
+        toolchain,
+    })
 }
 
 /// A recorded deps set, `None` if there is no record.

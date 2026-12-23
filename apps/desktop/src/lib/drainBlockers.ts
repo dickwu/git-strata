@@ -14,6 +14,7 @@ const PASS_NAMES: Record<string, string> = {
   deps_summary: 'dependency summary',
   config_poll: 'config check',
   volume_sample: 'volume sample',
+  snapshot_sweep: 'snapshot release',
   trash_purge: 'trash purge',
 };
 

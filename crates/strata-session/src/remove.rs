@@ -799,7 +799,7 @@ impl Sessions<'_> {
 
     /// Why a workspace is not healthy (healthy: not Unknown in the store,
     /// its directory and `.git` present, its shadow repository there): `Some("unknown")` or `Some("missing")`.
-    fn unhealthy(
+    pub(crate) fn unhealthy(
         &self,
         rec: &SessionRecord,
         repo: &RepoName,

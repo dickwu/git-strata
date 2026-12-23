@@ -15,9 +15,10 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use strata_store::ReasonKind;
 use strata_types::{
     CheckpointId, CheckpointReason, Code, CommitOid, MarkState, ProposalId, ReleaseGroup, RepoName,
-    RepoPath, SessionId, StrataError,
+    RepoPath, SessionId, SnapshotId, StrataError,
 };
 
 use crate::{ChainChoice, MAX_FRAME, RpcReject};
@@ -85,6 +86,13 @@ methods! {
     ArchiveList = "archive_list", ro = true;
     ArchiveShow = "archive_show", ro = true;
     ArchiveRun = "archive_run", ro = false;
+    HistoryList = "history_list", ro = true;
+    HistoryShow = "history_show", ro = true;
+    HistoryDiff = "history_diff", ro = true;
+    SnapshotCreate = "snapshot_create", ro = false;
+    SnapshotShow = "snapshot_show", ro = true;
+    SnapshotList = "snapshot_list", ro = true;
+    SnapshotDrop = "snapshot_drop", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -470,6 +478,10 @@ pub struct ChainResolveParams {
 pub struct DaemonStatusParams {
     #[serde(default)]
     pub verify: bool,
+    /// Feature `daemon_status.stages`: add `stages`, where recent work
+    /// spent its time. Off by default, so a status poll stays small.
+    #[serde(default)]
+    pub stages: bool,
 }
 
 /// `du` (§5.12): `refresh` re-sizes every unit in the background.
@@ -604,6 +616,13 @@ pub enum Params {
     ArchiveList(ArchiveListParams),
     ArchiveShow(ArchiveShowParams),
     ArchiveRun(ArchiveRunParams),
+    HistoryList(HistoryListParams),
+    HistoryShow(HistoryShowParams),
+    HistoryDiff(HistoryDiffParams),
+    SnapshotCreate(SnapshotCreateParams),
+    SnapshotShow(SnapshotParams),
+    SnapshotList(SnapshotListParams),
+    SnapshotDrop(SnapshotParams),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -632,6 +651,97 @@ pub struct ArchiveRunParams {
     pub max_sessions: Option<usize>,
     #[serde(default)]
     pub compact: Option<bool>,
+}
+
+/// `history_list`: the checkpoints of one session, a page at a time.
+/// `cursor` is the `next_cursor` of the page before; it is only good with
+/// the session and filters it came with.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryListParams {
+    pub session: SessionId,
+    #[serde(default)]
+    pub repo: Option<RepoName>,
+    /// Any of these; empty: every reason.
+    #[serde(default)]
+    pub reasons: Vec<ReasonKind>,
+    /// Only checkpoints that record a change at this path or under it.
+    #[serde(default)]
+    pub path: Option<RepoPath>,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `history_show`: one checkpoint and the paths it changed, a page at a time.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryShowParams {
+    pub session: SessionId,
+    pub checkpoint: CheckpointId,
+    #[serde(default)]
+    pub limit: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `history_diff`: what changed from checkpoint `from` to checkpoint `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HistoryDiffParams {
+    pub session: SessionId,
+    /// `null`: the base `to` was taken on.
+    #[serde(deserialize_with = "nullable")]
+    pub from: Option<CheckpointId>,
+    pub to: CheckpointId,
+    /// Files, or directories with everything under them; empty: everywhere.
+    #[serde(default)]
+    pub paths: Vec<RepoPath>,
+    #[serde(default)]
+    pub max_files: Option<u64>,
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+    #[serde(default)]
+    pub max_text_bytes: Option<u64>,
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+/// `snapshot_create` (feature `snapshot`): one verified version of every
+/// repo of an active session.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotCreateParams {
+    pub session: SessionId,
+    /// Refuse a session whose workspaces hold content the snapshot would
+    /// leave out, such as local changes in an untracked sibling.
+    #[serde(default)]
+    pub strict: bool,
+    /// Seconds until the snapshot may be given up; absent means
+    /// [`crate::SNAPSHOT_KEEP`]. Outside [`crate::SNAPSHOT_TTL_S`]:
+    /// `InvalidInput`, reason `ttl`.
+    #[serde(default)]
+    pub ttl_s: Option<u64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `snapshot_show` and `snapshot_drop`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotParams {
+    pub snapshot: SnapshotId,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotListParams {
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// Also the released ones whose record is still there.
+    #[serde(default)]
+    pub all: bool,
 }
 
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
@@ -689,6 +799,13 @@ impl Params {
             Method::ArchiveList => typed(v, Params::ArchiveList),
             Method::ArchiveShow => typed(v, Params::ArchiveShow),
             Method::ArchiveRun => typed(v, Params::ArchiveRun),
+            Method::HistoryList => typed(v, Params::HistoryList),
+            Method::HistoryShow => typed(v, Params::HistoryShow),
+            Method::HistoryDiff => typed(v, Params::HistoryDiff),
+            Method::SnapshotCreate => typed(v, Params::SnapshotCreate),
+            Method::SnapshotShow => typed(v, Params::SnapshotShow),
+            Method::SnapshotList => typed(v, Params::SnapshotList),
+            Method::SnapshotDrop => typed(v, Params::SnapshotDrop),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

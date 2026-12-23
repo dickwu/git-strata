@@ -101,7 +101,8 @@ const OUTPUT: &str = "OUTPUT
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
-  detail.commands, and detail.group inside deps/daemon/config/session/handoff/webhook/flow) or \"args\".
+  detail.commands, and detail.group inside
+  deps/daemon/config/session/handoff/webhook/flow/archive/history/snapshot) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -112,16 +113,16 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy reload_pending rerun config reload; its current attempt continues
   Unsupported daemon_too_old  ask the owner to upgrade/restart
   Unsupported agent_disabled  ask the human to open GIT STRATA to finish the update.
-                              daemon start is human-only. Never run launchctl.
+                     daemon start is human-only. Never run launchctl.
   InvalidInput config_rejected  fallback if the rejected report has no reason;
-                               otherwise the daemon reason is forwarded.
-                               Inspect data.reasons and data.restart_required
+                     otherwise the daemon reason is forwarded.
+                     Inspect data.reasons and data.restart_required
   InvalidInput recovery_failed  new-repo pending-rebase recovery failed; inspect
-                               data.reasons, resolve the failure, rerun config reload
+                     data.reasons, resolve the failure, rerun config reload
   InvalidInput shown_required  use a CLI that sends the displayed flags
   InvalidInput config_not_applied  run config reload before config relax
-  NotTty             hand the command to a human   NotConfirmed     report; human reruns
-                                                   (plan_changed: rerun it yourself once)
+  NotTty             hand the command to a human
+  NotConfirmed       report; human reruns (plan_changed: rerun it yourself once)
   Conflict (publish) fix detail.conflicts in detail.repo, rerun the same publish
   Conflict sync_conflict  cd ~ && git-strata sync --session S --repo R --resolved PATH
                           (or --keep PATH) for every reported path,
@@ -136,6 +137,7 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   InvalidInput siblings_missing  publish checks need sibling repos: run detail.fix
   AmbiguousMatch     use a candidate ID
   Dirty              mark done and report unpublished work; never run rm --discard
+  Dirty snapshot_incomplete  report it; never edit a sibling
   CheckFailed        fix the code, checkpoint, publish again
   OpenFiles caller_cwd  run detail.fix outside the workspace; it preserves request flags
   OpenFiles cwd_holders  cd holders out, or explicitly use --allow-cwd-holders
@@ -186,7 +188,7 @@ const SYNC_ACK: &str = "SYNC ACKNOWLEDGEMENT
 ";
 
 pub const TOP: &str = "OUTPUT
-  Default: JSON on stdout; notices on stderr. Exit 0/1. See git-strata help output
+  Default: JSON on stdout; notices on stderr. Exit 0/1.
 
 PATHS
   Config/pins/socket: ~/Library/Application Support/git-strata/ ($HOME only).
@@ -195,7 +197,7 @@ PATHS
 
 DAEMON
   Busy daemon_down: tell the human; retry after they start the daemon.
-  Agents never start/stop it. Without it: status, ls, grep, files, diff,
+  Agents never start/stop it. Without it: status, ls, doctor, grep, files, diff, history,
   deps list, daemon status, handoff; repeated checkpoint --tool-call ID; leased session ports/exec.
 
 GATES
@@ -206,9 +208,9 @@ GATES
 
 HEADLESS FLOW
   new --repo R; edit; checkpoint -m TEXT; diff; publish --from S:PATH.
-  A full publish closes the session; otherwise read data.auto_close, which says what is left. Full example: git-strata help headless
+  A full publish closes the session; otherwise read data.auto_close, which says what is left.
   Sync from outside: cd ~ && git-strata sync --session S; then cd back.
-  Do not use git push. See: git-strata help push-guards
+  Do not use git push.
 
 ERRORS
   Busy: back off. NotTty/NotConfirmed: give the command to the human.
@@ -217,11 +219,11 @@ ERRORS
   NoSuchSession stale_cwd: cd back to the live workspace path.
   client_timeout: Busy means read/unsent; Unknown means sent, inspect status.
   Unknown: do not retry/gc/rm; inspect status and tell the human.
-  Corrupt: stop and tell the human. See: git-strata help errors
+  Corrupt: stop and tell the human.
 
 TOPICS
   git-strata help gate | push-guards | errors | errors-publish | output | headless
-  git-strata help sync-ack; git-strata help <command...>
+    | sync-ack | <command...>
 ";
 
 // Base safety lives in the publish error topic to keep command help bounded.
@@ -355,6 +357,39 @@ EXAMPLES
 A workspace with health Unknown carries choices [\"abandon\",\"accept\"]: a move
 stopped midway; that is the human's `git-strata resolve`. Works without the daemon.
 --session or --repo with --all is InvalidInput both_selectors.
+";
+
+pub const DOCTOR_AFTER: &str =
+    "Looks and reports; changes nothing. It never starts the daemon, fetches,
+runs gc, repairs or publishes. Works without the daemon.
+
+EXAMPLES
+  git-strata doctor --session PROJ-123   # what did not pass there, the worst first
+  git-strata doctor                      # the same for every session and repo
+  git-strata doctor --repo tool --json   # every check and the whole timing record
+
+DATA {healthy, summary, scope, checks, omitted, timing, elapsed_ms}
+  checks[]: {object, check, status, reason, evidence, next}
+    status  pass | warn (waits for someone) | fail (broken) | unchecked
+    unchecked was not looked at: blocked_by names the check in the way, or
+            timeout_ms is the time it had. It is never a pass.
+    next    {by, run, note}; run is null when no command does it. by is
+            agent: run it; session_agent: it changes the session it names,
+            so run it only if that session is yours; human: hand it over.
+  healthy: every check passed. ok is true whenever doctor itself ran.
+  Without --json at most 20 checks are listed; omitted counts the rest.
+  Evidence hides the home directory, and of a URL everything but the host.
+
+OBJECTS config, daemon, store, publish:N, proposal:N, repo:R, session:S,
+  workspace:S/R. With --session or --repo the two reads of the whole store
+  (store/integrity, store/leftovers) are left out.
+
+TIMING  where the daemon's recent work (10 min) spent its time: lock_wait,
+  scan, clone, hash, store_tx, check, git_op. Stages nest: they do not add up.
+
+--timeout SECS is the time for all checks (default 30, 0 unlimited); one object
+gets at most a third of it.
+ERRORS NoSuchSession, AmbiguousMatch, NoSuchRepo (also not_in_session).
 ";
 
 pub const LS_AFTER: &str = "EXAMPLES
@@ -668,15 +703,16 @@ session, workspace, move intent or git link stay.
 
 --store also runs the store-wide gc (opt-in; never automatic): rows of
 sessions removed more than 30 days ago (their checkpoints can no longer be
-restored), decided deps proposals, closed deps attempts, old gc records,
-blobs nothing kept references, store/tmp leftovers older than 1 h, the same
-trash rule as above, and a budgeted (2 GiB) blob integrity scan. Sessions a
-running or Unknown publish names are kept. Of a session already archived
+restored), records of snapshots released more than 30 days ago, decided deps
+proposals, closed deps attempts, old gc records, blobs nothing kept references,
+store/tmp leftovers older than 1 h, the same trash rule as above, and a budgeted
+(2 GiB) blob integrity scan. Sessions that a running or Unknown publish names, or
+that a snapshot still pins, are kept. Of a session already archived
 (`git-strata archive`) only the blobs go; the archive files stay. data is
 {store: report}; corrupt blobs are listed, never deleted.
 --store --dry-run changes nothing: data is {dry_run: true, preview:
-{keep_secs, floor_secs, sessions[], proposals, attempts, gc_runs, blobs,
-blob_bytes, trash_eligible, trash_young, trash_refused[]}}, an upper bound
+{keep_secs, floor_secs, sessions[], snapshots, proposals, attempts, gc_runs,
+blobs, blob_bytes, trash_eligible, trash_young, trash_refused[]}}, an upper bound
 of what --store would reclaim now. Run it first.
 ";
 
@@ -1146,7 +1182,8 @@ The daemon moves the store rows of sessions removed more than
 store.archive.retention_secs ago (default 7 days) into one file per month of
 removal, <root>/store/archives/YYYY-MM.db, and then gives the store's free pages
 back to the disk. It looks for work every store.archive.interval_secs (default
-1 h). store.archive.enabled = false turns that off; run still works. Archived
+1 h). store.archive.enabled = false turns that off; run still works. A session
+that a snapshot protects waits until the snapshot is released. Archived
 records are never deleted: gc --store removes the file contents of sessions
 removed over 30 days ago, archived or not, and leaves the archive as it is.
 A removed session cannot be restored, archived or not; its id is not used again.
@@ -1164,4 +1201,160 @@ next pass tries them again. Busy gc_running: a gc is running; try again later.
 
 No TTY or confirmation. Requires the daemon feature store.archive; an older
 daemon returns Unsupported with reason daemon_too_old.
+";
+
+pub const HISTORY_AFTER: &str = "EXAMPLES
+  git-strata history list                        # this session's checkpoints
+  git-strata history show 42                     # what checkpoint 42 recorded
+  git-strata history diff 42 57 --path src       # from 42 to 57, under src
+  git-strata history diff 57 --base              # 57 against its own base
+  git-strata history export 42 --path src/a.ts --to /tmp/from-42
+  git-strata history list --session s-k3q7xm2a   # also after it closed
+
+Read only: no session, workspace or checkpoint changes, and a closed session
+stays closed. `git-strata restore` is what puts a checkpoint back into a live
+workspace. Works without the daemon.
+
+CLOSED SESSIONS are found by their exact id, never by ticket or directory.
+  data.session.state is open, closed or archived; data.session.retention:
+  closed    from reclaimable_from (30 days after it closed) `gc --store` may
+            delete its history, unless it is archived by then or a snapshot
+            protects it
+  archived  the checkpoints and the paths they changed are kept. The rest is not
+            (content_pinned false): the daemon drops a base 14 days old that
+            nothing else uses, and `gc --store` drops the recorded files
+
+ERRORS
+  NoSuchSession no_history       never existed, or gc --store deleted it
+  NoSuchSession history_deleted  gc --store has begun to delete it
+  NoSuchCheckpoint               the session has no such checkpoint
+  NoSuchPath base_missing        the base is gone: no diff; export still gives the
+                                 files `history show` lists with stored true
+  NoSuchPath not_in_version      detail.path is not in the checkpoint
+  InvalidInput cursor_mismatch   pass a cursor with the options it came with
+  InvalidInput limit             outside detail.min..detail.max
+  Unsupported daemon_too_old     the daemon has no session.history (list, show,
+                                 diff)
+Content that is gone is reported, never replaced by another version.
+";
+
+pub const HISTORY_LIST_AFTER: &str = "EXAMPLES
+  git-strata history list --limit 20
+  git-strata history list --repo web --path src/app.ts --reason manual,before_publish
+
+DATA {session, checkpoints:[{id, repo, base, at, reason, entries}], next_cursor}
+Newest first. next_cursor is null on the last page. Otherwise pass it as
+--cursor with the same session, --repo, --reason and --path; --limit may
+differ. Checkpoints recorded meanwhile do not shift the pages.
+--limit is 1 to 500 (default 50).
+A checkpoint records every change since its base, not since the checkpoint
+before it: --path finds each one in which P differs from the base.
+";
+
+pub const HISTORY_SHOW_AFTER: &str = "DATA {session, checkpoint, base_stored, changes, next_cursor}
+changes, by path: {path, kind, from, mode, blob, size, stored}. kind is Added,
+Modified, Deleted, Renamed (from) or Untracked, against the checkpoint's base.
+stored false (size null): the content is gone. base_stored false: the base is.
+--limit is 1 to 2000 (default 200); go on with --cursor data.next_cursor.
+";
+
+pub const HISTORY_DIFF_AFTER: &str = "EXAMPLES
+  git-strata history diff 42 57
+  git-strata history diff 57 --base --path src --path README.md
+  git-strata history diff 42 57 --max-text-bytes 0     # what changed, no text
+
+DATA {session, repo, from, to, same_base, totals, files, truncated, truncation,
+limits, next_cursor}
+Each side is rebuilt from its own base. When same_base is false, what main
+changed between the two bases is therefore part of the diff.
+
+files, by path: {path, kind, from, old, new, content}. kind is Added, Modified,
+Deleted or Renamed (from); old and new are {blob, mode, size} or null.
+content.type:
+  text         hunks [{old_start, old_lines, new_start, new_lines, text}],
+               added, removed, omitted_hunks, lossy (bytes that are not UTF-8)
+  same         only the path or the mode changed
+  binary       no text to compare
+  symlink      old, new: the targets (null: not a symlink on that side)
+  omitted      reason: the limit that left it out
+  unavailable  old, new: blob_missing or base_missing, the content is gone
+
+LIMITS
+  --max-files is 1 to 2000 (default 200)
+  --max-file-bytes is 0 to 16777216 (default 1048576)
+  --max-text-bytes is 0 to 4194304 (default 262144)
+truncated true: something was left out, listed in truncation [{reason, count,
+limit}]. totals always count every changed file.
+  file_limit      more files follow: go on with --cursor data.next_cursor
+  file_too_large  or text_limit: raise the limit, or narrow with --path
+  work_limit      fixed, the lines take too long to compare: narrow with --path,
+                  or export both files and compare those
+
+ERRORS InvalidInput repo_mismatch (detail.from, detail.to: the repos).
+";
+
+pub const HISTORY_EXPORT_AFTER: &str = "EXAMPLES
+  git-strata history export 42 --path src/a.ts --path docs --to /tmp/from-42
+
+Creates DIR and puts each file at its path from the repo's root. DIR must not
+exist; nothing that exists is written to, and a failed export leaves no DIR.
+Every file is checked against the content the checkpoint recorded. Runs in
+this process, with your permissions, and needs no daemon. If it is interrupted
+(Ctrl-C), a .strata-export-* directory stays beside where DIR would be: delete it.
+
+DATA {session, checkpoint, target, files, symlinks, bytes}
+
+ERRORS (nothing was exported)
+  Exists target_exists           choose a DIR that does not exist
+  NoSuchPath target_parent_missing
+                                 create the directory DIR goes in first
+  Unsupported target_volume      DIR's volume (exFAT, some network shares) cannot
+                                 give DIR its name safely: export to an APFS
+                                 volume and copy it from there
+  Exists name_clash              two files have one name on DIR's volume
+                                 (letter case): export them separately
+  InvalidInput target_protected  DIR is in git-strata's data or configuration,
+                                 or in a main checkout: choose another place
+  NoSuchPath export_moved        another process moved the unfinished copy or the
+                                 directory it was in, or the volume is gone: run
+                                 it again
+  NoSuchPath not_in_version      detail.path is not in the checkpoint
+  NoSuchPath content_missing     detail.missing: files whose content is gone
+  NoSuchPath base_missing        detail.path needs the base, which is gone. Files
+                                 `history show` lists do not: name each one
+  Corrupt content_mismatch       a stored copy is damaged: tell the human
+";
+
+pub const SNAPSHOT_AFTER: &str = "EXAMPLES
+  git-strata snapshot create --session s-k3q7xm2a --strict --note \"before review\"
+  git-strata snapshot list --session s-k3q7xm2a
+  git-strata snapshot show snap-k3q7xm2a
+  git-strata snapshot drop snap-k3q7xm2a
+
+A snapshot names one version of every repo of a session: workspace generation,
+commit, base and dependency set, and a checkpoint of each tracked repo as it is
+now (an unchanged workspace keeps the one it has, with its message).
+strata reads every repo, reads all of them again, and records the snapshot only
+if no write began in between (Busy workspace_changing after 3 tries). That is two
+reads that agree, not one atomic image of the disk.
+
+An untracked sibling is recorded at its base. If it holds local changes, or a repo
+holds sockets, embedded repositories, special mode bits or a seed file git does
+not ignore, complete is false and warnings says what is missing. --strict refuses
+instead (Dirty snapshot_incomplete). Ignored files and the content of deps dirs and
+seed caches are never part of a snapshot;
+deps.drift says how the dependencies differ from the sealed set.
+
+A snapshot keeps its checkpoints, bases, dependency sets and commits from every
+gc, also after rm or a daemon restart, until you drop it or --keep-days is over
+(released within the hour). While a publish or move that may need it is running
+or Unknown, or its session is Unknown, drop is refused (Busy snapshot_held) and
+an expired one waits. Use one only while its state is ready.
+
+A snapshot can be all that keeps an unpushed commit its session was based on. rm
+then lists it in data.base_rev_snapshot_only with state and expiry; drop lists what
+nothing keeps any more in data.base_rev_unreferenced. To keep it, run
+git branch NAME OID in the main checkout.
+
+Requires the daemon feature snapshot. No TTY or confirmation.
 ";

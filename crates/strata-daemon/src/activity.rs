@@ -15,6 +15,7 @@ use strata_session::observe::{self, RequestTag, Work};
 use strata_types::{ProposalId, RepoName, SessionId, TreeOid};
 
 use crate::locks::{self, Origin};
+use crate::stages::{Operation, Subject};
 use crate::startup::Core;
 
 /// Why a move runs: the request that runs it. Background work (the
@@ -377,30 +378,45 @@ impl observe::Observer for Activities {
 /// Numbers the requests of this daemon for their tags.
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
-/// Install the request tag (with the request's own number) and the
-/// observer on a request's thread (status-bar §11.1); scoped helpers
-/// inherit both.
-pub(crate) fn enter_request(
-    core: &Core,
-    method: &str,
-    session: Option<SessionId>,
-) -> observe::Scope {
-    observe::enter(
-        Some(RequestTag {
-            method: method.to_string(),
-            session,
-            id: REQUESTS.fetch_add(1, Ordering::Relaxed) + 1,
-        }),
-        Some(core.activity.clone() as Arc<dyn observe::Observer>),
-    )
+/// One request or background pass on this thread, until dropped: its
+/// observer, and its stage times (`daemon_status.stages`).
+pub(crate) struct Entered<'c> {
+    _stages: Operation<'c>,
+    _observe: observe::Scope,
 }
 
-/// The observer alone, on a background loop that runs session work.
-pub(crate) fn enter_background(core: &Core) -> observe::Scope {
-    observe::enter(
-        None,
-        Some(core.activity.clone() as Arc<dyn observe::Observer>),
-    )
+/// Install the request tag (with the request's own number), the observer
+/// and the stage counters on a request's thread (status-bar §11.1); scoped
+/// helpers inherit all three. `named` is what the request says it is about.
+pub(crate) fn enter_request<'c>(
+    core: &'c Core,
+    method: &str,
+    session: Option<SessionId>,
+    named: Subject,
+) -> Entered<'c> {
+    Entered {
+        _stages: core.stages.begin(method, Some(named)),
+        _observe: observe::enter(
+            Some(RequestTag {
+                method: method.to_string(),
+                session,
+                id: REQUESTS.fetch_add(1, Ordering::Relaxed) + 1,
+            }),
+            Some(core.activity.clone() as Arc<dyn observe::Observer>),
+        ),
+    }
+}
+
+/// The observer and the stage counters alone, on a background loop that
+/// runs session work; `pass` is the name its drain pass has.
+pub(crate) fn enter_background<'c>(core: &'c Core, pass: &str) -> Entered<'c> {
+    Entered {
+        _stages: core.stages.begin(pass, None),
+        _observe: observe::enter(
+            None,
+            Some(core.activity.clone() as Arc<dyn observe::Observer>),
+        ),
+    }
 }
 
 #[cfg(test)]

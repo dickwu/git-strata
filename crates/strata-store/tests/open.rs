@@ -53,7 +53,7 @@ fn open_creates_layout_on_empty_root() {
         assert!(env.store_dir().join("LOCK").is_file());
         let db = env.db();
         assert_eq!(header_u32(&db, 68), 1398035009);
-        assert_eq!(header_u32(&db, 60), 8);
+        assert_eq!(header_u32(&db, 60), 9);
         let b = fs::read(&db).unwrap();
         assert_eq!((b[18], b[19]), (2, 2));
         assert!(!s.is_read_only());
@@ -284,7 +284,7 @@ fn open_refuses_schema_drift() {
 
 #[test]
 fn open_refuses_unknown_user_version() {
-    for v in [0, 9] {
+    for v in [0, 10] {
         let env = env();
         env.open().close().unwrap();
         {
@@ -513,6 +513,9 @@ fn read_only_open_refuses_every_write() {
     for e in [
         r.put_blob(&src.join("f")).err().unwrap(),
         r.put_blob_rooted(&src, &f).err().unwrap(),
+        r.put_open_file(&fs::File::open(src.join("f")).unwrap(), &src.join("f"))
+            .err()
+            .unwrap(),
         r.put_bytes(b"would be new").err().unwrap(),
         // Task 3
         r.begin_deps_attempt(&repo, &set('c'), AttemptKind::Adopt, at)

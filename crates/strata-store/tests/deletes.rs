@@ -6,10 +6,11 @@
 mod support;
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use strata_store::{ArchiveConfig, GcReport, Result, Seam, Store};
+use strata_store::{ArchiveConfig, GcReport, ReleaseReason, Result, Seam, Store};
 use strata_types::{BaseGen, BlobId, Checkpoint, CheckpointReason, SessionId, TreeOid};
+use support::snap;
 use support::world::*;
 use support::*;
 
@@ -60,21 +61,28 @@ fn fill(env: &Env, rows: impl FnOnce(&Connection)) {
 }
 
 /// Copy the one row of `table` that matches `of` until there are `rows`, each
-/// with a path of its own.
-fn multiply(c: &Connection, table: &str, columns: &str, of: &str, rows: usize) {
+/// with a `key` of its own.
+fn multiply(c: &Connection, table: &str, columns: &str, key: &str, of: &str, rows: usize) {
     let mut have = 1;
     for step in 'a'..='z' {
         let more = have.min(rows - have);
         if more == 0 {
             return;
         }
-        let copied = columns.replace("path", &format!("path || '{step}'"));
+        let copied = columns.replacen(key, &format!("{key} || '{step}'"), 1);
         let q = format!(
             "INSERT INTO {table} ({columns}) SELECT {copied} FROM {table} WHERE {of} LIMIT {more}"
         );
         assert_eq!(c.execute(&q, ()).unwrap(), more);
         have += more;
     }
+}
+
+/// A checkpoint with a list of its own: checkpoints with the same entries
+/// share one, which is deleted with the last of them.
+fn record_own(s: &Store, id: &SessionId, call: &str) {
+    let blob = s.put_bytes(call.as_bytes()).unwrap();
+    record_cp(s, id, call, &blob, utc_time(JAN));
 }
 
 /// A tree of `files` files, and no generation that uses it.
@@ -89,7 +97,7 @@ fn tree(c: &Connection, repo: &str, digit: char, files: usize) {
         c.execute(&file, ()).unwrap();
         let columns = "repo, tree, path, blob, mode, size";
         let of = format!("repo = '{repo}' AND tree = '{tree}'");
-        multiply(c, "manifest_entries", columns, &of, files);
+        multiply(c, "manifest_entries", columns, "path", &of, files);
     }
 }
 
@@ -124,12 +132,12 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
         fill(&env, |c| {
             let columns = "session, checkpoint, path, kind, blob, from_path, mode";
             let of = format!("session = '{}'", sid());
-            multiply(c, "overlay_entries", columns, &of, unrelated);
+            multiply(c, "overlay_entries", columns, "path", &of, unrelated);
         });
         let [to_archive, to_gc] = ["s-archived", "s-deletedd"].map(|id| {
             let sid = make_session(&env, &s, id, None, utc_time(JAN));
             for call in ["1", "2"] {
-                record_cp(&s, &sid, call, &blob, utc_time(JAN));
+                record_own(&s, &sid, call);
             }
             sid
         });
@@ -156,6 +164,65 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
             assert_eq!((r.sessions, r.checkpoints), (1, 2), "{r:?}");
         });
         [archive, gc]
+    });
+}
+
+/// Run `f` without trigger `name`.
+fn without_trigger(c: &Connection, name: &str, f: impl FnOnce()) {
+    let q = format!("SELECT sql FROM sqlite_schema WHERE name = '{name}'");
+    let trigger: Vec<String> = query(c, &q, |r| r.get(0));
+    c.execute_batch(&format!("DROP TRIGGER {name}")).unwrap();
+    f();
+    c.execute_batch(&trigger[0]).unwrap();
+}
+
+#[test]
+fn deleting_the_records_of_a_snapshot_does_not_read_the_others() {
+    let what = ["gc of a released snapshot", "gc of a session that has one"];
+    assert_no_scan(what, |unrelated| {
+        let env = env();
+        let s = env.open();
+        let [other, live, gone] = ["otherrrr", "liveeeee", "goneeeee"].map(|id| {
+            let seen = snap::session(&env, &s, id);
+            let cp = snap::checkpoint(&s, &seen, id.as_bytes());
+            snap::ready(&s, id, &seen, cp);
+            seen.manifest.id
+        });
+        snap::release(&s, "liveeeee", ReleaseReason::Dropped, 300);
+        fill(&env, |c| {
+            // They are larger than the rows of the other tables.
+            let (rows, of) = (unrelated.div_ceil(5), format!("session = '{other}'"));
+            let columns = "snapshot, session, repo, tracked, generation, head, base_tree, \
+                           base_deps, checkpoint, uncaptured, deps";
+            without_trigger(c, "snapshot_repos_insert_guard", || {
+                multiply(c, "snapshot_repos", columns, "repo", &of, rows)
+            });
+        });
+        s.close().unwrap();
+        let records = |id: &SessionId| -> i64 {
+            let q = format!("SELECT count(*) FROM snapshot_repos WHERE session = '{id}'");
+            query(&bare(&env.db()), &q, |r| r.get(0))[0]
+        };
+        let released = reads(&env, |s| {
+            let r = s.gc(Duration::ZERO).unwrap();
+            assert_eq!((r.sessions, r.snapshots), (0, 1), "{r:?}");
+        });
+        assert_eq!((records(&live), records(&gone)), (0, 2));
+        let s = env.open();
+        // Too young to go without its session.
+        let id = snap::snap("goneeeee");
+        s.begin_release(&id, ReleaseReason::Dropped).unwrap();
+        s.finish_release(&id, SystemTime::now()).unwrap();
+        remove_session(&s, &gone, utc_time(JAN));
+        s.close().unwrap();
+        let session = reads(&env, |s| {
+            let keep = utc_time(NOW).elapsed().unwrap();
+            let r = s.gc(keep).unwrap();
+            assert_eq!((r.sessions, r.snapshots), (1, 1), "{r:?}");
+        });
+        assert_eq!(records(&gone), 0);
+        assert_eq!(orphans(&env), [""; 0]);
+        [released, session]
     });
 }
 
@@ -248,7 +315,7 @@ fn indexes(c: &Connection, table: &str) -> Vec<Vec<String>> {
 /// to itself, for which the engine never uses an index. A partial index does
 /// not count: this version of the engine uses the one of `move_intents`, and
 /// overlooks the rows that are not in it.
-const SCANNED: [&str; 12] = [
+const SCANNED: [&str; 15] = [
     "base_gens(repo, tree) of base_trees",
     "checkpoints(session, repo) of workspaces",
     "deps_auto(proposal) of deps_proposals",
@@ -259,6 +326,9 @@ const SCANNED: [&str; 12] = [
     "overlay_entries(session, checkpoint) of checkpoints",
     "publish_items(publish) of publishes",
     "seeds(session, repo) of workspaces",
+    "snapshot_pins(snapshot, session) of snapshots",
+    "snapshot_repos(snapshot, session) of snapshots",
+    "snapshots(session) of sessions",
     "sync_report(session, repo) of workspaces",
     "workspaces(session) of sessions",
 ];
@@ -268,16 +338,19 @@ const SCANNED: [&str; 12] = [
 /// with `write_deleting_no_fk` and its children in the same transaction.
 /// Nothing checks the deletes that are done that way already, so they have to
 /// know every child: `SESSION_TABLES` has a test of its own, and `delete_tree`
-/// in gc.rs handles the two tables below.
+/// and `delete_snapshots` in gc.rs handle the tables below.
 #[test]
 fn the_foreign_keys_that_need_a_scan_are_known() {
     let env = env();
     env.open().close().unwrap();
     let c = bare(&env.db());
     let keys = foreign_keys(&c);
-    let of_trees = keys.iter().filter(|k| k.parent == "base_trees");
-    let children: Vec<&str> = of_trees.map(|k| k.child.as_str()).collect();
-    assert_eq!(children, ["base_gens", "manifest_entries"]);
+    let children = |parent: &str| -> Vec<&str> {
+        let of_parent = keys.iter().filter(|k| k.parent == parent);
+        of_parent.map(|k| k.child.as_str()).collect()
+    };
+    assert_eq!(children("base_trees"), ["base_gens", "manifest_entries"]);
+    assert_eq!(children("snapshots"), ["snapshot_pins", "snapshot_repos"]);
 
     let mut scanned: Vec<String> = keys
         .iter()
@@ -298,7 +371,7 @@ fn a_write_that_waits_goes_before_the_next_batch() {
     let blob = s.put_bytes(b"content").unwrap();
     let old = make_session(&env, &s, "s-deletedd", None, utc_time(JAN));
     for call in ["1", "2", "3", "4"] {
-        record_cp(&s, &old, call, &blob, utc_time(JAN));
+        record_own(&s, &old, call);
     }
     remove_session(&s, &old, utc_time(JAN));
     // One of them makes a transaction.
@@ -373,7 +446,7 @@ fn a_run_begins_with_a_thousand_rows_and_whole_checkpoints() {
     let blob = s.put_bytes(b"content").unwrap();
     let [archived, deleted] = ["s-archived", "s-deletedd"].map(|id| {
         let id = make_session(&env, &s, id, None, utc_time(JAN));
-        for files in [700, 700, 1_500, 10] {
+        for files in [700, 701, 1_500, 10] {
             large_cp(&s, &id, &blob, files);
         }
         id

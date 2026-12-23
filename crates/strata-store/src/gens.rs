@@ -16,9 +16,17 @@ const MODES: [u32; 3] = [0o100644, 0o100755, 0o120000];
 
 /// Manifest rows of (repo, tree) in path order, or None when no `base_trees` row.
 #[allow(clippy::type_complexity)]
-fn load_manifest(c: &Connection, repo: &str, tree: &str) -> Result<Option<Vec<(String, String, i64, i64)>>> {
+fn load_manifest(
+    c: &Connection,
+    repo: &str,
+    tree: &str,
+) -> Result<Option<Vec<(String, String, i64, i64)>>> {
     let files: Option<i64> = c
-        .query_row("SELECT files FROM base_trees WHERE repo = ?1 AND tree = ?2", params![repo, tree], |r| r.get(0))
+        .query_row(
+            "SELECT files FROM base_trees WHERE repo = ?1 AND tree = ?2",
+            params![repo, tree],
+            |r| r.get(0),
+        )
         .optional()
         .map_err(sql_read)?;
     let Some(files) = files else { return Ok(None) };
@@ -26,18 +34,37 @@ fn load_manifest(c: &Connection, repo: &str, tree: &str) -> Result<Option<Vec<(S
         .prepare("SELECT path, blob, mode, size FROM manifest_entries WHERE repo = ?1 AND tree = ?2 ORDER BY path")
         .map_err(sql_read)?;
     let rows = st
-        .query_map(params![repo, tree], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_map(params![repo, tree], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .map_err(sql_read)?
         .collect::<crate::sql::SqlResult<Vec<_>>>()
         .map_err(sql_read)?;
     if rows.len() as i64 != files {
-        return Err(bad_row(format!("base_trees {repo}/{tree}: files = {files} but {} entries", rows.len())));
+        return Err(bad_row(format!(
+            "base_trees {repo}/{tree}: files = {files} but {} entries",
+            rows.len()
+        )));
     }
     Ok(Some(rows))
 }
 
+fn has_gen_on(c: &Connection, repo: &RepoName, tree: &TreeOid) -> Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM base_gens WHERE repo = ?1 AND tree = ?2)",
+        params![repo.as_str(), tree.as_str()],
+        |r| r.get(0),
+    )
+    .map_err(sql_read)
+}
+
 impl Store {
-    pub fn record_base_gen(&self, g: &BaseGen, manifest: &BaseManifest, at: SystemTime) -> Result<()> {
+    pub fn record_base_gen(
+        &self,
+        g: &BaseGen,
+        manifest: &BaseManifest,
+        at: SystemTime,
+    ) -> Result<()> {
         const OP: &str = "record_base_gen";
         self.writable()?;
         if manifest.tree != g.tree {
@@ -53,7 +80,12 @@ impl Store {
                     json!({ "field": "mode", "path": path.as_str() }),
                 ));
             }
-            want.push((path.as_str(), e.blob.as_str(), e.mode as i64, int(e.size, "size")?));
+            want.push((
+                path.as_str(),
+                e.blob.as_str(),
+                e.mode as i64,
+                int(e.size, "size")?,
+            ));
         }
         let files = want.len() as i64;
         let (repo, tree, deps) = (g.repo.as_str(), g.tree.as_str(), g.deps.as_str());
@@ -126,17 +158,41 @@ impl Store {
         })
     }
 
+    /// `None` also while gc deletes the manifest: that takes several steps,
+    /// after the last generation on the tree is gone.
     pub fn manifest(&self, repo: &RepoName, tree: &TreeOid) -> Result<Option<BaseManifest>> {
         self.read(|c| {
-            let Some(rows) = load_manifest(c, repo.as_str(), tree.as_str())? else { return Ok(None) };
+            let rows = match load_manifest(c, repo.as_str(), tree.as_str()) {
+                Ok(Some(rows)) => rows,
+                Ok(None) => return Ok(None),
+                Err(e)
+                    if e.detail.as_ref().is_some_and(|d| d["reason"] == "bad_row")
+                        && !has_gen_on(c, repo, tree)? =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
             let mut entries = BTreeMap::new();
             for (path, blob, mode, size) in rows {
-                let mode = u32::try_from(mode).ok().filter(|m| MODES.contains(m)).ok_or_else(|| bad_row(format!("bad mode {mode}")))?;
+                let mode = u32::try_from(mode)
+                    .ok()
+                    .filter(|m| MODES.contains(m))
+                    .ok_or_else(|| bad_row(format!("bad mode {mode}")))?;
                 let path: RepoPath = parse(path, "repo path")?;
-                entries.insert(path, ManifestEntry { blob: parse(blob, "blob id")?, mode, size: nonneg(size, "size")? });
+                entries.insert(
+                    path,
+                    ManifestEntry {
+                        blob: parse(blob, "blob id")?,
+                        mode,
+                        size: nonneg(size, "size")?,
+                    },
+                );
             }
-            Ok(Some(BaseManifest { tree: tree.clone(), entries }))
+            Ok(Some(BaseManifest {
+                tree: tree.clone(),
+                entries,
+            }))
         })
     }
 }
-

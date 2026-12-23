@@ -727,7 +727,7 @@ pub fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
 /// SHA-256 from macOS's system crypto implementation. The workspace is macOS
 /// only; CommonDigest.h defines CC_LONG as uint32_t and the output as 32 bytes.
 /// No new crate dependency or external command is needed.
-pub(crate) fn source_hash(bytes: &[u8]) -> Result<String> {
+pub fn source_hash(bytes: &[u8]) -> Result<String> {
     unsafe extern "C" {
         fn CC_SHA256(data: *const libc::c_void, len: u32, output: *mut u8) -> *mut u8;
     }

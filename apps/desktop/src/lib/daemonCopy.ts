@@ -10,6 +10,7 @@ const DAEMON_WORK_LABEL: ReadonlyMap<string, string> = new Map([
   ['old_tree', 'cleaning an old tree'],
   ['periodic_fetch', 'fetching'],
   ['reconcile', 'reconcile'],
+  ['snapshot_sweep', 'releasing snapshots'],
 ]);
 
 export const daemonCopy = {

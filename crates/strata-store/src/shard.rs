@@ -25,7 +25,10 @@ const BUSY: Duration = Duration::from_secs(2);
 const MAX_OPEN: usize = 4;
 const IDLE_TTL: Duration = Duration::from_secs(300);
 /// The store schema version whose session tables a shard has.
-const SHARD_VERSION: i64 = 8;
+const SHARD_VERSION: i64 = 9;
+/// The oldest one there is: 0.3.15 wrote it. It lacks `checkpoint_overlay_refs`,
+/// and every list in it is its checkpoint's own.
+const OLDEST_SHARD: i64 = 8;
 
 /// The tables of a shard: those of the store without its foreign keys,
 /// checks and triggers, because a shard holds a part of the rows only.
@@ -141,6 +144,13 @@ CREATE TABLE IF NOT EXISTS overlay_entries (
     PRIMARY KEY (session, checkpoint, path)
 ) STRICT;
 
+CREATE TABLE IF NOT EXISTS checkpoint_overlay_refs (
+    session    TEXT    NOT NULL,
+    checkpoint INTEGER NOT NULL,
+    source     INTEGER NOT NULL,
+    PRIMARY KEY (session, checkpoint)
+) STRICT;
+
 CREATE TABLE IF NOT EXISTS rebase_pending (
     session         TEXT    NOT NULL,
     repo            TEXT    NOT NULL,
@@ -233,7 +243,7 @@ CREATE TABLE IF NOT EXISTS refs_audit (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS refs_audit_by_publish ON refs_audit (publish);
 
-PRAGMA user_version = 8;
+PRAGMA user_version = 9;
 "#;
 
 /// The month (UTC) a shard is named after.
@@ -278,8 +288,8 @@ pub(crate) fn make_dir(store_dir: &Path) -> Result<()> {
     full_sync_path(store_dir, OP_WRITE, NOT_WRITTEN)
 }
 
-/// Open a shard for writing, or create it. A damaged one is refused, so
-/// that no session is ever moved into it.
+/// Open a shard for writing: create it, or bring it to `SHARD_VERSION`. A
+/// damaged one is refused, so that no session is ever moved into it.
 pub(crate) fn open_for_write(shard_id: &str, path: &Path) -> Result<Connection> {
     let sqle = |e| errors::with(sql(e, OP_WRITE, NOT_WRITTEN), "shard_id", shard_id);
     let refuse = |what: &str| Err(bad_shard(shard_id, path, OP_WRITE, what));
@@ -299,11 +309,14 @@ pub(crate) fn open_for_write(shard_id: &str, path: &Path) -> Result<Connection> 
         .query_row("SELECT count(*) FROM sqlite_schema", [], |r| r.get(0))
         .map_err(sqle)?;
     match (version, tables) {
-        (0, 0) => c
-            .execute_batch(&format!("BEGIN IMMEDIATE;\n{SHARD_DDL}\nCOMMIT;"))
-            .map_err(sqle)?,
-        (SHARD_VERSION, _) => quick_check_on(&c)?,
+        (0, 0) => {}
+        (OLDEST_SHARD..=SHARD_VERSION, _) => quick_check_on(&c)?,
         _ => return refuse(&format!("has schema version {version}")),
+    }
+    if version < SHARD_VERSION {
+        // Creates what is missing: all of it, or what came after `version`.
+        c.execute_batch(&format!("BEGIN IMMEDIATE;\n{SHARD_DDL}\nCOMMIT;"))
+            .map_err(sqle)?;
     }
     Ok(c)
 }
@@ -338,7 +351,7 @@ fn open_for_read(shard_id: &str, path: &Path) -> Result<Connection> {
     let version: i64 = c
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(sqle)?;
-    if version != SHARD_VERSION {
+    if !(OLDEST_SHARD..=SHARD_VERSION).contains(&version) {
         return Err(bad_shard(
             shard_id,
             path,

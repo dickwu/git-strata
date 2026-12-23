@@ -24,6 +24,7 @@ pub mod fetch_after;
 mod first_gc;
 mod flow_locks;
 pub mod handlers;
+pub mod history;
 pub mod launchd_socket;
 pub mod locks;
 mod notify;
@@ -34,6 +35,7 @@ pub mod reload;
 mod request_ids;
 pub mod resolve;
 pub mod rpc;
+pub mod snapshot;
 pub mod startup;
 mod store_writer;
 pub mod sync_move;
@@ -145,6 +147,10 @@ pub const GC_KEEP: Duration = Duration::from_secs(14 * 24 * 3600);
 /// of removed sessions) cannot be rebuilt. Only `git-strata gc --store`
 /// runs it.
 pub const STORE_GC_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How long a snapshot protects when `snapshot_create` does not say.
+pub const SNAPSHOT_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
+/// What `snapshot_create` takes as `ttl_s`: one minute to 90 days.
+pub const SNAPSHOT_TTL_S: std::ops::RangeInclusive<u64> = 60..=90 * 24 * 3600;
 /// D1: the system part of the PATH installs and checks run with (launchd
 /// gives a bare PATH). [`install_path_for_home`] puts `~/.bun/bin` in front.
 pub const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
@@ -187,6 +193,12 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// when, and how many wait for it.
 /// `du.trash_on_request`: `du` measures trash only when asked to `refresh`.
 /// Every figure has `unmeasured`, the trash entries it leaves out.
+/// `session.history`: `history_list`, `history_show` and `history_diff`, the
+/// read-only checkpoint history of an open, closed or archived session.
+/// `daemon_status.stages`: `daemon_status` takes `stages` and then says where
+/// recent work spent its time (`stages.rs`).
+/// `snapshot`: multi-repo snapshots (`snapshot_create`, `snapshot_show`,
+/// `snapshot_list`, `snapshot_drop`), and `snapshots` in the gc reports.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -228,6 +240,9 @@ pub const FEATURES: &[&str] = &[
     "store.archive",
     "daemon_status.store_writer",
     "du.trash_on_request",
+    "session.history",
+    "daemon_status.stages",
+    "snapshot",
 ];
 
 /// The launchd label of the agent.
@@ -400,4 +415,5 @@ mod audit;
 pub mod busy;
 pub mod main_sync;
 pub mod periodic_fetch;
+pub mod stages;
 pub mod volume;

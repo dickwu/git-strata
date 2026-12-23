@@ -20,6 +20,7 @@
 | `RepoPath` | 标识 | 仓库内相对路径，`/` 分隔，NFC | §3 |
 | `ProposalId` | 标识 | 依赖变更提议的序号（u64） | §3 |
 | `ViewId` | 标识 | 检索视图的 id，由 search 生成 | §3 |
+| `SnapshotId` | 标识 | 快照 id，生成，`snap-` + 8 位 base32 | Snapshots |
 | `BaseGen` | 结构 | 基线 generation：repo + tree + 依赖集 | §4 |
 | `DepsSet` | 结构 | 封存在 Store 里的依赖集 | §4 |
 | `BaseManifest` | 结构 | 基线清单：一个 tree 的全部文件，只记内容 | §4 |
@@ -34,6 +35,7 @@
 | `PushOutcome` | 枚举 | 一次推送的结果：推上了、被拒绝、不确定 | §4 |
 | `SessionManifest` | 结构 | 会话清单 | §4 |
 | `WorkspaceState` | 结构 | 会话里一个 repo 的工作区 | §4 |
+| `Snapshot` | 结构 | 一个会话全部仓库的一个校验过的版本 | Snapshots |
 | `ConfirmToken` | 结构 | 一次人类确认的凭据，一次一用，只在 daemon 内存里 | §4 |
 | `Action` | 枚举 | 需要人类确认的四种动作 | §4 |
 | `Config`、`RepoConfig` | 结构 | 全局配置与每仓库配置 | [config.md](config.md) |
@@ -707,6 +709,25 @@ kind in the Mach-O `__TEXT,__strata_build` section of the CLI, daemon, desktop
 executable and fixture worker. The packaging scripts inspect the artifact before
 signing it.
 
+## Stage times
+
+`strata_types::stage` counts where one operation spends its time. It is here,
+in layer 0, because the timers sit in `strata-apfs`, `strata-gitio`,
+`strata-store`, `strata-overlay` and `strata-publish`, and the reader is the
+daemon.
+
+- `Stage`: `LockWait`, `Scan`, `Clone`, `Hash`, `StoreTx`, `Check`, `GitOp`;
+  `name()` is the snake_case wire name and `ALL` the order.
+- `StageTimes`: the counters of one operation (atomics); `get(stage)` returns
+  `StageTime {count, total, max}`.
+- `enter(times)` installs counters on this thread until the returned
+  `StageScope` is dropped, which restores the previous ones. `current()` hands
+  them to a helper thread.
+- `start(stage)` returns a `Timer` that records when it is dropped, also during
+  unwinding. Without counters on the thread it does nothing.
+
+None of these is serialised; daemon.md, "Stage timing", has the wire form.
+
 ## CLI and daemon wire compatibility
 
 `MIN_CLIENT` and `MIN_DAEMON` are 0.3.3 (raised from 0.3.0 in 0.3.4;
@@ -725,3 +746,68 @@ A CLI local open of a newer store returns `Unsupported cli_too_old`, keeping
 the actual schema in detail. `required_version` is the daemon release in a
 matching store snapshot if available. Shipped 0.3.x CLIs return
 `Corrupt user_version` in this case.
+
+## Snapshots
+
+`Snapshot` is the manifest of one verified version of a session's repos. It
+exists only once the capture verified ([session.md](modules/session.md),
+"Snapshots"). `SnapshotId` is `snap-` plus eight lowercase base32 characters.
+
+```rust
+pub struct Snapshot {
+    pub id: SnapshotId,
+    pub session: SessionId,
+    pub strict: bool,               // the request refused to leave anything out
+    pub note: Option<String>,       // 1 to 2000 bytes, as a completion mark's note
+    pub created: SystemTime,
+    pub expires: SystemTime,
+    pub capture: SnapshotCapture,
+    pub repos: BTreeMap<RepoName, SnapshotRepo>,
+}
+pub struct SnapshotCapture { pub started: SystemTime, pub verified: SystemTime, pub attempts: u32 }
+pub struct SnapshotRepo {
+    pub tracked: bool,              // false: an untracked sibling, at its fixed base only
+    pub generation: u64,            // the workspace generation; a move raises it
+    pub head: CommitOid,
+    pub base: BaseGen,
+    pub checkpoint: Option<CheckpointId>,   // present exactly for a tracked repo
+    pub uncaptured: Vec<Uncaptured>,
+    pub deps: SnapshotDeps,
+}
+pub struct Uncaptured { pub kind: UncapturedKind, pub paths: Vec<RepoPath>, pub count: u64 }
+pub enum UncapturedKind { UntrackedChanges, EmbeddedRepos, SpecialFiles, ModeBits, SeedFiles }
+pub struct SnapshotDeps { pub sealed: DepsFacts, pub found: DepsFacts }
+pub struct DepsFacts {
+    pub set: Option<DepsSetId>,
+    pub inputs_hash: String,
+    pub platform: String,
+    pub toolchain: Option<String>,  // None: `<install program> --version` gave no answer
+}
+pub enum DepsDrift { Inputs, Platform, Toolchain, ToolchainUnknown, Config }
+```
+
+- **Facts, not inferences.** A checkpoint belongs to one repo, a `BaseGen`
+  names a tree, and many commits share a tree. So each repo carries its own
+  `head`, `base`, `generation` and `checkpoint`, all read by the same capture.
+  Never put a snapshot together from the latest checkpoint of each repo.
+- **`capture` is a window, not an instant.** Every repo was read, then every
+  repo was read again, and no write to a captured file had begun in between. The
+  volume offers no atomic read of several trees, so nothing here claims one.
+  What the two reads can miss is in session.md, "Snapshots".
+- **`uncaptured`** names what the workspace held and `base` plus `checkpoint`
+  do not: local changes in an untracked sibling, directories with their own
+  `.git`, sockets, FIFOs and devices, files with setuid, setgid or sticky bits,
+  and files at a path of `seed_files` that git neither tracks nor ignores (no
+  overlay shows them). Ignored paths are not listed, except for the mode bits,
+  and the paths of `deps_dirs` and `seed_caches` never are. `paths` holds
+  the first 100 in byte order (`UNCAPTURED_PATHS_MAX`); `count` is the total.
+  `Snapshot::is_complete()` is true when every list is empty. Only then may a
+  result for the snapshot count for what the workspaces held.
+- **`deps`** sets the facts the base's dependency set was sealed with beside
+  the ones found during the capture. `SnapshotDeps::drift()` names the
+  differences. An unread toolchain is `toolchain_unknown`, never a match.
+  `config` means that the facts agree but the repo's deps settings now key
+  another set. The deps dirs themselves are never read, so a snapshot means the
+  sealed set.
+
+All fields are additive: a reader ignores the ones it does not know.

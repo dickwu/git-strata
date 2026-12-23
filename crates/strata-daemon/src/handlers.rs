@@ -21,11 +21,11 @@ use strata_overlay::{
     watch_exclude_paths,
 };
 use strata_search::{GrepOpts, Hit, OverlaySource, Search, Which};
-use strata_session::Layout;
+use strata_session::{Layout, SnapshotTrackers};
 use strata_store::PublishPhase;
 use strata_types::{
     Action, AgentName, BaseGen, Code, CommitOid, RepoConfig, RepoName, RepoPath, SessionId,
-    StrataError, WorkspaceState,
+    SessionManifest, StrataError, WorkspaceState,
 };
 
 use crate::confirm_flow::{needs_confirm, recheck, require_validated};
@@ -35,6 +35,7 @@ use crate::locks::{self, RequestScope};
 use crate::pass_log;
 use crate::resolve;
 use crate::rpc::{Params, Reply, Request};
+use crate::stages::Subject;
 use crate::startup::{Core, Daemon};
 use crate::track::{self, drop_tracker, prepare_tool_call};
 use crate::{DaemonWarning, Result, RpcReject, STORE_GC_KEEP};
@@ -53,7 +54,7 @@ pub(crate) fn writing() {
     WRITING.with(|w| w.set(true));
 }
 
-fn json_of<T: serde::Serialize>(v: &T) -> Value {
+pub(crate) fn json_of<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
@@ -385,6 +386,27 @@ impl<'a> Trackers<'a> {
         if let Some(old) = guard(&self.map).insert((s.clone(), repo.clone()), t) {
             drop_tracker(old.tracker);
         }
+    }
+
+    /// Run `f` with the Trackers of `m`'s tracked repos and put them back.
+    /// The caller holds the session's queue.
+    pub(crate) fn lend<T>(
+        &self,
+        m: &SessionManifest,
+        f: impl FnOnce(SnapshotTrackers<'_>) -> T,
+    ) -> T {
+        let tracked = m.repos.iter().filter(|(_, ws)| ws.tracked);
+        let mut out: Vec<(&RepoName, Tracked)> = tracked
+            .map(|(repo, ws)| (repo, self.take(&m.id, repo, ws)))
+            .collect();
+        let lent = out.iter_mut();
+        let r = f(lent
+            .map(|(repo, t)| (repo.clone(), &mut t.tracker))
+            .collect());
+        for (repo, t) in out {
+            self.put(&m.id, repo, t);
+        }
+        r
     }
 
     /// §5/NB9/NB11: no scan, no checkpoint, no publish watermark. An
@@ -764,7 +786,8 @@ pub fn serve(
     r
 }
 
-/// §5.9 on its own thread: watch existing tracked workspaces, then one
+/// §5.9 on its own thread: watch existing tracked workspaces and give up what
+/// a former daemon left of its snapshots, then one
 /// [`Trackers::reconcile_once`] every `reconcile_every` until `stop`. The
 /// wait is checked every 20 ms, so shutdown never waits for an interval;
 /// a pass in progress finishes (its queue / lock takes fail `ReadOnly`
@@ -772,6 +795,7 @@ pub fn serve(
 fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bool) {
     let every = d.core.opts.reconcile_every;
     let mut watch_pending = true;
+    let mut sweep_pending = true;
     let mut seeds_at = std::time::Instant::now();
     loop {
         let next = std::time::Instant::now() + every;
@@ -783,6 +807,10 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
             if watch_pending && let Some(_pass) = d.core.drain.background("watch_tracked") {
                 trackers.watch_tracked();
                 watch_pending = false;
+            }
+            if sweep_pending && let Some(_pass) = d.core.drain.background("snapshot_sweep") {
+                crate::snapshot::sweep_pass(d);
+                sweep_pending = false;
             }
             if now >= seeds_at
                 && let Some(_pass) = d.core.drain.background("refresh_seeds")
@@ -796,8 +824,11 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
             std::thread::sleep((next - now).min(std::time::Duration::from_millis(20)));
         }
         if let Some(_pass) = d.core.drain.background("reconcile") {
-            let last = catch_unwind(AssertUnwindSafe(|| trackers.reconcile_once()))
+            // Before the gc in there, which may then take what they kept.
+            let snapshots = crate::snapshot::sweep_pass(d);
+            let mut last = catch_unwind(AssertUnwindSafe(|| trackers.reconcile_once()))
                 .unwrap_or_else(|_| json!({ "at": json_of(&SystemTime::now()), "panicked": true }));
+            last["snapshots"] = snapshots;
             d.reconciled(last);
         }
         // A drain may have stopped the size scan with keys left queued.
@@ -849,7 +880,7 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
     };
     let _catalog = core.admit();
     // Status-bar §11.2: its moves and base builds show in `activity`.
-    let _observe = crate::activity::enter_background(core);
+    let _observe = crate::activity::enter_background(core, "catch_up");
     let mut out = Vec::new();
     for repo in core
         .snapshot()
@@ -988,7 +1019,7 @@ fn old_tree_loop_with_retry(
             let _catalog = d.core.admit();
             after_admit();
             // §3.5: the claim shows as an `old_tree_check` activity.
-            let _observe = crate::activity::enter_background(d.core);
+            let _observe = crate::activity::enter_background(d.core, "old_tree_check");
             let key = claim.key.clone();
             let (claim_path, claim_ino) = (claim.path.clone(), claim.ino);
             let locks = WorkerLocks { core: d.core };
@@ -1143,6 +1174,11 @@ pub(crate) fn session_of(p: &Params) -> Option<SessionId> {
         Params::PortsEnsure(p) => Some(p.session.clone()),
         Params::PortsReassign(p) => Some(p.session.clone()),
         Params::ArchiveShow(p) => Some(p.session.clone()),
+        Params::HistoryList(p) => Some(p.session.clone()),
+        Params::HistoryShow(p) => Some(p.session.clone()),
+        Params::HistoryDiff(p) => Some(p.session.clone()),
+        Params::SnapshotCreate(p) => Some(p.session.clone()),
+        Params::SnapshotList(p) => p.session.clone(),
         _ => None,
     }
 }
@@ -1175,6 +1211,7 @@ pub(crate) fn repo_of(p: &Params) -> Option<RepoName> {
         Params::PortsEnsure(p) => Some(&p.repo),
         Params::PortsReassign(p) => Some(&p.repo),
         Params::ArchiveList(p) => p.repo.as_ref(),
+        Params::HistoryList(p) => p.repo.as_ref(),
         _ => None,
     };
     repo.cloned()
@@ -1340,7 +1377,12 @@ impl<'d, 'a> Server<'d, 'a> {
         WRITING.with(|w| w.set(false));
         let r = catch_unwind(AssertUnwindSafe(|| {
             let _catalog = core.catalog.enter(|c| c.generation);
-            let _observe = crate::activity::enter_request(core, name, session.clone());
+            let _observe = crate::activity::enter_request(
+                core,
+                name,
+                session.clone(),
+                Subject::of(&req.params),
+            );
             self.dispatch(&req.params)
         }));
         // Even a failed multi-repo operation may already have changed proposals.
@@ -1616,19 +1658,23 @@ impl<'d, 'a> Server<'d, 'a> {
                         if !p.discard { for repo in upstream.repos.values_mut() { repo.unpublished = Some(false); } }
                         data["upstream"] = json_of(upstream);
                     }
-                    let mut unreferenced = Vec::new();
+                    let (mut unreferenced, mut expiring) = (Vec::new(), Vec::new());
                     if let Some(before) = before {
                         for (repo, ws) in before.manifest.repos.iter().filter(|(_, w)| w.tracked) {
                             if let Ok(git) = git_of(core, repo)
                                 && let Ok(cfg) = repo_cfg(core, repo)
                                 && let Ok(Some(main)) = strata_deps::main_tip(cfg, git)
                                 && !git.is_ancestor(&ws.head, &main).unwrap_or(true)
-                                && git.refs_containing(&ws.head).is_ok_and(|r| r.is_empty()) {
-                                unreferenced.push(json!({"kind":"base_rev_unreferenced","repo":repo,"oid":ws.head}));
+                                && let Ok(refs) = git.refs_containing(&ws.head) {
+                                if refs.is_empty() {
+                                    unreferenced.push(json!({"kind":"base_rev_unreferenced","repo":repo,"oid":ws.head}));
+                                }
+                                expiring.extend(crate::snapshot::only_keepers(core, repo, &ws.head, &refs));
                             }
                         }
                     }
                     if !unreferenced.is_empty() { data["base_rev_unreferenced"] = json!(unreferenced); }
+                    if !expiring.is_empty() { data["base_rev_snapshot_only"] = json!(expiring); }
                     Ok(data)
                 })
             }
@@ -1755,7 +1801,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 Ok(reply)
             }
             Params::ConfigReload(_) => Ok(json_of(&core.request_reload(crate::reload::RELOAD_WAIT)?)),
-            Params::DaemonStatus(p) => self.d.daemon_status(p.verify),
+            Params::DaemonStatus(p) => self.d.daemon_status_for(p),
             Params::WebhookEmit(p) => {
                 if !p.dry_run {
                     writing();
@@ -1778,6 +1824,13 @@ impl<'d, 'a> Server<'d, 'a> {
                 writing();
                 crate::archive::run_once(core, p.retention_secs, p.max_sessions, p.compact)
             }
+            Params::HistoryList(p) => crate::history::list(&core.store, p),
+            Params::HistoryShow(p) => crate::history::show(&core.store, p),
+            Params::HistoryDiff(p) => crate::history::diff(&core.store, p),
+            Params::SnapshotCreate(p) => crate::snapshot::create(self.d, self.trackers, p),
+            Params::SnapshotShow(p) => crate::snapshot::show(self.d, &p.snapshot),
+            Params::SnapshotList(p) => crate::snapshot::list(core, p),
+            Params::SnapshotDrop(p) => crate::snapshot::release(self.d, &p.snapshot),
             Params::Drain(p) => {
                 // Read before the drain mutex is taken, never under it.
                 let configured = {

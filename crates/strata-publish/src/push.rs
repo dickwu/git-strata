@@ -561,8 +561,7 @@ fn close_failed(
         // only the chain: git may not know why it failed (offline, a timeout),
         // but nothing was published. A staging directory that could not be
         // removed, or not checked, keeps the row open (§6).
-        if written.is_none() && matches!(stage::left_behind(ctx.store, ctx.repo, group), Ok(false))
-        {
+        if written.is_none() && matches!(stage::left_behind(ctx.store, ctx.repo, group), Ok(None)) {
             o["stopped"] = json!(e.code.as_str());
             PublishPhase::Done
         } else {

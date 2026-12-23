@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use strata_types::{BaseGen, RepoPath};
+use strata_types::{BaseGen, BlobId, RepoPath};
 
 use strata_apfs::{WatchOptions, Watcher, watch_with};
 
@@ -31,6 +31,8 @@ pub(crate) struct State {
     pub keys: Option<Keys>,
     pub x: Option<XSet>,
     pub unstable: BTreeSet<RepoPath>,
+    /// What this pass stored as it read it (a checkpoint's scan, §5.6).
+    pub stored: BTreeMap<RepoPath, BlobId>,
     /// Warnings by the path they are about.
     pub warn: BTreeMap<RepoPath, Vec<OverlayWarning>>,
     pub warnings: Vec<OverlayWarning>,

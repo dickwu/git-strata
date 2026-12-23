@@ -15,9 +15,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use strata_types::stage::{self, Stage};
 use strata_types::{Code, RepoName, SessionId, StrataError};
 
 use crate::drain::{Phase, Write};
+use crate::stages::Subject;
 use crate::{DaemonWarning, LockHold, Result};
 
 /// Status-bar §3.1, §12.1: how long a background hold, or a hold doing
@@ -150,6 +152,15 @@ pub(crate) fn request_session(session: SessionId) {
 
 pub(crate) fn request_repo(repo: RepoName) {
     with_write(|write| write.set_repo(repo));
+}
+
+/// What the current request's in-flight row names by now, a session or repo
+/// it only resolved on the way included. A request that writes nothing has no
+/// row.
+pub(crate) fn request_subject() -> Subject {
+    with_write(|write| write.subject())
+        .flatten()
+        .unwrap_or_default()
 }
 
 /// Show a temporary phase, restoring the enclosing phase on every exit.
@@ -802,6 +813,7 @@ impl Locks {
         }
         {
             let _queued = request_phase(Phase::Queued);
+            let _stage = stage::start(Stage::LockWait);
             let check = || match take {
                 Take::Abortable(_, abort) if abort() => Err(StrataError::new(
                     Code::Busy,
@@ -928,6 +940,7 @@ impl Locks {
             let t0 = Instant::now();
             {
                 let _queued = request_phase(Phase::Queued);
+                let _stage = stage::start(Stage::LockWait);
                 fifo.acquire(bound, &self.closed, holder, || self.check_session(id))
                     .map_err(|e| {
                         self.take_error(e, json!({ "session": id.as_str() }), t0.elapsed())

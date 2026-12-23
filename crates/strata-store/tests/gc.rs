@@ -881,8 +881,9 @@ fn an_interrupted_gc_leaves_whole_checkpoints() {
     let x = s.put_bytes(b"x").unwrap();
     let ids = ["aaaaaaaa", "bbbbbbbb"].map(|id| {
         let id = session(&env, &s, id, &g1);
-        for _ in 0..3 {
-            cp(&s, &id, &g1, manual(), vec![added("f", &x), added("g", &x)]);
+        // A list of its own for each.
+        for own in ["g", "h", "i"] {
+            cp(&s, &id, &g1, manual(), vec![added("f", &x), added(own, &x)]);
         }
         remove(&s, &id);
         id

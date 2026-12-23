@@ -18,7 +18,7 @@ use support::world::*;
 use support::*;
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/store-v2.db");
-const NEW_TABLES: [&str; 10] = [
+const NEW_TABLES: [&str; 14] = [
     "move_activity",
     "rebase_pending",
     "rm_attempts",
@@ -29,6 +29,10 @@ const NEW_TABLES: [&str; 10] = [
     "session_marks",
     "archive_shards",
     "archived_sessions",
+    "checkpoint_overlay_refs",
+    "snapshots",
+    "snapshot_repos",
+    "snapshot_pins",
 ];
 
 fn header_u32(db: &Path, off: usize) -> u32 {
@@ -77,15 +81,24 @@ fn dump_copy(db: &Path) -> (u32, String, BTreeMap<String, Vec<String>>) {
     let p = dir.path().join("copy.db");
     fs::copy(db, &p).unwrap();
     let c = strata_store::sql::open(&p, strata_store::sql::Mode::Private).unwrap();
-    let uv: i64 = c.query_row("PRAGMA user_version", (), |r| r.get(0)).unwrap();
-    let ic: String = c.query_row("PRAGMA integrity_check", (), |r| r.get(0)).unwrap();
+    let uv: i64 = c
+        .query_row("PRAGMA user_version", (), |r| r.get(0))
+        .unwrap();
+    let ic: String = c
+        .query_row("PRAGMA integrity_check", (), |r| r.get(0))
+        .unwrap();
     let mut out = BTreeMap::new();
     let names: Vec<String> = {
         let mut st = c.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").unwrap();
-        st.query_map((), |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap()
+        st.query_map((), |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
     };
     for t in names {
-        let mut st = c.prepare(&format!("SELECT * FROM {t} ORDER BY rowid")).unwrap();
+        let mut st = c
+            .prepare(&format!("SELECT * FROM {t} ORDER BY rowid"))
+            .unwrap();
         let n = st.column_count().unwrap();
         let rows = st
             .query_map((), |r| {
@@ -139,17 +152,22 @@ fn v2_to_v3_migration_forward_only() {
     assert!(s.rebase_pending(None).unwrap().is_empty());
     s.close().unwrap();
 
-    assert_eq!(header_u32(&env.db(), 60), 8);
+    assert_eq!(header_u32(&env.db(), 60), 9);
     let (uv, ic, after) = dump_copy(&env.db());
-    assert_eq!((uv, ic.as_str()), (8, "ok"));
+    assert_eq!((uv, ic.as_str()), (9, "ok"));
     let mut keys: Vec<&str> = before.keys().map(String::as_str).collect();
     keys.extend(NEW_TABLES);
     keys.sort();
     assert_eq!(keys, after.keys().map(String::as_str).collect::<Vec<_>>());
     for (t, rows) in &before {
         if t == "deps_proposals" {
-            assert_eq!(rows.iter().map(|r| format!("{r}|Null")).collect::<Vec<_>>(), after[t]);
-        } else { assert_eq!(rows, &after[t], "{t} unchanged"); }
+            assert_eq!(
+                rows.iter().map(|r| format!("{r}|Null")).collect::<Vec<_>>(),
+                after[t]
+            );
+        } else {
+            assert_eq!(rows, &after[t], "{t} unchanged");
+        }
     }
     for t in NEW_TABLES {
         assert!(after[t].is_empty(), "{t}");
@@ -158,14 +176,17 @@ fn v2_to_v3_migration_forward_only() {
     let b = backups(&env);
     assert_eq!(b.len(), 1, "{b:?}");
     let name = b[0].file_name().unwrap().to_string_lossy().into_owned();
-    assert!(name.starts_with("store-v2-") && name.ends_with(".db"), "{name}");
+    assert!(
+        name.starts_with("store-v2-") && name.ends_with(".db"),
+        "{name}"
+    );
     assert_eq!(fs::read(&b[0]).unwrap(), fs::read(FIXTURE).unwrap());
 
     // forward only: reopening is a no-op, and nothing goes back to v2
     let s = env.open();
     s.close().unwrap();
     assert_eq!(backups(&env), b, "no second backup");
-    assert_eq!(header_u32(&env.db(), 60), 8);
+    assert_eq!(header_u32(&env.db(), 60), 9);
 }
 
 #[test]
@@ -178,7 +199,8 @@ fn new_and_v2_migrated_stores_have_the_same_schema() {
     let schema = |c: &Connection| -> Vec<String> {
         let mut st = c.prepare(q).unwrap();
         st.query_map((), |r| {
-            let (a, b, t, s): (String, String, String, Option<String>) = (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+            let (a, b, t, s): (String, String, String, Option<String>) =
+                (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
             Ok(format!("{a}|{b}|{t}|{s:?}"))
         })
         .unwrap()
@@ -214,20 +236,20 @@ fn open_rejects_newer_store_with_upgrade_hint() {
     env.open().close().unwrap();
     {
         let c = bare(&env.db());
-        c.execute_batch("PRAGMA user_version = 9").unwrap();
+        c.execute_batch("PRAGMA user_version = 10").unwrap();
         c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", (), |_| Ok(()))
             .unwrap();
     }
     for e in [
-        env.try_open().err().expect("v9 refused"),
+        env.try_open().err().expect("v10 refused"),
         Store::open_read_only(&env.root)
             .err()
-            .expect("v9 refused ro"),
+            .expect("v10 refused ro"),
     ] {
         assert_reason(&e, Code::Corrupt, "user_version");
         assert!(
             e.message.contains(
-                "this git-strata is older than the store (v9); install the matching git-strata"
+                "this git-strata is older than the store (v10); install the matching git-strata"
             ),
             "{}",
             e.message
@@ -255,14 +277,26 @@ fn rm_attempt_is_replaced_then_dropped_with_the_session() {
     // Removed drops the row in the same transaction
     let lc = s.session(&id).unwrap().unwrap().lifecycle;
     if lc == Lifecycle::Creating {
-        assert!(s.set_lifecycle(&id, Lifecycle::Creating, Lifecycle::Active, None, t(61)).unwrap());
+        assert!(
+            s.set_lifecycle(&id, Lifecycle::Creating, Lifecycle::Active, None, t(61))
+                .unwrap()
+        );
     }
-    assert!(s.set_lifecycle(&id, Lifecycle::Active, Lifecycle::Removing, None, t(62)).unwrap());
-    assert!(s.set_lifecycle(&id, Lifecycle::Removing, Lifecycle::Removed, None, t(63)).unwrap());
+    assert!(
+        s.set_lifecycle(&id, Lifecycle::Active, Lifecycle::Removing, None, t(62))
+            .unwrap()
+    );
+    assert!(
+        s.set_lifecycle(&id, Lifecycle::Removing, Lifecycle::Removed, None, t(63))
+            .unwrap()
+    );
     assert!(s.rm_attempts(None).unwrap().is_empty());
     // and a Removed (or unknown) session records nothing
     assert!(!s.record_rm_attempt(&attempt(70, "late")).unwrap());
-    let ghost = RmAttempt { session: SessionId::try_from("s-zzzzzzzz".to_string()).unwrap(), ..attempt(70, "ghost") };
+    let ghost = RmAttempt {
+        session: SessionId::try_from("s-zzzzzzzz".to_string()).unwrap(),
+        ..attempt(70, "ghost")
+    };
     assert!(!s.record_rm_attempt(&ghost).unwrap());
     assert!(s.rm_attempts(None).unwrap().is_empty());
     s.close().unwrap();

@@ -3,9 +3,9 @@
 mod common;
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, FileTimes};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime};
 
 use common::*;
 use strata_apfs::WatchEvent;
+use strata_apfs::seams::set_before_open;
 use strata_overlay::{
     Checkpointed, DEFAULT_DIRTY_CAPACITY, Overlay, OverlayFault, OverlayWarning, Tracker,
     checkpoint, compute, inject_fault, reconcile_full, release_fault, wait_fault,
@@ -263,7 +264,10 @@ fn new_then_deleted_path_leaves_no_entry() {
     assert_eq!(latest_id(&w), top);
     let c = cp(&w, Some(&mut t), tool("c1"));
     assert!(c.checkpoint.entries.is_empty());
-    assert!(c.recorded && c.changed.is_empty(), "a new tool call id records the unchanged state (review M8)");
+    assert!(
+        c.recorded && c.changed.is_empty(),
+        "a new tool call id records the unchanged state (review M8)"
+    );
     assert_eq!(blob_files(&w), blobs, "nothing was stored");
     drop(f);
 
@@ -834,6 +838,11 @@ fn unchanged_checkpoint_is_up_to_date() {
     let c = cp(&w, Some(&mut t), tool("t3"));
     assert!(c.recorded && c.changed.is_empty());
     assert_eq!(rows(&w), rows0 + 2);
+    // t3 shares t2's list. It is the workspace's state like any other.
+    let idle = cp(&w, Some(&mut t), manual());
+    assert!(!idle.recorded && idle.changed.is_empty());
+    assert_eq!(idle.checkpoint, c.checkpoint);
+    assert_eq!(rows(&w), rows0 + 2);
     // The M8 sequence: replaying the no-op t1 after t2's change still
     // returns t1's own row.
     let again = try_cp(&w, Some(&mut t), tool("t1")).expect("checkpoint");
@@ -1217,4 +1226,100 @@ fn checkpoint_never_captures_through_a_swapped_directory() {
         assert_eq!(kind(&c, dir), Some("Untracked"));
         assert_eq!(kind(&c, file), Some("Deleted"));
     }
+}
+
+/// Written after the scan, a file is put twice. The second put finds another
+/// one at its path, which is gone again when the attrs are read the second
+/// time: they are the same as before, and must not vouch for that content.
+#[test]
+fn a_put_does_not_vouch_for_another_file_that_had_the_name() {
+    let w = World::with(default_tree);
+    let mut t = warm(&w);
+    let (at, aside) = (w.ws.join("n.txt"), w.tmp.join("aside.txt"));
+    w.write("n.txt", b"scanned\n");
+    changed(&w, &t, &["n.txt"]);
+    let putting = Arc::new(AtomicBool::new(false));
+    let looks = Arc::new(AtomicU64::new(0));
+    let (begun, count) = (putting.clone(), looks.clone());
+    set_before_open(Some(Box::new(move |_, name| {
+        if !begun.load(Ordering::Relaxed) {
+            return;
+        }
+        if name == "n.txt" {
+            // Each put reads the attrs, opens the file and reads them again.
+            match count.fetch_add(1, Ordering::Relaxed) {
+                1 => fs::write(&at, b"written\n").unwrap(),
+                4 => {
+                    fs::rename(&at, &aside).unwrap();
+                    fs::write(&at, b"another file\n").unwrap();
+                }
+                _ => {}
+            }
+        } else if aside.exists() {
+            // The other one is open; next comes its clone.
+            fs::rename(&aside, &at).unwrap();
+        }
+    })));
+    inject_fault(&w.ws, OverlayFault::PauseBeforePut);
+    let (paused, out) = thread::scope(|s| {
+        let h = s.spawn(|| {
+            let paused = wait_fault(&w.ws);
+            putting.store(true, Ordering::Relaxed);
+            release_fault(&w.ws);
+            paused
+        });
+        let out = try_cp(&w, Some(&mut t), tool("raced"));
+        (h.join().unwrap(), out)
+    });
+    set_before_open(None);
+    assert_eq!(paused, Some(OverlayFault::PauseBeforePut));
+    let out = out.expect("checkpoint");
+    assert_eq!(looks.load(Ordering::Relaxed), 6, "two puts");
+    let path = rp("n.txt");
+    assert_eq!(out.warnings, [OverlayWarning::Unstable { path }]);
+    // Without an event for the file: it is looked at again all the same.
+    let next = cp(&w, Some(&mut t), tool("settled"));
+    assert_eq!(bytes_of(&w, &blob(&next, "n.txt").unwrap()), b"written\n");
+}
+
+/// After the scan a FIFO takes the file's place. Its attrs tell the put what
+/// it is, so the put does not open it: a writer that waits for a reader goes
+/// on waiting, and is not cut off by one that is gone at once.
+#[test]
+fn a_put_does_not_open_a_fifo_that_took_the_files_place() {
+    let w = World::with(default_tree);
+    let mut t = warm(&w);
+    let (at, fifo) = (w.ws.join("n.txt"), w.tmp.join("fifo"));
+    let made = Command::new("/usr/bin/mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    let theirs = fifo.clone();
+    let writer = thread::spawn(move || OpenOptions::new().write(true).open(theirs).map(drop));
+    // Time to get to its open, which returns once there is a reader.
+    thread::sleep(Duration::from_millis(100));
+    w.write("n.txt", b"scanned\n");
+    changed(&w, &t, &["n.txt"]);
+    inject_fault(&w.ws, OverlayFault::PauseBeforePut);
+    let (paused, moved, out) = thread::scope(|s| {
+        let h = s.spawn(|| {
+            let paused = wait_fault(&w.ws);
+            let moved = fs::rename(&fifo, &at);
+            release_fault(&w.ws);
+            (paused, moved)
+        });
+        let out = try_cp(&w, Some(&mut t), tool("fifo"));
+        let (paused, moved) = h.join().unwrap();
+        (paused, moved, out)
+    });
+    moved.unwrap();
+    let waits = !writer.is_finished();
+    let mut reader = OpenOptions::new();
+    reader.read(true).custom_flags(libc::O_NONBLOCK);
+    let _reader = reader.open(&at).unwrap();
+    writer.join().unwrap().unwrap();
+    assert_eq!(paused, Some(OverlayFault::PauseBeforePut));
+    assert!(waits, "the put opened the FIFO");
+    let out = out.expect("checkpoint");
+    assert_eq!(kind(&out, "n.txt"), None);
+    let path = rp("n.txt");
+    assert_eq!(out.warnings, [OverlayWarning::SpecialFile { path }]);
 }

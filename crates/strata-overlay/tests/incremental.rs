@@ -5,11 +5,14 @@ mod common;
 use std::ffi::OsStr;
 use std::fs::{self, File, FileTimes};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
 use common::*;
 use strata_apfs::WatchEvent;
-use strata_overlay::{DEFAULT_DIRTY_CAPACITY, Overlay, Scan, Tracker, compute, reconcile_full};
+use strata_overlay::{
+    DEFAULT_DIRTY_CAPACITY, Overlay, OverlayWarning, Scan, Tracker, compute, reconcile_full,
+};
 use strata_types::{EntryKind, RepoPath};
 
 fn tracker(w: &World) -> Tracker {
@@ -505,6 +508,44 @@ fn excluded_dirs_never_enter_overlay() {
     let s = inc(&w, &mut t);
     assert!(!s.stats.full);
     assert_eq!(kind(&s.overlay, "gen/out.js"), Some("Untracked"));
+}
+
+/// A directory listing hides setuid and setgid, and `chmod` leaves the gen
+/// count alone. The cache still vouches for such a file, and one that gets a
+/// bit after it was cached is still named.
+#[test]
+fn mode_bits_a_listing_hides_are_vouched_for_and_noticed() {
+    let w = World::new();
+    let chmod = |rel: &str, mode: u32| {
+        fs::set_permissions(abs(&w, rel), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let special = |s: &Scan| -> Vec<OverlayWarning> {
+        let bits = |x: &&OverlayWarning| matches!(x, OverlayWarning::SpecialModeBits { .. });
+        s.warnings.iter().filter(bits).cloned().collect()
+    };
+    let named = |rel: &str, mode: &str| OverlayWarning::SpecialModeBits {
+        path: rp(rel),
+        mode: mode.into(),
+    };
+    chmod("README.md", 0o4755);
+    let mut t = warm(&w);
+    let s = scan_with(&w, &mut t, None);
+    assert_eq!(s.stats.files_hashed, 0, "{:?}", s.stats);
+    assert_eq!(special(&s), [named("README.md", "4755")]);
+
+    chmod("src/lib.rs", 0o2644);
+    let s = scan_with(&w, &mut t, None);
+    let both = [named("README.md", "4755"), named("src/lib.rs", "2644")];
+    assert_eq!(special(&s), both);
+    let s = scan_with(&w, &mut t, None);
+    assert_eq!(s.stats.files_hashed, 0, "{:?}", s.stats);
+    assert_eq!(special(&s), both);
+
+    chmod("README.md", 0o644);
+    chmod("src/lib.rs", 0o644);
+    let s = scan_with(&w, &mut t, None);
+    assert_eq!(special(&s), []);
+    assert!(s.overlay.entries.is_empty(), "{:?}", s.overlay.entries);
 }
 
 #[test]

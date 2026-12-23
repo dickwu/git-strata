@@ -68,6 +68,12 @@ describe('daemon rows', () => {
     expect(progressView(none, undefined, NOW)!.detail).toBe('120 of 300 · 2 min 10 s');
   });
 
+  test('a snapshot sweep reads as words, not as the name of the pass', () => {
+    const row = scanRow({ id: 'snapshot_sweep', kind: 'snapshot_sweep', done: null, total: null });
+    const s = status({ progress: [row], features: ['daemon_status.progress'] });
+    expect(progressView(s, undefined, NOW)!.label).toBe('Releasing snapshots');
+  });
+
   test('an old daemon (no progress key) gets the scan row from scan and seal_check, without Cancel', () => {
     const s = status({
       features: ['daemon.seal_check'],

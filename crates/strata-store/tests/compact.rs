@@ -12,8 +12,9 @@ use std::thread;
 use std::time::Duration;
 
 use strata_store::sql::{self, Mode};
-use strata_store::{Seam, Store};
+use strata_store::{ReleaseReason, Seam, SnapshotState, Store};
 use strata_types::{Code, MarkByKind, MarkState, SessionId};
+use support::snap;
 use support::world::*;
 use support::*;
 
@@ -128,6 +129,20 @@ fn assert_healthy(env: &Env, s: Store) {
 fn a_compacted_store_keeps_every_row_and_opens_again() {
     let env = env();
     let s = holey(&env);
+    // The second one shares the list of the first.
+    let blob = s.put_bytes(b"kept").unwrap();
+    for call in ["1", "2"] {
+        s.record_checkpoint(tool_cp(call, vec![added("a.txt", &blob)]))
+            .unwrap();
+    }
+    let shared = "SELECT count(*) FROM checkpoint_overlay_refs";
+    assert_eq!(val(&ro(&env.db()), shared), Value::Integer(1));
+    // The guards take only the first state of a snapshot as a new row.
+    let seen = snap::session(&env, &s, "cccccccc");
+    let cp = snap::checkpoint(&s, &seen, b"snapshot");
+    snap::ready(&s, "aaaaaaaa", &seen, cp);
+    snap::ready(&s, "bbbbbbbb", &seen, cp);
+    snap::release(&s, "bbbbbbbb", ReleaseReason::Dropped, 300);
     // The attempts 1 to 7 are gone. Their numbers must not be given out again.
     bare(&env.db())
         .execute_batch("INSERT INTO sqlite_sequence (name, seq) VALUES ('deps_attempts', 7)")
@@ -149,6 +164,16 @@ fn a_compacted_store_keeps_every_row_and_opens_again() {
     // The first release candidate left a store here that nothing could open.
     let ro = Store::open_read_only(&env.root).unwrap();
     assert!(has(&ro, &sid()));
+    assert_eq!(ro.checkpoint(&sid(), cid(2)).unwrap().entries.len(), 1);
+    let states = [
+        ("aaaaaaaa", SnapshotState::Ready),
+        ("bbbbbbbb", SnapshotState::Released),
+    ];
+    for (id, state) in states {
+        let kept = ro.snapshot(&snap::snap(id)).unwrap().unwrap();
+        assert_eq!(kept.state, state);
+        assert_eq!(kept.manifest.unwrap().repos.len(), 2);
+    }
     drop(ro);
     let s = env.open();
     make_free_pages(&env, &s, "s-gonebbbb");

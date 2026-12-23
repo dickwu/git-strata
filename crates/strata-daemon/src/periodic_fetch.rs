@@ -19,6 +19,11 @@ pub enum FetchStep {
     Skipped,
     Fetched,
 }
+/// `repo_fetch.error` of a fetch that has not finished, and of a round given
+/// up for other work. Neither is a failed fetch.
+pub const FETCHING: &str = "fetching";
+pub const SKIPPED: &str = "skipped: concurrent fetch, lock, or config change";
+
 pub fn staging_ref(branch: &str) -> String {
     format!("refs/strata/fetch/{branch}")
 }
@@ -73,8 +78,7 @@ fn fetch_due_inner(
     if core.drain.drain_requested() {
         return Ok(FetchStep::Skipped);
     }
-    core.store
-        .record_fetch(repo, false, Some("fetching"), now)?;
+    core.store.record_fetch(repo, false, Some(FETCHING), now)?;
     let result = (|| {
         let fetched = fetch(git, &cfg.default_branch)?;
         if let Some(old) = &expected
@@ -127,12 +131,7 @@ fn fetch_due_inner(
             || (e.code == Code::HeadMoved
                 && e.detail.as_ref().and_then(|d| d.get("reason")).is_none()))
     {
-        core.store.record_fetch(
-            repo,
-            false,
-            Some("skipped: concurrent fetch, lock, or config change"),
-            now,
-        )?;
+        core.store.record_fetch(repo, false, Some(SKIPPED), now)?;
         return Ok(FetchStep::Skipped);
     }
     core.store.record_fetch(

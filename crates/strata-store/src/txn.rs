@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use crate::sql::{Connection, OptionalExtension};
 use serde_json::json;
 use strata_types::Code;
+use strata_types::stage::{self, Stage};
 
 use crate::errors::{NOT_WRITTEN, UNCERTAIN, err, poisoned, read_only_handle, sql, too_large};
 use crate::open::pin;
@@ -59,6 +60,7 @@ impl Store {
         op: &str,
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
+        let _stage = stage::start(Stage::StoreTx);
         let db = self.lock_writer()?;
         self.write_on(&db, op, f)
     }
@@ -124,6 +126,7 @@ impl Store {
 
     /// `f` under L2, once those that wait for it had their turn.
     fn paced<T>(&self, pace: &mut Pace, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let _stage = stage::start(Stage::StoreTx);
         pace.yield_to(&self.waiters);
         let db = self.lock_writer()?;
         pace.hold(&db, f)

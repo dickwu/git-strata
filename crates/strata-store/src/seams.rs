@@ -14,6 +14,11 @@ pub enum Seam {
     BlobRenameFails {
         errno: i32,
     },
+    /// Next put of new content: the barrier on its directory fails, after the
+    /// rename.
+    DirBarrierFails {
+        errno: i32,
+    },
     TempNameTaken,
     InitBeforeRename,
     AfterCheckpointRow,

@@ -656,6 +656,9 @@ describe('activityView', () => {
     ]);
     expect(v.waiting).toEqual([{ repo: 'tool', n: 2 }]);
     expect(daemonCopy.activity.holder('catch_up', true)).toBe('Daemon work: auto-rebase');
+    expect(daemonCopy.activity.holder('snapshot_sweep', true)).toBe(
+      'Daemon work: releasing snapshots'
+    );
   });
 
   test('a request hold is the method itself; old-tree and reconcile are daemon work', () => {

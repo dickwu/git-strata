@@ -146,7 +146,7 @@ restored store; preserve the displaced database and its sidecars.
 - **新键的上线顺序**：`[repo.<name>.rm]`、`[repo.<name>.rebase]` 旧二进制不认（V11），而且一旦 `pins.json` 钉进了非空的 `regenerable`，旧 daemon 也读不了它（旧 CLI 把读不了的 pins.json 当作"要确认"）。所以先把新的 `git-strata` 与 `git-stratad` 一起装好并重启 daemon，再往配置里加这些键。新二进制读没有这些键的配置（缺省值）。 `publish.auto_close`、全局 `[publish]` 和 `[store.archive]` 同样要先升级二进制再添加。
 - **TOML 1.1 语法**：从 toml 1.2（TOML 1.1 规范）起，`Config::parse` 也接受 TOML 1.1 才有的写法，例如跨行、带尾逗号的内联表（`publish = { … }` 写成多行）。0.2.1 及更早的二进制把这种文件当作语法错误（`rule: "toml"`），CLI 与 daemon 都会拒绝它。所以在读这份配置的每个二进制都升级之前，配置文件只用 TOML 1.0 的写法。
 - **降级警告（daemon mark / store v7）**：旧 daemon 既读不了 `by.kind = "daemon"` 的完成标记（store 返回 `bad_row`，`ls`/`status` 会失败），也打不开本二进制写出的 v7 store：`session_marks.by_kind` 的 CHECK 已含 `'daemon'`，打开时的 schema 比对会在读任何 mark 之前以 `Corrupt` / `reason: "schema"` 拒绝。清掉 daemon mark 解决不了这份不兼容。要回退，停 daemon，按 [store.md](modules/store.md) 把兼容的 `store/backups/store-v<from>-<ns>.db` 恢复回来，再装回匹配的旧 CLI 与 daemon（以及对应配置），然后启动；备份之后写入的改动不会出现在恢复后的 store 里，挪开的数据库及其 sidecar 要留着。
-- **降级警告（store v8）**：0.3.15 起的 store 是 v8，0.3.14 及更早的二进制一律以 `Corrupt` / `reason: "user_version"` 拒绝打开它，所以不能直接换回旧版本。回退的步骤同上一条，要恢复的是升级时留下的 `store-v7-<ns>.db`；旧二进制也不认 `[store.archive]`（V11），先从配置里删掉它。`store/archives/` 留在原处，旧二进制不读它。
+- **降级警告（store v8、v9）**：store 从 0.3.15 起是 v8，从 0.3.16 起是 v9，更早的二进制一律以 `Corrupt` / `reason: "user_version"` 拒绝打开，所以不能直接换回旧版本。回退的步骤同上一条，要恢复的是旧版本读得了的那份 `store-v<from>-<ns>.db`：回到 0.3.15 用 `store-v8-<ns>.db` 或更早的备份，回到 0.3.14 用 `store-v7-<ns>.db` 或更早的备份。0.3.14 及更早的二进制还不认 `[store.archive]`（V11），先从配置里删掉它。`store/archives/` 留在原处：0.3.14 及更早的二进制不读它；0.3.15 读得了自己写的分片，但拒绝 0.3.16 写过的（分片也随之升到 v9）。
 
 ### 2.4 命令行字符串（`install` 与 `checks`）
 

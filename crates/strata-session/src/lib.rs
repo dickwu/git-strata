@@ -14,7 +14,9 @@ use strata_deps::{InstallEnv, RepoWriteLock};
 use strata_gitio::Git;
 use strata_overlay::{Base, Checkpointed, WorkspaceRef};
 use strata_store::Store;
-use strata_types::{CheckpointReason, Code, Config, RepoConfig, RepoName, SessionId, StrataError};
+use strata_types::{
+    CheckpointReason, Code, CommitOid, Config, RepoConfig, RepoName, SessionId, StrataError,
+};
 
 mod activity;
 mod base;
@@ -40,6 +42,7 @@ mod rm_note;
 mod scene;
 mod seams;
 mod seed;
+mod snapshot;
 mod status;
 mod summary;
 mod sys;
@@ -74,6 +77,9 @@ pub use rm_note::{
 pub use scene::{Scene, SceneOp};
 #[cfg(feature = "test-seams")]
 pub use seams::SessionSeam;
+pub use snapshot::{
+    SNAPSHOT_ATTEMPTS, SnapshotAsk, SnapshotRefState, SnapshotRelease, SnapshotTrackers,
+};
 pub use status::{
     DRIFT_NOTE, DriftStatus, MirrorDriftItem, SessionState, SessionStatus, StatusWarning,
     WorkspaceHealth, WorkspaceStatus,
@@ -320,23 +326,29 @@ impl<'a> Sessions<'a> {
         self.refuse_if_shut_down()?;
         let git = self.git(repo)?;
         let pin = new::pin_ref(id);
-        let Some(expected) = git.read_ref(&pin)? else {
-            return Ok(());
-        };
-        let deadline = Instant::now() + PIN_LOCK_RETRY;
-        loop {
-            match git.delete_ref(&pin, &expected) {
-                Err(e) if ref_lock_busy(&e) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50))
-                }
-                r => return r,
-            }
+        match git.read_ref(&pin)? {
+            Some(expected) => delete_ref_at(git, &pin, &expected),
+            None => Ok(()),
         }
     }
 }
 
-/// How long [`Sessions::unpin`] retries git's ref lock-file contention.
+/// How long [`delete_ref_at`] retries git's ref lock-file contention.
 pub(crate) const PIN_LOCK_RETRY: Duration = Duration::from_secs(10);
+
+/// Delete `name` while it is at `expected`, retrying only proven lock-file
+/// contention and always with the same expected value.
+pub(crate) fn delete_ref_at(git: &Git, name: &str, expected: &CommitOid) -> Result<()> {
+    let deadline = Instant::now() + PIN_LOCK_RETRY;
+    loop {
+        match git.delete_ref(name, expected) {
+            Err(e) if ref_lock_busy(&e) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50))
+            }
+            r => return r,
+        }
+    }
+}
 
 /// git's lock-file contention (`Unable to create '<path>.lock': File
 /// exists`, also for `packed-refs.lock`), not the generic `cannot lock ref`

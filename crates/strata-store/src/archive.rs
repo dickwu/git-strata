@@ -56,7 +56,7 @@ impl Default for ArchiveConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArchiveBatchReport {
     pub archived_sessions: u64,
-    /// Rows that left the hot store.
+    /// Rows moved to shards. Released snapshot records are only deleted and do not count.
     pub archived_rows: u64,
     pub shards_touched: Vec<String>,
     /// Sessions that were eligible when the pass started.
@@ -157,6 +157,25 @@ fn candidates(c: &Connection, cutoff: i64) -> SqlResult<Vec<(String, i64)>> {
 
 const SUMMARY_COLS: &str = "session_id, shard_id, name, repo_key, state, created_at, removed_at, \
                             archived_at, checkpoint_count, publish_count";
+
+/// The shard holding archived session `id` (id, path under `store/`) and when
+/// it was archived. A read-only handle may be on a store older than v8, which
+/// has no archive index and no archived session.
+pub(crate) fn shard_of(c: &Connection, id: &SessionId) -> Result<Option<(String, String, i64)>> {
+    if !has_index(c)? {
+        return Ok(None);
+    }
+    c.query_row(
+        "SELECT a.shard_id, s.rel_path, a.archived_at \
+         FROM archived_sessions a \
+         JOIN archive_shards s ON s.shard_id = a.shard_id \
+         WHERE a.session_id = ?1",
+        [id.as_str()],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(sql_read)
+}
 
 fn summary_row(r: &Row) -> SqlResult<Result<ArchivedSessionSummary>> {
     let id: String = r.get(0)?;
@@ -460,21 +479,8 @@ impl Store {
     }
 
     fn lookup_archived_shard(&self, id: &SessionId) -> Result<Option<(String, String)>> {
-        self.read(|c| {
-            if !has_index(c)? {
-                return Ok(None);
-            }
-            c.query_row(
-                "SELECT a.shard_id, s.rel_path \
-                 FROM archived_sessions a \
-                 JOIN archive_shards s ON s.shard_id = a.shard_id \
-                 WHERE a.session_id = ?1",
-                [id.as_str()],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-            )
-            .optional()
-            .map_err(sql_read)
-        })
+        let found = self.read(|c| shard_of(c, id))?;
+        Ok(found.map(|(shard_id, rel_path, _)| (shard_id, rel_path)))
     }
 
     /// Whether the index has `id`; opens no shard.

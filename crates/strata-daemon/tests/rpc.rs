@@ -135,6 +135,13 @@ fn method_table_has_the_documented_names() {
             "archive_list",
             "archive_show",
             "archive_run",
+            "history_list",
+            "history_show",
+            "history_diff",
+            "snapshot_create",
+            "snapshot_show",
+            "snapshot_list",
+            "snapshot_drop",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -157,6 +164,11 @@ fn method_table_has_the_documented_names() {
             "archive_stats",
             "archive_list",
             "archive_show",
+            "history_list",
+            "history_show",
+            "history_diff",
+            "snapshot_show",
+            "snapshot_list",
         ]
     );
     for m in Method::ALL {
@@ -245,7 +257,19 @@ fn every_method_parses_its_documented_params() {
         req(json!({ "id": 1, "method": "daemon_status", "params": { "verify": true } })).unwrap();
     assert_eq!(
         q.params,
-        Params::DaemonStatus(rpc::DaemonStatusParams { verify: true })
+        Params::DaemonStatus(rpc::DaemonStatusParams {
+            verify: true,
+            stages: false
+        })
+    );
+    let q =
+        req(json!({ "id": 1, "method": "daemon_status", "params": { "stages": true } })).unwrap();
+    assert_eq!(
+        q.params,
+        Params::DaemonStatus(rpc::DaemonStatusParams {
+            verify: false,
+            stages: true
+        })
     );
 }
 
@@ -296,6 +320,51 @@ fn webhook_rpc_params_are_closed_and_default_to_async_delivery() {
         let r = rejected(bad);
         assert_eq!(r["id"], 7);
         assert_eq!(rpc_of(&r), "Failed");
+        assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn snapshot_rpc_params_are_closed_and_default_to_a_plain_capture() {
+    let frame = |method: &str, params: Value| json!({"id": 7, "method": method, "params": params});
+    let q = req(frame("snapshot_create", json!({"session":"s-abcdefgh"}))).unwrap();
+    assert!(
+        matches!(q.params, Params::SnapshotCreate(p) if !p.strict && p.ttl_s.is_none() && p.note.is_none())
+    );
+    let all = json!({"session":"s-abcdefgh", "strict":true, "ttl_s":3600, "note":"before review"});
+    let q = req(frame("snapshot_create", all)).unwrap();
+    assert!(
+        matches!(q.params, Params::SnapshotCreate(p) if p.strict && p.ttl_s == Some(3600)
+        && p.note.as_deref() == Some("before review"))
+    );
+    let q = req(frame("snapshot_list", json!({}))).unwrap();
+    assert!(matches!(q.params, Params::SnapshotList(p) if p.session.is_none() && !p.all));
+    for bad in [
+        frame("snapshot_create", json!({})),
+        frame("snapshot_create", json!({"session":"tool"})),
+        frame(
+            "snapshot_create",
+            json!({"session":"s-abcdefgh", "ttl_s":-1}),
+        ),
+        frame(
+            "snapshot_create",
+            json!({"session":"s-abcdefgh", "force":true}),
+        ),
+        frame("snapshot_show", json!({})),
+        frame("snapshot_show", json!({"snapshot":"s-abcdefgh"})),
+        frame(
+            "snapshot_show",
+            json!({"snapshot":"snap-abcdefgh", "all":true}),
+        ),
+        frame("snapshot_list", json!({"session":"snap-abcdefgh"})),
+        frame("snapshot_drop", json!({"snapshot":"snap-ABCDEFGH"})),
+        frame(
+            "snapshot_drop",
+            json!({"snapshot":"snap-abcdefgh", "force":true}),
+        ),
+    ] {
+        let r = rejected(bad.clone());
+        assert_eq!(rpc_of(&r), "Failed", "{bad}");
         assert!(r["error"].get("code").is_none());
     }
 }
@@ -369,6 +438,59 @@ fn flow_lock_rpc_params_are_closed() {
         assert_eq!(r["id"], 7);
         assert_eq!(rpc_of(&r), "Failed");
         assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn history_rpc_params_are_closed_and_name_the_session_and_both_sides() {
+    assert!(strata_daemon::FEATURES.contains(&"session.history"));
+    let frame = |method: &str, params: Value| json!({"id": 1, "method": method, "params": params});
+    let q = req(frame("history_list", json!({"session":"s-abcdefgh"}))).unwrap();
+    assert_eq!(
+        q.params,
+        Params::HistoryList(rpc::HistoryListParams {
+            session: strata_types::SessionId::try_from("s-abcdefgh".to_string()).unwrap(),
+            repo: None,
+            reasons: vec![],
+            path: None,
+            limit: None,
+            cursor: None,
+        })
+    );
+    // The base is asked for by name: a forgotten `from` is not taken for it.
+    let both = json!({"session":"s-abcdefgh","from":null,"to":7});
+    let q = req(frame("history_diff", both)).unwrap();
+    assert!(
+        matches!(q.params, Params::HistoryDiff(ref p) if p.from.is_none() && p.paths.is_empty())
+    );
+    for bad in [
+        frame("history_list", json!({})),
+        frame("history_list", json!({"session":"PROJ-1"})),
+        frame(
+            "history_list",
+            json!({"session":"s-abcdefgh","reasons":["rebase"]}),
+        ),
+        frame(
+            "history_list",
+            json!({"session":"s-abcdefgh","path":"../x"}),
+        ),
+        frame(
+            "history_list",
+            json!({"session":"s-abcdefgh","ticket":"PROJ-1"}),
+        ),
+        frame("history_show", json!({"session":"s-abcdefgh"})),
+        frame(
+            "history_show",
+            json!({"session":"s-abcdefgh","checkpoint":-1}),
+        ),
+        frame("history_diff", json!({"session":"s-abcdefgh","to":7})),
+        frame("history_diff", json!({"session":"s-abcdefgh","from":3})),
+        frame(
+            "history_diff",
+            json!({"session":"s-abcdefgh","from":3,"to":7,"export":"/tmp/x"}),
+        ),
+    ] {
+        assert_eq!(rpc_of(&rejected(bad.clone())), "Failed", "{bad}");
     }
 }
 
@@ -915,7 +1037,22 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"du.trash_on_request"),
         "{features:?}"
     );
-    assert_eq!(features.len(), measured + 9, "{features:?}");
+    assert_eq!(
+        features.get(measured + 9),
+        Some(&"session.history"),
+        "{features:?}"
+    );
+    assert_eq!(
+        features.get(measured + 10),
+        Some(&"daemon_status.stages"),
+        "{features:?}"
+    );
+    assert_eq!(
+        features.get(measured + 11),
+        Some(&"snapshot"),
+        "{features:?}"
+    );
+    assert_eq!(features.len(), measured + 12, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

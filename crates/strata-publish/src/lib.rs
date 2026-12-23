@@ -37,7 +37,7 @@ pub use rebase::{
     BetweenDiff, HunkPreview, Merge3Preview, MovePolicy, RebaseReport, assign, assigned_to,
     diff_between, rebase_session, rebase_session_with,
 };
-pub use reconcile::{reconcile_unknown_at, reconcile_unknown_from_tracking};
+pub use reconcile::{Place, place_of, reconcile_unknown_at, reconcile_unknown_from_tracking};
 pub use seams::PUSH_TIMEOUT;
 #[cfg(feature = "test-seams")]
 pub use seams::PublishFault;

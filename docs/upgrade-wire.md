@@ -11,9 +11,9 @@ CLI refuses such a daemon with `daemon_too_old`.
 The CLI retries an individual RPC that receives `Busy upgrading` with
 `retry_safe: true`. A multi-repo checkpoint keeps its earlier results.
 The capability probe and any legacy parameter or envelope resend share one
-retry budget. `config reload`, `mark` and `config relax` check their feature on
-that probe and send through the same call. A certified sync retry still gets
-its own I/O deadline. Public `daemon status` checks the peer version on its
+retry budget. `config reload`, `mark`, `config relax` and the `snapshot` commands
+check their feature on that probe and send through the same call. A certified
+sync retry still gets its own I/O deadline. Public `daemon status` checks the peer version on its
 original unannotated reply. A successful status reply without a release
 `version` (v0.2.0 sends none) is below the floor, so the CLI sends nothing more.
 The 0.3.2 CLI already retries certified refusals for `new` and `add`.
@@ -32,7 +32,7 @@ authority.
 ## Contract checks
 
 The local `upgrade_wire` Cargo integration tests exercise the candidate CLI and
-its RPC transport on fixture sockets. All 28 RPCs cross a simulated older
+its RPC transport on fixture sockets. Every RPC crosses a simulated older
 parser. The tests cover a worker change after
 the feature probe, replay counts and post-send deadlines. The CLI library tests
 check how a newer schema and its recorded writer version are reported. The

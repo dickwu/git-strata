@@ -26,7 +26,7 @@ mod snapshot;
 
 pub use adopt::adopt;
 pub use attempts::attempts;
-pub use build::{build, clone_into, find_set, key_of};
+pub use build::{build, clone_into, facts_of, find_set, key_of};
 #[cfg(feature = "test-seams")]
 pub use changes::before_changes_worker;
 pub use changes::{ChangeKind, Changes, PackageChange, changes, changes_with_guard};

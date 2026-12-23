@@ -55,11 +55,17 @@ fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], favour_ours: bool) -> Me
     }
     let (b, o, t) = (split_lines(base), split_lines(ours), split_lines(theirs));
     let mut ids: HashMap<&[u8], u32> = HashMap::new();
-    let (bi, oi, ti) = (intern(&mut ids, &b), intern(&mut ids, &o), intern(&mut ids, &t));
+    let (bi, oi, ti) = (
+        intern(&mut ids, &b),
+        intern(&mut ids, &o),
+        intern(&mut ids, &t),
+    );
     let d1 = diff(&bi, &oi);
     let d2 = diff(&bi, &ti);
     let Some(recs) = merge_scripts(&d1, &d2, bi.len(), oi.len(), ti.len(), &oi, &ti) else {
-        tracing::warn!("merge3: inconsistent merge regions; reporting the whole file as one conflict");
+        tracing::warn!(
+            "merge3: inconsistent merge regions; reporting the whole file as one conflict"
+        );
         return whole_file(base, ours, theirs);
     };
 
@@ -91,7 +97,7 @@ fn merge3_with(base: &[u8], ours: &[u8], theirs: &[u8], favour_ours: bool) -> Me
     Merge3::Clean(out)
 }
 
-fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
+pub(crate) fn intern<'a>(ids: &mut HashMap<&'a [u8], u32>, lines: &[&'a [u8]]) -> Vec<u32> {
     lines
         .iter()
         .map(|l| {
@@ -114,7 +120,7 @@ fn whole_file(base: &[u8], ours: &[u8], theirs: &[u8]) -> Merge3 {
 
 /// Lines keep their `\n` (a `\r` stays in the line); a last line without
 /// `\n` counts.
-fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_lines(bytes: &[u8]) -> Vec<&[u8]> {
     bytes.split_inclusive(|&c| c == b'\n').collect()
 }
 
@@ -131,12 +137,30 @@ pub(crate) struct Change {
 /// Minimal line diff (Myers, linear space), with each change group slid
 /// down as far as it goes, then turned into a script.
 pub(crate) fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
+    diff_within(a, b, &mut { u64::MAX }).expect("a search without a limit finishes")
+}
+
+/// [`diff`], or `None` once the search has taken `steps` steps. What it used
+/// is taken off `steps`.
+pub(crate) fn diff_within(a: &[u32], b: &[u32], steps: &mut u64) -> Option<Vec<Change>> {
     let mut ra = vec![false; a.len()];
     let mut rb = vec![false; b.len()];
     let max = a.len() + b.len() + 2;
     let mut vf = vec![0isize; 2 * max + 3];
     let mut vb = vec![0isize; 2 * max + 3];
-    compare(a, b, 0, a.len(), 0, b.len(), &mut ra, &mut rb, &mut vf, &mut vb);
+    compare(
+        a,
+        b,
+        0,
+        a.len(),
+        0,
+        b.len(),
+        &mut ra,
+        &mut rb,
+        &mut vf,
+        &mut vb,
+        steps,
+    )?;
     compact(a, &mut ra);
     compact(b, &mut rb);
     let mut out = Vec::new();
@@ -159,9 +183,14 @@ pub(crate) fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
             debug_assert!(false, "inconsistent diff marks");
             break;
         }
-        out.push(Change { i1: si, chg1: i - si, i2: sj, chg2: j - sj });
+        out.push(Change {
+            i1: si,
+            chg1: i - si,
+            i2: sj,
+            chg2: j - sj,
+        });
     }
-    out
+    Some(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,7 +205,8 @@ fn compare(
     rb: &mut [bool],
     vf: &mut [isize],
     vb: &mut [isize],
-) {
+    steps: &mut u64,
+) -> Option<()> {
     while a0 < a1 && b0 < b1 && a[a0] == b[b0] {
         a0 += 1;
         b0 += 1;
@@ -187,20 +217,27 @@ fn compare(
     }
     if a0 == a1 {
         rb[b0..b1].iter_mut().for_each(|m| *m = true);
-        return;
+        return Some(());
     }
     if b0 == b1 {
         ra[a0..a1].iter_mut().for_each(|m| *m = true);
-        return;
+        return Some(());
     }
-    let (x, y) = middle_snake(&a[a0..a1], &b[b0..b1], vf, vb);
-    compare(a, b, a0, a0 + x, b0, b0 + y, ra, rb, vf, vb);
-    compare(a, b, a0 + x, a1, b0 + y, b1, ra, rb, vf, vb);
+    let (x, y) = middle_snake(&a[a0..a1], &b[b0..b1], vf, vb, steps)?;
+    compare(a, b, a0, a0 + x, b0, b0 + y, ra, rb, vf, vb, steps)?;
+    compare(a, b, a0 + x, a1, b0 + y, b1, ra, rb, vf, vb, steps)
 }
 
 /// A point on an optimal edit path strictly between the two corners.
 /// Both inputs are non-empty and differ in their first and last elements.
-fn middle_snake(a: &[u32], b: &[u32], vf: &mut [isize], vb: &mut [isize]) -> (usize, usize) {
+/// `None`: `steps` (one per diagonal visited and per line matched on it) ran out.
+fn middle_snake(
+    a: &[u32],
+    b: &[u32],
+    vf: &mut [isize],
+    vb: &mut [isize],
+    steps: &mut u64,
+) -> Option<(usize, usize)> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let delta = n - m;
     let odd = delta & 1 != 0;
@@ -220,14 +257,16 @@ fn middle_snake(a: &[u32], b: &[u32], vf: &mut [isize], vb: &mut [isize]) -> (us
                 vf[at(k - 1)] + 1
             };
             let mut y = x - k;
+            let from = x;
             while x < n && y < m && a[x as usize] == b[y as usize] {
                 x += 1;
                 y += 1;
             }
+            *steps = steps.checked_sub(1 + (x - from) as u64)?;
             vf[at(k)] = x;
             let c = delta - k;
             if odd && c > -d && c < d && x + vb[at(c)] >= n {
-                return (x as usize, y as usize);
+                return Some((x as usize, y as usize));
             }
             k += 2;
         }
@@ -239,14 +278,16 @@ fn middle_snake(a: &[u32], b: &[u32], vf: &mut [isize], vb: &mut [isize]) -> (us
                 vb[at(c - 1)] + 1
             };
             let mut v = u - c;
+            let from = u;
             while u < n && v < m && a[(n - u - 1) as usize] == b[(m - v - 1) as usize] {
                 u += 1;
                 v += 1;
             }
+            *steps = steps.checked_sub(1 + (u - from) as u64)?;
             vb[at(c)] = u;
             let k = delta - c;
             if !odd && k >= -d && k <= d && vf[at(k)] + u >= n {
-                return ((n - u) as usize, (m - v) as usize);
+                return Some(((n - u) as usize, (m - v) as usize));
             }
             c += 2;
         }
@@ -304,7 +345,17 @@ struct Rec {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append(recs: &mut Vec<Rec>, bad: &mut bool, mode: Mode, i0: usize, chg0: usize, i1: isize, chg1: usize, i2: isize, chg2: usize) {
+fn append(
+    recs: &mut Vec<Rec>,
+    bad: &mut bool,
+    mode: Mode,
+    i0: usize,
+    chg0: usize,
+    i1: isize,
+    chg1: usize,
+    i2: isize,
+    chg2: usize,
+) {
     // Positions are signed as in xdiff: a leftover change after an
     // overlapping one can compute a side start before the previous region's
     // start; it is always folded into that region.
@@ -329,7 +380,15 @@ fn append(recs: &mut Vec<Rec>, bad: &mut bool, mode: Mode, i0: usize, chg0: usiz
         *bad = true;
         return;
     };
-    recs.push(Rec { mode, i0, chg0, i1, chg1, i2, chg2 });
+    recs.push(Rec {
+        mode,
+        i0,
+        chg0,
+        i1,
+        chg1,
+        i2,
+        chg2,
+    });
 }
 
 /// xdiff's `xdl_do_merge` walk over the base→ours (`x1`) and base→theirs
@@ -351,13 +410,33 @@ fn merge_scripts(
         let (c1, c2) = (x1[p], x2[q]);
         if c1.i1 + c1.chg1 < c2.i1 {
             let i2 = (c2.i2 + c1.i1) as isize - c2.i1 as isize;
-            append(&mut recs, &mut bad, Mode::Ours, c1.i1, c1.chg1, c1.i2 as isize, c1.chg2, i2, c1.chg1);
+            append(
+                &mut recs,
+                &mut bad,
+                Mode::Ours,
+                c1.i1,
+                c1.chg1,
+                c1.i2 as isize,
+                c1.chg2,
+                i2,
+                c1.chg1,
+            );
             p += 1;
             continue;
         }
         if c2.i1 + c2.chg1 < c1.i1 {
             let i1 = (c1.i2 + c2.i1) as isize - c1.i1 as isize;
-            append(&mut recs, &mut bad, Mode::Theirs, c2.i1, c2.chg1, i1, c2.chg1, c2.i2 as isize, c2.chg2);
+            append(
+                &mut recs,
+                &mut bad,
+                Mode::Theirs,
+                c2.i1,
+                c2.chg1,
+                i1,
+                c2.chg1,
+                c2.i2 as isize,
+                c2.chg2,
+            );
             q += 1;
             continue;
         }
@@ -408,15 +487,36 @@ fn merge_scripts(
     }
     for c1 in &x1[p..] {
         let i2 = (c1.i1 + ntheirs) as isize - nbase as isize;
-        append(&mut recs, &mut bad, Mode::Ours, c1.i1, c1.chg1, c1.i2 as isize, c1.chg2, i2, c1.chg1);
+        append(
+            &mut recs,
+            &mut bad,
+            Mode::Ours,
+            c1.i1,
+            c1.chg1,
+            c1.i2 as isize,
+            c1.chg2,
+            i2,
+            c1.chg1,
+        );
     }
     for c2 in &x2[q..] {
         let i1 = (c2.i1 + nours) as isize - nbase as isize;
-        append(&mut recs, &mut bad, Mode::Theirs, c2.i1, c2.chg1, i1, c2.chg1, c2.i2 as isize, c2.chg2);
+        append(
+            &mut recs,
+            &mut bad,
+            Mode::Theirs,
+            c2.i1,
+            c2.chg1,
+            i1,
+            c2.chg1,
+            c2.i2 as isize,
+            c2.chg2,
+        );
     }
     // A region outside the files would mean the walk went wrong; the caller
     // then reports the whole file as one conflict (the safe side).
-    let fits = |r: &Rec| r.i0 + r.chg0 <= nbase && r.i1 + r.chg1 <= nours && r.i2 + r.chg2 <= ntheirs;
+    let fits =
+        |r: &Rec| r.i0 + r.chg0 <= nbase && r.i1 + r.chg1 <= nours && r.i2 + r.chg2 <= ntheirs;
     let mut prev_end = 0;
     for r in &recs {
         if !fits(r) || r.i1 < prev_end {
@@ -443,7 +543,11 @@ mod tests {
         let mut t = vec![vec![0usize; b.len() + 1]; a.len() + 1];
         for i in (0..a.len()).rev() {
             for j in (0..b.len()).rev() {
-                t[i][j] = if a[i] == b[j] { t[i + 1][j + 1] + 1 } else { t[i + 1][j].max(t[i][j + 1]) };
+                t[i][j] = if a[i] == b[j] {
+                    t[i + 1][j + 1] + 1
+                } else {
+                    t[i + 1][j].max(t[i][j + 1])
+                };
             }
         }
         t[0][0]

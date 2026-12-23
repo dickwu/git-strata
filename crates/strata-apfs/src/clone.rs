@@ -5,6 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
+use strata_types::stage::{self, Stage};
 use strata_types::{Code, StrataError};
 
 use crate::error::{IoSide, classify_errno, errno_error, refusal, set_detail, with};
@@ -20,10 +21,20 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
     // 1. src must be a real directory.
     let st = sys::lstat(src).map_err(|e| classify_errno(e, IoSide::Read, src))?;
     if sys::is_lnk(&st) {
-        return Err(refusal(Code::NotDirectory, src, "symlink", "source is a symlink, not a directory"));
+        return Err(refusal(
+            Code::NotDirectory,
+            src,
+            "symlink",
+            "source is a symlink, not a directory",
+        ));
     }
     if !sys::is_dir(&st) {
-        return Err(refusal(Code::NotDirectory, src, sys::special_reason(&st), "source is not a directory"));
+        return Err(refusal(
+            Code::NotDirectory,
+            src,
+            sys::special_reason(&st),
+            "source is not a directory",
+        ));
     }
     // 2-4. dst shape, absence, parent.
     let parent = check_dst(dst)?;
@@ -31,7 +42,12 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
     if let (Ok(rs), Ok(rp)) = (std::fs::canonicalize(src), std::fs::canonicalize(&parent))
         && rp.starts_with(&rs)
     {
-        return Err(refusal(Code::InvalidInput, dst, "dst_inside_src", "destination is inside the source"));
+        return Err(refusal(
+            Code::InvalidInput,
+            dst,
+            "dst_inside_src",
+            "destination is inside the source",
+        ));
     }
     // 6-7.
     check_volume(src, &parent, dst, sys::real_dev_path(src))?;
@@ -43,10 +59,20 @@ pub fn clone_tree(src: &Path, dst: &Path) -> Result<()> {
 pub fn clone_file(src: &Path, dst: &Path) -> Result<()> {
     let st = sys::lstat(src).map_err(|e| classify_errno(e, IoSide::Read, src))?;
     if sys::is_dir(&st) {
-        return Err(refusal(Code::IsDirectory, src, "directory", "source is a directory"));
+        return Err(refusal(
+            Code::IsDirectory,
+            src,
+            "directory",
+            "source is a directory",
+        ));
     }
     if !sys::is_reg(&st) && !sys::is_lnk(&st) {
-        return Err(refusal(Code::NotFile, src, sys::special_reason(&st), "source is not a regular file or symlink"));
+        return Err(refusal(
+            Code::NotFile,
+            src,
+            sys::special_reason(&st),
+            "source is not a regular file or symlink",
+        ));
     }
     let parent = check_dst(dst)?;
     // A (possibly dangling) symlink lives on its parent's volume.
@@ -62,6 +88,7 @@ pub fn clone_file(src: &Path, dst: &Path) -> Result<()> {
 fn do_clone(src: &Path, dst: &Path) -> Result<()> {
     let cs = sys::cpath(src).map_err(|e| classify_errno(e, IoSide::Write, src))?;
     let cd = sys::cpath(dst).map_err(|e| classify_errno(e, IoSide::Write, dst))?;
+    let _stage = stage::start(Stage::Clone);
     match sys::retry(|| unsafe { libc::clonefile(cs.as_ptr(), cd.as_ptr(), CLONE_FLAGS) }) {
         Ok(_) => Ok(()),
         Err(e) => Err(fill_dst_exists(clone_errno(e, dst), dst)),
@@ -100,7 +127,12 @@ pub(crate) fn check_dst(dst: &Path) -> Result<PathBuf> {
     };
     match std::fs::metadata(&parent) {
         Ok(m) if m.is_dir() => Ok(parent),
-        Ok(_) => Err(errno_error(Code::NotDirectory, libc::ENOTDIR, &parent, Some("parent_not_a_directory"))),
+        Ok(_) => Err(errno_error(
+            Code::NotDirectory,
+            libc::ENOTDIR,
+            &parent,
+            Some("parent_not_a_directory"),
+        )),
         Err(e) => {
             let errno = e.raw_os_error().unwrap_or(libc::EIO);
             Err(classify_errno(errno, IoSide::Read, &parent))
@@ -111,15 +143,30 @@ pub(crate) fn check_dst(dst: &Path) -> Result<PathBuf> {
 pub(crate) fn check_dst_shape(dst: &Path) -> Result<()> {
     let bytes = dst.as_os_str().as_bytes();
     if bytes.ends_with(b"/") {
-        return Err(refusal(Code::InvalidInput, dst, "trailing_slash", "destination ends with '/'"));
+        return Err(refusal(
+            Code::InvalidInput,
+            dst,
+            "trailing_slash",
+            "destination ends with '/'",
+        ));
     }
     if let Some(name) = dst.file_name()
         && utf16_units(name.as_bytes()) > NAME_MAX_UTF16_UNITS
     {
-        return Err(errno_error(Code::InvalidInput, libc::ENAMETOOLONG, dst, Some("name_too_long")));
+        return Err(errno_error(
+            Code::InvalidInput,
+            libc::ENAMETOOLONG,
+            dst,
+            Some("name_too_long"),
+        ));
     }
     if bytes.len() >= PATH_MAX_BYTES {
-        return Err(errno_error(Code::InvalidInput, libc::ENAMETOOLONG, dst, Some("path_too_long")));
+        return Err(errno_error(
+            Code::InvalidInput,
+            libc::ENAMETOOLONG,
+            dst,
+            Some("path_too_long"),
+        ));
     }
     Ok(())
 }
@@ -129,7 +176,12 @@ pub(crate) fn utf16_units(name: &[u8]) -> usize {
 }
 
 /// Steps 6-7: same volume, then clone capability.
-fn check_volume(src: &Path, parent: &Path, dst: &Path, src_dev: std::result::Result<i32, i32>) -> Result<()> {
+fn check_volume(
+    src: &Path,
+    parent: &Path,
+    dst: &Path,
+    src_dev: std::result::Result<i32, i32>,
+) -> Result<()> {
     let sd = src_dev.map_err(|e| classify_errno(e, IoSide::Read, src))?;
     let dd = sys::real_dev_path(parent).map_err(|e| classify_errno(e, IoSide::Read, parent))?;
     check_devs(sd, dd, src, dst)
@@ -149,7 +201,12 @@ pub(crate) fn check_devs(sd: i32, dd: i32, src: &Path, dst: &Path) -> Result<()>
     };
     let caps = crate::volume_caps(probe)?;
     if caps.clone == Some(false) {
-        let mut e = refusal(Code::Unsupported, dst, "clone_unsupported", "the volume does not support clonefile");
+        let mut e = refusal(
+            Code::Unsupported,
+            dst,
+            "clone_unsupported",
+            "the volume does not support clonefile",
+        );
         set_detail(&mut e, "fs_type", json!(caps.fs_type));
         set_detail(&mut e, "dst_exists", json!(false));
         return Err(e);
