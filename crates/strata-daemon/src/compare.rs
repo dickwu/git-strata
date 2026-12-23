@@ -22,7 +22,7 @@ use strata_publish::{Bench, CheckRun, ready_siblings};
 use strata_session::{RepoWork, SnapshotAsk, WorkState, WorkedFile};
 use strata_store::{ForkRecord, ForkState, Lifecycle, ReleaseReason, SnapshotRecord};
 use strata_types::{
-    Code, DepsDrift, DepsSetId, RepoName, RepoPath, SessionId, Snapshot, SnapshotId, SnapshotRepo,
+    Code, DepsDrift, DepsSetId, RepoName, SessionId, Snapshot, SnapshotId, SnapshotRepo,
     StrataError,
 };
 
@@ -101,12 +101,14 @@ fn live_forks(core: &Core, parent: &SessionId) -> Result<Vec<(ForkRecord, Option
         let message = format!("no session {parent}");
         return Err(StrataError::new(Code::NoSuchSession, message).with_detail(detail));
     }
-    let message = format!("session {parent} has no forks to compare");
+    let message = format!(
+        "session {parent} has no forks to compare; take a snapshot of it, then git-strata fork --snapshot <ID> --ticket <NAME> for each attempt"
+    );
     Err(
         StrataError::new(Code::InvalidInput, message).with_detail(json!({
             "reason": "no_forks",
             "session": parent,
-            "fix": format!("git-strata snapshot create --session {parent}, then git-strata fork --snapshot <ID> --ticket <NAME> for each attempt"),
+            "fix": format!("git-strata snapshot create --session {parent}"),
         })),
     )
 }
@@ -407,7 +409,8 @@ enum Checks {
     None,
     /// The caller did not want them.
     NotAsked,
-    /// Nothing they look at differs from the start. For the start: in any fork.
+    /// Neither the repo nor its `check_siblings` differ from the start. For the
+    /// start: in any fork.
     NotNeeded,
     Ran {
         passed: bool,
@@ -452,13 +455,9 @@ struct Ran {
     deps: BTreeMap<RepoName, Option<DepsSetId>>,
 }
 
-/// What all states of a group are put together with, so that only they differ.
-struct Common {
-    /// The paths that any of them changes, for each repo.
-    changed: BTreeMap<RepoName, BTreeSet<RepoPath>>,
-    /// The siblings that no state has, for each repo whose checks are due.
-    siblings: BTreeMap<RepoName, Result<Vec<Supply>>>,
-}
+/// The siblings that no state of a group has, for each repo whose checks are
+/// due.
+type Siblings = BTreeMap<RepoName, Result<Vec<Supply>>>;
 
 /// The forks of one snapshot.
 struct Group {
@@ -483,9 +482,9 @@ impl Group {
         });
         let due: Vec<BTreeSet<RepoName>> = due.collect::<Result<_>>()?;
         let any: BTreeSet<RepoName> = due.iter().flatten().cloned().collect();
-        let common = self.common(s, &any);
+        let siblings = self.siblings(s, &any);
         let run = |state: &WorkState, due: &BTreeSet<RepoName>| {
-            checks(s, state, asked.then_some(due), &common, stop)
+            checks(s, state, asked.then_some(due), &siblings, stop)
         };
         let before = run(self.start(), &any)?;
         let mut forks = Vec::new();
@@ -507,21 +506,11 @@ impl Group {
 
     /// Found once, so that every state gets the same. All of them have the
     /// same repos.
-    fn common(&self, s: &Server<'_, '_>, due: &BTreeSet<RepoName>) -> Common {
-        let mut changed: BTreeMap<RepoName, BTreeSet<RepoPath>> = BTreeMap::new();
-        let states = self.forks.iter().map(|c| &c.now);
-        for (repo, at) in once(self.start()).chain(states).flatten() {
-            let paths = at.changes.states().into_keys().cloned();
-            changed.entry(repo.clone()).or_default().extend(paths);
-        }
-        let siblings = due.iter().map(|repo| {
-            let ready = |ctx: &strata_publish::Ctx| ready_siblings(ctx, self.start());
-            (repo.clone(), s.with_publish_ctx(repo, ready))
-        });
-        Common {
-            siblings: siblings.collect(),
-            changed,
-        }
+    fn siblings(&self, s: &Server<'_, '_>, due: &BTreeSet<RepoName>) -> Siblings {
+        let ready = |ctx: &strata_publish::Ctx| ready_siblings(ctx, self.start());
+        let found = due.iter();
+        let found = found.map(|repo| (repo.clone(), s.with_publish_ctx(repo, ready)));
+        found.collect()
     }
 }
 
@@ -531,7 +520,7 @@ fn checks(
     s: &Server<'_, '_>,
     state: &WorkState,
     due: Option<&BTreeSet<RepoName>>,
-    common: &Common,
+    siblings: &Siblings,
     stop: &Stop<'_>,
 ) -> Result<Ran> {
     let mut ran = Ran::default();
@@ -542,7 +531,7 @@ fn checks(
             _ if configured.is_empty() => Checks::None,
             None => Checks::NotAsked,
             Some(due) if !due.contains(repo) => Checks::NotNeeded,
-            Some(_) => match run(s, state, repo, common, stop, &mut ran.deps) {
+            Some(_) => match run(s, state, repo, siblings, stop, &mut ran.deps) {
                 Ok(checks) => checks,
                 Err(_) if stop.asked() => return Err(stop.error()),
                 // The next repo, and the next state, get their own chance.
@@ -555,26 +544,25 @@ fn checks(
 }
 
 /// Put `state` together and run the checks of `repo` in it. All its repos are
-/// there, as they are for a publish, so a check finds one that the
-/// configuration does not name too.
+/// there, so a check finds one that the configuration does not name too. A
+/// publish has the bases of the other repos beside the one it checks. Here they
+/// have their changes, which belong to what is compared.
 fn run(
     s: &Server<'_, '_>,
     state: &WorkState,
     repo: &RepoName,
-    common: &Common,
+    siblings: &Siblings,
     stop: &Stop<'_>,
     deps: &mut BTreeMap<RepoName, Option<DepsSetId>>,
 ) -> Result<Checks> {
     let core = s.core();
-    let siblings = common.siblings[repo].clone()?;
+    let siblings = siblings[repo].clone()?;
     let bench = Bench::open(&core.config.paths.root)?;
     for (other, at) in state {
-        let changed = &common.changed[other];
-        let place = |ctx: &strata_publish::Ctx| bench.place(ctx, at, changed);
+        let place = |ctx: &strata_publish::Ctx| bench.place(ctx, at);
         deps.insert(other.clone(), s.with_publish_ctx(other, place)?);
         stop.heed()?;
     }
-    bench.supply(&siblings)?;
     let needs = once(repo).chain(&repo_cfg(core, repo)?.check_siblings);
     let bare = needs.filter(|r| deps.get(*r).is_some_and(Option::is_none));
     let bare: Vec<&str> = bare.map(|r| r.as_str()).collect();
@@ -588,7 +576,10 @@ fn run(
             error: None,
         });
     }
-    let check = |ctx: &strata_publish::Ctx| bench.check(ctx, CHECK_LIMIT, &|| stop.asked());
+    let check = |ctx: &strata_publish::Ctx| {
+        bench.supply(ctx, &siblings)?;
+        bench.check(ctx, CHECK_LIMIT, &|| stop.asked())
+    };
     let runs = s.with_publish_ctx(repo, check)?;
     Ok(Checks::ran(runs.ok_or_else(|| stop.error())?))
 }

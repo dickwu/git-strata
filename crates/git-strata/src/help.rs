@@ -1209,10 +1209,11 @@ CHECKS
   fresh copy of all repos of the state, with their sealed dependencies. All checks
   of a repo run, also after a failure; one that takes 15 minutes is ended. Nothing
   is fetched or installed. The comparison ends when this command is killed.
-  checks.state: ran {passed, seconds, cpu_seconds, runs}; not_needed (nothing the
-  checks look at differs from the start); none (none configured); not_asked
-  (--no-checks); skipped {reason, message}: deps_not_sealed, or siblings_not_built
-  for a check_siblings repo that is not in the session and has no built base.
+  checks.state: ran {passed, seconds, cpu_seconds, runs}; not_needed (neither the
+  repo nor its check_siblings differ from the start); none (none configured);
+  not_asked (--no-checks); skipped {reason, message}: deps_not_sealed, or
+  siblings_not_built for a check_siblings repo that is not in the session and has no
+  built base.
   seconds is one run on a machine that does other work too; cpu_seconds is
   steadier. If speed decides, measure it yourself.
 

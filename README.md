@@ -902,7 +902,9 @@ the human pick.
   there side by side, in a fresh copy for the checks of each repo. So a check that failed
   before anyone changed anything is told from one that a fork broke. Nothing is fetched or
   installed: checks that need dependencies nobody has sealed yet, or a `check_siblings`
-  repo that is neither in the session nor built already, are `skipped`.
+  repo that is neither in the session nor built already, are `skipped`. A build cache
+  outside of that directory, such as a shared cargo target directory, does not mix two
+  forks up: every file counts as new, so each state is built again.
 - **What cannot be compared.** `comparable` is false when results may differ for another
   reason than the code, and `differs` names it: other dependencies than the start, content
   that no checkpoint can hold, checks that did not run. Forks of two snapshots are in two
@@ -914,6 +916,8 @@ the human pick.
   is ended after 15 minutes. One comparison at a time runs checks (`Busy`
   `compare_running`, which the CLI retries). It ends when the command that asked for it
   does.
+- A check that starts a helper which goes on without it, such as a build server, should
+  stop it at the end. The checks of the next state could otherwise ask the same one.
 
 ### Merging a fork
 

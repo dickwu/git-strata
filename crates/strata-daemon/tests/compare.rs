@@ -298,7 +298,7 @@ fn a_sibling_that_no_fork_has_is_not_built_for_a_comparison() {
         let state = (&why["state"], &why["reason"]);
         assert_eq!(state, (&json!("skipped"), &json!("siblings_not_built")));
         let fix = &why["error"]["detail"]["fix"];
-        assert_eq!(fix, "git-strata new --repo front builds it");
+        assert_eq!(fix, "git-strata new --repo front");
         assert_eq!(fx.sb.install_count(), installs);
         assert!(!bench(&fx).exists());
 

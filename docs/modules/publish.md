@@ -1005,10 +1005,11 @@ Tests: `tests/fork_base.rs`; the daemon's `tests/fork.rs` covers the RPCs.
 
 `Bench` runs the configured checks of a state that nobody publishes (daemon.md "Comparing
 forks"). The checks of one repo get a place in which all repos of the state are side by side,
-as for a publish, so they find also a repo that the configuration does not name. Every place
-is the same directory, `<root>/sessions/.strata-compare`, and empty at first. So nothing a
-check derives from its own path differs between two states, and none sees what those of
-another repo left behind.
+so they find also a repo that the configuration does not name. All of them have their
+changes there. (A publish puts the pinned bases of the other repos beside the one it checks,
+without what the session changed in them.) Every place is the same directory,
+`<root>/sessions/.strata-compare`, and empty at first. So nothing a check derives from its own
+path differs between two states, and none sees what those of another repo left behind.
 
 - `place` puts one repo there the way a publish stages it: a clone of its base with the
   sealed dependencies, the changes on top, and a git repository of its own that has them
@@ -1016,10 +1017,11 @@ another repo left behind.
   is sealed for those takes the place of the one from the base. The result is the set that
   is there now. `None` means that none is sealed; the caller then runs no check that looks at
   this repo. Nothing is ever installed.
-- **File times.** `changed` names the files that any of the compared states changes. They get
-  the time of this moment, also in a state that has them as the base does. A clone has the
-  times of its base, and to a build cache outside of the place such a file would look older
-  than what another state had built from it there.
+- **File times.** Everything in the clone of a base gets the time of this moment, except for
+  its `deps_dirs`, and the changes on top are newer still. A clone has the times of its base.
+  To a build cache outside of the place, such as cargo's `build.target-dir`, a file would then
+  look older than what another state, or an earlier comparison, built from its own version of
+  it. So every state is built anew there, which also makes their times comparable.
 - `supply` adds the `check_siblings` that the session does not have. `ready_siblings` finds
   them, once for all states: the base of the main tip that is known here. A publish would
   fetch the tip and build its base; here one that is not built is refused (`InvalidInput`

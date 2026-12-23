@@ -2089,7 +2089,7 @@ each other.
 | `repos.<repo>.install_inputs`, `packages` | The changed files that dependencies are installed from, at most 200 (`omitted.install_inputs`), and the packages they change (deps.md §5.13a) |
 | `repos.<repo>.left_out` | As `uncaptured` of a snapshot, and the kind `hidden`: files of the start that the fork changed and that no scan lists any more (session.md "Files no scan lists") |
 | `repos.<repo>.deps` | `{set, drift}`: the set its base has, and what no longer matches it |
-| `repos.<repo>.checks` | By `state`: `none` (none configured), `not_asked`, `not_needed` (nothing they look at differs from the start), `ran` with `{passed, seconds, cpu_seconds, runs}`, or `skipped` with `{reason, message, error?}` |
+| `repos.<repo>.checks` | By `state`: `none` (none configured), `not_asked`, `not_needed` (neither the repo nor its `check_siblings` differ from the start), `ran` with `{passed, seconds, cpu_seconds, runs}`, or `skipped` with `{reason, message, error?}` |
 
 `runs[]` has for each line of `checks` the `command`, `passed`, `exit_code` or `signal`,
 `timed_out`, `seconds`, `cpu_seconds`, and the end of its output unless it passed.

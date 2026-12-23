@@ -5,16 +5,15 @@
 
 mod support;
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use strata_gitio::remote_ref;
 use strata_publish::{Bench, CheckRun, ready_siblings};
 use strata_session::{Layout, RepoState, SnapshotAsk, SnapshotTrackers, WorkState};
-use strata_types::{Code, CommitOid, DepsSetId, RepoPath, SessionId};
+use strata_types::{Code, CommitOid, DepsSetId, SessionId};
 use support::*;
 
 const LONG: Duration = Duration::from_secs(60);
@@ -38,19 +37,9 @@ fn work(f: &Fx, session: &SessionId) -> WorkState {
 }
 
 fn place(f: &Fx, bench: &Bench, at: &RepoState) -> Option<DepsSetId> {
-    place_among(f, bench, at, &BTreeSet::new())
-}
-
-/// `changed` is what any of the compared states changes.
-fn place_among(
-    f: &Fx,
-    bench: &Bench,
-    at: &RepoState,
-    changed: &BTreeSet<RepoPath>,
-) -> Option<DepsSetId> {
     let (deps, sessions) = (f.deps_ctx("tool"), f.sessions());
     let ctx = f.ctx(&deps, &sessions);
-    bench.place(&ctx, at, changed).unwrap()
+    bench.place(&ctx, at).unwrap()
 }
 
 fn check(f: &Fx, bench: &Bench, limit: Duration, stop: bool) -> Option<Vec<CheckRun>> {
@@ -138,33 +127,56 @@ fn other_install_inputs_get_the_set_that_is_sealed_for_them() {
     assert_eq!(f.sb.install_count(), installs);
 }
 
-/// A build cache that lives outside of the place compares times. Without a new
-/// one, a file that only another state changed looks older than what was built
-/// from it there.
+fn time(path: &Path) -> SystemTime {
+    fs::symlink_metadata(path).unwrap().modified().unwrap()
+}
+
+/// What of `repo` in the place is older than `moment`.
+fn older(f: &Fx, repo: &str, moment: SystemTime) -> Vec<String> {
+    let repo = dir(f).join(repo);
+    let inside = snapshot(&repo).into_iter().map(|entry| entry.0);
+    let all = inside.chain([String::new()]);
+    all.filter(|path| time(&repo.join(path)) < moment).collect()
+}
+
+fn assert_only_deps(paths: &[String]) {
+    assert!(
+        paths.contains(&"node_modules/x/index.js".into()),
+        "{paths:?}"
+    );
+    let deps = |path: &String| path.starts_with("node_modules");
+    assert!(paths.iter().all(deps), "{paths:?}");
+}
+
+/// A build cache that lives outside of the place compares times. With those of
+/// the base, a file would look older than what another state, or an earlier
+/// comparison, built from its own version of it.
 #[test]
-fn a_file_that_any_state_changes_is_new_in_each_of_them() {
+fn a_state_is_newer_than_what_was_built_before() {
     let f = Fx::with(&["tool"]);
     let edited = f.new_session(&["tool"]);
-    let edits: [(&str, &[u8]); 2] = [("src/index.ts", b"edited\n"), ("src/new.ts", b"new\n")];
-    f.edit(&edited, "tool", &edits);
-    let edited = state(&f, &edited);
-    let changed: BTreeSet<RepoPath> = edited.changes.states().into_keys().cloned().collect();
-    assert_eq!(changed.len(), 2);
-    let plain = state(&f, &f.new_session(&["tool"]));
-
+    f.edit(&edited, "tool", &[("src/index.ts", b"edited\n")]);
+    let states = [
+        state(&f, &edited),
+        state(&f, &f.new_session(&["tool"])),
+        state(&f, &edited),
+    ];
     let tool = dir(&f).join("tool");
-    let time = |path: &str| fs::metadata(tool.join(path)).unwrap().modified().unwrap();
-    let bench = Bench::open(&f.root()).unwrap();
-    place_among(&f, &bench, &edited, &changed);
-    let built = SystemTime::now();
-    drop(bench);
-    let bench = Bench::open(&f.root()).unwrap();
-    place_among(&f, &bench, &plain, &changed);
-    assert!(time("src/index.ts") >= built, "it is not as it was built");
-    assert!(time("package.json") < built, "no state changes this one");
-    let status = f.sb.git(&tool, &["status", "--porcelain"]);
-    assert_eq!(status, "", "only the time is another");
-    drop(bench);
+    for (at, status) in states
+        .iter()
+        .zip(["M  src/index.ts", "", "M  src/index.ts"])
+    {
+        let built = SystemTime::now();
+        let bench = Bench::open(&f.root()).unwrap();
+        place(&f, &bench, at);
+        assert_only_deps(&older(&f, "tool", built));
+        assert_eq!(f.sb.git(&tool, &["status", "--porcelain"]), status);
+        // What the state itself changes is newer than the rest, as for a
+        // publish.
+        let newer = time(&tool.join("src/index.ts")) > time(&tool.join("package.json"));
+        assert_eq!(newer, !status.is_empty());
+        drop(bench);
+    }
 }
 
 #[test]
@@ -228,7 +240,9 @@ fn siblings_are_put_beside_the_repo_if_they_are_built() {
         (e.code, reason(&e)),
         (Code::InvalidInput, Some("siblings_not_built"))
     );
-    assert_eq!(e.detail.unwrap()["missing"], serde_json::json!(["admin"]));
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["missing"], serde_json::json!(["admin"]));
+    assert_eq!(detail["fix"], "git-strata new --repo admin");
     assert_eq!(f.main_snap("admin"), refs, "nothing is fetched");
     assert_eq!(f.sb.install_count(), installs);
 
@@ -244,7 +258,9 @@ fn siblings_are_put_beside_the_repo_if_they_are_built() {
     assert_eq!(ready[0].src, f.store().base_dir(&base));
     let bench = Bench::open(&f.root()).unwrap();
     place(&f, &bench, &at[&f.rn("tool")]);
-    bench.supply(&ready).unwrap();
+    let built = SystemTime::now();
+    bench.supply(&ctx, &ready).unwrap();
+    assert_only_deps(&older(&f, "admin", built));
     let runs = check(&f, &bench, LONG, false).unwrap();
     assert!(runs[0].passed, "{runs:?}");
     assert!(!dir(&f).join("admin/later.txt").exists());

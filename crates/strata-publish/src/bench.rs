@@ -12,11 +12,12 @@
 //! No workspace is read or written, and nothing is ever fetched or installed.
 
 use std::collections::BTreeSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde_json::json;
-use strata_apfs::FileMeta;
+use strata_apfs::{FileKind, IoSide};
 use strata_session::{RepoState, WorkState};
 use strata_types::{Code, DepsSetId, RepoName, RepoPath, StrataError};
 
@@ -59,21 +60,15 @@ impl Bench {
         })
     }
 
-    /// Put `ctx.repo` in its place. `changed` are the paths that any of the
-    /// compared states changes. Gives the dependency set that is there now,
+    /// Put `ctx.repo` in its place. Gives the dependency set that is there now,
     /// `None` when no set is sealed for the install inputs the state has.
-    pub fn place(
-        &self,
-        ctx: &Ctx,
-        at: &RepoState,
-        changed: &BTreeSet<RepoPath>,
-    ) -> Result<Option<DepsSetId>> {
+    pub fn place(&self, ctx: &Ctx, at: &RepoState) -> Result<Option<DepsSetId>> {
         let repo = ctx.repo.as_str();
         let worktree = self.dir.join(repo);
         let from = ctx.store.base_dir(&at.base);
         strata_apfs::clone_tree_rooted(&from, &self.dir, &RepoPath::try_from(repo.to_owned())?)?;
+        renew(&worktree, &ctx.cfg.deps_dirs)?;
         strata_overlay::project(ctx.store, &at.changes, &worktree)?;
-        renew(&worktree, changed)?;
         let gitdir = self.dir.join(format!(".git-{repo}"));
         ctx.git.attach_staging(&worktree, &gitdir, &at.head)?;
         let own: Vec<RepoPath> = at.changes.states().into_keys().cloned().collect();
@@ -82,8 +77,13 @@ impl Bench {
     }
 
     /// Put the siblings that the session does not have beside its repos.
-    pub fn supply(&self, siblings: &[Supply]) -> Result<()> {
-        clone_supplies(siblings, &self.dir).map_err(|missing| missing.cause)
+    pub fn supply(&self, ctx: &Ctx, siblings: &[Supply]) -> Result<()> {
+        clone_supplies(siblings, &self.dir).map_err(|missing| missing.cause)?;
+        for Supply { repo, .. } in siblings {
+            let (cfg, _) = ctx.sessions.repo_handles(repo)?;
+            renew(&self.dir.join(repo.as_str()), &cfg.deps_dirs)?;
+        }
+        Ok(())
     }
 
     /// Run every configured check of `ctx.repo`, also after one that failed.
@@ -98,7 +98,7 @@ impl Bench {
         let cwd = self.dir.join(ctx.repo.as_str());
         let tmp = check_tmp_dir(&cwd).map_err(|e| {
             let at = self.dir.join(CHECK_TMP_DIR);
-            strata_apfs::classify_io_error(&e, strata_apfs::IoSide::Write, &at)
+            strata_apfs::classify_io_error(&e, IoSide::Write, &at)
         })?;
         let site = Site {
             cwd: &cwd,
@@ -121,26 +121,25 @@ impl Drop for Bench {
     }
 }
 
-/// Give the files of `changed` that are there the time of this moment. A copy
-/// of a base has the times of the base. To a build cache outside of the place,
-/// a file that another state changed would look older than what was built from
-/// it there, and the check would run what the other state built.
-fn renew(worktree: &Path, changed: &BTreeSet<RepoPath>) -> Result<()> {
-    let now = FileMeta {
-        mtime: Some(SystemTime::now()),
-        ..FileMeta::default()
-    };
-    for path in changed {
-        match strata_apfs::open_rooted_file(worktree, path) {
-            Ok(file) => strata_apfs::set_file_meta(&file, &now)?,
-            // This state does not have it, or not as a file.
-            Err(e)
-                if matches!(
-                    e.code,
-                    Code::NoSuchPath | Code::NotDirectory | Code::NotFile | Code::IsDirectory
-                ) => {}
-            Err(e) => return Err(e),
+/// Give everything in the copy of a base the time of this moment, except for
+/// the dependencies. The copy has the times of the base. But a build cache that
+/// is somewhere else, such as cargo's `build.target-dir`, outlives the place. To
+/// that, a file would look older than what another state, or an earlier
+/// comparison, built from its own version of it, and the check would run what
+/// was built there.
+fn renew(copy: &Path, deps_dirs: &[RepoPath]) -> Result<()> {
+    let ours = |path: &Path| deps_dirs.iter().all(|dir| path != Path::new(dir.as_str()));
+    let mut paths = vec![copy.to_owned()];
+    for entry in strata_apfs::walk(copy, &ours) {
+        let (path, attrs) = entry?;
+        if matches!(attrs.kind, FileKind::File | FileKind::Dir) {
+            paths.push(copy.join(path.as_str()));
         }
+    }
+    let now = SystemTime::now();
+    for path in &paths {
+        let set = File::open(path).and_then(|file| file.set_modified(now));
+        set.map_err(|e| strata_apfs::classify_io_error(&e, IoSide::Write, path))?;
     }
     Ok(())
 }
@@ -168,7 +167,7 @@ pub fn ready_siblings(ctx: &Ctx, state: &WorkState) -> Result<Vec<Supply>> {
         return Ok(ready);
     }
     let message = format!(
-        "the checks of {} need {} beside it, and no base of the main tip is built; a comparison builds none",
+        "the checks of {} need {} beside it, and no base of the main tip is built; a comparison builds none, but a session with it does",
         ctx.repo,
         missing.join(", ")
     );
@@ -177,7 +176,7 @@ pub fn ready_siblings(ctx: &Ctx, state: &WorkState) -> Result<Vec<Supply>> {
             "reason": "siblings_not_built",
             "repo": ctx.repo,
             "missing": missing,
-            "fix": format!("git-strata new --repo {} builds it", missing.join(" --repo ")),
+            "fix": format!("git-strata new --repo {}", missing.join(" --repo ")),
         })),
     )
 }
