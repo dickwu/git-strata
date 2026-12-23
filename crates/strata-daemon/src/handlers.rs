@@ -30,12 +30,14 @@ use strata_types::{
 
 use crate::confirm_flow::{needs_confirm, recheck, require_validated};
 use crate::fetch_after::{alert_attach, report_guard_disabled};
+use crate::first_gc::FirstGc;
 use crate::locks::{self, RequestScope};
+use crate::pass_log;
 use crate::resolve;
 use crate::rpc::{Params, Reply, Request};
 use crate::startup::{Core, Daemon};
 use crate::track::{self, drop_tracker, prepare_tool_call};
-use crate::{DaemonWarning, GC_KEEP, Result, RpcReject, STORE_GC_KEEP};
+use crate::{DaemonWarning, Result, RpcReject, STORE_GC_KEEP};
 
 thread_local! {
     /// The handler is about to call (or is inside) a lower-layer function
@@ -546,11 +548,8 @@ impl<'a> Trackers<'a> {
             if core.locks.is_shut_down() {
                 break;
             }
-            match core
-                .locks
-                .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
-            {
-                Ok(()) => gc.push(json!({ "repo": repo.as_str(), "ok": true })),
+            match pass_log::gc_repo(core, repo) {
+                Ok(_) => gc.push(json!({ "repo": repo.as_str(), "ok": true })),
                 Err(e) => {
                     gc.push(json!({ "repo": repo.as_str(), "ok": false, "error": json_of(&e) }))
                 }
@@ -807,12 +806,14 @@ fn reconcile_loop(d: &Daemon<'_>, trackers: &Trackers<'_>, stop: &dyn Fn() -> bo
 }
 
 /// rm-followups §1.6 T2 on its own thread (started by `serve`, so after
-/// startup's recover and reconstruction): one [`catch_up_pass`] at once,
-/// then one every `opts.catch_up_every` until `stop` (checked every 20 ms).
-/// A panicking pass is logged, not fatal.
+/// startup's recover and reconstruction): each repo's first gc ([`FirstGc`])
+/// and one [`catch_up_pass`] at once, then one every `opts.catch_up_every`
+/// until `stop` (checked every 20 ms). A panicking pass is logged, not fatal.
 fn catch_up_loop(d: &Daemon<'_>, stop: &dyn Fn() -> bool) {
     let every = d.core.opts.catch_up_every;
+    let mut first_gc = FirstGc::new(d.core);
     loop {
+        first_gc.run(d.core, stop);
         if stop() {
             return;
         }
@@ -1659,12 +1660,13 @@ impl<'d, 'a> Server<'d, 'a> {
                         .collect();
                     if let Value::Object(m) = &mut pv {
                         m.insert("orphans".into(), json!(orphans));
-                        // next-gc: the queue gc already staged, with sizes from
-                        // du's cache (a scan may still be pending: `pending`).
+                        // next-gc: the queue gc already staged, with the sizes du
+                        // has of it (none for the `unmeasured` entries).
                         let q = self.d.du.report(false)["store"]["trash_purge"].clone();
                         m.insert("trash_purge".into(), json!({
                             "entries": q["entries"], "logical": q["logical"],
                             "allocated": q["allocated"], "pending": q["pending"],
+                            "unmeasured": q["unmeasured"],
                         }));
                     }
                     return Ok(json!({ "dry_run": true, "preview": pv }));
@@ -1681,10 +1683,11 @@ impl<'d, 'a> Server<'d, 'a> {
                 writing();
                 let sweep = self.d.sessions.sweep_orphans(None);
                 for o in &sweep.retired {
-                    tracing::warn!(path = %o.path.display(), trash = %o.trash.display(), "gc retired an orphan session directory");
+                    let (path, trash) = (o.path.display(), o.trash.display());
+                    core.warnings.log(&format!("gc orphans: {path} is now {trash}"));
                 }
                 for w in &sweep.warnings {
-                    tracing::warn!(error = %w.message, "gc orphan skipped");
+                    core.warnings.log(&format!("gc orphans: {}", pass_log::failure(w)));
                 }
                 let orphans: Vec<Value> =
                     sweep.retired.iter().map(|o| json!({ "path": o.path, "trash": o.trash })).collect();
@@ -1692,10 +1695,8 @@ impl<'d, 'a> Server<'d, 'a> {
                 let mut done = Vec::new();
                 let mut skipped = Vec::new();
                 for repo in repos {
-                    match core.locks.with_repo(&repo, || {
-                        writing();
-                        core.store.gc_repo(&repo, GC_KEEP)
-                    }) {
+                    writing();
+                    match pass_log::gc_repo(core, &repo) {
                         Ok(rep) => done.push(json!({ "repo": repo.as_str(), "report": json_of(&rep) })),
                         Err(e) if e.code == Code::Busy => {
                             skipped.push(json!({ "repo": repo.as_str(), "error": json_of(&e) }))
@@ -1711,7 +1712,9 @@ impl<'d, 'a> Server<'d, 'a> {
                     writing();
                     // next-gc: the trash step only stages; the purger thread
                     // deletes (no gc lock held for the deletion).
-                    let rep = core.store.gc_with_purge(STORE_GC_KEEP, &trash_refs(core), false)?;
+                    let rep = pass_log::logged(core, "gc --store", || {
+                        core.store.gc_with_purge(STORE_GC_KEEP, &trash_refs(core), false)
+                    })?;
                     core.purger.kick();
                     return Ok(json!({
                         "done": done,
@@ -1726,7 +1729,9 @@ impl<'d, 'a> Server<'d, 'a> {
                     writing();
                     // next-gc: O(1) renames into store/trash-purge/, then the
                     // purger thread deletes without a repo or gc lock.
-                    let st = core.store.trash_stage(&trash_refs(core), p.purge_now)?;
+                    let st = pass_log::logged(core, "gc trash", || {
+                        core.store.trash_stage(&trash_refs(core), p.purge_now)
+                    })?;
                     core.purger.kick();
                     Some(json!({
                         "removed": 0,
@@ -1994,7 +1999,7 @@ impl<'d, 'a> Server<'d, 'a> {
             for w in &r.warnings {
                 tracing::warn!(session = %s, error = %w.message, "rm orphan sweep");
             }
-            self.d.du.on_remove(s.as_str());
+            self.d.du.on_remove(s.as_str(), &r.trash);
             Ok(r)
         });
         (removed, upstream)

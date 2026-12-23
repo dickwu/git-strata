@@ -905,6 +905,9 @@ backoff. Keys are shared per immutable tree within each pass and recomputed
 with the current toolchain/install identity on the next pass. Exports and keys
 are prepared outside the repo lock; the locked reconcile rechecks the tip and
 uses `observe_main_locked`. No locked helper acquires the repo lock again.
+The pending rows of all sessions are written at once, with
+`Store::change_pending`, after each session has been looked at. When one of them
+fails, the changes for those before it are written and the error is returned.
 
 For a blocking conflict, T2 compares the last projection's inputs outside
 the locks. A new target alone leaves the timer intact. A change to a

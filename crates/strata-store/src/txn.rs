@@ -35,7 +35,9 @@ impl Store {
     /// L2, with its connection ready for a new transaction.
     fn lock_writer(&self) -> Result<MutexGuard<'_, Connection>> {
         self.writable()?;
+        self.writer.waiting.fetch_add(1, Ordering::SeqCst);
         let db = self.db.lock().unwrap_or_else(|p| p.into_inner());
+        self.writer.waiting.fetch_sub(1, Ordering::SeqCst);
         // Re-check under L2: another writer may have poisoned us meanwhile.
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(poisoned());
@@ -64,6 +66,7 @@ impl Store {
         op: &str,
         f: impl FnOnce(&Connection) -> Result<Tx<T>>,
     ) -> Result<T> {
+        let _hold = self.writer.hold(op);
         db.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| sql(e, op, NOT_WRITTEN))?;
         let out = f(db);

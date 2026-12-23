@@ -312,7 +312,7 @@ plist; installing it is a human step. Its content (from
 
 | Command | What it does | Result |
 | --- | --- | --- |
-| `git-strata daemon status` | Asks the socket; never fails for a down daemon or missing config | `{running, socket, session?, holders:[], unknown_publishes:[], alerts:[], config?:{generation,hash,loaded_at,last_attempt,restart_required}, version?, pid?, started?, activity?, busy?, volume?, scan?, draining?, inflight?, store_schema?, handover?}` |
+| `git-strata daemon status` | Asks the socket; never fails for a down daemon or missing config | `{running, socket, session?, holders:[], unknown_publishes:[], alerts:[], config?:{generation,hash,loaded_at,last_attempt,restart_required}, version?, pid?, started?, activity?, busy?, volume?, scan?, draining?, inflight?, store_schema?, store_writer?, handover?}` |
 | `git-strata daemon start` | Bootstraps an unloaded agent or kickstarts a loaded, stopped agent | `{}` on start, `{already:true}` if running. `InvalidInput` `no_plist` if the plist is missing. A disabled agent returns `Unsupported` (`agent_disabled`). Open GIT STRATA to finish an app update if one is in progress. See `foreign_home` / `foreign_agent` below. |
 | `git-strata daemon stop` | `launchctl bootout`, then waits up to 10 s for launchd to confirm the label is absent | `{}` after unload or `{already:true}` if absent. `Unknown` `launchctl` at `step: print` for a failed initial probe or `step: bootout_wait` on timeout. Waits at most 75 s for a launch GIT STRATA has in flight; then (or at once if that launchctl outlived the app's limit, or if the app held the launch gate for all of its 30 s wait: `ahead_of_launch: launch_gate_held`) it stops anyway and re-checks for 15 s, adding `ahead_of_launch`, `rebootouts` and, if the launch is still running, `launch_child_running: true` (run `daemon stop` again if the daemon comes back). A failed check for that launchctl past the limit still re-checks (`ahead_of_launch: launch_child_unknown`, `launch_child_unknown: true`). Each re-check bootout waits for launchd to confirm the unload, and a job still loaded when the re-check ends is `step: bootout_wait`, never success. See `foreign_home` / `foreign_agent` below. |
 
@@ -323,6 +323,19 @@ to finish or cancel it. The App manages the drain lease.
 Workers advertising `daemon.seal_check` also report `seal_check`: `{idle, blockers, more}`, the same
 test a seal runs, naming each request, background pass or lock that would make it refuse (`not_idle`
 carries the same `blockers`).
+
+Workers advertising `daemon_status.store_writer` also report `store_writer`:
+`{op, since, elapsed_ms, waiting}`. Everything the daemon records goes through
+one writer, so when commands hang this names the operation they wait for
+(`gc_repo`, for example), how long it has been at it, and how many writes wait.
+`op`, `since` and `elapsed_ms` are null while nothing is written. The daemon
+also prints a line to `daemon.err.log` when one write takes 5 s, and one for
+every gc and archive pass with what it removed or why it failed.
+
+The daemon runs a gc of every repo on its own, soon after it has started and
+then every hour. It moves base generations and dependency sets that are older
+than 14 days and that no session uses to the trash. Commands are answered
+meanwhile, also right after a restart.
 
 Workers advertising `daemon.handover` also report `handover`. It is null when
 idle. During parking it shows the target worker PID, how many requests are
@@ -1358,8 +1371,8 @@ at or after your request confirms the sweep. `running` stays true while a
 refresh is owed, also while an update, restart or move holds the scan back
 (`data.scan.paused` is true then). A cancel or a daemon restart ends the scan
 without that sweep. Every figure carries `as_of`
-(when its measurement finished) plus `stale` / `pending` unit counts. Read-only; needs
-the daemon.
+(when its measurement finished) plus `stale` / `pending` / `unmeasured` unit counts.
+Read-only; needs the daemon.
 
 `data.scan` reports the background pass: `running` (a pass runs or a full
 sweep is owed), `paused` (none runs now, yet a sweep is owed or units wait;
@@ -1414,6 +1427,14 @@ Trash: `store.trash.eligible` = entries older than 1 h, with
 them, except entries a session, workspace, deps staging, move intent,
 alternates file or worktree link still names (reported as refused on
 stderr). Before 2026-10-26 nothing emptied `store/trash`.
+
+Only `--refresh` measures trash, and what it could not measure is tried again
+after 10 minutes. What `rm` and `gc` put there keeps its size if that was still up
+to date; any other entry counts as `unmeasured`, and every figure leaves it out,
+`reclaim_min` and `reclaim_max` too. Trash sizes do not expire, so the `as_of` of
+`total` and `store.all` ignores them. Daemons that do not list the feature
+`du.trash_on_request` measure new trash on the next read and all of it again every
+7 days.
 
 Store-wide gc is opt-in: `git-strata gc --store --dry-run` reports what it
 would reclaim (rows and checkpoints of sessions removed more than 30 days

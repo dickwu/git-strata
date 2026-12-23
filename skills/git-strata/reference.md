@@ -77,7 +77,7 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `mark` | `--session <S>` (required), `done [--note TEXT]` or `active`, `[--agent NAME]` | no | no | `{session, mark}`; asks nothing, and a done session can be auto-closed later (`git-strata mark --help`); requires `session.mark`; note 1–2000 UTF-8 bytes, tab/newline allowed; active clears metadata |
 | `rm` | `--session <S>` (required), `--discard` | `--discard`: yes + confirm | no | `RemoveReport` (`data.regenerable`: paths kept under the pinned `rm.regenerable`); A full publish closes the session; run this when `data.auto_close` says it is yours. `Dirty`: mark done and report unpublished work; nothing removed, `detail.repos` / `untracked_repos` / `unresolved`; `Dirty` `changed_during_remove`: retry |
 | `gc` | `--store` (also the store-wide gc: sessions removed over 30 days ago, their checkpoints and blobs, decided proposals, store/tmp, blob scrub; of archived sessions only the blobs), `--dry-run` (with `--store`: report only). Plain `gc` also empties `store/trash` entries older than 1 h that nothing names; refused/stuck on stderr. Agents run it only when the human asks, never after `Unknown` | no | no | `{}`; `--store`: `{store: report}`; `--store --dry-run`: `{dry_run:true,preview:{...}}` |
-| `du` | `--refresh` (re-size everything in the background; returns at once) | no | no | `{root,now,total,store{all,db,blobs,tmp,other,trash{...,entries,eligible{entries,reclaim_min,reclaim_max},young,floor_secs,gc}},bases{all,repos},deps{all,repos},sessions{all,list[{session,savings,...}]},savings{live,cumulative},scan{running,paused,started,active,done,queued,full,failed,unresolved,last_full},took_ms}`; `scan.unresolved`: one `{unit,error,at}` per unit whose last measurement failed (`failed` is the history); every figure `{logical,allocated,private,shared,files,exact,errors,units,stale,pending,complete,as_of}` |
+| `du` | `--refresh` (re-size everything in the background; returns at once) | no | no | `{root,now,total,store{all,db,blobs,tmp,other,trash{...,entries,eligible{entries,reclaim_min,reclaim_max},young,floor_secs,gc}},bases{all,repos},deps{all,repos},sessions{all,list[{session,savings,...}]},savings{live,cumulative},scan{running,paused,started,active,done,queued,full,failed,unresolved,last_full},took_ms}`; `scan.unresolved`: one `{unit,error,at}` per unit whose last measurement failed (`failed` is the history); every figure `{logical,allocated,private,shared,files,exact,errors,units,stale,pending,unmeasured,complete,as_of}` |
 | `daemon start` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after bootstrapping an unloaded agent or kickstarting a loaded, stopped agent. `{already:true}` if running. `Unsupported` with `detail.reason = "agent_disabled"` means the human should open GIT STRATA to finish the update if one is in progress. |
 | `daemon stop` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after launchd confirms the service is unloaded. `{already:true}` if already unloaded. A stop that went ahead of an app launch still in flight (bounded at 75 s) adds `ahead_of_launch`, `rebootouts` and maybe `launch_child_running`. |
 | `daemon status` | — | no | yes | `{running,socket,session?,holders:[],unknown_publishes:[],alerts:[],alerts_at?:[],pins_meta?:{},config?:{generation,hash,loaded_at,last_attempt,restart_required},version?,pid?,started?,activity?:[],busy?:{total,recent,truncated},volume?:{free,size,as_of,path?,mount?,name?}\|null,scan?:{running,active,queued,done,full,unresolved_n}}` |
@@ -105,6 +105,13 @@ Workers with `daemon.request_stop` mark a `grep` or `files` row (in `inflight` a
 blocker) `orphaned: true` once its client has closed the connection, and `stopping: true` once a
 drain, handover or daemon shutdown told that orphaned request to stop. Such a row stays until its handler returns. A request
 whose client is still connected is never stopped.
+
+Workers with `daemon_status.store_writer` also return `data.store_writer`
+(`{op, since, elapsed_ms, waiting}`): the store operation every other write waits
+for, and how many do. Read it when commands hang: a large `elapsed_ms` with
+`waiting` above 0 is a slow daemon operation such as `gc_repo`, not a fault of
+your command. Wait, or tell the human; do not repeat the command. `op`, `since`
+and `elapsed_ms` are null while nothing is written.
 
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
@@ -393,6 +400,11 @@ size); `shared` = allocated - private. A unit's real cost lies between
 session shares its blocks, and Time Machine snapshots can hold freed blocks.
 `savings.live` = logical - private of live sessions; `savings.cumulative`
 counts only sessions recorded since `since` (earlier: unknown).
+Only `--refresh` measures trash (what it could not measure is tried again after
+10 min). `unmeasured` counts the trash entries without a size, which every figure
+leaves out; no scan is coming for them, so do not wait for it to drop. Trash sizes
+do not expire, so the `as_of` of `total` and `store.all` ignores them. Without the
+feature `du.trash_on_request` they count as `pending`.
 `store.trash.eligible` is what `git-strata gc` would try to delete; agents do
 not run `gc` unless asked. `gc` only renames eligible trash into
 `store/trash-purge`; the daemon deletes in the background (`daemon status`

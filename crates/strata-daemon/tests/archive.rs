@@ -39,6 +39,14 @@ fn data(reply: Value) -> Value {
     reply["data"].clone()
 }
 
+/// How many archive passes said `what` on stderr.
+fn pass_lines(fx: &Dfx, what: &str) -> usize {
+    let lines = fx.alerts().into_iter();
+    lines
+        .filter(|l| l.contains(" store archive: ") && l.contains(what))
+        .count()
+}
+
 fn serve<T>(core: &Core, f: impl FnOnce(&Server<'_, '_>) -> T) -> T {
     let daemon = Daemon::start(core).unwrap();
     let trackers = Trackers::new(core);
@@ -340,6 +348,7 @@ fn archive_run_archives_cold_and_skips_active_and_inflight_publishes() {
         ));
         assert_eq!(rep["archived_sessions"], 1);
         assert_eq!(rep["open_shards"], 0);
+        assert_eq!(pass_lines(&fx, "archived_sessions=1"), 1);
 
         let list = data(call(server, "archive_list", json!({})));
         let ids: Vec<&str> = list["sessions"]
@@ -409,6 +418,8 @@ fn background_auto_archiver_sweeps_after_ready_and_evicts_idle_shards() {
             strata_daemon::client::call(&sock, method, params).unwrap()
         };
 
+        // A sweep that meets a gc waits for its next round.
+        fx.wait_first_gc("tool");
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let st = rpc_call("archive_stats", json!({}));
@@ -440,8 +451,15 @@ fn background_auto_archiver_sweeps_after_ready_and_evicts_idle_shards() {
             std::thread::sleep(Duration::from_millis(100));
         }
 
+        // A pass that finds nothing is on record as well.
+        let line_deadline = Instant::now() + Duration::from_secs(60);
+        while pass_lines(&fx, "nothing to do") == 0 {
+            assert!(Instant::now() < line_deadline, "{:?}", fx.alerts());
+            std::thread::sleep(Duration::from_millis(50));
+        }
         stop.store(true, Ordering::SeqCst);
         h.join().unwrap().unwrap();
     });
+    assert_eq!(pass_lines(&fx, "archived_sessions=1"), 1);
     core.close().unwrap();
 }

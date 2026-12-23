@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::SystemTime;
 use strata_deps::{self as deps, ProposalState};
-use strata_store::{DepsAutoState, Health, Lifecycle, MoveState, PendingSource, ProposalDecision};
+use strata_store::{
+    DepsAutoState, Health, Lifecycle, MoveState, PendingChange, PendingSource, ProposalDecision,
+    SessionRecord,
+};
 use strata_types::{Code, CommitOid, DepsSetId, StrataError, SyncDeps, TreeOid};
 
 static NEXT_EXPORT: AtomicU64 = AtomicU64::new(0);
@@ -195,103 +198,116 @@ pub fn reconcile_locked(ctx: &deps::Ctx, p: &PreparedMain) -> Result<()> {
     refresh_ready(ctx)?;
     let apply = ctx.cfg.sync.deps == SyncDeps::Apply;
     let failed = install_failed(ctx, &p.deps)?;
-    for rec in ctx.store.sessions()? {
-        let id = &rec.manifest.id;
-        let (Some(ws), Some(state)) = (
-            rec.manifest.repos.get(ctx.repo),
-            rec.workspaces.get(ctx.repo),
-        ) else {
-            continue;
-        };
-        if rec.lifecycle != Lifecycle::Active
-            || !ws.tracked
-            || state.health != Health::Ok
-            || rec.scene.is_some()
-            || workspace_has_scene(ctx.store, id, ctx.repo, state.scene.is_some())?
-            || ctx.store.move_intents(id)?.iter().any(|m| {
-                m.repo == *ctx.repo && matches!(m.state, MoveState::Preparing | MoveState::Swapping)
-            })
+    // One write for all sessions. A write can have to wait for the store, and
+    // the caller keeps the repo from everyone else meanwhile.
+    let mut changes = Vec::new();
+    let decided: Result<()> = ctx.store.sessions()?.iter().try_for_each(|rec| {
+        if let Some(change) = pending_change(ctx, p, rec, apply, failed)? {
+            changes.push((rec.manifest.id.clone(), change));
+        }
+        Ok(())
+    });
+    // A session that fails takes nothing from those before it.
+    let written = ctx
+        .store
+        .change_pending(ctx.repo, &changes, SystemTime::now());
+    decided.and(written)?;
+    settle_auto(ctx)
+}
+
+/// What the tip `p` changes in the pending row of `rec`'s workspace. Under the
+/// repo lock, which the caller keeps until the change is written.
+fn pending_change(
+    ctx: &deps::Ctx,
+    p: &PreparedMain,
+    rec: &SessionRecord,
+    apply: bool,
+    failed: bool,
+) -> Result<Option<PendingChange>> {
+    let id = &rec.manifest.id;
+    let (Some(ws), Some(state)) = (
+        rec.manifest.repos.get(ctx.repo),
+        rec.workspaces.get(ctx.repo),
+    ) else {
+        return Ok(None);
+    };
+    if rec.lifecycle != Lifecycle::Active
+        || !ws.tracked
+        || state.health != Health::Ok
+        || rec.scene.is_some()
+        || workspace_has_scene(ctx.store, id, ctx.repo, state.scene.is_some())?
+        || ctx.store.move_intents(id)?.iter().any(|m| {
+            m.repo == *ctx.repo && matches!(m.state, MoveState::Preparing | MoveState::Swapping)
+        })
+    {
+        return Ok(None);
+    }
+    if let Some(row) = ctx.store.rebase_pending_of(id, ctx.repo)? {
+        if row.to_deps.is_some()
+            && row.head.as_deref() == Some(p.head.as_str())
+            && ws.head == p.head
         {
-            continue;
-        }
-        if let Some(row) = ctx.store.rebase_pending_of(id, ctx.repo)? {
-            if row.to_deps.is_some()
-                && row.head.as_deref() == Some(p.head.as_str())
-                && ws.head == p.head
-            {
-                if !apply
-                    || ws.base.deps == p.deps
-                    || failed
-                    || deps::classify_rollout(ctx, id, ws, &p.inputs)?.is_some()
-                {
-                    ctx.store.drop_pending(id, ctx.repo, row.rev)?;
-                } else {
-                    ensure_owner(ctx, ws, p)?;
-                    if row.to_deps.as_ref() != Some(&p.deps) {
-                        ctx.store.set_pending_to_deps(
-                            id,
-                            ctx.repo,
-                            row.rev,
-                            Some(p.deps.clone()),
-                            SystemTime::now(),
-                        )?;
-                    }
-                }
-            } else if row.source != PendingSource::Replay
-                && !row.unpushed
-                && row.reason != "publish_unfinished"
-                && let Some(head) = row
-                    .head
-                    .as_ref()
-                    .and_then(|h| CommitOid::try_from(h.clone()).ok())
-                && head != p.head
-                && ctx.git.is_ancestor(&head, &p.head)?
-            {
-                let keep = matches!(
-                    row.reason.as_str(),
-                    "open_files" | "recent_writes" | "conflicts"
-                );
-                crate::seams::hit(ctx.git, crate::seams::Point::BeforeMainTarget);
-                ctx.store.retarget_pending(
-                    id,
-                    ctx.repo,
-                    row.rev,
-                    &p.head,
-                    &p.tree,
-                    &ws.base,
-                    keep,
-                    SystemTime::now(),
-                )?;
-            }
-            continue;
-        }
-        let to_deps = if ws.head == p.head {
             if !apply
                 || ws.base.deps == p.deps
                 || failed
                 || deps::classify_rollout(ctx, id, ws, &p.inputs)?.is_some()
             {
-                continue;
+                return Ok(Some(PendingChange::Drop { rev: row.rev }));
             }
             ensure_owner(ctx, ws, p)?;
-            Some(p.deps.clone())
-        } else if ctx.git.is_ancestor(&ws.head, &p.head)? {
-            None
-        } else {
-            continue;
-        };
-        crate::seams::hit(ctx.git, crate::seams::Point::BeforeMainTarget);
-        ctx.store.enroll_main(
-            id,
-            ctx.repo,
-            &ws.base,
-            &p.head,
-            &p.tree,
-            to_deps,
-            SystemTime::now(),
-        )?;
+            if row.to_deps.as_ref() != Some(&p.deps) {
+                return Ok(Some(PendingChange::ToDeps {
+                    rev: row.rev,
+                    to_deps: Some(p.deps.clone()),
+                }));
+            }
+        } else if row.source != PendingSource::Replay
+            && !row.unpushed
+            && row.reason != "publish_unfinished"
+            && let Some(head) = row
+                .head
+                .as_ref()
+                .and_then(|h| CommitOid::try_from(h.clone()).ok())
+            && head != p.head
+            && ctx.git.is_ancestor(&head, &p.head)?
+        {
+            let keep_backoff = matches!(
+                row.reason.as_str(),
+                "open_files" | "recent_writes" | "conflicts"
+            );
+            crate::seams::hit(ctx.git, crate::seams::Point::BeforeMainTarget);
+            return Ok(Some(PendingChange::Retarget {
+                rev: row.rev,
+                head: p.head.clone(),
+                tree: p.tree.clone(),
+                from: ws.base.clone(),
+                keep_backoff,
+            }));
+        }
+        return Ok(None);
     }
-    settle_auto(ctx)
+    let to_deps = if ws.head == p.head {
+        if !apply
+            || ws.base.deps == p.deps
+            || failed
+            || deps::classify_rollout(ctx, id, ws, &p.inputs)?.is_some()
+        {
+            return Ok(None);
+        }
+        ensure_owner(ctx, ws, p)?;
+        Some(p.deps.clone())
+    } else if ctx.git.is_ancestor(&ws.head, &p.head)? {
+        None
+    } else {
+        return Ok(None);
+    };
+    crate::seams::hit(ctx.git, crate::seams::Point::BeforeMainTarget);
+    Ok(Some(PendingChange::Enroll {
+        from: ws.base.clone(),
+        head: p.head.clone(),
+        tree: p.tree.clone(),
+        to_deps,
+    }))
 }
 
 // An observation with an already-current deps_main (or no previous record)

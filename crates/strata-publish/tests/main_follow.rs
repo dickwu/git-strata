@@ -660,12 +660,21 @@ fn copy_session(
     tracked: bool,
     unknown: bool,
 ) -> strata_types::SessionId {
+    copy_session_with(f, s, name, unknown, |w| w.tracked = tracked)
+}
+fn copy_session_with(
+    f: &Fx,
+    s: &strata_types::SessionId,
+    name: &str,
+    unknown: bool,
+    change: impl Fn(&mut strata_types::WorkspaceState),
+) -> strata_types::SessionId {
     let mut m = f.store().session(s).unwrap().unwrap().manifest;
     m.id = strata_types::SessionId::try_from(name.to_owned()).unwrap();
     m.root = m.root.with_file_name(name);
     for (repo, w) in &mut m.repos {
         w.path = m.root.join(repo.as_str());
-        w.tracked = tracked;
+        change(w);
     }
     f.store().create_session(&m, SystemTime::now()).unwrap();
     let next = if unknown {
@@ -714,6 +723,47 @@ fn enroll_skips_untracked_workspace() {
     reconcile(&f);
     assert!(row(&f, &s).is_some());
     assert!(row(&f, &untracked).is_none());
+}
+#[test]
+fn all_sessions_follow_in_one_store_write() {
+    let f = fx();
+    let s = f.new_session(&["tool"]);
+    let all = [
+        s.clone(),
+        copy_session(&f, &s, "s-secondxx", true, false),
+        copy_session(&f, &s, "s-thirdxxx", true, false),
+    ];
+    advance(&f, false);
+    reconcile(&f);
+    // The commits of a pass that finds `gone` without a row.
+    let commits = |gone: &[strata_types::SessionId]| {
+        for s in gone {
+            let rev = row(&f, s).unwrap().rev;
+            assert!(f.store().drop_pending(s, &f.rn("tool"), rev).unwrap());
+        }
+        let before = f.store().sync_counts().wal_full;
+        reconcile(&f);
+        let made = f.store().sync_counts().wal_full - before;
+        assert!(all.iter().all(|s| row(&f, s).is_some()));
+        made
+    };
+    let none = commits(&[]);
+    assert_eq!(commits(&all[..1]), none + 1);
+    assert_eq!(commits(&all), none + 1);
+}
+#[test]
+fn a_session_that_fails_takes_nothing_from_those_before_it() {
+    let f = fx();
+    let s = f.new_session(&["tool"]);
+    let broken = copy_session_with(&f, &s, "s-brokenxx", false, |w| {
+        w.head = CommitOid::try_from("9".repeat(40)).unwrap();
+    });
+    advance(&f, false);
+    let d = f.deps_ctx("tool");
+    let ss = f.sessions();
+    assert!(main_follow::reconcile(&f.ctx(&d, &ss)).is_err());
+    assert!(row(&f, &s).is_some());
+    assert!(row(&f, &broken).is_none());
 }
 #[test]
 fn c2_consumes_row_and_next_reconcile_adds_deps_only() {

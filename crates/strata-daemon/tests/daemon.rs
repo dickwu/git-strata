@@ -8,6 +8,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::macos::fs::FileTimesExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -2219,6 +2220,13 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
     fs::write(old.join("x/f"), vec![7u8; 100_000]).unwrap();
     serving(&d, || {
         let id = new_session(&sock);
+        // An hour old: what the refresh finds is not its first size.
+        for dir in ["sessions", "sessions/.repos"] {
+            let dir = fs::File::open(root.join(dir).join(id.as_str())).unwrap();
+            let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            let times = fs::FileTimes::new().set_created(hour_ago);
+            dir.set_times(times).unwrap();
+        }
         let wait_idle = || {
             wait_for("du pass", || {
                 let r = ok(call(&sock, "du", json!({})));
@@ -2235,7 +2243,8 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
             .iter()
             .find(|s| s["session"] == json!(id.as_str()))
             .unwrap_or_else(|| panic!("{r:#}"));
-        assert!(s["logical"].as_u64().unwrap() > 0, "{s}");
+        let size = s["logical"].as_u64().unwrap();
+        assert!(size > 0, "{s}");
         assert!(s["as_of"].is_string());
         assert!(
             s["create_ms"].is_u64(),
@@ -2249,6 +2258,7 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
             "{t}"
         );
         assert_eq!(t["gc"], json!("git-strata gc"));
+        let trashed = t["logical"].as_u64().unwrap();
         assert_eq!(r["savings"]["cumulative"]["sessions"], json!(1), "{r:#}");
 
         ok(call(
@@ -2266,7 +2276,12 @@ fn du_sizes_sessions_records_new_and_rm_and_gc_empties_trash() {
             "{r:#}"
         );
         assert_eq!(r["savings"]["cumulative"]["removed"], json!(1), "{r:#}");
+        // The session's directories took their figures into the trash.
+        let t = &r["store"]["trash"];
+        assert_eq!(t["logical"], json!(trashed + size), "{t}");
+        assert_eq!(t["unmeasured"], json!(0), "{t}");
 
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         // next-gc: gc only stages (O(1) renames); the purger thread deletes
         assert!(g["trash"]["staged"].as_u64().unwrap() >= 1, "{g:#}");
@@ -2349,6 +2364,7 @@ fn store_gc_is_opt_in_and_previews_first() {
             "a dry run records no gc run"
         );
 
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null, "store": true })));
         assert!(g["store"]["trash_staged"].as_u64().unwrap() >= 1, "{g:#}");
         assert!(g["store"]["error"].is_null(), "{g:#}");
@@ -2402,6 +2418,7 @@ fn gc_and_startup_sweep_orphan_session_dirs() {
             "{g:#}"
         );
         assert!(!late.exists());
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         assert!(
             g["orphans"].as_array().is_none_or(|a| a.is_empty()),
@@ -3331,6 +3348,7 @@ fn gc_purge_now_and_no_trash_shapes() {
     fs::create_dir_all(young.join("x")).unwrap();
     fs::write(young.join("x/f"), b"y").unwrap();
     serving(&d, || {
+        fx.wait_first_gc("tool");
         let g = ok(call(&sock, "gc", json!({ "repo": null })));
         assert_eq!(
             (g["trash"]["staged"].clone(), g["trash"]["young"].clone()),

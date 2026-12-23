@@ -137,7 +137,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `chain_resolve` | `{ "repo": RepoName, "choice": ChainChoice, "shown"?: CommitOid \| null }` | 见 §5.5。`choice` 不是这三个变体名 → RPC `Failed` |
 | `config_reload` | `{}` | ReloadReport，见 Config catalog and reload |
 | `config_relax` | `{ "repo": RepoName, "shown"?: PinnedFlags \| null }` | `{pins_meta, warnings?}`。`shown` 在反序列化时可省略或为 null，但 handler 会以 `InvalidInput shown_required` 拒绝；支持 `config.reload` 的客户端必须发送展示的 flags。没有凭据字段。见 §5.5 |
-| `daemon_status` | `{ "verify": bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
+| `daemon_status` | `{ "verify": bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon_status.store_writer` 时另带 `store_writer`，见 Store writer and pass log。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
 | `du` | `{ "refresh": bool, "cancel": bool }`（都缺省 false；`cancel` 是 feature `du.cancel`） | 见 §5.12 |
 | `ports_ensure` | `{ "session": SessionId, "repo": RepoName }` | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
 | `ports_reassign` | `{ "session": SessionId, "repo": RepoName, "checked": u16 \| null }`（`checked`：cli 查过监听的那个 base，`null` 或缺省 = 它没看到租约；与事务里的租约不同时 `Busy lease_changed`，什么都不动） | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
@@ -437,7 +437,7 @@ value; workers should use the accessor for subsequent passes.
 6. `Store::open(paths.store(), checkouts)`，`checkouts` 是配置里的主 checkout。它自己看 `store/clean-shutdown`：标记不在就跑 `quick_check`，不是 `ok` 则返回 `Corrupt`。daemon 不另跑，返回 `Corrupt` 就不听 socket。不建 `daemon.clean`。
 7. 每个 repo `Git::open(主 checkout)`。`repo_id` 撞车 → `NameTaken`，不听 socket。
 8. `Sessions::open` 一次。之后不再开。
-9. `session::recover`。然后才 gc：每个 repo 依次，持该 repo 的写锁调 `gc_repo(repo, GC_KEEP)`，再放开。gc 失败记进告警，不因此不听 socket。
+9. `session::recover`。gc 要在它之后，但不在启动里跑：一个 repo 的 gc 可能要几分钟。开始听之后马上做（§5.9 的「启动后的第一次 gc」）。
 10. `open_publishes`：每一行 `PublishPhase::Running` 用 `set_publish_phase(id, Running, Unknown, None, now)` 改成 `Unknown`。然后逐个 repo 用本地的跟踪 ref 核对 `Unknown` 行（publish.md §6，不联网，只能证明落地）；剩下的由 `daemon_status` 从 store 报出。再看一遍没移除的会话的根目录，把发布已不在跑的 `.strata-publish-<repo>-<id>` 报成 `PublishStagingLeft`。不调用 `git push`，不重放。
 11. 隔离区非空，或 `worktrees` 不是目录 → `Quarantine` 告警，stderr 一行。
 12. 然后才 bind socket、听。
@@ -453,7 +453,7 @@ value; workers should use the accessor for subsequent passes.
 - 日志：第一次出错写一行（带错误原文、第几次、多久后重试）；之后只在错误变了，或每 10 分钟提醒一次时再写。成功时写一行 `store available after N attempts`。
 - 第一次尝试**之前**就 bind socket（review P1-6，D30；原来第一次出错才 bind，第一次尝试卡在系统调用里时 socket 没人答）。等待期间每个请求都回 `Busy`，带 `since`、`attempts`，失败过还带 `last_error`、`last_error_at`。同一个 listener 之后交给正式的 accept 循环。
 - `detail.reason`（与 `detail.state` 同值）：一次尝试失败后是 `"store_unavailable"`，带 `next_retry_in_ms`。还没失败过，或有一次尝试已经越过 `opening_store` 阶段（见下），就是 `"starting"`，直到开始听；它不带 `next_retry_in_ms`。越过之后再失败，又回到 `"store_unavailable"`。
-- `SIGTERM`/`SIGINT` 立即结束两次尝试之间的等待。一次尝试成功之后，以及第 8–11 步的各阶段之间，也检查它，收到就不再往下做。两种情况都在 `last_shutdown.json` 记下 `sigterm`，删 socket，退出 0。阶段内部不能中断：正在跑的一次尝试（含 `quick_check` 和 schema 迁移）、整个 `recover`、一个 repo 的 gc，都要先做完。
+- `SIGTERM`/`SIGINT` 立即结束两次尝试之间的等待。一次尝试成功之后，以及第 8–11 步的各阶段之间，也检查它，收到就不再往下做。两种情况都在 `last_shutdown.json` 记下 `sigterm`，删 socket，退出 0。阶段内部不能中断：正在跑的一次尝试（含 `quick_check` 和 schema 迁移）、整个 `recover`、第 10 步里一个 repo 的核对，都要先做完。
 - 配置错误、`Corrupt`、`NameTaken` 等非 I/O 错误照旧：stdout 一行，退出。
 - 单个文件系统调用遇到 `EINTR` 先就地重试几次（`strata_apfs::retry_eintr`，5 次），仍失败才进上面的等待。
 
@@ -477,7 +477,7 @@ value; workers should use the accessor for subsequent passes.
 | `migrating` | 备份 `store.db`，迁移 schema | 无 |
 | `opening_repos` | 第 7 步。之后清理过期 ref 锁和第 8 步，不计数 | repo |
 | `scanning_sessions` | 第 9 步的 `recover`。只有它的第 1 步计数 | 会话 |
-| `reconciling` | 第 9 步的 gc，然后第 10 步的 tracking ref 核对，每个 repo 各算一项。之后找遗留的发布暂存目录、重建 `rebase_pending`，不计数 | repo × 2 |
+| `reconciling` | 第 10 步的 tracking ref 核对。之后找遗留的发布暂存目录、重建 `rebase_pending`，不计数 | repo |
 | `ready` | 第 8–11 步做完，马上开始听 | 1 / 1 |
 
 计数在处理每一项之前报告，所以只有 `ready` 会到 100%。
@@ -519,9 +519,9 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
-stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。
+stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
 ### 5.5 各方法
 
@@ -639,6 +639,8 @@ daemon 实现 `publish::PublishLocks`（`with_sessions`、`with_repo`），放�
 
 实现（review M1）：`handlers::serve` 在 accept 循环旁边起一条对账线程，与 accept 循环同生同灭，丢 Tracker 之前先 join。线程先做 §5.1 第 13 步（给每个 Active 会话里 tracked 的工作区建 Tracker 并 watch；队列被占的跳过，由持有它的请求自己建），然后每 `Options::reconcile_every`（生产为 `RECONCILE_EVERY`，测试缩短）跑一轮 `Trackers::reconcile_once`：`Locks::try_session` 不等、不排队；占上就 `compute(.., None)`（不带脏集合 = 走全树，事件整段没来也能发现），只更新缓存。每 20 ms 看一次停机标志，停机不等间隔；正在跑的一轮做完（之后的取锁按 D17 失败）。一轮 panic 记进 `daemon_status`，不拖垮 daemon。上一轮结果写进 `daemon_status.reconcile` [实现时补的决定]。同一条线程每 `SEED_REFRESH_EVERY`（2 s）跑一轮种子刷新（session.md "种子刷新"）：对每个会话先只读地 `seeds_due`，有要换的才 `try_session` 再 `refresh_seeds`；错误与 panic 都吞掉，下一轮再试 [实现时补的决定]（2026-10-26）。
 
+启动后的第一次 gc（`first_gc.rs`）：它原来在 §5.1 第 9 步、开始听之前，重启后的每条命令都得等它做完。现在开始听之后马上跑，每个 repo 持自己的写锁调一次 `gc_repo(repo, GC_KEEP)`。不留给第一轮对账：那在一小时之后，而崩溃可能留下删了一半的基线树，用到它的 `new` 在 gc 做完之前会失败。它在 catch-up 线程上，排在第一轮 catch-up（T2）之前，与原来的先后相同：两者同时跑，catch-up 会碰上 gc 持着的 repo 锁，那些会话要隔几分钟才再试。拿不到 repo 锁、另一个 gc 正在跑（都是 `Busy`）或正在 drain 的 repo，留到下一轮 catch-up（`catch_up_every`，60 s）之前再试，直到每个 repo 做过一次；别的失败记进告警，留给对账。每个 repo 各是一个名为 `reconcile` 的后台 pass，停机和 drain 不等下一个。它不算一轮对账，`daemon_status.reconcile` 不变 [实现时补的决定]。
+
 停机（SIGTERM）：停止 accept。在跑的请求做完。还在排队的以 `ReadOnly` 失败，`detail.reason = "shutting_down"`（types.md 没有 Closed 这个码，映射到已有的「写被拒绝」）[我的决定 D17]。在请求线程上丢掉 Tracker（从而丢掉 Watcher），不在回调里丢。放开全部 `Arc<Store>` 之后 `Store::close`（它写 `store/clean-shutdown`）。不写 `daemon.clean`。unlink socket。放开 flock。正常的 SIGTERM 停机（含 hold 封口后）以 0 退出，收尾错误记入日志与 `last_shutdown.json`。
 
 #### Drain RPC
@@ -658,7 +660,7 @@ When shutting down from a seal, the daemon stops reading requests and allows up 
 **Seal check** (feature `daemon.seal_check`). One predicate, owned by the daemon, decides whether a seal passes. `Drain::seal_check` lists the blockers, and the seal, the `not_idle` refusal and `daemon_status.seal_check` all read it, so `seal_check.idle == true` means a seal would pass at that instant. Once a lease exists nothing new can start, so the answer only moves toward idle. The reply is `{idle, blockers, more}`. `blockers` holds at most 20 entries and `more` counts the rest. Each entry has a `kind`:
 
 - `request`: a write that blocks the lease, with the `inflight` fields `{method, session?, repo?, phase, started_at}`. With `daemon.request_stop` a `grep` or `files` row may also carry `orphaned: true` (its client closed the connection) and `stopping: true` (a drain, handover or shutdown told it to stop); see Orphaned searches.
-- `background_pass`: `{name, started_at}` for an admitted pass. The names are `du_scan`, `old_tree_sweep`, `old_tree_check`, `catch_up`, `reconcile`, `refresh_seeds`, `watch_tracked`, `deps_auto_install`, `periodic_fetch`, `deps_summary`, `config_poll` and `volume_sample`.
+- `background_pass`: `{name, started_at}` for an admitted pass. The names are `du_scan`, `old_tree_sweep`, `old_tree_check`, `catch_up`, `reconcile` (the first gc after a start too), `refresh_seeds`, `watch_tracked`, `deps_auto_install`, `periodic_fetch`, `deps_summary`, `config_poll` and `volume_sample`.
 - `repo_lock`: `{repo, method, session?, since, configured}` for a repo lock held by background work. `configured` is false for a repo a config reload removed, which `holds` omits.
 - `session_queue`: `{session, method, since}` for a session queue place held by background work (`queues[].origin == "background"`).
 
@@ -684,9 +686,9 @@ R2 old-tree worker (queued items superseded by new-lock: each item is now a clai
 
 **单元**。把数据根切成可分别缓存的单元：`store/blobs/<分片>`、`store/trash/<条目>`、`store/tmp`、`store/store.db*` 与 `LOCK`、`READERS`、`store/` 下其余条目（归档分片在 `store/archives`，算在这里）、`bases/<repo>/<名字>`、`deps/<repo>/<名字>`、`sessions/<sid>` 与 `sessions/.repos/<sid>`。每个单元用 `apfs::usage_with` 量（apfs.md §5.10），得到 `logical`、`allocated`、`private`、`files`、`errors`、`exact`。
 
-**缓存**。`<root>/daemon/du/cache.json`（原子写：临时文件加改名），每个单元记 inode、mtime（ns）、`as_of_ms`（量完的时刻；Codex l2r3 #6 之前记的是开始量的时刻，一次超过 10 分钟的遍历量完就已过期）、`took_ms`。schema 钉死（`user_version = 1`），所以不进 store.db，放旁车文件 [实现时补的决定]。新鲜的判定：store.db* 每次调用当场量（Live，便宜）；其余单元 inode 或 mtime 变了、或超过 TTL 就过期。TTL：不可变的（`bases`、`deps` 下不以 `.` 开头的快照、blob 分片、trash 条目）7 天（0.3.8 起；之前 24 h，一轮完整扫描比一天还长，扫描永远收不了尾。根的 inode、mtime 不变时 logical、allocated、文件数不会变，只有 `private` 会随别处的克隆被删或被写而漂移，所以一周懒刷新一次），可变的（`store/tmp`、会话、点目录）10 min。目录的 mtime 只反映直接条目，深处的改动要靠 TTL 兜底，所以会话的数字最多旧 10 分钟。
+**缓存**。`<root>/daemon/du/cache.json`（原子写：临时文件加改名），每个单元记 inode、mtime（ns）、`as_of_ms`（量完的时刻；Codex l2r3 #6 之前记的是开始量的时刻，一次超过 10 分钟的遍历量完就已过期）、`took_ms`。schema 钉死（`user_version = 1`），所以不进 store.db，放旁车文件 [实现时补的决定]。新鲜的判定：store.db* 每次调用当场量（Live，便宜）；其余单元 inode 或 mtime 变了、或超过 TTL 就过期。TTL：不可变的（`bases`、`deps` 下不以 `.` 开头的快照、blob 分片）7 天（0.3.8 起；之前 24 h，一轮完整扫描比一天还长，扫描永远收不了尾。根的 inode、mtime 不变时 logical、allocated、文件数不会变，只有 `private` 会随别处的克隆被删或被写而漂移，所以一周懒刷新一次），可变的（`store/tmp`、会话、点目录）10 min；trash 条目没有 TTL，量过一次就一直有效（见下面 Trash on request）。目录的 mtime 只反映直接条目，深处的改动要靠 TTL 兜底，所以会话的数字最多旧 10 分钟。
 
-**回复**。`du` 只读缓存、立即返回（目标约 1 s）：每个分组的数字带 `as_of`（参与的单元里最旧的那个）、`units`、`stale`、`pending`、`complete`。过期与缺失的单元排进队列，由后台线程（`strata-du`，0.3.8 起 3 个工作线程，I/O 与 CPU 都是默认优先级：`setiopolicy_np` 设 `IOPOL_DEFAULT`，`pthread_set_qos_class_self_np` 设 `QOS_CLASS_DEFAULT`；0.3.7 及以前是 4 个线程、utility 级，磁盘忙时冷目录比默认优先级慢至少 7 到 12 倍，一轮完整扫描要 5 个多小时）量完写回缓存；`refresh: true` 把全部单元排进去。一次扫描（pass）开始后不再接收读请求排进来的单元：它量完开始时拿到的单元就结束，结束后的下一次 `du` 才排新的一轮（`pass_closed`）。以前每分钟一次的读会把又过期的单元追加进正在跑的扫描，一轮超过 10 分钟（`MUTABLE_TTL`）就永远结束不了，`du_scan` 的年龄一直涨。扫描进行中读到的数字是缓存里的，`scan` 字段说明扫描还在跑。`scan` 报 `running`、`paused`、`started`、`active`（正在量的单元数）、`done`、`queued`、`full`、`failed`、`unresolved`、`last_full`。公开的 `running` 是「欠一轮完整扫描，或有扫描线程在跑」：`full_started`（一轮正在进行）或 `follow_up`（一次 refresh 在排队）任一存在，`full` 与之相同；`paused` 是「现在没有扫描线程，但欠一轮或队列里还有单元」（0.3.7 起，没有就当 false）。内部的 `running` 只表示扫描线程，`kick`、`resume_if_queued`、`wait_idle` 用它。`refresh: true` 在查 drain 之前就记为 `follow_up`（Codex r3 #7，mythos 计划第 10 片）：drain 期间、没有扫描在跑时到来的 refresh 不会丢，回复 `running: true, paused: true`，drain 结束后 `resume_if_queued` 跑它；能立刻开始时它就是这一轮，`full_started` 重新记为现在。所以调用方的规则是：轮询 `du` 直到 `running` 为 false，此时 `last_full.started` 不早于请求时间就证明这一轮扫过了；取消（`du{cancel}`）或 daemon 重启会结束扫描而不扫这一轮。进度行在暂停时还在，带 `paused: true`，保留 Cancel。`failed` 是历史（每次失败一条）；`unresolved` 每个单元至多一条 `{unit, error, at}`（最近一次的错误），该单元量成功或确认不再存在时删掉。确认不再存在指单元根的 `lstat` 得到 `ENOENT`，或者读得了的目录里已经没有它。读不了的目录（`EACCES`、`EIO` 等）证明不了什么，它下面单元的条目和缓存的数字都留着；单元根的 `lstat` 遇到 `ENOENT` 以外的错误，算这个单元又失败一次，记进 `failed` 和 `unresolved`，缓存的数字不动。一轮 refresh 把量失败的单元算作「带错误量完」；普通的读只在失败 10 分钟（`FAILED_RETRY`）之后才把它重新排队，refresh 总会排，所以一个总是量失败的 checkout 不会让每次轮询都起一轮扫描、`running` 一直为 true（Codex l2r2 #10）。回复里「完成比数字新就先不报」只看完整扫描的计数（`sweeps`），顺带的局部扫描在读的过程中结束，不再把 `running` 强制成 true。普通的读（非 refresh）在把过期单元排进队列之前就取 `scan` 的状态（Codex l2r3 #6），所以一轮结束后的第一次轮询就能看到完成，不会被它自己排进去的下一轮局部扫描遮住；refresh 的回复在排队之后取，报这一轮欠着。测试：`du::tests::a_slow_successful_checkout_does_not_keep_a_refresh_running`（12 分钟的成功遍历，时钟偏移模拟）。一轮完整扫描结束后的 2 分钟（`SWEEP_IDLE`，`idle_until_ms`，按 `Du::clock_ms` 计）里，普通的读不把过期单元排进队列，只排从没量过的单元（`Pending`）；refresh 清掉这个窗口（Codex l3r1 #7）。否则两个慢 checkout（并发遍历 11m55s 与 23m55s）在一轮结束时就有一个已过 10 分钟，桌面端每分钟一次的轮询每次都在 CLI 轮询之前起一轮局部扫描，按 0.3.6 规则等 `running` 为 false 的调用方永远等不到。新的调用方也可以只看 `last_full.started` 不早于请求时间：带这个 `last_full` 的回复，数字一定包含那一轮（`sweeps` 计数保证），不必等 `running` 为 false。测试：`du::tests::two_staggered_slow_checkouts_leave_a_refresh_an_idle_window`。这个窗口在排队时（持扫描锁）再查一次（Codex l3r2 #5）：一次普通的读在一轮扫描进行中把某个 checkout 选为过期，这一轮在它排队之前结束，排队时窗口已经打开，这个过期单元就不排；同一次读选中的从没量过的单元照样排。测试：`du::tests::a_stale_unit_selected_before_a_sweep_ends_is_not_queued_in_its_idle_window`。
+**回复**。`du` 只读缓存、立即返回（目标约 1 s）：每个分组的数字带 `as_of`（参与的单元里最旧的那个）、`units`、`stale`、`pending`、`unmeasured`、`complete`。过期与缺失的单元（trash 除外）排进队列，由后台线程（`strata-du`，0.3.8 起 3 个工作线程，I/O 与 CPU 都是默认优先级：`setiopolicy_np` 设 `IOPOL_DEFAULT`，`pthread_set_qos_class_self_np` 设 `QOS_CLASS_DEFAULT`；0.3.7 及以前是 4 个线程、utility 级，磁盘忙时冷目录比默认优先级慢至少 7 到 12 倍，一轮完整扫描要 5 个多小时）量完写回缓存；`refresh: true` 把全部单元排进去。一次扫描（pass）开始后不再接收读请求排进来的单元：它量完开始时拿到的单元就结束，结束后的下一次 `du` 才排新的一轮（`pass_closed`）。以前每分钟一次的读会把又过期的单元追加进正在跑的扫描，一轮超过 10 分钟（`MUTABLE_TTL`）就永远结束不了，`du_scan` 的年龄一直涨。扫描进行中读到的数字是缓存里的，`scan` 字段说明扫描还在跑。`scan` 报 `running`、`paused`、`started`、`active`（正在量的单元数）、`done`、`queued`、`full`、`failed`、`unresolved`、`last_full`。公开的 `running` 是「欠一轮完整扫描，或有扫描线程在跑」：`full_started`（一轮正在进行）或 `follow_up`（一次 refresh 在排队）任一存在，`full` 与之相同；`paused` 是「现在没有扫描线程，但欠一轮或队列里还有单元」（0.3.7 起，没有就当 false）。内部的 `running` 只表示扫描线程，`kick`、`resume_if_queued`、`wait_idle` 用它。`refresh: true` 在查 drain 之前就记为 `follow_up`（Codex r3 #7，mythos 计划第 10 片）：drain 期间、没有扫描在跑时到来的 refresh 不会丢，回复 `running: true, paused: true`，drain 结束后 `resume_if_queued` 跑它；能立刻开始时它就是这一轮，`full_started` 重新记为现在。所以调用方的规则是：轮询 `du` 直到 `running` 为 false，此时 `last_full.started` 不早于请求时间就证明这一轮扫过了；取消（`du{cancel}`）或 daemon 重启会结束扫描而不扫这一轮。进度行在暂停时还在，带 `paused: true`，保留 Cancel。`failed` 是历史（每次失败一条）；`unresolved` 每个单元至多一条 `{unit, error, at}`（最近一次的错误），该单元量成功或确认不再存在时删掉。确认不再存在指单元根的 `lstat` 得到 `ENOENT`，或者读得了的目录里已经没有它。读不了的目录（`EACCES`、`EIO` 等）证明不了什么，它下面单元的条目和缓存的数字都留着；单元根的 `lstat` 遇到 `ENOENT` 以外的错误，算这个单元又失败一次，记进 `failed` 和 `unresolved`，缓存的数字不动。一轮 refresh 把量失败的单元算作「带错误量完」；普通的读只在失败 10 分钟（`FAILED_RETRY`）之后才把它重新排队，refresh 总会排，所以一个总是量失败的 checkout 不会让每次轮询都起一轮扫描、`running` 一直为 true（Codex l2r2 #10）。回复里「完成比数字新就先不报」只看完整扫描的计数（`sweeps`），顺带的局部扫描在读的过程中结束，不再把 `running` 强制成 true。普通的读（非 refresh）在把过期单元排进队列之前就取 `scan` 的状态（Codex l2r3 #6），所以一轮结束后的第一次轮询就能看到完成，不会被它自己排进去的下一轮局部扫描遮住；refresh 的回复在排队之后取，报这一轮欠着。测试：`du::tests::a_slow_successful_checkout_does_not_keep_a_refresh_running`（12 分钟的成功遍历，时钟偏移模拟）。一轮完整扫描结束后的 2 分钟（`SWEEP_IDLE`，`idle_until_ms`，按 `Du::clock_ms` 计）里，普通的读不把过期单元排进队列，只排从没量过的单元（`Pending`）；refresh 清掉这个窗口（Codex l3r1 #7）。否则两个慢 checkout（并发遍历 11m55s 与 23m55s）在一轮结束时就有一个已过 10 分钟，桌面端每分钟一次的轮询每次都在 CLI 轮询之前起一轮局部扫描，按 0.3.6 规则等 `running` 为 false 的调用方永远等不到。新的调用方也可以只看 `last_full.started` 不早于请求时间：带这个 `last_full` 的回复，数字一定包含那一轮（`sweeps` 计数保证），不必等 `running` 为 false。测试：`du::tests::two_staggered_slow_checkouts_leave_a_refresh_an_idle_window`。这个窗口在排队时（持扫描锁）再查一次（Codex l3r2 #5）：一次普通的读在一轮扫描进行中把某个 checkout 选为过期，这一轮在它排队之前结束，排队时窗口已经打开，这个过期单元就不排；同一次读选中的从没量过的单元照样排。测试：`du::tests::a_stale_unit_selected_before_a_sweep_ends_is_not_queued_in_its_idle_window`。
 
 **Orphaned searches** (feature `daemon.request_stop`, 0.3.11). `grep` and `files` are read-only but block the lease, because a cold attach builds the shared base index. Before 0.3.11 nothing stopped one whose client had gone, so a build that never returned held a drain forever (2026-12-08: `files` on s-d6koqeo7 ran 22 h, see search.md §5.1). Now each such request gets a stop flag at admission (`Method::cancelable`, `Grep | Files` only) and its row remembers its connection. `State::probe_orphans` runs under the drain lock whenever someone asks about the drain: `daemon_status`, `seal_check`, every `drain` command (again after a prepare or lease turns on), `begin_parking`, and `stop_parking` once `closing` is set. For each row with a flag it polls the registered connection with `poll(POLLOUT, 0)`; `POLLHUP`, `POLLERR` or `POLLNVAL` marks it `orphaned`. A client that only shut down its write side still reads, so it is not orphaned. An orphaned row is stopped (flag set, `stopping: true`) only while a drain is requested (lease, prepare or parking) or the daemon is closing; with no drain it runs on and its answer is simply dropped. Each change is written once to stderr, so to `daemon.err.log` (`git-stratad: inflight files (session …, repo …, Ns): client gone…` / `stopping…`, with method, session, repo and age). The daemon's own `shutdown(Write)` also reads as gone, so nothing probes after it; it runs only once `inflight` is empty. The handler sees the flag at the next stop point and returns `Busy` with `reason: "cancelled"` (`detail.cause`, when a tgrep step stopped, keeps its own error); `grep` never turns a stop into a `skipped` target. The row stays a blocker until the handler returns, so `seal_check.idle` still means nothing runs. Requests with a live client, direct callers with no connection, and every write are never marked or stopped. There is no timeout: a hang with no stop point still shows as a named blocker. Tests: `drain::dispatcher::tests::{peer_gone_is_true_only_once_the_client_closed_its_socket, an_orphaned_search_is_marked_and_stopped_only_once_a_drain_waits, an_orphan_found_after_the_drain_began_is_stopped_on_the_next_probe, a_search_with_a_live_client_is_never_stopped, a_write_on_a_closed_connection_is_never_marked_or_stopped, writes_and_direct_callers_are_never_marked_or_stopped, only_searches_can_be_stopped}`; end to end through the socket, `drain::{an_orphaned_files_request_is_stopped_once_a_drain_waits_on_it, a_files_request_whose_client_only_half_closed_is_never_stopped}`; strata-search `tests/base.rs::{attach_stops_while_waiting_for_the_publication_lock, a_cancelled_attach_issues_no_view}`; vendored tgrep `generations::git::tests` and `generations::tests` (patches 4 and 5, run by their own CI step).
 
@@ -701,6 +703,10 @@ R2 old-tree worker (queued items superseded by new-lock: each item is now a clai
 **Project checkouts** (feature `du.checkouts`, appended to `FEATURES` after `daemon.seal_check`). The `du` reply gains a top-level `projects`: `{ all: Agg, repos: { <repo>: Agg + path } }`, where `Agg` is the same object `bases.repos.<repo>` has. Each configured repo has one unit `checkout/<repo>` (kind Mutable, 10 min TTL, inode and mtime checked as for any unit); its path comes from the config the `du` call is pinned to (`Du::set_checkouts`), not from `root.join(key)`. A repo with no figures yet is listed with `complete: false, pending: 1, as_of: null` and zeros (also when its path cannot be read); a repo that left the config, or whose path changed, loses its cached figures. `projects` is not merged into `total` or any group, and `DuParams` is unchanged. A checkout walk yields to a drain like every other unit: it stops mid-tree, records nothing and stays queued for `resume_if_queued`.
 
 **trash**。`store.trash` 另带 `entries`、`eligible{entries, reclaim_min, reclaim_max}`（名字里的时刻早于 1 h 的条目；min 是 private 之和，max 是 allocated 之和）、`young`、`floor_secs`、`gc: "git-strata gc"`。`gc_trash` 还会拒绝被点名的条目，`du` 不算这一项，所以 eligible 是上界。
+
+**Trash on request** (feature `du.trash_on_request`). Nobody reads a trash entry any more, and walking one costs what walking the live tree did, on the volume everyone works on. So only `refresh: true` measures `store/trash/<entry>` and `store/trash-purge/<entry>`. A plain read queues none but those a refresh failed to measure, 10 min after the failure. Their figures do not expire, because nothing changes an entry until the purger deletes it; the `as_of` of `store.all` and `total` leaves them out, or it would stay at the oldest of them for months. An entry without figures counts as `unmeasured`, which every figure has next to `stale` and `pending`, and is left out of the sums, `reclaim_min` and `reclaim_max` included. `complete` ignores it: no scan is on its way for a client to wait for. The `trash_purge` part of the `gc --store --dry-run` preview has the count too.
+
+Most entries bring their figures along. A rename keeps inode and mtime, so `Du::carry` gives an entry the figures its directory had under the old name: at the end of `rm` (`on_remove`), and on the next `du` for what gc retired or queued for deletion. It does that only if the figures were still fresh when the directory was retired, which the entry's name says. For a session that means at most 10 min old and from the second half of its life: sized right after `new` and removed a few minutes later, it would pass for almost empty. Its root's mtime does not count, because every publish and every move makes names there. A sweep that finds a base, deps or trash unit gone leaves its figures to the next `du`, which carries or drops them. gc retires a base generation one level below the unit `bases/<repo>/<tree>`, so a unit with a single generation remembers that directory as well (`only_child` in the cache file); a unit with several has no figures for any one of them. Older daemons measured new trash on the next read, and all of it again every 7 days. Tests: `du::tests::{only_a_refresh_sizes_trash, a_failed_measurement_is_retried_whatever_the_unit, figures_follow_a_directory_into_the_trash, the_first_figures_of_a_session_do_not_follow_into_the_trash, expired_figures_do_not_follow_into_the_trash, a_report_loses_no_figures_of_what_is_retired_meanwhile}`, `tests/du.rs::what_gc_retires_keeps_its_figures`.
 
 **节省**。会话的 `savings` = logical − private：若是普通拷贝要多花的字节。`savings.live` 是活会话之和。`savings.cumulative` 来自 `<root>/daemon/du/sessions.jsonl`：`new` 处理器成功后把会话两个单元排到队首，量完记一条 `new`（已有会话第一次量到记 `seen`）；`rm` 成功后记一条 `rm`，带上缓存里最后的数字。每个会话取最后一条相加；`since` 之前的会话是 `unknown`。
 
@@ -1557,8 +1563,9 @@ activity registry), never from the file system or the store, and none waits for
   shows "3.2 TB private" beside the unit count.
 - Queue order (0.3.8): a read queues its due units sessions and project
   checkouts first, then the small store units and `.name` staging trees, then
-  bases and deps, and `store/trash` / `store/trash-purge` last; within a rank
-  a never-measured unit goes before a stale one. Only the order changed.
+  bases and deps, and `store/trash` / `store/trash-purge` last (since
+  `du.trash_on_request` only those a refresh asked for); within a rank a
+  never-measured unit goes before a stale one. Only the order changed.
 - Trash purger (`purge::run`, feature `gc.purge`; 0.3.8): `PURGE_THREADS` = 3
   threads at the default I/O and QoS priority (`du::worker_io`; 0.3.7 had one
   thread at utility priority, which on a busy volume left staged entries
@@ -1576,7 +1583,9 @@ failure of that unit. `failed` stays the history of every failure.
 Codex l2r2 #10: a requested sweep counts a unit whose measurement fails as done
 with that error (`unresolved`). A plain read queues such a unit again only
 `FAILED_RETRY` (10 min) after its failure, a refresh always does, so a checkout
-whose walk always fails cannot keep a pass running on every poll. `report` holds
+whose walk always fails cannot keep a pass running on every poll. That goes for
+every unit, also for one a plain read does not queue otherwise: trash, or one
+whose older figures are still fresh. `report` holds
 back a completion newer than its figures by a counter of finished full sweeps
 (`sweeps`), not by every pass: an incidental partial pass ending during a read
 no longer forces `running`.
@@ -1918,10 +1927,50 @@ It also closes the shards that `archive_show` opened and nobody uses any more.
 A pass is a background pass (`store_archive`): it does not start while a drain
 lease exists, and a drain or a shutdown ends it after the transaction that is
 running. When it finds a gc running it tries again after a minute. What a pass
-could not move is logged as a warning, once for each session or shard: it fails
+could not move gets a line on stderr, once for each session or shard: it fails
 again in every pass.
 
 The feature `store.archive` announces the four `archive_*` methods and the
 `[store.archive]` table. `archive_run` is a write method; it runs one pass on the
 request's thread, whatever `enabled` says, and takes no session queue and no
 repo lock.
+
+## Store writer and pass log
+
+**Store writer** (feature `daemon_status.store_writer`). The store has one
+writer connection, so one slow operation keeps every command waiting that has to
+record something. `daemon_status.store_writer` is `{ op, since, elapsed_ms,
+waiting }`: the store operation that has the writer (`gc_repo`,
+`record_publish`, …), since when (RFC 3339) and for how long, and how many
+writes wait for their turn. The first three are null while nothing is written;
+the object itself is always there. `Store::writer_status` (store.md §5.15) takes
+no lock, so the reply does not wait for the write it describes.
+
+`store_writer::watched`, around everything the worker does with the open store,
+looks at the same status every 200 ms, also while the daemon starts and while a
+stop waits for the last write. A write that has had the writer for 5 s gets one
+line on stderr, and another one when it has ended, with its time and the most
+writes seen waiting. Every batch of a gc is a write of its own, so a long gc
+whose batches are short gets no line here.
+
+**Pass log.** git-stratad installs no `tracing` subscriber, so a `tracing` event
+is lost. `pass_log` prints one line on stderr for every pass of gc and of the
+archiver instead, also when the pass found nothing to do or failed; launchd keeps
+stderr in `daemon.err.log`. The lines of this section start with the time,
+because launchd adds none:
+
+```
+git-stratad: 2026-12-22T19:10:05Z gc tool: base_gens=3 base_trees=1 dirs_retired=4 (2.4 s)
+git-stratad: 2026-12-22T19:10:38Z gc app: Busy (lock_wait): waited 30000 ms before anything was written (0.0 s)
+git-stratad: 2026-12-22T19:11:02Z store archive: nothing to do (0.1 s)
+git-stratad: 2026-12-22T19:12:40Z store writer: gc_repo has been writing for 5 s; 3 writes wait
+```
+
+A line has the counts of the pass's report that are not zero, or the code, the
+reason and the message of its error, and the time the pass took without the wait
+for the repo lock. `gc <repo>` is `Store::gc_repo`, from the first gc after
+a start, the hourly pass or the `gc` method; `gc --store` and `gc trash` are the
+other two steps of that method. Its first step, the sweep of session directories
+without a session, prints one `gc orphans: …` line for each one it retired or had
+to leave, and nothing otherwise. `store archive` is one pass of the archiver, by
+itself or through `archive_run`.

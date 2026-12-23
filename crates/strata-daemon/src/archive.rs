@@ -16,8 +16,8 @@ use strata_store::{
 };
 use strata_types::{Code, RepoName, SessionId, StoreArchiveConfig, StrataError, serde_rfc3339};
 
-use crate::Result;
 use crate::startup::Core;
+use crate::{Result, pass_log};
 
 const POLL_STEP: Duration = Duration::from_millis(50);
 /// How often the loop looks at the config.
@@ -239,10 +239,7 @@ pub(crate) fn run_once(
     let cfg = core.snapshot()?.config.store.archive;
     let store_cfg = to_store_config(&cfg, retention_secs, max_sessions, compact);
     let stop = || core.locks.is_shut_down() || core.drain.drain_requested();
-    let report = core
-        .store
-        .archive_cold_sessions(&store_cfg, SystemTime::now(), &stop)?;
-    log_report(&report, &mut Told::new());
+    let report = one_pass(core, &store_cfg, &stop, &mut Told::new())?;
     Ok(report_json(&report, core.store.archive_open_shard_count()))
 }
 
@@ -260,26 +257,27 @@ fn is_news(f: &ArchiveFailure, told: &mut Told) -> bool {
     f.shard_id.is_none() || told.insert(key)
 }
 
-fn log_report(report: &ArchiveBatchReport, told: &mut Told) {
-    if report.archived_sessions > 0 || report.vacuumed {
-        tracing::info!(
-            archived_sessions = report.archived_sessions,
-            archived_rows = report.archived_rows,
-            reclaimed_candidates = report.reclaimed_candidates,
-            vacuumed = report.vacuumed,
-            shards = ?report.shards_touched,
-            "store archive pass completed"
-        );
-    }
+/// One pass over the cold sessions, with a line on stderr about it and one
+/// about each thing it could not archive.
+fn one_pass(
+    core: &Core,
+    cfg: &ArchiveConfig,
+    stop: strata_store::Stop<'_>,
+    told: &mut Told,
+) -> Result<ArchiveBatchReport> {
+    let report = pass_log::logged(core, "store archive", || {
+        core.store
+            .archive_cold_sessions(cfg, SystemTime::now(), stop)
+    })?;
     for f in report.failed.iter().filter(|f| is_news(f, told)) {
-        tracing::warn!(
-            shard = f.shard_id.as_deref(),
-            session = f.session_id.as_deref(),
-            code = ?f.error.code,
-            error = %f.error.message,
-            "store archive pass skipped something; nothing was changed for it"
-        );
+        core.warnings.log(&format!(
+            "store archive: left shard {}, session {} as it was: {}",
+            f.shard_id.as_deref().unwrap_or("-"),
+            f.session_id.as_deref().unwrap_or("-"),
+            pass_log::failure(&f.error)
+        ));
     }
+    Ok(report)
 }
 
 /// `true` as soon as `stop` is, `false` once `dur` is over. The config allows
@@ -351,19 +349,11 @@ fn sweep(
     let draining = pass.yield_flag();
     let yielding = || stop() || draining.load(Ordering::SeqCst);
     let store_cfg = to_store_config(cfg, None, None, None);
+    // A panic has printed itself; the next pass starts afresh.
     let res = catch_unwind(AssertUnwindSafe(|| {
-        core.store
-            .archive_cold_sessions(&store_cfg, SystemTime::now(), &yielding)
+        one_pass(core, &store_cfg, &yielding, told)
     }));
-    match res {
-        Ok(Ok(report)) => log_report(&report, told),
-        Ok(Err(e)) if e.code == Code::Busy => return Some(RETRY),
-        Ok(Err(e)) => {
-            tracing::warn!(code = ?e.code, error = %e.message, "background store archive pass failed");
-        }
-        Err(_) => tracing::warn!("background store archive pass panicked"),
-    }
-    None
+    matches!(res, Ok(Err(e)) if e.code == Code::Busy).then_some(RETRY)
 }
 
 #[cfg(test)]

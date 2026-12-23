@@ -229,6 +229,16 @@ export interface DaemonStatus {
   scan?: DaemonScan;
   /** Feature `daemon_status.progress` (daemon.md Progress rows). Older daemons omit it. */
   progress?: ProgressRow[];
+  /**
+   * Feature `daemon_status.store_writer`: the store write that keeps the others waiting. `op`,
+   * `since` and `elapsed_ms` are null while nothing is written. Older daemons omit it.
+   */
+  store_writer?: {
+    op: string | null;
+    since: string | null;
+    elapsed_ms: number | null;
+    waiting: number;
+  };
 }
 
 /**
@@ -522,6 +532,8 @@ export interface Usage {
   complete: boolean;
   pending: number;
   units: number;
+  /** Trash entries these figures leave out (feature `du.trash_on_request`). */
+  unmeasured?: number;
 }
 
 /** One live session in `du` (daemon.md §5.12). */

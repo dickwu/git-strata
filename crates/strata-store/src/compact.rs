@@ -229,6 +229,7 @@ impl Store {
             drop(self.db.lock());
             return Ok(Exchange::Changed);
         };
+        let _hold = self.writer.hold(OP);
         if self.poisoned.load(Ordering::SeqCst) {
             return Err(poisoned());
         }

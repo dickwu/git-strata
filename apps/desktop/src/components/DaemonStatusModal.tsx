@@ -314,6 +314,11 @@ export function StorageHeadline({ v }: { v: StorageView }) {
   );
 }
 
+function groupSize(fig: StorageView['headline']): string {
+  if (fig.bytes !== null) return bytes(fig.bytes);
+  return fig.state === 'unmeasured' ? t.storage.unmeasured : t.storage.unavailable;
+}
+
 /** Storage (design §2.3): private lower bounds by group, trash gc may empty, allocated hidden. */
 export function StorageBlock({ v, showTrash = true }: { v: StorageView; showTrash?: boolean }) {
   const s = t.storage;
@@ -330,9 +335,7 @@ export function StorageBlock({ v, showTrash = true }: { v: StorageView; showTras
               {v.groups.map(({ key, fig }) => (
                 <tr key={key}>
                   <th scope="row">{s.groups[key]}</th>
-                  <td className={css.num}>
-                    {fig.bytes === null ? s.unavailable : bytes(fig.bytes)}
-                  </td>
+                  <td className={css.num}>{groupSize(fig)}</td>
                   <td className="muted">{fig.state === 'measuring' ? s.measuring : ''}</td>
                 </tr>
               ))}
@@ -379,6 +382,12 @@ function TrashBlock({ trash }: { trash: StorageView['trash'] }) {
       )}
       {trash.young > 0 && (
         <p className={css.note}>{s.trashYoung(trash.young, age(trash.floorSecs))}</p>
+      )}
+      {trash.unmeasured > 0 && (
+        <p className={css.note}>
+          {s.trashUnmeasured(trash.unmeasured)}{' '}
+          <code className="inline-code">git-strata du --refresh</code>.
+        </p>
       )}
     </>
   );

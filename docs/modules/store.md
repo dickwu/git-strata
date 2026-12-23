@@ -137,6 +137,9 @@ impl Store {
     /// 写者是否已中毒（§6.4）。daemon 把它并进 status；为 true 时只有丢掉这个 Store 重新 open 才能再写。
     pub fn is_poisoned(&self) -> bool;
 
+    /// 现在是哪个写操作占着写连接（L2）、从什么时候起，还有几个写在等（§5.15）。不取任何锁。
+    pub fn writer_status(&self) -> WriterStatus;
+
     /// 正常关闭（daemon 有序退出时调用；它拿走 Store 本身，daemon 先停掉其它用它的线程）：等进行中的写事务结束，
     /// 关掉全部连接；写者没有中毒时写下
     /// root/store/clean-shutdown 标记并 F_FULLFSYNC；最后放开 LOCK（§5.2）。没有 close 就丢掉的 Store、
@@ -1381,6 +1384,10 @@ therefore compare identically. The v3 fixture and its generator are documented i
   revision and advance it. Retarget clears `to_deps` and rewrites `from_*`;
   `keep_backoff` preserves attempts/time/reason/detail. Setting a dependency
   target resets attempts/time. `drop_pending(..., rev)` deletes only that revision.
+  `change_pending(repo, &[(session, PendingChange)], at)` makes any number of these
+  four changes in one write, so main-follow waits for the writer once however many
+  sessions there are. Each change keeps its own checks inside that write; one that
+  does not pass them is skipped, and the count returned leaves it out.
   Publish promotion, replay adoption, and consumed targets also clear `to_deps`.
 - `deps_auto(proposal PK/FK, state, error_json, at_ns)` records `installing|ready|
   install_failed|applied`. The store exposes `deps_auto`, `deps_auto_all(repo?)`,
@@ -1664,7 +1671,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 ### 5.11 `gc(keep)` 与 `gc_repo(repo, keep)`
 
-只有写者能跑（只读 → `ReadOnly`）。daemon 在 `recover` 之后调用：先 `gc`，再对每个 repo 持该 repo 的写锁调 `gc_repo`，一次一个（增补 4 的 T13 一条）。`now` 每轮只取一次。
+只有写者能跑（只读 → `ReadOnly`）。daemon 在 `recover` 之后、已经在接受请求时调用 `gc_repo`（daemon.md §5.9）：每个 repo 持自己的写锁，一次一个（增补 4 的 T13 一条）。`gc` 只由 `gc --store` 调用。`now` 每轮只取一次。
 
 三条守卫（增补 4"gc guards"），两个方法都遵守：
 
@@ -1878,6 +1885,23 @@ At every moment `store.db` is one of two whole files with the same rows. A crash
 leaves the other one in `store/tmp/`, and the next compaction removes it. When
 the new file does not open, the old one takes its place back. If that fails too,
 or if the exchange panics, the handle is poisoned (§6.4) and both files are kept.
+
+### 5.15 Who has the writer
+
+`writer_status()` returns `{ hold: Option<{ id, op, since, held }>, waiting }`:
+the write that has L2 now, and how many other writes wait for it. The daemon
+shows it as `daemon_status.store_writer` and warns about a hold of 5 s
+(daemon.md, Store writer and pass log).
+
+- `op` is the name the operation gives its errors (`detail.op`), so `gc_repo`,
+  `archive` or `record_publish`. The exchange of a compaction is `compact`.
+- `id` differs for every hold of a handle. A gc takes L2 once for each batch, so
+  each batch is a hold of its own.
+- It takes no lock, least of all L2: whoever asks why everybody waits must not
+  join them. The write under way notes itself in a few atomics (writer.rs)
+  after it got L2 and before `BEGIN IMMEDIATE`, and clears them before it lets go
+  of L2. A reader that finds another hold after reading than before starts over,
+  so it never puts the name of one next to the time of another.
 
 ## 6. 失败与恢复
 

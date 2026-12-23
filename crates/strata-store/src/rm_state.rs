@@ -746,9 +746,133 @@ impl Store {
     }
 }
 
+/// A change to the pending row of one workspace ([`Store::change_pending`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingChange {
+    /// Insert a main target, only if no pending row exists.
+    Enroll {
+        from: BaseGen,
+        head: CommitOid,
+        tree: TreeOid,
+        to_deps: Option<DepsSetId>,
+    },
+    /// CAS a committed target, rewriting the observed base (NB6). Busy-row
+    /// backoff and its reason/detail survive when `keep_backoff` is true.
+    Retarget {
+        rev: u64,
+        head: CommitOid,
+        tree: TreeOid,
+        from: BaseGen,
+        keep_backoff: bool,
+    },
+    /// CAS the dependency target; a changed target starts a fresh attempt.
+    ToDeps {
+        rev: u64,
+        to_deps: Option<DepsSetId>,
+    },
+    /// Delete exactly the revision the caller examined.
+    Drop { rev: u64 },
+}
+
+impl PendingChange {
+    /// False when the row is not, or no longer, the one the change is for.
+    fn apply(
+        &self,
+        c: &Connection,
+        op: &'static str,
+        session: &SessionId,
+        repo: &RepoName,
+        at: i64,
+    ) -> Result<bool> {
+        let (s, r) = (session.as_str(), repo.as_str());
+        if let PendingChange::Enroll { from, .. } | PendingChange::Retarget { from, .. } = self {
+            if from.repo != *repo {
+                return Err(crate::errors::invalid(
+                    "repo_mismatch",
+                    "the base belongs to another repo",
+                ));
+            }
+            if !is_active(c, s, op)? {
+                return Ok(false);
+            }
+        }
+        let n = match self {
+            PendingChange::Enroll { from, head, tree, to_deps } => c.execute(
+                "INSERT INTO rebase_pending (session, repo, rev, from_tree, from_deps, head, tree, source, to_deps, reason, first_at_ns, last_at_ns, attempts) \
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, 'main', ?7, 'pending', ?8, ?8, 0) ON CONFLICT (session, repo) DO NOTHING",
+                params![s, r, from.tree.as_str(), from.deps.as_str(), head.as_str(), tree.as_str(), to_deps.as_ref().map(DepsSetId::as_str), at],
+            ),
+            PendingChange::Retarget { rev, head, tree, from, keep_backoff } => c.execute(
+                "UPDATE rebase_pending SET head = ?4, tree = ?5, to_deps = NULL, rev = rev + 1, from_tree = ?6, from_deps = ?7, \
+                 attempts = CASE WHEN ?8 THEN attempts ELSE 0 END, last_at_ns = CASE WHEN ?8 THEN last_at_ns ELSE ?9 END, \
+                 reason = CASE WHEN ?8 THEN reason ELSE 'pending' END, detail_json = CASE WHEN ?8 THEN detail_json ELSE NULL END \
+                 WHERE session = ?1 AND repo = ?2 AND rev = ?3",
+                params![s, r, rev_i(*rev)?, head.as_str(), tree.as_str(), from.tree.as_str(), from.deps.as_str(), *keep_backoff, at],
+            ),
+            PendingChange::ToDeps { rev, to_deps } => c.execute(
+                "UPDATE rebase_pending SET to_deps = ?4, attempts = 0, last_at_ns = ?5, rev = rev + 1, reason = 'pending', detail_json = NULL \
+                 WHERE session = ?1 AND repo = ?2 AND rev = ?3 AND head IS NOT NULL",
+                params![s, r, rev_i(*rev)?, to_deps.as_ref().map(DepsSetId::as_str), at],
+            ),
+            PendingChange::Drop { rev } => c.execute(
+                "DELETE FROM rebase_pending WHERE session = ?1 AND repo = ?2 AND rev = ?3",
+                params![s, r, rev_i(*rev)?],
+            ),
+        };
+        Ok(n.map_err(wp(op))? == 1)
+    }
+}
+
 impl Store {
-    /// Insert a main target only if no pending row exists. The caller holds
-    /// the repo write lock and has checked workspace eligibility.
+    /// Apply `changes` to rows of `repo` in one write; how many took effect.
+    /// One that does not fit its row, or whose session is no longer active, is
+    /// passed over and stops none of the others. The caller holds the repo
+    /// write lock and has checked workspace eligibility.
+    pub fn change_pending(
+        &self,
+        repo: &RepoName,
+        changes: &[(SessionId, PendingChange)],
+        at: SystemTime,
+    ) -> Result<usize> {
+        self.write_changes("change_pending", repo, changes, at)
+    }
+
+    fn write_changes(
+        &self,
+        op: &'static str,
+        repo: &RepoName,
+        changes: &[(SessionId, PendingChange)],
+        at: SystemTime,
+    ) -> Result<usize> {
+        if changes.is_empty() {
+            return Ok(0);
+        }
+        let at = ns(at, "at")?;
+        self.write(op, |c| {
+            let mut n = 0;
+            for (session, change) in changes {
+                n += usize::from(change.apply(c, op, session, repo, at)?);
+            }
+            Ok(if n > 0 {
+                Tx::Commit(n)
+            } else {
+                Tx::Rollback(0)
+            })
+        })
+    }
+
+    fn write_change(
+        &self,
+        op: &'static str,
+        session: &SessionId,
+        repo: &RepoName,
+        change: PendingChange,
+        at: SystemTime,
+    ) -> Result<bool> {
+        Ok(self.write_changes(op, repo, &[(session.clone(), change)], at)? == 1)
+    }
+
+    /// [`PendingChange::Enroll`] on its own.
     #[allow(clippy::too_many_arguments)]
     pub fn enroll_main(
         &self,
@@ -760,29 +884,16 @@ impl Store {
         to_deps: Option<DepsSetId>,
         at: SystemTime,
     ) -> Result<bool> {
-        const OP: &str = "enroll_main";
-        if from.repo != *repo {
-            return Err(crate::errors::invalid(
-                "repo_mismatch",
-                "the base belongs to another repo",
-            ));
-        }
-        let at = ns(at, "at")?;
-        self.write(OP, |c| {
-            if !is_active(c, session.as_str(), OP)? {
-                return Ok(Tx::Rollback(false));
-            }
-            let n = c.execute(
-                "INSERT INTO rebase_pending (session, repo, rev, from_tree, from_deps, head, tree, source, to_deps, reason, first_at_ns, last_at_ns, attempts) \
-                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, 'main', ?7, 'pending', ?8, ?8, 0) ON CONFLICT (session, repo) DO NOTHING",
-                params![session.as_str(), repo.as_str(), from.tree.as_str(), from.deps.as_str(), head.as_str(), tree.as_str(), to_deps.as_ref().map(DepsSetId::as_str), at],
-            ).map_err(wp(OP))?;
-            Ok(if n == 1 { Tx::Commit(true) } else { Tx::Rollback(false) })
-        })
+        let change = PendingChange::Enroll {
+            from: from.clone(),
+            head: head.clone(),
+            tree: tree.clone(),
+            to_deps,
+        };
+        self.write_change("enroll_main", session, repo, change, at)
     }
 
-    /// CAS a committed target, rewriting the observed base (NB6). Busy-row
-    /// backoff and its reason/detail survive when `keep_backoff` is true.
+    /// [`PendingChange::Retarget`] on its own.
     #[allow(clippy::too_many_arguments)]
     pub fn retarget_pending(
         &self,
@@ -795,30 +906,17 @@ impl Store {
         keep_backoff: bool,
         at: SystemTime,
     ) -> Result<bool> {
-        const OP: &str = "retarget_pending";
-        if from.repo != *repo {
-            return Err(crate::errors::invalid(
-                "repo_mismatch",
-                "the base belongs to another repo",
-            ));
-        }
-        let (rev, at) = (rev_i(rev)?, ns(at, "at")?);
-        self.write(OP, |c| {
-            if !is_active(c, session.as_str(), OP)? {
-                return Ok(Tx::Rollback(false));
-            }
-            let n = c.execute(
-                "UPDATE rebase_pending SET head = ?4, tree = ?5, to_deps = NULL, rev = rev + 1, from_tree = ?6, from_deps = ?7, \
-                 attempts = CASE WHEN ?8 THEN attempts ELSE 0 END, last_at_ns = CASE WHEN ?8 THEN last_at_ns ELSE ?9 END, \
-                 reason = CASE WHEN ?8 THEN reason ELSE 'pending' END, detail_json = CASE WHEN ?8 THEN detail_json ELSE NULL END \
-                 WHERE session = ?1 AND repo = ?2 AND rev = ?3",
-                params![session.as_str(), repo.as_str(), rev, head.as_str(), tree.as_str(), from.tree.as_str(), from.deps.as_str(), keep_backoff, at],
-            ).map_err(wp(OP))?;
-            Ok(if n == 1 { Tx::Commit(true) } else { Tx::Rollback(false) })
-        })
+        let change = PendingChange::Retarget {
+            rev,
+            head: head.clone(),
+            tree: tree.clone(),
+            from: from.clone(),
+            keep_backoff,
+        };
+        self.write_change("retarget_pending", session, repo, change, at)
     }
 
-    /// CAS the dependency target; a changed target starts a fresh attempt.
+    /// [`PendingChange::ToDeps`] on its own.
     pub fn set_pending_to_deps(
         &self,
         session: &SessionId,
@@ -827,34 +925,13 @@ impl Store {
         to_deps: Option<DepsSetId>,
         at: SystemTime,
     ) -> Result<bool> {
-        const OP: &str = "set_pending_to_deps";
-        let (rev, at) = (rev_i(rev)?, ns(at, "at")?);
-        self.write(OP, |c| {
-            let n = c.execute(
-                "UPDATE rebase_pending SET to_deps = ?4, attempts = 0, last_at_ns = ?5, rev = rev + 1, reason = 'pending', detail_json = NULL \
-                 WHERE session = ?1 AND repo = ?2 AND rev = ?3 AND head IS NOT NULL",
-                params![session.as_str(), repo.as_str(), rev, to_deps.as_ref().map(DepsSetId::as_str), at],
-            ).map_err(wp(OP))?;
-            Ok(if n == 1 { Tx::Commit(true) } else { Tx::Rollback(false) })
-        })
+        let change = PendingChange::ToDeps { rev, to_deps };
+        self.write_change("set_pending_to_deps", session, repo, change, at)
     }
 
-    /// Delete exactly the revision the caller examined under the repo lock.
+    /// [`PendingChange::Drop`] on its own.
     pub fn drop_pending(&self, session: &SessionId, repo: &RepoName, rev: u64) -> Result<bool> {
-        const OP: &str = "drop_pending";
-        let rev = rev_i(rev)?;
-        self.write(OP, |c| {
-            let n = c
-                .execute(
-                    "DELETE FROM rebase_pending WHERE session = ?1 AND repo = ?2 AND rev = ?3",
-                    params![session.as_str(), repo.as_str(), rev],
-                )
-                .map_err(wp(OP))?;
-            Ok(if n == 1 {
-                Tx::Commit(true)
-            } else {
-                Tx::Rollback(false)
-            })
-        })
+        let change = PendingChange::Drop { rev };
+        self.write_change("drop_pending", session, repo, change, SystemTime::now())
     }
 }

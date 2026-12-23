@@ -52,7 +52,7 @@ Workspace crate（types.md §8：session 在第 3 层，只依赖第 0–2 层�
 
 谁调用本模块：
 
-- **daemon**：持有 `Sessions` 句柄（加载配置时建一个，重载配置时重建），调用全部公开函数。启动时先调一次 `recover`，然后才跑 gc、接受请求。每次移动之前，它在锁外先备好目标基线 generation，再持该 repo 的写锁调 `move_workspace`（module-rulings "Base generations are built outside the lock"）：
+- **daemon**：持有 `Sessions` 句柄（加载配置时建一个，重载配置时重建），调用全部公开函数。启动时先调一次 `recover`，然后才接受请求、跑 gc。每次移动之前，它在锁外先备好目标基线 generation，再持该 repo 的写锁调 `move_workspace`（module-rulings "Base generations are built outside the lock"）：
   - `deps approve`：锁外先调 `ensure_base(repo, P.head)`。它导出 `P.tree`（deps.md §5.12 第 3 步"经 session 与 gitio 备好 P.tree 的导出"），`P.to` 还没封存时经 `deps::ensure` 封存它。再按 deps.md 调 `ensure_target(ctx, id, store.base_dir(&gen))`；得到 `Ready` 之后，锁外调 `ensure_base_for(repo, &P.tree, &P.to)`，确保计划的目标 generation 在（通常上一步已经建好，这里只是一次 `has_base_gen`；提议之后工具链变了而 `P.to` 早已封存时，上一步建的是别的依赖集）。然后持锁，`plan_rollout`，对计划里的每个 `Move` 调 `move_workspace`。
   - 提出者自换（deps.md §5.12 `deps propose` 第 4 步）：目标按 deps.md §5.10 `plan_switch` 第 2 步，`AwaitingPublish` 时是"旧 tree 配新依赖集"（`ws.base.tree`），`Pending` 时是 `P.tree`，依赖集都是已封存的 `P.to`。锁外调 `ensure_base_for(repo, <目标 tree>, &P.to)`，再持锁调 `plan_switch` 与 `move_workspace`。
   - cli 发起的移动同样先调 `ensure_base` 或 `ensure_base_for`。
@@ -98,7 +98,7 @@ Workspace crate（types.md §8：session 在第 3 层，只依赖第 0–2 层�
 3. 同一会话的 checkpoint、restore、`remove`、`move_workspace`、`resolve_failed_move` 串行（module-rulings T7、T13）：`move_workspace`、`remove` 与 `resolve_failed_move` 进行时，这个会话没有别的写在跑。哪些调用走队列由 daemon 定（T13；工具调用的 checkpoint 不该排在一次长的 approve 后面）；`BeforeCheckpoint` 的实现从不进队列（§3）。
 4. `move_workspace` 返回之后（`Ok`，或交换之后的 `Unknown`），以及 `resolve_failed_move` 的 Accept 之后（工作区换了基线），对该工作区 `Tracker::reset` 再 `watch`，下一次扫描是冷扫（增补 3 "Projection"、增补 5）。
 5. 组装 status 回复：`SessionStatus` 之外，每个 tracked 工作区的当前改动 `changed` 由 `overlay::compute` 在读的时候算出（增补 3：`status.changed` 读时重算；[我的决定 D21]）；并入 `Tracker::warnings`、restore 现场目录里的 `plan.json`（增补 7）、`Sessions::leftovers()` 与 `deps::attempts`（M22）。健康为 `Unknown` 的工作区给出 Abandon 与 Accept 两种处理（module-rulings "Resolving a failed move" 的 T13 部分）；保留的旧树列出持有它的进程（module-rulings 对 session 853fdf8 的 T13 条，取 `OldTreeKept.holders`）。
-6. 启动时：`recover` 之后才 gc（增补 4 的 T13 条），然后才接受请求。
+6. 启动时：`recover` 之后才接受请求，也才 gc（增补 4 的 T13 条）。gc 在开始接受请求之后跑，请求不等它（daemon.md §5.9）。
 7. `new` 返回的 `NewReport.warnings` 里有 `ObserveFailed` 时，之后为那个仓库重新观察主干（module-rulings "observe_main is best-effort for its callers"：在让 `main_tip` 动了的 fetch 之后观察，观察失败之后重试）；session 自己不重试（§5.1 第 15 步）。
 8. `move_workspace` 返回的 `Unknown` 里，`detail.cause` 是 gitio 的 attach 错误、它的 `detail.reason` 为 `index-read-back-refused` 或 `staging-changed` 时，告诉人 git 可能写了主 checkout 的 index，请人在 `<main>` 里看 `git status` 与 `git diff --cached`（module-rulings "An attach that may have written outside its staging is raised to the human"；§5.7 第 13 步的失败）。
 
@@ -1114,7 +1114,7 @@ daemon 启动时调用一次，先于 gc 与任何请求；这时没有进行中
 
 ### 6.4 重启
 
-daemon 启动时先调 `recover`（§5.8），然后才跑 gc、接受请求。中断时的各种状态在 `recover` 之后是这样：
+daemon 启动时先调 `recover`（§5.8），然后才接受请求、跑 gc。中断时的各种状态在 `recover` 之后是这样：
 
 | 中断时的状态 | `recover` 之后 |
 | --- | --- |

@@ -93,6 +93,7 @@ export const daemonCopy = {
     headlineUnavailable: 'How much git-strata holds alone: unavailable',
     unavailableTip: "Some files didn't report a private size, so no lower bound can be given.",
     unavailable: 'unavailable',
+    unmeasured: 'not measured',
     measuring: '(measuring)',
     asOf: (when: string) => `as of ${when}`,
     groupsHeading: 'Held alone, by group (at least)',
@@ -109,6 +110,9 @@ export const daemonCopy = {
     trashHuman: '(a human command).',
     trashYoung: (n: number, age: string) =>
       `${n.toLocaleString('en-US')} trash ${plural(n, 'entry is', 'entries are')} younger than ${age}, so gc leaves ${plural(n, 'it', 'them')} for now.`,
+    /** Followed by the du command that measures them. */
+    trashUnmeasured: (n: number) =>
+      `${n.toLocaleString('en-US')} trash ${plural(n, 'entry has', 'entries have')} not been measured, so the sizes leave ${plural(n, 'it', 'them')} out. To measure all trash, run`,
     /** du reported no trash entry. Not "empty": an unreadable trash directory also reports 0. */
     trashEmpty: 'No trash entries reported.',
     /** No du reply with trash counts yet (still waiting, or it failed). */

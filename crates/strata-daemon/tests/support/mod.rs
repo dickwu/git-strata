@@ -362,14 +362,16 @@ pub const NEW_DEP: &str = r#"{
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use strata_confirm::Confirmer;
 use strata_confirm::seams::{FakeClock, PromptLog, ScriptedAuth, Verdict};
 use strata_daemon::startup::{self, Core, Options};
 use strata_overlay::{Base, WorkspaceRef};
+use strata_store::{DepsOrigin, Store};
 use strata_types::{
-    Batch, Checkpoint, CheckpointId, CheckpointReason, Config, Paths, PublishDefaults,
-    ReleaseGroup, SessionId,
+    BaseGen, BaseManifest, Batch, Checkpoint, CheckpointId, CheckpointReason, Config, DepsSet,
+    DepsSetId, Paths, PublishDefaults, ReleaseGroup, SessionId, TreeOid,
 };
 
 /// A sandbox with projects, bare origins, a config dir and a socket dir.
@@ -504,6 +506,18 @@ impl Dfx {
         self.alerts.lock().unwrap().clone()
     }
 
+    /// Wait until the daemon's first gc of `repo` is over. It runs once the
+    /// daemon serves (daemon.md §5.9), and no other gc can run meanwhile.
+    pub fn wait_first_gc(&self, repo: &str) {
+        let line = format!(" gc {repo}: ");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !self.alerts().iter().any(|l| l.contains(&line)) {
+            let late = std::time::Instant::now() >= deadline;
+            assert!(!late, "no gc of {repo}: {:?}", self.alerts());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn confirmer(&self, verdicts: Vec<Verdict>) -> (Confirmer, Arc<PromptLog>, FakeClock) {
         let auth = ScriptedAuth::new(true, Ok(()), verdicts);
         let log = auth.log();
@@ -568,6 +582,50 @@ impl Default for Dfx {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// A base generation of `repo` that no session uses, `age` old, for gc to
+/// retire with its deps set: their rows, and their directories with 3,000 and
+/// 1,000 bytes in them, sealed as the store seals them. gc keeps the newest
+/// generation of a repo, so there is a row for a newer one too.
+pub fn unused_base(store: &Store, repo: &str, age: Duration) -> BaseGen {
+    let at = SystemTime::now() - age;
+    let old = record_base(store, repo, "1", at);
+    record_base(store, repo, "2", at + Duration::from_secs(1));
+    let deps = store.deps_dir(&old.repo, &old.deps);
+    for (dir, bytes) in [(store.base_dir(&old), 3_000), (deps, 1_000)] {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/f"), vec![7; bytes]).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    old
+}
+
+/// The rows of a base generation with a deps set of its own, both named after
+/// the hex digit `name`.
+fn record_base(store: &Store, repo: &str, name: &str, at: SystemTime) -> BaseGen {
+    let base = BaseGen {
+        repo: repo_name(repo),
+        tree: TreeOid::try_from(name.repeat(40)).unwrap(),
+        deps: DepsSetId::try_from(name.repeat(64)).unwrap(),
+    };
+    let set = DepsSet {
+        id: base.deps.clone(),
+        repo: base.repo.clone(),
+        inputs_hash: "0".repeat(64),
+        platform: "darwin-arm64".into(),
+        toolchain: "none".into(),
+        dirs: vec![],
+    };
+    let manifest = BaseManifest {
+        tree: base.tree.clone(),
+        entries: BTreeMap::new(),
+    };
+    store
+        .record_deps_set(&set, DepsOrigin::Empty, None, at)
+        .unwrap();
+    store.record_base_gen(&base, &manifest, at).unwrap();
+    base
 }
 
 /// The session's workspace of `repo` (from the store).

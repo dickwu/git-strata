@@ -3,7 +3,7 @@
 //! Startup is split in two so the order is fixed and testable:
 //! `prepare` (steps 2–7: flock, config, realpaths, pins, `Store::open`,
 //! `Git::open`) builds the owned [`Core`]; `Daemon::start` (steps 8–11:
-//! `Sessions::open` once, recover, gc, Running → Unknown, quarantine) builds
+//! `Sessions::open` once, recover, Running → Unknown, quarantine) builds
 //! the [`Daemon`] that borrows it; [`bind`] (step 12) comes last. Step 1
 //! (`TEST_SEAMS`) is [`refuse_test_seams`], called by `main` first.
 
@@ -32,7 +32,7 @@ use crate::confirm_flow::{self, Pins};
 use crate::drain::{self, Drain, ShutdownMode};
 use crate::locks::Locks;
 use crate::rpc::{self, Reply, Request};
-use crate::{DaemonWarning, GC_KEEP, LOCK_WAIT, PinnedFlags, Result};
+use crate::{DaemonWarning, LOCK_WAIT, PinnedFlags, Result};
 
 #[path = "store_state.rs"]
 mod store_state;
@@ -231,6 +231,15 @@ impl Warnings {
     /// Print one line for the human without a warning entry.
     pub fn alert_once(&self, line: &str) {
         (self.alert)(line);
+    }
+
+    /// Print one line about background work with the time in front, which
+    /// launchd does not add to what it keeps of stderr.
+    pub(crate) fn log(&self, line: &str) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let secs = Duration::from_secs(now.map_or(0, |d| d.as_secs()));
+        let at = strata_types::serde_rfc3339::format(&(SystemTime::UNIX_EPOCH + secs));
+        (self.alert)(&format!("{} {line}", at.unwrap_or_default()));
     }
 
     /// Print `line` the first time `key` is seen; true when printed.
@@ -837,7 +846,7 @@ impl<'a> Daemon<'a> {
             &core.before,
         )?
         .with_catalog(core);
-        // 9. recover, then gc per repo under its write lock.
+        // 9. recover. gc comes after it, once the daemon serves (`FirstGc`).
         let recovered = sessions.recover_with_progress(|done, total| {
             if let Some(p) = progress {
                 let indeterminate = total == 0;
@@ -857,7 +866,7 @@ impl<'a> Daemon<'a> {
         // status-perf A1: status reads old-tree verdicts the `old-tree`
         // thread makes (started by `serve`, so after this recover).
         sessions.set_old_tree_mode(strata_session::OldTreeMode::Deferred);
-        let reconcile_total = (core.config.repos.len() + core.gits.len()) as u64;
+        let reconcile_total = core.gits.len() as u64;
         let mut reconcile_done: u64 = 0;
         let reconciling = |counted: Option<(u64, &RepoName)>| {
             if let Some(p) = progress {
@@ -871,21 +880,6 @@ impl<'a> Daemon<'a> {
                 );
             }
         };
-        for repo in core.config.repos.keys() {
-            if stop() {
-                return Ok(None);
-            }
-            reconciling(Some((reconcile_done, repo)));
-            if let Err(e) = core
-                .locks
-                .with_repo(repo, || core.store.gc_repo(repo, GC_KEEP).map(|_| ()))
-            {
-                core.warnings.add(DaemonWarning::VerifyFailed {
-                    message: format!("gc {repo}: {}", e.message),
-                });
-            }
-            reconcile_done += 1;
-        }
         if stop() {
             return Ok(None);
         }
@@ -911,6 +905,9 @@ impl<'a> Daemon<'a> {
                 continue;
             };
             reconciling(Some((reconcile_done, repo)));
+            if stop() {
+                return Ok(None);
+            }
             let _ = core.locks.with_repo(repo, || {
                 core.reconcile_unknown_from_tracking_locked(git, repo, &rc.publish.branch);
                 Ok(())
@@ -1308,6 +1305,7 @@ impl<'a> Daemon<'a> {
             "verify": verify_result,
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "purge": crate::purge::status(self.core),
+            "store_writer": crate::store_writer::status(self.core),
             "features": crate::FEATURES,
             "draining": draining,
             "drain_prepare": self.core.drain.prepare_status(),

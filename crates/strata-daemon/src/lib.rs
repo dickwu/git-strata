@@ -21,11 +21,13 @@ pub mod confirm_flow;
 mod drain;
 pub mod du;
 pub mod fetch_after;
+mod first_gc;
 mod flow_locks;
 pub mod handlers;
 pub mod launchd_socket;
 pub mod locks;
 mod notify;
+mod pass_log;
 pub mod plist;
 pub mod purge;
 pub mod reload;
@@ -33,6 +35,7 @@ mod request_ids;
 pub mod resolve;
 pub mod rpc;
 pub mod startup;
+mod store_writer;
 pub mod sync_move;
 pub mod track;
 pub mod upstream;
@@ -180,6 +183,10 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `settle_secs` and `queued_at_ms`, `dequeue`) and `flow_locks.queues`.
 /// `store.archive`: background cold-session archiving and on-demand lazy archive
 /// shard queries (`archive_stats`, `archive_list`, `archive_show`, `archive_run`).
+/// `daemon_status.store_writer`: which write has the store to itself, since
+/// when, and how many wait for it.
+/// `du.trash_on_request`: `du` measures trash only when asked to `refresh`.
+/// Every figure has `unmeasured`, the trash entries it leaves out.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -219,6 +226,8 @@ pub const FEATURES: &[&str] = &[
     "new.no_seed_caches",
     "flow.queue",
     "store.archive",
+    "daemon_status.store_writer",
+    "du.trash_on_request",
 ];
 
 /// The launchd label of the agent.

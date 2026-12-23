@@ -50,6 +50,7 @@ pub mod sql;
 mod txn;
 #[cfg(feature = "test-seams")]
 mod vfs;
+mod writer;
 
 pub use archive::{
     ArchiveBatchReport, ArchiveConfig, ArchiveFailure, ArchiveShardInfo, ArchiveStats,
@@ -60,9 +61,10 @@ pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_pro
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
-pub use rm_state::{PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
+pub use rm_state::{PendingChange, PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
 #[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
+pub use writer::{WriterHold, WriterStatus};
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 
@@ -101,6 +103,8 @@ pub struct Store {
     pub(crate) seams: seams::Seams,
     /// How new dev-port leases are chosen (the daemon sets it from config).
     pub(crate) dev_ports: Mutex<Option<std::sync::Arc<devports::DevPortsPolicy>>>,
+    /// Who has `db`, for whoever may not wait for it (`Store::writer_status`).
+    pub(crate) writer: writer::Writer,
     /// On-demand LRU read-only pool for archive shards (empty on open).
     pub(crate) archives: shard::ArchivePool,
     /// A read-only handle's shared flock on `store/READERS`. The last field:

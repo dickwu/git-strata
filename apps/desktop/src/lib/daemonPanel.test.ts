@@ -425,7 +425,7 @@ const incidentDu = () =>
 describe('storageView', () => {
   test('p1 fixture: headline is total.private; groups add up to it, store without trash', () => {
     const v = storageView(fx<DuReply>('du'))!;
-    // 270 units still pending: a lower bound that can still grow.
+    // 266 units still pending: a lower bound that can still grow.
     expect(v.headline).toEqual({
       bytes: 856064,
       state: 'measuring',
@@ -440,11 +440,14 @@ describe('storageView', () => {
       state: 'measuring',
       asOf: '2026-10-27T17:31:16.645Z',
     });
+    // Nobody asked for the size of the trash, so it is neither zero nor on its way.
+    expect(by.trash).toEqual({ bytes: null, state: 'unmeasured', asOf: null });
     expect(v.groups.reduce((a, g) => a + (g.fig.bytes ?? 0), 0)).toBe(v.headline.bytes!);
     expect(v.trash).toEqual({
       entries: 4,
       eligible: 0,
       young: 4,
+      unmeasured: 4,
       floorSecs: 3600,
       gc: 'git-strata gc',
     });
@@ -488,6 +491,7 @@ describe('storageView', () => {
       entries: 1796,
       eligible: 1790,
       young: 6,
+      unmeasured: 0,
       floorSecs: 3600,
       gc: 'git-strata gc',
     });
@@ -500,8 +504,23 @@ describe('storageView', () => {
       ...Object.values(s).filter((x) => typeof x === 'string'),
       s.trashEligible(1790, '1 h'),
       s.trashYoung(6, '1 h'),
+      s.trashUnmeasured(6),
     ].join('\n');
     expect(text).not.toMatch(/\bfrees?\b|reclaim/i);
+  });
+
+  test('trash measured in part shows what it has; the entries left out never read as measuring', () => {
+    const du = incidentDu();
+    const trash = (du as unknown as { store: { trash: object } }).store.trash;
+    Object.assign(trash, { unmeasured: 12 });
+    Object.assign(du.total, { unmeasured: 12 });
+    const v = storageView(du)!;
+    expect(v.headline.state).toBe('ok');
+    expect(v.groups.find((g) => g.key === 'trash')!.fig).toMatchObject({
+      bytes: 33 * GiB,
+      state: 'ok',
+    });
+    expect(v.trash!.unmeasured).toBe(12);
   });
 
   test('an older du without store figures or trash eligibility shows what it has', () => {

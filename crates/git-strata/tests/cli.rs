@@ -707,13 +707,20 @@ fn daemon_status_up_reports_the_cwd_session() {
     });
 }
 
-/// The status-bar fields (feature `daemon_status.activity`) go into `data`
-/// as the daemon sent them; an older daemon sends none, and `data` then
-/// has none either.
+/// The status-bar fields (feature `daemon_status.activity`) and
+/// `store_writer` go into `data` as the daemon sent them; an older daemon
+/// sends none, and `data` then has none either.
 #[test]
 fn daemon_status_passes_the_status_bar_fields_through() {
-    const KEYS: [&str; 7] = [
-        "activity", "busy", "volume", "scan", "version", "pid", "started",
+    const KEYS: [&str; 8] = [
+        "activity",
+        "busy",
+        "volume",
+        "scan",
+        "version",
+        "pid",
+        "started",
+        "store_writer",
     ];
     let lv = Live::new(&["tool"], &base_files());
     lv.serve(|_| {
@@ -732,7 +739,7 @@ fn daemon_status_passes_the_status_bar_fields_through() {
                 .contains(&json!("daemon_status.activity")),
             "{ds}"
         );
-        // This daemon has the feature, so it sends all seven and the CLI passes them on.
+        // This daemon has the features, so it sends all of them and the CLI passes them on.
         for key in KEYS {
             assert!(raw.get(key).is_some(), "{key}: {raw}");
             assert!(ds.get(key).is_some(), "{key}: {ds}");
@@ -757,6 +764,7 @@ fn daemon_status_passes_the_status_bar_fields_through() {
         for key in ["active", "queued", "done", "unresolved_n"] {
             assert!(ds["scan"][key].is_u64(), "{ds}");
         }
+        assert!(ds["store_writer"]["waiting"].is_u64(), "{ds}");
         let volume = &ds["volume"];
         if !volume.is_null() {
             assert!(
