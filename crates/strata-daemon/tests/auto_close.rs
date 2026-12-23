@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 use strata_daemon::handlers::{Server, Trackers};
 use strata_daemon::startup::Daemon;
-use strata_store::{Lifecycle, NewProposal, PublishPhase};
-use strata_types::{DepsSetId, MarkByKind, MarkState, RepoPath, SessionId, Upstream};
+use strata_store::{Lifecycle, PublishPhase};
+use strata_types::{MarkByKind, MarkState, RepoPath, SessionId, Upstream};
 use support::close::{self, audit_lines, mark_of, opted_in};
 use support::*;
 
@@ -716,44 +716,14 @@ fn publish_marks_done_conflicts_and_deps_pending() {
     let repo = repo_name("tool");
     let row = core.store.session(&s).unwrap().unwrap();
     let ws_state = row.manifest.repos[&repo].clone();
-    let set = core
-        .store
-        .deps_set(&repo, &ws_state.base.deps)
-        .unwrap()
-        .unwrap()
-        .set;
-    let target = close::advance(&fx, &core, "tool", "deps update");
-    let tree = core.gits[&repo].tree_of(&target).unwrap();
-    let p = core
-        .store
-        .record_proposal(
-            &NewProposal {
-                repo: repo.clone(),
-                origin: None,
-                from: ws_state.base.deps.clone(),
-                from_inputs: set.inputs_hash,
-                from_head: Some(ws_state.head.clone()),
-                to: DepsSetId::try_from("b".repeat(64)).unwrap(),
-                to_inputs: "b".repeat(64),
-                tree: Some(tree.clone()),
-                head: Some(target.clone()),
-            },
-            None,
-            SystemTime::now(),
-        )
-        .unwrap()
-        .unwrap();
-    core.store
-        .enroll_main(
-            &s,
-            &repo,
-            &ws_state.base,
-            &target,
-            &tree,
-            None,
-            SystemTime::now(),
-        )
-        .unwrap();
+    // Origin has the new lock, so main needs another set after the publish too:
+    // a proposal for a commit that main leaves does not hold a session.
+    let main = fx.main("tool");
+    fx.sb
+        .commit(&main, &[("bun.lock", b"lock v2\n")], "deps update");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    core.gits[&repo].fetch("origin", "main").unwrap();
+    strata_daemon::main_sync::reconcile(&core, &repo).unwrap();
     let pending = core.store.rebase_pending_of(&s, &repo).unwrap().unwrap();
     core.store
         .defer_pending(
@@ -821,7 +791,16 @@ fn publish_marks_done_conflicts_and_deps_pending() {
         reason_strs.contains(&"conflicts") && reason_strs.contains(&"deps_pending"),
         "want conflicts+deps_pending, got {entry}"
     );
-    assert_eq!(entry["detail"]["proposal"], json!(p), "{entry}");
+    let open = strata_deps::open_proposals(&core.store, Some(&repo)).unwrap();
+    let [p] = &open[..] else {
+        panic!("{open:?}");
+    };
+    let tip = strata_deps::main_tip(&core.config.repos[&repo], &core.gits[&repo]).unwrap();
+    assert_eq!(
+        (&p.origin, &p.head),
+        (&strata_deps::ProposalOrigin::Main, &tip)
+    );
+    assert_eq!(entry["detail"]["proposal"], json!(p.id), "{entry}");
     assert!(mark_of(&core, &s).is_some());
     assert_eq!(lifecycle(&core, &s), Lifecycle::Active);
 }

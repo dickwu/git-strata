@@ -46,12 +46,16 @@ pub enum RebaseReport {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         regenerable_kept: Vec<RepoPath>,
         /// C2 (rm-followups §1.3): the source moved onto the new tree with
-        /// the OLD deps set; this proposal (Pending) brings the new set.
+        /// the OLD deps set; this proposal (Pending) brings the new set, or
+        /// the tip's when main has left the new tree's commit. None after a
+        /// C2 move: main has left it, and nothing is Pending for another set.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deps_pending: Option<Proposal>,
     },
-    /// `Auto` only: the session stays on its old base for now. `reason` is
-    /// `open_files`, `recent_writes`, `conflicts`, `busy` or `state`.
+    /// The session stays on its old base for now. `reason` is `open_files`,
+    /// `recent_writes`, `conflicts`, `busy` or `state`. `Auto` only, except
+    /// `state` with `main_moved`: the new base needs another deps set, and
+    /// main has left its commit, so no proposal brings that set.
     Deferred {
         reason: String,
         #[serde(serialize_with = "serialize_detail")]
@@ -60,7 +64,8 @@ pub enum RebaseReport {
         proposal: Option<Proposal>,
     },
     /// The new base needs another deps set; the session stays on its old
-    /// base. `proposal` is the one recorded or promoted.
+    /// base. `proposal` is the one recorded or promoted, or the one it waits
+    /// for already when main has left the new base's commit.
     Waiting { proposal: Proposal },
     /// `move_workspace` found open files in the deps directories; the
     /// session did not move. The publish still succeeded.
@@ -598,7 +603,10 @@ pub(crate) fn rebase_one_with(
                 {
                     return Ok(d);
                 }
-                let p = propose_main(ctx, &ws, &n, &n_inputs, new_base, head)?;
+                let p = match propose_main(ctx, &ws, &n, &n_inputs, new_base, head)? {
+                    Some(p) if p.to == n => p,
+                    p => return Ok(main_moved(p)),
+                };
                 let installing = ctx
                     .store
                     .deps_auto(p.id)?
@@ -754,10 +762,13 @@ pub(crate) fn rebase_one_with(
         }
         // 4. Another deps set: the session waits on its old base.
         let p = match promoted {
-            Some(p) => p,
+            Some(p) => Some(p),
             None => propose_main(ctx, &ws, &n, &n_inputs, new_base, head)?,
         };
-        Ok(RebaseReport::Waiting { proposal: p })
+        Ok(match p {
+            Some(proposal) => RebaseReport::Waiting { proposal },
+            None => main_moved(None),
+        })
     })
 }
 
@@ -806,6 +817,12 @@ fn promote_draft(
 }
 
 /// Step 4's Main-origin proposal `old.deps → n`. Under the repo lock.
+///
+/// Main may have left `head`: a session with an unresolved scene retries its
+/// old target again and again. Nothing is filed then. Nobody could approve
+/// that proposal, and it would take the place of the one that main's own
+/// observation filed for its tip. The answer is the Pending that the session
+/// waits for, if there is one.
 fn propose_main(
     ctx: &Ctx,
     ws: &WorkspaceState,
@@ -813,8 +830,13 @@ fn propose_main(
     n_inputs: &str,
     new_base: &BaseGen,
     head: &CommitOid,
-) -> Result<Proposal> {
+) -> Result<Option<Proposal>> {
     let old = &ws.base;
+    if deps::main_tip(ctx.cfg, ctx.git)?.is_some_and(|tip| tip != *head) {
+        return Ok(deps::open_proposals(ctx.store, Some(ctx.repo))?
+            .into_iter()
+            .find(|p| p.state == ProposalState::Pending && p.to != old.deps));
+    }
     let from_inputs = deps::find_set(ctx.store, ctx.repo, &old.deps)?
         .map(|set| set.inputs_hash)
         .ok_or_else(|| deps_unsealed(ctx.repo, &old.deps))?;
@@ -831,12 +853,24 @@ fn propose_main(
             head: Some(head.clone()),
         },
     )
+    .map(Some)
+}
+
+/// No proposal for the attempt's own commit, because main has left it;
+/// `proposal` is what the session waits for instead.
+fn main_moved(proposal: Option<Proposal>) -> RebaseReport {
+    RebaseReport::Deferred {
+        reason: "state".into(),
+        detail: json!({ "main_moved": true }),
+        proposal,
+    }
 }
 
 /// rm-followups §1.3 C2 under `Auto`: record the deps proposal first (under
 /// the locks, whether or not the move then happens), then move the source
 /// onto (new tree, old deps set) through the same gates as C1. Every
-/// deferral carries the proposal; a move reports it as `deps_pending`.
+/// deferral carries the proposal; a move reports it as `deps_pending`. There
+/// may be none when main has left `head` (see [`propose_main`]).
 #[allow(clippy::too_many_arguments)]
 fn move_source(
     ctx: &Ctx,
@@ -858,11 +892,11 @@ fn move_source(
     }
     let repo_id = ctx.git.repo_id();
     let queue = [s.clone()];
-    let with_p = |r: RebaseReport, p: &Proposal| match r {
+    let with_p = |r: RebaseReport, p: &Option<Proposal>| match r {
         RebaseReport::Deferred { reason, detail, .. } => RebaseReport::Deferred {
             reason,
             detail,
-            proposal: Some(p.clone()),
+            proposal: p.clone(),
         },
         r => r,
     };
@@ -879,7 +913,7 @@ fn move_source(
             return Ok(Err(d));
         }
         let p = match promote_draft(ctx, s, &ws, &new, old, n, n_inputs, new_base, head)? {
-            Some(p) => p,
+            Some(p) => Some(p),
             None => propose_main(ctx, &ws, n, n_inputs, new_base, head)?,
         };
         Ok(Ok(p))
@@ -919,7 +953,7 @@ fn move_source(
                 dropped: r.dropped,
                 lww: r.lww,
                 regenerable_kept: kept.clone(),
-                deps_pending: Some(p.clone()),
+                deps_pending: p.clone(),
             }),
             Err(e) if strata_session::auto_deferral(&e).is_some() => Ok(deferred_of(&e)),
             Err(e) if e.code == Code::OpenFiles => {

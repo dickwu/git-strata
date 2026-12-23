@@ -3,19 +3,24 @@ mod support;
 use std::time::{Duration, SystemTime};
 use strata_publish::{RebaseReport, main_follow, pending};
 use strata_store::DepsAutoState;
-use strata_types::{CommitOid, SyncDeps};
+use strata_types::{CommitOid, DepsChanged, SyncDeps};
 use support::*;
 
 fn fx() -> Fx {
     Fx::with(&["tool"])
 }
 fn advance(f: &Fx, deps: bool) -> CommitOid {
-    let files: &[(&str, &[u8])] = if deps {
-        &[("bun.lock", b"lock v2\n")]
-    } else {
-        &[("src/next.ts", b"next\n")]
-    };
-    let h = f.sb.commit(&f.main("tool"), files, "next");
+    advance_with(
+        f,
+        if deps {
+            ("bun.lock", b"lock v2\n")
+        } else {
+            ("src/next.ts", b"next\n")
+        },
+    )
+}
+fn advance_with(f: &Fx, file: (&str, &[u8])) -> CommitOid {
+    let h = f.sb.commit(&f.main("tool"), &[file], "next");
     f.sb.git(&f.main("tool"), &["push", "-q", "origin", "main"]);
     f.git_of("tool").fetch("origin", "main").unwrap();
     CommitOid::try_from(h).unwrap()
@@ -1093,4 +1098,243 @@ fn parked_local_base_follows_when_origin_contains_its_child() {
     pass(&f);
     assert_eq!(f.store().session(&s).unwrap().unwrap().manifest.repos[&repo_name("tool")].head,d);
     assert_eq!(std::fs::read(f.ws(&s,"tool").join("only-c")).unwrap(),b"C");
+}
+
+// ---- a target that main has left ----
+
+fn proposals(f: &Fx) -> Vec<strata_deps::Proposal> {
+    let all = f.store().proposals(Some(&f.rn("tool")), false).unwrap();
+    all.iter()
+        .map(|p| strata_deps::get_proposal(f.store(), p.id).unwrap())
+        .collect()
+}
+fn the_pending(f: &Fx) -> strata_deps::Proposal {
+    let open = proposals(f).into_iter();
+    let mut open = open.filter(|p| p.state == strata_deps::ProposalState::Pending);
+    let p = open.next().expect("a Pending");
+    assert_eq!(open.next(), None);
+    p
+}
+/// The last move of `s` stopped half way: main-follow leaves its row alone
+/// from now on, and T2 goes on trying it.
+fn stop_a_move(f: &Fx, s: &strata_types::SessionId) {
+    use strata_store::MoveState::{Preparing, Swapping};
+    let (repo, now) = (f.rn("tool"), SystemTime::now());
+    let ws = f.store().session(s).unwrap().unwrap().manifest.repos[&repo].clone();
+    let staging = ws.path.with_file_name(".stopped");
+    let n = f
+        .store()
+        .begin_move(s, &repo, &ws.base, &ws.head, &staging, now)
+        .unwrap();
+    let swapping = f
+        .store()
+        .set_move_state(s, &repo, n, Preparing, Swapping, Some(&[]), now)
+        .unwrap();
+    assert!(swapping);
+    f.store()
+        .fail_move(s, &repo, n, &serde_json::json!({ "scene": true }), now)
+        .unwrap();
+}
+/// Main goes on to a third deps set, and its record with it. Returns the tip
+/// and the proposal that main's observation filed for it.
+fn main_goes_on(f: &Fx) -> (CommitOid, strata_deps::Proposal) {
+    let tip = advance_with(f, ("bun.lock", b"lock v3\n"));
+    let d = f.deps_ctx("tool");
+    let p = main_follow::prepare(&d).unwrap().unwrap();
+    let tmp = main_follow::TempTree::new(&f.root()).unwrap();
+    d.git.export_tree(&p.tree, &tmp.path()).unwrap();
+    let own = strata_deps::observe_main(&d, &p.tree, &p.head, &tmp.path())
+        .unwrap()
+        .expect("the tip's proposal");
+    assert_eq!((own.head.as_ref(), &own.to), (Some(&tip), &p.deps));
+    assert_eq!(the_pending(f), own);
+    (tip, own)
+}
+
+fn set_chain(f: &Fx, top: &str, anchor: &str) {
+    for (kind, oid) in [("publish", top), ("anchor", anchor)] {
+        let name = format!("refs/strata/{kind}/main");
+        f.sb.git(&f.main("tool"), &["update-ref", &name, oid]);
+    }
+}
+/// A publish with a new lock on the chain, for origin to refuse: the commit is
+/// main's tip until origin has another one.
+fn publish_unpushed(f: &Fx) -> CommitOid {
+    let main = f.main("tool");
+    let before = f.sb.head(&main);
+    let head = f.sb.commit(&main, &[("bun.lock", b"lock v2\n")], "refused");
+    f.sb.git(&main, &["reset", "-q", "--hard", &before]);
+    set_chain(f, &head, &before);
+    CommitOid::try_from(head).unwrap()
+}
+
+/// v0.3.19: a session with an unresolved scene keeps its target while main
+/// goes on. Each T2 retry filed a proposal for that target again, in place of
+/// the tip's own, and nobody could approve it.
+fn retries_of_a_stopped_session_file_nothing(
+    deps: SyncDeps,
+    changed: DepsChanged,
+    sealed: bool,
+    refused: bool,
+) {
+    let mode = format!("{deps:?} {changed:?} {sealed} {refused}");
+    let mut f = fx();
+    f.cfg_mut("tool").sync.deps = deps;
+    f.cfg_mut("tool").rebase.deps_changed = changed;
+    let s = f.new_session(&["tool"]);
+    let first = if refused {
+        publish_unpushed(&f)
+    } else {
+        advance(&f, true)
+    };
+    if sealed {
+        seal_tip(&f);
+    }
+    reconcile(&f);
+    stop_a_move(&f, &s);
+    let (_, own) = main_goes_on(&f);
+    let filed = proposals(&f);
+    for _ in 0..2 {
+        let out = pass(&f);
+        assert_eq!(row(&f, &s).unwrap().head.as_deref(), Some(first.as_str()));
+        assert_eq!(proposals(&f), filed, "{mode}: {out:?}");
+        match &out[0].1 {
+            // Step 4 says what the session waits for before any gate.
+            Ok(pending::CatchUp::Attempted(RebaseReport::Waiting { proposal })) => {
+                assert_eq!((changed, proposal), (DepsChanged::Wait, &own), "{mode}");
+            }
+            Ok(pending::CatchUp::Attempted(RebaseReport::Deferred {
+                reason,
+                detail,
+                proposal,
+            })) => {
+                assert_eq!((reason.as_str(), &detail["scene"]), ("state", &true.into()));
+                // C3 brings the set itself; C2 leaves it to the proposal.
+                let c3 = deps == SyncDeps::Apply && sealed;
+                assert_eq!(proposal.as_ref(), (!c3).then_some(&own), "{mode}");
+            }
+            other => panic!("{mode}: {other:?}"),
+        }
+    }
+}
+#[test]
+fn a_stopped_session_files_nothing_for_a_commit_that_main_left() {
+    for (changed, sealed) in [
+        (DepsChanged::MoveSource, true),
+        (DepsChanged::MoveSource, false),
+        // Nobody installs the old set any more: it waits for the tip's.
+        (DepsChanged::Wait, false),
+    ] {
+        retries_of_a_stopped_session_file_nothing(SyncDeps::Apply, changed, sealed, false);
+    }
+}
+#[test]
+fn a_stopped_session_files_nothing_for_a_commit_that_main_left_under_confirm() {
+    for (changed, refused) in [
+        (DepsChanged::MoveSource, false),
+        (DepsChanged::Wait, false),
+        // Not behind the tip but beside it.
+        (DepsChanged::Wait, true),
+    ] {
+        retries_of_a_stopped_session_file_nothing(SyncDeps::Confirm, changed, true, refused);
+    }
+}
+
+/// Origin was taken back to the commit before the target. The chain still has
+/// the target, so the row keeps it, but it is ahead of main's tip now.
+#[test]
+fn a_stopped_session_files_nothing_for_a_commit_that_main_went_back_from() {
+    let f = fx();
+    let s = f.new_session(&["tool"]);
+    let main = f.main("tool");
+    let before = f.sb.head(&main);
+    let first = advance(&f, true);
+    set_chain(&f, first.as_str(), first.as_str());
+    reconcile(&f);
+    assert_eq!(the_pending(&f).head.as_ref(), Some(&first));
+    stop_a_move(&f, &s);
+
+    f.sb.git(&main, &["reset", "-q", "--hard", &before]);
+    f.sb.git(&main, &["push", "-q", "--force", "origin", "main"]);
+    f.git_of("tool").fetch("origin", "main").unwrap();
+    reconcile(&f);
+    // The session has main's set, so nothing is left to approve.
+    let filed = proposals(&f);
+    let last = filed.last().unwrap();
+    assert_eq!(last.head.as_ref().unwrap().as_str(), before);
+    assert_eq!(last.state, strata_deps::ProposalState::Applied);
+    for _ in 0..2 {
+        let out = pass(&f);
+        assert_eq!(row(&f, &s).unwrap().head.as_deref(), Some(first.as_str()));
+        assert_eq!(proposals(&f), filed, "{out:?}");
+        let Ok(pending::CatchUp::Attempted(RebaseReport::Deferred {
+            detail, proposal, ..
+        })) = &out[0].1
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!((&detail["scene"], proposal), (&true.into(), &None));
+    }
+}
+
+/// The same for a session whose source is on `first` already and that only
+/// waited for the install of its deps set.
+#[test]
+fn a_stopped_deps_only_row_files_nothing_for_a_commit_that_main_left() {
+    let f = fx();
+    let s = f.new_session(&["tool"]);
+    let first = advance(&f, true);
+    pass(&f);
+    reconcile(&f);
+    assert!(row(&f, &s).unwrap().to_deps.is_some());
+    stop_a_move(&f, &s);
+    let (_, own) = main_goes_on(&f);
+    let filed = proposals(&f);
+    for _ in 0..2 {
+        let out = pass(&f);
+        assert_eq!(row(&f, &s).unwrap().head.as_deref(), Some(first.as_str()));
+        assert_eq!(proposals(&f), filed, "{out:?}");
+        let Ok(pending::CatchUp::Attempted(RebaseReport::Deferred {
+            reason,
+            detail,
+            proposal,
+        })) = &out[0].1
+        else {
+            panic!("{out:?}")
+        };
+        // Nobody installs that set any more.
+        assert_eq!(
+            (reason.as_str(), &detail["main_moved"]),
+            ("state", &true.into())
+        );
+        assert_eq!(proposal.as_ref(), Some(&own));
+    }
+}
+
+/// A target that main has left is still a commit to move to: a replay's copy
+/// below the chain's top is one, and no one points its row at the tip.
+#[test]
+fn a_move_to_a_commit_that_main_left_leaves_the_tips_proposal() {
+    for sealed in [true, false] {
+        let f = fx();
+        let s = f.new_session(&["tool"]);
+        let old = f.base_of(&s, "tool");
+        let first = advance(&f, true);
+        let set = sealed.then(|| seal_tip(&f));
+        reconcile(&f);
+        let target = row(&f, &s).unwrap();
+        let (_, own) = main_goes_on(&f);
+        let filed = proposals(&f);
+        let (d, ss) = (f.deps_ctx("tool"), f.sessions());
+        let out = pending::attempt(&f.ctx(&d, &ss), &target, strata_publish::MovePolicy::Auto);
+        let Ok(Some(RebaseReport::Moved { deps_pending, .. })) = out else {
+            panic!("{out:?}")
+        };
+        let ws = f.store().session(&s).unwrap().unwrap().manifest.repos[&f.rn("tool")].clone();
+        assert_eq!(ws.head, first);
+        // With the set installed all of it moved, otherwise the source alone.
+        assert_eq!(ws.base.deps, set.unwrap_or(old.deps));
+        assert_eq!(deps_pending, (!sealed).then_some(own));
+        assert_eq!(proposals(&f), filed);
+    }
 }

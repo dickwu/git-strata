@@ -509,6 +509,121 @@ fn observe_main_follows_main_rewind() {
     assert_eq!(pendings(&fx).len(), 1);
 }
 
+/// Main went from set 1 to set 2 (t2) and set 3 (t3), all of it observed.
+fn three_sets(fx: &Fx) -> [Tip; 3] {
+    fx.git.fetch("origin", "main").unwrap();
+    let t1 = tip(fx);
+    assert_eq!(observe(fx, &t1).unwrap(), None);
+    let t2 = advance(fx, &[("bun.lock", b"lock v2\n")], "lock 2");
+    observe(fx, &t2).unwrap().expect("P2");
+    let t3 = advance(fx, &[("bun.lock", b"lock v3\n")], "lock 3");
+    observe(fx, &t3).unwrap().expect("P3");
+    [t1, t2, t3]
+}
+
+/// Main's proposal `from -> to`, filed without a look at main's record: what a
+/// session that could not follow main did with each retry on v0.3.17.
+fn file_main(fx: &Fx, from: &Tip, to: &Tip) -> Proposal {
+    let ((from_inputs, from_set), (to_inputs, to_set)) = (key(fx, from), key(fx, to));
+    let late = ProposeArgs {
+        origin: ProposalOrigin::Main,
+        from: from_set,
+        from_inputs,
+        from_head: Some(from.head.clone()),
+        to: to_set,
+        to_inputs,
+        tree: Some(to.tree.clone()),
+        head: Some(to.head.clone()),
+    };
+    let p = propose(&fx.ctx(), late).unwrap();
+    assert_eq!(pendings(fx), vec![p.clone()]);
+    p
+}
+
+#[test]
+fn observe_main_replaces_a_main_proposal_for_a_commit_that_main_left() {
+    #[derive(Debug, PartialEq)]
+    enum Left {
+        /// Main went past it, and is at the commit its record has.
+        Past,
+        /// Main went past it, and has gone on with the same set since.
+        PastAndOn,
+        /// Origin refused it, and has another commit in its place.
+        Beside,
+        /// Main had it, and was taken back to the commit before it.
+        Dropped,
+    }
+    for left in [Left::Past, Left::PastAndOn, Left::Beside, Left::Dropped] {
+        let fx = setup();
+        let [t1, t2, t3] = three_sets(&fx);
+        let (at, t) = match left {
+            Left::Past => (t2, t3),
+            Left::PastAndOn => (t2, advance(&fx, &[("README", b"readme\n")], "readme")),
+            Left::Beside => {
+                let head = commit_oid(&child(&fx, t2.head.as_str(), "refused"));
+                (Tip { head, ..t2 }, t3)
+            }
+            Left::Dropped => {
+                let t4 = advance(&fx, &[("bun.lock", b"lock v4\n")], "lock 4");
+                rewind(&fx, &t3.head);
+                (t4, t3)
+            }
+        };
+        let late = file_main(&fx, &t1, &at);
+        // Main's record has main's set already, and nobody can approve `late`.
+        assert_eq!(main_row(&fx).unwrap().3, key(&fx, &t).1, "{left:?}");
+        let e = strata_deps::plan_rollout(&fx.ctx(), late.id, &[], true).unwrap_err();
+        assert_eq!(e.code, Code::HeadMoved, "{left:?}: {e:?}");
+        assert_eq!(reason(&e), Some("main_moved"));
+
+        let p = observe(&fx, &t).unwrap().expect("main's own proposal");
+        assert_eq!(p.origin, ProposalOrigin::Main);
+        // As if main's record had gone from the late target to the tip.
+        assert_eq!(
+            (&p.from, &p.from_inputs, p.from_head.as_ref()),
+            (&late.to, &late.to_inputs, Some(&at.head)),
+            "{left:?}"
+        );
+        let (inputs, set) = key(&fx, &t);
+        assert_eq!((&p.to, &p.to_inputs), (&set, &inputs));
+        assert_eq!(target_of(&p), some_target(&t));
+        assert_eq!(state(&fx, late.id), ProposalState::Superseded { by: p.id });
+        assert_eq!(pendings(&fx), vec![p.clone()]);
+        assert_eq!(main_row(&fx), row_for(&fx, &t));
+        assert!(strata_deps::plan_rollout(&fx.ctx(), p.id, &[], true).is_ok());
+
+        // Once is enough.
+        let n = all(&fx).len();
+        assert_eq!(observe(&fx, &t).unwrap(), None);
+        assert_eq!(all(&fx).len(), n);
+    }
+}
+
+#[test]
+fn observe_main_leaves_other_proposals_for_another_set() {
+    let fx = setup();
+    let [_, t2, t3] = three_sets(&fx);
+    let ctx = fx.ctx();
+    let same = |p: &Proposal| {
+        let n = all(&fx).len();
+        assert_eq!(observe(&fx, &t3).unwrap(), None);
+        assert_eq!(all(&fx).len(), n);
+        assert_eq!(get_proposal(fx.store(), p.id).unwrap(), *p);
+    };
+
+    // The tip's own proposal, whatever set approve is going to find there.
+    let own = propose(&ctx, args(ProposalOrigin::Main, 'a', 'b', Some(&t3))).unwrap();
+    same(&own);
+
+    // A session's own: its landed change, and the draft of another one.
+    let landed = propose(&ctx, args(session("ssssssss"), 'a', 'd', Some(&t2))).unwrap();
+    let draft = propose(&ctx, args(session("sssssss2"), 'a', 'e', None)).unwrap();
+    assert_eq!(landed.state, ProposalState::Pending);
+    assert_eq!(draft.state, ProposalState::AwaitingPublish);
+    same(&landed);
+    same(&draft);
+}
+
 /// Track lock nesting: fail if two entries overlap.
 fn no_overlap(fx: &Fx) {
     let depth = Arc::new(AtomicI32::new(0));

@@ -531,14 +531,11 @@ fn observe_locked(
                 Some(p) => Err(not_recorded(p, race())),
             };
         }
-        let args = |from: DepsSetId, from_inputs: String| ProposeArgs {
+        let args = |from, from_inputs, from_head| ProposeArgs {
             origin: ProposalOrigin::Main,
             from,
             from_inputs,
-            from_head: old
-                .as_ref()
-                .filter(|o| o.set != *id)
-                .map(|o| o.head.clone()),
+            from_head,
             to: id.clone(),
             to_inputs: inputs.to_owned(),
             tree: Some(tree.clone()),
@@ -546,7 +543,8 @@ fn observe_locked(
         };
         match &old {
             Some(o) if o.set != *id => {
-                *got = Some(propose(ctx, args(o.set.clone(), o.inputs_hash.clone()))?);
+                let args = args(o.set.clone(), o.inputs_hash.clone(), Some(o.head.clone()));
+                *got = Some(propose(ctx, args)?);
             }
             _ => {
                 let c = ctx
@@ -555,10 +553,17 @@ fn observe_locked(
                     .into_iter()
                     .find(|r| r.status == ProposalStatus::Pending);
                 if let Some(c) = c
-                    && c.to == *id
                     && (c.tree.as_ref() != Some(tree) || c.head.as_ref() != Some(head))
                 {
-                    *got = Some(propose(ctx, args(c.from, c.from_inputs))?);
+                    if c.to == *id {
+                        *got = Some(propose(ctx, args(c.from, c.from_inputs, c.from_head))?);
+                    } else if c.origin.is_none() {
+                        // Main's own, for a commit that is not the tip and a set
+                        // that is not main's. Nobody can approve it, and as long
+                        // as main keeps its set nothing else replaces it. Go on
+                        // from it as if main's record had been there.
+                        *got = Some(propose(ctx, args(c.to, c.to_inputs, c.head))?);
+                    }
                 }
             }
         }

@@ -458,7 +458,7 @@ deps.md §5.12 的顺序，不改：
 1. 锁外 `(N_inputs, N) = key_of(ctx.deps, 新基线目录)`。目录还没有就先 `ensure_base_for`（锁外，缓存填充）。
 2. repo 写锁里：s 有开着的草稿，且 overlay 里 `is_input` 为真的路径这次都发布了、发布之后也没再改 → `propose(Session { s }, 带目标 (tree, head))`。只发布了一部分 → 不调，草稿留着。`D.from == N` → 也不调。
 3. `N == s.base.deps` → 占队列（若还没占）、拿锁、`move_workspace`。交换前 session 自己复查打开的文件。
-4. 否则会话留在旧基线上，锁里 `propose(Main, 带目标)`。返回 `Waiting`。commit 推到 origin 之后，内容与 mode 恰在其中的路径不再让 `rm` 得 `Dirty`（session.md §5.6 第 4.2 步，D57）。
+4. 否则会话留在旧基线上，锁里 `propose(Main, 带目标)`。返回 `Waiting`。这次的 head 不是主干的 tip 时不登记（deps.md §5.12 第 4 步）：`Waiting` 里是会话在等的那条 Pending，一条都没有时返回 `Deferred`（`state`，`detail.main_moved`）。commit 推到 origin 之后，内容与 mode 恰在其中的路径不再让 `rm` 得 `Dirty`（session.md §5.6 第 4.2 步，D57）。
 5. `main_tip` 等于新的 head 时，放开锁之后 `observe_main`。失败只报 `ObserveFailed`。
 
 `move_workspace` 的 `head` 是这次的 commit。已发布且与会话当前内容一致的路径离开 overlay（`rebase` 的 `dropped`）。选中之后才有的修改留着，进入下一次 checkpoint。新基线上别人发布的、本会话没有的路径，出现在换过的工作区里。
@@ -855,7 +855,7 @@ T2 的 `catch_up_with_preview` 在登记或更新目标并释放仓库锁后、�
 仍由移动时的检查处理。预览不更改任何移动条件或退避计时。
 
 - **`MovePolicy::{Explicit, Auto, Agent}`**：`after_publish`、`rebase_replayed` 与 daemon 的追赶走 `Auto`；rollout 与显式 move 仍是 `Explicit`。`Auto` 的门：G0 状态；G1 整个工作区根的 `open_files`；G2 按 ActivityScope 的元数据遍历（跳过依赖目录，保留 tracked 文件与嵌套 seed cache），`quiet_secs` 内有写或扫描中变了 → 推迟；G3 `rebase_preview`（`PreviewBlobs`，不写 store），非 regenerable 的冲突 → 推迟；G4 在锁里：从 BeforeRollout checkpoint 重算冲突、`begin_move` 同一事务写 `move_activity` 基线、第 14 步再走一遍 G2 与 `open_files_many`（`Busy` + `auto_deferred` → `Deferred`）、交换后 Phase F 发现迟到的写就写通知并保留旧树。任何门不过都是 `RebaseReport::Deferred{reason, detail, proposal}`，从不强挪。
-- **C2**：`deps_changed = "move_source"`（缺省）且新依赖键不同时，先在锁里记下依赖提案（提升的草稿，否则 Main old→n），再只把源码挪到（发布的树，旧依赖集），不安装、不预热；`Moved{deps_pending}`，发布报告 JSON 带漂移提示。`wait` = 原来的 `Waiting`。
+- **C2**：`deps_changed = "move_source"`（缺省）且新依赖键不同时，先在锁里记下依赖提案（提升的草稿，否则 Main old→n；目标 commit 不是主干的 tip 时同 §5.8 第 4 步，不登记），再只把源码挪到（发布的树，旧依赖集），不安装、不预热；`Moved{deps_pending}`，发布报告 JSON 带漂移提示。`wait` = 原来的 `Waiting`。
 - **`rebase_pending`**（pending.rs）：`record_publish` 事务里写计划（planned_*），`commit_into` 成功后在仓库锁里提升；按可达性解决（含提交后失败的 `publish_unfinished`）；daemon 启动与 replay 开始时在仓库锁里重建；推迟以 `UPDATE … WHERE rev` 更新；`finish_move` 事务里消费。追赶 `catch_up`：每仓库不等锁，退避 quiet·2^(k−1)，封顶 30 min；过期的目标 `discard_pending_target`；运行中的发布 → `busy`。
 - **旧树保留**（old_tree.rs `collect_old_tree`）：有通知或缺基线 → 保留；被持有则重置计数；两次相隔 Q 的干净检查才退役；保留的 Auto 旧树重新排队。
 
@@ -929,6 +929,24 @@ OwnChange/Drift and terminal unsealed installs have no deps-only row. An
 unsealed deps-only target records its proposal and defers with `installing` or
 `waiting_install` and normal backoff; it never takes C2 or reports a no-op move.
 `already_based` drops it only once its dependency target is met.
+
+An attempt can be for a commit that main has left. A session with an unresolved
+scene keeps its old target, the copy a replay made can lie below the chain's
+top, origin can refuse the publish that wrote the commit, and a force-push can
+take origin back to before it. The attempt goes through the same gates, but it
+files no Main proposal unless its commit is main's tip: nobody could approve one
+(`HeadMoved`, `main_moved`), and it would supersede the proposal that main's
+observation filed for the tip. It names the Pending proposal that the session
+waits for instead. A deps-only row defers with `state` and `main_moved`, unless
+that proposal is for the set it wants. The next observation of main replaces a
+proposal that an older daemon filed for such a commit (deps.md §5.9).
+
+One combination does not catch up by itself. With `sync.deps = "apply"` and
+`deps_changed = "wait"`, take a target that stays put (unfinished, unpushed or a
+replay's copy). Once main has gone on to another deps set, nothing installs the
+target's own set. If nobody had installed it before, the session stays on its old
+base until it runs `git-strata sync`, which goes to main's tip, or until somebody
+approves the tip's proposal.
 
 C3 precedes C2: Auto + apply + a sealed target + the rollout classifier's
 OwnChange/Drift checks moves the full `(tree, new deps)` through G0–G4.
