@@ -97,6 +97,11 @@ fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+fn set_errno(e: i32) {
+    // SAFETY: errno is this thread's own.
+    unsafe { *libc::__error() = e }
+}
+
 fn scan_error(what: &str, pid: i32, e: i32) -> StrataError {
     StrataError::new(Code::Unknown, format!("open-file scan failed: {what} (pid {pid}): errno {e}"))
         .with_detail(json!({ "reason": "open_files_scan", "call": what, "pid": pid, "errno": e }))
@@ -158,7 +163,9 @@ fn all_pids() -> Result<Vec<i32>> {
         let n = unsafe {
             libc::proc_listallpids(buf.as_mut_ptr() as *mut libc::c_void, (cap * std::mem::size_of::<i32>()) as i32)
         };
-        if n < 0 {
+        // libproc answers a failure with 0, never with a negative number, and this process is
+        // always on the list.
+        if n <= 0 {
             return Err(scan_error("proc_listallpids", 0, errno()));
         }
         let n = n as usize;
@@ -203,7 +210,8 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Resul
     // File descriptors.
     // SAFETY: a null buffer asks for the needed size.
     let need = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
-    if need < 0 || (need == 0 && errno() != 0) {
+    // The size always includes some spare room, so 0 is a failure.
+    if need <= 0 {
         let e = errno();
         if skip(e) {
             return Ok(None);
@@ -213,6 +221,9 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Resul
     let entry = std::mem::size_of::<libc::proc_fdinfo>();
     let cap = need as usize / entry + 64;
     let mut fds: Vec<libc::proc_fdinfo> = vec![libc::proc_fdinfo { proc_fd: 0, proc_fdtype: 0 }; cap];
+    // Here 0 is also the answer for a process without descriptors. Only a failure sets errno,
+    // and a success leaves what an earlier call set, so errno is cleared first.
+    set_errno(0);
     // SAFETY: buffer of cap proc_fdinfo.
     let got = unsafe {
         libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr() as *mut libc::c_void, (cap * entry) as i32)
@@ -418,5 +429,109 @@ fn hold_rank(h: Hold) -> u8 {
         Hold::Fd => 0,
         Hold::Mapped => 1,
         Hold::Cwd => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    fn has_descriptors(pid: i32) -> bool {
+        let mut fd: libc::proc_fdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&fd) as i32;
+        set_errno(0);
+        // SAFETY: buffer of one proc_fdinfo.
+        let n = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, (&raw mut fd).cast(), size)
+        };
+        assert_eq!(errno(), 0);
+        n > 0
+    }
+
+    /// A process in `dir` with no descriptor open.
+    fn without_descriptors(dir: &Path) -> Child {
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("60").current_dir(dir);
+        // SAFETY: nothing but system calls between fork and exec.
+        unsafe {
+            sleep.pre_exec(|| {
+                for fd in 0..libc::getdtablesize() {
+                    libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                }
+                Ok(())
+            });
+        }
+        let child = sleep.spawn().unwrap();
+        // The loader opens a few files of its own first.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while has_descriptors(child.id() as i32) {
+            assert!(Instant::now() < deadline, "sleep keeps a descriptor open");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child
+    }
+
+    /// Without descriptors `PROC_PIDLISTFDS` answers 0, as a failed call does, and leaves the
+    /// errno of an earlier call: EINVAL from the end of the previous process's regions, EPERM
+    /// or ESRCH from a process that was skipped.
+    #[test]
+    fn a_process_without_descriptors_is_no_failure_and_its_cwd_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let c = dir.as_os_str().as_bytes();
+        let mut child = without_descriptors(&dir);
+        let pid = child.id() as i32;
+        let after = [libc::EINVAL, libc::EPERM, libc::ESRCH].map(|e| {
+            set_errno(e);
+            (e, holds_of(pid, &|p| is_under(p, c), false))
+        });
+        let all = open_files(&dir);
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        let want = Ok(Some(vec![(c.to_vec(), Hold::Cwd, false)]));
+        for (e, holds) in after {
+            assert_eq!(holds, want, "after errno {e}");
+        }
+        let all = all.unwrap();
+        assert!(all.iter().any(|o| o.pid == pid && o.hold == Hold::Cwd));
+    }
+
+    const SCAN_DIR: &str = "STRATA_DEPS_SCAN_DIR";
+
+    #[test]
+    #[ignore = "child of the tests that call scan_denied"]
+    fn denied_scan_child() {
+        if let Some(dir) = std::env::var_os(SCAN_DIR) {
+            for o in open_files(Path::new(&dir)).unwrap() {
+                println!("<{} {:?}>", o.pid, o.hold);
+            }
+        }
+    }
+
+    /// What a scan of `dir` prints in a process that the sandbox denies `what`.
+    fn scan_denied(what: &str, dir: &Path) -> String {
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .arg("-p")
+            .arg(format!("(version 1)(allow default)(deny {what})"))
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "denied_scan_child"])
+            .env(SCAN_DIR, dir)
+            .output()
+            .unwrap();
+        format!("{out:?}")
+    }
+
+    /// libproc answers a process list it cannot read with 0, not with a negative number. An
+    /// empty list would mean that nobody holds the directory.
+    #[test]
+    fn a_process_list_that_cannot_be_read_fails_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let said = scan_denied("process-info-listpids", tmp.path());
+        assert!(said.contains("proc_listallpids"), "{said}");
     }
 }
