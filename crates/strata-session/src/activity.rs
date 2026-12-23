@@ -327,13 +327,22 @@ pub(crate) fn changed_since_with(
     Ok(out)
 }
 
-pub(crate) fn stopped(error: &strata_types::StrataError) -> bool {
-    error.code == strata_types::Code::Busy && error.detail.as_ref().is_some_and(|d| d["reason"] == "stopped")
+/// Whether `error` says that a cooperative stop (`strata_apfs::with_walk_stop`)
+/// ended the work, not that the work failed.
+pub fn stopped(error: &strata_types::StrataError) -> bool {
+    error.code == strata_types::Code::Busy
+        && error
+            .detail
+            .as_ref()
+            .is_some_and(|d| d["reason"] == "stopped")
 }
-fn check_walk_stop() -> Result<()> {
+/// The same refusal a stopped walk gives, between steps that do not walk.
+pub fn check_walk_stop() -> Result<()> {
     if strata_apfs::walk_stopped() {
-        Err(strata_types::StrataError::new(strata_types::Code::Busy, "walk stopped")
-            .with_detail(json!({"reason":"stopped"})))
+        Err(
+            strata_types::StrataError::new(strata_types::Code::Busy, "walk stopped")
+                .with_detail(json!({"reason":"stopped"})),
+        )
     } else {
         Ok(())
     }
@@ -390,6 +399,8 @@ pub fn idle_activity_scoped(
     }
     let a = match walk_activity_scoped(root, scope, quiet_skip) {
         Ok(a) => a,
+        // Nobody wrote here: the caller gives way and asks again later.
+        Err(e) if stopped(&e) => return Err(e),
         Err(e) => {
             return Ok(Err(Idle {
                 reason: "recent_writes",

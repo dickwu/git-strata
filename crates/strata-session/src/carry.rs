@@ -269,6 +269,9 @@ impl Carry<'_> {
         carried: &mut Carried,
     ) -> Result<()> {
         for (p, a) in items {
+            // One entry can be a whole build cache: a move that gives way
+            // does not start on the next one.
+            crate::activity::check_walk_stop()?;
             let at = ns_of(SystemTime::now());
             match self.one(&p, &a)? {
                 Outcome::Carried => {

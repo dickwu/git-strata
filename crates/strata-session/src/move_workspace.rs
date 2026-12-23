@@ -635,6 +635,11 @@ impl Sessions<'_> {
         };
         let pre = auto.map(|_| rebase()).transpose()?;
 
+        // A move that gives way (`with_walk_stop`) does so here, between the
+        // steps of its preparation and once more before the swap. From the
+        // swap on it runs to its end.
+        crate::activity::check_walk_stop()?;
+
         // ---- Phase D: the intent and the staging.
         // 12.
         let live = self.live_move(session, &name);
@@ -694,11 +699,13 @@ impl Sessions<'_> {
                     .record_sync_resolution(session, &name, n, &history)?;
             }
             self.seams.hit("move.prepare", Some(&name))?;
+            crate::activity::check_walk_stop()?;
             strata_apfs::clone_tree_rooted(
                 &self.store.base_dir(&new_base),
                 &root,
                 &rp(sname.clone()),
             )?;
+            crate::activity::check_walk_stop()?;
             strata_overlay::project(self.store, &rebased.overlay, &staging)?;
             let out = self.carry(
                 &ws.path,
@@ -713,6 +720,7 @@ impl Sessions<'_> {
             // Review P1-14: what the carry took and when, next to the old
             // tree's admin dir, for later judgements of the kept old tree.
             write_carried(&old_admin, n, &out.carried);
+            crate::activity::check_walk_stop()?;
             git.attach_worktree(&shadow, n, &head, &staging, &ws.path)?;
             strata_apfs::full_fsync(&strata_apfs::open_rooted(&root, &rp(sname.clone()))?)?;
             strata_apfs::full_fsync(&strata_apfs::open_root(&root)?)?;
@@ -747,6 +755,7 @@ impl Sessions<'_> {
             _live: live,
         };
         self.recheck(&p, &observed)
+            .and_then(|()| crate::activity::check_walk_stop())
             .map_err(|e| self.prepare_failed(&p.mv, "recheck", e))?;
         let Swapped {
             old_tree,

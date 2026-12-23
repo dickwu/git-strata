@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -529,11 +530,39 @@ fn policy_gates(
 pub(crate) type Recheck<'r> = &'r dyn Fn(&BaseGen) -> Result<Option<RebaseReport>>;
 
 /// How one attempt runs (rm-followups §1.6): `consume` is the
-/// `rebase_pending` rev a move deletes in `finish_move`'s transaction.
+/// `rebase_pending` rev a move deletes in `finish_move`'s transaction, and
+/// `stop` the flag that makes a T2 attempt give way.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Attempt<'r> {
     pub consume: Option<u64>,
     pub recheck: Option<Recheck<'r>>,
+    pub stop: Option<&'r Arc<AtomicBool>>,
+}
+
+impl Attempt<'_> {
+    /// Runs one step that gives way: it does not start once `stop` is up, and
+    /// up to its move's swap it ends soon after. Either way the error is
+    /// [`strata_session::stopped`]. Building a base is not such a step: every
+    /// session that moves to this main needs the same one.
+    fn step<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let Some(stop) = self.stop else {
+            return f();
+        };
+        strata_apfs::with_walk_stop(stop.clone(), || {
+            strata_session::check_walk_stop()?;
+            f()
+        })
+    }
+
+    /// [`under_locks`] as one step.
+    fn under_locks<T>(
+        &self,
+        ctx: &Ctx,
+        s: &SessionId,
+        f: &mut dyn FnMut() -> Result<T>,
+    ) -> Result<T> {
+        self.step(|| under_locks(ctx, std::slice::from_ref(s), f))
+    }
 }
 
 /// Steps 1–4 of §5.8 for one session. Step 5 (`observe_main`) is the
@@ -568,7 +597,8 @@ pub(crate) fn rebase_one_with(
     let (n_inputs, n) = deps::key_of(ctx.deps, &export.path())?;
     let apply = ctx.cfg.sync.deps == strata_types::SyncDeps::Apply;
     let classified = if policy == MovePolicy::Auto && apply && n != old.deps {
-        deps::classify_rollout(ctx.deps, s, &ws, &n_inputs)?.is_some()
+        at.step(|| deps::classify_rollout(ctx.deps, s, &ws, &n_inputs))?
+            .is_some()
     } else {
         false
     };
@@ -584,7 +614,7 @@ pub(crate) fn rebase_one_with(
             || crate::main_follow::install_failed(ctx.deps, &n)?
             || n == old.deps
         {
-            return under_locks(ctx, std::slice::from_ref(s), &mut || {
+            return at.under_locks(ctx, s, &mut || {
                 if let Some(check) = at.recheck
                     && let Some(d) = check(&old)?
                 {
@@ -597,7 +627,7 @@ pub(crate) fn rebase_one_with(
             });
         }
         if !sealed {
-            return under_locks(ctx, std::slice::from_ref(s), &mut || {
+            return at.under_locks(ctx, s, &mut || {
                 if let Some(check) = at.recheck
                     && let Some(d) = check(&old)?
                 {
@@ -649,7 +679,7 @@ pub(crate) fn rebase_one_with(
     let mut kept: Vec<RepoPath> = Vec::new();
     let mut baseline: Option<strata_store::MoveBaseline> = None;
     if c3 {
-        let stopped = under_locks(ctx, std::slice::from_ref(s), &mut || {
+        let stopped = at.under_locks(ctx, s, &mut || {
             let ws = workspace(ctx, s)?;
             if ws.base != old {
                 return Ok(Some(deferred("state", json!({ "base_changed": true }))));
@@ -669,7 +699,7 @@ pub(crate) fn rebase_one_with(
         }
     }
     if policy != MovePolicy::Explicit && (n == old.deps || c3) {
-        match policy_gates(ctx, s, &old, &new, policy)? {
+        match at.step(|| policy_gates(ctx, s, &old, &new, policy))? {
             Ok((k, b)) => {
                 kept = k;
                 baseline = Some(b);
@@ -678,8 +708,7 @@ pub(crate) fn rebase_one_with(
         }
     }
     let repo_id = ctx.git.repo_id();
-    let queue = [s.clone()];
-    under_locks(ctx, &queue, &mut || {
+    at.under_locks(ctx, s, &mut || {
         let ws = workspace(ctx, s)?;
         if ws.base != old && policy == MovePolicy::Auto {
             return Ok(deferred("state", json!({ "base_changed": true })));
@@ -891,7 +920,6 @@ fn move_source(
         src = base_for(ctx, &src.tree, &src.deps)?;
     }
     let repo_id = ctx.git.repo_id();
-    let queue = [s.clone()];
     let with_p = |r: RebaseReport, p: &Option<Proposal>| match r {
         RebaseReport::Deferred { reason, detail, .. } => RebaseReport::Deferred {
             reason,
@@ -902,7 +930,7 @@ fn move_source(
     };
     let new = base_struct(ctx.store, &src)?;
     // 1. The proposal, before any gate.
-    let first = under_locks(ctx, &queue, &mut || {
+    let first = at.under_locks(ctx, s, &mut || {
         let ws = workspace(ctx, s)?;
         if ws.base != *old {
             return Ok(Err(deferred("state", json!({ "base_changed": true }))));
@@ -923,12 +951,12 @@ fn move_source(
         Err(d) => return Ok(d),
     };
     // 2. G0–G3 outside the locks, against the source-only base.
-    let (kept, baseline) = match auto_gates(ctx, s, old, &new)? {
+    let (kept, baseline) = match at.step(|| auto_gates(ctx, s, old, &new))? {
         Ok(k) => k,
         Err(d) => return Ok(with_p(d, &p)),
     };
     // 3. Under the locks: G0 again, then today's move.
-    let r = under_locks(ctx, &queue, &mut || {
+    let r = at.under_locks(ctx, s, &mut || {
         let ws = workspace(ctx, s)?;
         if ws.base != *old {
             return Ok(deferred("state", json!({ "base_changed": true })));
@@ -1014,7 +1042,7 @@ pub(crate) fn after_publish(
         MovePolicy::Auto,
         Attempt {
             consume: row.as_ref().map(|r| r.rev),
-            recheck: None,
+            ..Attempt::default()
         },
     ))?;
     if let Some(row) = &row {

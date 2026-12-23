@@ -2,7 +2,9 @@
 
 Sessions follow `origin/<default_branch>`: the daemon fetches periodically and
 moves idle sessions onto the new main tree (no open files, a quiet period, a
-conflict-free projection; otherwise deferred, never forced). Per repo,
+conflict-free projection; otherwise deferred, never forced). Your `publish`,
+`push` and `sync` go first: a move of the daemon stops for them and is made
+again later, so never wait for one. Per repo,
 `[repo.<name>.sync]` in config.toml sets `follow_main`, `deps = "apply" |
 "confirm"` and `fetch_secs`; those are the human's settings.
 

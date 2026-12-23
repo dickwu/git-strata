@@ -37,8 +37,16 @@ pub enum Origin {
     Background,
 }
 
+/// The flag a cooperative holder watches, and whose wait raises it.
+#[derive(Clone, Debug)]
+struct YieldTo {
+    flag: Arc<AtomicBool>,
+    /// Only a client's request, not the daemon's own background work.
+    requests_only: bool,
+}
+
 thread_local! {
-    static YIELD_TO: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    static YIELD_TO: RefCell<Option<YieldTo>> = const { RefCell::new(None) };
     static SUBJECT: RefCell<Option<SessionId>> = const { RefCell::new(None) };
 }
 
@@ -59,16 +67,38 @@ pub fn with_subject<R>(session: Option<SessionId>, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Only cooperative old-tree work installs this flag. Every lock it takes
-/// carries the same flag, so either a repo or session waiter can yield it.
+/// Cooperative background work (the old-tree check): every lock `f` takes
+/// carries this flag, so a waiter on a repo or on a session raises it.
 pub fn with_yield<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
-    struct Restore(Option<Arc<AtomicBool>>);
+    yielding(
+        YieldTo {
+            flag,
+            requests_only: false,
+        },
+        f,
+    )
+}
+
+/// [`with_yield`] for work that costs too much to give up for other background
+/// work: only a client's request that waits raises the flag (a catch-up move).
+pub fn with_yield_to_requests<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
+    yielding(
+        YieldTo {
+            flag,
+            requests_only: true,
+        },
+        f,
+    )
+}
+
+fn yielding<R>(to: YieldTo, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<YieldTo>);
     impl Drop for Restore {
         fn drop(&mut self) {
             YIELD_TO.with(|y| *y.borrow_mut() = self.0.take());
         }
     }
-    let _restore = Restore(YIELD_TO.with(|y| y.borrow_mut().replace(flag)));
+    let _restore = Restore(YIELD_TO.with(|y| y.borrow_mut().replace(to)));
     f()
 }
 
@@ -244,7 +274,7 @@ struct Holder {
     request: Option<u64>,
     since: SystemTime,
     started: Instant,
-    yield_to: Option<Arc<AtomicBool>>,
+    yield_to: Option<YieldTo>,
     generation: Option<u64>,
 }
 
@@ -253,6 +283,16 @@ impl Holder {
     /// the request's session.
     fn shown_session(&self) -> Option<SessionId> {
         self.subject.clone().or_else(|| self.session.clone())
+    }
+
+    /// Ask this holder to give way to `waiter`. `false` if it does not do that.
+    fn give_way(&self, waiter: &Holder) -> bool {
+        let to = self.yield_to.as_ref();
+        let to = to.filter(|y| !y.requests_only || waiter.origin == Origin::Request);
+        if let Some(y) = to {
+            y.flag.store(true, Ordering::SeqCst);
+        }
+        to.is_some()
     }
 }
 
@@ -301,8 +341,28 @@ enum Take<'a> {
     Try(&'a str),
     /// Like `Try`, the label naming this request's session too.
     TryAs(&'a str),
+    /// Like `Try`, but a holder that gives way to this request is waited for,
+    /// at most the lock wait.
+    TryYielded(&'a str),
     /// At most the lock wait, given up once the closure says so.
     Abortable(&'a str, &'a dyn Fn() -> bool),
+}
+
+/// How long a take waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Unbounded,
+    /// Zero: only if the lock is free right now.
+    AtMost(Duration),
+    /// At most this long, and only for a holder that gives way to this take.
+    /// Behind any other holder or waiter it ends at once.
+    WhileYielding(Duration),
+}
+
+impl From<Option<Duration>> for Wait {
+    fn from(bound: Option<Duration>) -> Wait {
+        bound.map_or(Wait::Unbounded, Wait::AtMost)
+    }
 }
 
 /// What a take failed with. The holder is boxed to keep the error small.
@@ -315,12 +375,15 @@ enum TakeError {
 impl Fifo {
     fn acquire(
         &self,
-        bound: Option<Duration>,
+        wait: Wait,
         closed: &AtomicBool,
         holder: Holder,
         check: impl Fn() -> Result<()>,
     ) -> std::result::Result<(), TakeError> {
-        let deadline = bound.map(|b| Instant::now() + b);
+        let deadline = match wait {
+            Wait::Unbounded => None,
+            Wait::AtMost(d) | Wait::WhileYielding(d) => Some(Instant::now() + d),
+        };
         let mut st = lock(&self.st);
         let ticket = st.next;
         st.next += 1;
@@ -344,7 +407,8 @@ impl Fifo {
                 self.cv.notify_all();
                 return Err(TakeError::Policy(e));
             }
-            if st.holder.is_none() && st.queue.front().map(|(t, _)| t) == Some(&ticket) {
+            let first = st.queue.front().map(|(t, _)| t) == Some(&ticket);
+            if st.holder.is_none() && first {
                 st.queue.pop_front();
                 st.holder = Some(Holder {
                     since: SystemTime::now(),
@@ -355,16 +419,14 @@ impl Fifo {
             }
             // Every actual waiter, including post-visible unbounded takes,
             // asks a cooperative background holder to release promptly.
-            if bound != Some(Duration::ZERO)
-                && let Some(flag) = st.holder.as_ref().and_then(|h| h.yield_to.as_ref())
-            {
-                flag.store(true, Ordering::SeqCst);
-            }
+            let gives_way = wait != Wait::AtMost(Duration::ZERO)
+                && st.holder.as_ref().is_some_and(|h| h.give_way(&holder));
+            let refused = matches!(wait, Wait::WhileYielding(_)) && !(gives_way && first);
             match deadline {
                 None => st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner()),
                 Some(d) => {
                     let now = Instant::now();
-                    if now >= d {
+                    if refused || now >= d {
                         st.queue.retain(|(t, _)| *t != ticket);
                         let h = st.holder.clone().map(Box::new);
                         self.cv.notify_all();
@@ -765,6 +827,17 @@ impl Locks {
         self.repo_take(repo, Take::TryAs(holder), false, f)
     }
 
+    /// [`Locks::try_repo`] that waits, at most the lock wait, for a holder
+    /// that gives way to requests (a catch-up move), and for no other.
+    pub fn try_repo_yielded<T>(
+        &self,
+        repo: &RepoName,
+        holder: &str,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.repo_take(repo, Take::TryYielded(holder), false, f)
+    }
+
     /// new-lock §3.1 phase 2 (§15.2): the repo lock for the old-tree
     /// worker, waited for at most the lock wait and given up as soon as
     /// `abort` says so (a foreground guard registered for the session;
@@ -815,12 +888,14 @@ impl Locks {
             )
             .with_detail(json!({ "reason": "reentrant", "repo": repo.as_str() })));
         }
-        let (bound, mut holder) = match take {
-            Take::Request => (take_bound(self.wait), self.holder_now()),
-            Take::Within(wait) => (Some(wait), self.holder_now()),
-            Take::Try(m) => (Some(Duration::ZERO), self.holder_as(m)),
-            Take::TryAs(m) => (Some(Duration::ZERO), self.holder(m.into(), ctx_method().1)),
-            Take::Abortable(m, _) => (Some(self.wait), self.holder_as(m)),
+        let free = Wait::AtMost(Duration::ZERO);
+        let (wait, mut holder) = match take {
+            Take::Request => (take_bound(self.wait).into(), self.holder_now()),
+            Take::Within(wait) => (Wait::AtMost(wait), self.holder_now()),
+            Take::Try(m) => (free, self.holder_as(m)),
+            Take::TryAs(m) => (free, self.holder(m.into(), ctx_method().1)),
+            Take::TryYielded(m) => (Wait::WhileYielding(self.wait), self.holder_as(m)),
+            Take::Abortable(m, _) => (Wait::AtMost(self.wait), self.holder_as(m)),
         };
         let t0 = Instant::now();
         if cleanup {
@@ -837,7 +912,7 @@ impl Locks {
                 .with_detail(json!({ "reason": "foreground_guard", "repo": repo.as_str() }))),
                 _ => Ok(()),
             };
-            fifo.acquire(bound, &self.closed, holder, check)
+            fifo.acquire(wait, &self.closed, holder, check)
                 .map_err(|e| {
                     let late = matches!((&e, take), (TakeError::Timeout(_), Take::Within(_)));
                     let mut e = self.take_error(e, json!({ "repo": repo.as_str() }), t0.elapsed());
@@ -965,10 +1040,10 @@ impl Locks {
             {
                 let _queued = request_phase(Phase::Queued);
                 let _stage = stage::start(Stage::LockWait);
-                fifo.acquire(bound, &self.closed, holder, || self.check_session(id))
-                    .map_err(|e| {
-                        self.take_error(e, json!({ "session": id.as_str() }), t0.elapsed())
-                    })?;
+                fifo.acquire(bound.into(), &self.closed, holder, || {
+                    self.check_session(id)
+                })
+                .map_err(|e| self.take_error(e, json!({ "session": id.as_str() }), t0.elapsed()))?;
             }
             CTX.with(|c| {
                 if let Some(x) = c.borrow_mut().as_mut() {
@@ -1009,9 +1084,8 @@ impl Locks {
     ) -> Option<Result<T>> {
         let fifo = self.queue_of(id);
         let holder = self.holder(method.into(), Some(id.clone()));
-        match fifo.acquire(Some(Duration::ZERO), &self.closed, holder, || {
-            self.check_session(id)
-        }) {
+        let free = Wait::AtMost(Duration::ZERO);
+        match fifo.acquire(free, &self.closed, holder, || self.check_session(id)) {
             Err(TakeError::Timeout(_)) => None,
             Err(e) => Some(Err(self.take_error(
                 e,

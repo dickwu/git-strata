@@ -1159,9 +1159,53 @@ git commit -m "feat(daemon): resolve_move and chain_resolve"
 
 ### rm-followups（2026-10-29，[实现时补的决定]）
 
-- **追赶循环** `catch_up_loop`：启动时与每 `CATCH_UP_EVERY` = 60 s 一次，对每个仓库不等锁地重建 `rebase_pending`，再对到期的行以 `Auto` 重试（退避 quiet·2^(k−1)，封顶 30 min）；不带 RequestScope；会话锁不等待，拿到后重查。
+- **追赶循环** `catch_up_loop`：启动时与每 `CATCH_UP_EVERY` = 60 s 一次，对每个仓库不等锁地重建 `rebase_pending`，再对到期的行以 `Auto` 重试（退避 quiet·2^(k−1)，封顶 30 min）；不带 RequestScope；会话锁不等待，拿到后重查；用户的请求到来时让路（下文 “Catch-up gives way to user work”）。
 - **启动第 10 步**在仓库锁里重建 `rebase_pending`；旧树队列在启动时收入崩溃后留下的 Auto 旧树，按持久化的 `move_activity` 基线判断（缺基线 → 保留）。
 - `status`/`ls`/`--brief` 经共享的 `rm_notes` 带上 `last_rm`、`rebase_pending` 行、保留的旧树与 `leftovers`；daemon 把 `rm` 的拒绝/失败写进 `rm_attempts`。
+
+### Catch-up gives way to user work
+
+A catch-up move holds its session's queue place and its repo's lock while it
+runs. What a user waits for goes first. `handlers::UserFirst` (the daemon's
+`strata_publish::pending::Pace`) gives each move one flag, which goes up for
+good when
+
+- a request queues for a lock that the move holds: its repo's lock, or its
+  session's place, also for another repo of that session
+  (`locks::with_yield_to_requests`). The daemon's own work that queues there
+  waits, because a move costs too much to start over for it;
+- a `publish`, `publish_plan`, `publish_prepare`, `publish_execute`, `push` or
+  `sync` (not `sync --check`) is admitted, whatever repo it names
+  (`Background::stop_flag`): the volume makes one clone at a time, so a move of
+  another repo slows it down as well. No move starts while one of them runs.
+  Two of them do not count: one that waits for a human's confirmation, and one
+  older than `USER_WORK_FIRST` (10 min), since a request that hangs must not
+  keep every session behind;
+- a drain, its soft phase or handover parking begins.
+
+The move looks at its flag before it writes its intent, between the steps of
+its preparation, at each directory it walks and once more before the swap
+(session.md, "Moves that give way"). Up to there it is taken back: the workspace
+was never touched, the staging goes to the trash and the intent reads
+`Refused`. From the swap on it runs to its record, and the old tree is left to
+the old-tree worker. The outcome is `CatchUp::Yielded`: the pending row stays as
+it was, no attempt is counted and no backoff follows, so the next pass starts
+the move over. A base that is being built is finished, since every session that
+moves to that main needs it. The main-edit previews before the moves stop the
+same way.
+
+`publish_plan` never queues behind a writer, but it waits for a catch-up holder
+(`Locks::try_repo_yielded`), at most the lock wait. Behind any other holder, or
+when another writer is next, it is refused at once as before.
+
+Other background holders do not give way. Main-sync and periodic fetch hold a
+repo lock for short steps only. A gc (each repo's first one after a start, then
+the one in the reconcile pass) holds it for its whole run, which can take
+minutes, and a request for that repo waits for it.
+
+Tests: `tests/catch_up_yield.rs`, `tests/unit/stop_flag.rs` and, in
+`tests/locks.rs`, `a_move_gives_way_to_a_request_and_not_to_background_work` and
+`a_plan_waits_for_a_move_and_for_nothing_else`.
 
 ### Main-sync background scheduling
 

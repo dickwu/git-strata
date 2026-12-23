@@ -727,6 +727,11 @@ early. An unrelated commit or a rewrite with identical content and mode
 keeps the original wait. Retained generated files still need review and
 acknowledgement even when the session is up to date.
 
+Your own work goes before the catch-up. A catch-up move stops when a publish,
+a push or a sync starts, in any repo, or when another command needs its
+session or its repo. A later pass starts it again. Only a move that already
+puts its new tree in place is finished first, which takes a moment.
+
 When the publish changed install inputs (`package.json`, `bun.lock`), the repo's effective
 `sync.deps` policy controls dependency replacement. In `apply` mode, an eligible
 Auto move can use the new sealed set. While dependencies are unavailable, or

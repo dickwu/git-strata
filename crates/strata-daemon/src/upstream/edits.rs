@@ -184,6 +184,11 @@ impl Cache {
             .iter()
             .filter(|p| p.repo == *ctx.repo && p.head.as_deref() == Some(main.head.as_str()))
         {
+            // These scans warn early, they decide nothing: a later pass
+            // makes the ones that give way here.
+            if strata_apfs::walk_stopped() {
+                return;
+            }
             if let Err(error) = self.warm_one(core, ctx, main, p) {
                 tracing::debug!(session = %p.session, repo = %p.repo, %error, "main edit preview omitted");
             }

@@ -1617,6 +1617,29 @@ writes outside carried caches no longer keep the old tree. Nested caches and
 Phase F untouched checks stay protected. Persisted scope, not current config,
 is used after restart; malformed/legacy scope checks the entire tree.
 
+### Moves that give way
+
+A caller can run a move under `strata_apfs::with_walk_stop(flag, …)`. The daemon
+does so for its catch-up moves (daemon.md, "Catch-up gives way to user work").
+Once the flag is up, the move ends with `Busy`, `detail.reason = "stopped"`
+(`strata_session::stopped`) at the next of these points:
+
+- before `begin_move`. Only the `BeforeRollout` checkpoint is left of it;
+- in `prepare`: before the base is cloned, after that, before each carried
+  entry and before the worktree is attached;
+- in `recheck`: at each directory, and once more after its process scans.
+
+`prepare_failed` treats the stop like any named code: the staging and the admin
+dir are retired and the intent becomes `Refused`. Nothing looks at the flag
+between `Swapping` and `record`, so a stop never leaves an `Unknown` scene. In
+Phase F it ends the walks. The old tree then stays without a verdict and without
+a late-write notice, and the old-tree worker judges it.
+
+`idle_activity` returns a stop as an error. As a walk error it would read as
+`recent_writes`, and the caller would count an attempt for it.
+
+Test: `tests/move_gives_way.rs`.
+
 ### Status bar: request tag, activity observer and phases
 
 Status-bar design r3.1 §11.1, §11.2 and §12 (phase P-b). `strata_session::observe`

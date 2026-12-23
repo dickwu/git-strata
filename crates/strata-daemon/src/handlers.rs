@@ -883,10 +883,26 @@ fn catch_up_loop(d: &Daemon<'_>, stop: &dyn Fn() -> bool) {
 /// skipped, else each row's session and outcome.
 pub type RepoCatchUp = Result<Vec<(SessionId, Result<strata_publish::pending::CatchUp>)>>;
 
+/// What a user waits for comes before T2's moves. A move's flag goes up when a
+/// request queues for its session or its repo, when a publish or a sync of any
+/// repo comes in, and when a drain is requested. The row's next turn starts
+/// the move over.
+struct UserFirst<'a> {
+    pass: &'a crate::drain::Background,
+}
+
+impl strata_publish::pending::Pace for UserFirst<'_> {
+    fn turn(&self, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
+        let stop = self.pass.stop_flag();
+        locks::with_yield_to_requests(stop.clone(), || f(&stop));
+    }
+}
+
 /// One T2 pass over every configured repo, as of `now` (tests pass a
 /// later clock). Each repo's locks are taken without waiting
 /// ([`PublishLocksNoWait`]); a repo whose lock is busy is skipped this
-/// pass. Returns what happened to each row, per repo.
+/// pass. A move gives way to requests ([`UserFirst`]). Returns what happened
+/// to each row, per repo.
 pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatchUp)> {
     let core = d.core;
     let Some(pass) = core.drain.background("catch_up") else {
@@ -933,8 +949,16 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
                 locks: &locks,
                 sessions: &d.sessions,
             };
-            strata_publish::pending::catch_up_with_preview(&ctx, now, |main| {
-                core.upstream.warm_edits(core, &deps, main);
+            let pace = UserFirst { pass: &pass };
+            let warm = |main: &strata_publish::main_follow::PreparedMain| {
+                strata_apfs::with_walk_stop(pass.stop_flag(), || {
+                    core.upstream.warm_edits(core, &deps, main)
+                })
+            };
+            // Its steps between the moves are short, so a request waits for
+            // them instead of being refused (`Locks::try_repo_yielded`).
+            locks::with_yield_to_requests(Arc::default(), || {
+                strata_publish::pending::catch_up_with_preview(&ctx, now, &pace, warm)
             })
         })();
         match &r {
@@ -2841,15 +2865,16 @@ impl<'d, 'a> Server<'d, 'a> {
         let mut subjects = serde_json::Map::new();
         let repos: BTreeSet<_> = group.batches.iter().map(|b| b.repo.clone()).collect();
         for repo in repos {
-            // Never queue a plan behind a writer. A cold/stale ref cache may
-            // be filled under a zero-wait lock; no publish/session state moves.
+            // Never queue a plan behind a writer, except a catch-up move,
+            // which gives way to it. A cold/stale ref cache may be filled
+            // under that lock; no publish/session state moves.
             let preview = self.with_publish_ctx(&repo, |ctx| {
                 match strata_publish::gate::check_cached(ctx, group, messages) {
                     Err(e) if strata_publish::gate::needs_refresh(&e) => {
                         let core = self.core();
                         write.check_ref_refresh()?;
                         write.set_repo(repo.clone());
-                        core.locks.try_repo(&repo, "publish_plan", || {
+                        core.locks.try_repo_yielded(&repo, "publish_plan", || {
                             writing();
                             strata_publish::gate::refresh_refs(ctx)?;
                             strata_publish::gate::check_cached(ctx, group, messages)

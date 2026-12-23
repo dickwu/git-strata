@@ -4,12 +4,14 @@
 //! request threads); the RPC-level versions of the in-flight cases run in
 //! tests/daemon.rs against the real handlers.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use strata_daemon::locks::{Locks, Origin, RequestScope, mark_visible, with_subject};
+use strata_daemon::locks::{
+    Locks, Origin, RequestScope, mark_visible, with_subject, with_yield_to_requests,
+};
 use strata_daemon::{DaemonWarning, LockHold};
 use strata_session::observe::{self, RequestTag};
 use strata_types::{Code, RepoName, SessionId, StrataError};
@@ -1083,4 +1085,88 @@ fn background_holders_name_repo_and_queue_holders_but_not_requests() {
     assert_eq!(l.queue_snapshot()[0]["origin"], "request");
     go_tx.send(()).unwrap();
     request.join().unwrap();
+}
+
+/// A catch-up move that holds "tool" until its flag goes up.
+struct Move {
+    asked: Arc<AtomicBool>,
+    held: thread::JoinHandle<()>,
+}
+
+fn a_move(l: &Arc<Locks>) -> Move {
+    let asked = Arc::new(AtomicBool::new(false));
+    let (l, flag) = (l.clone(), asked.clone());
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let held = thread::spawn(move || {
+        with_yield_to_requests(flag.clone(), || {
+            l.try_repo(&rn("tool"), "catch_up", || {
+                held_tx.send(()).unwrap();
+                wait_until("a request asks the move to give way", || {
+                    flag.load(Ordering::SeqCst)
+                });
+                Ok(())
+            })
+            .unwrap()
+        })
+    });
+    held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    Move { asked, held }
+}
+
+/// A wait that no take here comes near.
+const LONG: Duration = Duration::from_secs(60);
+
+/// A move costs too much to give it up for the daemon's own work.
+#[test]
+fn a_move_gives_way_to_a_request_and_not_to_background_work() {
+    let (l, tool) = (Arc::new(Locks::new([rn("tool")], LONG)), rn("tool"));
+    let moving = a_move(&l);
+    let (l1, t1) = (l.clone(), tool.clone());
+    let background = thread::spawn(move || l1.with_repo(&t1, || Ok(())));
+    wait_until("the background take waits", || l.repo_waiting(&tool) == 1);
+    thread::sleep(Duration::from_millis(50));
+    assert!(!moving.asked.load(Ordering::SeqCst));
+
+    let (l1, t1) = (l.clone(), tool.clone());
+    let sync = request("sync", None, move || l1.with_repo(&t1, || Ok(())));
+    moving.held.join().unwrap();
+    background.join().unwrap().unwrap();
+    sync.join().unwrap().unwrap();
+}
+
+/// `try_repo_yielded` waits for a holder that lets go for it, and is refused
+/// at once behind any other.
+#[test]
+fn a_plan_waits_for_a_move_and_for_nothing_else() {
+    let (l, tool) = (Arc::new(Locks::new([rn("tool")], LONG)), rn("tool"));
+    let plan = || {
+        let (l, tool) = (l.clone(), tool.clone());
+        request("publish_plan", None, move || {
+            l.try_repo_yielded(&tool, "publish_plan", || Ok(()))
+        })
+    };
+    let refused = || {
+        let start = Instant::now();
+        assert_eq!(plan().join().unwrap().unwrap_err().code, Code::Busy);
+        assert!(start.elapsed() < LONG / 4, "it waited");
+    };
+    plan().join().unwrap().expect("a free lock");
+    // Another writer holds the lock.
+    l.try_repo(&tool, "publish", || {
+        refused();
+        Ok(())
+    })
+    .unwrap();
+    // A move holds it: the plan has it as soon as the move lets go.
+    let moving = a_move(&l);
+    plan().join().unwrap().unwrap();
+    moving.held.join().unwrap();
+    // A move holds it, but another writer is next.
+    let moving = a_move(&l);
+    let (l1, t1) = (l.clone(), tool.clone());
+    let next = thread::spawn(move || l1.with_repo(&t1, || Ok(())));
+    wait_until("the next writer waits", || l.repo_waiting(&tool) == 1);
+    refused();
+    moving.held.join().unwrap();
+    next.join().unwrap().unwrap();
 }

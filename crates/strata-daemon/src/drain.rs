@@ -17,9 +17,16 @@ use crate::stages::Subject;
 
 #[path = "dispatcher.rs"]
 mod dispatcher;
+#[cfg(test)]
+#[path = "../tests/unit/stop_flag.rs"]
+mod stop_flag_tests;
 
 const DEFAULT_TTL_S: u32 = 120;
 const MAX_TTL_S: u32 = 600;
+
+/// How long one publish or sync holds back the moves that give way to it. A
+/// request that hangs must not keep every session behind main.
+const USER_WORK_FIRST: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +52,9 @@ pub(crate) struct Inflight {
     // Handover still counts these methods from dispatch to return.
     #[serde(skip)]
     blocks_lease: bool,
+    /// [`user_work`]: background moves give way to this request.
+    #[serde(skip)]
+    user_work: bool,
     /// The connection the request came in on (`None` for direct callers; a
     /// replayed parked frame keeps its connection, which `take_parked`
     /// re-registers).
@@ -144,6 +154,10 @@ struct State {
     // One flag per live background pass that asked for one
     // (`Background::yield_flag`), true while a drain is requested.
     yield_flags: Vec<Weak<AtomicBool>>,
+    // One flag per live background move that asked for one
+    // (`Background::stop_flag`). A drain or user work raises it for good:
+    // the move it stops starts over, so there is nothing to resume.
+    stop_flags: Vec<Weak<AtomicBool>>,
     closing: bool,
     terminal_upgrade: Option<StrataError>,
     shutdown: Option<ShutdownMode>,
@@ -278,13 +292,53 @@ impl State {
     /// the parking state changes.
     fn sync_yield(&mut self) {
         let requested = self.drain_requested();
-        self.yield_flags.retain(|flag| match flag.upgrade() {
-            Some(flag) => {
-                flag.store(requested, Ordering::SeqCst);
-                true
-            }
-            None => false,
-        });
+        set_flags(&mut self.yield_flags, requested);
+        if requested {
+            self.stop_moves();
+        }
+    }
+
+    fn stop_moves(&mut self) {
+        set_flags(&mut self.stop_flags, true);
+    }
+
+    /// A publish or a sync runs. One that waits for a human's confirmation
+    /// does not count, and none counts for longer than [`USER_WORK_FIRST`].
+    fn user_work(&self) -> bool {
+        self.inflight.values().any(|row| {
+            row.user_work
+                && !matches!(row.phase, Phase::Confirming)
+                && row
+                    .started_at
+                    .elapsed()
+                    .is_ok_and(|age| age < USER_WORK_FIRST)
+        })
+    }
+}
+
+/// Stores `value` in every live flag and forgets the dead ones.
+fn set_flags(flags: &mut Vec<Weak<AtomicBool>>, value: bool) {
+    flags.retain(|flag| match flag.upgrade() {
+        Some(flag) => {
+            flag.store(value, Ordering::SeqCst);
+            true
+        }
+        None => false,
+    });
+}
+
+/// The requests a background move gives way to, whatever repo it moves: they
+/// publish a checkout or bring it to main, and both compete with the move for
+/// the volume's one clone at a time.
+fn user_work(params: &Params) -> bool {
+    match params {
+        Params::Sync(p) => !p.check,
+        Params::Publish(_)
+        | Params::PublishPlan(_)
+        | Params::PublishPrepare(_)
+        | Params::PublishExecute(_)
+        | Params::Push(_) => true,
+        _ => false,
     }
 }
 
@@ -349,6 +403,7 @@ impl Drain {
                 phase: Phase::Running,
                 started_at: SystemTime::now(),
                 blocks_lease,
+                user_work: false,
                 conn: stop.conn,
                 cancel: cancel.clone(),
                 orphaned: false,
@@ -392,7 +447,7 @@ impl Drain {
             Params::FlowLock(p) => p.op != "renew" || p.ttl_s.is_some(),
             _ => true,
         };
-        self.admit_locked(
+        let write = self.admit_locked(
             state,
             req.method.name(),
             crate::handlers::session_of(&req.params),
@@ -402,8 +457,14 @@ impl Drain {
                 conn,
                 cancelable: req.method.cancelable(),
             },
-        )
-        .map(Some)
+        )?;
+        if user_work(&req.params)
+            && let Some(row) = state.inflight.get_mut(&write.id)
+        {
+            row.user_work = true;
+            state.stop_moves();
+        }
+        Ok(Some(write))
     }
 
     pub(crate) fn admit_request(&self, req: &Request) -> Result<Option<Write>> {
@@ -695,11 +756,14 @@ impl Write {
     }
 
     pub(crate) fn set_phase(&self, phase: Phase) -> Option<Phase> {
-        self.drain
-            .state()
-            .inflight
-            .get_mut(&self.id)
-            .map(|row| std::mem::replace(&mut row.phase, phase))
+        let mut state = self.drain.state();
+        let row = state.inflight.get_mut(&self.id)?;
+        let before = std::mem::replace(&mut row.phase, phase);
+        // The human confirmed: a move that started meanwhile gives way now.
+        if row.user_work && matches!(before, Phase::Confirming) {
+            state.stop_moves();
+        }
+        Some(before)
     }
 
     pub(crate) fn set_session(&self, session: SessionId) {
@@ -763,6 +827,19 @@ impl Background {
         state.expire();
         let flag = Arc::new(AtomicBool::new(state.drain_requested()));
         state.yield_flags.push(Arc::downgrade(&flag));
+        flag
+    }
+
+    /// A flag for one move that gives way to user work: raised for good when
+    /// a drain is requested or a publish or sync comes in, and raised from
+    /// the start while one of them goes on.
+    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+        let mut state = self.0.state();
+        state.expire();
+        let stop = state.drain_requested() || state.user_work();
+        let flag = Arc::new(AtomicBool::new(stop));
+        state.stop_flags.retain(|f| f.strong_count() > 0);
+        state.stop_flags.push(Arc::downgrade(&flag));
         flag
     }
 }

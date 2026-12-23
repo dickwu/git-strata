@@ -4,6 +4,8 @@
 //! best-effort after the first visible write: a store or git error is
 //! logged and the row is left for the next reconstruction.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -430,7 +432,7 @@ pub fn attempt(ctx: &Ctx, row: &RebasePending, policy: MovePolicy) -> Result<Opt
         policy,
         Attempt {
             consume: Some(row.rev),
-            recheck: None,
+            ..Attempt::default()
         },
     ))?;
     note_outcome(ctx, row, &r);
@@ -467,9 +469,25 @@ pub enum CatchUp {
     /// Stale (§1.6): the row's target was dropped with this reason
     /// (`stale_base`, `already_based`, `stale_target`).
     Dropped(String),
+    /// Gave way to more urgent work before anything moved ([`Pace::turn`]).
+    /// The row stays as it was: this is no attempt, and no backoff follows.
+    Yielded,
     /// Attempted under `Auto`.
     Attempted(RebaseReport),
 }
+
+/// How the daemon paces T2 beside its other work. `()` has no other work.
+pub trait Pace {
+    /// Runs one row's turn `f` with the flag that makes the row's attempt
+    /// give way: up before the attempt, none is made; up during it, a move
+    /// that has not reached its swap is taken back, and one that has runs on
+    /// to its record.
+    fn turn(&self, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
+        f(&Arc::default());
+    }
+}
+
+impl Pace for () {}
 
 /// Whether a publish of `s` is running: the store's `publishing` flag
 /// (daemon.md §3), set from `record_publish` to the publish's close, across
@@ -517,13 +535,15 @@ fn stale(
 /// re-checks: the row's rev and target unchanged, no running publish of the
 /// session, the workspace still on the row's `from`, the target reachable.
 /// Lifecycle Active is G0, run again under the locks by `Auto`. A `Busy`
-/// (a lock, the base build) defers the row with reason `busy`.
+/// (a lock, the base build) defers the row with reason `busy`; one that
+/// `stop` ended records nothing.
 fn attempt_t2(
     ctx: &Ctx,
     row: &RebasePending,
     head: &CommitOid,
     tree: TreeOid,
-) -> Result<RebaseReport> {
+    stop: &Arc<AtomicBool>,
+) -> Result<CatchUp> {
     let s = &row.session;
     let sc = Scope::of(ctx);
     let recheck = |old: &BaseGen| -> Result<Option<RebaseReport>> {
@@ -555,6 +575,7 @@ fn attempt_t2(
     let at = Attempt {
         consume: Some(row.rev),
         recheck: Some(&recheck),
+        stop: Some(stop),
     };
     let r = match crate::rebase::defer_fenced(crate::rebase::rebase_one_with(
         ctx,
@@ -565,6 +586,7 @@ fn attempt_t2(
         at,
     )) {
         Ok(r) => r,
+        Err(e) if strata_session::stopped(&e) => return Ok(CatchUp::Yielded),
         Err(e) if e.code == Code::Busy => deferred(
             "busy",
             json!({ "message": e.message, "detail": e.detail.unwrap_or(Value::Null) }),
@@ -575,7 +597,7 @@ fn attempt_t2(
     if matches!(r, RebaseReport::Moved { .. }) {
         crate::rebase::observe_after(ctx, s, &g, head);
     }
-    Ok(r)
+    Ok(CatchUp::Attempted(r))
 }
 
 /// T2 (§1.6) for `ctx.repo` at `now`: first, as its own short step under
@@ -589,14 +611,16 @@ fn attempt_t2(
 /// `ctx.locks` must not wait ([`PublishLocks::waits`](crate::PublishLocks::waits)
 /// `false`): T2 never queues in front of a request.
 pub fn catch_up(ctx: &Ctx, now: SystemTime) -> Result<Vec<(SessionId, Result<CatchUp>)>> {
-    catch_up_with_preview(ctx, now, |_| {})
+    catch_up_with_preview(ctx, now, &(), |_| {})
 }
 
 /// The daemon can warm advisory data after enrolment/retarget, outside
 /// the repo lock and before any move, including for rows still in backoff.
+/// `pace` lets each row's move give way to work a user waits for.
 pub fn catch_up_with_preview(
     ctx: &Ctx,
     now: SystemTime,
+    pace: &dyn Pace,
     preview: impl FnOnce(&crate::main_follow::PreparedMain),
 ) -> Result<Vec<(SessionId, Result<CatchUp>)>> {
     let sc = Scope::of(ctx);
@@ -619,8 +643,9 @@ pub fn catch_up_with_preview(
         .collect();
     let mut out = Vec::new();
     for row in rows {
-        let s = row.session.clone();
-        out.push((s, catch_up_row(ctx, &row, now)));
+        let mut done = Ok(CatchUp::Yielded);
+        pace.turn(&mut |stop| done = catch_up_row(ctx, &row, now, stop));
+        out.push((row.session, done));
     }
     Ok(out)
 }
@@ -628,7 +653,12 @@ pub fn catch_up_with_preview(
 /// Do not spend an early attempt on a busy workspace. The saved inputs
 /// stay in place until a new projection, so the first idle pass can retry.
 /// This is just a scheduling hint. The attempt still runs all move gates.
-fn early_retry(ctx: &Ctx, row: &RebasePending, tree: &TreeOid) -> Result<bool> {
+fn early_retry(
+    ctx: &Ctx,
+    row: &RebasePending,
+    tree: &TreeOid,
+    stop: &Arc<AtomicBool>,
+) -> Result<bool> {
     let Some(inputs) = strata_session::conflict_retry::Inputs::for_pending(row) else {
         return Ok(false);
     };
@@ -639,10 +669,18 @@ fn early_retry(ctx: &Ctx, row: &RebasePending, tree: &TreeOid) -> Result<bool> {
     let scope = strata_session::activity_scope(ctx.cfg, ctx.git, ctx.store, &ws)?;
     let quiet = Duration::from_secs(ctx.cfg.rebase.quiet_secs);
     let skip = &ctx.cfg.rebase.quiet_skip;
-    Ok(strata_session::idle_activity_scoped(&ws.path, quiet, &scope, skip)?.is_ok())
+    let idle = strata_apfs::with_walk_stop(stop.clone(), || {
+        strata_session::idle_activity_scoped(&ws.path, quiet, &scope, skip)
+    });
+    Ok(idle?.is_ok())
 }
 
-fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<CatchUp> {
+fn catch_up_row(
+    ctx: &Ctx,
+    row: &RebasePending,
+    now: SystemTime,
+    stop: &Arc<AtomicBool>,
+) -> Result<CatchUp> {
     let (Some(head), Some(tree)) = (row.head.as_deref().and_then(oid), row.tree.as_deref()) else {
         return Ok(CatchUp::NotDue);
     };
@@ -653,7 +691,8 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
     // there is nothing left to move to.
     let held = ctx.store.fixed_bases()?.holds(row);
     let wait = backoff(ctx.cfg.rebase.quiet_secs, row.attempts);
-    if !held && now < row.last_at + wait && !early_retry(ctx, row, &tree).unwrap_or(false) {
+    let waits = !held && now < row.last_at + wait;
+    if waits && !early_retry(ctx, row, &tree, stop).unwrap_or(false) {
         return Ok(CatchUp::NotDue);
     }
     if !held && needs_push(ctx, row, &head) {
@@ -674,7 +713,10 @@ fn catch_up_row(ctx: &Ctx, row: &RebasePending, now: SystemTime) -> Result<Catch
     if held {
         return Ok(CatchUp::NotDue);
     }
-    Ok(CatchUp::Attempted(attempt_t2(ctx, row, &head, tree)?))
+    if stop.load(Ordering::SeqCst) {
+        return Ok(CatchUp::Yielded);
+    }
+    attempt_t2(ctx, row, &head, tree, stop)
 }
 
 /// Rule 5: `row`'s committed target `head` is not on the tracking ref yet
