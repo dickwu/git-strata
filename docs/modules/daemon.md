@@ -1923,10 +1923,13 @@ next ones `interval_secs`. The thread looks at the config every second, so a
 reload of `[store.archive]` (config.md §2.8) counts at once: a shorter interval
 does not wait for the old one to end, and `enabled = false` stops the passes.
 It also closes the shards that `archive_show` opened and nobody uses any more.
+The thread runs at normal priority, although nobody waits for its result:
+while it deletes rows, every other write to the store waits for it. Copying to
+the shards and compaction run on the same thread, at the same priority.
 
 A pass is a background pass (`store_archive`): it does not start while a drain
 lease exists, and a drain or a shutdown ends it after the transaction that is
-running. When it finds a gc running it tries again after a minute. What a pass
+running or waits for its turn. When it finds a gc running it tries again after a minute. What a pass
 could not move gets a line on stderr, once for each session or shard: it fails
 again in every pass.
 

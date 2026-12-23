@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use strata_store::sql::{Row, SqlResult};
 use strata_store::*;
 use strata_types::{
     BaseGen, BaseManifest, Batch, BlobId, Checkpoint, CheckpointId, CheckpointReason, CommitOid,
@@ -228,6 +229,12 @@ pub fn deleted(p: &str) -> OverlayEntry {
     }
 }
 
+/// What `read` makes of each row that `q` finds.
+pub fn query<T>(c: &Connection, q: &str, read: impl FnMut(&Row) -> SqlResult<T>) -> Vec<T> {
+    let rows = c.prepare(q).unwrap().query_map([], read).unwrap();
+    rows.collect::<SqlResult<_>>().unwrap()
+}
+
 /// `child(from)` refers to `parent(to)`.
 #[derive(Debug, Default)]
 pub struct ForeignKey {
@@ -240,28 +247,18 @@ pub struct ForeignKey {
 /// Every foreign key of the store.
 pub fn foreign_keys(c: &Connection) -> Vec<ForeignKey> {
     let q = "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name";
-    let tables: Vec<String> = c
-        .prepare(q)
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .map(|name| name.unwrap())
-        .collect();
+    let tables: Vec<String> = query(c, q, |r| r.get(0));
     let mut keys = Vec::new();
     for child in tables {
         let mut of_child: BTreeMap<i64, ForeignKey> = BTreeMap::new();
-        c.prepare(&format!("PRAGMA foreign_key_list({child})"))
-            .unwrap()
-            .query_map([], |r| {
-                let key = of_child.entry(r.get(0)?).or_default();
-                key.child = child.clone();
-                key.parent = r.get(2)?;
-                key.from.push(r.get(3)?);
-                key.to.push(r.get(4)?);
-                Ok(())
-            })
-            .unwrap()
-            .for_each(|r| r.unwrap());
+        query(c, &format!("PRAGMA foreign_key_list({child})"), |r| {
+            let key = of_child.entry(r.get(0)?).or_default();
+            key.child = child.clone();
+            key.parent = r.get(2)?;
+            key.from.push(r.get(3)?);
+            key.to.push(r.get(4)?);
+            Ok(())
+        });
         keys.extend(of_child.into_values());
     }
     keys

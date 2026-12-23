@@ -304,9 +304,9 @@ fn current_archive_cfg(core: &Core) -> StoreArchiveConfig {
 }
 
 /// Background auto-archiver loop spawned only after the daemon reaches ready.
+/// It runs at normal priority: whoever else writes to the store waits while
+/// it deletes rows.
 pub(crate) fn run(core: &Core, stop: &(dyn Fn() -> bool + Sync)) {
-    crate::du::utility_io();
-
     let initial_delay = Duration::from_secs(current_archive_cfg(core).startup_delay_secs);
     if sleep_until_stop(initial_delay, stop) {
         return;

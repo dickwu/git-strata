@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::sql::{Connection, OptionalExtension, SqlResult, ToSql, params};
+use crate::sql::{Connection, Error, OptionalExtension, SqlResult, ToSql, params};
 use serde_json::json;
 use strata_apfs::{Attrs, FileKind, IoSide, RemoveKind, RenameMode};
 use strata_types::{BlobId, Code, DepsSetId, RepoName, RepoPath, StrataError, TreeOid};
@@ -19,6 +19,7 @@ use strata_types::{BlobId, Code, DepsSetId, RepoName, RepoPath, StrataError, Tre
 use crate::codec::{from_json, now, ns};
 use crate::errors::{NOT_WRITTEN, PARTIAL, annotate, err, errno, sql, sql_read};
 use crate::open::hex32;
+use crate::pace::Pace;
 use crate::seams::Seam;
 use crate::session_rows::delete_some;
 use crate::txn::Tx;
@@ -28,9 +29,6 @@ const OP_GC: &str = "gc";
 const OP_REPO: &str = "gc_repo";
 const DEFAULT_FLOOR_SECS: u64 = 3600;
 const DEFAULT_SCRUB_BYTES: u64 = 2 << 30;
-/// Rows deleted in one transaction. The engine holds a whole transaction in
-/// memory when it commits, and other writers wait until it has.
-const DEFAULT_BATCH_ROWS: u64 = 10_000;
 
 /// A removed session past keep that no running/unknown publish names.
 const SESSION_GONE: &str = "s.lifecycle = 'removed' AND s.removed_ns IS NOT NULL AND s.removed_ns < ?2 \
@@ -105,7 +103,7 @@ struct Run<'a> {
     op: &'static str,
     cutoff: i64,
     floor: Duration,
-    batch: u64,
+    pace: Pace,
     batches: u64,
     report: GcReport,
     /// What names a trash entry (store.md §5.11a); empty for `gc_repo`.
@@ -126,7 +124,6 @@ impl<'a> Run<'a> {
         let keep_ns = i64::try_from(keep.as_nanos()).unwrap_or(i64::MAX);
         let cutoff = ns(started, "now")?.saturating_sub(keep_ns);
         let floor = Duration::from_secs(st.seams.age_floor().unwrap_or(DEFAULT_FLOOR_SECS));
-        let batch = st.batch_rows();
         let report = GcReport {
             scope,
             started,
@@ -157,7 +154,7 @@ impl<'a> Run<'a> {
             op,
             cutoff,
             floor,
-            batch,
+            pace: Pace::new(st),
             batches: 0,
             report,
             refs: Vec::new(),
@@ -178,13 +175,13 @@ impl<'a> Run<'a> {
     }
 
     /// One batch: its own write transaction with deletes enabled.
-    fn batch<T>(&self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
-        self.st.write_deleting(self.op, f)
+    fn batch<T>(&mut self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
+        self.st.write_deleting(self.op, &mut self.pace, f)
     }
 
     /// `batch` for an `f` that deletes or checks the child rows itself.
-    fn batch_no_fk<T>(&self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
-        self.st.write_deleting_no_fk(self.op, f)
+    fn batch_no_fk<T>(&mut self, f: impl FnOnce(&Connection) -> Result<Tx<T>>) -> Result<T> {
+        self.st.write_deleting_no_fk(self.op, &mut self.pace, f)
     }
 
     /// Count one committed batch; `GcPauseAfterBatch` stops here.
@@ -292,8 +289,10 @@ impl<'a> Run<'a> {
         let archived = st.archived_blobs(cutoff)?;
         {
             let _x = st.blob_gate.write().unwrap_or_else(|p| p.into_inner());
+            let pace = std::mem::replace(&mut self.pace, Pace::hurried(st));
             self.sweep_blobs(&archived)?;
             self.sweep_tmp()?;
+            self.pace = pace;
         }
         // 5. trash
         self.sweep_trash()?;
@@ -308,7 +307,8 @@ impl<'a> Run<'a> {
         let mut total = 0;
         let cutoff = self.cutoff;
         let op = self.op;
-        for chunk in ids.chunks(self.batch as usize) {
+        let mut rest = ids;
+        while let Some(chunk) = self.pace.take(&mut rest) {
             let k = self.batch(|c| {
                 let mut k = 0u64;
                 for id in chunk {
@@ -331,11 +331,12 @@ impl<'a> Run<'a> {
     /// One session after the other, so that an interrupted gc leaves at most
     /// one that lacks some checkpoints, and none that lacks a part of one.
     fn delete_sessions(&mut self, r: &[String]) -> Result<()> {
-        let (cutoff, batch, op) = (self.cutoff, self.batch as i64, self.op);
+        let (cutoff, op) = (self.cutoff, self.op);
         let check =
             format!("SELECT EXISTS (SELECT 1 FROM sessions s WHERE s.id = ?1 AND {SESSION_GONE})");
         for sid in r {
             loop {
+                let batch = self.pace.rows();
                 let gone = self.batch_no_fk(|c| {
                     let ok: bool = c
                         .query_row(&check, params![sid, cutoff], |r| r.get(0))
@@ -364,8 +365,9 @@ impl<'a> Run<'a> {
     /// Delete D from the superseded end first, so no batch's COMMIT trips
     /// the deferred `superseded_by` foreign key.
     fn delete_proposals(&mut self, d: &BTreeSet<i64>) -> Result<()> {
-        let (cutoff, batch, op) = (self.cutoff, self.batch as usize, self.op);
+        let (cutoff, op) = (self.cutoff, self.op);
         loop {
+            let batch = self.pace.rows() as usize;
             let k = self.batch(|c| {
                 let (all, now_d) = proposal_set(c, cutoff)?;
                 let cand: BTreeSet<i64> = now_d.intersection(d).copied().collect();
@@ -455,7 +457,8 @@ impl<'a> Run<'a> {
                 Err(e) => return Err(e),
             }
         }
-        for chunk in doomed.chunks(self.batch as usize) {
+        let mut rest = &doomed[..];
+        while let Some(chunk) = self.pace.take(&mut rest) {
             let gone = self.batch(|c| {
                 let mut out = Vec::new();
                 for (id, size, rel) in chunk {
@@ -767,7 +770,8 @@ impl<'a> Run<'a> {
 
         // 3. rows, re-checking the pins in each batch
         let mut retire: Vec<RepoPath> = Vec::new();
-        for chunk in prepared.chunks(self.batch as usize) {
+        let mut rest = &prepared[..];
+        while let Some(chunk) = self.pace.take(&mut rest) {
             let gone = self.batch(|c| {
                 let mut out = Vec::new();
                 for (id, rel) in chunk {
@@ -806,11 +810,14 @@ impl<'a> Run<'a> {
                 .map_err(sql_read)?;
             q.query_map(params![r, cutoff], |x| x.get(0)).map_err(sql_read)?.collect::<crate::sql::SqlResult<Vec<_>>>().map_err(sql_read)
         })?;
-        let batch = self.batch as i64;
         for tree in &trees {
-            while let Some(whole) =
-                self.batch_no_fk(|c| delete_tree(c, r, tree, batch).map_err(sqle(op)))?
-            {
+            loop {
+                let batch = self.pace.rows();
+                let gone =
+                    self.batch_no_fk(|c| delete_tree(c, r, tree, batch).map_err(sqle(op)))?;
+                let Some(whole) = gone else {
+                    break;
+                };
                 self.committed();
                 if whole {
                     self.report.base_trees += 1;
@@ -818,7 +825,8 @@ impl<'a> Run<'a> {
                 }
             }
         }
-        for chunk in prepared_deps.chunks(self.batch as usize) {
+        let mut rest = &prepared_deps[..];
+        while let Some(chunk) = self.pace.take(&mut rest) {
             let gone = self.batch(|c| {
                 let mut out = Vec::new();
                 for (id, rel) in chunk {
@@ -961,12 +969,18 @@ fn delete_tree(c: &Connection, repo: &str, tree: &str, batch: i64) -> SqlResult<
     if any("base_gens")? {
         return Ok(Tx::Rollback(None));
     }
-    c.execute(
+    let files = c.execute(
         "DELETE FROM manifest_entries WHERE rowid IN \
          (SELECT rowid FROM manifest_entries WHERE repo = ?1 AND tree = ?2 LIMIT ?3)",
         params![repo, tree, batch],
     )?;
     if any("manifest_entries")? {
+        if files == 0 {
+            // The next try would end the same way, and so on for ever.
+            return Err(Error::Corrupt(format!(
+                "an index of manifest_entries has files of tree {tree} that the table lacks"
+            )));
+        }
         return Ok(Tx::Commit(Some(false)));
     }
     let q = "DELETE FROM base_trees WHERE repo = ?1 AND tree = ?2";
@@ -1130,11 +1144,6 @@ impl Store {
             .collect())
     }
 
-    /// Rows one transaction may delete.
-    pub(crate) fn batch_rows(&self) -> u64 {
-        self.seams.batch_rows().unwrap_or(DEFAULT_BATCH_ROWS).max(1)
-    }
-
     /// Reclaim what nothing references any more (§5.11): removed sessions
     /// past `keep`, decided proposals, closed attempts, old gc records,
     /// unreferenced blobs, stale temp entries and trash; then a budgeted
@@ -1257,6 +1266,7 @@ impl Store {
         self.writable()?;
         let _one = self.begin_gc(OP_REPO)?;
         let mut run = Run::new(self, OP_REPO, Some(repo.clone()), keep)?;
+        run.pace = Pace::under_repo_lock(self);
         let res = run.repo_body(repo);
         run.finish(res, None)
     }
@@ -1488,5 +1498,26 @@ impl Store {
             .map_err(sql_read)
         })?;
         text.map(|t| from_json(&t, "gc_runs.report")).transpose()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tree_that_cannot_be_deleted_stops_the_gc() {
+        let c = crate::sql::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE base_gens (repo, tree); CREATE TABLE base_trees (repo, tree); \
+             CREATE TABLE manifest_entries (repo, tree); \
+             INSERT INTO base_trees VALUES ('app', 't'); \
+             INSERT INTO manifest_entries VALUES ('app', 't');",
+        )
+        .unwrap();
+        // With a batch of 0 rows nothing is deleted although a file is left. A
+        // damaged index looks the same.
+        let gone = delete_tree(&c, "app", "t", 0);
+        assert!(matches!(gone, Err(Error::Corrupt(_))));
     }
 }

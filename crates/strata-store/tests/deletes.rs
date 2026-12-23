@@ -1,14 +1,15 @@
-//! Deletes without the engine's foreign-key checks (store.md §5.1, §5.11).
-//! For every deleted row the engine looks for rows that still refer to it, and
-//! without an index on exactly the columns of the foreign key it reads the
-//! whole table for that.
+//! How gc and the archiver delete rows (store.md §5.11): without the engine's
+//! foreign-key checks, and without keeping other writers waiting. For every
+//! deleted row the engine looks for rows that still refer to it, and without an
+//! index on exactly the columns of the foreign key it reads the whole table for
+//! that.
 mod support;
 
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use strata_store::{ArchiveConfig, Seam, Store};
-use strata_types::{BaseGen, TreeOid};
+use strata_store::{ArchiveConfig, GcReport, Result, Seam, Store};
+use strata_types::{BaseGen, BlobId, Checkpoint, CheckpointReason, SessionId, TreeOid};
 use support::world::*;
 use support::*;
 
@@ -32,7 +33,7 @@ fn reads(env: &Env, act: impl FnOnce(&Store)) -> u64 {
     reads
 }
 
-/// `cost` of having `UNRELATED` rows or just one that `what` does not concern.
+/// `cost(n)`: the reads of each `what` next to `n` unrelated rows.
 #[track_caller]
 fn assert_no_scan<const N: usize>(what: [&str; N], cost: impl Fn(usize) -> [u64; N] + Sync) {
     let (alone, crowded) = thread::scope(|sc| {
@@ -44,8 +45,8 @@ fn assert_no_scan<const N: usize>(what: [&str; N], cost: impl Fn(usize) -> [u64;
     for (what, alone, crowded) in &costs {
         println!("{what}: {alone} reads, {crowded} next to {UNRELATED} unrelated rows");
     }
-    let scans = costs.iter().any(|(_, a, c)| *c > a + DEEPER);
-    assert!(!scans, "(what, alone, crowded): {costs:?}");
+    let bounded = costs.iter().all(|(_, a, c)| *a > 0 && *c <= a + DEEPER);
+    assert!(bounded, "(what, alone, crowded): {costs:?}");
 }
 
 /// Write many rows past the store: all at once, unchecked and unsynced, which
@@ -125,14 +126,14 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
             let of = format!("session = '{}'", sid());
             multiply(c, "overlay_entries", columns, &of, unrelated);
         });
-        let sids = ["s-archived", "s-deletedd"].map(|id| {
+        let [to_archive, to_gc] = ["s-archived", "s-deletedd"].map(|id| {
             let sid = make_session(&env, &s, id, None, utc_time(JAN));
             for call in ["1", "2"] {
                 record_cp(&s, &sid, call, &blob, utc_time(JAN));
             }
             sid
         });
-        remove_session(&s, &sids[0], utc_time(JAN));
+        remove_session(&s, &to_archive, utc_time(JAN));
         s.close().unwrap();
         let archive = reads(&env, |s| {
             s.arm(small.clone());
@@ -147,7 +148,7 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
             assert_eq!((r.archived_sessions, r.failed.len()), (1, 0), "{r:?}");
         });
         let s = env.open();
-        remove_session(&s, &sids[1], utc_time(JAN));
+        remove_session(&s, &to_gc, utc_time(JAN));
         s.close().unwrap();
         let gc = reads(&env, |s| {
             s.arm(small.clone());
@@ -159,17 +160,14 @@ fn deleting_a_small_session_does_not_read_the_other_sessions() {
 }
 
 /// The trees of a store and how many files each has left.
-fn trees(env: &Env) -> Vec<(String, i64)> {
+fn trees(env: &Env) -> Vec<(char, i64)> {
     let q = "SELECT substr(t.tree, 1, 1), (SELECT count(*) FROM manifest_entries m \
                  WHERE m.repo = t.repo AND m.tree = t.tree) \
              FROM base_trees t ORDER BY t.tree";
-    bare(&env.db())
-        .prepare(q)
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
+    query(&bare(&env.db()), q, |r| {
+        let digit: String = r.get(0)?;
+        Ok((digit.parse().unwrap(), r.get(1)?))
+    })
 }
 
 #[test]
@@ -195,15 +193,12 @@ fn a_tree_goes_with_the_last_of_its_files() {
         assert_eq!(gc.join().unwrap().unwrap().base_trees, 3);
         seen
     });
-    let left = |trees: &[(&str, i64)]| -> Vec<(String, i64)> {
-        trees.iter().map(|(t, n)| (t.to_string(), *n)).collect()
-    };
     let expected = [
-        left(&[("2", 10), ("3", 25)]),
-        left(&[("3", 25)]),
-        left(&[("3", 15)]),
-        left(&[("3", 5)]),
-        left(&[]),
+        vec![('2', 10), ('3', 25)],
+        vec![('3', 25)],
+        vec![('3', 15)],
+        vec![('3', 5)],
+        vec![],
     ];
     assert_eq!(seen, expected);
     assert_eq!(orphans(&env), [""; 0]);
@@ -216,7 +211,9 @@ fn a_tree_that_is_used_again_during_a_gc_stays() {
     let s = env.open();
     world(&env, &s);
     fill(&env, |c| {
-        ['2', '3'].into_iter().for_each(|t| tree(c, "app", t, 3))
+        for digit in ['2', '3'] {
+            tree(c, "app", digit, 3);
+        }
     });
     let again = BaseGen {
         tree: TreeOid::try_from("3".repeat(40)).unwrap(),
@@ -236,35 +233,21 @@ fn a_tree_that_is_used_again_during_a_gc_stays() {
     assert_eq!(orphans(&env), [""; 0]);
 }
 
-fn strings(c: &Connection, q: &str, column: usize) -> Vec<String> {
-    c.prepare(q)
-        .unwrap()
-        .query_map([], |r| r.get(column))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
 /// The columns of every index of `table` that has all of its rows.
 fn indexes(c: &Connection, table: &str) -> Vec<Vec<String>> {
     let q = format!("PRAGMA index_list({table})");
-    let all: Vec<(String, bool)> = c
-        .prepare(&q)
-        .unwrap()
-        .query_map([], |r| Ok((r.get(1)?, r.get(4)?)))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+    let all: Vec<(String, bool)> = query(c, &q, |r| Ok((r.get(1)?, r.get(4)?)));
     all.iter()
         .filter(|(_, partial)| !partial)
-        .map(|(index, _)| strings(c, &format!("PRAGMA index_info({index})"), 2))
+        .map(|(index, _)| query(c, &format!("PRAGMA index_info({index})"), |r| r.get(2)))
         .collect()
 }
 
 /// The foreign keys that the engine can only check with a scan of the child
-/// table: none of its indexes is on exactly these columns, or (which it never
-/// uses one for) the table refers to itself. A partial index does not count,
-/// because rows are missing from it.
+/// table: none of its indexes is on exactly these columns, or the table refers
+/// to itself, for which the engine never uses an index. A partial index does
+/// not count: this version of the engine uses the one of `move_intents`, and
+/// overlooks the rows that are not in it.
 const SCANNED: [&str; 12] = [
     "base_gens(repo, tree) of base_trees",
     "checkpoints(session, repo) of workspaces",
@@ -283,16 +266,181 @@ const SCANNED: [&str; 12] = [
 /// A migration that adds to this list has made each delete of a parent row
 /// cost a scan. Give the new key an index of its own, or delete the parent
 /// with `write_deleting_no_fk` and its children in the same transaction.
+/// Nothing checks the deletes that are done that way already, so they have to
+/// know every child: `SESSION_TABLES` has a test of its own, and `delete_tree`
+/// in gc.rs handles the two tables below.
 #[test]
 fn the_foreign_keys_that_need_a_scan_are_known() {
     let env = env();
     env.open().close().unwrap();
     let c = bare(&env.db());
-    let mut scanned: Vec<String> = foreign_keys(&c)
+    let keys = foreign_keys(&c);
+    let of_trees = keys.iter().filter(|k| k.parent == "base_trees");
+    let children: Vec<&str> = of_trees.map(|k| k.child.as_str()).collect();
+    assert_eq!(children, ["base_gens", "manifest_entries"]);
+
+    let mut scanned: Vec<String> = keys
         .iter()
         .filter(|k| k.child == k.parent || !indexes(&c, &k.child).contains(&k.from))
         .map(|k| format!("{}({}) of {}", k.child, k.from.join(", "), k.parent))
         .collect();
     scanned.sort();
     assert_eq!(scanned, SCANNED);
+}
+
+/// The transactions of a gc follow each other closely, and the lock they take
+/// is not fair: a write that waits for it would mostly lose.
+#[test]
+fn a_write_that_waits_goes_before_the_next_batch() {
+    let env = env();
+    let s = env.open();
+    world(&env, &s);
+    let blob = s.put_bytes(b"content").unwrap();
+    let old = make_session(&env, &s, "s-deletedd", None, utc_time(JAN));
+    for call in ["1", "2", "3", "4"] {
+        record_cp(&s, &old, call, &blob, utc_time(JAN));
+    }
+    remove_session(&s, &old, utc_time(JAN));
+    // One of them makes a transaction.
+    s.arm(Seam::GcBatchRows { rows: 2 });
+    s.arm(Seam::GcPauseAfterBatch { n: 1 });
+    thread::scope(|sc| {
+        let gc = sc.spawn(|| s.gc(Duration::ZERO));
+        s.wait_paused();
+        // The second batch stops with the lock in its hand.
+        s.arm(Seam::PauseBeforeCommit);
+        s.arm(Seam::GcPauseAfterBatch { n: 3 });
+        s.release();
+        s.wait_paused();
+        let write = sc.spawn(|| record_cp(&s, &sid(), "call", &blob, utc_time(JAN)));
+        let begun = Instant::now();
+        while s.waiting_writers() == 0 {
+            assert!(begun.elapsed() < Duration::from_secs(60), "nobody waits");
+            thread::sleep(Duration::from_millis(1));
+        }
+        s.release();
+        s.wait_paused();
+        assert_eq!(checkpoints_left(&s, &sid()), [1]);
+        assert_eq!(checkpoints_left(&s, &old), [1]);
+        s.release();
+        write.join().unwrap();
+        assert_eq!(gc.join().unwrap().unwrap().sessions, 1);
+    });
+}
+
+/// How many files each checkpoint has that session `id` has left. Reading one
+/// that lacks some of them is an error.
+fn checkpoints_left(s: &Store, id: &SessionId) -> Vec<usize> {
+    let left = s.checkpoints(id, None).unwrap();
+    left.iter()
+        .map(|c| s.checkpoint(id, c.id).unwrap().entries.len())
+        .collect()
+}
+
+/// A checkpoint of `files` files.
+fn large_cp(s: &Store, id: &SessionId, blob: &BlobId, files: usize) {
+    let cp = Checkpoint {
+        id: cid(1),
+        session: id.clone(),
+        repo: repo(),
+        base: gen1(),
+        at: utc_time(JAN),
+        reason: CheckpointReason::Manual {
+            message: "large".into(),
+        },
+        entries: (0..files).map(|i| added(&format!("f{i}"), blob)).collect(),
+    };
+    s.record_checkpoint(cp).unwrap();
+}
+
+/// Run `gc`, and `act` while it pauses after its first transaction.
+fn after_one_batch(s: &Store, gc: fn(&Store) -> Result<GcReport>, act: impl FnOnce()) -> GcReport {
+    s.arm(Seam::GcPauseAfterBatch { n: 1 });
+    thread::scope(|sc| {
+        let gc = sc.spawn(|| gc(s));
+        s.wait_paused();
+        act();
+        s.release();
+        gc.join().unwrap().unwrap()
+    })
+}
+
+#[test]
+fn a_run_begins_with_a_thousand_rows_and_whole_checkpoints() {
+    let env = env();
+    let s = env.open();
+    world(&env, &s);
+    let blob = s.put_bytes(b"content").unwrap();
+    let [archived, deleted] = ["s-archived", "s-deletedd"].map(|id| {
+        let id = make_session(&env, &s, id, None, utc_time(JAN));
+        for files in [700, 700, 1_500, 10] {
+            large_cp(&s, &id, &blob, files);
+        }
+        id
+    });
+    fill(&env, |c| tree(c, "app", '2', 2_500));
+
+    let r = after_one_batch(
+        &s,
+        |s| s.gc_repo(&repo(), Duration::ZERO),
+        || assert_eq!(trees(&env), [('1', 0), ('2', 1_500)]),
+    );
+    assert_eq!(r.base_trees, 1, "{r:?}");
+    remove_session(&s, &deleted, utc_time(JAN));
+    let r = after_one_batch(
+        &s,
+        |s| s.gc(Duration::ZERO),
+        || assert_eq!(checkpoints_left(&s, &deleted), [1_500, 10]),
+    );
+    assert_eq!(r.sessions, 1, "{r:?}");
+
+    // The first rows go together with the entry in the index of the archive.
+    remove_session(&s, &archived, utc_time(JAN));
+    let cfg = ArchiveConfig {
+        retention_secs: 86_400,
+        ..ArchiveConfig::default()
+    };
+    let begun = || s.is_archived(&archived).unwrap();
+    s.archive_cold_sessions(&cfg, utc_time(NOW), &begun)
+        .unwrap();
+    assert_eq!(checkpoints_left(&s, &archived), [1_500, 10]);
+}
+
+/// It holds the lock of its repo, and commands give up on that after 30 s.
+#[test]
+fn a_gc_of_one_repo_hurries_after_ten_seconds() {
+    let env = env();
+    let s = env.open();
+    fill(&env, |c| tree(c, "app", '2', 8_000));
+    // Without hurry it deletes 1,000 files, at most 2,000 and at most 4,000,
+    // so it gets to a fourth batch, where nobody releases it.
+    s.arm(Seam::GcPauseAfterBatch { n: 4 });
+    let r = after_one_batch(
+        &s,
+        |s| s.gc_repo(&repo(), Duration::ZERO),
+        || thread::sleep(Duration::from_secs(10)),
+    );
+    assert_eq!(r.base_trees, 1, "{r:?}");
+}
+
+/// Every put and checkpoint waits until a gc is done with the blobs.
+#[test]
+fn what_everybody_waits_for_is_deleted_in_large_batches() {
+    let env = env();
+    let s = env.open();
+    fill(&env, |c| {
+        let q = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500) \
+                 INSERT INTO blobs SELECT printf('%064d', i), 1, 1 FROM n";
+        assert_eq!(c.execute(q, ()).unwrap(), 1_500);
+    });
+    let r = after_one_batch(
+        &s,
+        |s| s.gc(Duration::ZERO),
+        || {
+            let blobs = "SELECT count(*) FROM blobs";
+            let left: Vec<i64> = query(&bare(&env.db()), blobs, |r| r.get(0));
+            assert_eq!(left, [0]);
+        },
+    );
+    assert_eq!(r.blobs, 1_500, "{r:?}");
 }

@@ -732,6 +732,7 @@ fn new_store(
         real_root,
         read_only,
         db: Mutex::new(db),
+        waiters: Default::default(),
         commits: AtomicU64::new(0),
         readers: Mutex::new(Vec::new()),
         gate: Default::default(),
