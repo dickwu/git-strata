@@ -522,6 +522,8 @@ design §8 没有给发布单独的秒数。上表是本文的验收数字，首
 - **落地了**：某个跟踪 ref `refs/strata/remotes/origin/*` 含有行的 commit（`outcome.commit`，没有就取这行记下的链 ref 更新），或重放它得到的副本（`Git::landed_copy`，与 auto-close 同一个判定）。跟踪 ref 只由 fetch 和确认了的推送写。行收成 `Done`：`push = Pushed`，`reconciled = { remote, branch, copy? }`，落地的是副本时才有 `copy`；没有 `paths` 就用 commit 对它第一父提交的差异补上，否则 `assign` 不会结束，重跑也认不出已发布的文件。
 - **没落地**：行所去的分支刚从远端读过，而所有跟踪 ref 和所有发布链 `refs/strata/publish/*` 的历史里既没有这个 commit，也没有带这次发布 id 的副本。推送送的总是链 ref，所以 commit 上链之前没有推送；发布只往链上加，重放会带上链上已有的，所以它要么没上过链，要么被人用 `chain --accept-origin` 拿掉了。后者只在 origin 已离开那次推送所依据的 tip 时才做得成，而服务器只从那个 tip 更新分支，在途的推送也不可能再落地。行收成 `Done`：`commit = null`；`stopped` 为 `Dropped`（上过链）、原错误的码，或 `Interrupted`（daemon 停在半途，没有错误可记）；`reconciled = { remote, branch, commit }`。行带着 `error`、又没写成 commit 时，布局根还在就不收（P8）。
 
+严格计划留下的行先按它的认领结算（「Claims」）：没动到链的收成 `Done`、`commit: null`，commit 已在链上但没推的收成 `Done`、`push: null`。认领说不清的行再按上面两种证明看；收掉之后，它的认领按同一个证明再结算一次。
+
 行所去的分支取自它自己记下的 ref 更新，没有记录才用今天的 `publish.branch`。行的 `ended` 不改。对账的时机：
 
 | 时机 | 能给出的证明 |
@@ -993,3 +995,170 @@ crate's old-tree guard of every batch session before their queue places:
   `Busy`, `detail = {reason: "lock_wait", lock: {session}, holder: "old_tree",
   holder_session}`, and is deferred exactly like a rebase behind a busy queue
   place.
+
+### Strict publish plans
+
+`publish --prepare` fixes a publish so a person can review it, and
+`publish --plan <ID>` delivers that and nothing else. The module is `strict`; the
+stored shape is `PublishPlan` ([types.md](../types.md), "Publish plans"). `publish`,
+`publish_bound` and `publish_with_messages` behave as before: a run of a plan is
+the same flow of §5.2 with a `strict::Run`, which adds checks and takes none away.
+The confirmation of §5.6 in particular is asked for as ever. A plan is no token.
+
+**`strict::prepare(ctx, ask)`** pins one repo and returns a `PlanRepo`:
+
+1. With no lock held: `validate_commands`, the check siblings (D21, a missing one
+   refuses), and the reconciliation of the repo's `Unknown` rows.
+2. With the queue places of the batch sessions and the repo lock: no open publish
+   (§6), a fetch, B by D17, the base gate and the merge of §5.3. The candidate is
+   the tree that `stage::build` would commit. It is built in
+   `store/tmp/<plan>-<repo>`, which is removed again.
+3. Still under the locks, every workspace is scanned and compared with the
+   checkpoints the plan names. A file that changed in between is `Busy`,
+   `workspace_changing`, with `session`, `repo` and `paths`.
+
+It writes no publish row, no commit, no chain or anchor ref, and it pushes and
+checks nothing. What stays are git objects that nothing refers to and the private
+tracking ref the fetch moved. Refusals are the ones an ordinary publish gives
+(`NoMatch`, `Conflict`, `NoCommit`, `base_not_on_main`, …).
+
+**A run** compares every pinned fact twice. `strict::verify` does it before anyone
+is asked to confirm. `Run::hold` does it again after the fetch and before staging,
+with the repo lock and the queue place of every session the plan names in the repo;
+`Run::hold_candidate` compares the staged tree before the repo's `checks` start. The
+first difference refuses the run. Nothing is committed or pushed, the row (when
+there is one) closes `Done` with the refusal in `outcome.refused`, and `detail.fix`
+is the `publish --prepare` command that asks for the repos still open. A run never
+makes a new plan by itself. `outcome.plan` of every row a run closed is the plan's
+id.
+
+`strict::inspect` finds the same differences from what is here, for
+`publish status`: no lock, no fetch, nothing built, and one finding does not hide
+the next. Origin may have moved since, so only a run gives the final answer.
+
+| `code`, `detail.reason` | `detail.why` | The run found |
+| --- | --- | --- |
+| `HeadMoved`, `plan_target_moved` | | B is another commit than the plan's, or origin's branch no longer contains the commit it stood at (`branch`, `planned`, `now`, `planned_origin`, `now_origin`) |
+| `Drift`, `plan_expired` | `ttl` | the plan is past `expires` |
+| | `config_changed` | a setting that decides the run is another one (`fields`: `key`, `planned`, `now`) |
+| | `source_changed` | a selected path does something else, or something new is under a selector (`session`, `count`, the first 20 `paths`) |
+| | `session_removed` | the session or its workspace of the repo is gone |
+| | `landed_commit_gone` | in a repo that gets no commit: the commit that holds a landed selector is on neither the chain nor origin any more (`session`, `publish`, `commit`, `count`, `paths`) |
+| | `check_sibling_moved` | a repo of `check_siblings` is at another version (`sibling`, `planned`, `now`) |
+| | `candidate_mismatch` | staging gave another tree than the reviewed one (`planned`, `now`); the layout is removed |
+
+Every one of them carries `plan`, `repo` and `fix`. The base gate applies to a run as
+well (`base_not_on_main`): to the commits the pinned checkpoints were made on, and to
+the ones the workspaces stand on by now. The move after the publish would otherwise
+take a workspace off a commit that left main, with what only that commit holds.
+
+- **Same source means same effect.** A workspace is compared by what each path
+  holds: git mode and content, or nothing. Checkpoint numbers, times, how a rename
+  is paired and paths nobody selected do not count, so a newer checkpoint of the
+  same content changes nothing. The scan only decides whether the run may go on.
+  The commit is staged from the plan's checkpoints, never from the workspace.
+- **A move is no edit.** The daemon moves an idle workspace onto a newer main by
+  itself, so the base a workspace stands on is not held. A path that main left
+  alone between the two bases must hold what was pinned. Where main changed the
+  path too, the workspace must hold the pinned content or the candidate's. An edit
+  after the move is `source_changed`, as one before it is. Three moves read as an
+  edit too, and a new plan holds: two sessions of the plan and main changed one file;
+  main changed a file with a checkout conversion whose mode the session changed; main
+  now ignores a selected new file.
+- **The settings** are `default_branch`, `publish.branch`, `publish.push`, whether
+  a push needs a human, `checks`, `check_siblings`, `install`, `install_inputs`,
+  `deps_dirs`, and origin's push URL without its credentials. `publish.auto_close`
+  is not one: it decides nothing about the commit.
+- **One advance is legal.** When a repo of the plan has its commit, a later repo
+  whose checks read it may find the tree that the plan put there. `Run::done`
+  names the repos with a commit. Any other version is `check_sibling_moved`, also
+  when the daemon moved the layout session's own copy of the sibling onto a newer
+  main: the checks read the base of that copy.
+- **What had landed is held too.** `PublishPlan.landed` lists the selectors that
+  need no commit. New content under one of them is `source_changed`, although no
+  batch names it. Once the workspace stands on a main that has the content, the
+  path is no change of the session any more, and that is no difference.
+  `strict::landed` tells whether the proof still holds: the commit, or the copy a
+  replay made of it, is on the chain or at origin.
+- **Only `check_siblings` are pinned** of what stands beside the repo during its
+  checks. Staging also lays out the session's other repos (§5.2 step 4). They are not
+  part of the plan, and the tree that is committed does not depend on them.
+
+[实现时补的决定] A plan pins the deps set of a check sibling with its tree, because
+the checks read both. A plan therefore expires when a sibling only got new
+dependencies.
+
+### Claims
+
+A run of a strict plan claims a repo before it touches git, and writes down every
+step (`PlanRepoResult`, [types.md](../types.md) "Publish plans"; the table is in
+[store.md](store.md) "Publish plans (schema v10)"). An ordinary publish has no
+claim, and nothing here applies to it. The order for one repo:
+
+1. The publish row, its items, the planned rebase and the claim, in one
+   transaction; `commit` is `running`. A repo that another run has, or that has
+   its commit, is refused with `Busy` `plan_claimed`. A session that went while a
+   human was asked is `session_removed` here too, and nothing is written.
+2. Staging, the comparison with the reviewed tree, and the checks.
+3. `commit_tree`. Then `commit` `done` with the id and with what the chain's ref
+   holds (`replaced`), and `ref` `running`. If that cannot be written, no ref moves.
+4. The ref transaction and its audit row, then `ref` `done`. If that cannot be
+   written, the run ends without a push.
+5. `push` `running`. If that cannot be written, nothing is sent. The push and its
+   audit row, then `done`, `rejected` with the remote's words, or `unknown`. A repo
+   with `push = false` is `not_requested` from the start.
+6. `rebase` `running`; the sessions move; then `done`, `waiting` when one stayed
+   where it was (the catch-up moves it later), or `unknown` when it failed halfway.
+7. The publish row closes. The daemon records `auto_close`.
+
+A step is in the store before git or the remote can see it, so a crash leaves at
+most one step to find out about. No step writes over another one's answer: a
+rejected or lost push leaves the commit `done`.
+
+**`strict::recover`** finds it out, under the repo lock and without a fetch. It
+reads git and writes only to the store, and it leaves a row that is `Running`
+alone. Where it finds nothing, the reconciliation of the row (§6) may: that one
+reads more of origin, and it alone can prove that a commit did not land.
+
+| Step without an end | Proof | It becomes |
+| --- | --- | --- |
+| `ref` | the chain or origin's tracking ref contains the commit or a replayed copy of it, or the audit says `applied` | `done` |
+| `ref` | the chain's ref still is `replaced`, or the audit says `head_moved` | `not_started`, like `commit`: nothing was delivered, and a run may claim the repo again |
+| `push` | the tracking ref of the plan's branch, or of the branch the repo publishes to by now, contains the commit or a replayed copy of it, or the audit says `pushed` | `done` |
+| `push` | the audit says `refused` | `rejected` |
+| either | §6 closed the row because the commit landed, on whatever branch | `done` |
+| `ref` | §6 closed the row because the commit did not land | `not_started`, like `commit` |
+| `push` | §6 closed the row because the commit did not land: `git-strata chain --accept-origin` took it off the chain | `rejected`; `push_message` says that neither origin nor the chain has it |
+| either | none of these | `unknown`, with all that is known about it |
+
+- A push that was `rejected` or never sent becomes `done` when a later push of the
+  repo brings the commit to origin: `git-strata push`, or any publish, whose push
+  sends the whole chain.
+- The row closes `Done` once `commit`, `ref` and `push` all have an end, with
+  `outcome.commit`, `outcome.push`, `outcome.recovered` (the steps), and
+  `outcome.stopped` `Interrupted` or `PushRefused`. Until then it stays `Unknown`
+  and holds up the repo's next publish like any such row (§6). So does the row of
+  a run that wrote no commit and could not remove its staging directory, until the
+  directory is gone. A row that §6 closed keeps the outcome it got there.
+- `recover` is part of each reconciliation of the repo's `Unknown` rows (before a
+  publish, after a fetch or a push, and when the daemon starts): it runs first,
+  and once more when a row was closed. It also runs after the push of any publish
+  and at the end of every run.
+- `strict::settle` comes before a plan goes on. Its caller holds the only run of
+  the plan, so a row that is still `Running` belongs to a run that died, and it
+  becomes `Unknown` first. Origin is asked for the plan's own branch, also when the
+  repo publishes to another one by now. When that branch is gone, it is asked for the
+  one the repo publishes to. Nothing is sent or done again. An error says that origin
+  was not asked (the fetch failed, or the repo lock was taken) and that the claim is
+  still open. That origin has no such branch is an answer and no error: the claim ends
+  by what else is known, or stays `unknown`.
+
+A plan never makes a second commit for a repo and never sends a push twice. A
+commit that did not get to origin goes out with the next push of the repo
+(`git-strata push REPO`). `git-strata chain --accept-origin drop` takes it off the
+chain with the others. The claim still says that it was delivered, so the plan does
+not publish the repo again: whoever drops the commit and wants the change after all
+prepares a new plan.
+
+Tests: `tests/strict_claims.rs` with crashes at `seams::FailPoint`, and the rules of
+the table in `src/strict/recover.rs`.

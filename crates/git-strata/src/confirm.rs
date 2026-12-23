@@ -8,6 +8,7 @@ use std::io::BufRead;
 
 use serde_json::{Value, json};
 use strata_gitio::Git;
+use strata_publish::message::Messages;
 use strata_store::Store;
 use strata_types::{
     CheckpointId, Code, Config, ProposalId, RepoName, RepoPath, SessionId, StrataError,
@@ -655,7 +656,7 @@ pub fn assign(ctx: &Ctx, file: &str, session: &str) -> Result<Envelope> {
 // ---- publish -------------------------------------------------------------------
 
 /// One (session, repo) piece of the batch with its paths.
-type Batch = BTreeMap<(SessionId, RepoName), Vec<RepoPath>>;
+pub(crate) type Batch = BTreeMap<(SessionId, RepoName), Vec<RepoPath>>;
 
 /// The repo of `path` in session `id` (cli.md D30): the workspace that has
 /// it on disk or in its base. Every path error is the caller's input, so it
@@ -770,7 +771,7 @@ fn checkpoints_changed(store: &Store, id: &SessionId, repo: &RepoName, path: &Re
 
 /// One `--from` entry: the session selector and the text after its first
 /// ':' (`PATH` or `REPO:PATH`, told apart against the session).
-struct FromEntry {
+pub(crate) struct FromEntry {
     session: String,
     rest: String,
 }
@@ -803,7 +804,7 @@ fn is_path_error(e: &StrataError) -> bool {
     matches!(reason, Some("from_path" | "from_repo_prefix" | "from_repo"))
 }
 
-fn parse_from(entries: &[String]) -> Result<Vec<FromEntry>> {
+pub(crate) fn parse_from(entries: &[String]) -> Result<Vec<FromEntry>> {
     entries
         .iter()
         .map(|e| {
@@ -839,7 +840,7 @@ fn parse_from(entries: &[String]) -> Result<Vec<FromEntry>> {
         .collect()
 }
 
-fn build_batch(config: &Config, from: &[FromEntry]) -> Result<Batch> {
+pub(crate) fn build_batch(config: &Config, from: &[FromEntry]) -> Result<Batch> {
     let store = ro::open_store(config)?;
     let mut batch = Batch::new();
     for f in from {
@@ -887,8 +888,14 @@ fn build_batch(config: &Config, from: &[FromEntry]) -> Result<Batch> {
 }
 
 /// §5.4: number the cwd session's changed paths (its newest checkpoints),
-/// read numbers or paths from stdin up to an empty line.
-fn interactive_batch(config: &Config) -> Result<Batch> {
+/// read numbers or paths from stdin up to an empty line. Needs a terminal.
+pub(crate) fn interactive_batch(config: &Config) -> Result<Batch> {
+    if !stdin_is_tty() {
+        return Err(invalid(
+            "no_batch",
+            "give --from SESSION:PATH, or run in a terminal to choose",
+        ));
+    }
     let store = ro::open_store(config)?;
     let (id, _) = ro::session_or_cwd(&store, None)?;
     let mut items: Vec<(RepoName, RepoPath)> = Vec::new();
@@ -959,24 +966,9 @@ fn interactive_batch(config: &Config) -> Result<Batch> {
     Ok(batch)
 }
 
-pub fn publish(
-    ctx: &Ctx,
-    from: &[String],
-    assign_to: Option<&[String]>,
-    message: &[String],
-    message_for: &[String],
-    dry_run: bool,
-) -> Result<Envelope> {
-    if let Some(a) = assign_to {
-        if !from.is_empty() {
-            return Err(invalid(
-                "assign_with_from",
-                "--assign is its own call; do not combine it with --from",
-            ));
-        }
-        return assign(ctx, &a[0], &a[1]);
-    }
-    let mut messages = strata_publish::message::Messages::default();
+/// `-m` and `--message-for` as the daemon takes them.
+pub(crate) fn parse_messages(message: &[String], message_for: &[String]) -> Result<Messages> {
+    let mut messages = Messages::default();
     if !message.is_empty() {
         messages.message = Some(message.join("\n\n"));
     }
@@ -1000,6 +992,51 @@ pub fn publish(
     for m in messages.message_for.values() {
         strata_publish::message::validate(m)?;
     }
+    Ok(messages)
+}
+
+/// A before-publish checkpoint of every workspace in `batch`, as the release
+/// group the daemon takes.
+pub(crate) fn checkpoint_batch(ctx: &Ctx, batch: &Batch) -> Result<Value> {
+    let mut batches = Vec::new();
+    for ((session, repo), paths) in batch {
+        let reply = ctx.call(
+            "checkpoint",
+            json!({ "session": session, "repo": repo, "reason": { "kind": "BeforePublish" }, "paths": paths }),
+            Kind::Write,
+        )?;
+        let id = reply["checkpoint"]["id"].as_u64().ok_or_else(|| {
+            invalid(
+                "rpc_failed",
+                "the daemon's checkpoint reply has no checkpoint id",
+            )
+        })?;
+        let checkpoint = CheckpointId::try_from(id)?;
+        batches.push(
+            json!({ "session": session, "repo": repo, "checkpoint": checkpoint, "paths": paths }),
+        );
+    }
+    Ok(json!({ "id": 0, "batches": batches }))
+}
+
+pub fn publish(
+    ctx: &Ctx,
+    from: &[String],
+    assign_to: Option<&[String]>,
+    message: &[String],
+    message_for: &[String],
+    dry_run: bool,
+) -> Result<Envelope> {
+    if let Some(a) = assign_to {
+        if !from.is_empty() {
+            return Err(invalid(
+                "assign_with_from",
+                "--assign is its own call; do not combine it with --from",
+            ));
+        }
+        return assign(ctx, &a[0], &a[1]);
+    }
+    let messages = parse_messages(message, message_for)?;
     let has_message = messages.message.is_some() || !messages.message_for.is_empty();
     if has_message {
         strata_client::require_feature(&ctx.probe(None)?, "publish.message")?;
@@ -1023,12 +1060,6 @@ pub fn publish(
         Ok(front)
     };
     let batch = if from.is_empty() {
-        if !stdin_is_tty() {
-            return Err(invalid(
-                "no_batch",
-                "give --from SESSION:PATH, or run in a terminal to choose",
-            ));
-        }
         interactive_batch(&config)?
     } else {
         let parsed = parse_from(from)?;
@@ -1108,31 +1139,11 @@ pub fn publish(
         }
     };
     // Before-publish checkpoints, then the plan, the gate, the publish.
-    let mut batches = Vec::new();
-    for ((s, r), paths) in &batch {
-        let ps: Vec<&str> = paths.iter().map(|p| p.as_str()).collect();
-        let cid = (|| {
-            let c = ctx.call(
-                "checkpoint",
-                json!({ "session": s.as_str(), "repo": r.as_str(), "reason": { "kind": "BeforePublish" }, "paths": ps }),
-                Kind::Write,
-            )?;
-            let cid = c.get("checkpoint").and_then(|c| c.get("id")).and_then(Value::as_u64).ok_or_else(|| {
-                invalid("rpc_failed", "the daemon's checkpoint reply has no checkpoint id")
-            })?;
-            let _ = CheckpointId::try_from(cid)?;
-            Ok::<u64, StrataError>(cid)
-        })()
-        .map_err(plan_error)?;
-        batches.push(
-            json!({ "session": s.as_str(), "repo": r.as_str(), "checkpoint": cid, "paths": ps }),
-        );
-    }
-    let mut plan_params = json!({ "group": { "id": 0, "batches": batches } });
+    let group = checkpoint_batch(ctx, &batch).map_err(plan_error)?;
     messages.validate(
-        &serde_json::from_value(plan_params["group"].clone())
-            .map_err(|e| invalid("message", e.to_string()))?,
+        &serde_json::from_value(group.clone()).map_err(|e| invalid("message", e.to_string()))?,
     )?;
+    let mut plan_params = json!({ "group": group });
     add_messages(&mut plan_params);
     let preview = ctx
         .call("publish_plan", plan_params, Kind::Read)
@@ -1161,10 +1172,13 @@ pub fn publish(
     // Review-3 T1: the guarded repos this gate covered; the daemon refuses
     // (before any prompt) a guarded repo outside it.
     let plan: Vec<&str> = front.iter().map(|r| r.as_str()).collect();
-    let mut params =
-        json!({ "group": { "id": 0, "batches": batches }, "shown": shown, "plan": plan });
+    let mut params = json!({ "group": group, "shown": shown, "plan": plan });
     add_messages(&mut params);
-    let reply = ctx.call("publish", params, Kind::Write);
+    publish_reply(&config, ctx.call("publish", params, Kind::Write))
+}
+
+/// The envelope of a publish, from the daemon's reply or refusal.
+pub(crate) fn publish_reply(config: &Config, reply: Result<Value>) -> Result<Envelope> {
     match reply {
         Ok(data) => {
             let published = data
@@ -1177,7 +1191,7 @@ pub fn publish(
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            let mut envelope = publish_envelope(&config, &published, &already, None);
+            let mut envelope = publish_envelope(config, &published, &already, None);
             carry_enrichment(&mut envelope, &data);
             Ok(envelope)
         }
@@ -1215,7 +1229,7 @@ pub fn publish(
             // (cli.md §5), not the publish layer's `Unknown`.
             let refused = bare_refusal(&e);
             Ok(publish_envelope(
-                &config,
+                config,
                 &before,
                 &already,
                 (!refused).then_some(e),
@@ -1246,27 +1260,26 @@ fn bare_refusal(e: &StrataError) -> bool {
         })
 }
 
-/// The `PushRefused` of a repo an earlier publish landed and whose push was
-/// refused. Its row stays `Done`, so a re-run cannot clear it and `detail.fix`
-/// names what can. The daemon has already refreshed the entry: a `Refused` here
+/// The `PushRefused` of a repo an earlier publish landed (`entry` of
+/// `already_published`, or of a plan's `landed`) and whose push was refused, or
+/// was never sent (`push_not_sent`: the run of a plan died before it). Its row
+/// stays `Done`, so a re-run cannot clear it and `detail.fix` names what can.
+/// The daemon has already refreshed the entry: a `Refused` or `Interrupted` here
 /// is a commit still unpushed.
-fn refused_already(already: &[Value]) -> Option<StrataError> {
-    already.iter().find_map(|a| {
-        let push = a
-            .get("push")
-            .filter(|o| o.get("kind").and_then(Value::as_str) == Some("Refused"))?;
-        let repo = a.get("repo").and_then(Value::as_str).unwrap_or_default();
-        Some(
-            StrataError::new(
-                Code::PushRefused,
-                push.get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or("refused")
-                    .to_string(),
-            )
-            .with_detail(json!({ "repo": repo, "fix": format!("git-strata push {repo}") })),
-        )
-    })
+pub(crate) fn unpushed(entry: &Value) -> Option<StrataError> {
+    let repo = entry["repo"].as_str().unwrap_or_default();
+    let mut detail = json!({ "repo": repo, "fix": format!("git-strata push {repo}") });
+    let push = &entry["push"];
+    let message = if push["kind"] == "Refused" {
+        push["message"].as_str().unwrap_or("refused").to_owned()
+    } else if entry["stopped"] == strata_publish::strict::INTERRUPTED {
+        detail["reason"] = json!("push_not_sent");
+        detail["commit"] = entry["commit"].clone();
+        format!("the run that committed {repo} died before its push: nothing was sent")
+    } else {
+        return None;
+    };
+    Some(StrataError::new(Code::PushRefused, message).with_detail(detail))
 }
 
 /// `{commits, checks_ran, waiting, pushes, already_published}`; `ok` only
@@ -1363,7 +1376,7 @@ fn publish_envelope(
     if !sources.is_empty() {
         data["message_source"] = json!(sources);
     }
-    match failed.or(bad).or_else(|| refused_already(already)) {
+    match failed.or(bad).or_else(|| already.iter().find_map(unpushed)) {
         Some(e) => Envelope::err_with(e, data),
         None => Envelope::ok(data),
     }

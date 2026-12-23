@@ -199,5 +199,17 @@
   },
   "snapshot_drop": {
     "snapshot": "snap-abcdefgh"
+  },
+  "publish_prepare": {
+    "group": {
+      "id": 0,
+      "batches": []
+    }
+  },
+  "publish_execute": {
+    "plan": "plan-abcdefgh"
+  },
+  "publish_status": {
+    "plan": "plan-abcdefgh"
   }
 }

@@ -943,6 +943,13 @@ impl PublishLocks for Fx {
 }
 
 impl Fx {
+    /// A process that died holds no lock: free what a run that panicked had.
+    pub fn forget_locks(&self) {
+        self.queues.held.lock().unwrap().clear();
+        self.lock.held.lock().unwrap().clear();
+        HELD.with(|h| h.borrow_mut().clear());
+    }
+
     /// The configured name (borrowed from the config, so contexts can hold it).
     pub fn name_ref(&self, repo: &str) -> &RepoName {
         self.config.repos.get_key_value(&repo_name(repo)).unwrap().0

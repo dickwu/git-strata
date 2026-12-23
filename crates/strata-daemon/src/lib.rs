@@ -38,6 +38,7 @@ pub mod rpc;
 pub mod snapshot;
 pub mod startup;
 mod store_writer;
+mod strict_plan;
 pub mod sync_move;
 pub mod track;
 pub mod upstream;
@@ -151,6 +152,8 @@ pub const STORE_GC_KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 pub const SNAPSHOT_KEEP: Duration = Duration::from_secs(7 * 24 * 3600);
 /// What `snapshot_create` takes as `ttl_s`: one minute to 90 days.
 pub const SNAPSHOT_TTL_S: std::ops::RangeInclusive<u64> = 60..=90 * 24 * 3600;
+/// How long a strict publish plan can be executed.
+pub const PLAN_KEEP: Duration = Duration::from_secs(24 * 3600);
 /// D1: the system part of the PATH installs and checks run with (launchd
 /// gives a bare PATH). [`install_path_for_home`] puts `~/.bun/bin` in front.
 pub const DEFAULT_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
@@ -199,6 +202,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// recent work spent its time (`stages.rs`).
 /// `snapshot`: multi-repo snapshots (`snapshot_create`, `snapshot_show`,
 /// `snapshot_list`, `snapshot_drop`), and `snapshots` in the gc reports.
+/// `publish.strict_plan`: `publish_prepare`, `publish_execute` and
+/// `publish_status`.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -243,6 +248,7 @@ pub const FEATURES: &[&str] = &[
     "session.history",
     "daemon_status.stages",
     "snapshot",
+    "publish.strict_plan",
 ];
 
 /// The launchd label of the agent.

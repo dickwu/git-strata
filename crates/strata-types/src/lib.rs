@@ -28,6 +28,8 @@ mod error;
 mod ids;
 mod mark;
 mod model;
+mod plan;
+mod plan_result;
 mod snapshot;
 mod sync;
 pub mod upstream;
@@ -47,8 +49,8 @@ pub use config::{
 };
 pub use error::{Code, StrataError};
 pub use ids::{
-    AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, ProposalId, RepoId, RepoName, RepoPath,
-    RunId, SessionId, SnapshotId, TreeOid, ViewId, WebhookName,
+    AgentName, BlobId, CheckpointId, CommitOid, DepsSetId, PlanId, ProposalId, RepoId, RepoName,
+    RepoPath, RunId, SessionId, SnapshotId, TreeOid, ViewId, WebhookName,
 };
 pub use mark::{MarkBy, MarkByKind, MarkState, SessionMark, validate_mark_note};
 pub use model::{
@@ -56,6 +58,11 @@ pub use model::{
     EntryKind, KeptTreeRef, ManifestEntry, OverlayEntry, PublishTarget, PushOutcome, ReleaseGroup,
     SessionManifest, WorkspaceState, display_url,
 };
+pub use plan::{
+    PlanBatch, PlanChange, PlanContent, PlanFile, PlanFileKind, PlanLanded, PlanMessage,
+    PlanObject, PlanRepo, PlanSibling, PlanTarget, PublishPlan,
+};
+pub use plan_result::{PlanRepoResult, PlanStep, PlanSteps};
 pub use snapshot::{
     DepsDrift, DepsFacts, Snapshot, SnapshotCapture, SnapshotDeps, SnapshotRepo,
     UNCAPTURED_PATHS_MAX, Uncaptured, UncapturedKind,
@@ -63,13 +70,13 @@ pub use snapshot::{
 
 /// Latest supported store schema. The author of a store migration bumps this
 /// alongside `strata-store`'s `schema::LATEST`.
-pub const STORE_SCHEMA: u32 = 9;
+pub const STORE_SCHEMA: u32 = 10;
 
 /// Oldest release that can read the persisted formats this release writes.
 /// The release owner updates it when a change to the store, pins, or config
-/// raises the minimum compatible version. 0.3.16 brought store schema v9,
+/// raises the minimum compatible version. 0.3.18 brings store schema v10,
 /// which every earlier release refuses to open.
-pub const DOWNGRADE_FLOOR: &str = "0.3.16";
+pub const DOWNGRADE_FLOOR: &str = "0.3.18";
 
 /// Wire compatibility floors while both the store schema and config format match.
 /// Raised to 0.3.3 in 0.3.4: earlier releases are not supported on the wire.

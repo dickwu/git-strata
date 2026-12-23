@@ -9,7 +9,7 @@ use strata_types::{MarkByKind, MarkState, SessionId};
 use support::world::*;
 use support::*;
 
-/// Of v8, and of what came after it.
+/// Of v8 and v9.
 const NEW_TABLES: [&str; 6] = [
     "archive_shards",
     "archived_sessions",
@@ -64,7 +64,7 @@ fn v7_store(env: &Env) -> SessionId {
     s.set_mark(&sid(), done, Some("ready"), by, t(24)).unwrap();
     s.close().unwrap();
     bare(&env.db())
-        .execute_batch(&format!("PRAGMA foreign_keys = 1; {TO_V8} {TO_V7}"))
+        .execute_batch(&format!("PRAGMA foreign_keys = 1; {}", back_to(7)))
         .unwrap();
     gone
 }
@@ -87,9 +87,9 @@ fn v7_to_v8_keeps_every_row_and_adds_an_empty_index() {
     assert_eq!(version(&env.db()), Value::Integer(7));
 
     env.open().close().unwrap();
-    assert_eq!(version(&env.db()), Value::Integer(9));
+    assert_eq!(version(&env.db()), Value::Integer(10));
     let mut after = dump(&env.db());
-    for t in NEW_TABLES {
+    for t in NEW_TABLES.into_iter().chain(PLAN_TABLES) {
         assert_eq!(after.remove(t), Some(vec![]), "{t}");
     }
     assert_eq!(after, before);

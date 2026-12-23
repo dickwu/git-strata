@@ -26,7 +26,7 @@ const MAX_OPEN: usize = 4;
 const IDLE_TTL: Duration = Duration::from_secs(300);
 /// The store schema version whose session tables a shard has.
 const SHARD_VERSION: i64 = 9;
-/// The oldest one there is: 0.3.15 wrote it. It lacks `checkpoint_overlay_refs`,
+/// The oldest one there is, of 0.3.15 to 0.3.17. It lacks `checkpoint_overlay_refs`,
 /// and every list in it is its checkpoint's own.
 const OLDEST_SHARD: i64 = 8;
 

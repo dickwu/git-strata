@@ -213,7 +213,8 @@ fn make_v6_store(fx: &Dfx) {
     let db = fx.config.paths.root.join("store/store.db");
     let conn = sql::open(&db, sql::Mode::Shared).unwrap();
     conn.execute_batch(
-        "DROP TRIGGER overlay_entries_shared_no_delete; DROP TABLE checkpoint_overlay_refs; \
+        "DROP TABLE publish_plan_claims; DROP TABLE publish_plan_repos; DROP TABLE publish_plans; \
+         DROP TRIGGER overlay_entries_shared_no_delete; DROP TABLE checkpoint_overlay_refs; \
          DROP TABLE snapshot_pins; DROP TABLE snapshot_repos; DROP TABLE snapshots; \
          DROP TABLE archived_sessions; DROP TABLE archive_shards; DROP TABLE session_marks; \
          PRAGMA user_version = 6;",

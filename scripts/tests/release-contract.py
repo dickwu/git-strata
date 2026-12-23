@@ -274,6 +274,7 @@ def corpus(sock, session, other, checkpoint, client, features):
         {"session": session, "repo": "tool", "checkpoint": checkpoint, "paths": ["note.txt"]}]
     cases["status"].update(cwd=None, session=session)
     cases["sync"].update(cwd=None, session=session)
+    group = cases["publish_plan"]["group"]
     # Use valid frames and assert handler results, including deterministic
     # refusals for operations that need a pending proposal, conflict or human.
     reads = {"daemon_status": "features", "status": "sessions", "grep": "hits",
@@ -355,6 +356,19 @@ def corpus(sock, session, other, checkpoint, client, features):
         assert dropped["state"] == "released" and dropped["pending"] == [], dropped
     else:
         for name in ("snapshot_create", "snapshot_show", "snapshot_list", "snapshot_drop"):
+            reply = call(name)
+            assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
+
+    # Strict publish plans: one of the change above, read back and left alone. An
+    # id that names no plan starts nothing.
+    if "publish.strict_plan" in features:
+        plan = data(call("publish_prepare", group=group))
+        assert plan["state"] == "not_started" and plan["validity"]["ok"] is True, plan
+        assert [row["repo"] for row in plan["repos"]] == ["tool"], plan
+        assert data(call("publish_status", plan=plan["plan_id"]))["repos"] == plan["repos"]
+        error(call("publish_execute"), "InvalidInput", "no_such_plan")
+    else:
+        for name in ("publish_prepare", "publish_execute", "publish_status"):
             reply = call(name)
             assert reply["ok"] is False and reply["error"]["rpc"] == "UnknownMethod", reply
 

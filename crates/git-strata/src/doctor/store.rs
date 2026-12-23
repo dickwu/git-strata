@@ -50,11 +50,12 @@ const INSTALL_STARTS: Duration = Duration::from_secs(3 * strata_daemon::CATCH_UP
 const INSTALLS: [&str; 3] = ["deps_install", "deps_approve", "deps_rollout"];
 /// The same, and the work that has the repo to itself for minutes: the
 /// daemon's install waits for it.
-const HOLD_REPO: [&str; 5] = [
+const HOLD_REPO: [&str; 6] = [
     "deps_install",
     "deps_approve",
     "deps_rollout",
     "publish",
+    "publish_execute",
     "push",
 ];
 
@@ -437,7 +438,7 @@ fn publish(shared: &Shared, p: &PublishRecord, repo: Looked<'_>) -> Check {
             // Of a publish to several repos the request may name another one,
             // and while it moves the sessions there is only the request.
             let work = Work {
-                kinds: &["publish"],
+                kinds: &["publish", "publish_execute"],
                 session: None,
                 repos: &[],
             };

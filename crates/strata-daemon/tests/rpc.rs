@@ -142,6 +142,9 @@ fn method_table_has_the_documented_names() {
             "snapshot_show",
             "snapshot_list",
             "snapshot_drop",
+            "publish_prepare",
+            "publish_execute",
+            "publish_status",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -169,6 +172,7 @@ fn method_table_has_the_documented_names() {
             "history_diff",
             "snapshot_show",
             "snapshot_list",
+            "publish_status",
         ]
     );
     for m in Method::ALL {
@@ -366,6 +370,36 @@ fn snapshot_rpc_params_are_closed_and_default_to_a_plain_capture() {
         let r = rejected(bad.clone());
         assert_eq!(rpc_of(&r), "Failed", "{bad}");
         assert!(r["error"].get("code").is_none());
+    }
+}
+
+#[test]
+fn strict_plan_rpc_params_take_a_group_or_a_plan_id_and_nothing_else() {
+    let frame = |method: &str, params: Value| json!({"id": 7, "method": method, "params": params});
+    let group = json!({"id": 0, "batches": []});
+    let ask = json!({"group": group, "message": "m", "message_for": {"tool": "t"}});
+    let q = req(frame("publish_prepare", ask)).unwrap();
+    assert!(
+        matches!(q.params, Params::PublishPrepare(p) if p.message.as_deref() == Some("m") && p.message_for.len() == 1)
+    );
+    for method in ["publish_execute", "publish_status"] {
+        let q = req(frame(method, json!({"plan": "plan-abcdefgh"}))).unwrap();
+        let (Params::PublishExecute(p) | Params::PublishStatus(p)) = q.params else {
+            panic!("{method}");
+        };
+        assert_eq!(p.plan.as_str(), "plan-abcdefgh");
+        for bad in [
+            json!({}),
+            json!({"plan": "s-abcdefgh"}),
+            json!({"plan": "plan-abcdefgh", "confirm": true}),
+            json!({"plan": "plan-abcdefgh", "group": group}),
+        ] {
+            let r = rejected(frame(method, bad.clone()));
+            assert_eq!(rpc_of(&r), "Failed", "{method} {bad}");
+        }
+    }
+    for bad in [json!({}), json!({"group": group, "shown": {}})] {
+        assert_eq!(rpc_of(&rejected(frame("publish_prepare", bad))), "Failed");
     }
 }
 
@@ -1052,7 +1086,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"snapshot"),
         "{features:?}"
     );
-    assert_eq!(features.len(), measured + 12, "{features:?}");
+    assert_eq!(
+        features.get(measured + 12),
+        Some(&"publish.strict_plan"),
+        "{features:?}"
+    );
+    assert_eq!(features.len(), measured + 13, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

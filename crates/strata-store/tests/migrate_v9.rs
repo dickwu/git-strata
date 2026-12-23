@@ -3,10 +3,9 @@
 //! they are, each in full (store.md §4.4d), and no session gets a snapshot.
 mod support;
 
-use std::collections::BTreeMap;
-
 use strata_store::{Lifecycle, Store};
 use strata_types::{Checkpoint, EntryKind, MarkByKind, MarkState, OverlayEntry};
+use support::schema::{dump, number, schema, version};
 use support::snap::{K0, advance, capture, repos, request, session_id, snap};
 use support::world::*;
 use support::*;
@@ -17,42 +16,6 @@ const NEW_TABLES: [&str; 4] = [
     "snapshot_repos",
     "snapshot_pins",
 ];
-
-fn texts(env: &Env, query: &str) -> Vec<String> {
-    ro(&env.db())
-        .prepare(query)
-        .unwrap()
-        .query_map([], |r| Ok(format!("{r:?}")))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-/// Every row of every table, by table.
-fn dump(env: &Env) -> BTreeMap<String, Vec<String>> {
-    let names: Vec<String> = ro(&env.db())
-        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
-        .unwrap()
-        .query_map([], |r| r.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    let rows = |t: &String| texts(env, &format!("SELECT rowid, * FROM {t} ORDER BY rowid"));
-    names.iter().map(|t| (t.clone(), rows(t))).collect()
-}
-
-fn schema(env: &Env) -> Vec<String> {
-    let q = "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name";
-    texts(env, q)
-}
-
-fn number(env: &Env, query: &str) -> i64 {
-    ro(&env.db()).query_row(query, (), |r| r.get(0)).unwrap()
-}
-
-fn version(env: &Env) -> i64 {
-    number(env, "PRAGMA user_version")
-}
 
 /// A populated v8 store (this build's without what v9 adds) and the
 /// checkpoints of its active session: three with one list, each in full.
@@ -88,21 +51,21 @@ fn v8_store() -> (Env, Vec<Checkpoint>) {
     advance(&s, &old, Lifecycle::Removing, Lifecycle::Removed);
     s.close().unwrap();
     bare(&env.db())
-        .execute_batch(&format!("PRAGMA foreign_keys = 1; {TO_V8}"))
+        .execute_batch(&format!("PRAGMA foreign_keys = 1; {}", back_to(8)))
         .unwrap();
     (env, recorded.into())
 }
 
 #[test]
-fn v8_to_v9_keeps_every_row_and_ends_at_the_fresh_schema() {
+fn v8_to_v10_keeps_every_row_and_ends_at_the_fresh_schema() {
     let (env, _) = v8_store();
     let before = dump(&env);
     assert_eq!(before["overlay_entries"].len(), 9, "three lists in full");
     env.open().close().unwrap();
-    assert_eq!(version(&env), 9);
+    assert_eq!(version(&env), 10);
 
     let mut after = dump(&env);
-    for table in NEW_TABLES {
+    for table in NEW_TABLES.into_iter().chain(PLAN_TABLES) {
         assert!(!before.contains_key(table), "{table}");
         assert_eq!(after.remove(table), Some(vec![]), "{table}");
     }
@@ -131,7 +94,7 @@ fn v8_to_v9_keeps_every_row_and_ends_at_the_fresh_schema() {
 }
 
 #[test]
-fn v8_to_v9_keeps_every_list_and_new_checkpoints_share_them() {
+fn v8_to_v10_keeps_every_list_and_new_checkpoints_share_them() {
     let (env, want) = v8_store();
     let before = dump(&env)["overlay_entries"].clone();
     let reads_all = |s: &Store| {

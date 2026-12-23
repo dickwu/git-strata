@@ -75,6 +75,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata flow resume` | 同 `flow run`，流程取自 `flow/resolved.json` | 否 | 否 |
 | `git-strata flow cancel` | 本地文件；流程有锁时 `flow_lock`（写）：离队，以及没有 runner 时释放挂起的锁，后者连不上 daemon 就拒绝 | 否 | 否 |
 | `git-strata publish` | `publish`（总是先 `checkpoint`，再 `publish_plan`） | 是，当这次还要提交的仓库里有要推且钉住的值要确认的（review-2 N2） | 每个这样的仓库一次 `PushDeploy`，在该仓库 `commit_tree` 之前。不推的仓库、已经落地的仓库不确认 |
+| `git-strata publish --prepare` | `publish_prepare`（写；先 `checkpoint`） | 否 | 否。不提交也不推送 |
+| `git-strata publish --plan` | `publish_execute`（写；先读 `publish_status`） | 是，当计划里还没做的仓库要推且要确认 | 同 `publish`。计划 id 不是凭据，每次执行都重新确认 |
+| `git-strata publish status` | `publish_status`（读） | 否 | 否 |
 | `git-strata push` | `push` | 是，当仓库要确认 | `PushDeploy` |
 | `git-strata assign` | `assign` | 否 | 否 |
 | `git-strata mark` | `mark` | 否 | 否 |
@@ -131,6 +134,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata webhook emit` | `--event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--flow NAME] [--session ID] [--ticket TEXT] [--step NAME] [--status TEXT] [--reason TEXT] [--gate NAME] [--action COMMAND] [--resume COMMAND] [--verdict-file PATH] [--summary TEXT \| --summary-file PATH] [--sync] [--dry-run]` | 两种 summary 互斥；`--session` 只是载荷里的会话 ID，不按 ticket 或 cwd 选会话。见下文 Webhooks |
 | `git-strata webhook test` | `<NAME>`，已启用的 hook 名 | 未知或禁用 → `InvalidInput` / `webhook_hook` |
 | `git-strata publish` | `[--from S:path]` 或 `[--from S:repo:path]` 可重复。path 是 `RepoPath`（D31）。发布的是这些路径当下的内容：cli 先对每个批次记一条 `BeforePublish` checkpoint，再把它的号交给 `publish`（review L1）；没有选旧 checkpoint 的参数。点到 `Renamed` 的任一半由 publish 选中整个改名，cli 不拆开。一个都不给且 stdin 是 TTY：交互选择（§5.4）。不给且不是 TTY → `InvalidInput`，`detail.reason = "no_batch"` | `S:path` 缺冒号，或 path 不是 `RepoPath` → `InvalidInput` |
+| `git-strata publish --prepare` | 选择与消息同 `publish`（`--from`、`-m`、`--message-for`）。返回一份计划，见 Publish plans | 与 `--dry-run`、`--assign`、`--plan` 互斥 → `InvalidInput` / `args` |
+| `git-strata publish --plan` | `<PLAN_ID>`。只执行计划里还没做的部分 | 与 `publish` 的其他参数互斥 → `args`；形状不对 → `plan_id`，都不连接；没有这份计划 → `no_such_plan` |
+| `git-strata publish status` | `<PLAN_ID>` | 同上 |
 | `git-strata push` | `<repo>` | 未知 repo 透传 `NoSuchRepo` |
 | `git-strata assign` | `--file PATH --session S`。PATH 是 `RepoPath`。不需要确认（design §6.9） | 缺一 → `InvalidInput` |
 | `git-strata rm` | `--session S` `[--discard]`。`--discard` 会丢掉未发布改动，所以要确认 | 不给会话 → `InvalidInput` |
@@ -148,7 +154,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，或 `create` / `drop` / `list` / `show`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -236,7 +242,9 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `handoff prune` | `{pruned, would_prune, skipped: [{path, reason}]}`；前两个分别为实删和预览的 run ID 数组 | 直接删除，不进 trash；成功也要检查 `skipped` |
 | `webhook emit` | `{event_id, bytes, clipped, deliveries: [{hook, state, why?}], body?}`；只有 `--dry-run` 带 `body`（JSON 对象） | 看每个 `state`，包括 `rejected` |
 | `webhook test` | `{hook, url, secret, bearer, signature_header, headers, events, request, response, audit_error}`；失败也保留 daemon 给的脱敏诊断 | — |
-| `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
+| `publish` | `{ "commits": { "<repo>": CommitOid }, "checks_ran": <u32>, "waiting": [Proposal, …], "pushes": [ { "repo", "outcome": PushOutcome } ], "already_published": [ { "repo", "publish", "commit", "push" } ], "closed": bool, "auto_close": { "closed": bool, "reasons": [], "sessions" } }`。`pushes` 只含这次真的推了的仓库。`already_published` 是重跑时之前已经落地、这次跳过的仓库（daemon.md D22，review H4）。`closed` 与 `auto_close` 与 `upstream` 一样由信封透传：`closed` 是整组的；`auto_close.sessions[<S>].closed` 说这次是否关闭了某个会话（完整落地且配置允许时为 true）。`already_published` 里有 `Refused` 推送时信封仍是 `ok: false` `PushRefused`，并带 `closed: false`；带 `stopped: "Interrupted"` 的条目（计划的那次运行在推送之前中断，见「Publish plans」）同样如此，`detail.reason` 是 `push_not_sent`。多仓库时某个仓库失败（如 `Conflict`），前面已经提交的仓库照样写进 `data.commits` / `data.pushes`，`error.detail.repo` 是停下的那个仓库。没有检查的仓库 `checks_ran` 为 0，不是错误。冲突不是成功：整次 `ok: false`，`error.code = "Conflict"`，`detail` 用 publish 给的清单，cli 不再截断。`ok: true` 只在每个 `outcome` 都是 `Pushed`（或 `pushes` 为空）时成立，不能把 `Unknown` 藏进成功。`commit_tree` 之后推送超时：`ok: false`，`error.code = "Unknown"`，链留下，`data.pushes` 仍带那个 `PushOutcome`。远端拒绝不在这次里改写成成功：`publish.push` 为假时不推，`PushRefused` 留给之后单独的 `git-strata push`；这次若已经推了且远端拒绝，`ok: false`，`error.code = "PushRefused"`，链留下。这两种情况下停下的仓库的提交和推送结果都在 `data.commits` / `data.pushes` 里（取自 daemon 的 `detail.landed`，review M4） | — |
+| `publish --prepare` / `publish status` | daemon.md「Strict publish plans」的计划文档 | stderr 是终端时另打一份摘要 |
+| `publish --plan` | 同 `publish`，另带 `plan_id` 与 `state` | 之前已经提交的仓库在 `already_published` |
 | `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
 | `assign` | `{}` | — |
 | `rm` | `RemoveReport` | — |
@@ -651,7 +659,7 @@ Legacy deps guards check rollout candidates only and exempt direct children of
 the daemon when its pid can be identified from its instance-lock descriptor.
 
 `git-strata help` lists topics and commands: gate, push-guards, errors,
-errors-publish, output, headless, sync-ack. `help <command…>` matches that
+errors-publish, publish-plans, output, headless, sync-ack. `help <command…>` matches that
 command's --help byte for byte. Full gate/push texts remain single macros.
 `<command> --help` describes the installed version.
 
@@ -879,6 +887,54 @@ before-publish checkpoints, asks the daemon for `publish_plan` and returns
 its `repos`, `subjects` and `already_published` in the success envelope.
 The command ends before confirmation, commit or push. Planning errors reach
 the caller directly.
+
+## Publish plans
+
+`publish --prepare`, `publish --plan ID` and `publish status ID`
+(`src/publish_plan.rs`) are the command line of the strict plans (daemon.md
+"Strict publish plans"). `publish --from` and `publish --dry-run` are unchanged.
+
+- **Older daemons.** All three ask for the feature `publish.strict_plan` first.
+  Without it the answer is `Unsupported` `daemon_too_old` with `detail.feature`.
+  `--prepare` asks before its first checkpoint, so nothing was written.
+- **`--prepare`** selects as `publish` does: `--from`, or the picker on a TTY, with
+  `-m` and `--message-for`. It records the `BeforePublish` checkpoints, sends
+  `publish_prepare` and returns the plan as `data`. No TTY or confirmation. When
+  nothing is left to plan but the push of a commit in `data.landed` was refused or
+  never sent, the answer is the `PushRefused` that `publish` gives for it, with the
+  same `data`.
+- **`--plan ID`** reads the plan first (`publish_status`). When a repo that was not
+  started yet has a push that needs a human, it needs a TTY: `NotTty` with
+  `detail.command` otherwise. As for `publish`, the daemon, the pin and config.toml
+  are asked, and one that wants a human is enough. If the plan cannot run any more
+  by what is known here, that refusal is returned instead of `NotTty`, because a
+  human could not run it either. Before the prompt, stderr shows for each such repo
+  the target, the commit subject, the changed paths, the `git diff` command for the
+  whole change and the unpushed commits that go out with it. Control characters and
+  invisible ones are spelled out, so that a file name cannot rewrite or hide what is
+  being approved.
+- **The reply** of `--plan` is the envelope of `publish` with `data.plan_id` and
+  `data.state`. The exit code and `error` follow the same rules: a refused push is
+  `PushRefused` with the commit in `data.commits`. A run that fails after a repo got
+  its commit has both keys too.
+- **A commit that was never sent.** The daemon marks an `already_published` entry
+  with `stopped` `Interrupted` when the run that made the commit died before its
+  push. `push: null` alone would read as a repo that does not push, so the answer is
+  `PushRefused` `push_not_sent` with `repo`, `commit` and `fix` (`git-strata push
+  REPO`), for `publish` as well as for `--plan`, until the commit is at origin.
+  The entries of `data.landed` are marked in the same way.
+- **`status ID`** returns the plan as `data`. It succeeds for a plan that is over
+  or can no longer run; `data.state` and `data.validity` say so. How far each repo
+  got is `execution` with its `steps`, as the daemon has recorded it: asking again
+  gives the same answer, also after a restart.
+- **stderr.** `--prepare` and `status` print a summary only when stderr is a
+  terminal, because the JSON has the same facts. A repo that a run has claimed
+  gets a line with its steps.
+- `--plan` takes no other option of `publish`: what it does was decided by the
+  plan. An id of the wrong shape is `InvalidInput` `plan_id`, before any
+  connection.
+
+Tests: `tests/publish_plan.rs`, and the plan's cases in `tests/confirm_gate.rs`.
 
 
 ### next-gc：`gc --purge-now` 与 `rm --discard --no-trash`

@@ -1361,6 +1361,10 @@ into unified hunks: three lines of context, the numbers of an `@@` header, bodie
 the two texts have more than 400,000 lines together or the search needs more than
 `steps` steps. The steps it used are taken off `steps`, so several calls can share one
 budget. `merge3` searches without a limit, as before.
+`tree_changes(old, new)` lists that diff: per path the git mode and object id on
+each side, `None` where a tree has no file. It reads tree objects only
+(`diff-tree -r --raw --no-renames`), so no attribute, filter or rename detection
+takes part. A strict publish plan keeps the result for review.
 
 
 ## Fixture Git subprocesses

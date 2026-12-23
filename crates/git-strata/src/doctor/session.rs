@@ -156,7 +156,14 @@ fn state(shared: &Shared, rec: &SessionRecord) -> Check {
         // `rm`, the close after a publish or a push, or a creation that
         // failed and takes its session back.
         Lifecycle::Removing => halfway(
-            &["rm", "publish", "push", "session_create", "new"],
+            &[
+                "rm",
+                "publish",
+                "publish_execute",
+                "push",
+                "session_create",
+                "new",
+            ],
             "removing",
             "rm_interrupted",
         ),

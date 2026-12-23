@@ -335,7 +335,7 @@ fn a_session_left_half_made_or_half_removed_is_the_humans() {
         let _daemon = fake(&lv.home, json!({ "inflight": [request] }));
         look()
     };
-    for method in ["rm", "publish", "push"] {
+    for method in ["rm", "publish", "publish_execute", "push"] {
         let d = during(method);
         assert_check(&d, &state, "pass", "removing");
         let ids = d["checks"].as_array().unwrap().iter();

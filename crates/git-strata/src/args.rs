@@ -159,14 +159,30 @@ pub enum Cmd {
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::DEPS_AFTER)]
     Deps(DepsCmd),
     /// Publish session changes to the publish branch
-    #[command(long_about = crate::help::PUBLISH, after_long_help = crate::help::PUBLISH_AFTER)]
+    #[command(
+        long_about = crate::help::PUBLISH,
+        after_long_help = crate::help::PUBLISH_AFTER,
+        args_conflicts_with_subcommands = true
+    )]
     Publish {
-        /// SESSION:PATH or SESSION:REPO:PATH to include (repeatable; without it, interactive on a TTY)
+        #[command(subcommand)]
+        cmd: Option<PublishCmd>,
+        /// SESSION:PATH or SESSION:REPO:PATH to include (repeatable)
         #[arg(long = "from", value_name = "S:[REPO:]PATH")]
         from: Vec<String>,
         /// Take the normal workspace checkpoint of each selected repo and return the plan without publishing
         #[arg(long, conflicts_with = "assign")]
         dry_run: bool,
+        /// Pin this publish as a plan to review; commits and pushes nothing
+        #[arg(long, conflicts_with_all = ["assign", "dry_run"])]
+        prepare: bool,
+        /// Publish exactly what this plan pinned, or nothing
+        #[arg(
+            long,
+            value_name = "PLAN_ID",
+            conflicts_with_all = ["from", "assign", "dry_run", "prepare", "message", "message_for"]
+        )]
+        plan: Option<String>,
         /// Same as `git-strata assign --file FILE --session SESSION`
         #[arg(long, num_args = 2, value_names = ["FILE", "SESSION"])]
         assign: Option<Vec<String>>,
@@ -928,6 +944,17 @@ pub enum HistoryCmd {
         /// Session id (also of a closed or archived session), or a live session's ticket (default: cwd's session)
         #[arg(long)]
         session: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PublishCmd {
+    /// Show a plan and how far it got
+    #[command(after_long_help = crate::help::PUBLISH_STATUS_AFTER)]
+    Status {
+        /// Plan id (plan-xxxxxxxx)
+        #[arg(value_name = "PLAN_ID")]
+        plan: String,
     },
 }
 

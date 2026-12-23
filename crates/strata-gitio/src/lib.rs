@@ -35,6 +35,7 @@ mod stage;
 mod staging;
 mod textdiff;
 mod tree;
+mod tree_diff;
 mod upstream;
 mod worktree;
 
@@ -47,6 +48,7 @@ pub use remote::remote_ref;
 pub use seams::{GitCall, Pause, SyncEvent};
 pub use shadow::{MirrorDrift, Shadow};
 pub use textdiff::{DIFF_CONTEXT, DIFF_MAX_LINES, LineDiff, LineHunk, line_diff};
+pub use tree_diff::{TreeChange, TreeSide};
 pub use upstream::{CommitSummary, LANDED_COPY_LIMIT, PublishCommit};
 
 pub type Result<T> = std::result::Result<T, StrataError>;

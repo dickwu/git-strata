@@ -240,11 +240,14 @@ fn work_is_interrupted_only_when_a_second_look_says_so_too() {
         d
     };
     let row = json!({ "kind": "publish", "session": null, "repo": "tool" });
-    // The request of a publish to several repos may name another one.
+    // The request of a publish to several repos may name another one, and the
+    // run of a plan names none.
     let request = json!({ "method": "publish", "session": null, "repo": "web" });
+    let run = json!({ "method": "publish_execute", "session": null, "repo": null });
     for work in [
         json!({ "activity": [row] }),
         json!({ "inflight": [request] }),
+        json!({ "inflight": [run] }),
     ] {
         assert_check(&look(Some(work)), &publish, "pass", "running");
     }

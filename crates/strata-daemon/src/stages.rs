@@ -43,6 +43,7 @@ impl Subject {
         let (session, repo) = match p {
             Params::Publish(p) => return Subject::of_group(&p.group),
             Params::PublishPlan(p) => return Subject::of_group(&p.group),
+            Params::PublishPrepare(p) => return Subject::of_group(&p.group),
             Params::Grep(p) => (p.session.clone(), None),
             // It compares two sessions.
             Params::Diff(p) => (None, Some(p.repo.clone())),
@@ -311,7 +312,7 @@ mod tests {
 
         let batch = |session: &str, repo: &str| json!({ "session": session, "repo": repo, "checkpoint": 1, "paths": ["a.txt"] });
         let group = |batches: &[Value]| json!({ "group": { "id": 0, "batches": batches } });
-        for method in ["publish", "publish_plan"] {
+        for method in ["publish", "publish_plan", "publish_prepare"] {
             let one = about(method, group(&[batch(a, "tool"), batch(a, "tool")]));
             assert_eq!(one, is(Some(a), Some("tool")), "{method}");
             let repos = about(method, group(&[batch(a, "tool"), batch(a, "web")]));

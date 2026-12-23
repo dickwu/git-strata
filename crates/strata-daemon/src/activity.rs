@@ -32,7 +32,7 @@ pub enum Cause {
 impl Cause {
     fn of(method: Option<&str>) -> Cause {
         match method {
-            Some("publish") => Cause::Publish,
+            Some("publish" | "publish_execute") => Cause::Publish,
             Some("sync") => Cause::Sync,
             Some("deps_approve" | "deps_propose") => Cause::Deps,
             Some("push" | "chain_resolve") => Cause::Replay,
@@ -425,6 +425,14 @@ mod tests {
 
     fn rn(s: &str) -> RepoName {
         RepoName::try_from(s.to_string()).unwrap()
+    }
+
+    #[test]
+    fn a_plans_run_moves_workspaces_as_a_publish_does() {
+        for method in ["publish", "publish_execute"] {
+            assert_eq!(Cause::of(Some(method)), Cause::Publish);
+        }
+        assert_eq!(Cause::of(Some("publish_status")), Cause::CatchUp);
     }
 
     #[test]

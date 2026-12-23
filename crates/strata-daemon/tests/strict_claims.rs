@@ -1,0 +1,721 @@
+//! What a daemon makes of a plan's run that died, lost its answer or stopped
+//! halfway (daemon.md, "Strict publish plans"). How a claim is settled is
+//! tested in strata-publish; here it is what a restart, the next call and the
+//! close of the sessions see of it.
+
+#[path = "support/plans.rs"]
+mod plans;
+mod support;
+
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+use plans::*;
+use serde_json::{Value, json};
+use strata_daemon::handlers::{Server, catch_up_pass};
+use strata_daemon::startup::{Core, Daemon};
+use strata_publish::seams::{self, FailPoint};
+use strata_publish::selection::selects;
+use strata_types::{Batch, PlanId, PlanRepoResult, PlanStep, PlanSteps, ReleaseGroup, SessionId};
+use support::close::{self, new_only, opted_in};
+use support::snap::{call, ok, refused, with_server, write};
+use support::*;
+
+/// A plan of `tool`, whose run dies when it gets to `at`. The handler goes with
+/// it; the daemon lives on until the test ends it.
+fn die(core: &Core, server: &Server<'_, '_>, at: FailPoint) -> Value {
+    die_with(core, server, &new_only(server, &["tool"]), at)
+}
+
+/// The same for an edit of `s`.
+fn die_with(core: &Core, server: &Server<'_, '_>, s: &SessionId, at: FailPoint) -> Value {
+    write(core, s, "tool", "planned\n");
+    let plan = prepare(server, core, s, &["tool"]);
+    seams::crash_once(&core.gits[&repo_name("tool")], at);
+    let died = execute(server, &plan);
+    assert_eq!(refused(&died), ("Unknown", "handler_panicked"), "{at:?}");
+    assert_eq!(status(server, &plan)["state"], "unknown");
+    plan
+}
+
+/// `execution` of the plan's first repo.
+fn execution(server: &Server<'_, '_>, plan: &Value) -> Value {
+    status(server, plan)["repos"][0]["execution"].clone()
+}
+
+/// The session of the plan's one batch.
+fn session_of(plan: &Value) -> SessionId {
+    let s = &plan["repos"][0]["batches"][0]["session"];
+    serde_json::from_value(s.clone()).unwrap()
+}
+
+/// `repo` in the `already_published` of a success.
+fn already(reply: &Value, repo: &str) -> Value {
+    let all = reply["already_published"].as_array().unwrap();
+    let mut own = all.iter().filter(|e| e["repo"] == repo);
+    let entry = own.next().unwrap_or_else(|| panic!("{reply:#}"));
+    assert!(own.next().is_none(), "one entry per repo: {reply:#}");
+    entry.clone()
+}
+
+/// A process that stands in a workspace. The daemon does not move it from
+/// under that process.
+struct Shell(Child);
+
+impl Shell {
+    fn standing_in(dir: &Path) -> Shell {
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("600").current_dir(dir).stdin(Stdio::null());
+        Shell(sleep.spawn().unwrap())
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// `tool` with a commit of `s` that a dying run never sent. `other` published a
+/// file before, and `third` has the same content without a publish of its own.
+/// A process stands in the workspaces of both, so they stay where they are; `s`
+/// has followed its commit.
+struct Unsent {
+    s: SessionId,
+    other: SessionId,
+    third: SessionId,
+    shells: Vec<Shell>,
+}
+
+const OTHER: &str = "src/other.ts";
+const FIRST: &str = "src/first.ts";
+
+impl Unsent {
+    fn new(core: &Core, d: &Daemon<'_>, server: &Server<'_, '_>) -> Unsent {
+        let [s, other, third] = [(); 3].map(|_| new_only(server, &["tool"]));
+        let stand = |s| Shell::standing_in(&ws(core, s, "tool"));
+        let shells = [&other, &third].map(stand).into();
+        let put = |s: &SessionId, file: &str| {
+            std::fs::write(ws(core, s, "tool").join(file), "sent\n").unwrap();
+        };
+        put(&third, OTHER);
+        for (s, file) in [(&other, OTHER), (&s, FIRST)] {
+            put(s, file);
+            ok(close::publish(server, core, s, "tool", &[file]));
+        }
+        let plan = die_with(core, server, &s, FailPoint::BeforePush);
+        ok(execute(server, &plan));
+        catch_up(d);
+        assert_eq!(execution(server, &plan)["steps"]["rebase"], "done");
+        Unsent {
+            s,
+            other,
+            third,
+            shells,
+        }
+    }
+
+    /// The file of the commit, and the one that `with` has.
+    fn beside(&self, core: &Core, with: &SessionId) -> ReleaseGroup {
+        group(vec![of(core, &self.s, &[FILE]), of(core, with, &[OTHER])])
+    }
+}
+
+/// `paths` of `s` in `tool`, from a checkpoint taken now.
+fn of(core: &Core, s: &SessionId, paths: &[&str]) -> Batch {
+    batch(s, "tool", checkpoint(core, s, "tool").id, paths)
+}
+
+fn catch_up(d: &Daemon<'_>) {
+    catch_up_pass(d, SystemTime::now() + Duration::from_secs(3600));
+}
+
+/// What `publish` says of `tool` when `group` has nothing new there.
+fn found(server: &Server<'_, '_>, group: &ReleaseGroup) -> Value {
+    let ask = json!({ "group": group, "shown": {} });
+    let out = ok(call(server, "publish", ask));
+    assert_eq!(out["published"], json!([]), "{out:#}");
+    already(&out, "tool")
+}
+
+/// How many pushes git has sent from `repo` since the last question.
+fn sent(core: &Core, repo: &str) -> usize {
+    let calls = core.gits[&repo_name(repo)].take_git_calls();
+    let pushes = calls.iter().filter(|c| c.args.iter().any(|a| a == "push"));
+    pushes.count()
+}
+
+/// The commits of `repo`'s origin past the fixture's first one.
+fn landed(fx: &Dfx, repo: &str) -> usize {
+    let dir = fx.sb.path(&format!("{repo}-origin.git"));
+    let log = fx.sb.git(&dir, &["log", "--format=%H", "main"]);
+    log.lines().count() - 1
+}
+
+/// The entry of a commit whose push never went out. A repo that does not push
+/// has no push in its entry either, and nothing is missing there.
+fn unsent(entry: &Value) {
+    let told = (&entry["push"], &entry["stopped"]);
+    assert_eq!(told, (&Value::Null, &json!("Interrupted")), "{entry:#}");
+}
+
+#[test]
+fn a_commit_outlives_the_daemon_that_made_it() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let mut plan = Value::Null;
+    with_server(&core, |_, _, server| {
+        plan = die(&core, server, FailPoint::AfterRefs);
+    });
+    core.close().unwrap();
+
+    for start in 0..2 {
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let left = execution(server, &plan);
+            assert_eq!(left["state"], "committed_not_pushed", "{left:#}");
+            assert_eq!(
+                (&left["attempts"], &left["stopped"]),
+                (&json!(1), &json!("Interrupted"))
+            );
+            assert_eq!(left["push"], Value::Null);
+            let steps = &left["steps"];
+            assert_eq!(
+                (&steps["commit"], &steps["ref"], &steps["push"]),
+                (&json!("done"), &json!("done"), &json!("not_started"))
+            );
+            assert_eq!(status(server, &plan), status(server, &plan));
+
+            // Asking again answers with the commit, and pushes nothing.
+            sent(&core, "tool");
+            let again = ok(execute(server, &plan));
+            assert_eq!(
+                (&again["published"], &again["state"]),
+                (&json!([]), &json!("partial"))
+            );
+            let entry = &again["already_published"][0];
+            assert_eq!(entry["commit"], left["commit"]);
+            unsent(entry);
+            assert_eq!((sent(&core, "tool"), landed(&fx, "tool")), (0, 0));
+
+            if start == 1 {
+                ok(call(server, "push", json!({ "repo": "tool" })));
+                assert_eq!(states(server, &plan), ["pushed"]);
+                assert_eq!(status(server, &plan)["state"], "done");
+            }
+        });
+        core.close().unwrap();
+    }
+    assert_eq!(landed(&fx, "tool"), 1);
+}
+
+#[test]
+fn whoever_finds_a_commit_is_told_that_it_was_never_sent() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let plan = die(&core, server, FailPoint::BeforePush);
+        let s = session_of(&plan);
+        ok(execute(server, &plan));
+
+        // An ordinary publish of the same content finds it on the chain.
+        let same = |server: &Server<'_, '_>| {
+            let out = ok(publish(server, &core, &s, "tool"));
+            assert_eq!(out["published"], json!([]), "{out:#}");
+            already(&out, "tool")
+        };
+        unsent(&same(server));
+        // So does whoever wants to review it once more,
+        let nothing = prepare(server, &core, &s, &["tool"]);
+        assert_eq!(nothing["plan_id"], Value::Null, "{nothing:#}");
+        unsent(&nothing["landed"][0]);
+        // and a plan that asks for it beside something new.
+        let front = new_only(server, &["front"]);
+        write(&core, &front, "front", "planned\n");
+        let next = plan_of(&core, server, &[front, s.clone()]);
+        let of_plan = |server: &Server<'_, '_>| status(server, &next)["landed"][0].clone();
+        assert_eq!(next["landed"][0], of_plan(server));
+        unsent(&of_plan(server));
+        let of_run = |server: &Server<'_, '_>| already(&ok(execute(server, &next)), "tool");
+        unsent(&of_run(server));
+
+        ok(call(server, "push", json!({ "repo": "tool" })));
+        for entry in [same(server), of_plan(server), of_run(server)] {
+            assert_eq!(entry["push"], json!({ "kind": "Pushed" }), "{entry:#}");
+            assert_eq!(entry["landed_later"], true);
+            assert!(entry.get("stopped").is_none(), "{entry:#}");
+        }
+    });
+}
+
+#[test]
+fn what_a_plan_saw_at_origin_is_not_called_unsent() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let plan = die(&core, server, FailPoint::BeforePush);
+        ok(execute(server, &plan));
+        ok(call(server, "push", json!({ "repo": "tool" })));
+        let front = new_only(server, &["front"]);
+        write(&core, &front, "front", "planned\n");
+        let next = plan_of(&core, server, &[front, session_of(&plan)]);
+
+        // origin loses the commit again, and the daemon gets to see that.
+        let origin = fx.sb.path("tool-origin.git");
+        fx.sb
+            .git(&origin, &["update-ref", "refs/heads/main", "main~1"]);
+        core.gits[&repo_name("tool")]
+            .fetch("origin", "main")
+            .unwrap();
+        let entry = already(&ok(execute(server, &next)), "tool");
+        assert_eq!(entry["push"], json!({ "kind": "Pushed" }), "{entry:#}");
+        assert!(entry.get("stopped").is_none(), "{entry:#}");
+    });
+}
+
+/// One entry stands for a repo, whatever was asked for in it.
+#[test]
+fn a_commit_that_was_never_sent_does_not_hide_behind_another() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, _, server| {
+        let mut left = Unsent::new(&core, d, server);
+        // The file of `other` still differs from its old base, so it goes to
+        // the merge, which finds nothing to commit.
+        let still = of(&core, &left.other, &[OTHER]);
+        let picked = core.store.checkpoint(&left.other, still.checkpoint);
+        assert!(selects(&picked.unwrap(), &still.paths[0]));
+        unsent(&found(server, &left.beside(&core, &left.other)));
+
+        left.shells.clear();
+        catch_up(d);
+        unsent(&found(server, &left.beside(&core, &left.other)));
+        let own = of(&core, &left.s, &[FIRST, FILE]);
+        unsent(&found(server, &group(vec![own.clone()])));
+
+        let front = new_only(server, &["front"]);
+        write(&core, &front, "front", "planned\n");
+        let mut all = request(&core, &front, &["front"]);
+        all.batches.push(own);
+        let next = ok(call(server, "publish_prepare", json!({ "group": all })));
+        unsent(&already(&ok(execute(server, &next)), "tool"));
+    });
+}
+
+/// Nor behind content that only the publish of another session explains.
+#[test]
+fn a_commit_that_was_never_sent_is_named_beside_content_without_a_publish() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, _, server| {
+        let left = Unsent::new(&core, d, server);
+        let mixed = left.beside(&core, &left.third);
+        // A plan has no proof that the second file is where it belongs.
+        let reply = call(server, "publish_prepare", json!({ "group": mixed }));
+        let error = &reply["error"];
+        assert_eq!(error["code"], "NoCommit", "{reply:#}");
+        unsent(&error["detail"]["already_published"][0]);
+        unsent(&found(server, &mixed));
+
+        ok(call(server, "push", json!({ "repo": "tool" })));
+        for method in ["publish", "publish_prepare"] {
+            let reply = call(server, method, json!({ "group": mixed }));
+            let error = &reply["error"];
+            assert_eq!(error["code"], "NoCommit", "{reply:#}");
+            assert!(error["detail"].get("already_published").is_none());
+        }
+    });
+}
+
+/// Nothing here knows of a push by hand before the next fetch.
+#[test]
+fn a_commit_that_was_pushed_by_hand_is_not_called_unsent() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, _, server| {
+        let left = Unsent::new(&core, d, server);
+        let chain = "refs/strata/publish/main:refs/heads/main";
+        fx.sb
+            .git(&fx.main("tool"), &["push", "-q", "origin", chain]);
+        let entry = found(server, &left.beside(&core, &left.other));
+        assert_eq!(entry["push"], json!({ "kind": "Pushed" }), "{entry:#}");
+        assert!(entry.get("stopped").is_none(), "{entry:#}");
+    });
+}
+
+#[test]
+fn a_commit_that_another_publish_pushed_along_finishes_its_plan() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let plan = die(&core, server, FailPoint::BeforePush);
+        ok(execute(server, &plan));
+        assert_eq!(states(server, &plan), ["committed_not_pushed"]);
+
+        let other = new_only(server, &["tool"]);
+        let file = ws(&core, &other, "tool").join("src/other.ts");
+        std::fs::write(file, "other\n").unwrap();
+        ok(close::publish(
+            server,
+            &core,
+            &other,
+            "tool",
+            &["src/other.ts"],
+        ));
+        assert_eq!(claims(&core, &plan)[0].steps.push, PlanStep::Done);
+        assert_eq!(states(server, &plan), ["pushed"]);
+        assert_eq!(status(server, &plan)["state"], "done");
+        assert_eq!(landed(&fx, "tool"), 2);
+    });
+}
+
+/// What the store has about the runs of `plan`.
+fn claims(core: &Core, plan: &Value) -> Vec<PlanRepoResult> {
+    let id: PlanId = serde_json::from_value(plan["plan_id"].clone()).unwrap();
+    core.store.plan_results(&id).unwrap()
+}
+
+/// The claim of the plan's one repo as a run leaves it that dies in the middle.
+fn cut_off(core: &Core, plan: &Value, steps: impl Fn(PlanSteps) -> PlanSteps) {
+    let was = claims(core, plan).remove(0);
+    let next = PlanRepoResult {
+        steps: steps(was.steps),
+        ..was.clone()
+    };
+    assert!(core.store.replace_plan_result(&was, &next).unwrap());
+}
+
+#[test]
+fn a_step_that_nobody_is_at_reads_as_not_started() {
+    let mut fx = Dfx::new();
+    let ready = fx.sb.path("ready");
+    let tool = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
+    tool.checks = vec![format!("test -f '{}'", ready.display())];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let s = new_only(server, &["tool"]);
+        write(&core, &s, "tool", "planned\n");
+        let plan = prepare(server, &core, &s, &["tool"]);
+        assert_eq!(refused(&execute(server, &plan)).0, "CheckFailed");
+        cut_off(&core, &plan, |steps| PlanSteps {
+            commit: PlanStep::Running,
+            ..steps
+        });
+        let left = execution(server, &plan);
+        assert_eq!(left["state"], "not_started");
+        assert_eq!(left["steps"]["commit"], "not_started", "{left:#}");
+
+        std::fs::write(&ready, "").unwrap();
+        ok(execute(server, &plan));
+        // The sessions are still here, so their close did not end.
+        cut_off(&core, &plan, |steps| PlanSteps {
+            auto_close: PlanStep::Running,
+            ..steps
+        });
+        let left = execution(server, &plan);
+        assert_eq!(left["state"], "pushed");
+        assert_eq!(left["steps"]["auto_close"], "not_started", "{left:#}");
+    });
+}
+
+#[test]
+fn a_run_that_died_before_it_delivered_anything_runs_again() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let mut plan = Value::Null;
+    with_server(&core, |_, _, server| {
+        plan = die(&core, server, FailPoint::BeforeRefs);
+    });
+    core.close().unwrap();
+
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let now = status(server, &plan);
+        let left = &now["repos"][0]["execution"];
+        assert_eq!(
+            (&now["state"], &now["validity"]["ok"]),
+            (&json!("not_started"), &json!(true)),
+            "{now:#}"
+        );
+        assert_eq!(
+            (&left["commit"], &left["stopped"]),
+            (&Value::Null, &json!("Interrupted"))
+        );
+        let out = ok(execute(server, &plan));
+        let done = execution(server, &plan);
+        assert_eq!(
+            (&done["state"], &done["attempts"]),
+            (&json!("pushed"), &json!(2))
+        );
+        assert_eq!(done["commit"], out["published"][0]["commit"]);
+        assert_eq!(landed(&fx, "tool"), 1);
+    });
+}
+
+#[test]
+fn the_next_call_settles_what_a_dead_one_left_in_a_living_daemon() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let plan = die(&core, server, FailPoint::AfterPush);
+        let out = ok(execute(server, &plan));
+        assert_eq!(
+            (&out["published"], &out["state"]),
+            (&json!([]), &json!("done"))
+        );
+        assert_eq!(
+            out["already_published"][0]["commit"],
+            json!(origin(&fx, "tool"))
+        );
+        assert_eq!(landed(&fx, "tool"), 1);
+    });
+}
+
+/// `front` hears nothing of its push in time, and its origin does not take it.
+fn lose_the_answer(fx: &Dfx, core: &Core, run: impl FnOnce() -> Value) -> Value {
+    let started = Instant::now();
+    let git = &core.gits[&repo_name("front")];
+    on_push(fx, "front", "sleep 2\nexit 1");
+    seams::set_push_timeout(git, Some(Duration::from_millis(300)));
+    let reply = run();
+    seams::set_push_timeout(git, None);
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(started.elapsed()));
+    on_push(fx, "front", "exit 0");
+    reply
+}
+
+#[test]
+fn a_push_without_an_answer_stops_the_plan_until_origin_tells() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    let mut plan = Value::Null;
+    let unknown = |core: &Core, server: &Server<'_, '_>, plan: &Value| {
+        assert_eq!(states(server, plan), ["unknown", "not_started"]);
+        let now = status(server, plan);
+        assert_eq!(
+            (&now["state"], &now["validity"]),
+            (&json!("unknown"), &Value::Null)
+        );
+        sent(core, "front");
+        let reply = execute(server, plan);
+        assert_eq!(refused(&reply), ("Unknown", "plan_unknown"), "{reply:#}");
+        assert_eq!(reply["error"]["detail"]["repo"], "front");
+        assert_eq!((sent(core, "front"), sent(core, "tool")), (0, 0));
+        assert_eq!((landed(&fx, "front"), landed(&fx, "tool")), (0, 0));
+    };
+    with_server(&core, |_, _, server| {
+        let s = new_only(server, &["front", "tool"]);
+        write(&core, &s, "front", "planned\n");
+        write(&core, &s, "tool", "planned\n");
+        plan = prepare(server, &core, &s, &["front", "tool"]);
+        let lost = lose_the_answer(&fx, &core, || execute(server, &plan));
+        assert_eq!(refused(&lost), ("Unknown", "push_unknown"), "{lost:#}");
+        unknown(&core, server, &plan);
+    });
+    core.close().unwrap();
+
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        unknown(&core, server, &plan);
+        // A person pushes the chain: that is an answer, and the rest may run.
+        ok(call(server, "push", json!({ "repo": "front" })));
+        assert_eq!(states(server, &plan), ["pushed", "not_started"]);
+        let out = ok(execute(server, &plan));
+        assert_eq!(out["published"][0]["repo"], "tool");
+        assert_eq!(out["state"], "done");
+        assert_eq!((landed(&fx, "front"), landed(&fx, "tool")), (1, 1));
+    });
+}
+
+/// Someone else's commit lands on `repo`'s origin, and the daemon gets to see it.
+fn land(fx: &Dfx, core: &Core, repo: &str) {
+    let scratch = fx.sb.path(&format!("land-{repo}"));
+    let dir = fx.sb.path(&format!("{repo}-origin.git"));
+    let (dir, to) = (dir.to_str().unwrap(), scratch.to_str().unwrap());
+    fx.sb.git(&fx.sb.root, &["clone", "-q", dir, to]);
+    fx.sb.commit(&scratch, &[("README", b"theirs\n")], "theirs");
+    fx.sb.git(&scratch, &["push", "-q", "origin", "HEAD:main"]);
+    core.gits[&repo_name(repo)].fetch("origin", "main").unwrap();
+}
+
+/// origin has gone on without the commit whose push nobody answered, and a
+/// human takes it off the chain. That is an answer too.
+#[test]
+fn a_dropped_commit_neither_stops_its_plan_nor_holds_its_session() {
+    let fx = opted_in(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let sessions = [new_only(server, &["front"]), new_only(server, &["tool"])];
+        write(&core, &sessions[0], "front", "planned\n");
+        write(&core, &sessions[1], "tool", "planned\n");
+        let plan = plan_of(&core, server, &sessions);
+        let lost = lose_the_answer(&fx, &core, || execute(server, &plan));
+        assert_eq!(refused(&lost), ("Unknown", "push_unknown"), "{lost:#}");
+        assert_eq!(states(server, &plan), ["unknown", "not_started"]);
+
+        land(&fx, &core, "front");
+        let drop = json!({ "repo": "front", "choice": "AcceptOriginDrop" });
+        ok(call(server, "chain_resolve", drop));
+        assert_eq!(states(server, &plan), ["rejected", "not_started"]);
+        let left = execution(server, &plan);
+        assert_eq!(left["stopped"], "Dropped", "{left:#}");
+        assert_eq!(left["push"]["kind"], "Refused", "{left:#}");
+
+        // The other repo goes on, and nothing is sent or committed for this one.
+        sent(&core, "front");
+        let out = ok(execute(server, &plan));
+        assert_eq!(out["published"][0]["repo"], "tool", "{out:#}");
+        assert_eq!(out["state"], "partial", "{out:#}");
+        assert_eq!(already(&out, "front")["push"]["kind"], "Refused");
+        assert_eq!((sent(&core, "front"), landed(&fx, "tool")), (0, 1));
+
+        // Nothing of the plan is left, so its session may go.
+        let closed = judged(&core, server, &sessions[0], "front");
+        assert_eq!(closed["closed"], true, "{closed:#}");
+    });
+}
+
+/// `front` from one session and `tool` from another, in one plan. `tool`'s
+/// check passes once the file `ready` is there.
+fn two_sessions() -> (Dfx, std::path::PathBuf) {
+    let mut fx = opted_in(&["front", "tool"]);
+    let ready = fx.sb.path("ready");
+    let tool = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
+    tool.checks = vec![format!("test -f '{}'", ready.display())];
+    fx.write_config();
+    (fx, ready)
+}
+
+/// `front` from the first session and `tool` from the second.
+fn plan_of(core: &Core, server: &Server<'_, '_>, [front, tool]: &[SessionId; 2]) -> Value {
+    let parts = [(front, "front"), (tool, "tool")];
+    let batches = parts.map(|(s, repo)| request(core, s, &[repo]).batches.remove(0));
+    let ask = json!({ "group": group(batches.to_vec()) });
+    ok(call(server, "publish_prepare", ask))
+}
+
+/// The two sessions, and the plan after a run that stopped at `tool`.
+fn stopped_halfway(core: &Core, server: &Server<'_, '_>) -> ([SessionId; 2], Value) {
+    let sessions = [("front", "planned\n"), ("tool", "planned\n")].map(|(repo, content)| {
+        let s = new_only(server, &[repo]);
+        write(core, &s, repo, content);
+        s
+    });
+    let plan = plan_of(core, server, &sessions);
+    let reply = execute(server, &plan);
+    assert_eq!(refused(&reply).0, "CheckFailed", "{reply:#}");
+    assert_eq!(states(server, &plan), ["pushed", "not_started"]);
+    (sessions, plan)
+}
+
+/// `s` publishes something else of `repo`; its entry in `auto_close`.
+fn judged(core: &Core, server: &Server<'_, '_>, s: &SessionId, repo: &str) -> Value {
+    write(core, s, repo, "and more\n");
+    let out = ok(publish(server, core, s, repo));
+    out["auto_close"]["sessions"][s.as_str()].clone()
+}
+
+#[test]
+fn a_session_stays_open_while_its_plan_has_work_left() {
+    let (fx, ready) = two_sessions();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let ([front, tool], plan) = stopped_halfway(&core, server);
+        // All that `front` has is on main, and the plan still needs it.
+        let kept = judged(&core, server, &front, "front");
+        assert_eq!(kept["closed"], false, "{kept:#}");
+        assert_eq!(kept["reasons"], json!(["plan_pending"]));
+        let detail = &kept["detail"];
+        assert_eq!(detail["plan"], plan["plan_id"]);
+        assert_eq!(
+            (&detail["repos"], &detail["state"]),
+            (&json!(["tool"]), &json!("not_started"))
+        );
+        assert_eq!(detail["plans"].as_array().unwrap().len(), 1);
+
+        std::fs::write(&ready, "").unwrap();
+        let out = ok(execute(server, &plan));
+        assert_eq!(
+            (&out["state"], &out["closed"]),
+            (&json!("done"), &json!(true))
+        );
+        for s in [&front, &tool] {
+            assert_eq!(out["auto_close"]["sessions"][s.as_str()]["closed"], true);
+        }
+        let after = status(server, &plan);
+        for repo in after["repos"].as_array().unwrap() {
+            assert_eq!(repo["execution"]["steps"]["auto_close"], "done", "{repo:#}");
+        }
+        // Asked for once more, with its sessions gone: the same result.
+        let again = ok(execute(server, &plan));
+        assert_eq!(
+            (&again["published"], &again["state"]),
+            (&json!([]), &json!("done"))
+        );
+        assert_eq!(status(server, &plan), after);
+    });
+}
+
+#[test]
+fn a_plan_that_cannot_go_on_lets_its_sessions_go() {
+    let (fx, _) = two_sessions();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let ([front, tool], plan) = stopped_halfway(&core, server);
+        write(&core, &tool, "tool", "edited since\n");
+        assert_eq!(status(server, &plan)["validity"]["ok"], false);
+        let closed = judged(&core, server, &front, "front");
+        assert_eq!(closed["closed"], true, "{closed:#}");
+    });
+}
+
+/// `front`'s part had landed before, so the plan has nothing to do there. It
+/// was asked for all the same, and a new plan would ask for it again.
+#[test]
+fn a_plan_nobody_has_run_yet_holds_every_session_it_names() {
+    let mut fx = opted_in(&["front", "tool"]);
+    // The workspace goes on showing what it published.
+    let front = fx.config.repos.get_mut(&repo_name("front")).unwrap();
+    front.rebase.quiet_secs = 3600;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let sessions = [new_only(server, &["front"]), new_only(server, &["tool"])];
+        let front = &sessions[0];
+        // Something unpublished keeps the session open for now.
+        let other = ws(&core, front, "front").join("src/other.ts");
+        std::fs::write(other, "more\n").unwrap();
+        write(&core, front, "front", "landed\n");
+        ok(publish(server, &core, front, "front"));
+        write(&core, &sessions[1], "tool", "planned\n");
+        let plan = plan_of(&core, server, &sessions);
+        assert_eq!(plan["landed"][0]["session"], json!(front), "{plan:#}");
+        assert_eq!(states(server, &plan), ["not_started"]);
+
+        // Now all of it is on main, and the plan still names the session.
+        let out = close::publish(server, &core, front, "front", &["src/other.ts"]);
+        let kept = &ok(out)["auto_close"]["sessions"][front.as_str()];
+        let reasons = kept["reasons"].as_array().unwrap();
+        assert!(reasons.contains(&json!("plan_pending")), "{kept:#}");
+
+        let out = ok(execute(server, &plan));
+        let after = out["auto_close"]["sessions"][front.as_str()].to_string();
+        assert!(!after.contains("plan_pending"), "{after}");
+    });
+}
+
+#[test]
+fn a_plan_that_another_publish_overtook_holds_nothing() {
+    let fx = opted_in(&["tool"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let s = new_only(server, &["tool"]);
+        write(&core, &s, "tool", "planned\n");
+        prepare(server, &core, &s, &["tool"]);
+        let closed = judged(&core, server, &s, "tool");
+        assert_eq!(closed["closed"], true, "{closed:#}");
+    });
+}

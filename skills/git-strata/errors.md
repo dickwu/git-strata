@@ -38,6 +38,12 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy client_timeout` | Read deadline or final request newline unsent; nothing changed by this request. Back off before retrying. `phase` is connect/send/reply. |
 | `Unknown client_timeout` | The complete write may still run. Inspect status; do not retry, gc, or rm. Timeout did not cancel it. |
 | `NoSuchSession stale_cwd` | Cwd is in a staging/old tree; cd to `detail.workspace`. |
+| `HeadMoved` (`plan_target_moved`) / `Drift` (`plan_expired`) | From `publish --plan`: the plan no longer holds, and nothing was committed in `detail.repo`. `detail.why` says what moved: `source_changed` (`detail.paths`), `config_changed` (`detail.fields`), `check_sibling_moved`, `session_removed`, `landed_commit_gone`, `candidate_mismatch` or `ttl`. Run `detail.fix` for a new plan and have it reviewed again ([publish.md](publish.md#reviewed-publishes-plans)). |
+| `Busy` (`plan_running`, `plan_claimed`) | Another call runs this plan, or has published `detail.repo` of it by now. Do not start it again; read `git-strata publish status PLAN_ID`. |
+| `Unknown` (`plan_unknown`) | Nobody knows yet what an earlier run of the plan did in `detail.repo`; origin was asked and proved nothing. No repo of the plan was started. Do not publish the same change another way. Tell the human. |
+| `Busy` or a fetch error with `detail.plan_state` `unknown` | The same, and origin could not even be asked. Nothing was started. Run the same `publish --plan` again once that is over. |
+| `PushRefused` (`push_not_sent`) | The run of a publish plan died between the commit and the push of `detail.repo`: nothing was sent, and the commit is only on the local chain. Do not publish the change again. Hand `detail.fix` (`git-strata push REPO`) to the human. |
+| `InvalidInput` (`no_such_plan`, `plan_id`) | The id is wrong, or gc has removed the plan. |
 | `HeadMoved baseline_moved` | The checkpoint baseline tree no longer equals the workspace head's tree. Rerun the exact `publish --from …` command in `detail.fix`; do not treat this as a sync conflict. |
 | `OpenFiles caller_cwd` | Nothing moved; run `detail.fix` from outside, preserving its repo/resolution flags, then cd back to the workspace path. |
 | `OpenFiles cwd_holders` | Other shells would be left in the old tree; ask their owners to cd out. `--allow-cwd` only exempts the caller's PID chain; `--allow-cwd-holders` explicitly accepts others. |
@@ -49,7 +55,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Busy` (`lease_lost`) | Refresh daemon status before retrying. To cancel a sealed hold, reopen the App and resume the move with its recorded lease. |
 | `InvalidInput` (`sealed`) | The requested change conflicts with an existing seal. Wait for a sealed stop or restart to finish. For a sealed hold, reopen the App to finish or cancel the move. |
 | `Busy` (`lock_wait`) with `detail.retry_safe` | From `new`/`add`: a repo lock or the session queue stayed busy and nothing was created or changed (fetch records and tracking refs may have). The CLI already retried for `--timeout` (`detail.retries`, `detail.waited_ms`; `holder`, `holder_session`, `holder_origin`, `held_ms` name who held it). Rerun the same command, or with `--timeout 0` to keep waiting. |
-| `Busy` (`workspace_changing`) | From `snapshot create`: files kept changing during three captures, so there is no snapshot. `detail.repos` names the repos and the files it knows of. Stop what you started that writes there, such as a dev server or a build, then run it again. |
+| `Busy` (`workspace_changing`) | From `publish --prepare`: a selected file changed while it was read (`detail.paths`); there is no plan. Run it again once nothing writes there. From `snapshot create`: files kept changing during three captures, so there is no snapshot. `detail.repos` names the repos and the files it knows of. Stop what you started that writes there, such as a dev server or a build, then run it again. |
 | `Busy` (`session_changed`) | From `snapshot create`: the session itself changed during the capture. Run it again. |
 | `Busy` (`snapshot_held`) | From `snapshot drop`: a publish or move that may need the snapshot is running or `Unknown`, or its session is `Unknown` (`detail.held_by`). Leave it; it is released after its expiry once nothing holds it. |
 | `HeadMoved` (`snapshot_ref_moved`) | From `snapshot create`: something else changed the snapshot's ref while it was taken. Tell the human; do not touch `refs/strata/*`. |
@@ -88,7 +94,7 @@ All three keys are always present; `data` is never null. Branch on
 | `Conflict` (`move_conflict`) | Publish is blocked until the listed workspace conflicts are acknowledged through sync. |
 | `InvalidInput` (`resolved_unchanged`, `resolved_unrelated`, `resolved_overlap_changed`) | Use the saved report: edit the conflict, select a reported path, or undo edits that expanded its overlap. `--keep` explicitly accepts unchanged bytes. |
 | `Conflict` (`assigned`) | The path is assigned to another session; only that session may publish it. Do not retry from yours. |
-| `NoCommit` | Nothing new to commit or push. Not a failure to fix. |
+| `NoCommit` | Nothing new to commit or push. Not a failure to fix. But if an entry of `detail.already_published` has `stopped: "Interrupted"`, that commit was never sent: hand `git-strata push REPO` to the human. |
 | `Conflict` `replay_conflict` (from `push`) | Origin moved and `detail.commit` of the unpushed chain does not apply onto `detail.origin`. Nothing was written or pushed. Fix the conflicting change in a session and publish, or hand `git-strata chain --repo R ...` to the human. Do not retry the push unchanged. |
 | `NoMatch` | A `--from` path is not in the session's checkpoint; checkpoint first. |
 | `Dirty` | `rm` without `--discard` on unpublished work (`detail.repos`; edited untracked siblings in `detail.untracked_repos`). Mark done and tell the human what is unpublished; never run `rm --discard` or seek a bypass. |

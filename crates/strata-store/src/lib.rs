@@ -23,6 +23,7 @@ mod archive;
 mod archive_move;
 mod blob;
 mod checkpoints;
+mod claims;
 mod close_guard;
 mod codec;
 mod compact;
@@ -40,6 +41,7 @@ mod move_activity;
 mod open;
 mod overlay_refs;
 mod pace;
+mod plans;
 mod purge;
 mod records;
 mod retire;
@@ -67,6 +69,7 @@ pub use devports::{DEV_PORT_BLOCK, DevPortLease, DevPortsPolicy, Probe, bind_pro
 pub use history::{HistoryFilter, HistoryPage, HistorySession, HistoryState, ReasonKind};
 pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBaseline};
 pub use open::{StoreOpenEvent, StoreOpenStage};
+pub use plans::no_such_plan;
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
 pub use rm_state::{PendingChange, PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
 #[cfg(feature = "test-seams")]
@@ -504,6 +507,9 @@ pub struct GcPreview {
     /// Released snapshot records past keep, or of a session in `sessions`.
     #[serde(default)]
     pub snapshots: u64,
+    /// Publish plans that expired before the retention window.
+    #[serde(default)]
+    pub plans: u64,
     pub proposals: u64,
     pub attempts: u64,
     pub gc_runs: u64,
@@ -535,6 +541,9 @@ pub struct GcReport {
     /// Released snapshot records. An unreleased one is never collected.
     #[serde(default)]
     pub snapshots: u64,
+    /// Publish plans that expired before the retention window.
+    #[serde(default)]
+    pub plans: u64,
     pub proposals: u64,
     pub attempts: u64,
     pub base_gens: u64,

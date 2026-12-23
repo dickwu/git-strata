@@ -85,6 +85,7 @@ pub use status::{
     WorkspaceHealth, WorkspaceStatus,
 };
 pub use summary::{BehindStatus, SessionSummary, SummarySelect, WorkspaceSummary, summary};
+pub use sys::random_plan_id;
 
 /// The fetch window the daemon gives `new` and `add` (D53).
 pub const NEW_FETCH_WINDOW: Duration = Duration::from_secs(30);

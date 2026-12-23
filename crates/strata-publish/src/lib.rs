@@ -26,6 +26,7 @@ pub mod selection {
     pub use crate::stage::{at_or_under, selects};
 }
 pub mod stage;
+pub mod strict;
 
 pub use chain::{advance_anchor, anchor_ref, chain_ref, merge_base};
 pub use check::{CHECK_OUTPUT_TAIL, CHECK_TMP_DIR, ChecksRan, check};

@@ -12,6 +12,10 @@
 //!   `chain --accept-origin`. That works only once origin has left the tip a
 //!   push in flight was made against, and a server updates a branch only from
 //!   that tip: such a push can no longer land either.
+//!
+//! The publish of a strict plan has a claim beside its row. The claims are
+//! settled first ([`strict::recover`]), which closes the rows they explain, and
+//! again after a row was closed here: what proves its outcome ends its claim.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -23,12 +27,14 @@ use strata_store::{PublishPhase, PublishRecord, RefChange, RefOp, RefOutcome, St
 use strata_types::{Code, CommitOid, PushOutcome, RepoName, SessionId};
 
 use crate::chain::chain_ref;
+use crate::pending::Scope;
 use crate::push::{REMOTE, outcome_base_for};
 use crate::stage;
+use crate::strict;
 use crate::{Ctx, Result};
 
 /// A branch and the commit one of its refs points at.
-type Tip = (String, CommitOid);
+pub(crate) type Tip = (String, CommitOid);
 
 /// `outcome.commit` of a row.
 fn outcome_commit(r: &PublishRecord) -> Option<CommitOid> {
@@ -57,6 +63,30 @@ pub(crate) fn row_commit(store: &Store, r: &PublishRecord) -> Option<CommitOid> 
         return None;
     }
     chained(&store.ref_changes(r.group.id).ok()?)
+}
+
+/// How a pass over the `Unknown` rows closed `r`: `Some(true)` when the commit
+/// landed, `Some(false)` when it did not. `None`: no pass closed it.
+pub(crate) fn proven(r: &PublishRecord) -> Option<bool> {
+    let o = r.outcome.as_ref()?;
+    let reconciled = r.phase == PublishPhase::Done && o["reconciled"].is_object();
+    reconciled.then(|| !o["commit"].is_null())
+}
+
+/// §6: a failure that wrote no commit, and whose staging directory could not be
+/// removed, stays open until the directory is gone. The directory that keeps
+/// `r` open.
+pub(crate) fn staging_left(
+    store: &Store,
+    repo: &RepoName,
+    r: &PublishRecord,
+) -> Result<Option<PathBuf>> {
+    let failed = r.outcome.as_ref().is_some_and(|o| o.get("error").is_some());
+    if failed && row_commit(store, r).is_none() {
+        stage::left_behind(store, repo, &r.group)
+    } else {
+        Ok(None)
+    }
 }
 
 /// The branch the row's records name: `publish.branch` when it ran.
@@ -193,18 +223,13 @@ impl<'a> Refs<'a> {
         if !written.is_empty() {
             return Ok(None);
         }
-        // §6: a failure whose staging directory could not be removed stays
-        // open until the directory is gone.
-        let error = r.outcome.as_ref().and_then(|o| o.get("error"));
-        if known.is_none()
-            && error.is_some()
-            && stage::left_behind(self.store, self.repo, &r.group)?.is_some()
-        {
+        if staging_left(self.store, self.repo, r)?.is_some() {
             return Ok(None);
         }
         let stopped = if chained.is_some() {
             "Dropped"
         } else {
+            let error = r.outcome.as_ref().and_then(|o| o.get("error"));
             let code = error.and_then(|e| e.get("code"));
             code.and_then(Value::as_str).unwrap_or("Interrupted")
         };
@@ -266,11 +291,7 @@ impl<'a> Refs<'a> {
                 }
             }
         }
-        let failed = r.outcome.as_ref().is_some_and(|o| o.get("error").is_some());
-        if known.is_none()
-            && failed
-            && let Some(dir) = stage::left_behind(self.store, self.repo, &r.group)?
-        {
+        if let Some(dir) = staging_left(self.store, self.repo, r)? {
             return Ok(Place::Staging(dir));
         }
         Ok(nowhere())
@@ -358,7 +379,8 @@ pub fn place_of(store: &Store, git: &Git, repo: &RepoName, r: &PublishRecord) ->
     Refs::read(store, git, repo, "", &[])?.place(r)
 }
 
-/// Close every `Unknown` row of `repo` whose outcome is proven; the ids closed.
+/// Settle the claims of strict plans in `repo`, and close every `Unknown` row
+/// whose outcome is proven; the ids closed.
 fn settle(
     store: &Store,
     git: &Git,
@@ -366,12 +388,21 @@ fn settle(
     branch: &str,
     fresh: &[Tip],
 ) -> Result<Vec<u64>> {
+    let scope = Scope {
+        store,
+        git,
+        repo,
+        branch,
+    };
+    // The claims know more than the rows: how far a run got, and what plan it
+    // was for.
+    let mut ids = strict::recover(scope);
     let rows = unknown_rows(store, repo)?;
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ids);
     }
     let refs = Refs::read(store, git, repo, branch, fresh)?;
-    let mut ids = Vec::new();
+    let by_claim = ids.len();
     for r in &rows {
         let id = r.group.id;
         match refs.settle_row(r) {
@@ -382,10 +413,16 @@ fn settle(
             }
         }
     }
+    if ids.len() > by_claim {
+        ids.extend(strict::recover(scope));
+    }
     Ok(ids)
 }
 
-fn settle_or_warn(
+/// [`settle`], for a caller that goes on without it. `branch` is
+/// `publish.branch`, and `fresh` what was read from origin just now, under the
+/// repo's write lock that the caller holds.
+pub(crate) fn settle_or_warn(
     store: &Store,
     git: &Git,
     repo: &RepoName,
@@ -400,7 +437,8 @@ fn settle_or_warn(
 
 /// Close the `Unknown` publish rows of `repo` whose outcome is proven, given
 /// `tip`: origin's `branch` (`publish.branch`) as a fetch or a confirmed push
-/// just read it. Returns the ids closed. The caller holds `repo`'s write lock.
+/// just read it. The claims of strict plans are settled along with them.
+/// Returns the ids closed. The caller holds `repo`'s write lock.
 pub fn reconcile_unknown_at(
     store: &Store,
     git: &Git,

@@ -45,7 +45,11 @@ pub(crate) enum Point {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailPoint {
     BeforeRefs,
+    /// The chain has the commit, and nothing has recorded that.
+    AfterRefs,
     BeforePush,
+    /// The push has its answer, and nothing has recorded it.
+    AfterPush,
     BeforeDone,
     /// Before each session's post-publish rebase.
     BeforeRebase,
@@ -152,6 +156,7 @@ mod imp {
     struct Armed {
         pauses: Vec<(Point, Arc<PauseState>)>,
         fails: Vec<FailPoint>,
+        crashes: Vec<FailPoint>,
         push_timeout: Option<Duration>,
     }
 
@@ -174,30 +179,68 @@ mod imp {
             PublishFault::PauseBeforeColdInstall => Point::BeforeColdInstall,
             PublishFault::PauseAfterColdInstall => Point::AfterColdInstall,
             PublishFault::PauseBeforeMainTarget => Point::BeforeMainTarget,
-            PublishFault::PauseDuringPush => return Pause(Some(Inner::Git(git.pause_push_before_send()))),
-            PublishFault::PauseBeforePushRecorded => return Pause(Some(Inner::Git(git.pause_push_before_record()))),
+            PublishFault::PauseDuringPush => {
+                return Pause(Some(Inner::Git(git.pause_push_before_send())));
+            }
+            PublishFault::PauseBeforePushRecorded => {
+                return Pause(Some(Inner::Git(git.pause_push_before_record())));
+            }
         };
         let s = Arc::new(PauseState::default());
-        table().lock().unwrap().entry(key(git)).or_default().pauses.push((point, s.clone()));
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .pauses
+            .push((point, s.clone()));
         Pause(Some(Inner::Own(s)))
     }
 
     /// Make the next publish on `git`'s repository fail once at `at`.
     pub fn fail_once(git: &Git, at: FailPoint) {
-        table().lock().unwrap().entry(key(git)).or_default().fails.push(at);
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .fails
+            .push(at);
+    }
+
+    /// Panic once at `at` in the next publish on `git`'s repository: a daemon
+    /// that dies there. What the publish had written by then is all that is
+    /// left of it.
+    pub fn crash_once(git: &Git, at: FailPoint) {
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .crashes
+            .push(at);
     }
 
     /// Override the push timeout for `git`'s repository (`None` restores
     /// the default).
     pub fn set_push_timeout(git: &Git, d: Option<Duration>) {
-        table().lock().unwrap().entry(key(git)).or_default().push_timeout = d;
+        table()
+            .lock()
+            .unwrap()
+            .entry(key(git))
+            .or_default()
+            .push_timeout = d;
     }
 
     pub(crate) fn hit(git: &Git, p: Point) {
         let s = {
             let mut t = table().lock().unwrap();
-            let Some(a) = t.get_mut(&key(git)) else { return };
-            let Some(i) = a.pauses.iter().position(|(q, _)| *q == p) else { return };
+            let Some(a) = t.get_mut(&key(git)) else {
+                return;
+            };
+            let Some(i) = a.pauses.iter().position(|(q, _)| *q == p) else {
+                return;
+            };
             a.pauses.remove(i).1
         };
         let mut g = s.m.lock().unwrap();
@@ -210,24 +253,39 @@ mod imp {
 
     pub(crate) fn fail(git: &Git, at: FailPoint) -> Result<()> {
         let mut t = table().lock().unwrap();
-        let Some(a) = t.get_mut(&key(git)) else { return Ok(()) };
-        let Some(i) = a.fails.iter().position(|f| *f == at) else { return Ok(()) };
-        a.fails.remove(i);
+        let Some(a) = t.get_mut(&key(git)) else {
+            return Ok(());
+        };
+        let crash = a.crashes.iter().position(|f| *f == at);
+        if let Some(i) = crash {
+            a.crashes.remove(i);
+        } else if let Some(i) = a.fails.iter().position(|f| *f == at) {
+            a.fails.remove(i);
+        } else {
+            return Ok(());
+        }
         drop(t);
-        if at == FailPoint::ColdInstallPanic {
+        if crash.is_some() || at == FailPoint::ColdInstallPanic {
             panic!("injected panic at {at:?}");
         }
-        Err(StrataError::new(Code::Unknown, format!("injected failure at {at:?}"))
-            .with_detail(json!({ "reason": "injected", "at": format!("{at:?}") })))
+        Err(
+            StrataError::new(Code::Unknown, format!("injected failure at {at:?}"))
+                .with_detail(json!({ "reason": "injected", "at": format!("{at:?}") })),
+        )
     }
 
     pub(crate) fn push_timeout(git: &Git) -> Duration {
-        table().lock().unwrap().get(&key(git)).and_then(|a| a.push_timeout).unwrap_or(PUSH_TIMEOUT)
+        table()
+            .lock()
+            .unwrap()
+            .get(&key(git))
+            .and_then(|a| a.push_timeout)
+            .unwrap_or(PUSH_TIMEOUT)
     }
 }
 
 #[cfg(feature = "test-seams")]
-pub use imp::{Pause, PublishFault, fail_once, pause, set_push_timeout};
+pub use imp::{Pause, PublishFault, crash_once, fail_once, pause, set_push_timeout};
 #[cfg(feature = "test-seams")]
 pub(crate) use imp::{fail, hit, push_timeout};
 

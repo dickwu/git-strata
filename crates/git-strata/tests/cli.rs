@@ -1191,6 +1191,9 @@ fn one_method_table() {
         "snapshot_show",
         "snapshot_list",
         "snapshot_drop",
+        "publish_prepare",
+        "publish_execute",
+        "publish_status",
     ] {
         assert!(seen.contains(m), "{m} not found in {seen:?}");
     }

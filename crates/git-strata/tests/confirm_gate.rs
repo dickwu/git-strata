@@ -322,6 +322,8 @@ struct Fx {
     ws: PathBuf,
     pid: u64,
     cid: u64,
+    /// A reviewed plan of the change.
+    plan: String,
     origin_main: String,
 }
 
@@ -349,6 +351,10 @@ fn fixture(lv: &Live, core: &Core) -> Fx {
     let cid = cp["checkpoints"][0]["id"]
         .as_u64()
         .unwrap_or_else(|| panic!("{cp}"));
+    let plan = lv
+        .run(&["publish", "--prepare", "--from", &format!("{s}:a.txt")])
+        .ok();
+    let plan = plan["plan_id"].as_str().unwrap().to_owned();
     let repo = RepoName::try_from("app".to_string()).unwrap();
     let main = lv.main("app");
     let head = git(&main, lv.home.path(), &["rev-parse", "HEAD"]);
@@ -391,6 +397,7 @@ fn fixture(lv: &Live, core: &Core) -> Fx {
         ws,
         pid: p.id.get(),
         cid,
+        plan,
         origin_main: origin_main(lv),
     }
 }
@@ -427,6 +434,7 @@ fn confirm_cmds(fx: &Fx) -> Vec<Vec<String>> {
         vec!["deps".into(), "approve".into(), fx.pid.to_string()],
         vec!["push".into(), "app".into()],
         vec!["publish".into(), "--from".into(), format!("{s}:a.txt")],
+        vec!["publish".into(), "--plan".into(), fx.plan.clone()],
         vec!["config".into(), "relax".into(), "app".into()],
     ]
     .to_vec()
@@ -484,8 +492,9 @@ fn non_tty_refused_before_prompt() {
         }
         std::thread::sleep(Duration::from_millis(50));
         // Review-2 N2: a refused publish sends only its before-publish
-        // checkpoint and the read-only plan (to learn which repos remain);
-        // no `publish`, no prompt. Every other command sends nothing.
+        // checkpoint and the read-only plan (to learn which repos remain), a
+        // refused `publish --plan` only the read of its plan; no `publish`,
+        // no prompt. Every other command sends nothing.
         assert_eq!(
             lv.requests.lock().unwrap()[seen..],
             [
@@ -496,7 +505,11 @@ fn non_tty_refused_before_prompt() {
                 "daemon_status",
                 "checkpoint",
                 "daemon_status",
-                "publish_plan"
+                "publish_plan",
+                "daemon_status",
+                "publish_status",
+                "daemon_status",
+                "publish_status"
             ],
             "a refused command reached the daemon"
         );
@@ -687,6 +700,32 @@ fn non_tty_rerun_of_a_landed_guarded_repo_is_not_gated() {
     });
 }
 
+/// The daemon reads a tightened config.toml in its own time. Until then its word
+/// that nobody has to confirm does not count, for a plan as for `--from`.
+#[test]
+fn a_setting_tightened_a_moment_ago_gates_a_plan_too() {
+    let lv = Live::new(&["app"], &[("a.txt", b"one\n")]);
+    lv.serve_scripted(vec![], |core, log| {
+        let fx = fixture(&lv, core);
+        let shown = lv.run(&["publish", "status", &fx.plan]).ok();
+        assert_eq!(shown["repos"][0]["confirm"], false, "{shown:#}");
+        lv.write_config_guarded(&["app"]);
+
+        let seen = lv.requests.lock().unwrap().len();
+        let from = format!("{}:a.txt", fx.s);
+        for args in [["publish", "--from", &from], ["publish", "--plan", &fx.plan]] {
+            let r = lv.run(&args);
+            assert_eq!(r.err_code(), "NotTty", "{args:?}: {r:?}");
+        }
+        let asked = lv.requests.lock().unwrap()[seen..].to_vec();
+        let started = asked.iter().any(|m| m == "publish" || m == "publish_execute");
+        assert!(!started, "{asked:?}");
+        assert!(log.shown().is_empty());
+        untouched(&lv, core, &fx, "tightened");
+        assert!(core.store.publishes().unwrap().is_empty());
+    });
+}
+
 /// Every run's verdict: never a success; a prompt only before `NotConfirmed`.
 fn judge(
     r: &Run,
@@ -729,6 +768,7 @@ fn values_for(long: &str, n: usize, fx: &Fx, possible: Option<String>) -> Vec<St
         "from" => vec![format!("{s}:a.txt")],
         "assign" => vec!["a.txt".into(), s.clone()],
         "between" => vec![s.clone(), s.clone()],
+        "plan" => vec![fx.plan.clone()],
         _ => vec![possible.unwrap_or_else(|| "x".into())],
     };
     (0..n.max(1))
@@ -867,10 +907,25 @@ fn no_env_or_flag_bypass() {
             let shown = log.shown().len();
             let start = lv.requests.lock().unwrap().len();
             let result = lv.run_tty_env(&fx.ws, &strs(args), &[]);
-            if args[0] == "publish" && args.iter().any(|a| a == "--dry-run") {
-                assert_eq!(result.ok()["repos"], json!(["app"]));
+            // These two answer and publish nothing. They exclude each other and
+            // a plan to run.
+            let has = |flag: &str| args.iter().any(|a| a == flag);
+            let reads = match args[0] == "publish" && !has("--plan") {
+                true => match (has("--dry-run"), has("--prepare")) {
+                    (true, false) => Some("publish_plan"),
+                    (false, true) => Some("publish_prepare"),
+                    _ => None,
+                },
+                false => None,
+            };
+            if let Some(method) = reads {
+                let repos = &result.ok()["repos"];
+                match method {
+                    "publish_plan" => assert_eq!(repos, &json!(["app"])),
+                    _ => assert_eq!(repos[0]["repo"], "app"),
+                }
                 let requests = lv.requests.lock().unwrap();
-                assert_eq!(requests[start..].iter().filter(|m| *m != "daemon_status").collect::<Vec<_>>(), ["checkpoint", "publish_plan"]);
+                assert_eq!(requests[start..].iter().filter(|m| *m != "daemon_status").collect::<Vec<_>>(), ["checkpoint", method]);
                 assert_eq!(log.shown().len(), shown);
                 assert!(core.store.publishes().unwrap().is_empty());
             } else {
@@ -904,6 +959,7 @@ fn no_env_or_flag_bypass() {
             ("deps_approve", json!({ "proposal": fx.pid, "sessions": null })),
             ("push", json!({ "repo": "app" })),
             ("publish", json!({ "group": { "id": 0, "batches": [{ "session": s, "repo": "app", "checkpoint": fx.cid, "paths": ["a.txt"] }] } })),
+            ("publish_execute", json!({ "plan": fx.plan })),
             ("config_relax", json!({ "repo": "app" })),
         ];
         let extras = ["confirmed", "confirm", "token", "nonce", "yes", "assume_yes", "force", "skip_confirm", "tty"];

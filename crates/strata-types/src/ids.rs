@@ -287,6 +287,46 @@ impl std::fmt::Display for SnapshotId {
     }
 }
 
+/// A strict publish plan's id: `plan-` followed by eight lowercase base32
+/// characters. It names a plan and authorizes nothing.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PlanId(String);
+
+impl PlanId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PlanId {
+    type Error = StrataError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        let Some(rest) = value.strip_prefix("plan-") else {
+            return Err(invalid("plan id must start with plan-"));
+        };
+        if !base32_ok(rest, 8) {
+            return Err(invalid(
+                "plan id must be plan- plus 8 lowercase base32 characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<PlanId> for String {
+    fn from(value: PlanId) -> Self {
+        value.0
+    }
+}
+
+impl std::fmt::Display for PlanId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 macro_rules! hex_id {
     ($name:ident, $len:literal, $what:literal) => {
         #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -444,7 +484,7 @@ impl std::fmt::Display for ViewId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Code, RunId, SnapshotId};
+    use crate::{Code, PlanId, RunId, SnapshotId};
 
     #[test]
     fn run_id_round_trips_as_a_plain_string() {
@@ -508,6 +548,31 @@ mod tests {
             "snap-abcdefgh\n",
         ] {
             let err = SnapshotId::try_from(raw.to_owned()).unwrap_err();
+            assert_eq!(err.code, Code::InvalidInput, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn plan_id_is_plan_plus_eight_base32_characters() {
+        for raw in ["plan-abcdefgh", "plan-az234567"] {
+            let id = PlanId::try_from(raw.to_owned()).unwrap();
+            assert_eq!((id.as_str(), id.to_string().as_str()), (raw, raw));
+            let json = serde_json::to_value(&id).unwrap();
+            assert_eq!(json, raw);
+            assert_eq!(serde_json::from_value::<PlanId>(json).unwrap(), id);
+            assert_eq!(String::from(id), raw);
+        }
+        for raw in [
+            "abcdefgh",
+            "snap-abcdefgh",
+            "Plan-abcdefgh",
+            "plan-abcdefg",
+            "plan-abcdefghi",
+            "plan-abcdefgH",
+            "plan-abcdefg1",
+            "plan-abcdefgh\n",
+        ] {
+            let err = PlanId::try_from(raw.to_owned()).unwrap_err();
             assert_eq!(err.code, Code::InvalidInput, "{raw:?}");
         }
     }

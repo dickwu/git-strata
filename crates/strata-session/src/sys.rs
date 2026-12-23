@@ -9,7 +9,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::{Component, Path, PathBuf};
 
 use strata_apfs::{IoSide, classify_io_error};
-use strata_types::{SessionId, SnapshotId};
+use strata_types::{PlanId, SessionId, SnapshotId};
 
 use crate::Result;
 
@@ -132,6 +132,12 @@ pub(crate) fn random_session_id() -> SessionId {
         .expect("generated ids have the session-id form")
 }
 
+/// A fresh publish-plan id: `plan-` and 40 random bits.
+pub fn random_plan_id() -> PlanId {
+    PlanId::try_from(format!("plan-{}", random_base32()))
+        .expect("generated ids have the plan-id form")
+}
+
 /// A fresh snapshot id: `snap-` and 40 random bits.
 pub(crate) fn random_snapshot_id() -> SnapshotId {
     SnapshotId::try_from(format!("snap-{}", random_base32()))
@@ -148,6 +154,7 @@ mod tests {
             let id = random_session_id();
             assert!(crate::ticket::looks_like_session_id(id.as_str()));
             assert!(random_snapshot_id().as_str().starts_with("snap-"));
+            assert!(random_plan_id().as_str().starts_with("plan-"));
         }
     }
 

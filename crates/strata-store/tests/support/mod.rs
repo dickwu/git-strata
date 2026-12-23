@@ -13,10 +13,15 @@ pub use strata_store::sql::{Connection, OptionalExtension, Value, params};
 use strata_types::{Code, StrataError};
 use tempfile::TempDir;
 
+pub mod plan;
+pub mod schema;
 pub mod snap;
 pub mod world;
 
 pub const CHILD_ENV: &str = "STRATA_STORE_TEST_CHILD";
+
+/// What migration v10 adds.
+pub const PLAN_TABLES: [&str; 3] = ["publish_plans", "publish_plan_repos", "publish_plan_claims"];
 
 /// Spawn window vs. writer opens. On macOS a child being spawned holds a
 /// reference to every parent descriptor, `O_CLOEXEC` ones included, until
@@ -159,8 +164,21 @@ pub fn bare(db: &Path) -> Connection {
     connect(db)
 }
 
-/// SQL that takes a store of the newest version back to v8, or an archive
-/// shard: every list is in full again, and what v9 added is gone.
+/// SQL that takes a store of the newest version back to `v`, whose schema it
+/// then has exactly.
+pub fn back_to(v: i64) -> String {
+    let steps = [(9, TO_V9), (8, TO_V8), (7, TO_V7)];
+    let steps = steps.iter().filter(|(to, _)| *to >= v);
+    steps.map(|(_, sql)| *sql).collect()
+}
+
+/// From the newest version, v10, to v9.
+const TO_V9: &str = "\
+DROP TABLE publish_plan_claims; DROP TABLE publish_plan_repos; DROP TABLE publish_plans; \
+PRAGMA user_version = 9;";
+
+/// From v9 to v8, or an archive shard to the layout of v8: every list is in
+/// full again, and what v9 added is gone.
 pub const TO_V8: &str = "\
 INSERT INTO overlay_entries (session, checkpoint, path, kind, blob, from_path, mode) \
   SELECT r.session, r.checkpoint, e.path, e.kind, e.blob, e.from_path, e.mode \
@@ -173,8 +191,8 @@ DROP TABLE IF EXISTS snapshot_repos; \
 DROP TABLE IF EXISTS snapshots; \
 PRAGMA user_version = 8;";
 
-/// SQL that takes a store of v8 back to v7.
-pub const TO_V7: &str = "\
+/// From v8 to v7.
+const TO_V7: &str = "\
 DROP TABLE archived_sessions; DROP TABLE archive_shards; PRAGMA user_version = 7;";
 
 /// Read a raw connection's single value as text-ish debug form.

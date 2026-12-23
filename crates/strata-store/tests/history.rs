@@ -347,7 +347,7 @@ fn a_path_finds_the_lists_of_a_store_from_before_they_were_shared() {
     let store = env.open();
     let (s, found) = shared_lists(&env, &store);
     store.close().unwrap();
-    bare(&env.db()).execute_batch(TO_V8).unwrap();
+    bare(&env.db()).execute_batch(&back_to(8)).unwrap();
     let old = Store::open_read_only(&env.root).unwrap();
     assert_eq!(by_paths(&old, &s), found);
 }
@@ -740,7 +740,7 @@ fn a_store_from_before_archives_reads_without_its_index() {
     record(&store, &sid(), manual("m"), vec![]);
     store.close().unwrap();
     bare(&env.db())
-        .execute_batch(&format!("PRAGMA foreign_keys = 1; {TO_V8} {TO_V7}"))
+        .execute_batch(&format!("PRAGMA foreign_keys = 1; {}", back_to(7)))
         .unwrap();
 
     let ro = Store::open_read_only(&env.root).unwrap();

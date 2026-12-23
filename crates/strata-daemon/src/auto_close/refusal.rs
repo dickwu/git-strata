@@ -242,6 +242,29 @@ impl Refusals {
             lines,
         );
     }
+
+    /// Clause 8: a strict plan that needs the session is not finished. The flat
+    /// keys name the first, `plans` every one: `{plan, repos, state}`.
+    pub(super) fn add_plans(&mut self, plans: &[Value]) {
+        let Some(first) = plans.first() else { return };
+        let mut detail = first.clone();
+        detail["plans"] = json!(plans);
+        let lines = plans.iter().map(plan_line).collect();
+        self.add("plan_pending", detail, lines);
+    }
+}
+
+fn plan_line(item: &Value) -> String {
+    let (plan, repos) = (text(item, "plan"), strs(&item["repos"]).join(", "));
+    match text(item, "state") {
+        "not_started" => format!(
+            "{repos}: plan {plan} has not published it yet; `git-strata publish --plan {plan}` does"
+        ),
+        "running" => format!("{repos}: plan {plan} is being published"),
+        _ => format!(
+            "{repos}: what plan {plan} did is not known yet; `git-strata publish status {plan}` tells"
+        ),
+    }
 }
 
 fn outstanding_line(item: &Value, s: &SessionId) -> String {
