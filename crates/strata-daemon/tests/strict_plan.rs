@@ -16,7 +16,7 @@ use strata_daemon::handlers::catch_up_pass;
 use strata_daemon::main_sync;
 use strata_publish::PublishFault;
 use support::close::new_only;
-use support::snap::{call, ok, refused, with_server, write};
+use support::snap::{call, create, ok, one, refused, with_server, write};
 use support::*;
 
 #[test]
@@ -416,5 +416,33 @@ fn a_request_that_cannot_be_planned_leaves_no_plan() {
         let one = json!({ "plan": "plan-abcdefgh" });
         let reply = call(server, "publish_status", one);
         assert_eq!(refused(&reply), ("InvalidInput", "no_such_plan"));
+    });
+}
+
+/// What a session publishes itself moves it, also while it has forks. The plan
+/// ends like any other, and the fork stays on the base it was made on.
+#[test]
+fn a_plan_of_a_session_with_a_fork_moves_only_the_session() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let parent = new_only(server, &["tool"]);
+        write(&core, &parent, "tool", "planned\n");
+        let made = ok(call(server, "fork", one(&create(server, &parent))));
+        let fork = serde_json::from_value(made["manifest"]["id"].clone()).unwrap();
+        let head = |s| {
+            let session = core.store.session(s).unwrap().unwrap();
+            let ws = &session.manifest.repos[&repo_name("tool")];
+            ws.head.to_string()
+        };
+        let before = head(&fork);
+
+        let plan = prepare(server, &core, &parent, &["tool"]);
+        let out = ok(execute(server, &plan));
+        assert_eq!(out["state"], "done", "{out:#}");
+        let left = status(server, &plan)["repos"][0]["execution"].clone();
+        assert_eq!(left["steps"]["rebase"], "done", "{left:#}");
+        assert_eq!(left["commit"], json!(origin(&fx, "tool")));
+        assert_eq!((head(&parent), head(&fork)), (origin(&fx, "tool"), before));
     });
 }

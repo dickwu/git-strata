@@ -53,7 +53,8 @@ fn intent_state_err(id: &str, repo: &str, n: u64, state: &str, want: &str) -> St
 }
 
 fn conflicts_json(c: &[RepoPath]) -> String {
-    serde_json::to_string(&c.iter().map(RepoPath::as_str).collect::<Vec<_>>()).expect("string array")
+    serde_json::to_string(&c.iter().map(RepoPath::as_str).collect::<Vec<_>>())
+        .expect("string array")
 }
 
 fn conflicts_of(s: &str, what: &str) -> Result<Vec<RepoPath>> {
@@ -66,7 +67,10 @@ fn scene_of(s: Option<String>, what: &str) -> Result<Option<Value>> {
 }
 
 pub(crate) fn session_lifecycle(c: &Connection, id: &str) -> crate::sql::SqlResult<Option<String>> {
-    c.query_row("SELECT lifecycle FROM sessions WHERE id = ?1", [id], |r| r.get(0)).optional()
+    c.query_row("SELECT lifecycle FROM sessions WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .optional()
 }
 
 pub(crate) struct Ws {
@@ -79,7 +83,13 @@ pub(crate) fn workspace(c: &Connection, id: &str, repo: &str) -> crate::sql::Sql
     c.query_row(
         "SELECT tracked, generation, health FROM workspaces WHERE session = ?1 AND repo = ?2",
         [id, repo],
-        |r| Ok(Ws { tracked: r.get::<_, i64>(0)? == 1, generation: r.get(1)?, health: r.get(2)? }),
+        |r| {
+            Ok(Ws {
+                tracked: r.get::<_, i64>(0)? == 1,
+                generation: r.get(1)?,
+                health: r.get(2)?,
+            })
+        },
     )
     .optional()
 }
@@ -93,7 +103,12 @@ struct IntentRow {
     old_tree: Option<String>,
 }
 
-fn intent(c: &Connection, id: &str, repo: &str, n: i64) -> crate::sql::SqlResult<Option<IntentRow>> {
+fn intent(
+    c: &Connection,
+    id: &str,
+    repo: &str,
+    n: i64,
+) -> crate::sql::SqlResult<Option<IntentRow>> {
     c.query_row(
         "SELECT state, conflicts, to_tree, to_deps, head, old_tree FROM move_intents \
          WHERE session = ?1 AND repo = ?2 AND n = ?3",
@@ -112,15 +127,26 @@ fn intent(c: &Connection, id: &str, repo: &str, n: i64) -> crate::sql::SqlResult
     .optional()
 }
 
-pub(crate) fn base_gen_id(c: &Connection, repo: &str, tree: &str, deps: &str) -> crate::sql::SqlResult<Option<i64>> {
-    c.query_row("SELECT id FROM base_gens WHERE repo = ?1 AND tree = ?2 AND deps = ?3", [repo, tree, deps], |r| r.get(0))
-        .optional()
+pub(crate) fn base_gen_id(
+    c: &Connection,
+    repo: &str,
+    tree: &str,
+    deps: &str,
+) -> crate::sql::SqlResult<Option<i64>> {
+    c.query_row(
+        "SELECT id FROM base_gens WHERE repo = ?1 AND tree = ?2 AND deps = ?3",
+        [repo, tree, deps],
+        |r| r.get(0),
+    )
+    .optional()
 }
 
 fn base_gen_missing(repo: &str, tree: &str, deps: &str) -> StrataError {
     err(
         Code::Corrupt,
-        format!("the target base generation {repo}/{tree}/{deps} of an open move intent has no row"),
+        format!(
+            "the target base generation {repo}/{tree}/{deps} of an open move intent has no row"
+        ),
         json!({ "reason": "base_gen_missing", "repo": repo, "tree": tree, "deps": deps }),
     )
 }
@@ -172,7 +198,10 @@ impl Store {
 
     /// `<root>/sessions/<id>`, as configured (the text callers use).
     pub(crate) fn session_root_text(&self, id: &str) -> Result<String> {
-        Ok(format!("{}/sessions/{id}", path_text(&self.root, "root")?.trim_end_matches('/')))
+        Ok(format!(
+            "{}/sessions/{id}",
+            path_text(&self.root, "root")?.trim_end_matches('/')
+        ))
     }
 
     /// `p` = `<root>/sessions/<id>/<name>` with `<name>` one component;
@@ -181,7 +210,12 @@ impl Store {
         let t = p.to_str()?;
         let prefix = self.session_root_text(id).ok()?;
         let name = t.strip_prefix(&prefix)?.strip_prefix('/')?;
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        if name.is_empty()
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\0')
+        {
             return None;
         }
         Some((t, name))
@@ -190,17 +224,31 @@ impl Store {
 
 /// `p` is a one-component child of the session root that is not a workspace
 /// directory; returns its text.
-fn staging_shape<'a>(s: &Store, c: &Connection, id: &str, p: &'a Path, field: &str, op: &'static str) -> Result<&'a str> {
+fn staging_shape<'a>(
+    s: &Store,
+    c: &Connection,
+    id: &str,
+    p: &'a Path,
+    field: &str,
+    op: &'static str,
+) -> Result<&'a str> {
     let bad = || {
         err(
             Code::InvalidInput,
-            format!("{field} must be <root>/sessions/{id}/<name>, not a workspace directory: {}", p.display()),
+            format!(
+                "{field} must be <root>/sessions/{id}/<name>, not a workspace directory: {}",
+                p.display()
+            ),
             json!({ "field": field, "reason": "staging_shape", "path": p.to_string_lossy() }),
         )
     };
     let (text, name) = s.session_child(id, p).ok_or_else(bad)?;
     let is_ws: bool = c
-        .query_row("SELECT EXISTS (SELECT 1 FROM workspaces WHERE session = ?1 AND repo = ?2)", [id, name], |r| r.get(0))
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM workspaces WHERE session = ?1 AND repo = ?2)",
+            [id, name],
+            |r| r.get(0),
+        )
         .map_err(w(op))?;
     if is_ws {
         return Err(bad());
@@ -212,7 +260,12 @@ fn allowed_edge(from: Lifecycle, to: Lifecycle) -> bool {
     use Lifecycle::*;
     matches!(
         (from, to),
-        (Creating, Active) | (Creating, Unknown) | (Active, Removing) | (Removing, Removed) | (Removing, Unknown) | (Unknown, Removing)
+        (Creating, Active)
+            | (Creating, Unknown)
+            | (Active, Removing)
+            | (Removing, Removed)
+            | (Removing, Unknown)
+            | (Unknown, Removing)
     )
 }
 
@@ -260,19 +313,27 @@ fn intent_row(r: &Row) -> crate::sql::SqlResult<Result<MoveIntent>> {
     Ok((|| {
         let state = move_state_of(&state)?;
         if n < 2 || matches!(state, MoveState::Preparing | MoveState::Swapping) != ended.is_none() {
-            return Err(bad_row(format!("move intent {session}/{repo}/{n}: state and columns disagree")));
+            return Err(bad_row(format!(
+                "move intent {session}/{repo}/{n}: state and columns disagree"
+            )));
         }
         let repo: RepoName = parse(repo, "repo")?;
         Ok(MoveIntent {
             session: parse(session, "session id")?,
             n: n as u64,
-            to: BaseGen { repo: repo.clone(), tree: parse(to_tree, "tree")?, deps: parse(to_deps, "deps set id")? },
+            to: BaseGen {
+                repo: repo.clone(),
+                tree: parse(to_tree, "tree")?,
+                deps: parse(to_deps, "deps set id")?,
+            },
             repo,
             head: parse(head, "commit")?,
             staging: pathbuf(staging),
             phase,
             state,
-            conflicts: conflicts.map(|c| conflicts_of(&c, "move_intents.conflicts")).transpose()?,
+            conflicts: conflicts
+                .map(|c| conflicts_of(&c, "move_intents.conflicts"))
+                .transpose()?,
             old_tree: old_tree.map(pathbuf),
             started: time(started),
             ended: opt_time(ended),
@@ -280,7 +341,12 @@ fn intent_row(r: &Row) -> crate::sql::SqlResult<Result<MoveIntent>> {
     })())
 }
 
-fn collect<T>(c: &Connection, q: &str, p: impl crate::sql::Params, f: fn(&Row) -> crate::sql::SqlResult<Result<T>>) -> Result<Vec<T>> {
+fn collect<T>(
+    c: &Connection,
+    q: &str,
+    p: impl crate::sql::Params,
+    f: fn(&Row) -> crate::sql::SqlResult<Result<T>>,
+) -> Result<Vec<T>> {
     let mut st = c.prepare(q).map_err(sql_read)?;
     let rows = st.query_map(p, f).map_err(sql_read)?;
     let mut out = Vec::new();
@@ -305,7 +371,9 @@ struct SessionRow {
 fn session_rows(c: &Connection, id: Option<&str>) -> Result<Vec<SessionRow>> {
     // A read-only handle may meet a v1 store (daemon not yet upgraded) or
     // see it migrate under it: ask this transaction's snapshot.
-    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(sql_read)?;
+    let v: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .map_err(sql_read)?;
     let agent = if v >= 2 { "agent" } else { "NULL" };
     let mut st = c
         .prepare(&format!(
@@ -334,7 +402,10 @@ fn session_rows(c: &Connection, id: Option<&str>) -> Result<Vec<SessionRow>> {
 fn load_session(c: &Connection, s: SessionRow) -> Result<SessionRecord> {
     let lifecycle = lifecycle_of(&s.lifecycle)?;
     if (lifecycle == Lifecycle::Removed) != s.removed.is_some() {
-        return Err(bad_row(format!("session {}: lifecycle and removed_ns disagree", s.id)));
+        return Err(bad_row(format!(
+            "session {}: lifecycle and removed_ns disagree",
+            s.id
+        )));
     }
     let mut seeds: BTreeMap<String, Vec<SeedRow>> = BTreeMap::new();
     for (repo, seed) in collect(
@@ -352,10 +423,32 @@ fn load_session(c: &Connection, s: SessionRow) -> Result<SessionRecord> {
              WHERE w.session = ?1 ORDER BY w.repo",
         )
         .map_err(sql_read)?;
-    type WsTuple = (String, Option<String>, Option<String>, String, String, i64, i64, String, Option<String>, String);
+    type WsTuple = (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        i64,
+        i64,
+        String,
+        Option<String>,
+        String,
+    );
     let rows: Vec<WsTuple> = st
         .query_map([&s.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
         })
         .map_err(sql_read)?
         .collect::<crate::sql::SqlResult<_>>()
@@ -364,18 +457,28 @@ fn load_session(c: &Connection, s: SessionRow) -> Result<SessionRecord> {
     let mut workspaces = BTreeMap::new();
     for (repo, tree, deps, head, path, tracked, generation, health, scene, conflicts) in rows {
         let (Some(tree), Some(deps)) = (tree, deps) else {
-            return Err(bad_row(format!("workspace {}/{repo}: its base generation has no row", s.id)));
+            return Err(bad_row(format!(
+                "workspace {}/{repo}: its base generation has no row",
+                s.id
+            )));
         };
         let name: RepoName = parse(repo.clone(), "repo")?;
         let health = health_of(&health)?;
         let scene = scene_of(scene, "workspaces.scene")?;
         if health == Health::Unknown && scene.is_none() {
-            return Err(bad_row(format!("workspace {}/{repo}: unknown health without a scene", s.id)));
+            return Err(bad_row(format!(
+                "workspace {}/{repo}: unknown health without a scene",
+                s.id
+            )));
         }
         repos.insert(
             name.clone(),
             WorkspaceState {
-                base: BaseGen { repo: name.clone(), tree: parse(tree, "tree")?, deps: parse(deps, "deps set id")? },
+                base: BaseGen {
+                    repo: name.clone(),
+                    tree: parse(tree, "tree")?,
+                    deps: parse(deps, "deps set id")?,
+                },
                 head: parse(head, "commit")?,
                 path: pathbuf(path),
                 tracked: tracked == 1,
@@ -397,7 +500,17 @@ fn load_session(c: &Connection, s: SessionRow) -> Result<SessionRecord> {
         );
     }
     Ok(SessionRecord {
-        manifest: SessionManifest { id: parse(s.id, "session id")?, ticket: s.ticket, agent: s.agent.map(AgentName::try_from).transpose().map_err(|e| bad_row(format!("sessions.agent: {}", e.message)))?, root: pathbuf(s.root), repos },
+        manifest: SessionManifest {
+            id: parse(s.id, "session id")?,
+            ticket: s.ticket,
+            agent: s
+                .agent
+                .map(AgentName::try_from)
+                .transpose()
+                .map_err(|e| bad_row(format!("sessions.agent: {}", e.message)))?,
+            root: pathbuf(s.root),
+            repos,
+        },
         lifecycle,
         created: time(s.created),
         removed: opt_time(s.removed),
@@ -421,6 +534,18 @@ impl Store {
         at: SystemTime,
         policy: Option<&crate::DevPortsPolicy>,
     ) -> Result<()> {
+        self.create_session_and(manifest, at, policy, |_| Ok(()))
+    }
+
+    /// The rows of a new session, and in the same commit whatever `then`
+    /// writes for it. `then` sees those rows, and its refusal undoes them.
+    pub(crate) fn create_session_and<T>(
+        &self,
+        manifest: &SessionManifest,
+        at: SystemTime,
+        policy: Option<&crate::DevPortsPolicy>,
+        then: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
         const OP: &str = "create_session";
         self.writable()?;
         let id = manifest.id.as_str();
@@ -501,7 +626,7 @@ impl Store {
                 .map_err(w(OP))?;
                 crate::devports::lease_new(c, policy, id, repo).map_err(w(OP))?;
             }
-            Ok(Tx::Commit(()))
+            Ok(Tx::Commit(then(c)?))
         })
     }
 
@@ -637,16 +762,29 @@ impl Store {
         self.writable()?;
         let id = id.as_str();
         self.write(OP, |c| {
-            let lc = session_lifecycle(c, id).map_err(w(OP))?.ok_or_else(|| no_such_session(id))?;
+            let lc = session_lifecycle(c, id)
+                .map_err(w(OP))?
+                .ok_or_else(|| no_such_session(id))?;
             if lc != "creating" && lc != "removing" {
                 return Err(lifecycle_err(id, &lc, "creating or removing"));
             }
-            c.execute("UPDATE sessions SET phase = ?2 WHERE id = ?1", params![id, phase]).map_err(w(OP))?;
+            c.execute(
+                "UPDATE sessions SET phase = ?2 WHERE id = ?1",
+                params![id, phase],
+            )
+            .map_err(w(OP))?;
             Ok(Tx::Commit(()))
         })
     }
 
-    pub fn set_lifecycle(&self, id: &SessionId, from: Lifecycle, to: Lifecycle, scene: Option<&Value>, at: SystemTime) -> Result<bool> {
+    pub fn set_lifecycle(
+        &self,
+        id: &SessionId,
+        from: Lifecycle,
+        to: Lifecycle,
+        scene: Option<&Value>,
+        at: SystemTime,
+    ) -> Result<bool> {
         const OP: &str = "set_lifecycle";
         self.writable()?;
         if !allowed_edge(from, to) {
@@ -664,7 +802,11 @@ impl Store {
             ));
         }
         let scene = scene.map(|s| to_json(s, "scene")).transpose()?;
-        let removed = if to == Lifecycle::Removed { Some(ns(at, "at")?) } else { None };
+        let removed = if to == Lifecycle::Removed {
+            Some(ns(at, "at")?)
+        } else {
+            None
+        };
         let id = id.as_str();
         self.write(OP, |c| {
             let n = c
@@ -679,16 +821,22 @@ impl Store {
             if n == 1 {
                 if to == Lifecycle::Removed {
                     // store.md §4.4a: a removed session's dev ports are free again.
-                    c.execute("DELETE FROM dev_ports WHERE session = ?1", [id]).map_err(w(OP))?;
+                    c.execute("DELETE FROM dev_ports WHERE session = ?1", [id])
+                        .map_err(w(OP))?;
                     // rm-followups §2.2 R2 / §1.3: the last rm outcome and any
                     // deferred rebase go with the session, in this transaction.
-                    c.execute("DELETE FROM rm_attempts WHERE session = ?1", [id]).map_err(w(OP))?;
-                    c.execute("DELETE FROM rebase_pending WHERE session = ?1", [id]).map_err(w(OP))?;
-                    c.execute("DELETE FROM sync_report WHERE session = ?1", [id]).map_err(w(OP))?;
+                    c.execute("DELETE FROM rm_attempts WHERE session = ?1", [id])
+                        .map_err(w(OP))?;
+                    c.execute("DELETE FROM rebase_pending WHERE session = ?1", [id])
+                        .map_err(w(OP))?;
+                    c.execute("DELETE FROM sync_report WHERE session = ?1", [id])
+                        .map_err(w(OP))?;
                 }
                 return Ok(Tx::Commit(true));
             }
-            session_lifecycle(c, id).map_err(w(OP))?.ok_or_else(|| no_such_session(id))?;
+            session_lifecycle(c, id)
+                .map_err(w(OP))?
+                .ok_or_else(|| no_such_session(id))?;
             Ok(Tx::Rollback(false))
         })
     }
@@ -701,7 +849,10 @@ impl Store {
             rows.push((
                 s.path.as_str(),
                 path_text(&s.source, "source")?,
-                s.link.as_deref().map(|l| path_text(l, "link")).transpose()?,
+                s.link
+                    .as_deref()
+                    .map(|l| path_text(l, "link"))
+                    .transpose()?,
                 int(s.size, "size")?,
                 ns(s.source_mtime, "source_mtime")?,
                 ns(s.copied, "copied")?,
@@ -747,7 +898,15 @@ impl Store {
         })
     }
 
-    pub fn begin_move(&self, id: &SessionId, repo: &RepoName, to: &BaseGen, head: &CommitOid, staging: &Path, at: SystemTime) -> Result<u64> {
+    pub fn begin_move(
+        &self,
+        id: &SessionId,
+        repo: &RepoName,
+        to: &BaseGen,
+        head: &CommitOid,
+        staging: &Path,
+        at: SystemTime,
+    ) -> Result<u64> {
         self.begin_move_with(id, repo, to, head, staging, at, None)
     }
 
@@ -764,7 +923,16 @@ impl Store {
         at: SystemTime,
         baseline: Option<&crate::MoveBaseline>,
     ) -> Result<u64> {
-        self.begin_move_with_policy(id, repo, to, head, staging, at, baseline, crate::MoveActivityPolicy::Auto)
+        self.begin_move_with_policy(
+            id,
+            repo,
+            to,
+            head,
+            staging,
+            at,
+            baseline,
+            crate::MoveActivityPolicy::Auto,
+        )
     }
 
     /// Begin a move with its activity policy recorded in the same transaction.
@@ -844,17 +1012,34 @@ impl Store {
         })
     }
 
-    pub fn set_move_phase(&self, id: &SessionId, repo: &RepoName, n: u64, phase: &str) -> Result<()> {
+    pub fn set_move_phase(
+        &self,
+        id: &SessionId,
+        repo: &RepoName,
+        n: u64,
+        phase: &str,
+    ) -> Result<()> {
         const OP: &str = "set_move_phase";
         self.writable()?;
         let (id, repo, ni) = (id.as_str(), repo.as_str(), n_int(n)?);
         self.write(OP, |c| {
-            let it = intent(c, id, repo, ni).map_err(w(OP))?.ok_or_else(|| no_such_intent(id, repo, n))?;
+            let it = intent(c, id, repo, ni)
+                .map_err(w(OP))?
+                .ok_or_else(|| no_such_intent(id, repo, n))?;
             if it.state != "preparing" && it.state != "swapping" {
-                return Err(intent_state_err(id, repo, n, &it.state, "preparing or swapping"));
+                return Err(intent_state_err(
+                    id,
+                    repo,
+                    n,
+                    &it.state,
+                    "preparing or swapping",
+                ));
             }
-            c.execute("UPDATE move_intents SET phase = ?4 WHERE session = ?1 AND repo = ?2 AND n = ?3", params![id, repo, ni, phase])
-                .map_err(w(OP))?;
+            c.execute(
+                "UPDATE move_intents SET phase = ?4 WHERE session = ?1 AND repo = ?2 AND n = ?3",
+                params![id, repo, ni, phase],
+            )
+            .map_err(w(OP))?;
             Ok(Tx::Commit(()))
         })
     }
@@ -872,7 +1057,12 @@ impl Store {
     ) -> Result<bool> {
         const OP: &str = "set_move_state";
         self.writable()?;
-        if from != MoveState::Preparing || !matches!(to, MoveState::Swapping | MoveState::Refused | MoveState::Abandoned) {
+        if from != MoveState::Preparing
+            || !matches!(
+                to,
+                MoveState::Swapping | MoveState::Refused | MoveState::Abandoned
+            )
+        {
             return Err(err(
                 Code::InvalidInput,
                 format!("move intent {from:?} → {to:?} is not allowed here"),
@@ -887,7 +1077,11 @@ impl Store {
             ));
         }
         let conflicts = conflicts.map(conflicts_json);
-        let ended = if to == MoveState::Swapping { None } else { Some(ns(at, "at")?) };
+        let ended = if to == MoveState::Swapping {
+            None
+        } else {
+            Some(ns(at, "at")?)
+        };
         let (id, repo, ni) = (id.as_str(), repo.as_str(), n_int(n)?);
         self.write(OP, |c| {
             intent(c, id, repo, ni).map_err(w(OP))?.ok_or_else(|| no_such_intent(id, repo, n))?;
@@ -896,6 +1090,7 @@ impl Store {
                 if lc != "active" {
                     return Err(lifecycle_err(id, &lc, "active"));
                 }
+                crate::forks::refuse_held_move(c, id, repo, ni)?;
             }
             let k = c
                 .execute(
@@ -908,7 +1103,14 @@ impl Store {
         })
     }
 
-    pub fn finish_move(&self, id: &SessionId, repo: &RepoName, n: u64, conflicts: &[RepoPath], at: SystemTime) -> Result<()> {
+    pub fn finish_move(
+        &self,
+        id: &SessionId,
+        repo: &RepoName,
+        n: u64,
+        conflicts: &[RepoPath],
+        at: SystemTime,
+    ) -> Result<()> {
         self.finish_move_consuming(id, repo, n, conflicts, at, None)
     }
 
@@ -961,7 +1163,14 @@ impl Store {
         })
     }
 
-    pub fn fail_move(&self, id: &SessionId, repo: &RepoName, n: u64, scene: &Value, at: SystemTime) -> Result<()> {
+    pub fn fail_move(
+        &self,
+        id: &SessionId,
+        repo: &RepoName,
+        n: u64,
+        scene: &Value,
+        at: SystemTime,
+    ) -> Result<()> {
         const OP: &str = "fail_move";
         self.writable()?;
         let at = ns(at, "at")?;
@@ -983,7 +1192,14 @@ impl Store {
         })
     }
 
-    pub fn resolve_move(&self, id: &SessionId, repo: &RepoName, n: u64, accept: bool, at: SystemTime) -> Result<()> {
+    pub fn resolve_move(
+        &self,
+        id: &SessionId,
+        repo: &RepoName,
+        n: u64,
+        accept: bool,
+        at: SystemTime,
+    ) -> Result<()> {
         const OP: &str = "resolve_move";
         self.writable()?;
         let at = ns(at, "at")?;
@@ -1050,12 +1266,17 @@ impl Store {
         self.writable()?;
         let (id, repo, ni) = (id.as_str(), repo.as_str(), n_int(n)?);
         self.write(OP, |c| {
-            let it = intent(c, id, repo, ni).map_err(w(OP))?.ok_or_else(|| no_such_intent(id, repo, n))?;
+            let it = intent(c, id, repo, ni)
+                .map_err(w(OP))?
+                .ok_or_else(|| no_such_intent(id, repo, n))?;
             if it.state != "done" {
                 return Err(intent_state_err(id, repo, n, &it.state, "done"));
             }
             if it.old_tree.is_some() {
-                return Err(invalid("old_tree_set", format!("move intent {n} of {id}/{repo} already has an old tree")));
+                return Err(invalid(
+                    "old_tree_set",
+                    format!("move intent {n} of {id}/{repo} already has an old tree"),
+                ));
             }
             let path = staging_shape(self, c, id, path, "path", OP)?;
             c.execute(
@@ -1074,16 +1295,24 @@ impl Store {
     }
 
     pub fn sessions(&self) -> Result<Vec<SessionRecord>> {
-        self.read(|c| session_rows(c, None)?.into_iter().map(|s| load_session(c, s)).collect())
+        self.read(|c| {
+            session_rows(c, None)?
+                .into_iter()
+                .map(|s| load_session(c, s))
+                .collect()
+        })
     }
 
     pub fn move_intents(&self, id: &SessionId) -> Result<Vec<MoveIntent>> {
-        let q = format!("SELECT {INTENT_COLS} FROM move_intents WHERE session = ?1 ORDER BY repo, n");
+        let q =
+            format!("SELECT {INTENT_COLS} FROM move_intents WHERE session = ?1 ORDER BY repo, n");
         self.read(|c| collect(c, &q, [id.as_str()], intent_row))
     }
 
     pub fn open_move_intents(&self) -> Result<Vec<MoveIntent>> {
-        let q = format!("SELECT {INTENT_COLS} FROM move_intents WHERE state IN ('preparing', 'swapping') ORDER BY session, repo, n");
+        let q = format!(
+            "SELECT {INTENT_COLS} FROM move_intents WHERE state IN ('preparing', 'swapping') ORDER BY session, repo, n"
+        );
         self.read(|c| collect(c, &q, [], intent_row))
     }
 }

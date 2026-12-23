@@ -412,7 +412,9 @@ fn hook_distinguishes_shared_files_from_confirmed_overlaps_and_respects_the_latc
     v["repos"]["tool"]["auto"]["reason"] = json!("conflicts");
     v["repos"]["tool"]["overlap_escalation_new"] = json!(true);
     let blocked = reason(&v).unwrap();
-    assert!(blocked.contains("Auto-sync blocked") && blocked.contains("Overlapping edits in src/b"));
+    assert!(
+        blocked.contains("Auto-sync blocked") && blocked.contains("Overlapping edits in src/b")
+    );
     assert_eq!(blocked.matches("git-strata sync").count(), 1);
     v["repos"]["tool"]["auto"]["escalation_new"] = json!(false);
     v["repos"]["tool"]["overlap_escalation_new"] = json!(false);
@@ -665,5 +667,36 @@ fn hook_silent_for_a_split_branch_repo() {
         let reason = reason_of(&v, done).expect("the hook speaks");
         assert!(reason.contains("non-following"), "{reason}");
         assert!(!reason.contains("git-strata sync"), "{reason}");
+    }
+}
+
+/// A session with forks is not told that main moved. When its own publish
+/// cannot move it, the daemon sends the command, and the hook passes it on.
+#[test]
+fn hook_offers_the_sync_to_a_session_held_by_its_forks_only_when_its_own_move_is_stuck() {
+    let mut v = data(Some(3), true)["upstream"].clone();
+    let tool = &mut v["repos"]["tool"];
+    tool["following"] = json!(false);
+    tool["held_by_forks"] = json!(true);
+    tool.as_object_mut().unwrap().remove("fix");
+    assert_eq!(reason_of(&v, false), None);
+
+    let command = "cd ~ && git-strata sync --session s-abcdefgh --repo tool";
+    v["repos"]["tool"]["fix"] = json!(command);
+    v["repos"]["tool"]["auto"] = escalated_auto();
+    let conflicts = json!({ "paths": ["src/a.rs"], "count": 1 });
+    for blocked in [false, true] {
+        if blocked {
+            let auto = &mut v["repos"]["tool"]["auto"];
+            auto["reason"] = json!("conflicts");
+            auto["detail"] = conflicts.clone();
+        }
+        let reason = reason_of(&v, false).expect("the hook speaks");
+        assert!(
+            reason.contains("cd ~ && git-strata sync --session"),
+            "{reason}"
+        );
+        assert!(!reason.contains("non-following"), "{reason}");
+        assert!(!reason.contains("main moved"), "{reason}");
     }
 }

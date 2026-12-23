@@ -57,7 +57,7 @@ gitio 是 strata 里唯一起 git 子进程的模块。它从 tgrep 借了两段
 | 调用方 | 用到 |
 | --- | --- |
 | daemon | `open`、`repo_id`。加载配置时检查每个 `path` 是工作树根、两张表不是同一个 `RepoId`（config.md §4.3） |
-| session | `fetch`、`read_ref`、`is_ancestor`、`merge_base`、`tree_of`、`tree_contains`（种子文件"在基线 tree 里未被跟踪"，config.md §4.3）、`tree_has_file`（`rm` 判已发布的删除，session.md §5.6 第 4.2 步，D57）、`export_tree`（在锁外导出到自己的基线暂存）、`ensure_shadow`（只在 `new`）、`shadow_at`（此后与 daemon 重启后）、`attach_worktree`、`update_ref` 与 `delete_ref`（pin ref 的比较并交换）、`is_ignored`、`is_ignored_in_export`（工作区建好之前判显式种子，session.md @853fdf8 §2 的上游要求）、`worktree_gitdir`（`resolve_failed_move` 核对失败的移动留下的现场，session.md @cec336b §2 的上游要求）；`shadow_drift`（status 的告警；fix round 4 起多一个参数 `workspace`，pre-push 守卫按 git 在工作区里的有效 hooks 目录判断，review M3）；`read_index`（`move_workspace` 第 13.2 步取工作区的 `ignorecase`，session.md @5797ee8 §5.7）与 `repo_id`（`RepoId` 就是 `git.repo_id()`，session.md @5797ee8 §4.4），这两项是 re-review r5 对照 session 补上的 |
+| session | `fetch`、`read_ref`、`is_ancestor`、`merge_base`、`tree_of`、`tree_contains`（种子文件"在基线 tree 里未被跟踪"，config.md §4.3）、`tree_has_file`（`rm` 判已发布的删除，session.md §5.6 第 4.2 步，D57）、`export_tree`（在锁外导出到自己的基线暂存）、`ensure_shadow`（只在 `new`）、`shadow_at`（此后与 daemon 重启后）、`attach_worktree`、`update_ref` 与 `delete_ref`（pin ref 的比较并交换）、`is_ignored`、`is_ignored_in_export`（工作区建好之前判显式种子，session.md @853fdf8 §2 的上游要求）、`worktree_gitdir`（`resolve_failed_move` 核对失败的移动留下的现场，session.md @cec336b §2 的上游要求）；`shadow_drift`（status 的告警；fix round 4 起多一个参数 `workspace`，pre-push 守卫按 git 在工作区里的有效 hooks 目录判断，review M3）；`read_index`（`move_workspace` 第 13.2 步取工作区的 `ignorecase`，session.md @5797ee8 §5.7）与 `repo_id`（`RepoId` 就是 `git.repo_id()`，session.md @5797ee8 §4.4），这两项是 re-review r5 对照 session 补上的；`main_ignorecase`（`work_since` 比较分叉，session.md「Comparing forks」） |
 | deps | `is_ignored`、`tree_of`；`read_ref` 与 `remote_ref`（`main_tip` 读 origin 默认分支的跟踪 ref 与发布链）、`is_ancestor`（只在 `main_tip` 里判断发布链是否领先 origin，design §6.7 的钉基线规则）。按 deps.md @22e1fac §2 的 gitio 行与 §3 的 `main_tip` 行 |
 | overlay | `read_index`、`is_ignored`（增量点查与全量对账用同一个函数）、`merge3`（`rebase` 用） |
 | publish | `fetch`、`read_ref`、`is_ancestor`、`merge_base`、`tree_of`、`export_tree`、`attach_staging`、`stage`、`commit_tree`、`update_ref`、`push`、`merge3`、`is_binary` |
@@ -255,6 +255,10 @@ impl Git {
     /// NotDirectory（tree_dir 是符号链接或不是目录）；IsDirectory（`.git` 是目录）；
     /// NotFile（`.git` 是符号链接、FIFO、socket 或设备）；Unknown（读不了）。
     pub fn worktree_gitdir(&self, tree_dir: &Path) -> Result<Option<PathBuf>>;
+    /// 把工作区里的 `paths` 按磁盘上的样子放进它自己的 index，被忽略的也放（同 `git add --force`）；index 的其余条目不动。
+    /// 只给还没有人用的新工作区（session 的 fork 用它还原父会话暂存过的文件）。
+    /// Code：InvalidInput（`worktree` 是人的 checkout，detail.reason = "human-worktree"）；Unknown（路径不存在、index 的锁被占着、git 失败）。
+    pub fn track(&self, worktree: &Path, paths: &[RepoPath]) -> Result<()>;
     /// 按检入方向的过滤器把 `paths` 的当前状态写进 staging 树自己的 index，再 write-tree（§5.9）：
     /// 是文件或符号链接的写入，不存在或是目录的删除，其余路径保持 index 原样。
     /// Code：InvalidInput（不是 attach_staging 接到本仓库的 staging 树）；NotFile（FIFO、socket、设备）；Unknown。
@@ -294,6 +298,9 @@ impl Git {
     /// Code：NoSuchPath（没有 .git）；InvalidInput（worktree 属于别的仓库）；NotText；Unsupported（sparse index）；
     /// Unknown（index 不存在为 detail.reason = "no-index"；index、gitfile、`commondir`、config 读不了、不是普通文件（G11）或格式坏）。
     pub fn read_index(&self, worktree: &Path) -> Result<IndexInfo>;
+    /// 主 checkout 的 `core.ignorecase`。只读 `<common>/config`，不读它的 index：那里可能是 sparse index，也可能没有。
+    /// Code：Unknown（config 读不了、不是普通文件或格式坏）。
+    pub fn main_ignorecase(&self) -> Result<bool>;
     /// git 在这个 worktree 里会不会忽略这个路径（§5.8）。已跟踪的永远是 false；目录按规则回答，目录本身从不算已跟踪。
     /// Code：read_index 的那些；Unknown（规则文件读不了或不是普通文件，G11：工作树里的 `.gitignore` 是符号链接或目录时
     /// 当作没有；全局排除文件的查询超时）。
@@ -617,6 +624,7 @@ module-rulings Addendum 2 定了接法：**每个会话、每个 repo 一个影�
 | `attach_worktree` 第 2、3 步 | 每次 `move_workspace` | `worktrees/`（不存在时）、`worktrees/<n>/` 与其中的 `commondir`、`gitdir`、`locked`、`HEAD`、`index` | gitio 自己经 apfs 的 rooted 函数写，根是影子仓库目录；`index` 是 `tree_dir/.git/index` 的副本。被换上的符号链接在写之前就得 `NotDirectory`，写不到影子仓库外 |
 | `attach_worktree` 第 3 步的 `read-tree`、`update-index --refresh` | 同上 | git 自己什么都不写：`--git-dir` 是影子仓库，git 只读它，index 在 `tree_dir/.git/` 下。refresh 跑的 clean 过滤器以影子仓库为 `GIT_DIR`：配了 git-lfs 时它按路径往影子仓库的 `lfs/` 下写对象缓存（re-review r4 的 N3；导出时写的是主 checkout 的那份，§5.5 第 4 步），见下面剩下的暴露 (2)。没有 §5.1 关掉的两样时，git 会跑影子仓库 `hooks/` 里的 `post-index-change`，还会在影子仓库里建 `fsmonitor--daemon.ipc`（用户级 `core.fsmonitor = true` 时），两样都实测过 | 影子仓库整个被换成指向别处的链接时，git 读的是链接指向的仓库，仍然只写 `tree_dir/.git/` 下的临时 index |
 | `attach_worktree` 第 5 步 | 同上 | 什么都不写 | `open_rooted` 拿只读句柄再 `fsync` |
+| `track` 的 `update-index --add` | `fork`，会话还没建完、没有交给任何人 | 该工作区管理目录里的 `index`，以及所加文件的 blob | git 自己写，持 `index.lock` |
 | `shadow_drift`（三次子进程）、`is_ignored` 的全局排除文件查询、`read_index` 与 `is_ignored` 的直接读 | status、overlay | 什么都不写 | 只读；读影子仓库 config 的子进程有 10 s 超时（§5.1），直接读都经 `open_rooted_file`，放进来的 FIFO 不会挂住（G11） |
 | ref、reflog、对象、config | — | 一个都不写：pin ref 在主 checkout（§4.1），`update_ref`、`delete_ref` 只对主 checkout 的 common dir；`stage`、`commit_tree` 写主对象库；gitio 没有修影子仓库的函数 | "影子仓库的 `refs/` 被换成符号链接，把一次 ref 更新引进主 checkout"这一类因此不会发生。T13 若决定重新钉住 hooksPath（module-rulings 的 T13 条），gitio 另加一个函数，同样经 rooted 函数、守 git 自己的 `config.lock` 协议：`create_file_rooted(shadow, config.lock)`（`O_EXCL` 就是锁）写好新内容，`rename_rooted(…, RenameMode::Swap)` 与 `config` 对换，再 `remove_rooted` 掉换下来的旧内容（apfs 没有覆盖式的改名，re-review r4）。它只修好被改或被删的钉子，include、`extensions.*`、`config.worktree`、gitfile 或换掉的 hooks 目录造成的失效修不了 |
 
@@ -1365,6 +1373,16 @@ budget. `merge3` searches without a limit, as before.
 each side, `None` where a tree has no file. It reads tree objects only
 (`diff-tree -r --raw --no-renames`), so no attribute, filter or rename detection
 takes part. A strict publish plan keeps the result for review.
+
+### Line changes
+
+`line_changes(old, new) -> Option<Vec<LineChange>>` gives the runs of lines in which
+one text differs from another, in file order, as the diff behind `merge3` finds them.
+`line_count(old, new) -> Option<LineCount>` only counts the lines `added` and
+`removed`, without building the runs; the two always agree. Both are `None` when one
+of the texts is binary (`is_binary`), and when the texts are more than 20,000 added
+and removed lines apart, since the diff takes time in proportion to the square of
+that. Line numbers count as in `Hunk`. Tests: the unit tests in `src/lines.rs`.
 
 
 ## Fixture Git subprocesses

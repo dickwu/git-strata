@@ -8,6 +8,7 @@ pub mod agent;
 mod archive;
 pub mod args;
 pub mod cmds;
+mod compare;
 pub mod confirm;
 pub mod ctx;
 mod cwd_guard;
@@ -16,12 +17,14 @@ mod doctor;
 pub mod env;
 pub mod envelope;
 mod flow;
+mod fork;
 mod handoff;
 mod help;
 mod history;
 pub mod interrupt;
 pub mod launch;
 pub mod local;
+mod merge;
 mod publish_plan;
 mod reload;
 pub mod ro;
@@ -236,6 +239,9 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::History(cmd) => history::run(&ctx, cmd),
         Cmd::Doctor(args) => doctor::run(&ctx, &args),
         Cmd::Snapshot(cmd) => snapshot::run(&ctx, cmd),
+        Cmd::Fork(args) => fork::run(&ctx, &args),
+        Cmd::Compare(args) => compare::run(&ctx, &args),
+        Cmd::Merge(args) => merge::run(&ctx, &args),
         Cmd::Deps(DepsCmd::Approve { id, sessions, cwd }) => {
             c::deps_approve_with_cwd(&ctx, &id, &sessions, &cwd)
         }

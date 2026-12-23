@@ -103,7 +103,8 @@ fn rows_of(db: &Path, id: &SessionId) -> BTreeMap<String, BTreeSet<String>> {
     out
 }
 
-/// Give a removed session a row in every table that can hold one.
+/// Give a removed session a row in every table that is archived. What only the
+/// hot store has (forks, merges, snapshots) is in `merges.rs`.
 fn fill_every_table(env: &Env, s: &Store, id: &str, blob: &BlobId) -> SessionId {
     let sid = make_session(env, s, id, Some("FULL"), utc_time(JAN));
     let cp = record_cp(s, &sid, "first", blob, utc_time(JAN));

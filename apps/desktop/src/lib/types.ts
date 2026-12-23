@@ -51,7 +51,7 @@ export type DaemonActivity = ActivityBase &
   (
     | {
         kind: 'move';
-        cause: 'catch_up' | 'publish' | 'sync' | 'deps' | 'replay';
+        cause: 'catch_up' | 'publish' | 'sync' | 'deps' | 'replay' | 'merge';
         phase: 'checkpoint' | 'prepare' | 'recheck' | 'swap' | 'pin' | 'record' | 'old_tree' | null;
       }
     | { kind: 'deps_rollout'; sessions: number; done: number }
@@ -312,6 +312,8 @@ export interface UpstreamRepo {
   unchecked?: boolean;
   capped?: boolean;
   following?: boolean;
+  /** The repo follows main, but this session does not while it has forks. */
+  held_by_forks?: boolean;
   diverged?: boolean;
   unpublished?: boolean;
   main?: { head: string; tree: string } | null;
@@ -417,6 +419,10 @@ export interface SessionEntry {
     workspaces: Record<string, Workspace>;
     scene?: unknown;
     upstream?: Upstream;
+    /** Only on a fork: the session and the snapshot it was made from. */
+    forked_from?: { session: string; snapshot: string };
+    /** Only on a session that has forks which are not removed. */
+    forks?: string[];
   };
 }
 

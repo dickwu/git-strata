@@ -146,6 +146,7 @@ describe('approve fixtures match the core wire (handlers.rs apply_step)', () => 
         'BaseAhead',
         'Drift',
         'Error',
+        'Fork',
         'NotReady',
         'OpenFiles',
         'OwnChange',
@@ -194,6 +195,7 @@ describe('approve fixtures match the core wire (handlers.rs apply_step)', () => 
             expect(typeOk('CommitOid', d.head, where)).toBe(true);
             expect(typeOk('CommitOid', d.target, where)).toBe(true);
           }
+          if (d.kind === 'Fork') expect(typeOk('SessionId', d.parent, where)).toBe(true);
           if (d.kind === 'Error') expect(CODES.has(String((d.error as J).code))).toBe(true);
         } else {
           // A failed move: the error's code plus its detail (or {message}).

@@ -32,6 +32,8 @@ pub struct Scene {
 #[serde(rename_all = "lowercase")]
 pub enum SceneOp {
     New,
+    /// `new` from a snapshot.
+    Fork,
     Move,
     Remove,
 }
@@ -40,6 +42,7 @@ impl SceneOp {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             SceneOp::New => "new",
+            SceneOp::Fork => "fork",
             SceneOp::Move => "move",
             SceneOp::Remove => "remove",
         }
@@ -49,8 +52,11 @@ impl SceneOp {
 /// A stored scene back as a `Scene`; a row that does not parse is `Corrupt`.
 pub(crate) fn scene_of(v: &Value, what: &str) -> Result<Scene> {
     serde_json::from_value(v.clone()).map_err(|e| {
-        StrataError::new(Code::Corrupt, format!("the stored {what} scene does not parse: {e}"))
-            .with_detail(json!({ "field": "scene", "of": what }))
+        StrataError::new(
+            Code::Corrupt,
+            format!("the stored {what} scene does not parse: {e}"),
+        )
+        .with_detail(json!({ "field": "scene", "of": what }))
     })
 }
 
@@ -71,7 +77,10 @@ fn joined(kept: &[PathBuf]) -> String {
     if kept.is_empty() {
         return "nothing".into();
     }
-    kept.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+    kept.iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The scene's Unknown error (§6.3): fixed fields `op`, `session`, `phase`,
@@ -115,13 +124,24 @@ pub(crate) fn unknown_error_named(
     d.insert("phase".into(), json!(phase));
     d.extend(extra);
     d.insert("cause".into(), cause);
-    d.insert("kept".into(), Value::from(kept.iter().map(|p| p.display().to_string()).collect::<Vec<_>>()));
+    d.insert(
+        "kept".into(),
+        Value::from(
+            kept.iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>(),
+        ),
+    );
     StrataError::new(Code::Unknown, message).with_detail(Value::Object(d))
 }
 
 /// The session's directories that exist now (§5.1 "第 12–14 步的任何失败",
 /// §5.8 step 1): the session root and each shadow repository directory.
-pub(crate) fn kept_dirs(paths_root: &Path, session: &SessionId, repos: impl IntoIterator<Item = RepoName>) -> Vec<PathBuf> {
+pub(crate) fn kept_dirs(
+    paths_root: &Path,
+    session: &SessionId,
+    repos: impl IntoIterator<Item = RepoName>,
+) -> Vec<PathBuf> {
     let exists = |p: &Path| matches!(lstat(p), Ok(Some(_)));
     let mut kept = Vec::new();
     let root = paths_root.join("sessions").join(session.as_str());
@@ -129,7 +149,10 @@ pub(crate) fn kept_dirs(paths_root: &Path, session: &SessionId, repos: impl Into
         kept.push(root);
     }
     for r in repos {
-        let sh = paths_root.join("sessions/.repos").join(session.as_str()).join(format!("{r}.git"));
+        let sh = paths_root
+            .join("sessions/.repos")
+            .join(session.as_str())
+            .join(format!("{r}.git"));
         if exists(&sh) {
             kept.push(sh);
         }
@@ -139,7 +162,12 @@ pub(crate) fn kept_dirs(paths_root: &Path, session: &SessionId, repos: impl Into
 
 /// The scene a restart finds (§5.8 step 1): the process stopped during
 /// `phase`; there is no lower error to report.
-pub(crate) fn interrupted(op: SceneOp, session: &SessionId, phase: &str, kept: &[PathBuf]) -> StrataError {
+pub(crate) fn interrupted(
+    op: SceneOp,
+    session: &SessionId,
+    phase: &str,
+    kept: &[PathBuf],
+) -> StrataError {
     let cause = json!({ "reason": "interrupted", "message": "the process stopped before this phase finished" });
     let mut extra = Map::new();
     extra.insert("reason".into(), json!("interrupted"));

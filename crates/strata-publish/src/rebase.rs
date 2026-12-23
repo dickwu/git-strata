@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use strata_deps::{self as deps, Proposal, ProposalOrigin, ProposalState, ProposeArgs};
 use strata_gitio::{Merge3, is_binary, merge3};
 use strata_overlay::{Base, Overlay, RebaseOptions, WorkspaceRef};
+use strata_session::HELD_BY_FORKS;
 use strata_store::{Lifecycle, PublishPhase, PublishRecord, Store};
 use strata_types::{
     BaseGen, Code, CommitOid, DepsChanged, DepsSetId, EntryKind, OverlayEntry, RepoName, RepoPath,
@@ -1528,12 +1529,18 @@ pub fn diff_between(ctx: &Ctx, a: SessionId, b: SessionId, repo: &RepoName) -> R
 }
 
 /// Cover the whole attempt, including preparation/base registration outside
-/// under_locks. Landing succeeded; catch-up retries using a fresh catalog.
+/// under_locks. Landing succeeded; catch-up retries using a fresh catalog, and
+/// a move that a fork holds back once the fork is gone.
 pub(crate) fn defer_fenced(r: Result<RebaseReport>) -> Result<RebaseReport> {
+    let held = |e: &StrataError| {
+        let detail = e.detail.as_ref();
+        e.code == Code::Busy && detail.is_some_and(|d| d["reason"] == HELD_BY_FORKS)
+    };
     match r {
         Err(e) if strata_deps::pins_tightened(&e) => {
             Ok(deferred("pins_tightened", e.detail.unwrap_or(Value::Null)))
         }
+        Err(e) if held(&e) => Ok(deferred(HELD_BY_FORKS, e.detail.unwrap_or(Value::Null))),
         other => other,
     }
 }

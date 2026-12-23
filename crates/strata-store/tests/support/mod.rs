@@ -13,6 +13,7 @@ pub use strata_store::sql::{Connection, OptionalExtension, Value, params};
 use strata_types::{Code, StrataError};
 use tempfile::TempDir;
 
+pub mod fork;
 pub mod plan;
 pub mod schema;
 pub mod snap;
@@ -20,8 +21,10 @@ pub mod world;
 
 pub const CHILD_ENV: &str = "STRATA_STORE_TEST_CHILD";
 
-/// What migration v10 adds.
+/// What migration v10 adds: the strict publish plans, and the forks with what
+/// came back from them.
 pub const PLAN_TABLES: [&str; 3] = ["publish_plans", "publish_plan_repos", "publish_plan_claims"];
+pub const FORK_TABLES: [&str; 4] = ["forks", "fork_repos", "merges", "merge_repos"];
 
 /// Spawn window vs. writer opens. On macOS a child being spawned holds a
 /// reference to every parent descriptor, `O_CLOEXEC` ones included, until
@@ -175,6 +178,7 @@ pub fn back_to(v: i64) -> String {
 /// From the newest version, v10, to v9.
 const TO_V9: &str = "\
 DROP TABLE publish_plan_claims; DROP TABLE publish_plan_repos; DROP TABLE publish_plans; \
+DROP TABLE merge_repos; DROP TABLE merges; DROP TABLE fork_repos; DROP TABLE forks; \
 PRAGMA user_version = 9;";
 
 /// From v9 to v8, or an archive shard to the layout of v8: every list is in

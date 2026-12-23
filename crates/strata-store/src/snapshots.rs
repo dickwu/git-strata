@@ -105,6 +105,24 @@ impl SnapshotRecord {
     pub fn is_expired(&self, now: SystemTime) -> bool {
         self.state == SnapshotState::Ready && self.request.expires <= now
     }
+
+    /// What new work starting at `now` starts from. Refused for a snapshot
+    /// that is not ready, and for one past its time: the sweep may take what
+    /// it protects at any moment.
+    pub fn startable(&self, now: SystemTime) -> Result<&Snapshot> {
+        let id = &self.request.id;
+        if self.is_expired(now) {
+            return Err(err(
+                Code::InvalidInput,
+                format!("snapshot {id} has expired"),
+                json!({ "reason": "snapshot_expired", "snapshot": id }),
+            ));
+        }
+        match &self.manifest {
+            Some(manifest) if self.state == SnapshotState::Ready => Ok(manifest),
+            _ => Err(wrong_state(self, SnapshotState::Ready)),
+        }
+    }
 }
 
 /// An unfinished operation that may still need what a snapshot pins.
@@ -121,6 +139,8 @@ pub enum SnapshotHold {
     },
     /// Its session is Unknown.
     Session { lifecycle: String },
+    /// A fork of it that is still being built.
+    Fork { session: SessionId },
 }
 
 fn w(op: &'static str) -> impl Fn(crate::sql::Error) -> StrataError + Copy {
@@ -363,7 +383,7 @@ fn find(c: &Connection, id: &SnapshotId) -> Result<Option<SnapshotRecord>> {
     .transpose()
 }
 
-fn existing(c: &Connection, id: &SnapshotId) -> Result<SnapshotRecord> {
+pub(crate) fn existing(c: &Connection, id: &SnapshotId) -> Result<SnapshotRecord> {
     find(c, id)?.ok_or_else(|| no_such_snapshot(id))
 }
 
@@ -413,7 +433,10 @@ fn holds(c: &Connection, id: &SnapshotId) -> Result<Vec<SnapshotHold>> {
     let session = session
         .into_iter()
         .map(|lifecycle| Ok(SnapshotHold::Session { lifecycle }));
-    publishes.chain(moves).chain(session).collect()
+    let forks = crate::forks::being_built(c, id)?
+        .into_iter()
+        .map(|session| Ok(SnapshotHold::Fork { session }));
+    publishes.chain(moves).chain(session).chain(forks).collect()
 }
 
 /// Released records past `cutoff` (none before schema v9).

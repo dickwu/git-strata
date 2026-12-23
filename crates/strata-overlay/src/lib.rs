@@ -15,6 +15,7 @@ mod hash;
 mod inbox;
 mod lww;
 mod manifest;
+mod merge;
 mod overlay;
 mod project;
 mod rebase;
@@ -32,7 +33,7 @@ use strata_types::{RepoPath, StrataError};
 pub use checkpoint::{Checkpointed, checkpoint};
 pub use classify::changed as changed_paths;
 pub use compute::{Scan, compute, reconcile_full};
-pub use context::{Base, WorkspaceRef};
+pub use context::{Base, WorkspaceRef, excluded_paths};
 pub use export::{ExportRequest, Exported, export_checkpoint};
 #[cfg(feature = "test-seams")]
 pub use fault::{OverlayFault, inject_fault, release_fault, wait_fault};
@@ -44,6 +45,10 @@ pub use inbox::Inbox;
 pub use inbox::InboxView;
 pub use lww::{LwwRules, lww_matches};
 pub use manifest::build_manifest;
+pub use merge::{
+    Merge, MergeConflict, MergeConflictKind, MergeInput, MergeOptions, MergeState, StateChange,
+    merge_states, state_changes, state_content,
+};
 pub use overlay::*;
 pub use project::project;
 pub use rebase::{

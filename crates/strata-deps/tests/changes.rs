@@ -2,7 +2,7 @@
 mod common;
 use common::*;
 use std::fs;
-use strata_deps::{ChangeKind, changes};
+use strata_deps::{ChangeKind, Content, Version, changes, changes_between};
 use strata_types::CommitOid;
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -187,7 +187,38 @@ fn lockfile_and_manifest_parser_fixtures() {
             result,
             "cached {file}"
         );
+
+        // The same from two states that are no commits.
+        let read = |version, path: &strata_types::RepoPath| {
+            let files = match version {
+                Version::Before => &old_files,
+                Version::After => &new_files,
+            };
+            let found = files.iter().find(|(p, _)| *p == path.as_str());
+            Ok(found.map_or(Content::Absent, |(_, bytes)| Content::Is(bytes.to_vec())))
+        };
+        let states = changes_between(&rps(&[file]), read).unwrap();
+        assert_eq!(states, result, "{file}");
     }
+}
+
+/// Files that differ and that nobody can read say so, instead of nothing.
+#[test]
+fn states_name_what_no_parser_reads_and_what_could_not_be_read() {
+    let read = |version, path: &strata_types::RepoPath| {
+        assert_eq!(path.as_str(), "package.json", "{version:?}");
+        Ok(Content::Unread)
+    };
+    let result = changes_between(&rps(&["package.json", "patches/a.patch"]), read).unwrap();
+    assert!(result.packages.is_empty(), "{result:?}");
+    assert!(result.truncated);
+    for file in ["package.json", "patches/a.patch"] {
+        assert!(result.summary.contains(file), "{result:?}");
+    }
+
+    let nothing = changes_between(&[], |_, path| panic!("{path}")).unwrap();
+    assert_eq!(nothing.summary, "No package changes");
+    assert!(!nothing.truncated);
 }
 
 #[test]

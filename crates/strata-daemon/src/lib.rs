@@ -17,16 +17,19 @@ mod auto_close;
 pub mod catalog;
 mod cdhash;
 pub mod client;
+mod compare;
 pub mod confirm_flow;
 mod drain;
 pub mod du;
 pub mod fetch_after;
 mod first_gc;
 mod flow_locks;
+mod fork;
 pub mod handlers;
 pub mod history;
 pub mod launchd_socket;
 pub mod locks;
+mod merge;
 mod notify;
 mod pass_log;
 pub mod plist;
@@ -249,6 +252,9 @@ pub const FEATURES: &[&str] = &[
     "daemon_status.stages",
     "snapshot",
     "publish.strict_plan",
+    "session.fork",
+    "session.compare",
+    "session.merge",
 ];
 
 /// The launchd label of the agent.

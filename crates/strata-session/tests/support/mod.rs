@@ -3,6 +3,8 @@
 //! gets a sandbox HOME / XDG_CONFIG_HOME and GIT_CONFIG_NOSYSTEM=1.
 #![allow(dead_code)]
 
+pub mod fork;
+pub mod merge;
 pub mod snap;
 
 use std::ffi::OsStr;

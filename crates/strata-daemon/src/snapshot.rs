@@ -15,8 +15,8 @@ use strata_store::{
     no_such_snapshot,
 };
 use strata_types::{
-    Code, CommitOid, DepsDrift, RepoName, Snapshot, SnapshotId, StrataError, Uncaptured,
-    UncapturedKind, serde_rfc3339,
+    Code, CommitOid, DepsDrift, RepoName, RepoPath, Snapshot, SnapshotDeps, SnapshotId,
+    StrataError, Uncaptured, UncapturedKind, serde_rfc3339,
 };
 
 use crate::handlers::{Trackers, json_of, writing};
@@ -24,7 +24,7 @@ use crate::rpc::{SnapshotCreateParams, SnapshotListParams};
 use crate::startup::{Core, Daemon};
 use crate::{Result, SNAPSHOT_KEEP, SNAPSHOT_TTL_S, locks};
 
-/// How many left-out paths a warning names; the snapshot lists more.
+/// How many paths the message of a warning names.
 const NAMED_PATHS: usize = 3;
 
 fn keep(ttl_s: Option<u64>) -> Result<Duration> {
@@ -133,49 +133,61 @@ fn ref_warning(repo: &RepoName, pin: &SnapshotPin, state: &SnapshotRefState) -> 
 
 /// What a reader of the manifest must not overlook.
 fn manifest_warnings(m: &Snapshot) -> Vec<Value> {
-    let mut out = Vec::new();
-    for (repo, r) in &m.repos {
-        out.extend(r.uncaptured.iter().map(|u| {
-            json!({
-                "kind": "uncaptured",
-                "repo": repo,
-                "what": u.kind,
-                "count": u.count,
-                "message": left_out(repo, u),
-            })
-        }));
-        let drift = r.deps.drift();
-        if !drift.is_empty() {
-            let message = drifted(repo, &drift);
-            out.push(
-                json!({ "kind": "deps_drift", "repo": repo, "drift": drift, "message": message }),
-            );
-        }
-    }
-    out
+    let repos = m.repos.iter();
+    repos
+        .flat_map(|(repo, r)| repo_warnings(repo, &r.uncaptured, &r.deps))
+        .collect()
 }
 
-fn left_out(repo: &RepoName, u: &Uncaptured) -> String {
-    let what = match u.kind {
+pub(crate) fn repo_warnings(
+    repo: &RepoName,
+    uncaptured: &[Uncaptured],
+    deps: &SnapshotDeps,
+) -> Vec<Value> {
+    let mut found = left_out(repo, uncaptured, "the snapshot");
+    let drift = deps.drift();
+    if !drift.is_empty() {
+        let message = drifted(repo, &drift);
+        found.push(
+            json!({ "kind": "deps_drift", "repo": repo, "drift": drift, "message": message }),
+        );
+    }
+    found
+}
+
+/// The first [`NAMED_PATHS`] of `count` paths.
+pub(crate) fn named(paths: &[RepoPath], count: u64) -> String {
+    let named = paths.iter().take(NAMED_PATHS).map(|p| p.as_str());
+    let named = named.collect::<Vec<_>>();
+    let more = if count > named.len() as u64 {
+        ", ..."
+    } else {
+        ""
+    };
+    format!("{}{more}", named.join(", "))
+}
+
+/// A warning for each kind of content of `repo` that `what` leaves out.
+pub(crate) fn left_out(repo: &RepoName, uncaptured: &[Uncaptured], what: &str) -> Vec<Value> {
+    let row = |u: &Uncaptured| {
+        let message = left_out_message(repo, u, what);
+        json!({ "kind": "uncaptured", "repo": repo, "what": u.kind, "count": u.count, "message": message })
+    };
+    uncaptured.iter().map(row).collect()
+}
+
+/// What [`left_out`] says of one kind of content.
+pub(crate) fn left_out_message(repo: &RepoName, u: &Uncaptured, what: &str) -> String {
+    let content = match u.kind {
         UncapturedKind::UntrackedChanges => "local changes of this untracked repo",
         UncapturedKind::EmbeddedRepos => "embedded repositories",
         UncapturedKind::SpecialFiles => "sockets, FIFOs and devices",
         UncapturedKind::ModeBits => "setuid, setgid and sticky bits",
         UncapturedKind::SeedFiles => "seed files that git does not ignore",
+        UncapturedKind::Hidden => "changed files that an ignore rule or a nested repository hides",
     };
-    let named: Vec<&str> = u
-        .paths
-        .iter()
-        .take(NAMED_PATHS)
-        .map(|p| p.as_str())
-        .collect();
-    let more = if u.count > named.len() as u64 {
-        ", ..."
-    } else {
-        ""
-    };
-    let (count, named) = (u.count, named.join(", "));
-    format!("{repo}: the snapshot leaves out {what} ({count}): {named}{more}")
+    let (count, list) = (u.count, named(&u.paths, u.count));
+    format!("{repo}: {what} leaves out {content} ({count}): {list}")
 }
 
 fn drifted(repo: &RepoName, drift: &[DepsDrift]) -> String {
@@ -244,6 +256,24 @@ pub(crate) fn only_keepers(
 
 // ---- methods ---------------------------------------------------------------
 
+/// Take the snapshot that `ask` describes, with the warm Trackers of its
+/// session. The caller holds the session's queue.
+pub(crate) fn take(
+    d: &Daemon<'_>,
+    trackers: &Trackers<'_>,
+    ask: &SnapshotAsk,
+) -> Result<SnapshotRecord> {
+    let take = |lent: SnapshotTrackers<'_>| {
+        writing();
+        d.sessions.take_snapshot(ask, lent)
+    };
+    match d.core.store.session(&ask.session)? {
+        Some(s) if s.lifecycle == Lifecycle::Active => trackers.lend(&s.manifest, take),
+        // Refused in there; a Tracker would outlive the workspace.
+        _ => take(SnapshotTrackers::new()),
+    }
+}
+
 pub(crate) fn create(
     d: &Daemon<'_>,
     trackers: &Trackers<'_>,
@@ -257,15 +287,7 @@ pub(crate) fn create(
     };
     let locks = &d.core.locks;
     locks.with_sessions(std::slice::from_ref(&p.session), || {
-        let take = |lent: SnapshotTrackers<'_>| {
-            writing();
-            d.sessions.take_snapshot(&ask, lent)
-        };
-        let record = match d.core.store.session(&p.session)? {
-            Some(s) if s.lifecycle == Lifecycle::Active => trackers.lend(&s.manifest, take)?,
-            // Refused in there; a Tracker would outlive the workspace.
-            _ => take(SnapshotTrackers::new())?,
-        };
+        let record = take(d, trackers, &ask)?;
         detail(d, &record)
     })
 }
@@ -326,7 +348,7 @@ fn tell_released(core: &Core, r: &SnapshotRelease) {
 
 /// `f`, with a panic in it as its error: a bug that one snapshot meets does not
 /// keep the next one from ending.
-fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| {
         let e = StrataError::new(Code::Unknown, "it panicked");
         Err(e.with_detail(json!({ "reason": "panicked" })))

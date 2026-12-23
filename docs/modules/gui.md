@@ -281,6 +281,10 @@ Apply-mode proposals are collapsed under
 “Applying from main”, with moved/deferred counts. They enter the waiting count only for install
 failure, own dependency changes, drift, an unhealthy/scene/not-following workspace, divergence,
 waiting-human state, or a non-conflict deferral strictly older than 24 hours.
+A workspace that does not follow main because its session has forks (`held_by_forks` in
+its upstream row) is not one of these: it is counted as “held by forks” and moves again
+once they are removed. Its details say so, and show a sync command only when the daemon
+sends a `fix`, which it does while a move after the session's own publish is pending.
 The shared age predicate excludes `auto.reason=conflicts`; `since` measures the pending row's original `first_at`, not time spent in the current state. Bad/missing dates do not pass the threshold. Unhealthy workspaces and scenes
 retain human attention and their specific GUI reason even when upstream data is absent.
 

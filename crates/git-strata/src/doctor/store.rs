@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use strata_deps::{Proposal, ProposalState};
+use strata_gitio::Git;
 use strata_publish::Place;
 use strata_store::{
     DepsAuto, DepsAutoState, PublishPhase, PublishRecord, RefChange, RefOp, RefOutcome,
@@ -16,7 +17,7 @@ use strata_store::{
 };
 use strata_types::{
     Code, CommitOid, Config, RepoName, STORE_SCHEMA, SessionId, StrataError, SyncDeps,
-    serde_rfc3339,
+    WorkspaceState, serde_rfc3339,
 };
 
 use super::daemon::{Daemon, Work};
@@ -584,16 +585,21 @@ fn proposal(shared: &Shared, p: &Proposal, auto: Option<&DepsAuto>) -> Check {
 /// it and moves the sessions by itself, else a human approves it.
 fn pending(shared: &Shared, object: &str, p: &Proposal, auto: Option<&DepsAuto>) -> Check {
     let base = &shared.base;
-    let at = Target {
-        proposal: Some(p.id),
-        ..Target::default()
-    };
     let pass = |reason: &str| Check::pass(object, DECIDED).because(reason);
-    let warn = |reason: &str, step: Step| Check::warn(object, DECIDED, reason, step.next(&at));
-    if !base.config.repos.contains_key(&p.repo) {
+    let Some(cfg) = base.config.repos.get(&p.repo) else {
         // Nothing waits for it.
         return pass("not_configured");
-    }
+    };
+    let forked = match parents_it_moves(&shared.store, &cfg.path, p) {
+        Ok(forked) => forked,
+        Err(e) => return Check::error(object, DECIDED, &e, when_unread(&e)),
+    };
+    let at = Target {
+        proposal: Some(p.id),
+        forked,
+        ..Target::default()
+    };
+    let warn = |reason: &str, step: Step| Check::warn(object, DECIDED, reason, step.next(&at));
     let repos = [&p.repo];
     let work = |kinds| Work {
         kinds,
@@ -637,6 +643,28 @@ fn pending(shared: &Shared, object: &str, p: &Proposal, auto: Option<&DepsAuto>)
                 .unwrap_or_else(|e| Check::error(object, DECIDED, &e, when_unread(&e)))
         }
     }
+}
+
+/// The sessions that an approval of `p` takes to another commit although a fork
+/// can still be merged into them. It passes over a workspace that is not
+/// tracked, has these dependencies, or stands on a commit that the proposal's
+/// main is without. One on that very main gets the dependencies and stays there.
+fn parents_it_moves(store: &Store, checkout: &Path, p: &Proposal) -> Result<Vec<SessionId>> {
+    let bases = store.fixed_bases()?;
+    // Why git does not tell is for the check of the checkout.
+    let moves = |ws: &WorkspaceState| match (&p.head, Git::open(checkout)) {
+        (Some(main), _) if *main == ws.head => false,
+        (Some(main), Ok(git)) => !matches!(git.is_ancestor(&ws.head, main), Ok(false)),
+        _ => true,
+    };
+    let parents = ro::live(store)?.into_iter().filter(|r| {
+        let id = &r.manifest.id;
+        let ws = r.manifest.repos.get(&p.repo);
+        bases.is_fixed(id)
+            && !bases.is_fork(id)
+            && ws.is_some_and(|ws| ws.tracked && ws.base.deps != p.to && moves(ws))
+    });
+    Ok(parents.map(|r| r.manifest.id).collect())
 }
 
 /// Whether `p` still waits for an install that did not fail.

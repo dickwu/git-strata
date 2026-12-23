@@ -63,14 +63,40 @@ pub enum RolloutStep {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum SkipReason {
-    BaseAhead { head: CommitOid, target: CommitOid },
+    BaseAhead {
+        head: CommitOid,
+        target: CommitOid,
+    },
     Untracked,
     AlreadyThere,
+    /// Made from a snapshot of `parent`: it keeps the base it has.
+    Fork {
+        parent: SessionId,
+    },
     NotReady,
-    OwnChange { proposal: ProposalId },
-    Drift { drift: Drift },
-    OpenFiles { files: Vec<OpenFile> },
-    Error { error: StrataError },
+    OwnChange {
+        proposal: ProposalId,
+    },
+    Drift {
+        drift: Drift,
+    },
+    OpenFiles {
+        files: Vec<OpenFile>,
+    },
+    Error {
+        error: StrataError,
+    },
+}
+
+impl SkipReason {
+    /// The session is where the proposal leaves it, so it does not keep the
+    /// proposal open.
+    pub fn settles(&self) -> bool {
+        matches!(
+            self,
+            Self::Untracked | Self::AlreadyThere | Self::BaseAhead { .. } | Self::Fork { .. }
+        )
+    }
 }
 
 fn state_json(s: &ProposalState) -> serde_json::Value {
@@ -352,12 +378,20 @@ pub fn plan_rollout(
             if ws.base.deps == p.to {
                 return Err(SkipReason::AlreadyThere);
             }
+            let error = |error: StrataError| SkipReason::Error { error };
+            if let Some(fork) = ctx.store.fork_of(s).map_err(error)? {
+                return Err(SkipReason::Fork {
+                    parent: fork.parent,
+                });
+            }
             let Some(to_set) = &to_set else {
                 return Err(SkipReason::NotReady);
             };
-            let error = |error: StrataError| SkipReason::Error { error };
             if !ctx.git.is_ancestor(&ws.head, &head).map_err(error)? {
-                return Err(SkipReason::BaseAhead { head: ws.head.clone(), target: head.clone() });
+                return Err(SkipReason::BaseAhead {
+                    head: ws.head.clone(),
+                    target: head.clone(),
+                });
             }
             if let Some(reason) = classify_rollout(ctx, s, ws, &p.to_inputs).map_err(error)? {
                 return Err(reason);
@@ -459,7 +493,10 @@ pub fn plan_switch(
             return Err(SkipReason::AlreadyThere);
         }
         if !ctx.git.is_ancestor(&ws.head, &head).map_err(error)? {
-            return Err(SkipReason::BaseAhead { head: ws.head.clone(), target: head.clone() });
+            return Err(SkipReason::BaseAhead {
+                head: ws.head.clone(),
+                target: head.clone(),
+            });
         }
         let to_set = match find_set(ctx.store, &p.repo, &p.to) {
             Ok(Some(set)) => set,
@@ -512,9 +549,7 @@ pub fn record_rollout(store: &Store, plan: &RolloutPlan, moved: &[SessionId]) ->
     let done = plan.complete
         && plan.steps.iter().all(|s| match s {
             RolloutStep::Move { session, .. } => moved.contains(session),
-            RolloutStep::Skip { reason, .. } => {
-                matches!(reason, SkipReason::Untracked | SkipReason::AlreadyThere | SkipReason::BaseAhead { .. })
-            }
+            RolloutStep::Skip { reason, .. } => reason.settles(),
         });
     if done {
         store.decide_proposal(p.id, ProposalDecision::Applied, SystemTime::now())?;

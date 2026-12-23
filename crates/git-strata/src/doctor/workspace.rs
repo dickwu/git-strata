@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use strata_daemon::fetch_after::shadow_dir;
+use strata_session::HELD_BY_FORKS;
 use strata_store::{
     Health, Lifecycle, MoveIntent, MoveState, RebasePending, SessionRecord, WorkspaceRecord,
 };
@@ -238,10 +239,16 @@ impl Workspace {
             return self.conflicts(follows);
         }
         let store = &self.shared.store;
+        // As `sync --check` has it: a fork keeps its base, and so does its
+        // parent for as long as the fork can be merged into it.
+        let bases = store.fixed_bases()?;
         if let Some(p) = store.rebase_pending_of(&self.session, &self.name)? {
+            if bases.holds(&p) {
+                return Ok(self.pass(SYNC, HELD_BY_FORKS));
+            }
             return Ok(self.put_off(&p, repo));
         }
-        if !follows {
+        if !follows || bases.is_fork(&self.session) {
             return Ok(self.pass(SYNC, "not_following"));
         }
         let Some(tip) = &repo.tip else {
@@ -252,10 +259,21 @@ impl Workspace {
             self.pass(SYNC, "ok")
         } else if repo.git.is_ancestor(head, tip)? {
             let commits = json!({ "commits": repo.commits(head, tip)? });
-            self.warn(SYNC, "behind_main", Step::Sync).with(commits)
+            let check = if bases.is_fixed(&self.session) {
+                self.pass(SYNC, HELD_BY_FORKS)
+            } else {
+                self.warn(SYNC, "behind_main", Step::Sync)
+            };
+            check.with(commits)
         } else {
             // `sync` refuses: the base has commits that main has not.
-            self.fail(SYNC, "base_diverged", Step::BaseDiverged)
+            let forked = bases.is_fixed(&self.session);
+            let at = Target {
+                forked: forked.then(|| self.session.clone()).into_iter().collect(),
+                ..self.at.clone()
+            };
+            let next = Step::BaseDiverged.next(&at);
+            Check::fail(&self.object, SYNC, "base_diverged", next)
         };
         Ok(check.with(json!({ "as_of": repo.fetched })))
     }
@@ -395,6 +413,9 @@ impl Workspace {
 
     /// A move that goes on, or one that stopped. The daemon's next start
     /// clears it if it had not swapped the trees, else hands it to `resolve`.
+    ///
+    /// A merge opens the moves of all its repos before it swaps the first, and
+    /// the daemon lists a move only for the repo that it works on.
     fn open_move(&self, i: &MoveIntent) -> Result<Check> {
         let daemon = &self.shared.base.daemon;
         let still = || {
@@ -403,7 +424,7 @@ impl Workspace {
             Ok(now.iter().any(same))
         };
         let stopped = || Check::fail(&self.object, TREES, INTERRUPTED, daemon.recover());
-        self.settle("move", still, "moving", stopped)
+        self.settle(&["move", "merge"], still, "moving", stopped)
     }
 
     /// What a restore keeps while it runs, or left when it stopped.
@@ -414,20 +435,20 @@ impl Workspace {
             return Ok(None);
         }
         let stopped = || self.fail(TREES, "restore_interrupted", Step::RestoreScene);
-        let check = self.settle("restore", || filled(&dir), "restoring", stopped)?;
+        let check = self.settle(&["restore"], || filled(&dir), "restoring", stopped)?;
         Ok(Some((check, dir)))
     }
 
-    /// The `trees` check on work of `kind` in this workspace.
+    /// The `trees` check on work of `kinds` in this workspace.
     fn settle(
         &self,
-        kind: &str,
+        kinds: &[&str],
         still: impl FnOnce() -> Result<bool>,
         running: &str,
         stopped: impl FnOnce() -> Check,
     ) -> Result<Check> {
         let work = Work {
-            kinds: &[kind],
+            kinds,
             session: Some(&self.session),
             repos: &[&self.name],
         };

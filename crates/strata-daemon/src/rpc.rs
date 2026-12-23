@@ -96,6 +96,9 @@ methods! {
     PublishPrepare = "publish_prepare", ro = false;
     PublishExecute = "publish_execute", ro = false;
     PublishStatus = "publish_status", ro = true;
+    Fork = "fork", ro = false;
+    Compare = "compare", ro = false;
+    Merge = "merge", ro = false;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -630,6 +633,9 @@ pub enum Params {
     PublishPrepare(PublishPlanParams),
     PublishExecute(PlanParams),
     PublishStatus(PlanParams),
+    Fork(ForkParams),
+    Compare(CompareParams),
+    Merge(MergeParams),
 }
 
 /// `publish_execute` and `publish_status` (feature `publish.strict_plan`): the
@@ -760,6 +766,55 @@ pub struct SnapshotListParams {
     pub all: bool,
 }
 
+/// `fork` (feature `session.fork`): a new session that starts from what a
+/// snapshot has of another one.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkParams {
+    pub snapshot: SnapshotId,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// As in [`NewParams::agent`].
+    #[serde(default)]
+    pub agent: Option<String>,
+    #[serde(default)]
+    pub no_seed_caches: bool,
+}
+
+/// `compare` (feature `session.compare`): what each fork of a session did
+/// since it was made, and how its checks come out.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareParams {
+    /// The session they were forked from. It may be removed by now.
+    pub parent: SessionId,
+    #[serde(default)]
+    pub no_checks: bool,
+}
+
+/// `merge` (feature `session.merge`): bring what a fork did back into the
+/// session it was made from.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MergeParams {
+    /// The fork.
+    pub from: SessionId,
+    /// The session it was forked from.
+    pub into: SessionId,
+    /// Only say what would happen.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Where the caller stands, and the rest as in [`SyncParams`].
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub caller_pids: Vec<i32>,
+    #[serde(default)]
+    pub allow_cwd: bool,
+    #[serde(default)]
+    pub allow_cwd_holders: bool,
+}
+
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
     serde_json::from_value::<T>(v)
         .map(wrap)
@@ -825,6 +880,9 @@ impl Params {
             Method::PublishPrepare => typed(v, Params::PublishPrepare),
             Method::PublishExecute => typed(v, Params::PublishExecute),
             Method::PublishStatus => typed(v, Params::PublishStatus),
+            Method::Fork => typed(v, Params::Fork),
+            Method::Compare => typed(v, Params::Compare),
+            Method::Merge => typed(v, Params::Merge),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

@@ -8,6 +8,11 @@ use strata_types::{
 /// What one `--from` names.
 pub(crate) type Selector<'a> = (&'a SessionId, &'a RepoName, &'a RepoPath);
 
+/// Why a fork is never a source of a publish: its workspaces hold what its
+/// parent had not published, and a commit would carry that out with it.
+pub const NO_PUBLISH: &str =
+    "it holds unpublished work of that session, so nothing is published from it";
+
 pub fn rerun_command(group: &ReleaseGroup) -> String {
     command("git-strata publish", &selectors(group), &Default::default())
 }
@@ -134,6 +139,7 @@ pub fn check_fresh_if_needed(
 pub fn check(ctx: &Ctx, group: &ReleaseGroup, b: &CommitOid) -> Result<()> {
     let main = main_tip(ctx)?;
     for batch in group.batches.iter().filter(|batch| &batch.repo == ctx.repo) {
+        ctx.store.refuse_fork(&batch.session, NO_PUBLISH)?;
         let session = ctx.store.session(&batch.session)?.ok_or_else(|| {
             StrataError::new(Code::NoSuchSession, format!("no session {}", batch.session))
         })?;

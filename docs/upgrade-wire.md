@@ -11,8 +11,8 @@ CLI refuses such a daemon with `daemon_too_old`.
 The CLI retries an individual RPC that receives `Busy upgrading` with
 `retry_safe: true`. A multi-repo checkpoint keeps its earlier results.
 The capability probe and any legacy parameter or envelope resend share one
-retry budget. `config reload`, `mark`, `config relax` and the `snapshot` commands
-check their feature on that probe and send through the same call. A certified
+retry budget. `config reload`, `mark`, `config relax`, the `snapshot` commands, `fork`,
+`compare` and `merge` check their feature on that probe and send through the same call. A certified
 sync retry still gets its own I/O deadline. Public `daemon status` checks the peer version on its
 original unannotated reply. A successful status reply without a release
 `version` (v0.2.0 sends none) is below the floor, so the CLI sends nothing more.

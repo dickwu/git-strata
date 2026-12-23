@@ -15,7 +15,7 @@ use serde_json::json;
 use strata_client::Kind;
 use strata_daemon::periodic_fetch::{FETCHING, SKIPPED};
 use strata_store::{Lifecycle, MoveState};
-use strata_types::{RetainedGenerated, SessionId};
+use strata_types::{CommitOid, RetainedGenerated, SessionId, TreeOid};
 use support::doctor::*;
 use support::live::{Live, PACKAGE_JSON, write};
 use support::tree::Tree;
@@ -256,6 +256,50 @@ fn a_repo_that_does_not_follow_main_is_not_behind_it() {
     });
 }
 
+/// A fork keeps the base it was made on, and its parent stays there too while
+/// the fork can be merged into it. `sync` refuses the one and would leave the
+/// fork of the other behind, so neither is told to run it.
+#[test]
+fn a_fork_and_its_parent_are_not_behind_main() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    lv.serve(|core| {
+        let look = || lv.run(&["doctor", "--json"]).ok();
+        let parent = lv.new_session("T-1", "tool");
+        let made = lv.run(&["snapshot", "create", "--session", "T-1"]).ok();
+        let snapshot = made["snapshot"]["id"].as_str().unwrap();
+        let ask = ["fork", "--snapshot", snapshot, "--ticket", "try"];
+        let made = lv.run(&ask).ok();
+        let fork = made["manifest"]["id"].as_str().unwrap();
+        let sync = |s: &str| format!("workspace:{s}/tool/sync");
+        let (ofparent, offork) = (sync(parent.as_str()), sync(fork));
+
+        advance_main(&lv, core, "tool", "b.txt", b"main\n");
+        let d = look();
+        assert_check(&d, &ofparent, "pass", "held_by_forks");
+        assert_eq!(check(&d, &ofparent)["evidence"]["commits"], 1);
+        assert_check(&d, &offork, "pass", "not_following");
+
+        // The daemon had begun to move the parent, and waits as well.
+        let (repo, at) = (rn("tool"), SystemTime::now());
+        let ws = core.store.session(&parent).unwrap().unwrap();
+        let ws = &ws.manifest.repos[&repo];
+        let main = lv.main("tool");
+        let of = |rev| git(&main, lv.home.path(), &["rev-parse", rev]);
+        let head = CommitOid::try_from(of("HEAD")).unwrap();
+        let tree = TreeOid::try_from(of("HEAD^{tree}")).unwrap();
+        let store = &core.store;
+        let made = store.enroll_main(&parent, &repo, &ws.base, &head, &tree, None, at);
+        assert!(made.unwrap());
+        assert_check(&look(), &ofparent, "pass", "held_by_forks");
+
+        lv.run(&["rm", "--session", "try"]).ok();
+        let d = look();
+        assert_check(&d, &ofparent, "warn", "sync_pending");
+        session_step(&lv.home, &d, &ofparent);
+        assert_check(&look(), &ofparent, "pass", "ok");
+    });
+}
+
 /// The daemon records a fetch before it runs and when it gives one up:
 /// neither failed. A fetch that worked and left no ref is a finding, but not
 /// of a repo that no session has: strata fetches it for the first.
@@ -318,6 +362,7 @@ fn a_session_left_half_made_or_half_removed_is_the_humans() {
         for (op, reason) in [
             ("remove", "rm_interrupted"),
             ("new", "create_interrupted"),
+            ("fork", "create_interrupted"),
             ("other", "state_unknown"),
         ] {
             set(Removing, Unknown, Some(op));
@@ -335,7 +380,7 @@ fn a_session_left_half_made_or_half_removed_is_the_humans() {
         let _daemon = fake(&lv.home, json!({ "inflight": [request] }));
         look()
     };
-    for method in ["rm", "publish", "publish_execute", "push"] {
+    for method in ["rm", "publish", "publish_execute", "push", "fork"] {
         let d = during(method);
         assert_check(&d, &state, "pass", "removing");
         let ids = d["checks"].as_array().unwrap().iter();
@@ -475,6 +520,17 @@ fn the_daemons_next_start_settles_what_stopped_half_way() {
     let d = look();
     assert_check(&d, &trees, "pass", "moving");
     assert_check(&d, &state, "pass", "creating");
+    drop(working);
+    // So does a merge that has built this workspace and is at another.
+    let row = |repo: &str| json!({ "kind": "move", "session": moved, "repo": repo });
+    let merge = json!({ "method": "merge", "session": moved, "repo": null });
+    let merging = json!({ "activity": [row("web")], "inflight": [merge] });
+    let working = fake(&lv.home, merging);
+    assert_check(&look(), &trees, "pass", "moving");
+    drop(working);
+    // A move of another workspace alone says nothing about this one.
+    let working = fake(&lv.home, json!({ "activity": [row("web")] }));
+    assert_check(&look(), &trees, "fail", "move_interrupted");
     drop((working, held));
 
     await_unlocked(&lv.home);

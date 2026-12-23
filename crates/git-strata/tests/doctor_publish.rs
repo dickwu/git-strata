@@ -72,6 +72,64 @@ fn open_publishes_proposals_and_fetches_are_listed_one_by_one() {
     });
 }
 
+/// No fork can be merged into a session that has left the commit they share. A
+/// session whose base main went past has to move, and an approval moves those
+/// that are behind: doctor has the human merge first.
+#[test]
+fn a_step_that_moves_a_session_has_its_forks_merged_first() {
+    let lv = Live::with_deps(&["tool"], &[("a.txt", b"one\n")], &["tool"]);
+    add_to_config(&lv, "\n[repo.tool.sync]\ndeps = \"confirm\"\n");
+    lv.serve(|core| {
+        let note = |id: &str| {
+            let d = lv.run(&["doctor", "--json"]).ok();
+            let note = check(&d, id)["next"]["note"].as_str();
+            note.expect("a note").to_owned()
+        };
+        let session = |ticket: &str| lv.new_session(ticket, "tool");
+        let fork_of = |ticket: &str, fork: &str| {
+            let made = lv.run(&["snapshot", "create", "--session", ticket]).ok();
+            let snapshot = made["snapshot"]["id"].as_str().unwrap();
+            lv.run(&["fork", "--snapshot", snapshot, "--ticket", fork]).ok();
+        };
+        let behind = session("T-1");
+        fork_of("T-1", "try-1");
+        let other = session("T-2");
+        write(&lv.ws(&other, "tool"), "a.txt", b"published\n");
+        lv.run(&["publish", "--from", &format!("{other}:a.txt")]).ok();
+        // This one stands on that commit, which main goes past without it. An
+        // approval passes over it.
+        let on_chain = session("T-3");
+        fork_of("T-3", "try-3");
+        advance_main(&lv, core, "tool", "b.txt", b"main\n");
+        let on_main = session("T-4");
+        let proposal = propose_main(&lv, core);
+        // This one has the newest main already, and an approval only gives it
+        // the dependencies.
+        lv.run(&["sync", "--session", "T-4", "--repo", "tool"]).ok();
+        fork_of("T-4", "try-4");
+        let p = strata_deps::get_proposal(&core.store, proposal).unwrap();
+        let ws = core.store.session(&on_main).unwrap().unwrap();
+        let ws = &ws.manifest.repos[&rn("tool")];
+        assert_eq!((p.head.as_ref(), p.to == ws.base.deps), (Some(&ws.head), false));
+
+        let sync = format!("workspace:{on_chain}/tool/sync");
+        let decided = format!("proposal:{proposal}/decided");
+        let held = [note(&sync), note(&decided)];
+        // One fork goes, and of the other the parent: nobody moves that any more.
+        lv.run(&["rm", "--session", "try-3"]).ok();
+        lv.run(&["rm", "--session", "T-1"]).ok();
+        let free = [note(&sync), note(&decided)];
+        let first = [on_chain, behind].map(|parent| {
+            format!(
+                ". Before that, merge the forks you want to keep of {parent}: none can be merged into a session that has moved"
+            )
+        });
+        for (held, (free, first)) in held.iter().zip(free.iter().zip(&first)) {
+            assert_eq!(*held, format!("{free}{first}"));
+        }
+    });
+}
+
 /// A publish that stopped once its commit was on the chain: its id and commit.
 fn cut_off(lv: &Live, core: &Core, s: &SessionId, rel: &str) -> (u64, String) {
     write(&lv.ws(s, "tool"), rel, b"two\n");

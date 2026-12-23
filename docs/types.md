@@ -616,6 +616,9 @@ confirm 只被 daemon 用
 root). They implement serde and match main-sync design §5. `UpstreamDeps.error` is the stored install error for `install_failed`
 (`detail.staging` names the kept scene). `base_only` lists commit ids.
 `RepoUpstream.following` is false for non-following repos, whose `fix` is omitted.
+It is false as well in a fork, and in a session that a fork can still be merged into. The
+latter also has `held_by_forks: true` where the repo itself follows main, and a `fix` only while a
+move after its own publish is pending.
 Stored `conflicts` can coexist with a deferred `auto` row. Optional
 `conflicts_since` is the RFC 3339 completion time of the recorded workspace
 move. Optional `conflicts_regenerable` says whether all stored paths match
@@ -778,7 +781,7 @@ pub struct SnapshotRepo {
     pub deps: SnapshotDeps,
 }
 pub struct Uncaptured { pub kind: UncapturedKind, pub paths: Vec<RepoPath>, pub count: u64 }
-pub enum UncapturedKind { UntrackedChanges, EmbeddedRepos, SpecialFiles, ModeBits, SeedFiles }
+pub enum UncapturedKind { UntrackedChanges, EmbeddedRepos, SpecialFiles, ModeBits, SeedFiles, Hidden }
 pub struct SnapshotDeps { pub sealed: DepsFacts, pub found: DepsFacts }
 pub struct DepsFacts {
     pub set: Option<DepsSetId>,

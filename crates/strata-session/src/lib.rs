@@ -22,12 +22,16 @@ mod activity;
 mod base;
 mod carry;
 pub mod catalog;
+mod compare;
 pub mod conflict_retry;
 pub mod cwd;
 mod dispatch;
 mod failed_move;
+mod fork;
+mod hidden;
 #[cfg(test)]
 mod lock_tests;
+mod merge;
 mod move_workspace;
 mod new;
 mod no_wait;
@@ -54,7 +58,12 @@ pub use activity::{
     Activity, Idle, activity_scope, baseline_of, busy_reason, changed_since, holders_json,
     idle_activity, idle_activity_scoped, walk_activity, walk_activity_scoped,
 };
+pub use compare::{ForkNow, RepoState, RepoWork, WorkState, WorkedFile};
 pub use failed_move::{MoveResolution, ResolutionReport};
+pub use fork::{ForkAsk, ForkReport, ParentNow};
+pub use merge::{
+    FileChange, MergeAsk, MergeReport, MergeSince, MergeTrackers, MergedFile, RepoMerge,
+};
 pub use move_workspace::{AUTO_DEFERRED, MoveReport, auto_deferral, conflict_detail};
 pub use new::NewReport;
 pub use new::NewWarning;
@@ -70,8 +79,8 @@ pub use recover::{IntentRef, Leftover, RecoverReport};
 pub use remove::{Regenerable, RemoveReport};
 pub use resolve::{resolve_in, select_in};
 pub use rm_note::{
-    KeptTree, LastRm, RebaseNote, RmInterrupted, RmNotes, leftover_line, local_hhmm, local_hhmmss,
-    rebase_cause, rebase_stuck, removed_leftover_of, removed_leftovers, rm_notes,
+    HELD_BY_FORKS, KeptTree, LastRm, RebaseNote, RmInterrupted, RmNotes, leftover_line, local_hhmm,
+    local_hhmmss, rebase_cause, rebase_stuck, removed_leftover_of, removed_leftovers, rm_notes,
     with_leftover_detail,
 };
 pub use scene::{Scene, SceneOp};
@@ -81,8 +90,8 @@ pub use snapshot::{
     SNAPSHOT_ATTEMPTS, SnapshotAsk, SnapshotRefState, SnapshotRelease, SnapshotTrackers,
 };
 pub use status::{
-    DRIFT_NOTE, DriftStatus, MirrorDriftItem, SessionState, SessionStatus, StatusWarning,
-    WorkspaceHealth, WorkspaceStatus,
+    DRIFT_NOTE, DriftStatus, ForkedFrom, HalfMerge, MirrorDriftItem, SessionState, SessionStatus,
+    StatusWarning, WorkspaceHealth, WorkspaceStatus,
 };
 pub use summary::{BehindStatus, SessionSummary, SummarySelect, WorkspaceSummary, summary};
 pub use sys::random_plan_id;
@@ -302,6 +311,22 @@ impl<'a> Sessions<'a> {
         })?;
         r?;
         Ok(out.expect("with_write ran the closure"))
+    }
+
+    /// [`Sessions::with_lock`] that waits at most `patience`, or the usual bound
+    /// without one, also for a request that already took another lock.
+    pub(crate) fn with_lock_for<T>(
+        &self,
+        repo: &RepoName,
+        patience: Option<Duration>,
+        mut f: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let mut out: Option<T> = None;
+        self.locks.with_write_for(repo, patience, &mut || {
+            out = Some(f()?);
+            Ok(())
+        })??;
+        Ok(out.expect("with_write_for ran the closure"))
     }
 
     /// new-lock §2.4a: where a repo-lock take was removed, shutdown still

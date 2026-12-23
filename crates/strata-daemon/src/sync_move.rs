@@ -166,22 +166,14 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
     if !req.check
         && !req.allow_cwd
         && let Some(cwd) = &req.caller_cwd
+        && let Some(ws) = strata_session::cwd::caller_in(&core.store, &rec.manifest, &repos, cwd)?
     {
-        let intents = core.store.move_intents(&req.session)?;
-        for repo in &repos {
-            let ws = &rec.manifest.repos[repo];
-            let in_old = intents.iter().filter(|i| &i.repo == repo).any(|i| {
-                strata_session::cwd::inside(cwd, i.old_tree.as_ref().unwrap_or(&i.staging))
-            });
-            if strata_session::cwd::inside(cwd, &ws.path) || in_old {
-                return Err(strata_session::cwd::refuse_caller(
-                    cwd,
-                    req.session.as_str(),
-                    &ws.path,
-                    &json!(req),
-                ));
-            }
-        }
+        return Err(strata_session::cwd::refuse_caller(
+            cwd,
+            req.session.as_str(),
+            ws,
+            &json!(req),
+        ));
     }
     // new-lock §3.4, §15.6: one blocking old-tree guard for the whole
     // request, registered before any queue or lock (no admission deadline).
@@ -262,8 +254,12 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
                 done.insert(repo.clone(), v);
             }
             Err(mut e) => {
+                let left = forks_left(d, &rec);
                 if let Some(Value::Object(detail)) = &mut e.detail {
                     detail.insert("done".into(), json!(done));
+                    if !left.is_empty() {
+                        detail.insert("forks_left".into(), json!(left));
+                    }
                 }
                 return Err(e);
             }
@@ -277,7 +273,28 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
     } else {
         steps.join(" ")
     };
-    Ok(json!({"session":req.session,"fetched":fetched,"repos":done,"next":next}))
+    let mut reply = json!({"session":req.session,"fetched":fetched,"repos":done,"next":next});
+    let left = forks_left(d, &rec);
+    if !left.is_empty() {
+        let names: Vec<&str> = left.iter().map(|s| s.as_str()).collect();
+        reply["forks_left"] = json!(left);
+        reply["next"] = json!(format!(
+            "{}. No merge into {} is possible any more from its forks {}: it has left the base they share",
+            next.trim_end_matches('.'),
+            req.session,
+            names.join(", ")
+        ));
+    }
+    Ok(reply)
+}
+
+/// The forks that the session, which was as in `before`, can no longer take
+/// back. What moved is done, so an error here only means that nobody is told.
+fn forks_left(d: &Daemon<'_>, before: &SessionRecord) -> Vec<SessionId> {
+    d.sessions.forks_left(before).unwrap_or_else(|e| {
+        tracing::warn!(session = %before.manifest.id, error = %e.message, "sync: the forks that it leaves behind could not be read");
+        Vec::new()
+    })
 }
 
 fn regeneration_step(

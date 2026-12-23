@@ -39,7 +39,7 @@ pub(super) struct Next {
     pub by: By,
     /// The exact command; `None` when no command does it.
     pub run: Option<String>,
-    pub note: &'static str,
+    pub note: String,
 }
 
 impl Next {
@@ -64,6 +64,8 @@ pub(super) struct Target {
     /// The conflicts to acknowledge, and the saved report they may be in.
     pub paths: Vec<RepoPath>,
     pub report: Vec<SyncReportRow>,
+    /// The sessions the step moves although forks can still be merged into them.
+    pub forked: Vec<SessionId>,
     /// `--timeout` of a longer run, in seconds.
     pub timeout: u64,
 }
@@ -167,6 +169,16 @@ steps! {
 impl Step {
     pub(super) fn next(self, at: &Target) -> Next {
         let (by, run, note) = self.parts(at);
+        let forked: Vec<&str> = at.forked.iter().map(SessionId::as_str).collect();
+        let note = if forked.is_empty() {
+            note.to_owned()
+        } else {
+            format!(
+                "{note}. Before that, merge the forks you want to keep of {}: none can be merged into a session \
+                 that has moved",
+                forked.join(", ")
+            )
+        };
         Next { by, run, note }
     }
 

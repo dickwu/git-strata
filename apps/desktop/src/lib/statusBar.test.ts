@@ -969,6 +969,7 @@ describe('P-b contract sources', () => {
     [{ kind: 'move', cause: 'sync' }, 'Sync moving s-pb9492 · tool'],
     [{ kind: 'move', cause: 'deps' }, 'Moving s-pb9492 to new dependencies · tool'],
     [{ kind: 'move', cause: 'replay' }, 'Replaying s-pb9492 · tool'],
+    [{ kind: 'move', cause: 'merge' }, 'Merging a fork into s-pb9492 · tool'],
     [{ kind: 'deps_rollout', sessions: 5, done: 2 }, 'Rolling out deps 2/5 · tool'],
     [{ kind: 'base_build', tree: null }, 'Building base · tool'],
     [

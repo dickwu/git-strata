@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 46 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的，三个 `history_*` 是 Session history 加的，四个 `snapshot_*` 是快照加的，三个 `publish_*` 是严格发布计划加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 49 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的，三个 `history_*` 是 Session history 加的，四个 `snapshot_*` 是快照加的，三个 `publish_*` 是严格发布计划加的，`fork` / `compare` / `merge` 是分叉加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -115,6 +115,9 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `publish_prepare` | `publish::strict::prepare`：把一个 group 里每个要提交的仓库钉成一份计划并存下；不提交，不动链，不推送（见 Strict publish plans） | 否 |
 | `publish_execute` | 执行一份计划里还没做的部分：逐仓库重新验证，按配置确认、提交、推送。计划 id 不是凭据 | 否 |
 | `publish_status` | 一份计划的内容、有效性与各仓库的执行状态 | 是 |
+| `fork` | `session::fork`：从一个快照建一个新会话；不排会话队列，同时最多建 4 个（见 Forks） | 否 |
+| `compare` | 每个分叉自创建以来改了什么、它的检查结果如何；逐个排分叉的队列拍一次，之后不占队列（见 Comparing forks） | 否 |
+| `merge` | `session::merge_fork`：把一个分叉的改动三方合并回父会话；同时占两个会话的队列（见 Merging a fork） | 否 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -125,7 +128,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | method | params | data |
 | --- | --- | --- |
 | `new` | `{ "ticket": string\|null, "repos": [RepoName], "only"?: bool, "agent"?: string\|null, "base"?: {RepoName: string}, "no_seed_caches"?: bool }` | `NewReport`。`only` 为真时会话只有 `repos` 这些工作区（session.md D51）；缺省为假，cli 只在 `--repo` 时才发这个字段，好让新 cli 也能用旧 daemon。`agent`（D38）是创建会话的 AI agent 名；缺省或 null 表示不知道；在调 session 之前按 types.md `AgentName` 校验，不合法 → `InvalidInput`（`detail.reason = "agent"`），什么都不写；不是字符串 → RPC `Failed`。它进会话清单的 `agent`，`new` 的回复与 `status` 里都在 `manifest.agent`（没有就省略这个键）。cli 只在 `daemon_status.features` 含 `"new.agent"` 时才发这个字段。`base` 缺省为空，只有 `new.base` feature 可用时才发送，按 session.md 的 local-base 规则校验。`no_seed_caches` 缺省为假；为真时不克隆 `seed_caches`（session.md §5.1 第 13 步）。cli 只在给了 `--no-seed-caches`、且 `features` 含 `new.no_seed_caches` 时才发送；`add` 没有这个字段 |
-| `sync` | `SyncParams {session?, cwd?, repos?, check?, fetch?, resolved?, keep?, target?, generation?, accept_diverged?, hook?, caller_pids?, allow_cwd?, allow_cwd_holders?}`（非 check 映射为 `SyncRequest`） | check: `{session, upstream, base_warnings}`；否则 `{session, fetched, repos, next, upstream?}`; non-check moves, report persistence and legacy conflict acknowledgement (see Main-sync non-check handler) |
+| `sync` | `SyncParams {session?, cwd?, repos?, check?, fetch?, resolved?, keep?, target?, generation?, accept_diverged?, hook?, caller_pids?, allow_cwd?, allow_cwd_holders?}`（非 check 映射为 `SyncRequest`） | check: `{session, upstream, base_warnings}`；否则 `{session, fetched, repos, next, upstream?, forks_left?}`; non-check moves, report persistence and legacy conflict acknowledgement (see Main-sync non-check handler) |
 | `add` | `{ "session": SessionId, "repos": [RepoName] }` | `{ report: AddReport, anchor_unknown }`（session.md D52） |
 | `status` | `{ "cwd": string\|null, "session": string\|null, "all": bool, "chains"?: bool, "summary"?: bool, "workspaces"?: bool }` | 见 §5.4；`chains` 缺省 false。`summary: true`（status-perf C）：只读 store，回 `{ sessions: [SessionSummary] }`（cli.md §3.2 `status --brief`），按 id 升序，选择优先级同普通 status（`all` > `session` > `cwd` > 全部）；不 stat 工作区、不跑 git、不走旧树，不进池。`workspaces: true` 给每个会话带上 `workspaces`，只在 `summary` 时合法，否则 `InvalidInput`（`workspaces_without_summary`）；`summary` 与 `chains: true` 同给 → `InvalidInput`（`summary_with_chains`）。旧 daemon 不认识这两个字段，以 RPC `Failed`「unknown field」拒绝，cli 读 store 回退 |
 | `checkpoint` | `{ "session", "repo", "reason": CheckpointReason, "paths": [RepoPath] }` | `Checkpointed`；`paths` 可空 |
@@ -170,6 +173,9 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `publish_prepare` | `{ "group": ReleaseGroup, "message"?: String, "message_for"?: {RepoName: String} }`（同 `publish_plan`） | 计划文档，见 Strict publish plans |
 | `publish_execute` | `{ "plan": PlanId }` | 同 `publish`，另带 `plan_id` 与 `state` |
 | `publish_status` | `{ "plan": PlanId }` | 计划文档，见 Strict publish plans |
+| `fork` | `{ "snapshot": SnapshotId, "ticket"?: string\|null, "agent"?: string\|null, "no_seed_caches"?: bool }` | `{manifest, fork, warnings}`，见 Forks |
+| `compare` | `{ "parent": SessionId, "no_checks"?: bool }` | `{parent, groups, not_compared, next}`，见 Comparing forks |
+| `merge` | `{ "from": SessionId, "into": SessionId, "dry_run"?: bool, "cwd"?: string\|null, "caller_pids"?: [int], "allow_cwd"?: bool, "allow_cwd_holders"?: bool }` | `{from, into, dry_run, clean, merge?, snapshot?, repos, left_out, warnings, next}`，见 Merging a fork |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -539,7 +545,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
@@ -704,7 +710,7 @@ R2 old-tree worker (queued items superseded by new-lock: each item is now a clai
 
 只读（`ro = true`），不排队，不拿锁。实现在 `du.rs`，`Daemon.du` 持有 `Du`，daemon 停时停掉后台线程。
 
-**单元**。把数据根切成可分别缓存的单元：`store/blobs/<分片>`、`store/trash/<条目>`、`store/tmp`、`store/store.db*` 与 `LOCK`、`READERS`、`store/` 下其余条目（归档分片在 `store/archives`，算在这里）、`bases/<repo>/<名字>`、`deps/<repo>/<名字>`、`sessions/<sid>` 与 `sessions/.repos/<sid>`。每个单元用 `apfs::usage_with` 量（apfs.md §5.10），得到 `logical`、`allocated`、`private`、`files`、`errors`、`exact`。
+**单元**。把数据根切成可分别缓存的单元：`store/blobs/<分片>`、`store/trash/<条目>`、`store/tmp`、`store/store.db*` 与 `LOCK`、`READERS`、`store/` 下其余条目（归档分片在 `store/archives`，算在这里）、`bases/<repo>/<名字>`、`deps/<repo>/<名字>`、`sessions/<sid>`、`sessions/.repos/<sid>` 与 `sessions/.strata-compare`（比较分叉时跑检查的地方，不是会话，算进 `store.tmp`）。每个单元用 `apfs::usage_with` 量（apfs.md §5.10），得到 `logical`、`allocated`、`private`、`files`、`errors`、`exact`。
 
 **缓存**。`<root>/daemon/du/cache.json`（原子写：临时文件加改名），每个单元记 inode、mtime（ns）、`as_of_ms`（量完的时刻；Codex l2r3 #6 之前记的是开始量的时刻，一次超过 10 分钟的遍历量完就已过期）、`took_ms`。schema 钉死（`user_version = 1`），所以不进 store.db，放旁车文件 [实现时补的决定]。新鲜的判定：store.db* 每次调用当场量（Live，便宜）；其余单元 inode 或 mtime 变了、或超过 TTL 就过期。TTL：不可变的（`bases`、`deps` 下不以 `.` 开头的快照、blob 分片）7 天（0.3.8 起；之前 24 h，一轮完整扫描比一天还长，扫描永远收不了尾。根的 inode、mtime 不变时 logical、allocated、文件数不会变，只有 `private` 会随别处的克隆被删或被写而漂移，所以一周懒刷新一次），可变的（`store/tmp`、会话、点目录）10 min；trash 条目没有 TTL，量过一次就一直有效（见下面 Trash on request）。目录的 mtime 只反映直接条目，深处的改动要靠 TTL 兜底，所以会话的数字最多旧 10 分钟。
 
@@ -1522,7 +1528,7 @@ activity registry), never from the file system or the store, and none waits for
 - `activity` (array, oldest first, `[]` when idle) is the long work in flight.
   Each item is `{id, kind, origin: "request"|"background", repo, session,
   started, elapsed_ms, step_elapsed_ms}` plus the fields of its kind: `move`
-  (`cause`: `catch_up`, `publish`, `sync`, `deps` or `replay`; `phase`:
+  (`cause`: `catch_up`, `publish`, `sync`, `deps`, `replay` or `merge`; `phase`:
   `checkpoint`, `prepare`, `recheck`, `swap`, `pin`, `record`, `old_tree` or
   null), `deps_rollout` (`sessions` in total and `done`; `session` is the child
   being moved, or null), `base_build` (`tree`), `session_create` (`repos`,
@@ -1664,7 +1670,7 @@ is `{id, kind, origin, repo, session, started, elapsed_ms, step_elapsed_ms}`
 
 | `kind` | Shown while | Fields | Step timer |
 | --- | --- | --- | --- |
-| `move` | a `move_workspace*` runs (session observer). `sync`'s move begins as `sync_one` enters the repo lock; the session layer's move of the same session and repo joins it, so one move is one entry | `cause`: `catch_up`, `publish`, `sync`, `deps` or `replay`, from the method of the request it runs for (`publish_execute` counts as `publish`, background work is `catch_up`); `phase`: `checkpoint`, `prepare`, `recheck`, `swap`, `pin`, `record`, `old_tree`, or null before the checkpoint | the move |
+| `move` | a `move_workspace*` runs (session observer). `sync`'s move begins as `sync_one` enters the repo lock; the session layer's move of the same session and repo joins it, so one move is one entry | `cause`: `catch_up`, `publish`, `sync`, `deps`, `replay` or `merge`, from the method of the request it runs for (`publish_execute` counts as `publish`, background work is `catch_up`); `phase`: `checkpoint`, `prepare`, `recheck`, `swap`, `pin`, `record`, `old_tree`, or null before the checkpoint | the move |
 | `deps_rollout` | `deps_approve` holds its repo lock for the rollout | `sessions`, `done`; `session` is the one it moves now (null between moves) | from the rollout's start to its first move, then restarted at each session move |
 | `base_build` | a base is registered under the repo lock (session observer) | `tree` | the build |
 | `session_create` | `new` or `add` runs (session observer) | `repos`, `step` (`new`: `head`, `base`, `enroll`, `root`, `workspace`, `seed_caches`, `git`, `pin`, `seed_files`, `finalize`, `observe`; `add`: `head`, `base`, `build`, `record`, `observe`); `repo` is null | restarted at each step |
@@ -2238,7 +2244,7 @@ to run: the reply has `state: "done"` and the proofs, nothing is stored, and
 
 **`publish_status`** waits for no queue and no lock, fetches nothing and writes
 nothing. It also answers for a plan that is running, done or past its expiry,
-until gc deletes the plan (store.md "Publish plans (schema v10)").
+until gc deletes the plan (store.md "Schema v10").
 
 **`publish_execute`** delivers what is left:
 
@@ -2322,3 +2328,165 @@ not ask: who removes the session ends the plan.
 
 Tests: `tests/strict_plan.rs`, `tests/strict_claims.rs` (restarts, a dead run, a lost
 push, the hold), and the parameter cases in `tests/rpc.rs`.
+
+## Forks
+
+`fork` makes a session from a snapshot (session.md "Forks"). Feature
+`session.fork` advertises it; a daemon without it answers `UnknownMethod`.
+`src/fork.rs` bounds how many are made at once and shapes the reply.
+
+- It waits in no session queue: nobody knows the new session before the reply,
+  and the store holds the snapshot. At most 4 forks are made at the same time
+  (`FORKS_AT_ONCE`), since each clones every repo of the snapshot. A request
+  waits up to `LOCK_WAIT` (30 s) for a place; then `Busy`, reason `fork_queue`,
+  with `limit` and `retry_safe: true`. Nothing was created by then. A daemon that
+  is closing answers `ReadOnly` `shutting_down` at once.
+- `ticket` and `agent` follow the rules of `new`.
+- **Reply.** `manifest` is that of the new session. `fork` is the store's record:
+  `{session, parent, snapshot, state, created, repos}`, with `{tracked, head, base,
+  parent_generation, parent_checkpoint?, ref, checkpoint?}` for each repo.
+  `warnings` has `{kind, repo, message}` and more by kind: `uncaptured` as in the
+  snapshot, since what that left out is not in the fork; `deps_drift` (`drift`),
+  measured in the finished fork; `conflicts` (`count`, `paths`), files the parent
+  has not merged with main; `seeds_skipped` (`paths`), seeds of the main checkout
+  that were not copied. `parent_closed`, `parent_moved` and `parent_leaving` have `repos`
+  in place of `repo`: why the fork cannot be merged, or will not be able to
+  (`ForkReport.parent`).
+
+**What a fork is refused.** `publish`, `publish_plan`, `publish_prepare`, `sync`
+without `check`, `add` and `assign` answer `InvalidInput` with reason
+`fork_candidate` and the `session`, `parent` and `snapshot`, before anything is
+written.
+
+**What passes it by.** Main is never followed for a fork, nor for a session that a
+fork can still be merged into: `sync --check` and `status` report `following: false`,
+and their `behind` still counts. The parent's row also has `held_by_forks: true`,
+which tells it from a repo that is configured not to follow main. Neither has a
+`fix`, with one exception: a move that the parent's own publish or a replay asked for
+is not held back, and while it is pending the parent's `fix` is the sync that ends it.
+A deps rollout skips forks, a push reports no rebase for them, and a completion mark
+on a fork closes nothing.
+
+A move to main that was due before the session had a fork waits (`FixedBases::holds`):
+`auto` has the state `waiting` and the reason `held_by_forks`, without the `detail` of
+its last attempt. It is not escalated to the Stop hook and gives no `AutoRebaseStuck`.
+Auto-close still reads the stored reason, so a conflict that stopped the move keeps the
+session open. After a push or a publish of another session, auto-close does not judge a
+done-marked session that a fork can still be merged into. Its own full publish closes it
+as always. A fork that is made while such a close is under way can still lose its parent,
+which the trash keeps; the reply then has the warning `parent_closed` as a rule.
+
+**A `sync` of the parent** goes through. It takes the session off the base that it shares
+with its forks, so none of them can be merged any more. The reply names those that could
+be merged before in `forks_left: [id]`, and `next` says so too. Without such a fork the
+field is absent. When a sync of several repos moved some and failed in the next, the field
+is in the error's detail, beside `done`.
+
+**`status`** has `forked_from: {session, snapshot}` for a fork and `forks: [id]`
+for a parent.
+
+Tests: `tests/fork.rs`, and the unit tests in `src/fork.rs`.
+
+## Comparing forks
+
+`compare` says what every fork of a session did since it was made, and how its checks
+come out. Feature `session.compare` advertises it; a daemon without it answers
+`UnknownMethod`. `src/compare.rs` holds it; nothing is ranked and nothing is stored.
+
+- **Which forks.** Those of `parent` that are not removed, oldest first. The parent may
+  be closed. Without any: `InvalidInput` `no_forks`.
+- **One capture each.** A fork is read once, as a snapshot that is taken under its queue
+  with its warm Trackers and released with the answer. When the fork is busy then, the next
+  sweep finishes the release; when the daemon dies first, the capture expires after 24
+  hours. All the rest is read from the captures, without any queue, so work in a fork can
+  go on while its checks run. A fork whose queue stays taken for `LOCK_WAIT`, that keeps
+  changing, or that is not a finished, healthy session is in `not_compared` with its error,
+  and the others are compared.
+- **One comparison at a time** runs checks, because two would share a directory and spoil
+  each other's times. The second is refused at once: `Busy` `compare_running`,
+  `retry_safe: true`. `no_checks` takes no turn.
+- **Checks.** Each state is put together in one private directory and checked there
+  (publish.md "Checks of a comparison"): first the state that the forks of a snapshot
+  started from, then each of them. For the checks of each repo that is done anew, with all
+  repos of the state side by side. So a comparison clones every repo of the session once per
+  state and checked repo. `check_siblings` that the session does not have are the same for
+  all states; one whose base is not built is not built here either. The checks of a repo run
+  for a fork only if the repo or one of its `check_siblings` differs from the start, in files
+  or in the dependency set, and for the start only if they run for some fork. A line of
+  `checks` is ended after 15 minutes. An error while a state is put together for the checks of
+  one repo is their result (`skipped`), and the next ones are tried.
+- **Ending early.** The comparison stops when the daemon closes (`ReadOnly`
+  `shutting_down`) or when nobody waits for the answer any more (`Busy` `client_gone`),
+  also in the middle of a check. A drain waits for it, as for a publish.
+
+**Reply.** `{parent, groups, not_compared: [{session, error}], next}`. A group is the forks
+of one snapshot, which began as the same state; the results of two groups say nothing about
+each other.
+
+| Key | Meaning |
+| --- | --- |
+| `groups[].snapshot` | The snapshot the forks were made from |
+| `groups[].start.repos.<repo>` | `{head, deps, checks}` of the state they started from, for each tracked repo |
+| `groups[].forks[]` | `{session, ticket, comparable, differs, repos}` |
+| `differs[]` | `{reason, repo, message}`: why the results of this fork cannot be held against those of another. `other_deps` (another dependency set than the start), `deps_not_sealed` (no set is sealed for its inputs), `left_out` (content that no checkpoint holds), `checks_skipped`. The sets are those that the checks ran with. Where none ran, other install inputs or another base count as another set |
+| `comparable` | `differs` is empty |
+| `repos.<repo>.totals` | `{files, added, removed, uncounted}`; `uncounted` files are not text, or too large |
+| `repos.<repo>.files[]` | `{path, change, from?, added?, removed?}`, where `change` is `added`, `modified`, `deleted` or `renamed`. At most 200; `omitted.files` counts the others |
+| `repos.<repo>.install_inputs`, `packages` | The changed files that dependencies are installed from, at most 200 (`omitted.install_inputs`), and the packages they change (deps.md §5.13a) |
+| `repos.<repo>.left_out` | As `uncaptured` of a snapshot, and the kind `hidden`: files of the start that the fork changed and that no scan lists any more (session.md "Files no scan lists") |
+| `repos.<repo>.deps` | `{set, drift}`: the set its base has, and what no longer matches it |
+| `repos.<repo>.checks` | By `state`: `none` (none configured), `not_asked`, `not_needed` (neither the repo nor its `check_siblings` differ from the start), `ran` with `{passed, seconds, cpu_seconds, runs}`, or `skipped` with `{reason, message, error?}` |
+
+`runs[]` has for each line of `checks` the `command`, `passed`, `exit_code` or `signal`,
+`timed_out`, `seconds`, `cpu_seconds`, and the end of its output unless it passed.
+`seconds` is one run, in a fixed order, on a machine that does other work too.
+
+Tests: `tests/compare.rs`.
+
+## Merging a fork
+
+`merge` brings what a fork did back into the session it was made from (session.md "Merging
+a fork"). Feature `session.merge` advertises it; a daemon without it answers
+`UnknownMethod`. `src/merge.rs` keeps both sessions still, lends their Trackers and shapes
+the reply.
+
+- **Queues.** It runs under the queue places of both sessions (`with_queues_guarded`). The
+  wait for them, for a running publish of the parent and for the old-tree worker counts
+  toward one `LOCK_WAIT`. A dry run takes them as well. Repo locks are taken one at a time;
+  once a workspace was replaced, the merge waits up to 10 minutes for the next one instead
+  of `LOCK_WAIT`, because stopping there would leave it half done. Both limits hold although
+  the request has its queue places by then (`Locks::with_repo_within`, which
+  `RepoWriteLock::with_write_for` calls).
+- **Shells and open files.** `cwd`, `caller_pids`, `allow_cwd` and `allow_cwd_holders` are
+  those of `sync`. A caller that stands in any tracked workspace of the parent is refused
+  (`OpenFiles` `caller_cwd`), also when the merge would not change that one; a dry run is
+  not. A running size scan lets go of the parent first, as for every move.
+- **Not cancelled.** A client that goes away does not stop a merge, and a drain waits for
+  it. `daemon_status.activity` shows its moves with the cause `merge`.
+- **At start** the daemon ends the merges that were cut off, once `recover` has settled the
+  open moves. `status` has `half_merged` for a parent that is merged in some repos only, and
+  names the repo that a human has to settle first (`uncertain`).
+
+**Reply.**
+
+| Key | Meaning |
+| --- | --- |
+| `from`, `into`, `dry_run` | The request |
+| `clean` | Every repo merges without a decision |
+| `merge`, `snapshot` | The number of the recorded merge, and the parent as it was before, kept 7 days. Absent when nothing was merged; `snapshot` also when no workspace changed |
+| `repos.<repo>` | Every repo that both sessions track: `{since, fork_from, fork_to?, before?, after?, files, merged, lww, conflicts, install_inputs, now_ignored?, now_visible?, old_tree?}` (session.md) |
+| `files[]` | `{path, change, from?}`: what changes in the parent. Empty: its workspace stays the one it is |
+| `conflicts[]` | `{path, kind, ours_path, theirs_path, base, ours, theirs, hunks}`: `ours` is the parent, `theirs` the fork (overlay.md "Three-way merge") |
+| `left_out` | By repo: what the fork's workspaces hold and no checkpoint does. It is not merged |
+| `warnings[]` | `{kind, repo, message}` and more: `uncaptured`, `install_inputs`, `now_ignored`, `now_visible`, `cwd_stale`, `held_old_tree`, `checkpoint_failed`, `merge_not_ended` |
+| `next` | What to do now |
+
+A list has at most 200 rows, and `omitted` counts the others by its name. The regions of
+all conflicts together have at most 256 KiB of text; `conflicts[].omitted.hunks` counts
+those that did not fit.
+
+**Conflicts.** A dry run that finds some succeeds with `clean: false`. Without `dry_run`
+the answer is `Conflict` `merge_conflicts`: its detail is the reply, with `fix` in place of
+`next`, and nothing was merged. The other refusals are those of session.md.
+
+Tests: `tests/merge.rs`, and the parameter cases in `tests/rpc.rs`.

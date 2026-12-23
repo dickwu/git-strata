@@ -912,7 +912,7 @@ impl Store {
 | `SQLITE_DBCONFIG_DEFENSIVE` | 每个连接都开 | 关掉 `writable_schema` 一类改 schema 的后门（沿用 LayerFS 的做法） |
 | `query_only` | 1（读连接） | 读连接写不了 |
 | `application_id` | 1398035009，即 0x53545241（"STRA"） | 建库时写入；在文件头偏移 68，open 靠它认出这是 Store |
-| `user_version` | 10（`schema::LATEST`） | 建库时写入；在文件头偏移 60；旧库由写者 open 前进迁移，已发布的迁移 SQL 保持冻结；v5 到 v8 各见 §9 的同名小节，v9 见 §4.4d 与 Snapshots，v10 见 Publish plans |
+| `user_version` | 10（`schema::LATEST`） | 建库时写入；在文件头偏移 60；旧库由写者 open 前进迁移，已发布的迁移 SQL 保持冻结；v5 到 v8 各见 §9 的同名小节，v9 见 §4.4d 与 Snapshots，v10 见 Schema v10 |
 
 `wal_autocheckpoint` 保持 SQLite 的缺省值（1000 页），写者提交时自动做；读事务都很短，不会让 WAL 无限增长。
 
@@ -1510,7 +1510,7 @@ CREATE TABLE checkpoint_overlay_refs (
   them the tables of the snapshots (§9, Snapshots). No row is
   rewritten, and lists that are already equal stay separate copies
   (`tests/migrate_v9.rs`). No release has v9 alone: 0.3.18 ships
-  it together with v10 (§9, Publish plans).
+  it together with v10 (§9, Schema v10).
 
 ### 4.5 不变量
 
@@ -1763,7 +1763,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
 
 删行一律分批，每批一个写事务，先删子行再删父行（schema 没有级联，§4.3；`checkpoint_overlay_refs` 又在条目之前，§4.4d）。一轮的第一批 1 000 行，以后每批的行数按上一批持 L2 的时间（COMMIT 也算在内）调整，目标是 0.1 秒左右：最少 1 000 行，最多 10 000 行，一次至多翻倍 [我的决定]（`pace.rs`；测试用 `Seam::GcBatchRows` 固定成更小的数）。一个 checkpoint 的条目从不拆到两批里，所以大的 checkpoint 会超过这个数。共享的列表和最后一个读它的 checkpoint 在同一批里删，那一批因此也可能超过。只按行数分批，不限 checkpoint 的个数：删一个 checkpoint 行不再要扫描整张 `overlay_entries`（见下一段）。`gc_repo` 开始 10 秒之后、`gc` 持着 L3 时，每批直接取 10 000 行（见本节开头）。磁盘慢到一次 COMMIT 就要 0.1 秒以上时，每批停在 1 000 行：别的写每次等得短了，`gc` 与归档的总时间却更长，而 `gc` 整轮都占着 `gc_running` 与 `moving`，这期间 `gc_repo` 与归档得到 `Busy`。每批开始时打开 `strata_gc_active`，提交后关掉；批与批之间放开 L2，让等着的写先进去（见本节开头），checkpoint 照常进行。每批在自己的写事务里重新核对（裁定 T6）：这一批要删的每一行，第 1 步的保留条件按事务里读到的当前行重算一次，仍然可删才删。第 1 步的快照之后才写下的引用因此在删之前就被看到。`gc_repo` 这边，不持 repo 写锁也能写下钉子的只有 `create_session`（session 遇到 `InvalidInput` 会重试）与 deps 在 `observe_main` 和落地之外的提议写（例如会话的草稿提议）；`begin_move`、`set_deps_main` 与 `promote_proposal` 都在 repo 写锁里跑，`gc_repo` 持着同一把锁，它们不会和它交错。`gc` 这边，R 里的会话都已 Removed：往会话里添行的写（`record_checkpoint`、`begin_move`、`record_seeds`）点名 Removed 的会话都被拒绝，唯一能钉住会话的 `record_publish` 也返回 `NoSuchSession`（module-rulings 的"A Removed session takes no new pins"），所以 R 在快照之后既不会多出行，也不会多出钉子：一个会话的行可以跨几批删，没有哪个发布能落在两批之间、钉住一个 checkpoint 已经删掉的会话。重新核对留着兜底：重算之后被钉住的行这一轮不删，它的目录也不挪，下一轮从头算；测试用 `Seam::GcPauseBeforeRows` 停在第一批之前、`Seam::GcPauseAfterBatch` 停在两批之间，在那里写下这样的引用。批提交之后才写下的引用不会指向已删的行：`create_session`、`begin_move` 与 `record_checkpoint` 都要求基线已登记，否则 `InvalidInput`；提议的 `to_set` 与 `deps_main` 不查登记，指向的依赖集若已回收，由 deps 按 deps.md 处理（`deps_set` 读到 `None`）。锁的顺序见本节开头：repo 写锁（`gc_repo`，daemon 持有）→ L3（只在 blob 与 tmp 那几段）→ L2（每批）。
 
-**删会话的行、放开的快照记录与基线清单时不用引擎的外键检查** [我的决定]（`write_deleting_no_fk`；归档搬走会话时也这样删，§5.13）。引擎每删一行父行，都要到子表里找还引用它的行。子表上没有恰好建在外键那几列上的索引时（多一列也不行；引用自己的表有索引也不用），它就持着 L2 把整张子表读一遍：删一个小的基线清单要读完所有 repo 的 `manifest_entries`，删一个 checkpoint 要读完所有会话的 `overlay_entries`。这三类删除因此自己保证不留下没有父行的行，而且都在删父行的那个事务里：会话的行照 `SNAPSHOT_TABLES` 与 `SESSION_TABLES` 从子到父删净；快照记录连同它的 `snapshot_repos` 一起删，放开的快照已经没有 `snapshot_pins`，没放开的由触发器拒绝；基线清单先核对没有 generation 引用它，等 `manifest_entries` 里查不到它的条目了，才删 `base_trees` 那一行。基线 generation、依赖集、blob、提议与尝试照旧由引擎检查：前三者有对得上的索引，删 blob 还要靠它兜底。哪些外键会引出全表扫描，由测试 `the_foreign_keys_that_need_a_scan_are_known` 逐条列死：迁移添了新的一条，就给它建索引，或者也照这样删。已经这样删的三类没有引擎兜底，所以引用 `sessions`、`snapshots` 或 `base_trees` 的表也由测试列死：迁移添了一张，对应的删除就得连它一起处理，有索引也一样。
+**删会话的行、放开的快照记录与基线清单时不用引擎的外键检查** [我的决定]（`write_deleting_no_fk`；归档搬走会话时也这样删，§5.13）。引擎每删一行父行，都要到子表里找还引用它的行。子表上没有恰好建在外键那几列上的索引时（多一列也不行；引用自己的表有索引也不用），它就持着 L2 把整张子表读一遍：删一个小的基线清单要读完所有 repo 的 `manifest_entries`，删一个 checkpoint 要读完所有会话的 `overlay_entries`。这三类删除因此自己保证不留下没有父行的行，而且都在删父行的那个事务里：会话的行照 `HOT_TABLES` 与 `SESSION_TABLES` 从子到父删净；快照记录连同它的 `snapshot_repos` 一起删，放开的快照已经没有 `snapshot_pins`，没放开的由触发器拒绝；基线清单先核对没有 generation 引用它，等 `manifest_entries` 里查不到它的条目了，才删 `base_trees` 那一行。基线 generation、依赖集、blob、提议与尝试照旧由引擎检查：前三者有对得上的索引，删 blob 还要靠它兜底。哪些外键会引出全表扫描，由测试 `the_foreign_keys_that_need_a_scan_are_known` 逐条列死：迁移添了新的一条，就给它建索引，或者也照这样删。已经这样删的三类没有引擎兜底，所以引用 `sessions`、`snapshots` 或 `base_trees` 的表也由测试列死：迁移添了一张，对应的删除就得连它一起处理，有索引也一样。
 
 `gc(keep)`：
 
@@ -1772,7 +1772,7 @@ session 怎样串这些方法由 session.md 定。按增补 3、4 的错误时�
    - 可删的提议 D：Applied 或 Superseded、且 `updated_ns < now − keep` 的；以及提出会话属于 R 或已经没有行的 AwaitingPublish（增补 4：随会话一起删）。再做闭包：只要 D 里某条还被 D 外的行经 `superseded_by` 引用，就把它移出 D，直到不动为止。
    - 可删的尝试：Sealed、Refused 且 `ended_ns < now − keep` 的；Failed 且 `ended_ns < now − keep`、而它的 `staging` 已经不在的 [我的决定：暂存还在的 Failed 是现场]。
    - 可删的 gc 记录：`ended_ns < now − keep`、而且不是本 scope 最新的那一行 [我的决定：`last_gc_report` 只要每个 scope 最新的一行]。
-2. **删行**，分批：先删放开已过 `keep` 的快照记录（§9 Snapshots）。R 里的会话一个接一个删（session_rows.rs 的 `delete_some_hot`，归档也用它，§5.13）；会话剩下的快照记录（`SNAPSHOT_TABLES`）都已放开，随它的第一批删。每批删最旧的几个 checkpoint 连同它们的条目；后面的 checkpoint 还在共享的列表（§4.4d）连同持有它的 checkpoint 留到最后一个读它的 checkpoint，在同一批里删；轮到最后一个 checkpoint 时，会话其余的行（`SESSION_TABLES`，`sessions` 在最后）在同一个事务里一起删。所以中断的 gc 至多留下一个少了几个 checkpoint 的会话，留下的 checkpoint 都是完整的，照样能读、能归档。0.3.14 及更早的版本先删所有会话的条目，中断后会留下条目不全的 checkpoint；归档拒绝这样的会话，下一轮 gc 接着删它们。然后 D；然后尝试；然后 gc 记录。D 按引用的顺序删，从不按号：一条提议只在已经没有未删的行经 `superseded_by` 指向它时才删（指向它的行要么已经删了，要么在同一批里），所以每批先挑 D 里没有被剩下的行指向的那些，一条取代链从被取代的一头删起。号的大小说明不了方向：`promote_proposal` 之后，号大的 Pending 可以被号小的行取代，号小的行之后又可以被更新的行取代。同一批里互相引用的行一起删没有问题，外键在 COMMIT 时才检查（延迟外键）。
+2. **删行**，分批：先删过期已超过 `keep` 的发布计划（§9 Schema v10），再删放开已过 `keep` 的快照记录（§9 Snapshots）。R 里的会话一个接一个删（session_rows.rs 的 `delete_some_hot`，归档也用它，§5.13）；归档不带走的行（`HOT_TABLES`：并入它的合并、它作为分叉的起点、剩下的快照记录，后者都已放开）随它的第一批删。每批删最旧的几个 checkpoint 连同它们的条目；后面的 checkpoint 还在共享的列表（§4.4d）连同持有它的 checkpoint 留到最后一个读它的 checkpoint，在同一批里删；轮到最后一个 checkpoint 时，会话其余的行（`SESSION_TABLES`，`sessions` 在最后）在同一个事务里一起删。所以中断的 gc 至多留下一个少了几个 checkpoint 的会话，留下的 checkpoint 都是完整的，照样能读、能归档。0.3.14 及更早的版本先删所有会话的条目，中断后会留下条目不全的 checkpoint；归档拒绝这样的会话，下一轮 gc 接着删它们。然后 D；然后尝试；然后 gc 记录。D 按引用的顺序删，从不按号：一条提议只在已经没有未删的行经 `superseded_by` 指向它时才删（指向它的行要么已经删了，要么在同一批里），所以每批先挑 D 里没有被剩下的行指向的那些，一条取代链从被取代的一头删起。号的大小说明不了方向：`promote_proposal` 之后，号大的 Pending 可以被号小的行取代，号小的行之后又可以被更新的行取代。同一批里互相引用的行一起删没有问题，外键在 COMMIT 时才检查（延迟外键）。
 3. **blob**，持 L3 独占锁，每批至多 10 000 个：(i) 没有 overlay 条目引用、文件已经不在或年龄超过下限的 `blobs` 行：先删行并提交，再删文件；外键保证被引用的 blob 行删不掉（3a:600）。(ii) 清扫 `blobs/<aa>/`：没有行、年龄超过下限的文件删掉，它们是 put 之后、`record_checkpoint` 之前崩溃留下的孤儿（3a:293）。持独占锁时没有进行中的 put、get 与 `record_checkpoint`，所以一个刚 put、马上要被登记的 blob 不会在这一段里消失；刚 put 完的 blob 又因为年龄（ctime）太小而留着。已归档、且 `removed_at >= now − keep` 的会话在分片里引用的 blob 两步都不删；分片读不了时这一轮以错误结束（§5.13）。
 4. **tmp**，持 L3 独占锁：`store/tmp/` 里年龄超过下限的条目删掉（死掉的 put 的克隆体、建库剩下的临时库与探测文件）。每个条目一次 `apfs::remove_tree_rooted(<root>, store/tmp/<名字>)`，不论种类（module-rulings 的"remove_tree_rooted takes any entry kind"）：put 死在第 5 步规整之前，克隆体还带着源的 `uchg`，由 apfs 在删之前清掉；store 自己从不按路径改标志（增补 8、A10）。报告没删干净，或者调用在动手之前就被拒绝，条目留在原处、记进报告的 `stuck`，下一轮再删。
 5. **删 trash**：名字里的时刻早于 `now` 减去年龄下限（缺省 1 小时，与守卫 (b) 同一个值）的条目逐个删 [我的决定：上一版是过了 `keep` 才删；进 trash 的目录都已经没有活记录，留 1 小时，让还在按路径读它的进程（例如对旧树的扫描）有时间读完，也给人一个找回的窗口]。条目用 `apfs::list_dir` 列出，每个条目一次 `apfs::remove_tree_rooted(<root>, store/trash/<名字>)`（增补 8；不论种类，module-rulings 的"remove_tree_rooted takes any entry kind"）。目录自底向上删整棵树：树里的符号链接只删链接本身、不跟随，不跨设备，删之前清掉 `UF_IMMUTABLE` 与 `UF_APPEND`（封存若用了 `chflags uchg`，克隆会把它带过来）、让目录对属主可写（deps 封存的根是 0555，deps.md §4.6）。不是目录的条目（`gc_repo` 第 2 步只挪走、没有准备的符号链接或文件）只删它本身，符号链接从不跟随。返回的报告没删干净（`is_complete()` 为假），或者调用在动手之前就被拒绝，条目都留在 trash 里、路径记进报告的 `stuck`，不让整轮失败，下一轮再删（module-rulings 的"remove_tree_rooted reports, it does not fail"：没删干净的结果是确定的，不是 `Unknown`）。删之前按 §5.11a 的引用集核对（review GS-09，2026-10-27）：行（`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging`）或调用方经 `gc_with(keep, extra)` 传入的路径（及其规范化形式）落在条目之内的，不删，记进报告的 `trash_refused`。`gc(keep)` 即 `gc_with(keep, &[])`。
@@ -1863,8 +1863,9 @@ move intent, that no snapshot pins, and whose id is not in the index yet.
 4. In one transaction of `store.db`, check that the session is still eligible
    and that its rows are still those of step 1, add it to the index, and begin
    to delete its rows from `SESSION_TABLES` with the gc gate open and without the
-   engine's foreign-key checks, as gc does (§5.11). The records of its released
-   snapshots (`SNAPSHOT_TABLES`) go here too and are not copied.
+   engine's foreign-key checks, as gc does (§5.11). What only the hot store has
+   (`HOT_TABLES`: the merges into it, where it started as a fork, and the records
+   of its released snapshots) goes here too and is not copied.
 5. Delete the rows that are left.
 
 Until step 4 commits the session is whole in `store.db`, and the copy counts for
@@ -2860,10 +2861,20 @@ open migrates with the usual verified backup, transaction and schema check
 row and the final schema; `tests/snapshots.rs` covers the states and guards,
 and `tests/snapshots_gc.rs` the pins under gc, a concurrent gc and a restart.
 
-### Publish plans (schema v10)
+### Schema v10: publish plans, forks and merges
 
-Append-only migration 10 (`publish_plans`) adds three STRICT tables, three indexes
-and seven guard triggers. No existing table, row or earlier migration changes.
+Append-only migration 10 (`publish_plans+forks`) adds seven STRICT tables, ten
+indexes and nineteen guard triggers: three tables for the strict publish plans, and
+four for forks and what came back from them. No existing table, row or earlier
+migration changes, and no existing session becomes a fork.
+
+Readers of an older schema see no plans, no forks and no merges. The writer's first
+open migrates with the usual verified backup, transaction and schema check
+(§4.4a). Older binaries refuse the store with `Corrupt user_version`.
+`tests/migrate_v10.rs` migrates a populated v9 store and compares every earlier
+row and the final schema.
+
+#### Publish plans
 
 | Table | One row per | Written | Deleted |
 | --- | --- | --- | --- |
@@ -2924,9 +2935,93 @@ on exactly its columns, because Turso reads the whole child table for each delet
 row without one. `publish_plan_claims_by_repo` serves `open_plan_results`, which is
 asked after every push and fetch of a repo.
 
-Readers of an older schema return `None` or an empty list. The writer's first
-open migrates with the usual verified backup, transaction and schema check
-(§4.4a). Older binaries refuse the store with `Corrupt user_version`.
-`tests/migrate_v10.rs` migrates a populated v9 store and compares every earlier
-row and the final schema; `tests/plans.rs` and `tests/plan_claims.rs` cover the
-API, the guards and gc.
+`tests/plans.rs` and `tests/plan_claims.rs` cover the API, the guards and gc.
+
+#### Forks and merges
+
+| Table | One row per | Written | Deleted |
+| --- | --- | --- | --- |
+| `forks` | session that was made from a snapshot: `parent`, `snapshot`, `state`, `created_ns` | `create_fork`; later only `state`, once | gc, with its session |
+| `fork_repos` | repo of a fork: `tracked`, `head`, base, the parent's `generation` and checkpoint, `ref_name`, and the fork's own `checkpoint` | `create_fork`; `checkpoint` once, by `set_fork_checkpoint` | gc, with its session |
+| `merges` | merge of a fork into its parent, recorded once every repo merged without a conflict: `parent`, `fork`, `snapshot` (the parent as it was before), `state`, `started_ns`, `ended_ns` | `begin_merge`; later only `state` and `ended_ns`, once | gc, with the parent |
+| `merge_repos` | repo that both sessions track, in one merge: the fork's checkpoints `fork_from` and `fork_to`, the parent's checkpoint `ours`, `changed`, `move_n`, the move that puts the merge in place, and `reverts` | `begin_merge`; `move_n` once, by `set_merge_move`; `reverts` one longer each time, by `note_restore_start` or `note_restore_end` | gc, with the parent |
+
+`state` moves from `creating` to `ready` and nowhere else, and only while the
+session is `creating`. The update guard asks for one `fork_repos` row per
+workspace and for the checkpoint of every tracked repo. A fork whose creation
+failed keeps `creating`; its session is `unknown` or `removed`, and it can never
+become `ready`.
+
+**A fork needs nothing of its parent.** `parent` and `snapshot` are names
+without a foreign key, because a fork outlives both. What it stands on is its
+own: its `workspaces` rows keep the base generations and with them the
+dependency sets, its pin refs (`ref_name`) keep the commits, and `checkpoint` is
+its own copy of the state it started from. The insert guards compare every row
+with the snapshot's manifest and with the workspace row, so the recorded start is
+the real one.
+
+**No gap in the protection.** `create_fork` writes the session, its workspaces,
+its port leases and the fork rows in one transaction. That transaction reads the
+snapshot and refuses one that work may not start from
+(`SnapshotRecord::startable`: `InvalidInput` `snapshot_state` or
+`snapshot_expired`). While the fork is being made, `snapshot_holds` lists it as
+`{kind: "fork", session}`, so that `begin_release` of its snapshot answers `Busy`
+`snapshot_held`. `finish_fork` sets the fork `ready` and its session `active` in
+one transaction.
+
+API: `create_fork(manifest, snapshot, ref_name, at, policy)`,
+`set_fork_checkpoint(session, repo, checkpoint)`, `finish_fork(session)`,
+`fork_of(session)`, `forks_of(parent)` (oldest first, removed ones included until
+gc takes them), `refuse_fork(session, why)` and `fixed_bases()`. The last one
+answers for every caller that moves sessions by itself: `is_fork` is true for a
+fork that is not removed, and `is_fixed` also for the parent of a fork that can
+still be merged into it. Such a fork is `creating` or `active`, and the parent stands
+on the tree and the commit that they share in every tracked repo. `holds(row)` is true
+of a `rebase_pending` row that goes to main in such a session. The refusals are
+`InvalidInput` with reason `fork_candidate`, `not_a_fork` or `fork_manifest`.
+
+**No race with a move.** A move to main can have begun before the fork was made, and
+its caller cannot know of the fork. So `set_move_state` asks again in the commit that
+lets the swap begin, and refuses the move of a session that is held by then (`Busy`
+`held_by_forks`). `create_fork` commits before or after that. A move that keeps the tree
+and the commit goes on, such as that of a merge, and so does one that somebody asked for.
+
+**How far a merge came is read, not claimed.** There is no swap of several workspaces
+at once, so a merge can end with some repos merged and others not. `MergeRepo.merged`
+is true when nothing had to change in the repo, or when the move `move_n` is `done`.
+So it is right after a crash, once `recover` settled the open moves, and after a human
+accepted a move that stopped in its swap. A merge is `running`, then `done` or
+`stopped`; the update guard takes `done` only when every changed repo is merged. One
+parent has at most one `running` merge (a unique index). One that is found `running`
+was cut off: `begin_merge` ends it, since its caller holds the queue of the parent, and
+`end_cut_off_merges` does at daemon start.
+
+**A restore can take a merge back.** Nothing in a workspace says that it did: a file that
+is as it was before the merge may have been put back on purpose. So a restore of a whole
+repo is recorded. `reverts` is a JSON array of the `before_restore` checkpoints of the
+restores that took the merge out of the workspace and put it back in, in turns. A merge is
+in effect (`MergeRepo::in_effect`) when it was made and the list has an even length.
+overlay calls `note_restore_start(session, repo, target, before)` right before the first
+file changes, which adds `before` to every merge that leaves the workspace, and
+`note_restore_end` with the same arguments after the last one, for every merge that
+returns. So when a restore stops halfway, a merge that it was about to take out or to put
+back counts as taken back. Merging it again changes nothing where it is, and brings what is
+missing, also what the parent had undone of it on purpose. The same goes for a restore that
+got through and could not write the last note (`Restored.unrecorded`, which the daemon logs).
+
+`fork` and `snapshot` are names without a foreign key: the parent's record of what was
+merged outlives both. The insert guards check them against what is there at that
+moment: a `ready` fork of this parent, both sessions `active`, a `ready` snapshot of the
+parent, and in each repo the checkpoint that this snapshot has.
+
+API: `begin_merge(parent, fork, snapshot, steps, at)`, `set_merge_move(id, repo,
+generation)`, `note_restore_start` and `note_restore_end(session, repo, target, before)`,
+`end_merge(id, at)`, `end_cut_off_merges(at)` and `merges_into(parent)`, oldest first. An
+unknown id is `InvalidInput` `no_such_merge`.
+
+gc deletes the rows of forks and merges before the other rows of a session
+(`HOT_TABLES`, §5.11). The archiver copies neither: the first checkpoint of a fork, which it does copy, holds the
+state the fork started from, and the checkpoints of a merge say what it did.
+
+`tests/forks.rs` and `tests/merges.rs` cover the states, the guards, the snapshot's
+protection and gc.

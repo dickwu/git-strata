@@ -150,9 +150,11 @@ fn state(shared: &Shared, rec: &SessionRecord) -> Check {
     };
     let check = match rec.lifecycle {
         Lifecycle::Active | Lifecycle::Removed => Check::pass(&object, STATE),
-        Lifecycle::Creating => {
-            halfway(&["session_create", "new"], "creating", "create_interrupted")
-        }
+        Lifecycle::Creating => halfway(
+            &["session_create", "new", "fork"],
+            "creating",
+            "create_interrupted",
+        ),
         // `rm`, the close after a publish or a push, or a creation that
         // failed and takes its session back.
         Lifecycle::Removing => halfway(
@@ -163,6 +165,7 @@ fn state(shared: &Shared, rec: &SessionRecord) -> Check {
                 "push",
                 "session_create",
                 "new",
+                "fork",
             ],
             "removing",
             "rm_interrupted",
@@ -170,7 +173,7 @@ fn state(shared: &Shared, rec: &SessionRecord) -> Check {
         Lifecycle::Unknown => {
             let op = rec.scene.as_ref().map(|s| &s["op"]);
             let (reason, step) = match op.and_then(Value::as_str) {
-                Some("new") => ("create_interrupted", Step::UndoCreate),
+                Some("new" | "fork") => ("create_interrupted", Step::UndoCreate),
                 Some("remove") => ("rm_interrupted", Step::FinishRemove),
                 _ => ("state_unknown", Step::Discard),
             };

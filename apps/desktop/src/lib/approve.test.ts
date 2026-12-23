@@ -64,20 +64,25 @@ describe('approve verdict: headline priority Unknown > errors > skipped > moved'
     });
   });
 
-  test('Applied with benign skips, including a parked BaseAhead, needs no reapproval', () => {
+  test('Applied with benign skips, a parked BaseAhead and a fork too, needs no reapproval', () => {
     const v = verdict(22, reply(appliedWithSkips));
     expect(v.tone).toBe('success');
     expect(v.title).toBe('Approved. Moved 2 sessions.');
-    expect(v.notes).toEqual(['3 sessions needed no move.']);
+    expect(v.notes).toEqual(['4 sessions needed no move.']);
     expect(v.again).toBe(false);
     expect(v.rows.filter((x) => x.state === 'unchanged').map((x) => x.session)).toEqual([
       's-mmmmmmmm',
       's-nnnnnnnn',
       's-oooooooo',
+      's-pppppppp',
     ]);
     expect(v.rows.find((x) => x.session === 's-oooooooo')).toMatchObject({
       state: 'unchanged',
       detail: 'Kept in place to preserve base commits outside the dependency target',
+    });
+    expect(v.rows.find((x) => x.session === 's-pppppppp')).toMatchObject({
+      state: 'unchanged',
+      detail: 'A fork keeps the base it was made on',
     });
   });
 

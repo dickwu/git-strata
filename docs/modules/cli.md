@@ -85,6 +85,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata gc` | `gc` | 否 | 否 |
 | `git-strata snapshot create` / `drop` | `snapshot_create` / `snapshot_drop`（写） | 否 | 否 |
 | `git-strata snapshot show` / `list` | `snapshot_show` / `snapshot_list`（读） | 否 | 否 |
+| `git-strata fork` | `fork`（写） | 否 | 否 |
+| `git-strata compare` | `compare`（写） | 否 | 否 |
+| `git-strata merge` | `merge`（写） | 否 | 否 |
 | `git-strata du [--refresh]` | `du` | 否 | 否 |
 | `git-strata doctor` | 只读：daemon 持有实例锁时 `daemon_status`，其余只读 store、本地 ref 与文件系统（见 Doctor） | 否 | 否 |
 | `git-strata daemon start` | — | 否 | 否 |
@@ -151,10 +154,13 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata snapshot create` | `[--session S] [--strict] [--keep-days N] [--note TEXT]`。不给会话 = cwd 的会话；`N` 是 1 到 90，缺省 7 | `N` 越界 → `InvalidInput` / `args`；`--note` 不合规 → `InvalidInput` / `note`，都在连 daemon 之前 |
 | `git-strata snapshot show` / `drop` | `<SNAPSHOT_ID>` | 形状不对 → `InvalidInput` / `snapshot_id`，不连接；没有这个快照 → `no_such_snapshot` |
 | `git-strata snapshot list` | `[--session S] [--all]`。不给会话 = 全部；会话 id 也可以是已删除的会话，ticket 只认活会话。`--all` 连同已放开的一起列 | — |
+| `git-strata fork` | `--snapshot ID --ticket T [--no-seed-caches]`。两个都必填：几个分叉只有 ticket 能让人分清。记录的 agent 取自 `STRATA_AGENT` 或检测（D36），没有 `--agent` | 缺一 → `InvalidInput` / `args`；快照 id 形状不对 → `InvalidInput` / `snapshot_id`，都不连接 |
+| `git-strata compare` | `--parent S [--no-checks]`。会话 id 也可以是已删除的会话，ticket 只认活会话 | 缺 `--parent` → `InvalidInput` / `args`，不连接 |
+| `git-strata merge` | `--from S --into S [--dry-run] [--allow-cwd] [--allow-cwd-holders]`。两个会话都必填，id 或 ticket；cwd 与 pid 链随请求发出，与 `sync` 相同 | 缺一 → `InvalidInput` / `args`，不连接 |
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -172,7 +178,8 @@ base/head/generation. A bound request mixing legacy-only and report paths return
 `resolved_unrelated`; use two calls. The CLI forwards non-check requests to the daemon; it does
 not implement moves locally. `sync --check` returns `{session, upstream}` from local refs/store
 and exits zero even when upstream is not clean. An older daemon's `unknown_method` becomes
-`Unsupported reason=daemon_too_old`.
+`Unsupported reason=daemon_too_old`. A move that takes a session off the base of its forks
+names them in `forks_left`, and `next` says so (daemon.md "Forks").
 
 For `retained_generated`, regenerate each listed file against the current
 base and verify it before running the repo's `fix`. A current base can
@@ -251,6 +258,9 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `snapshot create` / `show` | `{ snapshot, warnings }`（daemon.md「Snapshots」） | 每条 `warnings` 在 stderr 写一行 |
 | `snapshot list` | `{ snapshots: [...] }`，新的在前 | — |
 | `snapshot drop` | `{ snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced }` | 删不掉的 ref 在 `pending`，`state` 停在 `releasing`；三个数组的每一条都在 stderr 写一行 |
+| `fork` | `{ manifest, fork, warnings }`（daemon.md「Forks」） | 每条 `warnings` 在 stderr 写一行 |
+| `compare` | `{ parent, groups, not_compared, next }`（daemon.md「Comparing forks」） | 每个分叉在 stderr 写一行摘要，每条 `differs` 与 `not_compared` 各写一行告警。检查没通过也是退出码 0 |
+| `merge` | `{ from, into, dry_run, clean, merge?, snapshot?, repos, left_out, warnings, next }`（daemon.md「Merging a fork」） | 每个仓库改了几个文件、每个冲突、每条 `warnings` 在 stderr 各写一行。有冲突时 `--dry-run` 成功，`clean` 为 false；否则是 `Conflict` / `merge_conflicts`，同样的内容在 `error.detail` |
 | `gc` | `{}`；`--store` 时 `{ store: GcReport }`；`--store --dry-run` 时 `{ dry_run: true, preview: GcPreview }` | daemon 回复里的 `skipped` 与 `trash`（`removed`、`young`、`refused`、`stuck`）打到 stderr；`--store` 时再打 `trash_refused`、`stuck` 与 `corrupt`（D33） |
 | `du` | daemon `du` 的回复原样（daemon.md §5.12） | — |
 | `archive stats` / `list` / `show` / `run` | daemon `archive_*` 的回复原样（daemon.md §3 的方法表）。旧 daemon 没有 feature `store.archive` → `Unsupported`（`daemon_too_old`） | — |
@@ -307,7 +317,7 @@ pub enum DiffPreview {
 - `running`：daemon 是否在听 socket。没在跑时 cli 本地造这份对象，`running` 为 false，`holders` 与 `unknown_publishes` 为空数组，不假装知道锁。
 - `session`：cwd 能解析出会话才有，否则省略。daemon 回答了时，这个查找（读 config、开 store）放在另一个线程里，最多等 2 秒（`STATUS_LOOKUP_WAIT`）；超时就省略 `session`，加 `"session_lookup": "timed_out"`，信封照常 `ok`。SessionStart 钩子不会因为 store 一时读不动而卡住。daemon 没在跑时直接查。
 - `holders`：谁持着哪把 repo 写锁、从什么时候起。daemon 在跑时由 `daemon_status` 填。
-- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
+- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
 - `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon_status.store_writer` 时，CLI 原样透传 `store_writer`（`{op, since, elapsed_ms, waiting}`）：现在占着 store 写连接的操作、从什么时候起、占了多久，以及还有几个写在等。没有写在进行时前三个为 null。
@@ -422,7 +432,7 @@ The CLI takes no repo lock or session queue. Status/sync use one deadline across
 
 ### 5.2 幂等的检查点
 
-`--tool-call` 的查找只读 store 里该会话已有的 `Checkpoint` 行，不调用 `Sessions::open`。`reason.kind = "ToolCall"` 且 `reason.id` 相等即命中。要记哪些 repo 按 §3.5 的路径映射，不是只记 cwd。没有路径时，对该会话每个 tracked repo 各查一次。`-m` 不按 id 幂等，但也不保证每次一条新行：与最新的 checkpoint 相比没有变化时，overlay 返回那条最新的（它的号与 message，`recorded = false`，overlay.md §5.6 第 4 步）。新的 `--tool-call` id 即使没有变化也记一行（review M8）。（review L1）
+`--tool-call` 的查找只读 store 里该会话已有的 `Checkpoint` 行，不调用 `Sessions::open`。`reason.kind = "ToolCall"` 且 `reason.id` 相等即命中。要记哪些 repo 按 §3.5 的路径映射，不是只记 cwd。没有路径时，对该会话每个 tracked repo 各查一次。`-m` 不按 id 幂等，但也不保证每次一条新行：与最新的 checkpoint 相比没有变化时，overlay 返回那条最新的（它的号与 message，`recorded = false`，overlay.md §5.6 第 4 步）。例外：最新的那条是 snapshot 或 merge 记的（它们的名字从不进提交信息），这时 `-m` 照记一行新的，带上这次的 message。新的 `--tool-call` id 即使没有变化也记一行（review M8）。（review L1）
 
 ### 5.3 stderr
 
@@ -1005,7 +1015,10 @@ after the daemon was asked, so one answer that does not list it (`activity`,
 `inflight`) proves nothing. Doctor then asks again and reads the row again: it
 is interrupted when the second answer does not list it either and the row is
 still open. When the daemon does not answer that time, the check is blocked
-and `daemon/running` says so, whatever another probe was answered since.
+and `daemon/running` says so, whatever another probe was answered since. A
+`merge` begins the moves of all its repos before it swaps the first, and
+`activity` has a move only for the repo it works on. So for a move of the
+parent the request in `inflight` counts as well.
 
 The step for an interrupted move, creation or removal is starting the daemon
 (again), whose startup settles it (`Sessions::recover`). A move that had not
@@ -1068,10 +1081,13 @@ is refused before it begins is recorded nowhere. It is none while a publish, a
 push or an approval has the repo, as the install waits for these. Once the set
 is installed, whoever did it, the daemon goes on from there (`ready`), also
 after its own install failed. Nothing waits for a proposal of a repo that left
-the config. A repo with `follow_main = false` is not behind. The old tree of a
-finished move is normal while a process is in it and is stale after two of the
-daemon's hourly sweeps, unless the store has marked it as holding something
-the workspace has not.
+the config. A repo with `follow_main = false` is not behind. Nor is a fork,
+which keeps the base it was made on, or its parent for as long as the fork can
+be merged into it (`held_by_forks`, also when the daemon had begun to move the
+parent): `sync` refuses the one and would leave the fork of the other behind.
+The old tree of a finished move is normal while a process is in it and is stale
+after two of the daemon's hourly sweeps, unless the store has marked it as
+holding something the workspace has not.
 
 **A move the daemon put off** (`rebase_pending`) is a finding once it could
 happen: not while its publish has no commit yet (`waiting_for_publish`), nor
@@ -1090,6 +1106,11 @@ went past. The chain comes first, and that is the human's. A push that replays
 it moves its sessions too. `chain` moves none, whatever the choice; the session
 then needs `sync --accept-diverged`, which its agent may run only when the human
 says so.
+
+**Forks before moves.** No fork can be merged into a session that has left the
+base they share. Where a step ends in such a move (`base_diverged`, or the
+approval of a proposal), its note names the sessions that it moves although
+forks can still be merged into them, and has the wanted ones merged first.
 
 **Steps** (`step.rs`). `next.by` has three values. `agent` steps look, or
 apply the config a human wrote; any agent may run them. `session_agent` steps
@@ -1331,3 +1352,54 @@ works without a daemon.
   it has no deadline.
 
 Tests: `tests/snapshot.rs`.
+
+## Forks
+
+`git-strata fork --snapshot ID --ticket T [--no-seed-caches]` (`src/fork.rs`)
+calls the daemon's `fork` and returns the reply as `data` unchanged (daemon.md
+"Forks"). It needs no TTY and no confirmation, and does not work without a daemon.
+
+- **Older daemons.** The feature `session.fork` is checked on the same call, like
+  `snapshot`. Without it the answer is `Unsupported` `daemon_too_old`, and nothing
+  else was sent.
+- **Retries.** `Busy` `fork_queue` is sent again until `--timeout` is spent, as
+  `new` does for `lock_wait` (§5). Only a refusal that the daemon marks
+  `retry_safe` is repeated, so no second fork is made.
+- **stderr.** One `warning:` line per entry of `data.warnings`.
+
+Tests: `tests/fork.rs`.
+
+## Comparing forks
+
+`git-strata compare --parent S [--no-checks]` (`src/compare.rs`) calls the daemon's
+`compare` and returns the reply as `data` unchanged (daemon.md "Comparing forks"). It
+needs no TTY and no confirmation, and does not work without a daemon.
+
+- **Older daemons.** The feature `session.compare` is checked on the same call, like
+  `fork`.
+- **Time.** It takes as long as the checks of every fork, one after the other, and has no
+  deadline. `Busy` `compare_running` is sent again until `--timeout` is spent.
+- **stderr.** A line at the start that the checks run, one line per fork with its totals
+  and how its checks came out, and a `warning:` line per entry of `differs` and
+  `not_compared`. The checks of a repo have `passed`, `failed` or `timed out`, or were
+  `skipped`. They `still fail` when every command that fails failed in the start too, which
+  is not the fork's doing.
+
+Tests: `tests/compare.rs`.
+
+## Merging a fork
+
+`git-strata merge --from S --into S [--dry-run]` (`src/merge.rs`) calls the daemon's
+`merge` and returns the reply as `data` unchanged (daemon.md "Merging a fork"). It needs
+no TTY and no confirmation: it writes to a session, never to a branch, and the parent as
+it was before is kept as a snapshot. It does not work without a daemon.
+
+- **Older daemons.** The feature `session.merge` is checked on the same call.
+- **Cwd.** The cwd and the pid chain of the caller go along, with `--allow-cwd` and
+  `--allow-cwd-holders` as for `sync`.
+- **Retries.** None after a refusal, as for `sync`: the caller decides.
+- **stderr.** One line per repo with the number of files, one per conflict, and one
+  `warning:` line per entry of `data.warnings`; the same when the merge ends in
+  `merge_conflicts`.
+
+Tests: `tests/merge.rs`.

@@ -285,7 +285,9 @@ export function UpstreamDetails({
             : copy.sessions.behind(u.behind, u.capped)}
         </span>
       </div>
-      {u.following === false && <p className="muted">Not following main</p>}
+      {u.following === false && (
+        <p className="muted">{u.held_by_forks ? copy.detail.heldByForks : 'Not following main'}</p>
+      )}
       {u.diverged && <p>Needs the human: diverged from main</p>}
       {warning && (
         <p className="waiting-summary selectable" title={u.shared_paths?.join('\n')}>
@@ -377,7 +379,7 @@ export function UpstreamDetails({
           {item.command && <CopyCommand command={item.command} />}
         </div>
       ))}
-      {conflicts.length === 0 && u.following !== false && (
+      {conflicts.length === 0 && (u.following !== false || u.fix) && (
         <>
           <p className="muted">Give this to the session's agent</p>
           <CopyCommand command={u.fix ?? syncCommand(session, repo)} />

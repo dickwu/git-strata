@@ -72,6 +72,14 @@
         "head": "3b416ebaa0000000000000000000000000000000",
         "target": "ed8aac0100000000000000000000000000000000"
       }
+    },
+    {
+      "session": "s-pppppppp",
+      "kind": "skipped",
+      "detail": {
+        "kind": "Fork",
+        "parent": "s-aaaaaaaa"
+      }
     }
   ],
   "proposal": {

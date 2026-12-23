@@ -54,17 +54,19 @@ impl Sessions<'_> {
             Layout::Only => tracked.clone(),
         };
         self.validate_members(&members, &tracked, no_seed_caches)?;
-        // 7. session id; no retry with another one
-        let id = self
-            .seams
-            .take_next_id()
-            .unwrap_or_else(crate::sys::random_session_id);
-        self.id_free(&id)?;
         Ok(Validated {
             tracked: tracked.into_iter().collect(),
             members: members.into_iter().collect(),
-            id,
+            id: self.fresh_session_id()?,
         })
+    }
+
+    /// Step 7: an id nothing has; no retry with another one.
+    pub(crate) fn fresh_session_id(&self) -> Result<SessionId> {
+        let id = self.seams.take_next_id();
+        let id = id.unwrap_or_else(crate::sys::random_session_id);
+        self.id_free(&id)?;
+        Ok(id)
     }
 
     /// Step 7's check: no row, not archived, and neither `sessions/<id>` nor

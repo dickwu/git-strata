@@ -1092,7 +1092,7 @@ dependencies.
 
 A run of a strict plan claims a repo before it touches git, and writes down every
 step (`PlanRepoResult`, [types.md](../types.md) "Publish plans"; the table is in
-[store.md](store.md) "Publish plans (schema v10)"). An ordinary publish has no
+[store.md](store.md) "Schema v10"). An ordinary publish has no
 claim, and nothing here applies to it. The order for one repo:
 
 1. The publish row, its items, the planned rebase and the claim, in one
@@ -1162,3 +1162,70 @@ prepares a new plan.
 
 Tests: `tests/strict_claims.rs` with crashes at `seams::FailPoint`, and the rules of
 the table in `src/strict/recover.rs`.
+
+### Forks
+
+A fork (session.md "Forks") holds work that its parent has not published, and it
+keeps the base it was made on. Two rules follow.
+
+- **Nothing is published from a fork.** `gate::check` refuses a group with a
+  batch of a fork: `InvalidInput`, reason `fork_candidate`, with `session`,
+  `parent` and `snapshot`. The gate runs for the plan, before the confirmation of
+  a publish and again under the repo lock, so no prompt is shown and nothing is
+  written. There is no override.
+- **Nothing automatic moves a fork or its parent.** `main_follow` enrolls no
+  session for which `Store::fixed_bases().is_fixed` is true: a fork, or the parent
+  of one that can still be merged into it (store.md). A `source=main` row that was there
+  before waits (`CatchUp::NotDue`, `FixedBases::holds`) and is due again when there is no
+  such fork any more. A move that is on its way when the fork is made does not begin its
+  swap: the store refuses it (`Busy` `held_by_forks`), and the row waits from then on. A row
+  that asks for what the session has already is dropped, held or not. Two kinds of row are
+  not held back: that of the parent's own
+  publish, which it asked for, and that of a replay, after which its old commits are
+  on no branch any more. The parent then has another base than its forks. A replay
+  plans the parent by the commit it is on: `plan_replay` leaves out a row that
+  waits, so the parent goes to the copy of that commit and not to the row's target.
+  `settle_auto` does not count forks, since no proposal ever moves one.
+
+Tests: `tests/fork_base.rs`; the daemon's `tests/fork.rs` covers the RPCs.
+
+### Checks of a comparison
+
+`Bench` runs the configured checks of a state that nobody publishes (daemon.md "Comparing
+forks"). The checks of one repo get a place in which all repos of the state are side by side,
+so they find also a repo that the configuration does not name. All of them have their
+changes there. (A publish puts the pinned bases of the other repos beside the one it checks,
+without what the session changed in them.) Every place is the same directory,
+`<root>/sessions/.strata-compare`, and empty at first. So nothing a check derives from its own
+path differs between two states, and none sees what those of another repo left behind.
+
+- `place` puts one repo there the way a publish stages it: a clone of its base with the
+  sealed dependencies, the changes on top, and a git repository of its own that has them
+  staged. When the state has other install inputs than its base, the dependency set that
+  is sealed for those takes the place of the one from the base. The result is the set that
+  is there now. `None` means that none is sealed; the caller then runs no check that looks at
+  this repo. Nothing is ever installed.
+- **File times.** Everything in the clone of a base gets the time of this moment, except for
+  its `deps_dirs`, and the changes on top are newer still. A clone has the times of its base.
+  To a build cache outside of the place, such as cargo's `build.target-dir`, a file would then
+  look older than what another state, or an earlier comparison, built from its own version of
+  it. So every state is built anew there, which also makes their times comparable.
+- `supply` adds the `check_siblings` that the session does not have. `ready_siblings` finds
+  them, once for all states: the base of the main tip that is known here. A publish would
+  fetch the tip and build its base; here one that is not built is refused (`InvalidInput`
+  `siblings_not_built`, with the command that builds it).
+- `check` runs every line of `checks`, also after one that failed, with the environment
+  and the private `TMPDIR` of a publish check. A `CheckRun` says how the line ended, its
+  `seconds` and its `cpu_seconds`, the processor time of the check and of the children it
+  waited for. A line runs as a process group and prints to a new file. When that takes more than
+  64 MiB on disk its start is given back (`F_PUNCHHOLE`), since only the end is shown. When
+  the line ended, took longer than the limit or is stopped, what is left of the group is
+  killed. A helper that made itself a daemon is not in the group any more and stays, as after
+  a publish. If the next state's checks ask it, it can answer for the state that started it.
+  So a check that uses one, such as a build server, should end it.
+- Unlike a publish, it does not look whether a check changed tracked files: nothing is
+  committed, and the next state gets fresh copies.
+- The place goes with the `Bench`, however that ends. `clear` removes what a daemon that was
+  killed left there; the next one calls it at start.
+
+Tests: `tests/bench.rs`, and the unit tests in `src/timed.rs`.

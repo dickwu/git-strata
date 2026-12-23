@@ -33,6 +33,16 @@ It returns `{session, upstream}` and exits 0 even when unclean. When
 - With `following: false`, ignore `behind` and only acknowledge named
   workspace conflicts. Plain sync returns `result: not_following` without
   moving anything. A retained file can still have an acknowledgement command.
+  Two exceptions:
+  - `held_by_forks: true`: the session has [forks](reference.md#forks) that can be
+    merged into it, and a plain sync does move it, away from the base they share.
+    None of them can be merged after that (`forks_left` in the reply). Run one only
+    when `fix` names it: then the move after the session's own publish is stuck.
+    Workspace conflicts have no `fix` here. Once you checked such a file, acknowledge
+    it alone, which moves nothing: `cd ~ && git-strata sync --session S --repo R
+    --resolved PATH`.
+  - The session is a fork itself (`forked_from` in `status`): any sync but `--check`
+    is refused (`InvalidInput` `fork_candidate`), and there is nothing to do.
 
 Read `data.upstream` in publish and rm replies too (publish is keyed by session
 id) and apply the same rule. For a `Dirty` rm, the order for following repos is
@@ -99,6 +109,8 @@ replacement uses the repo's effective `sync.deps` mode (`apply` or `confirm`).
 To merge now, run `cd ~ && git-strata sync --session S --repo R`. When upstream says `following: false`,
 ignore `behind` and only acknowledge named conflicts as below. Upstream omits
 its sync fix, and plain sync returns `result: not_following` without moving anything.
+With `held_by_forks: true` it would move the session, and in a fork it is refused: see
+[Before you finish](#before-you-finish).
 
 ## Resolving a sync conflict
 

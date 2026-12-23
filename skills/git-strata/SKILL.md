@@ -189,7 +189,8 @@ git-strata push api
   names several; use an id from `detail`). Write `"${S}:path"`, never
   `"$S:path"`: zsh reads `$S:t`, `$S:h` as modifiers.
 - `checkpoint -m` with nothing changed returns the latest checkpoint and does
-  not record the new message, so it cannot feed a later publish subject;
+  not record the new message, so it cannot feed a later publish subject. Only
+  after a snapshot or a merge it does, because their messages are strata's own.
   `publish` snapshots the selected paths itself, so it always publishes their
   current content. To keep an edit out, revert or `restore` it first.
 - `publish` replies only after checks, commit, push and the rebase of every
@@ -334,7 +335,8 @@ and when it is `session_agent` only if the session it names is yours; print a
 `publish -m "subject"` overrides the commit message (`-m` repeats as paragraphs;
 `--message-for REPO=TEXT` overrides one repo). Otherwise the latest manual
 checkpoint subjects in the unpublished window are used; tool-call IDs and
-snapshots are excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
+snapshots are excluded. A no-change `checkpoint -m` records no new message, unless a
+snapshot or a merge made the latest checkpoint. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
 

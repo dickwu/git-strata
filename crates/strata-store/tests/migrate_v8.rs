@@ -89,7 +89,7 @@ fn v7_to_v8_keeps_every_row_and_adds_an_empty_index() {
     env.open().close().unwrap();
     assert_eq!(version(&env.db()), Value::Integer(10));
     let mut after = dump(&env.db());
-    for t in NEW_TABLES.into_iter().chain(PLAN_TABLES) {
+    for t in NEW_TABLES.into_iter().chain(PLAN_TABLES).chain(FORK_TABLES) {
         assert_eq!(after.remove(t), Some(vec![]), "{t}");
     }
     assert_eq!(after, before);

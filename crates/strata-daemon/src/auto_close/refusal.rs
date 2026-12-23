@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value, json};
+use strata_store::RebasePending;
 use strata_types::{Code, ReleaseGroup, RepoName, SessionId, StrataError, Upstream};
 
 /// `validate_mark_note`'s cap, in UTF-8 bytes.
@@ -180,10 +181,19 @@ impl Refusals {
         }
     }
 
-    /// Clause 6 (a), conflicts: the tracked repos of `upstream`.
-    pub(super) fn add_conflicts(&mut self, s: &SessionId, upstream: &Upstream) {
+    /// Clause 6 (a), conflicts: the tracked repos of `upstream`. What stopped a
+    /// move is read from its row in `pending`, as the close itself does, since
+    /// `upstream` has another reason for one that waits for forks.
+    pub(super) fn add_conflicts(
+        &mut self,
+        s: &SessionId,
+        upstream: &Upstream,
+        pending: &[RebasePending],
+    ) {
         for (repo, u) in &upstream.repos {
-            let stuck = u.auto.as_ref().and_then(|a| a.reason.as_deref()) == Some("conflicts");
+            let stuck = pending
+                .iter()
+                .any(|p| p.repo == *repo && p.reason == "conflicts");
             if u.conflicts.is_empty() && !stuck {
                 continue;
             }
@@ -736,6 +746,38 @@ mod tests {
             })),
         );
         assert_eq!(r.reasons, ["kept_trees", "error"]);
+    }
+
+    #[test]
+    fn a_move_stopped_by_conflicts_counts_while_it_waits_for_forks() {
+        let head = "1".repeat(40);
+        let upstream: Upstream = serde_json::from_value(json!({
+            "clean": false,
+            "repos": { "tool": {
+                "following": false, "held_by_forks": true, "capped": false,
+                "unchecked": false, "diverged": false, "base_head": head,
+                "auto": {
+                    "source": "main", "state": "waiting", "reason": "held_by_forks",
+                    "since": "2026-12-20T10:00:00Z", "attempts": 3,
+                },
+            } },
+        }))
+        .unwrap();
+        let row = |reason: &str| -> RebasePending {
+            serde_json::from_value(json!({
+                "session": sid(), "repo": "tool", "rev": 1, "source": "main",
+                "from_tree": head, "from_deps": head, "head": head, "tree": head,
+                "reason": reason, "attempts": 3,
+                "first_at": "2026-12-20T10:00:00Z", "last_at": "2026-12-20T11:00:00Z",
+            }))
+            .unwrap()
+        };
+        let mut r = Refusals::default();
+        r.add_conflicts(&sid(), &upstream, &[row("open_files")]);
+        assert!(r.is_empty(), "{r:?}");
+        r.add_conflicts(&sid(), &upstream, &[row("conflicts")]);
+        assert_eq!(r.reasons, ["conflicts"]);
+        assert_eq!(r.detail["auto_reason"], "conflicts");
     }
 
     #[test]

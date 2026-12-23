@@ -145,7 +145,7 @@ impl Sessions<'_> {
         for (scanned, rec) in (0..).zip(sessions) {
             on_progress(scanned, total);
             let (op, first) = match rec.lifecycle {
-                Lifecycle::Creating => (SceneOp::New, "root"),
+                Lifecycle::Creating => (self.creating_op(&rec.manifest.id), "root"),
                 Lifecycle::Removing => (SceneOp::Remove, "retire"),
                 _ => continue,
             };

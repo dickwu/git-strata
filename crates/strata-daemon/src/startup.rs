@@ -827,6 +827,9 @@ pub struct Daemon<'a> {
     reconcile: Mutex<Value>,
     /// §5.12: the du cache and its background pass (stopped on drop).
     pub du: crate::du::DuHandle,
+    pub(crate) making: crate::fork::Making,
+    /// Held by the one comparison that runs checks.
+    pub(crate) comparing: Mutex<()>,
 }
 
 impl<'a> Daemon<'a> {
@@ -891,6 +894,12 @@ impl<'a> Daemon<'a> {
         })?;
         for p in &recovered.orphans_retired {
             tracing::warn!(path = %p.display(), "recover retired an orphan session directory");
+        }
+        // Every open move is settled now, so the store can tell how far a
+        // merge got that the last daemon was cut off in.
+        core.store.end_cut_off_merges(started)?;
+        if let Err(e) = strata_publish::Bench::clear(&core.config.paths.root) {
+            tracing::warn!(error = %e.message, "a cut-off comparison left its directory behind");
         }
         // status-perf A1: status reads old-tree verdicts the `old-tree`
         // thread makes (started by `serve`, so after this recover).
@@ -994,6 +1003,8 @@ impl<'a> Daemon<'a> {
             fd_errors: std::sync::atomic::AtomicU64::new(0),
             reconcile: Mutex::new(json!({ "runs": 0, "last": null })),
             du: crate::du::Du::open_guarded(&core.config.paths.root, core.drain.clone()),
+            making: crate::fork::Making::default(),
+            comparing: Mutex::new(()),
         }))
     }
 
@@ -1266,9 +1277,10 @@ impl<'a> Daemon<'a> {
         let unknown = self.core.unknown_publishes();
         warnings.extend(unknown.iter().map(|(w, _)| w.clone()));
         let pending = self.core.store.rebase_pending(None).unwrap_or_default();
+        let fixed = self.core.store.fixed_bases().unwrap_or_default();
         for p in pending
             .iter()
-            .filter(|p| strata_session::rebase_stuck(p, SystemTime::now()))
+            .filter(|p| !fixed.holds(p) && strata_session::rebase_stuck(p, SystemTime::now()))
         {
             warnings.push(DaemonWarning::AutoRebaseStuck {
                 session: p.session.clone(),

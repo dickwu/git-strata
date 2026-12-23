@@ -198,10 +198,14 @@ pub fn reconcile_locked(ctx: &deps::Ctx, p: &PreparedMain) -> Result<()> {
     refresh_ready(ctx)?;
     let apply = ctx.cfg.sync.deps == SyncDeps::Apply;
     let failed = install_failed(ctx, &p.deps)?;
+    let fixed = ctx.store.fixed_bases()?;
     // One write for all sessions. A write can have to wait for the store, and
     // the caller keeps the repo from everyone else meanwhile.
     let mut changes = Vec::new();
     let decided: Result<()> = ctx.store.sessions()?.iter().try_for_each(|rec| {
+        if fixed.is_fixed(&rec.manifest.id) {
+            return Ok(());
+        }
         if let Some(change) = pending_change(ctx, p, rec, apply, failed)? {
             changes.push((rec.manifest.id.clone(), change));
         }
@@ -344,12 +348,13 @@ fn ensure_owner(
 }
 
 /// Caller holds the repo lock. Unknown/Creating/scene workspaces count;
-/// only Removed sessions and untracked workspaces are excluded.
+/// only Removed sessions, forks and untracked workspaces are excluded.
 pub fn settle_auto(ctx: &deps::Ctx) -> Result<()> {
     if ctx.cfg.sync.deps == SyncDeps::Apply {
         refresh_ready(ctx)?;
     }
     let sessions = ctx.store.sessions()?;
+    let fixed = ctx.store.fixed_bases()?;
     for p in deps::open_proposals(ctx.store, Some(ctx.repo))?
         .into_iter()
         .filter(|p| p.state == ProposalState::Pending)
@@ -357,6 +362,7 @@ pub fn settle_auto(ctx: &deps::Ctx) -> Result<()> {
         if deps::find_set(ctx.store, ctx.repo, &p.to)?.is_some()
             && !sessions.iter().any(|s| {
                 s.lifecycle != Lifecycle::Removed
+                    && !fixed.is_fork(&s.manifest.id)
                     && s.manifest.repos.get(ctx.repo).is_some_and(|w| {
                         w.tracked
                             && w.base.deps != p.to

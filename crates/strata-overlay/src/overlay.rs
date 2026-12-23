@@ -102,6 +102,26 @@ impl Overlay {
         v
     }
 
+    /// What every path the overlay names holds: content and mode, or `None`
+    /// for a file of the base that is gone. Two overlays of one base stand
+    /// for the same files exactly when these are equal, however a new file is
+    /// labelled (`Added` or `Untracked`) and a rename is paired.
+    pub fn states(&self) -> BTreeMap<&RepoPath, Option<(&BlobId, u32)>> {
+        let gone = self.entries.iter().filter_map(entry_from);
+        let mut out: BTreeMap<_, _> = gone.map(|p| (p, None)).collect();
+        for e in &self.entries {
+            out.insert(&e.path, entry_blob(e).map(|b| (b, e.mode)));
+        }
+        out
+    }
+
+    /// The paths whose files differ between two overlays of one base.
+    pub fn differs_from<'o>(&'o self, other: &'o Overlay) -> Vec<&'o RepoPath> {
+        let (a, b) = (self.states(), other.states());
+        let paths: BTreeSet<&RepoPath> = a.keys().chain(b.keys()).copied().collect();
+        paths.into_iter().filter(|p| a.get(p) != b.get(p)).collect()
+    }
+
     pub fn paired(&self, path: &RepoPath) -> Vec<RepoPath> {
         groups(self.entries.iter()).remove(path).unwrap_or_default()
     }

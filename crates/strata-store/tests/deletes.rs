@@ -315,13 +315,17 @@ fn indexes(c: &Connection, table: &str) -> Vec<Vec<String>> {
 /// to itself, for which the engine never uses an index. A partial index does
 /// not count: this version of the engine uses the one of `move_intents`, and
 /// overlooks the rows that are not in it.
-const SCANNED: [&str; 15] = [
+const SCANNED: [&str; 19] = [
     "base_gens(repo, tree) of base_trees",
     "checkpoints(session, repo) of workspaces",
     "deps_auto(proposal) of deps_proposals",
     "deps_proposals(superseded_by) of deps_proposals",
     "dev_ports(session) of sessions",
+    "fork_repos(session) of forks",
     "manifest_entries(repo, tree) of base_trees",
+    "merge_repos(merge_id) of merges",
+    "merge_repos(parent, repo) of workspaces",
+    "merges(parent) of sessions",
     "move_intents(session, repo) of workspaces",
     "overlay_entries(session, checkpoint) of checkpoints",
     "publish_items(publish) of publishes",
@@ -337,8 +341,8 @@ const SCANNED: [&str; 15] = [
 /// cost a scan. Give the new key an index of its own, or delete the parent
 /// with `write_deleting_no_fk` and its children in the same transaction.
 /// Nothing checks the deletes that are done that way already, so they have to
-/// know every child: `SESSION_TABLES` has a test of its own, and `delete_tree`
-/// and `delete_snapshots` in gc.rs handle the tables below.
+/// know every child: `HOT_TABLES` and `SESSION_TABLES` have a test of their own,
+/// and `delete_tree` and `delete_snapshots` in gc.rs handle the tables below.
 #[test]
 fn the_foreign_keys_that_need_a_scan_are_known() {
     let env = env();

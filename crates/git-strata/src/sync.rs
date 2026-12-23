@@ -227,7 +227,15 @@ fn edit_notice(repo: &RepoName, u: &RepoUpstream) -> Option<String> {
         let files = edit_paths(&u.overlap_paths, u.overlap_count);
         format!("Overlapping edits in {files}. Plan to merge both changes.")
     };
-    Some(format!("Main at {target} also changed {shared} in {repo}. {warning}"))
+    Some(format!(
+        "Main at {target} also changed {shared} in {repo}. {warning}"
+    ))
+}
+
+/// Whether a sync is the way on for this repo. The daemon offers one to a
+/// session that is held by its forks when its own publish cannot move it.
+fn syncs(u: &RepoUpstream) -> bool {
+    u.following || u.fix.is_some()
 }
 
 fn blocked_reason(repo: &RepoName, u: &RepoUpstream, auto: &UpstreamAuto, done: bool) -> String {
@@ -264,7 +272,7 @@ fn blocked_reason(repo: &RepoName, u: &RepoUpstream, auto: &UpstreamAuto, done: 
             format!(" · {n}{cap} {unit} behind")
         })
         .unwrap_or_default();
-    let action = if u.following {
+    let action = if syncs(u) {
         let command = sync_command("<session-id>", repo, &[]);
         let resume = if done {
             " Mark this session active before editing."
@@ -341,7 +349,7 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
             );
             let action = if !u.conflicts.is_empty() {
                 "ask the user to release the named holders or pause writes before reviewing the kept files".into()
-            } else if u.following {
+            } else if syncs(u) {
                 format!(
                     "ask the user to release the named holders or wait for a stopping point, then run `{}`{}",
                     u.fix

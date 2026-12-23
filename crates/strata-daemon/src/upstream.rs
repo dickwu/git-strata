@@ -341,6 +341,7 @@ impl Cache {
     ) -> Result<()> {
         let now = SystemTime::now();
         let rows = core.store.rebase_pending(Some(id))?;
+        let fixed = core.store.fixed_bases()?;
         before_recheck();
         for (repo, returned) in &mut upstream.repos {
             let snapshot = rows.iter().find(|p| &p.repo == repo);
@@ -374,7 +375,11 @@ impl Cache {
                 latches.check_stored(core, id, repo, returned)?;
                 let escalation = current
                     .as_ref()
-                    .filter(|p| snapshot == Some(*p) && strata_session::rebase_stuck(p, now))
+                    .filter(|p| {
+                        snapshot == Some(*p)
+                            && !fixed.holds(p)
+                            && strata_session::rebase_stuck(p, now)
+                    })
                     .map(|p| latches.check_pending(p, now));
                 if latches.activity.is_none()
                     && latches.blocked.is_none()
@@ -387,7 +392,7 @@ impl Cache {
             };
             returned.auto = current
                 .as_ref()
-                .map(|p| self.auto_snapshot(p, now))
+                .map(|p| self.auto_snapshot(p, fixed.holds(p), now))
                 .transpose()?;
             if let Some((at, fresh)) = escalation {
                 let auto = returned
@@ -407,12 +412,15 @@ impl Cache {
         Ok(())
     }
 
+    /// `held`: the row waits for the forks of its session. Then nothing is
+    /// stuck, and what stopped its last attempt says nothing about it now.
     fn auto_snapshot(
         &self,
         p: &strata_store::RebasePending,
+        held: bool,
         now: std::time::SystemTime,
     ) -> Result<UpstreamAuto> {
-        let escalated_at = if strata_session::rebase_stuck(p, now) {
+        let escalated_at = if !held && strata_session::rebase_stuck(p, now) {
             self.0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -431,7 +439,8 @@ impl Cache {
                 strata_store::PendingSource::Publish => "publish",
             }
             .into(),
-            state: if p.head.is_none()
+            state: if held
+                || p.head.is_none()
                 || p.unpushed
                 || matches!(
                     p.reason.as_str(),
@@ -444,7 +453,11 @@ impl Cache {
                 "pending"
             }
             .into(),
-            reason: Some(p.reason.clone()),
+            reason: Some(if held {
+                strata_session::HELD_BY_FORKS.into()
+            } else {
+                p.reason.clone()
+            }),
             since: timestamp(&p.first_at),
             attempts: p.attempts,
             target: match (&p.head, &p.tree) {
@@ -457,6 +470,7 @@ impl Cache {
             detail: p
                 .detail
                 .as_ref()
+                .filter(|_| !held)
                 .map(strata_session::conflict_retry::public_detail),
         })
     }
@@ -509,6 +523,9 @@ impl Cache {
         let mut repos = BTreeMap::new();
         let mut fetched = Vec::new();
         let mut moves = None;
+        let bases = core.store.fixed_bases()?;
+        let is_fork = bases.is_fork(&row.manifest.id);
+        let is_fixed = bases.is_fixed(&row.manifest.id);
         for (repo, ws) in &row.manifest.repos {
             let Some(rec) = row.workspaces.get(repo).filter(|r| r.health == Health::Ok) else {
                 continue;
@@ -530,19 +547,33 @@ impl Cache {
             };
             let graph = self.graph(core, repo, ws, mode)?;
             let live = live(repo, ws, rec.generation);
-            let deps = self.deps(
-                core,
-                row,
-                repo,
-                ws,
-                rec.generation,
-                mode,
-                live.inputs.as_ref(),
-            )?;
+            // A proposal moves its sessions to main's tree, and a fork never
+            // leaves its own.
+            let deps = if is_fork {
+                None
+            } else {
+                self.deps(
+                    core,
+                    row,
+                    repo,
+                    ws,
+                    rec.generation,
+                    mode,
+                    live.inputs.as_ref(),
+                )?
+            };
+            let following = cfg.follow_main() && !is_fixed;
+            let held_by_forks = cfg.follow_main() && is_fixed && !is_fork;
             let pending = core.store.rebase_pending_of(&row.manifest.id, repo)?;
+            // What the session published itself still moves it. When that move
+            // is stuck a sync helps; any other sync would only take the session
+            // away from the base of its forks.
+            let owed = pending
+                .as_ref()
+                .is_some_and(|p| p.head.is_some() && !bases.holds(p));
             let auto = pending
                 .as_ref()
-                .map(|p| self.auto_snapshot(p, std::time::SystemTime::now()))
+                .map(|p| self.auto_snapshot(p, bases.holds(p), std::time::SystemTime::now()))
                 .transpose()?;
             let (conflicts_since, conflicts_regenerable) = if rec.conflicts.is_empty() {
                 (None, None)
@@ -566,7 +597,7 @@ impl Cache {
             };
             fetched.push(core.store.repo_fetch(repo)?.and_then(|f| f.ok_at));
             let main = graph.as_ref().and_then(|g| g.main.clone());
-            let preview = if cfg.follow_main() && live.unpublished && pending.is_some() {
+            let preview = if following && live.unpublished && pending.is_some() {
                 self.0
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -579,7 +610,8 @@ impl Cache {
                 repo.clone(),
                 RepoUpstream {
                     ahead: graph.as_ref().map_or(0, |g| g.ahead),
-                    following: cfg.follow_main(),
+                    following,
+                    held_by_forks,
                     behind: graph.as_ref().map(|g| g.behind),
                     capped: graph.as_ref().is_some_and(|g| g.capped),
                     unchecked: graph.is_none(),
@@ -624,8 +656,7 @@ impl Cache {
                     overlap_count: preview.overlap_count,
                     overlap_escalation_new: None,
                     unpublished: Some(live.unpublished),
-                    fix: cfg
-                        .follow_main()
+                    fix: (following || (held_by_forks && owed))
                         .then(|| sync_fix(core, &row.manifest.id, repo, &rec.conflicts))
                         .transpose()?,
                 },

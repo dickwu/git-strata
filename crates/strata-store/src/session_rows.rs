@@ -27,19 +27,31 @@ pub(crate) const SESSION_TABLES: [(&str, &str); 14] = [
     ("sessions", "id"),
 ];
 
-/// The records of a session's released snapshots, deleted in this order
-/// before `SESSION_TABLES`, and which rows of each table belong to session
-/// `?1`; the last table has one row for each record. They are not archived:
-/// what they name is no longer kept. While a snapshot is not released its
-/// `snapshot_pins` keep gc and the archiver from the session.
-pub(crate) const SNAPSHOT_TABLES: [(&str, &str); 2] = [
+/// The tables that only the hot store has, deleted in this order before
+/// `SESSION_TABLES`, and which rows of each belong to session `?1`. They are
+/// not archived:
+///
+/// * the merges into the session. Its checkpoints say what came from where. A
+///   merge of the session into another one is that one's.
+/// * where a fork started. Its own first checkpoint holds that state. The forks
+///   of the session name it without a reference, and stay as they are.
+/// * its released snapshots. What they name is no longer kept. While one is not
+///   released its `snapshot_pins` keep gc and the archiver from the session.
+pub(crate) const HOT_TABLES: [(&str, &str); 6] = [
+    ("merge_repos", "parent = ?1"),
+    ("merges", "parent = ?1"),
+    ("fork_repos", "session = ?1"),
+    ("forks", "session = ?1"),
     // None of its indexes begins with `session`.
     (
         "snapshot_repos",
         "snapshot IN (SELECT id FROM snapshots WHERE session = ?1)",
     ),
-    ("snapshots", "session = ?1"),
+    (SNAPSHOTS, "session = ?1"),
 ];
+
+/// One row for each snapshot record.
+const SNAPSHOTS: &str = "snapshots";
 
 /// Holds most of a session's rows, so it is handled one checkpoint at a
 /// time. A trigger makes it write-once: an equal row count means equal rows.
@@ -163,13 +175,15 @@ pub(crate) fn delete_some(c: &Connection, id: &str, batch: i64) -> SqlResult<Del
     }
 }
 
-/// [`delete_some`] in the hot store, where a session can also have snapshot
-/// records: they go first.
+/// [`delete_some`] in the hot store, where a session can also have rows in
+/// `HOT_TABLES`: they go first.
 pub(crate) fn delete_some_hot(c: &Connection, id: &str, batch: i64) -> SqlResult<Deleted> {
     let mut snapshots = 0;
-    for (table, of_session) in SNAPSHOT_TABLES {
-        let q = format!("DELETE FROM {table} WHERE {of_session}");
-        snapshots = c.execute(&q, [id])? as u64;
+    for (table, of_session) in HOT_TABLES {
+        let rows = c.execute(&format!("DELETE FROM {table} WHERE {of_session}"), [id])?;
+        if table == SNAPSHOTS {
+            snapshots = rows as u64;
+        }
     }
     let gone = delete_some(c, id, batch)?;
     Ok(Deleted { snapshots, ..gone })

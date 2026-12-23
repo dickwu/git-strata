@@ -156,6 +156,9 @@ pub trait RepoWriteLock: Sync {
     /// 外层的 Err 只有 `Busy`：有界等待（daemon 定，缺省 30 s）之后仍没拿到锁，`f` 没有运行。Ok 里是 `f` 的结果。
     /// deps 从不在持有它时再调它，也从不在持有它时等建造锁（D6）；调用方持着它时不调用会自己取它的函数（§2 对 session 的第 2 条）。
     fn with_write(&self, repo: &RepoName, f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
+    /// 同 `with_write`，但最多等 `patience`（`None` 为缺省上限），不论调用方之前拿过什么锁、写过什么。
+    /// deps 不用它；session 的合并用它（session.md「Merging a fork」）。缺省实现就是 `with_write`。
+    fn with_write_for(&self, repo: &RepoName, patience: Option<Duration>, f: &mut dyn FnMut() -> Result<()>) -> Result<Result<()>>;
 }
 
 /// 运行 `install` 和 `<程序> --version` 的环境。
@@ -415,6 +418,8 @@ pub enum SkipReason {
     Untracked,
     /// base.deps 已经是提议的 to，依赖不用换。
     AlreadyThere,
+    /// 这个会话是从快照分叉出来的，留在自己的基线上，从不移到别的 tree（session.md "Forks"）。
+    Fork { parent: SessionId },
     /// 提议的 to 还没封存：approve 先经 `ensure_target` 封存它；自换时可能还没建，也可能上次没建成（见 `attempts`）。
     NotReady,
     /// 这个会话是另一条 AwaitingPublish 提议的提出者、那条提议的 to_inputs 又不是这次的 to_inputs，
@@ -891,7 +896,7 @@ the self-locking convenience API.
 2. 目标是 `BaseGen { repo: P.repo, tree: P.tree, deps: P.to }`，head 是 `P.head`。`ready = find_set(P.repo, P.to).is_some()`。用 `proposals(repo, open_only = true)` 读出该 repo 未关闭的 AwaitingPublish 提议（提出会话已被删除的不在其中）。
 3. 对 `sessions` 里的每个 (s, ws)，按顺序判定，第一个成立的条件决定这一步：
    1. `!ws.tracked` → `Skip Untracked`
-   2. `ws.base.deps == P.to` → `Skip AlreadyThere`
+   2. `ws.base.deps == P.to` → `Skip AlreadyThere`；否则 s 是分叉 → `Skip Fork { parent }`
    3. `!ready` → `Skip NotReady`
    4. s 是另一条 AwaitingPublish 提议 Q 的提出者，`Q.to_inputs ≠ P.to_inputs`，而且 s 的工作区带着目标里没有的依赖改动，即 `found` 既不等于 `base_inputs`、也不等于 `P.to_inputs` → `Skip OwnChange { proposal: Q.id }`。其中 `found = inputs_hash(cfg, git, ws.path)`（第 5 小步复用它），`base_inputs = inputs_hash(cfg, git, store.base_dir(&ws.base))` 是 s 所钉基线 tree 自己的安装输入；两者出错都记 `Skip Error`。比安装输入、不比 id [我的决定]（module-rulings T8 第 2 轮裁定）：草稿之后工具链或依赖配置变了，同一组输入的 id 也会变。要求工作区带着目标里没有的改动 [我的决定]：落地的草稿已被提升（§4.5），留着的只剩部分落地或提升失败的；工作区的安装输入等于自己基线的，就没有会被丢掉的改动；等于这次的 `to_inputs`，移过去之后依赖集与工作区相符，第 5 小步让它移动。`Q.to_inputs == P.to_inputs` 的会话往下判定：它自己的改动要的正是这次目标的输入，第 5 小步会让它移动（origin = Main 的 Pending 不取代任何草稿，§4.5）
    5. 先 `pinned = find_set(ws.base.deps)`：缺失时记 `Skip Error { error }`，`error.code` 为 `Corrupt`（会话钉着的依赖集没有记录）。再取 `found`（第 4 小步没算过就在这里算）：出错记 `Skip Error`；`found` 既不等于 `pinned.inputs_hash`、也不等于 `P.to_inputs` → `Skip Drift { drift }`。`found == P.to_inputs` 的会话照常移动 [我的决定]：它自己的安装输入改动就是目标，移过去之后依赖集与工作区内容相符；提出者的草稿被提升之后，正是靠这一条接到自己的提议
@@ -912,7 +917,7 @@ the self-locking convenience API.
 `record_rollout(store, plan, moved)`：
 
 1. `P = get_proposal(plan.proposal)`。`P.state` 不是 Pending（自换时的 AwaitingPublish，或者在计划与记录之间被取代了）：原样返回 P。
-2. 同时满足三个条件时，用 `decide_proposal(P.id, ProposalDecision::Applied, 当前时间)` 把 P 从 Pending 记为 Applied：`plan.complete` 为真；每个 Move 的会话都在 `moved` 里；每个 Skip 的原因都只是 Untracked、AlreadyThere 或 BaseAhead。否则不改（Drift、OwnChange、OpenFiles 等会让提议留在 Pending）。返回 false（P 刚被取代）时同样不改。
+2. 同时满足三个条件时，用 `decide_proposal(P.id, ProposalDecision::Applied, 当前时间)` 把 P 从 Pending 记为 Applied：`plan.complete` 为真；每个 Move 的会话都在 `moved` 里；每个 Skip 的原因都只是 Untracked、AlreadyThere、BaseAhead 或 Fork（`SkipReason::settles()`）。否则不改（Drift、OwnChange、OpenFiles 等会让提议留在 Pending）。返回 false（P 刚被取代）时同样不改。
 3. 返回 P 的当前状态。
 
 ### 5.11 `open_files(dir)`
@@ -979,6 +984,12 @@ read receives the remaining worker deadline, and parsing checks it between input
 128-entry memory cache (entries above 256 KiB are not retained) keys on file names and before/after
 blob IDs, including companion manifests; later polls and source-only commits can reuse the result.
 No store, checkout, install or network mutation occurs.
+
+`changes_between(changed, read)` gives the same `Changes` for two states that are not
+commits, such as a fork at its start and now. The caller names the install inputs that
+differ and supplies their content in either state: `Content::Is`, `Absent`, or `Unread`
+for a file above the limit or no regular file, which sets `truncated`. It runs in the
+caller's thread, without the worker, its budgets or the cache.
 
 The daemon's `deps_list` omits `changes` on enrichment failure. For rows without `from_head`,
 one shared 16-unit legacy-attribution budget per call charges each legacy proposal and each

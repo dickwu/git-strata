@@ -191,6 +191,15 @@ describe('upstream details', () => {
     expect(upHtml(upstream({ behind: null }))).toContain('Behind not checked yet');
   });
 
+  test('a session held by its forks says so and gets a command only for a move of its own', () => {
+    const held = { behind: 3, following: false, held_by_forks: true };
+    expect(upHtml(held)).toContain('Does not follow main while it has forks');
+    expect(upHtml(held)).not.toContain('git-strata sync');
+    const fix = 'cd ~ && git-strata sync --session S1 --repo web';
+    expect(upHtml({ ...held, fix })).toContain('--session S1 --repo web');
+    expect(upHtml({ behind: 3, following: false })).toContain('Not following main');
+  });
+
   test('no <code> is bare, and lists show their bullets', () => {
     const html = upHtml(upstream());
     expect(html).toContain('<code');

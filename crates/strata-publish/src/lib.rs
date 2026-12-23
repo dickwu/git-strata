@@ -8,6 +8,7 @@ use strata_session::Sessions;
 use strata_store::Store;
 use strata_types::{RepoConfig, RepoName, SessionId, StrataError};
 
+mod bench;
 pub mod chain;
 pub mod check;
 pub(crate) mod deps_select;
@@ -27,7 +28,9 @@ pub mod selection {
 }
 pub mod stage;
 pub mod strict;
+mod timed;
 
+pub use bench::{BENCH_DIR, Bench, ready_siblings};
 pub use chain::{advance_anchor, anchor_ref, chain_ref, merge_base};
 pub use check::{CHECK_OUTPUT_TAIL, CHECK_TMP_DIR, ChecksRan, check};
 pub use push::{
@@ -43,6 +46,7 @@ pub use seams::PUSH_TIMEOUT;
 #[cfg(feature = "test-seams")]
 pub use seams::PublishFault;
 pub use stage::{HUNK_TEXT_CAP, Staged, layout_of, remove_layout, stage};
+pub use timed::CheckRun;
 
 pub type Result<T> = std::result::Result<T, StrataError>;
 

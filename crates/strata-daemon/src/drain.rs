@@ -725,6 +725,15 @@ impl Write {
                 repo: row.repo.clone(),
             })
     }
+
+    /// Whether the client closed its connection, so that nobody reads the
+    /// reply. Never for a request that came without one.
+    pub(crate) fn client_gone(&self) -> bool {
+        let state = self.drain.state();
+        let conn = state.inflight.get(&self.id).and_then(|row| row.conn);
+        conn.and_then(|id| state.connections.get(&id))
+            .is_some_and(peer_gone)
+    }
 }
 
 impl Drop for Write {
@@ -821,7 +830,7 @@ fn sealed() -> StrataError {
     refusal(Code::InvalidInput, "sealed", "the drain lease is sealed")
 }
 
-fn shutting_down() -> StrataError {
+pub(crate) fn shutting_down() -> StrataError {
     refusal(
         Code::ReadOnly,
         "shutting_down",
@@ -855,9 +864,10 @@ impl Inflight {
 /// `poll` for writability reports `POLLHUP` (or an error) once this end can no
 /// longer send; a client that only shut down its write side still reads.
 /// The daemon's own `shutdown(Write)` (`Server::finish_connections`) also
-/// reads as gone, so never probe after it while a cancelable row can exist.
-/// Today that holds: it runs only after a seal or a handover stop emptied
-/// `inflight`, and `stop_parking` probes before any shutdown.
+/// reads as gone, so never probe after it while a row can exist that is
+/// cancelable or asks [`Write::client_gone`]. Today that holds: it runs only
+/// after a seal or a handover stop emptied `inflight`, and `stop_parking`
+/// probes before any shutdown.
 fn peer_gone(stream: &UnixStream) -> bool {
     use std::os::fd::AsRawFd;
     let mut fd = libc::pollfd {

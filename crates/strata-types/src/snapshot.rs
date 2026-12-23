@@ -110,6 +110,10 @@ pub enum UncapturedKind {
     /// Files at a path of `seed_files` that git neither tracks nor ignores.
     /// strata copies only ignored ones, so something else made them.
     SeedFiles,
+    /// Files a fork started with, that it changed and that no scan lists any
+    /// more: an ignore rule or a repository of its own covers them, or the
+    /// index lost them. Only a merge and a comparison can tell.
+    Hidden,
 }
 
 /// A repo's dependencies: what its base was sealed with beside what the
@@ -246,6 +250,29 @@ mod tests {
             assert_eq!(reason.snapshot_id(), None, "{message:?}");
         }
         assert_eq!(CheckpointReason::BeforePublish.snapshot_id(), None);
+    }
+
+    #[test]
+    fn a_checkpoint_of_a_merge_is_told_from_every_other_manual_one() {
+        let fork = SessionId::try_from("s-k3q7xm2a".to_owned()).unwrap();
+        let merge = CheckpointReason::merge(&fork);
+        assert_eq!(merge.merged_fork(), Some(fork));
+        assert_eq!(merge.snapshot_id(), None);
+        for message in [
+            "s-k3q7xm2a",
+            "merge of",
+            "merge of the parser",
+            "merge of s-k3q7xm2a and more",
+        ] {
+            let reason = CheckpointReason::Manual {
+                message: message.into(),
+            };
+            assert_eq!(reason.merged_fork(), None, "{message:?}");
+            assert!(!reason.is_own(), "{message:?}");
+        }
+        let id = SnapshotId::try_from("snap-k3q7xm2a".to_owned()).unwrap();
+        assert!(merge.is_own() && CheckpointReason::snapshot(&id).is_own());
+        assert!(!CheckpointReason::BeforePublish.is_own());
     }
 
     #[test]

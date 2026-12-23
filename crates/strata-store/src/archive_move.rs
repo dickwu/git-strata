@@ -275,7 +275,7 @@ impl<'a> Mover<'a> {
     }
 
     /// Steps 1 to 3 for session `id`; the number of rows moved to the shard,
-    /// without its released snapshot records, which are only deleted.
+    /// without its rows in `HOT_TABLES`, which are only deleted.
     /// `None`: not eligible, changed while it was copied, or ended by `stop`;
     /// nothing moved.
     pub(crate) fn move_session(
@@ -425,7 +425,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     use super::*;
-    use crate::session_rows::SNAPSHOT_TABLES;
+    use crate::session_rows::HOT_TABLES;
     use crate::shard::SHARD_DDL;
     use crate::sql::{self, Mode};
 
@@ -475,7 +475,7 @@ mod tests {
         }
         let archived = SESSION_TABLES.map(|(t, _)| t);
         // In the order in which they are deleted.
-        let listed = [&SNAPSHOT_TABLES.map(|(t, _)| t)[..], &archived[..]].concat();
+        let listed = [&HOT_TABLES.map(|(t, _)| t)[..], &archived[..]].concat();
         let mut as_set: BTreeSet<String> = listed.iter().map(|t| t.to_string()).collect();
         // A session that has one of these is not touched (`ELIGIBLE`, gc.rs).
         as_set.insert("snapshot_pins".into());

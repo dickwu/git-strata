@@ -70,7 +70,11 @@ impl TreeTable {
 }
 
 fn garbled(why: &str) -> StrataError {
-    errd(Code::Unknown, format!("ls-tree output is malformed: {why}"), json!({ "reason": "ls-tree-parse" }))
+    errd(
+        Code::Unknown,
+        format!("ls-tree output is malformed: {why}"),
+        json!({ "reason": "ls-tree-parse" }),
+    )
 }
 
 /// Parse `ls-tree -r -z -l` output exactly; anything off → Unknown.
@@ -83,7 +87,10 @@ pub(crate) fn parse_ls_tree(out: &[u8]) -> Result<Vec<RawEntry>> {
         return Err(garbled("missing trailing NUL"));
     }
     for rec in out[..out.len() - 1].split(|&b| b == 0) {
-        let tab = rec.iter().position(|&b| b == b'\t').ok_or_else(|| garbled("record without a tab"))?;
+        let tab = rec
+            .iter()
+            .position(|&b| b == b'\t')
+            .ok_or_else(|| garbled("record without a tab"))?;
         let (head, path) = (&rec[..tab], &rec[tab + 1..]);
         if path.is_empty() {
             return Err(garbled("empty path"));
@@ -103,7 +110,11 @@ pub(crate) fn parse_ls_tree(out: &[u8]) -> Result<Vec<RawEntry>> {
             return Err(garbled("bad object type"));
         }
         let oid = fields[2];
-        if oid.len() != 40 || !oid.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        if oid.len() != 40
+            || !oid
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
             return Err(garbled("bad object id"));
         }
         let size = match fields[3] {
@@ -114,13 +125,23 @@ pub(crate) fn parse_ls_tree(out: &[u8]) -> Result<Vec<RawEntry>> {
             }
             _ => return Err(garbled("bad size")),
         };
-        v.push(RawEntry { mode, kind: kind.to_string(), oid: oid.to_string(), size, path: path.to_vec() });
+        v.push(RawEntry {
+            mode,
+            kind: kind.to_string(),
+            oid: oid.to_string(),
+            size,
+            path: path.to_vec(),
+        });
     }
     Ok(v)
 }
 
 fn unsupported(path: &str, why: &str) -> StrataError {
-    errd(Code::Unsupported, format!("{path}: {why}"), json!({ "path": path }))
+    errd(
+        Code::Unsupported,
+        format!("{path}: {why}"),
+        json!({ "path": path }),
+    )
 }
 
 fn collision(a: &str, b: &str) -> StrataError {
@@ -138,8 +159,18 @@ pub(crate) fn build_table(raw: Vec<RawEntry>, icase: bool) -> Result<TreeTable> 
         let shown = lossy(&r.path);
         match (r.mode, r.kind.as_str()) {
             (0o100644 | 0o100755 | 0o120000, "blob") => {}
-            (0o160000, "commit") => return Err(unsupported(&shown, "gitlink (submodule) entries are not supported")),
-            _ => return Err(unsupported(&shown, &format!("mode {:06o} {} is not supported", r.mode, r.kind))),
+            (0o160000, "commit") => {
+                return Err(unsupported(
+                    &shown,
+                    "gitlink (submodule) entries are not supported",
+                ));
+            }
+            _ => {
+                return Err(unsupported(
+                    &shown,
+                    &format!("mode {:06o} {} is not supported", r.mode, r.kind),
+                ));
+            }
         }
         match r.size {
             Size::Bytes(_) => {}
@@ -153,7 +184,11 @@ pub(crate) fn build_table(raw: Vec<RawEntry>, icase: bool) -> Result<TreeTable> 
             Size::Dash => return Err(garbled("blob without a size")),
         }
         let s = String::from_utf8(r.path).map_err(|_| {
-            errd(Code::NotText, format!("tree path {shown} is not UTF-8"), json!({ "path": shown }))
+            errd(
+                Code::NotText,
+                format!("tree path {shown} is not UTF-8"),
+                json!({ "path": shown }),
+            )
         })?;
         let path = RepoPath::try_from(s.clone())?;
         for comp in s.split('/') {
@@ -194,12 +229,20 @@ pub(crate) fn build_table(raw: Vec<RawEntry>, icase: bool) -> Result<TreeTable> 
             end += i + 1;
         }
     }
-    Ok(TreeTable { entries, icase, files: files.into_keys().collect(), dirs: dirs.into_keys().collect() })
+    Ok(TreeTable {
+        entries,
+        icase,
+        files: files.into_keys().collect(),
+        dirs: dirs.into_keys().collect(),
+    })
 }
 
 /// Errors that depend only on the tree's content, so they stay true.
 fn permanent(e: &StrataError) -> bool {
-    matches!(e.code, Code::Unsupported | Code::NotText | Code::InvalidInput)
+    matches!(
+        e.code,
+        Code::Unsupported | Code::NotText | Code::InvalidInput
+    )
 }
 
 impl Git {
@@ -212,9 +255,12 @@ impl Git {
                 json!({ "commit": commit.as_str() }),
             )
         };
-        let c = self.resolve_commit(commit.as_str())?.ok_or_else(no_commit)?;
+        let c = self
+            .resolve_commit(commit.as_str())?
+            .ok_or_else(no_commit)?;
         let mut cmd = self.repo_command();
-        cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options"]).arg(format!("{}^{{tree}}", c.as_str()));
+        cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+            .arg(format!("{}^{{tree}}", c.as_str()));
         let out = self.run(cmd, Opts::c())?;
         let tree = match out.status {
             Some(0) => {
@@ -244,7 +290,13 @@ impl Git {
     /// The verdict for `tree`, from the cache or by validating it.
     pub(crate) fn validated(&self, tree: &TreeOid) -> Result<()> {
         let icase = self.main_ignorecase()?;
-        if let Some((ic, v)) = self.inner.cache.lock().unwrap().tree_verdicts.get(tree.as_str())
+        if let Some((ic, v)) = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .tree_verdicts
+            .get(tree.as_str())
             && *ic == icase
         {
             return v.clone();
@@ -279,12 +331,20 @@ impl Git {
         let mut cache = self.inner.cache.lock().unwrap();
         match &res {
             Ok(table) => {
-                cache.tree_verdicts.insert(tree.as_str().to_string(), (icase, Ok(())));
+                cache
+                    .tree_verdicts
+                    .insert(tree.as_str().to_string(), (icase, Ok(())));
                 cache.tick += 1;
                 let tick = cache.tick;
-                cache.tree_tables.insert(tree.as_str().to_string(), (tick, table.clone()));
+                cache
+                    .tree_tables
+                    .insert(tree.as_str().to_string(), (tick, table.clone()));
                 while cache.tree_tables.len() > TABLES_KEPT {
-                    let oldest = cache.tree_tables.iter().min_by_key(|(_, (t, _))| *t).map(|(k, _)| k.clone());
+                    let oldest = cache
+                        .tree_tables
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone());
                     match oldest {
                         Some(k) => {
                             cache.tree_tables.remove(&k);
@@ -294,7 +354,9 @@ impl Git {
                 }
             }
             Err(e) if permanent(e) => {
-                cache.tree_verdicts.insert(tree.as_str().to_string(), (icase, Err(e.clone())));
+                cache
+                    .tree_verdicts
+                    .insert(tree.as_str().to_string(), (icase, Err(e.clone())));
             }
             Err(_) => {}
         }
@@ -320,8 +382,9 @@ impl Git {
         Ok(Arc::new(build_table(raw, icase)?))
     }
 
-    /// `core.ignorecase` of the main checkout's `<common>/config`.
-    pub(crate) fn main_ignorecase(&self) -> Result<bool> {
+    /// `core.ignorecase` of the main checkout's `<common>/config`. Its index is
+    /// not read: it can be sparse, or not there.
+    pub fn main_ignorecase(&self) -> Result<bool> {
         let common = &self.inner.common_dir;
         let Some((bytes, _, _)) = fsx::read_human(&common.join("config"))? else {
             return Ok(false);
@@ -354,7 +417,11 @@ mod tests {
         assert_eq!(v[0].size, Size::Bytes(12));
         assert_eq!(v[0].path, b"a b.txt");
         assert_eq!(parse_ls_tree(b"").unwrap().len(), 0);
-        let two = [rec(&format!("100644 blob {OID} 1\ta")), rec(&format!("160000 commit {OID}       -\tsub"))].concat();
+        let two = [
+            rec(&format!("100644 blob {OID} 1\ta")),
+            rec(&format!("160000 commit {OID}       -\tsub")),
+        ]
+        .concat();
         assert_eq!(parse_ls_tree(&two).unwrap().len(), 2);
         let bad = rec(&format!("100644 blob {OID}     BAD\tx"));
         assert_eq!(parse_ls_tree(&bad).unwrap()[0].size, Size::Bad);
@@ -392,7 +459,14 @@ mod tests {
 
     #[test]
     fn table_answers_entries_and_parents() {
-        let raw = parse_ls_tree(&[rec(&format!("100644 blob {OID} 1\tDir/a.txt")), rec(&format!("120000 blob {OID} 1\tl"))].concat()).unwrap();
+        let raw = parse_ls_tree(
+            &[
+                rec(&format!("100644 blob {OID} 1\tDir/a.txt")),
+                rec(&format!("120000 blob {OID} 1\tl")),
+            ]
+            .concat(),
+        )
+        .unwrap();
         let t = build_table(raw.clone(), false).unwrap();
         let p = |s: &str| RepoPath::try_from(s.to_string()).unwrap();
         assert!(t.contains(&p("Dir")) && t.contains(&p("Dir/a.txt")) && t.contains(&p("l")));

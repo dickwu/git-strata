@@ -1194,6 +1194,9 @@ fn one_method_table() {
         "publish_prepare",
         "publish_execute",
         "publish_status",
+        "fork",
+        "compare",
+        "merge",
     ] {
         assert!(seen.contains(m), "{m} not found in {seen:?}");
     }

@@ -109,6 +109,48 @@ pub fn changes_with_guard(
     })
 }
 
+/// One of the two versions of a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Version {
+    Before,
+    After,
+}
+
+/// What a file holds in one version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    Absent,
+    Is(Vec<u8>),
+    /// It is no regular file, or too large.
+    Unread,
+}
+
+/// As in [`changes`], for two states that are no commits. `changed` are the
+/// install inputs that differ between them. `read` is also asked for the
+/// manifest beside a lockfile, whether or not that differs.
+pub fn changes_between(
+    changed: &[RepoPath],
+    read: impl Fn(Version, &RepoPath) -> Result<Content>,
+) -> Result<Changes> {
+    let unread = std::cell::Cell::new(false);
+    let files = changed.iter().map(|p| p.as_str().to_owned()).collect();
+    let diff = diff_files(files, &|version, path| {
+        if !has_parser(path) {
+            return Ok(None);
+        }
+        let at = RepoPath::try_from(path.to_owned())?;
+        Ok(match read(version, &at)? {
+            Content::Absent => Some(Packages::new()),
+            Content::Is(bytes) => parse(basename(path), &bytes),
+            Content::Unread => {
+                unread.set(true);
+                None
+            }
+        })
+    })?;
+    Ok(finish(diff.packages, &diff.fallbacks, unread.get()))
+}
+
 fn within_budget(
     budget: Duration,
     guard: impl Send + 'static,
@@ -179,6 +221,91 @@ fn bytes(git: &Git, item: Option<&TreeItem>, deadline: Instant) -> Result<Option
     remaining(deadline)?;
     Ok((b.len() as u64 <= BLOB_LIMIT).then_some(b))
 }
+/// What [`diff_files`] found.
+struct FilesDiff {
+    packages: Vec<PackageChange>,
+    /// What to say of the files that no parser reads.
+    fallbacks: Vec<String>,
+    /// The files it looked at for themselves. A manifest beside a lockfile
+    /// that was read is not among them.
+    files: Vec<String>,
+}
+
+/// The package changes in `changed`. `packages` gives what a version of a file
+/// names, `None` when that cannot be told.
+fn diff_files(
+    changed: BTreeSet<String>,
+    packages: &dyn Fn(Version, &str) -> Result<Option<Packages>>,
+) -> Result<FilesDiff> {
+    let mut rows = Vec::new();
+    let mut fallbacks = Vec::new();
+    let mut looked_at = Vec::new();
+    let mut covered = BTreeSet::new();
+    // Locks before manifests: one package change, with the resolved version when available.
+    let mut files: Vec<_> = changed.into_iter().collect();
+    files.sort_by_key(|p| (companion(p).is_none(), p.clone()));
+    for path in files {
+        if covered.contains(&path) {
+            continue;
+        }
+        let manifest = companion(&path);
+        let beside = |version| {
+            let read = manifest.as_ref().map(|p| packages(version, p));
+            Ok(read.transpose()?.flatten())
+        };
+        let (old_manifest, new_manifest) = (beside(Version::Before)?, beside(Version::After)?);
+        let old = packages(Version::Before, &path)?;
+        let new = packages(Version::After, &path)?;
+        let parsed_lock = old.is_some() && new.is_some();
+        let pair = if parsed_lock {
+            old.zip(new)
+        } else {
+            old_manifest
+                .as_ref()
+                .zip(new_manifest.as_ref())
+                .map(|(a, b)| (a.clone(), b.clone()))
+        };
+        if let Some((mut old, mut new)) = pair {
+            for (packages, manifest) in [
+                (&mut old, old_manifest.as_ref()),
+                (&mut new, new_manifest.as_ref()),
+            ] {
+                if let Some(manifest) = manifest {
+                    for (name, p) in packages.iter_mut() {
+                        p.direct |= manifest.contains_key(name);
+                    }
+                }
+            }
+            let diff = diff_packages(&old, &new);
+            // An unreadable lock with unchanged specs must still say that the file changed.
+            if !parsed_lock && diff.is_empty() {
+                fallbacks.push(format!("{path} changed (no parser)"));
+            }
+            if let Some(manifest) = manifest {
+                covered.insert(manifest);
+            }
+            rows.extend(diff);
+        } else {
+            fallbacks.push(format!("{path} changed (no parser)"));
+        }
+        looked_at.push(path);
+    }
+    // Multiple lockfiles can describe the same change. Keep distinct versions, merge directness.
+    rows.sort_by(|a, b| (&a.name, &a.from, &a.to).cmp(&(&b.name, &b.from, &b.to)));
+    rows.dedup_by(|a, b| {
+        if a.name == b.name && a.from == b.from && a.to == b.to {
+            b.direct |= a.direct;
+            true
+        } else {
+            false
+        }
+    });
+    Ok(FilesDiff {
+        packages: rows,
+        fallbacks,
+        files: looked_at,
+    })
+}
 fn compare(
     git: &Git,
     cfg: &RepoConfig,
@@ -221,80 +348,20 @@ fn compare(
     {
         return Ok(result.clone());
     }
-    let mut rows = Vec::new();
-    let mut fallbacks = Vec::new();
-    let mut covered = BTreeSet::new();
-    let mut truncated = false;
-    // Locks before manifests: one package change, with the resolved version when available.
-    let mut files: Vec<_> = changed.into_iter().collect();
-    files.sort_by_key(|p| (companion(p).is_none(), p.clone()));
-    for path in files {
+    let diff = diff_files(changed, &|version, path| {
         remaining(deadline)?;
-        if covered.contains(&path) {
-            continue;
-        }
-        let manifest = companion(&path);
-        let old_manifest = manifest
-            .as_ref()
-            .map(|p| read_packages(git, p, a.get(p), deadline))
-            .transpose()?
-            .flatten();
-        let new_manifest = manifest
-            .as_ref()
-            .map(|p| read_packages(git, p, b.get(p), deadline))
-            .transpose()?
-            .flatten();
-        let old = read_packages(git, &path, a.get(&path), deadline)?;
-        let new = read_packages(git, &path, b.get(&path), deadline)?;
-        let parsed_lock = old.is_some() && new.is_some();
-        let pair = if parsed_lock {
-            old.zip(new)
-        } else {
-            old_manifest
-                .as_ref()
-                .zip(new_manifest.as_ref())
-                .map(|(a, b)| (a.clone(), b.clone()))
+        let items = match version {
+            Version::Before => &a,
+            Version::After => &b,
         };
-        if let Some((mut old, mut new)) = pair {
-            for (packages, manifest) in [
-                (&mut old, old_manifest.as_ref()),
-                (&mut new, new_manifest.as_ref()),
-            ] {
-                if let Some(manifest) = manifest {
-                    for (name, p) in packages.iter_mut() {
-                        p.direct |= manifest.contains_key(name);
-                    }
-                }
-            }
-            let diff = diff_packages(&old, &new);
-            // An unreadable lock with unchanged specs must still say that the file changed.
-            if !parsed_lock && diff.is_empty() {
-                fallbacks.push(format!("{path} changed (no parser)"));
-            }
-            if let Some(manifest) = manifest {
-                covered.insert(manifest);
-            }
-            rows.extend(diff);
-        } else {
-            fallbacks.push(format!("{path} changed (no parser)"));
-        }
-        truncated |= [a.get(&path), b.get(&path)]
-            .into_iter()
-            .flatten()
-            .any(|i| i.size > BLOB_LIMIT);
-    }
+        read_packages(git, path, items.get(path), deadline)
+    })?;
     remaining(deadline)?;
-    // Multiple lockfiles can describe the same change. Keep distinct versions, merge directness.
-    rows.sort_by(|a, b| (&a.name, &a.from, &a.to).cmp(&(&b.name, &b.from, &b.to)));
-    rows.dedup_by(|a, b| {
-        if a.name == b.name && a.from == b.from && a.to == b.to {
-            b.direct |= a.direct;
-            true
-        } else {
-            false
-        }
+    let truncated = diff.files.iter().any(|path| {
+        let versions = [a.get(path), b.get(path)];
+        versions.iter().flatten().any(|i| i.size > BLOB_LIMIT)
     });
-    let result = finish(rows, &fallbacks, truncated);
+    let result = finish(diff.packages, &diff.fallbacks, truncated);
     // Keep very large names/specs out of the cache as well as bounding entry count.
     let cache_bytes = key
         .iter()
@@ -320,16 +387,9 @@ fn compare(
     }
     Ok(result)
 }
-fn read_packages(
-    git: &Git,
-    path: &str,
-    item: Option<&TreeItem>,
-    deadline: Instant,
-) -> Result<Option<Packages>> {
-    if item.is_none() {
-        return Ok(Some(Packages::new()));
-    }
-    if !matches!(
+/// Whether [`parse`] knows the file, so that others are not even read.
+fn has_parser(path: &str) -> bool {
+    matches!(
         basename(path),
         "bun.lock"
             | "package-lock.json"
@@ -341,7 +401,18 @@ fn read_packages(
             | "composer.json"
             | "Cargo.toml"
             | "pubspec.yaml"
-    ) {
+    )
+}
+fn read_packages(
+    git: &Git,
+    path: &str,
+    item: Option<&TreeItem>,
+    deadline: Instant,
+) -> Result<Option<Packages>> {
+    if item.is_none() {
+        return Ok(Some(Packages::new()));
+    }
+    if !has_parser(path) {
         return Ok(None);
     }
     let result = bytes(git, item, deadline)?.and_then(|bytes| parse(basename(path), &bytes));

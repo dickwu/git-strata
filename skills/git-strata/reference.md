@@ -61,7 +61,7 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `add` | `--repo <R>` (at least one; repeatable or comma separated; its `seed_caches` are cloned, also into a session made with `new --no-seed-caches`), `--session <S>` (default: cwd's session); `--timeout SECS`, `--progress` (as `new`) | no | no | `{session,added:{<repo>:WorkspaceState},already:{<repo>:WorkspaceState},warnings:[]}` (`warnings` as `new`'s `FetchSkipped`); `Exists` `add_leftover`: an earlier failed add left `detail.path` (an `rm` of the session clears it) |
 | `ls` | `--table` (a table for people; errors stay envelopes) | no | yes (`data.source: "local"`) | `{sessions:[{id,ticket,state,created,repos,phase?}]}`; cache-only, never runs git |
 | `status` | `--session <S>` or `--all` (default: cwd's session); `--brief` (store only: no drift, seeds, mirrors, old trees), `--timeout SECS`, `--progress` | no | yes | `SessionStatus` (per repo `upstream`: behind/ahead, following, state, fix); `--all`: `{sessions:[...]}`; health `Unknown` with `choices` = the human's `resolve` |
-| `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?}` with per-repo `moved`, `source_only`, `up_to_date`, `retained_generated`, `review_required`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
+| `sync` | `--session S`, repeatable `--repo R`, `--check`, `--hook` (requires `--check`; see [hooks.md](hooks.md)), `--no-fetch`, repeatable `--resolved PATH` / `--keep PATH`, `--target HEAD --generation N`, `--accept-diverged`, `--allow-cwd`, `--allow-cwd-holders`, `--timeout SECS`, `--progress` | no; accepting divergence requires the human's prior chain recovery | no | `--check`: `{session,upstream,base_warnings}` (exit 0 even when unclean); move: `{session,fetched,repos,next,upstream?,forks_left?}` (`forks_left`: forks that could be merged into this session until it moved) with per-repo `moved`, `source_only`, `up_to_date`, `retained_generated`, `review_required`, `waiting`, `not_following`, or `conflicts_cleared`; `--check --hook`: optional `{decision:"block",reason}` without an envelope, otherwise silent, always exit 0 |
 | `checkpoint` | exactly one of `--tool-call [ID]` (no ID: hook JSON `tool_use_id`) / `-m, --message <MSG>`; `--session <S>`; `--path <P>` (repeatable) | no | repeat of an existing `--tool-call` only | `{checkpoints:[Checkpoint,...]}` |
 | `restore <CHECKPOINT> [PATHS]...` | `--session <S>` | no | no | `{checkpoint,session}` |
 | `history list` | `--session <S>` (an exact id also finds a closed or archived session; a ticket only live ones), `--repo <R>`, `--reason <REASON>` (repeatable or comma separated: `tool_call`, `manual`, `before_publish`, `before_restore`, `before_rollout`, `before_remove`), `--path <P>` (a change at P or under it), `--limit <N>` (1–500, default 50), `--cursor <C>` | no | yes | `{session,checkpoints:[{id,repo,base,at,reason,entries}],next_cursor}`, newest first |
@@ -109,6 +109,9 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `snapshot show <ID>` | — | no | no | As `snapshot create` |
 | `snapshot list` | `--session <S>` (also the id of a removed session; default: all), `--all` (also released ones) | no | no | `{snapshots:[{id,session,state,strict,complete,note,created,expires,reason,released,repos:[...]}]}`, newest first |
 | `snapshot drop <ID>` | — | no | no | `{snapshot,session,state,reason,already,pending:[{repo,error}],moved:[{repo,oid}],base_rev_unreferenced:[{kind,repo,oid}]}` |
+| `fork` | `--snapshot <ID>` and `--ticket <T>` (both required), `--no-seed-caches` (as `new`); `--timeout SECS`, `--progress` (as `new`) | no | no | `{manifest,fork:{session,parent,snapshot,state,created,repos:{<repo>:{tracked,head,base,parent_generation,parent_checkpoint?,ref,checkpoint?}}},warnings:[{kind,repo,message,...}]}` (the `parent_*` warnings have `repos` instead of `repo`) ([forks](#forks)) |
+| `compare` | `--parent <S>` (required; also the id of a removed session), `--no-checks` (files and packages only); `--timeout SECS`, `--progress` (as `new`) | no | no | `{parent,groups:[{snapshot,start:{repos:{<repo>:{head,deps,checks}}},forks:[{session,ticket,comparable,differs:[{reason,repo,message}],repos:{<repo>:{totals:{files,added,removed,uncounted},files:[{path,change,from?,added?,removed?}],install_inputs,packages,left_out,deps:{set,drift},checks,omitted?}}}]}],not_compared:[{session,error}],next}` ([compare](#compare-forks)) |
+| `merge` | `--from <S>` (the fork) and `--into <S>` (its parent), both required; `--dry-run`, `--allow-cwd`, `--allow-cwd-holders` (as `sync`) | no | no | `{from,into,dry_run,clean,merge?,snapshot?,repos:{<repo>:{since,fork_from,fork_to?,before?,after?,files:[{path,change,from?}],merged,lww,conflicts:[{path,kind,ours_path,theirs_path,base,ours,theirs,hunks}],install_inputs,now_ignored?,now_visible?,old_tree?,omitted?}},left_out,warnings:[{kind,repo,message,...}],next}` ([merge](#merge-a-fork)) |
 
 Workers with `daemon.seal_check` also return `data.seal_check` (`{idle, blockers, more}`, what would make
 a seal refuse).
@@ -158,7 +161,8 @@ means a lock held past its threshold (30 s for a request, 30 min for background
 work or a long move, rollout, base build or session creation).
 
 `checkpoint -m` with nothing changed returns the latest checkpoint instead of
-a new one; every new `--tool-call` ID records a row. `publish` records a fresh
+a new one, unless the message of that one is strata's own (`snapshot <id>`,
+`merge of <session>`); every new `--tool-call` ID records a row. `publish` records a fresh
 `BeforePublish` checkpoint of each `--from` batch first, so it publishes the
 selected paths' current content (no flag selects an older checkpoint).
 
@@ -231,9 +235,103 @@ Requires the daemon feature `snapshot`.
   hour. A repo that is missing from the config stays `pending` until it is back.
 - `base_rev_unreferenced` in the reply of a drop names a commit that nothing keeps
   any more. Tell the human, who can keep it with `git branch NAME OID`.
-- An unchanged workspace keeps its latest checkpoint and that one's message. A
-  `checkpoint -m` right after a snapshot usually finds nothing changed and
-  records no message. Give the message first, or use `publish -m`.
+- An unchanged workspace keeps its latest checkpoint and that one's message. A new
+  checkpoint is called `snapshot <id>`, which a publish never quotes; a
+  `checkpoint -m` after it records your message, also when nothing changed.
+
+## Forks
+
+`git-strata fork --snapshot ID --ticket T` makes a new session that starts where
+the snapshot has its session, uncommitted changes included. Use it to try several
+ways forward from one unfinished state, each in a fork of its own. Requires the
+daemon feature `session.fork`.
+
+- Take one snapshot and make every fork from it. Then all candidates start equal,
+  whatever the parent does meanwhile. Check `complete` first: what the snapshot
+  left out is not in the forks (`warnings`, kind `uncaptured`).
+- Read the other `warnings` too. `conflicts` names files the parent has not merged
+  with main yet: the fork has the parent's version, and main's changes to them are
+  missing. Files it merged after the snapshot are not named; a new snapshot has the
+  merged versions. `deps_drift` says that the installed dependencies do not match the
+  fork's inputs or this machine, so a failing test may be about them.
+- Work in `data.manifest.repos.<repo>.path`, as after `new`. Nothing in a fork
+  reaches the parent or another fork.
+- Ignored files of the parent are not there. `.env` and other seed files and the
+  build caches come from the main checkout. A `seeds_skipped` warning names one
+  that was not copied because the snapshot has something in its place. Dependency
+  directories are fresh clones of the sealed set, and dev ports are the fork's own.
+- A fork stays on its base. `sync`, `add`, `publish` and `assign` are refused
+  (`InvalidInput` `fork_candidate`). `deps propose --switch` works. `status` shows
+  `forked_from`, and `forks` in the parent.
+- While a fork can still be merged, its parent does not follow main by itself: its
+  repos have `following: false` and `held_by_forks: true`, and a pending move to main
+  waits (`auto.reason` `held_by_forks`). Leave it so. A `sync` of the parent would move
+  it, and no fork it has by then can be merged any more (`forks_left` in the reply). If
+  it has to go to a newer main, merge what is wanted first, then sync it, take a new
+  snapshot and fork again.
+- `parent_closed`, `parent_moved` and `parent_leaving` in `warnings` say that the new
+  fork can be compared but not merged, at once or as soon as the parent has moved to
+  what it published. For one that can be merged, fork a new snapshot of the parent.
+- Report what each fork is for and what became of it. Removing one that holds
+  unpublished work takes `rm --discard` and the human. That is also so for a fork that
+  was merged.
+
+### Compare forks
+
+`git-strata compare --parent S` lists for every fork what it changed since it was made and
+how its repo's `checks` come out. Requires `session.compare`. It can take as long as all
+the checks of all forks; `--no-checks` is quick. When the command is killed the comparison
+ends too, so run it in the background if it can outlast your tool timeout.
+
+- Look at `start.repos.<repo>.checks` first. A check that fails there failed before any
+  fork changed anything.
+- Hold results against each other only within one group, and only where `comparable` is
+  true. Otherwise `differs` says what else is different; repeat that when you report.
+- `checks.state: "skipped"` with `reason: "deps_not_sealed"`: the fork changed what its
+  dependencies are installed from. `git-strata deps propose --session <FORK> --repo R
+  --switch` installs and seals them for that fork; then compare again. With `reason:
+  "siblings_not_built"`: the checks need a repo that the session does not have. Run
+  `error.detail.fix`, then compare again.
+- The checks of a repo find all repos of the session beside it, as the fork has them.
+- `seconds` is one run beside other work. Do not call a fork faster because of a small
+  difference; `cpu_seconds` is steadier.
+- It ranks nothing. Pick as you were told to, or report the facts and let the human pick.
+
+### Merge a fork
+
+`git-strata merge --from <FORK> --into <PARENT>` brings the fork's work into its parent, in
+all repos. Requires `session.merge`.
+
+1. Checkpoint in both sessions, and stop what you started that writes to the parent's
+   workspaces, such as a dev server.
+2. `git-strata merge --from F --into P --dry-run`. It writes nothing and succeeds also with
+   conflicts: read `data.clean`.
+3. For each entry of `repos.<repo>.conflicts`: write the version that is wanted into the
+   file in both sessions, or undo the change in one of them. In `hunks`, `ours` is the
+   parent and `theirs` the fork. `occupied` means that the parent has another file there
+   that git does not list, such as an ignored one: move it away. `case_fold` with an
+   `ours_path` that git ignores means that this file keeps a directory whose name differs
+   in case: move it away too. Then do step 2 again.
+4. `cd ~ && git-strata merge --from F --into P`, then `cd` back into the workspace: it is a
+   new directory.
+5. Install again if `warnings` has `install_inputs`. Run the checks in the parent. Then
+   `git-strata checkpoint -m "<what the work is>"`: the checkpoint that the merge made is
+   called `merge of <FORK>`, and a publish never quotes that.
+6. Publish from the parent. Merge every fork you want before that: a publish can move the
+   parent to a new base, and then the others cannot be merged (`HeadMoved`
+   `parent_moved`).
+
+An error with `detail.merge` stopped between two repos: `merged` have the merge,
+`not_merged` do not. Once its cause is gone run the same merge again; it does not merge
+anything twice. `status` shows this as `half_merged`. With `uncertain` in either of them
+nobody knows whether that repo has the merge: stop, and hand `detail.merge.next`, or
+`half_merged.fix`, to the human.
+After any other error the parent is as it was. `data.snapshot` is the parent before the
+merge, for 7 days.
+
+Merging again later brings only what the fork did since. What you undid in the parent by
+hand, or with a `restore` of single paths, stays undone. A `restore` of the whole repo to a
+checkpoint from before the merge takes the merge back, and the next one brings it again.
 
 ## Handoffs
 
@@ -469,9 +567,10 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
   `adding`, `removing`, `moving`, `restoring`, `installing`,
   `fetch_unfinished`, `old_tree_kept`), something that comes by itself
   (`awaiting_install`, `ready`, `awaiting_publish`, `waiting_for_publish`,
-  `waiting_for_install`, and on a publish of unknown outcome `landed`, origin
-  has its commit, or `not_landed`, nothing was sent: the next publish to the
-  repo closes both) or nothing to check (`not_tracked`, `not_following`,
+  `waiting_for_install`, `held_by_forks`: main, once no fork of the session can
+  be merged into it any more; and on a publish of unknown outcome `landed`,
+  origin has its commit, or `not_landed`, nothing was sent: the next publish to
+  the repo closes both) or nothing to check (`not_tracked`, `not_following`,
   `no_deps`, `no_fetch_recorded`, `never_fetched`, `nothing_published`,
   `not_compared`, and `not_configured` on a proposal: its repo left the
   config).

@@ -1,6 +1,6 @@
 //! `status(id)` (§5.5): read-only, no write lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,11 +12,14 @@ use serde_json::json;
 use strata_apfs::{IoSide, classify_io_error};
 use strata_deps::{Drift, OpenFile, Proposal, ProposalState};
 use strata_gitio::MirrorDrift;
-use strata_store::{Health, Lifecycle, MoveState, SessionRecord, WorkspaceRecord};
+use strata_store::{
+    ForkRecord, Health, Lifecycle, MergeProgress, MoveState, SessionRecord, WorkspaceRecord,
+};
 use strata_types::{
-    CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, StrataError,
+    CheckpointId, Code, RepoName, RepoPath, SessionId, SessionManifest, SnapshotId, StrataError,
 };
 
+use crate::merge::left_base;
 use crate::old_tree::OldTreeMode;
 use crate::rm_note::{RmNotes, rm_notes};
 use crate::scene::{Scene, scene_of};
@@ -49,9 +52,46 @@ pub struct SessionStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scene: Option<Scene>,
     pub workspaces: BTreeMap<RepoName, WorkspaceStatus>,
+    /// Set for a fork: what it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<ForkedFrom>,
+    /// The forks of this session that are not removed. Main is not followed
+    /// while one of them can still be merged, which one in state Unknown
+    /// cannot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forks: Vec<SessionId>,
+    /// Set while this session has the work of a fork in some repos only,
+    /// because a merge stopped between two of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub half_merged: Option<HalfMerge>,
     /// rm-followups R2/R3: last rm, interrupted teardown, deferred rebases.
     #[serde(flatten, default)]
     pub rm: RmNotes,
+}
+
+/// Where a fork comes from. Neither has to exist any more.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkedFrom {
+    pub session: SessionId,
+    pub snapshot: SnapshotId,
+}
+
+/// A merge that put some repos in place and not the others. A repo is in both
+/// lists when the fork went on in it since.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HalfMerge {
+    /// The fork that is half merged.
+    pub from: SessionId,
+    /// The session as it was before the first of it came.
+    pub snapshot: SnapshotId,
+    pub merged: Vec<RepoName>,
+    pub not_merged: Vec<RepoName>,
+    /// The swap of this one failed halfway. No merge is made before a human
+    /// said which workspace is the right one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertain: Option<RepoName>,
+    /// What merges the rest, or what comes before that.
+    pub fix: String,
 }
 
 /// The session lifecycle (§4.3); the store's `Lifecycle` mirrors it.
@@ -244,6 +284,9 @@ impl Sessions<'_> {
             scene: Option<Scene>,
             rm: RmNotes,
             mark: Option<strata_types::SessionMark>,
+            forked_from: Option<ForkedFrom>,
+            forks: Vec<SessionId>,
+            half_merged: Option<HalfMerge>,
         }
         // Ordinal (i, 0): the session's own row, read serially.
         let heads: Vec<Result<Head>> = ids
@@ -256,11 +299,19 @@ impl Sessions<'_> {
                 };
                 let rm = rm_notes(self.store, &self.config.paths.root, &rec)?;
                 let mark = self.store.mark(id)?;
+                let forked_from = self.store.fork_of(id)?.map(|f| ForkedFrom {
+                    session: f.parent,
+                    snapshot: f.snapshot,
+                });
+                let forks = self.forks_in(id, |l| l != Lifecycle::Removed)?;
                 Ok(Head {
+                    half_merged: self.half_merged(&rec, &forks)?,
                     rec,
                     scene,
                     rm,
                     mark,
+                    forked_from,
+                    forks: forks.into_iter().map(|f| f.session).collect(),
                 })
             })
             .collect();
@@ -280,7 +331,7 @@ impl Sessions<'_> {
             heads[i]
                 .as_ref()
                 .ok()
-                .map(|h| self.workspace_status(&h.rec, repo, row))
+                .map(|h| self.workspace_status(&h.rec, repo, row, h.forked_from.is_some()))
         });
         let n = tasks.len();
         drop(tasks);
@@ -331,12 +382,99 @@ impl Sessions<'_> {
                     phase: rec.phase.clone(),
                     scene: h.scene,
                     workspaces,
+                    forked_from: h.forked_from,
+                    forks: h.forks,
+                    half_merged: h.half_merged,
                     rm: h.rm,
                 }),
             });
         }
         debug_assert_eq!(t, n);
         out
+    }
+
+    /// The forks of `id` whose lifecycle is one `of` these, oldest first.
+    fn forks_in(&self, id: &SessionId, of: impl Fn(Lifecycle) -> bool) -> Result<Vec<ForkRecord>> {
+        let mut found = Vec::new();
+        for fork in self.store.forks_of(id)? {
+            let record = self.store.session(&fork.session)?;
+            if record.is_some_and(|r| of(r.lifecycle)) {
+                found.push(fork);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The forks that could be merged into the session when it was as in
+    /// `before`, and no longer can, because it has left the base they share.
+    pub fn forks_left(&self, before: &SessionRecord) -> Result<Vec<SessionId>> {
+        let id = &before.manifest.id;
+        let now = self.live_session(id)?;
+        let used = |l| matches!(l, Lifecycle::Creating | Lifecycle::Active);
+        let forks = self.forks_in(id, used)?.into_iter();
+        let left =
+            forks.filter(|f| left_base(f, before).is_empty() && !left_base(f, &now).is_empty());
+        Ok(left.map(|f| f.session).collect())
+    }
+
+    /// The fork, of those in `forks`, whose work `into` has in some repos and
+    /// not in others because a merge stopped between two of them. Only as
+    /// long as the same merge can still bring the rest.
+    fn half_merged(&self, into: &SessionRecord, forks: &[ForkRecord]) -> Result<Option<HalfMerge>> {
+        if forks.is_empty() {
+            return Ok(None);
+        }
+        let id = &into.manifest.id;
+        let merges = self.store.merges_into(id)?;
+        let mut told = BTreeSet::new();
+        let last_of_each = merges.iter().rev().filter(|m| told.insert(&m.fork));
+        for last in last_of_each.filter(|m| m.state == MergeProgress::Stopped) {
+            let fork = forks.iter().find(|f| f.session == last.fork);
+            if !fork.is_some_and(|f| left_base(f, into).is_empty()) {
+                continue;
+            }
+            let left = last.repos.iter();
+            let left = left.filter(|(_, r)| r.step.changed && !r.merged);
+            let left: BTreeMap<_, _> = left.map(|(repo, r)| (repo, r.generation)).collect();
+            let moves = self.store.move_intents(id)?.into_iter();
+            let uncertain = moves
+                .filter(|m| matches!(m.state, MoveState::Swapping | MoveState::Unknown))
+                .find(|m| left.get(&m.repo) == Some(&Some(m.n)))
+                .map(|m| m.repo);
+            let mut snapshot = uncertain.as_ref().map(|_| last.snapshot.clone());
+            // A run that failed before its first swap says nothing about the
+            // repos that an earlier one merged.
+            let runs = merges.iter().rev().filter(|m| m.fork == last.fork);
+            let mut merged = BTreeSet::new();
+            for run in runs.take_while(|m| m.state != MergeProgress::Done) {
+                let there = run.repos.iter();
+                for (repo, _) in there.filter(|(_, r)| r.step.changed && r.in_effect()) {
+                    merged.insert(repo.clone());
+                    snapshot = Some(run.snapshot.clone());
+                }
+            }
+            let Some(snapshot) = snapshot.filter(|_| !left.is_empty()) else {
+                continue;
+            };
+            let merge = format!("git-strata merge --from {} --into {id}", last.fork);
+            let fix = match &uncertain {
+                Some(repo) => format!(
+                    "ask the human to look at both trees of {repo} and run git-strata resolve --session {id} --repo {repo} --accept or --abandon, then {merge}"
+                ),
+                None => merge,
+            };
+            let not_merged = left.into_keys();
+            let not_merged = not_merged.filter(|repo| Some(*repo) != uncertain.as_ref());
+            return Ok(Some(HalfMerge {
+                from: last.fork.clone(),
+                snapshot,
+                merged: merged.into_iter().collect(),
+                not_merged: not_merged.cloned().collect(),
+                uncertain,
+                fix,
+            }));
+        }
+        Ok(None)
     }
 
     /// The session's row unless it is missing or Removed.
@@ -352,6 +490,7 @@ impl Sessions<'_> {
         rec: &SessionRecord,
         repo: &RepoName,
         row: &WorkspaceRecord,
+        fork: bool,
     ) -> Result<WorkspaceStatus> {
         let id = &rec.manifest.id;
         let ws = rec.manifest.repos.get(repo).ok_or_else(|| {
@@ -441,8 +580,8 @@ impl Sessions<'_> {
             None
         };
 
-        // 2.5 pending.
-        let pending = if ws.tracked {
+        // 2.5 pending. No approval ever moves a fork.
+        let pending = if ws.tracked && !fork {
             strata_deps::open_proposals(self.store, Some(repo))?
                 .into_iter()
                 .filter(|p| p.state == ProposalState::Pending && p.to != ws.base.deps)

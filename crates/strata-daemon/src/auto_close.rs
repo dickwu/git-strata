@@ -286,6 +286,8 @@ fn is_done(core: &Core, s: &SessionId) -> Result<bool> {
 
 /// The live done-marked sessions holding any of `repos`, in id order, with the
 /// manifest clause 0b compares against. Candidates only: nothing is decided here.
+/// A fork is none: no publish ever takes its work. Nor is a session that a fork
+/// can still be merged into.
 fn done_marked(
     core: &Core,
     repos: &BTreeSet<RepoName>,
@@ -295,9 +297,11 @@ fn done_marked(
     if repos.is_empty() {
         return Ok(out);
     }
+    let fixed = core.store.fixed_bases()?;
     for rec in core.store.sessions()? {
         let id = &rec.manifest.id;
         if rec.lifecycle == Lifecycle::Removed
+            || fixed.is_fixed(id)
             || not.contains(id)
             || !rec.manifest.repos.keys().any(|r| repos.contains(r))
             || !is_done(core, id)?
@@ -497,6 +501,10 @@ impl<'r, 'd, 'a> Run<'r, 'd, 'a> {
             tracing::debug!(session = %s, "auto-close: the mark went after the enumeration");
             return Ok(Step::Dropped);
         }
+        if !in_group && core.store.fixed_bases()?.is_fixed(s) {
+            tracing::debug!(session = %s, "auto-close: it was forked after the enumeration");
+            return Ok(Step::Dropped);
+        }
         if rec.lifecycle != Lifecycle::Active {
             let detail = json!({ "state": lifecycle_name(rec.lifecycle) });
             return Ok(Step::Judged(Outcome::open(
@@ -556,7 +564,7 @@ impl<'r, 'd, 'a> Run<'r, 'd, 'a> {
             r.add_refused_pushes(group, s, self.already);
         }
         if let Some(u) = &upstream {
-            r.add_conflicts(s, u);
+            r.add_conflicts(s, u, &pending);
         }
         r.add_deps(s, &deps_items(core, s, rec, upstream.as_ref())?);
         for repo in rec.manifest.repos.keys() {

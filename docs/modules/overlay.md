@@ -12,7 +12,7 @@ overlay 负责：
 2. **监听之上的增量**：把 apfs 的 FSEvents 事件变成"可能脏"的路径集合，只重扫这些路径；事件丢失或溢出时退化为全扫。**正确性不依赖监听**：`reconcile_full`（冷扫，读遍内容）是真相，全扫的结果必须等于它，增量在写入的事件送达或被 hint 之后也等于它（O7；裁定 T7，Review Focus 2）。
 3. **工作区属性缓存**：gen count、inode、大小这类每个工作区各不相同的属性，是 overlay 的进程内缓存，从不进基线清单（types.md `BaseManifest`、裁定 T7）。
 4. **改名认定**：精确内容配对、只改大小写的改名（按卷或按 git 折叠相等就配，Review Focus 4）、改名到同一次扫描里空出来的名字（增补裁定 T7；3c:166）、类型互换的成组记录（裁定 T7）。
-5. **checkpoint**（design §6.2）：把 overlay 的 blob 存进 Store，记一行 checkpoint；`Manual` 没有变化时不记（LayerFS 的 UpToDate）；`ToolCall` 总是落一行带它 id 的记录（review M8，§5.6 第 4 步）。
+5. **checkpoint**（design §6.2）：把 overlay 的 blob 存进 Store，记一行 checkpoint；`Manual` 没有变化时不记（LayerFS 的 UpToDate），除非上一行的说明是 strata 自己写的；`ToolCall` 总是落一行带它 id 的记录（review M8，§5.6 第 4 步）。
 6. **restore**（design §6.2）：先记 `BeforeRestore`（安全 checkpoint，不算对外写入），再把目标 checkpoint 投影回目录；所有具名拒绝都在第一次对外写入（`mkdir T` 与 `plan.json`）之前；不覆盖任何没被记下的内容；目标的基线与工作区不同时经 `rebase`（增补裁定 T7/T6/T15）；非空的暂存目录是现场，本文定它怎样了结（Addendum 7）。
 7. **rebase**（design §6.5 第 7 步、§6.3）：把对着旧基线的 overlay 整文件三方投影到新基线上，冲突标出、保留会话版本；被 `.lww` 命中的路径不冲突。
 8. **基线清单**：`build_manifest` 对导出的基线源码树逐文件取 BLAKE3，取导出后的字节而不是 git blob，依赖目录、种子缓存与 `.git` 不计（Addendum 3：overlay 建清单，store 持久化，建基线 generation 的 session 两个都调）。
@@ -43,7 +43,7 @@ Workspace crate（types.md §8：overlay 在第 2 层，只依赖第 0–1 层�
 | `strata-types` | `BaseGen`、`BaseManifest`、`ManifestEntry`、`OverlayEntry`、`EntryKind`、`Checkpoint`、`CheckpointReason`、`CheckpointId`、`BlobId`、`RepoPath`、`RepoName`、`SessionId`、`TreeOid`、`RepoConfig`、`StrataError`、`Code` |
 | `strata-apfs` | `walk_with`、`WalkOptions`（全扫）、`list_dir`（列单个目录：增量扫描、拼写解析、restore 看 T）、`Attrs`（`kind`、`size`、`mode`、`gen_count`、`inode`）、`Attrs::unchanged_since`（缓存作保的唯一判法）、`Attrs::gen_count_known`、`FileKind`、`attrs_of`（点查）；`volume_caps` 与 `VolumeCaps.case_sensitive`（磁盘身份按卷折叠，§5.1）；`case_fold_key`（折叠键，§5.1，Addendum 7）；`watch_with`、`WatchOptions`（`exclude` 只放 `.git`，§5.4）、`Watcher`、`WatchEvent`（脏集合的来源）、`Watcher::flush`（经 `Tracker::flush` 由 daemon 调用，§5.6，Addendum 7、8）；`open_rooted_file`（读内容、读 `.strata/lww`，FIFO 不会挂住）、`cached_size`（大文件有多少在页缓存里，文末「Large files」）、`open_rooted`（取 T 的句柄）、`open_root`（取 R 自己的句柄）、`full_fsync`（`F_FULLFSYNC`）、`classify_io_error` 与 `IoSide`（overlay 自己在句柄上做的 libc 调用失败时归类 errno）；restore 与 `project` 的写全经 apfs 的 rooted 操作（Addendum 8）：`clone_file_rooted`、`create_file_rooted`、`mkdir_rooted`、`symlink_rooted`、`rename_rooted` 与 `RenameMode { Excl, Swap }`、`remove_rooted` 与 `RemoveKind { File, EmptyDir }`（`EmptyDir` 遇到非空目录返回 `NotEmpty`，module-rulings「NotEmpty from apfs」）。上游要求（apfs 的下一轮）：用测试钉住 `case_fold_key` 的前缀性质 `case_fold_key(a + "/" + b) == case_fold_key(a) + "/" + case_fold_key(b)`（apfs.md §5.8 已写明整条路径的键就是各分量的键用 `/` 拼起来；module-rulings「case_fold_key prefix property」：受限目录与 X 的键前缀范围查找靠它，§5.1）；`set_file_meta(file, &FileMeta { clear_flags, mode, mtime })`（module-rulings「Metadata changes through a handle go through apfs::set_file_meta」：目录句柄也接受，`st_nlink == 1` 只核对非目录（module-rulings「set_file_meta accepts a directory handle」）；别的非普通文件仍是 `NotFile`；普通文件仍要求 `st_nlink == 1`，否则什么都不改，硬链接是 `ReadOnly`、`reason = "hard_link"`；restore 在 T 里、`project` 在 dst 里对句柄的元数据改动都经它，§5.7、§5.12） |
 | `strata-gitio` | `Git::read_index(worktree)` 与 `IndexInfo`（`is_tracked` 判 `Added` 还是 `Untracked`；`tracked` 进 §5.1 按卷折叠的键，`ignorecase` 给出 §5.3 只改大小写配对用的 git 折叠；不用 `tracked_under`，它只折叠 ASCII，又跟着 `core.ignorecase`，§5.1）；`Git::is_ignored(worktree, path)`（增量点查与全扫用同一个函数，gitio.md §5.8 第 7 步）；`merge3`、`Merge3`（rebase）；测试的 fixture 还用 `Git::open`（对主 checkout）、`export_tree`、`ensure_shadow`、`attach_worktree` |
-| `strata-store` | `Store` 的 `put_open_file`（checkpoint 从工作区存 blob：源由 `open_rooted_file` 打开，不跟随符号链接（Addendum 8）；扫描之后换成目录或特殊文件的源从不克隆，§5.6）、`put_blob_rooted`（rebase 按 blob 不变量存基线文件）、`put_bytes`、`read_blob`、`verify_blob`、`record_checkpoint`、`checkpoint`、`latest_checkpoint`、`session`、`root`、`get_blob_rooted(id, root, dst)`（「Addendum 8: get_blob_rooted」：restore 往 T、`project` 往 dst 取 blob，从 root 起逐级不跟随符号链接，§5.7、§5.12），overlay 不用按路径写的 `get_blob`；测试的 fixture 还用 `record_deps_set`、`record_base_gen`（连清单一起登记）、`create_session`、`base_dir`、移动意图的 `begin_move` 到 `finish_move`，以及 store 的测试接缝 `Seam`、`arm` |
+| `strata-store` | `Store` 的 `put_open_file`（checkpoint 从工作区存 blob：源由 `open_rooted_file` 打开，不跟随符号链接（Addendum 8）；扫描之后换成目录或特殊文件的源从不克隆，§5.6）、`put_blob_rooted`（rebase 按 blob 不变量存基线文件）、`put_bytes`、`read_blob`、`verify_blob`、`record_checkpoint`、`note_restore_start` 与 `note_restore_end`（整个 repo 的 restore，§5.7 第 10 步）、`checkpoint`、`latest_checkpoint`、`session`、`root`、`get_blob_rooted(id, root, dst)`（「Addendum 8: get_blob_rooted」：restore 往 T、`project` 往 dst 取 blob，从 root 起逐级不跟随符号链接，§5.7、§5.12），overlay 不用按路径写的 `get_blob`；测试的 fixture 还用 `record_deps_set`、`record_base_gen`（连清单一起登记）、`create_session`、`base_dir`、移动意图的 `begin_move` 到 `finish_move`，以及 store 的测试接缝 `Seam`、`arm` |
 
 外部 crate：
 
@@ -141,6 +141,9 @@ impl Overlay {
     pub fn hides(&self, path: &RepoPath) -> bool;
     /// 墓碑：Deleted 条目的 path 与 Renamed 条目的 from，按路径排序。
     pub fn tombstones(&self) -> Vec<RepoPath>;
+    /// overlay 点到的每个路径现在是什么：内容与 mode；基线里有、现在没有的文件是 None。
+    /// 同一基线上的两个 overlay 恰好在它相等时代表同一组文件：新文件记成 Added 还是 Untracked、改名怎么配对都不影响。
+    pub fn states(&self) -> BTreeMap<&RepoPath, Option<(&BlobId, u32)>>;
     /// 必须与 path 一起发布或恢复的条目路径（含 path 自己）：改名的另一半，以及类型互换的成组路径（§5.3）。
     /// path 既不是条目的 path 也不是某条 Renamed 的 from 时返回空。
     pub fn paired(&self, path: &RepoPath) -> Vec<RepoPath>;
@@ -229,6 +232,8 @@ pub struct Restored {
     pub removed: Vec<RepoPath>,
     /// 跨基线恢复时三方投影有冲突、写成了目标 checkpoint 版本的路径。
     pub conflicts: Vec<RepoPath>,
+    /// 文件都恢复好了，但 store 没能记下哪些合并随之回来了；不序列化，daemon 把它写进日志。
+    pub unrecorded: Option<StrataError>,
 }
 
 /// rebase 的选项。Default 是"不用 .lww、不做内容合并、ignorecase = false、卷不区分大小写（APFS 的默认）"。
@@ -345,6 +350,9 @@ pub fn reconcile_full(ws: &WorkspaceRef, base: &Base) -> Result<Overlay>;
 /// 磁盘上有、git 既不跟踪也不忽略的种子文件：它们在排除集合 X 里（§5.1），不进任何 overlay，也没有告警。
 /// session 的快照用它说明自己漏了什么。
 pub fn unignored_seeds(ws: &WorkspaceRef, base: &Base) -> Result<Vec<RepoPath>>;
+
+/// `paths` 里在 `config` 的 deps_dirs 或 seed_caches 之内的那些：任何 checkpoint 都不会记它们。
+pub fn excluded_paths<'p>(config: &RepoConfig, dir: &Path, paths: impl IntoIterator<Item = &'p RepoPath>) -> Vec<&'p RepoPath>;
 
 /// 记一个 checkpoint（§5.6）。tracker 为 None 时冷扫（reconcile_full）；有 tracker 时 Manual、Before* 全扫，ToolCall 增量。
 pub fn checkpoint(ws: &WorkspaceRef, base: &Base, tracker: Option<&mut Tracker>, reason: CheckpointReason) -> Result<Checkpointed>;
@@ -644,7 +652,7 @@ design §8 的"全量对账"是带着 daemon 的热 `Tracker` 跑 `compute(…, 
 
    于是一个 `ToolCall` checkpoint 含有这个工具返回之前完成的写入：Edit、Write 点名的路径（经符号链接时连同它指向的路径）由 hint 带来，Bash 等没有路径清单的由全扫看到。工具调用之外的写者（后台进程、上一个 Bash 留下的后台任务）的写入要等它们的事件送达（实测 15 ms 到 3.3 s，apfs.md §5.9），落进其后的第一个 checkpoint，最迟落进下一次全扫；restore 与发布不受影响，它们之前的 `BeforeRestore`、`BeforePublish` 是全扫。代价：全扫是一次 `getattrlistbulk` 遍历，tool 的源码树温热时 0.20 s（apfs.md §5.9），没有路径清单的 `ToolCall` 因此在 tool 上达不到 design §8 的"改 50 个文件 < 200 ms"（§5.13）；module-rulings 的 T13 一条把它列为阶段末尾交给用户的一项，钩子等不等这次 checkpoint 由 daemon 定。
 3. `latest = store.latest_checkpoint(ws.session, ws.repo)`。
-4. **没有变化**：`reason` 是 `Manual`，`latest` 存在，且它的 `base` 与 `entries` 都与这次相同 → 返回 `Checkpointed { checkpoint: latest, recorded: false, .. }`，什么都不写：不 put，也不记行（LayerFS 的 UpToDate；3d:277）；例外是写过又写回原样的大文件，扫描已经把它存成没人引用的 blob（文末「Large files」）。`ToolCall` 没有变化也记一行（不 put 新 blob，条目与 `latest` 相同）[实现时补的决定]（review M8）：cli 的幂等（cli.md §3.5）按 (session, repo, id) 查行，daemon 不在时也一样；不记行的话，之后有变化再重放这个 id，就会拿到别的号（C1 → 无变化的 T1 → 有变化的 T2 → 重放 T1 得到 C2）。同一个 id 第二次由 store 的去重返回已有的那一行，`recorded = false`。没有选另加一张 tool_calls 表：改 schema 会让已有的 store 被拒（没有迁移）。`Before*` 四种原因总是记一行 [我的决定]：调用方需要一个能指认的号（`Restored.before`、session 的 `RemoveReport.checkpoints`）。
+4. **没有变化**：`reason` 是 `Manual`，`latest` 存在，且它的 `base` 与 `entries` 都与这次相同 → 返回 `Checkpointed { checkpoint: latest, recorded: false, .. }`，什么都不写：不 put，也不记行（LayerFS 的 UpToDate；3d:277）；例外是写过又写回原样的大文件，扫描已经把它存成没人引用的 blob（文末「Large files」）。另一个例外：`latest` 的说明是 strata 自己写的（`CheckpointReason::is_own`，即 `snapshot <id>` 与 `merge of <session>`），这次的不是 → 照样记一行，条目与 `latest` 相同：publish 从不引用 strata 自己的说明，人或 agent 对同一状态说的话因此是新的内容。`ToolCall` 没有变化也记一行（不 put 新 blob，条目与 `latest` 相同）[实现时补的决定]（review M8）：cli 的幂等（cli.md §3.5）按 (session, repo, id) 查行，daemon 不在时也一样；不记行的话，之后有变化再重放这个 id，就会拿到别的号（C1 → 无变化的 T1 → 有变化的 T2 → 重放 T1 得到 C2）。同一个 id 第二次由 store 的去重返回已有的那一行，`recorded = false`。没有选另加一张 tool_calls 表：改 schema 会让已有的 store 被拒（没有迁移）。`Before*` 四种原因总是记一行 [我的决定]：调用方需要一个能指认的号（`Restored.before`、session 的 `RemoveReport.checkpoints`）。
 5. **存 blob**：已被 `latest` 引用的 blob 都已登记，跳过；扫描已经从这条路径存下的大文件也跳过（文末「Large files」）。其余每个带 blob 的条目，逐个：A1 → 普通文件用 `open_rooted_file(ws.root, path)` 打开，`id = store.put_open_file(打开的文件)`；符号链接用 `store.put_bytes` 存 A1 里的目标（Addendum 8：从工作区存 blob 从不跟随符号链接）→ A2。`id` 等于条目的 blob、`A2.unchanged_since(&A1)`，并且打开的就是 A1 那个文件（inode 相同，同 §5.2 第 4 步）→ 通过。否则文件在扫描之后又变了：以这次 put 的结果作为它的内容，按 §5.2 第 5 步的规则重来一次；仍然在变，就保留最后一次的 `id` 并标 `Unstable`。打开返回 `NoSuchPath`、`IsDirectory`、`NotFile` 或 `NotDirectory`（扫描之后路径没了、变成了目录或特殊文件，或者某一级上级换成了符号链接或文件）也是写竞态，不让 checkpoint 失败；A1 已经看出是目录或特殊文件的不打开，算 `IsDirectory` 或 `NotFile`。遍历从不把特殊文件当候选（§5.1 遍历第 4 条），所以 `NotFile` 只来自扫描之后才换了种类的路径。前三种按 §5.4 拼写解析的第 2、3 步重判这个路径；`NotDirectory` 时，从根起按 §5.4 拼写解析的第 1 步逐级找，取最浅的一个已不是目录的分量 s（符号链接、文件或特殊文件），按 §5.4 的第 2 步重判 s 本身、第 3 步重判 s 之下原来的路径：链接或文件本身与它遮住的基线路径于是在同一个 checkpoint 里一起记下。从工作区存 blob 从不跟随符号链接，会话之外的字节进不了 checkpoint（Addendum 8）。然后更新原始差异、重新分类：条目可能消失，配对可能变化。store 克隆之后只看克隆体，所以记下的永远是某一刻完整的内容，即写入序列的某个前缀，不会撕裂（3d:212）。纯改名的 blob 等于一个基线文件，而基线文件不在 blob 存储里，所以第一次也要 put（是克隆，几乎不占空间）；之后的 checkpoint 因为它已被引用而跳过。
 6. **记行**：`store.record_checkpoint(Checkpoint { id: 占位（store 不读）, session, repo, at: 现在, reason, entries, base: base.gen })`。返回的号不大于 `latest` 的号 → 这是 store 对同一个 `ToolCall` id 的去重：取回已有的那一行，`recorded = false`。
 7. 返回 `Checkpointed`，`changed` 是相对 `latest` 的条目差。
@@ -696,6 +704,8 @@ design §8 的"全量对账"是带着 daemon 的热 `Tracker` 跑 `compute(…, 
     句柄上的元数据改动一律经 `apfs::set_file_meta`（module-rulings「Metadata changes through a handle go through apfs::set_file_meta」）：`fchflags`、`fchmod`、`futimens` 改的是 inode，T 里的名字若在放进去之后被换成了别处文件的硬链接，直接改就改到了别处。`set_file_meta` 接受目录句柄，目录不做 `st_nlink` 核对（module-rulings「set_file_meta accepts a directory handle」）；普通文件仍只改 `st_nlink == 1` 的，否则什么都不改（硬链接 → `ReadOnly`，`reason = "hard_link"`）。T 里的临时名是文件，overlay 自己的调用不变。它的拒绝发生在第一次对外写入（`mkdir T` 与 `plan.json`）之后，所以不是具名拒绝，是 `Unknown`，现场保留（§6.3）；这时工作区还一字未动，只是 T 里多了一个不在任何 checkpoint 里的名字。
 
     用 `attrs_of(R, T/<n>)` 记下每个临时文件的属性，供第 14 步写缓存。
+
+    整个 repo 的 restore（`paths = None`）最后调用 `store.note_restore_start(会话, repo, target, before)`：目标里没有的合并从此算作撤回（store.md「A restore can take a merge back」）。到这里工作区还一字未动，所以更早的失败都不动这些记录。目标里有、`BeforeRestore` 里没有的合并，要等第 14 步做完才由 `note_restore_end` 记成回来了；这次写失败不算 restore 失败，记在 `Restored.unrecorded` 里。所以 restore 停在半路时，它要拿掉的和要放回来的合并都算作撤回：再合并一次，已经在的内容不变，缺的补上，合并之后在父会话里有意撤掉的也会再来；反过来记，缺的内容就再也合不回来。只恢复一部分路径时两个都不调用。
 11. **删除**，深的先删：`rename_rooted(R, <repo>/q, T/rm-<n>, RenameMode::Excl)` 把它挪进 T；某一级上级是符号链接 → apfs 拒绝（`NotDirectory`），什么都没动，停。再看挪过来的文件：`attrs_of(R, T/rm-<n>)` 对第 5 步的属性满足 `unchanged_since`，说明自扫描起没被写过，它的字节就是 content(C, q)，即 `BeforeRestore` 在 q 上的内容：q 是 C 的条目时是它引用的 blob，否则是它钉住的基线 → 已被证明，紧接着 `remove_rooted(R, T/rm-<n>, RemoveKind::File)`。否则 → `Unknown`，现场保留：那是 restore 期间别人写下的新内容，留在 T 里，不丢。
 12. **删目录**：第 7 步记下的、这次 restore 弄空的目录，深的先删，只用 `remove_rooted(R, <repo>/d, RemoveKind::EmptyDir)`（module-rulings「Empty directories, amended」）。目录不空（apfs 返回 `NotEmpty`：第 11 步之后有人在里面建了东西）是写竞态，按 module-rulings「NotEmpty from apfs」：第一次对外写入之前是 `Busy`，之后是 `Unknown`。这一步总在它之后，所以返回 `Unknown`，现场保留，那个目录与里面的新东西都不动。
 13. **写入**，浅的先写：缺的上级目录用 `apfs::mkdir_rooted(R, <repo>/上级, 0o755, true)` 建（某一级是符号链接 → `NotDirectory`，什么都没写，停）。目标位置有文件 → `rename_rooted(R, T/<n>, <repo>/q, RenameMode::Swap)`，旧文件因此换到了 `T/<n>`，按第 11 步的同一规则证明之后才 `remove_rooted`，证明不了 → `Unknown`，旧内容留在 T 里。目标位置没有东西 → `RenameMode::Excl`，目标已被占（`Exists`）→ `Unknown`，不覆盖任何东西。
@@ -1506,3 +1516,73 @@ of the file is in memory, about 5 ms for 256 MiB (apfs.md §5.11). While other
 programs kept the disk busy, all this took up to 3.5 times as long, and reading
 the cold file once saved 37 to 48 %. An internal disk is faster, so the saving
 there is smaller; it was not measured.
+
+### Three-way merge
+
+`src/merge.rs` merges two workspaces that started from one state, such as a fork and
+the session it was made from (session.md "Merging a fork"):
+
+```rust
+pub struct MergeInput<'a> { pub base: &'a Base, pub from: MergeState<'a>, pub ours: MergeState<'a>, pub theirs: MergeState<'a> }
+pub fn merge_states(input: &MergeInput<'_>, opts: &MergeOptions) -> Result<Merge>;
+pub fn state_changes(base: &Base, from: MergeState<'_>, to: MergeState<'_>, opts: &MergeOptions) -> Result<Vec<StateChange>>;
+pub fn state_content(base: &Base, state: MergeState<'_>, p: &RepoPath, max: u64) -> Result<Option<Option<Vec<u8>>>>;
+```
+
+`from` is the state both started from, `ours` the side that is merged into, `theirs`
+the side that is brought in. All three are overlays of one base tree. What counts is
+the difference to `from`, never the one to the base: a change that was there at the
+start belongs to neither side. No workspace is written. A `MergeState` reads its
+content from the store, or from `PreviewBlobs` for a workspace that was only looked
+at; what the merge makes is put where `ours` reads.
+
+`Merge.overlay` is what `ours` has afterwards, against its base. `Merge.apply` is the
+same against `ours` itself, for `project` onto a copy of that workspace. `merged`
+names the paths where changes of both sides went together, `lww` the `.strata/lww`
+paths both changed. With any conflict neither overlay is the merge, and nothing may be
+written from them.
+
+| Against `from` | Result |
+| --- | --- |
+| `theirs` did not change the path | `ours` stays |
+| Only `theirs` changed it | `theirs` is taken |
+| Both made the same of it | It stays |
+| Both changed it, and `.strata/lww` names it | `theirs` is taken, and `lww` tells |
+| Both changed it | Text goes through `merge3`; an executable bit that one side changed is taken |
+
+A rename is what `Renamed` is (§5.3), against `from`: the same content under another
+name. The two names are then one file, and a change of the other side follows it to
+the new name. That needs a rename that is certain (no other file with this content was
+moved, or only the case of the name differs) and a new name that the other side left
+alone. Empty files are never paired: that two of them are equal says nothing. Nor is a path
+that had its content at the start already and only got another mode: no file went there. Of
+several files with one content, each side may have moved another one. Where both sides have
+the same at the old name and at the new ones, no rename is in question. Nor is one where
+both moved the file and one side has it under both new names: the second is a copy, unless
+that side moved another file there.
+
+**Conflicts.** `MergeConflict` has the path in `from`, the `kind`, where each side has
+the file now, the three blobs and `hunks` (`ConflictHunk`, at most 4096 bytes a side):
+
+| `kind` | When | `hunks` |
+| --- | --- | --- |
+| `text` | Both changed the same lines | The regions |
+| `add_add` | Both added the file, with different content | Where the two differ |
+| `delete_modify` | One deleted it, the other changed it | What the change did; the other side is empty |
+| `rename_delete` | One renamed it, the other deleted it | None |
+| `rename_modify` | One renamed it, the other changed it, and the change cannot follow | What the change did |
+| `rename_rename` | Both renamed it, to different names | None |
+| `binary`, `too_large` | Both changed it, and one of the three is not text, or has more than `MERGE_MAX_BYTES` | None |
+| `type` | Both changed it, and a symlink is involved | None |
+| `file_directory` | A new file would be where `ours` has a directory, or below a file of `ours` | None |
+| `case_fold` | Two names differ only in case, on a volume that does not tell them apart. The caller adds those of a directory that keeps its spelling in the workspace of `ours`, because something no overlay records is left in it | None |
+| `occupied` | Not found here: the caller adds it when the workspace of `ours` has something at the path, or in place of a directory above it, that no overlay records, such as a file git ignores | None |
+
+`state_changes` gives what one state has differently from another, each with its
+`LineCount`, which is `None` for a symlink, for a file above 8 MiB and where
+`line_count` gives none. `state_content` reads one path of a state: `Some(None)`
+where no file is, `None` for a symlink or a file above `max`.
+`Overlay::differs_from(other)` names the paths where two overlays of one tree differ
+in content or mode.
+
+Tests: `tests/merge.rs`.

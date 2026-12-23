@@ -65,7 +65,7 @@ fn v8_to_v10_keeps_every_row_and_ends_at_the_fresh_schema() {
     assert_eq!(version(&env), 10);
 
     let mut after = dump(&env);
-    for table in NEW_TABLES.into_iter().chain(PLAN_TABLES) {
+    for table in NEW_TABLES.into_iter().chain(PLAN_TABLES).chain(FORK_TABLES) {
         assert!(!before.contains_key(table), "{table}");
         assert_eq!(after.remove(table), Some(vec![]), "{table}");
     }

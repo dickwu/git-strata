@@ -81,7 +81,7 @@ omitted on serialization.
 auto_close = false
 ```
 
-单仓库可在 `[repo.<name>]` 的内联表写 `publish = { branch = "main", push = true, confirm = false, auto_close = false }`，覆盖全局值；省略则继承。会话 manifest 中每个仓库都必须启用，任一关闭就不自动关闭、也不自动标 done。启用时，完全落地到 `origin/<default_branch>` 且通过严格非 discard 检查的 publish/push 会将工作区移入垃圾区，保留 checkpoints；若某个仓库的 `publish.branch` 与 `default_branch` 不同（split-branch），该次 publish 只会把会话标为 done（`not_merged`），不会自动关闭，需人用非 discard 的 `git-strata rm --session S` 移除；有未发布编辑、占用或其它阻碍时保留会话并说明原因。此项可热重载，不是 pinned flag，不需要 `config relax`。
+单仓库可在 `[repo.<name>]` 的内联表写 `publish = { branch = "main", push = true, confirm = false, auto_close = false }`，覆盖全局值；省略则继承。会话 manifest 中每个仓库都必须启用，任一关闭就不自动关闭、也不自动标 done。还有 fork 能合并回来的会话，别的会话的 publish/push 不会关闭它。启用时，完全落地到 `origin/<default_branch>` 且通过严格非 discard 检查的 publish/push 会将工作区移入垃圾区，保留 checkpoints；若某个仓库的 `publish.branch` 与 `default_branch` 不同（split-branch），该次 publish 只会把会话标为 done（`not_merged`），不会自动关闭，需人用非 discard 的 `git-strata rm --session S` 移除；有未发布编辑、占用或其它阻碍时保留会话并说明原因。此项可热重载，不是 pinned flag，不需要 `config relax`。
 
 `sync.deps` is pinned independently of publish confirmation. Existing pins entries
 without `sync_deps` adopt the configured value at startup and write it back.
