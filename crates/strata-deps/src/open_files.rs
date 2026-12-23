@@ -195,11 +195,15 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Resul
         libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut vpi as *mut _ as *mut libc::c_void, size)
     };
     if n <= 0 {
-        let e = errno();
-        if skip(e) {
-            return Ok(None);
+        match errno() {
+            libc::ESRCH => return Ok(None),
+            // No cwd to report (`vpi` is still zero), but the process may hold other files.
+            // ENOENT: the cwd went away with its volume (ejected by force) and stays gone.
+            // EPERM: it is protected from us, or this is another user's process, which the
+            // list of descriptors below refuses as well.
+            libc::ENOENT | libc::EPERM => {}
+            e => return Err(scan_error("PROC_PIDVNODEPATHINFO", pid, e)),
         }
-        return Err(scan_error("PROC_PIDVNODEPATHINFO", pid, e));
     }
     for p in [vip_path(&vpi.pvi_cdir), vip_path(&vpi.pvi_rdir)] {
         if !p.is_empty() && keep(p) {
@@ -252,9 +256,10 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Resul
         if n <= 0 {
             let e = errno();
             match e {
-                // The fd was closed (or the process exited) since the listing.
-                libc::EBADF | libc::ENOENT => continue,
-                e if skip(e) => return Ok(None),
+                // The fd was closed (or the process exited) since the listing, or
+                // its file is protected from us.
+                libc::EBADF | libc::ENOENT | libc::EPERM => continue,
+                libc::ESRCH => return Ok(None),
                 e => return Err(scan_error("PROC_PIDFDVNODEPATHINFO", pid, e)),
             }
         }
@@ -533,5 +538,32 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let said = scan_denied("process-info-listpids", tmp.path());
         assert!(said.contains("proc_listallpids"), "{said}");
+    }
+
+    /// EPERM about one descriptor or about the cwd hides that one hold, not the process.
+    #[test]
+    fn a_protected_file_does_not_hide_the_other_holds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (dir, protected) = (base.join("dir"), base.join("protected"));
+        for d in [&dir, &protected] {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join("x"), b"x").unwrap();
+        }
+        let hold = |cwd: &Path, open: &Path| {
+            let mut sleep = Command::new("/bin/sleep");
+            sleep.arg("60").current_dir(cwd);
+            sleep.stdin(std::fs::File::open(open.join("x")).unwrap());
+            sleep.spawn().unwrap()
+        };
+        let mut cwd = hold(&dir, &protected);
+        let mut fd = hold(&protected, &dir);
+        let said = scan_denied(&format!("file-read-metadata (subpath {protected:?})"), &dir);
+        for c in [&mut cwd, &mut fd] {
+            c.kill().unwrap();
+            c.wait().unwrap();
+        }
+        assert!(said.contains(&format!("<{} Cwd>", cwd.id())), "{said}");
+        assert!(said.contains(&format!("<{} Fd>", fd.id())), "{said}");
     }
 }

@@ -925,17 +925,19 @@ the self-locking convenience API.
 
 1. 用 `O_RDONLY | O_DIRECTORY | O_NOFOLLOW` 打开 `dir`。`ENOENT`、`ENOTDIR`、`ELOOP` 时返回空列表：不存在的目录不会被交换；符号链接被交换时，它指向的东西不受影响。打开成功后，用 `fcntl(F_GETPATH)` 取内核给出的规范路径 C，然后关闭。
 2. 用 `proc_listallpids` 列出全部 pid；缓冲区满时加倍重试。它失败时返回 0，不返回负数；本进程总在列表里，所以 0 就是失败，整个调用返回 `Unknown`（2026-12-23 之前只认负数：列不出进程时扫描的结果是空列表）。
-3. 对每个 pid：`ESRCH`（进程已退出）和 `EPERM`（别的 uid 的进程，看不到）跳过；其它错误整个调用返回 `Unknown`，`detail` 带 errno。
+3. 对每个 pid：`ESRCH`（进程已退出）跳过，列 fd 时的 `EPERM`（别的 uid 的进程，看不到）也跳过；其它错误，除下面写明的以外，整个调用返回 `Unknown`，`detail` 带 errno。
    - `proc_pidinfo(PROC_PIDVNODEPATHINFO)` 给出 cwd 与根目录，在 C 下的记 `Cwd`。
+     [实现时补的决定]（2026-12-23）这一步的 `ENOENT` 与 `EPERM` 只当作没有 cwd，接着看它的 fd 与映射段。`ENOENT`：cwd 已经随它所在的卷没有了（卷被强制弹出、外接盘被拔掉），进程活多久，这个错误就持续多久；修之前，只要有一个这样的进程，每次扫描都返回 `Unknown`。`EPERM`：cwd 受系统保护、不许我们看，或者是别的 uid 的进程（接着列 fd 也得到 `EPERM`，照样跳过）；修之前前一种也被整个跳过。测试：`a_process_whose_directory_is_gone_does_not_fail_the_scan`、`a_protected_file_does_not_hide_the_other_holds`。
    - `proc_pidinfo(PROC_PIDLISTFDS)` 列出 fd；对每个 vnode 类型的 fd，`proc_pidfdinfo(PROC_PIDFDVNODEPATHINFO)` 给出路径，在 C 下的记 `Fd`。
      [实现时补的决定] 调用进程自己的、`fi_openflags` 带 `O_EVTONLY` 的 fd 不记：那是 FSEvents 为 `kFSEventStreamCreateFlagWatchRoot` 在监视根及其各级父目录上开的只为事件的描述符，不占用文件，是 daemon 自己 Tracker 的，由 daemon 自己丢弃。别的进程的 `O_EVTONLY` fd 照样记（第三方监视器仍算持有者）。
      [实现时补的决定]（2026-10-26）调用进程正在派生的子进程，在 exec 关掉 `O_CLOEXEC` 描述符之前，会短暂地带着调用进程全部 fd 的副本，于是调用进程自己的 `O_EVTONLY` fd 会以子进程的 pid 出现（实测：4 个线程不停派生时 150 次扫描里 11 次）。所以：直接子进程（`pbi_ppid` 是调用进程）手里的 `O_EVTONLY` fd，如果调用进程自己也在同一路径上持有 `O_EVTONLY` fd，就当作这份副本不记。调用进程自己没有在该路径上开只为事件的 fd 时，子进程的 `O_EVTONLY` fd 照样记。测试：`own_event_only_fd_copied_into_a_spawning_child_is_not_a_holder`（修之前 40 次扫描必现）。
+     [实现时补的决定]（2026-12-23）单个 fd 报 `EBADF`、`ENOENT`（列出之后关掉了）或 `EPERM`（它的文件受系统保护，不许我们看）时，只略过这个 fd。修之前 `EPERM` 被当成别的 uid 的进程，整个进程连同它在 C 下的 cwd 与别的 fd 都不报（实测：本机同 uid 的 636 个进程里有 6 个带着这样的 fd，都是系统的代理程序）。测试：`a_protected_file_does_not_hide_the_other_holds`。
      [实现时补的决定]（2026-12-23）一个描述符都没有的进程，`PROC_PIDLISTFDS` 也返回 0，和失败时一样；只有失败才设 errno，成功时 errno 保持前一次调用留下的值。所以调用之前先把 errno 清零：返回 0 而 errno 仍是 0，就是空列表，照常看它的 cwd 与映射段。修之前读到的是旧值：22（扫前一个进程的映射段，到头时总是留下它）使整个扫描返回 `Unknown`；1 或 3（前面跳过了一个进程）使这个进程连同它的 cwd 与映射段被悄悄跳过。测试：`a_process_without_descriptors_is_no_failure_and_its_cwd_counts`。
    - 从地址 0 开始，逐段调用 `proc_pidinfo(PROC_PIDREGIONPATHINFO, 地址)`，带 vnode 路径、且路径在 C 下的段记 `Mapped`。dlopen 加载的 `.node` 原生模块不占 fd，只能这样看到。
 4. "在 C 下"的定义：路径等于 C，或者以 `C + "/"` 开头，按字节比较。两边都来自内核，大小写一致。`node_modules2/x` 不算在 `node_modules` 下。
 5. 按 (pid, path, hold) 去重，按 (pid, path) 排序，用 `proc_name` 填 command。
 
-[我的决定] 用 libproc 扫 fd、映射段与 cwd；枚举失败返回错误，不返回空列表。局限：别的 uid 的进程看不到；dev server 都以用户身份运行，满足需要。`plan_rollout` 用的批量形式扫描一次进程，同时对多个目录前缀做匹配。
+[我的决定] 用 libproc 扫 fd、映射段与 cwd；枚举失败返回错误，不返回空列表。局限：别的 uid 的进程，以及受系统保护的单个文件，看不到；dev server 都以用户身份运行，满足需要。`plan_rollout` 用的批量形式扫描一次进程，同时对多个目录前缀做匹配。
 
 ### 5.12 调用方的顺序（契约）
 
@@ -1100,8 +1102,10 @@ cannot reuse it (daemon.md §5).
 | `toolchain_is_install_program_version` | PATH 上的假 `bun` 打印 `1.3.3`，`install = "bun install --frozen-lockfile"`：toolchain 是 `bun 1.3.3`；程序找不到：`NoSuchPath`，`detail` 带程序名与 PATH；没有 `install`：空串；把假 `bun` 换成打印 `1.3.4` 的新文件后，下一次调用得到 `bun 1.3.4`（缓存按程序文件的身份失效）；stdout 为空时取 stderr 的第一行 | 新增 |
 | `is_input_matches_entries_and_members` | `install_inputs = [package.json, bun.lock, patches]`：`package.json`、`patches`、`patches/a.patch`、`patches/sub/b.patch` 为真；`patches2/a.patch`、`sub/package.json`、`bun.lockb`、`node_modules/x/package.json` 为假；`install_inputs` 为空时任何路径都为假 | 新增 |
 | `open_files_reports_fd_mapping_and_cwd` | 在 dir 下起三个子进程，一个打开 `dir/a/x.js` 不关，一个 mmap `dir/b/y.node`，一个当前目录在 `dir/c`：`open_files(dir)` 恰好返回这三条，hold 依次为 `Fd`、`Mapped`、`Cwd`，pid 与路径正确，command 非空；打开同前缀的 `dir2/x.js` 的进程不出现；子进程退出后返回空；dir 不存在，或 dir 是符号链接：返回空列表 | 新增 |
-| `a_process_without_descriptors_is_no_failure_and_its_cwd_counts`（`open_files.rs` 单元测试，下一条同） | 一个没有任何描述符的进程，当前目录是 dir：调用之前把 errno 依次设成 `EINVAL`、`EPERM`、`ESRCH`，每次都恰好得到它的 `Cwd`；`open_files(dir)` 也报出这一条 | 新增 |
+| `a_process_without_descriptors_is_no_failure_and_its_cwd_counts`（`open_files.rs` 单元测试，下两条同） | 一个没有任何描述符的进程，当前目录是 dir：调用之前把 errno 依次设成 `EINVAL`、`EPERM`、`ESRCH`，每次都恰好得到它的 `Cwd`；`open_files(dir)` 也报出这一条 | 新增 |
 | `a_process_list_that_cannot_be_read_fails_the_scan` | 子进程在不许列进程的沙箱（`sandbox-exec`）里调 `open_files(dir)`：返回错误，`detail.call` 是 `proc_listallpids`，不是空列表 | 新增 |
+| `a_protected_file_does_not_hide_the_other_holds` | 两个进程，一个 cwd 在 dir、开着 `protected/x`，一个开着 `dir/x`、cwd 在 `protected`；子进程在不许看 `protected` 的沙箱里调 `open_files(dir)`：报出前一个的 `Cwd` 与后一个的 `Fd` | 新增 |
+| `a_process_whose_directory_is_gone_does_not_fail_the_scan` | 一个进程开着 `dir/x`，当前目录在一个磁盘映像上，映像被强制弹出：`open_files(dir)` 不报错，照样报出它的 `Fd`。需要 `hdiutil`，带 `#[ignore]` | 新增 |
 | `build_seals_install_output_without_seed_caches` | 假 install 在 staging 里写出 `node_modules/x/index.js`、`node_modules/.cache/y`、`public/pdfium/z.wasm`：`build` 返回的 `DepsSet` 的 `dirs` 为 `[node_modules, public/pdfium]`，`inputs_hash` 等于 `inputs_hash(树)`，toolchain 是假程序的版本；封存目录里有 `x/index.js` 与 `z.wasm`，没有 `node_modules/.cache`；install 的 cwd 是 staging 树的仓库根，PATH 等于 `env.path`，stdin 是 `/dev/null`，环境里没有 `GIT_*`；`.staging/<a>/` 已不在原处，进了 store 的 trash（`retire_dir`）；`find_set` 能找到它；`deps_dir` 根目录的 mode 是 0555，`node_modules` 是 0755；该依赖集有一条 kind 为 build 的尝试，状态 sealed；`test_seams::sync_log()` 是候选里每个普通文件与目录各一次 `fsync`，然后一次屏障、一次 `F_FULLFSYNC` | 新增 |
 | `a_candidate_of_any_size_gets_one_barrier`（`seal.rs` 单元测试，下同） | 0、1、300 个文件的候选：每个普通文件与目录各 `fsync` 一次，屏障恰好一次，而且是最后一个同步 | 新增 |
 | `no_file_is_left_dirty` | 40 个文件写完不关（`mincore` 报有脏页）：`validate_and_sync` 返回之后一个脏页都没有。只做屏障、不逐个 `fsync` 的实现过不了 | 新增 |

@@ -131,6 +131,47 @@ fn open_files_reports_fd_mapping_and_cwd() {
     stop(held);
 }
 
+fn hdiutil(args: &[&str], path: &Path) {
+    let mut run = Command::new("hdiutil");
+    let out = run.args(args).arg(path).output().unwrap();
+    assert!(out.status.success(), "{args:?}: {out:?}");
+}
+
+/// A process whose current directory went away with its volume (a disk pulled out) has no cwd
+/// to report for as long as it lives. It must not fail every scan until then, and the files it
+/// holds elsewhere still count. Run it with `--ignored` and `TMPDIR` unset.
+#[test]
+#[ignore = "needs an hdiutil disk image"]
+fn a_process_whose_directory_is_gone_does_not_fail_the_scan() {
+    struct Detach(PathBuf);
+    impl Drop for Detach {
+        fn drop(&mut self) {
+            let args = ["detach", "-quiet", "-force"];
+            let _ = Command::new("hdiutil").args(args).arg(&self.0).status();
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let (image, volume, dir) = (base.join("vol.dmg"), base.join("vol"), base.join("dir"));
+    for d in [&volume, &dir] {
+        fs::create_dir(d).unwrap();
+    }
+    let file = dir.join("x");
+    fs::write(&file, b"x\n").unwrap();
+    hdiutil(&["create", "-size", "20m", "-fs", "APFS"], &image);
+    let at = volume.to_str().unwrap();
+    hdiutil(&["attach", "-nobrowse", "-mountpoint", at], &image);
+    let _in_case_of_a_panic = Detach(volume.clone());
+    let holder = spawn(format!("fd:{}", file.display()), Some(&volume));
+    hdiutil(&["detach", "-force"], &volume);
+
+    let got = open_files(&dir);
+    let pid = holder.id() as i32;
+    stop(holder);
+    let got = got.unwrap();
+    assert!(got.iter().any(|o| o.pid == pid && o.hold == Hold::Fd));
+}
+
 #[test]
 fn open_files_failure_is_injected_per_thread() {
     if std::env::var_os(WORKER_ENV).is_some() {
