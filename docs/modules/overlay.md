@@ -1383,11 +1383,12 @@ A rename is what `Renamed` is (§5.3), against `from`: the same content under an
 name. The two names are then one file, and a change of the other side follows it to
 the new name. That needs a rename that is certain (no other file with this content was
 moved, or only the case of the name differs) and a new name that the other side left
-alone. Empty files are never paired: that two of them are equal says nothing. Of several
-files with one content, each side may have moved another one. Where both sides have the same
-at the old name and at the new ones, no rename is in question. Nor is one where both moved
-the file and one side has it under both new names: the second is a copy, unless that side
-moved another file there.
+alone. Empty files are never paired: that two of them are equal says nothing. Nor is a path
+that had its content at the start already and only got another mode: no file went there. Of
+several files with one content, each side may have moved another one. Where both sides have
+the same at the old name and at the new ones, no rename is in question. Nor is one where
+both moved the file and one side has it under both new names: the second is a copy, unless
+that side moved another file there.
 
 **Conflicts.** `MergeConflict` has the path in `from`, the `kind`, where each side has
 the file now, the three blobs and `hunks` (`ConflictHunk`, at most 4096 bytes a side):

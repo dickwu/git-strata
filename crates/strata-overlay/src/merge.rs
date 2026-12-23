@@ -321,18 +321,25 @@ struct Moved {
 /// The files of `from` that a side moved, by their old path.
 type Moves = BTreeMap<RepoPath, Moved>;
 
-/// Empty files are left out: that two of them are equal says nothing.
-fn moves(from: &BaseManifest, raw: &BTreeMap<RepoPath, Raw>, folds: Folds) -> Moves {
+/// Empty files are left out: that two of them are equal says nothing. So are
+/// paths where only the mode is new: no file was moved to them.
+fn moves(from: &BaseManifest, raw: BTreeMap<RepoPath, Raw>, folds: Folds) -> Moves {
     let empty = hash_bytes(b"");
+    let same_content = |p: &RepoPath, r: &Raw| match r {
+        Raw::Absent => false,
+        Raw::Present { blob, .. } => from.entries.get(p).is_some_and(|e| e.blob == *blob),
+    };
+    let raw = raw.into_iter().filter(|(p, r)| !same_content(p, r));
+    let raw: BTreeMap<_, _> = raw.collect();
     let mut gone: BTreeMap<&BlobId, u32> = BTreeMap::new();
     let mut here: BTreeMap<&BlobId, u32> = BTreeMap::new();
-    for (p, r) in raw {
+    for (p, r) in &raw {
         match r {
             Raw::Absent => *gone.entry(&from.entries[p].blob).or_default() += 1,
             Raw::Present { blob, .. } => *here.entry(blob).or_default() += 1,
         }
     }
-    let pairs = crate::rename::pair(from, raw, folds).into_iter();
+    let pairs = crate::rename::pair(from, &raw, folds).into_iter();
     let pairs = pairs.filter_map(|(new, old)| {
         let blob = &from.entries[&old].blob;
         if *blob == empty {
@@ -395,7 +402,7 @@ pub fn merge_states(input: &MergeInput<'_>, opts: &MergeOptions) -> Result<Merge
         .collect();
 
     let from = m.from.manifest();
-    let moved = |to: &View<'_>| moves(&from, &to.raw_against(&from, &paths), opts.folds());
+    let moved = |to: &View<'_>| moves(&from, to.raw_against(&from, &paths), opts.folds());
     let (ours_moved, theirs_moved) = (moved(&m.ours), moved(&m.theirs));
     let olds: BTreeSet<&RepoPath> = ours_moved.keys().chain(theirs_moved.keys()).collect();
     for old in olds {

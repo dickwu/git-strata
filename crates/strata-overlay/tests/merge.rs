@@ -676,6 +676,43 @@ fn a_twin_beside_the_moved_file_is_no_copy() {
     }
 }
 
+/// A file that is equal to the one that is gone, and only runs now, was there
+/// before. Nobody moved the other one to it.
+#[test]
+fn a_file_with_a_new_mode_is_not_the_one_that_is_gone() {
+    let script = lines(20, &[]);
+    let w = World::with(|m| {
+        put(m, "a.sh", &script);
+        put(m, "m.sh", &script);
+    });
+    let edited = lines(20, &[(3, "edited")]);
+    let from = state(&w, &[]);
+    let gone = state(&w, &[("a.sh", Gone), ("m.sh", Runs(&script))]);
+    let moved = state(&w, &[("k.sh", Was("a.sh")), ("m.sh", Runs(&script))]);
+    let changed = state(&w, &[("a.sh", Has(&edited))]);
+    for (other, kind) in [
+        (&moved, MergeConflictKind::RenameDelete),
+        (&changed, MergeConflictKind::DeleteModify),
+    ] {
+        for sides in [[&from, &gone, other], [&from, other, &gone]] {
+            let found = conflict(&w, sides);
+            assert_eq!((found.path.as_str(), found.kind), ("a.sh", kind));
+        }
+    }
+
+    // Where the file really went, its change goes too.
+    let also = state(&w, &[("z.sh", Was("a.sh")), ("m.sh", Runs(&script))]);
+    for sides in [[&from, &also, &changed], [&from, &changed, &also]] {
+        let (_, made) = clean(&w, sides);
+        assert_eq!(made.get("a.sh"), None);
+        assert_eq!(made.get("z.sh"), Some(&text(&edited)));
+        assert_eq!(
+            made["m.sh"],
+            Node::Exec(String::from_utf8(script.clone()).unwrap())
+        );
+    }
+}
+
 /// Two empty files being equal says nothing about one being the other.
 #[test]
 fn empty_files_are_not_renamed() {
