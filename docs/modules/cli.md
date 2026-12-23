@@ -1146,8 +1146,9 @@ left in one of those). Either also leaves out `store/integrity`
 (`quick_check`) and `store/leftovers`, which read the whole store. With
 `--session` and a store or session that cannot be read, no repo is looked at:
 nobody can say which it has. "Pending plans" are dependency proposals, planned
-publishes a session waits for, and open publishes; a `publish_plan` is
-computed on request and never stored.
+publishes a session waits for, and open publishes; the answer of `publish_plan`
+is computed on request and never stored. A strict plan is stored but not listed:
+`publish status` shows it, and its publishes are open publishes like any other.
 
 **Timing** is `daemon_status {stages: true}` (daemon.md, "Stage timing"), sent
 only to a daemon that lists `daemon_status.stages`. A scoped run lists the

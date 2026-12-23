@@ -1754,8 +1754,11 @@ git-strata doctor --repo tool --json   # every check and the whole timing record
 | `session:S` | `state`, `leftovers` | a session was left half created or half removed, or a failed `add` left files in it |
 | `workspace:S/R` | `files`, `deps`, `sync`, `trees` | the workspace is incomplete, its dependencies drifted, it is behind main, waits for a push or has conflicts, or an earlier move or restore left a tree |
 
-Only open publishes and proposals are listed one by one. A publish plan is
-computed when it is asked for and never stored, so there is none to report.
+Only open publishes and proposals are listed one by one. What
+`publish --dry-run` shows is computed when it is asked for and never stored. A
+[strict plan](#strict-publish-plans) is stored but not listed here:
+`git-strata publish status PLAN_ID` shows it. Its publishes are listed like any
+other while they are open.
 
 `timing` shows where the daemon's operations of the last 10 minutes spent their
 time: `lock_wait`, `scan`, `clone`, `hash`, `store_tx`, `check` and `git_op`.
@@ -1841,8 +1844,9 @@ to date; any other entry counts as `unmeasured`, and every figure leaves it out,
 Store-wide gc is opt-in: `git-strata gc --store --dry-run` reports what it
 would reclaim (rows and checkpoints of sessions removed more than 30 days
 ago, blobs only they reference, decided deps proposals, closed attempts,
-records of snapshots released more than 30 days ago, store/tmp leftovers, old
-trash) and changes nothing; `git-strata gc --store` does it and runs a budgeted
+publish plans that expired and records of snapshots that were released more than
+30 days ago, store/tmp leftovers, old trash) and changes nothing;
+`git-strata gc --store` does it and runs a budgeted
 blob integrity scan. Nothing runs it automatically. Neither gc takes what an
 unreleased [snapshot](#snapshots) keeps, the rows of its session included.
 Afterwards the [history](#session-history) of the deleted sessions is gone.
