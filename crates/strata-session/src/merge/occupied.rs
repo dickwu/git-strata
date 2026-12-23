@@ -68,6 +68,13 @@ pub(super) fn add_to(
     Ok(merge)
 }
 
+/// `p` as a [`RepoPath`] spells it. A volume keeps the spelling that a name was
+/// made with, and takes both for the same name.
+fn composed(p: &str) -> String {
+    let path = RepoPath::try_from(p.to_owned());
+    path.map_or_else(|_| p.to_owned(), String::from)
+}
+
 /// `p` as a volume compares names.
 fn key(folds: bool, p: &str) -> String {
     if folds {
@@ -128,8 +135,9 @@ impl Place<'_> {
             return Ok(None);
         };
         let at = real_dir(&self.ws.join(dir.as_str()))?;
-        match at.strip_prefix(root).ok().and_then(Path::to_str) {
-            Some(is) if is != dir.as_str() => self.left_in(is),
+        let is = at.strip_prefix(root).ok().and_then(Path::to_str);
+        match is.map(composed) {
+            Some(is) if is != dir.as_str() => self.left_in(&is),
             _ => Ok(None),
         }
     }
@@ -178,7 +186,7 @@ impl Place<'_> {
         let entries = fs::read_dir(&at).and_then(|entries| {
             let each = entries.map(|entry| {
                 let entry = entry?;
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = composed(&entry.file_name().to_string_lossy());
                 Ok((name, entry.file_type()?.is_dir()))
             });
             each.collect()

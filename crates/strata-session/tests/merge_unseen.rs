@@ -194,6 +194,31 @@ fn a_directory_in_another_case_needs_a_decision() {
     assert!(ours.join("Patches/a.patch").exists());
 }
 
+/// A volume keeps the spelling a name was made with, and takes a letter with an
+/// accent and the letter followed by the accent for the same.
+#[test]
+fn a_name_that_is_spelled_with_other_bytes_is_the_same() {
+    let fx = project();
+    let s = fx.sessions();
+    let parent = session(&fx, &s, &["tool"]);
+    let ours = ws(&fx, &parent, "tool");
+    fx.sb.write(&ours, "cafe\u{301}/menu.md", b"the menu\n");
+    fx.sb
+        .write(&ours, "dist/re\u{301}sume\u{301}.js", b"built the same\n");
+    let pair = Pair::of(&s, parent);
+    let theirs = ws(&fx, &pair.fork, "tool");
+    fs::write(theirs.join("caf\u{e9}/prices.md"), "prices\n").unwrap();
+    let built = "dist/r\u{e9}sum\u{e9}.js";
+    fx.sb.write(&theirs, built, b"built the same\n");
+    fx.sb.git(&theirs, &["add", "-f", built]);
+
+    let got = pair.merge(&s).unwrap();
+
+    assert!(got.clean, "{got:?}");
+    let menu = fs::read_dir(ours.join("cafe\u{301}")).unwrap().count();
+    assert_eq!(menu, 2);
+}
+
 /// Only the index knows such a file, and the merged workspace has a new one.
 #[test]
 fn a_file_the_parent_moved_out_of_sight_stays_listed() {
