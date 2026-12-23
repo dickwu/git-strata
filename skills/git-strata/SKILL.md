@@ -324,7 +324,8 @@ Everything else: [errors.md](errors.md).
 `publish -m "subject"` overrides the commit message (`-m` repeats as paragraphs;
 `--message-for REPO=TEXT` overrides one repo). Otherwise the latest manual
 checkpoint subjects in the unpublished window are used; tool-call IDs and
-snapshots are excluded. A no-change `checkpoint -m` records no new message. `new T --repo R
+snapshots are excluded. A no-change `checkpoint -m` records no new message, unless a
+snapshot or a merge made the latest checkpoint. `new T --repo R
 --base LOCAL_REV` parks at a local commit at or ahead of main; it does not adopt
 that commit into the publish chain. Remote publish lines are not supported.
 

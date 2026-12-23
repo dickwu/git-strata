@@ -1967,6 +1967,13 @@ A file that the fork still has is no deletion. If the fork changed it since, `le
 names it with the kind `hidden`, because no checkpoint has the change. A file that the
 parent still has, and that the fork worked on, counts as one in the way (step 5).
 
+A merge remembers the fork as its checkpoint has it, so without the files that the fork hid
+by then. For the next merge those are not files the fork started with. When it deletes one
+later, that does not come over, and when it changes one, `left_out` does not name it. When
+one is listed again, it comes as a new file. If the parent has it with other content, that
+is a conflict: `occupied`, or `add_add` where a scan of the parent lists it too. Nothing is
+lost that way.
+
 **Locks.** The caller holds the queues of both sessions. The lock of a repo is taken
 for building its workspace and again for its swap, one repo at a time.
 
@@ -1995,8 +2002,9 @@ for building its workspace and again for its swap, one repo at a time.
    `merge_state`. Any other difference was written to the workspace after the capture
    (`Busy` `workspace_changing`).
 7. Look at both sessions again. The fork must be as it was captured. With several repos,
-   every workspace of the parent is checked for open files, for shells and for writes
-   after the baseline, so that a merge which cannot finish does not begin.
+   every workspace of the parent is checked for open files in its dependency directories,
+   for shells and for writes after the baseline, so that a merge which cannot finish does
+   not begin.
 8. Swap, one repo after the other, each after that same check under its repo lock. It is
    the swap of `move_workspace`: move intent, old tree and late-write protection
    included. The first one waits for its lock like any request (`Busy` `lock_wait`), and
