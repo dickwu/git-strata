@@ -175,10 +175,15 @@ fn a_restore_decides_which_merges_are_in_effect() {
         let all = s.merges_into(p.id()).unwrap();
         all.iter().map(|m| m.repos[&app].in_effect()).collect()
     };
-    // Returns the checkpoint that was made before the restore.
-    let restore = |target: CheckpointId| {
+    // Both return the checkpoint that was made before the restore.
+    let stops_halfway = |target: CheckpointId| {
         let before = record(b"before");
-        s.note_restore(p.id(), &app, target, before).unwrap();
+        s.note_restore_start(p.id(), &app, target, before).unwrap();
+        before
+    };
+    let restore = |target: CheckpointId| {
+        let before = stops_halfway(target);
+        s.note_restore_end(p.id(), &app, target, before).unwrap();
         before
     };
     assert_eq!(in_effect(), [true, true]);
@@ -188,20 +193,22 @@ fn a_restore_decides_which_merges_are_in_effect() {
     restore(p.step.ours);
     assert_eq!(in_effect(), [false, false], "it was gone already");
 
+    stops_halfway(merged);
+    assert_eq!(in_effect(), [false, false], "not all of it is back");
     restore(merged);
     assert_eq!(in_effect(), [true, false], "from between the two");
     restore(had_both);
     assert_eq!(in_effect(), [true, true]);
-    restore(had_none);
+    stops_halfway(had_none);
     assert_eq!(in_effect(), [false, false], "newer than both, without them");
     let last = p.last(&s).repos[&app].clone();
     assert_eq!(last.reverts.len(), 3);
     assert!(last.merged, "that it was made stays");
 
     // Another repo, and a session nothing was merged into, are not touched.
-    s.note_restore(p.id(), &name("lib"), merged, had_none)
+    s.note_restore_end(p.id(), &name("lib"), merged, had_none)
         .unwrap();
-    s.note_restore(&p.fork, &app, merged, had_none).unwrap();
+    s.note_restore_end(&p.fork, &app, merged, had_none).unwrap();
     assert_eq!(p.last(&s).repos[&app], last);
 }
 

@@ -54,6 +54,10 @@ pub struct Restored {
     pub removed: Vec<RepoPath>,
     /// 跨基线恢复时三方投影有冲突、写成了目标 checkpoint 版本的路径。
     pub conflicts: Vec<RepoPath>,
+    /// 文件都恢复好了，但 store 没能记下哪些合并随之回来了（store.md
+    /// 「A restore can take a merge back」）。给调用者写日志用。
+    #[serde(skip)]
+    pub unrecorded: Option<StrataError>,
 }
 
 /// T names a plan allows → (the workspace path, the blobs each may hold).
@@ -399,13 +403,6 @@ pub fn restore(
         }
     };
 
-    // The files are still as they were: from here on the store takes the merges
-    // the target does not have for taken back.
-    if req.paths.is_none() {
-        ws.store
-            .note_restore(ws.session, ws.repo, target.id, before)?;
-    }
-
     // 10-14. Apply.
     let mut a = Apply {
         ws_root: ws.root,
@@ -413,6 +410,7 @@ pub fn restore(
         repo_dir: &repo_dir,
         t: tname,
         before,
+        whole: req.paths.is_none(),
         done: Vec::new(),
         steps: 0,
         settle: scene,
@@ -426,6 +424,15 @@ pub fn restore(
         .collect();
     match res {
         Ok(()) => {
+            // The files are back, whatever comes of this. Without the note a merge
+            // that is back counts as taken back. The next one then brings again
+            // what the parent had undone of it.
+            let noted = if a.whole {
+                ws.store
+                    .note_restore_end(ws.session, ws.repo, target.id, before)
+            } else {
+                Ok(())
+            };
             // The next scan judges every path this restore wrote again.
             tracker.inbox.hint(&touched);
             let mut written: Vec<RepoPath> = ops
@@ -446,6 +453,7 @@ pub fn restore(
                 written,
                 removed,
                 conflicts,
+                unrecorded: noted.err(),
             })
         }
         Err(e) => {
@@ -1080,6 +1088,8 @@ struct Apply<'a> {
     repo_dir: &'a str,
     t: String,
     before: CheckpointId,
+    /// The whole repo goes back, and not some paths of it.
+    whole: bool,
     done: Vec<RepoPath>,
     steps: u32,
     /// An earlier restore's proven scene, removed before T is made again.
@@ -1169,6 +1179,12 @@ impl Apply<'_> {
             self.stage(ws, base, o)?;
         }
         crate::fault::in_apply(self.ws_root, 0);
+        // The workspace is still as it was. From here on the store takes the merges
+        // that the target does not have for taken back.
+        if self.whole {
+            ws.store
+                .note_restore_start(ws.session, ws.repo, *target, self.before)?;
+        }
 
         // 11. Deletes, deepest first.
         let mut dels: Vec<&Op> = ops.iter().filter(|o| o.target.is_none()).collect();

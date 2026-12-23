@@ -418,7 +418,7 @@ fn half_a_merge_is_shown_for_as_long_as_it_is_one() {
     assert_eq!(now.not_merged, [fx.rn("front"), fx.rn("tool")]);
 
     let before = pair.records(&fx)[0].repos[&front[0]].step.ours;
-    restore(&fx, &pair.parent, "front", before, None);
+    restore(&fx, &pair.parent, "front", before, None).unwrap();
     assert!(!is_merged(&fx, &pair, "front"));
     assert_eq!(half(), None);
 }

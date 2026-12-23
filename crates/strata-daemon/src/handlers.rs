@@ -1543,7 +1543,11 @@ impl<'d, 'a> Server<'d, 'a> {
                 let r = strata_overlay::restore(&wref, &base, Some(&mut t.tracker), &req);
                 self.d.sessions.forget_old_trees(&p.session);
                 self.trackers.put(&p.session, &p.repo, t);
-                Ok(json_of(&r?))
+                let restored = r?;
+                if let Some(e) = &restored.unrecorded {
+                    tracing::warn!(session = %p.session, repo = %p.repo, error = %e.message, "restore: which merges are back could not be recorded; the next merge brings what was undone of them again");
+                }
+                Ok(json_of(&restored))
             })
             }
             Params::Grep(p) => self.grep(&p.pattern, p.session.as_ref(), p.all, p.ignore_case),

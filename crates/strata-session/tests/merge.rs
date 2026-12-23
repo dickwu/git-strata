@@ -8,9 +8,11 @@ use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::Path;
 
-use strata_overlay::MergeConflictKind;
+use strata_overlay::{
+    MergeConflictKind, OverlayFault, RESTORE_TEMP_PREFIX, inject_fault, release_fault, wait_fault,
+};
 use strata_session::{MergeAsk, MergeSince, MergeTrackers, SessionState};
-use strata_store::{MergeProgress, SnapshotState};
+use strata_store::{MergeProgress, Seam, SnapshotState};
 use strata_types::{CheckpointReason, Code, SessionId, StrataError};
 use support::fork::files;
 use support::merge::{
@@ -18,6 +20,10 @@ use support::merge::{
 };
 use support::snap::{self, session, ws};
 use support::*;
+
+fn chmod(p: &Path, mode: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
 
 fn mtime(p: &Path) -> (i64, i64) {
     let meta = fs::symlink_metadata(p).unwrap();
@@ -367,13 +373,115 @@ fn a_merge_can_be_taken_back_and_made_again() {
     assert_ne!(after, before);
 
     let back_to = first.repos[&fx.rn("tool")].before.unwrap();
-    restore(&fx, &pair.parent, "tool", back_to, None);
+    restore(&fx, &pair.parent, "tool", back_to, None).unwrap();
     assert_eq!(files(&ours), before);
 
     // Measured from the last merge there would be nothing to bring.
     let again = pair.merge(&s).unwrap();
     assert_eq!(again.repos[&fx.rn("tool")].since, MergeSince::Fork);
     assert_eq!(files(&ours), after);
+}
+
+/// A restore to a state that has the merge returns it, with what the parent had
+/// undone of it by then. One that stops on the way there does not.
+#[test]
+fn a_merge_that_a_restore_brings_back_counts_again() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = Pair::new(&fx, &s, &["tool"]);
+    let (ours, theirs) = pair.both(&fx, "tool");
+    let tool = fx.rn("tool");
+    fs::write(theirs.join("src/new.ts"), "new\n").unwrap();
+    fs::remove_file(theirs.join("src/gone.ts")).unwrap();
+    let before = pair.merge(&s).unwrap().repos[&tool].before.unwrap();
+    fs::remove_file(ours.join("src/new.ts")).unwrap();
+    let merged = files(&ours);
+    let to = |target| restore(&fx, &pair.parent, "tool", target, None);
+    let in_effect = || pair.records(&fx)[0].repos[&tool].in_effect();
+
+    let with_merge = to(before).unwrap().before;
+    assert!(!in_effect());
+    chmod(&ours.join("src"), 0o555);
+    let e = to(with_merge).unwrap_err();
+    chmod(&ours.join("src"), 0o755);
+    assert_eq!(e.code, Code::Unknown, "{e:?}");
+    assert!(!in_effect(), "it is not back yet");
+
+    assert_eq!(to(with_merge).unwrap().unrecorded, None);
+    assert!(in_effect());
+    assert_eq!(files(&ours), merged);
+    let again = pair.merge(&s).unwrap();
+    assert_eq!(again.repos[&tool].since, MergeSince::Merge);
+    assert_eq!(files(&ours), merged, "what was undone stays undone");
+}
+
+/// A restore that fails before it changes the first file takes no merge back.
+#[test]
+fn a_restore_that_changed_nothing_leaves_the_merge() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = Pair::new(&fx, &s, &["tool"]);
+    let (ours, theirs) = pair.both(&fx, "tool");
+    let tool = fx.rn("tool");
+    fs::write(theirs.join("src/new.ts"), "new\n").unwrap();
+    fs::remove_file(theirs.join("src/gone.ts")).unwrap();
+    let before = pair.merge(&s).unwrap().repos[&tool].before.unwrap();
+    let merged = files(&ours);
+    let back = || restore(&fx, &pair.parent, "tool", before, None);
+    let in_effect = || pair.records(&fx)[0].repos[&tool].in_effect();
+    let root = ours.parent().unwrap();
+
+    // It cannot make the directory it works in.
+    chmod(root, 0o555);
+    let refused = back().unwrap_err();
+    chmod(root, 0o755);
+    assert_ne!(refused.code, Code::Unknown, "{refused:?}");
+    assert!(in_effect());
+
+    // It cannot put the files there that it needs.
+    let at_work = root.join(format!("{RESTORE_TEMP_PREFIX}tool"));
+    inject_fault(&ours, OverlayFault::PauseAfterPlan);
+    let stopped = std::thread::scope(|scope| {
+        let back = scope.spawn(back);
+        assert!(wait_fault(&ours).is_some());
+        chmod(&at_work, 0o500);
+        release_fault(&ours);
+        back.join().unwrap().unwrap_err()
+    });
+    chmod(&at_work, 0o700);
+    assert_eq!(stopped.code, Code::Unknown, "{stopped:?}");
+    assert_eq!(files(&ours), merged);
+    assert!(in_effect());
+
+    back().unwrap();
+    assert!(!in_effect());
+}
+
+/// The files count, and whoever asked learns what the store does not know.
+#[test]
+fn a_restore_that_cannot_record_the_merge_it_returned_says_so() {
+    let fx = project();
+    let s = fx.sessions();
+    let pair = Pair::new(&fx, &s, &["tool"]);
+    let (ours, theirs) = pair.both(&fx, "tool");
+    fs::write(theirs.join("src/new.ts"), "new\n").unwrap();
+    let before = pair.merge(&s).unwrap().repos[&fx.rn("tool")].before;
+    let merged = files(&ours);
+    let to = |target| restore(&fx, &pair.parent, "tool", target, None);
+    let with_merge = to(before.unwrap()).unwrap().before;
+
+    // What the store writes next is the note after the last file.
+    inject_fault(&ours, OverlayFault::PauseInApply { after: 1 });
+    let restored = std::thread::scope(|scope| {
+        let back = scope.spawn(|| to(with_merge));
+        assert!(wait_fault(&ours).is_some());
+        fx.store().arm(Seam::CommitSyncFails);
+        release_fault(&ours);
+        back.join().unwrap().unwrap()
+    });
+
+    assert!(restored.unrecorded.is_some());
+    assert_eq!(files(&ours), merged);
 }
 
 /// Putting single files back is an edit, and no reason to bring them again.
@@ -388,7 +496,7 @@ fn what_the_parent_undoes_stays_undone() {
     let first = pair.merge(&s).unwrap();
     let before = first.repos[&fx.rn("tool")].before.unwrap();
     let gone = rps(&["src/gone.ts"]);
-    restore(&fx, &pair.parent, "tool", before, Some(&gone));
+    restore(&fx, &pair.parent, "tool", before, Some(&gone)).unwrap();
     fs::write(theirs.join("src/second.ts"), "second\n").unwrap();
 
     let second = pair.merge(&s).unwrap();

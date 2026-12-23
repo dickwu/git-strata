@@ -307,25 +307,51 @@ impl Store {
     }
 
     /// All of `repo` in `session` is about to go back to the checkpoint
-    /// `target`; `before` is the one that was just made of it. A merge that
-    /// `target` does not have leaves the workspace, and one it has returns.
+    /// `target`; `before` is the one that was just made of it. The merges that
+    /// `target` does not have leave the workspace.
     ///
-    /// Call it before the first file changes. When the restore stops halfway,
-    /// a merge then counts as taken back that is still there in part. Bringing
-    /// it again changes nothing where it is; the other way round, what is gone
-    /// would never come again.
-    pub fn note_restore(
+    /// Call it before the first file changes, and [`Store::note_restore_end`]
+    /// after the last. A merge that a restore was about to take out or to put
+    /// back then counts as taken back when it stops halfway. Bringing it again
+    /// changes nothing where it is; the other way round, what is missing would
+    /// never come again.
+    pub fn note_restore_start(
         &self,
         session: &SessionId,
         repo: &RepoName,
         target: CheckpointId,
         before: CheckpointId,
     ) -> Result<()> {
-        const OP: &str = "note_restore";
-        self.write(OP, |c| {
+        let leaves = |r: &MergeRepo| r.is_in(before) && !r.is_in(target);
+        self.turn_merges("note_restore_start", session, repo, before, leaves)
+    }
+
+    /// All of `repo` in `session` is as in the checkpoint `target` now. The
+    /// merges that it has, and `before` did not have, are back.
+    pub fn note_restore_end(
+        &self,
+        session: &SessionId,
+        repo: &RepoName,
+        target: CheckpointId,
+        before: CheckpointId,
+    ) -> Result<()> {
+        let returns = |r: &MergeRepo| r.is_in(target) && !r.is_in(before);
+        self.turn_merges("note_restore_end", session, repo, before, returns)
+    }
+
+    /// Every merge into `repo` of `session` for which `turns` is true goes out
+    /// of the workspace, or comes back, right after its checkpoint `before`.
+    fn turn_merges(
+        &self,
+        op: &'static str,
+        session: &SessionId,
+        repo: &RepoName,
+        before: CheckpointId,
+        turns: impl Fn(&MergeRepo) -> bool,
+    ) -> Result<()> {
+        self.write(op, |c| {
             for merge in select(c, "parent = ?1", session.as_str())? {
-                let row = merge.repos.get(repo);
-                let Some(row) = row.filter(|r| r.is_in(target) != r.is_in(before)) else {
+                let Some(row) = merge.repos.get(repo).filter(|r| turns(r)) else {
                     continue;
                 };
                 let reverts = row.reverts.iter().chain([&before]).map(|b| b.get());
@@ -334,7 +360,7 @@ impl Store {
                     "UPDATE merge_repos SET reverts = ?3 WHERE merge_id = ?1 AND repo = ?2",
                     params![int(merge.id, "merge")?, repo.as_str(), reverts],
                 )
-                .map_err(w(OP))?;
+                .map_err(w(op))?;
             }
             Ok(Tx::Commit(()))
         })

@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use strata_overlay::{Base, MergeConflictKind, RestoreRequest, WorkspaceRef};
+use strata_overlay::{Base, MergeConflictKind, RestoreRequest, Restored, WorkspaceRef};
 use strata_session::{FileChange, MergeAsk, MergeReport, MergeTrackers, Result, Sessions};
 use strata_store::MergeRecord;
 use strata_types::{BaseGen, CheckpointId, CommitOid, RepoPath, SessionId};
@@ -83,7 +83,7 @@ pub fn restore(
     repo: &str,
     target: CheckpointId,
     paths: Option<&[RepoPath]>,
-) {
+) -> Result<Restored> {
     let rn = fx.rn(repo);
     let record = fx.store().session(id).unwrap().unwrap();
     let at = &record.manifest.repos[&rn];
@@ -107,7 +107,7 @@ pub fn restore(
         paths,
         verify: false,
     };
-    strata_overlay::restore(&ws, &base, None, &ask).unwrap();
+    strata_overlay::restore(&ws, &base, None, &ask)
 }
 
 /// A session with some progress, and a fork of it.
