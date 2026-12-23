@@ -72,6 +72,22 @@ fn open_publishes_proposals_and_fetches_are_listed_one_by_one() {
     });
 }
 
+/// A fork `ticket` of the session `of`, from a snapshot taken now.
+fn fork_of(lv: &Live, of: &str, ticket: &str) {
+    let made = lv.run(&["snapshot", "create", "--session", of]).ok();
+    let snapshot = made["snapshot"]["id"].as_str().unwrap();
+    lv.run(&["fork", "--snapshot", snapshot, "--ticket", ticket])
+        .ok();
+}
+
+/// `note` of a step that moves `parent`, while forks can be merged into it.
+fn forks_first(note: &Value, parent: &SessionId) -> String {
+    let note = note.as_str().expect("a note");
+    format!(
+        "{note}. Before that, merge the forks you want to keep of {parent}: none can be merged into a session that has moved"
+    )
+}
+
 /// No fork can be merged into a session that has left the commit they share. A
 /// session whose base main went past has to move, and an approval moves those
 /// that are behind: doctor has the human merge first.
@@ -82,35 +98,33 @@ fn a_step_that_moves_a_session_has_its_forks_merged_first() {
     lv.serve(|core| {
         let note = |id: &str| {
             let d = lv.run(&["doctor", "--json"]).ok();
-            let note = check(&d, id)["next"]["note"].as_str();
-            note.expect("a note").to_owned()
+            check(&d, id)["next"]["note"].clone()
         };
         let session = |ticket: &str| lv.new_session(ticket, "tool");
-        let fork_of = |ticket: &str, fork: &str| {
-            let made = lv.run(&["snapshot", "create", "--session", ticket]).ok();
-            let snapshot = made["snapshot"]["id"].as_str().unwrap();
-            lv.run(&["fork", "--snapshot", snapshot, "--ticket", fork]).ok();
-        };
         let behind = session("T-1");
-        fork_of("T-1", "try-1");
+        fork_of(&lv, "T-1", "try-1");
         let other = session("T-2");
         write(&lv.ws(&other, "tool"), "a.txt", b"published\n");
-        lv.run(&["publish", "--from", &format!("{other}:a.txt")]).ok();
+        lv.run(&["publish", "--from", &format!("{other}:a.txt")])
+            .ok();
         // This one stands on that commit, which main goes past without it. An
         // approval passes over it.
         let on_chain = session("T-3");
-        fork_of("T-3", "try-3");
+        fork_of(&lv, "T-3", "try-3");
         advance_main(&lv, core, "tool", "b.txt", b"main\n");
         let on_main = session("T-4");
         let proposal = propose_main(&lv, core);
         // This one has the newest main already, and an approval only gives it
         // the dependencies.
         lv.run(&["sync", "--session", "T-4", "--repo", "tool"]).ok();
-        fork_of("T-4", "try-4");
+        fork_of(&lv, "T-4", "try-4");
         let p = strata_deps::get_proposal(&core.store, proposal).unwrap();
         let ws = core.store.session(&on_main).unwrap().unwrap();
         let ws = &ws.manifest.repos[&rn("tool")];
-        assert_eq!((p.head.as_ref(), p.to == ws.base.deps), (Some(&ws.head), false));
+        assert_eq!(
+            (p.head.as_ref(), p.to == ws.base.deps),
+            (Some(&ws.head), false)
+        );
 
         let sync = format!("workspace:{on_chain}/tool/sync");
         let decided = format!("proposal:{proposal}/decided");
@@ -119,14 +133,8 @@ fn a_step_that_moves_a_session_has_its_forks_merged_first() {
         lv.run(&["rm", "--session", "try-3"]).ok();
         lv.run(&["rm", "--session", "T-1"]).ok();
         let free = [note(&sync), note(&decided)];
-        let first = [on_chain, behind].map(|parent| {
-            format!(
-                ". Before that, merge the forks you want to keep of {parent}: none can be merged into a session that has moved"
-            )
-        });
-        for (held, (free, first)) in held.iter().zip(free.iter().zip(&first)) {
-            assert_eq!(*held, format!("{free}{first}"));
-        }
+        assert_eq!(held[0], forks_first(&free[0], &on_chain));
+        assert_eq!(held[1], forks_first(&free[1], &behind));
     });
 }
 
@@ -378,10 +386,16 @@ fn a_move_that_waits_for_a_push_is_the_sessions_where_sync_makes_it() {
         lv.serve(|_| {
             let look = || lv.run(&["doctor", "--json"]).ok();
             let s = lv.new_session("T-1", "tool");
+            fork_of(&lv, "T-1", "try-1");
             write(&lv.ws(&s, "tool"), "a.txt", b"two\n");
             let publish = lv.run(&["publish", "--from", &format!("{s}:a.txt")]);
             assert_eq!(publish.err_code(), "PushRefused", "{publish:?}");
             let sync = format!("workspace:{s}/tool/sync");
+            // The move ends what the session shares with its fork.
+            let note = || check(&look(), &sync)["next"]["note"].clone();
+            let held = note();
+            lv.run(&["rm", "--session", "try-1"]).ok();
+            assert_eq!(held, forks_first(&note(), &s));
             if !pinned {
                 let d = look();
                 assert_check(&d, &sync, "warn", "waiting_for_push");

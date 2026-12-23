@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 use strata_daemon::fetch_after::shadow_dir;
 use strata_session::HELD_BY_FORKS;
 use strata_store::{
-    Health, Lifecycle, MoveIntent, MoveState, RebasePending, SessionRecord, WorkspaceRecord,
+    FixedBases, Health, Lifecycle, MoveIntent, MoveState, RebasePending, SessionRecord,
+    WorkspaceRecord,
 };
 use strata_types::{Code, CommitOid, RepoName, SessionId, WorkspaceState, serde_rfc3339};
 
@@ -246,7 +247,7 @@ impl Workspace {
             if bases.holds(&p) {
                 return Ok(self.pass(SYNC, HELD_BY_FORKS));
             }
-            return Ok(self.put_off(&p, repo));
+            return Ok(self.put_off(&p, repo, &bases));
         }
         if !follows || bases.is_fork(&self.session) {
             return Ok(self.pass(SYNC, "not_following"));
@@ -267,12 +268,7 @@ impl Workspace {
             check.with(commits)
         } else {
             // `sync` refuses: the base has commits that main has not.
-            let forked = bases.is_fixed(&self.session);
-            let at = Target {
-                forked: forked.then(|| self.session.clone()).into_iter().collect(),
-                ..self.at.clone()
-            };
-            let next = Step::BaseDiverged.next(&at);
+            let next = Step::BaseDiverged.next(&self.at_move(&bases));
             Check::fail(&self.object, SYNC, "base_diverged", next)
         };
         Ok(check.with(json!({ "as_of": repo.fetched })))
@@ -311,8 +307,17 @@ impl Workspace {
         Ok(check.with(shown).with(kept))
     }
 
+    /// Where a step goes that takes the session to another commit.
+    fn at_move(&self, bases: &FixedBases) -> Target {
+        let forked = bases.is_fixed(&self.session).then(|| self.session.clone());
+        Target {
+            forked: forked.into_iter().collect(),
+            ..self.at.clone()
+        }
+    }
+
     /// A move to a published commit that did not happen yet.
-    fn put_off(&self, p: &RebasePending, repo: &Repo) -> Check {
+    fn put_off(&self, p: &RebasePending, repo: &Repo, bases: &FixedBases) -> Check {
         let check = match &p.head {
             // The commit to move to does not exist yet.
             None => self.pass(SYNC, "waiting_for_publish"),
@@ -320,7 +325,7 @@ impl Workspace {
             Some(_) if ["installing", "waiting_install"].contains(&p.reason.as_str()) => {
                 self.pass(SYNC, "waiting_for_install")
             }
-            Some(head) => self.move_due(p, head, repo),
+            Some(head) => self.move_due(p, head, repo, &self.at_move(bases)),
         };
         check.with(json!({
             "cause": strata_session::rebase_cause(&p.reason, p.detail.as_ref()),
@@ -334,7 +339,7 @@ impl Workspace {
     /// main's tip at once, which is the top of the publish chain unless
     /// `pin_unpushed` is off. It refuses a workspace whose own commit is not in
     /// there, as after a push that replayed that commit.
-    fn move_due(&self, p: &RebasePending, head: &str, repo: &Repo) -> Check {
+    fn move_due(&self, p: &RebasePending, head: &str, repo: &Repo, at: &Target) -> Check {
         let base = &self.shared.base;
         let head = CommitOid::try_from(head.to_owned()).ok();
         let gets_there = |tip: &CommitOid| {
@@ -348,12 +353,13 @@ impl Workspace {
             && pushes
             && !head.as_ref().is_some_and(|head| repo.pushed(head));
         if unpushed && !syncs {
-            return self.warn(SYNC, "waiting_for_push", push_step(base, &self.name, repo));
+            let push = push_step(base, &self.name, repo).next(at);
+            return Check::warn(&self.object, SYNC, "waiting_for_push", push);
         }
         let stuck = strata_session::rebase_stuck(p, SystemTime::now());
         let reason = if stuck { "sync_stuck" } else { "sync_pending" };
         let step = if syncs { Step::Sync } else { Step::Status };
-        self.warn(SYNC, reason, step)
+        Check::warn(&self.object, SYNC, reason, step.next(at))
     }
 
     /// The trees beside the workspace: the worst one decides.

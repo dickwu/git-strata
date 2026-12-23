@@ -1116,9 +1116,10 @@ then needs `sync --accept-diverged`, which its agent may run only when the human
 says so.
 
 **Forks before moves.** No fork can be merged into a session that has left the
-base they share. Where a step ends in such a move (`base_diverged`, or the
-approval of a proposal), its note names the sessions that it moves although
-forks can still be merged into them, and has the wanted ones merged first.
+base they share. Where a step ends in such a move (`base_diverged`,
+`waiting_for_push`, `sync_pending`, `sync_stuck`, or the approval of a proposal),
+its note names the sessions that it moves although forks can still be merged into
+them, and has the wanted ones merged first.
 
 **Steps** (`step.rs`). `next.by` has three values. `agent` steps look, or
 apply the config a human wrote; any agent may run them. `session_agent` steps
