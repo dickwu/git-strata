@@ -71,13 +71,13 @@ function Reclaim({ v }: { v: ReclaimView | null }) {
   if (v.eligible + v.young + v.refused.length === 0)
     return <p className={css.note}>{s.trashEmpty}</p>;
   const { size } = v;
-  const estimate =
-    size && t.size(size.min === null ? null : bytes(size.min), bytes(size.max), when(size.asOf));
+  const min = size && size.min !== null ? bytes(size.min) : null;
+  const estimate = size && t.size(min, bytes(size.max), when(size.asOf), v.refused.length > 0);
   return (
     <>
       {v.eligible > 0 && (
         <p className={css.lead}>
-          {t.eligible(v.eligible, age(v.floorSecs))}
+          {(v.exact ? t.eligible : t.old)(v.eligible, age(v.floorSecs))}
           {estimate && ` ${estimate}`}
         </p>
       )}
@@ -140,6 +140,7 @@ export function GcConfirm({
   const d = t.dialog;
   return (
     <div className={css.confirm}>
+      <p>{d.leftovers}</p>
       <p>{d.repos}</p>
       <p>{d.trash(age(floorSecs))}</p>
       <p className="muted">{d.automatic}</p>

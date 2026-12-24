@@ -3,7 +3,7 @@
  * now, how far the background deletion is, and what the last run did. Pure; the numbers come from
  * the daemon's dry run, `du` and `daemon_status.purge`.
  */
-import { daemonCopy, type GcBlocked } from './daemonCopy';
+import { daemonCopy, type GcBlocked, type UnknownWork } from './daemonCopy';
 import type { StorageView, TrashSize } from './daemonPanel';
 import { warningParts } from './statusBar';
 import { reason } from './tauri';
@@ -22,31 +22,34 @@ export function canRunGc(status: DaemonStatus | undefined): boolean {
 /**
  * Why no gc may start now, or null. After an unknown publish or push outcome nothing may be
  * removed that could show how it ended (skills/git-strata: no gc after `Unknown`), and the
- * daemon itself does not refuse one.
+ * daemon itself does not refuse one. `status` is from the last poll, so the back end asks the
+ * daemon once more at the click (daemon.rs `outcomes_known`) and `gcFailed` tells its refusal.
  *
- * `running`: this app's own call is out. Somebody else's gc shows as a blocker of `seal_check`.
- * `inflight` would not do: it also lists dry runs, the app's own included.
+ * `running`: this app's own call is out. `inflight` has everybody else's; a dry run is not in it.
  */
 export function gcBlocked(status: DaemonStatus | undefined, running: boolean): GcBlocked | null {
-  const warnings = (Array.isArray(status?.warnings) ? status.warnings : []).map(warningParts);
+  if (!Array.isArray(status?.warnings)) return { kind: 'unsure' };
+  const warnings = status.warnings.map(warningParts);
   const named = (kind: string, field: string) =>
     warnings.filter((w) => w.kind === kind).map((w) => String(w.payload[field] ?? ''));
   const publishes = named('UnknownPublish', 'id');
   const pushes = named('UnknownPush', 'repo');
   if (publishes.length + pushes.length > 0) return { kind: 'unknown', publishes, pushes };
-  const other = status?.seal_check?.blockers.some((b) => b.kind === 'request' && b.method === 'gc');
+  const other = status.inflight?.some((r) => r.method === 'gc');
   return running || other ? { kind: 'running' } : null;
 }
 
 export interface ReclaimView {
-  /** Trash entries a gc would take now. */
+  /** Trash entries a gc would take now, or while not `exact` all that are old enough. */
   eligible: number;
+  /** The dry run has counted them, so the `refused` ones are known and left out. */
+  exact: boolean;
   /** Too young: a later gc takes them. */
   young: number;
   /** Old entries that something still points to. */
   refused: string[];
   floorSecs: number;
-  /** An estimate for the eligible entries that have been measured. */
+  /** An estimate for all old entries that have been measured, the `refused` ones included. */
   size: TrashSize | null;
   /** Entries the size leaves out. */
   unmeasured: number;
@@ -67,6 +70,7 @@ export function reclaimView(
   if (eligible === undefined || floorSecs === undefined) return null;
   return {
     eligible,
+    exact: exact !== undefined,
     young: exact?.trash_young ?? trash?.young ?? 0,
     refused: exact?.trash_refused ?? [],
     floorSecs,
@@ -134,10 +138,24 @@ export function gcDone(reply: GcReply, at: number): GcOutcome {
   };
 }
 
+/** The back end's refusal `unknown_outcome` names them as `gcBlocked` does. */
+function unknownWork(detail: unknown): UnknownWork {
+  const { publishes, pushes } = (detail ?? {}) as { publishes?: unknown; pushes?: unknown };
+  const names = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x ?? '')) : []);
+  return { publishes: names(publishes), pushes: names(pushes) };
+}
+
 export function gcFailed(e: GuiError, at: number): GcOutcome {
   const r = t.result;
   const ended = (title: string): GcOutcome => ({ ok: false, at, title, lines: [] });
-  if (reason(e) === 'gc_running') return ended(r.busy);
-  if (e.code === 'Unknown') return ended(r.unknown);
-  return ended(r.failed(e.message));
+  switch (reason(e)) {
+    case 'gc_running':
+      return ended(r.busy);
+    case 'socket_closed':
+      return ended(r.lost);
+    case 'unknown_outcome':
+      return ended(r.unknown(unknownWork(e.detail)));
+    default:
+      return ended(r.failed(e.message));
+  }
 }

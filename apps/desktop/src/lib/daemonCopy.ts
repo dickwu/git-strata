@@ -26,14 +26,21 @@ const DAEMON_WORK_LABEL: ReadonlyMap<string, string> = new Map([
   ['snapshot_sweep', 'releasing snapshots'],
 ]);
 
+/** Ids of publishes and repos of pushes whose outcome nobody knows; '' for one without a name. */
+export interface UnknownWork {
+  publishes: string[];
+  pushes: string[];
+}
+
 /** Why the app does not offer a garbage collection now (gc.ts `gcBlocked`). */
 export type GcBlocked =
   | { kind: 'running' }
-  /** Ids of publishes and repos of pushes whose outcome nobody knows; '' for one without a name. */
-  | { kind: 'unknown'; publishes: string[]; pushes: string[] };
+  /** The daemon does not say whether an outcome is unknown. */
+  | { kind: 'unsure' }
+  | ({ kind: 'unknown' } & UnknownWork);
 
 /** "publishes 12 and 15 and a push to web". */
-function unknownWork({ publishes, pushes }: Extract<GcBlocked, { kind: 'unknown' }>): string {
+function unknownWork({ publishes, pushes }: UnknownWork): string {
   const ids = publishes.filter(Boolean);
   const repos = pushes.filter(Boolean);
   const publish =
@@ -156,27 +163,38 @@ export const daemonCopy = {
   gc: {
     eligible: (n: number, age: string) =>
       `${counted(n, 'trash entry', 'trash entries')} older than ${age} can be deleted.`,
-    /** Estimated from du: `min` is null when it has no lower bound. */
-    size: (min: string | null, max: string, asOf: string) =>
-      `Estimated size: ${range(min, max)}, as of ${asOf}.`,
+    /** By age alone, until the dry run has said how many of them gc would take. */
+    old: (n: number, age: string) =>
+      `${counted(n, 'trash entry is', 'trash entries are')} older than ${age}. Garbage collection deletes ${plural(n, 'it if nothing points to it', 'the ones that nothing points to')}.`,
+    /** Estimated from du: `min` is null when it has no lower bound. `kept`: some old ones stay. */
+    size: (min: string | null, max: string, asOf: string, kept: boolean) =>
+      `Estimated size${kept ? ' with the older entries that stay' : ''}: ${range(min, max)}, as of ${asOf}.`,
     refused: (n: number) =>
       `${counted(n, 'older entry stays', 'older entries stay')}, because something still points to ${plural(n, 'it', 'them')}.`,
     paths: 'Paths',
     /** `size`: at most how much that is, when du has measured all of it. */
     deleting: (n: number, size: string | null) =>
       `Deleting in the background: ${counted(n, 'entry', 'entries')} to go${size === null ? '' : `, up to ${size}`}.`,
-    deleted: (entries: number, files: number) =>
-      `Deleted since the daemon started: ${counted(entries, 'entry', 'entries')} (${counted(files, 'file', 'files')}).`,
+    /** `items`: files, directories and links. */
+    deleted: (entries: number, items: number) =>
+      `Deleted since the daemon started: ${counted(entries, 'entry', 'entries')} (${counted(items, 'file or directory', 'files and directories')}).`,
     stuck: (n: number) => `${counted(n, 'entry', 'entries')} could not be deleted.`,
     /** The daemon's own words follow. */
     lastError: (message: string) => `Last error: ${message}`,
     run: 'Run garbage collection',
     running: 'Garbage collection is running. You can close this window; the daemon carries on.',
-    blocked: (why: GcBlocked) =>
-      why.kind === 'running'
-        ? 'Garbage collection is running.'
-        : `Off while the result of ${unknownWork(why)} is unknown, so that nothing is removed that could show how it ended. The daemon status lists it under Warnings.`,
+    blocked: (why: GcBlocked) => {
+      switch (why.kind) {
+        case 'running':
+          return 'Garbage collection is running.';
+        case 'unsure':
+          return 'Off, because the daemon does not say whether the result of a publish or push is unknown.';
+        case 'unknown':
+          return `Off while the result of ${unknownWork(why)} is unknown, so that nothing is removed that could show how it ended. The daemon status lists it under Warnings.`;
+      }
+    },
     dialog: {
+      leftovers: 'Moves leftover directories of removed sessions to the trash.',
       repos:
         'For each repo, removes base generations and dependency sets older than 14 days that no session uses (moved to trash first).',
       trash: (age: string) =>
@@ -209,9 +227,12 @@ export const daemonCopy = {
       orphans: (n: number) =>
         `${counted(n, 'leftover session directory', 'leftover session directories')} moved to the trash`,
       busy: 'Another garbage collection is running. Try again when it has finished.',
-      unknown:
-        'The daemon went away before it answered, so the result is unknown. Check the numbers here before you run it again.',
-      failed: (why: string) => `Garbage collection did not run: ${why}`,
+      lost: 'The daemon went away before it answered, so the result is unknown. Check the numbers here before you run it again.',
+      /** Found at the click, when the last poll did not know it yet. */
+      unknown: (work: UnknownWork) =>
+        `Garbage collection did not run, because the result of ${unknownWork(work)} is unknown. The daemon status lists it under Warnings.`,
+      /** Not "did not run": it can fail after some repos are done. The daemon's own words follow. */
+      failed: (why: string) => `Garbage collection failed: ${why}`,
     },
   },
   volume: {

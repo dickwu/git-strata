@@ -443,13 +443,14 @@ interface, not the current tray's read transport.
 
 - 不走 Touch ID，不新增 Action。普通 AntD 确认对话框，标题 `Run garbage collection`。
 - 文案如实写：
+  - 全局 gc 先做："Moves leftover directories of removed sessions to the trash."（`sweep_orphans`，在各仓库之前）
   - "For each repo, removes base generations and dependency sets older than 14 days that no session uses (moved to trash first)."（`gc_repo(GC_KEEP)`，GC_KEEP = 14 天，在仓库锁内）
   - 全局 gc 另加："Then empties trash entries older than 1 hour that nothing points to."（`gc_trash`，TRASH_FLOOR = 1 小时）
   - "The daemon already removes old base generations and dependency sets on its own at startup and every hour. Trash is only emptied when you run this."（自动的只有 `gc_repo`：startup.rs:392-396、reconcile handlers.rs:228-236；`gc_trash` 只在手动全局 gc 里跑，handlers.rs:587-594）。单仓库入口只用第一句的前半，不提 trash。
   - 预计可回收：du 的 `reclaim_min`–`reclaim_max` 与 `as_of`；写明是估计。只含量过的条目，`unmeasured` 是没算进去的条目数。
 - 单仓库 gc（`gc{repo}`）与全局 gc 分两个入口；结果展示 daemon 返回的回收量与逐仓库结果。
 - 已实现（0.3.19）：全局 gc 的按钮在 daemon 状态窗口的 Trash 一节与 Storage 窗口里，写法见文末 "Trash and garbage collection"。单仓库入口未做。
-- 有 `UnknownPublish` 或 `UnknownPush` 告警时按钮禁用并写明原因：结果未知之后不跑 gc，现场留给人看。daemon 自己不拒绝这种 gc，所以这条由 GUI 守。已有 gc 在跑时同样禁用。
+- 有 `UnknownPublish` 或 `UnknownPush` 告警时按钮禁用并写明原因：结果未知之后不跑 gc，现场留给人看。daemon 自己不拒绝这种 gc，所以这条由 GUI 守：按钮依据的是上一次轮询，所以后端在发送 gc 之前再读一次 `daemon_status`，有这两种告警、没有 `warnings`、或者读不到状态，都不发送。已有 gc 在跑时同样禁用。
 
 ### 5.6 首次使用引导（D1）
 
@@ -1418,11 +1419,13 @@ The Trash section of the daemon modal and the Storage window both show `TrashBlo
 
 - what a gc would take: the eligible, young and refused entries of the daemon's dry run
   (`gc_preview` = `gc{store:true, dry_run:true}`), with the refused paths behind a disclosure.
-  Until that answers, `du` gives the counts by age, refused entries included. The size is du's
-  `reclaim_min` to `reclaim_max`, called an estimate; entries without a size are counted apart;
+  Until that answers, `du` gives the count by age, refused entries included, and the text says
+  so. The size is du's `reclaim_min` to `reclaim_max`, called an estimate. It is of all old
+  entries, so the text says when some of them stay; entries without a size are counted apart;
 - how far the background deletion is, from `daemon_status.purge`, so it moves with the status
-  poll: entries to go, what was deleted since the daemon started, what could not be deleted and
-  the last error. `du` adds the size of the queue once all of it has been measured;
+  poll: entries to go, what was deleted since the daemon started (`files_removed` counts
+  directories too), what could not be deleted and the last error. `du` adds the size of the
+  queue once all of it has been measured;
 - **Run garbage collection…**, which opens the dialog of §5.5. The `gc` command sends
   `gc{store:false}` as `git-strata gc` does, without a deadline and one at a time. The daemon
   answers once the entries are queued and deletes them afterwards. The run belongs to the status
@@ -1430,14 +1433,24 @@ The Trash section of the daemon modal and the Storage window both show `TrashBlo
   entries were queued, a line for each repo with news, and the repos that were skipped as busy.
 
 The button is off, with the reason next to it, while `warnings` has an `UnknownPublish` or
-`UnknownPush`, and while a gc runs. Another client's gc shows as a `gc` request in
-`seal_check.blockers`; `inflight` lists dry runs too, the app's own included, so it is not used.
-An answer that never came reads as unknown, not as failed.
+`UnknownPush` or is missing, and while a gc runs, whoever started it. `inflight` lists such a
+gc and no dry run; `seal_check.blockers` stops after 20 entries, so it is not used.
 
-The dry run goes over the store's rows, so nothing polls it: it is read while one of the windows
-is open, after a run, and when the polled `du` counts the trash differently. A daemon without
-`gc.purge` deletes before it answers, which can take an hour, so there the block keeps du's
-counts and the command for a terminal.
+All that is from the last poll. Right before the gc, in its slot, the back end asks for a new
+status (`daemon.rs` `outcomes_known`) and refuses with `Busy` / `unknown_outcome` and the ids and
+repos, which the result then names. A status that cannot be read, or that has no `warnings`,
+refuses too. What is left is an outcome that becomes unknown between that answer and the gc:
+neither the daemon nor `git-strata gc` looks for one.
+
+An answer that never came reads as unknown, not as failed, and the button is back with the next
+status. Any other error is shown in the daemon's words and says nothing about how far the gc
+came, because it can fail after some repos are done.
+
+The dry run goes over the store's blob rows, the files of those that nothing uses, the trash and
+every session's git links. So nothing polls it: it is read while one of the windows is open, when
+the polled `du` counts the trash differently, and once after a run, when `du` has counted again.
+A daemon without `gc.purge` deletes before it answers, which can take an hour, so there the block
+keeps du's counts and the command for a terminal.
 
 ### Progress bar
 

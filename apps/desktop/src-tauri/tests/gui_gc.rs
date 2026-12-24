@@ -1,7 +1,7 @@
 //! gui.md §5.5 (D11): the plain gc against a fake daemon on a temporary
-//! socket (never the live one). The request sent, no deadline, one gc at a
-//! time while reads go on, and the broken-connection error. Nothing is
-//! collected.
+//! socket (never the live one). The request sent and the status asked for
+//! right before it, no deadline, one gc at a time while reads go on, and the
+//! broken-connection error. Nothing is collected.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
@@ -24,6 +24,16 @@ enum Mode {
     Close,
 }
 
+/// What the fake does with a `daemon_status`.
+#[derive(Clone)]
+enum Status {
+    Says(Value),
+    /// As a daemon that still starts.
+    Refuses,
+    /// Keep the connection open and never answer.
+    Silent,
+}
+
 struct Fake {
     _dir: tempfile::TempDir,
     socket: PathBuf,
@@ -41,7 +51,13 @@ fn collected() -> Value {
 }
 
 impl Fake {
+    /// A daemon with nothing in the way of a gc.
     fn start(mode: Mode) -> Fake {
+        let warnings = json!(["StorePoisoned", { "LongHold": { "repo": "web" } }]);
+        Fake::with_status(mode, Status::Says(json!({ "warnings": warnings })))
+    }
+
+    fn with_status(mode: Mode, status: Status) -> Fake {
         let dir = tempfile::Builder::new()
             .prefix("gsgc")
             .tempdir_in("/tmp")
@@ -53,6 +69,7 @@ impl Fake {
         let wait = Arc::new(Mutex::new(wait));
         let log = seen.clone();
         std::thread::spawn(move || {
+            let mut silent = Vec::new();
             for conn in listener.incoming() {
                 let Ok(mut conn) = conn else { return };
                 let mut line = String::new();
@@ -61,6 +78,24 @@ impl Fake {
                 }
                 let req: Value = serde_json::from_str(&line).unwrap();
                 log.lock().unwrap().push(req.clone());
+                if req["method"] == "daemon_status" {
+                    let mut r = json!({ "id": req["id"] });
+                    match &status {
+                        Status::Says(data) => (r["ok"], r["data"]) = (json!(true), data.clone()),
+                        Status::Refuses => {
+                            r["ok"] = json!(false);
+                            r["error"] = json!({ "code": "Busy",
+                                "message": "the daemon is starting",
+                                "detail": { "reason": "starting" } });
+                        }
+                        Status::Silent => {
+                            silent.push(conn);
+                            continue;
+                        }
+                    }
+                    let _ = conn.write_all(format!("{r}\n").as_bytes());
+                    continue;
+                }
                 let mut answer = move |data: Value| {
                     let r = json!({ "id": req["id"], "ok": true, "data": data });
                     let _ = conn.write_all(format!("{r}\n").as_bytes());
@@ -91,6 +126,12 @@ impl Fake {
     fn requests(&self) -> Vec<Value> {
         self.seen.lock().unwrap().clone()
     }
+
+    /// How many requests for `method` have come in.
+    fn count(&self, method: &str) -> usize {
+        let of_method = |r: &&Value| r["method"] == method;
+        self.requests().iter().filter(of_method).count()
+    }
 }
 
 fn rt() -> tokio::runtime::Runtime {
@@ -101,7 +142,8 @@ fn rt() -> tokio::runtime::Runtime {
 }
 
 /// What `git-strata gc` sends, and nothing more: no store-wide gc and no
-/// `purge_now`, which would take trash younger than an hour too.
+/// `purge_now`, which would take trash younger than an hour too. The status
+/// is asked for first.
 #[test]
 fn gc_sends_the_plain_global_gc() {
     let fake = Fake::start(Mode::Answer);
@@ -109,10 +151,62 @@ fn gc_sends_the_plain_global_gc() {
     let got = rt().block_on(d.gc()).unwrap();
     assert_eq!(got, collected(), "the reply comes back unchanged");
     let reqs = fake.requests();
-    assert_eq!(reqs.len(), 1);
-    assert_eq!(reqs[0]["method"], "gc");
-    assert_eq!(reqs[0]["params"], json!({ "repo": null, "store": false }));
-    assert_eq!(gc_params(), reqs[0]["params"]);
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0]["method"], "daemon_status");
+    assert_eq!(reqs[0]["params"], Read::DaemonStatus.params());
+    assert_eq!(reqs[1]["method"], "gc");
+    assert_eq!(reqs[1]["params"], json!({ "repo": null, "store": false }));
+    assert_eq!(gc_params(), reqs[1]["params"]);
+}
+
+/// A gc could remove what still shows how an unknown publish or push ended,
+/// and the daemon would run it. What counts is the daemon's list at the
+/// click, whatever the window knew from its last poll.
+#[test]
+fn gc_is_not_sent_after_an_unknown_outcome() {
+    let publish = json!({ "UnknownPublish": { "id": 12 } });
+    let push = json!({ "UnknownPush": { "repo": "web", "commit": "c", "scene": "/d/s" } });
+    for (warnings, publishes, pushes) in [
+        (json!([publish]), json!([12]), json!([])),
+        (json!([push]), json!([]), json!(["web"])),
+        (
+            json!(["StorePoisoned", push, publish]),
+            json!([12]),
+            json!(["web"]),
+        ),
+    ] {
+        let status = Status::Says(json!({ "warnings": warnings }));
+        let fake = Fake::with_status(Mode::Answer, status);
+        let d = Daemon::new(fake.socket.clone());
+        let e = rt().block_on(d.gc()).unwrap_err();
+        assert_eq!(e.code, "Busy", "{e:?}");
+        assert_eq!(e.reason(), Some("unknown_outcome"));
+        assert_eq!(e.detail["publishes"], publishes);
+        assert_eq!(e.detail["pushes"], pushes);
+        assert_eq!(fake.count("gc"), 0, "nothing was sent");
+    }
+}
+
+/// A status that says nothing about outcomes is no permission: without a
+/// list of warnings, from a daemon that refuses it, and from one that does
+/// not answer in time. The next click asks again.
+#[test]
+fn gc_is_not_sent_without_a_status() {
+    for (status, reason) in [
+        (Status::Says(json!({ "warnings": null })), "no_warnings"),
+        (Status::Says(json!({})), "no_warnings"),
+        (Status::Refuses, "starting"),
+        (Status::Silent, "client_timeout"),
+    ] {
+        let fake = Fake::with_status(Mode::Answer, status);
+        let d = Daemon::new(fake.socket.clone()).with_deadline(Duration::from_millis(300));
+        let rt = rt();
+        for n in 1..=2 {
+            let e = rt.block_on(d.gc()).unwrap_err();
+            assert_eq!((e.code.as_str(), e.reason()), ("Busy", Some(reason)));
+            assert_eq!((fake.count("daemon_status"), fake.count("gc")), (n, 0));
+        }
+    }
 }
 
 /// A gc waits for the locks of busy repos, so it has no deadline. A second
@@ -128,12 +222,12 @@ fn gc_has_no_deadline_and_one_flight() {
         rt.spawn(async move { d.gc().await })
     };
     for _ in 0..400 {
-        if !fake.requests().is_empty() {
+        if fake.count("gc") > 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(fake.requests().len(), 2, "the status and the gc");
     let e = rt.block_on(d.gc()).unwrap_err();
     assert_eq!(e.code, "Busy");
     assert_eq!(e.reason(), Some("request_in_flight"));
@@ -142,7 +236,7 @@ fn gc_has_no_deadline_and_one_flight() {
     // Well past the read deadline, the gc is still waiting.
     std::thread::sleep(Duration::from_millis(600));
     assert!(!first.is_finished());
-    assert_eq!(fake.requests().len(), 2, "the refused gc was not sent");
+    assert_eq!(fake.requests().len(), 3, "the refused gc sent nothing");
     fake.release.send(()).unwrap();
     assert_eq!(rt.block_on(first).unwrap().unwrap(), collected());
     // The slot is free again.
@@ -158,5 +252,6 @@ fn gc_broken_connection_is_unknown() {
     let d = Daemon::new(fake.socket.clone());
     let e = rt().block_on(d.gc()).unwrap_err();
     assert_eq!(e.code, "Unknown", "{e:?}");
-    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(e.reason(), Some("socket_closed"));
+    assert_eq!(fake.count("gc"), 1);
 }

@@ -4,7 +4,7 @@
 //! the renderer. Caller deadlines never cancel a flight or discard its late reply.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,8 +35,10 @@ pub enum Read {
     /// `deps_list{repo:null}`: every deps proposal.
     DepsList,
     /// `gc{store:true, dry_run:true}`: what a gc would take, by count. It
-    /// locks and writes nothing, but it goes over the store's blob rows, so
-    /// it is asked for when somebody looks at the trash, never polled.
+    /// locks and writes nothing, but it goes over the store's blob rows, the
+    /// files of those that nothing uses, the trash and every session's git
+    /// links, so it is asked for when somebody looks at the trash, never
+    /// polled.
     GcPreview,
     /// `daemon_status{verify:false, webhooks:true}`: the configured webhooks
     /// and how their last deliveries went (`daemon_status.webhooks`), asked
@@ -187,7 +189,7 @@ impl Daemon {
         self
     }
 
-    pub fn socket(&self) -> &std::path::Path {
+    pub fn socket(&self) -> &Path {
         &self.socket
     }
 
@@ -375,18 +377,27 @@ impl Daemon {
     /// and the daemon would work on. The flight slot stays taken until the
     /// daemon answers, whoever still waits for it (`request_in_flight`).
     /// Reads keep their own keys.
-    async fn write(&self, method: &'static str, params: Value) -> Reply {
+    ///
+    /// `check` runs in that slot right before the write is sent; what it
+    /// refuses is not sent.
+    async fn write(
+        &self,
+        method: &'static str,
+        params: Value,
+        check: impl FnOnce(&Path) -> Result<(), GuiError> + Send + 'static,
+    ) -> Reply {
         let flight = self.take_flight(method.to_string(), method)?;
         let socket = self.socket.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _flight = flight;
-            strata_client::call(&socket, method, params, Kind::Write)
+            check(&socket)?;
+            Ok(strata_client::call(&socket, method, params, Kind::Write)?)
         });
         match task.await {
             Err(join) => Err(GuiError::internal(format!(
                 "the `{method}` request thread failed: {join}"
             ))),
-            Ok(reply) => reply.map_err(GuiError::from),
+            Ok(reply) => reply,
         }
     }
 
@@ -403,16 +414,56 @@ impl Daemon {
         allow_cwd_holders: bool,
     ) -> Reply {
         let params = approve_params(proposal, sessions, allow_cwd_holders)?;
-        self.write(APPROVE, params).await
+        self.write(APPROVE, params, |_| Ok(())).await
     }
 
     /// The plain global gc (gui.md §5.5, D11), as `git-strata gc` sends it:
     /// old base generations and deps sets go to the trash, then the trash
     /// that nothing names goes to the purge queue. The daemon deletes that
     /// queue in the background after it has answered.
+    ///
+    /// Not sent while the outcome of a publish or push is unknown. The
+    /// window turns its button off for that too, but from its last poll.
     pub async fn gc(&self) -> Reply {
-        self.write(GC, gc_params()).await
+        let deadline = self
+            .deadline_override
+            .unwrap_or_else(|| Read::DaemonStatus.deadline());
+        self.write(GC, gc_params(), move |socket| {
+            outcomes_known(socket, deadline)
+        })
+        .await
     }
+}
+
+/// Refuses while the outcome of a publish or push is unknown: a gc could
+/// remove what still shows how it ended, and the daemon itself would run
+/// one. It asks for a new status, and one that cannot be read, or that has
+/// no `warnings`, refuses too. A publish that breaks off after this answer
+/// is not seen; only the daemon could close that gap.
+fn outcomes_known(socket: &Path, deadline: Duration) -> Result<(), GuiError> {
+    let read = Read::DaemonStatus;
+    let status =
+        strata_client::call_within(socket, read.method(), read.params(), Kind::Read, deadline)?;
+    let refuse = |message: &str, detail| Err(GuiError::new(Code::Busy, message, detail));
+    let Some(warnings) = status["warnings"].as_array() else {
+        return refuse(
+            "the daemon does not say whether the outcome of a publish or push is unknown",
+            json!({ "reason": "no_warnings" }),
+        );
+    };
+    let named = |kind: &str, field: &str| -> Vec<Value> {
+        let of_kind = warnings.iter().filter_map(|w| w.get(kind));
+        of_kind.map(|w| w[field].clone()).collect()
+    };
+    let publishes = named("UnknownPublish", "id");
+    let pushes = named("UnknownPush", "repo");
+    if publishes.is_empty() && pushes.is_empty() {
+        return Ok(());
+    }
+    refuse(
+        "the outcome of a publish or push is unknown",
+        json!({ "reason": "unknown_outcome", "publishes": publishes, "pushes": pushes }),
+    )
 }
 
 /// The params of [`Daemon::gc`], exactly as sent. Never `purge_now`: that

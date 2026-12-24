@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { daemonCopy } from '@/lib/daemonCopy';
 import type { StorageView } from '@/lib/daemonPanel';
-import type { DaemonStatus } from '@/lib/types';
+import type { DaemonStatus, GcPreviewReply } from '@/lib/types';
 import { GcConfirm, TrashBlock, type GcControl } from './TrashBlock';
 
 const trash: StorageView['trash'] = {
@@ -33,6 +33,11 @@ const status = (o: Partial<DaemonStatus> = {}): DaemonStatus => ({
   ...o,
 });
 
+const preview = (o: Partial<NonNullable<GcPreviewReply['preview']>> = {}): GcPreviewReply => ({
+  dry_run: true,
+  preview: { floor_secs: 3600, trash_eligible: 1788, trash_young: 6, trash_refused: [], ...o },
+});
+
 const control = (o: Partial<GcControl> = {}): GcControl => ({
   status: status(),
   preview: undefined,
@@ -56,8 +61,8 @@ describe('TrashBlock', () => {
   });
 
   test('what gc would take, its estimated size, what is too young, and the button', () => {
-    const html = render(control());
-    expect(html).toContain('1,790 trash entries older than 1 h can be deleted.');
+    const html = render(control({ preview: preview() }));
+    expect(html).toContain('1,788 trash entries older than 1 h can be deleted.');
     expect(html).toContain('Estimated size: 12 GB to 33 GB, as of ');
     expect(html).toContain('6 trash entries are younger than 1 h');
     expect(html).not.toContain(daemonCopy.storage.trashHuman);
@@ -66,22 +71,24 @@ describe('TrashBlock', () => {
     expect(html).toContain('Run garbage collection…');
   });
 
-  test('entries that something still points to: how many, the paths behind a disclosure', () => {
-    const html = render(
-      control({
-        preview: {
-          dry_run: true,
-          preview: {
-            floor_secs: 3600,
-            trash_eligible: 3,
-            trash_young: 0,
-            trash_refused: ['/d/store/trash/1-<b>a</b>'],
-          },
-        },
-      })
+  test('until the dry run has answered, the count says that it is by age only', () => {
+    const html = render(control());
+    expect(html).toContain(
+      '1,790 trash entries are older than 1 h. Garbage collection deletes the ones that nothing points to. Estimated size: '
     );
+    expect(html).not.toContain('can be deleted');
+    expect(render(control(), { ...trash!, eligible: 1 })).toContain(
+      '1 trash entry is older than 1 h. Garbage collection deletes it if nothing points to it.'
+    );
+  });
+
+  test('entries that something still points to: how many, the paths behind a disclosure', () => {
+    const refused = preview({ trash_eligible: 3, trash_refused: ['/d/store/trash/1-<b>a</b>'] });
+    const html = render(control({ preview: refused }));
     expect(html).toContain('3 trash entries older than 1 h can be deleted.');
     expect(html).toContain('1 older entry stays, because something still points to it.');
+    // du has measured them all together.
+    expect(html).toContain('Estimated size with the older entries that stay: 12 GB to 33 GB');
     // Plain text (G6).
     expect(html).toContain('/d/store/trash/1-&lt;b&gt;a&lt;/b&gt;');
   });
@@ -104,7 +111,9 @@ describe('TrashBlock', () => {
     expect(render(busy, { ...trash!, queued: 20 * 1024 ** 3 })).toContain(
       'Deleting in the background: 1,204 entries to go, up to 20 GB.'
     );
-    expect(html).toContain('Deleted since the daemon started: 3,100 entries (1,204,500 files).');
+    expect(html).toContain(
+      'Deleted since the daemon started: 3,100 entries (1,204,500 files and directories).'
+    );
     expect(html).toContain('1 entry could not be deleted.');
     expect(html).toContain('/d/store/trash-purge/1-a');
     expect(html).toContain('Last error: Operation not permitted');
@@ -131,24 +140,9 @@ describe('TrashBlock', () => {
     const own = render(control({ running: true }));
     expect(button(own)).toContain('disabled');
     expect(own).toContain('You can close this window; the daemon carries on.');
-    const other = render(
-      control({
-        status: status({
-          seal_check: {
-            idle: false,
-            blockers: [
-              {
-                kind: 'request',
-                method: 'gc',
-                phase: 'running',
-                started_at: '2026-12-24T10:00:00Z',
-              },
-            ],
-            more: 0,
-          },
-        }),
-      })
-    );
+    const started_at = '2026-12-24T10:00:00Z';
+    const inflight = [{ method: 'gc', phase: 'running' as const, started_at }];
+    const other = render(control({ status: status({ inflight }) }));
     expect(button(other)).toContain('disabled');
     expect(other).toContain('Garbage collection is running.');
   });
@@ -187,6 +181,7 @@ describe('GcConfirm', () => {
     const html = renderToStaticMarkup(
       <GcConfirm floorSecs={3600} onCancel={() => {}} onRun={() => {}} />
     );
+    expect(html).toContain('Moves leftover directories of removed sessions to the trash.');
     expect(html).toContain('base generations and dependency sets older than 14 days');
     expect(html).toContain('trash entries older than 1 h that nothing points to');
     expect(html).toContain('Trash is only emptied when you run this.');
