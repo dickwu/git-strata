@@ -362,6 +362,8 @@ fn approval_skips_cwd_holders_unless_explicitly_overridden() {
             ));
             assert_eq!(reply["results"][0]["code"], "OpenFiles", "{reply:#}");
             assert_eq!(reply["results"][0]["detail"]["reason"], "cwd_holders");
+            let message = reply["results"][0]["message"].as_str();
+            assert!(message.is_some_and(|m| !m.is_empty()), "{reply:#}");
             let reply = ok(call(
                 &sock,
                 "deps_approve",

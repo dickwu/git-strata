@@ -240,8 +240,8 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `grep` | `{ "hits": [Hit, …] }`。零命中是 `"hits": []`，`ok` 为 true，不是 `NoMatch`。`hits` 这个键总在 | 前 8000 字节含 NUL 的文件跳过，不进 `hits`。被跳过的放 `skipped: [{ "session", "repo", "path", "code": "Binary" }]`。超过 64 MiB 的同样按条目，`code` 为 `TooLarge`，不读内容。非法 UTF-8 按宽松解码，每个坏序列一个 U+FFFD，不让整条输出失败（D9） |
 | `files` | `{ "paths": [ { "session", "repo", "path" }, … ] }`。没有匹配是空数组 | — |
 | `diff` | `{ "repo": RepoName \| null, "only_a": [FileChange], "only_b": [FileChange], "both": [BothChange] }`。`repo` 是这次比的那个 repo（缺省规则见 §2），`null` 只在 `--session` 缺省扫描没有命中时出现。相对基线时只有 `only_a` 有条目（会话相对基线），`only_b` 与 `both` 为空数组。字节相同的文件不列出 | 二进制或超阈值的条目不带 `preview`，改为 `code`：`Binary` 或 `TooLarge`。调用仍然 `ok` |
-| `deps propose` | `Proposal`；带 `--switch` 时是 `{ "proposal": Proposal, "switched": { "session", "kind": "moved"\|"skipped", "code"?, "detail"? } }`。本会话有打开的依赖文件等原因没换：`kind = "skipped"`、带 `code`（如 `OpenFiles`），提议照样记下，仍是 `ok: true`（同 D17） | `OpenFiles`（在 `switched.code` 里） |
-| `deps approve` | `{ "results": [ { "session", "kind": "moved"\|"skipped", "code"?, "detail"? } ] }`。某个会话 `OpenFiles` 则那一条 `kind = "skipped"`，`code = "OpenFiles"`，其余照常。全部跳过仍是 `ok: true`（D17） | `OpenFiles` |
+| `deps propose` | `Proposal`；带 `--switch` 时是 `{ "proposal": Proposal, "switched": { "session", "kind": "moved"\|"skipped", "code"?, "message"?, "detail"? } }`。本会话有打开的依赖文件等原因没换：`kind = "skipped"`、带 `code`（如 `OpenFiles`），提议照样记下，仍是 `ok: true`（同 D17） | `OpenFiles`（在 `switched.code` 里） |
+| `deps approve` | `{ "results": [ { "session", "kind": "moved"\|"skipped", "code"?, "message"?, "detail"? } ] }`（搬动失败的那一条带 `message`，即它的错误说明）。某个会话 `OpenFiles` 则那一条 `kind = "skipped"`，`code = "OpenFiles"`，其余照常。全部跳过仍是 `ok: true`（D17） | `OpenFiles` |
 | `deps list` | `{ "proposals": [Proposal, …] }`，按 `ProposalId` 升序。daemon 返回的每行带有效的 `mode: "apply" \| "confirm"`；没有提议则空数组 | — |
 | `handoff init` | `{run_id, handoff_dir, manifest, session, pruned}`，两个绝对路径；`session` 可为 null | `pruned` 是建目录前顺带清理掉的 run ID；清理失败只在 stderr 写一行 `note:` |
 | `handoff path` | `{run_id, path}`，`path` 为绝对路径 | `--plain` 见 §3.1 |

@@ -2654,6 +2654,7 @@ impl<'d, 'a> Server<'d, 'a> {
                     }
                     Err(e) => json!({
                         "session": session.as_str(), "kind": "skipped", "code": e.code.as_str(),
+                        "message": e.message,
                         "detail": e.detail.clone().unwrap_or_else(|| json!({ "message": e.message })),
                     }),
                 }
