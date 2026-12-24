@@ -164,7 +164,7 @@ therefore keep their guarantee that a successful window result began after the e
 | sessions.rs | `sessions_summary`、`session_status`、`session_changes`、`checkpoints` | status（summary / 单会话）、`changes` | 只读 |
 | diff.rs | `diff_text` | `diff_text`（session vs base、session vs session） | 只读 |
 | storage.rs | `allocations`、`du`、`gc` | `allocations`、du、gc | 只读 / 普通确认的写（D11） |
-| deps.rs | `deps_list`、`deps_approve` | 同名（`planned` 绑定，§5.4） | 写，Touch ID |
+| deps.rs | `deps_list`、`deps_approve` | 同名（`planned` 绑定，§5.4；Move anyway 另带 `allow_cwd_holders`） | 写，Touch ID |
 | publish.rs | `push_plan`、`push`、`publish_prepare`、`publish`、`chain_resolve`、`resolve_move`、`restore` | 同名；`publish_prepare` = checkpoint + 本地组装 batches + publish_plan detail（§5.4；`assign` 只在 Conflict 对话框） | 写，按 pins 需 Touch ID |
 | sessions.rs | `rm` | rm（`discard` 时 Touch ID） | 写 |
 | config.rs | `config_effective`、`config_relax`、`config_tighten` | `config_effective`、config_relax；tighten 写 config.toml 后走 §5.9 重启 | 写 |
@@ -421,7 +421,7 @@ interface, not the current tray's read transport.
 
 1. **push**：`push_plan{repo}` → 展示仓库、分支、**目标 URL**（D12）、要推的提交（oid 短码 + 标题，等宽）、`deploy_on_push`、pins 是否要确认、Touch ID 文字 → 人点 `Push` → `push{repo, shown}`。pins 不要求确认时明说 "This repo pushes without confirmation"，并给 "Require confirmation…"（见 7）。
 2. **publish**（照 cli confirm.rs 的顺序）：`publish_prepare` = ① 对组内每个 (session, repo) 做 `checkpoint{session, repo, reason: BeforePublish, paths}`，参数取法与 cli confirm.rs 完全相同；② 人在对话框里按路径分批时，GUI 在本地组装草稿 `ReleaseGroup.batches`（检查点 id + 选中的路径，与 cli confirm.rs:537-555 的检查点 → batches 组装同款，数据来自 `changes` 与 ① 的检查点 id），不调任何写方法；**`assign` 不是分批调用**——它给一个**已存在的**发布的冲突路径指定解决会话（rebase.rs:339 起，路径不是该发布的冲突 → `NoSuchPath`），只在 Conflict 对话框里用（cli `publish --assign` 同款，confirm.rs:309-327）；③ `publish_plan{group, detail: true}`。展示每仓库的提交、目标 URL、跳过项、`waiting_proposals` → 人点 `Publish` → `publish{group, shown: {repo → chain 顶}, plan: <计划里的仓库集合>}`。`plan` 必须发，daemon 用它判 `plan_changed`。
-3. **deps approve**：`deps_list` 的提议里带 daemon 算的 `planned_moves`（§3.4 P3 行）→ 展示 → `deps_approve{proposal, sessions, planned}`（线上字段名是 `proposal`，rpc.rs:154）。`sessions` 的语义：`null` = 所有受影响的会话，列表 = 只这些；GUI **从不发 `[]`**（`[]` 表示一个也不移，界面上没有这个选项）；全选时发 `null`，部分选择时发列表，一个都没选时按钮置灰。
+3. **deps approve**：`deps_list` 的提议里带 daemon 算的 `planned_moves`（§3.4 P3 行）→ 展示 → `deps_approve{proposal, sessions, planned}`（线上字段名是 `proposal`，rpc.rs:154）。`sessions` 的语义：`null` = 所有受影响的会话，列表 = 只这些；GUI **从不发 `[]`**（`[]` 表示一个也不移，界面上没有这个选项）；全选时发 `null`，部分选择时发列表，一个都没选时按钮置灰。只因为有进程停在工作区里而没移成的会话，结果行里有「Move anyway…」：先过一步单独的说明，再发 `deps_approve{proposal, sessions: [S], allow_cwd_holders: true}`，弹的是同一个 Touch ID 提示；不是恰好一个会话时后端直接拒绝（见「Sessions that could not move」）。
 4. **rm --discard**：展示会话、各仓库**当前**未发布的改动（对每个仓库现调 `changes`；`fresh: false` 时写 "Couldn't read current changes"，仍允许人决定，但不显示数字）→ `rm{session, discard: true}`。
 5. **config relax**：`config_effective` 展示**正在执行的**值（放宽作用于它）；磁盘文件与之不同时另起一行 "Edited since the config was applied" 并列出差异 → `config_relax{repo, revision}`（revision 是已读入文本的哈希）。
 6. **结果处理**：一律按 `code` 与 `detail.reason` 分支：
@@ -1736,6 +1736,44 @@ plan, or one background pass. Its **parts** are what it does per repo and per se
 - **Older daemon.** Without the feature `daemon_status.runs` there is no panel and no request:
   that daemon refuses the field. While the daemon is down there is no panel either.
 - **No action.** The panel sends nothing, and all it shows is plain text (G6).
+
+## Sessions that could not move
+
+The result of an approved dependency proposal (`components/ReviewModal.tsx`, model in
+`src/lib/approve.ts`) has one row per session. A session that stayed where it was says why there
+(`components/MoveAnyway.tsx`, `src/lib/inUse.ts`). All of it is plain text (G6):
+
+- **Why**, in one sentence, such as
+  `Programs have their current folder in this workspace, so it was not moved.` Where the app has no
+  sentence of its own, it is the error code with the daemon's `message` or `reason`.
+- **Fix:** the daemon's `fix`, word for word. A refusal for open dependency files comes without one,
+  so there the app says to quit those programs.
+- **The programs in the way**, by command, the one with the most processes first. A line has the
+  pid, how the program holds the workspace (`current folder`, `open file` or `loaded file`) and
+  where, from the top of the workspace. The heading counts them: `3 processes: zsh (2), node`. A
+  list of more than five lines starts closed. `And 4 more.` is for those that the daemon counted but
+  did not name.
+- **What the daemon sent**, closed: the JSON, when the lines above leave some of it out.
+
+A session that did move lists the programs that are still in the folder the move replaced
+(`MoveReport.warnings`) in the same way.
+
+**Move anyway…** is there for a session that only programs with their current folder in its
+workspace kept from moving (`OpenFiles`, `cwd_holders`). It does for that session what
+`git-strata deps approve N --sessions S --allow-cwd-holders` does:
+
+- **A step of its own comes first.** It says that these programs stay in the old folder, names them
+  and gives the command for a terminal. Its button sends
+  `deps_approve{proposal, sessions: [S], allow_cwd_holders: true}`; Enter is not bound to it (G3).
+- **The same prompt.** The daemon asks as it does for **Approve**, so nothing gets around the
+  confirmation (G1). The field only says who may be left behind. The app's back end refuses it
+  unless the request names exactly one session, because the dialog shows the programs of no other.
+- **What it does not get past.** Open or loaded dependency files still stop the move, and their row
+  has no such button. After an unknown outcome no row has one.
+- **Afterwards** the answer replaces that session's row and leaves the others as they were. The
+  proposal stays Pending; the daemon marks it Applied by itself once no session is left to move.
+- **Older daemon.** There is no feature to check: every daemon that answers `cwd_holders` also takes
+  the field (both came with 0.2.0).
 
 ## Release worker check
 

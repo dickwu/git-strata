@@ -84,3 +84,16 @@ export async function startDaemon(onProgress: (p: StartProgress) => void): Promi
 export function approveProposal(proposal: number): Promise<ApproveReply> {
   return call<ApproveReply>('deps_approve', { proposal, sessions: null });
 }
+
+/**
+ * The same approval, with the same prompt, for one session that stayed where it was because
+ * programs stand in its workspace: past those, as `git-strata deps approve N --sessions S
+ * --allow-cwd-holders` does it. Open dependency files still stop the move.
+ */
+export function moveAnyway(proposal: number, session: string): Promise<ApproveReply> {
+  return call<ApproveReply>('deps_approve', {
+    proposal,
+    sessions: [session],
+    allowCwdHolders: true,
+  });
+}

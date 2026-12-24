@@ -375,8 +375,9 @@ mod tests {
                 }
             }
         }
-        // The approve command takes exactly the window, the state, the id
-        // and the session list.
+        // The approve command takes exactly the window, the state, the id,
+        // the session list, and the CLI's `--allow-cwd-holders`: that one
+        // says what may be left behind and the prompt comes all the same.
         let deps = include_str!("commands/deps.rs");
         let f = &deps[deps.find("pub async fn deps_approve(").unwrap()..];
         let args = &f[..f.find(") ->").unwrap()];
@@ -386,7 +387,16 @@ mod tests {
             .filter_map(|l| l.trim().split(':').next())
             .filter(|n| !n.is_empty())
             .collect();
-        assert_eq!(names, ["window", "state", "proposal", "sessions"]);
+        assert_eq!(
+            names,
+            [
+                "window",
+                "state",
+                "proposal",
+                "sessions",
+                "allow_cwd_holders"
+            ]
+        );
     }
 
     /// The daemon writes are `deps_approve` and the plain `gc`. Both go

@@ -27,10 +27,31 @@ describe('review modal: Approve can only come from a deliberate click (§4.7)', 
   test('approveProposal is called once, inside onApprove, which only an onClick uses', () => {
     const c = code(modal);
     expect(c.match(/approveProposal\(/g)?.length).toBe(1);
-    const body = c.slice(c.indexOf('const onApprove'), c.indexOf('const onStopWaiting'));
-    expect(body).toContain('approveProposal(id)');
+    const body = c.slice(c.indexOf('const onApprove'), c.indexOf('const onMoveAnyway'));
+    expect(body).toContain('if (canApprove) send(() => approveProposal(id));');
     expect(c.match(/onApprove\b/g)?.length).toBe(2);
     expect(c).toMatch(/onClick=\{onApprove\}/);
+  });
+
+  test('moveAnyway is called once, by the button of a step of its own, and only when it is on', () => {
+    const c = code(modal);
+    expect(c.match(/moveAnyway\(/g)?.length).toBe(1);
+    const body = c.slice(c.indexOf('const onMoveAnyway'), c.indexOf('const notYet'));
+    expect(body).toContain("if (phase.kind !== 'anyway' || !ready) return;");
+    expect(body).toContain('moveAnyway(target.id, session)');
+    expect(c.match(/onMoveAnyway\b/g)?.length).toBe(2);
+    expect(c).toMatch(/disabled=\{!ready\} onClick=\{onMoveAnyway\}/);
+    // The button under a row only opens that step.
+    expect(c).toContain(
+      "const onAnyway = (row: RowView) => setPhase({ kind: 'anyway', row, back: v });"
+    );
+    expect(code(read('components/MoveAnyway.tsx'))).not.toMatch(/tauri|useReview|moveAnyway/);
+  });
+
+  test('both calls go through one sender, and that one sends nothing by itself', () => {
+    const c = code(modal);
+    expect(c.match(/\bstart\(/g)?.length).toBe(1);
+    expect(c.match(/\bsend\(/g)?.length).toBe(2);
   });
 
   test('nothing in the front end names a confirmation bypass or sends a token', () => {
@@ -41,15 +62,19 @@ describe('review modal: Approve can only come from a deliberate click (§4.7)', 
     }
   });
 
-  test('only tauri.ts calls deps_approve, and always with sessions: null (D2=b, D4)', () => {
+  test('only tauri.ts calls deps_approve: for all sessions, or for one to move anyway', () => {
     for (const f of [...files('components'), ...files('lib'), ...files('stores')]) {
       if (f.endsWith('.test.ts') || f === join('lib', 'tauri.ts')) continue;
       expect([f, read(f).includes("'deps_approve'")]).toEqual([f, false]);
     }
     const t = code(read('lib/tauri.ts'));
-    expect(t.match(/'deps_approve'/g)?.length).toBe(2); // the Command union and the call
+    expect(t.match(/'deps_approve'/g)?.length).toBe(3); // the Command union and the two calls
     expect(t).toContain("call<ApproveReply>('deps_approve', { proposal, sessions: null })");
-    expect(t).not.toMatch(/sessions:\s*\[/);
+    expect(t.match(/sessions:\s*\[[^\]]*\],\s*allowCwdHolders: true/g)).toEqual([
+      'sessions: [session],\n    allowCwdHolders: true',
+    ]);
+    expect(t.match(/sessions:\s*\[/g)?.length).toBe(1);
+    expect(t.match(/allowCwdHolders/g)?.length).toBe(1);
   });
 
   test('no Reject (D3 = R1) and no Start daemon inside the review', () => {

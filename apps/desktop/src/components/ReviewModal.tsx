@@ -7,21 +7,24 @@ import {
   REFRESH_AFTER_APPROVE,
   STILL_WORKING_MS,
   inputsChanged,
+  rowsAfter,
   verdict,
   type Outcome,
+  type RowView,
   type Verdict,
 } from '@/lib/approve';
 import { refreshAfter } from '@/lib/refresh';
 import { compactTime, copy, fullTime } from '@/lib/copy';
 import { useDeps, useSession, useSessions } from '@/lib/queries';
-import { approveProposal, asGuiError, reason } from '@/lib/tauri';
+import { approveProposal, asGuiError, moveAnyway, reason } from '@/lib/tauri';
 import { short } from '@/lib/view';
-import type { Proposal } from '@/lib/types';
+import type { ApproveReply, ApproveRow, Proposal } from '@/lib/types';
 import { useNav } from '@/stores/nav';
 import { targetKey, useReview, type ReviewTarget } from '@/stores/review';
 import { CopyCommand } from './CopyCommand';
 import { errorText } from './ErrorNote';
 import { Copyable, Facts, PathText, Row } from './Facts';
+import { MoveAnyway, RowHelp } from './MoveAnyway';
 import css from './ReviewModal.module.css';
 
 const t = copy.review;
@@ -160,7 +163,14 @@ export function ConflictPaths({ paths, full }: { paths: string[]; full: (rel: st
   );
 }
 
-function Rows({ v, onOpen }: { v: Verdict; onOpen: (s: string) => void }) {
+interface ResultProps {
+  v: Verdict;
+  onOpen: (s: string) => void;
+  /** Ask about moving a session past the programs in its workspace. */
+  onAnyway: (row: RowView) => void;
+}
+
+function Rows({ v, onOpen, onAnyway }: ResultProps) {
   if (v.rows.length === 0) return null;
   return (
     <ul className={css.rows} aria-label={t.result.heading}>
@@ -179,21 +189,27 @@ function Rows({ v, onOpen }: { v: Verdict; onOpen: (s: string) => void }) {
             <span className={css.rowConflicts}>{t.result.conflicts(row.conflicts)}</span>
           )}
           {row.detail && <span className={`${css.rowDetail} selectable`}>{row.detail}</span>}
+          <RowHelp row={row} onAnyway={v.again ? () => onAnyway(row) : undefined} />
         </li>
       ))}
     </ul>
   );
 }
 
+/** `only`: the one session that a "Move anyway" is for. */
 type Phase =
-  { kind: 'idle' } | { kind: 'confirming'; slow: boolean } | { kind: 'result'; v: Verdict };
+  | { kind: 'idle' }
+  | { kind: 'confirming'; slow: boolean; only?: string }
+  | { kind: 'result'; v: Verdict }
+  | { kind: 'anyway'; row: RowView; back: Verdict };
 
 /** An approve outcome: the headline banner and one line per session. */
-export function ResultView({ v, onOpen }: { v: Verdict; onOpen: (s: string) => void }) {
+export function ResultView(props: ResultProps) {
+  const { v } = props;
   return (
     <>
       <Banner tone={v.tone} title={v.title} notes={v.notes} />
-      <Rows v={v} onOpen={onOpen} />
+      <Rows {...props} />
     </>
   );
 }
@@ -211,6 +227,8 @@ function DepsReview({
   const { open, close, approving, unseen: unseenAll, readyAt, start, markSeen } = useReview();
   const openSession = useNav((s) => s.openSession);
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
+  /** The last result's rows, for the answer to a "Move anyway", which is about one of them. */
+  const known = useRef<readonly ApproveRow[]>([]);
   const slow = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
     () => () => {
@@ -233,7 +251,17 @@ function DepsReview({
     ) ?? null;
   const outcome = unseenAll[target.id] ?? null;
   const unseen = outcome !== null;
-  const canApprove = phase.kind === 'idle' && fresh && pending && approving === null && !unseen;
+  const ready = fresh && pending && approving === null && !unseen;
+  const canApprove = phase.kind === 'idle' && ready;
+
+  const show = useCallback(
+    (o: Outcome) => {
+      setPhase({ kind: 'result', v: verdict(target.id, o, known.current) });
+      known.current = rowsAfter(o, known.current);
+      onBusy(false);
+    },
+    [target.id, onBusy]
+  );
 
   // The outcome of this proposal's call, whichever modal started it: this one (confirming),
   // this one after Stop waiting, or an earlier one closed while the call was out (§4.4).
@@ -241,34 +269,49 @@ function DepsReview({
     if (outcome === null) return;
     if (slow.current) clearTimeout(slow.current);
     markSeen(target.id);
-    setPhase({ kind: 'result', v: verdict(target.id, outcome) });
-    onBusy(false);
-  }, [outcome, target.id, markSeen, onBusy]);
+    show(outcome);
+  }, [outcome, target.id, markSeen, show]);
 
-  // Pointer or keyboard activation of the Approve button only; nothing binds Enter (§4.7).
-  const onApprove = () => {
-    if (!canApprove) return;
-    const id = target.id;
+  const send = (call: () => Promise<ApproveReply>, only?: string) => {
     const sent = start(
-      id,
+      target.id,
       () =>
-        approveProposal(id).then(
-          (reply): Outcome => ({ kind: 'reply', reply }),
-          (e): Outcome => ({ kind: 'error', error: asGuiError(e) })
+        call().then(
+          (reply): Outcome => ({ kind: 'reply', reply, only }),
+          (e): Outcome => ({ kind: 'error', error: asGuiError(e), only })
         ),
       qc
     );
     if (!sent) return;
-    setPhase({ kind: 'confirming', slow: false });
+    const waiting = { kind: 'confirming', only } as const;
+    setPhase({ ...waiting, slow: false });
     onBusy(true);
-    slow.current = setTimeout(() => setPhase({ kind: 'confirming', slow: true }), STILL_WORKING_MS);
+    slow.current = setTimeout(() => setPhase({ ...waiting, slow: true }), STILL_WORKING_MS);
+  };
+
+  // Pointer or keyboard activation of these two buttons only; nothing binds Enter (§4.7).
+  const onApprove = () => {
+    const id = target.id;
+    if (canApprove) send(() => approveProposal(id));
+  };
+  const onMoveAnyway = () => {
+    if (phase.kind !== 'anyway' || !ready) return;
+    const { session } = phase.row;
+    send(() => moveAnyway(target.id, session), session);
+  };
+
+  /** Why "Move anyway" is off, or null. */
+  const notYet = () => {
+    if (readError) return t.anyway.readFailed;
+    if (!fresh) return t.loading;
+    if (!pending) return t.gone(target.id);
+    return approving === null ? null : t.result.inFlight;
   };
 
   // Ends the wait, not the call: its outcome replaces this view when it comes (effect above).
   const onStopWaiting = () => {
     void refreshAfter(qc, REFRESH_AFTER_APPROVE);
-    setPhase({ kind: 'result', v: verdict(target.id, { kind: 'detached' }) });
-    onBusy(false);
+    show({ kind: 'detached', only: phase.kind === 'confirming' ? phase.only : undefined });
   };
 
   const onAgain = () => {
@@ -297,7 +340,8 @@ function DepsReview({
     footer = phase.slow ? <Button onClick={onStopWaiting}>{t.stopWaiting}</Button> : null;
   } else if (phase.kind === 'result') {
     const v = phase.v;
-    body = <ResultView v={v} onOpen={toSession} />;
+    const onAnyway = (row: RowView) => setPhase({ kind: 'anyway', row, back: v });
+    body = <ResultView v={v} onOpen={toSession} onAnyway={onAnyway} />;
     footer = (
       <>
         {v.replacement !== null && (
@@ -307,6 +351,17 @@ function DepsReview({
         )}
         {v.again && <Button onClick={onAgain}>{t.reviewAgain}</Button>}
         <Button onClick={close}>{t.close}</Button>
+      </>
+    );
+  } else if (phase.kind === 'anyway') {
+    const { row, back } = phase;
+    body = <MoveAnyway id={target.id} row={row} note={notYet()} />;
+    footer = (
+      <>
+        <Button onClick={() => setPhase({ kind: 'result', v: back })}>{t.anyway.back}</Button>
+        <Button type="primary" htmlType="button" disabled={!ready} onClick={onMoveAnyway}>
+          {t.anyway.run}
+        </Button>
       </>
     );
   } else if (readError) {
@@ -448,8 +503,10 @@ function ConflictReview({ target }: { target: Extract<ReviewTarget, { kind: 'con
 /**
  * The review modal (gui-approve design §4): a deps proposal with Approve (D1 Option A, D2=b:
  * the daemon prompts and approves the whole proposal), or one workspace's conflicts,
- * read-only (D6). No reject (D3 = R1). While a call is out, the modal cannot be dismissed
- * by mask, Esc or the close icon; Stop waiting (after 70 s) is the only way out.
+ * read-only (D6). No reject (D3 = R1). A session that only programs standing in its workspace
+ * kept from moving has "Move anyway", with a step of its own before the prompt. While a call is
+ * out, the modal cannot be dismissed by mask, Esc or the close icon; Stop waiting (after 70 s)
+ * is the only way out.
  */
 export function ReviewModal() {
   const target = useReview((s) => s.target);

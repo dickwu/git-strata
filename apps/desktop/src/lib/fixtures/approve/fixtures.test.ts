@@ -137,6 +137,33 @@ function openFile(f: J, where: string) {
   shapeOk(f, OPEN_FILE, where);
 }
 
+/** The guard of current folders: its refusal and the warnings of a move past it. */
+const GUARD = rs('strata-session/src/cwd.rs');
+
+function cwdHolders(d: J, where: string) {
+  expect([where, Object.keys(d).sort()]).toEqual([
+    where,
+    ['fix', 'holders', 'reason', 'workspace'],
+  ]);
+  expect(GUARD).toContain(`"reason":"${String(d.reason)}", "workspace":ws, "holders":holders,`);
+  expect(GUARD).toContain(`"fix":"${String(d.fix)}"`);
+  expect([where, typeOk('PathBuf', d.workspace, where)]).toEqual([where, true]);
+  for (const f of d.holders as J[]) {
+    openFile(f, where);
+    expect([where, f.hold]).toEqual([where, 'Cwd']);
+  }
+}
+
+function warning(w: J, where: string) {
+  expect([where, Object.keys(w).sort()]).toEqual([where, ['holders', 'old_tree', 'reason']]);
+  expect(GUARD).toContain(`("${String(w.reason)}", `);
+  expect([where, typeOk('PathBuf', w.old_tree, where)]).toEqual([where, true]);
+  for (const f of w.holders as J[]) {
+    openFile(f, where);
+    expect([where, f.hold === 'Cwd']).toEqual([where, w.reason === 'cwd_stale']);
+  }
+}
+
 describe('approve fixtures match the core wire (handlers.rs apply_step)', () => {
   test('the core sources parsed', () => {
     expect(CODES.has('NoSuchProposal')).toBe(true);
@@ -176,6 +203,7 @@ describe('approve fixtures match the core wire (handlers.rs apply_step)', () => 
           expect(Object.keys(row).sort()).toEqual(['kind', 'report', 'session']);
           const rep = row.report as J;
           shapeOk(rep, MOVE_REPORT, where);
+          for (const w of (rep.warnings ?? []) as J[]) warning(w, where);
           continue;
         }
         expect([where, row.kind]).toEqual([where, 'skipped']);
@@ -200,7 +228,10 @@ describe('approve fixtures match the core wire (handlers.rs apply_step)', () => 
         } else {
           // A failed move: the error's code plus its detail (or {message}).
           expect([where, CODES.has(String(row.code))]).toEqual([where, true]);
-          if (row.code === 'OpenFiles') {
+          if (d.reason === 'cwd_holders') {
+            expect([where, row.code]).toEqual([where, 'OpenFiles']);
+            cwdHolders(d, where);
+          } else if (row.code === 'OpenFiles') {
             // Move errors use holders_json's relative paths and normalized holds;
             // planned OpenFiles skips above still serialize the OpenFile struct.
             const activity = rs('strata-session/src/activity.rs');

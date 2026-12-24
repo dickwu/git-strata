@@ -116,11 +116,12 @@ impl AppState {
         &self,
         proposal: u64,
         sessions: Option<Vec<String>>,
+        allow_cwd_holders: bool,
     ) -> Result<Value, GuiError> {
         self.daemon
             .as_ref()
             .ok_or_else(GuiError::no_home)?
-            .deps_approve(proposal, sessions)
+            .deps_approve(proposal, sessions, allow_cwd_holders)
             .await
     }
     pub async fn gc(&self) -> Result<Value, GuiError> {

@@ -158,6 +158,50 @@
   color: var(--text-muted);
   overflow-wrap: anywhere;
 }
+/* Under the sentence (MoveAnyway.tsx): what would help, who is in the way, Move anyway. */
+.rowHelp {
+  grid-column: 2 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding-top: 4px;
+  overflow-wrap: anywhere;
+}
+.anyway {
+  justify-self: start;
+}
+
+/* The programs in a workspace, or what the daemon sent: one line until it is opened. */
+.fold summary {
+  width: fit-content;
+  cursor: pointer;
+}
+.fold dl {
+  display: grid;
+  gap: 4px;
+  max-height: 180px;
+  margin: 4px 0 0;
+  padding-left: 14px;
+  overflow-y: auto;
+}
+.fold dt {
+  font-weight: 500;
+}
+.fold dd {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
+  margin: 0;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.fold pre {
+  max-height: 180px;
+  margin: 4px 0 0;
+  overflow: auto;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
 
 .confirming {
   display: flex;

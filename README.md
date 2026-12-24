@@ -813,6 +813,10 @@ run it from outside with `--session`, then cd back. Other cwd holders need to
 leave or be explicitly accepted with `--allow-cwd-holders`; the caller's own
 PID chain can be accepted with `--allow-cwd`. Neither overrides dependency-file
 or mapped-file guards. Staging cwd produces `NoSuchSession stale_cwd`.
+In the desktop app, the result of a dependency proposal names the programs that kept
+a session from moving. **Move anyway** there moves that one session past the programs
+that only have their cwd in its workspace, as `--allow-cwd-holders` does, after the
+same prompt.
 
 `status` has a 30 s deadline (120 s with `--all`), `sync` 600 s. Override with
 `--timeout SECS` or `GIT_STRATA_TIMEOUT` (flag wins; 0 unlimited). Hooks retain

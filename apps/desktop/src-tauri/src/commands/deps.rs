@@ -15,6 +15,8 @@ pub async fn deps_list(state: State<'_, AppState>) -> Result<Value, GuiError> {
 /// sessions}` to the daemon, which shows the macOS prompt naming the
 /// proposal and moves nothing unless the human passes it. The reply (or
 /// the daemon's error) is returned as is; the front end classifies it.
+/// `allow_cwd_holders` is "Move anyway" for the one session in `sessions`,
+/// with the same prompt (gui.md "Sessions that could not move").
 /// Main window only, like the other non-read commands.
 #[tauri::command]
 pub async fn deps_approve(
@@ -22,7 +24,10 @@ pub async fn deps_approve(
     state: State<'_, AppState>,
     proposal: u64,
     sessions: Option<Vec<String>>,
+    allow_cwd_holders: Option<bool>,
 ) -> Result<Value, GuiError> {
     main_only(window.label())?;
-    state.deps_approve(proposal, sessions).await
+    state
+        .deps_approve(proposal, sessions, allow_cwd_holders.unwrap_or(false))
+        .await
 }

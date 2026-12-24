@@ -635,6 +635,8 @@ export interface MoveReport {
   lww: string[];
   uncarried: string[];
   old_tree?: string;
+  /** Who is still in the replaced folder: `{reason, holders, old_tree}` (strata-session cwd.rs). */
+  warnings?: unknown[];
   [k: string]: unknown;
 }
 

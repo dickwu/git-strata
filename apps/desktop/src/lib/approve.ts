@@ -7,10 +7,13 @@
  *   Applied with them (rollout.rs record_rollout), so they never say "stays waiting";
  * - any Unknown (a row, the whole call, a lost reply, Stop waiting) hides every way back to
  *   Approve in this modal: a fresh modal re-reads state first;
- * - a failed move (a skipped row with `code` but no `detail.kind`) shows its code and detail;
+ * - a failed move (a skipped row with `code` but no `detail.kind`) says why in one sentence, with
+ *   the daemon's `fix`, the programs in its way and, where a human may, the way past them
+ *   (gui.md "Sessions that could not move");
  * - Busy lock_wait names the holder.
  */
 import { copy } from './copy';
+import { inUse, type InUse } from './inUse';
 import type { ApproveReply, ApproveRow, GuiError } from './types';
 
 export type Tone = 'success' | 'neutral' | 'warning' | 'error' | 'unknown';
@@ -24,6 +27,14 @@ export interface RowView {
   /** Plain text; agent-originated strings are never rendered as markup. */
   detail: string | null;
   conflicts: number;
+  /** What would let the session move. */
+  fix?: string | null;
+  /** The programs that were in the way, or that are still in the folder it moved from. */
+  inUse?: InUse | null;
+  /** Nobody but programs that stand in the workspace was in the way: a human may move it anyway. */
+  anyway?: boolean;
+  /** The daemon's answer as it came, when the sentence leaves some of it out. */
+  raw?: string | null;
 }
 
 export interface Verdict {
@@ -37,11 +48,15 @@ export interface Verdict {
   replacement: number | null;
 }
 
-export type Outcome =
+export type Outcome = (
   | { kind: 'reply'; reply: ApproveReply }
   | { kind: 'error'; error: GuiError }
   /** The human pressed Stop waiting; the call may still finish. */
-  | { kind: 'detached' };
+  | { kind: 'detached' }
+) & {
+  /** The one session the call was for ("Move anyway"); without it the call was for all. */
+  only?: string;
+};
 
 const r = copy.review.result;
 
@@ -51,6 +66,10 @@ const obj = (v: unknown): Record<string, unknown> | null =>
 const str = (v: unknown): string | null => (typeof v === 'string' && v !== '' ? v : null);
 
 const reasonOf = (detail: unknown): string | null => str(obj(detail)?.reason);
+
+/** Nobody can say what a row's move, or the whole call, did: Unknown, or a lost reply. */
+const lost = (x: { code?: string; detail: unknown }): boolean =>
+  x.code === 'Unknown' || reasonOf(x.detail) === 'socket_closed';
 
 /** `{repo: "web"}` → "repo web"; anything else as plain JSON. */
 export function lockText(lock: unknown): string {
@@ -71,25 +90,40 @@ export function holderText(detail: unknown): string {
   return parts.length > 0 ? parts.join(', ') : r.unknownHolder;
 }
 
-/** An OpenFile (strata-deps open_files.rs) as "command (pid N)". */
-function holderOf(h: unknown): string {
-  const o = obj(h);
-  if (!o) return typeof h === 'string' ? h : JSON.stringify(h);
-  return `${String(o.command ?? '?')} (pid ${String(o.pid ?? '?')})`;
+/** The keys of a detail that its sentence and its `fix` already tell. */
+const TOLD: ReadonlySet<string> = new Set(['message', 'reason', 'fix']);
+
+/** A failed move's detail: why, in one line of plain text, and what this leaves out. */
+function detailOf(detail: unknown): Pick<RowView, 'detail' | 'fix' | 'raw'> {
+  const d = obj(detail);
+  if (!d) return { detail: detail == null ? null : String(detail) };
+  if (d.reason === 'lock_wait') return { detail: r.lockWait(holderText(d), lockText(d.lock)) };
+  const why = str(d.message) ?? str(d.reason)?.replace(/_/g, ' ') ?? null;
+  const told = Object.keys(d).every((k) => TOLD.has(k));
+  return { detail: why, fix: str(d.fix), raw: told ? null : JSON.stringify(d, null, 2) };
 }
 
-/** A failed move's or an error's detail as one line of plain text. */
-export function detailText(code: string | null, detail: unknown): string | null {
-  const d = obj(detail);
-  if (!d) return detail == null ? null : String(detail);
-  if (str(d.message)) return d.message as string;
-  if (d.reason === 'lock_wait') return r.lockWait(holderText(d), lockText(d.lock));
-  if (str(d.path)) {
-    const holders = Array.isArray(d.holders) ? d.holders.map(holderOf) : [];
-    return holders.length > 0 ? `${d.path} (${holders.join(', ')})` : (d.path as string);
-  }
-  const text = JSON.stringify(d);
-  return text === '{}' ? code : text;
+/**
+ * Programs were in the way. The ones that `cwd_holders` names only stand in the workspace, so a
+ * human may move it anyway. The others have dependency files open, and nothing gets past those.
+ */
+function blockedBy(session: string, d: Record<string, unknown>) {
+  const standing = d.reason === 'cwd_holders';
+  return {
+    detail: standing ? r.cwdHolders : r.filesOpen,
+    fix: str(d.fix) ?? (standing ? null : r.filesFix),
+    inUse: inUse(d.holders ?? d.files, session, d.count),
+    anyway: standing,
+  };
+}
+
+/** The programs that a move left in the folder it replaced (MoveReport `warnings`). */
+function leftBehind(session: string, warnings: unknown): InUse | null {
+  const all = Array.isArray(warnings) ? warnings : [];
+  return inUse(
+    all.flatMap((w) => obj(w)?.holders ?? []),
+    session
+  );
 }
 
 function skipText(detail: Record<string, unknown>): string {
@@ -100,16 +134,6 @@ function skipText(detail: Record<string, unknown>): string {
       return typeof detail.proposal === 'number'
         ? `${base} (${r.ownProposal(detail.proposal)})`
         : base;
-    case 'OpenFiles': {
-      const files = Array.isArray(detail.files) ? detail.files : [];
-      const list = files
-        .map(obj)
-        .filter((f): f is Record<string, unknown> => f !== null)
-        .map((f) =>
-          r.openFile(String(f.path ?? '?'), String(f.command ?? '?'), (f.pid as number) ?? '?')
-        );
-      return list.length > 0 ? `${base}: ${list.join('; ')}` : base;
-    }
     case 'Error': {
       const e = obj(detail.error);
       return e ? `${String(e.code ?? 'Error')}: ${String(e.message ?? '')}`.trim() : base;
@@ -128,48 +152,39 @@ export const BENIGN_SKIPS: ReadonlySet<string> = new Set([
 ]);
 
 export function rowView(row: ApproveRow): RowView {
+  const { session } = row;
   if (row.kind === 'moved') {
+    const behind = leftBehind(session, row.report?.warnings);
     return {
-      session: row.session,
+      session,
       state: 'moved',
       label: r.rowMoved,
-      detail: null,
+      detail: behind && r.leftBehind,
       conflicts: row.report?.conflicts?.length ?? 0,
+      inUse: behind,
     };
   }
   const d = obj(row.detail);
-  const code = row.code ?? null;
-  if (code === 'Unknown' || reasonOf(row.detail) === 'socket_closed') {
-    const more = detailText(code, row.detail);
-    return {
-      session: row.session,
-      state: 'unknown',
-      label: r.rowUnknown,
-      detail: more ? `${more}. ${r.checkStatus}` : r.checkStatus,
-      conflicts: 0,
-    };
+  const base = { session, conflicts: 0 };
+  if (lost(row)) {
+    const more = detailOf(row.detail);
+    const detail = more.detail ? `${more.detail}. ${r.checkStatus}` : r.checkStatus;
+    return { ...base, ...more, state: 'unknown', label: r.rowUnknown, detail };
   }
+  const failed = { ...base, state: 'failed', label: r.rowFailed } as const;
+  const skipped = { ...base, state: 'skipped', label: r.rowSkipped } as const;
   if (d && typeof d.kind === 'string') {
     // A SkipReason. `Error` carries a code and is a failure, not a planned skip.
-    const failed = d.kind === 'Error';
-    const benign = BENIGN_SKIPS.has(d.kind);
-    return {
-      session: row.session,
-      state: failed ? 'failed' : benign ? 'unchanged' : 'skipped',
-      label: failed ? r.rowFailed : benign ? r.rowUnchanged : r.rowSkipped,
-      detail: skipText(d),
-      conflicts: 0,
-    };
+    if (d.kind === 'Error') return { ...failed, detail: skipText(d) };
+    if (d.kind === 'OpenFiles') return { ...skipped, ...blockedBy(session, d) };
+    if (BENIGN_SKIPS.has(d.kind))
+      return { ...base, state: 'unchanged', label: r.rowUnchanged, detail: skipText(d) };
+    return { ...skipped, detail: skipText(d) };
   }
   // A failed move: `code` plus the error's own detail.
-  const more = detailText(code, row.detail);
-  return {
-    session: row.session,
-    state: 'failed',
-    label: r.rowFailed,
-    detail: code ? (more && more !== code ? `${code}: ${more}` : code) : more,
-    conflicts: 0,
-  };
+  if (row.code === 'OpenFiles' && d) return { ...failed, ...blockedBy(session, d) };
+  const more = detailOf(row.detail);
+  return { ...failed, ...more, detail: [row.code, more.detail].filter(Boolean).join(': ') || null };
 }
 
 const ORDER: Record<RowView['state'], number> = {
@@ -180,8 +195,34 @@ const ORDER: Record<RowView['state'], number> = {
   unchanged: 4,
 };
 
-function fromReply(id: number, reply: ApproveReply, subset: boolean): Verdict {
-  const rows = (reply.results ?? []).map(rowView).sort((a, b) => ORDER[a.state] - ORDER[b.state]);
+/**
+ * The rows after `outcome`. A call for all sessions answers for all of them; one for a single
+ * session replaces that one among the `known` rows and leaves the others as they were.
+ */
+export function rowsAfter(outcome: Outcome, known: readonly ApproveRow[]): readonly ApproveRow[] {
+  const { only } = outcome;
+  let answer = outcome.kind === 'reply' ? (outcome.reply.results ?? []) : [];
+  if (only === undefined) return answer;
+  if (outcome.kind === 'detached' || (outcome.kind === 'error' && lost(outcome.error)))
+    answer = [{ session: only, kind: 'skipped', code: 'Unknown', detail: null }];
+  const answered = new Set(answer.map((x) => x.session));
+  return [...known.filter((x) => !answered.has(x.session)), ...answer];
+}
+
+/** A call for the session `only`: the title is about that one, the note about the proposal. */
+function fromOne(id: number, only: string, rows: RowView[], state: string): Verdict {
+  const own = rows.find((x) => x.session === only)?.state;
+  const left = rows.filter((x) => x.state === 'failed' || x.state === 'skipped').length;
+  const pending = state === 'Pending';
+  const waiting = left > 0 ? r.left(left, id) : r.closes(id);
+  const notes = [pending ? waiting : r.state(id, state)];
+  const base = { rows, notes, again: pending, replacement: null };
+  if (own === 'moved') return { ...base, tone: 'success', title: r.oneMoved(only) };
+  if (own === 'unchanged') return { ...base, tone: 'neutral', title: r.unchanged(1) };
+  return { ...base, tone: 'error', title: r.oneStays(only) };
+}
+
+function fromReply(id: number, reply: ApproveReply, rows: RowView[], only?: string): Verdict {
   const n = (s: RowView['state']) => rows.filter((x) => x.state === s).length;
   const state = reply.proposal?.state?.kind ?? 'Unknown';
   const unknown = rows.filter((x) => x.state === 'unknown').map((x) => x.session);
@@ -195,6 +236,7 @@ function fromReply(id: number, reply: ApproveReply, subset: boolean): Verdict {
       again: false,
     };
   }
+  if (only !== undefined) return fromOne(id, only, rows, state);
   const failed = n('failed');
   const skipped = n('skipped');
   if (failed > 0) {
@@ -209,10 +251,7 @@ function fromReply(id: number, reply: ApproveReply, subset: boolean): Verdict {
   if (state === 'Applied' || state === 'AwaitingPublish') {
     return { ...base, tone: 'success', title: r.applied(n('moved')), notes: quiet, again: false };
   }
-  if (state === 'Pending' && subset) {
-    return { ...base, tone: 'success', title: r.subset(id), notes: [], again: true };
-  }
-  // Pending with nothing skipped on a full approve, or a state the GUI does not know: say it.
+  // Pending with nothing skipped, or a state the GUI does not know: say it.
   return {
     ...base,
     tone: 'neutral',
@@ -227,11 +266,11 @@ function stateName(v: unknown): string {
   return str(o?.kind) ?? str(v) ?? 'unknown';
 }
 
-function fromError(id: number, e: GuiError): Verdict {
+function fromError(id: number, e: GuiError, rows: RowView[]): Verdict {
   const why = reasonOf(e.detail);
   const d = obj(e.detail) ?? {};
-  const base = { rows: [] as RowView[], notes: [] as string[], replacement: null as number | null };
-  if (e.code === 'Unknown' || why === 'socket_closed') {
+  const base = { rows, notes: [] as string[], replacement: null as number | null };
+  if (lost(e)) {
     return { ...base, tone: 'unknown', title: r.unknown, notes: [r.unknownNote], again: false };
   }
   switch (e.code) {
@@ -307,22 +346,25 @@ function fromError(id: number, e: GuiError): Verdict {
   };
 }
 
-/** `subset`: a session list was sent (S2). Always false in this slice (D2=b). */
-export function verdict(id: number, outcome: Outcome, subset = false): Verdict {
+/** What to show after `outcome`; `known` are the rows that it leaves standing (rowsAfter). */
+export function verdict(id: number, outcome: Outcome, known: readonly ApproveRow[] = []): Verdict {
+  const rows = rowsAfter(outcome, known)
+    .map(rowView)
+    .sort((a, b) => ORDER[a.state] - ORDER[b.state]);
   switch (outcome.kind) {
     case 'detached':
       return {
         tone: 'unknown',
         title: r.unknown,
         notes: [r.detachedNote, r.unknownNote],
-        rows: [],
+        rows,
         again: false,
         replacement: null,
       };
     case 'error':
-      return fromError(id, outcome.error);
+      return fromError(id, outcome.error, rows);
     case 'reply':
-      return fromReply(id, outcome.reply, subset);
+      return fromReply(id, outcome.reply, rows, outcome.only);
   }
 }
 

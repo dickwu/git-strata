@@ -1,12 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { inputsChanged, verdict, type Outcome } from './approve';
+import { inputsChanged, rowsAfter, verdict, type Outcome } from './approve';
 import { copy, promptText } from './copy';
-import type { ApproveReply, GuiError } from './types';
+import type { ApproveReply, ApproveRow, GuiError } from './types';
 import applied from './fixtures/approve/applied.json';
 import skipped from './fixtures/approve/skipped.json';
 import failed from './fixtures/approve/failed.json';
+import held from './fixtures/approve/cwd_holders.json';
+import movedAnyway from './fixtures/approve/moved_anyway.json';
 import unknownRow from './fixtures/approve/unknown_row.json';
 import errors from './fixtures/approve/errors.json';
 import appliedWithSkips from './fixtures/approve/applied_with_skips.json';
@@ -34,9 +36,12 @@ describe('approve verdict: headline priority Unknown > errors > skipped > moved'
     expect(v.title).toBe('Approved, but 4 sessions were skipped, so proposal 22 stays waiting.');
     expect(v.again).toBe(true);
     const by = Object.fromEntries(v.rows.map((x) => [x.session, x]));
-    expect(by['s-cccccccc'].detail).toBe(
-      'Files in the old tree are open: /v/s-cccccccc/admin/node_modules/.bin/vite (node, pid 4242)'
-    );
+    expect(by['s-cccccccc']).toMatchObject({
+      state: 'skipped',
+      detail: r.filesOpen,
+      fix: r.filesFix,
+      anyway: false,
+    });
     expect(by['s-dddddddd'].detail).toBe('Has its own dependency edits (proposal 21)');
     expect(by['s-eeeeeeee'].detail).toBe('Has its own dependency edits');
     expect(by['s-ffffffff'].detail).toBe('Not ready yet');
@@ -52,7 +57,7 @@ describe('approve verdict: headline priority Unknown > errors > skipped > moved'
     const by = Object.fromEntries(v.rows.map((x) => [x.session, x]));
     expect(by['s-gggggggg'].state).toBe('failed');
     expect(by['s-gggggggg'].label).toBe('✕ Failed');
-    expect(by['s-gggggggg'].detail).toBe('OpenFiles: /v/s-gggggggg/admin (node (pid 9))');
+    expect(by['s-gggggggg']).toMatchObject({ detail: r.filesOpen, anyway: false });
     expect(by['s-hhhhhhhh'].detail).toBe(
       'Busy: Another change (publish, s-hhhhhhhh) was holding session s-hhhhhhhh. Nothing moved. Try again; it asks for confirmation again.'
     );
@@ -116,6 +121,171 @@ describe('approve verdict: headline priority Unknown > errors > skipped > moved'
   });
 });
 
+/** One session's row of `outcome`. */
+const rowOf = (session: string, outcome: Outcome) =>
+  verdict(22, outcome).rows.find((x) => x.session === session)!;
+
+/** A reply with one failed move, whose error had `detail`. */
+const failure = (code: string, detail: unknown) =>
+  rowOf(
+    's-aaaaaaaa',
+    reply({ ...failed, results: [{ session: 's-aaaaaaaa', kind: 'skipped', code, detail }] })
+  );
+
+describe('a session that could not move (gui.md "Sessions that could not move")', () => {
+  test('programs that stand in the workspace: why, the fix of the daemon, and who they are', () => {
+    const row = rowOf('s-qqqqqqqq', reply(held));
+    expect(row).toMatchObject({
+      state: 'failed',
+      label: '✕ Failed',
+      detail: 'Programs have their current folder in this workspace, so it was not moved.',
+      fix: 'exit those shells or cd out, or pass --allow-cwd-holders',
+      anyway: true,
+    });
+    const node = {
+      command: 'node',
+      holds: [{ pid: 4310, kind: 'current folder', path: 'apps/web' }],
+    };
+    expect(row.inUse).toEqual({
+      programs: [
+        {
+          command: 'zsh',
+          holds: [
+            { pid: 655, kind: 'current folder', path: 'apps/web' },
+            { pid: 812, kind: 'current folder', path: '.' },
+          ],
+        },
+        node,
+      ],
+      more: 0,
+    });
+    expect(row.raw).toBeUndefined();
+  });
+
+  test('open dependency files: the same, but nothing gets past them', () => {
+    const planned = rowOf('s-cccccccc', reply(skipped));
+    expect(planned.inUse!.programs[0]).toEqual({
+      command: 'node',
+      holds: [{ pid: 4242, kind: 'open file', path: 'node_modules/.bin/vite' }],
+    });
+    const late = rowOf('s-gggggggg', reply(failed));
+    expect(late).toMatchObject({ state: 'failed', fix: r.filesFix, anyway: false });
+    expect(late.inUse!.programs[0].holds).toEqual([
+      { pid: 9, kind: 'loaded file', path: 'node_modules/esbuild/bin/esbuild' },
+    ]);
+  });
+
+  test('a failure without words of its own: code and reason, its fix, and the rest apart', () => {
+    const detail = { reason: 'shadow_missing', path: '/v/shadow', fix: 'run doctor' };
+    expect(failure('Corrupt', detail)).toMatchObject({
+      detail: 'Corrupt: shadow missing',
+      fix: 'run doctor',
+      raw: JSON.stringify(detail, null, 2),
+    });
+    // The sentence and the fix tell all of these.
+    expect(failure('HeadMoved', { reason: 'main_moved', fix: 'fetch' }).raw).toBeNull();
+    expect(failure('Corrupt', { message: 'it is broken' }).raw).toBeNull();
+    expect(failure('Corrupt', null)).toMatchObject({ detail: 'Corrupt' });
+    expect(failure('Corrupt', {})).toMatchObject({ detail: 'Corrupt', raw: null });
+  });
+
+  test('no sentence of any row is JSON', () => {
+    for (const o of [applied, skipped, failed, unknownRow, appliedWithSkips, held, movedAnyway])
+      for (const row of verdict(22, reply(o)).rows)
+        expect([row.session, /[{}[\]]/.test(`${row.detail} ${row.fix}`)]).toEqual([
+          row.session,
+          false,
+        ]);
+  });
+
+  test('a session that left programs behind says which', () => {
+    const row = rowOf('s-qqqqqqqq', reply(movedAnyway));
+    expect(row).toMatchObject({ state: 'moved', label: '✓ Moved', detail: r.leftBehind });
+    expect(row.inUse!.programs).toEqual([
+      { command: 'node', holds: [{ pid: 4310, kind: 'open file', path: 'apps/web/dev.log' }] },
+      { command: 'zsh', holds: [{ pid: 812, kind: 'current folder', path: '.' }] },
+    ]);
+    expect(row.anyway).toBeUndefined();
+    expect(rowOf('s-aaaaaaaa', reply(applied))).toMatchObject({ detail: null, inUse: null });
+  });
+});
+
+describe('Move anyway answers for one session', () => {
+  const only = 's-qqqqqqqq';
+  const known = rowsAfter(reply(held), []);
+  const states = (o: Outcome, before: readonly ApproveRow[] = known) =>
+    verdict(22, o, before).rows.map((x) => [x.session, x.state]);
+
+  test('it moved: its row alone changes, and the daemon closes the proposal by itself', () => {
+    const v = verdict(22, { ...reply(movedAnyway), only }, known);
+    expect(v).toMatchObject({ tone: 'success', title: 'Moved s-qqqqqqqq.', again: true });
+    expect(v.notes).toEqual([
+      'The daemon closes proposal 22 by itself once no session is left to move.',
+    ]);
+    expect(v.rows.map((x) => [x.session, x.state])).toEqual([
+      ['s-aaaaaaaa', 'moved'],
+      ['s-qqqqqqqq', 'moved'],
+    ]);
+  });
+
+  test('others that did not move are counted, and keep their rows and their way past', () => {
+    const more = [...known, { ...known[1], session: 's-rrrrrrrr' }];
+    const v = verdict(22, { ...reply(movedAnyway), only }, more);
+    expect(v.notes).toEqual(['1 session has not moved yet, so proposal 22 stays waiting.']);
+    expect(v.rows.find((x) => x.session === 's-rrrrrrrr')).toMatchObject({ anyway: true });
+  });
+
+  test('it did not: the new reason takes the place of the old one', () => {
+    const files = { ...failed.results[1], session: only } as ApproveRow;
+    const v = verdict(22, { ...reply({ ...failed, results: [files] }), only }, known);
+    expect(v).toMatchObject({ tone: 'error', title: 's-qqqqqqqq did not move.', again: true });
+    expect(v.notes).toEqual(['1 session has not moved yet, so proposal 22 stays waiting.']);
+    expect(v.rows[0]).toMatchObject({ session: only, detail: r.filesOpen, anyway: false });
+  });
+
+  test('a proposal that was closed meanwhile says so and offers nothing more', () => {
+    const done = {
+      ...movedAnyway,
+      proposal: { ...movedAnyway.proposal, state: { kind: 'Applied' } },
+    };
+    expect(verdict(22, { ...reply(done), only }, known)).toMatchObject({
+      notes: ['Proposal 22 is now Applied.'],
+      again: false,
+    });
+  });
+
+  test('a prompt that was cancelled leaves every row as it was', () => {
+    const v = verdict(22, { ...err('cancelled'), only }, known);
+    expect(v).toMatchObject({ title: 'Not approved.', again: true });
+    expect(v.rows).toEqual(verdict(22, reply(held)).rows);
+  });
+
+  test('a lost answer and Stop waiting make that one session unknown, with no way back', () => {
+    for (const o of [err('socket_closed'), { kind: 'detached' } as Outcome]) {
+      const v = verdict(22, { ...o, only }, known);
+      expect(v).toMatchObject({ tone: 'unknown', title: 'Result unknown.', again: false });
+      expect(v.rows[0]).toMatchObject({ session: only, state: 'unknown', detail: r.checkStatus });
+      expect(states({ ...o, only })).toEqual([
+        [only, 'unknown'],
+        ['s-aaaaaaaa', 'moved'],
+      ]);
+    }
+  });
+
+  test('its answer still counts when the rows from before are gone (the dialog was closed)', () => {
+    expect(states({ ...reply(movedAnyway), only }, [])).toEqual([[only, 'moved']]);
+  });
+
+  test('an answer for all sessions replaces every row', () => {
+    expect(states(reply(applied))).toEqual([
+      ['s-aaaaaaaa', 'moved'],
+      ['s-bbbbbbbb', 'moved'],
+    ]);
+    expect(states(err('cancelled'))).toEqual([]);
+    expect(states({ kind: 'detached' })).toEqual([]);
+  });
+});
+
 describe('approve verdict: whole-call errors (nothing moved)', () => {
   const cases: Array<[keyof typeof errors, Partial<ReturnType<typeof verdict>>]> = [
     [
@@ -176,8 +346,15 @@ describe('review copy', () => {
     expect(s).toContain('every session on admin');
     expect(s).toContain('as the daemon sees it then');
   });
-  test('terminal command', () => {
+  test('terminal commands', () => {
     expect(copy.review.command(22)).toBe('git-strata deps approve 22');
+    expect(copy.review.anyway.command(22, 's-aaaaaaaa')).toBe(
+      'git-strata deps approve 22 --sessions s-aaaaaaaa --allow-cwd-holders'
+    );
+    const args = join(import.meta.dir, '../../../../crates/git-strata/src/args.rs');
+    const source = readFileSync(args, 'utf8');
+    expect(source).toContain('pub allow_cwd_holders: bool');
+    expect(source).toMatch(/Only these sessions, comma separated[^}]*sessions: Vec<String>/);
   });
   test('inputs changed', () => {
     expect(inputsChanged({ from_inputs: 'a', to_inputs: 'b' })).toBe(true);
@@ -187,7 +364,8 @@ describe('review copy', () => {
   test('no "we" in review copy', () => {
     const all =
       JSON.stringify(copy.review) +
-      Object.values(copy.review.result)
+      [copy.review.result, copy.review.inUse, copy.review.anyway]
+        .flatMap((group) => Object.values(group))
         .filter((f) => typeof f === 'function')
         .map((f) => String(f))
         .join(' ');

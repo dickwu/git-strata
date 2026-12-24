@@ -317,13 +317,21 @@ impl Daemon {
 }
 
 /// `deps_approve` params (gui-approve design, D2=b): `{proposal,
-/// sessions}` only. `sessions` is `null` (every session the daemon finds
-/// on the repo) or a non-empty list; `[]` is refused here, before any
-/// socket I/O (gui.md §5.4 item 3). Nothing else is sent: the daemon's
-/// `DepsApproveParams` has `deny_unknown_fields`, and the human gate is
-/// the daemon's own system prompt, so the GUI has no field that could
-/// stand for it.
-pub fn approve_params(proposal: u64, sessions: Option<Vec<String>>) -> Result<Value, GuiError> {
+/// sessions}`, and `allow_cwd_holders` for "Move anyway". `sessions` is
+/// `null` (every session the daemon finds on the repo) or a non-empty list;
+/// `[]` is refused here, before any socket I/O (gui.md §5.4 item 3).
+/// Nothing else is sent: the daemon's `DepsApproveParams` has
+/// `deny_unknown_fields`, and the human gate is the daemon's own system
+/// prompt, so the GUI has no field that could stand for it.
+///
+/// `allow_cwd_holders` moves a session past the programs that stand in its
+/// workspace, as `git-strata deps approve --allow-cwd-holders` does. It has
+/// to name that one session: the window shows the programs of no other.
+pub fn approve_params(
+    proposal: u64,
+    sessions: Option<Vec<String>>,
+    allow_cwd_holders: bool,
+) -> Result<Value, GuiError> {
     if proposal == 0 {
         return Err(GuiError::new(
             Code::InvalidInput,
@@ -347,7 +355,18 @@ pub fn approve_params(proposal: u64, sessions: Option<Vec<String>>) -> Result<Va
             ));
         }
     }
-    Ok(json!({ "proposal": proposal, "sessions": sessions }))
+    if allow_cwd_holders && sessions.as_ref().is_none_or(|list| list.len() != 1) {
+        return Err(GuiError::new(
+            Code::InvalidInput,
+            "only one named session can move past the programs in its workspace",
+            json!({ "reason": "one_session" }),
+        ));
+    }
+    let mut params = json!({ "proposal": proposal, "sessions": sessions });
+    if allow_cwd_holders {
+        params["allow_cwd_holders"] = json!(true);
+    }
+    Ok(params)
 }
 
 impl Daemon {
@@ -377,9 +396,14 @@ impl Daemon {
     /// The prompt alone may wait 60 s, and a cold target installs
     /// dependencies first (minutes). The front end offers "Stop waiting",
     /// which detaches the modal; a second approve cannot be sent meanwhile.
-    pub async fn deps_approve(&self, proposal: u64, sessions: Option<Vec<String>>) -> Reply {
-        self.write(APPROVE, approve_params(proposal, sessions)?)
-            .await
+    pub async fn deps_approve(
+        &self,
+        proposal: u64,
+        sessions: Option<Vec<String>>,
+        allow_cwd_holders: bool,
+    ) -> Reply {
+        let params = approve_params(proposal, sessions, allow_cwd_holders)?;
+        self.write(APPROVE, params).await
     }
 
     /// The plain global gc (gui.md §5.5, D11), as `git-strata gc` sends it:

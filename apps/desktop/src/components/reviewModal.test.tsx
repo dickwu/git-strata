@@ -2,9 +2,12 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { Verdict } from '../lib/approve';
-import type { Proposal } from '../lib/types';
+import { verdict, type RowView, type Verdict } from '../lib/approve';
+import held from '../lib/fixtures/approve/cwd_holders.json';
+import movedAnyway from '../lib/fixtures/approve/moved_anyway.json';
+import type { ApproveReply, Proposal } from '../lib/types';
 import facts from './Facts.module.css';
+import { MoveAnyway } from './MoveAnyway';
 import css from './ReviewModal.module.css';
 import { ConflictFacts, ConflictPaths, ProposalFacts, ResultView } from './ReviewModal';
 
@@ -104,7 +107,7 @@ describe('review modal result rows', () => {
       { session: 'S2', state: 'moved', label: '✓ Moved', detail: null, conflicts: 0 },
     ],
   };
-  const html = renderToStaticMarkup(<ResultView v={v} onOpen={() => {}} />);
+  const html = renderToStaticMarkup(<ResultView v={v} onOpen={() => {}} onAnyway={() => {}} />);
 
   test('the error detail is selectable and stays escaped', () => {
     expect(html).toContain(
@@ -115,6 +118,97 @@ describe('review modal result rows', () => {
   test('both the session id and the conflict count render', () => {
     expect(html).toContain('<span class="mono">S1</span>');
     expect(html).toContain('2 conflicts');
+  });
+
+  test('a row without more to say has nothing under its sentence', () => {
+    expect(html).not.toContain(css.rowHelp);
+    expect(html).not.toContain('<details');
+  });
+});
+
+/** What a reader sees: tags out, entities and spaces as they show. */
+const text = (html: string) =>
+  html
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&#x27;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/\s+/g, ' ');
+
+describe('a session that could not move (gui.md "Sessions that could not move")', () => {
+  const v = verdict(7, { kind: 'reply', reply: held as unknown as ApproveReply });
+  const show = (x: Verdict) =>
+    renderToStaticMarkup(<ResultView v={x} onOpen={() => {}} onAnyway={() => {}} />);
+  const withRow = (row: Partial<RowView>, again = true): Verdict => ({
+    ...v,
+    again,
+    rows: [{ ...v.rows[0], ...row }],
+  });
+
+  test('its row says why, what helps, who is in the way, and offers Move anyway', () => {
+    const html = show(v);
+    const said = text(html);
+    expect(said).toContain('Programs have their current folder in this workspace');
+    expect(said).toContain('Fix: exit those shells or cd out, or pass --allow-cwd-holders');
+    expect(said).toContain('3 processes: zsh (2), node');
+    expect(said).toContain(
+      'zsh pid 655 current folder apps/ web pid 812 current folder . node pid 4310 current folder apps/ web'
+    );
+    expect(said.match(/Move anyway…/g)?.length).toBe(1);
+    // Nothing of the reply shows as JSON, and no path is absolute.
+    expect(said).not.toMatch(/[{}[\]]|cwd_holders|\/v\//);
+  });
+
+  test('a long list starts closed, a short one open', () => {
+    const [zsh] = v.rows[0].inUse!.programs;
+    const holds = Array.from({ length: 6 }, (_, i) => ({ ...zsh.holds[0], pid: i }));
+    expect(show(v)).toContain('<details class="' + css.fold + '" open="">');
+    const long = show(withRow({ inUse: { programs: [{ command: 'zsh', holds }], more: 14 } }));
+    expect(long).toContain('<details class="' + css.fold + '">');
+    expect(text(long)).toContain('And 14 more.');
+  });
+
+  test('no Move anyway past open files, nor after a result that is unknown', () => {
+    expect(text(show(withRow({ anyway: false })))).not.toContain('Move anyway');
+    expect(text(show(withRow({}, false)))).not.toContain('Move anyway');
+  });
+
+  test('what the daemon sent beyond that is behind a line of its own, escaped', () => {
+    const html = show(withRow({ inUse: null, anyway: false, raw: '{ "path": "<b>x</b>" }' }));
+    expect(html).toContain('<summary>What the daemon sent</summary>');
+    expect(html).toContain('&lt;b&gt;x&lt;/b&gt;');
+  });
+
+  test('a command name and a path from a program are plain text', () => {
+    const holds = [{ pid: 1, kind: 'open file', path: '<i>f</i>' }];
+    const html = show(withRow({ inUse: { programs: [{ command: '<b>sh</b>', holds }], more: 0 } }));
+    expect(html).not.toMatch(/<b>|<i>/);
+    expect(html).toContain('&lt;b&gt;sh&lt;/b&gt;');
+  });
+
+  test('the programs that a move left behind are listed under its row', () => {
+    const reply = movedAnyway as unknown as ApproveReply;
+    const said = text(show(verdict(7, { kind: 'reply', reply, only: 's-qqqqqqqq' })));
+    expect(said).toContain('Moved s-qqqqqqqq.');
+    expect(said).toContain('still in the folder that the move replaced');
+    expect(said).toContain('2 processes: node, zsh');
+    expect(said).not.toContain('Move anyway');
+  });
+
+  test('before the prompt: what happens, to whom, the prompt, and the same in a terminal', () => {
+    const html = renderToStaticMarkup(<MoveAnyway id={7} row={v.rows[0]} note={null} />);
+    const said = text(html);
+    expect(said).toContain('Move s-qqqqqqqq anyway?');
+    expect(said).toContain('These programs stay in the old one');
+    expect(said).toContain('3 processes: zsh (2), node');
+    expect(said).toContain('The prompt names “approve dependency proposal 7”.');
+    expect(said).toContain('git-strata deps approve 7 --sessions s-qqqqqqqq --allow-cwd-holders');
+    expect(html).toContain('<code class="inline-code">cd</code>');
+    expect(html).not.toContain('aria-live="polite"');
+    // The step has no button of its own that sends anything: that one is in the footer.
+    expect(html.match(/<button /g)?.length).toBe(1);
+    expect(html).toContain('aria-label="Copy git-strata deps approve 7');
+    const waiting = renderToStaticMarkup(<MoveAnyway id={7} row={v.rows[0]} note="Wait." />);
+    expect(waiting).toContain('aria-live="polite">Wait.</p>');
   });
 });
 
@@ -166,8 +260,8 @@ describe('review modal styles and flow pins', () => {
       expect(m[0]).not.toMatch(/CopyCommand|CopyButton|Copyable/);
   });
 
-  test('the shared pieces the modal renders have no key handlers, autofocus or Enter (§4.7)', () => {
-    for (const file of ['Facts.tsx', 'CopyCommand.tsx']) {
+  test('the pieces the modal renders have no key handlers, autofocus or Enter (§4.7)', () => {
+    for (const file of ['Facts.tsx', 'CopyCommand.tsx', 'MoveAnyway.tsx']) {
       const c = readFileSync(join(here, file), 'utf8')
         .replace(/\/\*[\s\S]*?\*\//g, '')
         .replace(/\/\/.*$/gm, '');

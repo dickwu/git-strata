@@ -125,8 +125,14 @@ export const copy = {
           : n === 1
             ? 'Approved. Moved 1 session.'
             : `Approved. Moved ${n} sessions.`,
-      subset: (id: number) =>
-        `Selected sessions updated. Proposal ${id} stays waiting for the others.`,
+      oneMoved: (s: string) => `Moved ${s}.`,
+      oneStays: (s: string) => `${s} did not move.`,
+      left: (k: number, id: number) =>
+        k === 1
+          ? `1 session has not moved yet, so proposal ${id} stays waiting.`
+          : `${k} sessions have not moved yet, so proposal ${id} stays waiting.`,
+      closes: (id: number) =>
+        `The daemon closes proposal ${id} by itself once no session is left to move.`,
       skipped: (k: number, id: number) =>
         k === 1
           ? `Approved, but 1 session was skipped, so proposal ${id} stays waiting.`
@@ -172,6 +178,13 @@ export const copy = {
       rowUnknown: '? Unknown',
       conflicts: (n: number) => (n === 1 ? '1 conflict' : `${n} conflicts`),
       checkStatus: 'Check its status before trying again.',
+      cwdHolders: 'Programs have their current folder in this workspace, so it was not moved.',
+      filesOpen: 'Programs have dependency files of this workspace open, so it was not moved.',
+      filesFix: 'quit those programs, then review the proposal again',
+      leftBehind:
+        'These programs are still in the folder that the move replaced. Go back into the workspace with cd in each shell, and restart the others.',
+      fix: 'Fix:',
+      raw: 'What the daemon sent',
       skip: {
         Untracked: 'Does not track this repo',
         AlreadyThere: 'Already on these dependencies',
@@ -180,11 +193,38 @@ export const copy = {
         NotReady: 'Not ready yet',
         OwnChange: 'Has its own dependency edits',
         Drift: 'Has its own dependency edits',
-        OpenFiles: 'Files in the old tree are open',
       } as Record<string, string>,
       ownProposal: (id: number) => `proposal ${id}`,
-      openFile: (path: string, command: string, pid: number | string) =>
-        `${path} (${command}, pid ${pid})`,
+    },
+    /** The programs that use a workspace (lib/inUse.ts). */
+    inUse: {
+      /** By the daemon's name for how a program holds a path, in lower case. */
+      hold: {
+        cwd: 'current folder',
+        fd: 'open file',
+        map: 'loaded file',
+        mapped: 'loaded file',
+      } as Record<string, string | undefined>,
+      processes: (n: number) => (n === 1 ? '1 process' : `${n} processes`),
+      pid: (pid: number | null) => (pid === null ? 'pid unknown' : `pid ${pid}`),
+      more: (n: number) => (n === 1 ? 'And 1 more.' : `And ${n} more.`),
+    },
+    /** The step between "Move anyway…" and the macOS prompt. */
+    anyway: {
+      open: 'Move anyway…',
+      title: (s: string) => `Move ${s} anyway?`,
+      what: 'The move puts a new folder in place of this workspace. These programs stay in the old one, so what they do there no longer reaches the session.',
+      after:
+        'Afterwards, use `cd` to go back into the workspace in each shell, and restart the other programs.',
+      files: 'A program that has dependency files open still stops the move.',
+      promptHeading: 'What happens when you click Move anyway',
+      promptCheck: "If the number is different, or you didn't click Move anyway, cancel it.",
+      terminal: 'Or do it in a terminal:',
+      command: (id: number, s: string) =>
+        `git-strata deps approve ${id} --sessions ${s} --allow-cwd-holders`,
+      back: 'Back',
+      run: 'Move anyway',
+      readFailed: 'Could not read the latest state, so Move anyway is off.',
     },
   },
   palette: {

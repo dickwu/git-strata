@@ -1545,8 +1545,9 @@ other Cwd holders before swapping. Only caller-chain Cwd holds under allow_cwd
 and daemon direct-child Cwd holds are exempt; fd/map protections stay. A child
 exiting mid-scan may produce a transient named refusal. Params stay strict;
 old CLI defaults are safe. CLI retries only explicit unknown-field parser
-rejections, after local checking. GUI approvals have no override and skip held
-sessions. Move warnings distinguish held_old_tree and cwd_stale.
+rejections, after local checking. The desktop app's Approve sends no override and
+skips held sessions; its Move anyway sends allow_cwd_holders for one named session,
+after the same prompt. Move warnings distinguish held_old_tree and cwd_stale.
 
 For cwd-based status selection, staging/retained cwd returns NoSuchSession
 with reason stale_cwd and the live workspace path. An explicit session selector

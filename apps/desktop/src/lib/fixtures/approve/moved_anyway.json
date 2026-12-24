@@ -1,0 +1,71 @@
+{
+  "results": [
+    {
+      "session": "s-qqqqqqqq",
+      "kind": "moved",
+      "report": {
+        "session": "s-qqqqqqqq",
+        "repo": "admin",
+        "from": {
+          "repo": "admin",
+          "tree": "4b825dc600000000000000000000000000000000",
+          "deps": "468343aa00000000000000000000000000000000000000000000000000000000"
+        },
+        "from_head": "3b416ebaa0000000000000000000000000000000",
+        "to": {
+          "repo": "admin",
+          "tree": "4b825dc600000000000000000000000000000000",
+          "deps": "ed8aac1100000000000000000000000000000000000000000000000000000000"
+        },
+        "head": "ed8aac0100000000000000000000000000000000",
+        "dropped": [],
+        "conflicts": [],
+        "lww": [],
+        "uncarried": [],
+        "checkpoint": 7,
+        "old_tree": "/v/sessions/s-qqqqqqqq/.strata-tmp-move-admin-9",
+        "warnings": [
+          {
+            "reason": "cwd_stale",
+            "holders": [
+              {
+                "pid": 812,
+                "command": "zsh",
+                "path": "/v/sessions/s-qqqqqqqq/.strata-tmp-move-admin-9",
+                "hold": "Cwd"
+              }
+            ],
+            "old_tree": "/v/sessions/s-qqqqqqqq/.strata-tmp-move-admin-9"
+          },
+          {
+            "reason": "held_old_tree",
+            "holders": [
+              {
+                "pid": 4310,
+                "command": "node",
+                "path": "/v/sessions/s-qqqqqqqq/.strata-tmp-move-admin-9/apps/web/dev.log",
+                "hold": "Fd"
+              }
+            ],
+            "old_tree": "/v/sessions/s-qqqqqqqq/.strata-tmp-move-admin-9"
+          }
+        ]
+      }
+    }
+  ],
+  "proposal": {
+    "id": 22,
+    "repo": "admin",
+    "created": "2026-10-28T15:46:00Z",
+    "origin": {
+      "kind": "Main"
+    },
+    "state": {
+      "kind": "Pending"
+    },
+    "from": "468343aa00000000000000000000000000000000000000000000000000000000",
+    "to": "ed8aac1100000000000000000000000000000000000000000000000000000000",
+    "from_inputs": "i1",
+    "to_inputs": "i2"
+  }
+}

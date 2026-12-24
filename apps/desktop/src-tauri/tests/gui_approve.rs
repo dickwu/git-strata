@@ -1,7 +1,7 @@
 //! gui-approve (D1 Option A, D2=b): the `deps_approve` write against a
 //! fake daemon on a temporary socket (never the live one). The requests
-//! sent, the `[]` refusal before any I/O, the single-flight slot, no
-//! deadline, and the broken-connection error. No real proposal is touched.
+//! sent, the refusals before any I/O, the single-flight slot, no deadline,
+//! and the broken-connection error. No real proposal is touched.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -34,7 +34,10 @@ struct Fake {
 
 /// A core-shaped lowercase hex id (TreeOid/CommitOid 40, DepsSetId 64).
 fn hex(digit: u8, len: usize) -> String {
-    char::from_digit(u32::from(digit), 16).unwrap().to_string().repeat(len)
+    char::from_digit(u32::from(digit), 16)
+        .unwrap()
+        .to_string()
+        .repeat(len)
 }
 
 fn moved_reply(id: &Value, proposal: &Value) -> Value {
@@ -125,7 +128,7 @@ fn rt() -> tokio::runtime::Runtime {
 fn approve_sends_the_proposal_and_null_sessions_only() {
     let fake = Fake::start(Mode::Moved);
     let d = Daemon::new(fake.socket.clone());
-    let got = rt().block_on(d.deps_approve(22, None)).unwrap();
+    let got = rt().block_on(d.deps_approve(22, None, false)).unwrap();
     assert_eq!(got["results"][0]["kind"], "moved");
     assert_eq!(got["proposal"]["id"], 22);
     let reqs = fake.requests();
@@ -144,34 +147,54 @@ fn approve_sends_the_proposal_and_null_sessions_only() {
 fn approve_sends_a_named_list_as_is() {
     let fake = Fake::start(Mode::Moved);
     let d = Daemon::new(fake.socket.clone());
-    rt().block_on(d.deps_approve(5, Some(vec!["s-aaaaaaaa".into(), "s-bbbbbbbb".into()])))
-        .unwrap();
+    let list = vec!["s-aaaaaaaa".to_string(), "s-bbbbbbbb".to_string()];
+    rt().block_on(d.deps_approve(5, Some(list), false)).unwrap();
     assert_eq!(
         fake.requests()[0]["params"],
         json!({ "proposal": 5, "sessions": ["s-aaaaaaaa", "s-bbbbbbbb"] })
     );
 }
 
-/// gui.md §5.4 item 3: `[]` is refused before any socket I/O; so are id 0
-/// and an empty session id.
+/// "Move anyway": the CLI's `--allow-cwd-holders` for the one session named,
+/// and no other field with it.
+#[test]
+fn move_anyway_names_its_session_and_what_may_be_left_behind() {
+    let fake = Fake::start(Mode::Moved);
+    let d = Daemon::new(fake.socket.clone());
+    let one = Some(vec!["s-aaaaaaaa".to_string()]);
+    rt().block_on(d.deps_approve(5, one, true)).unwrap();
+    assert_eq!(
+        fake.requests()[0]["params"],
+        json!({ "proposal": 5, "sessions": ["s-aaaaaaaa"], "allow_cwd_holders": true })
+    );
+}
+
+/// gui.md §5.4 item 3: `[]` is refused before any socket I/O; so are id 0,
+/// an empty session id, and "Move anyway" for any number of sessions but one.
 #[test]
 fn approve_refuses_bad_input_before_any_io() {
     let fake = Fake::start(Mode::Moved);
     let d = Daemon::new(fake.socket.clone());
     let rt = rt();
-    for (proposal, sessions, reason) in [
-        (3, Some(vec![]), "empty_sessions"),
-        (0, None, "bad_proposal"),
-        (3, Some(vec!["".to_string()]), "bad_session"),
+    let two = vec!["s-aaaaaaaa".to_string(), "s-bbbbbbbb".to_string()];
+    for (proposal, sessions, anyway, reason) in [
+        (3, Some(vec![]), false, "empty_sessions"),
+        (0, None, false, "bad_proposal"),
+        (3, Some(vec!["".to_string()]), false, "bad_session"),
+        (3, None, true, "one_session"),
+        (3, Some(vec![]), true, "empty_sessions"),
+        (3, Some(two), true, "one_session"),
     ] {
-        let e = rt.block_on(d.deps_approve(proposal, sessions)).unwrap_err();
+        let e = rt
+            .block_on(d.deps_approve(proposal, sessions, anyway))
+            .unwrap_err();
         assert_eq!(e.code, "InvalidInput");
         assert_eq!(e.reason(), Some(reason));
     }
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(*fake.connects.lock().unwrap(), 0);
     assert!(fake.requests().is_empty());
-    assert!(approve_params(1, Some(vec![])).is_err());
+    assert!(approve_params(1, Some(vec![]), false).is_err());
 }
 
 /// No deadline on the write (the prompt alone may wait 60 s), and one
@@ -184,7 +207,7 @@ fn approve_has_no_deadline_and_one_flight() {
     let rt = rt();
     let first = {
         let d = d.clone();
-        rt.spawn(async move { d.deps_approve(7, None).await })
+        rt.spawn(async move { d.deps_approve(7, None, false).await })
     };
     // Wait for the request to reach the fake.
     for _ in 0..200 {
@@ -194,7 +217,7 @@ fn approve_has_no_deadline_and_one_flight() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(fake.requests().len(), 1);
-    let e = rt.block_on(d.deps_approve(7, None)).unwrap_err();
+    let e = rt.block_on(d.deps_approve(7, None, false)).unwrap_err();
     assert_eq!(e.code, "Busy");
     assert_eq!(e.reason(), Some("request_in_flight"));
     // Well past the read deadline, the approve is still waiting.
@@ -208,7 +231,7 @@ fn approve_has_no_deadline_and_one_flight() {
     assert_eq!(got["results"][0]["session"], "s-aaaaaaaa");
     // The slot is free again.
     fake.release.send(()).unwrap();
-    let again = rt.block_on(d.deps_approve(8, None)).unwrap();
+    let again = rt.block_on(d.deps_approve(8, None, false)).unwrap();
     assert_eq!(again["proposal"]["id"], 8);
 }
 
@@ -218,7 +241,7 @@ fn approve_has_no_deadline_and_one_flight() {
 fn approve_broken_connection_is_unknown() {
     let fake = Fake::start(Mode::Close);
     let d = Daemon::new(fake.socket.clone());
-    let e = rt().block_on(d.deps_approve(9, None)).unwrap_err();
+    let e = rt().block_on(d.deps_approve(9, None, false)).unwrap_err();
     assert_eq!(e.code, "Unknown", "{e:?}");
     assert_eq!(fake.requests().len(), 1);
 }

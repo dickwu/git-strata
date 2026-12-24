@@ -102,9 +102,10 @@ shell out does not enable it. Exit or cd that parent out, or explicitly use
 that parent is intentional (preserve any other request flags); then re-enter
 the live workspace.
 Other cwd holders are refused unless `--allow-cwd-holders` is given. The same
-holder override exists for `deps approve` and `deps propose --switch`; GUI
-approvals skip held sessions. Fd-only holders outside dependency directories
-may move with `held_old_tree`; overridden/racing cwd holders produce `cwd_stale`.
+holder override exists for `deps approve` and `deps propose --switch`. An approval
+in the desktop app skips held sessions; the human can then pick **Move anyway**
+for each one there. Fd-only holders outside dependency directories may move with
+`held_old_tree`; overridden/racing cwd holders produce `cwd_stale`.
 Neither flag bypasses dependency-file or mapped-file protections.
 
 Status defaults to 30 seconds (120 with `--all`); sync defaults to 600 seconds,
