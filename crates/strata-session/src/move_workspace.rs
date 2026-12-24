@@ -132,6 +132,8 @@ pub(crate) struct Prepared<'p> {
     pub(crate) carried: Option<Carried>,
     /// Seed caches that the swap renames into the new tree.
     pub(crate) grafts: Vec<RepoPath>,
+    /// Files that a build has to take for changed.
+    pub(crate) renewed: Vec<RepoPath>,
     pub(crate) consume: Option<u64>,
     pub(crate) started: SystemTime,
     /// What nothing in the workspace may be newer than, except in an
@@ -732,12 +734,16 @@ impl Sessions<'_> {
             };
             write_carried(&old_admin, n, &out.carried, &grafted);
             strata_apfs::check_walk_stop()?;
+            // As late as the index of the new tree allows: it is written next and
+            // records these times.
+            let renewed =
+                crate::file_times::renew(&staging, &ws.path, &old.manifest, &new.manifest)?;
             git.attach_worktree(&shadow, n, &head, &staging, &ws.path)?;
             strata_apfs::full_fsync(&strata_apfs::open_rooted(&root, &rp(sname.clone()))?)?;
             strata_apfs::full_fsync(&strata_apfs::open_root(&root)?)?;
-            Ok((rebased, retained, out, ignorecase))
+            Ok((rebased, retained, out, renewed, ignorecase))
         })();
-        let (rebased, retained_generated, carry, ignorecase) = match prepared {
+        let (rebased, retained_generated, carry, renewed, ignorecase) = match prepared {
             Ok(x) => x,
             Err(e) => return Err(self.prepare_failed(&mv, "prepare", e)),
         };
@@ -760,6 +766,7 @@ impl Sessions<'_> {
             uncarried: carry.uncarried.into_iter().collect(),
             carried: Some(carry.carried),
             grafts: carry.grafts,
+            renewed,
             consume,
             started,
             baseline: auto,
@@ -1027,6 +1034,9 @@ impl Sessions<'_> {
             Err(e) if is_stop(&e) => return Err(e),
             Err(_) => Some(staging.clone()),
             Ok(()) => {
+                // A build that ran before the swap has seen the old files, but it can
+                // have ended after the first stamp, and nothing has to show that.
+                let _ = crate::file_times::touch(ws, &p.renewed);
                 let held = match strata_deps::open_files(staging) {
                     Ok(holders) => {
                         old_holders = holders;

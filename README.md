@@ -782,7 +782,10 @@ by renaming them, so their size does not slow it down. Other ignored directories
 cloned and then checked file by file. So is a cache in such a directory
 (`.next/cache` where git ignores `.next`), a cache in a dependency directory
 (`node_modules/.cache`), and one with files in it that git tracks. List large build
-output in `seed_caches`.
+output in `seed_caches`. The files that main changed get the time of the move, so
+that cargo and make build from them again. Cargo can also build the repo's own crates
+again: the other files have the time at which the new base was made, which can be
+later than your last build.
 
 When the publish changed install inputs (`package.json`, `bun.lock`), the repo's effective
 `sync.deps` policy controls dependency replacement. In `apply` mode, an eligible

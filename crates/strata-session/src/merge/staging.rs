@@ -104,6 +104,7 @@ impl<'a> Sessions<'a> {
             uncarried: Vec::new(),
             carried: None,
             grafts: Vec::new(),
+            renewed: Vec::new(),
             consume: None,
             started,
             baseline: Some(baseline),

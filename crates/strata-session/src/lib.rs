@@ -27,6 +27,7 @@ pub mod conflict_retry;
 pub mod cwd;
 mod dispatch;
 mod failed_move;
+mod file_times;
 mod fork;
 mod graft;
 mod hidden;
