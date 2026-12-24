@@ -296,7 +296,7 @@ mod tests {
     /// A helper that made itself a daemon is not ended with its check.
     #[test]
     fn what_an_earlier_check_left_behind_is_not_in_the_output() {
-        let dir = Dir::new("left");
+        let dir = Dir::new("behind");
         // The check ends once its helper is out of its group and has printed.
         let helper = r#"exec perl -MPOSIX -e '
             if (fork) { select undef, undef, undef, 0.05 until -e "beats"; exit }
