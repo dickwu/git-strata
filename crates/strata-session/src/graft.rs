@@ -31,29 +31,31 @@ pub(crate) fn candidates(cfg: &RepoConfig, tracked: &[RepoPath], fold: bool) -> 
         .collect()
 }
 
-/// What a move renamed out of its old tree. It is kept with the carry record,
-/// for everyone who later asks what changed in that tree.
+/// What a move did with the seed caches in its old tree. It is kept with the
+/// carry record, for everyone who later asks what changed in that tree.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Grafted {
     /// The caches that are in the new tree now.
     pub caches: BTreeSet<String>,
     /// The directories they were in, each with the ctime the rename left.
     pub parents: BTreeMap<String, i128>,
+    /// The caches that are in the old tree, as all of them are until the swap.
+    /// Any build makes them again, so nothing in them counts as a change.
+    pub left: Vec<RepoPath>,
 }
 
 /// Right after the swap: renames each of `caches` from the tree `old` into
-/// the tree `new`, both in `root`. Returns what it did, and the caches that
-/// stay in the old tree: where a build has already started a new one, or the
-/// rename is refused. `m0_ns` is the newest ctime the old tree may show.
+/// the tree `new`, both in `root`. A cache stays in the old tree where a build
+/// has already started a new one, and where the rename is refused. `m0_ns` is
+/// the newest ctime the old tree may show.
 pub(crate) fn graft(
     root: &Path,
     old: &str,
     new: &str,
     caches: &[RepoPath],
     m0_ns: i128,
-) -> (Grafted, Vec<RepoPath>) {
+) -> Grafted {
     let mut done = Grafted::default();
-    let mut left = Vec::new();
     for cache in caches {
         let name = cache.as_str();
         let from = rp(format!("{old}/{name}"));
@@ -68,10 +70,10 @@ pub(crate) fn graft(
             }
             // Removed since the carry saw it: there is nothing to take over.
             Err(_) if matches!(lstat(&root.join(from.as_str())), Ok(None)) => {}
-            Err(_) => left.push(cache.clone()),
+            Err(_) => done.left.push(cache.clone()),
         }
     }
-    (done, left)
+    done
 }
 
 impl Grafted {
@@ -98,6 +100,7 @@ impl Grafted {
     /// The paths of `changed` (`activity::changed_since` of the old tree at
     /// `tree`) that something other than the graft changed.
     pub(crate) fn others(&self, tree: &Path, mut changed: Vec<String>) -> Vec<String> {
+        changed.retain(|path| !self.left.iter().any(|c| under(path, c.as_str(), false)));
         changed.retain(|path| match lstat(&tree.join(path)) {
             Ok(None) => !self.caches.contains(path),
             Ok(Some(md)) => self.parents.get(path) != Some(&ctime_ns(&md)),

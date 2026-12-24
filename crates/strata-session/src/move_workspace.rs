@@ -726,7 +726,11 @@ impl Sessions<'_> {
             )?;
             // Review P1-14: what the carry took and when, next to the old
             // tree's admin dir, for later judgements of the kept old tree.
-            write_carried(&old_admin, n, &out.carried, &Grafted::default());
+            let grafted = Grafted {
+                left: out.grafts.clone(),
+                ..Default::default()
+            };
+            write_carried(&old_admin, n, &out.carried, &grafted);
             strata_apfs::check_walk_stop()?;
             git.attach_worktree(&shadow, n, &head, &staging, &ws.path)?;
             strata_apfs::full_fsync(&strata_apfs::open_rooted(&root, &rp(sname.clone()))?)?;
@@ -937,7 +941,7 @@ impl Sessions<'_> {
 
         // ---- Phase E: the swap.
         let mut phase = "swap";
-        let (mut grafted, mut left) = (Grafted::default(), Vec::new());
+        let mut grafted = Grafted::default();
         let swapped = (|| -> Result<()> {
             observed.step("swap");
             self.store.set_move_phase(session, name, n, "swap")?;
@@ -952,7 +956,7 @@ impl Sessions<'_> {
                 // First of all: a build that starts now looks for its cache.
                 self.seams.hit("move.graft", Some(name))?;
                 let m0_ns = p.baseline.map_or(i128::MAX, |b| b.m0_ns.into());
-                (grafted, left) = crate::graft::graft(root, sname, name.as_str(), &p.grafts, m0_ns);
+                grafted = crate::graft::graft(root, sname, name.as_str(), &p.grafts, m0_ns);
                 if let Some(carried) = &p.carried {
                     write_carried(old_admin, n, carried, &grafted);
                 }
@@ -1007,6 +1011,13 @@ impl Sessions<'_> {
             }
             return Err(err);
         }
+        // What stayed behind is nowhere else, so the old tree is kept. Recorded
+        // before anyone judges that tree: after a crash a worker does, and it could
+        // take the tree away.
+        let holds_more = !uncarried.is_empty() || !grafted.left.is_empty();
+        if holds_more {
+            let _ = self.store.set_old_tree(session, name, n, staging);
+        }
 
         // ---- Phase F: the old tree (now at S). Failures here only show in
         // `old_tree` and status.
@@ -1060,7 +1071,8 @@ impl Sessions<'_> {
                         !v.is_empty()
                     }
                 };
-                let unchanged = !unjudged
+                let unchanged = !holds_more
+                    && !unjudged
                     && !late
                     && self.tree_matches(session, name, cfg, staging, old, entries)
                     && untouched(
@@ -1074,15 +1086,14 @@ impl Sessions<'_> {
                         *started,
                     );
                 unjudged |= strata_apfs::walk_stopped();
-                let holds_more = !uncarried.is_empty() || !left.is_empty();
-                if !held && unchanged && !unjudged && !holds_more {
+                if !held && unchanged && !unjudged {
                     let gone = self.store.retire_dir(staging).is_ok() && {
                         let _ = self.retire_present(old_admin);
                         true
                     };
                     if gone { None } else { Some(staging.clone()) }
                 } else {
-                    if holds_more || (!unjudged && !unchanged) {
+                    if !holds_more && !unjudged && !unchanged {
                         let _ = self.store.set_old_tree(session, name, n, staging);
                     }
                     Some(staging.clone())
@@ -1108,7 +1119,7 @@ impl Sessions<'_> {
         Ok(Swapped {
             old_tree,
             old_holders,
-            left,
+            left: grafted.left,
         })
     }
 
@@ -1231,13 +1242,15 @@ impl Sessions<'_> {
         if !self.tree_matches(&i.session, &i.repo, cfg, &path, &base, &cp.entries) {
             return Ok(false);
         }
-        let d = self.deps_dirs(&i.repo, cfg, &[&cp.base.deps, &i.to.deps])?;
+        let mut d = self.deps_dirs(&i.repo, cfg, &[&cp.base.deps, &i.to.deps])?;
         let fold = self
             .git(&i.repo)?
             .read_index(&path)
             .map(|x| x.ignorecase)
             .unwrap_or(false);
-        let carried = self.carry_record(i)?.map(|r| r.carried);
+        let record = self.carry_record(i)?;
+        d.extend(record.iter().flat_map(|r| r.grafted.left.iter().cloned()));
+        let carried = record.map(|r| r.carried);
         Ok(untouched(
             &path,
             &base,
@@ -1451,14 +1464,17 @@ struct CarriedRecord {
 }
 
 /// Best effort: without the record, later judgements hold every ignored
-/// entry to the move's start (stricter, never looser).
+/// entry to the move's start (stricter, never looser). The move writes it again
+/// after the renames, and whatever ends that write leaves the earlier one.
 fn write_carried(admin: &Path, n: u64, carried: &Carried, grafted: &Grafted) {
     if let Ok(body) = serde_json::to_vec(&CarriedRecord {
         n,
         carried: carried.clone(),
         grafted: grafted.clone(),
     }) {
-        let _ = std::fs::write(admin.join(CARRIED_FILE), body);
+        let new = admin.join(format!("{CARRIED_FILE}.new"));
+        let _ = std::fs::write(&new, body)
+            .and_then(|()| std::fs::rename(&new, admin.join(CARRIED_FILE)));
     }
 }
 

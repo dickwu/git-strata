@@ -916,8 +916,8 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
 
 **阶段 F：旧树。** 交换已经持久；这一阶段（`old_tree`）的失败不改变移动的结果，只反映在 `MoveReport.old_tree` 与 `status` 里。
 
-19. 旧树现在在 `S`，它的 gitfile 仍指向旧管理目录 `worktrees/<旧代数>/`。`holders = deps::open_files(S)`；`unchanged` 指 `overlay::reconcile_full`（`ws.root = S`，基线 `old`）的条目与 `cp` 的条目相同。另外（review P1-14，D55）旧树里每个被 ignore 的条目都要还是携带取走时的样子：携带记下每个带走的条目（整块克隆的目录覆盖其下全部）取走前那一刻的时间，旧树里这样的条目 ctime 或 mtime 不早于它、或者是没被带走的新条目，就不算 `unchanged`。第 16 步的改名自己造成的变化（缓存不在了、它的上级目录换了 ctime）不算改动。`holders` 为空、`unchanged` 为真、`uncarried` 为空 → `retire_dir(S)`（store 第 5 行：`Done` 意图的 staging）与 `retire_dir(worktrees/<旧代数>)`（第 6 行），`old_tree = None`。否则把旧树留在原地，`old_tree = Some(S)` [我的决定 D35]：
-    - `uncarried` 非空或 `unchanged` 为假（旧树里有新树没有的东西）：`set_old_tree(session, &name, n, &S)`。这样的旧树以后不被自动收走（`retained = true`），随 `remove` 一起退役。
+19. 旧树现在在 `S`，它的 gitfile 仍指向旧管理目录 `worktrees/<旧代数>/`。`holders = deps::open_files(S)`；`unchanged` 指 `overlay::reconcile_full`（`ws.root = S`，基线 `old`）的条目与 `cp` 的条目相同。另外（review P1-14，D55）旧树里每个被 ignore 的条目都要还是携带取走时的样子：携带记下每个带走的条目（整块克隆的目录覆盖其下全部）取走前那一刻的时间，旧树里这样的条目 ctime 或 mtime 不早于它、或者是没被带走的新条目，就不算 `unchanged`。第 16 步的改名自己造成的变化（缓存不在了、它的上级目录换了 ctime）不算改动。`uncarried` 不为空时旧树反正要留，不做这次比较。`holders` 为空、`unchanged` 为真、`uncarried` 为空 → `retire_dir(S)`（store 第 5 行：`Done` 意图的 staging）与 `retire_dir(worktrees/<旧代数>)`（第 6 行），`old_tree = None`。否则把旧树留在原地，`old_tree = Some(S)` [我的决定 D35]：
+    - `uncarried` 非空或 `unchanged` 为假（旧树里有新树没有的东西）：`set_old_tree(session, &name, n, &S)`；`uncarried` 非空时在判定之前就记下，这期间崩溃也不会让后台 worker 把它收走。这样的旧树以后不被自动收走（`retained = true`），随 `remove` 一起退役。
     - 只因为有进程持有：不记 `old_tree`。`Done` 意图的 `staging` 还在，`status` 照样报出它（`retained = false`），以后的移动在它没人持有、也没被改过时收走它（第 20 步）。
 
     留在原地而不改名，是为了交换之后不再添一步可能半途而废的目录操作；`S` 由 `Done` 意图点名，`retire_dir` 随时拿得走它。
@@ -943,7 +943,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
    - 遍历之后、克隆之前源变了（与 agent 的写并发），不算移动失败：不见了（`NoSuchPath`）就跳过，没有东西要带；种类变了（apfs 在克隆之前给 `IsDirectory`、`NotFile` 或 `NotDirectory`，即 `CloneKind` 对不上；符号链接是 `attrs_of` 读到的不再是符号链接）或某一级上级成了符号链接（`attrs_of` 与 `clone_from_rooted` 都给 `NotDirectory`），就记进 `uncarried`，它留在旧树里（module-rulings "clone_from_rooted states its source kind"、"A symlink is recreated, never cloned"）。从不从会话之外复制东西进来。apfs 在克隆之前拒绝，所以这时临时名下什么都没有。测试在遍历之后停住造出这种竞争（接缝位置 `move.carry`，§3）。
    - 克隆把源的 `uchg`、`uappnd` 旗标与扩展属性原样带到临时名上（apfs 不清旗标）。`Attrs` 不带旗标，第 2 步看不出来；带 `uchg` 或 `uappnd` 的条目在放到位的那次改名上得 `EPERM`，apfs 归为 `ReadOnly`，按第 13 步的具名失败处理：移动被拒绝，暂存退役（临时名在暂存里一起退役，store 的 gc 用 `remove_tree_rooted` 清掉旗标再删），`detail.path` 指出这个条目。session 不替人清旗标 [我的决定 D34]。session 自己也从不改任何条目的 mode 与 mtime：种子、基线暂存、移动暂存与携带都是克隆或新建，元数据照来源。所以 module-rulings "Metadata changes through a handle go through apfs::set_file_meta" 不涉及 session 自己的写，session 不调 `set_file_meta`。
 3. 嵌套在依赖目录里的种子缓存（`deps::nested_seed_caches(cfg)`，如 `node_modules/.cache`）在第 1 步被剪掉了，单独按第 2 步的规则携带。依赖目录本身来自新依赖集，不携带；dev-link 下一次运行时会重新镜像 `node_modules/@inter/*`。
-4. 其余的种子缓存不克隆，交换之后改名带走（第 16 步；下文 “Seed caches change trees by rename”）。`S` 里在缓存的路径上已经有东西时不往下走，整个缓存记进 `uncarried`。里面有被跟踪文件的缓存仍按第 2 步克隆。
+4. 其余的种子缓存不克隆，交换之后改名带走（第 16 步；下文 “Seed caches change trees by rename”）。里面有被跟踪文件的缓存仍按第 2 步克隆，不论是会话的 commit 还是新 main 跟踪着它；后一种情形 `S` 里已经有那个目录，改名合不到一起。
 
 携带不进 blob store [我的决定 D34]：被 ignore 的内容可能是几百 GB 的构建产物，逐个文件存成 blob 再取回来，要把它们全部读一遍、算一遍哈希，还把构建产物塞进 blob store。module-rulings "Carry is not a capture" 改正了增补 8 把"session 的携带"列在 `put_blob_rooted` 之下的说法：携带是把旧工作区的条目克隆进新树，不是往 store 里捕获；`put_blob_rooted` 的调用方只是往 store 里捕获的（见 store.md §3 的调用方表）。从工作区读时不跟随符号链接，由 `clone_from_rooted` 与 `attrs_of` 本身保证。
 
@@ -1633,8 +1633,11 @@ files. Whoever still writes to one writes to the new tree, and the old tree has
 nothing of it to look through.
 
 Which caches: a directory that nothing is tracked in at the workspace's commit
-and that no dependency directory contains (`graft::candidates`). The carry
-clones the others as before.
+and that no dependency directory contains (`graft::candidates`), unless the new
+main tracks a file in it, so that the new tree has the directory already. The
+carry clones the others as before. Of the three default caches it renames only
+`src-tauri/target`: `node_modules/.cache` is in a dependency directory, and
+where git ignores `.next` as a whole, that is cloned with the cache in it.
 
 - **The scope.** `activity_scope` skips these caches like dependency directories.
   It uses the same rule as the carry: a late write to a clone that no walk goes
@@ -1657,13 +1660,21 @@ clones the others as before.
   after it (`grafted`), and Phase F and the old-tree worker leave out exactly
   that change. The directory is not recorded if somebody else changed it too:
   its ctime was already newer than the baseline, or its link count, which on
-  APFS counts all entries, is not one less than before.
+  APFS counts all entries, is not one less than before. Each write of the record
+  replaces the file whole, so a failed one leaves what was there.
 - **A cache that stays.** The rename never replaces anything. If a build has
-  already made its cache anew in the new tree, or the new base has a tracked
-  file in it, the old cache stays in the old tree. The report lists it in
-  `uncarried`, and the old tree is retained.
-- **A crash** between the swap and the rename leaves the usual `Unknown` scene.
-  After Accept the caches are in the retained old tree.
+  already made its cache anew in the new tree, or the rename is refused, the old
+  cache stays in the old tree. The report and the reply of `sync` list it in
+  `uncarried`, and the old tree is retained: the store has it before anybody judges
+  that tree. Only a crash in the moment between the record of the move and this one
+  loses the cache, with the old tree. The carry record names such a cache too
+  (`left`), and nothing in it counts as a change of that tree: `rm` does not ask for
+  `--discard` because of something that any build makes again.
+- **A crash** between the swap and the first rename leaves the usual `Unknown` scene.
+  After Accept the caches are in the retained old tree. Until the swap the
+  record has all of them in `left`, so `rm` is free here as well. If the crash comes
+  after a rename and before the record of it, the directory which that cache was in
+  counts as changed, and `rm` asks for `--discard`.
 
 Old trees of moves made by 0.3.18 or earlier have no `grafted` record and are
 judged as before. Merges clone the whole workspace and rename nothing.

@@ -12,7 +12,7 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use strata_deps::InstallEnv;
@@ -854,6 +854,28 @@ pub fn detail_str<'a>(e: &'a StrataError, key: &str) -> Option<&'a str> {
 
 pub fn reason(e: &StrataError) -> Option<&str> {
     detail_str(e, "reason")
+}
+
+/// A process that has `dir` as its working directory until it is dropped.
+pub struct Holder(Child);
+
+impl Holder {
+    pub fn cwd(dir: &Path) -> Holder {
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("300").current_dir(dir).stdin(Stdio::null());
+        let holder = Holder(sleep.spawn().unwrap());
+        while strata_deps::open_files(dir).unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        holder
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 pub fn mkfifo(p: &Path) {

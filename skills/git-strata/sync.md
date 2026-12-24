@@ -209,6 +209,7 @@ checks, checkpoint, then publish. Read these per-repo reply fields:
 | `regenerable_kept` | Paths kept by this move under the pinned `rm.regenerable` policy. |
 | `retained_generated` | All outstanding generated files, including earlier moves. Regenerate and verify before using the repo's `fix`. |
 | `accepted_diverged` | Base-only commits (`head`, `subject`) that the workspace left because the human approved `--accept-diverged`; report them to the human. Never initiate a chain recovery or that acceptance yourself. |
+| `uncarried` | Ignored paths that the move could not take along. They are only in `old_tree`, which is kept for them. A build makes a cache (`target/`) again; copy anything else that you still need. |
 | `old_tree` | Path of a retained previous workspace, or null. It can contain open handles, late writes or uncarried content. Re-enter the live workspace and restart only your processes; preserve the old tree and report any remaining work. |
 
 ## Waiting states

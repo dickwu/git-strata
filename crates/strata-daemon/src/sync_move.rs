@@ -611,7 +611,7 @@ fn sync_one(
             let mut out = json!({"result":if reason.is_some(){"source_only"}else{"moved"},
                 "from":{"head":moved.from_head,"deps":moved.from.deps},"to":{"head":head,"deps":target.deps},
                 "resolved":req.resolved,"kept":req.keep,"whole_file":whole_file,"lww":moved.lww,"regenerable_kept":kept,
-                "old_tree":moved.old_tree,"warnings":moved.warnings});
+                "uncarried":moved.uncarried,"old_tree":moved.old_tree,"warnings":moved.warnings});
             // The move consumed its saved report. Acknowledgement now names
             // just the retained generated paths, without the old binding.
             regeneration_step(&mut out, &req.session, repo, &head, &moved.retained_generated, &[]);

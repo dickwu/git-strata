@@ -778,9 +778,11 @@ reserved. After a longer break, `sync` before you publish: checks that need a
 sibling repo use this session's own copy of it.
 
 A move takes the session's `seed_caches` (build caches such as `target/`) along
-by renaming them, so their size does not slow it down. Other ignored
-directories are cloned and then checked file by file. List large build output in
-`seed_caches`.
+by renaming them, so their size does not slow it down. Other ignored directories are
+cloned and then checked file by file. So is a cache in such a directory
+(`.next/cache` where git ignores `.next`), a cache in a dependency directory
+(`node_modules/.cache`), and one with files in it that git tracks. List large build
+output in `seed_caches`.
 
 When the publish changed install inputs (`package.json`, `bun.lock`), the repo's effective
 `sync.deps` policy controls dependency replacement. In `apply` mode, an eligible

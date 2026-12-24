@@ -31,7 +31,8 @@ pub(crate) struct Carry<'a> {
     pub deps_dirs: Vec<&'a str>,
     /// Seed caches nested inside a dependency directory, carried separately.
     pub nested: Vec<RepoPath>,
-    /// Seed caches that the swap renames instead ([`crate::graft`]).
+    /// Seed caches that the swap renames instead ([`crate::graft`]), where the
+    /// new tree has nothing yet.
     pub grafts: Vec<RepoPath>,
     /// Names compare case-folded (a case-insensitive workspace).
     pub fold: bool,
@@ -306,12 +307,11 @@ impl Carry<'_> {
 
     fn one(&self, keys: &Keys, p: &RepoPath, a: &Attrs) -> Result<Outcome> {
         let is_dir = matches!(a.kind, FileKind::Dir);
-        // Renamed as a whole or not at all: no walk looks for late writes in
-        // it, so a clone of it could miss one.
-        let graft = is_dir && keys.graft.contains(&keys.key(p.as_str()));
         match strata_apfs::attrs_of(self.dst, p) {
+            // Also for a cache in which the new main has a file: a rename
+            // cannot join the two.
             Ok(there) => {
-                return Ok(if matches!(there.kind, FileKind::Dir) && is_dir && !graft {
+                return Ok(if matches!(there.kind, FileKind::Dir) && is_dir {
                     Outcome::Descend
                 } else {
                     Outcome::Uncarried
@@ -334,7 +334,7 @@ impl Carry<'_> {
             return Ok(Outcome::Uncarried);
         }
         self.parents(p)?;
-        if graft {
+        if is_dir && keys.graft.contains(&keys.key(p.as_str())) {
             return Ok(Outcome::Graft);
         }
         let tmp = format!("{CARRY_TEMP_PREFIX}{}", random_hex(8));

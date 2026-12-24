@@ -7,7 +7,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -173,6 +173,21 @@ fn old_tree(ws: &Path) -> PathBuf {
     dir.join(name.unwrap())
 }
 
+/// Where the move that kept the tree `old` wrote down what it did.
+fn record(old: &Path) -> PathBuf {
+    let link = read(old.join(".git"));
+    let admin = link.trim().strip_prefix("gitdir: ").unwrap();
+    Path::new(admin).join("strata-carried.json")
+}
+
+fn chflags(flag: &str, path: &Path) {
+    let done = Command::new("/usr/bin/chflags")
+        .arg(flag)
+        .arg(path)
+        .status();
+    assert!(done.unwrap().success());
+}
+
 fn read(path: PathBuf) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
@@ -180,28 +195,6 @@ fn read(path: PathBuf) -> String {
 fn deferral(error: &StrataError) -> &str {
     let detail = error.detail.as_ref().unwrap();
     detail["defer"]["reason"].as_str().unwrap()
-}
-
-/// A process that has `dir` as its working directory until it is dropped.
-struct Holder(Child);
-
-impl Holder {
-    fn cwd(dir: &Path) -> Holder {
-        let mut sleep = Command::new("/bin/sleep");
-        sleep.arg("300").current_dir(dir).stdin(Stdio::null());
-        let holder = Holder(sleep.spawn().unwrap());
-        while strata_deps::open_files(dir).unwrap().is_empty() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        holder
-    }
-}
-
-impl Drop for Holder {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// A build cache can hold most of a workspace's entries. Here nobody may look
@@ -313,9 +306,47 @@ fn a_kept_old_tree_is_not_held_to_the_caches_that_left_it() {
     }
 }
 
+/// The worker trusts only that record. A daemon that still cloned the caches
+/// has named none in its own.
+#[test]
+fn a_kept_old_tree_is_judged_by_the_record_of_its_move() {
+    for case in ["missing", "torn", "older"] {
+        let mut fx = tool();
+        if case == "older" {
+            fx.cfg_mut("tool").seed_caches.clear();
+        }
+        let b = Behind::new(&fx);
+        let mut holder = None;
+        let report = b.go_with("move.swap", || holder = Some(Holder::cwd(&b.ws)));
+        let old = report.unwrap().old_tree.expect("held");
+        drop(holder);
+        let record = record(&old);
+        let body = read(record.clone());
+        match case {
+            "missing" => fs::remove_file(&record).unwrap(),
+            "torn" => fs::write(&record, &body[..body.len() / 2]).unwrap(),
+            _ => {
+                let mut older: serde_json::Value = serde_json::from_str(&body).unwrap();
+                older.as_object_mut().unwrap().remove("grafted").unwrap();
+                fs::write(&record, older.to_string()).unwrap();
+            }
+        }
+        b.judge(&old);
+        let last = b.judge(&old);
+        if case == "older" {
+            assert_eq!(last, OldTreeOutcome::Retired);
+        } else {
+            let holders = Vec::new();
+            let changed = Some(true);
+            assert_eq!(last, OldTreeOutcome::Kept { holders, changed }, "{case}");
+        }
+    }
+}
+
 /// A build that starts right after the swap makes its cache anew. Neither of
 /// the two is touched, and the old one is not taken away, also not when the
-/// move has no time left to judge the old tree.
+/// move has no time left to judge the old tree. Nothing in it counts as a late
+/// write, so an agent can still remove the session.
 #[test]
 fn a_cache_that_is_already_there_again_is_left_alone() {
     for urgent in [false, true] {
@@ -324,6 +355,8 @@ fn a_cache_that_is_already_there_again_is_left_alone() {
         let new = b.ws.join(".cache/debug/new.o");
         let start = || {
             fx.sb.write(&b.ws, ".cache/debug/new.o", b"new\n");
+            fx.sb
+                .write(&old_tree(&b.ws), ".cache/debug/old.o", b"old\n");
             b.urgent.store(urgent, Ordering::SeqCst);
         };
         let report = b.go_with("move.graft", start).unwrap();
@@ -334,25 +367,72 @@ fn a_cache_that_is_already_there_again_is_left_alone() {
         assert_eq!(read(b.ws.join("src/target").join(UNIT)), "object\n");
         let moves = fx.store().move_intents(&b.id).unwrap();
         assert_eq!(moves.last().unwrap().old_tree, Some(old), "{urgent}");
+        b.sessions.remove(&b.id, false, None).unwrap();
     }
 }
 
-/// Main has begun to track a file in a cache: a rename cannot join the two, and
-/// nobody would notice a late write to a clone.
 #[test]
-fn a_cache_that_the_new_main_has_files_in_stays_in_the_old_tree() {
+fn a_cache_that_cannot_be_renamed_stays_in_the_old_tree() {
     let fx = tool();
-    let b = Behind::by(&fx, &[(".cache/keep", b"tracked\n")]);
+    let b = Behind::new(&fx);
+    chflags("uchg", &b.ws.join(".cache"));
     let report = b.go(Policy::Auto, &b.baseline()).unwrap();
+    let left = report.old_tree.unwrap().join(".cache");
+    chflags("nouchg", &left);
     assert_eq!(report.uncarried, rps(&[".cache"]));
-    let old = report.old_tree.unwrap();
+    assert_eq!(read(left.join(UNIT)), "object\n");
+    assert!(!b.ws.join(".cache").exists());
+    assert_eq!(read(b.ws.join("src/target").join(UNIT)), "object\n");
+}
+
+/// What stayed behind is nowhere else. A crash before the old tree is judged
+/// leaves that to the worker, which would otherwise take the tree away.
+#[test]
+fn a_crash_does_not_give_up_a_cache_that_stayed_behind() {
+    let fx = tool();
+    let b = Behind::new(&fx);
+    chflags("uchg", &b.ws.join(".cache"));
+    let baseline = b.baseline();
+    b.sessions.arm(SessionSeam::StopAt {
+        phase: "move.old_tree".into(),
+    });
+    b.go(Policy::Auto, &baseline).unwrap_err();
+    let old = old_tree(&b.ws);
+    chflags("nouchg", &old.join(".cache"));
+    for _ in 0..2 {
+        let kept = b.judge(&old);
+        assert!(matches!(kept, OldTreeOutcome::Kept { .. }), "{kept:?}");
+    }
     assert_eq!(read(old.join(".cache").join(UNIT)), "object\n");
-    assert_eq!(read(b.ws.join(".cache/keep")), "tracked\n");
-    assert!(!b.ws.join(".cache/debug").exists());
+}
+
+/// Main has begun to track a file in a cache, and a rename cannot join the two.
+/// The rest of the cache is cloned, so a late write to it must be noticed.
+#[test]
+fn a_cache_that_the_new_main_has_files_in_is_cloned() {
+    for late in [false, true] {
+        let fx = tool();
+        let b = Behind::by(&fx, &[(".cache/keep", b"tracked\n")]);
+        let unit = b.ws.join(".cache").join(UNIT);
+        let report = b.go_with("move.swap", || {
+            if late {
+                fs::write(&unit, b"late\n").unwrap();
+            }
+        });
+        let report = report.unwrap();
+        assert_eq!(report.uncarried, []);
+        assert_eq!(read(b.ws.join(".cache/keep")), "tracked\n");
+        assert_eq!(read(unit), "object\n");
+        let kept = report
+            .old_tree
+            .map(|old| read(old.join(".cache").join(UNIT)));
+        assert_eq!(kept.as_deref(), late.then_some("late\n"));
+    }
 }
 
 /// A crash after the swap leaves a scene for a human. With the new tree
-/// accepted, the caches are all in one of the two trees.
+/// accepted, the caches are all in one of the two trees, and neither tree keeps
+/// the session from being removed.
 #[test]
 fn a_crash_after_the_swap_loses_no_cache() {
     for (phase, taken_over) in [("move.graft", false), ("move.pin", true)] {
@@ -375,6 +455,7 @@ fn a_crash_after_the_swap_loses_no_cache() {
         for cache in CACHES {
             assert_eq!(read(tree.join(cache).join(UNIT)), "object\n", "{phase}");
         }
+        s.remove(&id, false, None).unwrap();
     }
 }
 
