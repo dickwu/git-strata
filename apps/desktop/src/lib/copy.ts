@@ -403,6 +403,8 @@ export const copy = {
       last: 'Last delivery',
       /** The daemon keeps its record of a delivery for a day. */
       noLast: 'None in the last 24 hours',
+      /** It could not read that record. */
+      lastNotKnown: 'Not known',
       queued: (n: number) => (n === 1 ? '1 delivery waiting' : `${n} deliveries waiting`),
       outcome: {
         delivered: 'Delivered',
@@ -410,7 +412,7 @@ export const copy = {
         gave_up: 'Gave up',
         expired: 'Expired',
       } as Record<string, string>,
-      /** Nothing went out: the daemon could not read what it signs with. */
+      /** Nothing went out. */
       notSent: 'Not sent',
       http: (status: number) => `HTTP ${status}`,
       why: {
@@ -421,6 +423,7 @@ export const copy = {
         tls: 'the secure connection failed',
         spawn: 'curl did not start',
         other: 'the connection failed',
+        invalid: 'the request could not be built',
       } as Record<string, string>,
       thisSession: 'this session',
       session: (id: string) => `session ${id}`,

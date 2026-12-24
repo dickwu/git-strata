@@ -53,6 +53,9 @@ describe('webhooks', () => {
     };
     expect(title('rejected', 'http_status', 404)).toBe('Rejected: HTTP 404');
     expect(title('rejected', 'credentials')).toBe('Not sent: the key or token could not be read');
+    // `other`: at once when no request could be built, after retries when one got no answer.
+    expect(title('rejected', 'other')).toBe('Not sent: the request could not be built');
+    expect(title('gave_up', 'other')).toBe('Gave up: the connection failed');
     expect(title('gave_up', 'http_status', 503)).toBe('Gave up: HTTP 503');
     expect(title('gave_up', 'timeout')).toBe('Gave up: no answer in time');
     expect(title('expired', 'dns')).toBe('Expired: the host was not found');

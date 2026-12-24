@@ -80,6 +80,19 @@ describe('webhooks in the session detail', () => {
     expect(html).toContain('could not read webhook-outbox.jsonl when it started');
   });
 
+  test('without its record the daemon does not know of a last delivery', () => {
+    const unread = (unavailable: boolean) =>
+      table(
+        reply((hook, all) => {
+          hook.last = null;
+          all.unavailable = unavailable;
+        })
+      );
+    expect(unread(true)).toContain('On Not known');
+    expect(unread(true)).not.toContain('None in the last 24 hours');
+    expect(unread(false)).toContain('On None in the last 24 hours');
+  });
+
   test('the panel is the last one, and an older daemon gets none', () => {
     const headings = (html: string) =>
       [...html.matchAll(/<h2 class="panel-title">([^<]+)<\/h2>/g)].map((m) => m[1]);

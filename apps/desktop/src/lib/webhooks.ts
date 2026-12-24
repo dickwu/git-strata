@@ -34,17 +34,21 @@ export interface DeliveryView {
 
 const words = (id: string) => id.replace(/_/g, ' ');
 
-/** Why it ended like that, in a few words; null when the daemon gave no reason. */
-function why(d: WebhookDelivery): string | null {
-  if (d.http_status !== null) return t.http(d.http_status);
-  return d.error && (t.why[d.error] ?? words(d.error));
-}
+/**
+ * Its error, with the one that the daemon does not tell apart: `other` is given up on after
+ * retries, and rejected at once only when no request could be built (strata-notify `decision`).
+ */
+const errorOf = (d: WebhookDelivery) =>
+  d.outcome === 'rejected' && d.error === 'other' ? 'invalid' : d.error;
 
 /** How a hook's last delivery went, seen from the detail of `session`. */
 export function deliveryView(d: WebhookDelivery, session: string): DeliveryView {
-  const outcome =
-    d.error === 'credentials' ? t.notSent : (t.outcome[d.outcome] ?? words(d.outcome));
-  const cause = why(d);
+  const error = errorOf(d);
+  // Nothing went out: no request, or nothing to sign it with.
+  const unsent = error === 'invalid' || error === 'credentials';
+  const outcome = unsent ? t.notSent : (t.outcome[d.outcome] ?? words(d.outcome));
+  const cause =
+    d.http_status !== null ? t.http(d.http_status) : error && (t.why[error] ?? words(error));
   return {
     ok: d.outcome === 'delivered',
     title: cause ? `${outcome}: ${cause}` : outcome,

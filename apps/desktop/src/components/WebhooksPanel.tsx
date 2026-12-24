@@ -25,7 +25,15 @@ function Events({ events }: { events: readonly string[] }) {
   );
 }
 
-function LastDelivery({ hook, session, now }: { hook: Webhook; session: string; now: Date }) {
+interface LastDeliveryProps {
+  hook: Webhook;
+  session: string;
+  now: Date;
+  /** What it says of a hook without one. */
+  none: string;
+}
+
+function LastDelivery({ hook, session, now, none }: LastDeliveryProps) {
   const v = hook.last && deliveryView(hook.last, session);
   return (
     <>
@@ -43,7 +51,7 @@ function LastDelivery({ hook, session, now }: { hook: Webhook; session: string; 
           <div className="muted">{[v.event, v.about].filter(Boolean).join(' · ')}</div>
         </>
       ) : (
-        <span className="muted">{t.noLast}</span>
+        <span className="muted">{none}</span>
       )}
       {hook.queued > 0 && <div className="muted">{t.queued(hook.queued)}</div>}
     </>
@@ -106,7 +114,14 @@ export function WebhookTable({
           {
             title: t.last,
             key: 'last',
-            render: (_, hook) => <LastDelivery hook={hook} session={session} now={now} />,
+            render: (_, hook) => (
+              <LastDelivery
+                hook={hook}
+                session={session}
+                now={now}
+                none={unavailable ? t.lastNotKnown : t.noLast}
+              />
+            ),
           },
         ]}
       />
@@ -115,22 +130,22 @@ export function WebhookTable({
 }
 
 /**
- * gui.md "Webhooks in the session detail". They belong to the daemon, not to a session: every
- * event goes to each hook that subscribes to it. An older daemon cannot list them: no panel.
+ * gui.md "Webhooks in the session detail". They belong to the daemon, not to a session: the hooks
+ * that subscribe to an event get it whosever it is. An older daemon cannot list them: no panel.
  */
 export function WebhooksPanel({
   session,
   daemon,
-  interval,
+  on,
   now,
 }: {
   session: string;
   daemon: DaemonStatus | undefined;
-  interval: number | false;
+  on: boolean;
   now: Date;
 }) {
   const supported = canShowWebhooks(daemon);
-  const q = useWebhooks(interval, supported);
+  const q = useWebhooks(on && supported);
   if (!supported) return null;
   const webhooks = q.data?.webhooks;
   return (

@@ -113,14 +113,17 @@ export function useDu(interval: number | false) {
   });
 }
 
-/** Only for a daemon that has them (webhooks.ts `canShowWebhooks`), while a detail is open. */
-export function useWebhooks(interval: number | false, supported: boolean) {
+/** Of its own: a session is read far less often from a daemon without `api` (poll.ts). */
+const WEBHOOKS_MS = 10_000;
+
+/** `on`: a detail shows them, and the daemon has them (webhooks.ts `canShowWebhooks`). */
+export function useWebhooks(on: boolean) {
   return useQuery<WebhooksReply>({
     ...base,
     queryKey: ['webhooks'],
     queryFn: () => call<WebhooksReply>('webhooks'),
-    refetchInterval: interval,
-    enabled: interval !== false && supported,
+    refetchInterval: WEBHOOKS_MS,
+    enabled: on,
   });
 }
 

@@ -1695,8 +1695,9 @@ safe drain (§5.9); display activity is not an admission or quiescence proof.
 
 The last panel of a session's detail lists the daemon's webhooks (`components/WebhooksPanel.tsx`,
 model in `src/lib/webhooks.ts`). The title of that window is the ticket, so it is where somebody
-looks up one task. The `[webhooks.<name>]` tables are not a session's, though: every event goes to
-each hook that subscribes to it. The panel says so, and lists them all in every session.
+looks up one task. The `[webhooks.<name>]` tables are not a session's, though: an event goes to each
+hook that subscribes to it, whosever it is, unless a `webhook emit` names the hooks it is for. The
+panel says so, and lists them all in every session.
 
 | Column | Source (`daemon_status.webhooks.hooks[]`) |
 |---|---|
@@ -1704,14 +1705,16 @@ each hook that subscribes to it. The panel says so, and lists them all in every 
 | Endpoint | scheme and host of `url`, the port when it is not the scheme's own, then `/…` |
 | Events | `events`, one per line; an empty list says that the hook gets nothing |
 | State | On or Off, from `enabled` |
-| Last delivery | how it ended with the HTTP status or the reason, when, which event, and whether it was about this session or another; below it the deliveries that wait |
+| Last delivery | how it ended with the HTTP status or the reason, when, which event, and whether it was about this session or another; `Not sent` when nothing could sign it or no request could be built; below it the deliveries that wait |
 
 - **Secrets.** The daemon leaves out the URL after its host, the header values, the key, the token
   and where they are read from (daemon.md "Webhook status"). The app gets none of them, and the
   panel says that they are not shown.
 - **Read.** The `webhooks` command sends `daemon_status{verify:false, webhooks:true}` in a flight of
-  its own, every 10 s while a detail is open. The status poll does not carry it. The daemon keeps
-  the end of a delivery for 24 hours, so an older one reads as none in that time.
+  its own, every 10 s while a detail is open, however often the detail itself is read. The status
+  poll does not carry it. The daemon keeps the end of a delivery for 24 hours, so an older one reads
+  as none in that time. When it could not read its record (`unavailable`), a hook without a delivery
+  says `Not known`.
 - **Older daemon.** Without the feature `daemon_status.webhooks` there is no panel and no request:
   that daemon refuses the field.
 - **No action.** The panel sends nothing. A test message stays `git-strata webhook test`.

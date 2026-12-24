@@ -244,7 +244,7 @@ export function DetailBody({
               />
             )}
           </section>
-          <WebhooksPanel session={id} daemon={daemon} interval={interval} now={now} />
+          <WebhooksPanel session={id} daemon={daemon} on={interval !== false} now={now} />
         </>
       )}
     </div>
