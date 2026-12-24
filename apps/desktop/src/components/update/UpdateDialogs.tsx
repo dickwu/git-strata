@@ -25,6 +25,7 @@ import {
   type UpdateOperation,
 } from '@/lib/update';
 import { describeBlockers } from '@/lib/drainBlockers';
+import { terminalText } from '@/lib/terminalText';
 import {
   BREW_UPGRADE_COMMAND,
   DAEMON_LOG,
@@ -469,6 +470,16 @@ function DrainWork({ state }: { state: Extract<UpdateState, { phase: 'draining' 
   );
 }
 
+/** What the skill command printed, as Terminal shows it in the end. */
+export function SkillOutput({ output, error }: { output: string; error?: boolean }) {
+  const fallback = error ? "Couldn't update the git-strata skill" : 'git-strata skill updated';
+  return (
+    <pre className={css.notes} role={error ? 'alert' : 'status'}>
+      {terminalText(output) || fallback}
+    </pre>
+  );
+}
+
 export interface RecoveryActions {
   start?: () => void;
   rollback?: { version: string; run: () => void };
@@ -662,8 +673,7 @@ export function UpdateProgressContent({
                 setSkillRunning(true);
                 setSkillResult(undefined);
                 try {
-                  const output = await updateSkill();
-                  setSkillResult({ output: output || 'git-strata skill updated' });
+                  setSkillResult({ output: await updateSkill() });
                 } catch (error) {
                   setSkillResult({ output: asGuiError(error).message, error: true });
                 } finally {
@@ -677,11 +687,7 @@ export function UpdateProgressContent({
             <p>Update the git-strata skill from Terminal.</p>
           )}
           <CopyCommand command={SKILL_COMMAND} />
-          {skillResult && (
-            <pre className={css.notes} role={skillResult.error ? 'alert' : 'status'}>
-              {skillResult.output}
-            </pre>
-          )}
+          {skillResult && <SkillOutput {...skillResult} />}
         </div>
       )}
       {hasActions && (

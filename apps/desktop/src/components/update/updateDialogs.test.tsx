@@ -12,6 +12,7 @@ import {
   ConfirmUpdateContent,
   retryableDownload,
   SchemaAcknowledgementContent,
+  SkillOutput,
   UpdateProgressContent,
   OpenAtLoginContent,
   UpdateSettingsContent,
@@ -588,6 +589,27 @@ describe('update progress', () => {
     const fallback = renderToStaticMarkup(<UpdateProgressContent {...progress} state={done} />);
     expect(fallback).toContain('Update the git-strata skill from Terminal');
     expect(fallback).not.toContain('>Update git-strata skill<');
+  });
+
+  test('the skill output reads as Terminal shows it in the end, also after a failure', () => {
+    const frame = (text: string) => `\u001b[1G\u001b[J${text}`;
+    const spinner = `\u001b[?25l◒  Cloning${frame('◐  Cloning')}${frame('◇  Found 1 skill\n')}`;
+    const shown = (output: string, error?: boolean) =>
+      renderToStaticMarkup(<SkillOutput output={output} error={error} />);
+    const box = (role: string, text: string) =>
+      `<pre class="${css.notes}" role="${role}">${text}</pre>`;
+
+    expect(shown(`${spinner}\u001b[?25h✓ Updated git-strata\n`)).toBe(
+      box('status', '◇  Found 1 skill\n✓ Updated git-strata')
+    );
+    expect(shown(`${spinner}✗ Failed to update <b>\n\nError: offline\n`, true)).toBe(
+      box('alert', '◇  Found 1 skill\n✗ Failed to update &lt;b&gt;\n\nError: offline')
+    );
+    // A command that printed nothing a terminal shows still has an answer.
+    expect(shown('\u001b[?25l\u001b[?25h')).toBe(box('status', 'git-strata skill updated'));
+    expect(shown('\n', true)).toBe(box('alert', 'Couldn&#x27;t update the git-strata skill'));
+    const src = readFileSync(join(import.meta.dir, 'UpdateDialogs.tsx'), 'utf8');
+    expect(src).toContain('<SkillOutput {...skillResult} />');
   });
 });
 

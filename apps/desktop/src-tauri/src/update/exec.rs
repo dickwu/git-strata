@@ -120,9 +120,17 @@ impl<'a> Operation<'a> {
                 BUNDLED_DAEMON,
                 vec![flag("--check-config"), config.as_os_str()],
             ),
+            // It draws a spinner even into a pipe, and prints plain lines with
+            // `ACCESSIBLE`. No `CI`: that promises a build machine (frozen
+            // lock files, its own telemetry) and leaves every line of the
+            // spinner behind.
             Self::UpdateSkills => (
-                "/opt/homebrew/bin/npx",
+                "/usr/bin/env",
                 vec![
+                    flag("NO_COLOR=1"),
+                    flag("TERM=dumb"),
+                    flag("ACCESSIBLE=1"),
+                    flag("/opt/homebrew/bin/npx"),
                     flag("skills"),
                     flag("update"),
                     flag("git-strata"),
@@ -374,6 +382,27 @@ pub(super) fn checked(home: &Path, operation: Operation<'_>) -> Result<Vec<u8>, 
     ))
 }
 
+/// `npx skills update` and what it printed, as it came: the dialog renders it
+/// (`src/lib/terminalText.ts`).
+pub(super) fn update_skill(home: &Path) -> Result<String, GuiError> {
+    skill_output(&run(home, Operation::UpdateSkills)?)
+}
+
+/// A failed run names the skill it could not update on stdout and other errors on stderr, so its
+/// message has both, uncut: the first characters may be nothing but a spinner.
+fn skill_output(output: &Output) -> Result<String, GuiError> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() {
+        return Ok(stdout.into_owned());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(GuiError::new(
+        Code::Unknown,
+        format!("{stdout}\n{stderr}"),
+        json!({"reason": "update_exec_failed", "status": output.status.code()}),
+    ))
+}
+
 pub(super) struct FixedRunner;
 
 impl SetupExecutor for FixedRunner {
@@ -565,8 +594,17 @@ mod tests {
                     (daemon, &["--check-config", "/tmp/config.toml"])
                 }
                 Operation::UpdateSkills => (
-                    "/opt/homebrew/bin/npx",
-                    &["skills", "update", "git-strata", "-g"],
+                    "/usr/bin/env",
+                    &[
+                        "NO_COLOR=1",
+                        "TERM=dumb",
+                        "ACCESSIBLE=1",
+                        "/opt/homebrew/bin/npx",
+                        "skills",
+                        "update",
+                        "git-strata",
+                        "-g",
+                    ],
                 ),
                 Operation::BrewUninstallFormula => (
                     "/opt/homebrew/bin/brew",
@@ -610,6 +648,28 @@ mod tests {
                     .collect()
             );
         }
+    }
+
+    #[test]
+    fn a_failed_skill_update_says_why_from_both_streams_uncut() {
+        let run = |script: &str| {
+            let output = Command::new("/bin/sh").args(["-c", script]).output();
+            skill_output(&output.unwrap())
+        };
+        let spinner = "printf '\\033[1G\\033[J* Cloning%.0s' $(seq 1 300)";
+        let error = run(&format!(
+            "{spinner}; echo 'Failed to update git-strata'; echo 'Error: offline' >&2; exit 1"
+        ))
+        .unwrap_err();
+        assert_eq!(error.reason(), Some("update_exec_failed"));
+        assert_eq!(error.detail["status"], 1);
+        assert!(error.message.len() > 2048, "{}", error.message.len());
+        let end = "Failed to update git-strata\n\nError: offline\n";
+        assert!(error.message.ends_with(end), "{:?}", error.message);
+
+        // What a run that worked says on stderr is npm's.
+        let done = run("echo 'Updated git-strata'; echo 'npm notice' >&2");
+        assert_eq!(done.unwrap(), "Updated git-strata\n");
     }
 
     #[test]

@@ -751,6 +751,15 @@ GUI 的 `daemon_restart`、升级与 Move 按以下顺序执行（支持 `config
   `update_state` skips the install preflight (launchctl, codesign,
   `--version`) for such an offer, since it can never be installed from the
   app.
+- **Skill output.** After an install the dialog offers **Update git-strata
+  skill**, which runs `npx skills update git-strata -g`. That tool draws a
+  spinner with cursor codes even into a pipe, so the box shows what a terminal
+  shows in the end (`src/lib/terminalText.ts`): a frame that was written over
+  is gone, and colors, titles and links are dropped. The child gets
+  `NO_COLOR=1`, `TERM=dumb` and `ACCESSIBLE=1` (newer versions then print plain
+  lines). It gets no `CI`: that leaves every line of the spinner behind, and
+  stands for a build machine. A failed run shows its stdout and its stderr,
+  because it names the skill that it could not update on stdout.
 
 The app protects its `update.json` check, Move and transaction records with
 one sibling `update.lock` across read, edit, rename and directory sync. A saved

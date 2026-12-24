@@ -941,11 +941,7 @@ pub(crate) fn start(app: &AppHandle) {
                     return;
                 }
                 let home = app.state::<Arc<Installed>>().home.clone();
-                let result = background(move || {
-                    exec::checked(&home, exec::Operation::UpdateSkills)
-                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                })
-                .await;
+                let result = background(move || exec::update_skill(&home)).await;
                 let _ = app.emit_to(
                     "main",
                     "strata://update-skill-result",
