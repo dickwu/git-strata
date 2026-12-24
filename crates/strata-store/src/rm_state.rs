@@ -60,6 +60,12 @@ pub struct RmAttempt {
     pub detail: Value,
 }
 
+/// The reason of a pending row whose session nobody uses
+/// ([`PendingChange::Idle`]): its move waits until the session is used again.
+/// A row that is given another reason is due since then, not for as long as
+/// its session was idle.
+pub const SESSION_IDLE: &str = "session_idle";
+
 /// Why a pending target was enrolled. Gates and precedence do not depend on it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -538,8 +544,9 @@ impl Store {
                 let detail = to_json(&json!({ "publish": publish }), "detail")?;
                 c.execute(
                     "UPDATE rebase_pending SET head = ?3, tree = ?4, to_deps = NULL, source = 'publish', rev = ?5 + 1, reason = ?6, detail_json = ?7, \
-                     unpushed = (?6 = 'publish_unfinished'), attempts = 0, last_at_ns = ?8, from_tree = ?9, from_deps = ?10 WHERE session = ?1 AND repo = ?2",
-                    params![s, rn, head, tree, r, reason, detail, at, ft, fd],
+                     unpushed = (?6 = 'publish_unfinished'), attempts = 0, last_at_ns = ?8, from_tree = ?9, from_deps = ?10, \
+                     first_at_ns = CASE WHEN reason = ?11 THEN ?8 ELSE first_at_ns END WHERE session = ?1 AND repo = ?2",
+                    params![s, rn, head, tree, r, reason, detail, at, ft, fd, SESSION_IDLE],
                 )
                 .map_err(wp(OP))?;
             }
@@ -630,9 +637,10 @@ impl Store {
             }
             let n = c
                 .execute(
-                    "UPDATE rebase_pending SET reason = ?4, detail_json = ?5, last_at_ns = ?6, attempts = attempts + 1 \
+                    "UPDATE rebase_pending SET reason = ?4, detail_json = ?5, last_at_ns = ?6, attempts = attempts + 1, \
+                     first_at_ns = CASE WHEN reason = ?7 THEN ?6 ELSE first_at_ns END \
                      WHERE session = ?1 AND repo = ?2 AND rev = ?3 AND head IS NOT NULL",
-                    params![session.as_str(), repo.as_str(), r, reason, detail, at],
+                    params![session.as_str(), repo.as_str(), r, reason, detail, at, SESSION_IDLE],
                 )
                 .map_err(wp(OP))?;
             Ok(if n == 1 { Tx::Commit(true) } else { Tx::Rollback(false) })
@@ -730,9 +738,10 @@ impl Store {
                 let Some((ft, fd)) = ws_base(c, s, rn).map_err(wp(OP))? else { return Ok(Tx::Rollback(false)) };
                 c.execute(
                     "UPDATE rebase_pending SET head = planned_head, tree = planned_tree, to_deps = NULL, source = 'replay', planned_head = NULL, planned_tree = NULL, \
-                     rev = rev + 1, reason = 'pending', unpushed = 1, attempts = 0, last_at_ns = ?4, from_tree = ?5, from_deps = ?6 \
+                     rev = rev + 1, reason = 'pending', unpushed = 1, attempts = 0, last_at_ns = ?4, from_tree = ?5, from_deps = ?6, \
+                     first_at_ns = CASE WHEN reason = ?7 THEN ?4 ELSE first_at_ns END \
                      WHERE session = ?1 AND repo = ?2 AND planned_head = ?3",
-                    params![s, rn, planned_head, at, ft, fd],
+                    params![s, rn, planned_head, at, ft, fd, SESSION_IDLE],
                 )
                 .map_err(wp(OP))?
             } else {
@@ -759,7 +768,8 @@ pub enum PendingChange {
         to_deps: Option<DepsSetId>,
     },
     /// CAS a committed target, rewriting the observed base (NB6). Busy-row
-    /// backoff and its reason/detail survive when `keep_backoff` is true.
+    /// backoff and its reason/detail survive when `keep_backoff` is true. A row
+    /// that waits for its session goes on waiting ([`PendingChange::Idle`]).
     Retarget {
         rev: u64,
         head: CommitOid,
@@ -767,11 +777,17 @@ pub enum PendingChange {
         from: BaseGen,
         keep_backoff: bool,
     },
-    /// CAS the dependency target; a changed target starts a fresh attempt.
+    /// CAS the dependency target; a changed target starts a fresh attempt, if
+    /// the row does not wait for its session.
     ToDeps {
         rev: u64,
         to_deps: Option<DepsSetId>,
     },
+    /// The move to the committed target waits until the session is used again
+    /// ([`SESSION_IDLE`], [`Store::end_idle`]). What came of earlier attempts is
+    /// forgotten, but for the publish that the detail names. An attempt that the
+    /// caller has not counted in `attempts` stays on record.
+    Idle { rev: u64, attempts: u64 },
     /// Delete exactly the revision the caller examined.
     Drop { rev: u64 },
 }
@@ -807,15 +823,28 @@ impl PendingChange {
             PendingChange::Retarget { rev, head, tree, from, keep_backoff } => c.execute(
                 "UPDATE rebase_pending SET head = ?4, tree = ?5, to_deps = NULL, rev = rev + 1, from_tree = ?6, from_deps = ?7, \
                  attempts = CASE WHEN ?8 THEN attempts ELSE 0 END, last_at_ns = CASE WHEN ?8 THEN last_at_ns ELSE ?9 END, \
-                 reason = CASE WHEN ?8 THEN reason ELSE 'pending' END, detail_json = CASE WHEN ?8 THEN detail_json ELSE NULL END \
+                 reason = CASE WHEN ?8 OR reason = ?10 THEN reason ELSE 'pending' END, detail_json = CASE WHEN ?8 THEN detail_json ELSE NULL END \
                  WHERE session = ?1 AND repo = ?2 AND rev = ?3",
-                params![s, r, rev_i(*rev)?, head.as_str(), tree.as_str(), from.tree.as_str(), from.deps.as_str(), *keep_backoff, at],
+                params![s, r, rev_i(*rev)?, head.as_str(), tree.as_str(), from.tree.as_str(), from.deps.as_str(), *keep_backoff, at, SESSION_IDLE],
             ),
             PendingChange::ToDeps { rev, to_deps } => c.execute(
-                "UPDATE rebase_pending SET to_deps = ?4, attempts = 0, last_at_ns = ?5, rev = rev + 1, reason = 'pending', detail_json = NULL \
+                "UPDATE rebase_pending SET to_deps = ?4, attempts = 0, last_at_ns = ?5, rev = rev + 1, detail_json = NULL, \
+                 reason = CASE WHEN reason = ?6 THEN reason ELSE 'pending' END \
                  WHERE session = ?1 AND repo = ?2 AND rev = ?3 AND head IS NOT NULL",
-                params![s, r, rev_i(*rev)?, to_deps.as_ref().map(DepsSetId::as_str), at],
+                params![s, r, rev_i(*rev)?, to_deps.as_ref().map(DepsSetId::as_str), at, SESSION_IDLE],
             ),
+            PendingChange::Idle { rev, attempts } => {
+                let detail = row_of(c, session, repo)?.and_then(|row| row.detail);
+                let publish = detail.as_ref().and_then(|d| d["publish"].as_u64());
+                let detail = publish
+                    .map(|p| to_json(&json!({ "publish": p }), "detail"))
+                    .transpose()?;
+                c.execute(
+                    "UPDATE rebase_pending SET reason = ?4, detail_json = ?5, attempts = 0, last_at_ns = ?6 \
+                     WHERE session = ?1 AND repo = ?2 AND rev = ?3 AND attempts = ?7 AND head IS NOT NULL",
+                    params![s, r, rev_i(*rev)?, SESSION_IDLE, detail, at, rev_i(*attempts)?],
+                )
+            }
             PendingChange::Drop { rev } => c.execute(
                 "DELETE FROM rebase_pending WHERE session = ?1 AND repo = ?2 AND rev = ?3",
                 params![s, r, rev_i(*rev)?],
@@ -829,7 +858,8 @@ impl Store {
     /// Apply `changes` to rows of `repo` in one write; how many took effect.
     /// One that does not fit its row, or whose session is no longer active, is
     /// passed over and stops none of the others. The caller holds the repo
-    /// write lock and has checked workspace eligibility.
+    /// write lock and has checked workspace eligibility, but for
+    /// [`PendingChange::Idle`], which leaves the target as it is.
     pub fn change_pending(
         &self,
         repo: &RepoName,
@@ -837,6 +867,27 @@ impl Store {
         at: SystemTime,
     ) -> Result<usize> {
         self.write_changes("change_pending", repo, changes, at)
+    }
+
+    /// Somebody uses `session` again: its moves that waited for that
+    /// ([`PendingChange::Idle`]) are due from `at` on. How many those are.
+    pub fn end_idle(&self, session: &SessionId, at: SystemTime) -> Result<usize> {
+        const OP: &str = "end_idle";
+        let rows = self.rebase_pending(Some(session))?;
+        if rows.iter().all(|row| row.reason != SESSION_IDLE) {
+            return Ok(0);
+        }
+        let at = ns(at, "at")?;
+        self.write(OP, |c| {
+            let n = c
+                .execute(
+                    "UPDATE rebase_pending SET reason = 'pending', first_at_ns = ?3, last_at_ns = ?3 \
+                     WHERE session = ?1 AND reason = ?2",
+                    params![session.as_str(), SESSION_IDLE, at],
+                )
+                .map_err(wp(OP))?;
+            Ok(Tx::Commit(n))
+        })
     }
 
     fn write_changes(

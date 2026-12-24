@@ -619,6 +619,8 @@ root). They implement serde and match main-sync design §5. `UpstreamDeps.error`
 It is false as well in a fork, and in a session that a fork can still be merged into. The
 latter also has `held_by_forks: true` where the repo itself follows main, and a `fix` only while a
 move after its own publish is pending.
+`auto` has the state `waiting` and the reason `session_idle`, with no attempts and no
+`detail`, while the daemon leaves the move until somebody uses the session again.
 Stored `conflicts` can coexist with a deferred `auto` row. Optional
 `conflicts_since` is the RFC 3339 completion time of the recorded workspace
 move. Optional `conflicts_regenerable` says whether all stored paths match

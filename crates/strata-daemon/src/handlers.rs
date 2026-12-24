@@ -886,8 +886,9 @@ pub type RepoCatchUp = Result<Vec<(SessionId, Result<strata_publish::pending::Ca
 /// What a user waits for comes before T2's moves. A move's flag goes up when a
 /// request queues for its session or its repo, when a publish or a sync of any
 /// repo comes in, and when a drain is requested. The row's next turn starts
-/// the move over.
+/// the move over. A session that is not in use does not follow main at all.
 struct UserFirst<'a> {
+    core: &'a Core,
     pass: &'a crate::drain::Background,
 }
 
@@ -895,6 +896,10 @@ impl strata_publish::pending::Pace for UserFirst<'_> {
     fn turn(&self, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
         let stop = self.pass.stop_flag();
         locks::with_yield_to_requests(stop.clone(), || f(&stop));
+    }
+
+    fn in_use(&self, session: &SessionId) -> bool {
+        self.core.usage.in_use(&self.core.store, session)
     }
 }
 
@@ -949,7 +954,7 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
                 locks: &locks,
                 sessions: &d.sessions,
             };
-            let pace = UserFirst { pass: &pass };
+            let pace = UserFirst { core, pass: &pass };
             let warm = |main: &strata_publish::main_follow::PreparedMain| {
                 strata_apfs::with_walk_stop(pass.stop_flag(), || {
                     core.upstream.warm_edits(core, &deps, main)
@@ -1315,7 +1320,7 @@ impl<'d, 'a> Server<'d, 'a> {
         }
     }
 
-    fn sync_session(&self, p: &crate::rpc::SyncParams) -> Result<SessionId> {
+    pub(crate) fn sync_session(&self, p: &crate::rpc::SyncParams) -> Result<SessionId> {
         if let Some(selector) = &p.session {
             self.d.sessions.select(selector)
         } else if let Some(cwd) = &p.cwd {
@@ -1413,6 +1418,7 @@ impl<'d, 'a> Server<'d, 'a> {
 
     fn handle_admitted(&self, req: Request, write: Option<crate::drain::Write>) -> Reply {
         let core = self.core();
+        let came = core.usage.now();
         let name = req.method.name();
         let session = session_of(&req.params);
         let scope = RequestScope::begin(name, session.clone());
@@ -1430,6 +1436,8 @@ impl<'d, 'a> Server<'d, 'a> {
             );
             self.dispatch(&req.params)
         }));
+        let reply = r.as_ref().ok().and_then(|r| r.as_ref().ok());
+        crate::usage::note(self, &req.params, came, reply);
         // Even a failed multi-repo operation may already have changed proposals.
         if matches!(
             req.params,
@@ -3119,8 +3127,8 @@ impl Server<'_, '_> {
         }
     }
 
-    /// rm-followups §1.6 (c): T1 for a replay attempts each row whose
-    /// committed target is one of the copies; a session with no such row is
+    /// rm-followups §1.6 (c): T1 for a replay attempts each row that it gave
+    /// one of the copies as committed target; a session with no such row is
     /// not attempted.
     fn rebase_replayed(
         &self,
@@ -3137,7 +3145,10 @@ impl Server<'_, '_> {
                 return;
             }
         };
-        for row in rows.into_iter().filter(|r| r.repo == *repo) {
+        let replayed = |r: &strata_store::RebasePending| {
+            r.repo == *repo && r.source == strata_store::PendingSource::Replay
+        };
+        for row in rows.into_iter().filter(replayed) {
             let Some(copy) = row
                 .head
                 .as_deref()

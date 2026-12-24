@@ -12,6 +12,7 @@ import {
   sessionDetail,
   short,
   syncCommand,
+  waitsForUse,
   type RepoView,
 } from '@/lib/view';
 import { Copyable, Facts, PathMiddle, PathText, Row } from './Facts';
@@ -349,7 +350,8 @@ export function UpstreamDetails({
           <code className="inline-code">git-strata deps approve {u.deps.proposal}</code>.
         </p>
       )}
-      {u.auto && (
+      {waitsForUse(u) && <p className="muted">{copy.detail.waitsForUse}</p>}
+      {u.auto && !waitsForUse(u) && (
         <p className="muted">
           {u.auto.state}
           {u.auto.reason ? `: ${u.auto.reason.replace(/_/g, ' ')}` : ''} since{' '}

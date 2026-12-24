@@ -45,6 +45,7 @@ mod strict_plan;
 pub mod sync_move;
 pub mod track;
 pub mod upstream;
+mod usage;
 pub mod waiting;
 pub mod worker;
 
@@ -141,6 +142,9 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(3600);
 /// rm-followups §1.6 T2: how often the catch-up pass runs.
 pub const CATCH_UP_EVERY: Duration = Duration::from_secs(60);
+/// How long after its last request a session counts as in use. The catch-up
+/// pass leaves the others where they are.
+pub const IN_USE_FOR: Duration = Duration::from_secs(30 * 60);
 /// How often the reconcile thread refreshes seed copies whose main-checkout
 /// source changed (`Sessions::refresh_seeds`; a few lstats per seed).
 pub const SEED_REFRESH_EVERY: Duration = Duration::from_secs(2);
@@ -207,6 +211,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `snapshot_list`, `snapshot_drop`), and `snapshots` in the gc reports.
 /// `publish.strict_plan`: `publish_prepare`, `publish_execute` and
 /// `publish_status`.
+/// `daemon_status.catch_up`: which checkouts are left behind main because
+/// nobody uses their session.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -255,6 +261,7 @@ pub const FEATURES: &[&str] = &[
     "session.fork",
     "session.compare",
     "session.merge",
+    "daemon_status.catch_up",
 ];
 
 /// The launchd label of the agent.

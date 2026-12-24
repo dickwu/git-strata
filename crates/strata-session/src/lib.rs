@@ -82,7 +82,7 @@ pub use resolve::{resolve_in, select_in};
 pub use rm_note::{
     HELD_BY_FORKS, KeptTree, LastRm, RebaseNote, RmInterrupted, RmNotes, leftover_line, local_hhmm,
     local_hhmmss, rebase_cause, rebase_stuck, removed_leftover_of, removed_leftovers, rm_notes,
-    with_leftover_detail,
+    waits_for, with_leftover_detail,
 };
 pub use scene::{Scene, SceneOp};
 #[cfg(feature = "test-seams")]

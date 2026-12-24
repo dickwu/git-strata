@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde_json::json;
-use strata_store::{Lifecycle, SessionRecord};
+use strata_store::{Lifecycle, SESSION_IDLE, SessionRecord};
 use strata_types::RepoName;
 
 use crate::Result;
@@ -99,7 +99,8 @@ fn count(checks: &[Check], status: Status) -> usize {
 }
 
 /// The checks to list: all of them in order with `full`, else the ones that
-/// did not pass, the worst first, and how many more there are.
+/// did not pass, the worst first, and how many more there are. A session that
+/// nobody uses can wait: there may be many, and they hide nothing else.
 fn shown(checks: &[Check], full: bool) -> (Vec<&Check>, usize) {
     if full {
         return (checks.iter().collect(), 0);
@@ -110,7 +111,7 @@ fn shown(checks: &[Check], full: bool) -> (Vec<&Check>, usize) {
         Status::Unchecked | Status::Pass => 2,
     };
     let mut found: Vec<&Check> = checks.iter().filter(|c| c.status != Status::Pass).collect();
-    found.sort_by_key(|c| rank(c.status));
+    found.sort_by_key(|c| (c.reason == SESSION_IDLE, rank(c.status)));
     let omitted = found.len().saturating_sub(SHOWN);
     found.truncate(SHOWN);
     (found, omitted)
@@ -323,6 +324,16 @@ mod tests {
         let (list, omitted) = shown(&all, true);
         assert_eq!((list.len(), omitted), (all.len(), 0));
         assert_eq!(list[0].object, "a", "in the order found");
+    }
+
+    #[test]
+    fn a_session_that_nobody_uses_is_listed_last() {
+        let next = Step::DaemonStatus.next(&Target::default());
+        let idle = Check::warn("idle", "x", SESSION_IDLE, next);
+        let all: Vec<_> = [idle].into_iter().chain(checks(1, 1)).collect();
+        let (list, omitted) = shown(&all, false);
+        let objects: Vec<_> = list.iter().map(|c| c.object.as_str()).collect();
+        assert_eq!((objects, omitted), (vec!["f0", "w0", "b", "idle"], 0));
     }
 
     #[test]

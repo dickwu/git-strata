@@ -627,6 +627,18 @@ describe('main-sync waiting groups', () => {
     e.status.workspaces.web.upstream!.diverged = true;
     expect(waitingGroups(s, d, capable, now)[0].items[0].reason).toBe('needs the human: diverged');
   });
+  test('a session that nobody uses is progress, however long it has waited', () => {
+    const { s, d } = pending();
+    Object.assign(s.sessions[0].status.workspaces.web.upstream!.auto!, {
+      state: 'waiting',
+      reason: 'session_idle',
+      since: '2020-01-01T00:00:00Z',
+      attempts: 0,
+    });
+    const g = waitingGroups(s, d, capable, now)[0];
+    expect(g.items).toHaveLength(0);
+    expect(g.applying[0].progress).toContain(', 1 not in use');
+  });
   test('an unhealthy workspace without upstream still needs the human in an apply repo', () => {
     const { s, d } = pending();
     s.sessions[0].status.workspaces.web.health = 'Missing';

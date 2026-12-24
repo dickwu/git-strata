@@ -4,6 +4,7 @@
 //! best-effort after the first visible write: a store or git error is
 //! logged and the row is left for the next reconstruction.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
@@ -11,7 +12,8 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 use strata_gitio::{Git, remote_ref};
 use strata_store::{
-    PendingSource, PublishPhase, RebasePending, RefOp, RefOutcome, ReplayPlan, Store,
+    PendingChange, PendingSource, PublishPhase, RebasePending, RefOp, RefOutcome, ReplayPlan,
+    SESSION_IDLE, Store,
 };
 use strata_types::{BaseGen, Code, CommitOid, RepoName, SessionId, TreeOid};
 
@@ -80,6 +82,14 @@ fn reread(sc: Scope, s: &SessionId) -> Option<RebasePending> {
 /// is adopted when the chain reaches it, else cleared; a committed target
 /// that neither ref reaches is discarded (`stale_target`).
 fn validate(sc: Scope, row: RebasePending) -> Option<RebasePending> {
+    validate_with(sc, row, &mut |c| reachable(sc, c))
+}
+
+fn validate_with(
+    sc: Scope,
+    row: RebasePending,
+    reaches: &mut dyn FnMut(&CommitOid) -> bool,
+) -> Option<RebasePending> {
     let s = row.session.clone();
     let mut changed = false;
     if let Some(ph) = row.planned_head.as_deref() {
@@ -94,7 +104,7 @@ fn validate(sc: Scope, row: RebasePending) -> Option<RebasePending> {
     }
     let row = if changed { reread(sc, &s)? } else { row };
     if let Some(q) = row.head.as_deref()
-        && !oid(q).is_some_and(|c| reachable(sc, &c))
+        && !oid(q).is_some_and(|c| reaches(&c))
     {
         tracing::warn!(session = %s, head = q, "rebase_pending: the committed target is unreachable; discarded");
         if let Err(e) = sc.store.discard_pending_target(
@@ -255,7 +265,16 @@ fn commit_of(sc: Scope, id: u64, outcome: Option<&Value>) -> Option<CommitOid> {
 
 /// Rule 4: reconstruct every row of the repo. The caller holds the repo
 /// write lock (daemon start step 10, replay start, T2's try-lock step).
+///
+/// Every session that is left behind has a row, for days if nobody uses it,
+/// and nearly all of them name main's tip: git is asked once for each target.
 pub fn reconstruct(sc: Scope) -> Result<()> {
+    let mut known = BTreeMap::new();
+    let mut reaches = |c: &CommitOid| {
+        *known
+            .entry(c.clone())
+            .or_insert_with_key(|c| reachable(sc, c))
+    };
     let rows: Vec<RebasePending> = sc
         .store
         .rebase_pending(None)?
@@ -264,7 +283,7 @@ pub fn reconstruct(sc: Scope) -> Result<()> {
         .collect();
     for row in rows {
         let s = row.session.clone();
-        let Some(row) = validate(sc, row) else {
+        let Some(row) = validate_with(sc, row, &mut reaches) else {
             continue;
         };
         let Some(id) = row.planned_publish else {
@@ -284,7 +303,7 @@ pub fn reconstruct(sc: Scope) -> Result<()> {
             continue;
         }
         let outcome = rec.as_ref().and_then(|r| r.outcome.as_ref());
-        match commit_of(sc, id, outcome).filter(|c| reachable(sc, c)) {
+        match commit_of(sc, id, outcome).filter(&mut reaches) {
             Some(c) => {
                 let clean = rec.as_ref().is_some_and(|r| r.phase == PublishPhase::Done)
                     && outcome.is_some_and(|o| {
@@ -319,8 +338,10 @@ pub fn reconstruct(sc: Scope) -> Result<()> {
 /// enrolled: insert-only against committed targets (a copy that does not
 /// strictly descend from the existing target loses, with a
 /// `RebaseTargetConflict` warning). A move that waits for forks counts as no
-/// target, so its session goes with its own commit or not at all. Returns
-/// what was planned, for [`adopt_replay`].
+/// target, so its session goes with its own commit or not at all. Nor does a
+/// session go that is merely behind main: the catch-up pass has it follow the
+/// new main, if anybody uses it. Returns what was planned, for
+/// [`adopt_replay`].
 pub fn plan_replay(
     sc: Scope,
     map: &[(CommitOid, CommitOid)],
@@ -338,8 +359,15 @@ pub fn plan_replay(
         .into_iter()
         .filter(|r| r.repo == *sc.repo && !fixed.holds(r))
         .collect();
+    let replaced = |s: &SessionId| {
+        let mut own = heads.iter().filter(|(h, _)| h == s);
+        own.any(|(_, head)| copy_of(head.as_str()).is_some())
+    };
     let mut planned: Vec<(SessionId, CommitOid)> = Vec::new();
     for r in &rows {
+        if r.source == PendingSource::Main && !replaced(&r.session) {
+            continue;
+        }
         if let Some(n) = r.head.as_deref().and_then(copy_of) {
             planned.push((r.session.clone(), n));
         }
@@ -464,6 +492,9 @@ pub fn backoff(quiet_secs: u64, attempts: u64) -> Duration {
 pub enum CatchUp {
     /// Its backoff has not passed yet.
     NotDue,
+    /// It follows main, and nobody uses its session ([`Pace::in_use`]): the move
+    /// waits until somebody does.
+    Idle,
     /// `publish_unfinished` and not on the tracking ref yet (rule 5).
     Unpushed,
     /// Stale (§1.6): the row's target was dropped with this reason
@@ -484,6 +515,12 @@ pub trait Pace {
     /// to its record.
     fn turn(&self, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
         f(&Arc::default());
+    }
+
+    /// Whether anybody works in session `s`. One that nobody uses follows main
+    /// only once somebody does.
+    fn in_use(&self, _s: &SessionId) -> bool {
+        true
     }
 }
 
@@ -607,7 +644,8 @@ fn attempt_t2(
 /// committed target, one session at a time: after backoff or a change
 /// to a blocking conflict in an idle workspace;
 /// `publish_unfinished` only once pushed (a repo that does not push:
-/// at once); dropped when stale; else attempted under `Auto`.
+/// at once); dropped when stale; else attempted under `Auto`. A session that
+/// nobody uses does not follow main: its row waits ([`leave`]).
 /// `ctx.locks` must not wait ([`PublishLocks::waits`](crate::PublishLocks::waits)
 /// `false`): T2 never queues in front of a request.
 pub fn catch_up(ctx: &Ctx, now: SystemTime) -> Result<Vec<(SessionId, Result<CatchUp>)>> {
@@ -641,13 +679,93 @@ pub fn catch_up_with_preview(
         .into_iter()
         .filter(|r| r.repo == *ctx.repo && r.head.is_some())
         .collect();
-    let mut out = Vec::new();
+    let waits = |r: &RebasePending| r.source == PendingSource::Main && !pace.in_use(&r.session);
+    let (left, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(waits);
+    let mut out = leave(ctx, left, pace);
     for row in rows {
-        let mut done = Ok(CatchUp::Yielded);
-        pace.turn(&mut |stop| done = catch_up_row(ctx, &row, now, stop));
+        // The moves before this one may have taken an hour.
+        let mut done = Ok(CatchUp::Idle);
+        if !waits(&row) {
+            done = Ok(CatchUp::Yielded);
+            pace.turn(&mut |stop| done = catch_up_row(ctx, &row, now, stop));
+        }
         out.push((row.session, done));
     }
     Ok(out)
+}
+
+/// The rows of sessions that nobody uses. Their moves wait for the next use
+/// ([`SESSION_IDLE`]), which is written for all of them at once: there can be
+/// a row for every session.
+///
+/// Only a move after main waits. One to the session's own publish, or to the
+/// copy of a commit that a push replaced, is the rest of what a user asked for:
+/// until the latter is made, `publish` and `sync` refuse the session.
+fn leave(
+    ctx: &Ctx,
+    rows: Vec<RebasePending>,
+    pace: &dyn Pace,
+) -> Vec<(SessionId, Result<CatchUp>)> {
+    let mut changes = Vec::new();
+    let mut out = Vec::new();
+    for row in rows {
+        let done = leave_row(ctx, &row);
+        if matches!(done, Ok(CatchUp::Idle)) && !settled(&row) {
+            let (rev, attempts) = (row.rev, row.attempts);
+            let idle = PendingChange::Idle { rev, attempts };
+            changes.push((row.session.clone(), idle));
+        }
+        out.push((row.session, done));
+    }
+    let written = ctx
+        .store
+        .change_pending(ctx.repo, &changes, SystemTime::now());
+    if let Err(e) = written {
+        tracing::warn!(repo = %ctx.repo, error = %e.message, "rebase_pending: the moves of unused sessions could not be put off");
+    }
+    // One that was used just now found no row that waits.
+    for (session, _) in changes.iter().filter(|(s, _)| pace.in_use(s)) {
+        if let Err(e) = ctx.store.end_idle(session, SystemTime::now()) {
+            warn("end_idle", session, &e);
+        }
+    }
+    out
+}
+
+/// Nothing changes for `row` until its session is used: it waits for that
+/// already, or for somebody who settles the conflict with main in there.
+fn settled(row: &RebasePending) -> bool {
+    matches!(row.reason.as_str(), SESSION_IDLE | "conflicts")
+}
+
+fn leave_row(ctx: &Ctx, row: &RebasePending) -> Result<CatchUp> {
+    let Some(head) = row.head.as_deref().and_then(oid) else {
+        return Ok(CatchUp::NotDue);
+    };
+    // Without a move of its own there is nothing new to ask git about it.
+    let base = crate::rebase::workspace_base(ctx, &row.session)?;
+    let moved = base.tree.as_str() != row.from_tree || base.deps.as_str() != row.from_deps;
+    if settled(row) && !moved {
+        return Ok(CatchUp::Idle);
+    }
+    Ok(drop_stale(ctx, row, &head)?.unwrap_or(CatchUp::Idle))
+}
+
+/// Drops the target of a row that is no longer worth a move.
+fn drop_stale(ctx: &Ctx, row: &RebasePending, head: &CommitOid) -> Result<Option<CatchUp>> {
+    let Some((why, detail)) = stale(ctx, row, head)? else {
+        return Ok(None);
+    };
+    tracing::warn!(session = %row.session, repo = %ctx.repo, head = %head, why, "rebase_pending: stale target dropped");
+    ctx.store.discard_pending_target(
+        &row.session,
+        ctx.repo,
+        row.rev,
+        why,
+        &detail,
+        SystemTime::now(),
+    )?;
+    Ok(Some(CatchUp::Dropped(why.to_owned())))
 }
 
 /// Do not spend an early attempt on a busy workspace. The saved inputs
@@ -698,17 +816,8 @@ fn catch_up_row(
     if !held && needs_push(ctx, row, &head) {
         return Ok(CatchUp::Unpushed);
     }
-    if let Some((why, detail)) = stale(ctx, row, &head)? {
-        tracing::warn!(session = %row.session, repo = %ctx.repo, head = %head, why, "rebase_pending: stale target dropped");
-        ctx.store.discard_pending_target(
-            &row.session,
-            ctx.repo,
-            row.rev,
-            why,
-            &detail,
-            SystemTime::now(),
-        )?;
-        return Ok(CatchUp::Dropped(why.to_owned()));
+    if let Some(dropped) = drop_stale(ctx, row, &head)? {
+        return Ok(dropped);
     }
     if held {
         return Ok(CatchUp::NotDue);

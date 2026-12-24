@@ -369,6 +369,8 @@ pub struct Core {
     /// `sessions-audit.jsonl`: one line per session auto-close judged.
     pub sessions_audit: crate::audit::AuditFile,
     pub main_sync: crate::main_sync::State,
+    /// Which sessions the catch-up pass moves: those in use.
+    pub usage: crate::usage::Usage,
     /// `daemon_status.busy`: the `Busy` replies requests got.
     pub busy: crate::busy::BusyLog,
     /// `daemon_status.stages`: where requests and passes spent their time.
@@ -590,6 +592,7 @@ pub fn prepare_locked_with_progress(
     let drain = Drain::default();
     let volume = crate::volume::Volume::start_guarded(&config.paths.root, drain.clone());
     Ok(Core {
+        usage: Default::default(),
         busy: Default::default(),
         stages: Default::default(),
         request_ids: crate::request_ids::RequestIds::open(&opts.config_dir),
@@ -1356,6 +1359,7 @@ impl<'a> Daemon<'a> {
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "purge": crate::purge::status(self.core),
             "store_writer": crate::store_writer::status(self.core),
+            "catch_up": crate::usage::status(&pending, &fixed),
             "features": crate::FEATURES,
             "draining": draining,
             "drain_prepare": self.core.drain.prepare_status(),

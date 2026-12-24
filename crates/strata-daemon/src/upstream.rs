@@ -392,7 +392,7 @@ impl Cache {
             };
             returned.auto = current
                 .as_ref()
-                .map(|p| self.auto_snapshot(p, fixed.holds(p), now))
+                .map(|p| self.auto_snapshot(p, &fixed, now))
                 .transpose()?;
             if let Some((at, fresh)) = escalation {
                 let auto = returned
@@ -412,15 +412,14 @@ impl Cache {
         Ok(())
     }
 
-    /// `held`: the row waits for the forks of its session. Then nothing is
-    /// stuck, and what stopped its last attempt says nothing about it now.
     fn auto_snapshot(
         &self,
         p: &strata_store::RebasePending,
-        held: bool,
+        bases: &strata_store::FixedBases,
         now: std::time::SystemTime,
     ) -> Result<UpstreamAuto> {
-        let escalated_at = if !held && strata_session::rebase_stuck(p, now) {
+        let waits = strata_session::waits_for(p, bases);
+        let escalated_at = if waits.is_none() && strata_session::rebase_stuck(p, now) {
             self.0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -439,7 +438,7 @@ impl Cache {
                 strata_store::PendingSource::Publish => "publish",
             }
             .into(),
-            state: if held
+            state: if waits.is_some()
                 || p.head.is_none()
                 || p.unpushed
                 || matches!(
@@ -453,11 +452,7 @@ impl Cache {
                 "pending"
             }
             .into(),
-            reason: Some(if held {
-                strata_session::HELD_BY_FORKS.into()
-            } else {
-                p.reason.clone()
-            }),
+            reason: Some(waits.unwrap_or(&p.reason).into()),
             since: timestamp(&p.first_at),
             attempts: p.attempts,
             target: match (&p.head, &p.tree) {
@@ -470,7 +465,7 @@ impl Cache {
             detail: p
                 .detail
                 .as_ref()
-                .filter(|_| !held)
+                .filter(|_| waits.is_none())
                 .map(strata_session::conflict_retry::public_detail),
         })
     }
@@ -573,7 +568,7 @@ impl Cache {
                 .is_some_and(|p| p.head.is_some() && !bases.holds(p));
             let auto = pending
                 .as_ref()
-                .map(|p| self.auto_snapshot(p, bases.holds(p), std::time::SystemTime::now()))
+                .map(|p| self.auto_snapshot(p, &bases, std::time::SystemTime::now()))
                 .transpose()?;
             let (conflicts_since, conflicts_regenerable) = if rec.conflicts.is_empty() {
                 (None, None)

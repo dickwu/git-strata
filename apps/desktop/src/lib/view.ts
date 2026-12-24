@@ -326,6 +326,10 @@ export function longDeferral(auto: UpstreamRepo['auto'], now: number): boolean {
     now - since > STUCK_AFTER
   );
 }
+/** The daemon leaves the move to main until somebody uses the session again. */
+export function waitsForUse(u: UpstreamRepo | undefined): boolean {
+  return u?.auto?.reason === 'session_idle';
+}
 /** A missing session-level enrichment is unknown; per-workspace omission is legitimate. */
 export function unavailableUpstream(
   sessions: StatusReply | undefined,
@@ -403,11 +407,13 @@ export function waitingGroups(
       ...new Set(deferred.map((u) => u?.auto?.reason?.replace(/_/g, ' ')).filter(Boolean)),
     ];
     const held = states.filter((u) => u?.held_by_forks).length;
+    const idle = states.filter(waitsForUse).length;
     const progress = [
       `${moved}/${moved + affected.length} moved`,
       deferred.length > 0 &&
         `${deferred.length} deferred${reasons.length ? `: ${reasons.join(', ')}` : ''}`,
       held > 0 && `${held} held by forks`,
+      idle > 0 && `${idle} not in use`,
     ]
       .filter(Boolean)
       .join(', ');

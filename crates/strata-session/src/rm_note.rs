@@ -11,7 +11,8 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strata_store::{
-    FixedBases, Lifecycle, MoveState, RebasePending, RmAttempt, RmOutcome, SessionRecord, Store,
+    FixedBases, Lifecycle, MoveState, RebasePending, RmAttempt, RmOutcome, SESSION_IDLE,
+    SessionRecord, Store,
 };
 use strata_types::{Code, RepoName, SessionId, StrataError};
 
@@ -22,6 +23,20 @@ use crate::sys::lstat;
 
 /// The reason a pending rebase is given while [`FixedBases::holds`] it.
 pub const HELD_BY_FORKS: &str = "held_by_forks";
+
+/// What the move of `p` waits for if the daemon does not even try it:
+/// [`HELD_BY_FORKS`] until the session's forks are gone, [`SESSION_IDLE`]
+/// until the session is used again. What stopped an earlier attempt says
+/// nothing about such a move, and it is never stuck.
+pub fn waits_for(p: &RebasePending, bases: &FixedBases) -> Option<&'static str> {
+    if bases.holds(p) {
+        Some(HELD_BY_FORKS)
+    } else if p.head.is_some() && p.reason == SESSION_IDLE {
+        Some(SESSION_IDLE)
+    } else {
+        None
+    }
+}
 
 /// The R2/R3 additions of one session (additive response fields; all
 /// absent when there is nothing to say).
@@ -388,24 +403,22 @@ pub fn rm_notes(store: &Store, root: &Path, rec: &SessionRecord) -> Result<RmNot
         store.fixed_bases()?
     };
     for p in pending {
-        let held = fixed.holds(&p);
-        out.notes
-            .push(if held { held_line(&p) } else { rebase_line(&p) });
+        let waits = waits_for(&p, &fixed);
+        out.notes.push(match waits {
+            Some(what) => waiting_line(&p, what),
+            None => rebase_line(&p),
+        });
         let holders = p
             .detail
             .as_ref()
-            .filter(|_| !held)
+            .filter(|_| waits.is_none())
             .and_then(|d| d["holders"].as_array());
         out.rebase_pending.push(RebaseNote {
             holders: holders
                 .map(|h| h.iter().take(5).cloned().collect())
                 .unwrap_or_default(),
             repo: p.repo.clone(),
-            reason: if held {
-                HELD_BY_FORKS.into()
-            } else {
-                p.reason.clone()
-            },
+            reason: waits.unwrap_or(&p.reason).into(),
             publish: publish_of(&p),
             attempts: p.attempts,
             since: p.first_at,
@@ -440,13 +453,14 @@ fn behind(p: &RebasePending) -> String {
     }
 }
 
-/// [`FixedBases::holds`] is true of `p`. What stopped its last attempt says
-/// nothing about it now.
-fn held_line(p: &RebasePending) -> String {
-    format!(
-        "{}: auto-rebase waits until the forks of this session are removed",
-        behind(p)
-    )
+/// The line of a move that is not tried; `what`: [`waits_for`].
+fn waiting_line(p: &RebasePending, what: &str) -> String {
+    let until = if what == HELD_BY_FORKS {
+        "the forks of this session are removed"
+    } else {
+        "this session is used again"
+    };
+    format!("{}: auto-rebase waits until {until}", behind(p))
 }
 
 /// rm-followups §1.6 status: "behind publish N of REPO: auto-rebase

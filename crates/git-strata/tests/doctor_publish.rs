@@ -442,6 +442,36 @@ fn a_session_in_use_follows_a_replay_with_the_daemon() {
     });
 }
 
+/// The daemon leaves a session behind main while nobody uses it. Doctor and
+/// `daemon status` say so, and `sync` moves it at once.
+#[test]
+fn a_session_that_nobody_uses_is_behind_until_it_is_synced() {
+    let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    lv.serve_daemon(|d| {
+        let look = || lv.run(&["doctor", "--json"]).ok();
+        let idle = || lv.run(&["daemon", "status"]).ok()["catch_up"]["idle"].clone();
+        let s = lv.new_session("T-1", "tool");
+        lv.run(&["mark", "done", "--session", s.as_str()]).ok();
+        for (rel, more) in [("b.txt", b"b\n"), ("c.txt", b"c\n")] {
+            advance_main(&lv, d.core, "tool", rel, more);
+        }
+        strata_daemon::handlers::catch_up_pass(d, SystemTime::now());
+
+        assert_eq!(idle(), json!([{ "session": s, "repos": ["tool"] }]));
+        let sync = format!("workspace:{s}/tool/sync");
+        let d = look();
+        assert_check(&d, &sync, "warn", "session_idle");
+        let evidence = &check(&d, &sync)["evidence"];
+        assert_eq!(
+            (&evidence["commits"], &evidence["attempts"]),
+            (&json!(2), &json!(0))
+        );
+        session_step(&lv.home, &d, &sync);
+        assert_check(&look(), &sync, "pass", "ok");
+        assert_eq!(idle(), json!([]));
+    });
+}
+
 /// A move that waits for other work has a check of its own for that.
 #[test]
 fn a_move_that_waits_for_other_work_is_no_finding() {

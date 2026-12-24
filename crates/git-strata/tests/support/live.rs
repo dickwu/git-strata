@@ -203,7 +203,12 @@ impl Live {
     /// Run the real background loops (including webhook delivery) instead of
     /// the request observer. Other tests keep the RPC-only server by default.
     pub fn serve_with_background<R>(&self, f: impl FnOnce(&Core) -> R) -> R {
-        self.serve_inner(vec![], true, |core, _| f(core))
+        self.serve_inner(vec![], true, |d, _| f(d.core))
+    }
+
+    /// As `serve`, for a test that makes the background passes itself.
+    pub fn serve_daemon<R>(&self, f: impl FnOnce(&Daemon<'_>) -> R) -> R {
+        self.serve_inner(vec![], false, |d, _| f(d))
     }
 
     /// As `serve_with`, also handing `f` the authenticator's prompt log.
@@ -213,14 +218,14 @@ impl Live {
         verdicts: Vec<Verdict>,
         f: impl FnOnce(&Core, &PromptLog) -> R,
     ) -> R {
-        self.serve_inner(verdicts, false, f)
+        self.serve_inner(verdicts, false, |d, log| f(d.core, log))
     }
 
     fn serve_inner<R>(
         &self,
         verdicts: Vec<Verdict>,
         background: bool,
-        f: impl FnOnce(&Core, &PromptLog) -> R,
+        f: impl FnOnce(&Daemon<'_>, &PromptLog) -> R,
     ) -> R {
         let auth = ScriptedAuth::new(true, Ok(()), verdicts);
         let log = auth.log();
@@ -287,7 +292,7 @@ impl Live {
                 trackers.clear();
                 r
             });
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&core, &log)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&d, &log)));
             d.request_stop();
             h.join().unwrap().unwrap();
             r.unwrap_or_else(|p| std::panic::resume_unwind(p))

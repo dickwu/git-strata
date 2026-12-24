@@ -344,6 +344,7 @@ export const copy = {
     copyPath: (repo: string) => `Copy ${repo} path`,
     behindUnchecked: 'Behind not checked yet',
     heldByForks: 'Does not follow main while it has forks',
+    waitsForUse: 'Stays behind main until somebody uses this session again',
   },
   status: {
     live: (ago: string) => `Updated ${ago}`,

@@ -183,6 +183,7 @@ impl Cache {
         for p in rows
             .iter()
             .filter(|p| p.repo == *ctx.repo && p.head.as_deref() == Some(main.head.as_str()))
+            .filter(|p| core.usage.in_use(&core.store, &p.session))
         {
             // These scans warn early, they decide nothing: a later pass
             // makes the ones that give way here.

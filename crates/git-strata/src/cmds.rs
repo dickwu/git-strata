@@ -1614,7 +1614,7 @@ pub const STATUS_LOOKUP_WAIT: std::time::Duration = std::time::Duration::from_se
 
 /// `daemon_status` keys `daemon status` copies into `data` unchanged when
 /// the daemon sends them.
-pub const DAEMON_STATUS_PASSTHROUGH: [&str; 14] = [
+pub const DAEMON_STATUS_PASSTHROUGH: [&str; 15] = [
     "activity",
     "busy",
     "volume",
@@ -1629,6 +1629,7 @@ pub const DAEMON_STATUS_PASSTHROUGH: [&str; 14] = [
     "handover",
     "store_schema",
     "store_writer",
+    "catch_up",
 ];
 
 /// §3.3. Never fails for a missing config or a down daemon (SessionStart).

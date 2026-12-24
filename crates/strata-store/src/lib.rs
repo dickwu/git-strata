@@ -75,7 +75,9 @@ pub use move_activity::{ActivityScope, MoveActivity, MoveActivityPolicy, MoveBas
 pub use open::{StoreOpenEvent, StoreOpenStage};
 pub use plans::no_such_plan;
 pub use purge::{DEFAULT_PURGE_STEP, PurgeLimit};
-pub use rm_state::{PendingChange, PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome};
+pub use rm_state::{
+    PendingChange, PendingSource, RebasePending, ReplayPlan, RmAttempt, RmOutcome, SESSION_IDLE,
+};
 #[cfg(feature = "test-seams")]
 pub use seams::{Seam, SyncCounts};
 pub use snapshots::{

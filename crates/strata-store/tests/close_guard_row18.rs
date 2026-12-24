@@ -225,30 +225,27 @@ fn set_removing_if_unchanged_reads_clause_6() {
     proposal(&s, None, 'a', 'c', true);
     removing(&s, &id);
 
-    // r9: untracked repo, this session's own `awaiting_publish` or `pending`.
-    for pending in [false, true] {
-        let (_e, s, id, _o) = world(false);
-        let p = proposal(&s, Some(&id), 'a', 'c', pending);
-        let it = reopened(&s, &id);
-        assert_eq!(
-            (it["code"].as_str(), it["proposal"].as_i64()),
-            (Some("deps_pending"), Some(p)),
-            "{it}"
-        );
-        assert_eq!(
-            it["state"],
-            if pending {
-                "pending"
-            } else {
-                "awaiting_publish"
-            }
-        );
-        assert_eq!(
-            (it["own"].as_bool(), it["tracked"].as_bool()),
-            (Some(true), Some(false)),
-            "{it}"
-        );
-    }
+    // r9: untracked repo, this session's own `awaiting_publish`.
+    let (_e, s, id, _o) = world(false);
+    let p = proposal(&s, Some(&id), 'a', 'c', false);
+    let it = reopened(&s, &id);
+    assert_eq!(
+        (it["code"].as_str(), it["proposal"].as_i64()),
+        (Some("deps_pending"), Some(p)),
+        "{it}"
+    );
+    assert_eq!(it["state"], "awaiting_publish");
+    assert_eq!(
+        (it["own"].as_bool(), it["tracked"].as_bool()),
+        (Some(true), Some(false)),
+        "{it}"
+    );
+
+    // Its own `pending` there outlives it → Removing. In `confirm` mode clause 6
+    // has refused before this read.
+    let (_e, s, id, _o) = world(false);
+    proposal(&s, Some(&id), 'a', 'c', true);
+    removing(&s, &id);
 
     // Its `applied` or `superseded` one → Removing.
     let (_e, s, id, _o) = world(false);

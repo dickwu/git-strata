@@ -10,7 +10,7 @@ use strata_types::{RepoName, SessionId};
 
 use crate::codec::{from_json, lifecycle_text};
 use crate::errors::{NOT_WRITTEN, sql};
-use crate::rm_state::{RebasePending, read_rebase_pending};
+use crate::rm_state::{RebasePending, SESSION_IDLE, read_rebase_pending};
 use crate::sessions::session_lifecycle;
 use crate::sql::{Connection, params};
 use crate::txn::Tx;
@@ -55,8 +55,20 @@ fn w(e: crate::sql::Error) -> strata_types::StrataError {
 }
 
 /// (a) The tracked workspaces: their conflicts, and the repo's `pending`
-/// proposal when it is not the workspace's deps set.
-fn tracked_items(c: &Connection, id: &str, items: &mut Vec<Value>, seen: &mut BTreeSet<i64>) -> Result<()> {
+/// proposal when it is not the workspace's deps set. That proposal is left out
+/// if the row of the repo in `pending` waits for the session to be used: only
+/// that move would bring the set, and a session that goes is not used again.
+fn tracked_items(
+    c: &Connection,
+    id: &str,
+    pending: &[RebasePending],
+    items: &mut Vec<Value>,
+    seen: &mut BTreeSet<i64>,
+) -> Result<()> {
+    let idle = |repo: &str| {
+        let mut rows = pending.iter().filter(|p| p.repo.as_str() == repo);
+        rows.any(|p| p.head.is_some() && p.reason == SESSION_IDLE)
+    };
     let mut st = c
         .prepare(
             "SELECT w.repo, g.deps, w.conflicts FROM workspaces w \
@@ -74,11 +86,16 @@ fn tracked_items(c: &Connection, id: &str, items: &mut Vec<Value>, seen: &mut BT
         if !paths.is_empty() {
             items.push(json!({ "repo": repo, "code": "conflicts", "conflicts": paths }));
         }
+        if idle(&repo) {
+            continue;
+        }
         let mut q = c
             .prepare("SELECT id, to_set, state, origin_session FROM deps_proposals WHERE repo = ?1 AND state = 'pending'")
             .map_err(w)?;
         let open: Vec<(i64, String, String, Option<String>)> = q
-            .query_map([repo.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([repo.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .map_err(w)?
             .collect::<crate::sql::SqlResult<_>>()
             .map_err(w)?;
@@ -98,14 +115,22 @@ fn tracked_items(c: &Connection, id: &str, items: &mut Vec<Value>, seen: &mut BT
     Ok(())
 }
 
-/// (b) The session's own proposals, joined to no required workspace: a draft
-/// on an untracked sibling vanishes with the session like any other.
-fn own_items(c: &Connection, id: &str, items: &mut Vec<Value>, seen: &mut BTreeSet<i64>) -> Result<()> {
+/// (b) The session's own drafts, joined to no required workspace: one on an
+/// untracked sibling vanishes with the session like any other. A proposal of
+/// its own that is `pending` stays when the session goes. In `confirm` mode it
+/// holds the session open all the same, but that mode is not known here, and
+/// nothing files one between clause 6 and this read.
+fn own_drafts(
+    c: &Connection,
+    id: &str,
+    items: &mut Vec<Value>,
+    seen: &mut BTreeSet<i64>,
+) -> Result<()> {
     let mut st = c
         .prepare(
             "SELECT p.id, p.repo, p.state, w.tracked FROM deps_proposals p \
              LEFT JOIN workspaces w ON w.session = p.origin_session AND w.repo = p.repo \
-             WHERE p.origin_session = ?1 AND p.state IN ('pending', 'awaiting_publish') ORDER BY p.id",
+             WHERE p.origin_session = ?1 AND p.state = 'awaiting_publish' ORDER BY p.id",
         )
         .map_err(w)?;
     let rows: Vec<(i64, String, String, Option<i64>)> = st
@@ -143,7 +168,8 @@ fn report_items(c: &Connection, id: &str, items: &mut Vec<Value>) -> Result<()> 
         by_repo.entry(repo).or_default().push(path);
     }
     for (repo, paths) in by_repo {
-        items.push(json!({ "repo": repo, "code": "conflicts", "conflicts": paths, "report": true }));
+        items
+            .push(json!({ "repo": repo, "code": "conflicts", "conflicts": paths, "report": true }));
     }
     Ok(())
 }
@@ -179,8 +205,8 @@ impl Store {
             // 3.
             let mut items = Vec::new();
             let mut seen = BTreeSet::new();
-            tracked_items(c, sid, &mut items, &mut seen)?;
-            own_items(c, sid, &mut items, &mut seen)?;
+            tracked_items(c, sid, &rows, &mut items, &mut seen)?;
+            own_drafts(c, sid, &mut items, &mut seen)?;
             for row in rows.iter().filter(|r| r.reason == "conflicts") {
                 items.push(json!({
                     "repo": row.repo,
@@ -197,7 +223,11 @@ impl Store {
             let n = c
                 .execute(
                     "UPDATE sessions SET lifecycle = ?3 WHERE id = ?1 AND lifecycle = ?2",
-                    params![sid, lifecycle_text(cur), lifecycle_text(Lifecycle::Removing)],
+                    params![
+                        sid,
+                        lifecycle_text(cur),
+                        lifecycle_text(Lifecycle::Removing)
+                    ],
                 )
                 .map_err(w)?;
             Ok(if n == 1 {

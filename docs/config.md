@@ -98,8 +98,8 @@ Upgrade in this order: **stop the daemon → install both matching binaries
 `follow_main = false` (a non-split repo needs `deps = "confirm"` with it).
 An existing pin without `sync_deps` adopts the config's default `apply` when
 the table is absent. Existing Pending proposals can therefore auto-apply on
-the first start, and idle sessions begin following main, unless the opt-out
-table is written **before** that start.
+the first start, and sessions begin following main as they are used, unless the
+opt-out table is written **before** that start.
 
 Older binaries reject the sync table and pins containing `sync_deps`; store
 v4/v5 is not downgrade-safe either. To roll back, stop the daemon, restore

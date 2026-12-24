@@ -1,12 +1,18 @@
 # Keeping up with main (main-sync)
 
 Sessions follow `origin/<default_branch>`: the daemon fetches periodically and
-moves idle sessions onto the new main tree (no open files, a quiet period, a
-conflict-free projection; otherwise deferred, never forced). Your `publish`,
+moves a session in use onto the new main tree once its workspace is quiet (no
+open files, no recent writes, a conflict-free projection; otherwise deferred,
+never forced). Your `publish`,
 `push` and `sync` go first: a move of the daemon stops for them and is made
 again later, so never wait for one. Per repo,
 `[repo.<name>.sync]` in config.toml sets `follow_main`, `deps = "apply" |
 "confirm"` and `fetch_secs`; those are the human's settings.
+
+A session that nobody has used for 30 minutes, or that you marked done, stays
+behind main until it is used again (`auto.reason` `session_idle`). When you come
+back to a session after a break, sync it before you go on or publish: checks that
+need a sibling repo use the session's own copy of it.
 
 ## Before you finish
 
@@ -26,6 +32,10 @@ It returns `{session, upstream}` and exits 0 even when unclean. When
   If you or main change a blocking file, automatic sync can retry early
   once the workspace is idle. Unrelated commits leave the retry timer
   alone. A retained generated file still needs explicit acknowledgement.
+- `auto.reason = "session_idle"` means that the daemon left the repo behind because
+  nobody used the session. Nothing is wrong. Your check puts the session back in use,
+  so the daemon moves it soon, and a plain sync does so at once. Leave a session that
+  you marked done as it is.
 - Review `shared_paths` against `main.head` before continuing work. Separate
   edits in the same file can merge cleanly. For `overlap_paths`, plan to
   preserve both versions' changes. Wait for the actual sync report before
@@ -106,7 +116,7 @@ check status; do not retry, gc, or rm. Timeout does not cancel daemon work.
 | `cd ~ && git-strata sync --session S --repo R --resolved PATH --target HEAD --generation N` | Finish the reported conflict after editing it. Repeat `--resolved` for each path. |
 | `cd ~ && git-strata sync --session S --repo R --keep PATH --target HEAD --generation N` | Explicitly acknowledge that your current side of the reported conflict is correct. |
 
-Main's source follows automatically in eligible idle workspaces; dependency
+Main's source follows automatically in quiet workspaces of sessions in use; dependency
 replacement uses the repo's effective `sync.deps` mode (`apply` or `confirm`).
 To merge now, run `cd ~ && git-strata sync --session S --repo R`. When upstream says `following: false`,
 ignore `behind` and only acknowledge named conflicts as below. Upstream omits

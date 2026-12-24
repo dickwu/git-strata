@@ -239,6 +239,14 @@ export interface DaemonStatus {
     elapsed_ms: number | null;
     waiting: number;
   };
+  /**
+   * Feature `daemon_status.catch_up`: the checkouts the daemon leaves behind main because nobody
+   * uses their session. Older daemons omit it.
+   */
+  catch_up?: {
+    idle_after_secs: number;
+    idle: { session: string; repos: string[] }[];
+  };
 }
 
 /**

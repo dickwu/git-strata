@@ -1398,6 +1398,13 @@ therefore compare identically. The v3 fixture and its generator are documented i
   four changes in one write, so main-follow waits for the writer once however many
   sessions there are. Each change keeps its own checks inside that write; one that
   does not pass them is skipped, and the count returned leaves it out.
+  A fifth change, `PendingChange::Idle { rev, attempts }`, puts the move off until somebody
+  uses the session (`SESSION_IDLE`, daemon.md "Sessions that nobody uses"): attempts 0, and
+  of the detail only the publish that it names. It keeps `rev`, because the target stays the
+  same; an attempt recorded since the caller read the row (`attempts`) wins. A new target or
+  dependency target leaves that reason in place. `Store::end_idle(session, at)` ends the
+  wait of all rows of a session. A row that gets any other reason has its `first_at` start
+  over, since nobody waited for it until then.
   Publish promotion, replay adoption, and consumed targets also clear `to_deps`.
 - `deps_auto(proposal PK/FK, state, error_json, at_ns)` records `installing|ready|
   install_failed|applied`. The store exposes `deps_auto`, `deps_auto_all(repo?)`,

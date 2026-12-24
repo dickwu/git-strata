@@ -12,9 +12,10 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 use strata_session::RemoveReport;
-use strata_store::{Lifecycle, SessionRecord};
+use strata_store::{Lifecycle, SESSION_IDLE, SessionRecord};
 use strata_types::{
-    Code, Config, MarkByKind, MarkState, ReleaseGroup, RepoName, SessionId, StrataError, Upstream,
+    Code, Config, MarkByKind, MarkState, ReleaseGroup, RepoName, RepoUpstream, SessionId,
+    StrataError, SyncDeps, Upstream,
 };
 
 use crate::Result;
@@ -671,8 +672,25 @@ fn proposal_state_name(state: &strata_deps::ProposalState) -> &'static str {
     }
 }
 
-/// Clause 6's proposals: `upstream.deps` of the tracked repos and, with no
-/// tracked filter, every open proposal of this session.
+/// Whether nothing but the use of its session keeps a repo off main's deps set:
+/// that set waits for nobody's decision, and a session that goes is not used
+/// again.
+fn waits_for_use(core: &Core, repo: &RepoName, u: &RepoUpstream) -> bool {
+    let reason = u.auto.as_ref().and_then(|auto| auto.reason.as_deref());
+    reason == Some(SESSION_IDLE) && core.effective_sync_deps(repo) == SyncDeps::Apply
+}
+
+/// Whether nothing but the other sessions of its repo keeps `p` open: this one
+/// has its set, or waits for a use ([`waits_for_use`]), and nobody has to
+/// decide. The proposal stays when a session of it goes.
+fn waits_for_siblings(core: &Core, p: &strata_deps::Proposal) -> bool {
+    p.state == strata_deps::ProposalState::Pending
+        && core.effective_sync_deps(&p.repo) == SyncDeps::Apply
+}
+
+/// Clause 6's proposals: `upstream.deps` of the tracked repos, but for those
+/// that wait for the session to be used, and, with no tracked filter, every
+/// open proposal of this session, but for those that wait for its siblings.
 fn deps_items(
     core: &Core,
     s: &SessionId,
@@ -685,6 +703,9 @@ fn deps_items(
     let mut named = Vec::new();
     for (repo, u) in upstream.into_iter().flat_map(|u| u.repos.iter()) {
         let Some(deps) = &u.deps else { continue };
+        if waits_for_use(core, repo, u) {
+            continue;
+        }
         named.push(deps.proposal);
         items.push(json!({
             "repo": repo.as_str(),
@@ -694,7 +715,10 @@ fn deps_items(
             "tracked": true,
         }));
     }
-    for p in open.iter().filter(|p| own(p) && !named.contains(&p.id)) {
+    let left = |p: &&strata_deps::Proposal| {
+        own(p) && !named.contains(&p.id) && !waits_for_siblings(core, p)
+    };
+    for p in open.iter().filter(left) {
         items.push(json!({
             "repo": p.repo.as_str(),
             "proposal": p.id,

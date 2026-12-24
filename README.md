@@ -317,7 +317,7 @@ plist; installing it is a human step. Its content (from
 
 | Command | What it does | Result |
 | --- | --- | --- |
-| `git-strata daemon status` | Asks the socket; never fails for a down daemon or missing config | `{running, socket, session?, holders:[], unknown_publishes:[], alerts:[], config?:{generation,hash,loaded_at,last_attempt,restart_required}, version?, pid?, started?, activity?, busy?, volume?, scan?, draining?, inflight?, store_schema?, store_writer?, handover?}` |
+| `git-strata daemon status` | Asks the socket; never fails for a down daemon or missing config | `{running, socket, session?, holders:[], unknown_publishes:[], alerts:[], config?:{generation,hash,loaded_at,last_attempt,restart_required}, version?, pid?, started?, activity?, busy?, volume?, scan?, draining?, inflight?, store_schema?, store_writer?, catch_up?, handover?}` |
 | `git-strata daemon start` | Bootstraps an unloaded agent or kickstarts a loaded, stopped agent | `{}` on start, `{already:true}` if running. `InvalidInput` `no_plist` if the plist is missing. A disabled agent returns `Unsupported` (`agent_disabled`). Open GIT STRATA to finish an app update if one is in progress. See `foreign_home` / `foreign_agent` below. |
 | `git-strata daemon stop` | `launchctl bootout`, then waits up to 10 s for launchd to confirm the label is absent | `{}` after unload or `{already:true}` if absent. `Unknown` `launchctl` at `step: print` for a failed initial probe or `step: bootout_wait` on timeout. Waits at most 75 s for a launch GIT STRATA has in flight; then (or at once if that launchctl outlived the app's limit, or if the app held the launch gate for all of its 30 s wait: `ahead_of_launch: launch_gate_held`) it stops anyway and re-checks for 15 s, adding `ahead_of_launch`, `rebootouts` and, if the launch is still running, `launch_child_running: true` (run `daemon stop` again if the daemon comes back). A failed check for that launchctl past the limit still re-checks (`ahead_of_launch: launch_child_unknown`, `launch_child_unknown: true`). Each re-check bootout waits for launchd to confirm the unload, and a job still loaded when the re-check ends is `step: bootout_wait`, never success. See `foreign_home` / `foreign_agent` below. |
 
@@ -336,6 +336,11 @@ one writer, so when commands hang this names the operation they wait for
 `op`, `since` and `elapsed_ms` are null while nothing is written. The daemon
 also prints a line to `daemon.err.log` when one write takes 5 s, and one for
 every gc and archive pass with what it removed or why it failed.
+
+Workers advertising `daemon_status.catch_up` also report `catch_up`:
+`{idle_after_secs, idle: [{session, repos}]}`. `idle` names the checkouts that
+the daemon leaves behind main because nobody uses their session. See “Sessions
+that nobody uses stay where they are” [below](#session-lifecycle).
 
 The daemon runs a gc of every repo on its own, soon after it has started and
 then every hour. It moves base generations and dependency sets that are older
@@ -713,9 +718,10 @@ Reverted checkpointed edits remain restorable but no longer count as unpublished
 that flag follows the current reconciled overlay, with cold trackers conservative.
 
 **After a publish, sessions follow automatically, but only when it is safe.**
-Every publish, push replay, and a daemon catch-up pass (at start and every
-60 s) try to move each live session that is behind onto the published tree
-(`Auto` policy). A move happens only when the workspace is idle: no process
+A publish tries to move its own sessions onto the published tree, a push that
+replays the chain those whose commit it replaced, and a daemon catch-up pass (at
+start and every 60 s) every session in use that is behind (`Auto` policy). A
+move happens only when the workspace is idle: no process
 has a file or cwd open anywhere under it, nothing in it was written within
 `rebase.quiet_secs` (default 120 s), and the session's edits project onto the
 new tree without conflict (`rm.regenerable` paths excepted). Otherwise the
@@ -731,6 +737,26 @@ Your own work goes before the catch-up. A catch-up move stops when a publish,
 a push or a sync starts, in any repo, or when another command needs its
 session or its repo. A later pass starts it again. Only a move that already
 puts its new tree in place is finished first, which takes a moment.
+
+**Sessions that nobody uses stay where they are.** Moving a session costs disk
+time that your own work needs, and a paused session gains nothing from it. So the
+catch-up moves only sessions in use. A session is in use for 30 minutes after it
+was made, after a request to the daemon that worked in it or published from it,
+and after its agent asked with `sync --check` whether main went on. Once you or an
+agent marked it done, only work after the mark counts. A done mark that the daemon
+set, because it could not close the session, changes nothing. The others keep their
+base, however far main goes, and you can see which ones those are:
+
+- `status` says `behind origin of REPO: auto-rebase waits until this session is used again`;
+- `daemon status` lists them under `catch_up`;
+- `doctor` reports each as `session_idle`, with the number of commits.
+
+The next such command, or `git-strata mark --session S active`, puts the session
+back in use, and the catch-up moves it like any other, usually within a minute or
+two. `sync` moves it at once. Only looking at a session (`status`, `diff`, the
+app) does not count, and neither does a `session exec` that finds its port still
+reserved. After a longer break, `sync` before you publish: checks that need a
+sibling repo use this session's own copy of it.
 
 A move takes the session's `seed_caches` (build caches such as `target/`) along
 by renaming them, so their size does not slow it down. Other ignored
@@ -1485,7 +1511,8 @@ pin), `git-strata push REPO` handles this headless:
    forced, never retried; a refusal is `PushRefused` and the next push
    replays again);
 6. rebases every live session whose workspace head was one of the replayed
-   commits onto its copy, as publish rebases its sessions.
+   commits onto its copy, as publish rebases its sessions. Sessions that are
+   only behind main follow with the catch-up.
 
 `data` = `{kind: "Pushed", commit, replayed: {from, to, onto, commits,
 checks_ran} | null, rebases: [{session, from, to, report}], warnings}`.
@@ -1757,6 +1784,7 @@ git-strata doctor --repo tool --json   # every check and the whole timing record
 - `evidence` never quotes a file. The home directory is shown as `~`, and of a
   URL or an ssh remote only the host is left.
 - Without `--json` at most 20 checks are listed and `omitted` counts the rest.
+  Sessions that are behind main because nobody uses them (`session_idle`) come last.
   `--timeout SECS` is the time for all checks (default 30, 0 unlimited); one
   object gets at most a third of it, so a hanging disk or daemon does not stop
   the rest.

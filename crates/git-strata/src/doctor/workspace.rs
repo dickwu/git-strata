@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 use strata_daemon::fetch_after::shadow_dir;
 use strata_session::HELD_BY_FORKS;
 use strata_store::{
-    FixedBases, Health, Lifecycle, MoveIntent, MoveState, RebasePending, SessionRecord,
-    WorkspaceRecord,
+    FixedBases, Health, Lifecycle, MoveIntent, MoveState, RebasePending, SESSION_IDLE,
+    SessionRecord, WorkspaceRecord,
 };
 use strata_types::{Code, CommitOid, RepoName, SessionId, WorkspaceState, serde_rfc3339};
 
@@ -335,10 +335,11 @@ impl Workspace {
     }
 
     /// The daemon tries the move to `head` again and again, but where the repo
-    /// pushes its publishes not before origin has the commit. `sync` goes to
-    /// main's tip at once, which is the top of the publish chain unless
-    /// `pin_unpushed` is off. It refuses a workspace whose own commit is not in
-    /// there, as after a push that replayed that commit.
+    /// pushes its publishes not before origin has the commit, and not while
+    /// nobody uses the session. `sync` goes to main's tip at once, which is the
+    /// top of the publish chain unless `pin_unpushed` is off. It refuses a
+    /// workspace whose own commit is not in there, as after a push that replayed
+    /// that commit.
     fn move_due(&self, p: &RebasePending, head: &str, repo: &Repo, at: &Target) -> Check {
         let base = &self.shared.base;
         let head = CommitOid::try_from(head.to_owned()).ok();
@@ -355,6 +356,12 @@ impl Workspace {
         if unpushed && !syncs {
             let push = push_step(base, &self.name, repo).next(at);
             return Check::warn(&self.object, SYNC, "waiting_for_push", push);
+        }
+        if p.reason == SESSION_IDLE {
+            let step = if syncs { Step::SyncIdle } else { Step::Status };
+            let behind = head.and_then(|head| repo.commits(&self.ws.head, &head).ok());
+            return Check::warn(&self.object, SYNC, SESSION_IDLE, step.next(at))
+                .with(json!({ "commits": behind }));
         }
         let stuck = strata_session::rebase_stuck(p, SystemTime::now());
         let reason = if stuck { "sync_stuck" } else { "sync_pending" };

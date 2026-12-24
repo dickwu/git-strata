@@ -347,9 +347,9 @@ fn deps_line(item: &Value, s: &SessionId) -> String {
             "{repo}: deps proposal {id} is this session's own draft and awaits a publish of its inputs; no \
              command cancels it, so git-strata rm --session {s} yourself if you dropped that change"
         ),
-        (true, _, _) => format!(
-            "{repo}: deps proposal {id} is this session's own and is pending; the human approves it"
-        ),
+        (true, _, _) => {
+            format!("{repo}: deps proposal {id} is this session's own and is pending")
+        }
         _ => format!("{repo}: deps proposal {id} is pending"),
     }
 }

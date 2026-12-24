@@ -188,7 +188,7 @@ Claude Code 会话 B ──┤  strata CLI (JSON)   │
 3. 提出变更的会话可立刻切到新依赖集（克隆替换它自己的依赖目录）[用户]。
 4. `strata deps propose` 记录提议；每 repo 的 `[repo.<name>.sync] deps = "apply" | "confirm"` 决定后续处理（decision B）。`apply` 是配置及新钉住配置的默认值：提议发布后成为 Pending，daemon 安装依赖并在通过 Auto 门时自动同步；`confirm` 保留人类批准流程。已有 pin 的收紧/放宽规则见 config.md；缺少整个 pin 条目仍 fail closed 到 `confirm`，需人类 `config relax`。
 5. `apply` 下自动替换须通过 Auto 门（会话健康、无活跃 scene、源码稳定、依赖不是会话自改或漂移、没有依赖目录占用等）；未通过则保留提议并报告原因。`confirm` 下人类经 §6.9 确认后 `strata deps approve <id> [--sessions …]`；这条显式批准路径在 `apply` 下也可用，仍检查依赖目录占用。
-6. 旧依赖集保留到没有会话或基线引用它。`follow_main` 在发布到默认分支的 repo 默认开启，源代码自动跟随 main；分支分离的 repo 不跟随，分叉和还有分叉的父会话也不跟随。
+6. 旧依赖集保留到没有会话或基线引用它。`follow_main` 在发布到默认分支的 repo 默认开启，源代码自动跟随 main；分支分离的 repo 不跟随，分叉和还有分叉的父会话也不跟随。没有人在用的会话留在原来的基线上，再次使用时才跟上。
 
 **依赖与源码一起移动**：完整依赖移动把基线源码与匹配的新依赖集准备在临时目录，先 checkpoint，再原子交换；占用依赖目录时不换。依赖目录只在人类确认后，或该 repo 有效的 `sync.deps = apply` 且通过 Auto 门时自动替换（§9 不变量 4）。等待安装、`confirm`、会话自改或漂移时，符合 C2 条件的源码可先移动并保留旧依赖，报告 `source_only`；后续依赖替换仍遵守上述门，详见 session.md 的移动策略与 deps.md 的 C2/C3。
 

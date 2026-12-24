@@ -1176,7 +1176,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"session.merge"),
         "{features:?}"
     );
-    assert_eq!(features.len(), measured + 16, "{features:?}");
+    assert_eq!(
+        features.get(measured + 16),
+        Some(&"daemon_status.catch_up"),
+        "{features:?}"
+    );
+    assert_eq!(features.len(), measured + 17, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

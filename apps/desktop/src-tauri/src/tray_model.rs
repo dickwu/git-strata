@@ -817,6 +817,16 @@ mod tests {
         assert!(waiting_at(Some(&s), Some(&d), true, now).is_empty());
     }
     #[test]
+    fn tray_leaves_out_a_session_that_nobody_uses() {
+        let now = timestamp("2026-11-02T11:00:00Z").unwrap();
+        let (mut s, d) = fixture();
+        s["sessions"][0]["status"]["workspaces"]["tool"]["upstream"]["auto"] = json!({
+            "source": "main", "state": "waiting", "reason": "session_idle",
+            "since": "2020-01-01T00:00:00Z", "attempts": 0,
+        });
+        assert!(waiting_at(Some(&s), Some(&d), true, now).is_empty());
+    }
+    #[test]
     fn tray_surfaces_all_stuck_states_and_agent_conflicts() {
         let now = timestamp("2026-11-02T11:00:00Z").unwrap();
         for state in ["install_failed", "own_change", "drift", "waiting_human"] {

@@ -130,6 +130,8 @@ steps! {
     RepoGone,
     Status,
     Sync,
+    /// The session is behind main because nobody uses it.
+    SyncIdle,
     /// Acknowledge resolved conflicts.
     Resolved,
     /// Acknowledge generated files a move kept.
@@ -351,6 +353,14 @@ impl Step {
                     .as_ref()
                     .map(|repo| strata_session::cwd::sync_command(session, repo, &[])),
                 "merges main into the workspace; leave its directory first, the workspace is replaced",
+            ),
+            Step::SyncIdle => (
+                SessionAgent,
+                at.repo
+                    .as_ref()
+                    .map(|repo| strata_session::cwd::sync_command(session, repo, &[])),
+                "leave it as long as nobody uses the session: the daemon merges main within a minute or so of its next \
+                 use. To have it at once, leave the workspace first, it is replaced",
             ),
             Step::Resolved => (
                 SessionAgent,

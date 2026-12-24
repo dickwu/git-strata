@@ -5,6 +5,10 @@
     "total": 0,
     "truncated": false
   },
+  "catch_up": {
+    "idle": [],
+    "idle_after_secs": 1800
+  },
   "draining": null,
   "handover": null,
   "holds": [],

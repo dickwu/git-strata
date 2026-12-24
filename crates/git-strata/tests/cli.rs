@@ -707,12 +707,12 @@ fn daemon_status_up_reports_the_cwd_session() {
     });
 }
 
-/// The status-bar fields (feature `daemon_status.activity`) and
-/// `store_writer` go into `data` as the daemon sent them; an older daemon
+/// The status-bar fields (feature `daemon_status.activity`), `store_writer`
+/// and `catch_up` go into `data` as the daemon sent them; an older daemon
 /// sends none, and `data` then has none either.
 #[test]
 fn daemon_status_passes_the_status_bar_fields_through() {
-    const KEYS: [&str; 8] = [
+    const KEYS: [&str; 9] = [
         "activity",
         "busy",
         "volume",
@@ -721,6 +721,7 @@ fn daemon_status_passes_the_status_bar_fields_through() {
         "pid",
         "started",
         "store_writer",
+        "catch_up",
     ];
     let lv = Live::new(&["tool"], &base_files());
     lv.serve(|_| {
@@ -765,6 +766,11 @@ fn daemon_status_passes_the_status_bar_fields_through() {
             assert!(ds["scan"][key].is_u64(), "{ds}");
         }
         assert!(ds["store_writer"]["waiting"].is_u64(), "{ds}");
+        assert_eq!(
+            ds["catch_up"],
+            json!({ "idle_after_secs": 1800, "idle": [] }),
+            "{ds}"
+        );
         let volume = &ds["volume"];
         if !volume.is_null() {
             assert!(

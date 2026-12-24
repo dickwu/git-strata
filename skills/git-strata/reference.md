@@ -128,6 +128,11 @@ for, and how many do. Read it when commands hang: a large `elapsed_ms` with
 your command. Wait, or tell the human; do not repeat the command. `op`, `since`
 and `elapsed_ms` are null while nothing is written.
 
+Workers with `daemon_status.catch_up` also return `data.catch_up`
+(`{idle_after_secs, idle: [{session, repos}]}`): the checkouts that the daemon leaves
+behind main because nobody uses their session ([sync.md](sync.md)). That is no fault.
+Do not sync the sessions of others for it.
+
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
 requests, and `waiting_on` lists inflight work and counts background passes.
@@ -594,7 +599,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 | | `leftovers` | `add_leftover`: what a failed `add` left |
 | `workspace:S/R` | `files` | `workspace_missing`, `git_file_missing`, `shadow_missing`, `shadow_invalid`, `move_failed` |
 | | `deps` | `deps_drift`, `deps_set_missing` |
-| | `sync` | `behind_main`, `sync_conflicts` (regenerate `evidence.generated`, [sync.md](sync.md)), `sync_pending`, `sync_stuck`, `waiting_for_push` (neither the daemon nor `sync` moves the session before the human's push), `base_diverged` (the chain comes first) |
+| | `sync` | `behind_main`, `sync_conflicts` (regenerate `evidence.generated`, [sync.md](sync.md)), `session_idle` (behind only because nobody uses the session: leave it, or sync it when you go on with it), `sync_pending`, `sync_stuck`, `waiting_for_push` (neither the daemon nor `sync` moves the session before the human's push), `base_diverged` (the chain comes first) |
 | | `trees` | `old_tree_kept` (stale), `old_tree_changed`, `move_leftover`, `move_interrupted` (no other move begins before the human's step, so it blocks `deps` and `sync`), `restore_interrupted` |
 
 A read that fails is a `fail` with that error's own reason and `evidence.code`;

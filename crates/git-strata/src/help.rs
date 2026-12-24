@@ -833,6 +833,8 @@ reported (feature daemon.drain). handover reports the target worker, parked
 requests and outstanding work when the daemon advertises daemon.handover.
 store_writer {op, since, elapsed_ms, waiting} names the store write that commands
 may be waiting for (feature daemon_status.store_writer).
+catch_up {idle_after_secs, idle: [{session, repos}]} names the checkouts left
+behind main until their session is used again (feature daemon_status.catch_up).
 
 After editing config.toml, run `git-strata config reload` and check data.repos.
 Restart-only changes and old daemons require an owner restart. start/stop use

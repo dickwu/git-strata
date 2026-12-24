@@ -200,6 +200,22 @@ describe('upstream details', () => {
     expect(upHtml({ behind: 3, following: false })).toContain('Not following main');
   });
 
+  test('a session that nobody uses says what it waits for, and counts no attempts', () => {
+    const html = upHtml(
+      upstream({
+        auto: {
+          source: 'main',
+          state: 'waiting',
+          reason: 'session_idle',
+          since: '2026-12-08T17:05:00Z',
+          attempts: 0,
+        },
+      })
+    );
+    expect(html).toContain('Stays behind main until somebody uses this session again');
+    expect(html).not.toContain('attempt 0');
+  });
+
   test('no <code> is bare, and lists show their bullets', () => {
     const html = upHtml(upstream());
     expect(html).toContain('<code');

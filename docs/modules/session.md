@@ -2009,7 +2009,9 @@ are gone, and `forks`, the forks of a session that are not removed, oldest first
 Both are omitted when there is nothing to say. A fork's `pending` is always empty:
 no approval moves it. A move to main that waits for the forks of its session
 (`FixedBases::holds`) has the reason `held_by_forks` in `rebase_pending`, and
-`notes` says what it waits for instead of what stopped its last attempt.
+`notes` says what it waits for instead of what stopped its last attempt. The same
+goes for a move that waits until somebody uses the session (`session_idle`);
+`waits_for` tells these two from a move that is put off.
 
 Tests: `tests/fork.rs` and `tests/fork_failures.rs`.
 

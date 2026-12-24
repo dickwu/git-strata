@@ -150,7 +150,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `chain_resolve` | `{ "repo": RepoName, "choice": ChainChoice, "shown"?: CommitOid \| null }` | 见 §5.5。`choice` 不是这三个变体名 → RPC `Failed` |
 | `config_reload` | `{}` | ReloadReport，见 Config catalog and reload |
 | `config_relax` | `{ "repo": RepoName, "shown"?: PinnedFlags \| null }` | `{pins_meta, warnings?}`。`shown` 在反序列化时可省略或为 null，但 handler 会以 `InvalidInput shown_required` 拒绝；支持 `config.reload` 的客户端必须发送展示的 flags。没有凭据字段。见 §5.5 |
-| `daemon_status` | `{ "verify": bool, "stages"?: bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon_status.store_writer` 时另带 `store_writer`，见 Store writer and pass log。`stages` 为真时另带 `stages`（feature `daemon_status.stages`，缺省 false），见 Stage timing。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
+| `daemon_status` | `{ "verify": bool, "stages"?: bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon_status.store_writer` 时另带 `store_writer`，见 Store writer and pass log。支持 `daemon_status.catch_up` 时另带 `catch_up`，见 Sessions that nobody uses。`stages` 为真时另带 `stages`（feature `daemon_status.stages`，缺省 false），见 Stage timing。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
 | `du` | `{ "refresh": bool, "cancel": bool }`（都缺省 false；`cancel` 是 feature `du.cancel`） | 见 §5.12 |
 | `ports_ensure` | `{ "session": SessionId, "repo": RepoName }` | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
 | `ports_reassign` | `{ "session": SessionId, "repo": RepoName, "checked": u16 \| null }`（`checked`：cli 查过监听的那个 base，`null` 或缺省 = 它没看到租约；与事务里的租约不同时 `Busy lease_changed`，什么都不动） | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
@@ -545,7 +545,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
@@ -1159,7 +1159,7 @@ git commit -m "feat(daemon): resolve_move and chain_resolve"
 
 ### rm-followups（2026-10-29，[实现时补的决定]）
 
-- **追赶循环** `catch_up_loop`：启动时与每 `CATCH_UP_EVERY` = 60 s 一次，对每个仓库不等锁地重建 `rebase_pending`，再对到期的行以 `Auto` 重试（退避 quiet·2^(k−1)，封顶 30 min）；不带 RequestScope；会话锁不等待，拿到后重查；用户的请求到来时让路（下文 “Catch-up gives way to user work”）。
+- **追赶循环** `catch_up_loop`：启动时与每 `CATCH_UP_EVERY` = 60 s 一次，对每个仓库不等锁地重建 `rebase_pending`，再对到期的行以 `Auto` 重试（退避 quiet·2^(k−1)，封顶 30 min）；不带 RequestScope；会话锁不等待，拿到后重查；用户的请求到来时让路（下文 “Catch-up gives way to user work”）；没有人在用的会话不跟随 main（下文 “Sessions that nobody uses”）。
 - **启动第 10 步**在仓库锁里重建 `rebase_pending`；旧树队列在启动时收入崩溃后留下的 Auto 旧树，按持久化的 `move_activity` 基线判断（缺基线 → 保留）。
 - `status`/`ls`/`--brief` 经共享的 `rm_notes` 带上 `last_rm`、`rebase_pending` 行、保留的旧树与 `leftovers`；daemon 把 `rm` 的拒绝/失败写进 `rm_attempts`。
 
@@ -1206,6 +1206,86 @@ minutes, and a request for that repo waits for it.
 Tests: `tests/catch_up_yield.rs`, `tests/unit/stop_flag.rs` and, in
 `tests/locks.rs`, `a_move_gives_way_to_a_request_and_not_to_background_work` and
 `a_plan_waits_for_a_move_and_for_nothing_else`.
+
+### Sessions that nobody uses
+
+A move costs disk time that everybody shares, and a checkout that nobody looks at
+again gains nothing from it. So the catch-up pass has only sessions in use follow
+main (`src/usage.rs`, which `UserFirst` hands to `strata-publish` as `Pace::in_use`).
+A session is in use for `IN_USE_FOR` (30 min)
+
+- after it was made;
+- after a request that worked in it or delivered from it: `publish`,
+  `publish_execute` (every session of the plan), `sync`, `mark` to `active`, `add`,
+  `assign`, `checkpoint`, `restore`, `snapshot_create`, `merge` (not a dry run),
+  `deps_propose`, `ports_ensure`, `ports_reassign` and `resolve_move`, also when the
+  request failed;
+- after a request that asked whether anything changed: a `sync --check`, which an
+  agent or its Stop hook sends, and a `checkpoint` that found nothing new, which an
+  agent's hook sends after every command.
+
+Once a person or an agent has marked the session done, only the second kind counts,
+and only if the request came in after the mark: an agent checks a finished session
+too. The mark that the daemon sets when auto-close refuses (`by.kind` `daemon`)
+changes nothing. A move is often what the close still needs, so the session goes on
+following main for the rest of its 30 minutes.
+
+Everything else is no use. The app reads every session there is, and a `publish_plan`
+or `publish_prepare` leaves its sessions alone until a person has decided; the
+checkpoints that the CLI takes for them do count. `session exec` asks the daemon only
+if the workspace has no port lease yet. Edits alone are not seen, but the next
+checkpoint or check is. If the store cannot be read, the session is in use.
+
+A request is noted when it is done, with the time it came in, so nothing else is moved
+in a session while its publish runs. Nothing is stored: after a restart of the daemon a
+session is idle until its next request, unless it was made within the last 30 min.
+
+**What the pass does for the others.** It still records what they are behind, and a
+newer main changes that target as ever. But instead of a try their `rebase_pending`
+rows get the reason `session_idle` (`strata_store::SESSION_IDLE`), with no attempts
+and no backoff, all rows of a repo in one write. Git is asked once about each target,
+not about each row. The pass also makes no main-edit previews for these sessions. A
+pass can take long, so a session is asked about again when its turn comes.
+
+The use itself makes the rows due (`Store::end_idle`, before the request is answered):
+the reason is `pending` again, and `first_at` starts over. So nothing says that nobody
+uses a session once somebody has.
+
+Only following main waits like this, that is rows with the `source` `main`. The move of
+a session to its own publish, or to the copy of a commit that a push replaced
+(`publish`, `replay`), is the rest of what a user asked for and is made whoever uses the
+session. Auto-close needs it, and until the latter is made `publish` and `sync` refuse
+the session. A row whose last attempt ended in a conflict keeps the reason `conflicts`,
+because somebody has to settle that, and one that waits for forks waits as before.
+
+`sync`, the rebase that belongs to a publish and a deps rollout that a person approved
+move an idle session like any other. A push that replays the chain moves only the
+sessions whose own commit it replaced (`plan_replay`). The user who pushes does not wait
+for those that are only behind: the next pass gives them their new target.
+
+**What says so.** `daemon_status.catch_up` (feature `daemon_status.catch_up`) is
+`{ idle_after_secs, idle: [{ session, repos }] }`: the checkouts whose row has that
+reason, ordered by session. In `status` and `sync --check` the repo has
+`auto: { state: "waiting", reason: "session_idle", attempts: 0 }` and its real `behind`;
+`since` is when it fell behind. That is never escalated to the Stop hook and gives no
+`AutoRebaseStuck`. `doctor` has a finding for each (cli.md).
+
+**What waits with them.**
+
+- An idle session keeps its base generation and its dependency set, so gc keeps those.
+- In `apply` mode a Pending proposal stays open until every tracked session that is no
+  fork has moved. Auto-close does not wait for that: neither a proposal that only the
+  use of the session would bring in, nor one that the session has landed itself, holds
+  it open ([p1-autoclose.md](../p1-autoclose.md), clause 6).
+- The moves were what built the base of main's tip in the background. While nobody uses
+  any session of a repo there is none, and the first `new`, `sync` or publish after that
+  builds it. `compare` answers `siblings_not_built` until then for checks that need that
+  repo as a sibling.
+- The checks of a publish read the session's own copy of a `check_siblings` repo, however
+  far that is behind. After a break, sync first.
+
+Tests: `tests/idle_sessions.rs`; in strata-publish `tests/catch_up_yield.rs`; in
+strata-store `tests/pending_idle.rs`.
 
 ### Main-sync background scheduling
 

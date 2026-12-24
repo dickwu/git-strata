@@ -1242,17 +1242,15 @@ fn set_removing_if_unchanged_reads_clause_6_on_an_untracked_repo() {
     assert_eq!(items[0]["tracked"], false);
     assert_eq!(items[0]["state"], "awaiting_publish");
 
-    // Its own `pending` there refuses too.
+    // Its own `pending` there stays for the others when it goes. Where a human
+    // has to approve it, clause 6 has refused before.
     let (_e, s, id) = world(false);
     s.record_proposal(&proposal(Some(&id), 'b', true), None, t(20))
         .unwrap()
         .unwrap();
-    let items = reopened(&s, &id);
-    assert_eq!(items[0]["state"], "pending");
-    assert_eq!(items[0]["own"], true);
-    assert_eq!(items[0]["tracked"], false);
+    commits(&s, &id);
 
-    // Its `applied` and `superseded` ones do not.
+    // Its `applied` and `superseded` ones do not refuse either.
     let (_e, s, id) = world(false);
     let a = s
         .record_proposal(&proposal(Some(&id), 'b', true), None, t(20))
