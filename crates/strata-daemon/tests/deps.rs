@@ -45,7 +45,11 @@ fn ok(v: Value) -> Value {
 }
 
 fn new_session(socket: &Path) -> SessionId {
-    let d = ok(call(socket, "new", json!({ "ticket": null, "repos": ["tool"] })));
+    let d = ok(call(
+        socket,
+        "new",
+        json!({ "ticket": null, "repos": ["tool"] }),
+    ));
     serde_json::from_value(d["session"]["manifest"]["id"].clone()).unwrap()
 }
 
@@ -57,7 +61,11 @@ fn approve_unknown_proposal_is_refused_without_prompt() {
     let d = Daemon::start(&core).unwrap();
     let sock = fx.socket();
     serving(&d, || {
-        let r = call(&sock, "deps_approve", json!({ "proposal": 4242, "sessions": null }));
+        let r = call(
+            &sock,
+            "deps_approve",
+            json!({ "proposal": 4242, "sessions": null }),
+        );
         assert_eq!(r["ok"], json!(false), "{r:#}");
         assert_eq!(r["error"]["code"], json!("NoSuchProposal"), "{r:#}");
     });
@@ -72,7 +80,11 @@ fn propose_without_drift_records_nothing() {
     let sock = fx.socket();
     serving(&d, || {
         let id = new_session(&sock);
-        let p = ok(call(&sock, "deps_propose", json!({ "session": id, "repo": "tool", "switch": false })));
+        let p = ok(call(
+            &sock,
+            "deps_propose",
+            json!({ "session": id, "repo": "tool", "switch": false }),
+        ));
         assert_eq!(p["proposal"], Value::Null, "{p:#}");
         let l = ok(call(&sock, "deps_list", json!({ "repo": null })));
         assert_eq!(l["proposals"], json!([]), "{l:#}");
@@ -89,18 +101,37 @@ fn propose_on_drift_awaits_publish_and_approve_refuses_it() {
     serving(&d, || {
         let id = new_session(&sock);
         let root = ws(&core, &id, "tool");
-        let from_head = core.store.session(&id).unwrap().unwrap().manifest.repos[&repo_name("tool")].head.clone();
+        let from_head = core.store.session(&id).unwrap().unwrap().manifest.repos
+            [&repo_name("tool")]
+            .head
+            .clone();
         std::fs::write(root.join("package.json"), NEW_DEP).unwrap();
-        let p = ok(call(&sock, "deps_propose", json!({ "session": id, "repo": "tool", "switch": false })));
+        let p = ok(call(
+            &sock,
+            "deps_propose",
+            json!({ "session": id, "repo": "tool", "switch": false }),
+        ));
         assert_eq!(p["proposal"]["from_head"], json!(from_head));
-        assert_eq!(p["proposal"]["state"], json!({ "kind": "AwaitingPublish" }), "{p:#}");
+        assert_eq!(
+            p["proposal"]["state"],
+            json!({ "kind": "AwaitingPublish" }),
+            "{p:#}"
+        );
         assert!(p["drift"].is_object(), "{p:#}");
         assert_eq!(p["switched"], Value::Null);
         let pid = p["proposal"]["id"].clone();
         // Not Pending: refused before the confirmation, state in detail.
-        let r = call(&sock, "deps_approve", json!({ "proposal": pid, "sessions": null }));
+        let r = call(
+            &sock,
+            "deps_approve",
+            json!({ "proposal": pid, "sessions": null }),
+        );
         assert_eq!(r["error"]["code"], json!("NoSuchProposal"), "{r:#}");
-        assert_eq!(r["error"]["detail"]["state"], json!({ "kind": "AwaitingPublish" }), "{r:#}");
+        assert_eq!(
+            r["error"]["detail"]["state"],
+            json!({ "kind": "AwaitingPublish" }),
+            "{r:#}"
+        );
     });
     assert!(log.shown().is_empty());
 }
@@ -115,13 +146,21 @@ fn propose_switch_moves_the_proposer_without_prompt() {
     serving(&d, || {
         let id = new_session(&sock);
         let root = ws(&core, &id, "tool");
-        let before = core.store.session(&id).unwrap().unwrap().manifest.repos[&repo_name("tool")].base.clone();
+        let before = core.store.session(&id).unwrap().unwrap().manifest.repos[&repo_name("tool")]
+            .base
+            .clone();
         std::fs::write(root.join("package.json"), NEW_DEP).unwrap();
-        let p = ok(call(&sock, "deps_propose", json!({ "session": id, "repo": "tool", "switch": true })));
+        let p = ok(call(
+            &sock,
+            "deps_propose",
+            json!({ "session": id, "repo": "tool", "switch": true }),
+        ));
         let sw = p["switched"].as_array().unwrap_or_else(|| panic!("{p:#}"));
         assert_eq!(sw.len(), 1, "{p:#}");
         assert_eq!(sw[0]["kind"], json!("moved"), "{p:#}");
-        let after = core.store.session(&id).unwrap().unwrap().manifest.repos[&repo_name("tool")].base.clone();
+        let after = core.store.session(&id).unwrap().unwrap().manifest.repos[&repo_name("tool")]
+            .base
+            .clone();
         assert_eq!(after.tree, before.tree);
         assert_ne!(after.deps, before.deps);
         assert_eq!(after.deps.as_str(), p["proposal"]["to"].as_str().unwrap());
@@ -145,7 +184,12 @@ fn deps_list_changes_legacy_base_and_best_effort_error() {
         let session = core.store.session(&id).unwrap().unwrap();
         let from = session.manifest.repos[&repo].base.deps.clone();
         let main = fx.sb.path("tool");
-        let head = CommitOid::try_from(fx.sb.commit(&main, &[("package.json", NEW_DEP.as_bytes())], "add y")).unwrap();
+        let head = CommitOid::try_from(fx.sb.commit(
+            &main,
+            &[("package.json", NEW_DEP.as_bytes())],
+            "add y",
+        ))
+        .unwrap();
         let tree = core.gits[&repo].tree_of(&head).unwrap();
         let proposal = NewProposal {
             repo: repo.clone(),
@@ -158,29 +202,50 @@ fn deps_list_changes_legacy_base_and_best_effort_error() {
             tree: Some(tree),
             from_head: None,
         };
-        let pid = core.store.record_proposal(&proposal, None, SystemTime::now()).unwrap().unwrap();
+        let pid = core
+            .store
+            .record_proposal(&proposal, None, SystemTime::now())
+            .unwrap()
+            .unwrap();
         let until = std::time::Instant::now() + Duration::from_secs(5);
         let l = loop {
             let reply = ok(call(&sock, "deps_list", json!({"repo":"tool"})));
-            if reply["proposals"][0].get("changes").is_some() || std::time::Instant::now() >= until {
+            if reply["proposals"][0].get("changes").is_some() || std::time::Instant::now() >= until
+            {
                 break reply;
             }
             std::thread::sleep(Duration::from_millis(10));
         };
         assert_eq!(l["proposals"][0]["id"], pid.get());
-        assert_eq!(l["proposals"][0]["changes"]["since"], "session_base", "{l:#}");
-        assert!(l["proposals"][0]["changes"]["summary"].as_str().unwrap().contains("+y ^2.0.0"), "{l:#}");
+        assert_eq!(
+            l["proposals"][0]["changes"]["since"], "session_base",
+            "{l:#}"
+        );
+        assert!(
+            l["proposals"][0]["changes"]["summary"]
+                .as_str()
+                .unwrap()
+                .contains("+y ^2.0.0"),
+            "{l:#}"
+        );
         let bad = NewProposal {
             head: Some(CommitOid::try_from("9".repeat(40)).unwrap()),
             tree: Some(TreeOid::try_from("8".repeat(40)).unwrap()),
             ..proposal
         };
-        let next = core.store.record_proposal(&bad, Some(pid), SystemTime::now()).unwrap().unwrap();
+        let next = core
+            .store
+            .record_proposal(&bad, Some(pid), SystemTime::now())
+            .unwrap()
+            .unwrap();
         let l = ok(call(&sock, "deps_list", json!({"repo":"tool"})));
         assert_eq!(l["proposals"][0]["id"], next.get());
         assert!(l["proposals"][0].get("changes").is_none(), "{l:#}");
     });
-    assert!(log.shown().is_empty(), "read-only enrichment must not confirm");
+    assert!(
+        log.shown().is_empty(),
+        "read-only enrichment must not confirm"
+    );
 }
 
 /// A shell-owned child represents another user's shell to an in-process
@@ -203,7 +268,10 @@ impl CwdHolder {
     }
 }
 impl Drop for CwdHolder {
-    fn drop(&mut self) { drop(self.0.stdin.take()); let _=self.0.wait(); }
+    fn drop(&mut self) {
+        drop(self.0.stdin.take());
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
