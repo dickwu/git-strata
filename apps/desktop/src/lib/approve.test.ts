@@ -189,6 +189,24 @@ describe('a session that could not move (gui.md "Sessions that could not move")'
     expect(failure('Corrupt', {})).toMatchObject({ detail: 'Corrupt', raw: null });
   });
 
+  test("a failed move's error in words comes before its reason", () => {
+    const detail = { reason: 'shadow_missing', message: 'older', path: '/v/shadow' };
+    const row = { session: 's-aaaaaaaa', kind: 'skipped', code: 'Corrupt', detail } as const;
+    const said = (message?: string) =>
+      rowOf(row.session, reply({ results: [{ ...row, message }] })).detail;
+    expect(said('the shadow repository is gone')).toBe('Corrupt: the shadow repository is gone');
+    expect(said()).toBe('Corrupt: older');
+    const bare = { ...row, message: 'no answer from git', detail: null };
+    expect(rowOf(row.session, reply({ results: [bare] })).detail).toBe(
+      'Corrupt: no answer from git'
+    );
+    // A lost row keeps its words too, before what to do about it.
+    const lost = { ...row, code: 'Unknown', message: 'the move broke off', detail: null };
+    expect(rowOf(row.session, reply({ results: [lost] })).detail).toBe(
+      `the move broke off. ${r.checkStatus}`
+    );
+  });
+
   test('no sentence of any row is JSON', () => {
     for (const o of [applied, skipped, failed, unknownRow, appliedWithSkips, held, movedAnyway])
       for (const row of verdict(22, reply(o)).rows)
@@ -211,13 +229,13 @@ describe('a session that could not move (gui.md "Sessions that could not move")'
 });
 
 describe('Move anyway answers for one session', () => {
-  const only = 's-qqqqqqqq';
-  const known = rowsAfter(reply(held), []);
-  const states = (o: Outcome, before: readonly ApproveRow[] = known) =>
-    verdict(22, o, before).rows.map((x) => [x.session, x.state]);
+  const session = 's-qqqqqqqq';
+  const known = rowsAfter(reply(held));
+  const only = { session, known };
+  const states = (o: Outcome) => verdict(22, o).rows.map((x) => [x.session, x.state]);
 
   test('it moved: its row alone changes, and the daemon closes the proposal by itself', () => {
-    const v = verdict(22, { ...reply(movedAnyway), only }, known);
+    const v = verdict(22, { ...reply(movedAnyway), only });
     expect(v).toMatchObject({ tone: 'success', title: 'Moved s-qqqqqqqq.', again: true });
     expect(v.notes).toEqual([
       'The daemon closes proposal 22 by itself once no session is left to move.',
@@ -230,17 +248,17 @@ describe('Move anyway answers for one session', () => {
 
   test('others that did not move are counted, and keep their rows and their way past', () => {
     const more = [...known, { ...known[1], session: 's-rrrrrrrr' }];
-    const v = verdict(22, { ...reply(movedAnyway), only }, more);
+    const v = verdict(22, { ...reply(movedAnyway), only: { session, known: more } });
     expect(v.notes).toEqual(['1 session has not moved yet, so proposal 22 stays waiting.']);
     expect(v.rows.find((x) => x.session === 's-rrrrrrrr')).toMatchObject({ anyway: true });
   });
 
   test('it did not: the new reason takes the place of the old one', () => {
-    const files = { ...failed.results[1], session: only } as ApproveRow;
-    const v = verdict(22, { ...reply({ ...failed, results: [files] }), only }, known);
+    const files = { ...failed.results[1], session } as ApproveRow;
+    const v = verdict(22, { ...reply({ ...failed, results: [files] }), only });
     expect(v).toMatchObject({ tone: 'error', title: 's-qqqqqqqq did not move.', again: true });
     expect(v.notes).toEqual(['1 session has not moved yet, so proposal 22 stays waiting.']);
-    expect(v.rows[0]).toMatchObject({ session: only, detail: r.filesOpen, anyway: false });
+    expect(v.rows[0]).toMatchObject({ session, detail: r.filesOpen, anyway: false });
   });
 
   test('a proposal that was closed meanwhile says so and offers nothing more', () => {
@@ -248,32 +266,33 @@ describe('Move anyway answers for one session', () => {
       ...movedAnyway,
       proposal: { ...movedAnyway.proposal, state: { kind: 'Applied' } },
     };
-    expect(verdict(22, { ...reply(done), only }, known)).toMatchObject({
+    expect(verdict(22, { ...reply(done), only })).toMatchObject({
       notes: ['Proposal 22 is now Applied.'],
       again: false,
     });
   });
 
   test('a prompt that was cancelled leaves every row as it was', () => {
-    const v = verdict(22, { ...err('cancelled'), only }, known);
+    const v = verdict(22, { ...err('cancelled'), only });
     expect(v).toMatchObject({ title: 'Not approved.', again: true });
     expect(v.rows).toEqual(verdict(22, reply(held)).rows);
   });
 
   test('a lost answer and Stop waiting make that one session unknown, with no way back', () => {
     for (const o of [err('socket_closed'), { kind: 'detached' } as Outcome]) {
-      const v = verdict(22, { ...o, only }, known);
+      const v = verdict(22, { ...o, only });
       expect(v).toMatchObject({ tone: 'unknown', title: 'Result unknown.', again: false });
-      expect(v.rows[0]).toMatchObject({ session: only, state: 'unknown', detail: r.checkStatus });
+      expect(v.rows[0]).toMatchObject({ session, state: 'unknown', detail: r.checkStatus });
       expect(states({ ...o, only })).toEqual([
-        [only, 'unknown'],
+        [session, 'unknown'],
         ['s-aaaaaaaa', 'moved'],
       ]);
     }
   });
 
-  test('its answer still counts when the rows from before are gone (the dialog was closed)', () => {
-    expect(states({ ...reply(movedAnyway), only }, [])).toEqual([[only, 'moved']]);
+  test('without rows from before, its answer stands alone', () => {
+    const alone = { session, known: [] };
+    expect(states({ ...reply(movedAnyway), only: alone })).toEqual([[session, 'moved']]);
   });
 
   test('an answer for all sessions replaces every row', () => {

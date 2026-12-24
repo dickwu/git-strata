@@ -651,6 +651,8 @@ export type ApproveRow =
       kind: 'skipped';
       /** Present on failed moves and on OpenFiles / Drift / Error skips. */
       code?: string;
+      /** A failed move's error in words; daemons up to 0.3.18 omit it. */
+      message?: string;
       /** A SkipReason (`{kind, ...}`), or a failed move's error detail (no `kind`). */
       detail: unknown;
     };

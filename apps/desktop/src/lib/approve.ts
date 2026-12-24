@@ -54,8 +54,11 @@ export type Outcome = (
   /** The human pressed Stop waiting; the call may still finish. */
   | { kind: 'detached' }
 ) & {
-  /** The one session the call was for ("Move anyway"); without it the call was for all. */
-  only?: string;
+  /**
+   * The one session the call was for ("Move anyway"); without it the call was for all. The rows
+   * that were known when it was sent come along: the dialog that knew them may be closed by now.
+   */
+  only?: { session: string; known: readonly ApproveRow[] };
 };
 
 const r = copy.review.result;
@@ -93,12 +96,14 @@ export function holderText(detail: unknown): string {
 /** The keys of a detail that its sentence and its `fix` already tell. */
 const TOLD: ReadonlySet<string> = new Set(['message', 'reason', 'fix']);
 
+type SkippedRow = Extract<ApproveRow, { kind: 'skipped' }>;
+
 /** A failed move's detail: why, in one line of plain text, and what this leaves out. */
-function detailOf(detail: unknown): Pick<RowView, 'detail' | 'fix' | 'raw'> {
+function detailOf({ message, detail }: SkippedRow): Pick<RowView, 'detail' | 'fix' | 'raw'> {
   const d = obj(detail);
-  if (!d) return { detail: detail == null ? null : String(detail) };
+  if (!d) return { detail: str(message) ?? (detail == null ? null : String(detail)) };
   if (d.reason === 'lock_wait') return { detail: r.lockWait(holderText(d), lockText(d.lock)) };
-  const why = str(d.message) ?? str(d.reason)?.replace(/_/g, ' ') ?? null;
+  const why = str(message) ?? str(d.message) ?? str(d.reason)?.replace(/_/g, ' ') ?? null;
   const told = Object.keys(d).every((k) => TOLD.has(k));
   return { detail: why, fix: str(d.fix), raw: told ? null : JSON.stringify(d, null, 2) };
 }
@@ -167,7 +172,7 @@ export function rowView(row: ApproveRow): RowView {
   const d = obj(row.detail);
   const base = { session, conflicts: 0 };
   if (lost(row)) {
-    const more = detailOf(row.detail);
+    const more = detailOf(row);
     const detail = more.detail ? `${more.detail}. ${r.checkStatus}` : r.checkStatus;
     return { ...base, ...more, state: 'unknown', label: r.rowUnknown, detail };
   }
@@ -183,7 +188,7 @@ export function rowView(row: ApproveRow): RowView {
   }
   // A failed move: `code` plus the error's own detail.
   if (row.code === 'OpenFiles' && d) return { ...failed, ...blockedBy(session, d) };
-  const more = detailOf(row.detail);
+  const more = detailOf(row);
   return { ...failed, ...more, detail: [row.code, more.detail].filter(Boolean).join(': ') || null };
 }
 
@@ -197,16 +202,16 @@ const ORDER: Record<RowView['state'], number> = {
 
 /**
  * The rows after `outcome`. A call for all sessions answers for all of them; one for a single
- * session replaces that one among the `known` rows and leaves the others as they were.
+ * session replaces that one among the known rows and leaves the others as they were.
  */
-export function rowsAfter(outcome: Outcome, known: readonly ApproveRow[]): readonly ApproveRow[] {
+export function rowsAfter(outcome: Outcome): readonly ApproveRow[] {
   const { only } = outcome;
   let answer = outcome.kind === 'reply' ? (outcome.reply.results ?? []) : [];
   if (only === undefined) return answer;
   if (outcome.kind === 'detached' || (outcome.kind === 'error' && lost(outcome.error)))
-    answer = [{ session: only, kind: 'skipped', code: 'Unknown', detail: null }];
+    answer = [{ session: only.session, kind: 'skipped', code: 'Unknown', detail: null }];
   const answered = new Set(answer.map((x) => x.session));
-  return [...known.filter((x) => !answered.has(x.session)), ...answer];
+  return [...only.known.filter((x) => !answered.has(x.session)), ...answer];
 }
 
 /** A call for the session `only`: the title is about that one, the note about the proposal. */
@@ -346,9 +351,8 @@ function fromError(id: number, e: GuiError, rows: RowView[]): Verdict {
   };
 }
 
-/** What to show after `outcome`; `known` are the rows that it leaves standing (rowsAfter). */
-export function verdict(id: number, outcome: Outcome, known: readonly ApproveRow[] = []): Verdict {
-  const rows = rowsAfter(outcome, known)
+export function verdict(id: number, outcome: Outcome): Verdict {
+  const rows = rowsAfter(outcome)
     .map(rowView)
     .sort((a, b) => ORDER[a.state] - ORDER[b.state]);
   switch (outcome.kind) {
@@ -364,7 +368,7 @@ export function verdict(id: number, outcome: Outcome, known: readonly ApproveRow
     case 'error':
       return fromError(id, outcome.error, rows);
     case 'reply':
-      return fromReply(id, outcome.reply, rows, outcome.only);
+      return fromReply(id, outcome.reply, rows, outcome.only?.session);
   }
 }
 

@@ -187,7 +187,8 @@ describe('a session that could not move (gui.md "Sessions that could not move")'
 
   test('the programs that a move left behind are listed under its row', () => {
     const reply = movedAnyway as unknown as ApproveReply;
-    const said = text(show(verdict(7, { kind: 'reply', reply, only: 's-qqqqqqqq' })));
+    const only = { session: 's-qqqqqqqq', known: [] };
+    const said = text(show(verdict(7, { kind: 'reply', reply, only })));
     expect(said).toContain('Moved s-qqqqqqqq.');
     expect(said).toContain('still in the folder that the move replaced');
     expect(said).toContain('2 processes: node, zsh');

@@ -196,10 +196,9 @@ function Rows({ v, onOpen, onAnyway }: ResultProps) {
   );
 }
 
-/** `only`: the one session that a "Move anyway" is for. */
 type Phase =
   | { kind: 'idle' }
-  | { kind: 'confirming'; slow: boolean; only?: string }
+  | { kind: 'confirming'; slow: boolean; only: Outcome['only'] }
   | { kind: 'result'; v: Verdict }
   | { kind: 'anyway'; row: RowView; back: Verdict };
 
@@ -227,7 +226,7 @@ function DepsReview({
   const { open, close, approving, unseen: unseenAll, readyAt, start, markSeen } = useReview();
   const openSession = useNav((s) => s.openSession);
   const [phase, setPhase] = useState<Phase>({ kind: 'idle' });
-  /** The last result's rows, for the answer to a "Move anyway", which is about one of them. */
+  /** The last result's rows: a "Move anyway" is about one of them, and takes them along. */
   const known = useRef<readonly ApproveRow[]>([]);
   const slow = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
@@ -256,8 +255,8 @@ function DepsReview({
 
   const show = useCallback(
     (o: Outcome) => {
-      setPhase({ kind: 'result', v: verdict(target.id, o, known.current) });
-      known.current = rowsAfter(o, known.current);
+      setPhase({ kind: 'result', v: verdict(target.id, o) });
+      known.current = rowsAfter(o);
       onBusy(false);
     },
     [target.id, onBusy]
@@ -272,7 +271,7 @@ function DepsReview({
     show(outcome);
   }, [outcome, target.id, markSeen, show]);
 
-  const send = (call: () => Promise<ApproveReply>, only?: string) => {
+  const send = (call: () => Promise<ApproveReply>, only?: Outcome['only']) => {
     const sent = start(
       target.id,
       () =>
@@ -297,7 +296,7 @@ function DepsReview({
   const onMoveAnyway = () => {
     if (phase.kind !== 'anyway' || !ready) return;
     const { session } = phase.row;
-    send(() => moveAnyway(target.id, session), session);
+    send(() => moveAnyway(target.id, session), { session, known: known.current });
   };
 
   /** Why "Move anyway" is off, or null. */
