@@ -109,6 +109,14 @@ without a review.
 - Each proposal: `Pending` blocks; `AwaitingPublish` and `Applied` do not;
   `Superseded { by }` is judged by its replacement (a chain of more than 64
   replacements is treated as pending).
+- A `Pending` proposal that nobody has to approve counts as `Applied`: its repo
+  has `sync.deps = "apply"` (the row's `mode`), and its set is installed. The
+  daemon keeps such a proposal pending until the last session of the repo has
+  the set, and a session that nobody uses does not get it (daemon.md,
+  "Sessions that nobody uses"). It blocks while the set is not installed yet or
+  could not be, and when the mode is not known: the daemon is down, or too old
+  to name it. A CLI before 0.3.19 does not make this exception. Its gate stops for as
+  long as a session of the repo is idle; `git-strata deps approve ID` lets it go on.
 - Pending proposals stop the run at `waiting_human` with reason
   `deps_pending`, gate `deps_approve`, one command `git-strata deps approve
   <id>` per proposal (`wait.commands`, `wait.proposals`), the first as

@@ -471,7 +471,10 @@ reply is one envelope when the runner stops; read
   Pending ones stop the run at `waiting_human` (`deps_pending`) with one
   `git-strata deps approve ID` per proposal in `detail.commands`; those are
   the human's (Touch ID or TTY). After they approved, `flow resume` checks
-  again. A replaced proposal is judged by its replacement.
+  again. A replaced proposal is judged by its replacement. In a repo with
+  `sync.deps = "apply"` nobody has to approve one: it stops the run only
+  while its dependencies are not installed (not yet, or the install failed),
+  or while the daemon is down or too old to tell the mode.
 - **In the background**: `flow run NAME --detach` returns once a runner of its
   own has taken over the run. `data` has `run_id`, `state` (`queued`), `pid`
   and `log` (`<run_dir>/runner.log`). Follow the run with `flow status RUN_ID`.

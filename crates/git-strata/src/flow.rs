@@ -1276,7 +1276,12 @@ impl Host for CliHost<'_> {
                             StrataError::new(Code::Unknown, "unreadable deps_list reply")
                                 .with_detail(json!({"reason": "flow_deps", "error": e.to_string()}))
                         })?;
-                        out.push(proposal_of(p.id, p.repo, p.origin, p.state));
+                        let state = if self.applies_itself(&p)? {
+                            strata_deps::ProposalState::Applied
+                        } else {
+                            p.state
+                        };
+                        out.push(proposal_of(p.id, p.repo, p.origin, state));
                     }
                 }
                 Err(CallError::Down(_)) => {
@@ -1328,6 +1333,22 @@ impl Host for CliHost<'_> {
     }
 }
 
+impl CliHost<'_> {
+    /// Whether nobody has to decide about the pending proposal `p`: its repo
+    /// takes new dependencies without asking (`sync.deps = "apply"`), and
+    /// these are installed. It stays pending until the last session of the
+    /// repo has them, and one that nobody uses does not get them.
+    fn applies_itself(&self, p: &Listed) -> Result<bool> {
+        let (strata_deps::ProposalState::Pending, "apply", Some(to)) =
+            (&p.state, p.mode.as_str(), &p.to)
+        else {
+            return Ok(false);
+        };
+        let store = ro::open_store(&self.config)?;
+        Ok(strata_deps::find_set(&store, &p.repo, to)?.is_some())
+    }
+}
+
 /// The fields of a `deps_list` proposal a deps gate reads; the rest of the
 /// reply is ignored.
 #[derive(serde::Deserialize)]
@@ -1336,6 +1357,11 @@ struct Listed {
     repo: RepoName,
     origin: strata_deps::ProposalOrigin,
     state: strata_deps::ProposalState,
+    #[serde(default)]
+    to: Option<strata_types::DepsSetId>,
+    /// The repo's `sync.deps` in force. An old daemon does not name it.
+    #[serde(default)]
+    mode: String,
 }
 
 fn proposal_of(

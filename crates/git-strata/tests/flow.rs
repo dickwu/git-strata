@@ -725,6 +725,53 @@ fn a_deps_gate_waits_for_approval_and_passes_once_nothing_is_pending() {
     assert_eq!(file["steps"][0]["reason"], "deps_approved");
 }
 
+/// Where a repo takes new dependencies without asking, their proposal says
+/// "pending" until the last session has them, which may be never. Nobody has
+/// to approve it, so the gate waits only while they are not installed.
+#[test]
+fn a_deps_gate_passes_what_needs_no_approval() {
+    let gate = json!([{"name": "deps-gate", "gate": "deps", "scope": "repo", "repos": ["tool"]}]);
+    let (installed, missing) = ("1".repeat(64), "2".repeat(64));
+    let set = strata_types::DepsSet {
+        id: installed.clone().try_into().unwrap(),
+        repo: "tool".to_owned().try_into().unwrap(),
+        inputs_hash: "0".repeat(64),
+        platform: "darwin-arm64".into(),
+        toolchain: "none".into(),
+        dirs: vec![],
+    };
+    for (mode, to, passes) in [
+        (json!("apply"), &installed, true),
+        (json!("apply"), &missing, false),
+        (json!("confirm"), &installed, false),
+        (Value::Null, &installed, false),
+    ] {
+        let home = configured();
+        let store = strata_store::Store::open(&root(&home), &[]).unwrap();
+        let (origin, at) = (
+            strata_store::DepsOrigin::Empty,
+            std::time::SystemTime::now(),
+        );
+        store.record_deps_set(&set, origin, None, at).unwrap();
+        drop(store);
+        write_flow(&home, "gate", flow("gate", json!({}), gate.clone()));
+        let mut row = json!({
+            "id": 612, "repo": "tool", "origin": {"kind": "Main"},
+            "state": {"kind": "Pending"}, "to": to,
+        });
+        if !mode.is_null() {
+            row["mode"] = mode;
+        }
+        let _daemon = deps_daemon(&home, json!([row]));
+        let r = home.run(&["flow", "run", "gate"]);
+        if passes {
+            assert_eq!(r.ok()["state"], "completed", "{row}: {r:?}");
+        } else {
+            refused(&r, "NotTty", "flow_waiting_human");
+        }
+    }
+}
+
 #[test]
 fn a_review_loop_publishes_verdicts_through_handoff_verdict() {
     let live = support::live::Live::new(&["tool"], &[("a.txt", b"a\n")]);
