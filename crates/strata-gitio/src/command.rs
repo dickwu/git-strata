@@ -116,10 +116,27 @@ pub(crate) fn base_command(extra_env: &[(OsString, Option<OsString>)]) -> Comman
     cmd
 }
 
+/// Which git command `cmd` runs, such as `push`: its first argument after
+/// git's own options.
+fn subcommand(cmd: &Command) -> Option<&str> {
+    let mut args = cmd.get_args();
+    while let Some(arg) = args.next() {
+        match arg.to_str()? {
+            // Its value is the next argument.
+            "-c" | "-C" => {
+                args.next();
+            }
+            option if option.starts_with('-') => {}
+            name => return Some(name),
+        }
+    }
+    None
+}
+
 /// Spawn, feed stdin, collect output, enforce the timeout by killing the
 /// process group. Every spawn is recorded first.
 pub(crate) fn run(seams: &Seams, mut cmd: Command, opts: Opts) -> Result<Out> {
-    let _stage = stage::start(Stage::GitOp);
+    let _stage = stage::start_on(Stage::GitOp, subcommand(&cmd));
     if opts.lc_all {
         cmd.env("LC_ALL", "C");
     }
@@ -450,6 +467,19 @@ mod tests {
         );
         assert_eq!(out.status, Some(3));
         assert_eq!(out.stdout, b"out\n");
+    }
+
+    #[test]
+    fn the_subcommand_comes_after_gits_own_options() {
+        let named = |args: &[&str]| {
+            let mut cmd = base_command(&[]);
+            cmd.args(args);
+            subcommand(&cmd).map(str::to_owned)
+        };
+        assert_eq!(named(&["push", "--porcelain"]).as_deref(), Some("push"));
+        let options = ["--git-dir=.", "-c", "a.b=c", "-C", "/x", "fetch"];
+        assert_eq!(named(&options).as_deref(), Some("fetch"));
+        assert_eq!(named(&["--version"]), None);
     }
 
     #[test]

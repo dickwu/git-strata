@@ -3,7 +3,8 @@
 //! deps rollouts, base builds, session creation, dependency installs,
 //! publishes and pushes. The registry's mutex is a leaf: it is held only to
 //! insert, update, remove or copy entries, never across work and never while
-//! another lock is taken.
+//! another lock is taken. What an entry goes through is kept by the run log
+//! (`crate::runs`), which each change here is handed on to.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,9 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use strata_session::observe::{self, RequestTag, Work};
-use strata_types::{ProposalId, RepoName, SessionId, TreeOid};
+use strata_types::{ProposalId, RepoName, SessionId, StrataError, TreeOid, stage};
 
 use crate::locks::{self, Origin};
+use crate::rpc::Method;
+use crate::runs::{OpenRun, RunLog};
 use crate::stages::{Operation, Subject};
 use crate::startup::Core;
 
@@ -54,6 +57,10 @@ impl Cause {
     }
 }
 
+/// [`Kind::Publish`]'s step for the part of a strict plan that publishes
+/// nothing.
+pub(crate) const VERIFY: &str = "verify";
+
 /// What an activity does, with the fields its kind reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -77,7 +84,11 @@ pub enum Kind {
     DepsInstall {
         proposal: Option<ProposalId>,
     },
-    Publish,
+    /// `step` is [`VERIFY`] while a strict plan is pinned or checked, which
+    /// publishes nothing.
+    Publish {
+        step: Option<&'static str>,
+    },
     Push,
     /// new-lock §3.5: the old-tree worker's claim of done move `n`'s old
     /// tree; `phase` is `None` until its first phase.
@@ -88,16 +99,26 @@ pub enum Kind {
 }
 
 impl Kind {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Kind::Move { .. } => "move",
             Kind::DepsRollout { .. } => "deps_rollout",
             Kind::BaseBuild { .. } => "base_build",
             Kind::SessionCreate { .. } => "session_create",
             Kind::DepsInstall { .. } => "deps_install",
-            Kind::Publish => "publish",
+            Kind::Publish { .. } => "publish",
             Kind::Push => "push",
             Kind::OldTreeCheck { .. } => "old_tree_check",
+        }
+    }
+
+    /// The step it is at, for the kinds that go through named ones.
+    pub(crate) fn step(&self) -> Option<&str> {
+        match self {
+            Kind::Move { phase: step, .. }
+            | Kind::SessionCreate { step, .. }
+            | Kind::OldTreeCheck { phase: step, .. } => step.as_deref(),
+            _ => None,
         }
     }
 }
@@ -112,6 +133,8 @@ pub struct Activity {
     /// The request tag's id of the thread that began it (`None` on
     /// background work).
     request: Option<u64>,
+    /// The run of the request or background pass it is part of.
+    pub(crate) operation: Option<u64>,
     started: SystemTime,
     started_at: Instant,
     /// When its current step began: a deps rollout's start, then each of
@@ -130,6 +153,7 @@ impl Activity {
             repo,
             session,
             request: observe::request_tag().map(|t| t.id),
+            operation: stage::current().and_then(|times| times.operation()),
             started: SystemTime::now(),
             started_at: now,
             step_at: now,
@@ -152,14 +176,15 @@ impl Activity {
             Kind::SessionCreate { repos, .. } => {
                 request.is_some() && self.request == request && repos.contains(repo)
             }
-            Kind::DepsInstall { .. } | Kind::Publish | Kind::Push | Kind::OldTreeCheck { .. } => {
-                false
-            }
+            Kind::DepsInstall { .. }
+            | Kind::Publish { .. }
+            | Kind::Push
+            | Kind::OldTreeCheck { .. } => false,
         }
     }
 
     /// One `daemon_status.activity[]` item at `now`.
-    fn json(&self, id: u64, now: Instant) -> Value {
+    pub(crate) fn json(&self, id: u64, now: Instant) -> Value {
         let mut v = json!({
             "id": id,
             "kind": self.kind.name(),
@@ -189,7 +214,8 @@ impl Activity {
             Kind::DepsInstall { proposal } => {
                 v["proposal"] = json!(proposal.map(|p| p.get().to_string()))
             }
-            Kind::Publish | Kind::Push => {}
+            Kind::Publish { step } => v["step"] = json!(step),
+            Kind::Push => {}
             Kind::OldTreeCheck { n, phase } => {
                 v["n"] = json!(n);
                 v["phase"] = json!(phase);
@@ -199,7 +225,7 @@ impl Activity {
     }
 }
 
-fn ms(d: Duration) -> u64 {
+pub(crate) fn ms(d: Duration) -> u64 {
     d.as_millis() as u64
 }
 
@@ -208,6 +234,8 @@ fn ms(d: Duration) -> u64 {
 pub struct Activities {
     next: AtomicU64,
     map: Mutex<BTreeMap<u64, Activity>>,
+    /// `daemon_status.runs`.
+    pub runs: Arc<RunLog>,
 }
 
 impl Activities {
@@ -221,18 +249,24 @@ impl Activities {
 
     fn insert(&self, a: Activity) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
-        self.map().insert(id, a);
+        self.map().insert(id, a.clone());
+        self.runs.begin(id, &a);
         id
     }
 
     fn update(&self, id: u64, f: impl FnOnce(&mut Activity)) {
-        if let Some(a) = self.map().get_mut(&id) {
+        let changed = self.map().get_mut(&id).map(|a| {
             f(a);
+            a.clone()
+        });
+        if let Some(a) = changed {
+            self.runs.change(id, &a);
         }
     }
 
     fn remove(&self, id: u64) {
         self.map().remove(&id);
+        self.runs.end(id);
     }
 
     /// A copy of every entry, oldest first, as of now; the mutex is
@@ -382,43 +416,62 @@ impl observe::Observer for Activities {
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
 
 /// One request or background pass on this thread, until dropped: its
-/// observer, and its stage times (`daemon_status.stages`).
+/// observer, its stage times (`daemon_status.stages`) and its run
+/// (`daemon_status.runs`).
 pub(crate) struct Entered<'c> {
     _stages: Operation<'c>,
     _observe: observe::Scope,
+    run: Option<OpenRun>,
+}
+
+impl Entered<'_> {
+    /// The request was answered with `result`.
+    pub(crate) fn answered(&self, result: &Result<Value, StrataError>) {
+        if let Some(run) = &self.run {
+            run.answered(result);
+        }
+    }
 }
 
 /// Install the request tag (with the request's own number), the observer
 /// and the stage counters on a request's thread (status-bar §11.1); scoped
 /// helpers inherit all three. `named` is what the request says it is about.
+/// A read has no run: it does none of the work that one lists.
 pub(crate) fn enter_request<'c>(
     core: &'c Core,
-    method: &str,
+    method: Method,
     session: Option<SessionId>,
     named: Subject,
 ) -> Entered<'c> {
+    let name = method.name();
+    let open = || core.activity.runs.open(name, Some(named.clone()));
+    let run = (!method.is_read_only()).then(open);
+    let watch = run.as_ref().map(OpenRun::watch);
     Entered {
-        _stages: core.stages.begin(method, Some(named)),
+        _stages: core.stages.begin(name, Some(named), watch),
         _observe: observe::enter(
             Some(RequestTag {
-                method: method.to_string(),
+                method: name.to_string(),
                 session,
                 id: REQUESTS.fetch_add(1, Ordering::Relaxed) + 1,
             }),
             Some(core.activity.clone() as Arc<dyn observe::Observer>),
         ),
+        run,
     }
 }
 
-/// The observer and the stage counters alone, on a background loop that
-/// runs session work; `pass` is the name its drain pass has.
+/// [`enter_request`] for a background loop that runs session work: there is
+/// no request to tag. `pass` is the name its drain pass has.
 pub(crate) fn enter_background<'c>(core: &'c Core, pass: &str) -> Entered<'c> {
+    let run = core.activity.runs.open(pass, None);
     Entered {
-        _stages: core.stages.begin(pass, None),
+        _stages: core.stages.begin(pass, None, Some(run.watch())),
         _observe: observe::enter(
             None,
             Some(core.activity.clone() as Arc<dyn observe::Observer>),
         ),
+        run: Some(run),
     }
 }
 
@@ -442,8 +495,10 @@ mod tests {
     fn exempt_kinds_and_the_youngest_step() {
         let reg = Arc::new(Activities::default());
         let tool = rn("tool");
-        let publish =
-            ActivityGuard::begin(&reg, Activity::new(Kind::Publish, Some(tool.clone()), None));
+        let publish = ActivityGuard::begin(
+            &reg,
+            Activity::new(Kind::Publish { step: None }, Some(tool.clone()), None),
+        );
         let snap = reg.snapshot();
         assert_eq!(
             snap.exempt_step(&tool, None),
@@ -550,7 +605,7 @@ mod tests {
     /// the time cannot be written, like the other new timestamps.
     #[test]
     fn started_is_rfc3339_or_null() {
-        let mut a = Activity::new(Kind::Publish, Some(rn("tool")), None);
+        let mut a = Activity::new(Kind::Publish { step: None }, Some(rn("tool")), None);
         let now = Instant::now();
         let v = a.json(1, now);
         let started = v["started"].as_str().unwrap();

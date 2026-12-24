@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
-use strata_types::stage::{self, Stage, StageScope, StageTime, StageTimes};
+use strata_types::stage::{self, Stage, StageScope, StageTime, StageTimes, Watch};
 use strata_types::{ReleaseGroup, RepoName, SessionId};
 
 use crate::handlers::{repo_of, session_of};
@@ -67,7 +67,7 @@ impl Subject {
         }
     }
 
-    fn or(self, other: Subject) -> Subject {
+    pub(crate) fn or(self, other: Subject) -> Subject {
         Subject {
             session: self.session.or(other.session),
             repo: self.repo.or(other.repo),
@@ -121,9 +121,14 @@ impl StageLog {
     /// Time `method` on this thread and the helpers that inherit its
     /// counters. `named` is what the request says it is about; what it finds
     /// out on the way is asked for when it ends. `None` marks a background
-    /// pass.
-    pub(crate) fn begin(&self, method: &str, named: Option<Subject>) -> Operation<'_> {
-        let times = Arc::new(StageTimes::default());
+    /// pass. `watch` is told of each stage as it runs.
+    pub(crate) fn begin(
+        &self,
+        method: &str,
+        named: Option<Subject>,
+        watch: Option<Arc<dyn Watch>>,
+    ) -> Operation<'_> {
+        let times = Arc::new(StageTimes::watched(watch));
         Operation {
             log: self,
             method: method.to_owned(),
@@ -255,7 +260,7 @@ mod tests {
         };
         let log = StageLog::default();
         {
-            let _op = log.begin("sync", Some(about));
+            let _op = log.begin("sync", Some(about), None);
             drop(stage::start(Stage::GitOp));
             drop(stage::start(Stage::GitOp));
             std::thread::sleep(SLOW);
@@ -326,7 +331,7 @@ mod tests {
     fn a_panicking_background_pass_is_still_counted() {
         let log = StageLog::default();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _op = log.begin("catch_up", None);
+            let _op = log.begin("catch_up", None, None);
             let _t = stage::start(Stage::StoreTx);
             std::thread::sleep(SLOW);
             panic!("unwind");

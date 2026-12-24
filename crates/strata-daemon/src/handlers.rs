@@ -1456,13 +1456,15 @@ impl<'d, 'a> Server<'d, 'a> {
         WRITING.with(|w| w.set(false));
         let r = catch_unwind(AssertUnwindSafe(|| {
             let _catalog = core.catalog.enter(|c| c.generation);
-            let _observe = crate::activity::enter_request(
+            let entered = crate::activity::enter_request(
                 core,
-                name,
+                req.method,
                 session.clone(),
                 Subject::of(&req.params),
             );
-            self.dispatch(&req.params)
+            let result = self.dispatch(&req.params);
+            entered.answered(&result);
+            result
         }));
         let reply = r.as_ref().ok().and_then(|r| r.as_ref().ok());
         crate::usage::note(self, &req.params, came, reply);
@@ -2702,6 +2704,25 @@ impl<'d, 'a> Server<'d, 'a> {
         repo: &RepoName,
         f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
     ) -> Result<T> {
+        self.with_ctx(repo, None, f)
+    }
+
+    /// [`Self::with_publish_ctx`] to pin or check a strict plan: `f` publishes
+    /// nothing, and its activity says so.
+    pub(crate) fn with_verify_ctx<T>(
+        &self,
+        repo: &RepoName,
+        f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
+    ) -> Result<T> {
+        self.with_ctx(repo, Some(crate::activity::VERIFY), f)
+    }
+
+    fn with_ctx<T>(
+        &self,
+        repo: &RepoName,
+        step: Option<&'static str>,
+        f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
+    ) -> Result<T> {
         let core = self.core();
         let rc = effective_cfg(core, repo)?;
         let git = git_of(core, repo)?;
@@ -2719,6 +2740,7 @@ impl<'d, 'a> Server<'d, 'a> {
             du: &self.d.du,
             pins: core,
             repo,
+            step,
         };
         let ctx = strata_publish::Ctx {
             store: &core.store,
@@ -3681,6 +3703,8 @@ struct PublishLocksDu<'a> {
     du: &'a Arc<crate::du::Du>,
     /// The repo of the `with_publish_ctx` this serves.
     repo: &'a RepoName,
+    /// The step of its `publish` activity.
+    step: Option<&'static str>,
 }
 
 impl strata_publish::PublishLocks for PublishLocksDu<'_> {
@@ -3698,7 +3722,7 @@ impl strata_publish::PublishLocks for PublishLocksDu<'_> {
     ) -> strata_publish::Result<strata_publish::Result<()>> {
         strata_publish::PublishLocks::with_sessions(self.locks, sessions, &mut || {
             let _publishing = self.pins.begin_activity(
-                crate::activity::Kind::Publish,
+                crate::activity::Kind::Publish { step: self.step },
                 Some(self.repo.clone()),
                 only(sessions),
             );

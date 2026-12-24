@@ -215,6 +215,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// nobody uses their session.
 /// `daemon_status.webhooks`: `daemon_status` takes `webhooks` and then lists
 /// the configured ones, without their secrets, with their last deliveries.
+/// `daemon_status.runs`: `daemon_status` takes `runs` and then reports what
+/// the operations that do long work go through (`runs.rs`).
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -265,6 +267,7 @@ pub const FEATURES: &[&str] = &[
     "session.merge",
     "daemon_status.catch_up",
     "daemon_status.webhooks",
+    "daemon_status.runs",
 ];
 
 /// The launchd label of the agent.
@@ -437,5 +440,6 @@ mod audit;
 pub mod busy;
 pub mod main_sync;
 pub mod periodic_fetch;
+pub mod runs;
 pub mod stages;
 pub mod volume;

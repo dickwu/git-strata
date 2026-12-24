@@ -493,6 +493,10 @@ pub struct DaemonStatusParams {
     /// and how their last deliveries went. Off by default, like `stages`.
     #[serde(default)]
     pub webhooks: bool,
+    /// Feature `daemon_status.runs`: add `runs`, what the operations that do
+    /// long work go through, line by line. Off by default, like `stages`.
+    #[serde(default)]
+    pub runs: bool,
 }
 
 /// `du` (§5.12): `refresh` re-sizes every unit in the background.

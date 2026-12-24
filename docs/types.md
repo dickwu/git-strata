@@ -732,9 +732,14 @@ daemon.
   `StageScope` is dropped, which restores the previous ones. `current()` hands
   them to a helper thread.
 - `start(stage)` returns a `Timer` that records when it is dropped, also during
-  unwinding. Without counters on the thread it does nothing.
+  unwinding. Without counters on the thread it does nothing. `start_on(stage,
+  about)` also says what the stage works on, such as the command of a check.
+- `StageTimes::watched(watch)` has a `Watch` told of each run of a stage as it
+  begins and ends, on the thread that does the work. `operation()` is the
+  number that the watch gives that work.
 
-None of these is serialised; daemon.md, "Stage timing", has the wire form.
+None of these is serialised; daemon.md, "Stage timing" and "Runs", has the wire
+forms.
 
 ## CLI and daemon wire compatibility
 

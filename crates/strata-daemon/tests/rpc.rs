@@ -268,6 +268,7 @@ fn every_method_parses_its_documented_params() {
             verify: true,
             stages: false,
             webhooks: false,
+            runs: false,
         })
     );
     let q =
@@ -278,11 +279,14 @@ fn every_method_parses_its_documented_params() {
             verify: false,
             stages: true,
             webhooks: false,
+            runs: false,
         })
     );
     let q =
         req(json!({ "id": 1, "method": "daemon_status", "params": { "webhooks": true } })).unwrap();
     assert!(matches!(q.params, Params::DaemonStatus(p) if p.webhooks && !p.stages && !p.verify));
+    let q = req(json!({ "id": 1, "method": "daemon_status", "params": { "runs": true } })).unwrap();
+    assert!(matches!(q.params, Params::DaemonStatus(p) if p.runs && !p.webhooks && !p.verify));
 }
 
 #[test]
@@ -1191,7 +1195,12 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"daemon_status.webhooks"),
         "{features:?}"
     );
-    assert_eq!(features.len(), measured + 18, "{features:?}");
+    assert_eq!(
+        features.get(measured + 18),
+        Some(&"daemon_status.runs"),
+        "{features:?}"
+    );
+    assert_eq!(features.len(), measured + 19, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

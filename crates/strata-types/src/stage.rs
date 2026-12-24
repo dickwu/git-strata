@@ -4,7 +4,8 @@
 //! A thread with [`StageTimes`] installed adds to them wherever a stage runs
 //! ([`start`]); on any other thread that place costs one thread-local read.
 //! This module only counts: the daemon installs the counters per request and
-//! background pass, and decides what is kept.
+//! background pass, and decides what is kept. It can also have a [`Watch`]
+//! told of each run of a stage while it happens (`daemon_status.runs`).
 //!
 //! Stages nest. A scan's time includes the hashing and the git commands it
 //! waited for, so the stages of one piece of work do not add up to its
@@ -79,13 +80,40 @@ struct Counter {
     max_ns: AtomicU64,
 }
 
+/// Told of the single runs of the stages that [`StageTimes`] only adds up.
+/// Every call comes from the working thread, so an implementation must not
+/// block.
+pub trait Watch: Send + Sync {
+    /// The piece of work whose stages these are, by the daemon's number.
+    fn operation(&self) -> u64;
+    /// `stage` begins; `about` says on what, such as a check's command. The
+    /// answer is handed back to [`Watch::end`].
+    fn begin(&self, stage: Stage, about: Option<&str>) -> Option<u64>;
+    fn end(&self, begun: Option<u64>, stage: Stage, about: Option<&str>, took: Duration);
+}
+
 /// The stage times of one piece of work, shared by the threads it runs on.
 #[derive(Default)]
-pub struct StageTimes([Counter; Stage::ALL.len()]);
+pub struct StageTimes {
+    counters: [Counter; Stage::ALL.len()],
+    watch: Option<Arc<dyn Watch>>,
+}
 
 impl StageTimes {
+    pub fn watched(watch: Option<Arc<dyn Watch>>) -> StageTimes {
+        StageTimes {
+            watch,
+            ..StageTimes::default()
+        }
+    }
+
+    /// [`Watch::operation`], for work that somebody watches.
+    pub fn operation(&self) -> Option<u64> {
+        self.watch.as_ref().map(|w| w.operation())
+    }
+
     pub fn add(&self, stage: Stage, took: Duration) {
-        let c = &self.0[stage as usize];
+        let c = &self.counters[stage as usize];
         let ns = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
         c.count.fetch_add(1, Ordering::Relaxed);
         c.total_ns.fetch_add(ns, Ordering::Relaxed);
@@ -93,7 +121,7 @@ impl StageTimes {
     }
 
     pub fn get(&self, stage: Stage) -> StageTime {
-        let c = &self.0[stage as usize];
+        let c = &self.counters[stage as usize];
         StageTime {
             count: c.count.load(Ordering::Relaxed),
             total: Duration::from_nanos(c.total_ns.load(Ordering::Relaxed)),
@@ -136,17 +164,45 @@ impl Drop for StageScope {
 
 /// One run of a stage; it ends when this is dropped, also during unwinding.
 #[must_use = "the stage ends when this is dropped"]
-pub struct Timer(Option<(Arc<StageTimes>, Stage, Instant)>);
+pub struct Timer(Option<Run>);
+
+struct Run {
+    times: Arc<StageTimes>,
+    stage: Stage,
+    /// Kept for the watch only.
+    about: Option<Box<str>>,
+    /// What [`Watch::begin`] answered.
+    begun: Option<u64>,
+    from: Instant,
+}
 
 /// `stage` starts now, on this thread's counters if it has any.
 pub fn start(stage: Stage) -> Timer {
-    Timer(current().map(|times| (times, stage, Instant::now())))
+    start_on(stage, None)
+}
+
+/// [`start`], saying what the stage works on. Whoever watches the work may
+/// show `about`, so it holds no secret.
+pub fn start_on(stage: Stage, about: Option<&str>) -> Timer {
+    Timer(current().map(|times| {
+        let begun = times.watch.as_ref().and_then(|w| w.begin(stage, about));
+        Run {
+            about: about.filter(|_| times.watch.is_some()).map(Box::from),
+            times,
+            stage,
+            begun,
+            from: Instant::now(),
+        }
+    }))
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        if let Some((times, stage, from)) = self.0.take() {
-            times.add(stage, from.elapsed());
+        let Some(run) = self.0.take() else { return };
+        let took = run.from.elapsed();
+        run.times.add(run.stage, took);
+        if let Some(watch) = &run.times.watch {
+            watch.end(run.begun, run.stage, run.about.as_deref(), took);
         }
     }
 }
@@ -215,6 +271,49 @@ mod tests {
         assert_eq!(inner.get(Stage::Clone).count, 1);
         assert_eq!(outer.get(Stage::Clone).count, 0);
         assert_eq!(outer.get(Stage::Check).count, 1);
+    }
+
+    #[test]
+    fn a_watch_hears_of_each_run_as_it_begins_and_ends() {
+        #[derive(Default)]
+        struct Log(std::sync::Mutex<Vec<String>>);
+        impl Watch for Log {
+            fn operation(&self) -> u64 {
+                7
+            }
+            fn begin(&self, stage: Stage, about: Option<&str>) -> Option<u64> {
+                let mut log = self.0.lock().unwrap();
+                log.push(format!("begin {} {about:?}", stage.name()));
+                (stage == Stage::Check).then_some(log.len() as u64)
+            }
+            fn end(&self, begun: Option<u64>, stage: Stage, about: Option<&str>, took: Duration) {
+                let slept = took >= Duration::from_millis(5);
+                let line = format!("end {begun:?} {} {about:?} {slept}", stage.name());
+                self.0.lock().unwrap().push(line);
+            }
+        }
+        let log = Arc::new(Log::default());
+        let times = Arc::new(StageTimes::watched(Some(log.clone())));
+        assert_eq!(times.operation(), Some(7));
+        assert_eq!(StageTimes::default().operation(), None);
+        let _scope = enter(Some(times.clone()));
+        {
+            let _check = start_on(Stage::Check, Some("bun test"));
+            std::thread::sleep(Duration::from_millis(5));
+            drop(start(Stage::Hash));
+        }
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            [
+                "begin check Some(\"bun test\")",
+                "begin hash None",
+                "end None hash None false",
+                "end Some(1) check Some(\"bun test\") true",
+            ]
+        );
+        // They are counted as without a watch.
+        assert_eq!(times.get(Stage::Check).count, 1);
+        assert_eq!(times.get(Stage::Hash).count, 1);
     }
 
     #[test]

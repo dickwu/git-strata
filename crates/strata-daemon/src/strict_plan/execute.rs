@@ -53,7 +53,7 @@ fn run(srv: &Server<'_, '_>, plan: &PublishPlan) -> Result<Value> {
             dropped: &dropped,
             scan: &scan,
         };
-        let checked = srv.with_publish_ctx(repo, |ctx| strict::verify(ctx, &run));
+        let checked = srv.with_verify_ctx(repo, |ctx| strict::verify(ctx, &run));
         checked.map_err(|e| failed(e, repo, Vec::new()))?;
     }
     let mut published = Vec::new();

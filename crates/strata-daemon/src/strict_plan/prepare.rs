@@ -53,7 +53,7 @@ pub(crate) fn prepare(
             scan: &scan,
         };
         writing();
-        match srv.with_publish_ctx(repo, |ctx| strict::prepare(ctx, &ask)) {
+        match srv.with_verify_ctx(repo, |ctx| strict::prepare(ctx, &ask)) {
             Ok(pinned) => repos.push(pinned),
             Err(e) => {
                 let (proofs, all) = match e.code {
