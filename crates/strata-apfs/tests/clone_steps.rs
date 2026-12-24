@@ -132,6 +132,29 @@ fn it_stops_between_two_packages() {
     }
 }
 
+/// An isolated `node_modules` has links in it, and all packages in one `.bun`.
+/// So does that of each app in a workspace, too far down to be taken apart.
+#[test]
+fn the_packages_of_an_isolated_install_are_cloned_one_by_one() {
+    let t = Tmp::new();
+    let src = t.join("base");
+    for (at, package) in [("node_modules", "s"), ("apps/web/node_modules", "w")] {
+        for n in 0..PACKAGES {
+            let name = format!("{package}{n}");
+            let dir = format!(".bun/{name}/node_modules/{name}");
+            fs::create_dir_all(src.join(at).join(&dir)).unwrap();
+            fs::write(src.join(at).join(&dir).join("index.js"), &name).unwrap();
+            symlink(&dir, src.join(at).join(format!("to-{name}"))).unwrap();
+        }
+    }
+    let names = landed(|| stoppable(&src, &t.path, "steps").unwrap());
+    let once = |name: String| names.iter().filter(|n| **n == name).count() == 1;
+    assert!((0..PACKAGES).all(|n| once(format!("s{n}"))), "{names:?}");
+    assert!(!(0..PACKAGES).any(|n| once(format!("w{n}"))) && once("apps".into()));
+    clone_tree_rooted(&src, &t.path, &rp("whole")).unwrap();
+    assert_eq!(snapshot(&t.join("steps")), snapshot(&t.join("whole")));
+}
+
 #[test]
 fn it_is_one_call_for_a_caller_that_cannot_be_stopped() {
     let t = Tmp::new();

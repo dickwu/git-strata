@@ -1,8 +1,8 @@
 //! `clone_tree_stoppable` (§5.4): a tree clone that heeds `with_walk_stop`.
 //!
-//! One `clonefile(2)` cannot be interrupted, and the kernel makes one at a
-//! time on a volume. A tree with its dependencies in it can take half a
-//! minute, and whoever waits for that clone, or to make another, waits as long.
+//! One `clonefile(2)` cannot be interrupted, and those on one volume slow each
+//! other down. A tree with its dependencies in it can take half a minute, and
+//! whoever waits for that clone, or makes another, loses as long.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -20,7 +20,8 @@ use crate::rooted_write::{check_tree_clone, clone_file_rooted, clone_tree_rooted
 use crate::walk::{check_walk_stop, walk_can_stop};
 
 /// A directory with this many directories in it holds packages (`node_modules`,
-/// its `.bun`), and each of them is cloned by itself.
+/// its `.bun`), and each of them is cloned by itself. An isolated `node_modules`
+/// has mostly links and such a `.bun` in it.
 const MANY_DIRS: usize = 64;
 
 /// A directory this far below the top is always cloned whole.
@@ -35,8 +36,8 @@ struct Entry {
 /// directory is made here, and so are the few that hold very many others, and
 /// what they hold is cloned entry by entry. The flag is looked at before each.
 /// Once it is up the error is that of a stopped walk, and what was made so far
-/// stays under `root/dst`. Extended attributes and ACLs of the directories made
-/// here are not copied.
+/// stays under `root/dst`. The directories made here take over only the permission
+/// bits, not flags, times, extended attributes or ACLs.
 pub fn clone_tree_stoppable(src: &Path, root: &Path, dst: &RepoPath) -> Result<()> {
     if !walk_can_stop() {
         return clone_tree_rooted(src, root, dst);
@@ -73,8 +74,9 @@ fn clone_level(src: &Path, root: &Path, dst: &RepoPath, level: usize) -> Result<
 
 /// What is in `dir`, to clone entry by entry. `None` when `dir` is cloned
 /// whole: at `WHOLE_LEVEL`, below the top with fewer than `MANY_DIRS`
-/// directories in it, or when an entry has a name that a `RepoPath` would not
-/// keep as it is, so that only a clone of the whole directory does.
+/// directories in it and none that is taken apart itself, or when an entry has a
+/// name that a `RepoPath` would not keep as it is, so that only a clone of the
+/// whole directory does.
 fn entries_apart(dir: &Path, level: usize) -> Result<Option<Vec<Entry>>> {
     if level >= WHOLE_LEVEL {
         return Ok(None);
@@ -89,6 +91,9 @@ fn entries_apart(dir: &Path, level: usize) -> Result<Option<Vec<Entry>>> {
             _ => return Ok(None),
         }
     }
-    let apart = level == 0 || entries.iter().filter(|e| e.is_dir).count() >= MANY_DIRS;
+    let mut apart = level == 0 || entries.iter().filter(|e| e.is_dir).count() >= MANY_DIRS;
+    for Entry { name, .. } in entries.iter().filter(|e| e.is_dir) {
+        apart = apart || entries_apart(&dir.join(name), level + 1)?.is_some();
+    }
     Ok(apart.then_some(entries))
 }
