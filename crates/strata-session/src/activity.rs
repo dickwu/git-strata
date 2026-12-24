@@ -183,11 +183,11 @@ fn walk_scope(
     mut before_dir: impl FnMut() -> Result<()>,
     mut visit: impl FnMut(&Path, &fs::Metadata),
 ) -> Result<Vec<String>> {
-    check_walk_stop()?;
+    strata_apfs::check_walk_stop()?;
     let mut names = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     for e in &scope.exceptions {
-        check_walk_stop()?;
+        strata_apfs::check_walk_stop()?;
         if exception_exists(root, e)? {
             let path = root.join(e);
             let md = fs::symlink_metadata(&path).map_err(|e| walk_error(&path, &e))?;
@@ -200,7 +200,7 @@ fn walk_scope(
     }
     while let Some(dir) = stack.pop() {
         before_dir()?;
-        check_walk_stop()?;
+        strata_apfs::check_walk_stop()?;
         for ent in fs::read_dir(&dir).map_err(|e| walk_error(&dir, &e))? {
             let ent = ent.map_err(|e| walk_error(&dir, &e))?;
             let path = ent.path();
@@ -335,17 +335,6 @@ pub fn stopped(error: &strata_types::StrataError) -> bool {
             .detail
             .as_ref()
             .is_some_and(|d| d["reason"] == "stopped")
-}
-/// The same refusal a stopped walk gives, between steps that do not walk.
-pub fn check_walk_stop() -> Result<()> {
-    if strata_apfs::walk_stopped() {
-        Err(
-            strata_types::StrataError::new(strata_types::Code::Busy, "walk stopped")
-                .with_detail(json!({"reason":"stopped"})),
-        )
-    } else {
-        Ok(())
-    }
 }
 
 pub fn holders_json(root: &Path, holders: &[strata_deps::OpenFile], limit: usize) -> Vec<Value> {

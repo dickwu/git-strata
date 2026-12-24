@@ -133,6 +133,12 @@ pub fn clone_file_rooted(src: &Path, root: &Path, dst: &RepoPath, mode: Option<u
 
 /// Clone the directory tree `src` to `root/dst` (atomic `clonefileat`).
 pub fn clone_tree_rooted(src: &Path, root: &Path, dst: &RepoPath) -> Result<()> {
+    let mut r = check_tree_clone(src, root, dst)?;
+    land_clone(src, &mut r)
+}
+
+/// The checks before a tree clone, and where it lands.
+pub(crate) fn check_tree_clone(src: &Path, root: &Path, dst: &RepoPath) -> Result<Resolved> {
     crate::rooted::check_root(root)?;
     let st = sys::lstat(src).map_err(|e| classify_errno(e, IoSide::Read, src))?;
     if sys::is_lnk(&st) {
@@ -151,7 +157,7 @@ pub fn clone_tree_rooted(src: &Path, root: &Path, dst: &RepoPath) -> Result<()> 
             "source is not a directory",
         ));
     }
-    let mut r = resolve(root, dst, IoSide::Write, 0)?;
+    let r = resolve(root, dst, IoSide::Write, 0)?;
     if let Ok(rs) = std::fs::canonicalize(src) {
         let parent: PathBuf = sys::fd_path(r.dir.0);
         if parent.starts_with(&rs) {
@@ -164,7 +170,7 @@ pub fn clone_tree_rooted(src: &Path, root: &Path, dst: &RepoPath) -> Result<()> 
         }
     }
     same_volume_as_parent(src, &st, &r)?;
-    land_clone(src, &mut r)
+    Ok(r)
 }
 
 /// Create a new empty file (`O_CREAT | O_EXCL | O_NOFOLLOW`), returning a

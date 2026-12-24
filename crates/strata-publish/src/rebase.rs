@@ -549,7 +549,7 @@ impl Attempt<'_> {
             return f();
         };
         strata_apfs::with_walk_stop(stop.clone(), || {
-            strata_session::check_walk_stop()?;
+            strata_apfs::check_walk_stop()?;
             f()
         })
     }

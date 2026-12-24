@@ -14,6 +14,7 @@ mod casefold;
 mod casefold_table;
 mod clone;
 mod clone_from;
+mod clone_steps;
 mod eintr;
 #[allow(dead_code)]
 mod error;
@@ -36,6 +37,7 @@ pub use attrs::{Attrs, FileKind, attrs_of};
 pub use cached::cached_size;
 pub use clone::{clone_file, clone_tree};
 pub use clone_from::{CloneKind, clone_from_rooted, clone_open_file};
+pub use clone_steps::clone_tree_stoppable;
 pub use meta::{FileMeta, make_removable, set_file_meta};
 pub use remove_tree::{
     RemoveLimit, RemoveReport, Stuck, StuckReason, remove_tree_rooted, remove_tree_rooted_limited,
@@ -63,7 +65,9 @@ pub use volume::{
     VolumeCaps, VolumeLabel, VolumeSpace, nearest_existing_ancestor, same_volume, volume_caps,
     volume_label, volume_space,
 };
-pub use walk::{Walk, WalkOptions, list_dir, walk, walk_stopped, walk_with, with_walk_stop};
+pub use walk::{
+    Walk, WalkOptions, check_walk_stop, list_dir, walk, walk_stopped, walk_with, with_walk_stop,
+};
 #[cfg(feature = "test-seams")]
 pub use watch::last_stream_excludes;
 pub use watch::{WatchEvent, WatchOptions, Watcher, watch, watch_with};

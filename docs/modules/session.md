@@ -896,7 +896,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
 
 12. 先把 `(session, repo)` 标成进行中（panic 时也清掉），再 `S = <root>/.strata-tmp-move-<name>-<16 位十六进制>`；`n = store.begin_move(session, &name, &new_base, &head, &S, now)`。失败原样透传，这时什么都没建，标记清掉。标记在 `begin_move` 之前，所以提交与插入之间的一瞬，并发的 `status` 不会把新的 `Preparing` 意图报成 `MoveLeftover`（评审 M-8）。这次调用返回时去掉标记。
 13. `prepare`：
-    1. `apfs::clone_tree_rooted(base_dir(new_base), root, <S 的名字>)`：新基线的源码与新依赖集的目录一次克隆出来。
+    1. `apfs::clone_tree_stoppable(base_dir(new_base), root, <S 的名字>)`：克隆新基线的源码与新依赖集的目录。平时是一次调用；要让路的移动（下文 “Moves that give way”）分步克隆，中途能停。
     2. `rebased = overlay::rebase(&Overlay::from_checkpoint(&cp.checkpoint), &old, &new, store, &RebaseOptions::for_move(&new, ignorecase)?)`，`ignorecase` 取 `git.read_index(ws)` 的 `ignorecase`（增补 5 的 T9 条）。
     3. `overlay::project(store, &rebased.overlay, S)`：mode 0o100644 与 0o100755 的文件、由 blob 内容（即目标）建出的 0o120000 符号链接，根之下逐级不跟随（增补 3 "Projection"、增补 7 "Rooted projection"；review I9）。
     4. 携带被 ignore 的内容（§5.7.1）。
@@ -1625,7 +1625,8 @@ Once the flag is up, the move ends with `Busy`, `detail.reason = "stopped"`
 (`strata_session::stopped`) at the next of these points:
 
 - before `begin_move`. Only the `BeforeRollout` checkpoint is left of it;
-- in `prepare`: before the base is cloned, after that, before each carried
+- in `prepare`: while the base is cloned (`strata_apfs::clone_tree_stoppable`
+  makes it in steps when there is a flag), after that, before each carried
   entry and before the worktree is attached;
 - in `recheck`: at each directory, and once more after its process scans.
 

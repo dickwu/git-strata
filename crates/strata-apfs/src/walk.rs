@@ -14,7 +14,9 @@ use crate::error::{IoSide, classify_errno, errno_error};
 use crate::hooks as seams;
 use crate::rooted::{DIR_FLAGS, Fd, components, dir_open_error, open_root_fd, openat};
 use crate::sys;
-use crate::{DEFAULT_BULK_BUFFER_BYTES, MAX_BULK_BUFFER_BYTES, MAX_WALK_DEPTH, MIN_BULK_BUFFER_BYTES, Result};
+use crate::{
+    DEFAULT_BULK_BUFFER_BYTES, MAX_BULK_BUFFER_BYTES, MAX_WALK_DEPTH, MIN_BULK_BUFFER_BYTES, Result,
+};
 
 thread_local! {
     static WALK_STOP: std::cell::RefCell<Vec<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
@@ -23,7 +25,10 @@ thread_local! {
 
 /// Run with a cooperative stop flag. Nested scopes honor every active
 /// flag, allowing shutdown and a per-item contention yield to coexist.
-pub fn with_walk_stop<R>(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, f: impl FnOnce() -> R) -> R {
+pub fn with_walk_stop<R>(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> R,
+) -> R {
     struct Restore;
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -39,7 +44,26 @@ pub fn with_walk_stop<R>(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, f:
 
 /// Whether a walk on this thread should stop before its next directory.
 pub fn walk_stopped() -> bool {
-    WALK_STOP.with(|s| s.borrow().iter().any(|b| b.load(std::sync::atomic::Ordering::SeqCst)))
+    WALK_STOP.with(|s| {
+        s.borrow()
+            .iter()
+            .any(|b| b.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
+/// Whether what runs on this thread has a stop flag at all.
+pub(crate) fn walk_can_stop() -> bool {
+    WALK_STOP.with(|s| !s.borrow().is_empty())
+}
+
+/// `Busy`, `detail.reason = "stopped"`, once [`walk_stopped`]: what a stopped
+/// walk ends with, for the steps between walks.
+pub fn check_walk_stop() -> Result<()> {
+    if walk_stopped() {
+        return Err(StrataError::new(Code::Busy, "walk stopped")
+            .with_detail(serde_json::json!({ "reason": "stopped" })));
+    }
+    Ok(())
 }
 
 /// Options for [`walk_with`]. Default: the whole tree, depth limited only by
@@ -61,7 +85,11 @@ pub struct WalkOptions {
 /// 1 KiB) instead of 64 KiB.
 impl Default for WalkOptions {
     fn default() -> Self {
-        WalkOptions { start: None, max_depth: None, buffer_bytes: DEFAULT_BULK_BUFFER_BYTES }
+        WalkOptions {
+            start: None,
+            max_depth: None,
+            buffer_bytes: DEFAULT_BULK_BUFFER_BYTES,
+        }
     }
 }
 
@@ -124,7 +152,11 @@ pub fn walk<'f>(root: &Path, filter: &'f (dyn Fn(&Path) -> bool + Send + Sync)) 
 }
 
 /// [`walk`] with options; the filter also sees the attributes.
-pub fn walk_with<'f>(root: &Path, opts: &WalkOptions, filter: &'f (dyn Fn(&Path, &Attrs) -> bool + Send + Sync)) -> Walk<'f> {
+pub fn walk_with<'f>(
+    root: &Path,
+    opts: &WalkOptions,
+    filter: &'f (dyn Fn(&Path, &Attrs) -> bool + Send + Sync),
+) -> Walk<'f> {
     Walk::new(root, opts, Filter::Attrs(filter))
 }
 
@@ -135,7 +167,11 @@ fn allow_all(_: &Path, _: &Attrs) -> bool {
 /// The direct children of `dir` under `root` (`None` = the root): `walk_with`
 /// with `start = dir`, `max_depth = Some(1)`, everything allowed.
 pub fn list_dir(root: &Path, dir: Option<&RepoPath>) -> Walk<'static> {
-    let opts = WalkOptions { start: dir.cloned(), max_depth: Some(1), ..Default::default() };
+    let opts = WalkOptions {
+        start: dir.cloned(),
+        max_depth: Some(1),
+        ..Default::default()
+    };
     walk_with(root, &opts, &allow_all)
 }
 
@@ -178,11 +214,18 @@ impl<'f> Walk<'f> {
                 walked.push(comp);
                 match openat(dir.0, comp, DIR_FLAGS, 0) {
                     Ok(next) => dir = next,
-                    Err(e) => return Err(dir_open_error(e, Some(dir.0), comp, IoSide::Read, &walked)),
+                    Err(e) => {
+                        return Err(dir_open_error(e, Some(dir.0), comp, IoSide::Read, &walked));
+                    }
                 }
             }
         }
-        self.stack.push(Frame { fd: dir, rel: self.opts.start.clone(), depth: 0, entries: None });
+        self.stack.push(Frame {
+            fd: dir,
+            rel: self.opts.start.clone(),
+            depth: 0,
+            entries: None,
+        });
         Ok(())
     }
 
@@ -193,23 +236,37 @@ impl<'f> Walk<'f> {
         let name = OsStr::new(&d.disk_name);
         seams::before_open(d.depth as usize, name);
         match openat(parent, name, DIR_FLAGS, 0) {
-            Ok(fd) => self.stack.push(Frame { fd, rel: Some(d.rel), depth: d.depth, entries: None }),
+            Ok(fd) => self.stack.push(Frame {
+                fd,
+                rel: Some(d.rel),
+                depth: d.depth,
+                entries: None,
+            }),
             // Gone, or no longer a directory: as if it were never there.
             Err(libc::ENOENT) | Err(libc::ENOTDIR) | Err(libc::ELOOP) => {}
             Err(libc::EACCES) => self.out.push_back(Err(unreadable(libc::EACCES, &shown))),
             Err(e @ (libc::EMFILE | libc::ENFILE)) => {
-                self.out.push_back(Err(errno_error(Code::Unknown, e, &shown, None)))
+                self.out
+                    .push_back(Err(errno_error(Code::Unknown, e, &shown, None)))
             }
-            Err(e) => self.out.push_back(Err(classify_errno(e, IoSide::Read, &shown))),
+            Err(e) => self
+                .out
+                .push_back(Err(classify_errno(e, IoSide::Read, &shown))),
         }
     }
 
     /// §5.6 step 7.
     fn finish(&mut self) {
         self.done = true;
-        let same = matches!(sys::lstat(&self.root), Ok(st) if (st.st_dev, st.st_ino) == self.root_id);
+        let same =
+            matches!(sys::lstat(&self.root), Ok(st) if (st.st_dev, st.st_ino) == self.root_id);
         if !same {
-            self.out.push_back(Err(errno_error(Code::Busy, libc::EBUSY, &self.root, Some("root_changed"))));
+            self.out.push_back(Err(errno_error(
+                Code::Busy,
+                libc::EBUSY,
+                &self.root,
+                Some("root_changed"),
+            )));
         }
     }
 }
@@ -229,8 +286,15 @@ fn entry_path(rel: Option<&RepoPath>, name: &str) -> Result<RepoPath> {
 
 /// `read_dir` (§5.6): every entry of the directory open at `fd`, sorted by
 /// `RepoPath` bytes.
-fn read_dir(fd: &Fd, rel: Option<&RepoPath>, shown: &Path, buffer_bytes: usize) -> Result<VecDeque<Result<Entry>>> {
-    let parent_dev = sys::fstat(fd.0).map_err(|e| classify_errno(e, IoSide::Read, shown))?.st_dev;
+fn read_dir(
+    fd: &Fd,
+    rel: Option<&RepoPath>,
+    shown: &Path,
+    buffer_bytes: usize,
+) -> Result<VecDeque<Result<Entry>>> {
+    let parent_dev = sys::fstat(fd.0)
+        .map_err(|e| classify_errno(e, IoSide::Read, shown))?
+        .st_dev;
     let mut size = buffer_bytes.clamp(MIN_BULK_BUFFER_BYTES, MAX_BULK_BUFFER_BYTES);
     let mut buf = vec![0u8; size];
     let mut al = bulk::attrlist(true);
@@ -254,7 +318,14 @@ fn read_dir(fd: &Fd, rel: Option<&RepoPath>, shown: &Path, buffer_bytes: usize) 
                     buf.resize(size, 0);
                     continue;
                 }
-                libc::ERANGE => return Err(errno_error(Code::Unknown, libc::ERANGE, shown, Some("record_too_large"))),
+                libc::ERANGE => {
+                    return Err(errno_error(
+                        Code::Unknown,
+                        libc::ERANGE,
+                        shown,
+                        Some("record_too_large"),
+                    ));
+                }
                 libc::ENOENT => break,
                 e => return Err(unreadable(e, shown)),
             }
@@ -276,7 +347,9 @@ fn read_dir(fd: &Fd, rel: Option<&RepoPath>, shown: &Path, buffer_bytes: usize) 
         }
         seams::after_bulk_window(n as usize);
         for raw in raws {
-            let Some(fin) = bulk::finish_entry(fd.0, parent_dev, &raw) else { continue };
+            let Some(fin) = bulk::finish_entry(fd.0, parent_dev, &raw) else {
+                continue;
+            };
             let disk = raw.name.as_deref().unwrap_or_default();
             let shown_child = shown.join(disk);
             let fin = match fin {
@@ -287,7 +360,12 @@ fn read_dir(fd: &Fd, rel: Option<&RepoPath>, shown: &Path, buffer_bytes: usize) 
                 }
             };
             match entry_path(rel, &fin.name) {
-                Ok(p) => ok.push(Entry { rel: p, disk_name: fin.name, attrs: fin.attrs, mount_point: fin.mount_point }),
+                Ok(p) => ok.push(Entry {
+                    rel: p,
+                    disk_name: fin.name,
+                    attrs: fin.attrs,
+                    mount_point: fin.mount_point,
+                }),
                 Err(mut e) => {
                     crate::error::set_detail(&mut e, "path", shown_child.to_string_lossy().into());
                     errs.push(e);
@@ -331,11 +409,9 @@ impl Iterator for Walk<'_> {
                 continue;
             };
             if top.entries.is_none() {
-                if walk_stopped() {
+                if let Err(e) = check_walk_stop() {
                     self.done = true;
                     self.stack.clear();
-                    let e = StrataError::new(Code::Busy, "walk stopped")
-                        .with_detail(serde_json::json!({ "reason": "stopped" }));
                     return Some(Err(e));
                 }
                 let shown = match &top.rel {
@@ -347,7 +423,8 @@ impl Iterator for Walk<'_> {
                     // (one level deeper) are never yielded (addendum 8).
                     Ok(q) if top.depth >= MAX_WALK_DEPTH && !q.is_empty() => {
                         top.entries = Some(VecDeque::new());
-                        let mut e = errno_error(Code::TooLarge, libc::ELOOP, &shown, Some("too_deep"));
+                        let mut e =
+                            errno_error(Code::TooLarge, libc::ELOOP, &shown, Some("too_deep"));
                         crate::error::set_detail(&mut e, "max_depth", MAX_WALK_DEPTH.into());
                         return Some(Err(e));
                     }
@@ -371,7 +448,11 @@ impl Iterator for Walk<'_> {
                     }
                     let within = self.opts.max_depth.is_none_or(|n| depth < n);
                     if e.attrs.kind == FileKind::Dir && !e.mount_point && within {
-                        self.descend = Some(Descend { disk_name: e.disk_name, rel: e.rel.clone(), depth });
+                        self.descend = Some(Descend {
+                            disk_name: e.disk_name,
+                            rel: e.rel.clone(),
+                            depth,
+                        });
                     }
                     return Some(Ok((e.rel, e.attrs)));
                 }
@@ -393,11 +474,29 @@ mod tests {
     #[test]
     fn walk_parser_yields_nfc_names() {
         let nfd = "cafe\u{301}";
-        let rec = Rec { name: Some(nfd.as_bytes().to_vec()), objtype: Some(1), mtime: Some((1, 0)), ctime: Some((1, 0)), mode: Some(0o644), fileid: Some(9), len: Some(0), ..Default::default() };
+        let rec = Rec {
+            name: Some(nfd.as_bytes().to_vec()),
+            objtype: Some(1),
+            mtime: Some((1, 0)),
+            ctime: Some((1, 0)),
+            mode: Some(0o644),
+            fileid: Some(9),
+            len: Some(0),
+            ..Default::default()
+        };
         let raw = bulk::parse_records(&build(&rec), 1).pop().unwrap().unwrap();
-        assert_eq!(raw.name.as_deref(), Some(nfd), "the parser keeps the disk bytes");
+        assert_eq!(
+            raw.name.as_deref(),
+            Some(nfd),
+            "the parser keeps the disk bytes"
+        );
         let parent = RepoPath::try_from("d".to_string()).unwrap();
-        assert_eq!(entry_path(Some(&parent), raw.name.as_deref().unwrap()).unwrap().as_str(), "d/caf\u{e9}");
+        assert_eq!(
+            entry_path(Some(&parent), raw.name.as_deref().unwrap())
+                .unwrap()
+                .as_str(),
+            "d/caf\u{e9}"
+        );
         assert_eq!(entry_path(None, nfd).unwrap().as_str(), "caf\u{e9}");
     }
 }

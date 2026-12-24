@@ -4,6 +4,7 @@
 
 mod support;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -138,6 +139,28 @@ fn a_move_told_to_stop_before_it_starts_leaves_no_intent() {
     let error = strata_apfs::with_walk_stop(stop, || b.go(&baseline)).unwrap_err();
     assert!(strata_session::stopped(&error), "{error:?}");
     assert_eq!(b.states(), []);
+    assert!(!b.on_target() && b.stagings().is_empty());
+}
+
+/// The clone of the base is the longest step, and one call that makes all of it
+/// could not be interrupted.
+#[test]
+fn a_move_gives_way_while_it_clones_the_base() {
+    let fx = Fx::with(&["tool"]);
+    let b = Behind::new(&fx);
+    let (baseline, stop) = (b.baseline(), Arc::new(AtomicBool::new(false)));
+    let (raise, cloning) = (stop.clone(), Cell::new(false));
+    strata_apfs::seams::set_before_open(Some(Box::new(move |_, name| {
+        let name = name.to_string_lossy();
+        raise.fetch_or(cloning.get() && name == "package.json", Ordering::SeqCst);
+        let staging = name.starts_with(strata_session::MOVE_STAGING_PREFIX);
+        cloning.set(cloning.get() || staging);
+    })));
+    let result = strata_apfs::with_walk_stop(stop, || b.go(&baseline));
+    strata_apfs::seams::set_before_open(None);
+    let error = result.unwrap_err();
+    assert!(strata_session::stopped(&error), "{error:?}");
+    assert_eq!(b.states(), [MoveState::Refused]);
     assert!(!b.on_target() && b.stagings().is_empty());
 }
 
