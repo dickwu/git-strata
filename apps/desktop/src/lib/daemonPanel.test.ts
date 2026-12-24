@@ -450,6 +450,8 @@ describe('storageView', () => {
       unmeasured: 4,
       floorSecs: 3600,
       gc: 'git-strata gc',
+      size: null,
+      queued: null,
     });
     expect([v.allocated, v.logical]).toEqual([937984, 754638]);
   });
@@ -494,6 +496,8 @@ describe('storageView', () => {
       unmeasured: 0,
       floorSecs: 3600,
       gc: 'git-strata gc',
+      size: { min: 1, max: 2, asOf: '2026-11-13T15:30:00Z' },
+      queued: null,
     });
     const s = daemonCopy.storage;
     expect(`${s.trashEligible(1790, age(3600))} ${v.trash!.gc} ${s.trashHuman}`).toBe(
@@ -507,6 +511,29 @@ describe('storageView', () => {
       s.trashUnmeasured(6),
     ].join('\n');
     expect(text).not.toMatch(/\bfrees?\b|reclaim/i);
+  });
+
+  test('trash size: no lower bound once a file reported no private size, none without measurements', () => {
+    const size = (eligible: object) => {
+      const du = incidentDu();
+      const trash = (du as unknown as { store: { trash: { eligible: object } } }).store.trash;
+      Object.assign(trash.eligible, eligible);
+      return storageView(du)!.trash!.size;
+    };
+    expect(size({ exact: false })).toEqual({ min: null, max: 2, asOf: '2026-11-13T15:30:00Z' });
+    expect(size({ reclaim_min: 0, reclaim_max: 0 })).toBeNull();
+    expect(size({ reclaim_max: undefined })).toBeNull();
+  });
+
+  test('the deletion queue has a size only while every entry in it was measured', () => {
+    const queued = (trash_purge: object) => {
+      const { trash } = (incidentDu() as unknown as { store: { trash: object } }).store;
+      return storageView(duWith({ store: { trash, trash_purge } }))!.trash!.queued;
+    };
+    expect(queued(agg({ allocated: 5 * GiB }))).toBe(5 * GiB);
+    expect(queued(agg({ allocated: 5 * GiB, unmeasured: 2 }))).toBeNull();
+    expect(queued(agg({ allocated: 5 * GiB, pending: 2 }))).toBeNull();
+    expect(queued(agg({ allocated: 0 }))).toBeNull();
   });
 
   test('trash measured in part shows what it has; the entries left out never read as measuring', () => {

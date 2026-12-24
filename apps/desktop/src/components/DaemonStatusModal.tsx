@@ -8,7 +8,6 @@ import { daemonCopy as t } from '@/lib/daemonCopy';
 import {
   activityView,
   busyView,
-  age,
   count,
   duration,
   isLive,
@@ -43,6 +42,7 @@ import { isExpectedDaemonRestartError } from '@/lib/update';
 import { daemonView } from '@/lib/view';
 import { ErrorNote } from './ErrorNote';
 import { Copyable, Facts, Figure, PathText, Row } from './Facts';
+import { TrashBlock, type GcControl } from './storage/TrashBlock';
 import css from './DaemonStatusModal.module.css';
 
 /** Where a status-bar chip opens the modal (statusBar.ts `ChipTarget`). */
@@ -320,7 +320,15 @@ function groupSize(fig: StorageView['headline']): string {
 }
 
 /** Storage (design §2.3): private lower bounds by group, trash gc may empty, allocated hidden. */
-export function StorageBlock({ v, showTrash = true }: { v: StorageView; showTrash?: boolean }) {
+export function StorageBlock({
+  v,
+  showTrash = true,
+  gc,
+}: {
+  v: StorageView;
+  showTrash?: boolean;
+  gc?: GcControl;
+}) {
   const s = t.storage;
   return (
     <>
@@ -343,7 +351,7 @@ export function StorageBlock({ v, showTrash = true }: { v: StorageView; showTras
           </table>
         </>
       )}
-      {showTrash && <TrashBlock trash={v.trash} />}
+      {showTrash && <TrashBlock trash={v.trash} gc={gc} />}
       {(v.allocated !== null || v.logical !== null) && (
         <details className={css.details}>
           <summary>{s.details}</summary>
@@ -362,32 +370,6 @@ export function StorageBlock({ v, showTrash = true }: { v: StorageView; showTras
             )}
           </dl>
         </details>
-      )}
-    </>
-  );
-}
-
-/** What gc may empty, from du's trash counts; zero entries says only that none were reported. */
-function TrashBlock({ trash }: { trash: StorageView['trash'] }) {
-  const s = t.storage;
-  if (!trash) return null;
-  if (trash.entries === 0) return <p className={css.note}>{s.trashEmpty}</p>;
-  return (
-    <>
-      {trash.eligible > 0 && (
-        <p className={css.note}>
-          {s.trashEligible(trash.eligible, age(trash.floorSecs))}{' '}
-          <code className="inline-code">{trash.gc}</code> {s.trashHuman}
-        </p>
-      )}
-      {trash.young > 0 && (
-        <p className={css.note}>{s.trashYoung(trash.young, age(trash.floorSecs))}</p>
-      )}
-      {trash.unmeasured > 0 && (
-        <p className={css.note}>
-          {s.trashUnmeasured(trash.unmeasured)}{' '}
-          <code className="inline-code">git-strata du --refresh</code>.
-        </p>
       )}
     </>
   );
@@ -652,6 +634,8 @@ export interface DaemonStatusContentProps {
   restarting?: boolean;
   /** Move / Set up / Install CLI actions that apply to this installation, when there are any. */
   setup?: ReactNode;
+  /** Garbage collection, from a daemon that supports it (src/hooks/useGc.ts). */
+  gc?: GcControl;
 }
 
 /** The modal's body. No data hooks, so it renders on its own (tests render it directly). */
@@ -666,6 +650,7 @@ export function DaemonStatusContent({
   daemon,
   restarting = false,
   setup,
+  gc,
 }: DaemonStatusContentProps) {
   const live = isLive(status);
   const expectedRestart =
@@ -752,7 +737,7 @@ export function DaemonStatusContent({
           {(volume || storage) && (
             <Section title={t.storage.heading}>
               {volume && <VolumeBlock v={volume} />}
-              {storage && <StorageBlock v={storage} showTrash={!pb} />}
+              {storage && <StorageBlock v={storage} showTrash={!pb} gc={gc} />}
             </Section>
           )}
         </Target>
@@ -760,8 +745,8 @@ export function DaemonStatusContent({
       {pb && (
         <Target name="trash">
           <Section title={t.storage.groups.trash}>
-            {storage?.trash ? (
-              <TrashBlock trash={storage.trash} />
+            {storage?.trash || gc ? (
+              <TrashBlock trash={storage?.trash ?? null} gc={gc} />
             ) : (
               <p className={css.note}>{t.storage.trashUnavailable}</p>
             )}
@@ -910,6 +895,7 @@ export function DaemonStatusModal({
   daemon,
   restarting,
   setup,
+  gc,
 }: {
   open: boolean;
   onClose: () => void;
@@ -925,6 +911,7 @@ export function DaemonStatusModal({
   daemon?: Trigger;
   restarting?: boolean;
   setup?: ReactNode;
+  gc?: GcControl;
 }) {
   const socket = useSocket();
   const live = isLive(status);
@@ -955,6 +942,7 @@ export function DaemonStatusModal({
         daemon={daemon}
         restarting={restarting}
         setup={setup}
+        gc={gc}
       />
     </Modal>
   );

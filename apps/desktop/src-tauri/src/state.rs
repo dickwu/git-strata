@@ -123,4 +123,11 @@ impl AppState {
             .deps_approve(proposal, sessions)
             .await
     }
+    pub async fn gc(&self) -> Result<Value, GuiError> {
+        self.daemon
+            .as_ref()
+            .ok_or_else(GuiError::no_home)?
+            .gc()
+            .await
+    }
 }

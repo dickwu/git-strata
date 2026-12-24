@@ -9,6 +9,8 @@ const APP_COMMANDS: &[&str] = &[
     "session_status",
     "du",
     "du_cancel",
+    "gc_preview",
+    "gc",
     "deps_list",
     "deps_approve",
     "legacy_agent",

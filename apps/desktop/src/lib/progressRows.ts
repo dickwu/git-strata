@@ -27,6 +27,7 @@ const KIND_LABEL: Record<string, string> = {
   config_poll: 'Reading config',
   volume_sample: 'Checking free space',
   snapshot_sweep: 'Releasing snapshots',
+  trash_purge: 'Deleting trash',
   update_download: 'Downloading update',
   update_drain: 'Waiting for daemon work',
 };

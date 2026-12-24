@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { CloseOutlined, UnorderedListOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 import { useQueryClient, type UseQueryResult } from '@tanstack/react-query';
+import { useGc } from '@/hooks/useGc';
 import { copy } from '@/lib/copy';
 import { parseStartupProgress, startupProgressToBarRow } from '@/lib/startupProgress';
 import { useDu } from '@/lib/queries';
@@ -602,6 +603,7 @@ export function StatusBar({
   const live = status.isSuccess || (status.data !== undefined && !status.isError);
   // du answers from the daemon's cache (daemon.md §5.12); the same key the daemon screen polls.
   const du = useDu(live ? 60_000 : false);
+  const gc = useGc(live ? status.data : undefined, du.data, modal !== null || storageOpen);
   // The ticker lags a reply that arrived since its last tick; that reply's time has passed.
   const at = Math.max(now, status.dataUpdatedAt);
   const daemon = {
@@ -685,6 +687,7 @@ export function StatusBar({
           now={at}
           restarting={restarting}
           setup={restarting ? undefined : setupActions}
+          gc={gc}
         />
         <StoragePanel
           open={storageOpen}
@@ -693,6 +696,7 @@ export function StatusBar({
           du={du}
           now={at}
           restarting={restarting}
+          gc={gc}
         />
         <VersionModal
           {...versionDetails}

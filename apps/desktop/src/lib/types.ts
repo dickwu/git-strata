@@ -240,6 +240,11 @@ export interface DaemonStatus {
     waiting: number;
   };
   /**
+   * Feature `gc.purge`: the background deletion of what gc took from the trash, counted since the
+   * daemon started. Older daemons omit it.
+   */
+  purge?: PurgeStatus | { error: string };
+  /**
    * Feature `daemon_status.catch_up`: the checkouts the daemon leaves behind main because nobody
    * uses their session. Null when the store cannot be read. Older daemons omit it.
    */
@@ -247,6 +252,50 @@ export interface DaemonStatus {
     idle_after_secs: number;
     idle: { session: string; repos: string[] }[];
   } | null;
+}
+
+export interface PurgeStatus {
+  /** Entries queued for deletion, the ones in `stuck` left out. */
+  pending_entries: number;
+  running: boolean;
+  entries_removed: number;
+  files_removed: number;
+  /** Paths the daemon could not delete. */
+  stuck: string[];
+  last_error?: string;
+}
+
+/** `gc{store:true, dry_run:true}`: what a gc would take. Only the counts the app shows. */
+export interface GcPreviewReply {
+  dry_run: boolean;
+  preview?: {
+    /** gc leaves trash that is younger than this. */
+    floor_secs?: number;
+    trash_eligible?: number;
+    trash_young?: number;
+    /** Old entries that something still points to: gc leaves these too. */
+    trash_refused?: string[];
+  };
+}
+
+/** `gc{store:false}`: the plain global gc. */
+export interface GcReply {
+  done?: { repo: string; report?: { base_gens?: number; deps_sets?: number; stuck?: string[] } }[];
+  /** Repos somebody else had locked. */
+  skipped?: { repo: string; error?: { code: string; message: string; detail?: unknown } }[];
+  trash?: {
+    /** Entries that went to the deletion queue. */
+    staged?: number;
+    young?: number;
+    refused?: string[];
+    stuck?: string[];
+    /** Always 0 from a daemon with `gc.purge`, which deletes later. */
+    removed?: number;
+  } | null;
+  /** Leftover directories of removed sessions, now in the trash. */
+  orphans?: { path: string; trash: string }[];
+  /** Why other leftover directories stay. */
+  orphan_warnings?: { code: string; message: string }[];
 }
 
 /**

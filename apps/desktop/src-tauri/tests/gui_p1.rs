@@ -122,6 +122,7 @@ fn fixture_for(req: &Value) -> &'static str {
         ("status", _) => "status_session",
         ("du", _) => "du",
         ("deps_list", _) => "deps_list",
+        ("gc", _) => "gc_preview",
         (m, _) => panic!("unexpected method {m}"),
     }
 }
@@ -140,6 +141,7 @@ fn all_reads() -> Vec<(&'static str, Read)> {
         ("status_session", Read::Session("S1".into())),
         ("du", Read::Du),
         ("deps_list", Read::DepsList),
+        ("gc_preview", Read::GcPreview),
     ]
 }
 
@@ -158,9 +160,9 @@ fn gui_reads_send_the_checked_requests() {
         }
     });
     let reqs = fake.requests();
-    assert_eq!(reqs.len(), 5);
+    assert_eq!(reqs.len(), 6);
     let expected = expected.as_array().unwrap();
-    assert_eq!(expected.len(), 5);
+    assert_eq!(expected.len(), 6);
     for (((name, _), req), want) in all_reads().iter().zip(&reqs).zip(expected) {
         assert_eq!(want["fixture"], *name);
         let mut want = want.clone();

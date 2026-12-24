@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-gc-preview"
+description = "Enables the gc_preview command without any pre-configured scope."
+commands.allow = ["gc_preview"]
+
+[[permission]]
+identifier = "deny-gc-preview"
+description = "Denies the gc_preview command without any pre-configured scope."
+commands.deny = ["gc_preview"]

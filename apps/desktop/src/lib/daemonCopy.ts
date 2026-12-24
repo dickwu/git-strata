@@ -3,6 +3,19 @@
  * status bar's own strings, its daemon trigger included, are in statusBarCopy.ts.
  */
 const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);
+/** "1,790 trash entries". */
+const counted = (n: number, one: string, many: string) =>
+  `${n.toLocaleString('en-US')} ${plural(n, one, many)}`;
+/** "a", "a and b", "a, b and c". */
+const and = (items: readonly string[]) =>
+  items.length < 2
+    ? items.join('')
+    : `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+/** "12 GB to 33 GB", "33 GB" when both read the same, "up to 33 GB" without a lower bound. */
+function range(min: string | null, max: string): string {
+  if (min === null) return `up to ${max}`;
+  return min === max ? max : `${min} to ${max}`;
+}
 
 /** What the daemon is doing when it holds a lock or a session queue itself. */
 const DAEMON_WORK_LABEL: ReadonlyMap<string, string> = new Map([
@@ -12,6 +25,23 @@ const DAEMON_WORK_LABEL: ReadonlyMap<string, string> = new Map([
   ['reconcile', 'reconcile'],
   ['snapshot_sweep', 'releasing snapshots'],
 ]);
+
+/** Why the app does not offer a garbage collection now (gc.ts `gcBlocked`). */
+export type GcBlocked =
+  | { kind: 'running' }
+  /** Ids of publishes and repos of pushes whose outcome nobody knows; '' for one without a name. */
+  | { kind: 'unknown'; publishes: string[]; pushes: string[] };
+
+/** "publishes 12 and 15 and a push to web". */
+function unknownWork({ publishes, pushes }: Extract<GcBlocked, { kind: 'unknown' }>): string {
+  const ids = publishes.filter(Boolean);
+  const repos = pushes.filter(Boolean);
+  const publish =
+    ids.length > 0 ? `${plural(ids.length, 'publish', 'publishes')} ${and(ids)}` : 'a publish';
+  const push =
+    repos.length > 0 ? `${plural(repos.length, 'a push', 'pushes')} to ${and(repos)}` : 'a push';
+  return and([publishes.length > 0 ? publish : '', pushes.length > 0 ? push : ''].filter(Boolean));
+}
 
 export const daemonCopy = {
   modal: {
@@ -121,6 +151,68 @@ export const daemonCopy = {
     details: 'Details',
     allocated: 'Allocated, counted once per file; overcounts clones',
     logical: 'Logical size of all files; counts every clone in full',
+  },
+  /** Garbage collection from the app (gui.md §5.5): a daemon with feature `gc.purge`. */
+  gc: {
+    eligible: (n: number, age: string) =>
+      `${counted(n, 'trash entry', 'trash entries')} older than ${age} can be deleted.`,
+    /** Estimated from du: `min` is null when it has no lower bound. */
+    size: (min: string | null, max: string, asOf: string) =>
+      `Estimated size: ${range(min, max)}, as of ${asOf}.`,
+    refused: (n: number) =>
+      `${counted(n, 'older entry stays', 'older entries stay')}, because something still points to ${plural(n, 'it', 'them')}.`,
+    paths: 'Paths',
+    /** `size`: at most how much that is, when du has measured all of it. */
+    deleting: (n: number, size: string | null) =>
+      `Deleting in the background: ${counted(n, 'entry', 'entries')} to go${size === null ? '' : `, up to ${size}`}.`,
+    deleted: (entries: number, files: number) =>
+      `Deleted since the daemon started: ${counted(entries, 'entry', 'entries')} (${counted(files, 'file', 'files')}).`,
+    stuck: (n: number) => `${counted(n, 'entry', 'entries')} could not be deleted.`,
+    /** The daemon's own words follow. */
+    lastError: (message: string) => `Last error: ${message}`,
+    run: 'Run garbage collection',
+    running: 'Garbage collection is running. You can close this window; the daemon carries on.',
+    blocked: (why: GcBlocked) =>
+      why.kind === 'running'
+        ? 'Garbage collection is running.'
+        : `Off while the result of ${unknownWork(why)} is unknown, so that nothing is removed that could show how it ended. The daemon status lists it under Warnings.`,
+    dialog: {
+      repos:
+        'For each repo, removes base generations and dependency sets older than 14 days that no session uses (moved to trash first).',
+      trash: (age: string) =>
+        `Then empties trash entries older than ${age} that nothing points to. The daemon deletes them in the background.`,
+      automatic:
+        'The daemon already removes old base generations and dependency sets on its own at startup and every hour. Trash is only emptied when you run this.',
+      command: 'The same in a terminal:',
+      cancel: 'Cancel',
+    },
+    result: {
+      at: (time: string) => `Last run, ${time}`,
+      queued: (n: number) =>
+        `${counted(n, 'trash entry is', 'trash entries are')} queued. The daemon deletes ${plural(n, 'it', 'them')} in the background.`,
+      nothing: 'Nothing in the trash can be deleted yet.',
+      /** One repo's line: what was moved and what could not be. */
+      repo: (repo: string, bases: number, deps: number, stuck: number) => {
+        const moved = and(
+          [
+            bases > 0 ? counted(bases, 'base generation', 'base generations') : '',
+            deps > 0 ? counted(deps, 'dependency set', 'dependency sets') : '',
+          ].filter(Boolean)
+        );
+        const news = [
+          moved && `${moved} moved to the trash`,
+          stuck > 0 && `${counted(stuck, 'directory', 'directories')} could not be moved`,
+        ].filter(Boolean);
+        return `${repo}: ${news.join('; ')}`;
+      },
+      skipped: (repo: string, why: string) => `${repo}: skipped (${why})`,
+      orphans: (n: number) =>
+        `${counted(n, 'leftover session directory', 'leftover session directories')} moved to the trash`,
+      busy: 'Another garbage collection is running. Try again when it has finished.',
+      unknown:
+        'The daemon went away before it answered, so the result is unknown. Check the numbers here before you run it again.',
+      failed: (why: string) => `Garbage collection did not run: ${why}`,
+    },
   },
   volume: {
     text: (volume: string, free: string, size: string) => `${volume}: ${free} free of ${size}`,

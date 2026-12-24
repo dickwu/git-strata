@@ -244,7 +244,8 @@ export interface FigJson {
 
 interface TrashJson extends FigJson {
   entries?: number;
-  eligible?: FigJson & { entries?: number };
+  /** `reclaim_min` is the private sum, `reclaim_max` the allocated one; estimates both. */
+  eligible?: FigJson & { entries?: number; reclaim_min?: number; reclaim_max?: number };
   young?: FigJson & { entries?: number };
   /** gc's age floor for an entry (store.md §5.11). */
   floor_secs?: number;
@@ -258,6 +259,8 @@ interface StoreJson {
   tmp?: FigJson;
   other?: FigJson;
   trash?: TrashJson;
+  /** What gc took from the trash and the daemon is still deleting (feature `gc.purge`). */
+  trash_purge?: FigJson;
 }
 
 /**
@@ -294,7 +297,19 @@ export interface StorageView {
     unmeasured: number;
     floorSecs: number;
     gc: string;
+    /** What the eligible entries take up; null while none of them has been measured. */
+    size: TrashSize | null;
+    /** At most this much is still in the deletion queue; null unless all of it was measured. */
+    queued: number | null;
   } | null;
+}
+
+/** An estimate from two sums over files: `min` counts what each holds alone, `max` everything. */
+export interface TrashSize {
+  /** null when some file reported no private size, so that sum is no lower bound. */
+  min: number | null;
+  max: number;
+  asOf: string | null;
 }
 
 export function figure(f: FigJson | undefined): Figure | null {
@@ -331,14 +346,39 @@ export function merge(parts: FigJson[]): FigJson | undefined {
   };
 }
 
-function trashView(tr: TrashJson | undefined): StorageView['trash'] {
+function trashSize(f: TrashJson['eligible']): TrashSize | null {
+  const max = num(f?.reclaim_max);
+  if (!f || max === null || max <= 0) return null;
+  return {
+    min: f.exact === false ? null : num(f.reclaim_min),
+    max,
+    asOf: typeof f.as_of === 'string' ? f.as_of : null,
+  };
+}
+
+function queuedSize(f: FigJson | undefined): number | null {
+  const size = num(f?.allocated) ?? 0;
+  return size > 0 && !f?.unmeasured && !f?.pending ? size : null;
+}
+
+function trashView(store: StoreJson | undefined): StorageView['trash'] {
+  const tr = store?.trash;
   const entries = num(tr?.entries);
   const eligible = num(tr?.eligible?.entries);
   const floorSecs = num(tr?.floor_secs);
   if (!tr || entries === null || eligible === null || floorSecs === null) return null;
   if (typeof tr.gc !== 'string' || tr.gc === '') return null;
   const young = num(tr.young?.entries) ?? Math.max(0, entries - eligible);
-  return { entries, eligible, young, unmeasured: num(tr.unmeasured) ?? 0, floorSecs, gc: tr.gc };
+  return {
+    entries,
+    eligible,
+    young,
+    unmeasured: num(tr.unmeasured) ?? 0,
+    floorSecs,
+    gc: tr.gc,
+    size: trashSize(tr.eligible),
+    queued: queuedSize(store?.trash_purge),
+  };
 }
 
 /** null: no `du` reply yet, or one without a total. */
@@ -364,7 +404,7 @@ export function storageView(du: DuReply | undefined): StorageView | null {
     }),
     allocated: num(du.total.allocated),
     logical: num(du.total.logical),
-    trash: trashView(store?.trash),
+    trash: trashView(store),
   };
 }
 

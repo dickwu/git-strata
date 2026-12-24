@@ -1,0 +1,27 @@
+{
+  "dry_run": true,
+  "preview": {
+    "attempts": 0,
+    "blob_bytes": 0,
+    "blobs": 0,
+    "floor_secs": 3600,
+    "gc_runs": 0,
+    "keep_secs": 2592000,
+    "orphans": [],
+    "plans": 0,
+    "proposals": 0,
+    "sessions": [],
+    "snapshots": 0,
+    "trash_eligible": 0,
+    "trash_purge": {
+      "allocated": 0,
+      "entries": 0,
+      "logical": 0,
+      "pending": 0,
+      "unmeasured": 0
+    },
+    "trash_purge_queued": 0,
+    "trash_refused": [],
+    "trash_young": 4
+  }
+}

@@ -34,6 +34,10 @@ pub enum Read {
     Du,
     /// `deps_list{repo:null}`: every deps proposal.
     DepsList,
+    /// `gc{store:true, dry_run:true}`: what a gc would take, by count. It
+    /// locks and writes nothing, but it goes over the store's blob rows, so
+    /// it is asked for when somebody looks at the trash, never polled.
+    GcPreview,
 }
 
 impl Read {
@@ -43,6 +47,7 @@ impl Read {
             Read::Sessions | Read::Session(_) => "status",
             Read::Du => "du",
             Read::DepsList => "deps_list",
+            Read::GcPreview => GC,
         }
     }
 
@@ -58,6 +63,7 @@ impl Read {
             }
             Read::Du => json!({ "refresh": false }),
             Read::DepsList => json!({ "repo": null }),
+            Read::GcPreview => json!({ "repo": null, "store": true, "dry_run": true }),
         }
     }
 
@@ -67,7 +73,7 @@ impl Read {
     pub fn deadline(&self) -> Duration {
         Duration::from_secs(match self {
             Read::DaemonStatus => 5,
-            Read::Sessions => 60,
+            Read::Sessions | Read::GcPreview => 60,
             Read::Session(_) => 30,
             Read::Du | Read::DepsList => 15,
         })
@@ -332,35 +338,50 @@ pub fn approve_params(proposal: u64, sessions: Option<Vec<String>>) -> Result<Va
 }
 
 impl Daemon {
-    /// The GUI's one daemon write: `deps_approve`. The daemon shows the
-    /// Touch ID / password prompt itself and moves nothing unless the
-    /// human passes it.
-    ///
-    /// No deadline: the prompt alone may wait 60 s, and a cold target
-    /// installs dependencies first (minutes). Giving up early would
-    /// only turn a reply into "unknown". The front end offers "Stop
-    /// waiting", which detaches the modal; the flight slot stays taken
-    /// until the daemon answers, so a second approve cannot be sent
-    /// meanwhile (`request_in_flight`). Reads keep their own keys.
-    pub async fn deps_approve(
-        &self,
-        proposal: u64,
-        sessions: Option<Vec<String>>,
-    ) -> Result<Value, GuiError> {
-        let params = approve_params(proposal, sessions)?;
-        let flight = self.take_flight(APPROVE.to_string(), APPROVE)?;
+    /// Send a write and wait for its answer, one of each method at a time.
+    /// No deadline: giving up early would only turn a reply into "unknown",
+    /// and the daemon would work on. The flight slot stays taken until the
+    /// daemon answers, whoever still waits for it (`request_in_flight`).
+    /// Reads keep their own keys.
+    async fn write(&self, method: &'static str, params: Value) -> Reply {
+        let flight = self.take_flight(method.to_string(), method)?;
         let socket = self.socket.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _flight = flight;
-            strata_client::call(&socket, APPROVE, params, Kind::Write)
+            strata_client::call(&socket, method, params, Kind::Write)
         });
         match task.await {
             Err(join) => Err(GuiError::internal(format!(
-                "the `{APPROVE}` request thread failed: {join}"
+                "the `{method}` request thread failed: {join}"
             ))),
             Ok(reply) => reply.map_err(GuiError::from),
         }
     }
+
+    /// `deps_approve`. The daemon shows the Touch ID / password prompt
+    /// itself and moves nothing unless the human passes it.
+    ///
+    /// The prompt alone may wait 60 s, and a cold target installs
+    /// dependencies first (minutes). The front end offers "Stop waiting",
+    /// which detaches the modal; a second approve cannot be sent meanwhile.
+    pub async fn deps_approve(&self, proposal: u64, sessions: Option<Vec<String>>) -> Reply {
+        self.write(APPROVE, approve_params(proposal, sessions)?)
+            .await
+    }
+
+    /// The plain global gc (gui.md §5.5, D11), as `git-strata gc` sends it:
+    /// old base generations and deps sets go to the trash, then the trash
+    /// that nothing names goes to the purge queue. The daemon deletes that
+    /// queue in the background after it has answered.
+    pub async fn gc(&self) -> Reply {
+        self.write(GC, gc_params()).await
+    }
+}
+
+/// The params of [`Daemon::gc`], exactly as sent. Never `purge_now`: that
+/// also deletes trash younger than an hour, which only the CLI offers.
+pub fn gc_params() -> Value {
+    json!({ "repo": null, "store": false })
 }
 
 impl Daemon {
@@ -398,6 +419,7 @@ pub fn du_cancel_params() -> Value {
 
 const DU_CANCEL: &str = "du:cancel";
 const APPROVE: &str = "deps_approve";
+const GC: &str = "gc";
 
 /// The request carried `chains` and the daemon refused it as an unknown
 /// param: RPC `Failed` (cli D7 maps it to `InvalidInput` with

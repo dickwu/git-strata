@@ -448,6 +448,8 @@ interface, not the current tray's read transport.
   - "The daemon already removes old base generations and dependency sets on its own at startup and every hour. Trash is only emptied when you run this."（自动的只有 `gc_repo`：startup.rs:392-396、reconcile handlers.rs:228-236；`gc_trash` 只在手动全局 gc 里跑，handlers.rs:587-594）。单仓库入口只用第一句的前半，不提 trash。
   - 预计可回收：du 的 `reclaim_min`–`reclaim_max` 与 `as_of`；写明是估计。只含量过的条目，`unmeasured` 是没算进去的条目数。
 - 单仓库 gc（`gc{repo}`）与全局 gc 分两个入口；结果展示 daemon 返回的回收量与逐仓库结果。
+- 已实现（0.3.19）：全局 gc 的按钮在 daemon 状态窗口的 Trash 一节与 Storage 窗口里，写法见文末 "Trash and garbage collection"。单仓库入口未做。
+- 有 `UnknownPublish` 或 `UnknownPush` 告警时按钮禁用并写明原因：结果未知之后不跑 gc，现场留给人看。daemon 自己不拒绝这种 gc，所以这条由 GUI 守。已有 gc 在跑时同样禁用。
 
 ### 5.6 首次使用引导（D1）
 
@@ -1375,7 +1377,7 @@ The status-bar storage headline is volume free space only, once available. Detai
 private bytes as `git-strata alone holds at least X`, with the caveat that usage may be much
 higher: blocks shared between bases and sessions are not counted. `exact:false` means
 unavailable, not zero; show `as_of` and `(measuring)` when pending or stale. Trash copy gives
-entry counts and eligibility, with no promise of reclaimed bytes. `allocated` and raw
+entry counts, eligibility and an estimated size, with no promise of freed bytes. `allocated` and raw
 logical totals appear only behind Details, labelled as counted once per file and therefore
 overcounting APFS clones. They are not an "on disk" total. Savings are `up to X saved`;
 incomplete savings carry `(measuring)` and their observation time. `savings.live` sums the
@@ -1408,6 +1410,35 @@ or invented active count is shown. `failed[]` is historical attempt data (duplic
 resolved failures may remain); show it as `Recent measuring errors` in the modal, without
 an amber failure chip.
 
+### Trash and garbage collection
+
+The Trash section of the daemon modal and the Storage window both show `TrashBlock`
+(`components/storage/TrashBlock.tsx`, model in `src/lib/gc.ts`). With a daemon that lists
+`gc.purge` it gives:
+
+- what a gc would take: the eligible, young and refused entries of the daemon's dry run
+  (`gc_preview` = `gc{store:true, dry_run:true}`), with the refused paths behind a disclosure.
+  Until that answers, `du` gives the counts by age, refused entries included. The size is du's
+  `reclaim_min` to `reclaim_max`, called an estimate; entries without a size are counted apart;
+- how far the background deletion is, from `daemon_status.purge`, so it moves with the status
+  poll: entries to go, what was deleted since the daemon started, what could not be deleted and
+  the last error. `du` adds the size of the queue once all of it has been measured;
+- **Run garbage collection…**, which opens the dialog of §5.5. The `gc` command sends
+  `gc{store:false}` as `git-strata gc` does, without a deadline and one at a time. The daemon
+  answers once the entries are queued and deletes them afterwards. The run belongs to the status
+  bar (`src/hooks/useGc.ts`), so its result is there after the window was closed: how many
+  entries were queued, a line for each repo with news, and the repos that were skipped as busy.
+
+The button is off, with the reason next to it, while `warnings` has an `UnknownPublish` or
+`UnknownPush`, and while a gc runs. Another client's gc shows as a `gc` request in
+`seal_check.blockers`; `inflight` lists dry runs too, the app's own included, so it is not used.
+An answer that never came reads as unknown, not as failed.
+
+The dry run goes over the store's rows, so nothing polls it: it is read while one of the windows
+is open, after a run, and when the polled `du` counts the trash differently. A daemon without
+`gc.purge` deletes before it answers, which can take an hour, so there the block keeps du's
+counts and the command for a terminal.
+
 ### Progress bar
 
 Long work shows as a progress bar between the trigger and the chips (`StatusBar.tsx`
@@ -1430,8 +1461,8 @@ the scan, the scan chip is dropped so the two do not repeat each other.
 
 **Cancel.** The size-scan row has a Cancel button when the row says `cancel: "cancel"` and
 `features` lists `du.cancel`. It calls the `du_cancel` command, which sends
-`du{refresh:false, cancel:true}` as `Kind::Read` (`du` is a read-only method, so the GUI
-still sends no write but `deps_approve`). The daemon drops the queue, gives up the units in
+`du{refresh:false, cancel:true}` as `Kind::Read` (`du` is a read-only method; the GUI's only
+writes are `deps_approve` and the plain `gc`). The daemon drops the queue, gives up the units in
 progress and keeps the figures it has; plain reads do not start a scan again for 10 minutes,
 while an explicit refresh does. Older daemons refuse the field, so the button is hidden for
 them. A failed cancel shows its error in the bar's tooltip.
@@ -1555,7 +1586,8 @@ low-space chip. Ages are measured from the later of the five-second UI clock and
 arrival, so a sample, Busy reply or daemon start newer than the last tick is current, never stale. Missing/null volume has no numeric free-space fact. The modal shows free,
 size and sample time with the APFS caveat: this space is shared, excludes purgeable space,
 and can differ from Finder; size minus free is not git-strata usage. Low-space chips land
-on Trash's counts and human gc command, with no promise of bytes reclaimed.
+on Trash: its counts and the garbage collection button (the CLI command for a daemon without
+`gc.purge`), with no promise of freed bytes.
 
 The volume is always the one holding the daemon's data root (store, sessions, dependency
 trees; every checkout must share it), never the startup disk as such. A reply with

@@ -12,6 +12,7 @@ import { isExpectedDaemonRestartError } from '@/lib/update';
 import { ErrorNote } from '../ErrorNote';
 import { StorageBlock, VolumeBlock } from '../DaemonStatusModal';
 import { Copyable, PathText } from '../Facts';
+import type { GcControl } from './TrashBlock';
 import facts from '../Facts.module.css';
 import css from '../DaemonStatusModal.module.css';
 
@@ -54,6 +55,8 @@ export interface StoragePanelContentProps {
   du: UseQueryResult<DuReply>;
   now: number;
   restarting?: boolean;
+  /** Garbage collection, from a daemon that supports it (src/hooks/useGc.ts). */
+  gc?: GcControl;
 }
 
 /**
@@ -66,6 +69,7 @@ export function StoragePanelContent({
   du,
   now,
   restarting = false,
+  gc,
 }: StoragePanelContentProps) {
   const live = isLive(status);
   const data = live ? status.data : undefined;
@@ -109,7 +113,7 @@ export function StoragePanelContent({
           <h2 id="storage-data-h" className={css.h}>
             {s.data}
           </h2>
-          <StorageBlock v={storage} />
+          <StorageBlock v={storage} gc={gc} />
           {projects?.kind === 'checkouts' && projects.data.length > 0 && (
             <details className={css.details}>
               <summary>{s.byProject}</summary>

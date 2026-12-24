@@ -17,6 +17,8 @@
     "allow-session-status",
     "allow-du",
     "allow-du-cancel",
+    "allow-gc-preview",
+    "allow-gc",
     "allow-deps-list",
     "allow-deps-approve",
     "allow-legacy-agent",

@@ -261,7 +261,8 @@ function timestamp(value: unknown): number | undefined {
 }
 const age = (since: number, now: number) => Math.max(0, now - since);
 
-function warningParts(w: unknown): { kind: string; payload: Record<string, unknown> } {
+/** A `warnings[]` entry's variant name and its fields. */
+export function warningParts(w: unknown): { kind: string; payload: Record<string, unknown> } {
   const object = record(w);
   const keys = Object.keys(object);
   const kind = typeof w === 'string' ? w : keys.length === 1 ? keys[0] : 'Warning';

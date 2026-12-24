@@ -92,6 +92,18 @@ describe('StoragePanelContent', () => {
     expect(html).toContain('can share disk blocks');
   });
 
+  test('the gc button is with the trash, for a daemon that the app offers gc for', () => {
+    const gc = {
+      status: status(),
+      preview: undefined,
+      running: false,
+      outcome: null,
+      onRun: () => {},
+    };
+    expect(render({ gc }).match(/data-testid="gc-run"/g)).toHaveLength(1);
+    expect(render()).not.toContain('data-testid="gc-run"');
+  });
+
   test('an old daemon says it does not report project-folder sizes', () => {
     expect(render()).toContain('does not report project-folder sizes');
   });

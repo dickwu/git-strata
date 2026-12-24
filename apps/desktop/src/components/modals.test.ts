@@ -268,6 +268,30 @@ describe('daemon modal content', () => {
     expect(trashOf(incidentDu())).not.toContain(daemonCopy.storage.trashEmpty);
   });
 
+  test('P-b trash: the gc button is in the Trash section, also while du has not answered', () => {
+    const data = structuredClone(pbFixture.daemon) as DaemonStatus;
+    const gc = {
+      status: data,
+      preview: undefined,
+      running: false,
+      outcome: null,
+      onRun: () => {},
+    };
+    const trashOf = (p: Partial<DaemonStatusContentProps>) =>
+      content({ status: answered(data), now: Date.parse(pbFixture.now), ...p }).match(
+        /data-section="trash"[\s\S]*?(?=data-section=|$)/
+      )?.[0] ?? '';
+    const waiting = {
+      du: { ...answered(undefined), isSuccess: false, isPending: true } as UseQueryResult<DuReply>,
+    };
+    expect(trashOf({ gc })).toContain('data-testid="gc-run"');
+    expect(trashOf({ gc, ...waiting })).toContain('data-testid="gc-run"');
+    // Once in the modal, and not at all for a daemon the app offers no gc for.
+    const all = content({ status: answered(data), now: Date.parse(pbFixture.now), gc });
+    expect(all.match(/data-testid="gc-run"/g)).toHaveLength(1);
+    expect(trashOf({})).not.toContain('data-testid="gc-run"');
+  });
+
   test('trash nobody measured has no size, not a zero, and the command that measures it', () => {
     const row = (html: string) => html.match(/<th scope="row">Trash<\/th>[\s\S]*?<\/tr>/)?.[0] ?? '';
     const note = 'not been measured, so the sizes leave';

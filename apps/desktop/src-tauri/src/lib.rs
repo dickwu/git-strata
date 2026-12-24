@@ -191,6 +191,8 @@ pub fn run() {
             commands::sessions::session_status,
             commands::storage::du,
             commands::storage::du_cancel,
+            commands::storage::gc_preview,
+            commands::storage::gc,
             commands::deps::deps_list,
             commands::deps::deps_approve,
             commands::service::legacy_agent,
@@ -297,7 +299,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(','))
             .filter_map(|l| l.rsplit("::").next())
             .collect();
-        assert_eq!(registered.len(), 23);
+        assert_eq!(registered.len(), 25);
         let build = include_str!("../build.rs");
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
@@ -324,6 +326,7 @@ mod tests {
             "allow-daemon-start",
             "allow-legacy-agent",
             "allow-deps-approve",
+            "allow-gc",
             "allow-update-install",
             "allow-update-cancel",
             "allow-daemon-restart",
@@ -384,13 +387,20 @@ mod tests {
         assert_eq!(names, ["window", "state", "proposal", "sessions"]);
     }
 
-    /// The one daemon write is `deps_approve`, sent from daemon.rs only;
+    /// The daemon writes are `deps_approve` and the plain `gc`. Both go
+    /// through `Daemon::write` in daemon.rs, the only place that sends one;
     /// the tray (G7) and every other module only read.
     #[test]
-    fn deps_approve_is_the_only_write() {
+    fn deps_approve_and_gc_are_the_only_writes() {
         let write = ["Kind::", "Write"].concat();
         let daemon = include_str!("daemon.rs");
         assert_eq!(daemon.matches(&write).count(), 1);
+        let sent: Vec<&str> = daemon
+            .split("self.write(")
+            .skip(1)
+            .map(|call| call.split(',').next().unwrap())
+            .collect();
+        assert_eq!(sent, ["APPROVE", "GC"]);
         for (f, src) in [
             ("tray.rs", include_str!("tray.rs")),
             ("tray_model.rs", include_str!("tray_model.rs")),
@@ -400,9 +410,15 @@ mod tests {
         ] {
             assert!(!src.contains(&write), "{f}");
         }
-        let tray = include_str!("tray.rs");
-        assert!(!tray.contains("deps_approve"));
-        assert!(!include_str!("tray_model.rs").contains("deps_approve"));
+        for (f, src) in [
+            ("tray.rs", include_str!("tray.rs")),
+            ("tray_model.rs", include_str!("tray_model.rs")),
+        ] {
+            assert!(
+                !src.contains("deps_approve") && !src.contains(".gc()"),
+                "{f}"
+            );
+        }
     }
 
     #[test]

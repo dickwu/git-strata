@@ -307,6 +307,37 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Trash: the gc button with its reason or last result under it. */
+.gc {
+  display: grid;
+  gap: 8px;
+  justify-items: start;
+  margin-top: 4px;
+}
+.gcOutcome {
+  padding-left: 10px;
+  border-left: 2px solid var(--border);
+}
+.gcOutcome[data-ok='false'] {
+  border-left-color: var(--sev-amber);
+}
+.gcOutcome .failed {
+  margin: 4px 0 0;
+}
+.confirm {
+  display: grid;
+  gap: 12px;
+  line-height: 1.55;
+}
+.confirm p {
+  margin: 0;
+}
+.confirmFooter {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 /* Size scan: recent measuring errors (attempt history), plain text. */
 .failed {
   margin: 0 0 6px;

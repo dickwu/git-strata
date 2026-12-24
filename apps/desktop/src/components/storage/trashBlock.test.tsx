@@ -1,0 +1,207 @@
+import { describe, expect, test } from 'bun:test';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { daemonCopy } from '@/lib/daemonCopy';
+import type { StorageView } from '@/lib/daemonPanel';
+import type { DaemonStatus } from '@/lib/types';
+import { GcConfirm, TrashBlock, type GcControl } from './TrashBlock';
+
+const trash: StorageView['trash'] = {
+  entries: 1796,
+  eligible: 1790,
+  young: 6,
+  unmeasured: 0,
+  floorSecs: 3600,
+  gc: 'git-strata gc',
+  size: { min: 12 * 1024 ** 3, max: 33 * 1024 ** 3, asOf: '2026-12-24T10:00:00Z' },
+  queued: null,
+};
+
+const status = (o: Partial<DaemonStatus> = {}): DaemonStatus => ({
+  holds: [],
+  reconcile: { runs: 1, last: null },
+  repo_waiting: {},
+  verify: null,
+  warnings: [],
+  features: ['gc.purge'],
+  purge: {
+    pending_entries: 0,
+    running: false,
+    entries_removed: 0,
+    files_removed: 0,
+    stuck: [],
+  },
+  ...o,
+});
+
+const control = (o: Partial<GcControl> = {}): GcControl => ({
+  status: status(),
+  preview: undefined,
+  running: false,
+  outcome: null,
+  onRun: () => {},
+  ...o,
+});
+
+const render = (gc?: GcControl, t: StorageView['trash'] = trash) =>
+  renderToStaticMarkup(<TrashBlock trash={t} gc={gc} />).replace(/<!-- -->/g, '');
+const button = (html: string) => html.match(/<button[^>]*data-testid="gc-run"[^>]*>/)?.[0] ?? '';
+
+describe('TrashBlock', () => {
+  test('an older daemon keeps the count and the CLI command, and gets no button', () => {
+    const html = render();
+    expect(html).toContain('1,790 trash entries older than 1 h can be emptied by');
+    expect(html).toContain('git-strata gc');
+    expect(html).toContain(daemonCopy.storage.trashHuman);
+    expect(button(html)).toBe('');
+  });
+
+  test('what gc would take, its estimated size, what is too young, and the button', () => {
+    const html = render(control());
+    expect(html).toContain('1,790 trash entries older than 1 h can be deleted.');
+    expect(html).toContain('Estimated size: 12 GB to 33 GB, as of ');
+    expect(html).toContain('6 trash entries are younger than 1 h');
+    expect(html).not.toContain(daemonCopy.storage.trashHuman);
+    expect(button(html)).not.toBe('');
+    expect(button(html)).not.toContain('disabled');
+    expect(html).toContain('Run garbage collection…');
+  });
+
+  test('entries that something still points to: how many, the paths behind a disclosure', () => {
+    const html = render(
+      control({
+        preview: {
+          dry_run: true,
+          preview: {
+            floor_secs: 3600,
+            trash_eligible: 3,
+            trash_young: 0,
+            trash_refused: ['/d/store/trash/1-<b>a</b>'],
+          },
+        },
+      })
+    );
+    expect(html).toContain('3 trash entries older than 1 h can be deleted.');
+    expect(html).toContain('1 older entry stays, because something still points to it.');
+    // Plain text (G6).
+    expect(html).toContain('/d/store/trash/1-&lt;b&gt;a&lt;/b&gt;');
+  });
+
+  test('the background deletion while it runs, and what it could not delete', () => {
+    const busy = control({
+      status: status({
+        purge: {
+          pending_entries: 1204,
+          running: true,
+          entries_removed: 3100,
+          files_removed: 1_204_500,
+          stuck: ['/d/store/trash-purge/1-a'],
+          last_error: 'Operation not permitted',
+        },
+      }),
+    });
+    const html = render(busy);
+    expect(html).toContain('Deleting in the background: 1,204 entries to go.');
+    expect(render(busy, { ...trash!, queued: 20 * 1024 ** 3 })).toContain(
+      'Deleting in the background: 1,204 entries to go, up to 20 GB.'
+    );
+    expect(html).toContain('Deleted since the daemon started: 3,100 entries (1,204,500 files).');
+    expect(html).toContain('1 entry could not be deleted.');
+    expect(html).toContain('/d/store/trash-purge/1-a');
+    expect(html).toContain('Last error: Operation not permitted');
+  });
+
+  test('a daemon that has deleted nothing says nothing about it', () => {
+    const html = render(control());
+    expect(html).not.toContain('Deleting in the background');
+    expect(html).not.toContain('Deleted since');
+  });
+
+  test('off, with the reason in words beside the button, after an unknown outcome', () => {
+    const html = render(
+      control({ status: status({ warnings: [{ UnknownPublish: { id: 12 } }] }) })
+    );
+    expect(button(html)).toContain('disabled');
+    expect(html).toContain('Off while the result of publish 12 is unknown');
+    // The reason belongs to the button for a screen reader too.
+    const id = button(html).match(/aria-describedby="([^"]+)"/)?.[1];
+    expect(html).toContain(`id="${id}"`);
+  });
+
+  test('off while a gc runs, whoever started it', () => {
+    const own = render(control({ running: true }));
+    expect(button(own)).toContain('disabled');
+    expect(own).toContain('You can close this window; the daemon carries on.');
+    const other = render(
+      control({
+        status: status({
+          seal_check: {
+            idle: false,
+            blockers: [
+              {
+                kind: 'request',
+                method: 'gc',
+                phase: 'running',
+                started_at: '2026-12-24T10:00:00Z',
+              },
+            ],
+            more: 0,
+          },
+        }),
+      })
+    );
+    expect(button(other)).toContain('disabled');
+    expect(other).toContain('Garbage collection is running.');
+  });
+
+  test('how the last run ended', () => {
+    const html = render(
+      control({
+        outcome: {
+          ok: true,
+          at: Date.parse('2026-12-24T10:00:00Z'),
+          title: '3 trash entries are queued. The daemon deletes them in the background.',
+          lines: ['web: 1 base generation moved to the trash'],
+        },
+      })
+    );
+    expect(html).toContain('Last run, ');
+    expect(html).toContain('3 trash entries are queued.');
+    expect(html).toContain('web: 1 base generation moved to the trash');
+  });
+
+  test('nothing eligible still offers the run: it also takes old base generations', () => {
+    const html = render(control(), { ...trash!, entries: 0, eligible: 0, young: 0, size: null });
+    expect(html).toContain(daemonCopy.storage.trashEmpty);
+    expect(button(html)).not.toContain('disabled');
+  });
+
+  test('without any count yet it says so, and the run is still there', () => {
+    const html = render(control(), null);
+    expect(html).toContain(daemonCopy.storage.trashUnavailable);
+    expect(button(html)).not.toBe('');
+  });
+});
+
+describe('GcConfirm', () => {
+  test('says what a gc does, what it never does by itself, and the same command', () => {
+    const html = renderToStaticMarkup(
+      <GcConfirm floorSecs={3600} onCancel={() => {}} onRun={() => {}} />
+    );
+    expect(html).toContain('base generations and dependency sets older than 14 days');
+    expect(html).toContain('trash entries older than 1 h that nothing points to');
+    expect(html).toContain('Trash is only emptied when you run this.');
+    expect(html).toContain('git-strata gc');
+    const labels = [...html.matchAll(/<button[^>]*>(.*?)<\/button>/g)].map((m) =>
+      m[1].replace(/<[^>]*>/g, '')
+    );
+    expect(labels).toContain('Cancel');
+    expect(labels).toContain('Run garbage collection');
+  });
+
+  test('nothing binds Enter: no form, no submit button, no autofocus (G3)', () => {
+    const html = renderToStaticMarkup(
+      <GcConfirm floorSecs={3600} onCancel={() => {}} onRun={() => {}} />
+    );
+    expect(html).not.toMatch(/<form|type="submit"|autofocus/i);
+  });
+});
