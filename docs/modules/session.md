@@ -1640,10 +1640,18 @@ clones the others as before.
   It uses the same rule as the carry: a late write to a clone that no walk goes
   through would be lost. It does not skip a cache whose directory holds no file
   of the base, because the carry clones that directory whole, with the cache.
-- **A build at work still defers a move.** The quiet window, and every check up
-  to the swap, look at the cache's directory and two levels below it, where
-  each build shows (`target/debug/deps`). `quiet_skip` applies there too. These
-  times never count for the move's baseline.
+- **A build at work still defers a move.** The files that a build writes lie deep
+  in its cache and can be hundreds of thousands, but it shows in a directory above
+  them: cargo makes a new one in `target/debug/incremental/<crate>` each time. So
+  the quiet window, and every check up to the swap, look at the cache's directory,
+  at everything in the two levels below it and at the directories in the two levels
+  below those, which is where such a crate is in `target/<triple>/debug`. A
+  directory that has more than 64 directories in it has one for each crate or
+  package. A build shows in those, and nobody looks into them. `quiet_skip` applies
+  there too, and these times never count for the move's baseline. A build that
+  writes nothing incremental (`--release`) and makes nothing new in the levels
+  above is seen only while it runs, because it stands in the workspace. Between two
+  such builds a move can start, and it takes the cache along all the same.
 - **The old tree.** The rename changes the directory that a cache was in. The
   carry record names the caches and the ctime that each such directory has
   after it (`grafted`), and Phase F and the old-tree worker leave out exactly

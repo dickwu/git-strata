@@ -47,9 +47,12 @@ fn no_move_goes_through_a_build_cache() {
     let server = Server::new(&d, &trackers);
     let id = new_only(&server, &["tool"]);
     let dir = ws(&core, &id, "tool");
-    let (cache, unit) = (dir.join(".cache"), ".cache/debug/deps/unit.o");
-    fx.sb.write(&dir, unit, b"object\n");
-    chmod(&cache.join("debug/deps"), 0o000);
+    let (cache, out) = (
+        dir.join(".cache"),
+        dir.join(".cache/debug/build/app/0a1b/out"),
+    );
+    fx.sb.write(&out, "unit.o", b"object\n");
+    chmod(&out, 0o000);
     let ino = || fs::metadata(&cache).unwrap().ino();
     let before = ino();
 
@@ -72,8 +75,8 @@ fn no_move_goes_through_a_build_cache() {
     assert_eq!(json!(head(&core, &id)), *commit, "{published}");
     assert_eq!(ino(), before);
 
-    chmod(&cache.join("debug/deps"), 0o755);
-    assert_eq!(fs::read(dir.join(unit)).unwrap(), b"object\n");
+    chmod(&out, 0o755);
+    assert_eq!(fs::read(out.join("unit.o")).unwrap(), b"object\n");
     let kept = core.store.move_intents(&id).unwrap();
     assert_eq!(kept.len(), 3);
     assert!(kept.iter().all(|i| i.old_tree.is_none()), "{kept:?}");

@@ -21,10 +21,11 @@ use strata_store::{ActivityScope, MoveBaseline};
 use strata_types::{BaseGen, CommitOid, RepoConfig, SessionId, StrataError};
 use support::*;
 
-/// One cache in the root of the workspace, and one beside sources.
-const CACHES: [&str; 2] = [".cache", "src/target"];
-/// What a build has left in each of them.
-const UNIT: &str = "debug/deps/unit.o";
+/// One cache in the root of the workspace, and two beside sources.
+const CACHES: [&str; 3] = [".cache", "src/out", "src/target"];
+/// What a build has left in each of them, where cargo would put it.
+const UNIT: &str = "debug/build/app/0a1b/out/unit.o";
+const OUT: &str = "debug/build/app/0a1b/out";
 
 #[derive(Clone, Copy, Debug)]
 enum Policy {
@@ -213,8 +214,7 @@ fn a_move_takes_the_caches_over_without_reading_them() {
         let caches = CACHES.map(|cache| b.ws.join(cache));
         let mode = |mode| {
             for cache in &caches {
-                fs::set_permissions(cache.join("debug/deps"), fs::Permissions::from_mode(mode))
-                    .unwrap();
+                fs::set_permissions(cache.join(OUT), fs::Permissions::from_mode(mode)).unwrap();
             }
         };
         mode(0o000);
@@ -236,7 +236,7 @@ fn a_move_takes_the_caches_over_without_reading_them() {
 fn what_a_build_writes_during_the_swap_is_in_the_new_tree() {
     let fx = tool();
     let b = Behind::new(&fx);
-    let output = CACHES.map(|cache| b.ws.join(cache).join("debug/deps/late.o"));
+    let output = CACHES.map(|cache| b.ws.join(cache).join(OUT).join("late.o"));
     let mut open = Vec::new();
     let report = b
         .go_with("move.swap", || {
@@ -425,37 +425,66 @@ fn a_cache_that_is_cloned_is_still_looked_through() {
 fn a_build_shows_at_the_top_of_its_cache() {
     let fx = tool();
     let b = Behind::new(&fx);
+    // Cargo's, for this machine and for a target with a name.
+    let crates = ["debug", "wasm/debug"].map(|dir| format!(".cache/{dir}/incremental/app"));
+    for dir in &crates {
+        fs::create_dir_all(b.ws.join(dir)).unwrap();
+    }
     let scope = b.scope();
-    assert_eq!(scope.skip, [".cache", "node_modules", "src/target"]);
-    let quiet = [".cache/**".to_owned()];
-    let look = |skip: &[String]| walk_activity_scoped(&b.ws, &scope, skip).unwrap();
-    let before = look(&[]);
-    let pause = || std::thread::sleep(Duration::from_millis(20));
-
-    pause();
-    fs::write(b.ws.join(".cache").join(UNIT), b"object 2\n").unwrap();
-    assert_eq!(look(&[]).m0_counted, before.m0_counted, "too deep");
     assert_eq!(
-        changed_since(&b.ws, &baseline_of(&before)).unwrap(),
-        [""; 0]
+        scope.skip,
+        [".cache", "node_modules", "src/out", "src/target"]
     );
+    let look = |skip: &[String]| walk_activity_scoped(&b.ws, &scope, skip).unwrap();
+    let quiet = || look(&[".cache/**".to_owned()]).m0_counted;
+    let pause = || std::thread::sleep(Duration::from_millis(20));
+    let (start, uncached) = (look(&[]), quiet());
 
     pause();
-    fs::write(b.ws.join(".cache/debug/deps/new.o"), b"new\n").unwrap();
-    let after = look(&[]);
-    assert!(after.m0_counted > before.m0_counted);
-    assert_eq!(after.newest, b.ws.join(".cache/debug/deps"));
-    assert_eq!(after.m0_ns, before.m0_ns, "a move is not held to it");
-    assert_eq!(look(&quiet).m0_counted, before.m0_counted);
-    // As long as a move prepares, a build at work puts it off.
-    let changed = changed_since(&b.ws, &baseline_of(&before)).unwrap();
-    assert_eq!(changed, [".cache/debug/deps"]);
-    let deferred = b.go(Policy::Auto, &baseline_of(&before)).unwrap_err();
-    assert_eq!(deferral(&deferred), "changed_during_move");
+    let out = b.ws.join(".cache").join(OUT);
+    fs::write(out.join("unit.o"), b"object 2\n").unwrap();
+    fs::write(out.join("new.o"), b"new\n").unwrap();
+    assert_eq!(look(&[]).m0_counted, start.m0_counted, "too deep");
+    assert_eq!(changed_since(&b.ws, &baseline_of(&start)).unwrap(), [""; 0]);
+
+    for dir in crates {
+        let before = look(&[]);
+        pause();
+        fs::write(b.ws.join(&dir).join("s-1.lock"), b"").unwrap();
+        let after = look(&[]);
+        assert!(after.m0_counted > before.m0_counted, "{dir}");
+        assert_eq!(after.newest, b.ws.join(&dir));
+        assert_eq!(after.m0_ns, start.m0_ns, "a move is not held to it");
+        assert_eq!(quiet(), uncached);
+        // As long as a move prepares, a build at work puts it off.
+        let changed = changed_since(&b.ws, &baseline_of(&before)).unwrap();
+        assert_eq!(changed, [dir]);
+        let deferred = b.go(Policy::Auto, &baseline_of(&before)).unwrap_err();
+        assert_eq!(deferral(&deferred), "changed_during_move");
+    }
 
     // Only a directory is renamed, so nothing else is left out.
     fs::remove_dir_all(b.ws.join(".cache")).unwrap();
     symlink("elsewhere", b.ws.join(".cache")).unwrap();
     fs::remove_dir_all(b.ws.join("src/target")).unwrap();
-    assert_eq!(b.scope().skip, ["node_modules"]);
+    assert_eq!(b.scope().skip, ["node_modules", "src/out"]);
+}
+
+/// A cache can have thousands of crates in it. They are looked at, not into.
+#[test]
+fn the_look_at_a_cache_ends_where_it_gets_wide() {
+    let fx = tool();
+    let b = Behind::new(&fx);
+    let (scope, build) = (b.scope(), b.ws.join(".cache/debug/build"));
+    let look = || walk_activity_scoped(&b.ws, &scope, &[]);
+    for n in 1..64 {
+        fs::create_dir(build.join(n.to_string())).unwrap();
+    }
+    fs::set_permissions(build.join("1"), fs::Permissions::from_mode(0o000)).unwrap();
+    look().expect_err("64 with `app`");
+    fs::create_dir(build.join("64")).unwrap();
+    look().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    fs::create_dir(build.join("2/0a1b")).unwrap();
+    assert_eq!(look().unwrap().newest, build.join("2"));
 }

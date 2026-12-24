@@ -197,32 +197,53 @@ fn carried_alone(
     Ok(left_out.len() < beside.len())
 }
 
-/// How far below a skipped seed cache a walk looks for a build at work. Each
-/// one shows there (`target/debug/deps` is new after it), and what lies deeper
-/// can be hundreds of thousands of files.
-const CACHE_QUIET_LEVELS: usize = 2;
+/// How far below a skipped seed cache a walk looks for a build at work. The
+/// files that a build writes lie deeper and can be hundreds of thousands, but it
+/// shows in a directory above them: cargo's `target/debug/incremental/<crate>`,
+/// which is a level deeper with `--target`.
+const CACHE_LEVELS: usize = 4;
+/// How far down files are looked at too, not only directories.
+const CACHE_FILE_LEVELS: usize = 2;
+/// A directory with more directories in it than this has one for each crate or
+/// package. A build shows in those, so nobody looks into them.
+const CACHE_LISTED: usize = 64;
 
-/// Visits `cache` and [`CACHE_QUIET_LEVELS`] levels below it.
+/// Visits `cache` and what is below it, as far as a build at work shows there.
 fn cache_top(root: &Path, cache: &str, mut visit: impl FnMut(&Path, &fs::Metadata)) -> Result<()> {
     if !exception_exists(root, cache)? {
         return Ok(());
     }
-    let mut level = vec![root.join(cache)];
-    for depth in 0..=CACHE_QUIET_LEVELS {
+    let mut level = vec![(root.join(cache), true)];
+    for depth in 0..=CACHE_LEVELS {
         let mut below = Vec::new();
-        for path in level {
+        for (path, listed) in level {
             let md = fs::symlink_metadata(&path).map_err(|e| walk_error(&path, &e))?;
             visit(&path, &md);
-            if depth < CACHE_QUIET_LEVELS && md.is_dir() {
+            if listed && depth < CACHE_LEVELS && md.is_dir() {
                 strata_apfs::check_walk_stop()?;
-                for entry in fs::read_dir(&path).map_err(|e| walk_error(&path, &e))? {
-                    below.push(entry.map_err(|e| walk_error(&path, &e))?.path());
-                }
+                below.extend(cache_entries(&path, depth < CACHE_FILE_LEVELS)?);
             }
         }
         level = below;
     }
     Ok(())
+}
+
+/// What is in the directory `dir` of a cache, without `files` only the
+/// directories, each with whether to look into it.
+fn cache_entries(dir: &Path, files: bool) -> Result<Vec<(PathBuf, bool)>> {
+    let failed = |e| walk_error(dir, &e);
+    let (mut paths, mut dirs) = (Vec::new(), 0);
+    for entry in fs::read_dir(dir).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let is_dir = entry.file_type().map_err(failed)?.is_dir();
+        dirs += usize::from(is_dir);
+        if files || is_dir {
+            paths.push(entry.path());
+        }
+    }
+    let listed = dirs <= CACHE_LISTED;
+    Ok(paths.into_iter().map(|path| (path, listed)).collect())
 }
 
 /// Do not follow symlinks through the skipped tree to reach an exception.

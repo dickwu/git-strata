@@ -910,7 +910,8 @@ R2 adds `rebase.quiet_skip = ["**/.phpunit.result.cache", ".eslintcache"]`.
 These opt-in relative globs affect the quiet window only, never during-move
 protection, and cannot match tracked paths. Dependencies are already excluded
 except tracked content and carried seed caches. Of a seed cache that a move
-renames, only the top two levels count. Upgrade both CLI and daemon
+renames, only the top levels count: files down to the second, directories down to
+the fourth. Upgrade both CLI and daemon
 before adding this key: 0.1.2 rejects unknown configuration fields. Pin-change
 timestamps live in audit.jsonl next to pins.json, with metadata exposed by
 `daemon status`; the pins schema stays unchanged.
