@@ -265,6 +265,40 @@ export interface PurgeStatus {
   last_error?: string;
 }
 
+/** `daemon_status{webhooks:true}` (feature `daemon_status.webhooks`); only that block is read. */
+export interface WebhooksReply {
+  webhooks?: {
+    hooks: Webhook[];
+    /** The daemon could not read its delivery queue at startup: it sends nothing. */
+    unavailable: boolean;
+  };
+}
+
+/** One `[webhooks.<name>]` table. It has no key, token or header value: the daemon keeps those. */
+export interface Webhook {
+  name: string;
+  enabled: boolean;
+  /** `path` is always "<redacted>": a path or query can be a token. */
+  url: { scheme: string; host: string; port: number; path: string } | null;
+  events: string[];
+  /** Deliveries that are not settled yet, retries included. */
+  queued: number;
+  /** The newest settled one of the last 24 hours, whichever session it was about. */
+  last: WebhookDelivery | null;
+}
+
+export interface WebhookDelivery {
+  at: string | null;
+  /** Null in records of a daemon up to 0.3.18. */
+  event: string | null;
+  session: string | null;
+  /** `delivered`, `rejected`, `gave_up` or `expired`. */
+  outcome: string;
+  http_status: number | null;
+  /** `timeout`, `dns`, `connect`, `tls`, `http_status`, `spawn`, `other` or `credentials`. */
+  error: string | null;
+}
+
 /** `gc{store:true, dry_run:true}`: what a gc would take. Only the counts the app shows. */
 export interface GcPreviewReply {
   dry_run: boolean;

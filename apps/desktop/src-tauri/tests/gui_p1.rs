@@ -117,6 +117,7 @@ fn fixture_for(req: &Value) -> &'static str {
         req["method"].as_str().unwrap(),
         req["params"]["all"].as_bool(),
     ) {
+        ("daemon_status", _) if req["params"]["webhooks"] == true => "webhooks",
         ("daemon_status", _) => "daemon_status",
         ("status", Some(true)) => "status_all",
         ("status", _) => "status_session",
@@ -142,6 +143,7 @@ fn all_reads() -> Vec<(&'static str, Read)> {
         ("du", Read::Du),
         ("deps_list", Read::DepsList),
         ("gc_preview", Read::GcPreview),
+        ("webhooks", Read::Webhooks),
     ]
 }
 
@@ -160,9 +162,9 @@ fn gui_reads_send_the_checked_requests() {
         }
     });
     let reqs = fake.requests();
-    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs.len(), 7);
     let expected = expected.as_array().unwrap();
-    assert_eq!(expected.len(), 6);
+    assert_eq!(expected.len(), 7);
     for (((name, _), req), want) in all_reads().iter().zip(&reqs).zip(expected) {
         assert_eq!(want["fixture"], *name);
         let mut want = want.clone();

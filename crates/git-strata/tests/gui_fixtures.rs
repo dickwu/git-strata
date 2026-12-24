@@ -21,6 +21,7 @@
 mod support;
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -72,6 +73,25 @@ fn desktop_drain_client_round_trips_against_the_daemon_handler() {
 
 fn fixtures_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/src-tauri/tests/fixtures/p1")
+}
+
+/// One webhook, so that its status has something to list. Its signing key is
+/// not set, so the daemon sends nothing to it.
+fn add_webhook(live: &Live) {
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(live.home.config_dir().join("config.toml"))
+        .unwrap();
+    config
+        .write_all(
+            br#"
+[webhooks.grok]
+url = "https://hooks.example.com/fixture-path?fixture-query"
+secret_env = "GIT_STRATA_GUI_FIXTURE_UNSET"
+events = ["flow.waiting_human", "flow.failed"]
+"#,
+        )
+        .unwrap();
 }
 
 /// The version of the desktop app built against the fixtures.
@@ -234,6 +254,7 @@ fn gui_p1_replies_match_fixtures() {
         &[("a.txt", b"one\ntwo\n"), ("src/lib.txt", b"fn x\n")],
         &["tool"],
     );
+    add_webhook(&lv);
     let (replies, subs) = lv.serve(|_| {
         let s1 = lv.new_session("T-101", "tool,web");
         let s2 = lv.new_session("T-102", "tool");
@@ -245,6 +266,17 @@ fn gui_p1_replies_match_fixtures() {
         let w2 = lv.ws(&s2, "tool");
         write(&w2, "package.json", NEW_DEP.as_bytes());
         lv.run_in(&w2, &["deps", "propose"]).ok();
+        // Ends as `rejected`: the hook's key is not there.
+        lv.run(&[
+            "webhook",
+            "emit",
+            "--event",
+            "flow.failed",
+            "--session",
+            s1.as_str(),
+            "--sync",
+        ])
+        .ok();
 
         let socket = lv.home.socket();
         let mut out = Vec::new();

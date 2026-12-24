@@ -7,7 +7,7 @@ import { pollPlan, type PollPlan } from './poll';
 import { daemonView } from './view';
 import { wantsFastPoll } from './progressRows';
 import { isDaemonStarting } from './startupProgress';
-import type { DaemonStatus, DepsList, DuReply, StatusReply } from './types';
+import type { DaemonStatus, DepsList, DuReply, StatusReply, WebhooksReply } from './types';
 
 function useVisible(): boolean {
   const [v, setV] = useState(
@@ -102,6 +102,17 @@ export function useDu(interval: number | false) {
     queryFn: () => call<DuReply>('du'),
     refetchInterval: interval,
     enabled: interval !== false,
+  });
+}
+
+/** Only for a daemon that has them (webhooks.ts `canShowWebhooks`), while a detail is open. */
+export function useWebhooks(interval: number | false, supported: boolean) {
+  return useQuery<WebhooksReply>({
+    ...base,
+    queryKey: ['webhooks'],
+    queryFn: () => call<WebhooksReply>('webhooks'),
+    refetchInterval: interval,
+    enabled: interval !== false && supported,
   });
 }
 

@@ -1,7 +1,7 @@
 'use client';
 
 import { Empty, Modal, Spin, Table, Tag } from 'antd';
-import { compactTime, copy, fullTime } from '@/lib/copy';
+import { copy } from '@/lib/copy';
 import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
 import { useSession } from '@/lib/queries';
@@ -21,6 +21,8 @@ import { ErrorNote } from './ErrorNote';
 import { count, healthTag } from './SessionsScreen';
 import { SessionTime } from './SessionTime';
 import { AgentBadge } from './AgentBadge';
+import { Stamp } from './Stamp';
+import { WebhooksPanel } from './WebhooksPanel';
 import { useNow } from '@/hooks/useNow';
 
 /**
@@ -236,6 +238,7 @@ export function DetailBody({
               />
             )}
           </section>
+          <WebhooksPanel session={id} daemon={daemon} interval={interval} now={now} />
         </>
       )}
     </div>
@@ -248,16 +251,6 @@ function Oid({ oid }: { oid: string }) {
     <span className="mono" title={oid}>
       {short(oid)}
     </span>
-  );
-}
-
-/** A moment as compactTime, with the full local time (and zone) as its tooltip. */
-function Stamp({ at, now }: { at: Date; now: Date }) {
-  if (Number.isNaN(at.getTime())) return <span className="muted">—</span>;
-  return (
-    <time dateTime={at.toISOString()} title={fullTime(at)}>
-      {compactTime(at, now)}
-    </time>
   );
 }
 

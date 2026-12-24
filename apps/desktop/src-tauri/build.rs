@@ -5,6 +5,7 @@
 const APP_COMMANDS: &[&str] = &[
     "daemon_status",
     "daemon_socket",
+    "webhooks",
     "sessions_list",
     "session_status",
     "du",

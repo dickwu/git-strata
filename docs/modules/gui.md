@@ -1678,6 +1678,31 @@ safe drain (§5.9); display activity is not an admission or quiescence proof.
   - The free-space figure in the status bar opens the Storage panel (**Show storage**); the
     saved-space chip opens the Storage section of the Daemon modal.
 
+## Webhooks in the session detail
+
+The last panel of a session's detail lists the daemon's webhooks (`components/WebhooksPanel.tsx`,
+model in `src/lib/webhooks.ts`). The title of that window is the ticket, so it is where somebody
+looks up one task. The `[webhooks.<name>]` tables are not a session's, though: every event goes to
+each hook that subscribes to it. The panel says so, and lists them all in every session.
+
+| Column | Source (`daemon_status.webhooks.hooks[]`) |
+|---|---|
+| Webhook | `name` |
+| Endpoint | scheme and host of `url`, the port when it is not the scheme's own, then `/…` |
+| Events | `events`, one per line; an empty list says that the hook gets nothing |
+| State | On or Off, from `enabled` |
+| Last delivery | how it ended with the HTTP status or the reason, when, which event, and whether it was about this session or another; below it the deliveries that wait |
+
+- **Secrets.** The daemon leaves out the URL after its host, the header values, the key, the token
+  and where they are read from (daemon.md "Webhook status"). The app gets none of them, and the
+  panel says that they are not shown.
+- **Read.** The `webhooks` command sends `daemon_status{verify:false, webhooks:true}` in a flight of
+  its own, every 10 s while a detail is open. The status poll does not carry it. The daemon keeps
+  the end of a delivery for 24 hours, so an older one reads as none in that time.
+- **Older daemon.** Without the feature `daemon_status.webhooks` there is no panel and no request:
+  that daemon refuses the field.
+- **No action.** The panel sends nothing. A test message stays `git-strata webhook test`.
+
 ## Release worker check
 
 Before copying or signing the app, `pack/assemble.sh` checks the CLI, daemon

@@ -1,0 +1,30 @@
+{
+  "webhooks": {
+    "hooks": [
+      {
+        "enabled": true,
+        "events": [
+          "flow.waiting_human",
+          "flow.failed"
+        ],
+        "last": {
+          "at": "2026-12-24T18:02:11Z",
+          "error": null,
+          "event": "flow.failed",
+          "http_status": 200,
+          "outcome": "delivered",
+          "session": "S1"
+        },
+        "name": "grok",
+        "queued": 0,
+        "url": {
+          "host": "hooks.example.com",
+          "path": "<redacted>",
+          "port": 443,
+          "scheme": "https"
+        }
+      }
+    ],
+    "unavailable": false
+  }
+}

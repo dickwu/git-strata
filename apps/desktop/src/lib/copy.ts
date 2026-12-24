@@ -345,6 +345,46 @@ export const copy = {
     behindUnchecked: 'Behind not checked yet',
     heldByForks: 'Does not follow main while it has forks',
     waitsForUse: 'Stays behind main until somebody uses this session again',
+    /** gui.md "Webhooks in the session detail". Backticks are inline code. */
+    webhooks: {
+      title: 'Webhooks',
+      note: 'Set as `[webhooks.<name>]` in config.toml, for every session. Keys, tokens, header values and the rest of the address are not shown.',
+      none: 'None configured, so no event is sent anywhere. A `[webhooks.<name>]` table in config.toml adds one.',
+      unavailable:
+        'The daemon could not read `webhook-outbox.jsonl` when it started, so it sends nothing until it is restarted with a readable file.',
+      name: 'Webhook',
+      endpoint: 'Endpoint',
+      noEndpoint: 'not shown',
+      events: 'Events',
+      noEvents: 'None, so it gets nothing',
+      state: 'State',
+      on: 'On',
+      off: 'Off',
+      last: 'Last delivery',
+      /** The daemon keeps its record of a delivery for a day. */
+      noLast: 'None in the last 24 hours',
+      queued: (n: number) => (n === 1 ? '1 delivery waiting' : `${n} deliveries waiting`),
+      outcome: {
+        delivered: 'Delivered',
+        rejected: 'Rejected',
+        gave_up: 'Gave up',
+        expired: 'Expired',
+      } as Record<string, string>,
+      /** Nothing went out: the daemon could not read what it signs with. */
+      notSent: 'Not sent',
+      http: (status: number) => `HTTP ${status}`,
+      why: {
+        credentials: 'the key or token could not be read',
+        timeout: 'no answer in time',
+        dns: 'the host was not found',
+        connect: 'could not connect',
+        tls: 'the secure connection failed',
+        spawn: 'curl did not start',
+        other: 'the connection failed',
+      } as Record<string, string>,
+      thisSession: 'this session',
+      session: (id: string) => `session ${id}`,
+    },
   },
   status: {
     live: (ago: string) => `Updated ${ago}`,

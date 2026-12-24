@@ -1337,6 +1337,10 @@ previews `data.body` without sending. Commands in the payload are instructions
 for a person, not executed or approved. Keep secrets out of event fields and
 files: the daemon stores queued bodies in its outbox.
 
+The desktop app lists the configured webhooks in a session's detail: the host
+each one posts to, its events, whether it is on, and how its last delivery went.
+It shows no key, token or header value, and not the rest of the URL.
+
 Use the run and the published verdict from [Handoff directories](#handoff-directories)
 to preview a step notification:
 

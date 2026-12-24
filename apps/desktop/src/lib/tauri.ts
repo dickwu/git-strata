@@ -1,13 +1,14 @@
 import type { ApproveReply, GuiError, StartProgress, Started } from './types';
 
 /**
- * The commands the back end registers (src-tauri/src/lib.rs): the six P1 reads and gc_preview,
- * plus legacy_agent and daemon_start (S0), deps_approve (gui-approve) and gc (D11), main window
- * only.
+ * The commands the back end registers (src-tauri/src/lib.rs): the six P1 reads, gc_preview and
+ * webhooks, plus legacy_agent and daemon_start (S0), deps_approve (gui-approve) and gc (D11),
+ * main window only.
  */
 export type Command =
   | 'daemon_status'
   | 'daemon_socket'
+  | 'webhooks'
   | 'sessions_list'
   | 'session_status'
   | 'du'
