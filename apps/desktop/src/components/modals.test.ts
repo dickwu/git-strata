@@ -293,7 +293,8 @@ describe('daemon modal content', () => {
   });
 
   test('trash nobody measured has no size, not a zero, and the command that measures it', () => {
-    const row = (html: string) => html.match(/<th scope="row">Trash<\/th>[\s\S]*?<\/tr>/)?.[0] ?? '';
+    const row = (html: string) =>
+      html.match(/<th scope="row">Trash<\/th>[\s\S]*?<\/tr>/)?.[0] ?? '';
     const note = 'not been measured, so the sizes leave';
     const measured = content();
     expect(row(measured)).toContain(bytes(33 * GiB));
