@@ -6,8 +6,16 @@ import { call, isDaemonDown } from './tauri';
 import { pollPlan, type PollPlan } from './poll';
 import { daemonView } from './view';
 import { wantsFastPoll } from './progressRows';
+import { canShowRuns, runsInterval } from './runs';
 import { isDaemonStarting } from './startupProgress';
-import type { DaemonStatus, DepsList, DuReply, StatusReply, WebhooksReply } from './types';
+import type {
+  DaemonStatus,
+  DepsList,
+  DuReply,
+  RunsReply,
+  StatusReply,
+  WebhooksReply,
+} from './types';
 
 function useVisible(): boolean {
   const [v, setV] = useState(
@@ -113,6 +121,17 @@ export function useWebhooks(interval: number | false, supported: boolean) {
     queryFn: () => call<WebhooksReply>('webhooks'),
     refetchInterval: interval,
     enabled: interval !== false && supported,
+  });
+}
+
+/** While a view of them is open (`on`), and only from a daemon that has them. */
+export function useRuns(on: boolean, daemon: DaemonStatus | undefined) {
+  return useQuery<RunsReply>({
+    ...base,
+    queryKey: ['runs'],
+    queryFn: () => call<RunsReply>('runs'),
+    refetchInterval: (q) => runsInterval(q.state.data, daemon),
+    enabled: on && canShowRuns(daemon),
   });
 }
 

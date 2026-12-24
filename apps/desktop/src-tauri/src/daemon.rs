@@ -42,12 +42,16 @@ pub enum Read {
     /// and how their last deliveries went (`daemon_status.webhooks`), asked
     /// for while a session's detail is open.
     Webhooks,
+    /// `daemon_status{verify:false, runs:true}`: what the daemon's long work
+    /// goes through, line by line (`daemon_status.runs`), asked for while a
+    /// window shows it.
+    Runs,
 }
 
 impl Read {
     pub fn method(&self) -> &'static str {
         match self {
-            Read::DaemonStatus | Read::Webhooks => "daemon_status",
+            Read::DaemonStatus | Read::Webhooks | Read::Runs => "daemon_status",
             Read::Sessions | Read::Session(_) => "status",
             Read::Du => "du",
             Read::DepsList => "deps_list",
@@ -69,6 +73,7 @@ impl Read {
             Read::DepsList => json!({ "repo": null }),
             Read::GcPreview => json!({ "repo": null, "store": true, "dry_run": true }),
             Read::Webhooks => json!({ "verify": false, "webhooks": true }),
+            Read::Runs => json!({ "verify": false, "runs": true }),
         }
     }
 
@@ -77,7 +82,7 @@ impl Read {
     /// (slow but alive on a busy store).
     pub fn deadline(&self) -> Duration {
         Duration::from_secs(match self {
-            Read::DaemonStatus | Read::Webhooks => 5,
+            Read::DaemonStatus | Read::Webhooks | Read::Runs => 5,
             Read::Sessions | Read::GcPreview => 60,
             Read::Session(_) => 30,
             Read::Du | Read::DepsList => 15,
@@ -88,8 +93,9 @@ impl Read {
         match self {
             Read::Session(id) => format!("status:{id}"),
             Read::Sessions => "status:*".to_string(),
-            // Its own slot: the status poll must not wait for this read.
+            // Slots of their own: the status poll must not wait for these.
             Read::Webhooks => "daemon_status:webhooks".to_string(),
+            Read::Runs => "daemon_status:runs".to_string(),
             other => other.method().to_string(),
         }
     }

@@ -372,7 +372,8 @@ down or older). They are read from memory, so they never slow the reply:
   `deps_install`, `publish`, `push`, `old_tree_check`), `origin` (`request` or
   `background`), `repo`, `session`, `started`, `elapsed_ms`, `step_elapsed_ms`,
   plus fields of its kind (a move's `cause` and `phase`, a rollout's `sessions`
-  and `done`, an old-tree check's `n` and `phase`).
+  and `done`, a publish's `step`, which is `verify` while a strict plan is only
+  checked, an old-tree check's `n` and `phase`).
 - `busy`: `{total, recent, truncated}`, the `Busy` replies requests got because
   a lock or a size scan was slow to let go (`reason` `lock_wait` or
   `du_cancel_timeout`). `recent` keeps the last 50 of the past 10 minutes,
@@ -392,6 +393,13 @@ down or older). They are read from memory, so they never slow the reply:
   `elapsed_ms` (how long the lock has been held). Their `session` is the session
   the holder works on when it names one (a catch-up move names the session it
   moves), else the request's own session.
+
+The desktop app shows this work line by line as **Run output**, in a session's
+detail and in the daemon status window: what a publish, a sync, a new session or
+an auto-rebase goes through while it goes on, with the checks and git commands
+that take long, for the whole run or for one repo or session of it. A daemon
+with the feature `daemon_status.runs` keeps the last 20 requests and the last 20
+background passes, in memory, so they are gone after a restart.
 
 A lock held past its threshold shows as a `LongHold` alert: 30 s for a request,
 30 min for background work and for a holder whose move, rollout, base build or

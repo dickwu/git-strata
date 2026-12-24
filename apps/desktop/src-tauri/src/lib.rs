@@ -188,6 +188,7 @@ pub fn run() {
             commands::health::daemon_status,
             commands::health::daemon_socket,
             commands::health::webhooks,
+            commands::health::runs,
             commands::sessions::sessions_list,
             commands::sessions::session_status,
             commands::storage::du,
@@ -300,7 +301,7 @@ mod tests {
             .filter_map(|l| l.trim().strip_suffix(','))
             .filter_map(|l| l.rsplit("::").next())
             .collect();
-        assert_eq!(registered.len(), 26);
+        assert_eq!(registered.len(), 27);
         let build = include_str!("../build.rs");
         let cap: serde_json::Value =
             serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();

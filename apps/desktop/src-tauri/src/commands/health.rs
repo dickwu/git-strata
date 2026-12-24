@@ -18,6 +18,13 @@ pub async fn webhooks(state: State<'_, AppState>) -> Result<Value, GuiError> {
     state.read(Read::Webhooks).await
 }
 
+/// What the daemon's long work goes through, for the views of its output (the
+/// renderer asks only a daemon that lists `daemon_status.runs`).
+#[tauri::command]
+pub async fn runs(state: State<'_, AppState>) -> Result<Value, GuiError> {
+    state.read(Read::Runs).await
+}
+
 /// The socket the GUI talks to, for the Daemon screen.
 #[tauri::command]
 pub fn daemon_socket(state: State<'_, AppState>) -> Result<String, GuiError> {

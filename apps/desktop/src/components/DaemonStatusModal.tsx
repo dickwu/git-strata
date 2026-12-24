@@ -36,12 +36,15 @@ import {
   type StatusBarModel,
   type WarningView,
 } from '@/lib/statusBar';
+import { canShowRuns } from '@/lib/runs';
+import { runsCopy } from '@/lib/runsCopy';
 import { readError } from '@/lib/startupProgress';
 import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
 import { isExpectedDaemonRestartError } from '@/lib/update';
 import { daemonView } from '@/lib/view';
 import { ErrorNote } from './ErrorNote';
 import { Copyable, Facts, Figure, PathText, Row } from './Facts';
+import { DaemonRuns } from './RunOutput';
 import { TrashBlock, type GcControl } from './storage/TrashBlock';
 import css from './DaemonStatusModal.module.css';
 
@@ -636,6 +639,8 @@ export interface DaemonStatusContentProps {
   setup?: ReactNode;
   /** Garbage collection, from a daemon that supports it (src/hooks/useGc.ts). */
   gc?: GcControl;
+  /** The output of the daemon's long work (RunOutput.tsx), from a daemon that has it. */
+  runs?: ReactNode;
 }
 
 /** The modal's body. No data hooks, so it renders on its own (tests render it directly). */
@@ -651,6 +656,7 @@ export function DaemonStatusContent({
   restarting = false,
   setup,
   gc,
+  runs,
 }: DaemonStatusContentProps) {
   const live = isLive(status);
   const expectedRestart =
@@ -727,6 +733,7 @@ export function DaemonStatusContent({
           </Section>
         </Target>
       )}
+      {runs && <Section title={runsCopy.title}>{runs}</Section>}
       {hasStorage && (
         <Target name="storage">
           {v && <Savings v={v} tickets={tickets} />}
@@ -943,6 +950,12 @@ export function DaemonStatusModal({
         restarting={restarting}
         setup={setup}
         gc={gc}
+        runs={
+          live &&
+          canShowRuns(status.data) && (
+            <DaemonRuns daemon={status.data} sessions={sessions} now={new Date(now)} />
+          )
+        }
       />
     </Modal>
   );

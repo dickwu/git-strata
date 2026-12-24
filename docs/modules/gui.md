@@ -1703,6 +1703,40 @@ each hook that subscribes to it. The panel says so, and lists them all in every 
   that daemon refuses the field.
 - **No action.** The panel sends nothing. A test message stays `git-strata webhook test`.
 
+## Run output
+
+What the daemon's long work goes through, live (`components/RunOutput.tsx`, model in
+`src/lib/runs.ts`, strings in `src/lib/runsCopy.ts`). The source is `daemon_status.runs`
+(daemon.md "Runs"). A **run** is one request that writes, such as a publish, a sync or a strict
+plan, or one background pass. Its **parts** are what it does per repo and per session.
+
+| Place | Runs |
+|---|---|
+| Session detail, under the facts | the ones that did something for this session; without one there is no panel |
+| Daemon status window, after Activity | all of them; without one a line says what will be there |
+
+- **The whole run or one part.** The tabs on the left are `Whole run` and one per part, such as
+  `Check plan · tool`, `Publish · tool` or `Move · T-101 · tool`, each with the time it took. Beside
+  them are the lines of all parts in the order they began, with the name of the part before each,
+  or those of the chosen part alone. A line is a step of a move or of a new session, or a stage
+  that took long: a check with its command, a git command, a scan, a wait for a lock. What goes on
+  has a dot, and its time counts on.
+- **It follows by itself.** The log stays at its end until the reader scrolls up. The view stays
+  with a run until that is over and a newer one begins. A run or a part that the reader picked
+  stays; `Show the latest run` lets go of it.
+- **How it ended.** `Done after 9.3 s`, or `Failed` with the daemon's message. A request answered
+  with the code `Unknown` says `Outcome unknown` and never reads as a failure. `Done` means that
+  the request was answered without an error; what it did is in the views of its result.
+- **What it does not have.** What a check or an install prints: the daemon reads that when the
+  command ends, and it can hold secrets. A `git-strata flow` run: the CLI runs it, and the app
+  opens none of its files (G5).
+- **Read.** The `runs` command sends `daemon_status{verify:false, runs:true}` in a flight of its
+  own, only while one of the two views is open: every second while something goes on, else every
+  5 s. The status poll does not carry it. A name that only a newer daemon has is shown as it is.
+- **Older daemon.** Without the feature `daemon_status.runs` there is no panel and no request:
+  that daemon refuses the field. While the daemon is down there is no panel either.
+- **No action.** The panel sends nothing, and all it shows is plain text (G6).
+
 ## Release worker check
 
 Before copying or signing the app, `pack/assemble.sh` checks the CLI, daemon

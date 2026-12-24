@@ -6,6 +6,7 @@ import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
 import { useSession } from '@/lib/queries';
 import { isDaemonStarting } from '@/lib/startupProgress';
+import { isDaemonDown } from '@/lib/tauri';
 import {
   conflictItems,
   mainEditWarning,
@@ -21,6 +22,7 @@ import { ErrorNote } from './ErrorNote';
 import { count, healthTag } from './SessionsScreen';
 import { SessionTime } from './SessionTime';
 import { AgentBadge } from './AgentBadge';
+import { SessionRuns } from './RunOutput';
 import { Stamp } from './Stamp';
 import { WebhooksPanel } from './WebhooksPanel';
 import { useNow } from '@/hooks/useNow';
@@ -125,6 +127,10 @@ export function DetailBody({
               </Copyable>
             </Row>
           </Facts>
+          {/* A daemon that is gone has no runs, whatever its last answer said. */}
+          {!isDaemonDown(daemonError) && (
+            <SessionRuns session={id} daemon={daemon} on={interval !== false} now={now} />
+          )}
           <section className="panel">
             <h2 className="panel-title">{t.repos}</h2>
             <Table<RepoView>

@@ -1,0 +1,122 @@
+/* gui.md "Run output": the parts of a run, and beside them what one of them or all did. */
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-bottom: 10px;
+}
+.split {
+  display: grid;
+  grid-template-columns: minmax(150px, 230px) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+}
+.parts,
+.log {
+  max-height: 300px;
+  overflow-y: auto;
+}
+.parts {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+.part {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.part:hover {
+  background: var(--bg-sunken);
+}
+.part[aria-selected='true'] {
+  background: color-mix(in srgb, var(--accent) 14%, var(--bg-panel));
+  font-weight: 500;
+}
+.part:focus-visible {
+  outline-offset: -2px;
+}
+.log {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--bg-sunken);
+  font-size: 12px;
+  line-height: 20px;
+}
+.log p {
+  margin: 0;
+}
+.line {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr) auto;
+  gap: 0 12px;
+}
+.at,
+.took {
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.what {
+  overflow-wrap: anywhere;
+}
+/* The part a line is of, before what it did. */
+.of {
+  margin-right: 8px;
+  color: var(--text-muted);
+}
+.took {
+  flex: none;
+  font-size: 12px;
+  font-weight: 400;
+}
+.took[data-going='true'] {
+  color: var(--accent-text);
+}
+.took[data-going='true']::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: 1px;
+  animation: run-output-breathe 1.4s ease-in-out infinite;
+}
+@keyframes run-output-breathe {
+  50% {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .took[data-going='true']::before {
+    animation: none;
+  }
+}
+.outcome {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.log .outcome {
+  margin-top: 6px;
+}
+.outcome[data-state='failed'] {
+  color: var(--sev-red);
+}
+.outcome[data-state='unknown'] {
+  color: var(--sev-amber);
+}

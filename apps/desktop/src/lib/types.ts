@@ -60,7 +60,9 @@ export type DaemonActivity = ActivityBase &
     | { kind: 'deps_install'; proposal: string | null }
     /** new-lock §3.5: the old-tree worker's claim of done move `n`; its walk holds no lock. */
     | { kind: 'old_tree_check'; n: number; phase: string | null }
-    | { kind: 'publish' | 'push' }
+    /** `step` is 'verify' while a strict plan is pinned or checked, which publishes nothing. */
+    | { kind: 'publish'; step?: string | null }
+    | { kind: 'push' }
   );
 
 export interface BusyEvent {
@@ -264,6 +266,43 @@ export interface PurgeStatus {
   stuck: string[];
   last_error?: string;
 }
+
+/** `daemon_status{runs:true}` (feature `daemon_status.runs`); only that block is read. */
+export interface RunsReply {
+  /** Those that go on, then the ones that ended, each the newest first. */
+  runs?: Run[];
+}
+
+/** One request or background pass that does long work (daemon.md "Runs"). */
+export interface Run {
+  id: number;
+  /** The request's method or the pass's name; the activity's kind for work outside both. */
+  method: string;
+  origin: 'request' | 'background';
+  session: string | null;
+  repo: string | null;
+  started: string | null;
+  elapsed_ms: number;
+  /** `done`: answered without an error. */
+  state: 'running' | 'done' | 'failed';
+  error: { code: string; message: string } | null;
+  sections: RunSection[];
+  entries: RunEntry[];
+  /** How many of the oldest entries are no longer kept. */
+  dropped: number;
+}
+
+/** An activity of the run; the times of one that ended stand still. */
+export type RunSection = DaemonActivity & { ended: boolean };
+
+/** `ms` after the run began; `section` is a section's id, null for what is in none. */
+export type RunEntry = { ms: number; section: number | null } & (
+  | { kind: 'begin' | 'end' }
+  /** Lasts until the next step of its section. */
+  | { kind: 'step'; name: string }
+  /** `about` is a check's command or git's subcommand; no `took_ms` while it goes on. */
+  | { kind: 'stage'; name: string; about: string | null; took_ms: number | null }
+);
 
 /** `daemon_status{webhooks:true}` (feature `daemon_status.webhooks`); only that block is read. */
 export interface WebhooksReply {

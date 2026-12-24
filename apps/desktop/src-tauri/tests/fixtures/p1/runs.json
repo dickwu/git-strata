@@ -1,0 +1,47 @@
+{
+  "runs": [
+    {
+      "dropped": 0,
+      "elapsed_ms": 3006,
+      "entries": [
+        {
+          "kind": "begin",
+          "ms": 1,
+          "section": 4
+        },
+        {
+          "kind": "step",
+          "ms": 1,
+          "name": "head",
+          "section": 4
+        }
+      ],
+      "error": null,
+      "id": 1798138609912,
+      "method": "new",
+      "origin": "request",
+      "repo": "tool",
+      "sections": [
+        {
+          "elapsed_ms": 1329,
+          "ended": true,
+          "id": 4,
+          "kind": "session_create",
+          "origin": "request",
+          "repo": null,
+          "repos": [
+            "tool",
+            "web"
+          ],
+          "session": "S2",
+          "started": "2026-12-24T18:56:49.914163Z",
+          "step": "observe",
+          "step_elapsed_ms": 244
+        }
+      ],
+      "session": null,
+      "started": "2026-12-24T18:56:49.912793Z",
+      "state": "done"
+    }
+  ]
+}

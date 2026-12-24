@@ -433,7 +433,8 @@ function classify(
   return view;
 }
 
-function sessionLabel(id: string | null | undefined, sessions: StatusReply | undefined) {
+/** A session's ticket when it is known, else its short id. */
+export function sessionLabel(id: string | null | undefined, sessions: StatusReply | undefined) {
   if (!id) return undefined;
   return (
     sessions?.sessions.find((s) => s.status.manifest.id === id)?.status.manifest.ticket ||
