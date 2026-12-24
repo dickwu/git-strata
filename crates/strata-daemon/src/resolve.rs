@@ -1070,9 +1070,7 @@ pub(crate) fn push_replaying(
         branch,
     };
     // rm-followups §1.6 rule 4: reconstruction first, under the repo lock.
-    if let Err(e) = strata_publish::pending::reconstruct(pending) {
-        tracing::warn!(repo = %repo, error = %e.message, "rebase_pending reconstruction failed");
-    }
+    reconstruct(pending);
     let fetched = git.fetch("origin", branch);
     if branch == rc.default_branch {
         let _ = core.store.record_fetch(
@@ -1198,7 +1196,20 @@ pub(crate) fn push_replaying(
         settle_push_scenes(core, git, repo, branch, &tip, dest.as_ref());
         core.reconcile_unknown_locked(git, repo, branch, &tip);
     }
+    if replayed.is_some() {
+        // The row of a session that was only behind main can name a replaced
+        // commit. That is on no chain any more, but as long as a row names it,
+        // auto-close keeps the session open. So the row goes, and main-follow has
+        // the session follow the copy.
+        reconstruct(pending);
+    }
     r.map(|_| tip)
+}
+
+fn reconstruct(pending: strata_publish::pending::Scope) {
+    if let Err(e) = strata_publish::pending::reconstruct(pending) {
+        tracing::warn!(repo = %pending.repo, error = %e.message, "rebase_pending reconstruction failed");
+    }
 }
 
 /// Every live session's workspace head of `repo`, except those of forks,

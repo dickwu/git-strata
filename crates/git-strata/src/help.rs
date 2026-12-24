@@ -377,7 +377,8 @@ DATA {healthy, summary, scope, checks, omitted, timing, elapsed_ms}
     next    {by, run, note}; run is null when no command does it. by is
             agent: run it; session_agent: it changes the session it names,
             so run it only if that session is yours; human: hand it over.
-  healthy: every check passed. ok is true whenever doctor itself ran.
+  healthy: every check passed. A session_idle (behind because nobody uses it)
+  makes it false too, though nothing is wrong. ok: doctor itself ran.
   Without --json at most 20 checks are listed; omitted counts the rest.
   Evidence hides the home directory, and of a URL everything but the host.
 
@@ -835,7 +836,8 @@ requests and outstanding work when the daemon advertises daemon.handover.
 store_writer {op, since, elapsed_ms, waiting} names the store write that commands
 may be waiting for (feature daemon_status.store_writer).
 catch_up {idle_after_secs, idle: [{session, repos}]} names the checkouts left
-behind main until their session is used again (feature daemon_status.catch_up).
+behind main until their session is used again (feature daemon_status.catch_up);
+null if the store cannot be read.
 
 After editing config.toml, run `git-strata config reload` and check data.repos.
 Restart-only changes and old daemons require an owner restart. start/stop use

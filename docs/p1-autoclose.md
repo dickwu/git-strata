@@ -368,7 +368,7 @@ the chain's top reaches the commit (`is_ancestor(c, top)`, or a `landed_copy` ag
 | A replay whose recording push failed. | `publish` with `copy` on the chain, `pending.source == "replay"`, `unpushed: true`, `on_chain: true`. |
 | An earlier release-only publish. | `publish` fails, `not_merged`, whatever the overlay holds. |
 | A split-branch repo merged into main with L fetched. | Passes when the merge kept C or its trailer. |
-| Main-follow enrolled S's tracked sibling on an unlanded chain top: another session's `push = false` publish (main_follow.rs:238-261). | `pending`, `source: "main"`, `not_pushed`. T2 gives the same answer by moving S onto it, when the base test fails, so the outcome does not depend on T2's timing. It closes after the push. |
+| Main-follow enrolled S's tracked sibling on an unlanded chain top: another session's `push = false` publish (main_follow.rs:238-261). | `pending`, `source: "main"`, `not_pushed`. T2 gives the same answer by moving S onto it, when the base test fails, so the outcome does not depend on T2's timing. It closes after the push. A push that replays the chain plans no move for a session that is only behind, and drops its row instead, which names the replaced commit (`reconstruct`, resolve.rs). |
 | An untracked sibling under the same chain top. | Not enrolled (main_follow.rs:177-178). Its base is on L, so it passes: S holds nothing of that commit (Claude r4 nit 2). |
 | A chain dropped by a human. | `publish` fails, `on_chain: false`; the note names the agent's `rm`, which does not read the §2.1 items (§11 item 27). |
 

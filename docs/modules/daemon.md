@@ -72,7 +72,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `new` | `session::new` | 否 |
 | `add` | `session::add`：给已有会话加仓库的工作区（session.md D52）；排这个会话的队，之后对每个加上的仓库推进锚点（同 `new` 之后） | 否 |
 | `status` | 读，不排队，不等写锁 | 是 |
-| `sync` | `check:true`（及 `hook`）在任何写操作前分支到只读 lane；否则交给 `sync_move::run`（Agent moves、report-bound 冲突解决） | 否 |
+| `sync` | `check:true`（及 `hook`）在任何写操作前分支到只读 lane（唯一的写：会话因没有人用而等着的移动就此到期，见 “Sessions that nobody uses”）；否则交给 `sync_move::run`（Agent moves、report-bound 冲突解决） | 否 |
 | `checkpoint` | 记检查点 | 否 |
 | `mark` | 设置或清除工作完成标记，不改生命周期或文件 | 否 |
 | `restore` | 恢复到一个检查点 | 否 |
@@ -121,7 +121,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
-Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos?: [RepoName], check?: bool, fetch?: bool, resolved?: [RepoPath], keep?: [RepoPath], target?: CommitOid|null, generation?: u64|null, accept_diverged?: bool, hook?: bool}`。`fetch` 缺省 true，其余布尔值缺省 false。`check` 回复 `{session, upstream}`，只读本地 refs/store，不取写锁、不 fetch、observe、enroll 或写检查点。`hook` 只在 check 时合法：使用缓存，判断 unpublished 前 flush live Tracker，不扫描工作区。非 check 路径先解析 session（选择器或 cwd），再调用 `sync_move::run`；无论成败都重启该 session 的 Tracker，成功回复再尽力附加 `upstream`。features 增加 `status.upstream` 与 `sync`。
+Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos?: [RepoName], check?: bool, fetch?: bool, resolved?: [RepoPath], keep?: [RepoPath], target?: CommitOid|null, generation?: u64|null, accept_diverged?: bool, hook?: bool}`。`fetch` 缺省 true，其余布尔值缺省 false。`check` 回复 `{session, upstream}`，只读本地 refs/store，不取写锁、不 fetch、observe、enroll 或写检查点；唯一的写见上面方法表的 `sync` 行。`hook` 只在 check 时合法：使用缓存，判断 unpublished 前 flush live Tracker，不扫描工作区。非 check 路径先解析 session（选择器或 cwd），再调用 `sync_move::run`；无论成败都重启该 session 的 Tracker，成功回复再尽力附加 `upstream`。features 增加 `status.upstream` 与 `sync`。
 
 `Core.upstream` 是有界历史缓存（repo + base head + main tip，最多 512 条），T2 每轮结束预热。full status/check/publish/rm 补算缺失项；ls/brief/hook 不运行 Git，冷项 `unchecked:true`。会话 `upstream` 与各 `WorkspaceStatus.upstream` 同源；publish 在整个 group 的 rebase 完成后按 session id 返回，rm 在清掉 Tracker/工作区前捕获，Dirty 放在 detail。关闭的会话的 `upstream` 在 teardown 之前读出（`as_of_rm: "before"`，各仓库 `unpublished: false`）。失败只省略 enrichment 并记录日志，不改变 publish/rm 的 code/outcome。
 
@@ -1304,28 +1304,36 @@ A session is in use for `IN_USE_FOR` (30 min)
 - after it was made;
 - after a request that worked in it or delivered from it: `publish`,
   `publish_execute` (every session of the plan), `sync`, `mark` to `active`, `add`,
-  `assign`, `checkpoint`, `restore`, `snapshot_create`, `merge` (not a dry run),
-  `deps_propose`, `ports_ensure`, `ports_reassign` and `resolve_move`, also when the
-  request failed;
+  `assign`, a `checkpoint` that found something new, `restore`, `snapshot_create`,
+  `merge` (not a dry run), `deps_propose`, `ports_ensure`, `ports_reassign` and
+  `resolve_move`, all but the checkpoint also when the request failed;
 - after a request that asked whether anything changed: a `sync --check`, which an
-  agent or its Stop hook sends, and a `checkpoint` that found nothing new, which an
-  agent's hook sends after every command.
+  agent or its Stop hook sends, and any other `checkpoint`, which an agent's hook
+  sends after every command.
 
-Once a person or an agent has marked the session done, only the second kind counts,
-and only if the request came in after the mark: an agent checks a finished session
-too. The mark that the daemon sets when auto-close refuses (`by.kind` `daemon`)
-changes nothing. A move is often what the close still needs, so the session goes on
-following main for the rest of its 30 minutes.
+The time runs from the end of the request, however long that took. Once a person or an
+agent has marked the session done, only the second kind counts, and only if the request
+came in after the mark: an agent checks a finished session too. The mark that the
+daemon sets when auto-close refuses (`by.kind` `daemon`) changes nothing. A move is
+often what the close still needs, so the session goes on following main for the rest of
+its 30 minutes.
 
-Everything else is no use. The app reads every session there is, and a `publish_plan`
-or `publish_prepare` leaves its sessions alone until a person has decided; the
-checkpoints that the CLI takes for them do count. `session exec` asks the daemon only
-if the workspace has no port lease yet. Edits alone are not seen, but the next
-checkpoint or check is. If the store cannot be read, the session is in use.
+Everything else is no use. The app reads every session there is. `session exec` asks
+the daemon only if the workspace has no port lease yet. Edits alone are not seen, but
+the next checkpoint or check is. If the store cannot be read, the session is in use.
 
-A request is noted when it is done, with the time it came in, so nothing else is moved
-in a session while its publish runs. Nothing is stored: after a restart of the daemon a
-session is idle until its next request, unless it was made within the last 30 min.
+What the CLI sends before a publish is no use either: the `BeforePublish` checkpoint,
+`publish_plan` and `publish_prepare`. The publish itself is one, and it is noted when it
+is done. Were the session in use before that, its other rows would be due when the
+publish is over, and one that brings new dependencies keeps auto-close from closing the
+session (`deps_pending`). One case of this is left. An agent whose hook sends a
+checkpoint after every command uses its session from the first command on, so a publish
+within a minute of an agent's return, before a pass has moved the other checkout, can
+still end that way: the session is marked done, and the next publish or push of its
+repos closes it.
+
+Nothing is stored: after a restart of the daemon a session is idle until its next
+request, unless it was made within the last 30 min.
 
 **What the pass does for the others.** It still records what they are behind, and a
 newer main changes that target as ever. But instead of a try their `rebase_pending`
@@ -1336,7 +1344,8 @@ pass can take long, so a session is asked about again when its turn comes.
 
 The use itself makes the rows due (`Store::end_idle`, before the request is answered):
 the reason is `pending` again, and `first_at` starts over. So nothing says that nobody
-uses a session once somebody has.
+uses a session once somebody has, but for the answer to the very `sync --check` that
+ended the wait, which was put together before.
 
 Only following main waits like this, that is rows with the `source` `main`. The move of
 a session to its own publish, or to the copy of a commit that a push replaced
@@ -1348,22 +1357,32 @@ because somebody has to settle that, and one that waits for forks waits as befor
 `sync`, the rebase that belongs to a publish and a deps rollout that a person approved
 move an idle session like any other. A push that replays the chain moves only the
 sessions whose own commit it replaced (`plan_replay`). The user who pushes does not wait
-for those that are only behind: the next pass gives them their new target.
+for those that are only behind. If such a row names a replaced commit, the push drops it
+(`pending::reconstruct`), and the next pass gives the session its new target.
 
 **What says so.** `daemon_status.catch_up` (feature `daemon_status.catch_up`) is
-`{ idle_after_secs, idle: [{ session, repos }] }`: the checkouts whose row has that
-reason, ordered by session. In `status` and `sync --check` the repo has
+`{ idle_after_secs, idle: [{ session, repos }] }`: the checkouts of configured repos
+whose row has that reason, ordered by session. It is `null` if the store cannot be read,
+because then nobody knows. In `status` and `sync --check` the repo has
 `auto: { state: "waiting", reason: "session_idle", attempts: 0 }` and its real `behind`;
-`since` is when it fell behind. That is never escalated to the Stop hook and gives no
-`AutoRebaseStuck`. `doctor` has a finding for each (cli.md).
+`since` is when it fell behind, or when its last use ended. That is never escalated to
+the Stop hook, which also leaves an agent in peace about it once the session is marked
+done, and gives no `AutoRebaseStuck`. `doctor` has a finding for each (cli.md).
 
 **What waits with them.**
 
+- A session that a person or an agent marked done stays where it is. If its last edits
+  got to main through another session, a move would find them there and drop them.
+  Without one they still count as unpublished, and no later push closes the session.
+  `git-strata sync` makes the move, after which `rm` or the next push of its repos ends
+  the session.
 - An idle session keeps its base generation and its dependency set, so gc keeps those.
 - In `apply` mode a Pending proposal stays open until every tracked session that is no
   fork has moved. Auto-close does not wait for that: neither a proposal that only the
   use of the session would bring in, nor one that the session has landed itself, holds
-  it open ([p1-autoclose.md](../p1-autoclose.md), clause 6).
+  it open ([p1-autoclose.md](../p1-autoclose.md), clause 6). If main's dependencies
+  change again before then, the next proposal replaces it. Its webhook is then
+  `deps.proposal_rejected`, although every session in use got it.
 - The moves were what built the base of main's tip in the background. While nobody uses
   any session of a repo there is none, and the first `new`, `sync` or publish after that
   builds it. `compare` answers `siblings_not_built` until then for checks that need that
@@ -2515,7 +2534,7 @@ a problem that has none, and `stopped` and `landed_later` in `landed`.
 | `repos[].checks` | `{commands, siblings}`: the commands that will run, and the pinned version of each repo of `check_siblings` |
 | `repos[].confirm` | A run will ask a human before this repo's push |
 | `repos[].execution` | The repo's claim: `{state, publish, commit, push, attempts, steps, stopped, claimed, updated}`. `state` is `not_started` (a run may start it), `running`, `committed` (the repo does not push), `committed_not_pushed` (the run ended before its push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it) or `unknown`. `attempts` counts the publishes begun for the repo (two for a run that has to install dependencies first), `stopped` is what ended the last one early, or `Dropped` when the commit of a `committed_not_pushed` or `rejected` repo was taken off the chain since. Without a claim `attempts` is 0 and the rest is null |
-| `repos[].execution.steps` | `{commit, ref, push, rebase, auto_close}`, each with a state of its own: `not_requested`, `not_started`, `running`, `done`, `rejected`, `waiting` or `unknown`. `rebase` and `auto_close` are looked at again for every answer, because the catch-up moves the sessions and a later push closes them after the run. A step that a dead run was at does not read `running`: it is `unknown`, or `not_started` for the `commit` of a repo where nothing was delivered and for an `auto_close` whose sessions are still open |
+| `repos[].execution.steps` | `{commit, ref, push, rebase, auto_close}`, each with a state of its own: `not_requested`, `not_started`, `running`, `done`, `rejected`, `waiting` or `unknown`. `rebase` and `auto_close` are looked at again for every answer, because the catch-up moves the sessions and a later push closes them after the run. For `rebase` a session that is only behind main has moved: main-follow makes no row while there is one of the session's own publish. A step that a dead run was at does not read `running`: it is `unknown`, or `not_started` for the `commit` of a repo where nothing was delivered and for an `auto_close` whose sessions are still open |
 | `landed` | The selectors that need no commit: `{repo, session, checkpoint, path, publish, commit, push}`. `push` is how the commit's push stands by now, with `stopped` and `landed_later` as in `already_published` (without `fix`). A push that was there before the plan is just `Pushed` |
 
 | `code`, `detail.reason` | When |

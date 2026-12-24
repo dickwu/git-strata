@@ -1279,8 +1279,16 @@ impl<'a> Daemon<'a> {
         // From the store, so a settled row stops being reported at once.
         let unknown = self.core.unknown_publishes();
         warnings.extend(unknown.iter().map(|(w, _)| w.clone()));
-        let pending = self.core.store.rebase_pending(None).unwrap_or_default();
-        let fixed = self.core.store.fixed_bases().unwrap_or_default();
+        let store = &self.core.store;
+        let rows = store
+            .rebase_pending(None)
+            .and_then(|pending| Ok((pending, store.fixed_bases()?)));
+        // `null` if the store cannot be read: nobody knows what is behind then.
+        let catch_up = rows
+            .as_ref()
+            .ok()
+            .map(|(pending, fixed)| crate::usage::status(pending, fixed, &catalog.config));
+        let (pending, fixed) = rows.unwrap_or_default();
         for p in pending
             .iter()
             .filter(|p| !fixed.holds(p) && strata_session::rebase_stuck(p, SystemTime::now()))
@@ -1359,7 +1367,7 @@ impl<'a> Daemon<'a> {
             "reconcile": self.reconcile.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             "purge": crate::purge::status(self.core),
             "store_writer": crate::store_writer::status(self.core),
-            "catch_up": crate::usage::status(&pending, &fixed),
+            "catch_up": catch_up,
             "features": crate::FEATURES,
             "draining": draining,
             "drain_prepare": self.core.drain.prepare_status(),

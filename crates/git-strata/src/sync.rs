@@ -375,7 +375,10 @@ pub fn block_reason(upstream: &Upstream, done: bool) -> Option<String> {
         } else {
             u.behind.unwrap_or(0)
         };
+        // It is finished, and stays where it is until somebody goes on with it.
+        let follows_main = u.auto.as_ref().is_some_and(|auto| auto.source == "main");
         if !u.following
+            || (done && follows_main)
             || (behind == 0 && u.deps.is_none())
             || u.overlap_escalation_new.is_some()
             || !u.conflicts.is_empty()

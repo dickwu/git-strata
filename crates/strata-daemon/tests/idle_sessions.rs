@@ -13,9 +13,10 @@ use serde_json::{Value, json};
 use strata_daemon::IN_USE_FOR;
 use strata_daemon::handlers::{self, Server, Trackers};
 use strata_daemon::startup::{Core, Daemon};
+use strata_session::SessionSeam;
 use strata_store::{Lifecycle, RebasePending, SESSION_IDLE};
 use strata_types::{CommitOid, SessionId, SyncDeps};
-use support::close::{self, Shell, call, new_only, ok, publish};
+use support::close::{self, Shell, call, new_only, ok, publish, publish_as_cli};
 use support::*;
 
 const FILE: &str = "src/index.ts";
@@ -197,6 +198,167 @@ fn a_session_is_idle_a_while_after_its_last_request() {
     assert_eq!(head(&core, &looked_at, "tool"), target);
 }
 
+/// A repo that has left the config has no main that a session could be behind.
+#[test]
+fn a_repo_that_left_the_config_is_not_listed() {
+    let mut fx = Dfx::with(&["front", "tool"]);
+    let idle = |fx: &Dfx, before: &dyn Fn(&Daemon<'_>, &Server<'_, '_>)| {
+        let core = fx.prepare().unwrap();
+        let d = Daemon::start(&core).unwrap();
+        let trackers = Trackers::new(&core);
+        let server = Server::new(&d, &trackers);
+        before(&d, &server);
+        assert_eq!(core.store.rebase_pending(None).unwrap().len(), 1);
+        let idle = idle_rows(&server)["idle"].clone();
+        drop(server);
+        drop(d);
+        core.close().unwrap();
+        idle
+    };
+    let listed = idle(&fx, &|d, server| {
+        let id = new_only(server, &["front", "tool"]);
+        let target = land(&fx, d.core, "tool", ("up.txt", b"up\n"));
+        d.core.usage.later(IN_USE_FOR);
+        pass(d);
+        left_behind(d.core, &id, &target);
+    });
+    assert_eq!(listed[0]["repos"], json!(["tool"]), "{listed}");
+
+    fx.config.repos.remove(&repo_name("tool"));
+    fx.write_config();
+    assert_eq!(idle(&fx, &|_, _| ()), json!([]));
+}
+
+/// A publish or a sync can take longer than a session stays in use without one.
+#[test]
+fn a_long_request_counts_until_it_is_over() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let id = new_only(&server, &["front", "tool"]);
+    let target = land(&fx, &core, "tool", ("up.txt", b"up\n"));
+    land(&fx, &core, "front", ("up.txt", b"up\n"));
+    core.usage.later(IN_USE_FOR);
+    pass(&d);
+    left_behind(&core, &id, &target);
+
+    let phase = "move.recheck@front".to_string();
+    d.sessions.arm(SessionSeam::PauseAt { phase });
+    std::thread::scope(|s| {
+        let sync = json!({ "session": id, "repos": ["front"] });
+        let running = s.spawn(|| call(&server, "sync", sync));
+        d.sessions.wait_paused();
+        core.usage.later(2 * IN_USE_FOR);
+        d.sessions.release();
+        ok(running.join().unwrap());
+    });
+    pass(&d);
+    assert_eq!(head(&core, &id, "tool"), target);
+}
+
+/// Who marks a session done knows about what still runs in it.
+#[test]
+fn work_from_before_the_mark_does_not_count() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let id = new_only(&server, &["front", "tool"]);
+    let target = land(&fx, &core, "tool", ("up.txt", b"up\n"));
+    land(&fx, &core, "front", ("up.txt", b"up\n"));
+
+    // Nobody has a lock while the base is built.
+    let phase = "base.export@front".to_string();
+    d.sessions.arm(SessionSeam::PauseAt { phase });
+    std::thread::scope(|s| {
+        let sync = json!({ "session": id, "repos": ["front"] });
+        let running = s.spawn(|| call(&server, "sync", sync));
+        d.sessions.wait_paused();
+        mark(&server, &id, "done");
+        d.sessions.release();
+        ok(running.join().unwrap());
+    });
+    pass(&d);
+    left_behind(&core, &id, &target);
+}
+
+/// What works in a session is a use of it, whatever comes of it. Nothing else is:
+/// the desktop app looks at every session there is, and the cli prepares a publish
+/// that nobody may ever make.
+#[test]
+fn a_session_is_used_by_what_works_in_it() {
+    let fx = Dfx::with(&["front", "tool"]);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let (id, other) = (new_only(&server, &["tool"]), new_only(&server, &["front"]));
+    let target = land(&fx, &core, "tool", ("up.txt", b"up\n"));
+    fx.sb.write(&ws(&core, &id, "tool"), FILE, b"mine\n");
+    let cp = checkpoint(&core, &id, "tool").id;
+    let ask = json!({ "group": group(vec![batch(&id, "tool", cp, &[FILE])]) });
+    let plan = ok(call(&server, "publish_prepare", ask.clone()))["plan_id"].clone();
+
+    let of = |mut params: Value| {
+        params["session"] = json!(id);
+        params
+    };
+    let in_tool = |mut params: Value| {
+        params["repo"] = json!("tool");
+        of(params)
+    };
+    let marked = |state: &str| of(json!({ "state": state, "note": null, "agent": null }));
+    let before = json!({ "reason": { "kind": "BeforePublish" }, "paths": [FILE] });
+    let saved = json!({ "reason": { "kind": "Manual", "message": "m" }, "paths": [] });
+    let looks = [
+        ("status", of(json!({ "cwd": null, "all": false }))),
+        ("files", in_tool(json!({ "glob": "*" }))),
+        ("history_list", of(json!({}))),
+        ("snapshot_list", of(json!({}))),
+        (
+            "merge",
+            json!({ "from": other, "into": id, "dry_run": true }),
+        ),
+        ("checkpoint", in_tool(before)),
+        ("publish_plan", ask.clone()),
+        ("publish_prepare", ask),
+        ("mark", marked("done")),
+    ];
+    let works = [
+        ("mark", marked("active")),
+        ("checkpoint", in_tool(saved)),
+        (
+            "restore",
+            in_tool(json!({ "checkpoint": cp, "paths": null })),
+        ),
+        ("deps_propose", in_tool(json!({ "switch": false }))),
+        ("ports_ensure", in_tool(json!({}))),
+        ("ports_reassign", in_tool(json!({}))),
+        (
+            "resolve_move",
+            in_tool(json!({ "abandon": true, "accept": false })),
+        ),
+        ("snapshot_create", of(json!({}))),
+        ("merge", json!({ "from": other, "into": id })),
+        ("assign", of(json!({ "group": 1, "path": FILE }))),
+        ("add", of(json!({ "repos": ["front"] }))),
+        ("publish_execute", json!({ "plan": plan })),
+    ];
+    let looks = looks.map(|(method, params)| (method, params, false));
+    let works = works.map(|(method, params)| (method, params, true));
+    for ((method, params, used), since) in looks.into_iter().chain(works).zip(1..) {
+        core.usage.later(since * IN_USE_FOR);
+        pass(&d);
+        left_behind(&core, &id, &target);
+        let reply = call(&server, method, params);
+        let waits = row(&core, &id, "tool").is_some_and(|row| row.reason == SESSION_IDLE);
+        assert_eq!(waits, !used, "{method}: {reply}");
+    }
+}
+
 /// An agent may go on in a session that it marked done. Its hook sends a
 /// checkpoint after every command, the one that set the mark too, so only one
 /// that finds something new is work.
@@ -269,6 +431,35 @@ fn a_push_moves_no_session_that_is_only_behind() {
     left_behind(&core, &paused, &copy);
 }
 
+/// A finished session that is only behind can be waiting for a commit that the
+/// push replaces. The push closes it all the same.
+#[test]
+fn a_push_that_replays_closes_a_finished_session() {
+    let mut fx = close::opted_in(&["tool"]);
+    let tool = repo_name("tool");
+    fx.config.repos.get_mut(&tool).unwrap().publish.push = false;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let (finished, author) = (new_only(&server, &["tool"]), new_only(&server, &["tool"]));
+    mark(&server, &finished, "done");
+    fx.sb.write(&ws(&core, &author, "tool"), FILE, b"mine\n");
+    ok(publish(&server, &core, &author, "tool", &[FILE]));
+    strata_daemon::main_sync::reconcile(&core, &tool).unwrap();
+    let target = row(&core, &finished, "tool").unwrap().head;
+    let replaced = head(&core, &author, "tool");
+    assert_eq!(target.as_deref(), Some(replaced.as_str()));
+
+    land(&fx, &core, "tool", ("up.txt", b"up\n"));
+    let pushed = ok(call(&server, "push", json!({ "repo": "tool" })));
+    assert_eq!(pushed["replayed"]["commits"], 1, "{pushed}");
+    for id in [&finished, &author] {
+        assert_eq!(lifecycle(&core, id), Lifecycle::Removed, "{pushed}");
+    }
+}
+
 /// Edits that main made too are looked for while somebody can hear of them.
 #[test]
 fn shared_edits_are_not_looked_for_in_a_session_that_nobody_uses() {
@@ -339,7 +530,7 @@ fn lifecycle(core: &Core, id: &SessionId) -> Lifecycle {
 /// Lands `id`'s edit of `front`.
 fn deliver(fx: &Dfx, core: &Core, server: &Server<'_, '_>, id: &SessionId, text: &[u8]) -> Value {
     fx.sb.write(&ws(core, id, "front"), FILE, text);
-    ok(publish(server, core, id, "front", &[FILE]))
+    ok(publish_as_cli(server, id, "front", &[FILE]))
 }
 
 /// Nothing moves an idle session to main's new dependencies, so its publish

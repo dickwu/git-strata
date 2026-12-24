@@ -131,7 +131,8 @@ and `elapsed_ms` are null while nothing is written.
 Workers with `daemon_status.catch_up` also return `data.catch_up`
 (`{idle_after_secs, idle: [{session, repos}]}`): the checkouts that the daemon leaves
 behind main because nobody uses their session ([sync.md](sync.md)). That is no fault.
-Do not sync the sessions of others for it.
+Do not sync the sessions of others for it. It is null when the daemon cannot read its
+store.
 
 Workers with `daemon.handover` also return `data.handover`. It is null when
 idle. During parking, `to` is the target worker PID, `parked` counts held
@@ -385,7 +386,8 @@ first scan; don't emit it again from a script. It also emits the lifecycle
 events: `deps.proposal_applied` when a proposal becomes Applied,
 `deps.proposal_approved` just before it when that Applied was not an automatic
 apply (`deps approve`, or confirm mode with no session left to move), and
-`deps.proposal_rejected` when a Pending proposal becomes Superseded. A draft
+`deps.proposal_rejected` when a Pending proposal becomes Superseded, also one
+that every session in use got and only idle ones still lacked. A draft
 superseded before it was Pending sends nothing. No approval is recorded: when
 the daemon finishes what a partial `deps approve` left Pending, only
 `deps.proposal_applied` is sent. Each repo's first
@@ -559,7 +561,8 @@ Sync replies, resolution flags and every sync reason: [sync.md](sync.md).
 
 `git-strata doctor` reads and reports; it changes nothing, starts nothing and
 works without the daemon. `ok` is true whenever doctor ran: read
-`data.healthy` and `data.checks`. Pass your own `--session S`: without it the
+`data.healthy` and `data.checks`. One check that did not pass makes `healthy` false,
+also a `session_idle`, which is no fault. Pass your own `--session S`: without it the
 findings of every session are listed. Without `--json` only what did not pass
 is listed, the worst first, at most 20 (`omitted` counts the rest).
 

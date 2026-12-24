@@ -55,7 +55,8 @@ individually. See [sync.md](sync.md). The daemon repeats the conflict notice
 when the paths or target change. Restarting the daemon resets these notices.
 A session marked done is told to run the sync from outside and to stay out of
 the workspace (a shell inside it holds the session open); run
-`git-strata mark --session S active` first if you mean to keep working. A
+`git-strata mark --session S active` first if you mean to keep working. If it is
+only behind main, the hook says nothing: a finished session stays where it is. A
 session closed by the daemon after a publish that landed everything is gone, so
 the hook never names it.
 An unchanged workspace behind main is left to the background mover. A cold

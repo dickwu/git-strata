@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use strata_publish::strict::{DROPPED, INTERRUPTED, prepare_again, push_json};
 use strata_publish::{Place, place_of};
-use strata_store::{Lifecycle, PublishPhase, PublishRecord};
+use strata_store::{Lifecycle, PendingSource, PublishPhase, PublishRecord, RebasePending};
 use strata_types::{
     Batch, Code, PlanLanded, PlanRepo, PlanRepoResult, PlanStep, PlanSteps, PublishPlan, RepoName,
     serde_rfc3339,
@@ -277,8 +277,10 @@ fn steps(
 }
 
 /// A session that still has to move has a pending rebase. One that stands on
-/// the commit may wait for a later one: that is not about this plan. A commit
-/// that git has dropped by now has nobody on it.
+/// the commit may wait for a later one: that is not about this plan. Nor is a row
+/// that main-follow made. It makes none while the session has one of its own
+/// publish, so the session has moved, maybe to a copy of the commit, and can be
+/// behind main for days. A commit that git has dropped by now has nobody on it.
 fn rebase_now(core: &Core, pinned: &PlanRepo, claim: &PlanRepoResult) -> Result<PlanStep> {
     let (PlanStep::Running | PlanStep::Waiting | PlanStep::Unknown, Some(commit)) =
         (claim.steps.rebase, &claim.commit)
@@ -288,7 +290,9 @@ fn rebase_now(core: &Core, pinned: &PlanRepo, claim: &PlanRepoResult) -> Result<
     let repo = &pinned.repo;
     for batch in &pinned.batches {
         let pending = core.store.rebase_pending_of(&batch.session, repo)?;
-        if pending.is_none() {
+        let follows_main =
+            |p: &RebasePending| p.source == PendingSource::Main && p.planned_publish.is_none();
+        if pending.as_ref().is_none_or(follows_main) {
             continue;
         }
         let session = core.store.session(&batch.session)?;

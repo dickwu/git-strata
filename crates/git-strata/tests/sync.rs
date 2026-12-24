@@ -590,6 +590,27 @@ fn hook_names_main_moved_for_a_deferred_session_left_open() {
     assert_eq!(reason_of(&v, true), Some(reason));
 }
 
+/// The daemon leaves a finished session behind main, so the hook does not send
+/// the agent back into it at every stop, nor before a pass has seen the mark. One
+/// that is not finished it still tells, and one whose own publish has moved main.
+#[test]
+fn hook_leaves_a_finished_session_behind() {
+    let mut v = data(Some(1), true)["upstream"].clone();
+    for (source, waits, leaves) in [
+        ("main", "session_idle", true),
+        ("main", "pending", true),
+        ("publish", "pending", false),
+    ] {
+        v["repos"]["tool"]["auto"] = json!({
+            "source": source, "state": "waiting", "reason": waits,
+            "since": "2026-12-24T12:00:00Z", "attempts": 0
+        });
+        assert_eq!(reason_of(&v, true).is_none(), leaves, "{source} {waits}");
+        let reason = reason_of(&v, false).expect("the hook speaks");
+        assert!(reason.contains("main moved 1 commits"), "{reason}");
+    }
+}
+
 /// An agent that cds back is a cwd holder, and its later `rm` refuses
 /// `OpenFiles`: for a done session the sentences stop at the sync.
 #[test]

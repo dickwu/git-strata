@@ -18,6 +18,7 @@ use strata_daemon::handlers::{Server, catch_up_pass};
 use strata_daemon::startup::{Core, Daemon};
 use strata_publish::seams::{self, FailPoint};
 use strata_publish::selection::selects;
+use strata_store::{PendingSource, SESSION_IDLE};
 use strata_types::{Batch, PlanId, PlanRepoResult, PlanStep, PlanSteps, ReleaseGroup, SessionId};
 use support::close::{self, new_only, opted_in};
 use support::snap::{call, ok, refused, with_server, write};
@@ -422,6 +423,43 @@ fn a_step_that_nobody_is_at_reads_as_not_started() {
     });
 }
 
+/// A push replaced the commit of a plan, and the session stands on the copy. From
+/// then on it can only wait for a newer main, as long as nobody uses it.
+#[test]
+fn a_session_that_only_follows_main_does_not_wait_for_its_plan() {
+    let mut fx = Dfx::new();
+    let tool = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
+    tool.publish.push = false;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |d, _, server| {
+        let s = new_only(server, &["tool"]);
+        write(&core, &s, "tool", "planned\n");
+        let plan = prepare(server, &core, &s, &["tool"]);
+        let rebase = || execution(server, &plan)["steps"]["rebase"].clone();
+        let row = || {
+            let row = core.store.rebase_pending_of(&s, &repo_name("tool"));
+            row.unwrap().map(|row| (row.source, row.reason))
+        };
+        // The session is not moved while somebody stands in it.
+        let shell = close::Shell::standing_in(&ws(&core, &s, "tool"));
+        ok(execute(server, &plan));
+        drop(shell);
+        assert_eq!(rebase(), "waiting");
+
+        land(&fx, &core, "tool", "one", "theirs\n");
+        let pushed = ok(call(server, "push", json!({ "repo": "tool" })));
+        assert_eq!(pushed["replayed"]["commits"], 1, "{pushed:#}");
+        assert_eq!((rebase(), row()), (json!("done"), None));
+
+        land(&fx, &core, "tool", "two", "theirs\n");
+        core.usage.later(strata_daemon::IN_USE_FOR);
+        catch_up(d);
+        let behind = Some((PendingSource::Main, SESSION_IDLE.to_owned()));
+        assert_eq!((rebase(), row()), (json!("done"), behind));
+    });
+}
+
 #[test]
 fn a_run_that_died_before_it_delivered_anything_runs_again() {
     let fx = Dfx::new();
@@ -537,7 +575,11 @@ fn land(fx: &Dfx, core: &Core, repo: &str, file: &str, content: &str) {
     let scratch = fx.sb.path(&format!("land-{repo}"));
     let dir = fx.sb.path(&format!("{repo}-origin.git"));
     let (dir, to) = (dir.to_str().unwrap(), scratch.to_str().unwrap());
-    fx.sb.git(&fx.sb.root, &["clone", "-q", dir, to]);
+    if !scratch.exists() {
+        fx.sb.git(&fx.sb.root, &["clone", "-q", dir, to]);
+    }
+    fx.sb
+        .git(&scratch, &["pull", "-q", "--ff-only", "origin", "main"]);
     let files = [(file, content.as_bytes())];
     fx.sb.commit(&scratch, &files, "theirs");
     fx.sb.git(&scratch, &["push", "-q", "origin", "HEAD:main"]);

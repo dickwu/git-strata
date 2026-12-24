@@ -221,7 +221,7 @@ report. A consumed notice suppresses the generic behind reminder for that
 repo. Independent activity and recorded conflict notices still apply.
 The daemon deduplicates each kind by repo, session, target and path set.
 Older daemons lack the conflict latches and may repeat a reminder.
-A clean workspace waiting for background movement is not blocked. The block is a plain `{decision:"block",reason:"…"}` line, with sync/resolve/check/publish instructions; deps-only reasons say main's dependencies changed. A session marked done is told to run the sync from outside and to stay out of the workspace (a shell inside it holds the session open); run `git-strata mark --session S active` first if you mean to keep working. A session closed by the daemon after a publish that landed everything is gone, so the hook never names it. `stop_hook_active:true` is always silent, preventing a second block. A five-second process timer covers stdin, setup, socket connect/send/read and output; `call_within` gets the remaining budget. Every error, timeout, unknown method or non-workspace is silent and exits zero. This mode is an exception to the ordinary JSON envelope.
+A clean workspace waiting for background movement is not blocked. The block is a plain `{decision:"block",reason:"…"}` line, with sync/resolve/check/publish instructions; deps-only reasons say main's dependencies changed. A session marked done is told to run the sync from outside and to stay out of the workspace (a shell inside it holds the session open); run `git-strata mark --session S active` first if you mean to keep working. If it is only behind main, the hook says nothing: a finished session stays where it is. A session closed by the daemon after a publish that landed everything is gone, so the hook never names it. `stop_hook_active:true` is always silent, preventing a second block. A five-second process timer covers stdin, setup, socket connect/send/read and output; `call_within` gets the remaining budget. Every error, timeout, unknown method or non-workspace is silent and exits zero. This mode is an exception to the ordinary JSON envelope.
 
 类型按 types.md §2.2 序列化：字段名 snake_case，`Option` 为 `None` 不输出，时间是 RFC 3339 UTC，带数据的枚举用 `kind`。cli 不重新定义 `SessionStatus`、`Proposal`、`Checkpoint`、`Hit`、`PushOutcome`、`NewReport`、`RemoveReport`、`ResolutionReport`。
 
@@ -321,7 +321,7 @@ pub enum DiffPreview {
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
 - `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon_status.store_writer` 时，CLI 原样透传 `store_writer`（`{op, since, elapsed_ms, waiting}`）：现在占着 store 写连接的操作、从什么时候起、占了多久，以及还有几个写在等。没有写在进行时前三个为 null。
-- 支持 `daemon_status.catch_up` 时，CLI 原样透传 `catch_up`（`{idle_after_secs, idle: [{session, repos}]}`）：因为没有人在用它们的会话而留在旧 main 上的检出（daemon.md “Sessions that nobody uses”）。没有这样的检出时 `idle` 是空数组。
+- 支持 `daemon_status.catch_up` 时，CLI 原样透传 `catch_up`（`{idle_after_secs, idle: [{session, repos}]}`）：因为没有人在用它们的会话而留在旧 main 上的检出（daemon.md “Sessions that nobody uses”）。没有这样的检出时 `idle` 是空数组；daemon 读不了 store 时 `catch_up` 为 null。
 - 支持 `daemon.handover` 时，CLI 会原样透传 `handover`。空闲时该字段为 null。暂停写请求时可看到交接 ID、阶段、目标 PID、排队数，以及尚在执行的请求和后台任务数。
 - `config`：daemon 返回时原样透传；daemon 没在跑或旧 daemon 没有这个键时省略。`generation`、`hash`、`loaded_at` 描述当前已应用的 catalog；`last_attempt` 在尚无重载尝试时为 null，之后是 ReloadReport 加 `at`，拒绝时另带 `reason`；`restart_required` 是该次尝试要求重启的字段列表。
 - `fds`：daemon 的文件描述符计数（`open`、`limit` 等），daemon 在跑时原样透传 `daemon_status` 的 `fds`（D35）。
@@ -991,7 +991,8 @@ in `skills/git-strata/reference.md`, "`doctor` checks".
 `next`; `<object>/<check>` is its id. What was not looked at is `unchecked`
 with `blocked_by` (the id of the check in the way) or `timeout_ms`, and never
 `pass`. `healthy` is "every check passed", so one unchecked item is enough to
-make it false. The envelope is `ok: true` whenever doctor ran; `ok: false` is
+make it false, and so is a session that is behind only because nobody uses it
+(`session_idle`). The envelope is `ok: true` whenever doctor ran; `ok: false` is
 left for arguments it cannot use.
 
 **Probes** (`probe.rs`). Each object is looked at on its own thread, at most

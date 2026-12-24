@@ -340,7 +340,8 @@ every gc and archive pass with what it removed or why it failed.
 Workers advertising `daemon_status.catch_up` also report `catch_up`:
 `{idle_after_secs, idle: [{session, repos}]}`. `idle` names the checkouts that
 the daemon leaves behind main because nobody uses their session. See “Sessions
-that nobody uses stay where they are” [below](#session-lifecycle).
+that nobody uses stay where they are” [below](#session-lifecycle). `catch_up` is
+null when the daemon cannot read its store.
 
 The daemon runs a gc of every repo on its own, soon after it has started and
 then every hour. It moves base generations and dependency sets that are older
@@ -814,9 +815,10 @@ without a TTY. stdout remains one compact JSON line: never use `2>&1 | jq`.
 
 **Early warning when main advances.** The desktop and optional Stop hook
 flag tracked files changed by both main and the session. Edits to different
-lines can still merge cleanly. Once the workspace is idle, a background
-preview names files with overlapping text edits. Review both versions before
-syncing. The preview leaves your files and the automatic retry schedule alone.
+lines can still merge cleanly. Once the workspace is quiet, a background
+preview names files with overlapping text edits, for sessions in use only. Review
+both versions before syncing. The preview leaves your files and the automatic retry
+schedule alone.
 
 **Two kinds of conflict.** The desktop shows the paths, session agent and wait
 time when available. The optional Stop hook names the repo, paths and target on
@@ -1799,8 +1801,9 @@ git-strata doctor --repo tool --json   # every check and the whole timing record
 - `status` is `pass`, `warn` (something waits for someone), `fail` (something is
   broken) or `unchecked`. An unchecked item was not looked at and is never a
   pass: `blocked_by` names the check in the way, or `timeout_ms` is the time it
-  had. `healthy` means every check passed. The envelope's `ok` only says that
-  doctor itself ran.
+  had. `healthy` means every check passed, so it is also false while a session
+  that nobody uses is behind main (`session_idle`), which is no fault. The
+  envelope's `ok` only says that doctor itself ran.
 - `next.by` says who runs `next.run`: `agent`, any agent; `session_agent`, only
   the agent that works in the session it names, because it changes that session;
   `human`, you. `run` is null when no command does it; `note` then says what to

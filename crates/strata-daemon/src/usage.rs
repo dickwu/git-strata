@@ -9,7 +9,7 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 use strata_store::{FixedBases, RebasePending, SESSION_IDLE, Store};
-use strata_types::{MarkByKind, MarkState, RepoName, SessionId};
+use strata_types::{CheckpointReason, Config, MarkByKind, MarkState, RepoName, SessionId};
 
 use crate::handlers::{Server, session_of};
 use crate::rpc::Params;
@@ -26,6 +26,9 @@ pub struct Usage {
 
 #[derive(Clone, Copy, Default)]
 struct Last {
+    /// When the last work came in, and when some was last done: a publish can
+    /// take longer than [`IN_USE_FOR`].
+    came: Option<SystemTime>,
     worked: Option<SystemTime>,
     checked: Option<SystemTime>,
 }
@@ -51,16 +54,19 @@ impl Usage {
         *self.later.lock().unwrap_or_else(|p| p.into_inner()) = by;
     }
 
-    /// A request that came in at `at` used `session`. Requests overlap, so a
-    /// later one may have been noted before.
-    fn note(&self, session: &SessionId, how: Use, at: SystemTime) {
+    /// A request that came in at `came` and is done by now used `session`.
+    /// Requests overlap, so one that came later may have been noted before.
+    fn note(&self, session: &SessionId, how: Use, came: SystemTime) {
+        let now = Some(self.now());
         let mut last = self.lock();
         let last = last.entry(session.clone()).or_default();
-        let noted = match how {
-            Use::Worked => &mut last.worked,
-            Use::Checked => &mut last.checked,
-        };
-        *noted = (*noted).max(Some(at));
+        match how {
+            Use::Worked => {
+                last.came = last.came.max(Some(came));
+                last.worked = last.worked.max(now);
+            }
+            Use::Checked => last.checked = last.checked.max(now),
+        }
     }
 
     /// Whether `session` was used, or made, within [`IN_USE_FOR`]. One that a
@@ -78,8 +84,8 @@ impl Usage {
         let now = self.now();
         let mark = store.mark(session)?;
         if let Some(mark) = mark.filter(|m| m.by.kind != MarkByKind::Daemon) {
-            let since = last.worked.filter(|at| *at > mark.at);
-            return Ok(since.is_some_and(|at| recent(at, now)));
+            let since = last.came.is_some_and(|at| at > mark.at);
+            return Ok(since && last.worked.is_some_and(|at| recent(at, now)));
         }
         if last.any_recent(now) {
             return Ok(true);
@@ -128,8 +134,10 @@ pub(crate) fn note(srv: &Server<'_, '_>, p: &Params, came: SystemTime, reply: Op
 /// The sessions that a request used, and how.
 ///
 /// A request that only reads says nothing: the desktop app sends those for
-/// every session there is. Nor does a publish plan, which leaves the session
-/// alone until a person has decided about it.
+/// every session there is. Nor does what the cli sends before a publish, the
+/// checkpoint and the plan. If that ended the wait of the session's other moves,
+/// the publish would find them due, and one that brings new dependencies keeps
+/// the session from being closed.
 fn used_by(srv: &Server<'_, '_>, p: &Params, reply: Option<&Value>) -> (Vec<SessionId>, Use) {
     let sessions = match p {
         Params::Sync(p) => srv.sync_session(p).into_iter().collect(),
@@ -138,6 +146,7 @@ fn used_by(srv: &Server<'_, '_>, p: &Params, reply: Option<&Value>) -> (Vec<Sess
             let plan = srv.core().store.publish_plan(&p.plan).ok().flatten();
             plan.iter().flat_map(|plan| plan.sessions()).collect()
         }
+        Params::Checkpoint(p) if p.reason == CheckpointReason::BeforePublish => Vec::new(),
         Params::Mark(p) if p.state == MarkState::Done => Vec::new(),
         Params::Merge(p) if p.dry_run => Vec::new(),
         Params::Add(_)
@@ -167,12 +176,13 @@ fn found_changes(checkpoint: Option<&Value>) -> bool {
     changed.is_some_and(|paths| !paths.is_empty())
 }
 
-/// `daemon_status.catch_up`: which checkouts the catch-up pass leaves behind
-/// main, because nobody uses their session.
-pub(crate) fn status(pending: &[RebasePending], fixed: &FixedBases) -> Value {
+/// `daemon_status.catch_up`: which checkouts of the configured repos the
+/// catch-up pass leaves behind main, because nobody uses their session.
+pub(crate) fn status(pending: &[RebasePending], fixed: &FixedBases, config: &Config) -> Value {
     let mut idle: BTreeMap<&SessionId, Vec<&RepoName>> = BTreeMap::new();
     for p in pending {
-        if strata_session::waits_for(p, fixed) == Some(SESSION_IDLE) {
+        let configured = config.repos.contains_key(&p.repo);
+        if configured && strata_session::waits_for(p, fixed) == Some(SESSION_IDLE) {
             idle.entry(&p.session).or_default().push(&p.repo);
         }
     }
@@ -202,6 +212,6 @@ mod tests {
         let later = usage.now();
         usage.note(&session, Use::Worked, later);
         usage.note(&session, Use::Worked, later - Duration::from_secs(1200));
-        assert_eq!(usage.lock()[&session].worked, Some(later));
+        assert_eq!(usage.lock()[&session].came, Some(later));
     }
 }
