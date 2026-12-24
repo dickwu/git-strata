@@ -2013,7 +2013,8 @@ session's detail is open. Nothing is sent: `webhook_test` is the probe.
 ```
 
 - `hooks` is in name order and has the disabled ones too. The webhooks are the
-  daemon's, not a session's: every event goes to all that subscribe to it.
+  daemon's, not a session's: an event goes to all that subscribe to it, unless
+  a `webhook_emit` names the hooks it is for.
 - Left out, because it is a secret or can hold one: the URL after its host, the
   values of extra headers, the key and the token, and where they are read from.
 - `queued` counts the deliveries that are not settled, retries included.
@@ -2026,6 +2027,8 @@ session's detail is open. Nothing is sent: `webhook_test` is the probe.
   restart. Records that 0.3.18 or older wrote have the time and outcome only.
 - `unavailable` says that the daemon could not read that file when it started:
   it then delivers nothing until it is restarted with a good one.
+- The read takes the notifier's mutex, which is also held while a delivery is
+  written to that file, so it can wait for one disk sync.
 
 Code: `notify/status.rs`, `Outbox::last`. Tests: `tests/unit/notify_status.rs`.
 
