@@ -73,7 +73,14 @@ fn a_run_has_its_sections_and_their_steps_in_order() {
     assert!(runs(&reg).is_empty(), "nothing goes on in it yet");
     let publish = ActivityGuard::begin(
         &reg,
-        Activity::new(Kind::Publish { step: None }, Some(rn("tool")), None),
+        Activity::new(
+            Kind::Publish {
+                step: None,
+                sessions: vec![sid("s-abcdefgh"), sid("s-bcdefghi")],
+            },
+            Some(rn("tool")),
+            None,
+        ),
     );
     drop(stage::start_on(Stage::Check, Some("bun test")));
     drop(publish);
@@ -97,13 +104,14 @@ fn a_run_has_its_sections_and_their_steps_in_order() {
     assert_eq!(ended(run), [publish.clone(), (json!("move"), json!(false))]);
 
     reg.end(id);
-    op.run.answered(&Ok(Value::Null));
     drop(op);
     let run = &runs(&reg)[0];
     assert_eq!(
         (&run["state"], &run["error"]),
         (&json!("done"), &Value::Null)
     );
+    let of_both = json!(["s-abcdefgh", "s-bcdefghi"]);
+    assert_eq!(run["sections"][0]["session_ids"], of_both, "{run:#}");
     assert_eq!(ended(run), [publish, (json!("move"), json!(true))]);
     let expected = [
         "begin",
@@ -134,8 +142,7 @@ fn an_operation_without_a_section_is_not_listed() {
     let reg = Arc::new(Activities::default());
     let op = request(&reg, "checkpoint");
     drop(stage::start(Stage::Check));
-    let refused = StrataError::new(Code::Busy, "taken");
-    op.run.answered(&Err(refused));
+    op.run.failed(&StrataError::new(Code::Busy, "taken"));
     drop(op);
     // The old-tree checks go on all the time.
     let pass = enter(&reg, "old_tree_check", None);
@@ -157,27 +164,38 @@ fn a_run_says_how_it_failed() {
     let op = request(&reg, "push");
     drop(push(&reg, "tool"));
     let long = "x".repeat(MESSAGE + 1);
-    op.run
-        .answered(&Err(StrataError::new(Code::Conflict, long)));
+    op.run.failed(&StrataError::new(Code::Conflict, long));
     drop(op);
     let run = &runs(&reg)[0];
     assert_eq!(run["state"], "failed", "{run:#}");
     assert_eq!(run["error"]["code"], "Conflict", "{run:#}");
     assert_eq!(run["error"]["message"].as_str().unwrap().len(), MESSAGE);
+}
 
-    // One that panics is answered with an error that it never sees.
-    let panicked = catch_unwind(AssertUnwindSafe(|| {
-        let _op = request(&reg, "sync");
-        let _work = push(&reg, "tool");
-        panic!("unwind");
-    }));
-    assert!(panicked.is_err());
-    let run = &runs(&reg)[0];
-    assert_eq!(
-        (&run["method"], &run["state"], &run["error"]),
-        (&json!("sync"), &json!("failed"), &Value::Null)
-    );
-    assert_eq!(run["sections"][0]["ended"], true, "{run:#}");
+/// The client is told that the outcome is unknown once anything may have been
+/// written, and a run says the same.
+#[test]
+fn a_run_that_panics_says_what_its_client_is_told() {
+    let reg = Arc::new(Activities::default());
+    let died = |about: Option<Subject>| {
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _op = enter(&reg, "sync", about);
+            let _work = push(&reg, "tool");
+            panic!("unwind");
+        }));
+        assert!(panicked.is_err());
+        let run = runs(&reg).remove(0);
+        assert_eq!(run["state"], "failed", "{run:#}");
+        assert_eq!(run["sections"][0]["ended"], true, "{run:#}");
+        run["error"].clone()
+    };
+    assert_eq!(died(Some(Subject::default())), Value::Null);
+    crate::handlers::writing();
+    let told = crate::handlers::panicked("sync").unwrap();
+    let told = json!({ "code": told.code, "message": told.message });
+    assert_eq!(told["code"], "Unknown");
+    assert_eq!(died(Some(Subject::default())), told);
+    assert_eq!(died(None), Value::Null, "a pass answers nobody");
 }
 
 /// Of the stages only those that took long are kept, and one that goes on is
@@ -263,6 +281,26 @@ fn work_outside_an_operation_is_a_run_of_its_own() {
     let run = &runs(&reg)[0];
     assert_eq!(run["state"], "done", "it ends with its section");
     assert_eq!(lines(run), ["begin", "end"]);
+
+    let gone = StrataError::new(Code::Unknown, "exit code 1");
+    let ended = |run: &Value| (run["state"].clone(), run["error"]["message"].clone());
+    let work = push(&reg, "tool");
+    work.failed(&gone);
+    drop(work);
+    let failed = (json!("failed"), json!("exit code 1"));
+    assert_eq!(ended(&runs(&reg)[0]), failed);
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _work = push(&reg, "tool");
+        panic!("unwind");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(ended(&runs(&reg)[0]), (json!("failed"), Value::Null));
+
+    // An operation can go on without one of its parts.
+    let op = request(&reg, "publish");
+    push(&reg, "tool").failed(&gone);
+    drop(op);
+    assert_eq!(ended(&runs(&reg)[0]), (json!("done"), Value::Null));
 }
 
 #[test]
@@ -343,4 +381,26 @@ fn the_last_ended_runs_of_each_origin_are_kept() {
         .map(|r| r["id"].as_u64().unwrap())
         .collect();
     assert!(ids.windows(2).all(|w| w[0] > w[1]), "{ids:?}");
+}
+
+/// A publish can take longer than many small requests together.
+#[test]
+fn a_long_run_outlives_the_short_ones_beside_it() {
+    let reg = Arc::new(Activities::default());
+    let long = (request(&reg, "publish"), push(&reg, "tool"));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..=KEPT {
+                let _op = request(&reg, &format!("m{i}"));
+                drop(push(&reg, "tool"));
+            }
+        });
+    });
+    assert_eq!(methods(&reg).len(), 1 + KEPT, "it goes on");
+    drop(long);
+    let kept = methods(&reg);
+    assert_eq!(kept.len(), KEPT);
+    assert!(kept.contains(&"publish".to_owned()), "{kept:?}");
+    let gone = ["m0", "m1"].map(str::to_owned);
+    assert!(gone.iter().all(|m| !kept.contains(m)), "{kept:?}");
 }

@@ -1,7 +1,7 @@
 //! What the daemon shows of work in flight (`daemon_status.activity[]`,
 //! status-bar design §11.1, §11.2, §12.3): the request a thread works for
-//! and an observer told when long session work begins, changes step and
-//! ends. Both are per thread. The daemon installs them on its request and
+//! and an observer told when long work begins, changes step and ends. Both
+//! are per thread. The daemon installs them on its request and
 //! background threads, [`crate::catalog::spawn_pinned`] copies them to
 //! scoped helpers, and this crate only reads them: it never depends on the
 //! daemon.
@@ -24,7 +24,7 @@ pub struct RequestTag {
     pub id: u64,
 }
 
-/// Long session work, as an [`Observer`] hears of it.
+/// Long work of this crate and those above it, as an [`Observer`] hears of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Work {
     /// A workspace move (§5.7), from its checks to its old tree.
@@ -36,6 +36,9 @@ pub enum Work {
         repos: Vec<RepoName>,
         session: Option<SessionId>,
     },
+    /// A dependency set that is not sealed is installed, or adopted from the
+    /// main checkout. No repo lock is held.
+    DepsInstall { repo: RepoName },
     /// new-lock §3.5: the old-tree worker's judgement of done move `n`'s
     /// old tree; its steps are the claim's phases.
     OldTreeCheck {
@@ -188,6 +191,11 @@ pub fn begin(work: Work) -> Observed {
     let id = o.begin(work);
     let replaced = OPEN_MOVE.with(|m| m.replace(Some((key.0, key.1, id))));
     Observed::new(Some((o, id)), true, Some(replaced))
+}
+
+/// [`begin`] for the dependency set of `repo` that is not sealed yet.
+pub fn begin_install(repo: &RepoName) -> Observed {
+    begin(Work::DepsInstall { repo: repo.clone() })
 }
 
 #[cfg(test)]

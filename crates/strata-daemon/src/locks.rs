@@ -230,7 +230,7 @@ pub(crate) fn request_session(session: SessionId) {
 }
 
 pub(crate) fn request_repo(repo: RepoName) {
-    with_write(|write| write.set_repo(repo));
+    with_write(|write| write.set_repo(Some(repo)));
 }
 
 /// What the current request's in-flight row names by now, a session or repo

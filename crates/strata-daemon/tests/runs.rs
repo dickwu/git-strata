@@ -11,7 +11,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
 use strata_daemon::handlers::{Server, Trackers, catch_up_pass};
-use strata_daemon::startup::Daemon;
+use strata_daemon::main_sync;
+use strata_daemon::startup::{Core, Daemon};
+use strata_session::SessionSeam;
+use strata_types::{Code, StrataError};
 use support::close::{advance, call, new, new_only, ok, publish};
 use support::*;
 
@@ -30,6 +33,16 @@ fn list<'v>(run: &'v Value, of: &str) -> &'v [Value] {
 /// The entry of the run's check.
 fn check(run: &Value) -> Option<&Value> {
     list(run, "entries").iter().find(|e| e["name"] == "check")
+}
+
+/// `file` changes on main, and the daemon has fetched it.
+fn change_main(fx: &Dfx, core: &Core, file: &str, text: &str) {
+    let main = fx.main("tool");
+    fx.sb.commit(&main, &[(file, text.as_bytes())], "next");
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    core.gits[&repo_name("tool")]
+        .fetch("origin", "main")
+        .unwrap();
 }
 
 fn with_check(repos: &[&str], check: &str) -> Dfx {
@@ -143,6 +156,70 @@ fn a_publish_that_its_check_stops_has_failed() {
     assert_eq!(check(run).unwrap()["about"], "false", "{run:#}");
 }
 
+/// Nobody knows how far it got, and the client is told so.
+#[test]
+fn a_sync_that_dies_half_way_has_an_unknown_outcome() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let s = new_only(&server, &["tool"]);
+    advance(&fx, &core, "tool", "next");
+    d.sessions.arm(SessionSeam::PanicAt {
+        phase: "move.swap".into(),
+    });
+    let reply = call(&server, "sync", json!({ "session": s, "fetch": false }));
+    let error = &reply["error"];
+    assert_eq!(error["detail"]["reason"], "handler_panicked", "{reply:#}");
+
+    let run = &runs(&server, "sync")[0];
+    assert_eq!(run["state"], "failed", "{run:#}");
+    let told = ["code", "message"].map(|k| (&run["error"][k], &error[k]));
+    assert!(told.iter().all(|(run, reply)| run == reply), "{run:#}");
+}
+
+/// Neither the session nor the repo of one batch stands for all of them. The
+/// refs of each repo are fetched first here, one repo after the other.
+#[test]
+fn a_publish_of_several_repos_and_sessions_names_them_in_its_parts() {
+    let fx = Dfx::with(&["tool", "web"]);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let mut batches = Vec::new();
+    let mut all = Vec::new();
+    for file in ["one.txt", "two.txt"] {
+        let s = new_only(&server, &["tool", "web"]);
+        for repo in ["tool", "web"] {
+            fs::write(ws(&core, &s, repo).join(file), b"new\n").unwrap();
+            let cp = checkpoint(&core, &s, repo);
+            batches.push(batch(&s, repo, cp.id, &[file]));
+        }
+        all.push(s);
+    }
+    all.sort();
+    let tracking = strata_gitio::remote_ref("origin", "main");
+    for repo in ["tool", "web"] {
+        fx.sb.git(&fx.main(repo), &["update-ref", "-d", &tracking]);
+    }
+    let ask = json!({ "group": group(batches), "shown": {} });
+    ok(call(&server, "publish", ask));
+
+    let run = &runs(&server, "publish")[0];
+    let whole = (&run["session"], &run["repo"]);
+    assert_eq!(whole, (&Value::Null, &Value::Null), "{run:#}");
+    let sections = list(run, "sections").iter();
+    let publish: Vec<&Value> = sections.filter(|s| s["kind"] == "publish").collect();
+    let repos: Vec<&Value> = publish.iter().map(|s| &s["repo"]).collect();
+    assert_eq!(repos, ["tool", "web"], "{run:#}");
+    for section in publish {
+        assert_eq!(section["session"], Value::Null, "{run:#}");
+        assert_eq!(section["session_ids"], json!(all), "{run:#}");
+    }
+}
+
 /// The plan of a later repo is checked before the first one is published, and
 /// that is not a publish.
 #[test]
@@ -197,6 +274,86 @@ fn a_background_pass_is_a_run_with_what_it_moved() {
     assert_eq!(run["session"], Value::Null, "a pass is not a session's");
     let moved = list(run, "sections").iter().find(|s| s["kind"] == "move");
     assert_eq!(moved.unwrap()["session"], json!(s), "{run:#}");
+}
+
+#[test]
+fn a_pass_that_cannot_move_a_session_has_failed() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let s = new(&server);
+    advance(&fx, &core, "tool", "next");
+    d.sessions.arm(SessionSeam::FailAt {
+        phase: "move.prepare".into(),
+        errno: libc::EIO,
+    });
+    catch_up_pass(&d, SystemTime::now() + Duration::from_secs(3600));
+    let run = &runs(&server, "catch_up")[0];
+    assert_eq!(run["state"], "failed", "{run:#}");
+    let message = run["error"]["message"].as_str().unwrap();
+    assert!(message.starts_with(&format!("{s}:tool: ")), "{run:#}");
+}
+
+fn kinds(run: &Value) -> Vec<&str> {
+    let sections = list(run, "sections").iter();
+    sections.map(|s| s["kind"].as_str().unwrap()).collect()
+}
+
+/// It can take minutes. Dependencies that are there already take none.
+#[test]
+fn an_install_is_a_part_of_the_request_that_waits_for_it() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let s = new_only(&server, &["tool"]);
+    let first = runs(&server, "new").remove(0);
+    let parts = ["session_create", "deps_install", "base_build"];
+    assert_eq!(kinds(&first), parts, "{first:#}");
+    new_only(&server, &["tool"]);
+    assert_eq!(kinds(&runs(&server, "new")[0]), ["session_create"]);
+
+    fs::write(ws(&core, &s, "tool").join("package.json"), NEW_DEP).unwrap();
+    let ask = json!({ "session": s, "repo": "tool", "switch": false });
+    let propose = || ok(call(&server, "deps_propose", ask.clone()));
+    propose();
+    propose();
+    let proposed = runs(&server, "deps_propose");
+    assert_eq!(proposed.len(), 1, "the second one installs nothing");
+    let install = &list(&proposed[0], "sections")[0];
+    let is = ["kind", "repo", "proposal"].map(|k| install[k].clone());
+    assert_eq!(is, [json!("deps_install"), json!("tool"), Value::Null]);
+}
+
+/// The daemon's own install, before anybody asks for it.
+#[test]
+fn an_install_for_a_proposal_says_that_it_failed() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    new_only(&server, &["tool"]);
+    change_main(&fx, &core, "package.json", NEW_DEP);
+    let tool = repo_name("tool");
+    main_sync::reconcile(&core, &tool).unwrap();
+
+    // One that nobody needs any more has not failed.
+    for (code, state) in [(Code::NoSuchProposal, "done"), (Code::Unknown, "failed")] {
+        main_sync::deps_auto_pass_with(&core, &tool, &mut |_, _, _| {
+            Err(StrataError::new(code, "exit code 1"))
+        })
+        .unwrap();
+        let run = &runs(&server, "deps_install")[0];
+        assert_eq!(run["origin"], "background", "{run:#}");
+        assert_eq!(run["state"], state, "{run:#}");
+        let message = &run["error"]["message"];
+        let told = (state == "failed").then_some("exit code 1");
+        assert_eq!(message.as_str(), told, "{run:#}");
+    }
 }
 
 /// A checkpoint is taken after every command of an agent.

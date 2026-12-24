@@ -193,9 +193,17 @@ fn updated(name: &str, committed: Option<Value>, reply: &Value) -> Value {
     out
 }
 
+/// What an array element is one of, when that decides its fields: a run by
+/// its method, a part or a line of one by its kind.
+fn sort_of(v: &Value) -> Option<&Value> {
+    v.get("method").or_else(|| v.get("kind"))
+}
+
 /// Every field the fixture has, the reply has too, with the same JSON
 /// type (null on either side matches anything: optional fields). Array
-/// elements compare index by index. Fields only the reply has are fine:
+/// elements compare index by index, those of a [`sort_of`] with the first of
+/// the same: which come before it depends on what else the daemon did, and
+/// on how long it waited for a lock. Fields only the reply has are fine:
 /// the desktop ignores fields it does not read.
 fn same_shape(path: &str, want: &Value, got: &Value, errs: &mut Vec<String>) {
     match (want, got) {
@@ -210,8 +218,18 @@ fn same_shape(path: &str, want: &Value, got: &Value, errs: &mut Vec<String>) {
             }
         }
         (Value::Array(w), Value::Array(g)) => {
-            for (i, (wv, gv)) in w.iter().zip(g).enumerate() {
-                same_shape(&format!("{path}[{i}]"), wv, gv, errs);
+            for (i, wv) in w.iter().enumerate() {
+                let path = format!("{path}[{i}]");
+                let gv = match sort_of(wv) {
+                    None => g.get(i),
+                    sort => g.iter().find(|gv| sort_of(gv) == sort).or_else(|| {
+                        errs.push(format!("{path}: reply has none like {wv}"));
+                        None
+                    }),
+                };
+                if let Some(gv) = gv {
+                    same_shape(&path, wv, gv, errs);
+                }
             }
         }
         (Value::Number(_), Value::Number(_))

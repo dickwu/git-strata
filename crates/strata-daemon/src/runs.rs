@@ -23,6 +23,7 @@ use strata_types::stage::{Stage, Watch};
 use strata_types::{Code, StrataError, serde_rfc3339};
 
 use crate::activity::{Activity, Kind, ms};
+use crate::handlers;
 use crate::locks::{self, Origin};
 use crate::stages::Subject;
 
@@ -200,6 +201,11 @@ impl Run {
         self.push(Instant::now(), Some(id), What::Begin);
     }
 
+    fn fail(&mut self, e: &StrataError) {
+        self.failed = true;
+        self.error = Some((e.code, e.message.chars().take(MESSAGE).collect()));
+    }
+
     /// The section that this thread works for: the only open one, or of
     /// several the newest that it began. A helper thread began none.
     fn section_here(&self) -> Option<u64> {
@@ -284,17 +290,18 @@ impl Runs {
         })
     }
 
-    /// The run `id` ends, and past [`KEPT`] ended ones of its origin the
-    /// oldest goes.
+    /// The run `id` ends, and past [`KEPT`] ended ones of its origin the one
+    /// that ended first goes.
     fn end(&mut self, id: u64) {
         let Some(run) = self.run(id) else { return };
         run.ended = Some(Instant::now());
+        run.failed |= thread::panicking();
         let origin = run.origin;
-        let old = |r: &Run| r.origin == origin && r.ended.is_some();
-        if self.list.iter().filter(|r| old(r)).count() > KEPT
-            && let Some(oldest) = self.list.iter().position(old)
-        {
-            self.list.remove(oldest);
+        let over = |r: &&Run| r.origin == origin && r.ended.is_some();
+        if self.list.iter().filter(over).count() > KEPT {
+            let first = self.list.iter().filter(over).min_by_key(|r| r.ended);
+            let first = first.map(|r| r.id);
+            self.list.retain(|r| Some(r.id) != first);
         }
     }
 }
@@ -360,6 +367,17 @@ impl RunLog {
         }
     }
 
+    /// The activity `id` ends with `e`, and with it a run that is nothing else.
+    /// What came of an operation, its caller says ([`OpenRun::failed`]).
+    pub(crate) fn failed(&self, id: u64, e: &StrataError) {
+        let mut runs = self.lock();
+        if let Some((run, _)) = runs.section(id)
+            && run.alone
+        {
+            run.fail(e);
+        }
+    }
+
     /// The activity `id` ended.
     pub(crate) fn end(&self, id: u64) {
         let mut runs = self.lock();
@@ -403,13 +421,10 @@ impl OpenRun {
         })
     }
 
-    /// The request was answered with `result`.
-    pub(crate) fn answered(&self, result: &Result<Value, StrataError>) {
-        if let Err(e) = result
-            && let Some(run) = self.log.lock().run(self.id)
-        {
-            run.failed = true;
-            run.error = Some((e.code, e.message.chars().take(MESSAGE).collect()));
+    /// The request is answered with `e`, or that is what stopped the pass.
+    pub(crate) fn failed(&self, e: &StrataError) {
+        if let Some(run) = self.log.lock().run(self.id) {
+            run.fail(e);
         }
     }
 }
@@ -424,7 +439,12 @@ impl Drop for OpenRun {
             return;
         }
         run.about = found.or(std::mem::take(&mut run.about));
-        run.failed |= thread::panicking();
+        if thread::panicking()
+            && run.origin == Origin::Request
+            && let Some(e) = handlers::panicked(&run.method)
+        {
+            run.fail(&e);
+        }
         runs.end(self.id);
     }
 }

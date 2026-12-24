@@ -810,9 +810,9 @@ impl Write {
         }
     }
 
-    pub(crate) fn set_repo(&self, repo: RepoName) {
+    pub(crate) fn set_repo(&self, repo: Option<RepoName>) {
         if let Some(row) = self.drain.state().inflight.get_mut(&self.id) {
-            row.repo = Some(repo);
+            row.repo = repo;
         }
     }
 

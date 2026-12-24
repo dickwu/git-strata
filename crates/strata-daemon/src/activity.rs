@@ -84,10 +84,11 @@ pub enum Kind {
     DepsInstall {
         proposal: Option<ProposalId>,
     },
-    /// `step` is [`VERIFY`] while a strict plan is pinned or checked, which
-    /// publishes nothing.
+    /// Of `sessions`. `step` is [`VERIFY`] while a strict plan is pinned or
+    /// checked, which publishes nothing.
     Publish {
         step: Option<&'static str>,
+        sessions: Vec<SessionId>,
     },
     Push,
     /// new-lock §3.5: the old-tree worker's claim of done move `n`'s old
@@ -214,7 +215,11 @@ impl Activity {
             Kind::DepsInstall { proposal } => {
                 v["proposal"] = json!(proposal.map(|p| p.get().to_string()))
             }
-            Kind::Publish { step } => v["step"] = json!(step),
+            Kind::Publish { step, sessions } => {
+                v["step"] = json!(step);
+                // `sessions` is a rollout's number of them.
+                v["session_ids"] = json!(sessions);
+            }
             Kind::Push => {}
             Kind::OldTreeCheck { n, phase } => {
                 v["n"] = json!(n);
@@ -331,6 +336,11 @@ impl ActivityGuard {
         self.id
     }
 
+    /// The work ends with `e`.
+    pub fn failed(&self, e: &StrataError) {
+        self.registry.runs.failed(self.id, e);
+    }
+
     /// A deps rollout's move of `session` begins: its step timer restarts
     /// (status-bar §12.1).
     pub fn rollout_move(&self, session: &SessionId) {
@@ -371,8 +381,9 @@ impl Core {
     }
 }
 
-/// The session layer's hook (status-bar §11.2): its moves, base builds and
-/// session creations. A move's cause is the request it runs for.
+/// The hook of the session layer and those above it (status-bar §11.2): moves,
+/// base builds, session creations and dependency installs. A move's cause is
+/// the request it runs for.
 impl observe::Observer for Activities {
     fn begin(&self, work: Work) -> u64 {
         let a = match work {
@@ -385,6 +396,9 @@ impl observe::Observer for Activities {
             }
             Work::SessionCreate { repos, session } => {
                 Activity::new(Kind::SessionCreate { repos, step: None }, None, session)
+            }
+            Work::DepsInstall { repo } => {
+                Activity::new(Kind::DepsInstall { proposal: None }, Some(repo), None)
             }
             Work::OldTreeCheck { repo, session, n } => Activity::new(
                 Kind::OldTreeCheck { n, phase: None },
@@ -425,10 +439,10 @@ pub(crate) struct Entered<'c> {
 }
 
 impl Entered<'_> {
-    /// The request was answered with `result`.
-    pub(crate) fn answered(&self, result: &Result<Value, StrataError>) {
+    /// The request is answered with `e`, or that is what stopped the pass.
+    pub(crate) fn failed(&self, e: &StrataError) {
         if let Some(run) = &self.run {
-            run.answered(result);
+            run.failed(e);
         }
     }
 }
@@ -497,7 +511,14 @@ mod tests {
         let tool = rn("tool");
         let publish = ActivityGuard::begin(
             &reg,
-            Activity::new(Kind::Publish { step: None }, Some(tool.clone()), None),
+            Activity::new(
+                Kind::Publish {
+                    step: None,
+                    sessions: vec![],
+                },
+                Some(tool.clone()),
+                None,
+            ),
         );
         let snap = reg.snapshot();
         assert_eq!(
@@ -605,7 +626,14 @@ mod tests {
     /// the time cannot be written, like the other new timestamps.
     #[test]
     fn started_is_rfc3339_or_null() {
-        let mut a = Activity::new(Kind::Publish { step: None }, Some(rn("tool")), None);
+        let mut a = Activity::new(
+            Kind::Publish {
+                step: None,
+                sessions: vec![],
+            },
+            Some(rn("tool")),
+            None,
+        );
         let now = Instant::now();
         let v = a.json(1, now);
         let started = v["started"].as_str().unwrap();

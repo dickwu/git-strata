@@ -675,12 +675,11 @@ pub(crate) fn rebase_one_with(
     // no-wait base builder maps contention to its ordinary busy deferral.
     let target_deps = if n == old.deps || c3 { &n } else { &old.deps };
     let target = base_for(ctx, &new_base.tree, target_deps, at)?;
-    if n != old.deps
-        && !c3
-        && !(policy == MovePolicy::Auto && apply)
-        && let Err(e) = deps::ensure(ctx.deps, &ctx.store.base_dir(&target))
-    {
-        tracing::warn!(repo = %ctx.repo, error = %e.message, "the new base's deps set could not be ensured");
+    if n != old.deps && !c3 && !(policy == MovePolicy::Auto && apply) {
+        let _installing = (!sealed).then(|| strata_session::observe::begin_install(ctx.repo));
+        if let Err(e) = deps::ensure(ctx.deps, &ctx.store.base_dir(&target)) {
+            tracing::warn!(repo = %ctx.repo, error = %e.message, "the new base's deps set could not be ensured");
+        }
     }
     let new = base_struct(ctx.store, &target)?;
     // rm-followups §1.4: an `Auto` move of the same deps set first passes

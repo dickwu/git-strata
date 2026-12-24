@@ -1135,6 +1135,7 @@ pub(crate) fn publish_with(
                     && crate::deps_select::is_install_needed(&e)
                     && row.is_some() =>
             {
+                let _installing = strata_session::observe::begin_install(ctx.repo);
                 installed = Some(crate::deps_select::cold_install(
                     ctx,
                     &e,

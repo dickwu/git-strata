@@ -56,6 +56,17 @@ pub(crate) fn writing() {
     WRITING.with(|w| w.set(true));
 }
 
+/// What a request is answered with whose handler panicked. `None`: it had not
+/// written anything, so it is rejected.
+pub(crate) fn panicked(name: &str) -> Option<StrataError> {
+    let wrote = WRITING.with(Cell::get) || locks::is_visible();
+    wrote.then(|| {
+        let message = format!("{name} panicked after it may have written; nothing is replayed");
+        StrataError::new(Code::Unknown, message)
+            .with_detail(json!({ "reason": "handler_panicked", "method": name }))
+    })
+}
+
 pub(crate) fn json_of<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -940,7 +951,7 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
     };
     let _catalog = core.admit();
     // Status-bar §11.2: its moves and base builds show in `activity`.
-    let _observe = crate::activity::enter_background(core, "catch_up");
+    let entered = crate::activity::enter_background(core, "catch_up");
     let mut out = Vec::new();
     for repo in core
         .snapshot()
@@ -1014,10 +1025,27 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
         }
         out.push((repo.clone(), r));
     }
+    if let Some(e) = first_failure(&out) {
+        entered.failed(&e);
+    }
     if !pass.should_yield() {
         core.upstream.warm(core);
     }
     out
+}
+
+/// The first thing that went wrong in a pass, with where that was. What was
+/// busy is tried again and is no failure.
+fn first_failure(pass: &[(RepoName, RepoCatchUp)]) -> Option<StrataError> {
+    let told = |at: String, e: &StrataError| {
+        (e.code != Code::Busy).then(|| StrataError::new(e.code, format!("{at}: {}", e.message)))
+    };
+    pass.iter().find_map(|(repo, result)| match result {
+        Ok(rows) => rows
+            .iter()
+            .find_map(|(s, moved)| told(format!("{s}:{repo}"), moved.as_ref().err()?)),
+        Err(e) => told(repo.to_string(), e),
+    })
 }
 
 /// How long a queued old tree whose session was busy waits before it is
@@ -1462,9 +1490,8 @@ impl<'d, 'a> Server<'d, 'a> {
                 session.clone(),
                 Subject::of(&req.params),
             );
-            let result = self.dispatch(&req.params);
-            entered.answered(&result);
-            result
+            self.dispatch(&req.params)
+                .inspect_err(|e| entered.failed(e))
         }));
         let reply = r.as_ref().ok().and_then(|r| r.as_ref().ok());
         crate::usage::note(self, &req.params, came, reply);
@@ -1480,7 +1507,8 @@ impl<'d, 'a> Server<'d, 'a> {
         ) {
             core.notify.hint_proposals();
         }
-        let wrote = WRITING.with(|w| w.replace(false)) || locks::is_visible();
+        let r = r.map_err(|_| panicked(name));
+        WRITING.with(|w| w.set(false));
         if let Ok(Err(e)) = &r {
             core.busy.record(name, session.as_ref(), e);
         }
@@ -1497,15 +1525,8 @@ impl<'d, 'a> Server<'d, 'a> {
                 }
                 reply
             }
-            Err(_) if wrote => Reply::error(
-                &req.id,
-                &StrataError::new(
-                    Code::Unknown,
-                    format!("{name} panicked after it may have written; nothing is replayed"),
-                )
-                .with_detail(json!({ "reason": "handler_panicked", "method": name })),
-            ),
-            Err(_) => Reply::rejected(
+            Err(Some(e)) => Reply::error(&req.id, &e),
+            Err(None) => Reply::rejected(
                 &req.id,
                 RpcReject::Failed,
                 format!("{name} panicked before writing anything"),
@@ -2426,7 +2447,12 @@ impl<'d, 'a> Server<'d, 'a> {
         };
         // 2. Outside the lock: the deps set of the workspace's inputs.
         writing();
-        let set = strata_deps::build(&ctx, &core.store.base_dir(&ws.base), Some(&ws.path))?;
+        let set = {
+            let (_, id) = strata_deps::key_of(&ctx, &ws.path)?;
+            let missing = strata_deps::find_set(&core.store, repo, &id)?.is_none();
+            let _installing = missing.then(|| strata_session::observe::begin_install(repo));
+            strata_deps::build(&ctx, &core.store.base_dir(&ws.base), Some(&ws.path))?
+        };
         // 3.
         let p = core.locks.with_repo(repo, || {
             strata_deps::propose(
@@ -2513,6 +2539,11 @@ impl<'d, 'a> Server<'d, 'a> {
         };
         // 3. Outside the lock.
         if strata_deps::find_set(&core.store, &repo, &p.to)?.is_none() {
+            let _installing = core.begin_activity(
+                crate::activity::Kind::DepsInstall { proposal: Some(id) },
+                Some(repo.clone()),
+                None,
+            );
             let stamp = SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
@@ -2933,12 +2964,17 @@ impl<'d, 'a> Server<'d, 'a> {
                     Err(e) if strata_publish::gate::needs_refresh(&e) => {
                         let core = self.core();
                         write.check_ref_refresh()?;
-                        write.set_repo(repo.clone());
-                        core.locks.try_repo_yielded(&repo, "publish_plan", || {
+                        // The group may be of several: the row has this one
+                        // for as long as it is refreshed.
+                        let named = write.subject().and_then(|about| about.repo);
+                        write.set_repo(Some(repo.clone()));
+                        let refreshed = core.locks.try_repo_yielded(&repo, "publish_plan", || {
                             writing();
                             strata_publish::gate::refresh_refs(ctx)?;
                             strata_publish::gate::check_cached(ctx, group, messages)
-                        })?;
+                        });
+                        write.set_repo(named);
+                        refreshed?;
                     }
                     result => result?,
                 }
@@ -3723,7 +3759,10 @@ impl strata_publish::PublishLocks for PublishLocksDu<'_> {
     ) -> strata_publish::Result<strata_publish::Result<()>> {
         strata_publish::PublishLocks::with_sessions(self.locks, sessions, &mut || {
             let _publishing = self.pins.begin_activity(
-                crate::activity::Kind::Publish { step: self.step },
+                crate::activity::Kind::Publish {
+                    step: self.step,
+                    sessions: sessions.to_vec(),
+                },
                 Some(self.repo.clone()),
                 only(sessions),
             );

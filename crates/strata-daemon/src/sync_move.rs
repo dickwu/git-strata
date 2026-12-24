@@ -517,6 +517,7 @@ fn sync_one(
             }
             // I4: this may wait for the build lock and run a cold install.
             // No session queue or repo lock is held here.
+            let _installing = strata_session::observe::begin_install(repo);
             strata_deps::ensure(&ctx, &dir.0)?;
         }
         let deps = if reason.is_some() { &ws.base.deps } else { &n };

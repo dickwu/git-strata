@@ -212,15 +212,15 @@ fn deps_auto_pass_inner(
                 continue;
             }
             changed = true;
+            // Status-bar §11.2: shown while it runs; it holds no lock.
+            let installing = core.begin_activity(
+                crate::activity::Kind::DepsInstall {
+                    proposal: Some(p.id),
+                },
+                Some(repo.clone()),
+                None,
+            );
             let outcome = (|| {
-                // Status-bar §11.2: shown while it runs; it holds no lock.
-                let _installing = core.begin_activity(
-                    crate::activity::Kind::DepsInstall {
-                        proposal: Some(p.id),
-                    },
-                    Some(repo.clone()),
-                    None,
-                );
                 let tree = p.tree.as_ref().ok_or_else(|| {
                     StrataError::new(Code::InvalidInput, "pending proposal has no tree")
                 })?;
@@ -228,6 +228,13 @@ fn deps_auto_pass_inner(
                 ctx.git.export_tree(tree, &tmp.path())?;
                 ensure(ctx, p.id, &tmp.path())
             })();
+            // Nobody needs it without its proposal, which is no failure.
+            if let Err(e) = &outcome
+                && e.code != Code::NoSuchProposal
+            {
+                installing.failed(e);
+            }
+            drop(installing);
             core.locks.with_repo(repo, || {
                 if core.catalog.current().config.repos.get(repo) != Some(ctx.cfg) {
                     return Ok(());

@@ -1907,9 +1907,9 @@ is `{id, kind, origin, repo, session, started, elapsed_ms, step_elapsed_ms}`
 | `deps_rollout` | `deps_approve` holds its repo lock for the rollout | `sessions`, `done`; `session` is the one it moves now (null between moves) | from the rollout's start to its first move, then restarted at each session move |
 | `base_build` | a base is registered under the repo lock (session observer) | `tree` | the build |
 | `session_create` | `new` or `add` runs (session observer) | `repos`, `step` (`new`: `head`, `base`, `enroll`, `root`, `workspace`, `seed_caches`, `git`, `pin`, `seed_files`, `finalize`, `observe`; `add`: `head`, `base`, `build`, `record`, `observe`); `repo` is null | restarted at each step |
-| `deps_install` | main-sync's automatic install runs (it holds no lock) | `proposal`: the proposal id as a string | the install |
+| `deps_install` | a dependency set that is not sealed yet is installed, or adopted from the main checkout: main-sync's automatic install, or one that a request waits for, such as `new`, `sync`, `publish`, `deps_propose` or `deps_approve` (session observer). It holds no lock | `proposal`: the id, as a string, of the proposal it is made for; null when it is for none | the install |
 | `old_tree_check` | the old-tree worker runs a claim (new-lock §3.5; its walk holds no lock) | `n`: the move whose old tree it judges; `phase`: `revalidate`, `walk`, `commit`, `restore`, or null before the first | restarted at each phase |
-| `publish` | publish's own step holds its session queue places | — | the publish |
+| `publish` | publish's own step holds its session queue places | `step`: `verify` while a strict plan is pinned or checked, which publishes nothing, else null; `session_ids`: its sessions, also when they are several and `session` is null | the publish |
 | `push` | `push` holds the repo lock | — | the push |
 
 The registry (`Core.activity`) is a map behind one leaf mutex, held only to
@@ -1918,7 +1918,7 @@ another lock. Each entry belongs to a guard that removes it on drop, unwinding
 included. `daemon_status` copies the registry before it reads any lock FIFO or
 the store, and reads `LongHold` and `holds[]` right after it, before the store,
 so a hold and the work behind it are shown as of nearly one moment. The session
-crate reports moves, base builds and session creation
+crate reports moves, base builds, session creation and dependency installs
 through `strata_session::observe::Observer`, which the daemon installs per
 thread (`Server::handle`, and the catch-up pass for its background moves); the
 session crate never depends on the daemon. Checkpoint, restore, auto-close,
@@ -2055,13 +2055,19 @@ while it shows the output of a run.
 - A run is one request that writes, or one pass of `catch_up`; a dependency
   install of the main sync is one of its own. It is listed from its first
   section on, so a read, a checkpoint and a request that is refused at once
-  never are. Those that go on come first, then the newest.
-- `session` and `repo` are what the request named or resolved on the way; both
-  are null for a pass, a request about several, and a strict plan, and `session`
-  for a `new`. The sections say it for each piece of work.
+  never are, and neither is a `compare`, whose checks are no activity. Those
+  that go on come first, then the newest.
+- `session` and `repo` are what the request named or resolved on the way, each
+  null where that is not one: `repo` for a publish of several, `session` for a
+  `new`, both for a pass and a strict plan. The sections say it for each piece
+  of work.
 - `state` is `running`, `done` or `failed`. `done` says that the request was
-  answered without an error; what it did is in that answer. `error` is the
-  `{code, message}` it was answered with, null also after a panic.
+  answered without an error, and what it did is in that answer; or that nothing
+  went wrong in a pass, which may have put a move off. `error` is the
+  `{code, message}` that a request was answered with, `Unknown` too when it
+  panicked after it may have written. For a pass it is the first one, and the
+  message begins with the session and repo it is about. It is null after any
+  other panic.
 - `sections` are the run's activities in the order they began, each with the
   fields it has in `activity[]` and `ended`. The times of one that ended stand
   still. A strict plan has a `publish` section per repo that checks the plan
@@ -2076,11 +2082,12 @@ while it shows the output of a run.
 - A stage is there once it has taken 50 ms (`lock_wait`, `scan`) or 250 ms (the
   others); a `check` always is. `clone`, `hash` and `store_tx` are told only
   when they end, at the place where they began.
-- The output of a check or an install is not in it: the daemon reads that when
-  the command ends, and it can hold secrets.
-- Kept in memory: the runs that go on and the last 20 that ended of each
-  origin; of one run the last 300 entries and 100 sections, where `dropped`
-  counts the entries that went. A restart ends them all. The `id`s come from
+- What a check or an install prints is not in it, because that can hold secrets.
+  Its last lines are in the error that a publish or an install is answered with
+  when the command fails. The command of a check is shown as it is configured.
+- Kept in memory: the runs that go on and the 20 of each origin that ended last;
+  of one run the last 300 entries and 100 sections, where `dropped` counts the
+  entries that went. A restart ends them all. The `id`s come from
   the clock, so a later daemon does not use one again.
 
 Code: `runs.rs` (`RunLog`, in `Core.activity.runs`), told by `activity.rs` and,

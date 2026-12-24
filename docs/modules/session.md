@@ -1736,8 +1736,12 @@ reports:
   the repo lock), the move joins it instead of beginning another, so one move
   is reported once.
 - `Work::BaseBuild { repo, tree }` while a base is registered under the repo
-  write lock (§5.2 step 7). The export, deps and manifest steps before it run
-  outside the lock and are not reported.
+  write lock (§5.2 step 7). The export and manifest steps before it run outside
+  the lock and are not reported.
+- `Work::DepsInstall { repo }` while the dependency set of a base is installed
+  or adopted (§5.2 step 5), outside the lock and only if it is not sealed yet.
+  `publish`, `sync` and `deps_propose`, which can need one before there is such
+  a base, report theirs with `observe::begin_install`.
 - `Work::SessionCreate { repos, session }`: `new` after validation (its members
   and the new id), with the steps `head`, `base`, `enroll`, the layout phases
   (`root`, `workspace`, `seed_caches`, `git`, `pin`, `seed_files`, `finalize`)
