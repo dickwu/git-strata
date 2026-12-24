@@ -315,7 +315,16 @@ fn under_locks<T>(
 /// bounded wait: after the first visible write that wait is not bounded
 /// (§5.1), so a plain lock `Busy` (no `reason`) is asked again. With locks
 /// that do not wait (T2) it is asked once and a `Busy` is returned.
-fn base_for(ctx: &Ctx, tree: &strata_types::TreeOid, deps: &DepsSetId) -> Result<BaseGen> {
+fn base_for(
+    ctx: &Ctx,
+    tree: &strata_types::TreeOid,
+    deps: &DepsSetId,
+    at: Attempt<'_>,
+) -> Result<BaseGen> {
+    crate::seams::hit(ctx.git, crate::seams::Point::BeforeBase);
+    // A build is finished once it has begun ([`Attempt::step`]), so none begins
+    // for a move that is to give way.
+    at.step(|| Ok(()))?;
     if !ctx.locks.waits() {
         // T2: the base build's own lock takes do not wait either.
         return ctx
@@ -665,7 +674,7 @@ pub(crate) fn rebase_one_with(
     // C3's real base is built outside the locks, before G0-G4. T2's
     // no-wait base builder maps contention to its ordinary busy deferral.
     let target_deps = if n == old.deps || c3 { &n } else { &old.deps };
-    let target = base_for(ctx, &new_base.tree, target_deps)?;
+    let target = base_for(ctx, &new_base.tree, target_deps, at)?;
     if n != old.deps
         && !c3
         && !(policy == MovePolicy::Auto && apply)
@@ -917,7 +926,7 @@ fn move_source(
         deps: old.deps.clone(),
     };
     if !ctx.store.base_dir(&src).exists() || !ctx.store.has_base_gen(&src)? {
-        src = base_for(ctx, &src.tree, &src.deps)?;
+        src = base_for(ctx, &src.tree, &src.deps, at)?;
     }
     let repo_id = ctx.git.repo_id();
     let with_p = |r: RebaseReport, p: &Option<Proposal>| match r {

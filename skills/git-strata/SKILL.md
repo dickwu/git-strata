@@ -226,8 +226,9 @@ The envelope is:
 
 Branch on `error.code`, then `error.detail.reason`; never parse `message`.
 When a reply carries a `fix` (in `detail`, `upstream`, `deps` or a warning),
-it is the command to run next, or the text to hand the human when it starts
-with "ask the human". Never run a human-only command (hard rule 1) yourself.
+it is the command to run next, the text to hand the human when it starts
+with "ask the human", or what to do while you wait when it starts with "wait:".
+Never run a human-only command (hard rule 1) yourself.
 Before running a `fix` with `--resolved`, review the named files. For
 `retained_generated`, check that every generator input is available,
 regenerate against the current workspace base and verify the output.
@@ -263,7 +264,7 @@ Unknown help topics return an `InvalidInput` / `help_topic` envelope.
 | `InvalidInput no_batch` | pass the batch: `--from SESSION:PATH` (repeatable) |
 | `NoMatch` | a `--from` path is not checkpointed: checkpoint it, rerun |
 | `Conflict` (publish) | fix the listed paths, rerun the same publish ([publish.md](publish.md)) |
-| `InvalidInput base_not_on_main` / `base_diverged_from_main` | hand `detail.fix` to the human; do not push from main or accept divergence yourself |
+| `InvalidInput base_not_on_main` / `base_diverged_from_main` | if `detail.fix` starts with "wait:", do what it says and rerun; else hand it to the human. Do not push from main or accept divergence yourself |
 | `InvalidInput base_behind_main` | rerun the `new` command in `detail.fix` without `--base` |
 | `BaseAheadOfMain` warning | local base commits are pinned; publish requires them in B or main_tip |
 | `Conflict sync_conflict` / `HeadMoved` | resolve the report ([sync.md](sync.md)) |
@@ -304,8 +305,9 @@ and when it is `session_agent` only if the session it names is yours; print a
    - `git-strata chain --repo R --accept-origin replay|drop` or `--restore`
    - `git-strata daemon start|stop`
 
-   Never pass `sync --accept-diverged` on your own: it is valid only after
-   the human's chain recovery ([sync.md](sync.md)).
+   Never pass `sync --accept-diverged` on your own. The human has to approve
+   it: after their chain recovery, or because a `detail.fix` names it
+   ([sync.md](sync.md#divergence)).
 2. Work only in your own session's workspaces. Never edit `.strata/`, base
    snapshots, dependency caches, untracked sibling workspaces, or anything
    else under the git-strata root. **Handoff exception:** in the step or review

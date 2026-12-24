@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use strata_types::{Code, RepoName, SessionId, StrataError, serde_rfc3339};
 
 use crate::Result;
+use crate::handlers::published_by;
 use crate::locks::BackgroundHolder;
 use crate::rpc::{DrainParams, DrainThen, Params, Request};
 use crate::stages::Subject;
@@ -23,10 +24,6 @@ mod stop_flag_tests;
 
 const DEFAULT_TTL_S: u32 = 120;
 const MAX_TTL_S: u32 = 600;
-
-/// How long one publish or sync holds back the moves that give way to it. A
-/// request that hangs must not keep every session behind main.
-const USER_WORK_FIRST: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +52,9 @@ pub(crate) struct Inflight {
     /// [`user_work`]: background moves give way to this request.
     #[serde(skip)]
     user_work: bool,
+    /// [`published_by`]: these stay where they are until it is done.
+    #[serde(skip)]
+    publishes: Vec<Checkout>,
     /// The connection the request came in on (`None` for direct callers; a
     /// replayed parked frame keeps its connection, which `take_parked`
     /// re-registers).
@@ -154,16 +154,32 @@ struct State {
     // One flag per live background pass that asked for one
     // (`Background::yield_flag`), true while a drain is requested.
     yield_flags: Vec<Weak<AtomicBool>>,
-    // One flag per live background move that asked for one
-    // (`Background::stop_flag`). A drain or user work raises it for good:
-    // the move it stops starts over, so there is nothing to resume.
-    stop_flags: Vec<Weak<AtomicBool>>,
+    moves: Vec<Move>,
     closing: bool,
     terminal_upgrade: Option<StrataError>,
     shutdown: Option<ShutdownMode>,
     // Generation-bound streams still refusing frames. Terminal stop waits for
     // them before it closes read halves (CR r2 #3).
     refusing: usize,
+}
+
+type Checkout = (SessionId, RepoName);
+
+/// The flag of a live background move ([`Background::move_flag`]).
+struct Move {
+    flag: Weak<AtomicBool>,
+    stopped_by: StoppedBy,
+}
+
+/// Which requests stop a background move as they come in, even if they need none
+/// of its locks.
+pub(crate) enum StoppedBy {
+    /// Every publish and sync. One that waits for a human counts only if it
+    /// publishes this checkout, which must not move until the publish is over.
+    UserWork(Option<Checkout>),
+    /// A publish of this checkout.
+    OwnPublish(Checkout),
+    Nothing,
 }
 
 /// One admitted background pass: what it is and since when.
@@ -260,13 +276,18 @@ impl State {
             || self.parking.as_ref().is_some_and(|p| p.holding())
     }
 
+    /// The daemon waits for its background work to end, for a drain or for good.
+    fn winding_down(&self) -> bool {
+        self.closing || self.drain_requested()
+    }
+
     /// `daemon.request_stop`: mark cancelable requests whose client has
     /// closed its connection as orphaned, and tell an orphaned one to stop
     /// once a drain or shutdown waits for the daemon to be idle. Requests
     /// with a live (or half-closed) client and every write are left alone,
     /// and a stopped row stays until its thread returns.
     fn probe_orphans(&mut self) {
-        let stop = self.drain_requested() || self.closing;
+        let stop = self.winding_down();
         let connections = &self.connections;
         for row in self.inflight.values_mut() {
             let Some(cancel) = &row.cancel else { continue };
@@ -292,44 +313,61 @@ impl State {
     /// the parking state changes.
     fn sync_yield(&mut self) {
         let requested = self.drain_requested();
-        set_flags(&mut self.yield_flags, requested);
-        if requested {
-            self.stop_moves();
+        self.yield_flags.retain(|flag| match flag.upgrade() {
+            Some(flag) => {
+                flag.store(requested, Ordering::SeqCst);
+                true
+            }
+            None => false,
+        });
+        self.stop_moves();
+    }
+
+    /// Forgets the flags of finished moves and raises that of every live one that
+    /// has to stop by now. It stays up: that move starts over, so there is nothing
+    /// to resume. Called wherever one of [`State::stops`]' reasons may have come up.
+    fn stop_moves(&mut self) {
+        self.moves.retain(|m| m.flag.strong_count() > 0);
+        for m in &self.moves {
+            if let Some(flag) = m.flag.upgrade()
+                && self.stops(&m.stopped_by)
+            {
+                flag.store(true, Ordering::SeqCst);
+            }
         }
     }
 
-    fn stop_moves(&mut self) {
-        set_flags(&mut self.stop_flags, true);
+    fn stops(&self, by: &StoppedBy) -> bool {
+        let requests = match by {
+            StoppedBy::UserWork(own) => {
+                self.user_work() || own.as_ref().is_some_and(|c| self.publishes(c))
+            }
+            StoppedBy::OwnPublish(own) => self.publishes(own),
+            StoppedBy::Nothing => false,
+        };
+        requests || self.winding_down()
     }
 
     /// A publish or a sync runs. One that waits for a human's confirmation
-    /// does not count, and none counts for longer than [`USER_WORK_FIRST`].
+    /// does not count.
     fn user_work(&self) -> bool {
-        self.inflight.values().any(|row| {
-            row.user_work
-                && !matches!(row.phase, Phase::Confirming)
-                && row
-                    .started_at
-                    .elapsed()
-                    .is_ok_and(|age| age < USER_WORK_FIRST)
-        })
+        self.inflight
+            .values()
+            .any(|row| row.user_work && !matches!(row.phase, Phase::Confirming))
     }
-}
 
-/// Stores `value` in every live flag and forgets the dead ones.
-fn set_flags(flags: &mut Vec<Weak<AtomicBool>>, value: bool) {
-    flags.retain(|flag| match flag.upgrade() {
-        Some(flag) => {
-            flag.store(value, Ordering::SeqCst);
-            true
-        }
-        None => false,
-    });
+    /// A publish of `checkout` is under way. Its checkpoint names the base that it
+    /// was made on, so after a move it would be refused, and the human would have
+    /// confirmed it in vain.
+    fn publishes(&self, checkout: &Checkout) -> bool {
+        let mut rows = self.inflight.values();
+        rows.any(|row| row.publishes.contains(checkout))
+    }
 }
 
 /// The requests a background move gives way to, whatever repo it moves: they
 /// publish a checkout or bring it to main, and both compete with the move for
-/// the volume's one clone at a time.
+/// the disk, on which clones slow each other down.
 fn user_work(params: &Params) -> bool {
     match params {
         Params::Sync(p) => !p.check,
@@ -404,6 +442,7 @@ impl Drain {
                 started_at: SystemTime::now(),
                 blocks_lease,
                 user_work: false,
+                publishes: Vec::new(),
                 conn: stop.conn,
                 cancel: cancel.clone(),
                 orphaned: false,
@@ -458,12 +497,11 @@ impl Drain {
                 cancelable: req.method.cancelable(),
             },
         )?;
-        if user_work(&req.params)
-            && let Some(row) = state.inflight.get_mut(&write.id)
-        {
-            row.user_work = true;
-            state.stop_moves();
+        if let Some(row) = state.inflight.get_mut(&write.id) {
+            row.user_work = user_work(&req.params);
+            row.publishes = published_by(&req.params);
         }
+        state.stop_moves();
         Ok(Some(write))
     }
 
@@ -477,7 +515,7 @@ impl Drain {
         state.expire();
         // A soft-phase prepare also holds new passes back: they would only
         // yield at their first boundary.
-        if state.closing || state.drain_requested() {
+        if state.winding_down() {
             return None;
         }
         state.next += 1;
@@ -759,8 +797,8 @@ impl Write {
         let mut state = self.drain.state();
         let row = state.inflight.get_mut(&self.id)?;
         let before = std::mem::replace(&mut row.phase, phase);
-        // The human confirmed: a move that started meanwhile gives way now.
-        if row.user_work && matches!(before, Phase::Confirming) {
+        if matches!(before, Phase::Confirming) {
+            // A move that started meanwhile gives way now.
             state.stop_moves();
         }
         Some(before)
@@ -816,7 +854,9 @@ impl Background {
     /// A pass polls this between units of work. It never kills a child or
     /// stops mid-write: it ends at a boundary and leaves the rest queued.
     pub(crate) fn should_yield(&self) -> bool {
-        self.0.drain_requested()
+        let mut state = self.0.state();
+        state.expire();
+        state.winding_down()
     }
 
     /// A flag for `locks::with_yield` / `strata_apfs::with_walk_stop`, so
@@ -830,16 +870,17 @@ impl Background {
         flag
     }
 
-    /// A flag for one move that gives way to user work: raised for good when
-    /// a drain is requested or a publish or sync comes in, and raised from
-    /// the start while one of them goes on.
-    pub(crate) fn stop_flag(&self) -> Arc<AtomicBool> {
+    /// A flag for one move: raised for good when what it is `stopped_by` comes
+    /// in, a drain is requested or the daemon ends, and raised from the start
+    /// while one of these goes on.
+    pub(crate) fn move_flag(&self, stopped_by: StoppedBy) -> Arc<AtomicBool> {
         let mut state = self.0.state();
         state.expire();
-        let stop = state.drain_requested() || state.user_work();
-        let flag = Arc::new(AtomicBool::new(stop));
-        state.stop_flags.retain(|f| f.strong_count() > 0);
-        state.stop_flags.push(Arc::downgrade(&flag));
+        let flag = Arc::new(AtomicBool::new(state.stops(&stopped_by)));
+        state.moves.push(Move {
+            flag: Arc::downgrade(&flag),
+            stopped_by,
+        });
         flag
     }
 }

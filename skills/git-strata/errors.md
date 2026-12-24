@@ -103,7 +103,7 @@ All three keys are always present; `data` is never null. Branch on
 | `InvalidInput` | Fix arguments per `detail.reason` (`checkpoint_reason`, `diff_mode`, `both_selectors`, `no_batch`, `unknown_command` with `detail.commands`, ...). `siblings_missing`: the repo's checks need sibling repos; run `detail.fix` (`git-strata add --session S --repo R ...`) or follow `detail.missing[].next`, then rerun. `chain_diverged` from publish on a repo that needs no confirmation: this is a push (the repo usually has `publish.push = false`), so only when the human asked you to push this repo run `git-strata push <REPO>` (it fetches, replays the unpushed chain onto origin, reruns checks, pushes a fast-forward), then rerun the publish; otherwise stop and tell the human the chain diverged and needs `git-strata push <REPO>`. `replay_deps_unsealed` from push: open a session on the repo, push again. `chain_rewound`, or diverged on a gated repo: hand to the human (`chain`). |
 | `Conflict` (publish) | Same hunk changed on both sides (another session or upstream); nothing committed in `detail.repo`, earlier repos of the call may have landed (`data.commits`). Fix, checkpoint, re-run the same publish ([publish.md](publish.md)); between sessions, who resolves can be set by `publish --assign`. |
 | `Conflict` (`sync_conflict`) | Edit the listed hunks, then sync with `--resolved`, the reported target and generation. Earlier successful repos appear in `detail.done`. |
-| `Conflict` (`base_diverged`) | Tell the human; chain recovery must precede accepting the dropped base. |
+| `Conflict` (`base_diverged`) | With `detail.fix`, a push replaced the commit: do what it says (wait while the daemon moves the workspace, or hand over what it names), then rerun. Otherwise tell the human; chain recovery must precede accepting the dropped base. |
 | `Conflict` (`move_conflict`) | Publish is blocked until the listed workspace conflicts are acknowledged through sync. |
 | `InvalidInput` (`resolved_unchanged`, `resolved_unrelated`, `resolved_overlap_changed`) | Use the saved report: edit the conflict, select a reported path, or undo edits that expanded its overlap. `--keep` explicitly accepts unchanged bytes. |
 | `Conflict` (`merge_conflicts`) from `merge` | Both sessions changed what `detail.repos.<repo>.conflicts` names. Nothing was merged in any repo. Make each file the same in both sessions, or undo it in one, and merge again ([how](reference.md#merge-a-fork)). |
@@ -297,11 +297,13 @@ the [0.1.2 release notes](https://github.com/dickwu/git-strata/blob/main/docs/re
   archives.
 
 R2 base errors: `base_not_on_main` and `base_diverged_from_main` are human
-hand-offs. If the publish chain has unpushed commits, the human pushes that
-chain first; divergent bases need chain recovery, with sync --accept-diverged
-only if the human approves dropping the named commits. `base_behind_main` gives
-a safe new command without --base. `HeadMoved baseline_moved` gives a literal
-publish --from command to rerun after a baseline change. `BaseAheadOfMain` is
-a warning that publish must wait for the base commits to land.
+hand-offs, unless `detail.fix` starts with "wait:". Then a push replaced the commit,
+and the daemon moves the workspace to the copy by itself. If the publish chain has
+unpushed commits, the human pushes that chain first; divergent bases need chain
+recovery, with sync --accept-diverged only if the human approves dropping the
+named commits. `base_behind_main` gives a safe new command without --base.
+`HeadMoved baseline_moved` gives a literal publish --from command to rerun after a
+baseline change. `BaseAheadOfMain` is a warning that publish must wait for the base
+commits to land.
 
 For Unknown, do not retry, gc or rm. Keep the scene and give status to the human.

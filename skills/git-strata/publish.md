@@ -291,7 +291,11 @@ Generated sessions/paths/Strata-Publish trailers identify the
 commit; paths counts changed files, not selectors.
 
 A parked or rewound base not in B or main_tip refuses base_not_on_main before
-confirmation; give its fix to the human. If a workspace baseline moved after
+confirmation; give its fix to the human. If the fix starts with "wait:", a push
+replaced the base commit and the daemon moves the workspace to the copy by itself:
+leave the workspace, wait a few minutes and rerun the same publish, at most three
+times. After that, the fix has a sync for the human to approve. If a workspace
+baseline moved after
 the checkpoint, HeadMoved baseline_moved gives the literal publish command to
 rerun. This takes fresh checkpoints and does not require accepting divergence.
 If plan-time ref refresh returns `Busy lock_wait`, retry the same publish after

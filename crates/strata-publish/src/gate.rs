@@ -183,6 +183,18 @@ fn main_tip(ctx: &Ctx) -> Result<CommitOid> {
         .ok_or_else(|| StrataError::new(Code::NoSuchBranch, "main_tip has not been fetched"))
 }
 
+/// Whether [`check`] refuses `session`'s workspace for the commit that it is
+/// based on.
+pub(crate) fn is_off_main(ctx: &Ctx, session: &SessionId) -> Result<bool> {
+    let head = crate::rebase::workspace(ctx, session)?.head;
+    let b = crate::merge_base(ctx.git, ctx.cfg)?;
+    Ok(!has_base(ctx, &head, &b, &main_tip(ctx)?)?)
+}
+
+fn has_base(ctx: &Ctx, base: &CommitOid, b: &CommitOid, main: &CommitOid) -> Result<bool> {
+    Ok(ctx.git.is_ancestor(base, b)? || ctx.git.is_ancestor(base, main)?)
+}
+
 /// `base`, which `session`'s content is a difference from, is part of the
 /// publish target `b` or of `main`.
 fn on_main(
@@ -192,12 +204,15 @@ fn on_main(
     b: &CommitOid,
     main: &CommitOid,
 ) -> Result<()> {
-    if ctx.git.is_ancestor(base, b)? || ctx.git.is_ancestor(base, main)? {
+    if has_base(ctx, base, b, main)? {
         return Ok(());
     }
     let commits = ctx.git.history_between(b, base, 21)?;
     let ahead = ctx.git.is_ancestor(main, base)?;
-    let fix = if ahead {
+    let scope = crate::pending::Scope::of(ctx);
+    let fix = if let Some(fix) = crate::pending::replay_fix(scope, ctx.cfg, session)? {
+        fix
+    } else if ahead {
         format!(
             "ask the human: if git-strata push {} has unpushed commits, run it first; push {} from the main checkout ({}) to origin/{}, then rerun this publish (after git-strata sync --session {} if origin moved)",
             ctx.repo,

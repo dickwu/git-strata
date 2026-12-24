@@ -1,5 +1,8 @@
 //! What the auto-close tests share, over `Server::handle` and `Dfx`.
 
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
 use serde_json::{Value, json};
 use strata_daemon::handlers::Server;
 use strata_daemon::rpc::{Method, Params, Request};
@@ -73,6 +76,20 @@ pub fn publish(
     )
 }
 
+/// [`publish`] with the requests that the cli sends: it asks for the checkpoint.
+pub fn publish_as_cli(server: &Server<'_, '_>, s: &SessionId, repo: &str, paths: &[&str]) -> Value {
+    let ask = json!({
+        "session": s, "repo": repo, "paths": paths, "reason": { "kind": "BeforePublish" },
+    });
+    let taken = ok(call(server, "checkpoint", ask));
+    let cp = serde_json::from_value(taken["checkpoint"]["id"].clone()).unwrap();
+    let group = json!({ "group": group(vec![batch(s, repo, cp, paths)]) });
+    ok(call(server, "publish_plan", group.clone()));
+    let mut shown = group;
+    shown["shown"] = json!({});
+    call(server, "publish", shown)
+}
+
 /// A commit on `repo`'s main and on the daemon's tracking ref of it, with no fetch.
 pub fn advance(fx: &Dfx, core: &Core, repo: &str, message: &str) -> CommitOid {
     let main = fx.main(repo);
@@ -100,4 +117,22 @@ pub fn audit_lines(fx: &Dfx) -> Vec<Value> {
 
 pub fn mark_of(core: &Core, s: &SessionId) -> Option<SessionMark> {
     core.store.mark(s).unwrap()
+}
+
+/// A process that stands in a workspace, which is not moved from under it.
+pub struct Shell(Child);
+
+impl Shell {
+    pub fn standing_in(dir: &Path) -> Shell {
+        let mut sleep = Command::new("/bin/sleep");
+        sleep.arg("600").current_dir(dir).stdin(Stdio::null());
+        Shell(sleep.spawn().unwrap())
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

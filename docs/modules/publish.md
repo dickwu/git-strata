@@ -856,7 +856,7 @@ T2 的 `catch_up_with_preview` 在登记或更新目标并释放仓库锁后、�
 
 - **`MovePolicy::{Explicit, Auto, Agent}`**：`after_publish`、`rebase_replayed` 与 daemon 的追赶走 `Auto`；rollout 与显式 move 仍是 `Explicit`。`Auto` 的门：G0 状态；G1 整个工作区根的 `open_files`；G2 按 ActivityScope 的元数据遍历（跳过依赖目录与移动会改名带走的种子缓存，后者只看最上面两层；保留 tracked 文件与嵌套 seed cache），`quiet_secs` 内有写或扫描中变了 → 推迟；G3 `rebase_preview`（`PreviewBlobs`，不写 store），非 regenerable 的冲突 → 推迟；G4 在锁里：从 BeforeRollout checkpoint 重算冲突、`begin_move` 同一事务写 `move_activity` 基线、第 14 步再走一遍 G2 与 `open_files_many`（`Busy` + `auto_deferred` → `Deferred`）、交换后 Phase F 发现迟到的写就写通知并保留旧树。任何门不过都是 `RebaseReport::Deferred{reason, detail, proposal}`，从不强挪。
 - **C2**：`deps_changed = "move_source"`（缺省）且新依赖键不同时，先在锁里记下依赖提案（提升的草稿，否则 Main old→n；目标 commit 不是主干的 tip 时同 §5.8 第 4 步，不登记），再只把源码挪到（发布的树，旧依赖集），不安装、不预热；`Moved{deps_pending}`，发布报告 JSON 带漂移提示。`wait` = 原来的 `Waiting`。
-- **`rebase_pending`**（pending.rs）：`record_publish` 事务里写计划（planned_*），`commit_into` 成功后在仓库锁里提升；按可达性解决（含提交后失败的 `publish_unfinished`）；daemon 启动与 replay 开始时在仓库锁里重建；推迟以 `UPDATE … WHERE rev` 更新；`finish_move` 事务里消费。追赶 `catch_up`：每仓库不等锁，退避 quiet·2^(k−1)，封顶 30 min；过期的目标 `discard_pending_target`；运行中的发布 → `busy`。每一行由 `Pace::turn` 带着让路标志执行：尝试前标志已举起就不尝试，移动在换入之前遇到它就撤回；结果都是 `CatchUp::Yielded`，行原样保留，不计尝试，也不退避（daemon.md “Catch-up gives way to user work”）。没有人在用的会话（`Pace::in_use` 为假）不跟随 main，即 `source` 为 `main` 的行不尝试移动：结果是 `CatchUp::Idle`，这些行一次写成理由 `session_idle`、零次尝试；理由是 `conflicts` 的行不改，过期的目标照样丢弃。会话自己的发布和 replay 的副本（`publish`、`replay`）不论有没有人在用都照常移动（daemon.md “Sessions that nobody uses”）。
+- **`rebase_pending`**（pending.rs）：`record_publish` 事务里写计划（planned_*），`commit_into` 成功后在仓库锁里提升；按可达性解决（含提交后失败的 `publish_unfinished`）；daemon 启动与 replay 开始时在仓库锁里重建；推迟以 `UPDATE … WHERE rev` 更新；`finish_move` 事务里消费。追赶 `catch_up`：每仓库不等锁，退避 quiet·2^(k−1)，封顶 30 min；请求在等的移动（下文的 `needed`）每次只等一个 quiet，不加倍，理由是 `conflicts` 时除外；过期的目标 `discard_pending_target`；运行中的发布 → `busy`。每一行由 `Pace::turn` 带着让路标志执行，给谁让路由它按这一行的 `first_at` 与 `needed` 决定（`needed`：`source` 是 `replay`，而且工作区所在的 commit 不在发布目标也不在 main 上，`publish` 与 `sync` 在它移动之前都会拒绝）：尝试前标志已举起就不尝试，移动在换入之前遇到它就撤回，标志举起后才推迟、或推迟是因为有请求占着锁或正在发布这个会话，也一样；要让路的移动不再开始建造基线，已开始的建造会做完。结果都是 `CatchUp::Yielded`，行原样保留，不计尝试，也不退避（daemon.md “Catch-up gives way to user work”）。没有人在用的会话（`Pace::in_use` 为假）不跟随 main，即 `source` 为 `main` 的行不尝试移动：结果是 `CatchUp::Idle`，这些行一次写成理由 `session_idle`、零次尝试；理由是 `conflicts` 的行不改，过期的目标照样丢弃。会话自己的发布和 replay 的副本（`publish`、`replay`）不论有没有人在用都照常移动（daemon.md “Sessions that nobody uses”）。
 - **旧树保留**（old_tree.rs `collect_old_tree`）：有通知或缺基线 → 保留；被持有则重置计数；两次相隔 Q 的干净检查才退役；保留的 Auto 旧树重新排队。
 
 ### Main-sync and O7
@@ -948,7 +948,9 @@ One combination does not catch up by itself. With `sync.deps = "apply"` and
 replay's copy). Once main has gone on to another deps set, nothing installs the
 target's own set. If nobody had installed it before, the session stays on its old
 base until it runs `git-strata sync`, which goes to main's tip, or until somebody
-approves the tip's proposal.
+approves the tip's proposal. Neither works for a session whose commit a push replaced:
+both refuse to leave a commit that is not on main. There a person approves a
+`sync --accept-diverged` (`pending::replay_fix`).
 
 C3 precedes C2: Auto + apply + a sealed target + the rollout classifier's
 OwnChange/Drift checks moves the full `(tree, new deps)` through G0–G4.
@@ -989,8 +991,13 @@ workspace head must be an ancestor of B **or** main_tip. Its checkpoint baseline
 tree must equal tree_of(ws.head); deps-only switches and equal-tree commits
 pass. A changed tree returns `HeadMoved baseline_moved` with a literal rerun
 command. An unacceptable head returns `InvalidInput base_not_on_main`, capped
-base-only history, and a human hand-off. Plan and full-group preflight run this
-gate before any per-repo Touch ID prompt; the locked gate rechecks after fetch.
+base-only history, and a human hand-off. If a push replaced that head, nobody has to
+recover anything and the fix is another one (`pending::replay_fix`): to wait for the
+daemon's move to the copy, to push the copy first if the repo pushes and origin does not
+have it, or to have a person approve a `sync --accept-diverged` where the daemon cannot
+make that move (daemon.md, "Catch-up gives way to user work"). Plan
+and full-group preflight run this gate before any per-repo Touch ID prompt; the
+locked gate rechecks after fetch.
 B may be a leading publish-chain top, including split publish branches.
 
 Cold/stale-ref preflight: before inserting an intent row, a missing B or a

@@ -138,6 +138,9 @@ steps! {
     Regenerated,
     /// The session's base is not on main any more.
     BaseDiverged,
+    /// A push replaced the session's base, and something keeps the daemon from
+    /// moving it to the copy.
+    SyncToCopy,
     SwitchDeps,
     Approve,
     /// Approve again after an install failed.
@@ -189,6 +192,10 @@ impl Step {
         let session = at.session.as_ref().map_or("", SessionId::as_str);
         let repo = at.repo.as_ref().map_or("", RepoName::as_str);
         let proposal = at.proposal.map_or(0, ProposalId::get);
+        let sync = || {
+            let repo = at.repo.as_ref()?;
+            Some(strata_session::cwd::sync_command(session, repo, &[]))
+        };
         let push = || Some(format!("git-strata push {repo}"));
         let approve = || Some(format!("git-strata deps approve {proposal}"));
         let discard = || Some(format!("git-strata rm --session {session} --discard"));
@@ -349,18 +356,14 @@ impl Step {
             ),
             Step::Sync => (
                 SessionAgent,
-                at.repo
-                    .as_ref()
-                    .map(|repo| strata_session::cwd::sync_command(session, repo, &[])),
+                sync(),
                 "merges main into the workspace; leave its directory first, the workspace is replaced",
             ),
             Step::SyncIdle => (
                 SessionAgent,
-                at.repo
-                    .as_ref()
-                    .map(|repo| strata_session::cwd::sync_command(session, repo, &[])),
-                "leave it as long as nobody uses the session: the daemon merges main within a minute or so of its next \
-                 use. To have it at once, leave the workspace first, it is replaced",
+                sync(),
+                "leave it as long as nobody uses the session: the daemon merges main soon after its next use. To have \
+                 it at once, leave the workspace first, it is replaced",
             ),
             Step::Resolved => (
                 SessionAgent,
@@ -378,6 +381,13 @@ impl Step {
                 None,
                 "settle the repo's publish chain first (its chain check). A replay by git-strata push moves this \
                  session too; after git-strata chain, tell its agent to run sync with --accept-diverged",
+            ),
+            Step::SyncToCopy => (
+                Human,
+                sync().map(|sync| format!("{sync} --accept-diverged")),
+                "a push replaced the commit that the workspace is based on, and the daemon cannot move it to the copy: \
+                 evidence.cause says why. Main has the copy, with all of that commit, so this drops nothing. If it \
+                 reports conflicts, the session's agent settles them, with --accept-diverged in that call too",
             ),
             Step::SwitchDeps => (
                 SessionAgent,
@@ -609,7 +619,8 @@ mod tests {
     }
 
     /// An agent only gets what may be run anywhere; what changes a session is
-    /// for that session's agent, and everything else is the human's.
+    /// for that session's agent, and everything else is the human's. So is a sync
+    /// that leaves commits.
     #[test]
     fn an_agent_is_only_given_what_it_may_run() {
         let anywhere = [
@@ -627,7 +638,9 @@ mod tests {
             let run = next.run.as_deref().unwrap_or("nothing");
             let by = if anywhere.contains(&run) {
                 By::Agent
-            } else if its_own.iter().any(|c| run.starts_with(c)) {
+            } else if its_own.iter().any(|c| run.starts_with(c))
+                && !run.contains("--accept-diverged")
+            {
                 By::SessionAgent
             } else {
                 By::Human

@@ -1173,15 +1173,41 @@ good when
 - a request queues for a lock that the move holds: its repo's lock, or its
   session's place, also for another repo of that session
   (`locks::with_yield_to_requests`). The daemon's own work that queues there
-  waits, because a move costs too much to start over for it;
+  waits, because a move costs too much to start over for it. So does a checkpoint
+  that is not part of a publish: an agent's hook sends one after every command, and
+  the move would never be made while the agent is at work;
 - a `publish`, `publish_plan`, `publish_prepare`, `publish_execute`, `push` or
   `sync` (not `sync --check`) is admitted, whatever repo it names
-  (`Background::stop_flag`): the volume makes one clone at a time, so a move of
-  another repo slows it down as well. No move starts while one of them runs.
-  Two of them do not count: one that waits for a human's confirmation, and one
-  older than `USER_WORK_FIRST` (10 min), since a request that hangs must not
-  keep every session behind;
-- a drain, its soft phase or handover parking begins.
+  (`Background::move_flag`): clones on one volume slow each other down (apfs.md
+  §5.9), so a move of another repo holds it up as well. No move starts while one of
+  them runs. One that waits for a human's confirmation does not count until it has
+  that;
+- a publish of the move's own checkout is admitted, even if it waits for a human.
+  Its checkpoint names the base that it was made on, so after the move it would be
+  refused, and the human would have confirmed it in vain. The run of a plan
+  (`publish_execute`) is left out, because a plan stands when its workspace follows
+  main (publish.md, "A move is no edit");
+- a drain, its soft phase or handover parking begins, or the daemon ends. The
+  pass ends then too.
+
+Somebody always publishes somewhere, which must not keep a session behind for
+good. So publishes and syncs elsewhere stop the move of a checkout only while it
+has been behind (`first_at`) for less than `OTHERS_FIRST` (10 min), which is well
+within the time that a session counts as in use (below). In short, for a move of a
+checkout that has been behind for less than that, for one that has been behind for
+longer, and for one that a request needs (below):
+
+| What comes | Less than 10 min | Longer | Needed |
+| --- | --- | --- | --- |
+| a publish or a sync elsewhere | stops it | no matter | no matter |
+| a publish of this checkout | stops it | stops it | waits for it |
+| a sync of this checkout | stops it | stops it | waits for it |
+| another request that queues for one of its locks | stops it | stops it | stops it, unless one that needs it waits already |
+| a checkpoint outside a publish, or the daemon's own work, that queues for one of its locks | waits for it | waits for it | waits for it |
+| a drain, the end of the daemon | stops it | stops it | stops it |
+
+What waits does so as behind any other writer: at most the lock wait for the first
+lock that it takes.
 
 The move looks at its flag before it writes its intent, between the steps of
 its preparation, at each directory it walks and once more before the swap
@@ -1190,9 +1216,67 @@ was never touched, the staging goes to the trash and the intent reads
 `Refused`. From the swap on it runs to its record, and the old tree is left to
 the old-tree worker. The outcome is `CatchUp::Yielded`: the pending row stays as
 it was, no attempt is counted and no backoff follows, so the next pass starts
-the move over. A base that is being built is finished, since every session that
-moves to that main needs it. The main-edit previews before the moves stop the
-same way.
+the move over. The same goes for a try that finds a request at work already: one
+that holds one of the locks, or that publishes the session. The main-edit previews
+before the moves stop for every publish and sync, however long a session has been
+behind. They only warn early, and a later pass makes them.
+
+A base that is being built is finished, since every session that moves to that
+main needs it, but none is begun for a move that is to give way. Its registration
+clones the dependencies under the repo's lock (8 to 18 s were seen), so a request
+for that repo may wait for this, once for each new main. A publish of another repo
+waits for no lock then, but shares the disk with it.
+
+**A move that a request needs.** A push that replays the chain replaces commits
+that checkouts are based on. Such a checkout (its row's `source` is `replay`, and its
+commit is on neither the publish target nor main) has to get onto the copy first:
+until then `publish` refuses it with `base_not_on_main` and `sync` with
+`base_diverged`. If its move gave way to one of them, that request would get the
+error, and so would the next. So the requests that need this very checkout wait
+for the move, and once one does, the move is finished, whoever else comes, even if
+that request has given up by then (`locks::with_yield_to_others`,
+`locks::request_checkouts`). They are `sync`, `publish`, `publish_plan`,
+`publish_prepare` and the `BeforePublish` checkpoint that the CLI takes before those
+three. To any other request that queues for one of its locks the move gives way as
+ever, but publishes and syncs elsewhere do not stop it.
+
+They can only wait for a move that has its locks. While it still checks the workspace
+or builds the new base, it has none, and a request is refused as ever. So is one that
+comes before the pass has got to that checkout, and one that began on the old base. A
+pass makes the needed moves first. While the session publishes it begins none: that
+publish moves the session too.
+
+Nobody has anything to recover then, so `detail.fix` says what helps
+(`strata_publish::pending::replay_fix`):
+
+- **To wait** (the text starts with `wait:`). Like every move of the daemon this one
+  needs a quiet workspace: nothing written there for `rebase.quiet_secs`, and no process
+  in it. The user leaves it alone for a few minutes and runs the same command again. When
+  the pass tries this move and cannot make it, it tries again after one such period. The
+  wait does not double each time, as it does for a session that is only behind main.
+- **To push**, if the push replaced the commit but could not send the copy. In a repo
+  that pushes (`publish.push`) no pass moves the checkout before the copy is on origin,
+  so somebody has to run `git-strata push`.
+- **To approve a `sync --accept-diverged`**, if no wait helps. The session changed what
+  main has changed too (reason `conflicts`; the waits between the tries do double here,
+  until one of those files changes), or the copy has other dependencies and
+  `rebase.deps_changed` is `wait` (`deps_changed`). The text for waiting names the same
+  way out, for when three tries did not help, or when a program has to stay in the
+  workspace, such as the agent itself. This sync drops nothing, because main has the
+  copy, with all of the replaced commit. It reports conflicts as any `sync` does. The
+  workspace is still on the replaced commit then, so the call that resolves them needs
+  the flag as well. An agent never passes the flag before a person has approved it.
+
+`sync` goes to main's tip. It does not get to the copy if the repo does not follow main,
+if it publishes to another branch, or if main's tip does not have the copy. The daemon
+alone can make the move there, and the text says what lets it: for `conflicts` to keep
+the session's version of those files somewhere else until the workspace has moved, for
+`deps_changed` to set `rebase.deps_changed = "move_source"`. There is no way out for a
+program that has to stay in such a workspace.
+
+A publish of several repos takes a checkpoint of each first, one after the other, and
+the one of another repo stops the move like any request. Then this refusal follows as
+well.
 
 `publish_plan` never queues behind a writer, but it waits for a catch-up holder
 (`Locks::try_repo_yielded`), at most the lock wait. Behind any other holder, or
@@ -1203,8 +1287,11 @@ repo lock for short steps only. A gc (each repo's first one after a start, then
 the one in the reconcile pass) holds it for its whole run, which can take
 minutes, and a request for that repo waits for it.
 
-Tests: `tests/catch_up_yield.rs`, `tests/unit/stop_flag.rs` and, in
-`tests/locks.rs`, `a_move_gives_way_to_a_request_and_not_to_background_work` and
+Tests: `tests/catch_up_yield.rs` here and in `strata-publish`,
+`tests/unit/stop_flag.rs` and, in `tests/locks.rs`,
+`a_move_gives_way_to_a_request_and_not_to_background_work`,
+`a_checkpoint_waits_for_a_move_unless_it_is_for_a_publish`,
+`a_move_is_finished_for_the_request_that_needs_it` and
 `a_plan_waits_for_a_move_and_for_nothing_else`.
 
 ### Sessions that nobody uses

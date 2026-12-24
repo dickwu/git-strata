@@ -247,22 +247,17 @@ fn catch_up_skips_the_repo_when_its_lock_is_busy() {
     assert_eq!(pending(&fx, &b).unwrap().attempts, 1, "nothing attempted");
 }
 
+/// The publish moves the session itself, so this is no attempt.
 #[test]
-fn catch_up_defers_a_session_with_a_running_publish() {
+fn catch_up_leaves_a_session_with_a_running_publish() {
     let fx = fx(0);
     let (b, _p) = deferred_b_quiet0(&fx);
     let c = fx.checkpoint(&b, "tool");
     let gb = group(vec![batch(&b, "tool", c.id, &["later.txt"])]);
     fx.store().record_publish(&gb, SystemTime::now()).unwrap();
-    let before = fx.base_of(&b, "tool");
-    match of(&pass(&fx, &cfg(&fx, 0), SystemTime::now()), &b) {
-        CatchUp::Attempted(RebaseReport::Deferred { reason, detail, .. }) => {
-            assert_eq!(reason, "busy");
-            assert_eq!(detail["publishing"], true, "{detail}");
-        }
-        c => panic!("{c:?}"),
-    }
-    assert_eq!(fx.base_of(&b, "tool"), before);
+    let before = (fx.base_of(&b, "tool"), pending(&fx, &b));
+    assert_eq!(of(&pass(&fx, &cfg(&fx, 0), SystemTime::now()), &b), CatchUp::Yielded);
+    assert_eq!((fx.base_of(&b, "tool"), pending(&fx, &b)), before);
 }
 
 #[test]

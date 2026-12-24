@@ -1,8 +1,32 @@
-//! `Background::stop_flag`: when a background move gives way to user work.
+//! `Background::move_flag`: which requests stop a background move as they come
+//! in.
 
 use super::*;
 
 const PLAN: &str = "plan-abcdefgh";
+const MINE: &str = "s-aaaaaaaa";
+const OTHER: &str = "s-bbbbbbbb";
+
+/// What stops a move of `MINE`: one that is a little behind, one that has been
+/// for long, and one that `publish` and `sync` need.
+const KINDS: [fn() -> StoppedBy; 3] = [behind, long_behind, needed];
+
+fn behind() -> StoppedBy {
+    StoppedBy::UserWork(Some(tool_of(MINE)))
+}
+
+fn long_behind() -> StoppedBy {
+    StoppedBy::OwnPublish(tool_of(MINE))
+}
+
+fn needed() -> StoppedBy {
+    StoppedBy::Nothing
+}
+
+fn tool_of(session: &str) -> Checkout {
+    let session = SessionId::try_from(session.to_owned()).unwrap();
+    (session, RepoName::try_from("tool".to_owned()).unwrap())
+}
 
 fn request(method: &str, params: Value) -> Request {
     let frame = json!({ "id": 1, "method": method, "params": params });
@@ -15,7 +39,21 @@ fn admit(drain: &Drain, method: &str, params: Value) -> Write {
 }
 
 fn sync(drain: &Drain) -> Write {
-    admit(drain, "sync", json!({ "session": "s-aaaaaaaa" }))
+    admit(drain, "sync", json!({ "session": OTHER }))
+}
+
+/// The requests of a publish of `session`'s `tool`, the cli's checkpoint first.
+fn publish_of(session: &str) -> [(&'static str, Value); 4] {
+    let batch = json!({ "session": session, "repo": "tool", "checkpoint": 1, "paths": ["a"] });
+    let group = json!({ "group": { "id": 0, "batches": [batch] } });
+    let before = json!({ "kind": "BeforePublish" });
+    let checkpoint = json!({ "session": session, "repo": "tool", "reason": before, "paths": [] });
+    [
+        ("checkpoint", checkpoint),
+        ("publish_plan", group.clone()),
+        ("publish_prepare", group.clone()),
+        ("publish", group),
+    ]
 }
 
 fn up(flag: &AtomicBool) -> bool {
@@ -26,41 +64,42 @@ fn up(flag: &AtomicBool) -> bool {
 fn a_publish_and_a_sync_stop_a_move_for_good() {
     let drain = Drain::default();
     let pass = drain.background("catch_up").unwrap();
-    let group = json!({ "group": { "id": 0, "batches": [] } });
+    let [_, plan, prepare, publish] = publish_of(OTHER);
     for (method, params) in [
-        ("sync", json!({ "session": "s-aaaaaaaa" })),
-        ("publish", group.clone()),
-        ("publish_plan", group.clone()),
-        ("publish_prepare", group),
+        ("sync", json!({ "session": OTHER })),
+        publish,
+        plan,
+        prepare,
         ("publish_execute", json!({ "plan": PLAN })),
         ("push", json!({ "repo": "tool", "shown": null })),
     ] {
-        let running = pass.stop_flag();
+        let running = pass.move_flag(behind());
         assert!(!up(&running), "before {method}");
         let write = admit(&drain, method, params);
         assert!(up(&running), "{method}");
-        assert!(up(&pass.stop_flag()), "none starts during {method}");
+        assert!(up(&pass.move_flag(behind())), "none starts during {method}");
         drop(write);
         assert!(up(&running), "what {method} stopped starts over");
     }
-    assert!(!up(&pass.stop_flag()), "the next one runs");
+    assert!(!up(&pass.move_flag(behind())), "the next one runs");
 }
 
 #[test]
 fn other_requests_leave_a_move_alone() {
     let drain = Drain::default();
     let pass = drain.background("catch_up").unwrap();
-    let running = pass.stop_flag();
-    let checkpoint = json!({
-        "session": "s-aaaaaaaa", "repo": "tool", "reason": { "kind": "BeforePublish" }, "paths": []
+    let running = pass.move_flag(behind());
+    let [(_, publishes_another), ..] = publish_of(OTHER);
+    let after_command = json!({
+        "session": MINE, "repo": "tool", "reason": { "kind": "ToolCall", "id": "1" }, "paths": []
     });
-    let check = json!({ "session": "s-aaaaaaaa", "check": true });
     let _writes = [
-        admit(&drain, "checkpoint", checkpoint),
-        admit(&drain, "sync", check),
+        admit(&drain, "checkpoint", publishes_another),
+        admit(&drain, "checkpoint", after_command),
+        admit(&drain, "sync", json!({ "session": MINE, "check": true })),
         admit(&drain, "config_reload", json!({})),
     ];
-    assert!(!up(&running) && !up(&pass.stop_flag()));
+    assert!(!up(&running) && !up(&pass.move_flag(behind())));
 }
 
 /// While a human decides, nothing waits for the move. The answer does.
@@ -70,39 +109,88 @@ fn a_publish_that_waits_for_a_human_lets_a_move_run() {
     let pass = drain.background("catch_up").unwrap();
     let write = sync(&drain);
     let before = write.set_phase(Phase::Confirming).unwrap();
-    let running = pass.stop_flag();
+    let running = pass.move_flag(behind());
     assert!(!up(&running));
     write.set_phase(before);
     assert!(up(&running));
 }
 
+/// The checkpoint that is published is on the base the checkout has now. So it
+/// stays on that until the publish is over, however long a human takes to decide.
 #[test]
-fn a_request_that_hangs_does_not_hold_moves_back_for_good() {
+fn a_publish_keeps_its_own_checkout_where_it_is() {
     let drain = Drain::default();
     let pass = drain.background("catch_up").unwrap();
-    let write = sync(&drain);
-    assert!(up(&pass.stop_flag()));
-    let row = |state: &mut State| {
-        let row = state.inflight.get_mut(&write.id).unwrap();
-        row.started_at -= USER_WORK_FIRST;
-    };
-    row(&mut drain.state());
-    assert!(!up(&pass.stop_flag()));
+    for kind in [behind, long_behind] {
+        for (method, params) in publish_of(MINE) {
+            let running = pass.move_flag(kind());
+            assert!(!up(&running), "before {method}");
+            let write = admit(&drain, method, params);
+            assert!(up(&running), "{method}");
+            write.set_phase(Phase::Confirming);
+            assert!(up(&pass.move_flag(kind())), "none starts during {method}");
+            drop(write);
+            assert!(!up(&pass.move_flag(kind())), "after {method}");
+        }
+    }
+}
+
+/// One has waited long enough. Without the other its session cannot publish.
+#[test]
+fn some_moves_do_not_give_way_to_work_elsewhere() {
+    for kind in [long_behind, needed] {
+        let drain = Drain::default();
+        let pass = drain.background("catch_up").unwrap();
+        let running = pass.move_flag(kind());
+        let _writes = publish_of(OTHER).map(|(method, params)| admit(&drain, method, params));
+        let write = sync(&drain);
+        let before = write.set_phase(Phase::Confirming).unwrap();
+        write.set_phase(before);
+        assert!(!up(&running) && !up(&pass.move_flag(kind())));
+    }
 }
 
 #[test]
-fn a_drain_stops_a_move_for_good() {
+fn a_move_that_a_publish_needs_is_finished_for_it() {
     let drain = Drain::default();
     let pass = drain.background("catch_up").unwrap();
-    let running = pass.stop_flag();
-    let prepare = |on: bool| {
-        let params = serde_json::from_value(json!({ "prepare": on })).unwrap();
-        drain.command(&params, Vec::new, |_| true).unwrap();
-    };
-    prepare(true);
-    assert!(up(&running) && up(&pass.stop_flag()));
-    prepare(false);
-    assert!(up(&running) && !up(&pass.stop_flag()));
+    let running = pass.move_flag(needed());
+    let _writes = publish_of(MINE).map(|(method, params)| admit(&drain, method, params));
+    assert!(!up(&running) && !up(&pass.move_flag(needed())));
+}
+
+#[test]
+fn a_drain_stops_every_move_for_good() {
+    for kind in KINDS {
+        let drain = Drain::default();
+        let pass = drain.background("catch_up").unwrap();
+        let running = pass.move_flag(kind());
+        let prepare = |on: bool| {
+            let params = serde_json::from_value(json!({ "prepare": on })).unwrap();
+            drain.command(&params, Vec::new, |_| true).unwrap();
+        };
+        prepare(true);
+        assert!(up(&running) && up(&pass.move_flag(kind())));
+        prepare(false);
+        assert!(up(&running) && !up(&pass.move_flag(kind())));
+    }
+}
+
+/// Without a drain before it, as on SIGTERM.
+#[test]
+fn the_end_of_the_daemon_stops_every_move() {
+    let drain = Drain::default();
+    let pass = drain.background("catch_up").unwrap();
+    let flags = || KINDS.map(|kind| pass.move_flag(kind()));
+    let running = flags();
+    assert!(!pass.should_yield());
+    drain.finish_serving(false);
+    assert!(
+        running.iter().all(|flag| up(flag)),
+        "what is under way ends"
+    );
+    assert!(flags().iter().all(|flag| up(flag)), "none starts");
+    assert!(pass.should_yield(), "no other repo has its turn");
 }
 
 #[test]
@@ -110,9 +198,9 @@ fn flags_of_finished_moves_are_forgotten() {
     let drain = Drain::default();
     let pass = drain.background("catch_up").unwrap();
     for _ in 0..3 {
-        drop(pass.stop_flag());
+        drop(pass.move_flag(behind()));
     }
-    assert_eq!(drain.state().stop_flags.len(), 1);
+    assert_eq!(drain.state().moves.len(), 1);
     let _write = sync(&drain);
-    assert!(drain.state().stop_flags.is_empty());
+    assert!(drain.state().moves.is_empty());
 }

@@ -736,7 +736,26 @@ acknowledgement even when the session is up to date.
 Your own work goes before the catch-up. A catch-up move stops when a publish,
 a push or a sync starts, in any repo, or when another command needs its
 session or its repo. A later pass starts it again. Only a move that already
-puts its new tree in place is finished first, which takes a moment.
+puts its new tree in place is finished first, which takes a moment. Work in other
+repos does not keep a session behind for good: after ten minutes its move stops
+only for commands that need its session or its repo. Two things are different:
+
+- An agent's hook takes a checkpoint after every command. That waits for a move
+  instead of stopping it, or the move would not be made while the agent works.
+- If a push replaced the commit that a checkout is based on, `publish` and `sync`
+  refuse that checkout until the daemon has moved it to the copy. If that move has
+  begun on the workspace, they wait for it. If not, `detail.fix` says what to do.
+  Mostly that is to leave the workspace alone for a few minutes and to try again. If
+  the push did not get through, it is another `git-strata push`. Where the daemon
+  cannot make the move, it is your consent to a `sync --accept-diverged`: the session
+  changed what main has changed too, the copy has other dependencies (only with
+  `rebase.deps_changed = "wait"`), or a program has to stay in the workspace. The fix
+  names that sync only if main has the copy, so it loses nothing. If it reports
+  conflicts, the call that resolves them needs `--accept-diverged` as well.
+
+While a publish waits for your approval, its checkouts stay where they are. A
+[plan](#strict-publish-plans) does not need that: a workspace that has moved onto a
+newer main is no difference to it.
 
 **Sessions that nobody uses stay where they are.** Moving a session costs disk
 time that your own work needs, and a paused session gains nothing from it. So the
@@ -752,8 +771,8 @@ base, however far main goes, and you can see which ones those are:
 - `doctor` reports each as `session_idle`, with the number of commits.
 
 The next such command, or `git-strata mark --session S active`, puts the session
-back in use, and the catch-up moves it like any other, usually within a minute or
-two. `sync` moves it at once. Only looking at a session (`status`, `diff`, the
+back in use, and the catch-up moves it like any other, usually within a few
+minutes. `sync` moves it at once. Only looking at a session (`status`, `diff`, the
 app) does not count, and neither does a `session exec` that finds its port still
 reserved. After a longer break, `sync` before you publish: checks that need a
 sibling repo use this session's own copy of it.
@@ -1714,7 +1733,7 @@ staging directory left behind as `PublishStagingLeft` until it is gone
 | `InvalidInput` (`config_not_applied`) | apply the current file with `config reload` before `config relax` |
 | `Conflict` (publish) | fix and rerun the same publish (above); `move_conflict` first needs `cd ~ && git-strata sync --session S --repo R --resolved PATH` (or `--keep PATH`), with the report's target/generation when required |
 | `Conflict` (`sync_conflict`) | resolve every reported path with `cd ~ && git-strata sync --session S --repo R --resolved PATH` (or `--keep PATH`) and the supplied target/generation; see the [agent workflow](skills/git-strata/sync.md) |
-| `Conflict` (`base_diverged`) | stop and ask the human to recover the chain; never accept divergence on your own |
+| `Conflict` (`base_diverged`) | with a `detail.fix`, a push replaced the commit: do what it says (mostly wait a few minutes, while the daemon moves the session by itself), then rerun. Otherwise stop and ask the human to recover the chain; never accept divergence on your own |
 | `Conflict` (`merge_conflicts`) | nothing was [merged](#merging-a-fork); make each path of `detail.repos.<repo>.conflicts` the same in both sessions, or undo it in one, and merge again |
 | `Conflict` (`assigned`) | another session owns the path; do not retry |
 | `NoMatch` | a `--from` path is not checkpointed; checkpoint, rerun |

@@ -15,7 +15,7 @@ use strata_store::{
     PendingChange, PendingSource, PublishPhase, RebasePending, RefOp, RefOutcome, ReplayPlan,
     SESSION_IDLE, Store,
 };
-use strata_types::{BaseGen, Code, CommitOid, RepoName, SessionId, TreeOid};
+use strata_types::{BaseGen, Code, CommitOid, RepoConfig, RepoName, SessionId, TreeOid};
 
 use crate::rebase::{Attempt, MovePolicy, RebaseReport, deferred};
 use crate::{Ctx, Result, anchor_ref, chain_ref};
@@ -442,7 +442,7 @@ pub fn attempt(ctx: &Ctx, row: &RebasePending, policy: MovePolicy) -> Result<Opt
     };
     // Rule 5 [Codex P2 B5]: a target that must reach the tracking ref
     // first (a failed publish's commit, a replay's copy) waits for T2.
-    if needs_push(ctx, row, &head) {
+    if needs_push(Scope::of(ctx), ctx.cfg, row, &head) {
         return Ok(None);
     }
     let s = &row.session;
@@ -509,11 +509,12 @@ pub enum CatchUp {
 
 /// How the daemon paces T2 beside its other work. `()` has no other work.
 pub trait Pace {
-    /// Runs one row's turn `f` with the flag that makes the row's attempt
-    /// give way: up before the attempt, none is made; up during it, a move
-    /// that has not reached its swap is taken back, and one that has runs on
-    /// to its record.
-    fn turn(&self, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
+    /// Runs `f`, the turn of `row`, with the flag that makes its attempt give
+    /// way: up before the attempt, none is made; up during it, a move that has
+    /// not reached its swap is taken back, and one that has runs on to its
+    /// record. Without a call of `f` the whole turn gives way. The move is
+    /// `needed` if `publish` and `sync` refuse the checkout until it is made.
+    fn turn(&self, _row: &RebasePending, _needed: bool, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
         f(&Arc::default());
     }
 
@@ -572,8 +573,9 @@ fn stale(
 /// re-checks: the row's rev and target unchanged, no running publish of the
 /// session, the workspace still on the row's `from`, the target reachable.
 /// Lifecycle Active is G0, run again under the locks by `Auto`. A `Busy`
-/// (a lock, the base build) defers the row with reason `busy`; one that
-/// `stop` ended records nothing.
+/// (a lock, the base build) defers the row with reason `busy`. It records
+/// nothing if the attempt was ended by `stop`, or if a request was there first:
+/// that is no reason to put the session off.
 fn attempt_t2(
     ctx: &Ctx,
     row: &RebasePending,
@@ -623,18 +625,29 @@ fn attempt_t2(
         at,
     )) {
         Ok(r) => r,
-        Err(e) if strata_session::stopped(&e) => return Ok(CatchUp::Yielded),
         Err(e) if e.code == Code::Busy => deferred(
             "busy",
             json!({ "message": e.message, "detail": e.detail.unwrap_or(Value::Null) }),
         ),
         Err(e) => return Err(e),
     };
+    if let RebaseReport::Deferred { reason, detail, .. } = &r
+        && reason == "busy"
+        && (stop.load(Ordering::SeqCst) || by_a_request(detail))
+    {
+        return Ok(CatchUp::Yielded);
+    }
     note_outcome(ctx, row, &r);
     if matches!(r, RebaseReport::Moved { .. }) {
         crate::rebase::observe_after(ctx, s, &g, head);
     }
     Ok(CatchUp::Attempted(r))
+}
+
+/// What kept a move `busy` is a request: it holds the lock, or it publishes the
+/// session.
+fn by_a_request(busy: &Value) -> bool {
+    busy["publishing"] == true || busy["detail"]["holder_origin"] == "request"
 }
 
 /// T2 (§1.6) for `ctx.repo` at `now`: first, as its own short step under
@@ -673,12 +686,14 @@ pub fn catch_up_with_preview(
     if let Some(p) = prepared {
         preview(&p);
     }
-    let rows: Vec<RebasePending> = ctx
+    let mut rows: Vec<RebasePending> = ctx
         .store
         .rebase_pending(None)?
         .into_iter()
         .filter(|r| r.repo == *ctx.repo && r.head.is_some())
         .collect();
+    // Requests can be refused until one of these is made.
+    rows.sort_by_key(|r| r.source != PendingSource::Replay);
     let waits = |r: &RebasePending| r.source == PendingSource::Main && !pace.in_use(&r.session);
     let (left, rows): (Vec<_>, Vec<_>) = rows.into_iter().partition(waits);
     let mut out = leave(ctx, left, pace);
@@ -687,11 +702,93 @@ pub fn catch_up_with_preview(
         let mut done = Ok(CatchUp::Idle);
         if !waits(&row) {
             done = Ok(CatchUp::Yielded);
-            pace.turn(&mut |stop| done = catch_up_row(ctx, &row, now, stop));
+            let needed = is_needed(ctx, &row);
+            pace.turn(&row, needed, &mut |stop| {
+                done = catch_up_row(ctx, &row, needed, now, stop);
+            });
         }
         out.push((row.session, done));
     }
     Ok(out)
+}
+
+/// A push replaced the commit that the row's checkout is based on, so `publish`
+/// and `sync` refuse that checkout until it is on the copy. If it cannot be told
+/// whether they do, they may.
+fn is_needed(ctx: &Ctx, row: &RebasePending) -> bool {
+    row.source == PendingSource::Replay
+        && crate::gate::is_off_main(ctx, &row.session).unwrap_or(true)
+}
+
+/// What to do about a refusal of the commit that a checkout is based on, if a
+/// push has replaced that commit. Nobody has to recover anything then: the pass
+/// moves the checkout to the copy. But not before that is where it has to be
+/// ([`needs_push`]), and not if something is in the way that no wait removes.
+/// Then `sync` can do it, once a person has approved that it leaves the replaced
+/// commit, and if it gets to the copy at all.
+pub fn replay_fix(sc: Scope, cfg: &RepoConfig, session: &SessionId) -> Result<Option<String>> {
+    let row = sc.store.rebase_pending_of(session, sc.repo)?;
+    let Some(row) = row.filter(|r| r.source == PendingSource::Replay) else {
+        return Ok(None);
+    };
+    let repo = sc.repo;
+    let copy = row.head.as_deref().and_then(oid);
+    if copy.as_ref().is_some_and(|c| needs_push(sc, cfg, &row, c)) {
+        return Ok(Some(format!(
+            "ask the human to run git-strata push {repo}: a push replaced this commit, and the daemon moves {session}:{repo} to the copy only once that is on origin; rerun the same command after the push"
+        )));
+    }
+    let syncs = match (copy, strata_deps::main_tip(cfg, sc.git)?) {
+        (Some(copy), Some(tip)) if cfg.follow_main() => sc.git.is_ancestor(&copy, &tip)?,
+        _ => false,
+    };
+    let fix = if syncs {
+        fix_by_sync(&row, cfg.rebase.quiet_secs)
+    } else {
+        fix_by_waiting(&row, cfg.rebase.quiet_secs)
+    };
+    Ok(Some(fix))
+}
+
+/// [`replay_fix`] where `sync` goes to a commit that has the copy in it.
+fn fix_by_sync(row: &RebasePending, quiet: u64) -> String {
+    let (session, repo) = (&row.session, &row.repo);
+    let sync = strata_session::cwd::sync_command(session.as_str(), repo, &[]);
+    let approve = format!("ask the human to approve {sync} --accept-diverged");
+    let safe = "main has the copy, with all of the replaced commit, so that sync drops nothing. If it reports conflicts, resolve them with --accept-diverged in that call too";
+    let why = match row.reason.as_str() {
+        "conflicts" => format!(
+            "the session changed what main has changed too (git-strata sync --check --session {session} names the files)"
+        ),
+        "deps_changed" => "the copy has other dependencies".to_owned(),
+        _ => {
+            let wait = fix_by_waiting(row, quiet);
+            return format!(
+                "{wait}. If that does not help after three tries, or if a program has to stay in there, such as the agent itself, {approve}: {safe}"
+            );
+        }
+    };
+    format!(
+        "{approve}: a push replaced this commit, and the daemon does not move {session}:{repo} to the copy, because {why}; {safe}. Then rerun the same command"
+    )
+}
+
+/// [`replay_fix`] where only the daemon gets the checkout to the copy.
+fn fix_by_waiting(row: &RebasePending, quiet: u64) -> String {
+    let (session, repo) = (&row.session, &row.repo);
+    let copy = row.head.as_deref().unwrap_or("COPY");
+    let until = match row.reason.as_str() {
+        "conflicts" => format!(
+            "the files that main has changed too (git-strata sync --check --session {session} names them) are as in the copy. Save your version of them elsewhere, take the copy's (git show {copy}:PATH), leave the workspace alone until it has moved, make your changes again"
+        ),
+        "deps_changed" => "a person has set rebase.deps_changed to \"move_source\" for the repo, because the copy has other dependencies. After that leave the workspace alone for a few minutes".to_owned(),
+        _ => format!(
+            "nothing was written in that workspace for {quiet} s and no shell or program is in it. Leave it alone for a few minutes"
+        ),
+    };
+    format!(
+        "wait: a push replaced this commit, and the daemon moves {session}:{repo} to the copy by itself, once {until}, then rerun the same command (git-strata sync --check --session {session} says what the move waits for)"
+    )
 }
 
 /// The rows of sessions that nobody uses. Their moves wait for the next use
@@ -796,6 +893,7 @@ fn early_retry(
 fn catch_up_row(
     ctx: &Ctx,
     row: &RebasePending,
+    needed: bool,
     now: SystemTime,
     stop: &Arc<AtomicBool>,
 ) -> Result<CatchUp> {
@@ -808,12 +906,19 @@ fn catch_up_row(
     // A move that waits for forks is not attempted, but its row still goes once
     // there is nothing left to move to.
     let held = ctx.store.fixed_bases()?.holds(row);
-    let wait = backoff(ctx.cfg.rebase.quiet_secs, row.attempts);
+    // Requests are refused until a needed move is made, so its wait does not grow.
+    // Against a conflict no try helps, until `early_retry` sees that it has changed.
+    let attempts = if needed && row.reason != "conflicts" {
+        row.attempts.min(1)
+    } else {
+        row.attempts
+    };
+    let wait = backoff(ctx.cfg.rebase.quiet_secs, attempts);
     let waits = !held && now < row.last_at + wait;
     if waits && !early_retry(ctx, row, &tree, stop).unwrap_or(false) {
         return Ok(CatchUp::NotDue);
     }
-    if !held && needs_push(ctx, row, &head) {
+    if !held && needs_push(Scope::of(ctx), ctx.cfg, row, &head) {
         return Ok(CatchUp::Unpushed);
     }
     if let Some(dropped) = drop_stale(ctx, row, &head)? {
@@ -822,7 +927,8 @@ fn catch_up_row(
     if held {
         return Ok(CatchUp::NotDue);
     }
-    if stop.load(Ordering::SeqCst) {
+    // A publish of the session moves it too, and may take long: do not even begin.
+    if stop.load(Ordering::SeqCst) || publishing(ctx.store, &row.session)? {
         return Ok(CatchUp::Yielded);
     }
     attempt_t2(ctx, row, &head, tree, stop)
@@ -831,10 +937,8 @@ fn catch_up_row(
 /// Rule 5: `row`'s committed target `head` is not on the tracking ref yet
 /// while it must be. The requirement is the row's `unpushed` flag, which
 /// deferrals never clear (the transient `reason` is checked as well).
-fn needs_push(ctx: &Ctx, row: &RebasePending, head: &CommitOid) -> bool {
-    (row.unpushed || row.reason == "publish_unfinished")
-        && ctx.cfg.publish.push
-        && !pushed(Scope::of(ctx), head)
+fn needs_push(sc: Scope, cfg: &RepoConfig, row: &RebasePending, head: &CommitOid) -> bool {
+    (row.unpushed || row.reason == "publish_unfinished") && cfg.publish.push && !pushed(sc, head)
 }
 
 /// Records a non-move outcome of an attempt of `row` (rule 6).

@@ -23,13 +23,14 @@ use strata_overlay::{
 use strata_publish::strict::INTERRUPTED;
 use strata_search::{GrepOpts, Hit, OverlaySource, Search, Which};
 use strata_session::{Layout, SnapshotTrackers};
-use strata_store::PublishPhase;
+use strata_store::{PendingSource, PublishPhase, RebasePending};
 use strata_types::{
-    Action, AgentName, BaseGen, Code, CommitOid, ConfirmToken, RepoConfig, RepoName, RepoPath,
-    SessionId, SessionManifest, StrataError, WorkspaceState,
+    Action, AgentName, BaseGen, CheckpointReason, Code, CommitOid, ConfirmToken, RepoConfig,
+    RepoName, RepoPath, SessionId, SessionManifest, StrataError, WorkspaceState,
 };
 
 use crate::confirm_flow::{needs_confirm, recheck, require_validated};
+use crate::drain::StoppedBy;
 use crate::fetch_after::{alert_attach, report_guard_disabled};
 use crate::first_gc::FirstGc;
 use crate::locks::{self, RequestScope};
@@ -883,18 +884,42 @@ fn catch_up_loop(d: &Daemon<'_>, stop: &dyn Fn() -> bool) {
 /// skipped, else each row's session and outcome.
 pub type RepoCatchUp = Result<Vec<(SessionId, Result<strata_publish::pending::CatchUp>)>>;
 
+/// How long the work of others can keep a session behind.
+const OTHERS_FIRST: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
 /// What a user waits for comes before T2's moves. A move's flag goes up when a
-/// request queues for its session or its repo, when a publish or a sync of any
-/// repo comes in, and when a drain is requested. The row's next turn starts
-/// the move over. A session that is not in use does not follow main at all.
+/// request queues for its session or its repo (a checkpoint waits instead, see
+/// [`locks::with_yield_to_requests`]), when a publish or a sync of any repo comes
+/// in, and when a drain is requested. The row's next turn starts the move over.
+/// After [`OTHERS_FIRST`] a publish or a sync elsewhere no longer stops it. A
+/// session that is not in use does not follow main at all.
+///
+/// `publish` and `sync` refuse a checkout whose commit a push has replaced until it
+/// is moved. If that move gave way to them, they would be refused, however often
+/// they try. So they wait for it, and it does not give way to work elsewhere.
 struct UserFirst<'a> {
     core: &'a Core,
     pass: &'a crate::drain::Background,
+    now: SystemTime,
 }
 
 impl strata_publish::pending::Pace for UserFirst<'_> {
-    fn turn(&self, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
-        let stop = self.pass.stop_flag();
+    fn turn(&self, row: &RebasePending, needed: bool, f: &mut dyn FnMut(&Arc<AtomicBool>)) {
+        if self.pass.should_yield() {
+            return;
+        }
+        let checkout = (row.session.clone(), row.repo.clone());
+        if needed {
+            let stop = self.pass.move_flag(StoppedBy::Nothing);
+            locks::with_yield_to_others(stop.clone(), checkout, || f(&stop));
+            return;
+        }
+        let behind = self.now.duration_since(row.first_at).unwrap_or_default();
+        let stop = self.pass.move_flag(if behind < OTHERS_FIRST {
+            StoppedBy::UserWork(Some(checkout))
+        } else {
+            StoppedBy::OwnPublish(checkout)
+        });
         locks::with_yield_to_requests(stop.clone(), || f(&stop));
     }
 
@@ -954,11 +979,14 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
                 locks: &locks,
                 sessions: &d.sessions,
             };
-            let pace = UserFirst { core, pass: &pass };
+            let pace = UserFirst {
+                core,
+                pass: &pass,
+                now,
+            };
             let warm = |main: &strata_publish::main_follow::PreparedMain| {
-                strata_apfs::with_walk_stop(pass.stop_flag(), || {
-                    core.upstream.warm_edits(core, &deps, main)
-                })
+                let stop = pass.move_flag(StoppedBy::UserWork(None));
+                strata_apfs::with_walk_stop(stop, || core.upstream.warm_edits(core, &deps, main))
             };
             // Its steps between the moves are short, so a request waits for
             // them instead of being refused (`Locks::try_repo_yielded`).
@@ -1485,6 +1513,7 @@ impl<'d, 'a> Server<'d, 'a> {
 
     fn dispatch(&self, p: &Params) -> Result<Value> {
         let core = self.core();
+        locks::request_checkouts(published_by(p));
         match p {
             Params::New(p) => self.new_session(p.ticket.as_deref(), &p.repos, p.only, p.agent.clone(), &p.base, p.no_seed_caches),
             Params::Fork(p) => crate::fork::create(self.d, p),
@@ -3145,9 +3174,7 @@ impl Server<'_, '_> {
                 return;
             }
         };
-        let replayed = |r: &strata_store::RebasePending| {
-            r.repo == *repo && r.source == strata_store::PendingSource::Replay
-        };
+        let replayed = |r: &RebasePending| r.repo == *repo && r.source == PendingSource::Replay;
         for row in rows.into_iter().filter(replayed) {
             let Some(copy) = row
                 .head
@@ -3220,6 +3247,20 @@ pub(crate) fn published_json(repo: &RepoName, p: &strata_publish::Published) -> 
 
 /// A selector whose content has landed, with its `already_published` entry.
 type LandedSelector = (RepoPath, Value);
+
+/// The checkouts that a request publishes. The checkpoint that the cli takes of
+/// each before it publishes them counts too.
+pub(crate) fn published_by(p: &Params) -> Vec<(SessionId, RepoName)> {
+    match p {
+        Params::Checkpoint(p) if p.reason == CheckpointReason::BeforePublish => {
+            vec![(p.session.clone(), p.repo.clone())]
+        }
+        Params::Publish(p) => group_sources(&p.group),
+        Params::PublishPlan(p) => group_sources(&p.group),
+        Params::PublishPrepare(p) => group_sources(&p.group),
+        _ => Vec::new(),
+    }
+}
 
 /// Review-2 N1/N2: the group as `publish` will run it: each batch with the
 /// selectors whose content already landed dropped (`rerun_paths`), batches

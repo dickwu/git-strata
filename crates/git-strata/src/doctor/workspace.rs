@@ -339,14 +339,15 @@ impl Workspace {
     /// nobody uses the session. `sync` goes to main's tip at once, which is the
     /// top of the publish chain unless `pin_unpushed` is off. It refuses a
     /// workspace whose own commit is not in there, as after a push that replayed
-    /// that commit.
+    /// that commit. If the daemon cannot make that move either, a person has to
+    /// approve that `sync` does.
     fn move_due(&self, p: &RebasePending, head: &str, repo: &Repo, at: &Target) -> Check {
         let base = &self.shared.base;
         let head = CommitOid::try_from(head.to_owned()).ok();
-        let gets_there = |tip: &CommitOid| {
-            head.as_ref().is_some_and(|head| repo.has(tip, head)) && repo.has(tip, &self.ws.head)
-        };
-        let syncs = repo.cfg.follow_main() && repo.tip.as_ref().is_some_and(gets_there);
+        let on_main =
+            |commit: &CommitOid| repo.tip.as_ref().is_some_and(|tip| repo.has(tip, commit));
+        let gets_there = repo.cfg.follow_main() && head.as_ref().is_some_and(on_main);
+        let syncs = gets_there && on_main(&self.ws.head);
         let flags = base.pins.effective(&base.config, &self.name);
         let pushes = flags.map_or(repo.cfg.publish.push, |f| f.push);
         // As `strata_publish::pending` has it.
@@ -365,7 +366,13 @@ impl Workspace {
         }
         let stuck = strata_session::rebase_stuck(p, SystemTime::now());
         let reason = if stuck { "sync_stuck" } else { "sync_pending" };
-        let step = if syncs { Step::Sync } else { Step::Status };
+        let step = if syncs {
+            Step::Sync
+        } else if gets_there && ["conflicts", "deps_changed"].contains(&p.reason.as_str()) {
+            Step::SyncToCopy
+        } else {
+            Step::Status
+        };
         Check::warn(&self.object, SYNC, reason, step.next(at))
     }
 

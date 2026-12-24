@@ -19,6 +19,7 @@ use strata_types::stage::{self, Stage};
 use strata_types::{Code, RepoName, SessionId, StrataError};
 
 use crate::drain::{Phase, Write};
+use crate::rpc::Method;
 use crate::stages::Subject;
 use crate::{DaemonWarning, LockHold, Result};
 
@@ -41,8 +42,38 @@ pub enum Origin {
 #[derive(Clone, Debug)]
 struct YieldTo {
     flag: Arc<AtomicBool>,
-    /// Only a client's request, not the daemon's own background work.
-    requests_only: bool,
+    whom: Whom,
+}
+
+/// Whom a cooperative holder gives way to.
+#[derive(Clone, Debug)]
+enum Whom {
+    Anyone,
+    /// A client's request, not the daemon's own background work. A
+    /// [routine](Holder::is_routine) one waits instead.
+    Requests,
+    /// [`Whom::Requests`], but what needs the holder's work done waits as well.
+    Others(Arc<Needed>),
+}
+
+/// The checkout that cannot be published or synced before a holder's work is
+/// done.
+#[derive(Debug)]
+struct Needed {
+    checkout: (SessionId, RepoName),
+    /// Such a request waits for the holder, which from then on gives way to no
+    /// other.
+    waited_for: AtomicBool,
+}
+
+impl Needed {
+    /// Whether `waiter`, or a request that came before it, needs the work done.
+    fn is_by(&self, waiter: &Holder) -> bool {
+        if waiter.checkouts.contains(&self.checkout) {
+            self.waited_for.store(true, Ordering::SeqCst);
+        }
+        self.waited_for.load(Ordering::SeqCst)
+    }
 }
 
 thread_local! {
@@ -70,34 +101,40 @@ pub fn with_subject<R>(session: Option<SessionId>, f: impl FnOnce() -> R) -> R {
 /// Cooperative background work (the old-tree check): every lock `f` takes
 /// carries this flag, so a waiter on a repo or on a session raises it.
 pub fn with_yield<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
-    yielding(
-        YieldTo {
-            flag,
-            requests_only: false,
-        },
-        f,
-    )
+    yielding(flag, Whom::Anyone, f)
 }
 
 /// [`with_yield`] for work that costs too much to give up for other background
 /// work: only a client's request that waits raises the flag (a catch-up move).
+/// A checkpoint just waits: an agent's hook sends one after every command, and if
+/// those raised the flag, the work would not get done while the agent is at it.
 pub fn with_yield_to_requests<R>(flag: Arc<AtomicBool>, f: impl FnOnce() -> R) -> R {
-    yielding(
-        YieldTo {
-            flag,
-            requests_only: true,
-        },
-        f,
-    )
+    yielding(flag, Whom::Requests, f)
 }
 
-fn yielding<R>(to: YieldTo, f: impl FnOnce() -> R) -> R {
+/// [`with_yield_to_requests`] for work that frees `checkout`: until it is done, a
+/// publish or a sync of that is refused ([`request_checkouts`]). Such a request
+/// waits for the work instead of stopping it.
+pub fn with_yield_to_others<R>(
+    flag: Arc<AtomicBool>,
+    checkout: (SessionId, RepoName),
+    f: impl FnOnce() -> R,
+) -> R {
+    let needed = Needed {
+        checkout,
+        waited_for: AtomicBool::new(false),
+    };
+    yielding(flag, Whom::Others(Arc::new(needed)), f)
+}
+
+fn yielding<R>(flag: Arc<AtomicBool>, whom: Whom, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<YieldTo>);
     impl Drop for Restore {
         fn drop(&mut self) {
             YIELD_TO.with(|y| *y.borrow_mut() = self.0.take());
         }
     }
+    let to = YieldTo { flag, whom };
     let _restore = Restore(YIELD_TO.with(|y| y.borrow_mut().replace(to)));
     f()
 }
@@ -106,6 +143,8 @@ fn yielding<R>(to: YieldTo, f: impl FnOnce() -> R) -> R {
 struct Ctx {
     method: String,
     session: Option<SessionId>,
+    /// What it publishes or syncs.
+    checkouts: Vec<(SessionId, RepoName)>,
     write: Option<Arc<Write>>,
     /// Something visible has been written (set after `session::new`
     /// returns, after a checkpoint commits, …).
@@ -135,6 +174,7 @@ impl RequestScope {
             *c.borrow_mut() = Some(Ctx {
                 method: method.to_string(),
                 session,
+                checkouts: Vec::new(),
                 write: None,
                 visible: false,
                 took: false,
@@ -174,6 +214,15 @@ pub(crate) fn request_cancel() -> strata_search::Cancel {
 /// Keep the same inflight row alive for work delegated beyond the RPC.
 pub(crate) fn retain_request_write() -> Option<Arc<Write>> {
     with_write(Arc::clone)
+}
+
+/// The checkouts that the current request publishes or syncs.
+pub fn request_checkouts(checkouts: Vec<(SessionId, RepoName)>) {
+    CTX.with(|c| {
+        if let Some(ctx) = c.borrow_mut().as_mut() {
+            ctx.checkouts = checkouts;
+        }
+    });
 }
 
 pub(crate) fn request_session(session: SessionId) {
@@ -269,6 +318,8 @@ struct Holder {
     session: Option<SessionId>,
     /// [`with_subject`]'s session when taken; shown instead of `session`.
     subject: Option<SessionId>,
+    /// [`request_checkouts`] of its request.
+    checkouts: Vec<(SessionId, RepoName)>,
     origin: Origin,
     /// The taking thread's request tag id: which request's work it is.
     request: Option<u64>,
@@ -285,14 +336,27 @@ impl Holder {
         self.subject.clone().or_else(|| self.session.clone())
     }
 
-    /// Ask this holder to give way to `waiter`. `false` if it does not do that.
+    /// A checkpoint that is not part of a publish.
+    fn is_routine(&self) -> bool {
+        self.method == Method::Checkpoint.name() && self.checkouts.is_empty()
+    }
+
+    /// Ask this holder to give way to `waiter`, unless that is to wait until its
+    /// work is done. `false` if it takes no notice of such a waiter at all.
     fn give_way(&self, waiter: &Holder) -> bool {
-        let to = self.yield_to.as_ref();
-        let to = to.filter(|y| !y.requests_only || waiter.origin == Origin::Request);
-        if let Some(y) = to {
+        let Some(y) = &self.yield_to else {
+            return false;
+        };
+        let goes_on = match &y.whom {
+            Whom::Anyone => false,
+            _ if waiter.origin != Origin::Request => return false,
+            Whom::Requests => waiter.is_routine(),
+            Whom::Others(needed) => waiter.is_routine() || needed.is_by(waiter),
+        };
+        if !goes_on {
             y.flag.store(true, Ordering::SeqCst);
         }
-        to.is_some()
+        true
     }
 }
 
@@ -341,8 +405,8 @@ enum Take<'a> {
     Try(&'a str),
     /// Like `Try`, the label naming this request's session too.
     TryAs(&'a str),
-    /// Like `Try`, but a holder that gives way to this request is waited for,
-    /// at most the lock wait.
+    /// Like `Try`, but a holder that [gives way](Holder::give_way) is waited
+    /// for, at most the lock wait.
     TryYielded(&'a str),
     /// At most the lock wait, given up once the closure says so.
     Abortable(&'a str, &'a dyn Fn() -> bool),
@@ -731,6 +795,9 @@ impl Locks {
             method,
             session,
             subject: SUBJECT.with(|s| s.borrow().clone()),
+            checkouts: CTX
+                .with(|c| c.borrow().as_ref().map(|x| x.checkouts.clone()))
+                .unwrap_or_default(),
             origin: origin(),
             request: strata_session::observe::request_tag().map(|t| t.id),
             since: SystemTime::now(),
@@ -828,7 +895,8 @@ impl Locks {
     }
 
     /// [`Locks::try_repo`] that waits, at most the lock wait, for a holder
-    /// that gives way to requests (a catch-up move), and for no other.
+    /// that gives way to requests or does what this one needs (a catch-up
+    /// move), and for no other.
     pub fn try_repo_yielded<T>(
         &self,
         repo: &RepoName,

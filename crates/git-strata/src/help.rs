@@ -231,8 +231,9 @@ macro_rules! publish_base_text {
     () => {
         "BASE SAFETY
   A batch's workspace base must be in the publish target B or on main_tip.
-  base_not_on_main: ask the human to push/recover the base commits first;
-  follow detail.fix. Dependency approval never drops parked base commits.
+  base_not_on_main: follow detail.fix. It says to wait if a push replaced the
+  base commit; else ask the human to push/recover the base commits first.
+  Dependency approval never drops parked base commits.
   HeadMoved baseline_moved: run the literal publish command in detail.fix
   to take fresh checkpoints after a baseline move.
 

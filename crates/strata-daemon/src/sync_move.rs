@@ -131,6 +131,8 @@ pub fn run(d: &Daemon<'_>, req: SyncRequest) -> Result<Value> {
         core.repo_cfg(r)?;
         workspace(&rec, r)?;
     }
+    let checkouts = repos.iter().map(|r| (req.session.clone(), r.clone()));
+    crate::locks::request_checkouts(checkouts.collect());
     let named: BTreeSet<_> = req.resolved.iter().chain(&req.keep).cloned().collect();
     if req.resolved.iter().any(|p| req.keep.contains(p)) {
         return Err(error(
@@ -348,6 +350,7 @@ fn export(core: &Core, repo: &RepoName, tree: &strata_types::TreeOid) -> Result<
 
 fn divergence(
     core: &Core,
+    session: &SessionId,
     repo: &RepoName,
     ws: &WorkspaceState,
     tip: &CommitOid,
@@ -363,8 +366,21 @@ fn divergence(
         .map(|(head, subject)| json!({"head":head,"subject":subject}))
         .collect();
     if !accept {
-        return Err(StrataError::new(Code::Conflict,"the session base diverged from main; recover the chain first")
-            .with_detail(json!({"reason":"base_diverged","repo":repo,"base":ws.head,"target":tip,"commits":commits,"more":more})));
+        let cfg = core.repo_cfg(repo)?;
+        let scope = strata_publish::pending::Scope {
+            store: &core.store,
+            git,
+            repo,
+            branch: &cfg.publish.branch,
+        };
+        let mut detail = json!({"reason":"base_diverged","repo":repo,"base":ws.head,"target":tip,"commits":commits,"more":more});
+        let what = if let Some(fix) = strata_publish::pending::replay_fix(scope, cfg, session)? {
+            detail["fix"] = json!(fix);
+            "a push replaced the commit that the session is based on"
+        } else {
+            "the session base diverged from main; recover the chain first"
+        };
+        return Err(StrataError::new(Code::Conflict, what).with_detail(detail));
     }
     // Propagate read errors: uncertainty about reachability cannot grant
     // permission to discard base-only commits.
@@ -459,7 +475,7 @@ fn sync_one(
         g0(core, &req.session, repo, &rec)?;
         let tip = strata_deps::main_tip(cfg, git)?
             .ok_or_else(|| error(Code::NoSuchCommit, "main_missing", "main has no tip"))?;
-        let dropped = divergence(core, repo, &ws, &tip, req.accept_diverged)?;
+        let dropped = divergence(core, &req.session, repo, &ws, &tip, req.accept_diverged)?;
         let ahead = git.is_ancestor(&tip, &ws.head)?;
         let head = if ahead { ws.head.clone() } else { tip.clone() };
         let tree = git.tree_of(&head)?;
@@ -520,7 +536,7 @@ fn sync_one(
                 return Err(error(Code::Busy,"sync_retry","main or workspace moved during preparation"));
             }
             g0(core,&req.session,repo,&now)?;
-            divergence(core,repo,&current,&tip,req.accept_diverged)?;
+            divergence(core,&req.session,repo,&current,&tip,req.accept_diverged)?;
             let scope = strata_session::activity_scope(cfg, git, &core.store, &current)?;
             let activity = strata_session::walk_activity_scoped(&current.path, &scope, &cfg.rebase.quiet_skip)?;
             if let Some(path) = &activity.late { return Err(busy("recent_writes",json!({"path":path.strip_prefix(&current.path).unwrap_or(path),"during_scan":true}))); }

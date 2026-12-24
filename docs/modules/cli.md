@@ -1107,8 +1107,10 @@ publish chain, pushed or not. Where `sync` does not get there and the repo
 pushes its publishes, the daemon waits for origin to have the commit, and the
 step is the human's push (`waiting_for_push`). `sync` also refuses a workspace
 whose own commit is not on main (`base_diverged`). After a push that replayed
-that commit, only the daemon moves the session to the copy, once nobody works in
-it, and the step is `status`.
+that commit, the daemon moves the session to the copy, once nobody works in it,
+and the step is `status`. It cannot if the reason is a conflict or other
+dependencies. Then the step is the human's `sync --accept-diverged`, which drops
+nothing, provided that `sync` gets to the copy.
 
 **A session that nobody uses** stays behind main until it is used again (daemon.md,
 "Sessions that nobody uses"). That is a `warn` with the reason `session_idle` and the

@@ -287,6 +287,7 @@ impl Drain {
     pub(super) fn stop_parking(&self, poisoned: bool) -> MutexGuard<'_, State> {
         let mut state = self.state();
         state.closing = true;
+        state.stop_moves();
         state.probe_orphans();
         if let Some(refusal) = state.parking.as_ref().map(Parking::refusal) {
             state.terminal_upgrade = Some(refusal);

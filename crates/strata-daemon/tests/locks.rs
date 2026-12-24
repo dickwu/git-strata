@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use strata_daemon::locks::{
-    Locks, Origin, RequestScope, mark_visible, with_subject, with_yield_to_requests,
+    Locks, Origin, RequestScope, mark_visible, request_checkouts, with_subject,
+    with_yield_to_others, with_yield_to_requests,
 };
 use strata_daemon::{DaemonWarning, LockHold};
 use strata_session::observe::{self, RequestTag};
@@ -1087,30 +1088,39 @@ fn background_holders_name_repo_and_queue_holders_but_not_requests() {
     request.join().unwrap();
 }
 
-/// A catch-up move that holds "tool" until its flag goes up.
+/// A catch-up move that holds "tool" until its flag goes up or it is done.
 struct Move {
     asked: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     held: thread::JoinHandle<()>,
 }
 
 fn a_move(l: &Arc<Locks>) -> Move {
-    let asked = Arc::new(AtomicBool::new(false));
-    let (l, flag) = (l.clone(), asked.clone());
+    move_that_frees(l, None)
+}
+
+fn move_that_frees(l: &Arc<Locks>, checkout: Option<(SessionId, RepoName)>) -> Move {
+    let [asked, done] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+    let (l, flag, end) = (l.clone(), asked.clone(), done.clone());
     let (held_tx, held_rx) = std::sync::mpsc::channel();
     let held = thread::spawn(move || {
-        with_yield_to_requests(flag.clone(), || {
+        let hold = || {
             l.try_repo(&rn("tool"), "catch_up", || {
                 held_tx.send(()).unwrap();
-                wait_until("a request asks the move to give way", || {
-                    flag.load(Ordering::SeqCst)
+                wait_until("the move gives way or is done", || {
+                    flag.load(Ordering::SeqCst) || end.load(Ordering::SeqCst)
                 });
                 Ok(())
             })
             .unwrap()
-        })
+        };
+        match checkout {
+            Some(checkout) => with_yield_to_others(flag.clone(), checkout, hold),
+            None => with_yield_to_requests(flag.clone(), hold),
+        }
     });
     held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    Move { asked, held }
+    Move { asked, done, held }
 }
 
 /// A wait that no take here comes near.
@@ -1132,6 +1142,71 @@ fn a_move_gives_way_to_a_request_and_not_to_background_work() {
     moving.held.join().unwrap();
     background.join().unwrap().unwrap();
     sync.join().unwrap().unwrap();
+}
+
+/// An agent's hook sends a checkpoint after every command. It waits until the
+/// move is done, whatever that is for. The one that a publish begins with does
+/// not: somebody waits for that publish.
+#[test]
+fn a_checkpoint_waits_for_a_move_unless_it_is_for_a_publish() {
+    let (l, tool) = (Arc::new(Locks::new([rn("tool")], LONG)), rn("tool"));
+    let [mine, other] = ["aaaaaaaa", "bbbbbbbb"].map(|s| (sid(s), rn("tool")));
+    let checkpoint = |publishes: Vec<(SessionId, RepoName)>| {
+        let (l, tool) = (l.clone(), tool.clone());
+        request("checkpoint", None, move || {
+            request_checkouts(publishes);
+            l.with_repo(&tool, || Ok(()))
+        })
+    };
+    for frees in [None, Some(mine)] {
+        let moving = move_that_frees(&l, frees);
+        let after_command = checkpoint(Vec::new());
+        wait_until("the checkpoint waits", || l.repo_waiting(&tool) == 1);
+        thread::sleep(Duration::from_millis(50));
+        assert!(!moving.asked.load(Ordering::SeqCst), "it was stopped");
+        let before_publish = checkpoint(vec![other.clone()]);
+        moving.held.join().unwrap();
+        assert!(!moving.done.load(Ordering::SeqCst));
+        after_command.join().unwrap().unwrap();
+        before_publish.join().unwrap().unwrap();
+    }
+}
+
+/// A move that frees a checkout gives way to every request but one for that
+/// checkout. Once such a request waits, the move is finished, whoever else comes.
+#[test]
+fn a_move_is_finished_for_the_request_that_needs_it() {
+    let (l, tool) = (Arc::new(Locks::new([rn("tool")], LONG)), rn("tool"));
+    let [mine, other] = ["aaaaaaaa", "bbbbbbbb"].map(|s| (sid(s), rn("tool")));
+    let plan = |checkout: &(SessionId, RepoName)| {
+        let (l, tool, checkout) = (l.clone(), tool.clone(), checkout.clone());
+        request("publish_plan", None, move || {
+            request_checkouts(vec![checkout]);
+            l.try_repo_yielded(&tool, "publish_plan", || Ok(()))
+        })
+    };
+    let sync = |checkout: &(SessionId, RepoName)| {
+        let (l, tool, checkout) = (l.clone(), tool.clone(), checkout.clone());
+        request("sync", None, move || {
+            request_checkouts(vec![checkout]);
+            l.with_repo(&tool, || Ok(()))
+        })
+    };
+    let moving = move_that_frees(&l, Some(mine.clone()));
+    plan(&other).join().unwrap().unwrap();
+    assert!(moving.asked.load(Ordering::SeqCst));
+    moving.held.join().unwrap();
+
+    let moving = move_that_frees(&l, Some(mine.clone()));
+    let needs_it = plan(&mine);
+    wait_until("the plan waits", || l.repo_waiting(&tool) == 1);
+    let next = sync(&other);
+    wait_until("the sync waits", || l.repo_waiting(&tool) == 2);
+    assert!(!moving.asked.load(Ordering::SeqCst), "it was not finished");
+    moving.done.store(true, Ordering::SeqCst);
+    moving.held.join().unwrap();
+    needs_it.join().unwrap().unwrap();
+    next.join().unwrap().unwrap();
 }
 
 /// `try_repo_yielded` waits for a holder that lets go for it, and is refused

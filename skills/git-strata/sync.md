@@ -5,9 +5,18 @@ moves a session in use onto the new main tree once its workspace is quiet (no
 open files, no recent writes, a conflict-free projection; otherwise deferred,
 never forced). Your `publish`,
 `push` and `sync` go first: a move of the daemon stops for them and is made
-again later, so never wait for one. Per repo,
-`[repo.<name>.sync]` in config.toml sets `follow_main`, `deps = "apply" |
-"confirm"` and `fetch_secs`; those are the human's settings.
+again later, so never wait for one. There is one exception. After a push replaced the
+commit that a checkout is based on, `publish` (`base_not_on_main`) and `sync`
+(`base_diverged`) refuse that checkout until the daemon has moved it to the copy.
+`detail.fix` says what to do. If it starts with "wait:", `cd` out of the workspace,
+leave it alone for a few minutes, then rerun the same command, at most three times. If
+that does not help, or if you cannot leave because your own process was started in
+there, ask the human to approve the `sync --accept-diverged` that the fix names
+([Divergence](#divergence)). Any other fix names what the human has to do now: push the
+copy, or approve that sync because your changes conflict with main.
+
+Per repo, `[repo.<name>.sync]` in config.toml sets `follow_main`,
+`deps = "apply" | "confirm"` and `fetch_secs`; those are the human's settings.
 
 A session that nobody has used for 30 minutes, or that you marked done, stays
 behind main until it is used again (`auto.reason` `session_idle`). When you come
@@ -138,9 +147,13 @@ cd ~ && git-strata sync --session S --repo R --resolved PATH_A --resolved PATH_B
 ```
 
 Use HEAD and N from `detail.target.head` and `detail.generation`; both flags
-are required outside the acknowledgement cases below. Upstream's non-overlapping
-hunks merge automatically. Inside a conflicting hunk your text wins, so compare
-it with `theirs`; restoring your old bytes is not a resolution (`resolved_unchanged`).
+are required outside the acknowledgement cases below. If the sync that reported the
+conflicts had `--accept-diverged`, this call needs it as well. The workspace is still
+on the old commit, and without the flag the answer is `base_diverged` again.
+
+Upstream's non-overlapping hunks merge automatically. Inside a conflicting hunk your
+text wins, so compare it with `theirs`; restoring your old bytes is not a resolution
+(`resolved_unchanged`).
 Use `--keep` only after deciding explicitly that your existing side is correct.
 For non-text conflicts (binary, deletion, mode/type, oversized files), your current
 file or absence is taken whole and reported under `whole_file`: compare with
@@ -195,7 +208,7 @@ checks, checkpoint, then publish. Read these per-repo reply fields:
 | `lww` | Paths resolved by the configured last-writer-wins rules; review the resulting files and rerun checks. This is separate from hunk-bound `--resolved`. |
 | `regenerable_kept` | Paths kept by this move under the pinned `rm.regenerable` policy. |
 | `retained_generated` | All outstanding generated files, including earlier moves. Regenerate and verify before using the repo's `fix`. |
-| `accepted_diverged` | Base-only commits (`head`, `subject`) accepted after the human's chain recovery; report them to the human. Never initiate that recovery or acceptance yourself. |
+| `accepted_diverged` | Base-only commits (`head`, `subject`) that the workspace left because the human approved `--accept-diverged`; report them to the human. Never initiate a chain recovery or that acceptance yourself. |
 | `old_tree` | Path of a retained previous workspace, or null. It can contain open handles, late writes or uncarried content. Re-enter the live workspace and restart only your processes; preserve the old tree and report any remaining work. |
 
 ## Waiting states
@@ -218,8 +231,16 @@ For `result: waiting`, inspect `deps.state` or `reason` before retrying:
 
 ## Divergence
 
-On `base_diverged`, stop and tell the human about chain recovery. Never pass
-`--accept-diverged` on your own. It is accepted only after the old workspace
+On `base_diverged` with a `detail.fix`, do what that says: a push replaced the commit
+that the workspace is based on. Mostly the daemon moves the workspace to the copy by
+itself. Where it cannot, the fix names a `sync --accept-diverged` for the human to
+approve. Main has the copy then, so that sync drops nothing. Without a fix, stop and
+tell the human about chain recovery.
+
+Never pass `--accept-diverged` on your own. Once the human approved it, pass it in
+every call until the workspace has moved, also in the one with `--resolved` or `--keep`.
+If your own process has to stay in the workspace, add `--allow-cwd`
+([cwd rules](#cwd-and-timeout-rules)). The flag is accepted only after the old workspace
 head is reachable from neither the publish chain nor the tracking ref.
 
 ## Legacy workspace conflicts (`move_conflict`)
@@ -279,7 +300,7 @@ a later repo fails. The move handler's reasons and related outcomes are:
 | `NoSuchRepo not_in_session` | Run the reply's `fix` (`git-strata add --session S --repo R`). |
 | `NoSuchSession no_such_session` | Use an existing session id or enter its workspace; do not retry a removed session. |
 | `result: not_following` | Informational, not an error: ignore behind, only acknowledge named conflicts, then stop syncing this repo. |
-| `Conflict base_diverged` | Stop; report base-only commits for the human's chain recovery. |
+| `Conflict base_diverged` | With `detail.fix`: do what it says (leave the workspace alone for a few minutes, or hand over what it names), then rerun. Without: stop; report base-only commits for the human's chain recovery. |
 | `InvalidInput diverged_still_on_chain` | Stop; the old head is still reachable. Do not force or repeat acceptance. |
 | `Busy auto_deferred` | Inspect `defer.reason`: `state` requires status/recovery (stop for unhealthy/inactive state); `recent_writes`, `changed_since_scan`, `changed_during_move` permit only the bounded retry above. `defer.detail.reason: main_or_workspace_moving` is transient too. |
 | `Busy sync_retry` | Preparation raced with main/workspace/dependency ownership. The daemon retries internally; if surfaced, use the same bounded retry. |

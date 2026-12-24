@@ -7,8 +7,6 @@ mod support;
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
@@ -17,7 +15,7 @@ use strata_daemon::handlers::{self, Server, Trackers};
 use strata_daemon::startup::{Core, Daemon};
 use strata_store::{Lifecycle, RebasePending, SESSION_IDLE};
 use strata_types::{CommitOid, SessionId, SyncDeps};
-use support::close::{self, call, new_only, ok, publish};
+use support::close::{self, Shell, call, new_only, ok, publish};
 use support::*;
 
 const FILE: &str = "src/index.ts";
@@ -412,24 +410,6 @@ fn closes(fx: &Dfx, core: &Core, server: &Server<'_, '_>, second: &SessionId, fi
     let out = ok(publish(server, core, second, "front", &["other.txt"]));
     assert_eq!(out["closed"], true, "{out}");
     assert_eq!(lifecycle(core, first), Lifecycle::Removed, "{out}");
-}
-
-/// A process that stands in a workspace, which is not moved from under it.
-struct Shell(Child);
-
-impl Shell {
-    fn standing_in(dir: &Path) -> Shell {
-        let mut sleep = Command::new("/bin/sleep");
-        sleep.arg("600").current_dir(dir).stdin(Stdio::null());
-        Shell(sleep.spawn().unwrap())
-    }
-}
-
-impl Drop for Shell {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
 }
 
 /// The dependencies that a session lands itself stay a proposal until its

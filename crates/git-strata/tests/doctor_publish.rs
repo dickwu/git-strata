@@ -413,7 +413,7 @@ fn a_move_that_waits_for_a_push_is_the_sessions_where_sync_makes_it() {
 
 /// A push that has to replay the chain moves the sessions onto the copies of
 /// its commits. `sync` does not: it refuses a base that main has not. So a
-/// session in use waits for the daemon.
+/// session in use waits for the daemon, or for a person if the daemon cannot.
 #[test]
 fn a_session_in_use_follows_a_replay_with_the_daemon() {
     let lv = Live::new(&["tool"], &[("a.txt", b"one\n")]);
@@ -439,6 +439,25 @@ fn a_session_in_use_follows_a_replay_with_the_daemon() {
         agent_step(&lv.home, &d, &sync);
         let refused = lv.run(&["sync", "--session", later.as_str(), "--repo", "tool"]);
         assert_eq!(refused.err_code(), "Conflict", "{refused:?}");
+
+        let (tool, now) = (rn("tool"), SystemTime::now());
+        let rev = core
+            .store
+            .rebase_pending_of(&later, &tool)
+            .unwrap()
+            .unwrap()
+            .rev;
+        let put_off = core
+            .store
+            .defer_pending(&later, &tool, rev, "conflicts", &json!({}), now);
+        assert!(put_off.unwrap());
+        let d = look();
+        assert_check(&d, &sync, "warn", "sync_pending");
+        let approved =
+            format!("cd ~ && git-strata sync --session {later} --repo tool --accept-diverged");
+        assert_step(&d, &sync, "human", &approved);
+        run_step(&lv.home, check(&d, &sync)).ok();
+        assert_check(&look(), &sync, "pass", "ok");
     });
 }
 

@@ -36,6 +36,8 @@ pub(crate) enum Point {
     /// Main-follow read the session as Active and holds the repo lock, right
     /// before it writes a target (auto-close §3.2).
     BeforeMainTarget,
+    /// A move is about to have its new base built, unless it has to give way.
+    BeforeBase,
 }
 
 /// Steps after `commit_tree` where a test can inject one failure
@@ -106,6 +108,8 @@ mod imp {
         /// Stop in main-follow, holding the repo lock, right before it writes
         /// a session's target (auto-close §3.2).
         PauseBeforeMainTarget,
+        /// Stop before a move's new base is built.
+        PauseBeforeBase,
     }
 
     #[derive(Default)]
@@ -179,6 +183,7 @@ mod imp {
             PublishFault::PauseBeforeColdInstall => Point::BeforeColdInstall,
             PublishFault::PauseAfterColdInstall => Point::AfterColdInstall,
             PublishFault::PauseBeforeMainTarget => Point::BeforeMainTarget,
+            PublishFault::PauseBeforeBase => Point::BeforeBase,
             PublishFault::PauseDuringPush => {
                 return Pause(Some(Inner::Git(git.pause_push_before_send())));
             }
