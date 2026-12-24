@@ -60,8 +60,11 @@ export type DaemonActivity = ActivityBase &
     | { kind: 'deps_install'; proposal: string | null }
     /** new-lock §3.5: the old-tree worker's claim of done move `n`; its walk holds no lock. */
     | { kind: 'old_tree_check'; n: number; phase: string | null }
-    /** `step` is 'verify' while a strict plan is pinned or checked, which publishes nothing. */
-    | { kind: 'publish'; step?: string | null }
+    /**
+     * `step` is 'verify' while a strict plan is pinned or checked, which publishes nothing.
+     * `session` is null when `session_ids` has several (0.3.19; absent before).
+     */
+    | { kind: 'publish'; step?: string | null; session_ids?: string[] }
     | { kind: 'push' }
   );
 

@@ -28,7 +28,6 @@ export const runsCopy = {
     add: 'Add repos',
     fork: 'Fork session',
     merge: 'Merge fork',
-    compare: 'Compare forks',
     sync: 'Sync',
     restore: 'Restore',
     rm: 'Remove session',
@@ -91,18 +90,23 @@ export const runsCopy = {
   ended: 'Ended',
   dropped: (n: number) =>
     n === 1 ? 'The oldest line is no longer kept.' : `The ${n} oldest lines are no longer kept.`,
+  partDropped: 'The first lines of this part are no longer kept.',
   noLines: 'The lines of this part are no longer kept.',
+  /** What is shown is from an earlier answer. */
+  old: 'The last read failed, so this may be out of date.',
   state: {
     running: 'Running',
     done: 'Done',
     failed: 'Failed',
     unknown: 'Outcome unknown',
-  },
+  } as Words,
   outcome: {
     done: (took: string) => `Done after ${took}`,
     failed: (took: string) => `Failed after ${took}`,
     unknown: (took: string) => `Ended after ${took} with an unknown outcome`,
-  },
+  } as Record<string, ((took: string) => string) | undefined>,
+  /** A state that only a newer daemon has. */
+  otherwise: (state: string) => (took: string) => `${asSentence(state)} after ${took}`,
   /** A run that failed without an answer. */
   noError: 'The daemon log has the reason.',
 };

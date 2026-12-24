@@ -2,15 +2,19 @@ import { describe, expect, test } from 'bun:test';
 import {
   canShowRuns,
   clock,
+  runGap,
   runLabel,
   runLines,
   runOutcome,
   runParts,
+  runsAreGone,
   runsInterval,
   runsOf,
   runState,
   runToShow,
+  stateText,
   took,
+  type Shown,
 } from './runs';
 import type { DaemonStatus, Run, RunEntry, RunSection } from './types';
 
@@ -113,15 +117,44 @@ describe('the lines of a run', () => {
     expect(lines[lines.length - 1]).toMatchObject({ text: 'Swap the trees', took: null });
   });
 
-  test('a name that only a newer daemon has is shown as it is', () => {
-    const entries: RunEntry[] = [
+  test('a name or a kind of line that only a newer daemon has is shown as it is', () => {
+    const entries = [
       { ms: 0, section: 9, kind: 'step', name: 'new_step' },
       { ms: 0, section: null, kind: 'stage', name: 'new_stage', about: 'this', took_ms: 300 },
-    ];
+      { ms: 200, section: 1, kind: 'new_kind', what: 'that' },
+    ] as unknown as RunEntry[];
     expect(read(publish({ entries }), null)).toEqual([
       '0:00.0 New step 9.5 s …',
       '0:00.0 New stage this 0.3 s',
+      '0:00.2 [Publish · tool] New kind',
     ]);
+  });
+
+  test('a line keeps its key when older ones are let go', () => {
+    const run = publish();
+    const keys = (r: Run, part: number | null = null) => runLines(r, part, own).map((l) => l.key);
+    const later = publish({ entries: run.entries.slice(3), dropped: 3 });
+    expect(keys(run)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(keys(later)).toEqual([3, 4, 5, 6, 7, 8]);
+    expect(keys(run, 2)).toEqual([5, 6, 7, 8]);
+    expect(keys(later, 2)).toEqual([5, 6, 7, 8]);
+  });
+
+  test('what is no longer kept is said where it is missing', () => {
+    const run = publish();
+    expect([null, 1, 2].map((part) => runGap(run, part))).toEqual([null, null, null]);
+    const without = (n: number) => publish({ entries: run.entries.slice(n), dropped: n });
+    expect([null, 1, 2].map((part) => runGap(without(1), part))).toEqual([
+      'The oldest line is no longer kept.',
+      null,
+      null,
+    ]);
+    expect([null, 1, 2].map((part) => runGap(without(3), part))).toEqual([
+      'The 3 oldest lines are no longer kept.',
+      'The first lines of this part are no longer kept.',
+      null,
+    ]);
+    expect(runGap(without(5), 1)).toBe('The lines of this part are no longer kept.');
   });
 });
 
@@ -154,6 +187,55 @@ describe('the names of runs and parts', () => {
     expect(runsOf('s-aaaaaaaa', [pass, publish()]).map((r) => r.id)).toEqual([10]);
   });
 
+  test('in the detail of one of them, that one counts too', () => {
+    const inDetailOf = (own: string) => (id: string) => (id === own ? null : id);
+    const pass = (...sessions: string[]) =>
+      publish({
+        method: 'catch_up',
+        session: null,
+        sections: sessions.map((session, i) =>
+          section(i, { kind: 'move', cause: 'catch_up', phase: null, session })
+        ),
+      });
+    const label = (run: Run) => runLabel(run, inDetailOf('s-a'));
+    expect(label(pass('s-a'))).toBe('Auto-rebase · tool');
+    expect(label(pass('s-a', 's-a'))).toBe('Auto-rebase · tool');
+    expect(label(pass('s-a', 's-b'))).toBe('Auto-rebase · 2 sessions · tool');
+    expect(label(pass('s-a', 's-b', 's-c'))).toBe('Auto-rebase · 3 sessions · tool');
+    expect(label(pass('s-b', 's-c'))).toBe('Auto-rebase · s-b, s-c · tool');
+  });
+
+  test('a publish of several sessions is for each of them', () => {
+    const several = { kind: 'publish', step: null, session: null } as const;
+    const run = publish({
+      session: null,
+      sections: [section(1, { ...several, session_ids: ['s-a', 's-b'] })],
+    });
+    expect(['s-a', 's-b', 's-c'].map((id) => runsOf(id, [run]).length)).toEqual([1, 1, 0]);
+    expect(runLabel(run, byId)).toBe('Publish · s-a, s-b · tool');
+    expect(runParts(run, byId).map((p) => p.label)).toEqual(['Publish · s-a, s-b · tool']);
+    // A daemon before 0.3.19 does not say which.
+    const old = publish({ session: null, sections: [section(1, several)] });
+    expect(runLabel(old, byId)).toBe('Publish · tool');
+  });
+
+  test('the same work once more has a number, in the tabs and before the lines', () => {
+    const build = (id: number, repo = 'tool') =>
+      section(id, { kind: 'base_build', session: null, repo });
+    const run = publish({
+      sections: [build(1), build(2, 'web'), build(3), build(4)],
+      entries: [1, 2, 3, 4].map((id) => ({ ms: id, section: id, kind: 'begin' })),
+    });
+    const labels = [
+      'Build base · tool',
+      'Build base · web',
+      'Build base · tool (2)',
+      'Build base · tool (3)',
+    ];
+    expect(runParts(run, own).map((p) => p.label)).toEqual(labels);
+    expect(runLines(run, null, own).map((l) => l.part)).toEqual(labels);
+  });
+
   test('checking a plan is not called a publish', () => {
     const labels = runParts(plan(['tool']), own).map((p) => p.label);
     expect(labels).toEqual(['Check plan · tool', 'Publish · tool']);
@@ -170,6 +252,14 @@ describe('the names of runs and parts', () => {
       'Roll out dependencies · tool · 3/12 sessions',
     ]);
     expect(runLabel(run, own)).toBe('Create session · tool, web');
+  });
+
+  test('the repo that a new session was asked for comes first, its siblings are in the part', () => {
+    const repos = ['tool', 'web', 'docs', 'infra'];
+    const sections = [section(1, { kind: 'session_create', repo: null, repos, step: 'git' })];
+    const run = publish({ method: 'new', session: null, repo: 'tool', sections });
+    expect(runLabel(run, own)).toBe('Create session · tool');
+    expect(runParts(run, own).map((p) => p.label)).toEqual(['Create session · 4 repos']);
   });
 });
 
@@ -196,23 +286,64 @@ describe('how a run ended', () => {
     );
     expect(runOutcome(publish())).toBeNull();
   });
+
+  test('a state that only a newer daemon has is shown as it is', () => {
+    const error = { code: 'Busy', message: 'another one came first' };
+    const run = publish({ state: 'put_off' as Run['state'], error });
+    expect(stateText(runState(run))).toBe('Put off');
+    expect(runOutcome(run)).toEqual({
+      title: 'Put off after 9.5 s',
+      message: 'another one came first',
+    });
+    expect(runLines(run, null, own).some((l) => l.going)).toBe(false);
+  });
 });
 
 describe('which run a view shows by itself', () => {
   const run = (id: number, state: Run['state']) => publish({ id, state });
+  /** What it shows after each of `replies`, as a view that is open all the time. */
+  const follow = (...replies: Run[][]) => {
+    let shown: Shown | null = null;
+    return replies.map((runs) => {
+      shown = runToShow(runs, shown);
+      // The same answer once more changes nothing, or the view would render for ever.
+      expect(runToShow(runs, shown)).toBe(shown);
+      return shown?.id;
+    });
+  };
 
   test('one that goes on, else the newest', () => {
-    expect(runToShow([run(3, 'running'), run(5, 'done')], null)?.id).toBe(3);
-    expect(runToShow([run(5, 'done'), run(4, 'failed')], null)?.id).toBe(5);
-    expect(runToShow([], 5)).toBeUndefined();
+    expect(follow([run(3, 'running'), run(5, 'done')])).toEqual([3]);
+    expect(follow([run(5, 'done'), run(4, 'failed')])).toEqual([5]);
+    expect(follow([])).toEqual([undefined]);
   });
 
-  test('it stays until that run is over and a newer one begins', () => {
-    expect(runToShow([run(6, 'running'), run(5, 'running')], 5)?.id).toBe(5);
-    expect(runToShow([run(4, 'running'), run(5, 'done')], 5)?.id).toBe(5);
-    expect(runToShow([run(6, 'running'), run(5, 'done')], 5)?.id).toBe(6);
+  test('it stays until that run is over and another one begins', () => {
+    const five = run(5, 'done');
+    expect(follow([run(5, 'running')], [five], [five], [run(6, 'running'), five])).toEqual([
+      5, 5, 5, 6,
+    ]);
     // The daemon let go of it.
-    expect(runToShow([run(9, 'done')], 5)?.id).toBe(9);
+    expect(follow([five], [run(9, 'done')])).toEqual([5, 9]);
+    expect(follow([five], [])).toEqual([5, undefined]);
+  });
+
+  test('its end is seen when others go on beside it, too', () => {
+    const beside = [run(4, 'running'), run(6, 'running')];
+    expect(
+      follow(
+        [run(5, 'running')],
+        [...beside, run(5, 'running')],
+        [...beside, run(5, 'done')],
+        [run(6, 'done'), run(5, 'done'), run(4, 'done')],
+        [run(7, 'running'), run(6, 'done'), run(5, 'done'), run(4, 'done')]
+      )
+    ).toEqual([5, 5, 5, 5, 7]);
+  });
+
+  test('an older run that comes to a session only now is new to its detail', () => {
+    // Auto-rebase began first, and reaches this session after its publish.
+    expect(follow([run(8, 'done')], [run(7, 'running'), run(8, 'done')])).toEqual([8, 7]);
   });
 });
 
@@ -224,11 +355,24 @@ describe('reading the runs', () => {
   });
 
   test('every second while something goes on, by either answer', () => {
-    const busy = { activity: [{}] } as unknown as DaemonStatus;
+    const does = (...kinds: string[]) =>
+      ({ activity: kinds.map((kind) => ({ kind })) }) as unknown as DaemonStatus;
+    const over = { runs: [publish({ state: 'done' })] };
     expect(runsInterval({ runs: [publish()] }, undefined)).toBe(1000);
-    expect(runsInterval({ runs: [publish({ state: 'done' })] }, busy)).toBe(1000);
-    expect(runsInterval({ runs: [publish({ state: 'done' })] }, undefined)).toBe(5000);
-    expect(runsInterval(undefined, { activity: [] } as unknown as DaemonStatus)).toBe(5000);
+    expect(runsInterval(over, does('move'))).toBe(1000);
+    expect(runsInterval(over, undefined)).toBe(5000);
+    expect(runsInterval(undefined, does())).toBe(5000);
+    // Checks of old trees go on for minutes, and are in no run.
+    expect(runsInterval(over, does('old_tree_check'))).toBe(5000);
+    expect(runsInterval(over, does('old_tree_check', 'push'))).toBe(1000);
+  });
+
+  test('they are gone with their daemon, not when it is slow', () => {
+    const error = (code: string, reason: string) => ({ code, message: '', detail: { reason } });
+    expect(runsAreGone(error('Io', 'daemon_down'))).toBe(true);
+    expect(runsAreGone(error('Busy', 'starting'))).toBe(true);
+    expect(runsAreGone(error('Busy', 'daemon_timeout'))).toBe(false);
+    expect(runsAreGone(null)).toBe(false);
   });
 });
 

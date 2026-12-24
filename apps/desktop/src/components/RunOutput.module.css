@@ -59,6 +59,13 @@
 .log p {
   margin: 0;
 }
+/* The daemon window: as high as the head and a full log, whatever there is to show. */
+.steady {
+  min-height: 334px;
+}
+.steady .log {
+  height: 300px;
+}
 .line {
   display: grid;
   grid-template-columns: 48px minmax(0, 1fr) auto;

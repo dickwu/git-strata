@@ -36,7 +36,7 @@ import {
   type StatusBarModel,
   type WarningView,
 } from '@/lib/statusBar';
-import { canShowRuns } from '@/lib/runs';
+import { canShowRuns, runsAreGone } from '@/lib/runs';
 import { runsCopy } from '@/lib/runsCopy';
 import { readError } from '@/lib/startupProgress';
 import type { DaemonStatus, DuReply, StatusReply } from '@/lib/types';
@@ -951,8 +951,8 @@ export function DaemonStatusModal({
         setup={setup}
         gc={gc}
         runs={
-          live &&
-          canShowRuns(status.data) && (
+          canShowRuns(status.data) &&
+          !runsAreGone(status.error) && (
             <DaemonRuns daemon={status.data} sessions={sessions} now={new Date(now)} />
           )
         }

@@ -5,8 +5,8 @@ import { copy } from '@/lib/copy';
 import type { DaemonStatus, UpstreamRepo } from '@/lib/types';
 import { CopyCommand } from './CopyCommand';
 import { useSession } from '@/lib/queries';
+import { runsAreGone } from '@/lib/runs';
 import { isDaemonStarting } from '@/lib/startupProgress';
-import { isDaemonDown } from '@/lib/tauri';
 import {
   conflictItems,
   mainEditWarning,
@@ -127,8 +127,7 @@ export function DetailBody({
               </Copyable>
             </Row>
           </Facts>
-          {/* A daemon that is gone has no runs, whatever its last answer said. */}
-          {!isDaemonDown(daemonError) && (
+          {!runsAreGone(daemonError) && (
             <SessionRuns session={id} daemon={daemon} on={interval !== false} now={now} />
           )}
           <section className="panel">

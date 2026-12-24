@@ -1729,28 +1729,41 @@ plan, or one background pass. Its **parts** are what it does per repo and per se
 | Place | Runs |
 |---|---|
 | Session detail, under the facts | the ones that did something for this session; without one there is no panel |
-| Daemon status window, after Activity | all of them; without one a line says what will be there |
+| Daemon status window, after Activity | all of them; without one a line says what will be there. It is as high in each case, so a new run does not move the sections below it |
 
 - **The whole run or one part.** The tabs on the left are `Whole run` and one per part, such as
-  `Check plan · tool`, `Publish · tool` or `Move · T-101 · tool`, each with the time it took. Beside
-  them are the lines of all parts in the order they began, with the name of the part before each,
-  or those of the chosen part alone. A line is a step of a move or of a new session, or a stage
-  that took long: a check with its command, a git command, a scan, a wait for a lock. What goes on
-  has a dot, and its time counts on.
+  `Check plan · tool`, `Publish · tool` or `Move · T-101 · tool`, each with the time it took. The
+  same work once more has a number, `Build base · tool (2)`. Beside the tabs are the lines of all
+  parts in the order they began, with the name of the part before each, or those of the chosen part
+  alone. A line is a step of a move or of a new session, or a stage that took long: a check with its
+  command, a git command, a scan, a wait for a lock. What goes on has a dot, and its time counts on.
+- **What a run is called.** `Publish · T-101 · tool`: what the request named, and where it named
+  nothing, what its parts are for. So a new session for `tool` has `tool` in its title, and its part
+  has the siblings that it got workspaces of. More than two sessions or repos are counted. In the
+  detail of a session its own name goes without saying, but two sessions are counted there too: the
+  other one's name alone would read as if the run were only for that one.
 - **It follows by itself.** The log stays at its end until the reader scrolls up. The view stays
-  with a run until that is over and a newer one begins. A run or a part that the reader picked
-  stays; `Show the latest run` lets go of it.
+  with a run while that goes on, and after its end until a run comes that was not there yet at that
+  end, so no end is missed when several go on. A run stays for as long as the reader is busy with
+  it, which is once they picked it or a part of it, or scrolled up in it; `Show the latest run` lets
+  go of it.
+- **What is no longer kept.** The daemon keeps the last 300 lines of a run. The whole run says how
+  many it let go of, and a part whether its first lines are missing or all of them.
 - **How it ended.** `Done after 9.3 s`, or `Failed` with the daemon's message. A request answered
   with the code `Unknown` says `Outcome unknown` and never reads as a failure. `Done` means that
   the request was answered without an error; what it did is in the views of its result.
-- **What it does not have.** What a check or an install prints: the daemon reads that when the
-  command ends, and it can hold secrets. A `git-strata flow` run: the CLI runs it, and the app
-  opens none of its files (G5).
+- **What it does not have.** What a check or an install prints, because that can hold secrets
+  (daemon.md "Runs"). A `git-strata flow` run: the CLI runs it, and the app opens none of its files
+  (G5).
 - **Read.** The `runs` command sends `daemon_status{verify:false, runs:true}` in a flight of its
   own, only while one of the two views is open: every second while something goes on, else every
-  5 s. The status poll does not carry it. A name that only a newer daemon has is shown as it is.
+  5 s. The checks of old trees do not count as that: they are in no run and go on for minutes. The
+  status poll does not carry it. A name that only a newer daemon has is shown as it is.
+- **Without an answer.** While the daemon is down or starting there is no panel, because its runs
+  ended with it. From a daemon that is only slow the panel keeps what it has, and after a failed
+  read it says that this may be out of date.
 - **Older daemon.** Without the feature `daemon_status.runs` there is no panel and no request:
-  that daemon refuses the field. While the daemon is down there is no panel either.
+  that daemon refuses the field.
 - **No action.** The panel sends nothing, and all it shows is plain text (G6).
 
 ## Sessions that could not move

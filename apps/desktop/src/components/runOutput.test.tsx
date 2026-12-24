@@ -30,13 +30,28 @@ function created(more: Partial<Run> = {}): Run {
 const view = (runs: Run[]) =>
   renderToStaticMarkup(<RunOutput runs={runs} names={(id) => id} now={NOW} />);
 
+const SLOW = { code: 'Busy', message: 'slow', detail: { reason: 'daemon_timeout' } };
+const OLD = 'The last read failed, so this may be out of date.';
+
+/** A client whose `daemon_status.runs` answered `runs`, and then nothing any more. */
+async function unanswered(runs: Run[]) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  client.setQueryData(['runs'], { runs });
+  await client.prefetchQuery({ queryKey: ['runs'], queryFn: () => Promise.reject(SLOW) });
+  return client;
+}
+
 /** The session detail around a daemon with `features` that answered `runs`. */
-function detail(features: string[], runs: Run[], daemonError?: unknown) {
+function detail(
+  features: string[],
+  runs: Run[],
+  daemonError?: unknown,
+  client = new QueryClient()
+) {
   const session = fixture<StatusReply>('status_session');
   const id = session.sessions[0].status.manifest.id;
-  const client = new QueryClient();
   client.setQueryData(['session', id], session);
-  client.setQueryData(['runs'], { runs });
+  if (!client.getQueryState(['runs'])) client.setQueryData(['runs'], { runs });
   const daemon = { ...fixture<DaemonStatus>('daemon_status'), features };
   return renderToStaticMarkup(
     <QueryClientProvider client={client}>
@@ -98,26 +113,52 @@ describe('where it is shown', () => {
 
   test('without a run, without the feature or without a daemon there is no panel', () => {
     const down = { code: 'Io', message: 'gone', detail: { reason: 'daemon_down' } };
+    const starting = { code: 'Busy', message: 'starting', detail: { reason: 'starting' } };
     expect(detail(feature, [created()])).not.toContain('Run output');
     expect(detail([], [mine])).not.toContain('Run output');
     expect(detail(feature, [mine], down)).not.toContain('Run output');
+    expect(detail(feature, [mine], starting)).not.toContain('Run output');
   });
 
-  test('the daemon window has all of them, by ticket, or says what will be there', () => {
-    const sessions = fixture<StatusReply>('status_all');
+  test('a daemon that is slow to answer keeps its runs, and a failed read is said', async () => {
+    const kept = text(detail(feature, [mine], SLOW));
+    expect(kept).toContain('Run output Create session · tool Done');
+    expect(kept).not.toContain(OLD);
+    expect(text(detail(feature, [mine], SLOW, await unanswered([mine])))).toContain(OLD);
+  });
+
+  describe('in the daemon window', () => {
     const daemon = { ...fixture<DaemonStatus>('daemon_status'), features: feature };
-    const window = (runs: Run[]) => {
-      const client = new QueryClient();
-      client.setQueryData(['runs'], { runs });
-      return text(
-        renderToStaticMarkup(
-          <QueryClientProvider client={client}>
-            <DaemonRuns daemon={daemon} sessions={sessions} now={NOW} />
-          </QueryClientProvider>
-        )
+    const window = (client: QueryClient) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <DaemonRuns daemon={daemon} sessions={fixture<StatusReply>('status_all')} now={NOW} />
+        </QueryClientProvider>
       );
+    const answered = (runs?: Run[]) => {
+      const client = new QueryClient();
+      if (runs) client.setQueryData(['runs'], { runs });
+      return window(client);
     };
-    expect(window([created()])).toContain('Create session · T-102 · tool');
-    expect(window([])).toStartWith('No long work since the daemon started.');
+
+    test('it has all of them, by ticket, or says what will be there', () => {
+      expect(text(answered([created()]))).toContain('Create session · T-102 · tool');
+      expect(text(answered([]))).toStartWith('No long work since the daemon started.');
+    });
+
+    test('it is as high before the first answer and without a run as with one', () => {
+      const steady = /^<div class="steady/;
+      expect(answered()).toMatch(steady);
+      expect(text(answered())).toBe('');
+      expect(answered([])).toMatch(steady);
+      expect(answered([created()])).toMatch(steady);
+    });
+
+    test('after a failed read it keeps what it had, and says so', async () => {
+      const html = text(window(await unanswered([created()])));
+      expect(html).toContain('Create session · T-102 · tool');
+      expect(html).toContain(OLD);
+      expect(text(answered([created()]))).not.toContain(OLD);
+    });
   });
 });

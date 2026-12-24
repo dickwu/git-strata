@@ -6,6 +6,7 @@ import { compactTime } from '@/lib/copy';
 import { useRuns, useSessions } from '@/lib/queries';
 import {
   canShowRuns,
+  runGap,
   runLabel,
   runLines,
   runOutcome,
@@ -13,10 +14,11 @@ import {
   runsOf,
   runState,
   runToShow,
+  stateText,
   took,
   type LineView,
   type Names,
-  type RunState,
+  type Shown,
 } from '@/lib/runs';
 import { runsCopy as t } from '@/lib/runsCopy';
 import { sessionLabel } from '@/lib/statusBar';
@@ -25,7 +27,7 @@ import { ErrorNote } from './ErrorNote';
 import { Stamp } from './Stamp';
 import css from './RunOutput.module.css';
 
-const TAG: Record<RunState, string> = {
+const TAG: Record<string, string | undefined> = {
   running: 'processing',
   done: 'success',
   failed: 'error',
@@ -56,8 +58,16 @@ function Line({ line }: { line: LineView }) {
   );
 }
 
+interface LogProps {
+  id: string;
+  label: string;
+  /** The reader scrolled away from the end. */
+  onLeave: () => void;
+  children: ReactNode;
+}
+
 /** Scrolls by itself while the reader is at its end, as a terminal does. */
-function Log({ id, label, children }: { id: string; label: string; children: ReactNode }) {
+function Log({ id, label, onLeave, children }: LogProps) {
   const box = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
   useEffect(() => {
@@ -73,7 +83,9 @@ function Log({ id, label, children }: { id: string; label: string; children: Rea
       className={`${css.log} selectable`}
       onScroll={(e) => {
         const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
+        const wasAtEnd = atEnd.current;
         atEnd.current = scrollHeight - scrollTop - clientHeight < 16;
+        if (wasAtEnd && !atEnd.current) onLeave();
       }}
     >
       {/* Not the times that count on, or a screen reader would read them every second. */}
@@ -95,7 +107,7 @@ function onArrow(e: KeyboardEvent<HTMLButtonElement>) {
   to.click();
 }
 
-/** One run: all of it, or one of its parts. `onPick`: the reader chose a part. */
+/** One run: all of it, or one of its parts. `onPick`: the reader is busy with this one. */
 function RunView({ run, names, onPick }: { run: Run; names: Names; onPick: () => void }) {
   const panel = useId();
   const [picked, setPicked] = useState<number | null>(null);
@@ -107,7 +119,7 @@ function RunView({ run, names, onPick }: { run: Run; names: Names; onPick: () =>
   };
   const tabs = [whole, ...runParts(run, names)];
   const current = tabs.find((tab) => tab.id === picked) ?? whole;
-  const lines = runLines(run, current.id, names);
+  const gap = runGap(run, current.id);
   const outcome = current === whole ? runOutcome(run) : null;
   return (
     <div className={css.split}>
@@ -135,11 +147,10 @@ function RunView({ run, names, onPick }: { run: Run; names: Names; onPick: () =>
           );
         })}
       </div>
-      <Log key={current.id ?? 'whole'} id={panel} label={t.log(current.label)}>
-        {current === whole && run.dropped > 0 && <p className="muted">{t.dropped(run.dropped)}</p>}
-        {current !== whole && lines.length === 0 && <p className="muted">{t.noLines}</p>}
-        {lines.map((line, i) => (
-          <Line key={i} line={line} />
+      <Log key={current.id ?? 'whole'} id={panel} label={t.log(current.label)} onLeave={onPick}>
+        {gap && <p className="muted">{gap}</p>}
+        {runLines(run, current.id, names).map((line) => (
+          <Line key={line.key} line={line} />
         ))}
         {outcome && (
           <p className={css.outcome} data-state={runState(run)}>
@@ -152,22 +163,31 @@ function RunView({ run, names, onPick }: { run: Run; names: Names; onPick: () =>
   );
 }
 
+interface RunOutputProps {
+  runs: readonly Run[];
+  names: Names;
+  now: Date;
+  /** The last read failed, so `runs` are those of an earlier one. */
+  old?: boolean;
+}
+
 /**
- * The output of one of `runs`, live (gui.md "Run output"). By itself it goes with what is new;
- * a run or a part that the reader picked stays.
+ * The output of one of `runs`, live (gui.md "Run output"). By itself it goes with what is new. A
+ * run stays while the reader is busy with it: picked it or a part of it, or scrolled up in it.
  */
-export function RunOutput({ runs, names, now }: { runs: readonly Run[]; names: Names; now: Date }) {
+export function RunOutput({ runs, names, now, old = false }: RunOutputProps) {
   const [picked, setPicked] = useState<number | null>(null);
-  const [shown, setShown] = useState<number | null>(null);
+  const [shown, setShown] = useState<Shown | null>(null);
+  const next = runToShow(runs, shown);
+  if (next !== shown) setShown(next);
   const own = runs.find((r) => r.id === picked);
-  const run = own ?? runToShow(runs, shown);
+  const run = own ?? runs.find((r) => r.id === next?.id);
   if (!run) return null;
-  if (run.id !== shown) setShown(run.id);
   const latest = Math.max(...runs.map((r) => r.id));
   const state = runState(run);
   const option = (r: Run) => {
     const at = r.started !== null && compactTime(new Date(r.started), now);
-    const words = [runLabel(r, names), at, t.state[runState(r)]];
+    const words = [runLabel(r, names), at, stateText(runState(r))];
     return { value: r.id, label: words.filter(Boolean).join(' · ') };
   };
   return (
@@ -186,7 +206,7 @@ export function RunOutput({ runs, names, now }: { runs: readonly Run[]; names: N
         ) : (
           <strong>{runLabel(run, names)}</strong>
         )}
-        <Tag color={TAG[state]}>{t.state[state]}</Tag>
+        <Tag color={TAG[state]}>{stateText(state)}</Tag>
         {run.started !== null && (
           <span className="muted">
             {t.started} <Stamp at={new Date(run.started)} now={now} />
@@ -198,12 +218,13 @@ export function RunOutput({ runs, names, now }: { runs: readonly Run[]; names: N
             size="small"
             onClick={() => {
               setPicked(null);
-              setShown(latest);
+              setShown({ id: latest, known: null });
             }}
           >
             {t.latest}
           </Button>
         )}
+        {old && <span className="muted">{t.old}</span>}
       </div>
       <RunView key={run.id} run={run} names={names} onPick={() => setPicked(run.id)} />
     </>
@@ -230,12 +251,15 @@ export function SessionRuns({
   return (
     <section className="panel">
       <h2 className="panel-title">{t.title}</h2>
-      <RunOutput runs={runs} names={names} now={now} />
+      <RunOutput runs={runs} names={names} now={now} old={q.isError} />
     </section>
   );
 }
 
-/** Every run, in the daemon window: also those of no session or of several. */
+/**
+ * Every run, in the daemon window: also those of no session or of several. It has the same height
+ * whatever it shows, or each new run would move the sections below it.
+ */
 export function DaemonRuns({
   daemon,
   sessions,
@@ -246,9 +270,16 @@ export function DaemonRuns({
   now: Date;
 }) {
   const q = useRuns(true, daemon);
-  if (!q.data) return q.error ? <ErrorNote error={q.error} /> : null;
-  const runs = q.data.runs ?? [];
-  if (runs.length === 0) return <p className="muted">{t.empty}</p>;
+  if (!q.data && q.error) return <ErrorNote error={q.error} />;
+  const runs = q.data?.runs ?? [];
   const names = (id: string) => sessionLabel(id, sessions) ?? id;
-  return <RunOutput runs={runs} names={names} now={now} />;
+  return (
+    <div className={css.steady}>
+      {runs.length > 0 ? (
+        <RunOutput runs={runs} names={names} now={now} old={q.isError} />
+      ) : (
+        <div className={css.log}>{q.data && <p className="muted">{t.empty}</p>}</div>
+      )}
+    </div>
+  );
 }
