@@ -198,7 +198,11 @@ impl<'a> Sessions<'a> {
             self.seams.hit("old_tree.activity_directory", Some(&i.repo))
         }) {
             Ok(v) if v.is_empty() => Probe::Clean,
-            Ok(v) => Probe::LateWrites(v),
+            // What the move itself took out of the tree is no late write.
+            Ok(v) => match self.grafted(i).others(path, v) {
+                v if v.is_empty() => Probe::Clean,
+                v => Probe::LateWrites(v),
+            },
             Err(e) if crate::activity::stopped(&e) => Probe::Stopped,
             Err(e) => Probe::WalkError(e.message),
         }

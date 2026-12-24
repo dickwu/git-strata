@@ -31,6 +31,8 @@ pub(crate) struct Carry<'a> {
     pub deps_dirs: Vec<&'a str>,
     /// Seed caches nested inside a dependency directory, carried separately.
     pub nested: Vec<RepoPath>,
+    /// Seed caches that the swap renames instead ([`crate::graft`]).
+    pub grafts: Vec<RepoPath>,
     /// Names compare case-folded (a case-insensitive workspace).
     pub fold: bool,
 }
@@ -40,6 +42,7 @@ struct Keys {
     /// Proper ancestors of the owned paths: walked into.
     above: BTreeSet<String>,
     prune: BTreeSet<String>,
+    graft: BTreeSet<String>,
     fold: bool,
 }
 
@@ -66,9 +69,12 @@ pub(crate) struct Carried {
 }
 
 /// What one carry run produced.
+#[derive(Default)]
 pub(crate) struct CarryOut {
-    pub uncarried: Vec<RepoPath>,
+    pub uncarried: BTreeSet<RepoPath>,
     pub carried: Carried,
+    /// Of `Carry::grafts`, those that are there and wait for the swap.
+    pub grafts: Vec<RepoPath>,
 }
 
 pub(crate) fn ns_of(t: SystemTime) -> u128 {
@@ -79,6 +85,7 @@ pub(crate) fn ns_of(t: SystemTime) -> u128 {
 
 enum Outcome {
     Carried,
+    Graft,
     Uncarried,
     Skipped,
     Descend,
@@ -90,6 +97,7 @@ impl Carry<'_> {
             owned: BTreeSet::new(),
             above: BTreeSet::new(),
             prune: BTreeSet::new(),
+            graft: BTreeSet::new(),
             fold: self.fold,
         };
         for p in &self.owned {
@@ -109,16 +117,15 @@ impl Carry<'_> {
             let k = keys.key(d);
             keys.prune.insert(k);
         }
+        keys.graft = self.grafts.iter().map(|c| keys.key(c.as_str())).collect();
         keys
     }
 
     /// Carry everything foreign; `after_walk` runs once after the first walk
-    /// (the `move.carry` seam). Returns the `uncarried` paths, sorted, and
-    /// when each carried entry was taken.
+    /// (the `move.carry` seam).
     pub(crate) fn run(&self, after_walk: &dyn Fn() -> Result<()>) -> Result<CarryOut> {
         let keys = self.keys();
-        let mut uncarried = BTreeSet::new();
-        let mut carried = Carried::default();
+        let mut out = CarryOut::default();
         let found = self.collect(&keys, None)?;
         // Seed caches nested in dependency directories: found after the walk
         // too, so the same race rules hold.
@@ -131,12 +138,9 @@ impl Carry<'_> {
             }
         }
         after_walk()?;
-        self.process(&keys, found, &mut uncarried, &mut carried)?;
-        self.process(&keys, nested, &mut uncarried, &mut carried)?;
-        Ok(CarryOut {
-            uncarried: uncarried.into_iter().collect(),
-            carried,
-        })
+        self.process(&keys, found, &mut out)?;
+        self.process(&keys, nested, &mut out)?;
+        Ok(out)
     }
 
     /// Review P1-14: the first foreign entry of the tree at `self.ws` (the
@@ -265,51 +269,53 @@ impl Carry<'_> {
         &self,
         keys: &Keys,
         items: Vec<(RepoPath, Attrs)>,
-        uncarried: &mut BTreeSet<RepoPath>,
-        carried: &mut Carried,
+        out: &mut CarryOut,
     ) -> Result<()> {
         for (p, a) in items {
             // One entry can be a whole build cache: a move that gives way
             // does not start on the next one.
             strata_apfs::check_walk_stop()?;
             let at = ns_of(SystemTime::now());
-            match self.one(&p, &a)? {
+            match self.one(keys, &p, &a)? {
                 Outcome::Carried => {
-                    carried.taken.insert(p.as_str().to_string(), at);
+                    out.carried.taken.insert(p.as_str().to_string(), at);
                 }
+                Outcome::Graft => out.grafts.push(p),
                 Outcome::Skipped => {}
                 Outcome::Uncarried => {
-                    uncarried.insert(p);
+                    out.uncarried.insert(p);
                 }
                 Outcome::Descend => {
-                    carried.entered.insert(p.as_str().to_string());
+                    out.carried.entered.insert(p.as_str().to_string());
                     let below = match self.collect(keys, Some(&p)) {
                         Ok(v) => v,
                         // Changed since the walk: gone, or no longer a directory.
                         Err(e) if e.code == Code::NoSuchPath => continue,
                         Err(e) if e.code == Code::NotDirectory => {
-                            uncarried.insert(p);
+                            out.uncarried.insert(p);
                             continue;
                         }
                         Err(e) => return Err(e),
                     };
-                    self.process(keys, below, uncarried, carried)?;
+                    self.process(keys, below, out)?;
                 }
             }
         }
         Ok(())
     }
 
-    fn one(&self, p: &RepoPath, a: &Attrs) -> Result<Outcome> {
+    fn one(&self, keys: &Keys, p: &RepoPath, a: &Attrs) -> Result<Outcome> {
+        let is_dir = matches!(a.kind, FileKind::Dir);
+        // Renamed as a whole or not at all: no walk looks for late writes in
+        // it, so a clone of it could miss one.
+        let graft = is_dir && keys.graft.contains(&keys.key(p.as_str()));
         match strata_apfs::attrs_of(self.dst, p) {
             Ok(there) => {
-                return Ok(
-                    if matches!(there.kind, FileKind::Dir) && matches!(a.kind, FileKind::Dir) {
-                        Outcome::Descend
-                    } else {
-                        Outcome::Uncarried
-                    },
-                );
+                return Ok(if matches!(there.kind, FileKind::Dir) && is_dir && !graft {
+                    Outcome::Descend
+                } else {
+                    Outcome::Uncarried
+                });
             }
             Err(e) if e.code == Code::NoSuchPath => {}
             // An ancestor in the new tree is a symlink or not a directory.
@@ -328,6 +334,9 @@ impl Carry<'_> {
             return Ok(Outcome::Uncarried);
         }
         self.parents(p)?;
+        if graft {
+            return Ok(Outcome::Graft);
+        }
         let tmp = format!("{CARRY_TEMP_PREFIX}{}", random_hex(8));
         match strata_apfs::clone_from_rooted(self.ws, p, &self.dst.join(&tmp), kind) {
             Ok(()) => {}

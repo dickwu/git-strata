@@ -43,6 +43,11 @@ pub struct ActivityScope {
     /// old-tree checks use all carried entries, so this set need not persist.
     #[serde(default, skip_serializing)]
     pub quiet_tracked: std::collections::BTreeSet<String>,
+    /// Seed caches among `skip`. Until the move's swap, a walk looks at their
+    /// top levels for a build at work. Later ones do not, so this list need not
+    /// persist either.
+    #[serde(default, skip_serializing)]
+    pub quiet_caches: Vec<String>,
 }
 
 impl ActivityScope {

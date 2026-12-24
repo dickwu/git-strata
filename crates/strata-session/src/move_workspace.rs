@@ -19,6 +19,7 @@ use strata_types::{
 };
 
 use crate::carry::{Carried, Carry};
+use crate::graft::Grafted;
 use crate::new::pin_ref;
 use crate::observe::Observed;
 use crate::scene::{Scene, SceneOp, cause_of, unknown_error};
@@ -129,6 +130,8 @@ pub(crate) struct Prepared<'p> {
     /// over. No record of these: judged by the start of the move.
     pub(crate) uncarried: Vec<RepoPath>,
     pub(crate) carried: Option<Carried>,
+    /// Seed caches that the swap renames into the new tree.
+    pub(crate) grafts: Vec<RepoPath>,
     pub(crate) consume: Option<u64>,
     pub(crate) started: SystemTime,
     /// What nothing in the workspace may be newer than, except in an
@@ -143,6 +146,8 @@ pub(crate) struct Prepared<'p> {
 pub(crate) struct Swapped {
     pub(crate) old_tree: Option<PathBuf>,
     pub(crate) old_holders: Vec<OpenFile>,
+    /// Of `Prepared::grafts`, those that are still in the old tree.
+    pub(crate) left: Vec<RepoPath>,
 }
 
 #[derive(Clone, Copy)]
@@ -706,6 +711,8 @@ impl Sessions<'_> {
             )?;
             strata_apfs::check_walk_stop()?;
             strata_overlay::project(self.store, &rebased.overlay, &staging)?;
+            let tracked = git.tracked_paths(&ws.head)?;
+            let grafts = crate::graft::candidates(cfg, &tracked, ignorecase);
             let out = self.carry(
                 &ws.path,
                 &staging,
@@ -713,19 +720,20 @@ impl Sessions<'_> {
                 &cp.entries,
                 &d,
                 cfg,
+                grafts,
                 ignorecase,
                 &name,
             )?;
             // Review P1-14: what the carry took and when, next to the old
             // tree's admin dir, for later judgements of the kept old tree.
-            write_carried(&old_admin, n, &out.carried);
+            write_carried(&old_admin, n, &out.carried, &Grafted::default());
             strata_apfs::check_walk_stop()?;
             git.attach_worktree(&shadow, n, &head, &staging, &ws.path)?;
             strata_apfs::full_fsync(&strata_apfs::open_rooted(&root, &rp(sname.clone()))?)?;
             strata_apfs::full_fsync(&strata_apfs::open_root(&root)?)?;
-            Ok((rebased, retained, out.uncarried, out.carried, ignorecase))
+            Ok((rebased, retained, out, ignorecase))
         })();
-        let (rebased, retained_generated, uncarried, carried, ignorecase) = match prepared {
+        let (rebased, retained_generated, carry, ignorecase) = match prepared {
             Ok(x) => x,
             Err(e) => return Err(self.prepare_failed(&mv, "prepare", e)),
         };
@@ -745,8 +753,9 @@ impl Sessions<'_> {
             deps_dirs: d,
             ignorecase,
             conflicts: rebased.conflicts,
-            uncarried,
-            carried: Some(carried),
+            uncarried: carry.uncarried.into_iter().collect(),
+            carried: Some(carry.carried),
+            grafts: carry.grafts,
             consume,
             started,
             baseline: auto,
@@ -759,7 +768,11 @@ impl Sessions<'_> {
         let Swapped {
             old_tree,
             old_holders,
+            left,
         } = self.swap_in(&p, &observed)?;
+        let mut uncarried = p.uncarried;
+        uncarried.extend(left);
+        uncarried.sort();
         Ok(MoveReport {
             session: session.clone(),
             repo: name.clone(),
@@ -772,7 +785,7 @@ impl Sessions<'_> {
             conflicts: p.conflicts,
             retained_generated,
             lww: rebased.lww,
-            uncarried: p.uncarried,
+            uncarried,
             warnings: crate::cwd::held_warnings(old_tree.as_deref(), &old_holders),
             old_tree,
         })
@@ -924,6 +937,7 @@ impl Sessions<'_> {
 
         // ---- Phase E: the swap.
         let mut phase = "swap";
+        let (mut grafted, mut left) = (Grafted::default(), Vec::new());
         let swapped = (|| -> Result<()> {
             observed.step("swap");
             self.store.set_move_phase(session, name, n, "swap")?;
@@ -934,6 +948,15 @@ impl Sessions<'_> {
                 &rp(name.as_str()),
                 RenameMode::Swap,
             )?;
+            if !p.grafts.is_empty() {
+                // First of all: a build that starts now looks for its cache.
+                self.seams.hit("move.graft", Some(name))?;
+                let m0_ns = p.baseline.map_or(i128::MAX, |b| b.m0_ns.into());
+                (grafted, left) = crate::graft::graft(root, sname, name.as_str(), &p.grafts, m0_ns);
+                if let Some(carried) = &p.carried {
+                    write_carried(old_admin, n, carried, &grafted);
+                }
+            }
             strata_apfs::full_fsync(&strata_apfs::open_root(root)?)?;
             phase = "pin";
             observed.step("pin");
@@ -1010,7 +1033,7 @@ impl Sessions<'_> {
                     None => false,
                     Some(b) => {
                         let v = match crate::activity::changed_since(staging, b) {
-                            Ok(v) => v,
+                            Ok(v) => grafted.others(staging, v),
                             Err(e) if crate::activity::stopped(&e) => {
                                 unjudged = true;
                                 Vec::new()
@@ -1051,14 +1074,15 @@ impl Sessions<'_> {
                         *started,
                     );
                 unjudged |= strata_apfs::walk_stopped();
-                if !held && unchanged && !unjudged && uncarried.is_empty() {
+                let holds_more = !uncarried.is_empty() || !left.is_empty();
+                if !held && unchanged && !unjudged && !holds_more {
                     let gone = self.store.retire_dir(staging).is_ok() && {
                         let _ = self.retire_present(old_admin);
                         true
                     };
                     if gone { None } else { Some(staging.clone()) }
                 } else {
-                    if !uncarried.is_empty() || (!unjudged && !unchanged) {
+                    if holds_more || (!unjudged && !unchanged) {
                         let _ = self.store.set_old_tree(session, name, n, staging);
                     }
                     Some(staging.clone())
@@ -1084,6 +1108,7 @@ impl Sessions<'_> {
         Ok(Swapped {
             old_tree,
             old_holders,
+            left,
         })
     }
 
@@ -1112,6 +1137,7 @@ impl Sessions<'_> {
         entries: &[OverlayEntry],
         d: &[RepoPath],
         cfg: &RepoConfig,
+        grafts: Vec<RepoPath>,
         fold: bool,
         name: &RepoName,
     ) -> Result<crate::carry::CarryOut> {
@@ -1128,6 +1154,7 @@ impl Sessions<'_> {
             owned,
             deps_dirs: d.iter().map(|p| p.as_str()).collect(),
             nested: strata_deps::nested_seed_caches(cfg),
+            grafts,
             fold,
         };
         c.run(&|| self.seams.hit("move.carry", Some(name)))
@@ -1210,12 +1237,7 @@ impl Sessions<'_> {
             .read_index(&path)
             .map(|x| x.ignorecase)
             .unwrap_or(false);
-        let all = self.store.move_intents(&i.session)?;
-        let admin = self
-            .shadow_dir(&i.session, &i.repo)
-            .join("worktrees")
-            .join(prior_generation(&all, i).to_string());
-        let carried = read_carried(&admin, i.n);
+        let carried = self.carry_record(i)?.map(|r| r.carried);
         Ok(untouched(
             &path,
             &base,
@@ -1226,6 +1248,23 @@ impl Sessions<'_> {
             carried.as_ref(),
             i.started,
         ))
+    }
+
+    /// The record that done move `i` left in the admin dir of its old tree.
+    fn carry_record(&self, i: &MoveIntent) -> Result<Option<CarriedRecord>> {
+        let all = self.store.move_intents(&i.session)?;
+        let admin = self
+            .shadow_dir(&i.session, &i.repo)
+            .join("worktrees")
+            .join(prior_generation(&all, i).to_string());
+        Ok(read_carried(&admin, i.n))
+    }
+
+    /// What done move `i` renamed out of its old tree. Nothing without a
+    /// record, so that what is missing there counts as changed.
+    pub(crate) fn grafted(&self, i: &MoveIntent) -> Grafted {
+        let record = self.carry_record(i).ok().flatten();
+        record.map(|r| r.grafted).unwrap_or_default()
     }
 
     /// Every directory that dependencies are in: the configured ones, and
@@ -1407,23 +1446,26 @@ const CARRIED_FILE: &str = "strata-carried.json";
 struct CarriedRecord {
     n: u64,
     carried: Carried,
+    #[serde(default)]
+    grafted: Grafted,
 }
 
 /// Best effort: without the record, later judgements hold every ignored
 /// entry to the move's start (stricter, never looser).
-fn write_carried(admin: &Path, n: u64, carried: &Carried) {
+fn write_carried(admin: &Path, n: u64, carried: &Carried, grafted: &Grafted) {
     if let Ok(body) = serde_json::to_vec(&CarriedRecord {
         n,
         carried: carried.clone(),
+        grafted: grafted.clone(),
     }) {
         let _ = std::fs::write(admin.join(CARRIED_FILE), body);
     }
 }
 
-fn read_carried(admin: &Path, n: u64) -> Option<Carried> {
+fn read_carried(admin: &Path, n: u64) -> Option<CarriedRecord> {
     let body = std::fs::read(admin.join(CARRIED_FILE)).ok()?;
     let r: CarriedRecord = serde_json::from_slice(&body).ok()?;
-    (r.n == n).then_some(r.carried)
+    (r.n == n).then_some(r)
 }
 
 /// Review P1-14: no ignored entry of the old tree at `tree` holds content
@@ -1452,6 +1494,7 @@ fn untouched(
         owned,
         deps_dirs: d.iter().map(|p| p.as_str()).collect(),
         nested: strata_deps::nested_seed_caches(cfg),
+        grafts: Vec::new(),
         fold,
     };
     matches!(c.touched(carried, since), Ok(None))

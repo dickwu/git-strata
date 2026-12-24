@@ -28,6 +28,7 @@ pub mod cwd;
 mod dispatch;
 mod failed_move;
 mod fork;
+mod graft;
 mod hidden;
 #[cfg(test)]
 mod lock_tests;

@@ -1,0 +1,80 @@
+//! Most of a workspace can be its build cache. Whoever asks for a move of the
+//! workspace, nothing goes through that cache: it changes trees by rename.
+
+mod support;
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::time::{Duration, SystemTime};
+
+use serde_json::json;
+use strata_daemon::handlers::{self, Server, Trackers};
+use strata_daemon::startup::{Core, Daemon};
+use strata_types::{CommitOid, SessionId};
+use support::close::{call, new_only, ok, publish};
+use support::*;
+
+const FILE: &str = "src/index.ts";
+
+fn head(core: &Core, id: &SessionId) -> CommitOid {
+    let rec = core.store.session(id).unwrap().unwrap();
+    rec.manifest.repos[&repo_name("tool")].head.clone()
+}
+
+/// A commit on main, fetched, that the session is behind.
+fn land(fx: &Dfx, core: &Core, file: &str) -> CommitOid {
+    let main = fx.main("tool");
+    let head = fx.sb.commit(&main, &[(file, b"upstream\n")], file);
+    fx.sb.git(&main, &["push", "-q", "origin", "main"]);
+    core.gits[&repo_name("tool")]
+        .fetch("origin", "main")
+        .unwrap();
+    CommitOid::try_from(head).unwrap()
+}
+
+fn chmod(dir: &Path, mode: u32) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A part of the cache is closed to everyone, so a walk or a clone of it fails.
+#[test]
+fn no_move_goes_through_a_build_cache() {
+    let fx = Dfx::with(&["tool"]);
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    let id = new_only(&server, &["tool"]);
+    let dir = ws(&core, &id, "tool");
+    let (cache, unit) = (dir.join(".cache"), ".cache/debug/deps/unit.o");
+    fx.sb.write(&dir, unit, b"object\n");
+    chmod(&cache.join("debug/deps"), 0o000);
+    let ino = || fs::metadata(&cache).unwrap().ino();
+    let before = ino();
+
+    // The daemon catches the session up.
+    let target = land(&fx, &core, "one.txt");
+    handlers::catch_up_pass(&d, SystemTime::now() + Duration::from_secs(3600));
+    assert_eq!((head(&core, &id), ino()), (target, before));
+
+    // Its user asks for it.
+    let target = land(&fx, &core, "two.txt");
+    let ask = json!({ "session": id, "check": false, "cwd": null });
+    let synced = ok(call(&server, "sync", ask));
+    assert_eq!(synced["repos"]["tool"]["result"], "moved", "{synced}");
+    assert_eq!((head(&core, &id), ino()), (target, before));
+
+    // A publish leaves the session on what it has published.
+    fx.sb.write(&dir, FILE, b"mine\n");
+    let published = ok(publish(&server, &core, &id, "tool", &[FILE]));
+    let commit = &published["published"][0]["commit"];
+    assert_eq!(json!(head(&core, &id)), *commit, "{published}");
+    assert_eq!(ino(), before);
+
+    chmod(&cache.join("debug/deps"), 0o755);
+    assert_eq!(fs::read(dir.join(unit)).unwrap(), b"object\n");
+    let kept = core.store.move_intents(&id).unwrap();
+    assert_eq!(kept.len(), 3);
+    assert!(kept.iter().all(|i| i.old_tree.is_none()), "{kept:?}");
+}

@@ -113,7 +113,7 @@ restored store; preserve the displaced database and its sidecars.
 
 - **`path`**：主 checkout 的路径。加载配置时它必须已经存在，并且等于它的 realpath：绝对、没有尾部 `/`、任何分量都不是符号链接。不是 realpath 的，加载时 `InvalidInput`，`detail` 写出 realpath（module-rulings「Repo paths in config are realpaths」）。通过之后 session、deps、apfs 把 `path` 原样往下传，不再解析。词法上的绝对与已规范化仍由 V2 在无 I/O 的 `validate` 里拒绝。
 - **`deps_dirs`**：属于依赖集的目录（design §4）：不进 overlay、不被监听；在会话里是可写的 CoW 克隆（归会话所有）。`strata new` 优先从主 checkout **认领**（安装输入哈希与基线一致就 `clonefile` 封存为第一代），不一致才用 `install` 冷装（design §6.1）。目录里除 `node_modules`、`vendor` 外，还要包含 `install` 产出的其它被 ignore 的目录：tool 的 `postinstall` 把 wasm 等资源从 `node_modules` 复制到 `public/mediapipe/wasm`、`public/pdfium`、`public/file-viewer`；insurance-check 的 `postinstall` 另外装 `sidecar/node_modules`。
-- **`seed_caches`**：构建缓存（design §4）。新建会话时从温热的主 checkout `clonefile` 过来，归会话所有、可写，**不同步、不 checkpoint、不封存**。可以嵌套在某个依赖目录之内（默认的 `node_modules/.cache`），封存依赖集时把它排除。冷建要 30–40 分钟（design §6.1），所以只克隆、绝不冷建。纯 Rust 仓库用 `target`（`src-tauri/target` 的对应物）。主 checkout 里不存在的条目静默跳过。`git-strata new --no-seed-caches` 不克隆它们，只管那一次 `new`。
+- **`seed_caches`**：构建缓存（design §4）。新建会话时从温热的主 checkout `clonefile` 过来，归会话所有、可写，**不同步、不 checkpoint、不封存**。可以嵌套在某个依赖目录之内（默认的 `node_modules/.cache`），封存依赖集时把它排除。冷建要 30–40 分钟（design §6.1），所以只克隆、绝不冷建。纯 Rust 仓库用 `target`（`src-tauri/target` 的对应物）。主 checkout 里不存在的条目静默跳过。`git-strata new --no-seed-caches` 不克隆它们，只管那一次 `new`。移动工作区（sync、发布之后、后台追赶）时，种子缓存改名进新树，不克隆也不遍历（session.md “Seed caches change trees by rename”）；别的被 ignore 的目录要整块克隆，再逐项检查。所以大的构建产物目录应当列在这里。
 - **`seed_files`**：被 gitignore 但运行必需的文件，新建会话时从主 checkout 复制（design §4）；不 checkpoint；`status` 列出来源与时间，不显示内容（`staff-api/.env` 是生产库配置，`secrets.rs` 含密钥）。**条目必须是被 ignore 且未被跟踪的路径**：已被跟踪的文件随基线导出，再从主 checkout 复制会把可能是脏的版本盖到基线上；未被 ignore 的文件复制过去会以 `Untracked` 进 overlay。两种条目两种待遇 [我的决定]：**缺省的四项是候选**——每一项只在该仓库里未被跟踪且被 ignore 时才是种子文件，已被跟踪（admin、maxident-sync、insurance-check、rust-socket、rust-mail、gwd、sockdbg 七个仓库跟踪着 `CLAUDE.md`）或未被 ignore 的缺省项静默不算，不报错也不告警，所以省略 `seed_files` 的最小 `[repo.<name>]` 表在任何仓库上都能 `new`；**显式写出的条目**是硬要求：存在但被跟踪或未被 ignore → `session::new` 拒绝（`InvalidInput`，§4.3）。附录 A 的取法：design §4 的默认四项 ∩ 该仓库里被 ignore 的，再加仓库特有的（maxident-sync、insurance-check 的 `src-tauri/src/secrets.rs`：被 ignore，但没有它 Rust 编译不过）。主 checkout 里不存在的条目静默跳过。
 - **`install_inputs`**：依赖集的键（design §3"锁文件不一定在 git 里"、§4）。每项是仓库内相对路径，指文件，或指目录（目录 = 其下被 git 跟踪的全部文件，递归）。内容经 BLAKE3 哈希，与平台、工具链一起得到 `DepsSetId`（types.md）。经验规则：
   1. 只列**被 git 跟踪**的文件。基线是从 git 对象导出的；被 ignore 的锁文件会被 `bun install` 改写，列进去会让漂移检测抖动。front 因此用被跟踪的 `package-lock.json`，不用被 ignore 的 `bun.lock`；surgical-timeout 的 `bun.lock` 同样被 ignore，所以它只有 `package.json`。
@@ -909,7 +909,8 @@ enabled = false
 R2 adds `rebase.quiet_skip = ["**/.phpunit.result.cache", ".eslintcache"]`.
 These opt-in relative globs affect the quiet window only, never during-move
 protection, and cannot match tracked paths. Dependencies are already excluded
-except tracked content and carried seed caches. Upgrade both CLI and daemon
+except tracked content and carried seed caches. Of a seed cache that a move
+renames, only the top two levels count. Upgrade both CLI and daemon
 before adding this key: 0.1.2 rejects unknown configuration fields. Pin-change
 timestamps live in audit.jsonl next to pins.json, with metadata exposed by
 `daemon status`; the pins schema stays unchanged.

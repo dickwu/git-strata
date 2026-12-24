@@ -383,6 +383,7 @@ fn activity_scope_roundtrips_and_corruption_checks_the_whole_tree() {
             skip: vec!["node_modules".into()],
             exceptions: vec!["node_modules/.cache".into()],
             quiet_tracked: ["tracked.tsbuildinfo".into()].into(),
+            ..Default::default()
         },
         m0_ns: 1,
         t0_ns: 2,

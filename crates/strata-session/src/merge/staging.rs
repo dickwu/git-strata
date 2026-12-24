@@ -103,6 +103,7 @@ impl<'a> Sessions<'a> {
             conflicts: row.conflicts.clone(),
             uncarried: Vec::new(),
             carried: None,
+            grafts: Vec::new(),
             consume: None,
             started,
             baseline: Some(baseline),

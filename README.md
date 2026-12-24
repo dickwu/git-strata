@@ -732,6 +732,11 @@ a push or a sync starts, in any repo, or when another command needs its
 session or its repo. A later pass starts it again. Only a move that already
 puts its new tree in place is finished first, which takes a moment.
 
+A move takes the session's `seed_caches` (build caches such as `target/`) along
+by renaming them, so their size does not slow it down. Other ignored
+directories are cloned and then checked file by file. List large build output in
+`seed_caches`.
+
 When the publish changed install inputs (`package.json`, `bun.lock`), the repo's effective
 `sync.deps` policy controls dependency replacement. In `apply` mode, an eligible
 Auto move can use the new sealed set. While dependencies are unavailable, or

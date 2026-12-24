@@ -420,7 +420,7 @@ pub struct MoveReport {
     pub conflicts: Vec<RepoPath>,
     /// 被 .lww 命中、整份取会话一侧的路径（overlay 的 Rebased.lww）。
     pub lww: Vec<RepoPath>,
-    /// 没有带进新树的被 ignore 内容（新树在同一路径上已有东西，或是 FIFO 这类克隆不了的条目）；它们留在旧树里（§5.7.1）。
+    /// 没有带进新树的被 ignore 内容（新树在同一路径上已有东西，含交换之后刚重建的种子缓存，或是 FIFO 这类克隆不了的条目）；它们留在旧树里（§5.7.1）。
     pub uncarried: Vec<RepoPath>,
     /// 旧树被保留时的位置（§5.7 第 19 步）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,8 +503,9 @@ pub struct IntentRef {
 /// 记下阶段的操作（`new` 的阶段 D、`move` 的第 13–18 步、`remove`）先记下阶段名，再检查接缝，所以 `StopAt`
 /// 之后 `recover` 报出的 phase 就是这个阶段。`base.*` 与 `resolve.*` 不记下阶段，只是接缝的位置与 `detail.phase` 的取值；`new.observe` 在 `finalize` 之后，
 /// 会话已是 Active，既不记下阶段，也不出现在 `detail.phase` 里，`FailAt` 在这里注入的错误成为一条 `ObserveFailed` 警告（§5.1 第 15 步）。
-/// 另有一个只给接缝用的位置 `move.carry`：携带的遍历做完、第一次克隆之前（§5.7.1）。它不是记下的阶段，
-/// 不调 `set_move_phase`，也不出现在 `detail.phase` 里。
+/// 另有两个只给接缝用的位置：`move.carry`，携带的遍历做完、第一次克隆之前（§5.7.1）；`move.graft`，交换之后、
+/// 第一个种子缓存改名之前（第 16 步，没有要改名的缓存时不经过）。它们不是记下的阶段，不调 `set_move_phase`，
+/// 也不出现在 `detail.phase` 里；停在 `move.graft` 的移动，phase 是 `swap`。
 /// `new` 里按仓库派发的阶段（阶段 B 里的 `base.*`，阶段 D 的 `workspace` … `seed_files`，以及第 15 步的 `observe`）对每个仓库各开始一次（§5.1 第 13、15 步）：
 /// phase 加 `@<repo>` 后缀时只在那个仓库上触发，不加时在第一个派发的仓库上触发。接缝在派发时检查，
 /// 所以 `FailAt` 触发之后，排在后面的仓库都不会开始（`observe` 除外：它的失败只是警告，别的仓库照常观察）。
@@ -899,7 +900,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
     1. `apfs::clone_tree_stoppable(base_dir(new_base), root, <S 的名字>)`：克隆新基线的源码与新依赖集的目录。平时是一次调用；要让路的移动（下文 “Moves that give way”）分步克隆，中途能停。
     2. `rebased = overlay::rebase(&Overlay::from_checkpoint(&cp.checkpoint), &old, &new, store, &RebaseOptions::for_move(&new, ignorecase)?)`，`ignorecase` 取 `git.read_index(ws)` 的 `ignorecase`（增补 5 的 T9 条）。
     3. `overlay::project(store, &rebased.overlay, S)`：mode 0o100644 与 0o100755 的文件、由 blob 内容（即目标）建出的 0o120000 符号链接，根之下逐级不跟随（增补 3 "Projection"、增补 7 "Rooted projection"；review I9）。
-    4. 携带被 ignore 的内容（§5.7.1）。
+    4. 携带被 ignore 的内容（§5.7.1）。种子缓存这时不动，到第 16 步才改名带走。
     5. `a_n = git.attach_worktree(&shadow, n, &head, S, ws)`：新管理目录 `worktrees/<n>/` 与 `S/.git`；refresh 是 O(源码字节数)（review M11）。它的具名码按本节末尾处理，有两种情形。`<shadow>/worktrees` 不是目录（符号链接、文件，或别的非目录）时，它在任何写之前给 `NotDirectory`，什么都没写进影子仓库之外（增补 8 对影子仓库的澄清）。session 不把这个条目留在原地、也不留给 `git gc`：用 `apfs::rename_rooted`（根是影子仓库目录，只挪条目本身、从不跟随、不删它指向的东西）把它挪到 `<shadow>/strata-quarantine/worktrees-<nonce>`（目录不存在时经 `apfs::mkdir_rooted` 建），结果在 detail 里点名隔离路径，daemon 告警；改名失败则结果是 `Unknown`，同样告警。挪走之后下一次 attach 放行第 1 步，第 2 步的 `mkdir_rooted` 建一个新的 `worktrees/`（gitio.md @482a911 §5.6 第 1 步；module-rulings "A symlinked worktrees/<n> is quarantined, never kept — amended"）。建好 `worktrees/<n>/` 之后、写 gitfile 之前，rooted 写在写之前被拒（`worktrees/<n>` 或它的上级不是目录，含符号链接、文件或别的非目录 → `NotDirectory`，要建的名字已被占 → `Exists`）：gitio 原样返回这个码，把 `worktrees/<n>/`（或换上来的非目录条目）与 `S/.git/` 下的临时 index 留给调用方（gitio.md @1cd5ac5 §5.6 `attach_worktree` 第 2、3 步的错误时序，G9 的例外）。两者都是这次移动的内部暂存（module-rulings "Error timing, refined"：还没被引用的下一代管理目录与移动暂存树）。
     6. 【F】对 `S` 与 `root` 的目录句柄（`apfs::open_rooted(root, <S 的名字>)` 与 `apfs::open_root(root)`）各做一次 `full_fsync` [我的决定 D42]：交换之后，新树必须扛得住断电（增补 3 "Durability"；`project` 不做同步，留给调用方）。
 14. `recheck`：紧挨着交换之前，对 `ws` 下 `D` 里每个存在的目录再调一次 `deps::open_files`（增补 1 的 T8 条；review M18：上一版把复查放在写意图之前，中间还隔着几步）。有 → `retire_dir(S)`、`retire_dir(a_n)`（store 第 5、6 行），再 `set_move_state(…, n, Preparing, Refused, None, now)`，返回 `OpenFiles`。工作区一字不动，第 11 步的 checkpoint 留作历史。先拿走暂存、再关意图：两步之间崩溃，意图还是 `Preparing`，下一次移动或 `recover` 会把它关掉（store.md §5.5）。
@@ -907,7 +908,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
 
 **阶段 E：交换。** 第 16 步开始之后，任何失败都是 `Unknown`。
 
-16. `swap`：【可见】【rename】`apfs::rename_rooted(root, <S 的名字>, name, RenameMode::Swap)`：工作区路径原子地换成新树，旧树换到 `S`。然后【F】对 `root` 的目录句柄（`apfs::open_root(root)`）做 `full_fsync`。新树的 gitfile 指向 `worktrees/<n>/`，git 的 HEAD 与 index 随目录一起换了过来。
+16. `swap`：【可见】【rename】`apfs::rename_rooted(root, <S 的名字>, name, RenameMode::Swap)`：工作区路径原子地换成新树，旧树换到 `S`。紧接着【可见】【rename】把种子缓存逐个从 `S` 改名进新树（`RenameMode::Excl`；下文 “Seed caches change trees by rename”），改名不成的留在 `S`，算进 `uncarried`。然后【F】对 `root` 的目录句柄（`apfs::open_root(root)`）做 `full_fsync`。新树的 gitfile 指向 `worktrees/<n>/`，git 的 HEAD 与 index 随目录一起换了过来。
 17. `pin`：`git.update_ref("refs/strata/pins/<session>", &head, Some(&ws.head))`。
 18. `record`：`store.finish_move(session, &name, n, &rebased.conflicts, now)`：一个事务里把 base（tree 与依赖集一起）、head、代数与冲突换掉，意图记成 `Done`（不变量 8）。
 
@@ -915,7 +916,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
 
 **阶段 F：旧树。** 交换已经持久；这一阶段（`old_tree`）的失败不改变移动的结果，只反映在 `MoveReport.old_tree` 与 `status` 里。
 
-19. 旧树现在在 `S`，它的 gitfile 仍指向旧管理目录 `worktrees/<旧代数>/`。`holders = deps::open_files(S)`；`unchanged` 指 `overlay::reconcile_full`（`ws.root = S`，基线 `old`）的条目与 `cp` 的条目相同。另外（review P1-14，D55）旧树里每个被 ignore 的条目都要还是携带取走时的样子：携带记下每个带走的条目（整块克隆的目录覆盖其下全部）取走前那一刻的时间，旧树里这样的条目 ctime 或 mtime 不早于它、或者是没被带走的新条目，就不算 `unchanged`。`holders` 为空、`unchanged` 为真、`uncarried` 为空 → `retire_dir(S)`（store 第 5 行：`Done` 意图的 staging）与 `retire_dir(worktrees/<旧代数>)`（第 6 行），`old_tree = None`。否则把旧树留在原地，`old_tree = Some(S)` [我的决定 D35]：
+19. 旧树现在在 `S`，它的 gitfile 仍指向旧管理目录 `worktrees/<旧代数>/`。`holders = deps::open_files(S)`；`unchanged` 指 `overlay::reconcile_full`（`ws.root = S`，基线 `old`）的条目与 `cp` 的条目相同。另外（review P1-14，D55）旧树里每个被 ignore 的条目都要还是携带取走时的样子：携带记下每个带走的条目（整块克隆的目录覆盖其下全部）取走前那一刻的时间，旧树里这样的条目 ctime 或 mtime 不早于它、或者是没被带走的新条目，就不算 `unchanged`。第 16 步的改名自己造成的变化（缓存不在了、它的上级目录换了 ctime）不算改动。`holders` 为空、`unchanged` 为真、`uncarried` 为空 → `retire_dir(S)`（store 第 5 行：`Done` 意图的 staging）与 `retire_dir(worktrees/<旧代数>)`（第 6 行），`old_tree = None`。否则把旧树留在原地，`old_tree = Some(S)` [我的决定 D35]：
     - `uncarried` 非空或 `unchanged` 为假（旧树里有新树没有的东西）：`set_old_tree(session, &name, n, &S)`。这样的旧树以后不被自动收走（`retained = true`），随 `remove` 一起退役。
     - 只因为有进程持有：不记 `old_tree`。`Done` 意图的 `staging` 还在，`status` 照样报出它（`retained = false`），以后的移动在它没人持有、也没被改过时收走它（第 20 步）。
 
@@ -942,10 +943,11 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
    - 遍历之后、克隆之前源变了（与 agent 的写并发），不算移动失败：不见了（`NoSuchPath`）就跳过，没有东西要带；种类变了（apfs 在克隆之前给 `IsDirectory`、`NotFile` 或 `NotDirectory`，即 `CloneKind` 对不上；符号链接是 `attrs_of` 读到的不再是符号链接）或某一级上级成了符号链接（`attrs_of` 与 `clone_from_rooted` 都给 `NotDirectory`），就记进 `uncarried`，它留在旧树里（module-rulings "clone_from_rooted states its source kind"、"A symlink is recreated, never cloned"）。从不从会话之外复制东西进来。apfs 在克隆之前拒绝，所以这时临时名下什么都没有。测试在遍历之后停住造出这种竞争（接缝位置 `move.carry`，§3）。
    - 克隆把源的 `uchg`、`uappnd` 旗标与扩展属性原样带到临时名上（apfs 不清旗标）。`Attrs` 不带旗标，第 2 步看不出来；带 `uchg` 或 `uappnd` 的条目在放到位的那次改名上得 `EPERM`，apfs 归为 `ReadOnly`，按第 13 步的具名失败处理：移动被拒绝，暂存退役（临时名在暂存里一起退役，store 的 gc 用 `remove_tree_rooted` 清掉旗标再删），`detail.path` 指出这个条目。session 不替人清旗标 [我的决定 D34]。session 自己也从不改任何条目的 mode 与 mtime：种子、基线暂存、移动暂存与携带都是克隆或新建，元数据照来源。所以 module-rulings "Metadata changes through a handle go through apfs::set_file_meta" 不涉及 session 自己的写，session 不调 `set_file_meta`。
 3. 嵌套在依赖目录里的种子缓存（`deps::nested_seed_caches(cfg)`，如 `node_modules/.cache`）在第 1 步被剪掉了，单独按第 2 步的规则携带。依赖目录本身来自新依赖集，不携带；dev-link 下一次运行时会重新镜像 `node_modules/@inter/*`。
+4. 其余的种子缓存不克隆，交换之后改名带走（第 16 步；下文 “Seed caches change trees by rename”）。`S` 里在缓存的路径上已经有东西时不往下走，整个缓存记进 `uncarried`。里面有被跟踪文件的缓存仍按第 2 步克隆。
 
 携带不进 blob store [我的决定 D34]：被 ignore 的内容可能是几百 GB 的构建产物，逐个文件存成 blob 再取回来，要把它们全部读一遍、算一遍哈希，还把构建产物塞进 blob store。module-rulings "Carry is not a capture" 改正了增补 8 把"session 的携带"列在 `put_blob_rooted` 之下的说法：携带是把旧工作区的条目克隆进新树，不是往 store 里捕获；`put_blob_rooted` 的调用方只是往 store 里捕获的（见 store.md §3 的调用方表）。从工作区读时不跟随符号链接，由 `clone_from_rooted` 与 `attrs_of` 本身保证。
 
-复杂度（review M14）：遍历是 O(依赖目录与整块克隆的目录之外的条目数)，tool 约 4.2K 个源码文件；整块克隆在内核里按条目数线性，主要是 `src-tauri/target`：tool 的约 76 万个条目，`cp -Rc` 实测几秒（2026-10-21，本机 USB SSD 上约 200 GB 的 `target`）。design §8 写"依赖 rollout = 克隆 + rename，秒级"；对带着这种目录的工作区，"秒级"取决于这一次克隆，首个 spike 实测之后修正（`move_workspace_seconds_warm`）。不用改名来携带：改名会把目录从旧树里搬走，交换之前的具名拒绝或崩溃就得把它搬回去，而搬回去之前，旧工作区已经少了一块，那是对外可见的改动。
+复杂度（review M14）：遍历是 O(依赖目录与整块克隆的目录之外的条目数)，tool 约 4.2K 个源码文件；整块克隆在内核里按条目数线性。原先主要是 `src-tauri/target`（tool 的约 76 万个条目），现在它作为种子缓存改名带走，O(1)；不在 `seed_caches` 里的大目录仍按条目数付这一次克隆。交换之前不用改名来携带：改名会把目录从旧树里搬走，交换之前的具名拒绝或崩溃就得把它搬回去，而搬回去之前，旧工作区已经少了一块，那是对外可见的改动。
 
 复杂度合计：第 11 步在 daemon 有 Tracker 时是一次属性遍历（tool 的源码树温热时约 0.20 s，overlay.md §5.13），没有时 O(源码字节数)；第 13 步是几次 clonefile、O(overlay 条目数) 的投影加上冲突文件的三方合并、携带、O(源码字节数) 的 refresh；第 16 步 O(1)；第 19 步一次进程扫描加一次冷扫。
 
@@ -987,7 +989,7 @@ daemon 启动时调用一次，先于 gc 与任何请求；这时没有进行中
 
 7. `pin`：先【F】`apfs::full_fsync(apfs::open_root(root))`，不论 `P` 是什么（review I-2）。`P` 是 `swap` 时，第 16 步的改名可能做了而同步没做（同步失败，或进程在同步之前停下）；不先同步就把交换记成完成，断电或拔盘之后磁盘上可能还是旧树，store 却记着新基线与健康 `Ok`，下一次冷扫会把旧树当成会话的改动，发布就可能带出一次回退（增补 3 "Durability"，D42 的理由）。`P` 是 `pin` 或 `record` 时第 16 步已经同步过，再做一次也很便宜。同步失败 → 原样返回（`EIO` 经 apfs 归为 `Unknown`），什么都没写，现场不变。然后：`p == h1` 时跳过（含 `h0 == h1`）。否则（`p == h0`）【锁 R】`git.update_ref(pin, &h1, Some(&h0))`：这是第一次对外可见的写。取锁超时 → `Busy`，什么都没写。比较并交换没过（两次读之间 pin 被动过）→ `HeadMoved` 原样返回，什么都没写。
 8. `record`：`store.resolve_move(session, &name, n, true, now)`：一个事务里意图 `Unknown → Done`；工作区的 base、head、代数换成意图的 `to`、`head`、`n`；冲突换成意图行在进入 `Swapping` 时记下的那份（§5.7 第 15 步；module-rulings "Move conflicts persist on the intent"）；意图的 `old_tree` 记成 `S`；健康 `Unknown → Ok`。失败：第 7 步这一次移了 pin → `Unknown`（`detail = {op: "resolve", session, repo, n, phase: "record", cause, kept: [ws, S]}`），工作区仍是 `Unknown`，原来的现场不变；pin 已经在 `h1`，再 Accept 一次时第 7 步跳过它。第 7 步跳过了 → store 的码原样透传：事务什么都没留，这一次调用什么都没写（§6.1 规则 1）。
-9. 旧树留在 `S`，`status` 报 `OldTreeKept { retained: true }`。交换时没带过来的内容（`uncarried`）没有记下，所以旧树不被自动收走，随 `remove` 退役（§5.7 第 19 步的规则）。daemon 之后对这个工作区 `Tracker::reset` 再 `watch`（§2 对 daemon 的要求第 4 条）。
+9. 旧树留在 `S`，`status` 报 `OldTreeKept { retained: true }`。交换时没带过来的内容（`uncarried`）没有记下，所以旧树不被自动收走，随 `remove` 退役（§5.7 第 19 步的规则）。移动停在种子缓存改名之前的，缓存也还在 `S` 里；Accept 不补做改名。daemon 之后对这个工作区 `Tracker::reset` 再 `watch`（§2 对 daemon 的要求第 4 条）。
 
 10. 返回 `ResolutionReport { session, repo: name, choice, n, base, head, old_tree, leftover }`。
 
@@ -1138,7 +1140,7 @@ daemon 启动时先调 `recover`（§5.8），然后才接受请求、跑 gc。�
 - 建基线失败之后没能退役的暂存没有意图行，由 daemon 下一次启动时的 `recover` 或 `gc_repo` 过了年龄下限收走；在那之前它占着空间，`leftovers()` 报出它。
 - 要认领或冷装依赖集时，基线多导出一次（§5.2 第 5 步）：那份导出跨过了装依赖，按裁定不再登记。相对几秒到几分钟的认领或冷装，这一次导出（tool 几秒）可以忽略。
 - 整套兄弟布局的 `new` 很可能达不到 design §8 的 5 s：增补 8 的估算是全部仓库约 62 万个依赖条目，单线程 12–19 s，按实测的 4 路并行约 5.5 s，还没算源码树，也没算阶段 B 的 22 次网络 fetch（每次一个到 origin 的往返，4 路并行，§5.1 复杂度）。session 的计划是按仓库 4 路并行克隆（D41），按这个速率仍很可能超过 5 s。`new_warm_under_5s` 实测这一点；选项（按仓库并行克隆，即 D41；按仓库懒装依赖；放宽目标）在这一阶段结束时交给用户定。
-- 带着几十万条目的被 ignore 目录（`src-tauri/target`）的工作区，移动的耗时由携带的克隆决定（§5.7.1），可能达不到 design §8 的"秒级"。
+- 带着几十万条目的被 ignore 目录、又没把它列进 `seed_caches` 的工作区，移动的耗时由携带的克隆和之后对旧树的检查决定（§5.7.1），可能达不到 design §8 的"秒级"。
 - 保留的旧树越多，`status` 越慢：每棵旧树一次进程扫描加一次冷扫（§5.5）。
 - `resolve_failed_move` 只认 §5.9 第 3 步的两种现场。人手动改过的现场（把两棵树换回去、删掉其中一棵、动过 pin）一律得到 `scene_mismatch`，这时只剩 `rm --discard`。Accept 不知道当时没带过来的内容，所以旧树一律保留到 `remove`。
 
@@ -1477,7 +1479,7 @@ git commit -m "feat(session): resolve a failed move by abandoning or accepting i
 | D35 交换之后的旧树 | 没人用、没改过、没有 `uncarried` → 连同旧管理目录退役；否则留在原地。有 `uncarried` 或改动的经 `set_old_tree` 记下（`retained`），只随 `remove` 退役；只因为有进程持有而保留的不记，以后的移动在它没人用、没改过时收走；2026-10-28 起（status-perf A1，peilin 的 D1）daemon 的旧树线程也在后台按同一规则收走它们，daemon 启动时另清理半途退役留下的旧管理目录（`sweep_half_retired`） | 交换之后不再添一步可能半途而废的目录操作；`Done` 意图点名它，`retire_dir` 随时拿得走。agent 的 cwd 多半在工作区里，几乎每次移动都保留一棵旧树，要能自动收走；但有新树没有的东西的旧树不能被悄悄删掉 | 2026-10-22 |
 | D36 `MoveReport` 的字段 | 另带 `lww`、`uncarried`、`old_tree`；`checkpoint` 为 `Option`（目标与当前相同时什么都不做） | 调用方要知道哪些路径整份取了会话一侧、哪些内容还在旧树里 | 2026-10-22 |
 | D37 `recover` 遇到单项失败 | 记进 `RecoverReport.errors`，接着处理下一项 | 一项坏掉的现场不该让 daemon 起不来；错误由 daemon 写日志并在 status 报出 | 2026-10-22 |
-| D38 测试注入 | `test-seams` feature 下手写的 `SessionSeam`（`FailAt`、`StopAt`、`PauseAt`）与 `set_next_id`，不引入 failpoint crate；位置是 §6.3 的阶段名（记下阶段的操作先记阶段名再检查接缝），外加只给接缝用的 `move.carry`；`new` 里按仓库并行的阶段用 `@<repo>` 后缀指定仓库 | 只需在阶段开始处注入 errno、就地返回或停住；`PauseAt` 满足要在两步之间做事的测试（增补 4，review M17）；携带的竞争要停在遍历与克隆之间，并行的阶段要能指定哪个仓库失败 | 2026-10-22 |
+| D38 测试注入 | `test-seams` feature 下手写的 `SessionSeam`（`FailAt`、`StopAt`、`PauseAt`）与 `set_next_id`，不引入 failpoint crate；位置是 §6.3 的阶段名（记下阶段的操作先记阶段名再检查接缝），外加只给接缝用的 `move.carry` 与 `move.graft`；`new` 里按仓库并行的阶段用 `@<repo>` 后缀指定仓库 | 只需在阶段开始处注入 errno、就地返回或停住；`PauseAt` 满足要在两步之间做事的测试（增补 4，review M17）；携带的竞争要停在遍历与克隆之间，并行的阶段要能指定哪个仓库失败 | 2026-10-22 |
 | D39 `Sessions` 句柄借用什么 | `Config`、每个 repo 对主 checkout 打开的 `Git`、`Store`、daemon 的写锁与安装环境，以及 daemon 实现的 `BeforeCheckpoint`（D44）；daemon 持有，按引用交给 publish | `RepoId` 就是 `git.repo_id()`；写锁与安装环境是 deps 的 `Ctx` 要的（review M23） | 2026-10-22 |
 | D40 `seed_files` 的形状 | 拆成 `seed_plan`（判定，`create_session` 之前）与 `seed_files`（复制，之后） | 计划的一步式签名会把判定推到第一次对外可见的写之后（review I3，增补 6） | 2026-10-22 |
 | D41 fetch、建基线、克隆的并发度 | 阶段 B 与阶段 D 都按 `RepoName` 的顺序把仓库派发给最多 4 个并行的工作者；阶段 D 一个阶段对全部仓库做完才进入下一个 | 22 个仓库串行做很可能超过 5 s（§6.5）；4 路是增补 8 实测克隆速率时的并发度；按阶段并行而不是每个仓库各走一条流水线，会话任何时刻只有一个 phase，现场与 `recover` 报出的阶段才明确。首个 spike 用 `new_warm_under_5s` 实测 2、4、8 路之后复核 | 2026-10-22 |
@@ -1493,10 +1495,11 @@ git commit -m "feat(session): resolve a failed move by abandoning or accepting i
 | D52 `add`：给已有会话加仓库 | `git-strata add [--session S] --repo R…`，daemon 方法 `add`（写，排该会话的队）。每个 repo 在 `.strata-tmp-add-<repo>-<hex>` 暂存目录里按 `new` 的步骤建（克隆、缓存、影子仓库、seed_files），pin 之后改名到最终路径，最后一次 `add_workspaces` 写进 store；之后观察 main（失败只是 warning）、推进锚点。已有的 repo 列进 `already`，不动。最终路径或影子目录已存在 → `Exists`（`add_leftover`）。中途失败：解 pin、store 什么都不记，暂存目录与已改名目录列进 `detail.kept`（`op: "add"`），`rm` 该会话时回收。会话没有某 repo 时，用到它的命令返回 `NoSuchRepo`，`detail.reason = "not_in_session"`、`detail.fix = "git-strata add --session S --repo R"`。new-lock（2026-11-25）：`add` 与 `new` 共用第 8 步（警告随报告返回）；影子仓库、attach、pin 与解 pin（`add_unpin`）都不取 repo 锁；`add_workspaces` 的提交结果不确定（`Unknown`）时 `add_unpin` 留下 pin；最初排会话队列到时的拒绝带 `detail.retry_safe: true` | 精简会话之后总会遇到要多一个 repo 的情况；重建会话会丢 checkpoint。已知限制：pin 之后、记 store 之前崩溃会漏一个 pin ref（gc 不会自动认它）。否决：`new` 时预留空位；让 `checkpoint`/`publish` 自动补建（写命令隐式建工作区，失败面太大）[实现时补的决定] | 2026-10-27 |
 | D53 `new`/`add` 的 fetch | 只 fetch 会话成员；并发上限 `FETCH_WORKERS = 8`（原来 4）。同一个 repo 在窗口内成功 fetch 过就跳过这次 fetch（仍读 `origin/<default_branch>` 的 tip）；只记成功的 fetch。库与测试里窗口为 0（不跳过），daemon 二进制启动时设 `NEW_FETCH_WINDOW` = 30 s。new-lock（2026-11-25）：fetch 到期而 repo 的写锁正被别人持有、又没有 `--base` 时不等它，按释放点快照算 tip，报告里加 `NewWarning::FetchSkipped { repo, holder, holder_session, last_fetch_at }`：这个新鲜度只在 repo 忙时放宽，报告会说明 | 跳过只影响新会话的 base 是否最新到秒级，publish 自己会 fetch（strata-publish push/resolve），所以不会推到过时的 origin 上。窗口放在二进制里，库默认 0，让移动 origin 的测试保持确定。否决：完全不 fetch（base 可能旧几小时）；更长的窗口 | 2026-10-27 |
 | D54 构建缓存的拷贝 | (a) 每个 tracked repo 的工作区克隆完，就把它的缓存交给一个后台线程（`CACHE_WORKERS = 1`）去 clonefile，和后面的克隆、git attach、pin 重叠；`seed_caches` 阶段在 pin 之后等这个线程，失败的 `at` 仍是 `("seed_caches", repo)`。(b) 按顶层子目录并行 clonefile：测过，不启用 | 在 APFS 上 clonefile 是全卷串行的：front 缓存单独 2.66 s，与 tool 缓存同时拷则 25.06 s（tool 22.55 s），总墙钟不变。tool 的 target（约 77.2 万文件）：单线程 25.64 / 21.88 s，按 1 层 8 线程 27.94 / 25.15 s，2 层 8 线程 22.34 s，2 层 4 线程 21.22 s，都在噪声内。所以多线程不加速，只保留一个线程用于和非 clonefile 的步骤重叠（约省 2–3 s）。否决：每个子目录一个线程（更多线程、无收益）[实现时补的决定] | 2026-10-27 |
-| D55 旧树里被 ignore 的内容要证明已带走（review GS-01，P1-14） | 携带返回 `Carried { taken: 路径 → 取走前的纳秒时刻, entered: 两边都有、逐项携带的目录 }`，并写进旧树管理目录 `worktrees/<旧代数>/strata-carried.json`（带 n；写失败不算错）。第 19 步与之后的判断（第 20 步、`status` 的 `changed`、`remove` 的 `old_trees`）在覆盖检查之外再走一遍旧树里不属于投影的条目（依赖目录跳过；嵌套的种子缓存另外检查）：没被覆盖的、或 ctime/mtime 不早于其取走时刻的 → 视为改过，旧树保留并记 `old_tree`。没有记录时一律以意图的 `started` 为界（更严，不会更松） | 原来只比 overlay 的条目：携带之后、交换之前编辑器又存了一版 `.env`，旧树被当作没改过而退役，trash 清掉后唯一的新版本就没了。ctime 由内核按写入更新，用户工具改不回去；误判只会多留一棵旧树。代价是每次判断要遍历旧树里被 ignore 的部分（例如 `target/`） | 2026-10-27 |
+| D55 旧树里被 ignore 的内容要证明已带走（review GS-01，P1-14） | 携带返回 `Carried { taken: 路径 → 取走前的纳秒时刻, entered: 两边都有、逐项携带的目录 }`，并写进旧树管理目录 `worktrees/<旧代数>/strata-carried.json`（带 n；写失败不算错）。第 19 步与之后的判断（第 20 步、`status` 的 `changed`、`remove` 的 `old_trees`）在覆盖检查之外再走一遍旧树里不属于投影的条目（依赖目录跳过；嵌套的种子缓存另外检查）：没被覆盖的、或 ctime/mtime 不早于其取走时刻的 → 视为改过，旧树保留并记 `old_tree`。没有记录时一律以意图的 `started` 为界（更严，不会更松） | 原来只比 overlay 的条目：携带之后、交换之前编辑器又存了一版 `.env`，旧树被当作没改过而退役，trash 清掉后唯一的新版本就没了。ctime 由内核按写入更新，用户工具改不回去；误判只会多留一棵旧树。代价是每次判断要遍历旧树里被 ignore 的部分（例如 `target/`；它是种子缓存时已由 D59 免去） | 2026-10-27 |
 | D56 `new` 失败即回滚；缓存先于 git 汇合；`git init` 超时 120 s | (a) `new` 在第一次可见的写之后失败：照旧先记 `Unknown` 与现场，随即按 `rm --discard` 的第 6 步之后回滚（`teardown`：Removing、解 pin、两个目录退役进 store trash、Removed），返回的错误带 `rolled_back: true`、`op/session/phase/repo/cause`；git 超时 → `Busy`（`reason: "git_timeout"`，带 `hint`），EPERM 或 git 的 "Operation not permitted" → `ReadOnly`（`reason: "tcc_denied"`），其余用原因的码。回滚本身失败时现场留下，返回行上现场的错误（与 `status` 一致）。测试种子 `FailKeepAt` 让回滚失败以保留现场。这是 S5"session 从不自己回滚"对 `new` 的例外：这个会话的路径还从没交给过谁。(b) 每个 tracked repo 的缓存仍在工作区克隆之后由后台线程拷贝（D54），但在 `workspace` 阶段末汇合并检查（阶段 `seed_caches`），之后才进 `git`、`pin`；阶段顺序为 root → workspace → seed_caches → git → pin → seed_files → finalize。(c) 影子仓库的 `git init` 超时 `INIT_TIMEOUT` = 120 s（原 `QUERY_TIMEOUT` 10 s）。(d) `status`/`remove` 遇到不是本 repo 影子仓库的影子目录（如没有标记）不再整体失败：工作区报 `Missing`，另给 `ShadowInvalid { path, reason }` | 事故 2026-10-27（s-kooeepw3，`new --repos tool`）：tool 的 `src-tauri/target`（216 GB）整目录 clonefile 与 4 个并行的 `git init --bare` 重叠，APFS 卷上 clonefile 串行，init 的元数据写被拖过 10 s，`new` 报 `Unknown` 并留下 226 GB（逻辑）的工作区与 4 个只有 config 的影子目录，之后 `status --all` 因无标记的影子目录整体失败。缓存与 git 不再重叠约多花 2–3 s（D54 测过的收益）。否决：只加长超时（下一个更大的缓存照样会拖住）；新增 Creating→Removing 边（store 触发器要改，走 Unknown→Removing 已有边即可） | 2026-10-27 |
 | D57 `rm` 不把已推到 origin 的发布内容算作未发布 | §5.6 第 4.2 步：tracked 工作区的 overlay 条目，若内容与 mode 恰在某个本会话参与、`Done`、commit 能从 `refs/strata/remotes/origin/<branch>` 到达的发布 commit 里（最新 32 个 commit，blob ≤ 64 MiB，`Unstable` 不算，出错整仓保守），就不算 `Dirty`；`detail.landed` 汇总、消息点出发布号与 deps 提案号。新第 5.3 步：没有 `--discard` 时 `BeforeRemove` checkpoint 只能含已落地的条目、不能有 `Unstable` 警告，每个 tracked 仓库都要有 checkpoint，否则 `Dirty`（`changed_during_remove`）。`status`、`RemoveReport` 不变 | 真实安装里 publish 16 推了 dc8742e4、返回 Waiting（deps 提案 #21），会话留在旧基线，19 个已发布的文件让 `rm` 只能 `--discard`。(a) 不要求路径在 `outcome.paths` 里：那里只列相对 B 变了的路径，内容相等才是不丢东西的证明。(b) 只看本会话参与的 Done 行、只认 origin 的跟踪 ref：本地链会被 drop/replay 在仓库锁里改写，而 `rm` 不拿这把锁；还没推上去的照旧 `Dirty`。(c) `status` 不加已落地计数：每次 status 都要读 git。(d) 否决：无视 deps 把会话换到发布 commit 上（破坏依赖集不变量）；自动批提案（等于对更新的 main 合并）；`rm --force`（D24 不许）；只和发布 ref 的 tip 比（main 已前进，真实情形里 19 个路径有 13 个又被改过）。(e) 第 5.3 步让干净会话在 `rm` 进行中被写也拒绝，比原来严 | 2026-10-28 |
 | D58 种子缓存里的 `.connector.json`（dev-ports，peilin 定） | `new` 与 `add` 克隆名为 `target` 的种子缓存之后，删掉 `target/`、`target/debug/`、`target/release/` 下的 `.connector.json`；只删这三个文件，经 `apfs::remove_rooted`（不跟随符号链接），`NoSuchPath` 忽略。端口本身由 store 的 `dev_ports` 租约给出（store.md §4.4，cli.md D37），session 不碰端口 | 这些文件记录的是主 checkout 里那个应用的端口与 pid；克隆进会话后，按文件找应用的 agent 会连到主 checkout 的进程。删掉之后由会话自己的 `tauri dev` 重新写 | 2026-10-28 |
+| D59 种子缓存改名带走（修正 D34） | 移动不再克隆种子缓存，交换之后从旧树改名进新树（§5.7 第 16 步）；依赖目录里的、含被跟踪文件的缓存照旧克隆。改名带走了什么、上级目录留下的 ctime 写进 `strata-carried.json` 的 `grafted`。活动基线的 scope 跳过这些缓存，只看最上面两层 | 会话 tool 工作区约 79 万个条目里有 66 万个在 `src-tauri/target`。每次移动克隆它一次，之后安静检查、`recheck`、旧树判断各遍历一次，一次移动 4–10 分钟，全程占着仓库锁。改名是 O(1)，文件还是原来的文件，迟到的写自然落在新树里。否决：交换之前改名（D34 的理由仍成立：拒绝或崩溃会让工作区少一块）；连 `node_modules` 一起改名（它来自新依赖集） | 2026-12-23 |
 | 工作区 `.git` 的接法（design §12 交给构建者） | 每个会话、每个 repo 一个影子仓库（§4.2） | 裁定增补 2 定下 | 2026-10-22 |
 | `rm` 前最后一个 checkpoint 的保留期（design §6.6） | 由 store 的 gc 按 `keep` 回收；session 只在 `RemoveReport` 里给出 `CheckpointId` | 裁定增补 3 定下 | 2026-10-22 |
 
@@ -1615,7 +1618,49 @@ These globs affect quiet age/scan-late checks
 only; a separate all-carried-entry maximum protects G4/Phase F. Dependency
 writes outside carried caches no longer keep the old tree. Nested caches and
 Phase F untouched checks stay protected. Persisted scope, not current config,
-is used after restart; malformed/legacy scope checks the entire tree.
+is used after restart; malformed/legacy scope checks the entire tree. The
+scope also skips the seed caches that a move renames (next section).
+
+### Seed caches change trees by rename
+
+A build cache can hold most of a workspace's entries: 660,000 of the 790,000 in
+one measured `tool` workspace were in `src-tauri/target`. A move used to clone
+all of them. The quiet check, `recheck` and the judgement of the old tree then
+read each one again, and the move held the repo's lock for minutes. Now the
+carry leaves a seed cache where it is, and step 16 renames it from the old tree
+into the new one right after the swap (`graft.rs`). The files stay the same
+files. Whoever still writes to one writes to the new tree, and the old tree has
+nothing of it to look through.
+
+Which caches: a directory that nothing is tracked in at the workspace's commit
+and that no dependency directory contains (`graft::candidates`). The carry
+clones the others as before.
+
+- **The scope.** `activity_scope` skips these caches like dependency directories.
+  It uses the same rule as the carry: a late write to a clone that no walk goes
+  through would be lost. It does not skip a cache whose directory holds no file
+  of the base, because the carry clones that directory whole, with the cache.
+- **A build at work still defers a move.** The quiet window, and every check up
+  to the swap, look at the cache's directory and two levels below it, where
+  each build shows (`target/debug/deps`). `quiet_skip` applies there too. These
+  times never count for the move's baseline.
+- **The old tree.** The rename changes the directory that a cache was in. The
+  carry record names the caches and the ctime that each such directory has
+  after it (`grafted`), and Phase F and the old-tree worker leave out exactly
+  that change. The directory is not recorded if somebody else changed it too:
+  its ctime was already newer than the baseline, or its link count, which on
+  APFS counts all entries, is not one less than before.
+- **A cache that stays.** The rename never replaces anything. If a build has
+  already made its cache anew in the new tree, or the new base has a tracked
+  file in it, the old cache stays in the old tree. The report lists it in
+  `uncarried`, and the old tree is retained.
+- **A crash** between the swap and the rename leaves the usual `Unknown` scene.
+  After Accept the caches are in the retained old tree.
+
+Old trees of moves made by 0.3.18 or earlier have no `grafted` record and are
+judged as before. Merges clone the whole workspace and rename nothing.
+
+Tests: `tests/graft.rs`, and `tests/cheap_moves.rs` in strata-daemon.
 
 ### Moves that give way
 

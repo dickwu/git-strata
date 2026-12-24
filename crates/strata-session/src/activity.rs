@@ -31,7 +31,7 @@ fn ns(t: SystemTime) -> i128 {
 pub(crate) fn now_ns() -> i64 {
     i64::try_from(ns(SystemTime::now())).unwrap_or(i64::MAX)
 }
-fn ctime_ns(md: &fs::Metadata) -> i128 {
+pub(crate) fn ctime_ns(md: &fs::Metadata) -> i128 {
     md.ctime() as i128 * 1_000_000_000 + md.ctime_nsec() as i128
 }
 
@@ -42,7 +42,7 @@ fn key(path: &str, fold: bool) -> String {
         path.to_owned()
     }
 }
-fn under(path: &str, root: &str, fold: bool) -> bool {
+pub(crate) fn under(path: &str, root: &str, fold: bool) -> bool {
     let (path, root) = (key(path, fold), key(root, fold));
     path == root
         || path
@@ -92,6 +92,8 @@ mod warning_tests {
 
 /// Union configured and currently pinned dependency roots. Tracked protection
 /// uses ws.head, never the main checkout index. Nested carried caches are extra roots.
+/// A cache that a move takes over by rename ([`crate::graft`]) is skipped too:
+/// a late write to it is in the new tree, wherever it was made.
 pub fn activity_scope(
     cfg: &RepoConfig,
     git: &strata_gitio::Git,
@@ -140,11 +142,17 @@ pub fn activity_scope(
             scope.skip.push(dir.to_string());
         }
     }
+    let renamed = crate::graft::candidates(cfg, &tracked, fold);
     for cache in &cfg.seed_caches {
         if scope.skip.iter().any(|d| under(cache.as_str(), d, fold)) {
             scope.exceptions.push(cache.to_string());
+        } else if renamed.contains(cache)
+            && carried_alone(cfg, &ws.path, cache.as_str(), &tracked, fold)?
+        {
+            scope.quiet_caches.push(cache.to_string());
         }
     }
+    scope.skip.extend(scope.quiet_caches.iter().cloned());
     scope.skip.sort_by_key(|p| key(p, fold));
     scope.skip.dedup_by(|a, b| key(a, fold) == key(b, fold));
     scope.exceptions.sort_by_key(|p| key(p, fold));
@@ -158,6 +166,63 @@ pub fn activity_scope(
             .any(|other| e != other && under(e, other, fold))
     });
     Ok(scope)
+}
+
+/// Whether the carry comes across `cache` by itself, as a directory of the
+/// workspace `root`. A directory that no file of the base is in is cloned whole,
+/// with the caches in it; a base does not count what is in a cache or in deps.
+fn carried_alone(
+    cfg: &RepoConfig,
+    root: &Path,
+    cache: &str,
+    tracked: &[RepoPath],
+    fold: bool,
+) -> Result<bool> {
+    let path = root.join(cache);
+    let is_dir = exception_exists(root, cache)?
+        && fs::symlink_metadata(&path)
+            .map_err(|e| walk_error(&path, &e))?
+            .is_dir();
+    if !is_dir {
+        return Ok(false);
+    }
+    let Some((parent, _)) = cache.rsplit_once('/') else {
+        return Ok(true);
+    };
+    let beside = tracked
+        .iter()
+        .filter(|p| under(p.as_str(), parent, fold))
+        .collect::<Vec<_>>();
+    let left_out = strata_overlay::excluded_paths(cfg, root, beside.iter().copied());
+    Ok(left_out.len() < beside.len())
+}
+
+/// How far below a skipped seed cache a walk looks for a build at work. Each
+/// one shows there (`target/debug/deps` is new after it), and what lies deeper
+/// can be hundreds of thousands of files.
+const CACHE_QUIET_LEVELS: usize = 2;
+
+/// Visits `cache` and [`CACHE_QUIET_LEVELS`] levels below it.
+fn cache_top(root: &Path, cache: &str, mut visit: impl FnMut(&Path, &fs::Metadata)) -> Result<()> {
+    if !exception_exists(root, cache)? {
+        return Ok(());
+    }
+    let mut level = vec![root.join(cache)];
+    for depth in 0..=CACHE_QUIET_LEVELS {
+        let mut below = Vec::new();
+        for path in level {
+            let md = fs::symlink_metadata(&path).map_err(|e| walk_error(&path, &e))?;
+            visit(&path, &md);
+            if depth < CACHE_QUIET_LEVELS && md.is_dir() {
+                strata_apfs::check_walk_stop()?;
+                for entry in fs::read_dir(&path).map_err(|e| walk_error(&path, &e))? {
+                    below.push(entry.map_err(|e| walk_error(&path, &e))?.path());
+                }
+            }
+        }
+        level = below;
+    }
+    Ok(())
 }
 
 /// Do not follow symlinks through the skipped tree to reach an exception.
@@ -267,6 +332,21 @@ fn walk_activity_inner(
         scope: scope.clone(),
     };
     let quiet = quiet_rules(quiet_skip, scope.fold);
+    let count = |a: &mut Activity, path: &Path, c: i128| {
+        let relative = rel(root, path);
+        let skipped = !quiet_skip.is_empty()
+            && !scope.quiet_tracked.contains(&key(&relative, scope.fold))
+            && quiet_matches(&quiet, &relative, scope.fold);
+        if !skipped {
+            if c > a.m0_counted {
+                a.m0_counted = c;
+                a.newest = path.to_path_buf();
+            }
+            if c > a.t0_ns && a.late.is_none() {
+                a.late = Some(path.to_path_buf());
+            }
+        }
+    };
     during();
     a.root_names = walk_scope(
         root,
@@ -276,21 +356,12 @@ fn walk_activity_inner(
             let c = ctime_ns(md);
             a.entries += 1;
             a.m0_ns = a.m0_ns.max(c);
-            let relative = rel(root, path);
-            let skipped = !quiet_skip.is_empty()
-                && !scope.quiet_tracked.contains(&key(&relative, scope.fold))
-                && quiet_matches(&quiet, &relative, scope.fold);
-            if !skipped {
-                if c > a.m0_counted {
-                    a.m0_counted = c;
-                    a.newest = path.to_path_buf();
-                }
-                if c > a.t0_ns && a.late.is_none() {
-                    a.late = Some(path.to_path_buf());
-                }
-            }
+            count(&mut a, path, c);
         },
     )?;
+    for cache in &scope.quiet_caches {
+        cache_top(root, cache, |path, md| count(&mut a, path, ctime_ns(md)))?;
+    }
     Ok(a)
 }
 pub fn baseline_of(a: &Activity) -> strata_store::MoveBaseline {
@@ -317,6 +388,13 @@ pub(crate) fn changed_since_with(
             out.push(rel(root, path));
         }
     })?;
+    for cache in &b.scope.quiet_caches {
+        cache_top(root, cache, |path, md| {
+            if ctime_ns(md) > b.t0_ns as i128 {
+                out.push(rel(root, path));
+            }
+        })?;
+    }
     let (old, new): (std::collections::BTreeSet<_>, std::collections::BTreeSet<_>) =
         (b.root_names.iter().collect(), names.iter().collect());
     for name in old.symmetric_difference(&new) {
