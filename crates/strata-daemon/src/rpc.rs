@@ -489,6 +489,10 @@ pub struct DaemonStatusParams {
     /// spent its time. Off by default, so a status poll stays small.
     #[serde(default)]
     pub stages: bool,
+    /// Feature `daemon_status.webhooks`: add `webhooks`, the configured ones
+    /// and how their last deliveries went. Off by default, like `stages`.
+    #[serde(default)]
+    pub webhooks: bool,
 }
 
 /// `du` (§5.12): `refresh` re-sizes every unit in the background.

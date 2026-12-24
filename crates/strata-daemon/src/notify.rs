@@ -7,8 +7,10 @@ mod proposals;
 mod rpc;
 #[cfg(feature = "test-seams")]
 pub(crate) mod seams;
+mod status;
 
 pub(crate) use rpc::{webhook_emit, webhook_test};
+pub(crate) use status::status;
 
 use std::ffi::OsString;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -427,7 +429,7 @@ fn step(core: &Core, stop: &dyn Fn() -> bool) -> std::io::Result<bool> {
     };
     let first = job.first.take();
     let mut queue = notify.lock();
-    queue.finish(index, &job, outcome, notify.now());
+    queue.finish(index, &job, outcome, response, notify.now());
     notify.record(&job, hook, outcome, response, delay);
     if let Some(tx) = first {
         // Unbounded channel, at most one message per queued hook. A timeout

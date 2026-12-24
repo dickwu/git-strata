@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use strata_notify::{Outcome, PostResult};
 use strata_types::{WebhookName, is_subscribable_webhook_event, serde_rfc3339};
 
 use super::{Source, TTL};
@@ -68,6 +69,12 @@ impl Job {
         age(now, self.at) >= TTL
     }
 
+    /// The session the event is about.
+    fn session(&self) -> Option<String> {
+        let body: serde_json::Value = serde_json::from_str(&self.body).ok()?;
+        Some(body["session"].as_str()?.to_owned())
+    }
+
     fn valid(&self) -> bool {
         self.body.len() <= 4095
             && self.body.starts_with('{')
@@ -85,19 +92,45 @@ fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// What came back for a delivery, as far as anybody may see it: the
+/// `http_status` and the `error` of its [`End`].
+fn answer(outcome: &str, response: Option<Outcome>) -> (Option<u16>, Option<String>) {
+    let http_status = match response.map(|r| r.result) {
+        Some(PostResult::Http(code)) => Some(code),
+        _ => None,
+    };
+    let error = match response.map(|r| serde_json::to_value(r.error())) {
+        Some(Ok(serde_json::Value::String(kind))) => Some(kind),
+        None if outcome == "rejected" => Some("credentials".to_owned()),
+        _ => None,
+    };
+    (http_status, error)
+}
+
 #[derive(Clone, Serialize, Deserialize)]
-struct End {
+pub(super) struct End {
     #[serde(
         serialize_with = "serde_rfc3339::serialize",
         deserialize_with = "timestamp"
     )]
-    at: SystemTime,
+    pub at: SystemTime,
     hook: WebhookName,
     event_id: String,
-    outcome: String,
+    pub outcome: String,
     // Rate limiting is by admission, not by attempt or completion.
     #[serde(default)]
     queued_at_ms: Option<u64>,
+    // For the status only; a journal of 0.3.18 or older has none of these.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// The audit's `error`, or `credentials`: a key or token could not be
+    /// read, so nothing was sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -304,6 +337,21 @@ impl Outbox {
             >= PER_HOUR
     }
 
+    /// Deliveries of `hook` that are not settled, those to be tried again
+    /// included.
+    pub fn waiting(&self, hook: &WebhookName) -> usize {
+        self.pending.iter().filter(|p| p.hook == *hook).count()
+    }
+
+    /// How the last delivery of `hook` ended, within the last [`TTL`]. An
+    /// event the hook did not want any more was not one.
+    pub fn last(&self, hook: &WebhookName, now: SystemTime) -> Option<&End> {
+        self.history
+            .iter()
+            .rev()
+            .find(|e| e.hook == *hook && e.outcome != "skipped" && age(now, e.at) < TTL)
+    }
+
     // Called under the same mutex as emit's preflight, never across a POST.
     pub fn admit_probe(&mut self, hook: &WebhookName, now: SystemTime) -> bool {
         self.probes.retain(|(_, at)| age(now, *at) < HOUR);
@@ -409,18 +457,30 @@ impl Outbox {
         Ok(())
     }
 
-    pub fn finish(&mut self, index: usize, job: &Job, outcome: &'static str, now: SystemTime) {
+    pub fn finish(
+        &mut self,
+        index: usize,
+        job: &Job,
+        outcome: &'static str,
+        response: Option<Outcome>,
+        now: SystemTime,
+    ) {
         let entry = if outcome == "retry" {
             self.pending[index] = job.clone();
             Entry::Put(job.clone())
         } else {
             self.pending.remove(index);
+            let (http_status, error) = answer(outcome, response);
             let end = End {
                 at: now,
                 hook: job.hook.clone(),
                 event_id: job.event_id.clone(),
                 outcome: outcome.into(),
                 queued_at_ms: Some(millis(job.at)),
+                event: Some(job.event.clone()),
+                session: job.session(),
+                http_status,
+                error,
             };
             self.history.push_back(end.clone());
             self.next_expiry = Some(self.next_expiry.unwrap_or(now + TTL).min(now + TTL));

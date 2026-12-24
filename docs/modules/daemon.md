@@ -150,7 +150,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `chain_resolve` | `{ "repo": RepoName, "choice": ChainChoice, "shown"?: CommitOid \| null }` | 见 §5.5。`choice` 不是这三个变体名 → RPC `Failed` |
 | `config_reload` | `{}` | ReloadReport，见 Config catalog and reload |
 | `config_relax` | `{ "repo": RepoName, "shown"?: PinnedFlags \| null }` | `{pins_meta, warnings?}`。`shown` 在反序列化时可省略或为 null，但 handler 会以 `InvalidInput shown_required` 拒绝；支持 `config.reload` 的客户端必须发送展示的 flags。没有凭据字段。见 §5.5 |
-| `daemon_status` | `{ "verify": bool, "stages"?: bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon_status.store_writer` 时另带 `store_writer`，见 Store writer and pass log。支持 `daemon_status.catch_up` 时另带 `catch_up`，见 Sessions that nobody uses。`stages` 为真时另带 `stages`（feature `daemon_status.stages`，缺省 false），见 Stage timing。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
+| `daemon_status` | `{ "verify": bool, "stages"?: bool, "webhooks"?: bool }` | `holds`, `queues:[{session,holder,since,origin,queued}]`（`origin` 是 holder 的来源：`request` 或 `background`，无 holder 时为 null；加字段，旧客户端忽略）, `repo_waiting`, `warnings`（含 LongWait）, `features`, `sessions_audit_error`（会话审计写入失败信息或 null；见下文 sidecar 说明）；见 §5.4；`verify` 缺省 false。另带 `reconcile: { runs, last }`：§5.9 上一轮的 `scanned`（每个工作区扫出的 `changed`）、`skipped`（队列被占，`holder`）、`failed`、`gc`。状态栏字段 `version`、`pid`、`started`、`activity`、`busy`、`volume`、`scan`（feature `daemon_status.activity`；`volume` 的 `path`、`mount`、`name` 是 feature `daemon_status.volume_name`）见 Status bar fields。支持 `daemon.drain` 时另带 `draining`、`inflight` 与 `store_schema`，见 §5.9。支持 `daemon.handover` 时另带 `handover`，见 Handover parking。支持 `daemon.seal_check` 时另带 `seal_check`，见 §5.9 末尾的 Seal check。支持 `daemon_status.progress` 时另带 `progress`，见 Status bar fields 的 Progress rows。支持 `daemon_status.store_writer` 时另带 `store_writer`，见 Store writer and pass log。支持 `daemon_status.catch_up` 时另带 `catch_up`，见 Sessions that nobody uses。`stages` 为真时另带 `stages`（feature `daemon_status.stages`，缺省 false），见 Stage timing。`webhooks` 为真时另带 `webhooks`（feature `daemon_status.webhooks`，缺省 false），见 Webhook status。支持 `daemon.cdhash` 时另带 `cdhash`（小写十六进制，读不到为 null）。再支持 `daemon.cdhash_running` 时，它是本进程**正在运行的映像**的 CDHash：先用 Security.framework（`SecCodeCopySelf` + 带动态信息的 `SecCodeCopySigningInformation`，取 `kSecCodeInfoUnique`），再用内核记录（`csops` `CS_OPS_CDHASH`）兜底，两者都有回答却不一致时报 null 并在 daemon 日志写一条 warn（app 因此视为未确认，不写登记戳），都读不到也是 null，从不看可执行文件路径。只有 `daemon.cdhash` 的 daemon（0.3.6）报的是 `codesign -dv` 路径上文件的结果，文件被替换后就不代表运行中的进程，客户端不能拿它当身份。 |
 | `du` | `{ "refresh": bool, "cancel": bool }`（都缺省 false；`cancel` 是 feature `du.cancel`） | 见 §5.12 |
 | `ports_ensure` | `{ "session": SessionId, "repo": RepoName }` | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
 | `ports_reassign` | `{ "session": SessionId, "repo": RepoName, "checked": u16 \| null }`（`checked`：cli 查过监听的那个 base，`null` 或缺省 = 它没看到租约；与事务里的租约不同时 `Busy lease_changed`，什么都不动） | `{ "session", "repo", "base", "ports": { "web", "connector", "connector_mcp", "aux" } }` |
@@ -545,7 +545,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
@@ -1992,6 +1992,39 @@ to an operation's `elapsed_ms`, and time in none of them is not shown.
 
 Code: `stages.rs` (`StageLog`, in `Core.stages`; `Subject::of`).
 Tests: `stages::tests` and `tests/stages.rs`.
+
+## Webhook status
+
+Feature `daemon_status.webhooks`. `daemon_status {"webhooks": true}` adds
+`webhooks`: the `[webhooks.<name>]` tables in force, each with how its last
+delivery went. It is opt-in like `stages`; the desktop app asks for it while a
+session's detail is open. Nothing is sent: `webhook_test` is the probe.
+
+```json
+{"hooks":[{"name":"grok","enabled":true,
+   "url":{"scheme":"https","host":"hooks.example.com","port":443,"path":"<redacted>"},
+   "events":["flow.waiting_human","flow.failed"],"queued":0,
+   "last":{"at":"2026-12-24T18:02:11Z","event":"flow.failed","session":"s-abcdefgh",
+     "outcome":"delivered","http_status":200,"error":null}}],
+ "unavailable":false}
+```
+
+- `hooks` is in name order and has the disabled ones too. The webhooks are the
+  daemon's, not a session's: every event goes to all that subscribe to it.
+- Left out, because it is a secret or can hold one: the URL after its host, the
+  values of extra headers, the key and the token, and where they are read from.
+- `queued` counts the deliveries that are not settled, retries included.
+- `last` is the newest settled delivery of the last 24 hours, or null. `outcome`
+  is `delivered`, `rejected`, `gave_up` or `expired`; an event that the hook no
+  longer wanted when its turn came is no delivery. `error` is the audit's kind
+  (`timeout`, `dns`, `connect`, `tls`, `http_status`, `spawn`, `other`), or
+  `credentials` when the key or token could not be read and nothing was sent.
+  It comes from the end records of `webhook-outbox.jsonl`, so it outlives a
+  restart. Records that 0.3.18 or older wrote have the time and outcome only.
+- `unavailable` says that the daemon could not read that file when it started:
+  it then delivers nothing until it is restarted with a good one.
+
+Code: `notify/status.rs`, `Outbox::last`. Tests: `tests/unit/notify_status.rs`.
 
 ## Configuration preflight and upgrade startup
 

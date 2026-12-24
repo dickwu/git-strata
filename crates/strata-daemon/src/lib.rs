@@ -213,6 +213,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `publish_status`.
 /// `daemon_status.catch_up`: which checkouts are left behind main because
 /// nobody uses their session.
+/// `daemon_status.webhooks`: `daemon_status` takes `webhooks` and then lists
+/// the configured ones, without their secrets, with their last deliveries.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -262,6 +264,7 @@ pub const FEATURES: &[&str] = &[
     "session.compare",
     "session.merge",
     "daemon_status.catch_up",
+    "daemon_status.webhooks",
 ];
 
 /// The launchd label of the agent.

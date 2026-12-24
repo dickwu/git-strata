@@ -23,6 +23,8 @@ use support::Dfx;
 mod deps_lifecycle;
 #[path = "notify_proposals.rs"]
 mod deps_proposals;
+#[path = "notify_status.rs"]
+mod status;
 
 const SECRET: &str = "synthetic-notify-secret";
 const BEARER: &str = "synthetic-notify-bearer";

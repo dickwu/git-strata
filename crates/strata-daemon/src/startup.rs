@@ -1236,6 +1236,9 @@ impl<'a> Daemon<'a> {
         if p.stages {
             status["stages"] = self.core.stages.json();
         }
+        if p.webhooks {
+            status["webhooks"] = crate::notify::status(self.core)?;
+        }
         Ok(status)
     }
 
