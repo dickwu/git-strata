@@ -25,6 +25,7 @@ Only arm64 (Apple silicon), macOS 13+.
 | `Git-Strata_<v>_arm64.app.tar.gz.sig` | Tauri signature over the updater archive, bound to the release version | In-app updater |
 | `latest.json` | Arm64 update feed with the release URL, signature, notes and advisory store schema | In-app updater |
 | `*.sha256`, `SHA256SUMS.txt` | The DMG checksum and an aggregate covering the DMG and the updater files | Checking downloads |
+| `signing-kind.txt` | The distribution signing kind: `developer-id-notarized`, `developer-id`, `self-signed` or `adhoc` (from 0.3.19) | The tap update, to decide whether the cask shows the quarantine hint |
 
 Binaries are signed with the identifiers `io.github.dickwu.git-strata.cli` and
 `io.github.dickwu.git-strata.daemon` inside the app. `scripts/release/check-release-artifacts.sh`
@@ -37,14 +38,16 @@ sets `min_updatable_from` to `0.3.6`, the first release whose in-app updater can
 
 ## Signing modes
 
-Official release tags require a stable signing identity and default to the
-self-signed identity. The workflow uses Developer ID when its identity is
-configured. Forks and dry runs can use ad-hoc signing when neither identity is
-available.
+Official release tags require a stable signing identity. On dickwu/git-strata I
+sign them with my Developer ID certificate (team `576B5B7T4U`) and notarize them
+with an App Store Connect API key; this is the default from 0.3.19. The
+self-signed identity (`STRATA_CODESIGN_*`) is the fallback when no Developer ID
+`.p12` is configured. Forks and dry runs can use ad-hoc signing when neither
+identity is available.
 
 | Mode | Secrets | Gatekeeper (cask app) | TCC grants (e.g. removable volume) |
 |------|---------|----------------------|------------------------------------|
-| `developer-id` + notarized | `APPLE_DEVELOPER_ID_P12`, `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `APPLE_TEAM_ID` (variable `APPLE_DEVELOPER_ID_CERT_SHA1` optional) | opens normally, with the DMG and updater bundle stapled | app: stable (DR = Apple anchor + team + identifier) |
+| `developer-id` + notarized | `APPLE_DEVELOPER_ID_P12`, `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_API_KEY` (key id), `APPLE_API_ISSUER`, `APPLE_API_KEY_P8` (the `.p8` key as PEM text) (variable `APPLE_DEVELOPER_ID_CERT_SHA1` optional) | opens normally, with the DMG and updater bundle stapled | app: stable (DR = Apple anchor + team + identifier) |
 | `developer-id`, not notarized | the two P12 secrets only | blocked on first open; Open Anyway | app: stable |
 | `self-signed` | `STRATA_CODESIGN_P12`, `STRATA_CODESIGN_P12_PASSWORD` (variable `STRATA_CODESIGN_CERT_SHA1` optional; see `apps/desktop/scripts/make-signing-identity.sh`) | blocked on first open; Open Anyway | app: stable (DR = identifier + certificate) |
 | `adhoc` (forks and dry runs) | none | blocked on first open; Open Anyway | **reset by every upgrade** (DR = cdhash) |
@@ -55,18 +58,42 @@ uses the first identity it finds, adds the throwaway keychain to the user search
 list so `codesign` can see it, and `import-identity.sh --restore` puts the original
 list back after signing (including when a later step fails).
 
+Notarization uses `xcrun notarytool submit --key ... --key-id "$APPLE_API_KEY"
+--issuer "$APPLE_API_ISSUER"`. The workflow writes `APPLE_API_KEY_P8` to
+`$RUNNER_TEMP/AuthKey_<key id>.p8` (mode 0600) for that step only, deletes it at
+the end of the step, and the final `always()` cleanup removes it again if the job
+was interrupted. If notarization is not `Accepted`, the workflow prints
+`notarytool log` for the submission and fails. On a dickwu/git-strata tag push, a
+Developer ID build with any of the three API key secrets missing fails instead of
+shipping signed but not notarized; a `workflow_dispatch` run or a fork only warns
+and skips notarization.
+
+After notarizing and stapling, the workflow checks the result and fails the job
+if any check fails: `spctl -a -vv -t exec` on the app, `xcrun stapler validate`
+on the DMG and on the app, and `codesign -dv --verbose=2` on the app, which must
+show `TeamIdentifier=576B5B7T4U` and a `Developer ID Application` authority. It
+then writes the distribution signing kind to `dist/signing-kind.txt`.
+
 What this means:
 
 - **Formula (history, 0.3.3 and earlier).** Homebrew downloaded the CLI tarball
   with curl and did not set the quarantine attribute, so Gatekeeper did not check
   those binaries. The CLI now ships only inside the app, so notarization of the
   DMG covers it.
-- **Cask (app).** Homebrew quarantines cask downloads. Without a notarized
-  Developer ID build, macOS refuses the first open; allow it once in System
-  Settings > Privacy & Security > Open Anyway, or, if it is not listed, run
-  `sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"`. The
-  cask's caveats print the same hint; the cask does not strip the attribute
-  itself. (`--no-quarantine` is no longer supported by Homebrew.) Checked on a
+- **Cask (app).** Homebrew quarantines cask downloads. A notarized Developer ID
+  build opens normally, so I leave the first-open hint out of its cask caveats
+  and release notes. Without a notarized Developer ID build (self-signed,
+  ad-hoc, or Developer ID that was not notarized), macOS refuses the first open;
+  allow it once in System Settings > Privacy & Security > Open Anyway, or, if it
+  is not listed, run
+  `sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"`. For
+  those builds the cask's caveats print the same hint; the cask does not strip
+  the attribute itself. (`--no-quarantine` is no longer supported by Homebrew.)
+  `scripts/release/render-tap.sh` decides from `STRATA_CASK_SIGNING`: the
+  `update-tap` job in `release.yml` passes the build job's distribution kind,
+  and `homebrew.yml` (reruns) reads `signing-kind.txt` from the release. A
+  release without that file, or any kind other than `developer-id-notarized`,
+  keeps the hint. Checked on a
   Mac with dickwu/tap formulas installed: their binaries carry
   `com.apple.provenance` only, while the r2 cask app carries
   `com.apple.quarantine`.
@@ -231,7 +258,8 @@ and add `PATH` (from `.path`) and `TMPDIR` to `EnvironmentVariables`.
    git push origin v0.1.0
    ```
 
-   The workflow builds, signs (and notarizes when configured), publishes a
+   The workflow builds, signs (and, for Developer ID, notarizes with the App
+   Store Connect API key and verifies the result), publishes a
    GitHub Release (not a draft) with the DMG, updater archive, signature,
    manifest and checksums (no CLI tarball), and then updates the cask in the
    Homebrew tap.

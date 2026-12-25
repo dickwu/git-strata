@@ -60,10 +60,23 @@ jobs:
           curl -fsSL "$base/Git-Strata_${VERSION}_arm64.dmg" -o app.dmg
           echo "dmg=$(sha256sum app.dmg | cut -d ' ' -f1)" >> "$GITHUB_OUTPUT"
 
+      # signing-kind.txt is published with releases from 0.3.19 on. Older releases
+      # do not have it; then the cask keeps the quarantine hint.
+      - name: Read the distribution signing kind
+        id: signing
+        run: |
+          kind=""
+          if curl -fsSL "https://github.com/dickwu/git-strata/releases/download/${TAG}/signing-kind.txt" -o signing-kind.txt; then
+            kind="$(tr -d '[:space:]' < signing-kind.txt)"
+          fi
+          echo "distribution signing: ${kind:-unknown}"
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
+
       - name: Render the cask
         env:
           VERSION: ${{ steps.version.outputs.version }}
           SHA_DMG: ${{ steps.sha.outputs.dmg }}
+          STRATA_CASK_SIGNING: ${{ steps.signing.outputs.kind }}
         run: |
           scripts/release/render-tap.sh "$VERSION" "$SHA_DMG" out
           # The tap's Formula/git-strata.rb is frozen; this job must never write it.

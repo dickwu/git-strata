@@ -10,9 +10,14 @@
 # nothing is published).
 #
 # Code signing uses a stable identity on dickwu/git-strata release tags:
-#   developer-id  APPLE_DEVELOPER_ID_P12 (base64 .p12), APPLE_DEVELOPER_ID_P12_PASSWORD;
-#                 notarized when APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID are set too.
+#   developer-id  APPLE_DEVELOPER_ID_P12 (base64 .p12), APPLE_DEVELOPER_ID_P12_PASSWORD.
+#                 Notarized with an App Store Connect API key: APPLE_API_KEY (key id),
+#                 APPLE_API_ISSUER (issuer id), APPLE_API_KEY_P8 (the .p8 key, PEM text).
+#                 APPLE_TEAM_ID is not needed for notarization; the verify step checks
+#                 that the signature carries the team.
 #                 Variable APPLE_DEVELOPER_ID_CERT_SHA1 (optional) pins the certificate.
+#                 On a dickwu/git-strata tag push, missing notarization secrets fail the
+#                 build; workflow_dispatch runs and forks only warn and skip notarization.
 #   self-signed   default unless Developer ID is configured. STRATA_CODESIGN_P12,
 #                 STRATA_CODESIGN_P12_PASSWORD (see desktop-pack.yml);
 #                 variable STRATA_CODESIGN_CERT_SHA1 (optional) pins the certificate.
@@ -121,6 +126,9 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       sign_kind: ${{ steps.kind.outputs.kind }}
+      # developer-id-notarized, developer-id, self-signed or adhoc. publish and
+      # update-tap use it to decide whether the quarantine hint is shown.
+      distribution: ${{ steps.distribution.outputs.distribution }}
     steps:
       # A persistent machine: refuse to start on a nearly full disk, and drop
       # any throwaway signing keychain a killed earlier job left behind.
@@ -273,25 +281,44 @@ jobs:
           mv pack-out/*.dmg dist/
           cat pack-out/pack-record.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Notarize (Developer ID with notarization secrets only)
+      - name: Notarize (Developer ID with the App Store Connect API key)
         if: steps.kind.outputs.kind == 'developer-id'
+        id: notarize
         env:
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if [[ -z "$APPLE_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
-            echo "::warning::Developer ID signed but not notarized (APPLE_ID / APPLE_APP_SPECIFIC_PASSWORD / APPLE_TEAM_ID missing)"
+          echo "notarized=false" >> "$GITHUB_OUTPUT"
+          if [[ -z "$APPLE_API_KEY" || -z "$APPLE_API_ISSUER" || -z "$APPLE_API_KEY_P8" ]]; then
+            missing="APPLE_API_KEY / APPLE_API_ISSUER / APPLE_API_KEY_P8 missing"
+            if [[ "$GITHUB_REPOSITORY" == dickwu/git-strata && "$GITHUB_EVENT_NAME" == push &&
+                  "$GITHUB_REF_TYPE" == tag ]]; then
+              echo "::error::Developer ID signed but not notarized ($missing); official release tags must be notarized"
+              exit 1
+            fi
+            echo "::warning::Developer ID signed but not notarized ($missing)"
             exit 0
           fi
+          key="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$APPLE_API_KEY_P8" > "$key")
+          auth=(--key "$key" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER")
           notarize() {
-            local out status
-            out="$(xcrun notarytool submit "$1" --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" \
-              --team-id "$APPLE_TEAM_ID" --wait --timeout 30m --output-format json)"
+            local out rc status id
+            rc=0
+            out="$(xcrun notarytool submit "$1" "${auth[@]}" --wait --timeout 30m --output-format json)" || rc=$?
             echo "$out"
-            status="$(plutil -extract status raw -o - - <<< "$out")"
-            [[ "$status" == Accepted ]] || { echo "::error::notarization of $1: $status"; exit 1; }
+            status="$(plutil -extract status raw -o - - <<< "$out" 2>/dev/null || true)"
+            if (( rc != 0 )) || [[ "$status" != Accepted ]]; then
+              id="$(plutil -extract id raw -o - - <<< "$out" 2>/dev/null || true)"
+              if [[ -n "$id" ]]; then
+                xcrun notarytool log "$id" "${auth[@]}" || true
+              fi
+              echo "::error::notarization of $1 failed (exit $rc, status ${status:-unknown})"
+              exit 1
+            fi
           }
           # Notarization covers the DMG and the app inside it. Staple each distribution copy.
           dmg="dist/Git-Strata_${VERSION}_arm64.dmg"
@@ -299,6 +326,46 @@ jobs:
           xcrun stapler staple "$dmg"
           xcrun stapler staple "pack-out/GIT STRATA.app"
           # The CLI binaries live inside the app, so the DMG's notarization covers them.
+          rm -f "$key"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Developer ID signature, notarization and stapling
+        if: steps.notarize.outputs.notarized == 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          app="pack-out/GIT STRATA.app"
+          dmg="dist/Git-Strata_${VERSION}_arm64.dmg"
+          fail=0
+          echo "## spctl (app)"
+          spctl -a -vv -t exec "$app" || { echo "::error::spctl rejected $app"; fail=1; }
+          echo "## stapler validate (DMG)"
+          xcrun stapler validate "$dmg" || { echo "::error::no valid stapled ticket on $dmg"; fail=1; }
+          echo "## stapler validate (app)"
+          xcrun stapler validate "$app" || { echo "::error::no valid stapled ticket on $app"; fail=1; }
+          echo "## codesign (app)"
+          info="$(codesign -dv --verbose=2 "$app" 2>&1)" || { echo "::error::codesign could not read $app"; fail=1; }
+          echo "$info"
+          grep -qx 'TeamIdentifier=576B5B7T4U' <<< "$info" || { echo "::error::app is not signed by team 576B5B7T4U"; fail=1; }
+          grep -q '^Authority=Developer ID Application:' <<< "$info" || { echo "::error::app is not signed with a Developer ID Application certificate"; fail=1; }
+          (( fail == 0 )) || exit 1
+          echo "verified: Developer ID (team 576B5B7T4U), notarized and stapled"
+
+      # publish and the tap jobs read dist/signing-kind.txt from the release to
+      # decide whether the cask and the release notes show the quarantine hint.
+      - name: Record the distribution signing kind
+        id: distribution
+        env:
+          KIND: ${{ steps.kind.outputs.kind }}
+          NOTARIZED: ${{ steps.notarize.outputs.notarized }}
+        run: |
+          distribution="$KIND"
+          if [[ "$KIND" == developer-id && "$NOTARIZED" == true ]]; then
+            distribution=developer-id-notarized
+          fi
+          echo "$distribution" > dist/signing-kind.txt
+          echo "distribution=$distribution" >> "$GITHUB_OUTPUT"
+          echo "Distribution signing: $distribution"
 
       - name: Restore the keychain search list and remove the signing keychain
         if: always() && env.STRATA_SIGN_KEYCHAIN != ''
@@ -374,6 +441,7 @@ jobs:
           for kc in "$RUNNER_TEMP"/*.keychain-db; do
             [[ -e "$kc" ]] && { /usr/bin/security delete-keychain "$kc" 2>/dev/null || rm -f "$kc"; }
           done
+          rm -f "$RUNNER_TEMP"/AuthKey_*.p8
           /usr/bin/security list-keychains -d user
           if /usr/bin/security list-keychains -d user | grep -Fq "$RUNNER_TEMP"; then
             echo "::error::a throwaway keychain is still on the user search list"
@@ -384,6 +452,8 @@ jobs:
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    outputs:
+      distribution: ${{ needs.build.outputs.distribution }}
     permissions:
       contents: write
     steps:
@@ -397,7 +467,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           KIND: ${{ needs.build.outputs.sign_kind }}
+          DISTRIBUTION: ${{ needs.build.outputs.distribution }}
         run: |
+          if [[ "$DISTRIBUTION" == developer-id-notarized ]]; then
+            gatekeeper="This release is signed with a Developer ID certificate and notarized by Apple, so macOS opens it without an extra step."
+          else
+            gatekeeper=$'If macOS blocks the app: System Settings > Privacy & Security > Open Anyway, or\n`sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"`.'
+          fi
           cat > notes.md <<NOTES
           Apple silicon (arm64), macOS 13+. Signing: **$KIND** (see docs/release.md).
 
@@ -409,8 +485,7 @@ jobs:
           is frozen at 0.3.3: do not install it. If you have it, see the release notes
           for how to replace it with the app's command-line tools.
 
-          If macOS blocks the app: System Settings > Privacy & Security > Open Anyway, or
-          \`sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"\`.
+          ${gatekeeper}
           NOTES
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             # Only a draft may get new files: replacing published assets would break
@@ -477,6 +552,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           SHA_DMG: ${{ steps.sha.outputs.dmg }}
+          # From the build job; empty (older runs) keeps the quarantine hint.
+          STRATA_CASK_SIGNING: ${{ needs.publish.outputs.distribution }}
         run: |
           bash scripts/release/tests/test-render-tap.sh
           scripts/release/render-tap.sh "$VERSION" "$SHA_DMG" out

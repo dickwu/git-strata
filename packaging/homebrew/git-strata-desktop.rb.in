@@ -40,11 +40,7 @@ cask "git-strata-desktop" do
   ]
 
   caveats <<~EOS
-    Unless this release is notarized, macOS blocks the first open: allow it in
-    System Settings > Privacy & Security > Open Anyway.
-    If the app is not listed there, run:
-      sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"
-
+@GATEKEEPER_CAVEAT@
     This app includes the daemon and command-line tools, and this cask links
     git-strata and git-stratad onto your PATH. On a fresh install, open
     GIT STRATA and choose Set up daemon in the Daemon panel.
