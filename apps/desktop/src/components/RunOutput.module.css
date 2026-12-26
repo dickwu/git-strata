@@ -1,4 +1,17 @@
 /* gui.md "Run output": the parts of a run, and beside them what one of them or all did. */
+
+/* As high whatever there is to show, or each run and each line that the head wraps to would move
+   what is below. The log has what the head leaves. */
+.steady {
+  display: flex;
+  flex-direction: column;
+  height: 334px;
+}
+.steady > .log,
+.split {
+  flex: 1;
+  min-height: 0;
+}
 .head {
   display: flex;
   flex-wrap: wrap;
@@ -8,13 +21,11 @@
 }
 .split {
   display: grid;
-  grid-template-columns: minmax(150px, 230px) minmax(0, 1fr);
-  align-items: start;
+  grid-template: minmax(0, 1fr) / minmax(150px, 230px) minmax(0, 1fr);
   gap: 12px;
 }
 .parts,
 .log {
-  max-height: 300px;
   overflow-y: auto;
 }
 .parts {
@@ -55,16 +66,15 @@
   background: var(--bg-sunken);
   font-size: 12px;
   line-height: 20px;
+  /* The daemon lets the oldest lines of a long run go. WebKit would scroll to hold on to the ones
+     in view, which is right only for a reader who left the end. */
+  overflow-anchor: none;
+}
+.log[data-at-end='false'] {
+  overflow-anchor: auto;
 }
 .log p {
   margin: 0;
-}
-/* The daemon window: as high as the head and a full log, whatever there is to show. */
-.steady {
-  min-height: 334px;
-}
-.steady .log {
-  height: 300px;
 }
 .line {
   display: grid;

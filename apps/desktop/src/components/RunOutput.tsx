@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Button, Select, Tag } from 'antd';
-import { compactTime } from '@/lib/copy';
+import { compactTime, copy } from '@/lib/copy';
 import { useRuns, useSessions } from '@/lib/queries';
 import {
   canShowRuns,
@@ -21,7 +21,7 @@ import {
   type Shown,
 } from '@/lib/runs';
 import { runsCopy as t } from '@/lib/runsCopy';
-import { sessionLabel } from '@/lib/statusBar';
+import { sessionName } from '@/lib/statusBar';
 import type { DaemonStatus, Run, StatusReply } from '@/lib/types';
 import { ErrorNote } from './ErrorNote';
 import { Stamp } from './Stamp';
@@ -69,9 +69,9 @@ interface LogProps {
 /** Scrolls by itself while the reader is at its end, as a terminal does. */
 function Log({ id, label, onLeave, children }: LogProps) {
   const box = useRef<HTMLDivElement>(null);
-  const atEnd = useRef(true);
+  const [atEnd, setAtEnd] = useState(true);
   useEffect(() => {
-    if (atEnd.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+    if (atEnd && box.current) box.current.scrollTop = box.current.scrollHeight;
   });
   return (
     <div
@@ -81,11 +81,12 @@ function Log({ id, label, onLeave, children }: LogProps) {
       aria-label={label}
       tabIndex={0}
       className={`${css.log} selectable`}
+      data-at-end={atEnd}
       onScroll={(e) => {
         const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
-        const wasAtEnd = atEnd.current;
-        atEnd.current = scrollHeight - scrollTop - clientHeight < 16;
-        if (wasAtEnd && !atEnd.current) onLeave();
+        const isAtEnd = scrollHeight - scrollTop - clientHeight < 16;
+        setAtEnd(isAtEnd);
+        if (atEnd && !isAtEnd) onLeave();
       }}
     >
       {/* Not the times that count on, or a screen reader would read them every second. */}
@@ -120,7 +121,7 @@ function RunView({ run, names, onPick }: { run: Run; names: Names; onPick: () =>
   const tabs = [whole, ...runParts(run, names)];
   const current = tabs.find((tab) => tab.id === picked) ?? whole;
   const gap = runGap(run, current.id);
-  const outcome = current === whole ? runOutcome(run) : null;
+  const outcome = current === whole ? runOutcome(run, names) : null;
   return (
     <div className={css.split}>
       <div role="tablist" aria-orientation="vertical" aria-label={t.parts} className={css.parts}>
@@ -164,7 +165,10 @@ function RunView({ run, names, onPick }: { run: Run; names: Names; onPick: () =>
 }
 
 interface RunOutputProps {
+  /** In the daemon's order: those that go on come first, then the newest. */
   runs: readonly Run[];
+  /** When they were read, in epoch ms. */
+  at: number;
   names: Names;
   now: Date;
   /** The last read failed, so `runs` are those of an earlier one. */
@@ -172,18 +176,17 @@ interface RunOutputProps {
 }
 
 /**
- * The output of one of `runs`, live (gui.md "Run output"). By itself it goes with what is new. A
+ * The output of one of `runs`, live (gui.md "Run output"). By itself it goes with what goes on. A
  * run stays while the reader is busy with it: picked it or a part of it, or scrolled up in it.
  */
-export function RunOutput({ runs, names, now, old = false }: RunOutputProps) {
+export function RunOutput({ runs, at: readAt, names, now, old = false }: RunOutputProps) {
   const [picked, setPicked] = useState<number | null>(null);
   const [shown, setShown] = useState<Shown | null>(null);
-  const next = runToShow(runs, shown);
+  const next = runToShow(runs, shown, readAt);
   if (next !== shown) setShown(next);
-  const own = runs.find((r) => r.id === picked);
-  const run = own ?? runs.find((r) => r.id === next?.id);
+  const run = runs.find((r) => r.id === picked) ?? runs.find((r) => r.id === next?.id);
   if (!run) return null;
-  const latest = Math.max(...runs.map((r) => r.id));
+  const [first] = runs;
   const state = runState(run);
   const option = (r: Run) => {
     const at = r.started !== null && compactTime(new Date(r.started), now);
@@ -212,19 +215,19 @@ export function RunOutput({ runs, names, now, old = false }: RunOutputProps) {
             {t.started} <Stamp at={new Date(run.started)} now={now} />
           </span>
         )}
-        {own && own.id < latest && (
+        {first.id !== run.id && (
           <Button
             type="link"
             size="small"
             onClick={() => {
               setPicked(null);
-              setShown({ id: latest, known: null });
+              setShown(null);
             }}
           >
-            {t.latest}
+            {first.id > run.id ? t.latest : t.going}
           </Button>
         )}
-        {old && <span className="muted">{t.old}</span>}
+        {old && <span className="muted">{copy.errors.old}</span>}
       </div>
       <RunView key={run.id} run={run} names={names} onPick={() => setPicked(run.id)} />
     </>
@@ -247,19 +250,18 @@ export function SessionRuns({
   const sessions = useSessions(false).data;
   const runs = canShowRuns(daemon) ? runsOf(session, q.data?.runs ?? []) : [];
   if (runs.length === 0) return null;
-  const names = (id: string) => (id === session ? null : (sessionLabel(id, sessions) ?? id));
+  const names = (id: string) => (id === session ? null : sessionName(id, sessions));
   return (
     <section className="panel">
       <h2 className="panel-title">{t.title}</h2>
-      <RunOutput runs={runs} names={names} now={now} old={q.isError} />
+      <div className={css.steady}>
+        <RunOutput runs={runs} at={q.dataUpdatedAt} names={names} now={now} old={q.isError} />
+      </div>
     </section>
   );
 }
 
-/**
- * Every run, in the daemon window: also those of no session or of several. It has the same height
- * whatever it shows, or each new run would move the sections below it.
- */
+/** Every run, in the daemon window: also those of no session or of several. */
 export function DaemonRuns({
   daemon,
   sessions,
@@ -270,15 +272,17 @@ export function DaemonRuns({
   now: Date;
 }) {
   const q = useRuns(true, daemon);
-  if (!q.data && q.error) return <ErrorNote error={q.error} />;
   const runs = q.data?.runs ?? [];
-  const names = (id: string) => sessionLabel(id, sessions) ?? id;
+  const names = (id: string) => sessionName(id, sessions);
+  const without = q.data ? <p className="muted">{t.empty}</p> : null;
   return (
     <div className={css.steady}>
       {runs.length > 0 ? (
-        <RunOutput runs={runs} names={names} now={now} old={q.isError} />
+        <RunOutput runs={runs} at={q.dataUpdatedAt} names={names} now={now} old={q.isError} />
       ) : (
-        <div className={css.log}>{q.data && <p className="muted">{t.empty}</p>}</div>
+        <div className={css.log}>
+          {!q.data && q.error ? <ErrorNote error={q.error} /> : without}
+        </div>
       )}
     </div>
   );

@@ -1740,7 +1740,10 @@ plan, or one background pass. Its **parts** are what it does per repo and per se
 | Place | Runs |
 |---|---|
 | Session detail, under the facts | the ones that did something for this session; without one there is no panel |
-| Daemon status window, after Activity | all of them; without one a line says what will be there. It is as high in each case, so a new run does not move the sections below it |
+| Daemon status window, after Activity | all of them; without one a line says what will be there |
+
+The view is as high whatever it shows, so a new run, a new line or an error does not move what is
+below it.
 
 - **The whole run or one part.** The tabs on the left are `Whole run` and one per part, such as
   `Check plan · tool`, `Publish · tool` or `Move · T-101 · tool`, each with the time it took. The
@@ -1752,17 +1755,24 @@ plan, or one background pass. Its **parts** are what it does per repo and per se
   nothing, what its parts are for. So a new session for `tool` has `tool` in its title, and its part
   has the siblings that it got workspaces of. More than two sessions or repos are counted. In the
   detail of a session its own name goes without saying, but two sessions are counted there too: the
-  other one's name alone would read as if the run were only for that one.
-- **It follows by itself.** The log stays at its end until the reader scrolls up. The view stays
-  with a run while that goes on, and after its end until a run comes that was not there yet at that
-  end, so no end is missed when several go on. A run stays for as long as the reader is busy with
-  it, which is once they picked it or a part of it, or scrolled up in it; `Show the latest run` lets
-  go of it.
+  other one's name alone would read as if the run were only for that one. A session goes by its
+  ticket, with its id where several sessions have the same one. The part of a rollout says how many
+  sessions it has moved; each of its moves is a part with the session's name.
+- **It follows by itself.** The log stays at its end until the reader scrolls up; then the lines in
+  view stay where they are, also when the daemon lets go of older ones. The view shows the first run
+  of the daemon's list: one that goes on, else the newest. But it stays with the run that it shows
+  until that has ended, and for 10 s more, so that its end is seen. A run stays for as long as the
+  reader is busy with it, which is once they picked it or a part of it, or scrolled up in it.
+- **The way to the first run.** While the view shows another one, `Show the latest run` goes there,
+  or `Show the run in progress` when that is an older one that still goes on.
 - **What is no longer kept.** The daemon keeps the last 300 lines of a run. The whole run says how
   many it let go of, and a part whether its first lines are missing or all of them.
 - **How it ended.** `Done after 9.3 s`, or `Failed` with the daemon's message. A request answered
-  with the code `Unknown` says `Outcome unknown` and never reads as a failure. `Done` means that
-  the request was answered without an error; what it did is in the views of its result.
+  with the code `Unknown` says `Outcome unknown` and never reads as a failure, except for the
+  reasons that say for certain that an install failed (`install_failed`, `inputs_modified`,
+  `staging_failed`, `previous_attempt`, and `timeout` of an install by itself). A failed auto-rebase
+  says for which session and repo first: `T-102 · tool: …`. `Done` means that the request was
+  answered without an error; what it did is in the views of its result.
 - **What it does not have.** What a check or an install prints, because that can hold secrets
   (daemon.md "Runs"). A `git-strata flow` run: the CLI runs it, and the app opens none of its files
   (G5).

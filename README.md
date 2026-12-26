@@ -401,7 +401,10 @@ detail and in the daemon status window: what a publish, a sync, a new session or
 an auto-rebase goes through while it goes on, with the checks and git commands
 that take long, for the whole run or for one repo or session of it. A daemon
 with the feature `daemon_status.runs` keeps the last 20 requests and the last 20
-background passes, in memory, so they are gone after a restart.
+background passes, in memory, so they are gone after a restart. A failed
+auto-rebase names the first affected session and repo. The view keeps the
+result on screen for 10 seconds before following another run. Pick a run or
+section, or scroll up, to keep reading it.
 
 A lock held past its threshold shows as a `LongHold` alert: 30 s for a request,
 30 min for background work and for a holder whose move, rollout, base build or

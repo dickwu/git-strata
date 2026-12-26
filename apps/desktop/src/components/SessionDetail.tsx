@@ -128,7 +128,7 @@ export function DetailBody({
             </Row>
           </Facts>
           {!runsAreGone(daemonError) && (
-            <SessionRuns session={id} daemon={daemon} on={interval !== false} now={now} />
+            <SessionRuns key={id} session={id} daemon={daemon} on={interval !== false} now={now} />
           )}
           <section className="panel">
             <h2 className="panel-title">{t.repos}</h2>

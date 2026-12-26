@@ -17,6 +17,8 @@ export const runsCopy = {
     'No long work since the daemon started. A new session, a publish, a push, a sync or an auto-rebase shows here step by step while it goes on.',
   pick: 'Run',
   latest: 'Show the latest run',
+  /** The latest one is shown, and an older one still goes on. */
+  going: 'Show the run in progress',
   parts: 'Parts of the run',
   whole: 'Whole run',
   log: (what: string) => `Output of ${what}`,
@@ -92,8 +94,6 @@ export const runsCopy = {
     n === 1 ? 'The oldest line is no longer kept.' : `The ${n} oldest lines are no longer kept.`,
   partDropped: 'The first lines of this part are no longer kept.',
   noLines: 'The lines of this part are no longer kept.',
-  /** What is shown is from an earlier answer. */
-  old: 'The last read failed, so this may be out of date.',
   state: {
     running: 'Running',
     done: 'Done',

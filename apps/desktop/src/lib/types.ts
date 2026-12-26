@@ -288,11 +288,24 @@ export interface Run {
   elapsed_ms: number;
   /** `done`: answered without an error. */
   state: 'running' | 'done' | 'failed';
-  error: { code: string; message: string } | null;
+  error: RunError | null;
   sections: RunSection[];
   entries: RunEntry[];
   /** How many of the oldest entries are no longer kept. */
   dropped: number;
+}
+
+export interface RunError {
+  code: string;
+  /** Its `detail.reason`. */
+  reason: string | null;
+  message: string;
+  /**
+   * Which piece of a background pass failed: `session` is null for a whole repo. Both are null in
+   * any other run.
+   */
+  session: string | null;
+  repo: string | null;
 }
 
 /** An activity of the run; the times of one that ended stand still. */

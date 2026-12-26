@@ -15,6 +15,7 @@ import {
   observeDaemonStart,
   observeScanRun,
   retainsReply,
+  sessionName,
   statusBarModel,
   volumeView,
   type Chip,
@@ -1431,4 +1432,25 @@ describe('P-b contract sources', () => {
     expect(allChips(i).filter((c) => c.id.startsWith('scan'))).toEqual([]);
     expect('api' in i.daemon.data!).toBe(false);
   });
+});
+
+test('a ticket that several sessions have comes with the id', () => {
+  const reply = structuredClone(fx<StatusReply>('status_all'));
+  const [a, b, ...rest] = reply.sessions.map((s) => s.status.manifest);
+  for (const m of [a, b, ...rest]) m.ticket = null;
+  [a.id, a.ticket] = ['s-aaaaaaaa', 'T-7'];
+  b.id = 's-bbbbbbbb';
+  expect(sessionName(a.id, reply)).toBe('T-7');
+  b.ticket = 'T-7';
+  expect([a, b].map((m) => sessionName(m.id, reply))).toEqual([
+    'T-7 (s-aaaaaaaa)',
+    'T-7 (s-bbbbbbbb)',
+  ]);
+  // One without a ticket, and one that the daemon no longer lists.
+  b.ticket = null;
+  expect([b.id, 's-cccccccc'].map((id) => sessionName(id, reply))).toEqual([
+    's-bbbbbbbb',
+    's-cccccccc',
+  ]);
+  expect(sessionName('s-cccccccc', undefined)).toBe('s-cccccccc');
 });

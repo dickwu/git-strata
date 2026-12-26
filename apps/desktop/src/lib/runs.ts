@@ -47,32 +47,46 @@ export function runsOf(session: string, runs: readonly Run[]): Run[] {
 /** The run that a view shows by itself. */
 export interface Shown {
   id: number;
-  /** The runs that there were when this one was first seen to be over; null before that. */
-  known: readonly number[] | null;
+  /** When its end was first seen, null before that. Long ago for one that was over from the start. */
+  ended: number | null;
 }
 
+/** How long a view stays with a run after it has seen its end. */
+const END_MS = 10_000;
+
 /**
- * A view stays with `shown` for as long as that goes on, and then until another one begins, so the
- * end of a run is not missed. A run that there was at that end already has not begun since.
+ * A view shows the first of `runs`: one that goes on, else the newest. But it stays with the run
+ * that it shows (`shown`) until that has ended and the reader had the time to see how. `now` is
+ * when `runs` were read.
  */
-export function runToShow(runs: readonly Run[], shown: Shown | null): Shown | null {
-  const ids = runs.map((r) => r.id);
-  const show = (r: Run): Shown => ({ id: r.id, known: r.state === 'running' ? null : ids });
-  const current = runs.find((r) => r.id === shown?.id);
-  if (!shown || !current) return runs.length > 0 ? show(runs[0]) : null;
+export function runToShow(runs: readonly Run[], shown: Shown | null, now: number): Shown | null {
+  if (runs.length === 0) return null;
+  const [first] = runs;
+  const show = (r: Run, ended: number): Shown => ({
+    id: r.id,
+    ended: r.state === 'running' ? null : ended,
+  });
+  if (!shown) return show(first, -Infinity);
+  const current = runs.find((r) => r.id === shown.id);
+  if (!current) return show(first, now);
   if (current.state === 'running') return shown;
-  const { known } = shown;
-  if (!known) return show(current);
-  const next = runs.find((r) => !known.includes(r.id));
-  return next ? show(next) : shown;
+  if (shown.ended === null) return show(current, now);
+  return first.id !== shown.id && now - shown.ended >= END_MS ? show(first, now) : shown;
 }
 
 /** What to call a session: its ticket or id, or null where that goes without saying. */
 export type Names = (session: string) => string | null;
 
+/** Reasons of an `Unknown` that say for certain that an install failed (main_sync.rs `terminal`). */
+const INSTALL_FAILED = ['install_failed', 'inputs_modified', 'staging_failed', 'previous_attempt'];
+
 /** `running`, `done`, `failed` or `unknown`; a newer daemon may have others. */
 export function runState(run: Run): string {
-  return run.state === 'failed' && run.error?.code === 'Unknown' ? 'unknown' : run.state;
+  if (run.state !== 'failed' || run.error?.code !== 'Unknown') return run.state;
+  const why = run.error.reason ?? '';
+  // Of a push that timed out nobody knows how it ended.
+  const timeout = why === 'timeout' && run.method === 'deps_install';
+  return timeout || INSTALL_FAILED.includes(why) ? 'failed' : 'unknown';
 }
 
 export const stateText = (state: string) => t.state[state] ?? asSentence(state);
@@ -95,7 +109,7 @@ function some(ids: readonly string[], count: (n: number) => string, names: Names
   return all.length > 2 || partly ? count(all.length) : named.join(', ');
 }
 
-const joined = (words: readonly (string | false)[]) => words.filter(Boolean).join(' · ');
+const joined = (words: readonly (string | false | null)[]) => words.filter(Boolean).join(' · ');
 
 /**
  * "Publish · T-101 · tool". What the request did not say itself, its parts do. What it did say
@@ -113,11 +127,13 @@ export function runLabel(run: Run, names: Names): string {
 
 function partLabel(s: RunSection, names: Names): string {
   const verifies = s.kind === 'publish' && s.step === 'verify';
+  const rollout = s.kind === 'deps_rollout';
   return joined([
     verifies ? t.verify : (t.part[s.kind] ?? asSentence(s.kind)),
-    some(sessionsOf(s), t.sessions, names),
+    // A rollout names the one it moves now, which each of the moves does for itself.
+    !rollout && some(sessionsOf(s), t.sessions, names),
     some(reposOf(s), t.repos, itself),
-    s.kind === 'deps_rollout' && t.rollout(s.done, s.sessions),
+    rollout && t.rollout(s.done, s.sessions),
   ]);
 }
 
@@ -236,10 +252,17 @@ export function runGap(run: Run, part: number | null): string | null {
 }
 
 /** How a run ended, or null while it goes on. */
-export function runOutcome(run: Run): { title: string; message: string | null } | null {
+export function runOutcome(
+  run: Run,
+  names: Names
+): { title: string; message: string | null } | null {
   const state = runState(run);
   if (state === 'running') return null;
   const title = (t.outcome[state] ?? t.otherwise(state))(took(run.elapsed_ms));
-  const silent = state === 'failed' ? t.noError : null;
-  return { title, message: state === 'done' ? null : (run.error?.message ?? silent) };
+  if (state === 'done') return { title, message: null };
+  const { error } = run;
+  if (!error) return { title, message: state === 'failed' ? t.noError : null };
+  // A pass says which piece of its work that was.
+  const of = joined([error.session && names(error.session), error.repo]);
+  return { title, message: of ? `${of}: ${error.message}` : error.message };
 }

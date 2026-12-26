@@ -442,6 +442,13 @@ export function sessionLabel(id: string | null | undefined, sessions: StatusRepl
   );
 }
 
+/** `sessionLabel`, with the id beside a ticket that several sessions have. */
+export function sessionName(id: string, sessions: StatusReply | undefined): string {
+  const label = sessionLabel(id, sessions) ?? id;
+  const same = sessions?.sessions.filter((s) => s.status.manifest.ticket === label) ?? [];
+  return same.length > 1 ? `${label} (${id.slice(0, 10)})` : label;
+}
+
 /** `activity[]` entries that can be shown: objects with a finite `elapsed_ms`. */
 export function activityList(s: DaemonStatus): DaemonActivity[] {
   return (Array.isArray(s.activity) ? s.activity : []).filter(

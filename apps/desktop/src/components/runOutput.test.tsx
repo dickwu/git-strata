@@ -28,15 +28,17 @@ function created(more: Partial<Run> = {}): Run {
 }
 
 const view = (runs: Run[]) =>
-  renderToStaticMarkup(<RunOutput runs={runs} names={(id) => id} now={NOW} />);
+  renderToStaticMarkup(<RunOutput runs={runs} at={0} names={(id) => id} now={NOW} />);
 
 const SLOW = { code: 'Busy', message: 'slow', detail: { reason: 'daemon_timeout' } };
 const OLD = 'The last read failed, so this may be out of date.';
 
-/** A client whose `daemon_status.runs` answered `runs`, and then nothing any more. */
-async function unanswered(runs: Run[]) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  client.setQueryData(['runs'], { runs });
+/** A client whose `daemon_status.runs` answered `runs`, if any, and then nothing any more. */
+async function unanswered(runs?: Run[]) {
+  // A view that opens does not read again, so the failed read is what it shows.
+  const queries = { retry: false, retryOnMount: false };
+  const client = new QueryClient({ defaultOptions: { queries } });
+  if (runs) client.setQueryData(['runs'], { runs });
   await client.prefetchQuery({ queryKey: ['runs'], queryFn: () => Promise.reject(SLOW) });
   return client;
 }
@@ -75,7 +77,8 @@ describe('the output of a run', () => {
   });
 
   test('what the daemon says is plain text', () => {
-    const error = { code: 'CheckFailed', message: '<b>bun test</b> failed' };
+    const message = '<b>bun test</b> failed';
+    const error = { code: 'CheckFailed', reason: null, message, session: null, repo: null };
     const html = view([created({ state: 'failed', error })]);
     expect(html).not.toContain('<b>');
     expect(text(html)).toMatch(/Failed after [\d.]+ m?s : <b>bun test<\/b> failed/);
@@ -96,6 +99,8 @@ describe('the output of a run', () => {
     expect(text(html)).toContain('Running');
     expect(text(html)).not.toContain('Done after');
     expect(view([created()])).not.toContain('aria-label="Run"');
+    // It is the first one, so there is nowhere to go.
+    expect(text(html)).not.toMatch(/Show the/);
   });
 });
 
@@ -129,10 +134,10 @@ describe('where it is shown', () => {
 
   describe('in the daemon window', () => {
     const daemon = { ...fixture<DaemonStatus>('daemon_status'), features: feature };
-    const window = (client: QueryClient) =>
+    const window = (client: QueryClient, sessions = fixture<StatusReply>('status_all')) =>
       renderToStaticMarkup(
         <QueryClientProvider client={client}>
-          <DaemonRuns daemon={daemon} sessions={fixture<StatusReply>('status_all')} now={NOW} />
+          <DaemonRuns daemon={daemon} sessions={sessions} now={NOW} />
         </QueryClientProvider>
       );
     const answered = (runs?: Run[]) => {
@@ -146,12 +151,27 @@ describe('where it is shown', () => {
       expect(text(answered([]))).toStartWith('No long work since the daemon started.');
     });
 
-    test('it is as high before the first answer and without a run as with one', () => {
+    test('it is as high before the first answer, with an error and without a run as with one', async () => {
       const steady = /^<div class="steady/;
       expect(answered()).toMatch(steady);
       expect(text(answered())).toBe('');
       expect(answered([])).toMatch(steady);
       expect(answered([created()])).toMatch(steady);
+      const failed = window(await unanswered());
+      expect(failed).toMatch(steady);
+      expect(text(failed)).toContain('did not answer within');
+    });
+
+    test('two sessions with one ticket are told apart by their ids', () => {
+      const sessions = structuredClone(fixture<StatusReply>('status_all'));
+      const ids = sessions.sessions.map((s) => {
+        s.status.manifest.ticket = 'T-7';
+        return s.status.manifest.id;
+      });
+      expect(ids.length).toBeGreaterThan(1);
+      const client = new QueryClient();
+      client.setQueryData(['runs'], { runs: [created({ session: ids[0] })] });
+      expect(text(window(client, sessions))).toContain(`Create session · T-7 (${ids[0]}) · tool`);
     });
 
     test('after a failed read it keeps what it had, and says so', async () => {
