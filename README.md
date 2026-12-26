@@ -69,6 +69,12 @@ described in the [wire compatibility notes](docs/upgrade-wire.md).
 
 GIT STRATA ships as one app, `GIT STRATA.app`, and it carries `git-strata` and
 `git-stratad`. Install it with `brew install --cask dickwu/tap/git-strata-desktop`.
+
+Starting with 0.3.19, I sign each GIT STRATA release with my Developer ID
+(`PEILIN WU`, Team ID `576B5B7T4U`) and have it notarized by Apple. After a
+cask install, open the app normally from `/Applications`. You don't need to
+remove the quarantine attribute with `xattr` or choose **Open Anyway**.
+
 The cask links both commands onto your PATH (`$(brew --prefix)/bin`), and the
 in-app updater keeps the links valid because it swaps the bundle at the same
 path. There is no standalone CLI download. The `dickwu/tap/git-strata` formula is
@@ -125,8 +131,7 @@ formula](#replace-the-homebrew-formula) so hooks and agents keep finding
 
 For a fresh desktop installation on Apple silicon, run
 `brew install --cask dickwu/tap/git-strata-desktop` and open GIT STRATA from
-`/Applications`. If macOS blocks the first open, see
-[macOS troubleshooting for 0.3.0 and later](#macos-troubleshooting-for-030-and-later).
+`/Applications`.
 
 In the **Daemon** panel, choose **Set up daemon**. Select your data root and
 repository folders on the same APFS volume to create a configuration. If you
@@ -136,9 +141,8 @@ before starting the daemon.
 
 ##### macOS troubleshooting for 0.3.0 and later
 
-If macOS blocks the first open, choose **Open Anyway** in **System Settings →
-Privacy & Security**. If that option is unavailable on a fresh cask install,
-see the first-open instructions in `brew info --cask dickwu/tap/git-strata-desktop`.
+If macOS blocks a self-signed build from 0.3.0 through 0.3.18, follow the
+[legacy first-open steps](#self-signed-builds-0318-and-earlier).
 
 If the app still won't open, quit it if it's running, move these folders to
 the Trash if present, then reopen the app.
@@ -286,7 +290,7 @@ second (`homebrew.mxcl.*`) agent would run a second daemon on the same socket
 and lock, and neither the CLI nor the GUI manages it.
 
 Desktop releases through 0.2.x use the formula's daemon. If macOS blocks the
-first open on those releases, see [Legacy macOS installation and reset](#legacy-macos-installation-and-reset-02x-and-earlier).
+first open on those releases, see the [legacy first-open steps](#self-signed-builds-0318-and-earlier).
 For release builds, signing modes and tap updates, see [docs/release.md](docs/release.md).
 
 `git-stratad --version` prints the version. `git-stratad --print-plist [BIN]`
@@ -506,16 +510,15 @@ settings, see [hooks.md](skills/git-strata/hooks.md).
 
 ## macOS Installation
 
-For GIT STRATA 0.3.0 and later, see
-[macOS troubleshooting for 0.3.0 and later](#macos-troubleshooting-for-030-and-later).
+For 0.3.19 and later, follow the [Homebrew instructions](#homebrew) and
+[set up the daemon](#set-up-daemon). For help after an interrupted update,
+see [macOS troubleshooting for 0.3.0 and later](#macos-troubleshooting-for-030-and-later).
 
-### Legacy macOS installation and reset (0.2.x and earlier)
+### Self-signed builds (0.3.18 and earlier)
 
-Unless a release is notarized, macOS blocks the first open of the desktop app
-(`GIT STRATA.app`, from the cask). To allow it:
-
-1. Open System Settings > Privacy & Security.
-2. Click "Open Anyway" next to the message about GIT STRATA.
+If macOS blocks a self-signed copy of GIT STRATA the first time you open it,
+go to **System Settings → Privacy & Security** and choose **Open Anyway**
+next to the message about GIT STRATA.
 
 If the app is not listed there, remove the quarantine attribute:
 
@@ -526,6 +529,8 @@ sudo xattr -dr com.apple.quarantine "/Applications/GIT STRATA.app"
 The 0.3.3 formula's `git-strata` and `git-stratad` needed no such step: Homebrew
 did not quarantine formula downloads (only cask downloads). The app's copies fall
 under the app's own first-open check above.
+
+### Legacy macOS installation and reset (0.2.x and earlier)
 
 If the app still will not start and this Mac has stayed on 0.2.x or earlier,
 reset the legacy app's state (bundle id `io.github.dickwu.git-strata`) and
