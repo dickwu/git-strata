@@ -439,10 +439,11 @@ pub(crate) struct Entered<'c> {
 }
 
 impl Entered<'_> {
-    /// The request is answered with `e`, or that is what stopped the pass.
-    pub(crate) fn failed(&self, e: &StrataError) {
+    /// The request is answered with `e`, or a pass failed `at` that piece of
+    /// its work.
+    pub(crate) fn failed(&self, at: Subject, e: &StrataError) {
         if let Some(run) = &self.run {
-            run.failed(e);
+            run.failed(at, e);
         }
     }
 }

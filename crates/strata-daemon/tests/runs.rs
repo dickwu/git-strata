@@ -292,8 +292,8 @@ fn a_pass_that_cannot_move_a_session_has_failed() {
     catch_up_pass(&d, SystemTime::now() + Duration::from_secs(3600));
     let run = &runs(&server, "catch_up")[0];
     assert_eq!(run["state"], "failed", "{run:#}");
-    let message = run["error"]["message"].as_str().unwrap();
-    assert!(message.starts_with(&format!("{s}:tool: ")), "{run:#}");
+    let at = ["session", "repo"].map(|k| run["error"][k].clone());
+    assert_eq!(at, [json!(s), json!("tool")], "{run:#}");
 }
 
 fn kinds(run: &Value) -> Vec<&str> {
@@ -328,6 +328,24 @@ fn an_install_is_a_part_of_the_request_that_waits_for_it() {
     assert_eq!(is, [json!("deps_install"), json!("tool"), Value::Null]);
 }
 
+#[test]
+fn a_base_without_dependency_directories_has_no_install_section() {
+    let mut fx = Dfx::new();
+    let cfg = fx.config.repos.get_mut(&repo_name("tool")).unwrap();
+    cfg.deps_dirs.clear();
+    cfg.install_inputs.clear();
+    cfg.seed_caches.clear();
+    cfg.install = None;
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    let d = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&d, &trackers);
+    new_only(&server, &["tool"]);
+    let run = &runs(&server, "new")[0];
+    assert_eq!(kinds(run), ["session_create", "base_build"], "{run:#}");
+}
+
 /// The daemon's own install, before anybody asks for it.
 #[test]
 fn an_install_for_a_proposal_says_that_it_failed() {
@@ -341,8 +359,12 @@ fn an_install_for_a_proposal_says_that_it_failed() {
     let tool = repo_name("tool");
     main_sync::reconcile(&core, &tool).unwrap();
 
-    // One that nobody needs any more has not failed.
-    for (code, state) in [(Code::NoSuchProposal, "done"), (Code::Unknown, "failed")] {
+    // One that nobody needs any more has not failed, nor one that is tried again.
+    for (code, state) in [
+        (Code::NoSuchProposal, "done"),
+        (Code::Busy, "done"),
+        (Code::Unknown, "failed"),
+    ] {
         main_sync::deps_auto_pass_with(&core, &tool, &mut |_, _, _| {
             Err(StrataError::new(code, "exit code 1"))
         })

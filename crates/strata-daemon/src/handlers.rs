@@ -296,6 +296,10 @@ pub struct Trackers<'a> {
 #[path = "../tests/unit/upstream_tracker.rs"]
 mod upstream_tracker_tests;
 
+#[cfg(test)]
+#[path = "../tests/unit/catch_up_failure.rs"]
+mod catch_up_failure_tests;
+
 fn watch_excludes(core: &Core, repo: &RepoName) -> Vec<RepoPath> {
     match core.snapshot().ok().and_then(|s| {
         s.config
@@ -1025,8 +1029,8 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
         }
         out.push((repo.clone(), r));
     }
-    if let Some(e) = first_failure(&out) {
-        entered.failed(&e);
+    if let Some((at, e)) = first_failure(&out) {
+        entered.failed(at, e);
     }
     if !pass.should_yield() {
         core.upstream.warm(core);
@@ -1034,17 +1038,25 @@ pub fn catch_up_pass(d: &Daemon<'_>, now: SystemTime) -> Vec<(RepoName, RepoCatc
     out
 }
 
-/// The first thing that went wrong in a pass, with where that was. What was
-/// busy is tried again and is no failure.
-fn first_failure(pass: &[(RepoName, RepoCatchUp)]) -> Option<StrataError> {
-    let told = |at: String, e: &StrataError| {
-        (e.code != Code::Busy).then(|| StrataError::new(e.code, format!("{at}: {}", e.message)))
-    };
+/// The first thing that went wrong in a pass, and where. What was busy is tried
+/// again, and a session that was removed meanwhile needs no move.
+fn first_failure(pass: &[(RepoName, RepoCatchUp)]) -> Option<(Subject, &StrataError)> {
+    fn told<'e>(
+        session: Option<&SessionId>,
+        repo: &RepoName,
+        e: &'e StrataError,
+    ) -> Option<(Subject, &'e StrataError)> {
+        let at = Subject {
+            session: session.cloned(),
+            repo: Some(repo.clone()),
+        };
+        (!matches!(e.code, Code::Busy | Code::NoSuchSession)).then_some((at, e))
+    }
     pass.iter().find_map(|(repo, result)| match result {
         Ok(rows) => rows
             .iter()
-            .find_map(|(s, moved)| told(format!("{s}:{repo}"), moved.as_ref().err()?)),
-        Err(e) => told(repo.to_string(), e),
+            .find_map(|(s, moved)| told(Some(s), repo, moved.as_ref().err()?)),
+        Err(e) => told(None, repo, e),
     })
 }
 
@@ -1491,7 +1503,7 @@ impl<'d, 'a> Server<'d, 'a> {
                 Subject::of(&req.params),
             );
             self.dispatch(&req.params)
-                .inspect_err(|e| entered.failed(e))
+                .inspect_err(|e| entered.failed(Subject::default(), e))
         }));
         let reply = r.as_ref().ok().and_then(|r| r.as_ref().ok());
         crate::usage::note(self, &req.params, came, reply);

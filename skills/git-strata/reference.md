@@ -166,6 +166,12 @@ are informational; nothing an agent does depends on them. A `LongHold` alert
 means a lock held past its threshold (30 s for a request, 30 min for background
 work or a long move, rollout, base build or session creation).
 
+For a publish involving several sessions, `activity[].session_ids` lists them
+all. The desktop app also asks for `daemon_status.runs` when available. A run
+error carries `code`, `reason` and `message`. For a failed background pass,
+`session` and `repo` identify the first failure. A busy move can wait for the
+next pass.
+
 `checkpoint -m` with nothing changed returns the latest checkpoint instead of
 a new one, unless the message of that one is strata's own (`snapshot <id>`,
 `merge of <session>`); every new `--tool-call` ID records a row. `publish` records a fresh

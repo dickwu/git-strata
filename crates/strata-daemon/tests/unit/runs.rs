@@ -142,7 +142,8 @@ fn an_operation_without_a_section_is_not_listed() {
     let reg = Arc::new(Activities::default());
     let op = request(&reg, "checkpoint");
     drop(stage::start(Stage::Check));
-    op.run.failed(&StrataError::new(Code::Busy, "taken"));
+    let taken = StrataError::new(Code::Busy, "taken");
+    op.run.failed(Subject::default(), &taken);
     drop(op);
     // The old-tree checks go on all the time.
     let pass = enter(&reg, "old_tree_check", None);
@@ -164,12 +165,33 @@ fn a_run_says_how_it_failed() {
     let op = request(&reg, "push");
     drop(push(&reg, "tool"));
     let long = "x".repeat(MESSAGE + 1);
-    op.run.failed(&StrataError::new(Code::Conflict, long));
+    let e = StrataError::new(Code::Conflict, long);
+    op.run.failed(Subject::default(), &e);
     drop(op);
     let run = &runs(&reg)[0];
     assert_eq!(run["state"], "failed", "{run:#}");
-    assert_eq!(run["error"]["code"], "Conflict", "{run:#}");
-    assert_eq!(run["error"]["message"].as_str().unwrap().len(), MESSAGE);
+    let expected = json!({
+        "code": "Conflict", "reason": null, "message": "x".repeat(MESSAGE),
+        "session": null, "repo": null,
+    });
+    assert_eq!(run["error"], expected);
+
+    // A pass works for several.
+    let op = enter(&reg, "catch_up", None);
+    drop(push(&reg, "tool"));
+    let at = Subject {
+        session: Some(sid("s-abcdefgh")),
+        repo: Some(rn("tool")),
+    };
+    let e = StrataError::new(Code::Unknown, "exit code 1")
+        .with_detail(json!({ "reason": "install_failed", "staging": "/private" }));
+    op.run.failed(at, &e);
+    drop(op);
+    let expected = json!({
+        "code": "Unknown", "reason": "install_failed", "message": "exit code 1",
+        "session": "s-abcdefgh", "repo": "tool",
+    });
+    assert_eq!(runs(&reg)[0]["error"], expected);
 }
 
 /// The client is told that the outcome is unknown once anything may have been
@@ -192,9 +214,10 @@ fn a_run_that_panics_says_what_its_client_is_told() {
     assert_eq!(died(Some(Subject::default())), Value::Null);
     crate::handlers::writing();
     let told = crate::handlers::panicked("sync").unwrap();
-    let told = json!({ "code": told.code, "message": told.message });
-    assert_eq!(told["code"], "Unknown");
-    assert_eq!(died(Some(Subject::default())), told);
+    let error = died(Some(Subject::default()));
+    assert_eq!(error["code"], "Unknown");
+    assert_eq!(error["message"], told.message);
+    assert_eq!(error["reason"], "handler_panicked");
     assert_eq!(died(None), Value::Null, "a pass answers nobody");
 }
 
@@ -203,17 +226,29 @@ fn a_run_that_panics_says_what_its_client_is_told() {
 #[test]
 fn a_short_stage_leaves_no_entry() {
     let reg = Arc::new(Activities::default());
-    let _op = request(&reg, "publish");
+    let op = request(&reg, "publish");
     let _work = push(&reg, "tool");
     let shown = || lines(&runs(&reg)[0]);
+    // Supply the duration: a real thread can be descheduled for longer
+    // than any threshold, even between starting and dropping a stage.
+    let watch = op.run.watch();
     for stage in Stage::ALL {
-        drop(stage::start(stage));
+        let id = watch.begin(stage, None);
+        watch.end(id, stage, None, Duration::ZERO);
     }
-    assert_eq!(shown(), ["begin", "stage check"], "a check always counts");
+    let check = ["begin", "stage check"];
+    assert_eq!(shown(), check, "a check always counts");
+    let id = watch.begin(Stage::GitOp, None);
+    {
+        let mut log = reg.runs.lock();
+        let run = log.run(op.run.id).unwrap();
+        let start = run.entries.back().unwrap().at;
+        assert_eq!(lines(&run.json(start)), check, "git may end soon");
+    }
+    watch.end(id, Stage::GitOp, None, Duration::ZERO);
 
     let git = stage::start_on(Stage::GitOp, Some("push"));
     let tx = stage::start(Stage::StoreTx);
-    assert_eq!(shown().len(), 2, "both may turn out short");
     std::thread::sleep(least(Stage::GitOp));
     assert_eq!(shown(), ["begin", "stage check", "stage git_op push"]);
     let last = |run: &Value| run["entries"].as_array().unwrap().last().unwrap().clone();
@@ -306,7 +341,7 @@ fn work_outside_an_operation_is_a_run_of_its_own() {
 #[test]
 fn a_run_keeps_its_newest_entries_and_sections() {
     let reg = Arc::new(Activities::default());
-    let _op = request(&reg, "deps_approve");
+    let op = request(&reg, "deps_approve");
     let open = push(&reg, "tool");
     for i in 0..ENTRIES + 5 {
         drop(stage::start_on(Stage::Check, Some(&i.to_string())));
@@ -323,18 +358,17 @@ fn a_run_keeps_its_newest_entries_and_sections() {
     assert_eq!(kept[0], "stage check 5");
 
     // What is too short to be kept pushes nothing out while it goes on.
+    let size = || {
+        let run = &runs(&reg)[0];
+        (lines(run).len(), run["dropped"].as_u64().unwrap())
+    };
     let going = stage::start_on(Stage::Check, Some("going"));
-    for _ in 0..5 {
-        drop(stage::start_on(Stage::GitOp, Some("status")));
-    }
-    let run = &runs(&reg)[0];
-    assert_eq!(
-        (lines(run).len(), &run["dropped"]),
-        (ENTRIES + 1, &json!(6))
-    );
+    let watch = op.run.watch();
+    let id = watch.begin(Stage::GitOp, Some("status"));
+    watch.end(id, Stage::GitOp, Some("status"), Duration::ZERO);
+    assert_eq!(size(), (ENTRIES + 1, 6));
     drop(going);
-    let run = &runs(&reg)[0];
-    assert_eq!((lines(run).len(), &run["dropped"]), (ENTRIES, &json!(7)));
+    assert_eq!(size(), (ENTRIES, 7));
 
     for _ in 0..SECTIONS + 5 {
         drop(push(&reg, "web"));

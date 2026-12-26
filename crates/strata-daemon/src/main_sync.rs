@@ -228,9 +228,9 @@ fn deps_auto_pass_inner(
                 ctx.git.export_tree(tree, &tmp.path())?;
                 ensure(ctx, p.id, &tmp.path())
             })();
-            // Nobody needs it without its proposal, which is no failure.
+            // Without its proposal nobody needs it, and what was busy is tried again.
             if let Err(e) = &outcome
-                && e.code != Code::NoSuchProposal
+                && !matches!(e.code, Code::NoSuchProposal | Code::Busy)
             {
                 installing.failed(e);
             }

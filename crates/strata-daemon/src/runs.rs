@@ -62,7 +62,7 @@ struct Run {
     from: Instant,
     /// It is its only section, begun outside any operation, and ends with it.
     alone: bool,
-    error: Option<(Code, String)>,
+    error: Option<Failure>,
     failed: bool,
     ended: Option<Instant>,
     sections: VecDeque<Section>,
@@ -70,6 +70,18 @@ struct Run {
     next_entry: u64,
     /// How many entries were let go to keep the bounds.
     dropped: u64,
+}
+
+/// The error that a run ended with.
+#[derive(Clone)]
+struct Failure {
+    code: Code,
+    /// Its `detail.reason`. An install that failed for certain is `Unknown`
+    /// too, and this tells the two apart.
+    reason: Option<String>,
+    message: String,
+    /// Which piece of a pass's work it stopped.
+    at: Subject,
 }
 
 #[derive(Clone)]
@@ -101,6 +113,18 @@ enum What {
         took: Option<Duration>,
     },
     End,
+}
+
+impl Failure {
+    fn json(&self) -> Value {
+        json!({
+            "code": self.code,
+            "reason": self.reason,
+            "message": self.message,
+            "session": self.at.session,
+            "repo": self.at.repo,
+        })
+    }
 }
 
 impl Section {
@@ -201,9 +225,15 @@ impl Run {
         self.push(Instant::now(), Some(id), What::Begin);
     }
 
-    fn fail(&mut self, e: &StrataError) {
+    fn fail(&mut self, at: Subject, e: &StrataError) {
         self.failed = true;
-        self.error = Some((e.code, e.message.chars().take(MESSAGE).collect()));
+        let reason = e.detail.as_ref().and_then(|d| d["reason"].as_str());
+        self.error = Some(Failure {
+            code: e.code,
+            reason: reason.map(str::to_owned),
+            message: e.message.chars().take(MESSAGE).collect(),
+            at,
+        });
     }
 
     /// The section that this thread works for: the only open one, or of
@@ -236,9 +266,7 @@ impl Run {
                 (Some(_), false) => "done",
                 (Some(_), true) => "failed",
             },
-            "error": self.error.as_ref().map(|(code, message)| {
-                json!({ "code": code, "message": message })
-            }),
+            "error": self.error.as_ref().map(Failure::json),
             "sections": sections.collect::<Vec<_>>(),
             "entries": entries.collect::<Vec<_>>(),
             "dropped": self.dropped,
@@ -374,7 +402,7 @@ impl RunLog {
         if let Some((run, _)) = runs.section(id)
             && run.alone
         {
-            run.fail(e);
+            run.fail(Subject::default(), e);
         }
     }
 
@@ -421,10 +449,11 @@ impl OpenRun {
         })
     }
 
-    /// The request is answered with `e`, or that is what stopped the pass.
-    pub(crate) fn failed(&self, e: &StrataError) {
+    /// The request is answered with `e`, or a pass failed `at` that piece of
+    /// its work.
+    pub(crate) fn failed(&self, at: Subject, e: &StrataError) {
         if let Some(run) = self.log.lock().run(self.id) {
-            run.fail(e);
+            run.fail(at, e);
         }
     }
 }
@@ -443,7 +472,7 @@ impl Drop for OpenRun {
             && run.origin == Origin::Request
             && let Some(e) = handlers::panicked(&run.method)
         {
-            run.fail(&e);
+            run.fail(Subject::default(), &e);
         }
         runs.end(self.id);
     }

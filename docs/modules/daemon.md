@@ -1766,8 +1766,8 @@ activity registry), never from the file system or the store, and none waits for
   `step`; `repo` is null, and `session` is the new session's id from the
   start: the id is minted before the activity begins),
   `deps_install` (`proposal`), `publish` (`step`: `verify` while a strict plan
-  is pinned or checked, which publishes nothing, else null), `push` and
-  `old_tree_check` (`n`;
+  is pinned or checked, which publishes nothing, else null; `session_ids`),
+  `push` and `old_tree_check` (`n`;
   `phase`: `revalidate`, `walk`, `commit`, `restore` or null). For a kind
   without steps `step_elapsed_ms` equals `elapsed_ms`.
 - `holds[]` items gain `origin` and `elapsed_ms`. Their `session` is the subject
@@ -2062,15 +2062,20 @@ while it shows the output of a run.
   that go on come first, then the newest.
 - `session` and `repo` are what the request named or resolved on the way, each
   null where that is not one: `repo` for a publish of several, `session` for a
-  `new`, both for a pass and a strict plan. The sections say it for each piece
-  of work.
+  `new`, both for a pass and a `publish_execute`. The sections say it for each
+  piece of work.
 - `state` is `running`, `done` or `failed`. `done` says that the request was
   answered without an error, and what it did is in that answer; or that nothing
-  went wrong in a pass, which may have put a move off. `error` is the
-  `{code, message}` that a request was answered with, `Unknown` too when it
-  panicked after it may have written. For a pass it is the first one, and the
-  message begins with the session and repo it is about. It is null after any
-  other panic.
+  went wrong in a pass or in an install of the main sync, which may have put
+  work off.
+- `error` is null or `{code, reason, message, session, repo}`, `reason` being
+  the error's `detail.reason`. A request has the one it was answered with,
+  `Unknown` too when it panicked after it may have written. A pass has the first
+  one that stopped a piece of its work, and `session` and `repo` say which:
+  `session` is null where a whole repo failed. In any other run both are null.
+  A pass that panicked has `failed` and no `error`.
+- An install that fails inside a move that goes on without it, such as a rebase
+  onto a main with other dependencies, is told in the daemon's log only.
 - `sections` are the run's activities in the order they began, each with the
   fields it has in `activity[]` and `ended`. The times of one that ended stand
   still. A strict plan has a `publish` section per repo that checks the plan
@@ -2087,7 +2092,8 @@ while it shows the output of a run.
   when they end, at the place where they began.
 - What a check or an install prints is not in it, because that can hold secrets.
   Its last lines are in the error that a publish or an install is answered with
-  when the command fails. The command of a check is shown as it is configured.
+  when the command fails. The command of a check is shown as configured, its
+  words joined by spaces, without the quotes around them.
 - Kept in memory: the runs that go on and the 20 of each origin that ended last;
   of one run the last 300 entries and 100 sections, where `dropped` counts the
   entries that went. A restart ends them all. The `id`s come from
