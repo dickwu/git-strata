@@ -249,207 +249,6 @@ impl Drop for PresentationGuard<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::UpdateState;
-    use serde_json::json;
-
-    #[test]
-    fn a_persisted_restart_window_expires_on_the_original_budget() {
-        let view = super::Presentation::default();
-        assert!(view.begin());
-        view.restore_timing(super::now_ms().saturating_sub(100_000), None);
-        view.progress(UpdateState::Reconciling);
-        view.progress(UpdateState::StartingDaemon);
-        assert!(view.expected_restart());
-        view.0.lock().unwrap().timing.as_mut().unwrap().deadline = std::time::Instant::now();
-        assert!(!view.expected_restart());
-
-        view.restore_timing(super::now_ms().saturating_sub(200_000), Some(100_000));
-        assert!(view.expected_restart());
-        view.finish(None);
-        assert!(!view.expected_restart());
-    }
-
-    /// mythos 15: Restart's countdown never pauses for the permission
-    /// prompt (its budget does not); Install's still does.
-    #[test]
-    fn only_install_pauses_the_countdown_for_permission() {
-        for bounded in [false, true] {
-            let view = super::Presentation::default();
-            assert!(view.begin());
-            if bounded {
-                view.bound_permission_wait();
-            }
-            view.progress(UpdateState::Stopping);
-            view.progress(UpdateState::StartingDaemon);
-            let wire = view.wire_progress(UpdateState::WaitingPermission);
-            let timing = view.0.lock().unwrap().timing.unwrap();
-            assert_eq!(timing.paused_elapsed.is_some(), !bounded);
-            assert_eq!(
-                wire.get("permission_pauses"),
-                bounded.then_some(&json!(false))
-            );
-        }
-    }
-
-    /// The time a daemon spends `starting` uses up no budget, Restart's
-    /// included; Restart's permission prompt does.
-    #[test]
-    fn a_starting_daemon_pauses_every_countdown() {
-        for bounded in [false, true] {
-            let view = super::Presentation::default();
-            assert!(view.begin());
-            if bounded {
-                view.bound_permission_wait();
-            }
-            let paused = |phase| {
-                view.progress(phase);
-                assert!(view.expected_restart());
-                let timing = view.0.lock().unwrap().timing.unwrap();
-                timing.paused_elapsed.is_some()
-            };
-            assert!(!paused(UpdateState::Stopping));
-            assert!(paused(UpdateState::WaitingStartup { stage: None }));
-            assert_eq!(paused(UpdateState::WaitingPermission), !bounded);
-            assert!(paused(UpdateState::WaitingStartup { stage: None }));
-            assert!(!paused(UpdateState::WaitingDaemon {
-                since: std::time::SystemTime::now()
-            }));
-        }
-    }
-
-    #[test]
-    fn a_daemon_still_starting_after_a_late_reopen_is_expected_again() {
-        let view = super::Presentation::default();
-        assert!(view.begin());
-        view.restore_timing(super::now_ms().saturating_sub(200_000), None);
-        view.progress(UpdateState::Reconciling);
-        assert!(!view.expected_restart());
-        view.progress(UpdateState::WaitingStartup { stage: None });
-        assert!(view.expected_restart());
-        view.progress(UpdateState::WaitingDaemon {
-            since: std::time::SystemTime::now(),
-        });
-        assert!(view.expected_restart());
-    }
-
-    #[test]
-    fn a_starting_answer_names_its_stage_when_the_daemon_does() {
-        let answer = |detail| {
-            crate::error::GuiError::new(strata_types::Code::Busy, "git-stratad is starting", detail)
-        };
-        for (detail, waiting, pending) in [
-            (
-                json!({"reason": "starting", "startup_progress": {"label": "Scanning sessions"}}),
-                json!({"phase": "waiting_startup", "stage": "Scanning sessions"}),
-                json!({"phase": "startup_pending", "stage": "Scanning sessions"}),
-            ),
-            // Older daemons report no progress.
-            (
-                json!({"reason": "starting"}),
-                json!({"phase": "waiting_startup"}),
-                json!({"phase": "startup_pending"}),
-            ),
-        ] {
-            let state = UpdateState::waiting_startup(&answer(detail)).unwrap();
-            assert_eq!(serde_json::to_value(&state).unwrap(), waiting);
-            assert_eq!(serde_json::to_value(state.pending()).unwrap(), pending);
-        }
-        let waiting_store = answer(json!({"reason": "store_unavailable"}));
-        assert_eq!(UpdateState::waiting_startup(&waiting_store), None);
-    }
-
-    #[test]
-    fn stopping_details_are_additive() {
-        let state = UpdateState::Stopping;
-        let wire = json!({"phase": "stopping"});
-        assert_eq!(serde_json::to_value(&state).unwrap(), wire);
-        assert_eq!(serde_json::from_value::<UpdateState>(wire).unwrap(), state);
-        let detailed = UpdateState::StopDetail {
-            slow: true,
-            close_error: Some(json!("close failed")),
-        };
-        assert_eq!(
-            serde_json::to_value(detailed).unwrap(),
-            json!({
-                "phase": "stop_detail", "slow": true, "close_error": "close failed"
-            })
-        );
-    }
-
-    #[test]
-    fn old_app_end_states_match_the_wire_contract() {
-        for (state, wire) in [
-            (UpdateState::Cancelled, json!({"phase": "cancelled"})),
-            (UpdateState::NotStarting, json!({"phase": "not_starting"})),
-            (
-                UpdateState::InstallFailedUnchanged,
-                json!({"phase": "install_failed_unchanged"}),
-            ),
-            (
-                UpdateState::Restored {
-                    from: "0.3.0".into(),
-                },
-                json!({"phase": "restored", "from": "0.3.0"}),
-            ),
-            (
-                UpdateState::RestoreFailed,
-                json!({"phase": "restore_failed"}),
-            ),
-            (
-                UpdateState::CancelBlocked,
-                json!({"phase": "cancel_blocked"}),
-            ),
-            (
-                UpdateState::BootoutFailed,
-                json!({"phase": "bootout_failed"}),
-            ),
-            (
-                UpdateState::FenceUncertain,
-                json!({"phase": "fence_uncertain"}),
-            ),
-        ] {
-            assert_eq!(serde_json::to_value(&state).unwrap(), wire);
-            assert_eq!(serde_json::from_value::<UpdateState>(wire).unwrap(), state);
-        }
-    }
-
-    #[test]
-    fn a_cancelled_download_finishes_as_cancelled_without_an_error() {
-        let view = super::Presentation::default();
-        view.progress(UpdateState::Downloading {
-            pct: Some(100),
-            received: Some(32),
-            total: Some(32),
-        });
-        view.finish(Some(crate::error::GuiError::new(
-            strata_types::Code::InvalidInput,
-            "The download was cancelled",
-            serde_json::json!({"reason": "update_download_cancelled"}),
-        )));
-        let snapshot = view.snapshot(UpdateState::Idle, None);
-        assert_eq!(snapshot["phase"], "cancelled");
-        assert!(snapshot.get("operation_error").is_none());
-    }
-
-    #[test]
-    fn a_dropped_download_guard_does_not_leave_downloading_active() {
-        let view = super::Presentation::default();
-        view.progress(UpdateState::Downloading {
-            pct: Some(10),
-            received: Some(1),
-            total: Some(10),
-        });
-        {
-            let _guard = super::PresentationGuard::new(&view);
-        }
-        let snapshot = view.snapshot(UpdateState::Idle, None);
-        assert_eq!(snapshot["phase"], "install_failed_unchanged");
-        assert!(snapshot.get("operation_error").is_some());
-    }
-}
-
 use crate::error::GuiError;
 use serde_json::json;
 use std::sync::{
@@ -718,5 +517,206 @@ impl Presentation {
             snapshot["permission_wait_elapsed_ms"] = json!(timing.paused_elapsed);
         }
         snapshot
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpdateState;
+    use serde_json::json;
+
+    #[test]
+    fn a_persisted_restart_window_expires_on_the_original_budget() {
+        let view = super::Presentation::default();
+        assert!(view.begin());
+        view.restore_timing(super::now_ms().saturating_sub(100_000), None);
+        view.progress(UpdateState::Reconciling);
+        view.progress(UpdateState::StartingDaemon);
+        assert!(view.expected_restart());
+        view.0.lock().unwrap().timing.as_mut().unwrap().deadline = std::time::Instant::now();
+        assert!(!view.expected_restart());
+
+        view.restore_timing(super::now_ms().saturating_sub(200_000), Some(100_000));
+        assert!(view.expected_restart());
+        view.finish(None);
+        assert!(!view.expected_restart());
+    }
+
+    /// mythos 15: Restart's countdown never pauses for the permission
+    /// prompt (its budget does not); Install's still does.
+    #[test]
+    fn only_install_pauses_the_countdown_for_permission() {
+        for bounded in [false, true] {
+            let view = super::Presentation::default();
+            assert!(view.begin());
+            if bounded {
+                view.bound_permission_wait();
+            }
+            view.progress(UpdateState::Stopping);
+            view.progress(UpdateState::StartingDaemon);
+            let wire = view.wire_progress(UpdateState::WaitingPermission);
+            let timing = view.0.lock().unwrap().timing.unwrap();
+            assert_eq!(timing.paused_elapsed.is_some(), !bounded);
+            assert_eq!(
+                wire.get("permission_pauses"),
+                bounded.then_some(&json!(false))
+            );
+        }
+    }
+
+    /// The time a daemon spends `starting` uses up no budget, Restart's
+    /// included; Restart's permission prompt does.
+    #[test]
+    fn a_starting_daemon_pauses_every_countdown() {
+        for bounded in [false, true] {
+            let view = super::Presentation::default();
+            assert!(view.begin());
+            if bounded {
+                view.bound_permission_wait();
+            }
+            let paused = |phase| {
+                view.progress(phase);
+                assert!(view.expected_restart());
+                let timing = view.0.lock().unwrap().timing.unwrap();
+                timing.paused_elapsed.is_some()
+            };
+            assert!(!paused(UpdateState::Stopping));
+            assert!(paused(UpdateState::WaitingStartup { stage: None }));
+            assert_eq!(paused(UpdateState::WaitingPermission), !bounded);
+            assert!(paused(UpdateState::WaitingStartup { stage: None }));
+            assert!(!paused(UpdateState::WaitingDaemon {
+                since: std::time::SystemTime::now()
+            }));
+        }
+    }
+
+    #[test]
+    fn a_daemon_still_starting_after_a_late_reopen_is_expected_again() {
+        let view = super::Presentation::default();
+        assert!(view.begin());
+        view.restore_timing(super::now_ms().saturating_sub(200_000), None);
+        view.progress(UpdateState::Reconciling);
+        assert!(!view.expected_restart());
+        view.progress(UpdateState::WaitingStartup { stage: None });
+        assert!(view.expected_restart());
+        view.progress(UpdateState::WaitingDaemon {
+            since: std::time::SystemTime::now(),
+        });
+        assert!(view.expected_restart());
+    }
+
+    #[test]
+    fn a_starting_answer_names_its_stage_when_the_daemon_does() {
+        let answer = |detail| {
+            crate::error::GuiError::new(strata_types::Code::Busy, "git-stratad is starting", detail)
+        };
+        for (detail, waiting, pending) in [
+            (
+                json!({"reason": "starting", "startup_progress": {"label": "Scanning sessions"}}),
+                json!({"phase": "waiting_startup", "stage": "Scanning sessions"}),
+                json!({"phase": "startup_pending", "stage": "Scanning sessions"}),
+            ),
+            // Older daemons report no progress.
+            (
+                json!({"reason": "starting"}),
+                json!({"phase": "waiting_startup"}),
+                json!({"phase": "startup_pending"}),
+            ),
+        ] {
+            let state = UpdateState::waiting_startup(&answer(detail)).unwrap();
+            assert_eq!(serde_json::to_value(&state).unwrap(), waiting);
+            assert_eq!(serde_json::to_value(state.pending()).unwrap(), pending);
+        }
+        let waiting_store = answer(json!({"reason": "store_unavailable"}));
+        assert_eq!(UpdateState::waiting_startup(&waiting_store), None);
+    }
+
+    #[test]
+    fn stopping_details_are_additive() {
+        let state = UpdateState::Stopping;
+        let wire = json!({"phase": "stopping"});
+        assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<UpdateState>(wire).unwrap(), state);
+        let detailed = UpdateState::StopDetail {
+            slow: true,
+            close_error: Some(json!("close failed")),
+        };
+        assert_eq!(
+            serde_json::to_value(detailed).unwrap(),
+            json!({
+                "phase": "stop_detail", "slow": true, "close_error": "close failed"
+            })
+        );
+    }
+
+    #[test]
+    fn old_app_end_states_match_the_wire_contract() {
+        for (state, wire) in [
+            (UpdateState::Cancelled, json!({"phase": "cancelled"})),
+            (UpdateState::NotStarting, json!({"phase": "not_starting"})),
+            (
+                UpdateState::InstallFailedUnchanged,
+                json!({"phase": "install_failed_unchanged"}),
+            ),
+            (
+                UpdateState::Restored {
+                    from: "0.3.0".into(),
+                },
+                json!({"phase": "restored", "from": "0.3.0"}),
+            ),
+            (
+                UpdateState::RestoreFailed,
+                json!({"phase": "restore_failed"}),
+            ),
+            (
+                UpdateState::CancelBlocked,
+                json!({"phase": "cancel_blocked"}),
+            ),
+            (
+                UpdateState::BootoutFailed,
+                json!({"phase": "bootout_failed"}),
+            ),
+            (
+                UpdateState::FenceUncertain,
+                json!({"phase": "fence_uncertain"}),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&state).unwrap(), wire);
+            assert_eq!(serde_json::from_value::<UpdateState>(wire).unwrap(), state);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_download_finishes_as_cancelled_without_an_error() {
+        let view = super::Presentation::default();
+        view.progress(UpdateState::Downloading {
+            pct: Some(100),
+            received: Some(32),
+            total: Some(32),
+        });
+        view.finish(Some(crate::error::GuiError::new(
+            strata_types::Code::InvalidInput,
+            "The download was cancelled",
+            serde_json::json!({"reason": "update_download_cancelled"}),
+        )));
+        let snapshot = view.snapshot(UpdateState::Idle, None);
+        assert_eq!(snapshot["phase"], "cancelled");
+        assert!(snapshot.get("operation_error").is_none());
+    }
+
+    #[test]
+    fn a_dropped_download_guard_does_not_leave_downloading_active() {
+        let view = super::Presentation::default();
+        view.progress(UpdateState::Downloading {
+            pct: Some(10),
+            received: Some(1),
+            total: Some(10),
+        });
+        {
+            let _guard = super::PresentationGuard::new(&view);
+        }
+        let snapshot = view.snapshot(UpdateState::Idle, None);
+        assert_eq!(snapshot["phase"], "install_failed_unchanged");
+        assert!(snapshot.get("operation_error").is_some());
     }
 }
