@@ -1724,7 +1724,8 @@ panel says so, and lists them all in every session.
   its own, every 10 s while a detail is open, however often the detail itself is read. The status
   poll does not carry it. The daemon keeps the end of a delivery for 24 hours, so an older one reads
   as none in that time. When it could not read its record (`unavailable`), a hook without a delivery
-  says `Not known`.
+  says `Not known`. After a failed read the panel keeps what it had and says that this may be out of
+  date; an error stays until the next answer.
 - **Older daemon.** Without the feature `daemon_status.webhooks` there is no panel and no request:
   that daemon refuses the field.
 - **No action.** The panel sends nothing. A test message stays `git-strata webhook test`.
@@ -1771,7 +1772,7 @@ plan, or one background pass. Its **parts** are what it does per repo and per se
   status poll does not carry it. A name that only a newer daemon has is shown as it is.
 - **Without an answer.** While the daemon is down or starting there is no panel, because its runs
   ended with it. From a daemon that is only slow the panel keeps what it has, and after a failed
-  read it says that this may be out of date.
+  read it says that this may be out of date. An error stays until the next answer.
 - **Older daemon.** Without the feature `daemon_status.runs` there is no panel and no request:
   that daemon refuses the field.
 - **No action.** The panel sends nothing, and all it shows is plain text (G6).

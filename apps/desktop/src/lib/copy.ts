@@ -474,6 +474,8 @@ export const copy = {
   errors: {
     notInTauri: 'Open this inside the GIT STRATA app.',
     unknown: 'Something went wrong talking to the daemon.',
+    /** Beside an earlier answer that is still shown. */
+    old: 'The last read failed, so this may be out of date.',
   },
 } as const;
 

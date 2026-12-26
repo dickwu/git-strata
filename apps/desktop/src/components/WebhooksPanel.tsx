@@ -152,6 +152,7 @@ export function WebhooksPanel({
     <section className="panel">
       <h2 className="panel-title">{t.title}</h2>
       {webhooks && <WebhookTable webhooks={webhooks} session={session} now={now} />}
+      {webhooks && q.isError && <p className="muted">{copy.errors.old}</p>}
       {!webhooks && q.error && <ErrorNote error={q.error} />}
       {!webhooks && !q.error && <Spin size="small" />}
     </section>

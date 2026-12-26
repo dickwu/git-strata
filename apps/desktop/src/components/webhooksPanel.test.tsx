@@ -33,10 +33,9 @@ const table = (webhooks = reply(), session = 'S1') =>
   text(renderToStaticMarkup(<WebhookTable webhooks={webhooks} session={session} now={NOW} />));
 
 /** The session detail around a daemon with `features`, with `data` already answered. */
-function detail(features: string[], data?: WebhooksReply) {
+function detail(features: string[], data?: WebhooksReply, client = new QueryClient()) {
   const session = fixture<StatusReply>('status_session');
   const id = session.sessions[0].status.manifest.id;
-  const client = new QueryClient();
   client.setQueryData(['session', id], session);
   if (data) client.setQueryData(['webhooks'], data);
   const daemon = { ...fixture<DaemonStatus>('daemon_status'), features };
@@ -103,5 +102,19 @@ describe('webhooks in the session detail', () => {
       'Webhooks',
     ]);
     expect(headings(detail([], data))).toEqual(['Repos', 'Checkpoints']);
+  });
+
+  test('after a failed read the panel keeps what it had, and says so', async () => {
+    const OLD = 'The last read failed, so this may be out of date.';
+    const feature = ['daemon_status.webhooks'];
+    const data = fixture<WebhooksReply>('webhooks');
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(['webhooks'], data);
+    const slow = { code: 'Busy', message: 'slow', detail: { reason: 'daemon_timeout' } };
+    await client.prefetchQuery({ queryKey: ['webhooks'], queryFn: () => Promise.reject(slow) });
+    const html = text(detail(feature, undefined, client));
+    expect(html).toContain('https://hooks.example.com/…');
+    expect(html).toContain(OLD);
+    expect(text(detail(feature, data))).not.toContain(OLD);
   });
 });

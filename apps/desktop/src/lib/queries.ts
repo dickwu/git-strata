@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useQuery, type QueryObserverResult } from '@tanstack/react-query';
+import { useQuery, type QueryObserverResult, type UseQueryResult } from '@tanstack/react-query';
 import { call, isDaemonDown } from './tauri';
 import { pollPlan, type PollPlan } from './poll';
 import { daemonView } from './view';
@@ -54,14 +54,18 @@ export function settled<T, E>(
   return now.isPending && last.isError ? last : now;
 }
 
+/** `read`, with the error of its last answer kept until the next one. */
+function useSettled<T>(read: UseQueryResult<T>): QueryObserverResult<T> {
+  const [failed, setFailed] = useState<QueryObserverResult<T>>(read);
+  if (read.isError && read.error !== failed.error) setFailed(read);
+  return settled(failed, read);
+}
+
 /** The poll plan for this render, from the latest daemon_status outcome. */
 export function usePlan(): { plan: PollPlan; status: ReturnType<typeof useDaemonStatus> } {
   const visible = useVisible();
   const [plan, setPlan] = useState<PollPlan>(() => pollPlan({ visible, up: true, legacy: true }));
-  const read = useDaemonStatus(plan.daemonStatus);
-  const [failed, setFailed] = useState(read);
-  if (read.isError && read.error !== failed.error) setFailed(read);
-  const status = settled(failed, read);
+  const status = useSettled(useDaemonStatus(plan.daemonStatus));
   // Only "daemon_down" counts as down; busy or timed-out replies keep the normal plan.
   const up = !(status.isError && isDaemonDown(status.error));
   const legacy = status.data ? daemonView(status.data).legacy : true;
@@ -118,24 +122,26 @@ const WEBHOOKS_MS = 10_000;
 
 /** `on`: a detail shows them, and the daemon has them (webhooks.ts `canShowWebhooks`). */
 export function useWebhooks(on: boolean) {
-  return useQuery<WebhooksReply>({
+  const read = useQuery<WebhooksReply>({
     ...base,
     queryKey: ['webhooks'],
     queryFn: () => call<WebhooksReply>('webhooks'),
     refetchInterval: WEBHOOKS_MS,
     enabled: on,
   });
+  return useSettled(read);
 }
 
 /** While a view of them is open (`on`), and only from a daemon that has them. */
 export function useRuns(on: boolean, daemon: DaemonStatus | undefined) {
-  return useQuery<RunsReply>({
+  const read = useQuery<RunsReply>({
     ...base,
     queryKey: ['runs'],
     queryFn: () => call<RunsReply>('runs'),
     refetchInterval: (q) => runsInterval(q.state.data, daemon),
     enabled: on && canShowRuns(daemon),
   });
+  return useSettled(read);
 }
 
 export function useSocket() {
