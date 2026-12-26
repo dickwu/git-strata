@@ -1786,7 +1786,7 @@ The result of an approved dependency proposal (`components/ReviewModal.tsx`, mod
 - **Why**, in one sentence, such as
   `Programs have their current folder in this workspace, so it was not moved.` Where the app has no
   sentence of its own, it is the error code with the daemon's `message`. A daemon up to 0.3.18 sends
-  none with a session, so there it is the `reason`.
+  one only with an error that has no `detail`, so for the others it is the `reason`.
 - **Fix:** the daemon's `fix`, word for word. A refusal for open dependency files comes without one,
   so there the app says to quit those programs.
 - **The programs in the way**, by command, the one with the most processes first. A line has the
@@ -1812,8 +1812,9 @@ workspace kept from moving (`OpenFiles`, `cwd_holders`). It does for that sessio
 - **What it does not get past.** Open or loaded dependency files still stop the move, and their row
   has no such button. After an unknown outcome no row has one.
 - **Afterwards** the answer replaces that session's row and leaves the others as they were, also
-  when the dialog was closed before it came. The proposal stays Pending; the daemon marks it Applied
-  by itself once no session is left to move.
+  when the dialog was closed before it came. An error, such as a cancelled prompt, is about that one
+  session too: `s-… did not move.`, with the reason below. The proposal stays Pending; the daemon
+  marks it Applied by itself once no session is left to move.
 - **Older daemon.** No check is needed: a daemon that answers `cwd_holders` also takes the field.
   Both came with 0.2.0 (`deps.cwd_guard`).
 

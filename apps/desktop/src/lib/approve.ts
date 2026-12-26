@@ -271,6 +271,12 @@ function stateName(v: unknown): string {
   return str(o?.kind) ?? str(v) ?? 'unknown';
 }
 
+/** The daemon has closed the proposal as done: nothing is left to move. */
+function closed(e: GuiError): boolean {
+  const state = stateName(obj(e.detail)?.state);
+  return e.code === 'NoSuchProposal' && (state === 'Applied' || state === 'AwaitingPublish');
+}
+
 function fromError(id: number, e: GuiError, rows: RowView[]): Verdict {
   const why = reasonOf(e.detail);
   const d = obj(e.detail) ?? {};
@@ -311,8 +317,7 @@ function fromError(id: number, e: GuiError, rows: RowView[]): Verdict {
           again: false,
           replacement: by,
         };
-      if (kind === 'Applied' || kind === 'AwaitingPublish')
-        return { ...base, tone: 'neutral', title: r.alreadyApproved, again: false };
+      if (closed(e)) return { ...base, tone: 'neutral', title: r.alreadyApproved, again: false };
       return { ...base, tone: 'neutral', title: r.notPending(id, kind), again: false };
     }
     case 'HeadMoved':
@@ -365,8 +370,14 @@ export function verdict(id: number, outcome: Outcome): Verdict {
         again: false,
         replacement: null,
       };
-    case 'error':
-      return fromError(id, outcome.error, rows);
+    case 'error': {
+      const { error, only } = outcome;
+      const v = fromError(id, error, rows);
+      // Neither a lost answer nor a proposal that is done says that the session stays.
+      if (only === undefined || lost(error) || closed(error)) return v;
+      // The rows of the others stand, so the title is about this one.
+      return { ...v, title: r.oneStays(only.session), notes: [v.title, ...v.notes] };
+    }
     case 'reply':
       return fromReply(id, outcome.reply, rows, outcome.only?.session);
   }

@@ -274,8 +274,24 @@ describe('Move anyway answers for one session', () => {
 
   test('a prompt that was cancelled leaves every row as it was', () => {
     const v = verdict(22, { ...err('cancelled'), only });
-    expect(v).toMatchObject({ title: 'Not approved.', again: true });
+    expect(v).toMatchObject({ title: 's-qqqqqqqq did not move.', again: true });
+    expect(v.notes).toEqual(['Not approved.', 'The prompt was cancelled. Nothing moved.']);
     expect(v.rows).toEqual(verdict(22, reply(held)).rows);
+  });
+
+  test('any other refusal is about that one session too, with the reason below', () => {
+    const v = verdict(22, { ...err('superseded'), only });
+    expect(v).toMatchObject({
+      title: 's-qqqqqqqq did not move.',
+      notes: ['Proposal 22 was replaced by proposal 28. Nothing moved.'],
+      replacement: 28,
+      again: false,
+    });
+    // Once the daemon has closed the proposal, the session may have moved without this.
+    expect(verdict(22, { ...err('already_applied'), only })).toMatchObject({
+      title: 'Already approved.',
+      notes: [],
+    });
   });
 
   test('a lost answer and Stop waiting make that one session unknown, with no way back', () => {
