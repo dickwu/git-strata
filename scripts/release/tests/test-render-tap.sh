@@ -7,6 +7,8 @@ script="$root/scripts/release/render-tap.sh"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 sha=$(printf 'dmg' | shasum -a 256 | cut -d ' ' -f1)
 fail() { echo "FAIL: $*" >&2; exit 1; }
+# The release job sets STRATA_CASK_SIGNING for its own render; the default cases below must not inherit it.
+unset STRATA_CASK_SIGNING
 
 "$script" 9.8.7 "$sha" "$tmp/out" > /dev/null
 cask="$tmp/out/Casks/git-strata-desktop.rb"
