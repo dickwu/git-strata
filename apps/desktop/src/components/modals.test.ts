@@ -274,8 +274,9 @@ describe('daemon modal content', () => {
       status: data,
       preview: undefined,
       running: false,
+      settling: false,
       outcome: null,
-      onRun: () => {},
+      onAsk: () => {},
     };
     const trashOf = (p: Partial<DaemonStatusContentProps>) =>
       content({ status: answered(data), now: Date.parse(pbFixture.now), ...p }).match(

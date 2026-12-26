@@ -54,7 +54,11 @@ impl Fake {
     /// A daemon with nothing in the way of a gc.
     fn start(mode: Mode) -> Fake {
         let warnings = json!(["StorePoisoned", { "LongHold": { "repo": "web" } }]);
-        Fake::with_status(mode, Status::Says(json!({ "warnings": warnings })))
+        let inflight = json!([{ "method": "sync", "phase": "running" }]);
+        let status = json!({
+            "features": ["gc.purge"], "warnings": warnings, "inflight": inflight, "catch_up": {}
+        });
+        Fake::with_status(mode, Status::Says(status))
     }
 
     fn with_status(mode: Mode, status: Status) -> Fake {
@@ -175,7 +179,9 @@ fn gc_is_not_sent_after_an_unknown_outcome() {
             json!(["web"]),
         ),
     ] {
-        let status = Status::Says(json!({ "warnings": warnings }));
+        // Also while another one still runs.
+        let inflight = json!([{ "method": "push" }]);
+        let status = Status::Says(json!({ "warnings": warnings, "inflight": inflight }));
         let fake = Fake::with_status(Mode::Answer, status);
         let d = Daemon::new(fake.socket.clone());
         let e = rt().block_on(d.gc()).unwrap_err();
@@ -183,18 +189,63 @@ fn gc_is_not_sent_after_an_unknown_outcome() {
         assert_eq!(e.reason(), Some("unknown_outcome"));
         assert_eq!(e.detail["publishes"], publishes);
         assert_eq!(e.detail["pushes"], pushes);
+        assert_eq!(e.detail["not_sent"], true);
         assert_eq!(fake.count("gc"), 0, "nothing was sent");
     }
 }
 
-/// A status that says nothing about outcomes is no permission: without a
-/// list of warnings, from a daemon that refuses it, and from one that does
-/// not answer in time. The next click asks again.
+/// A gc that is sent while one of these runs waits in the daemon for its
+/// repo, and would go on right after a push that broke off.
+#[test]
+fn gc_is_not_sent_while_a_publish_or_push_runs() {
+    for method in ["publish", "publish_execute", "push", "chain_resolve"] {
+        let inflight = json!([{ "method": "sync" }, { "method": method, "phase": "running" }]);
+        let status = Status::Says(json!({ "warnings": [], "inflight": inflight }));
+        let fake = Fake::with_status(Mode::Answer, status);
+        let d = Daemon::new(fake.socket.clone());
+        let e = rt().block_on(d.gc()).unwrap_err();
+        assert_eq!((e.code.as_str(), e.reason()), ("Busy", Some("publishing")));
+        assert_eq!(e.detail["not_sent"], true);
+        assert_eq!(fake.count("gc"), 0, "nothing was sent during {method}");
+    }
+}
+
+/// The last poll can predate another client's gc, or a restart into a
+/// daemon that deletes synchronously. Neither may receive the write.
+#[test]
+fn gc_rechecks_other_collectors_and_background_deletion_at_the_click() {
+    let busy = json!({
+        "features": ["gc.purge"], "warnings": [], "inflight": [{ "method": "gc" }]
+    });
+    let old = json!({ "features": [], "warnings": [], "inflight": [] });
+    for (status, code, reason) in [
+        (busy, "Busy", "gc_running"),
+        (old, "Unsupported", "daemon_too_old"),
+    ] {
+        let fake = Fake::with_status(Mode::Answer, Status::Says(status));
+        let d = Daemon::new(fake.socket.clone());
+        let e = rt().block_on(d.gc()).unwrap_err();
+        assert_eq!((e.code.as_str(), e.reason()), (code, Some(reason)));
+        assert_eq!(e.detail["not_sent"], true);
+        assert_eq!(fake.count("gc"), 0);
+    }
+}
+
+/// A status that says nothing about outcomes is no permission: without the
+/// list of warnings or of requests, from a daemon that could not read its
+/// store, from one that refuses the status, and from one that does not
+/// answer in time. The next click asks again.
 #[test]
 fn gc_is_not_sent_without_a_status() {
+    let unread = json!({ "warnings": [], "inflight": [], "catch_up": null });
     for (status, reason) in [
-        (Status::Says(json!({ "warnings": null })), "no_warnings"),
-        (Status::Says(json!({})), "no_warnings"),
+        (Status::Says(json!({ "inflight": [] })), "unsure"),
+        (
+            Status::Says(json!({ "warnings": null, "inflight": [] })),
+            "unsure",
+        ),
+        (Status::Says(json!({ "warnings": [] })), "unsure"),
+        (Status::Says(unread), "unsure"),
         (Status::Refuses, "starting"),
         (Status::Silent, "client_timeout"),
     ] {
@@ -204,6 +255,7 @@ fn gc_is_not_sent_without_a_status() {
         for n in 1..=2 {
             let e = rt.block_on(d.gc()).unwrap_err();
             assert_eq!((e.code.as_str(), e.reason()), ("Busy", Some(reason)));
+            assert_eq!(e.detail["not_sent"], true, "{e:?}");
             assert_eq!((fake.count("daemon_status"), fake.count("gc")), (n, 0));
         }
     }
@@ -253,5 +305,6 @@ fn gc_broken_connection_is_unknown() {
     let e = rt().block_on(d.gc()).unwrap_err();
     assert_eq!(e.code, "Unknown", "{e:?}");
     assert_eq!(e.reason(), Some("socket_closed"));
+    assert!(e.detail.get("not_sent").is_none(), "{e:?}");
     assert_eq!(fake.count("gc"), 1);
 }

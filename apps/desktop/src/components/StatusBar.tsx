@@ -41,6 +41,7 @@ import type {
   InstallEligibility,
   RecoveryActions,
 } from './update/UpdateDialogs';
+import { GcDialog } from './storage/GcDialog';
 import { StoragePanel } from './storage/StoragePanel';
 import { VersionModal, type VersionDetails } from './update/VersionModal';
 import css from './StatusBar.module.css';
@@ -603,7 +604,8 @@ export function StatusBar({
   const live = status.isSuccess || (status.data !== undefined && !status.isError);
   // du answers from the daemon's cache (daemon.md §5.12); the same key the daemon screen polls.
   const du = useDu(live ? 60_000 : false);
-  const gc = useGc(live ? status.data : undefined, du.data, modal !== null || storageOpen);
+  const open = modal !== null || storageOpen;
+  const gc = useGc({ status: status.data, live, du: du.data, open });
   // The ticker lags a reply that arrived since its last tick; that reply's time has passed.
   const at = Math.max(now, status.dataUpdatedAt);
   const daemon = {
@@ -687,7 +689,7 @@ export function StatusBar({
           now={at}
           restarting={restarting}
           setup={restarting ? undefined : setupActions}
-          gc={gc}
+          gc={live ? gc?.control : undefined}
         />
         <StoragePanel
           open={storageOpen}
@@ -696,8 +698,9 @@ export function StatusBar({
           du={du}
           now={at}
           restarting={restarting}
-          gc={gc}
+          gc={live ? gc?.control : undefined}
         />
+        {gc && <GcDialog {...gc.dialog} />}
         <VersionModal
           {...versionDetails}
           staleUpdate={recovery?.discard}

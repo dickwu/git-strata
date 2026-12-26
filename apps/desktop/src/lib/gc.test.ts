@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { daemonCopy } from './daemonCopy';
-import { canRunGc, gcBlocked, gcDone, gcFailed, purgeView, reclaimView } from './gc';
+import { canRunGc, gcBlocked, gcDone, gcFailed, gcOff, purgeView, reclaimView } from './gc';
 import type { DaemonStatus, GcPreviewReply, GcReply, Inflight } from './types';
 import type { StorageView } from './daemonPanel';
 
@@ -43,12 +43,12 @@ describe('canRunGc', () => {
   });
 });
 
-describe('gcBlocked', () => {
+describe('gcBlocked and gcOff', () => {
   test('nothing in the way', () => {
-    expect(gcBlocked(status(), false)).toBeNull();
-    expect(
-      gcBlocked(status({ warnings: ['StorePoisoned', { LongHold: { repo: 'web' } }] }), false)
-    ).toBeNull();
+    const warnings = ['StorePoisoned', { LongHold: { repo: 'web' } }];
+    expect(gcBlocked(status())).toBeNull();
+    expect(gcBlocked(status({ warnings }))).toBeNull();
+    expect(gcOff(status(), false)).toBeNull();
   });
 
   test('an unknown publish or push outcome names what is unknown', () => {
@@ -57,50 +57,72 @@ describe('gcBlocked', () => {
       { UnknownPush: { repo: 'web', commit: 'c', scene: null } },
       { UnknownPublish: { id: 15 } },
     ];
-    const why = gcBlocked(status({ warnings }), false);
-    expect(why).toEqual({ kind: 'unknown', publishes: ['12', '15'], pushes: ['web'] });
-    expect(daemonCopy.gc.blocked(why!)).toBe(
+    expect(gcBlocked(status({ warnings }))).toEqual({
+      kind: 'unknown',
+      publishes: ['12', '15'],
+      pushes: ['web'],
+    });
+    expect(gcOff(status({ warnings }), false)).toBe(
       'Off while the result of publishes 12 and 15 and a push to web is unknown, so that nothing is removed that could show how it ended. The daemon status lists it under Warnings.'
     );
-    expect(
-      daemonCopy.gc.blocked(
-        gcBlocked(status({ warnings: [{ UnknownPublish: { id: 7 } }] }), false)!
-      )
-    ).toStartWith('Off while the result of publish 7 is unknown, so');
+    expect(gcOff(status({ warnings: [{ UnknownPublish: { id: 7 } }] }), false)).toStartWith(
+      'Off while the result of publish 7 is unknown, so'
+    );
     // A warning without its id still blocks.
-    const unnamed = gcBlocked(status({ warnings: [{ UnknownPublish: null }] }), false);
-    expect(unnamed).toEqual({ kind: 'unknown', publishes: [''], pushes: [] });
-    expect(daemonCopy.gc.blocked(unnamed!)).toContain('the result of a publish is unknown');
+    const unnamed = status({ warnings: [{ UnknownPublish: null }] });
+    expect(gcBlocked(unnamed)).toEqual({ kind: 'unknown', publishes: [''], pushes: [] });
+    expect(gcOff(unnamed, false)).toContain('the result of a publish is unknown');
   });
 
   test('a gc that runs: this app started it, or anybody else did', () => {
-    expect(gcBlocked(status(), true)).toEqual({ kind: 'running' });
+    // The status that lists this app's own may not have come yet.
+    expect(gcOff(status(), true)).toBe(daemonCopy.gc.running);
     const inflight = [request('publish'), request('gc')];
-    expect(gcBlocked(status({ inflight }), false)).toEqual({ kind: 'running' });
-    expect(gcBlocked(status({ inflight: [request('publish')] }), false)).toBeNull();
+    expect(gcBlocked(status({ inflight }))).toEqual({ kind: 'running' });
+    expect(gcOff(status({ inflight }), false)).toBe('Garbage collection is running.');
+  });
+
+  test('a publish or push that runs can still end unknown', () => {
+    for (const method of ['publish', 'publish_execute', 'push', 'chain_resolve'])
+      expect(gcBlocked(status({ inflight: [request(method)] }))).toEqual({ kind: 'publishing' });
+    expect(gcOff(status({ inflight: [request('push')] }), false)).toBe(
+      'Off while a publish or push is running, because its result has to be known first.'
+    );
+    const others = [request('sync'), request('publish_prepare'), request('new')];
+    expect(gcBlocked(status({ inflight: others }))).toBeNull();
   });
 
   test('seal_check, which lists only the first 20 requests, is not asked', () => {
     const seal_check = { idle: false, blockers: [], more: 1 };
-    expect(gcBlocked(status({ seal_check, inflight: [request('gc')] }), false)).toEqual({
+    expect(gcBlocked(status({ seal_check, inflight: [request('gc')] }))).toEqual({
       kind: 'running',
     });
   });
 
-  test('a status without a list of warnings is no permission', () => {
-    for (const warnings of [undefined, null, {}]) {
-      const why = gcBlocked(status({ warnings: warnings as unknown as unknown[] }), false);
-      expect(why).toEqual({ kind: 'unsure' });
-      expect(daemonCopy.gc.blocked(why!)).toBe(
-        'Off, because the daemon does not say whether the result of a publish or push is unknown.'
-      );
-    }
-    expect(gcBlocked(undefined, false)).toEqual({ kind: 'unsure' });
+  test('a status that does not say all this is no permission', () => {
+    const unsure = [
+      { warnings: undefined },
+      { warnings: null },
+      { warnings: {} },
+      { inflight: undefined },
+      // The daemon could not read its store, which has the unknown publishes.
+      { catch_up: null },
+    ] as unknown as Partial<DaemonStatus>[];
+    for (const o of unsure) expect(gcBlocked(status(o))).toEqual({ kind: 'unsure' });
+    expect(gcBlocked(undefined)).toEqual({ kind: 'unsure' });
+    expect(gcOff(undefined, false)).toBe(
+      'Off, because the daemon does not say whether the result of a publish or push is unknown.'
+    );
+    // An older daemon has no `catch_up`.
+    expect(gcBlocked(status({ catch_up: undefined }))).toBeNull();
   });
 
-  test('a running gc and an unknown outcome: the outcome is the reason that stays', () => {
+  test('what goes on now is told first, and an unknown outcome before one still to come', () => {
     const warnings = [{ UnknownPublish: { id: 12 } }];
-    expect(gcBlocked(status({ warnings }), true)).toMatchObject({ kind: 'unknown' });
+    const inflight = [request('publish')];
+    expect(gcOff(status({ warnings }), true)).toBe(daemonCopy.gc.running);
+    expect(gcBlocked(status({ warnings, inflight }))).toMatchObject({ kind: 'unknown' });
+    expect(gcBlocked(status({ warnings, inflight: [request('gc')] }))).toEqual({ kind: 'running' });
   });
 });
 
@@ -242,6 +264,7 @@ describe('gcDone and gcFailed', () => {
     };
     expect(gcDone(reply, AT)).toEqual({
       ok: true,
+      ran: true,
       at: AT,
       title: '1,790 trash entries are queued. The daemon deletes them in the background.',
       lines: [
@@ -263,6 +286,7 @@ describe('gcDone and gcFailed', () => {
     };
     expect(gcDone(reply, AT)).toEqual({
       ok: true,
+      ran: true,
       at: AT,
       title: 'Nothing in the trash can be deleted yet.',
       lines: [],
@@ -280,52 +304,68 @@ describe('gcDone and gcFailed', () => {
     expect(gcDone(reply, AT).lines).toEqual(['orphan /d/s kept: processes 7 hold files']);
   });
 
-  test('another gc runs: say when to try again', () => {
-    const busy = {
-      code: 'Busy',
-      message: 'another gc is running',
-      detail: { reason: 'gc_running' },
-    };
-    expect(gcFailed(busy, AT)).toEqual({
+  const failed = (code: string, message: string, detail: object) =>
+    gcFailed({ code, message, detail }, AT);
+
+  test('no answer is an unknown result, never a failure to retry at once', () => {
+    expect(failed('Unknown', 'x', { reason: 'socket_closed' })).toEqual({
       ok: false,
+      ran: true,
       at: AT,
-      title: 'Another garbage collection is running. Try again when it has finished.',
+      title:
+        'The daemon went away before it answered, so the result is unknown. Check the numbers here before you run it again.',
       lines: [],
     });
   });
 
-  test('no answer is an unknown result, never a failure to retry at once', () => {
-    const lost = { code: 'Unknown', message: 'x', detail: { reason: 'socket_closed' } };
-    expect(gcFailed(lost, AT).title).toBe(
-      'The daemon went away before it answered, so the result is unknown. Check the numbers here before you run it again.'
+  test('one that was refused did not run, and the text stays true when the reason is gone', () => {
+    const refused = (reason: string, detail: object = {}, message = 'x') => {
+      const { ran, title } = failed('Busy', message, { reason, ...detail });
+      expect(ran).toBe(false);
+      return title;
+    };
+    const busy = 'Garbage collection did not run, because another one was running.';
+    expect(refused('gc_running')).toBe(busy);
+    expect(refused('request_in_flight')).toBe(busy);
+    expect(refused('unknown_outcome', { publishes: [12, 15], pushes: ['web'] })).toBe(
+      'Garbage collection did not run, because the result of publishes 12 and 15 and a push to web was unknown.'
     );
-  });
-
-  test('an outcome that was found unknown at the click is named as beside the button', () => {
-    const refused = (detail: object) =>
-      gcFailed({ code: 'Busy', message: 'x', detail: { reason: 'unknown_outcome', ...detail } }, AT)
-        .title;
-    expect(refused({ publishes: [12, 15], pushes: ['web'] })).toBe(
-      'Garbage collection did not run, because the result of publishes 12 and 15 and a push to web is unknown. The daemon status lists it under Warnings.'
+    expect(refused('unknown_outcome', { publishes: [null], pushes: [] })).toContain(
+      'because the result of a publish was unknown.'
     );
-    expect(refused({ publishes: [null], pushes: [] })).toContain(
-      'because the result of a publish is unknown.'
+    expect(refused('publishing')).toBe(
+      'Garbage collection did not run, because a publish or push was running.'
     );
+    expect(refused('daemon_down')).toBe(
+      'Garbage collection did not run, because the daemon could not be reached.'
+    );
+    // What else stops it before it is sent keeps its own words.
+    expect(refused('starting', { not_sent: true }, 'the daemon is starting')).toBe(
+      'Garbage collection did not run: the daemon is starting'
+    );
+    const old = failed('Unsupported', 'missing gc.purge', {
+      reason: 'daemon_too_old',
+      not_sent: true,
+    });
+    expect(old).toMatchObject({
+      ran: false,
+      title: 'Garbage collection did not run: missing gc.purge',
+    });
   });
 
   test("anything else keeps the daemon's own words and does not say how far it came", () => {
-    const failed = (code: string, message: string, reason: string) =>
-      gcFailed({ code, message, detail: { reason } }, AT);
-    expect(failed('Busy', 'the daemon is draining', 'draining')).toEqual({
-      ok: false,
-      at: AT,
+    const draining = failed('Busy', 'the daemon is draining', { reason: 'draining' });
+    expect(draining).toMatchObject({
+      ran: true,
       title: 'Garbage collection failed: the daemon is draining',
-      lines: [],
     });
     // The daemon answered this one: it did not go away.
     const died = 'gc panicked after it may have written; nothing is replayed';
-    expect(failed('Unknown', died, 'handler_panicked').title).toBe(
+    expect(failed('Unknown', died, { reason: 'handler_panicked' }).title).toBe(
       `Garbage collection failed: ${died}`
+    );
+    expect(gcFailed({ code: 'Io', message: 'no', detail: null }, AT).title).toBe(
+      'Garbage collection failed: no'
     );
   });
 });

@@ -3,7 +3,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { daemonCopy } from '@/lib/daemonCopy';
 import type { StorageView } from '@/lib/daemonPanel';
 import type { DaemonStatus, GcPreviewReply } from '@/lib/types';
-import { GcConfirm, TrashBlock, type GcControl } from './TrashBlock';
+import { GcConfirm } from './GcDialog';
+import { TrashBlock, type GcControl } from './TrashBlock';
 
 const trash: StorageView['trash'] = {
   entries: 1796,
@@ -23,6 +24,7 @@ const status = (o: Partial<DaemonStatus> = {}): DaemonStatus => ({
   verify: null,
   warnings: [],
   features: ['gc.purge'],
+  inflight: [],
   purge: {
     pending_entries: 0,
     running: false,
@@ -42,8 +44,9 @@ const control = (o: Partial<GcControl> = {}): GcControl => ({
   status: status(),
   preview: undefined,
   running: false,
+  settling: false,
   outcome: null,
-  onRun: () => {},
+  onAsk: () => {},
   ...o,
 });
 
@@ -147,20 +150,41 @@ describe('TrashBlock', () => {
     expect(other).toContain('Garbage collection is running.');
   });
 
-  test('how the last run ended', () => {
-    const html = render(
-      control({
-        outcome: {
-          ok: true,
-          at: Date.parse('2026-12-24T10:00:00Z'),
-          title: '3 trash entries are queued. The daemon deletes them in the background.',
-          lines: ['web: 1 base generation moved to the trash'],
-        },
-      })
-    );
+  test('how the last run ended, or why the last try was none', () => {
+    const at = Date.parse('2026-12-24T10:00:00Z');
+    const done = {
+      ok: true,
+      ran: true,
+      at,
+      title: '3 trash entries are queued. The daemon deletes them in the background.',
+      lines: ['web: 1 base generation moved to the trash'],
+    };
+    const html = render(control({ outcome: done }));
     expect(html).toContain('Last run, ');
     expect(html).toContain('3 trash entries are queued.');
     expect(html).toContain('web: 1 base generation moved to the trash');
+
+    const title = daemonCopy.gc.result.publishing;
+    const refused = render(control({ outcome: { ok: false, ran: false, at, title, lines: [] } }));
+    expect(refused).toContain('Last try, ');
+    expect(refused).toContain(title);
+    expect(refused).not.toContain('Last run');
+  });
+
+  test('right after a run the counts from before it are not shown', () => {
+    const purge = {
+      pending_entries: 1788,
+      running: true,
+      entries_removed: 0,
+      files_removed: 0,
+      stuck: [],
+    };
+    const gc = control({ settling: true, preview: preview(), status: status({ purge }) });
+    const html = render(gc, { ...trash!, queued: 5 * 1024 ** 3 });
+    expect(html).toContain('Counting the trash again…');
+    expect(html).not.toMatch(/1,788 trash entries|1,790|younger|Estimated/);
+    // What the daemon has queued is in its status, the size of it only in du.
+    expect(html).toContain('Deleting in the background: 1,788 entries to go.');
   });
 
   test('nothing eligible still offers the run: it also takes old base generations', () => {
@@ -179,7 +203,7 @@ describe('TrashBlock', () => {
 describe('GcConfirm', () => {
   test('says what a gc does, what it never does by itself, and the same command', () => {
     const html = renderToStaticMarkup(
-      <GcConfirm floorSecs={3600} onCancel={() => {}} onRun={() => {}} />
+      <GcConfirm blocked={null} onCancel={() => {}} onRun={() => {}} />
     );
     expect(html).toContain('Moves leftover directories of removed sessions to the trash.');
     expect(html).toContain('base generations and dependency sets older than 14 days');
@@ -193,9 +217,19 @@ describe('GcConfirm', () => {
     expect(labels).toContain('Run garbage collection');
   });
 
+  test('off with the reason when that changed while the dialog was open', () => {
+    const blocked = daemonCopy.gc.blocked({ kind: 'publishing' });
+    const html = renderToStaticMarkup(
+      <GcConfirm blocked={blocked} onCancel={() => {}} onRun={() => {}} />
+    );
+    expect(html).toContain(blocked);
+    const run = html.match(/<button[^>]*ant-btn-primary[^>]*>/)?.[0];
+    expect(run).toContain('disabled');
+  });
+
   test('nothing binds Enter: no form, no submit button, no autofocus (G3)', () => {
     const html = renderToStaticMarkup(
-      <GcConfirm floorSecs={3600} onCancel={() => {}} onRun={() => {}} />
+      <GcConfirm blocked={null} onCancel={() => {}} onRun={() => {}} />
     );
     expect(html).not.toMatch(/<form|type="submit"|autofocus/i);
   });

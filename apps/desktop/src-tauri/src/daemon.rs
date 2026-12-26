@@ -379,7 +379,7 @@ impl Daemon {
     /// Reads keep their own keys.
     ///
     /// `check` runs in that slot right before the write is sent; what it
-    /// refuses is not sent.
+    /// refuses is not sent, and the error says so.
     async fn write(
         &self,
         method: &'static str,
@@ -390,7 +390,7 @@ impl Daemon {
         let socket = self.socket.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _flight = flight;
-            check(&socket)?;
+            check(&socket).map_err(GuiError::not_sent)?;
             Ok(strata_client::call(&socket, method, params, Kind::Write)?)
         });
         match task.await {
@@ -422,8 +422,9 @@ impl Daemon {
     /// that nothing names goes to the purge queue. The daemon deletes that
     /// queue in the background after it has answered.
     ///
-    /// Not sent while the outcome of a publish or push is unknown. The
-    /// window turns its button off for that too, but from its last poll.
+    /// Not sent while the outcome of a publish or push is unknown or still to
+    /// come. The window turns its button off for that too, but from its last
+    /// poll.
     pub async fn gc(&self) -> Reply {
         let deadline = self
             .deadline_override
@@ -435,35 +436,62 @@ impl Daemon {
     }
 }
 
+/// The requests that publish or push.
+const PUBLISHING: [&str; 4] = ["publish", "publish_execute", "push", "chain_resolve"];
+
 /// Refuses while the outcome of a publish or push is unknown: a gc could
 /// remove what still shows how it ended, and the daemon itself would run
-/// one. It asks for a new status, and one that cannot be read, or that has
-/// no `warnings`, refuses too. A publish that breaks off after this answer
-/// is not seen; only the daemon could close that gap.
+/// one. While one runs its outcome is still to come, and a gc that waits for
+/// its repo would go on right after it broke off. It asks for a new status,
+/// and one that cannot be read, or that does not say all this, refuses too.
+/// A publish that begins after this answer is not seen; only the daemon
+/// could close that gap.
 fn outcomes_known(socket: &Path, deadline: Duration) -> Result<(), GuiError> {
     let read = Read::DaemonStatus;
     let status =
         strata_client::call_within(socket, read.method(), read.params(), Kind::Read, deadline)?;
     let refuse = |message: &str, detail| Err(GuiError::new(Code::Busy, message, detail));
-    let Some(warnings) = status["warnings"].as_array() else {
+    // `catch_up` is null when the daemon could not read its store, which is
+    // where the unknown publishes are.
+    let read_store = status.get("catch_up").is_none_or(|c| !c.is_null());
+    let (Some(warnings), Some(inflight), true) = (
+        status["warnings"].as_array(),
+        status["inflight"].as_array(),
+        read_store,
+    ) else {
         return refuse(
             "the daemon does not say whether the outcome of a publish or push is unknown",
-            json!({ "reason": "no_warnings" }),
+            json!({ "reason": "unsure" }),
         );
     };
+    if inflight.iter().any(|r| r["method"] == GC) {
+        return refuse("another gc is running", json!({ "reason": "gc_running" }));
+    }
     let named = |kind: &str, field: &str| -> Vec<Value> {
         let of_kind = warnings.iter().filter_map(|w| w.get(kind));
         of_kind.map(|w| w[field].clone()).collect()
     };
     let publishes = named("UnknownPublish", "id");
     let pushes = named("UnknownPush", "repo");
-    if publishes.is_empty() && pushes.is_empty() {
-        return Ok(());
+    if !(publishes.is_empty() && pushes.is_empty()) {
+        return refuse(
+            "the outcome of a publish or push is unknown",
+            json!({ "reason": "unknown_outcome", "publishes": publishes, "pushes": pushes }),
+        );
     }
-    refuse(
-        "the outcome of a publish or push is unknown",
-        json!({ "reason": "unknown_outcome", "publishes": publishes, "pushes": pushes }),
-    )
+    if inflight
+        .iter()
+        .any(|r| PUBLISHING.iter().any(|m| r["method"] == *m))
+    {
+        return refuse(
+            "a publish or push is running",
+            json!({ "reason": "publishing" }),
+        );
+    }
+    // A restart between the last poll and the click can change what the
+    // daemon supports. Older versions delete before they answer.
+    strata_client::require_feature(&status, "gc.purge")?;
+    Ok(())
 }
 
 /// The params of [`Daemon::gc`], exactly as sent. Never `purge_now`: that

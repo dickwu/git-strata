@@ -37,7 +37,9 @@ export type GcBlocked =
   | { kind: 'running' }
   /** The daemon does not say whether an outcome is unknown. */
   | { kind: 'unsure' }
-  | ({ kind: 'unknown' } & UnknownWork);
+  | ({ kind: 'unknown' } & UnknownWork)
+  /** A publish or push runs, so its outcome is still to come. */
+  | { kind: 'publishing' };
 
 /** "publishes 12 and 15 and a push to web". */
 function unknownWork({ publishes, pushes }: UnknownWork): string {
@@ -172,6 +174,8 @@ export const daemonCopy = {
     refused: (n: number) =>
       `${counted(n, 'older entry stays', 'older entries stay')}, because something still points to ${plural(n, 'it', 'them')}.`,
     paths: 'Paths',
+    /** In place of the counts right after a run. */
+    counting: 'Counting the trash again…',
     /** `size`: at most how much that is, when du has measured all of it. */
     deleting: (n: number, size: string | null) =>
       `Deleting in the background: ${counted(n, 'entry', 'entries')} to go${size === null ? '' : `, up to ${size}`}.`,
@@ -191,6 +195,8 @@ export const daemonCopy = {
           return 'Off, because the daemon does not say whether the result of a publish or push is unknown.';
         case 'unknown':
           return `Off while the result of ${unknownWork(why)} is unknown, so that nothing is removed that could show how it ended. The daemon status lists it under Warnings.`;
+        case 'publishing':
+          return 'Off while a publish or push is running, because its result has to be known first.';
       }
     },
     dialog: {
@@ -206,6 +212,8 @@ export const daemonCopy = {
     },
     result: {
       at: (time: string) => `Last run, ${time}`,
+      /** One that was refused before it began. */
+      tried: (time: string) => `Last try, ${time}`,
       queued: (n: number) =>
         `${counted(n, 'trash entry is', 'trash entries are')} queued. The daemon deletes ${plural(n, 'it', 'them')} in the background.`,
       nothing: 'Nothing in the trash can be deleted yet.',
@@ -226,11 +234,15 @@ export const daemonCopy = {
       skipped: (repo: string, why: string) => `${repo}: skipped (${why})`,
       orphans: (n: number) =>
         `${counted(n, 'leftover session directory', 'leftover session directories')} moved to the trash`,
-      busy: 'Another garbage collection is running. Try again when it has finished.',
       lost: 'The daemon went away before it answered, so the result is unknown. Check the numbers here before you run it again.',
-      /** Found at the click, when the last poll did not know it yet. */
+      /** The past tense in these: the text stays when the reason is long gone. */
+      busy: 'Garbage collection did not run, because another one was running.',
       unknown: (work: UnknownWork) =>
-        `Garbage collection did not run, because the result of ${unknownWork(work)} is unknown. The daemon status lists it under Warnings.`,
+        `Garbage collection did not run, because the result of ${unknownWork(work)} was unknown.`,
+      publishing: 'Garbage collection did not run, because a publish or push was running.',
+      down: 'Garbage collection did not run, because the daemon could not be reached.',
+      /** The words of whoever refused it follow. */
+      refused: (why: string) => `Garbage collection did not run: ${why}`,
       /** Not "did not run": it can fail after some repos are done. The daemon's own words follow. */
       failed: (why: string) => `Garbage collection failed: ${why}`,
     },

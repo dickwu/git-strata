@@ -1,12 +1,12 @@
 'use client';
 
-import { useId, useState } from 'react';
-import { Button, Modal } from 'antd';
+import { useId } from 'react';
+import { Button } from 'antd';
 import { bytes } from '@/lib/copy';
 import { daemonCopy } from '@/lib/daemonCopy';
 import { age, when, type StorageView } from '@/lib/daemonPanel';
 import {
-  gcBlocked,
+  gcOff,
   purgeView,
   reclaimView,
   type GcOutcome,
@@ -14,14 +14,10 @@ import {
   type ReclaimView,
 } from '@/lib/gc';
 import type { DaemonStatus, GcPreviewReply } from '@/lib/types';
-import { CopyCommand } from '../CopyCommand';
 import css from '../DaemonStatusModal.module.css';
 
 const s = daemonCopy.storage;
 const t = daemonCopy.gc;
-
-/** gc's age floor (du.rs `TRASH_FLOOR`), for a dialog opened before any reply has named it. */
-const FLOOR_SECS = 3600;
 
 /** What the trash block needs to offer a gc (src/hooks/useGc.ts). */
 export interface GcControl {
@@ -31,9 +27,12 @@ export interface GcControl {
   preview: GcPreviewReply | undefined;
   /** This app's own gc has not been answered yet. */
   running: boolean;
+  /** What the last one changed is still being read, so the counts are from before it. */
+  settling: boolean;
   /** How the last gc this app started ended. */
   outcome: GcOutcome | null;
-  onRun: () => void;
+  /** Opens the confirm dialog (GcDialog.tsx). */
+  onAsk: () => void;
 }
 
 function Unmeasured({ n }: { n: number }) {
@@ -107,7 +106,9 @@ function Purge({ v, queued }: { v: PurgeView; queued: number | null }) {
 function Outcome({ o }: { o: GcOutcome }) {
   return (
     <div className={css.gcOutcome} data-ok={o.ok} aria-live="polite">
-      <div className={css.sub}>{t.result.at(when(new Date(o.at).toISOString()))}</div>
+      <div className={css.sub}>
+        {(o.ran ? t.result.at : t.result.tried)(when(new Date(o.at).toISOString()))}
+      </div>
       <div className="selectable">{o.title}</div>
       {o.lines.length > 0 && (
         <ul className={css.failed}>
@@ -122,77 +123,27 @@ function Outcome({ o }: { o: GcOutcome }) {
   );
 }
 
-/**
- * The confirm dialog's body (gui.md §5.5): what a gc does, in full. `blocked` is why it may not
- * run after all, when that changed while the dialog was open. Only a click runs it (G3).
- */
-export function GcConfirm({
-  floorSecs,
-  blocked = null,
-  onCancel,
-  onRun,
-}: {
-  floorSecs: number;
-  blocked?: string | null;
-  onCancel: () => void;
-  onRun: () => void;
-}) {
-  const d = t.dialog;
-  return (
-    <div className={css.confirm}>
-      <p>{d.leftovers}</p>
-      <p>{d.repos}</p>
-      <p>{d.trash(age(floorSecs))}</p>
-      <p className="muted">{d.automatic}</p>
-      <div className="muted">
-        {d.command} <CopyCommand command="git-strata gc" />
-      </div>
-      {blocked && <p aria-live="polite">{blocked}</p>}
-      <div className={css.confirmFooter}>
-        <Button onClick={onCancel}>{d.cancel}</Button>
-        <Button type="primary" disabled={blocked !== null} onClick={onRun}>
-          {t.run}
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-function GcRun({ gc, floorSecs }: { gc: GcControl; floorSecs: number }) {
-  const [asking, setAsking] = useState(false);
+function GcRun({ gc }: { gc: GcControl }) {
   const reasonId = useId();
-  const why = gcBlocked(gc.status, gc.running);
-  const reason = why && (gc.running && why.kind === 'running' ? t.running : t.blocked(why));
-  const close = () => setAsking(false);
+  const off = gcOff(gc.status, gc.running);
   return (
     <div className={css.gc}>
       <Button
         size="small"
         loading={gc.running}
-        disabled={why !== null}
-        aria-describedby={reason ? reasonId : undefined}
+        disabled={off !== null}
+        aria-describedby={off ? reasonId : undefined}
         data-testid="gc-run"
-        onClick={() => setAsking(true)}
+        onClick={gc.onAsk}
       >
         {t.run}…
       </Button>
-      {reason && (
+      {off && (
         <p id={reasonId} className={css.note}>
-          {reason}
+          {off}
         </p>
       )}
       {gc.outcome && <Outcome o={gc.outcome} />}
-      <Modal open={asking} onCancel={close} footer={null} width={520} destroyOnHidden title={t.run}>
-        <GcConfirm
-          floorSecs={floorSecs}
-          blocked={reason}
-          onCancel={close}
-          onRun={() => {
-            close();
-            gc.onRun();
-          }}
-        />
-      </Modal>
     </div>
   );
 }
@@ -204,13 +155,17 @@ function GcRun({ gc, floorSecs }: { gc: GcControl; floorSecs: number }) {
  */
 export function TrashBlock({ trash, gc }: { trash: StorageView['trash']; gc?: GcControl }) {
   if (gc) {
-    const v = reclaimView(trash, gc.preview);
     const purge = purgeView(gc.status);
+    const queued = trash?.queued ?? null;
     return (
       <>
-        <Reclaim v={v} />
-        {purge && <Purge v={purge} queued={trash?.queued ?? null} />}
-        <GcRun gc={gc} floorSecs={v?.floorSecs ?? FLOOR_SECS} />
+        {gc.settling ? (
+          <p className={css.note}>{t.counting}</p>
+        ) : (
+          <Reclaim v={reclaimView(trash, gc.preview)} />
+        )}
+        {purge && <Purge v={purge} queued={gc.settling ? null : queued} />}
+        <GcRun gc={gc} />
       </>
     );
   }

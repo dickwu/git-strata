@@ -49,6 +49,19 @@ impl GuiError {
         )
     }
 
+    /// What stopped a request before it was sent, so nothing has run.
+    pub(crate) fn not_sent(self) -> GuiError {
+        let mut detail = match self.detail {
+            Value::Object(fields) => fields,
+            _ => Default::default(),
+        };
+        detail.insert("not_sent".into(), json!(true));
+        GuiError {
+            detail: Value::Object(detail),
+            ..self
+        }
+    }
+
     pub fn no_home() -> GuiError {
         GuiError::new(
             Code::InvalidInput,

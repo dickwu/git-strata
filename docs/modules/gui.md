@@ -450,7 +450,7 @@ interface, not the current tray's read transport.
   - 预计可回收：du 的 `reclaim_min`–`reclaim_max` 与 `as_of`；写明是估计。只含量过的条目，`unmeasured` 是没算进去的条目数。
 - 单仓库 gc（`gc{repo}`）与全局 gc 分两个入口；结果展示 daemon 返回的回收量与逐仓库结果。
 - 已实现（0.3.19）：全局 gc 的按钮在 daemon 状态窗口的 Trash 一节与 Storage 窗口里，写法见文末 "Trash and garbage collection"。单仓库入口未做。
-- 有 `UnknownPublish` 或 `UnknownPush` 告警时按钮禁用并写明原因：结果未知之后不跑 gc，现场留给人看。daemon 自己不拒绝这种 gc，所以这条由 GUI 守：按钮依据的是上一次轮询，所以后端在发送 gc 之前再读一次 `daemon_status`，有这两种告警、没有 `warnings`、或者读不到状态，都不发送。已有 gc 在跑时同样禁用。
+- 有 `UnknownPublish` 或 `UnknownPush` 告警时按钮禁用并写明原因：结果未知之后不跑 gc，现场留给人看。有 publish 或 push 在跑时也禁用：它的结果还没出来，而在等同一个仓库锁的 gc 会在它中断后紧接着跑。daemon 自己不拒绝这些 gc，所以由 GUI 守：按钮依据的是上一次轮询，所以后端在发送 gc 之前再读一次 `daemon_status`，出现以上任何一种情况、状态没有说全（缺 `warnings` 或 `inflight`，或 `catch_up` 为 null，即 daemon 读不了 store）、或者读不到状态，都不发送。已有 gc 在跑时同样禁用。
 
 ### 5.6 首次使用引导（D1）
 
@@ -1426,29 +1426,39 @@ The Trash section of the daemon modal and the Storage window both show `TrashBlo
   poll: entries to go, what was deleted since the daemon started (`files_removed` counts
   directories too), what could not be deleted and the last error. `du` adds the size of the
   queue once all of it has been measured;
-- **Run garbage collection…**, which opens the dialog of §5.5. The `gc` command sends
-  `gc{store:false}` as `git-strata gc` does, without a deadline and one at a time. The daemon
-  answers once the entries are queued and deletes them afterwards. The run belongs to the status
-  bar (`src/hooks/useGc.ts`), so its result is there after the window was closed: how many
-  entries were queued, a line for each repo with news, and the repos that were skipped as busy.
+- **Run garbage collection…**, which opens the dialog of §5.5 (`GcDialog.tsx`). The `gc` command
+  sends `gc{store:false}` as `git-strata gc` does, without a deadline and one at a time. The daemon
+  answers once the entries are queued and deletes them afterwards. The dialog and the run belong to
+  the status bar (`src/hooks/useGc.ts`), so one status that fails does not close the dialog, and the
+  result is there after the window was closed: how many entries were queued, a line for each repo
+  with news, and the repos that were skipped as busy.
 
-The button is off, with the reason next to it, while `warnings` has an `UnknownPublish` or
-`UnknownPush` or is missing, and while a gc runs, whoever started it. `inflight` lists such a
-gc and no dry run; `seal_check.blockers` stops after 20 entries, so it is not used.
+The button is off, with the reason next to it, in these cases (`gcBlocked`):
+
+- a gc runs, whoever started it. `inflight` lists such a gc and no dry run; `seal_check.blockers`
+  stops after 20 entries, so it is not used;
+- `warnings` has an `UnknownPublish` or `UnknownPush`;
+- a publish or push runs (`publish`, `publish_execute`, `push` or `chain_resolve` in `inflight`).
+  Its outcome is still to come, and a gc that waits for the lock of its repo would go on right after
+  it broke off;
+- the status does not say all this: `warnings` or `inflight` is missing, or `catch_up` is null,
+  because the daemon could not read its store, which has the unknown publishes.
 
 All that is from the last poll. Right before the gc, in its slot, the back end asks for a new
-status (`daemon.rs` `outcomes_known`) and refuses with `Busy` / `unknown_outcome` and the ids and
-repos, which the result then names. A status that cannot be read, or that has no `warnings`,
-refuses too. What is left is an outcome that becomes unknown between that answer and the gc:
-neither the daemon nor `git-strata gc` looks for one.
+status (`daemon.rs` `outcomes_known`). It checks the same conditions again, including a gc from
+another client. It also refuses if the status cannot be read or a replacement daemon lacks
+`gc.purge`. It marks such an error with `detail.not_sent`. What is left is a publish that begins after
+that answer and breaks off while the gc waits: neither the daemon nor `git-strata gc` looks for one.
 
-An answer that never came reads as unknown, not as failed, and the button is back with the next
-status. Any other error is shown in the daemon's words and says nothing about how far the gc
-came, because it can fail after some repos are done.
+What was refused reads as the last *try* and says in the past tense why the gc did not run, because
+the text stays when the reason is gone. An answer that never came reads as unknown, not as failed.
+Any other error is shown in the daemon's words and says nothing about how far the gc came, because
+it can fail after some repos are done.
 
 The dry run goes over the store's blob rows, the files of those that nothing uses, the trash and
 every session's git links. So nothing polls it: it is read while one of the windows is open, when
 the polled `du` counts the trash differently, and once after a run, when `du` has counted again.
+Until then the block says that it counts again, and shows no count from before the run.
 A daemon without `gc.purge` deletes before it answers, which can take an hour, so there the block
 keeps du's counts and the command for a terminal.
 

@@ -1924,8 +1924,8 @@ them, except entries a session, workspace, deps staging, move intent,
 alternates file or worktree link still names (reported as refused on
 stderr). Before 2026-10-26 nothing emptied `store/trash`. In the desktop app,
 **Run garbage collection** (the Storage window, or Trash in the daemon status)
-runs the same gc and shows how far the daemon is with deleting. It is off while
-the outcome of a publish or push is unknown.
+runs the same gc and shows how far the daemon is with deleting. It is off while a
+publish or push runs, and while the outcome of one is unknown.
 
 Only `--refresh` measures trash, and what it could not measure is tried again
 after 10 minutes. What `rm` and `gc` put there keeps its size if that was still up

@@ -19,24 +19,40 @@ export function canRunGc(status: DaemonStatus | undefined): boolean {
   return status?.features?.includes('gc.purge') === true;
 }
 
+/** The requests that publish or push (daemon.rs has the same list). */
+const PUBLISHING = ['publish', 'publish_execute', 'push', 'chain_resolve'];
+
 /**
- * Why no gc may start now, or null. After an unknown publish or push outcome nothing may be
- * removed that could show how it ended (skills/git-strata: no gc after `Unknown`), and the
- * daemon itself does not refuse one. `status` is from the last poll, so the back end asks the
- * daemon once more at the click (daemon.rs `outcomes_known`) and `gcFailed` tells its refusal.
- *
- * `running`: this app's own call is out. `inflight` has everybody else's; a dry run is not in it.
+ * Why the daemon's status says that no gc may start now, or null. After an unknown publish or push
+ * outcome nothing may be removed that could show how it ended (skills/git-strata: no gc after
+ * `Unknown`), and the daemon itself does not refuse one. While one runs, its outcome is still to
+ * come, and a gc that waits for its repo would go on right after it broke off. `status` is from
+ * the last poll, so the back end asks the daemon once more at the click (daemon.rs
+ * `outcomes_known`), and `gcFailed` tells its refusal.
  */
-export function gcBlocked(status: DaemonStatus | undefined, running: boolean): GcBlocked | null {
-  if (!Array.isArray(status?.warnings)) return { kind: 'unsure' };
-  const warnings = status.warnings.map(warningParts);
+export function gcBlocked(status: DaemonStatus | undefined): GcBlocked | null {
+  const { warnings, inflight, catch_up } = status ?? {};
+  // `inflight` has everybody's requests, and no dry run.
+  const runs = (method: string) =>
+    Array.isArray(inflight) && inflight.some((r) => r.method === method);
+  if (runs('gc')) return { kind: 'running' };
+  // `catch_up` is null when the daemon could not read its store, which has the unknown publishes.
+  if (!Array.isArray(warnings) || !Array.isArray(inflight) || catch_up === null)
+    return { kind: 'unsure' };
+  const parts = warnings.map(warningParts);
   const named = (kind: string, field: string) =>
-    warnings.filter((w) => w.kind === kind).map((w) => String(w.payload[field] ?? ''));
+    parts.filter((w) => w.kind === kind).map((w) => String(w.payload[field] ?? ''));
   const publishes = named('UnknownPublish', 'id');
   const pushes = named('UnknownPush', 'repo');
   if (publishes.length + pushes.length > 0) return { kind: 'unknown', publishes, pushes };
-  const other = status.inflight?.some((r) => r.method === 'gc');
-  return running || other ? { kind: 'running' } : null;
+  return PUBLISHING.some(runs) ? { kind: 'publishing' } : null;
+}
+
+/** Why no gc may start now, in words, or null. `running`: this app's own call is out. */
+export function gcOff(status: DaemonStatus | undefined, running: boolean): string | null {
+  if (running) return t.running;
+  const why = gcBlocked(status);
+  return why && t.blocked(why);
 }
 
 export interface ReclaimView {
@@ -108,6 +124,8 @@ export function purgeView(status: DaemonStatus | undefined): PurgeView | null {
 /** How the last gc this app started ended. */
 export interface GcOutcome {
   ok: boolean;
+  /** False when it was refused before it began. */
+  ran: boolean;
   /** Epoch ms of the answer. */
   at: number;
   title: string;
@@ -127,6 +145,7 @@ export function gcDone(reply: GcReply, at: number): GcOutcome {
   });
   return {
     ok: true,
+    ran: true,
     at,
     title: staged > 0 ? r.queued(staged) : r.nothing,
     lines: [
@@ -145,17 +164,33 @@ function unknownWork(detail: unknown): UnknownWork {
   return { publishes: names(publishes), pushes: names(pushes) };
 }
 
+/** The back end marks what stopped a gc before it was sent (error.rs `not_sent`). */
+const notSent = (e: GuiError): boolean =>
+  (e.detail as { not_sent?: unknown } | null)?.not_sent === true;
+
 export function gcFailed(e: GuiError, at: number): GcOutcome {
   const r = t.result;
-  const ended = (title: string): GcOutcome => ({ ok: false, at, title, lines: [] });
+  const ended = (ran: boolean, title: string): GcOutcome => ({
+    ok: false,
+    ran,
+    at,
+    title,
+    lines: [],
+  });
   switch (reason(e)) {
+    // The second: this app's own, from before its window was loaded again.
     case 'gc_running':
-      return ended(r.busy);
-    case 'socket_closed':
-      return ended(r.lost);
+    case 'request_in_flight':
+      return ended(false, r.busy);
     case 'unknown_outcome':
-      return ended(r.unknown(unknownWork(e.detail)));
+      return ended(false, r.unknown(unknownWork(e.detail)));
+    case 'publishing':
+      return ended(false, r.publishing);
+    case 'daemon_down':
+      return ended(false, r.down);
+    case 'socket_closed':
+      return ended(true, r.lost);
     default:
-      return ended(r.failed(e.message));
+      return notSent(e) ? ended(false, r.refused(e.message)) : ended(true, r.failed(e.message));
   }
 }

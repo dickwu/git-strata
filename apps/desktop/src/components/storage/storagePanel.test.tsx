@@ -97,8 +97,9 @@ describe('StoragePanelContent', () => {
       status: status(),
       preview: undefined,
       running: false,
+      settling: false,
       outcome: null,
-      onRun: () => {},
+      onAsk: () => {},
     };
     expect(render({ gc }).match(/data-testid="gc-run"/g)).toHaveLength(1);
     expect(render()).not.toContain('data-testid="gc-run"');
