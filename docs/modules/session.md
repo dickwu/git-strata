@@ -1740,6 +1740,7 @@ reports:
   the lock and are not reported.
 - `Work::DepsInstall { repo }` while the dependency set of a base is installed
   or adopted (§5.2 step 5), outside the lock and only if it is not sealed yet.
+  A repo with no dependency directories builds an empty set without an install activity.
   `publish`, `sync` and `deps_propose`, which can need one before there is such
   a base, report theirs with `observe::begin_install`.
 - `Work::SessionCreate { repos, session }`: `new` after validation (its members

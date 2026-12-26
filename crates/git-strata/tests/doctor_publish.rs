@@ -560,13 +560,30 @@ fn a_proposal_the_daemon_installs_itself_is_no_finding() {
     // Nobody does it while the daemon is down.
     assert_blocked(&look(), &decided, "daemon/running");
     let held = hold_lock(&lv.home);
-    for (list, kind, work) in [
-        ("activity", "kind", "deps_install"),
-        ("activity", "kind", "deps_rollout"),
-        ("inflight", "method", "deps_approve"),
+    let proposal = id.to_string();
+    for (list, row, says) in [
+        (
+            "activity",
+            json!({ "kind": "deps_install", "proposal": proposal }),
+            "installing",
+        ),
+        // What a `new` or `sync` installs for itself.
+        (
+            "activity",
+            json!({ "kind": "deps_install", "proposal": null }),
+            "awaiting_install",
+        ),
+        ("activity", json!({ "kind": "deps_rollout" }), "installing"),
+        (
+            "inflight",
+            json!({ "method": "deps_approve" }),
+            "installing",
+        ),
     ] {
-        let _daemon = fake(&lv.home, json!({ list: [{ kind: work, "repo": "tool" }] }));
-        assert_check(&look(), &decided, "pass", "installing");
+        let mut row = row;
+        row["repo"] = json!("tool");
+        let _daemon = fake(&lv.home, json!({ list: [row] }));
+        assert_check(&look(), &decided, "pass", says);
     }
     drop(held);
 
@@ -635,6 +652,11 @@ fn a_proposal_the_daemon_never_gets_to_install_is_a_finding() {
         let d = look(long_ago(), json!({ "activity": [row] }));
         assert_check(&d, &decided, "pass", "awaiting_install");
     }
+
+    // Not for this: a request of another session installs what it needs.
+    let row = json!({ "kind": "deps_install", "repo": "tool", "proposal": null });
+    let d = look(long_ago(), json!({ "activity": [row] }));
+    assert_check(&d, &decided, "warn", "install_stalled");
 
     let d = look(long_ago(), json!({}));
     assert_check(&d, &decided, "warn", "install_stalled");

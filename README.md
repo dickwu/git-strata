@@ -372,8 +372,10 @@ down or older). They are read from memory, so they never slow the reply:
   `deps_install`, `publish`, `push`, `old_tree_check`), `origin` (`request` or
   `background`), `repo`, `session`, `started`, `elapsed_ms`, `step_elapsed_ms`,
   plus fields of its kind (a move's `cause` and `phase`, a rollout's `sessions`
-  and `done`, a publish's `step`, which is `verify` while a strict plan is only
-  checked, an old-tree check's `n` and `phase`).
+  and `done`, a publish's `session_ids` and `step`, which is `verify` while a
+  strict plan is only checked, an old-tree check's `n` and `phase`). A
+  `deps_install` with a null `proposal` serves a request. It does not count as
+  progress on a pending proposal in `doctor`.
 - `busy`: `{total, recent, truncated}`, the `Busy` replies requests got because
   a lock or a size scan was slow to let go (`reason` `lock_wait` or
   `du_cancel_timeout`). `recent` keeps the last 50 of the past 10 minutes,

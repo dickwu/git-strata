@@ -585,6 +585,9 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
   `no_deps`, `no_fetch_recorded`, `never_fetched`, `nothing_published`,
   `not_compared`, and `not_configured` on a proposal: its repo left the
   config).
+- An install with a null `proposal` in `daemon status` belongs to a request
+  such as `new` or `sync`. It does not clear an `install_stalled` finding for a
+  proposal in the same repo.
 
 | Object | Check | Reasons that are no pass |
 | --- | --- | --- |

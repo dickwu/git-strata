@@ -303,7 +303,9 @@ impl Sessions<'_> {
                     Some(s) => s,
                     None => {
                         // Claim or cold install: B is only ensure's input, then retired.
-                        let _installing = crate::observe::begin_install(repo);
+                        // A repo without dependency dirs has an empty set, made in no time.
+                        let _installing = (!cfg.deps_dirs.is_empty())
+                            .then(|| crate::observe::begin_install(repo));
                         strata_deps::ensure(&ctx, &b_tree).map_err(Fail::at("deps"))?;
                         return self.retire_staging_after(b).map(|_| Pass::Miss);
                     }

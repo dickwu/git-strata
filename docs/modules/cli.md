@@ -1088,8 +1088,10 @@ only `deps = "confirm"`, in the config or in the pins, makes it wait for a
 human. The daemon looks for such a proposal every minute, and one that three
 rounds left alone is a finding after all (`install_stalled`): an install that
 is refused before it begins is recorded nowhere. It is none while a publish, a
-push or an approval has the repo, as the install waits for these. Once the set
-is installed, whoever did it, the daemon goes on from there (`ready`), also
+push or an approval has the repo, as the install waits for these. A
+`deps_install` activity with a null `proposal` belongs to another request.
+It does not count as work on the pending proposal. Once the set is installed,
+whoever did it, the daemon goes on from there (`ready`), also
 after its own install failed. Nothing waits for a proposal of a repo that left
 the config. A repo with `follow_main = false` is not behind. Nor is a fork,
 which keeps the base it was made on, or its parent for as long as the fork can

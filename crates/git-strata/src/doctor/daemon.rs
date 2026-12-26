@@ -189,7 +189,11 @@ impl Answer {
             // A row that names no session or repo may be about any.
             let session = row["session"].as_str();
             let repo = row["repo"].as_str();
-            work.kinds.iter().any(|k| row[kind] == **k)
+            // An install for no proposal is only for the request that waits for
+            // it, and nothing in the store stands for it.
+            let for_a_request = row[kind] == "deps_install" && row["proposal"].is_null();
+            !for_a_request
+                && work.kinds.iter().any(|k| row[kind] == **k)
                 && session.is_none_or(|s| work.session.is_none_or(|w| w.as_str() == s))
                 && repo.is_none_or(|r| {
                     work.repos.is_empty() || work.repos.iter().any(|w| w.as_str() == r)
