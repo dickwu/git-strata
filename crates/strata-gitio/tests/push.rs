@@ -376,6 +376,64 @@ fn push_to_refuses_a_bare_name_with_a_legacy_remote_file() {
     let _ = c;
 }
 
+/// The message of a refusal gets to more clients than the one that pushed, in
+/// `daemon_status.runs`. It is the same whenever the rule was added.
+#[test]
+fn a_refused_push_does_not_tell_the_credentials_of_its_url() {
+    let e = env();
+    let url = "https://me:secret@example.invalid/x.git";
+    let b = e.sb.path("other.git");
+    let origin = e.remote.to_str().unwrap();
+    assert!(
+        e.sb.git_output(
+            &e.main,
+            &["clone", "-q", "--bare", origin, b.to_str().unwrap()]
+        )
+        .status
+        .success()
+    );
+    let rule = format!("url.{}.pushInsteadOf", b.display());
+    e.publish(&e.head, "c1.txt");
+    let push = || {
+        e.git
+            .push_published_to(
+                &e.staging,
+                "origin",
+                url,
+                PUBLISH,
+                "main",
+                "refs/strata/anchor/main",
+                T,
+            )
+            .unwrap_err()
+    };
+
+    let pause = e.git.pause_push_after_check();
+    let late = std::thread::scope(|s| {
+        let h = s.spawn(push);
+        pause.wait_until_paused();
+        assert!(
+            e.sb.git_output(&e.main, &["config", &rule, url])
+                .status
+                .success()
+        );
+        pause.release();
+        h.join().unwrap()
+    });
+    assert!(late.message.contains("at push time"), "{late:?}");
+    for err in [late, push()] {
+        assert_eq!(
+            err.detail.as_ref().unwrap()["reason"],
+            "url-rewritten",
+            "{err:?}"
+        );
+        let masked = "https://***@example.invalid/x.git";
+        assert!(err.message.contains(masked), "{err:?}");
+        assert_eq!(err.detail.as_ref().unwrap()["url"], masked);
+        assert!(!err.message.contains("secret"));
+    }
+}
+
 /// Review-6 hole 2: a rule added after the pre-send check and before
 /// `git push` reads the config (here: an exact `pushInsteadOf` sending A to
 /// B, removed again once the push returns, so no later re-check sees it)

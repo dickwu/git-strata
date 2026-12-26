@@ -1700,7 +1700,9 @@ The guard `pre-push` checks the real destination, then runs the repo's own
 | `empty-url` | origin's push URL is empty |
 | `no-such-remote` | the repo has no `origin` |
 
-Message form: `git would not push to <url> as given (<reason>); nothing sent`.
+Message form: `git would not push to <url> as given (<reason>); nothing sent`,
+with the user information before `@` in a URL shown as `***` in both the
+message and `detail.url`.
 Agent action: report to the human; the fix is in the main checkout's git
 config. Do not edit git config yourself.
 

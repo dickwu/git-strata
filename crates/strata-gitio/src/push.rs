@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
-use strata_types::{Code, CommitOid, PushOutcome};
+use strata_types::{Code, CommitOid, PushOutcome, display_url};
 
 use crate::command::{Opts, failed};
 use crate::err::errd;
@@ -176,6 +176,7 @@ impl Git {
         // refused here, before anything is sent. [实现时补的决定]
         self.inner.seams.hit(PUSH_BEFORE_SEND);
         if let Some(reason) = self.pin_conflict(self.tree_command(&gitfile, staging, None), &url)? {
+            let url = display_url(&url);
             return Err(errd(
                 Code::InvalidInput,
                 format!("git would not push to {url} as given ({reason}); nothing sent"),
@@ -247,18 +248,21 @@ impl Git {
             if seen.len() == 1 && status_of(&out.stdout, &spec).is_none() {
                 // The one destination git would have sent to is not `url`,
                 // and the guard stopped it before any pack went out.
+                let url = display_url(&url);
                 return Err(errd(
                     Code::InvalidInput,
-                    format!("git would not push to {url} as given (url-rewritten at push time); nothing sent"),
+                    format!(
+                        "git would not push to {url} as given (url-rewritten at push time); nothing sent"
+                    ),
                     json!({ "remote": remote, "url": url, "reason": "url-rewritten" }),
                 ));
             }
-            tracing::warn!(remote, url, n = seen.len(), "push went to more than one destination; outcome unknown");
+            tracing::warn!(remote, url = %display_url(&url), n = seen.len(), "push went to more than one destination; outcome unknown");
             PushOutcome::Unknown
         } else if seen.is_empty() && outcome == PushOutcome::Pushed {
             // git sent without running the guard: the destination is not
             // vouched for.
-            tracing::warn!(remote, url, "push guard did not run; outcome unknown");
+            tracing::warn!(remote, url = %display_url(&url), "push guard did not run; outcome unknown");
             PushOutcome::Unknown
         } else {
             outcome
@@ -502,7 +506,11 @@ fn check_url(url: &str) -> Result<()> {
     } else {
         return Ok(());
     };
-    Err(errd(Code::InvalidInput, "push URL cannot be pinned", json!({ "url": url, "reason": reason })))
+    Err(errd(
+        Code::InvalidInput,
+        "push URL cannot be pinned",
+        json!({ "url": display_url(url), "reason": reason }),
+    ))
 }
 
 /// What steps 1–4 of a push saw.

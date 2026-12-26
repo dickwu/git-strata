@@ -113,7 +113,7 @@ All three keys are always present; `data` is never null. Branch on
 | `NoMatch` | A `--from` path is not in the session's checkpoint; checkpoint first. |
 | `Dirty` | `rm` without `--discard` on unpublished work (`detail.repos`; edited untracked siblings in `detail.untracked_repos`). Mark done and tell the human what is unpublished; never run `rm --discard` or seek a bypass. |
 | `Dirty` (`snapshot_incomplete`) | From `snapshot create --strict`: `detail.uncaptured` names per repo what the snapshot would leave out. Never edit or revert a sibling workspace to get past it. Tell the human, or create the snapshot without `--strict` and say what it does not cover. |
-| `InvalidInput` (`url-rewritten`, `url-is-remote-name`, `empty-url`, `no-such-remote`) | git-strata's push refused before sending: origin's push URL is rewritten or ambiguous in the main checkout's git config. Tell the human; do not edit git config. |
+| `InvalidInput` (`url-rewritten`, `url-is-remote-name`, `empty-url`, `no-such-remote`) | The push guard refused the destination before sending. The message and `detail.url` mask URL user information as `***`. Tell the human to check the main checkout's git config. Leave that config unchanged. |
 | `OpenFiles` | A process holds files in the directory (`detail` has pids). Stop it (only if you started it) and retry. |
 | `CheckFailed` | The repo's check failed in staging; fix the code, checkpoint, publish again. |
 | `CheckMutates` | Configured check writes files; config problem, tell the human. |
