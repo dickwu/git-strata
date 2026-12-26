@@ -1176,10 +1176,11 @@ git-strata session ports --reassign --session S --repo R      # move one lease t
 edited. Before starting it checks the ports (`--no-check` skips): a listener
 from this workspace is `PortInUse` `already_running`; any other listener is
 `PortInUse` `foreign` with `detail.fix` = the `--reassign` command. Nothing
-is killed and nothing is reassigned automatically. Copies of tauri-connector's
-`.connector.json` in cloned `target/` seed caches are deleted when the
-session is created. Once a lease exists, `ports` and `exec` read it from the
-store and work without the daemon.
+is killed and nothing is reassigned automatically. After cloning a `target/`
+seed cache, `new` and `add` remove the main checkout's connector records
+(`.connector.json` and `.connector-<pid>.json`) from the copy's top level,
+`debug/` and `release/`. Once a lease exists, `ports` and `exec` read it
+from the store and work without the daemon.
 
 `--tauri` accepts `tauri dev`, `cargo|npx|bunx|pnpx tauri dev`, `pnpm exec
 tauri dev`, and `bun|pnpm|yarn|npm run <script>` (always with `run`: without
@@ -1192,31 +1193,39 @@ that select another package (`--prefix`, `--filter`, `-w`, `--workspace`,
 (`InvalidInput` `tauri_launcher`), since the script that runs would not be
 the one checked.
 
-`exec` does not set tauri-connector's own variables. tauri-connector
-(0.17.7 and later) binds exactly the ports in `TAURI_CONNECTOR_PORT`,
-`TAURI_CONNECTOR_MCP_PORT` and `TAURI_CONNECTOR_BRIDGE_PORT`, so map the
-lease onto them in an `sh -c` form:
+Run `session ports` and `session exec` from the **Tauri app directory**
+inside the session. `exec` sets `TAURI_CONNECTOR_PROJECT` to the nearest
+app root (`tauri_app_root`), falling back to the workspace root. It leaves
+the three connector port variables to the launcher. For a project whose
+`tauri:dev` script enables the plugin, map the lease at launch.
 
 ```bash
 git-strata session exec -- sh -c 'TAURI_CONNECTOR_PORT=$STRATA_CONNECTOR_PORT \
   TAURI_CONNECTOR_MCP_PORT=$STRATA_CONNECTOR_MCP_PORT \
   TAURI_CONNECTOR_BRIDGE_PORT=$STRATA_AUX_PORT \
-  exec bunx tauri dev --config "$STRATA_TAURI_DEV_CONFIG"'
+  exec bun run tauri:dev --config "$STRATA_TAURI_DEV_CONFIG"'
 ```
 
-The connector's precedence is: a port set in the app's builder code, then
-the exact env variable, then `TAURI_CONNECTOR_*_PORT_RANGE`, then a range
-set in the builder, then its default ports. An exact port that is busy is
-not replaced: the connector does not start and the app keeps running (a
-`.connector.json` left by an earlier run then names a dead pid). The ports
-it bound are recorded in `.connector.json` under the app's `target/`.
+An exact builder port takes precedence over an exact environment port,
+then come environment and builder ranges and the defaults. A busy exact
+port leaves the app running without the connector. Check the launch's
+record for `startup_error`, PID, project root and bound ports.
 
-The variables reach only `exec`'s command and its children. A connector
-client started separately (or an MCP server already running) selects the
-app with `tauri-connector ... --project <tauri_app_root>` from `session
-ports`, or runs as `git-strata session exec --no-check -- tauri-connector
-...` (with no `--port`, the CLI uses `TAURI_CONNECTOR_PORT`, so map it the
-same way in that `sh -c`); never the connector's default ports.
+With tauri-connector 0.18, discovery can return `project_mismatch` for a
+different checkout or nested app, even if only one app is running. A later
+shell does not inherit the launcher's environment. From the same session
+app directory, target the verified WebSocket port and let `exec` supply
+the project. `--no-check` skips the pre-launch port check for this client.
+
+```bash
+git-strata session exec --no-check -- sh -c 'exec tauri-connector --port "$STRATA_CONNECTOR_PORT" snapshot -i'
+```
+
+Outside the session, pass the absolute app root as `--project` and the
+verified port as `--port`. Avoid `--any-app` and guessed defaults. For
+embedded MCP use the session's `connector_mcp` port and include
+`"type": "http"` in each `.mcp.json` entry with a `url`. See the
+[dev ports guide](skills/git-strata/dev-ports.md) for interaction checks.
 
 `session ports` lists a workspace with no free block as `"ports": null,
 "reason": "ports_exhausted"` next to the others; `exec` there is `Busy`

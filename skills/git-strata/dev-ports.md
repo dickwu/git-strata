@@ -34,25 +34,6 @@ git-strata session exec --tauri -- bun run tauri dev
   refused. Anything else is `InvalidInput` `tauri_launcher`; use the form in
   `detail.fix`:
   `git-strata session exec -- sh -c 'tauri dev --config "$STRATA_TAURI_DEV_CONFIG"'`.
-- `exec` does not set tauri-connector's variables. tauri-connector 0.17.7+
-  binds exactly `TAURI_CONNECTOR_PORT`, `TAURI_CONNECTOR_MCP_PORT` and
-  `TAURI_CONNECTOR_BRIDGE_PORT`; map the lease onto them:
-  `git-strata session exec -- sh -c 'TAURI_CONNECTOR_PORT=$STRATA_CONNECTOR_PORT TAURI_CONNECTOR_MCP_PORT=$STRATA_CONNECTOR_MCP_PORT TAURI_CONNECTOR_BRIDGE_PORT=$STRATA_AUX_PORT exec tauri dev --config "$STRATA_TAURI_DEV_CONFIG"'`.
-  Precedence: a port in the app's builder code > the exact env variable >
-  `TAURI_CONNECTOR_*_PORT_RANGE` > a builder range > the default. A busy
-  exact port is not replaced: the connector does not start (the app keeps
-  running); free the port or `--reassign`, then restart. The bound ports
-  are in the `.connector.json` under your workspace's `target/` (copies
-  from the main checkout are removed when the session is created).
-- `exec`'s variables reach only the command it starts and its children, not
-  a later connector command or an MCP server that is already running. When
-  you talk to the app from such a client, select it explicitly: `tauri-connector
-  ... --project <tauri_app_root>` (`tauri_app_root`, else `path`, from
-  `git-strata session ports`), or wrap the client:
-  `git-strata session exec --no-check -- sh -c 'TAURI_CONNECTOR_PORT=$STRATA_CONNECTOR_PORT tauri-connector ...'`
-  (without `--port` the CLI uses `TAURI_CONNECTOR_PORT`). Never connect
-  to the connector's default ports (9555/9556): they may be another
-  session's app.
 - Before starting, `exec` checks the lease's ports (`--no-check` skips it;
   `session ports --check` only reports):
   - `PortInUse` `already_running`: a process of this workspace already
@@ -76,3 +57,54 @@ git-strata session exec --tauri -- bun run tauri dev
 - `exec` from another session's workspace is `InvalidInput` `cwd_mismatch`;
   from outside every workspace it runs at the workspace root. A command it
   cannot find is `NoSuchPath`.
+
+## Target the session's Tauri app
+
+Run `git-strata session ports` from the app directory inside the session.
+`exec` sets `TAURI_CONNECTOR_PROJECT` to the nearest `tauri_app_root` or,
+if none is found, the workspace root. For a nested app, check that the
+reported root is the app you intend to drive. Map the ports explicitly
+when launching a script that enables the connector.
+
+```bash
+git-strata session exec -- sh -c 'TAURI_CONNECTOR_PORT=$STRATA_CONNECTOR_PORT \
+  TAURI_CONNECTOR_MCP_PORT=$STRATA_CONNECTOR_MCP_PORT \
+  TAURI_CONNECTOR_BRIDGE_PORT=$STRATA_AUX_PORT \
+  exec bun run tauri:dev --config "$STRATA_TAURI_DEV_CONFIG"'
+```
+
+An exact builder port wins over the exact environment variable, then
+come environment and builder ranges and the defaults. A busy exact port
+leaves the app running without the connector. Check the fresh record's
+`startup_error`, PID, executable, project root and ports before acting.
+Look for `.connector.json` or `.connector-<pid>.json` under `target/`,
+or in the app's data directory under `.tauri-connector/` for a build
+outside `target/`. `new` and `add` strip both record formats from cloned
+`target/` caches, including their `debug/` and `release/` directories.
+
+With 0.18, another checkout or nested app can give `project_mismatch`
+even when only one instance runs. A separate shell or existing MCP server
+does not inherit the launcher's environment. From the same app directory,
+use the leased WebSocket port after verifying it. Skip the busy-port
+check only for the client.
+
+```bash
+git-strata session exec --no-check -- sh -c 'exec tauri-connector --port "$STRATA_CONNECTOR_PORT" snapshot -i'
+```
+
+From another directory, pass both `--project` with the absolute app root
+and `--port` with the verified WebSocket port. Avoid `--any-app` and
+default ports shared by other sessions. For embedded MCP, point the
+`url` at `http://127.0.0.1:<connector_mcp>/mcp` using the actual MCP
+port. Each `.mcp.json` entry with a `url` needs `"type": "http"`.
+
+- Read refs from the latest interactive snapshot. Take another snapshot
+  after the page changes and check the intended result.
+- A missing target, failed page action or timed-out wait exits 1. Invalid
+  argument values generally exit 2. Check for `not_actionable` on a hidden
+  or disabled button and `postcondition_failed` when a selection reverts.
+  Inspect the page before retrying a possible write.
+- Enter can submit a form or activate a focused control. Space can toggle
+  a checkbox or click a button. Use one activation per intended action.
+- Treat `ipc_not_allowed` as a Tauri permission denial. Check the target
+  window and its capabilities. Earlier steps in a script may have run.

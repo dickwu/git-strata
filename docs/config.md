@@ -193,8 +193,10 @@ parallel = 4
 
 规则（`DevPorts::validate`，`Config::validate` 的最后一步，`InvalidInput`，`detail.rule`）：
 - P1：`range` 是 `LO-HI` 且 `LO <= HI`；`exclude` 没有 0。
-- P2：范围在 1024–49151 之内（低于 macOS 的临时端口），且不与常见默认端口重叠：3000–3999（Next；Hub 固定 3000）、4001（git-strata 自己的桌面 GUI 的 dev server）、5173（Vite）、8080、9300–9400（tauri-connector bridge；git-strata 固定 9300）、9555–9656（tauri-connector WS/MCP；含 GIT STRATA app 固定的 9555/9556 与 Hub 固定的 WS 9640–9649 / MCP 9650–9654）。所以主 checkout 用默认端口，与任意多个会话共存。
+- P2：范围在 1024–49151 之内（低于 macOS 的临时端口），且不与常见默认端口重叠：3000–3999（Next；Hub 固定 3000）、4001（git-strata 自己的桌面 GUI 的 dev server）、5173（Vite）、8080、9300–9400（tauri-connector bridge）、9555–9656（tauri-connector WS/MCP，含 Hub 的 WS 9640–9649 / MCP 9650–9654）。主 checkout 可继续用默认范围，实际端口以本次启动的连接记录为准。
 - P3：去掉 `exclude` 后至少剩一块。
+
+在会话内的 Tauri 应用目录运行 `session exec`，它会把 `TAURI_CONNECTOR_PROJECT` 设为最近的应用根目录（找不到时用工作区根目录）。启动脚本要把租约里的 `connector`、`connector_mcp`、`aux` 分别传给 `TAURI_CONNECTOR_PORT`、`TAURI_CONNECTOR_MCP_PORT`、`TAURI_CONNECTOR_BRIDGE_PORT`。tauri-connector 0.18 会把其他 checkout 和嵌套应用视为独立项目。遇到 `project_mismatch` 时，核对 `session ports` 的 `tauri_app_root` 和本次启动的端口，再用 `--project` 和 `--port` 指定目标。参见[会话端口示例](../skills/git-strata/dev-ports.md)。
 
 整个表可以不写（全用缺省）。daemon 启动和重载时按它设置新操作的分配策略，已有租约保留；只有装上带租约的 daemon 后才该写这个表（旧 daemon 会以 V11 拒绝未知键）。分配时对每块的 4 个端口做绑定探测（`0.0.0.0`、`[::]`、`127.0.0.1`，`SO_REUSEADDR`），不通过的块跳过；全部用尽时 `new` / `add` 照常成功，只是没有租约：`session ports` 把这个工作区列成一项 `{"ports": null, "reason": "ports_exhausted"}`（调用本身成功），`session exec` 与 `--reassign` 才回 `Busy ports_exhausted`。
 
