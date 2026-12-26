@@ -219,22 +219,46 @@ pub fn seed_files(plan: &[SeedSource], to: &Path) -> Result<Vec<SeedRecord>> {
     Ok(out)
 }
 
-/// Where tauri-connector's discovery looks for its `.connector.json` (its
-/// pid file), relative to a `target` directory.
-const CONNECTOR_FILES: [&str; 3] = [".connector.json", "debug/.connector.json", "release/.connector.json"];
+/// Since 0.18, additional instances sharing a target directory write
+/// `.connector-<pid>.json`. Match only names the plugin writes.
+fn connector_record(name: &str) -> bool {
+    name == ".connector.json"
+        || name
+            .strip_prefix(".connector-")
+            .and_then(|s| s.strip_suffix(".json"))
+            .is_some_and(|pid| {
+                pid.parse::<u32>()
+                    .is_ok_and(|n| n != 0 && n.to_string() == pid)
+            })
+}
 
 /// dev-ports §3.6: a seed cache named `target` was cloned from the main
-/// checkout, so it may carry that app's `.connector.json`; drop it so a fresh
-/// workspace never advertises another app's ports. Absent files are fine.
+/// checkout. Drop its discovery records so a fresh workspace never advertises
+/// another app's ports. Only the three directories searched by the client count.
 pub(crate) fn drop_connector_files(ws: &Path, cache: &RepoPath) -> Result<()> {
     if cache.as_str().rsplit('/').next() != Some("target") {
         return Ok(());
     }
-    for f in CONNECTOR_FILES {
-        match strata_apfs::remove_rooted(ws, &crate::sys::rp(format!("{cache}/{f}")), strata_apfs::RemoveKind::File) {
-            Ok(()) => {}
-            Err(e) if e.code == Code::NoSuchPath => {}
-            Err(e) => return Err(e),
+    for dir in [
+        cache.clone(),
+        rp(format!("{cache}/debug")),
+        rp(format!("{cache}/release")),
+    ] {
+        for entry in strata_apfs::list_dir(ws, Some(&dir)) {
+            let (path, _) = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.code == Code::NoSuchPath => break,
+                Err(e) => return Err(e),
+            };
+            let name = path.as_str().rsplit('/').next();
+            if !name.is_some_and(connector_record) {
+                continue;
+            }
+            match strata_apfs::remove_rooted(ws, &path, strata_apfs::RemoveKind::File) {
+                Ok(()) => {}
+                Err(e) if e.code == Code::NoSuchPath => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
@@ -423,6 +447,59 @@ fn refresh_one(git: &Git, ws: &Path, repo: &strata_types::RepoName, s: &SeedReco
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connector_instance_records_are_removed_only_in_discovery_directories() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(d.path()).unwrap();
+        let records = [
+            "target/.connector-123.json",
+            "target/.connector-456.json",
+            "target/debug/.connector-789.json",
+            "target/release/.connector-101.json",
+        ];
+        let keep = [
+            "target/.connector-settings.json",
+            "target/.connector-.json",
+            "target/.connector-0.json",
+            "target/.connector-001.json",
+            "target/.connector-4294967296.json",
+            "target/.connector-123.json.tmp",
+            "target/debug/deps/.connector-123.json",
+            "node_modules/.connector-123.json",
+        ];
+        for file in records.into_iter().chain(keep) {
+            let path = ws.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"{}").unwrap();
+        }
+        let link = ws.join("target/.connector-222.json");
+        std::os::unix::fs::symlink(ws.join(keep[0]), &link).unwrap();
+
+        drop_connector_files(&ws, &rp("target")).unwrap();
+        drop_connector_files(&ws, &rp("node_modules")).unwrap();
+        for file in records {
+            assert!(!ws.join(file).exists(), "{file}");
+        }
+        assert!(!link.is_symlink());
+        for file in keep {
+            assert!(ws.join(file).is_file(), "{file}");
+        }
+    }
+
+    #[test]
+    fn connector_cleanup_never_follows_a_linked_profile_directory() {
+        let d = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(d.path()).unwrap();
+        std::fs::create_dir(ws.join("target")).unwrap();
+        std::os::unix::fs::symlink(&ws, ws.join("target/debug")).unwrap();
+        let outside = ws.join(".connector-42.json");
+        std::fs::write(&outside, b"{}").unwrap();
+
+        let err = drop_connector_files(&ws, &rp("target")).unwrap_err();
+        assert_eq!(err.code, Code::NotDirectory);
+        assert!(outside.is_file());
+    }
 
     #[test]
     fn connector_files_are_dropped_only_from_target_caches() {

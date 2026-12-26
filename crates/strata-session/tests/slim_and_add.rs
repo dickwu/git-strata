@@ -63,6 +63,35 @@ fn new_only_and_default_layout_differ_only_in_members() {
 }
 
 #[test]
+fn new_and_add_strip_connector_records_from_the_clone_only() {
+    let mut fx = Fx::new();
+    let records = [
+        ".cache/target/.connector.json",
+        ".cache/target/.connector-42.json",
+    ];
+    let artifact = ".cache/target/debug/app";
+    for repo in ["tool", "front"] {
+        fx.cfg_mut(repo).seed_caches = rps(&[".cache/target"]);
+        for file in records.into_iter().chain([artifact]) {
+            fx.sb.write(&fx.main(repo), file, b"original");
+        }
+    }
+    let s = fx.sessions();
+    let new = s.new_with(None, &[fx.rn("tool")], Layout::Only).unwrap();
+    let add = s.add(&new.manifest.id, &[fx.rn("front")]).unwrap();
+    for (repo, ws) in [
+        ("tool", &new.manifest.repos[&fx.rn("tool")].path),
+        ("front", &add.added[&fx.rn("front")].path),
+    ] {
+        for file in records {
+            assert!(!ws.join(file).exists(), "{repo}/{file}");
+            assert_eq!(fs::read(fx.main(repo).join(file)).unwrap(), b"original");
+        }
+        assert_eq!(fs::read(ws.join(artifact)).unwrap(), b"original");
+    }
+}
+
+#[test]
 fn add_builds_a_tracked_workspace_with_caches_and_is_idempotent() {
     let mut fx = Fx::new();
     let main = fx.main("front");
