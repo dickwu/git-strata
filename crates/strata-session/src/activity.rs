@@ -73,23 +73,6 @@ fn first_scope_warning(repo: &strata_types::RepoName, path: &Path, reason: &'sta
         .insert((repo.clone(), path.to_path_buf(), reason))
 }
 
-#[cfg(test)]
-mod warning_tests {
-    use super::*;
-
-    #[test]
-    fn scope_warning_is_once_per_repo_and_reason() {
-        let root = tempfile::tempdir().unwrap();
-        let repo = strata_types::RepoName::try_from("app".to_string()).unwrap();
-        let other = strata_types::RepoName::try_from("other".to_string()).unwrap();
-        for reason in ["quiet_skip_tracked", "deps_dir_tracked"] {
-            assert!(first_scope_warning(&repo, root.path(), reason));
-            assert!(!first_scope_warning(&repo, root.path(), reason));
-            assert!(first_scope_warning(&other, root.path(), reason));
-        }
-    }
-}
-
 /// Union configured and currently pinned dependency roots. Tracked protection
 /// uses ws.head, never the main checkout index. Nested carried caches are extra roots.
 /// A cache that a move takes over by rename ([`crate::graft`]) is skipped too:
@@ -510,4 +493,21 @@ pub fn idle_activity_scoped(
         }));
     }
     Ok(Ok(a))
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::*;
+
+    #[test]
+    fn scope_warning_is_once_per_repo_and_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = strata_types::RepoName::try_from("app".to_string()).unwrap();
+        let other = strata_types::RepoName::try_from("other".to_string()).unwrap();
+        for reason in ["quiet_skip_tracked", "deps_dir_tracked"] {
+            assert!(first_scope_warning(&repo, root.path(), reason));
+            assert!(!first_scope_warning(&repo, root.path(), reason));
+            assert!(first_scope_warning(&other, root.path(), reason));
+        }
+    }
 }
