@@ -1822,9 +1822,11 @@ workspace kept from moving (`OpenFiles`, `cwd_holders`). It does for that sessio
 - **What it does not get past.** Open or loaded dependency files still stop the move, and their row
   has no such button. After an unknown outcome no row has one.
 - **Afterwards** the answer replaces that session's row and leaves the others as they were, also
-  when the dialog was closed before it came. An error, such as a cancelled prompt, is about that one
-  session too: `s-… did not move.`, with the reason below. The proposal stays Pending; the daemon
-  marks it Applied by itself once no session is left to move.
+  when the dialog was closed before it came. A refusal before the move, such as a cancelled prompt,
+  names that session and explains why it stayed. The daemon can also fail reading the proposal after
+  moving the workspace. If the error leaves the result uncertain, the row says `Unknown` and the
+  reader must reopen the review for fresh data before trying again. The proposal stays Pending
+  until the daemon marks it Applied once no session is left to move.
 - **Older daemon.** No check is needed: a daemon that answers `cwd_holders` also takes the field.
   Both came with 0.2.0 (`deps.cwd_guard`).
 

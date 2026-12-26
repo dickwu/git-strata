@@ -201,6 +201,33 @@ const ORDER: Record<RowView['state'], number> = {
 };
 
 /**
+ * deps_approve can fail reading the proposal in record_rollout after it moved the workspace.
+ * Only a refusal known to precede apply_step lets us keep the session's previous row.
+ */
+function refusedBeforeMove(e: GuiError): boolean {
+  if (lost(e)) return false;
+  const why = reasonOf(e.detail);
+  switch (e.code) {
+    case 'NotConfirmed':
+    case 'HeadMoved':
+    case 'Unsupported':
+    case 'NoSuchSession':
+      return true;
+    case 'NoSuchProposal':
+      // A non-pending proposal has a state. A failed lookup after a move does not.
+      return obj(e.detail)?.state != null;
+    case 'ReadOnly':
+      return why === 'shutting_down';
+    case 'Busy':
+      return ['lock_wait', 'build_lock_busy', 'du_cancel_timeout', 'daemon_down'].includes(
+        why ?? ''
+      );
+    default:
+      return false;
+  }
+}
+
+/**
  * The rows after `outcome`. A call for all sessions answers for all of them; one for a single
  * session replaces that one among the known rows and leaves the others as they were.
  */
@@ -208,7 +235,10 @@ export function rowsAfter(outcome: Outcome): readonly ApproveRow[] {
   const { only } = outcome;
   let answer = outcome.kind === 'reply' ? (outcome.reply.results ?? []) : [];
   if (only === undefined) return answer;
-  if (outcome.kind === 'detached' || (outcome.kind === 'error' && lost(outcome.error)))
+  if (
+    outcome.kind === 'detached' ||
+    (outcome.kind === 'error' && !refusedBeforeMove(outcome.error))
+  )
     answer = [{ session: only.session, kind: 'skipped', code: 'Unknown', detail: null }];
   const answered = new Set(answer.map((x) => x.session));
   return [...only.known.filter((x) => !answered.has(x.session)), ...answer];
@@ -372,6 +402,16 @@ export function verdict(id: number, outcome: Outcome): Verdict {
       };
     case 'error': {
       const { error, only } = outcome;
+      if (only && !lost(error) && !refusedBeforeMove(error)) {
+        return {
+          rows,
+          tone: 'unknown',
+          title: r.unknownRows([only.session]),
+          notes: [r.other(error.message, error.code), r.unknownNote],
+          again: false,
+          replacement: null,
+        };
+      }
       const v = fromError(id, error, rows);
       // Neither a lost answer nor a proposal that is done says that the session stays.
       if (only === undefined || lost(error) || closed(error)) return v;

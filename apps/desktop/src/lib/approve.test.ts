@@ -279,7 +279,13 @@ describe('Move anyway answers for one session', () => {
     expect(v.rows).toEqual(verdict(22, reply(held)).rows);
   });
 
-  test('any other refusal is about that one session too, with the reason below', () => {
+  test('a refusal before the move names that session and keeps the reason', () => {
+    const waiting = verdict(22, { ...err('lock_wait'), only });
+    expect(waiting).toMatchObject({
+      title: 's-qqqqqqqq did not move.',
+      again: true,
+      rows: verdict(22, reply(held)).rows,
+    });
     const v = verdict(22, { ...err('superseded'), only });
     expect(v).toMatchObject({
       title: 's-qqqqqqqq did not move.',
@@ -292,6 +298,34 @@ describe('Move anyway answers for one session', () => {
       title: 'Already approved.',
       notes: [],
     });
+  });
+
+  test('a proposal read can fail after the move, even if the read itself wrote nothing', () => {
+    for (const error of [
+      {
+        code: 'Busy',
+        message: 'store busy',
+        detail: { lock: 'sqlite', op: 'read', outcome: 'not_written' },
+      },
+      { code: 'Corrupt', message: 'unreadable proposal', detail: { reason: 'bad_row' } },
+      { code: 'NoSuchProposal', message: 'no proposal 22', detail: { proposal: 22 } },
+    ]) {
+      const outcome: Outcome = { kind: 'error', error, only };
+      const v = verdict(22, outcome);
+      expect(v).toMatchObject({ tone: 'unknown', title: r.unknownRows([session]), again: false });
+      expect(v.notes.join(' ')).toContain(error.message);
+      expect(v.notes).toContain(r.unknownNote);
+      expect(v.notes.join(' ')).not.toMatch(/did not move|nothing moved/i);
+      expect(states(outcome)).toEqual([
+        [session, 'unknown'],
+        ['s-aaaaaaaa', 'moved'],
+      ]);
+      expect(v.rows[0].anyway).toBeUndefined();
+      expect(rowsAfter(outcome).find((row) => row.session === session)).toMatchObject({
+        kind: 'skipped',
+        code: 'Unknown',
+      });
+    }
   });
 
   test('a lost answer and Stop waiting make that one session unknown, with no way back', () => {
