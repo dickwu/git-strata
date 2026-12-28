@@ -1599,8 +1599,10 @@ bases return `BaseAheadOfMain` and remain parked until main contains them.
 
 Dependency rollout/switch and Main-source automatic moves require a descendant
 target. Planning reports `SkipReason::BaseAhead`; the mover rechecks with
-`require_descends` before writing. These skips settle rollout/automatic proposal
-completion. Publish/replay and explicit accepted-divergence sync retain their
+`require_descends` before writing. A parked base can be skipped for rollout
+and automatic settlement. A session on the previous history or awaiting its
+own publish or replay move can still need the proposal (publish.md, `settle_auto`).
+Publish/replay and explicit accepted-divergence sync retain their
 own rules. rm reports an unreferenced base only when no remaining ref in any
 namespace contains it after removal.
 

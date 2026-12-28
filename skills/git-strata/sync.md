@@ -269,6 +269,8 @@ If approval or a switch reports `HeadMoved` with `main_moved`, check
 `git-strata deps list --repo R` again after the next fetch. Main observation
 replaces stale pending proposals from either origin and leaves unpublished
 drafts alone. A new proposal ID needs its own approval in confirm mode.
+A sealed set can still be pending after a history rewrite. Check the session's
+move or replay status before advising the human to approve it.
 
 ## Failed dependency install
 

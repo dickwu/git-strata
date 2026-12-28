@@ -959,9 +959,15 @@ OwnChange/Drift checks moves the full `(tree, new deps)` through G0–G4.
 behavior; no temporary `(tree, old deps)` base is built to discover the key.
 Draft promotion/proposal bookkeeping remains intact. Unsealed source targets
 keep C2/wait behavior; apply-mode Auto does not prewarm on the T2 thread.
-After C3 and each T2 pass, a Pending proposal settles through `auto_applied`
-only when no non-Removed tracked workspace differs, including Unknown and
-Creating sessions. `confirm` keeps the existing human dependency rollout.
+After C3 and during T2, `settle_auto` requires a sealed target. A tracked
+workspace still on another set counts if its commit is in the history of the
+target or the proposal's `from_head`. After a rewrite, a committed publish or
+replay move from the current base into the target history also counts.
+An unreadable history or move record keeps the proposal open. A parked local
+base outside both histories with no such move stays out of the rollout.
+Unknown and Creating sessions count. Removed sessions and forks do not.
+In apply mode `auto_applied` records the decision and its audit together.
+In confirm mode only an empty rollout settles automatically.
 
 ### R2 messages and base gate
 

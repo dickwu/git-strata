@@ -1027,6 +1027,102 @@ fn parked_base_does_not_keep_a_dependency_proposal_pending() {
 }
 
 #[test]
+fn a_workspace_on_the_previous_main_tip_still_needs_the_set_after_a_rewrite() {
+    let f = fx();
+    let (s, initial) = chain_session(&f);
+    let repo = f.rn("tool");
+    let ws = f.store().session(&s).unwrap().unwrap().manifest.repos[&repo].clone();
+    f.sb.git(&f.main("tool"), &["reset", "--hard", initial.as_str()]);
+    let tip = advance(&f, true);
+    assert!(!f.git_of("tool").is_ancestor(&ws.head, &tip).unwrap());
+    reconcile(&f);
+    let p = the_pending(&f);
+    assert_eq!(p.from_head, Some(ws.head));
+    assert_eq!(seal_tip(&f), p.to);
+    reconcile(&f);
+    assert!(
+        row(&f, &s).is_none(),
+        "no automatic main move across histories"
+    );
+    assert_eq!(the_pending(&f), p);
+    assert_eq!(
+        f.store().deps_auto(p.id).unwrap().unwrap().state,
+        DepsAutoState::Ready
+    );
+}
+
+/// A replay replaces the commit under the session. Its old head is outside
+/// main's history, but the session still has a move to the copy on main.
+#[test]
+fn a_replay_keeps_the_same_proposal_pending_until_the_session_moves() {
+    for mode in [SyncDeps::Apply, SyncDeps::Confirm] {
+        let mut f = fx();
+        f.cfg_mut("tool").sync.deps = mode;
+        f.cfg_mut("tool").rebase.deps_changed = DepsChanged::Wait;
+        let (s, initial) = chain_session(&f);
+        let repo = f.rn("tool");
+        let old = f.store().session(&s).unwrap().unwrap().manifest.repos[&repo].clone();
+        f.sb.git(&f.main("tool"), &["reset", "--hard", initial.as_str()]);
+        // The last observation before the deps change is on the new line,
+        // so only the replay row identifies this session as a consumer.
+        let previous = advance(&f, false);
+        reconcile(&f);
+        advance(&f, true);
+        let copy = advance_with(&f, ("base-only", b"must survive"));
+        let (d, ss) = (f.deps_ctx("tool"), f.sessions());
+        assert!(!d.git.is_ancestor(&old.head, &copy).unwrap());
+        let ctx = f.ctx(&d, &ss);
+        let sc = pending::Scope::of(&ctx);
+        let plans = pending::plan_replay(
+            sc,
+            &[(old.head.clone(), copy.clone())],
+            &[(s.clone(), old.head)],
+        )
+        .unwrap();
+        set_chain(&f, copy.as_str(), copy.as_str());
+        pending::adopt_replay(sc, &plans);
+        assert_eq!(
+            row(&f, &s).unwrap().source,
+            strata_store::PendingSource::Replay
+        );
+        reconcile(&f);
+        let p = the_pending(&f);
+        assert_eq!(p.head.as_ref(), Some(&copy));
+        assert_eq!(p.from_head.as_ref(), Some(&previous));
+        assert_eq!(seal_tip(&f), p.to);
+        assert_ne!(old.base.deps, p.to);
+        let filed = proposals(&f);
+        reconcile(&f);
+        assert_eq!(
+            proposals(&f),
+            filed,
+            "{mode:?}: the copy still needs its set"
+        );
+        let out = pass(&f);
+        if mode == SyncDeps::Confirm {
+            assert!(
+                matches!(&out[0].1, Ok(pending::CatchUp::Attempted(RebaseReport::Waiting {
+                    proposal
+                })) if proposal.id == p.id),
+                "{out:?}"
+            );
+            assert_eq!(proposals(&f), filed);
+        } else {
+            assert_eq!(f.base_of(&s, "tool").deps, p.to, "{out:?}");
+            assert_eq!(proposals(&f).len(), filed.len());
+            assert_eq!(
+                strata_deps::get_proposal(f.store(), p.id).unwrap().state,
+                strata_deps::ProposalState::Applied
+            );
+            assert_eq!(
+                f.store().deps_auto(p.id).unwrap().unwrap().state,
+                DepsAutoState::Applied
+            );
+        }
+    }
+}
+
+#[test]
 fn main_target_that_would_drop_a_parked_base_is_discarded() {
     let f = fx();
     let repo = repo_name("tool");

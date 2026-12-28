@@ -347,8 +347,47 @@ fn ensure_owner(
     Ok(())
 }
 
-/// Caller holds the repo lock. Unknown/Creating/scene workspaces count;
-/// only Removed sessions, forks and untracked workspaces are excluded.
+/// A parked local base stays out of the rollout. A publish or replay can
+/// instead owe a move across histories, so check its committed target too.
+fn needs_proposal(ctx: &deps::Ctx, s: &SessionRecord, p: &deps::Proposal) -> Result<bool> {
+    let Some(ws) = s.manifest.repos.get(ctx.repo) else {
+        return Ok(false);
+    };
+    if !ws.tracked || ws.base.deps == p.to {
+        return Ok(false);
+    }
+    let Some(head) = &p.head else {
+        return Ok(true);
+    };
+    // A rewrite can detach a workspace from the new tip. A base on
+    // the previous line still counts, even before its move is enrolled.
+    if ctx.git.is_ancestor(&ws.head, head)? {
+        return Ok(true);
+    }
+    if let Some(from) = &p.from_head
+        && ctx.git.is_ancestor(&ws.head, from)?
+    {
+        return Ok(true);
+    }
+    let Some(row) = ctx.store.rebase_pending_of(&s.manifest.id, ctx.repo)? else {
+        return Ok(false);
+    };
+    // Main-source rows cannot cross histories (pending::stale). A plan
+    // without a committed target has no move to attempt yet.
+    if row.source == PendingSource::Main
+        || row.from_tree != ws.base.tree.as_str()
+        || row.from_deps != ws.base.deps.as_str()
+    {
+        return Ok(false);
+    }
+    let Some(target) = row.head else {
+        return Ok(false);
+    };
+    let target = CommitOid::try_from(target)?;
+    ctx.git.is_ancestor(&target, head)
+}
+
+/// Caller holds the repo lock. Unknown/Creating/scene workspaces count.
 pub fn settle_auto(ctx: &deps::Ctx) -> Result<()> {
     if ctx.cfg.sync.deps == SyncDeps::Apply {
         refresh_ready(ctx)?;
@@ -363,13 +402,8 @@ pub fn settle_auto(ctx: &deps::Ctx) -> Result<()> {
             && !sessions.iter().any(|s| {
                 s.lifecycle != Lifecycle::Removed
                     && !fixed.is_fork(&s.manifest.id)
-                    && s.manifest.repos.get(ctx.repo).is_some_and(|w| {
-                        w.tracked
-                            && w.base.deps != p.to
-                            && p.head
-                                .as_ref()
-                                .is_none_or(|h| ctx.git.is_ancestor(&w.head, h).unwrap_or(true))
-                    })
+                    // An unreadable history or pending row cannot prove completion.
+                    && needs_proposal(ctx, s, &p).unwrap_or(true)
             })
         {
             // Apply-mode records the automatic decision; confirm-mode only
