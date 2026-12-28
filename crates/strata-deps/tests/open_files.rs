@@ -297,7 +297,8 @@ fn a_forked_child_does_not_report_the_scanners_close_on_exec_fd() {
     for scan in [before, after] {
         let got = scan.unwrap();
         let held = |path: &Path, kind| {
-            got.iter().any(|o| o.pid == pid && o.path == path && o.hold == kind)
+            got.iter()
+                .any(|o| o.pid == pid && o.path == path && o.hold == kind)
         };
         assert!(!held(&copy, Hold::Fd), "{got:?}");
         assert!(held(&input, Hold::Fd), "{got:?}");

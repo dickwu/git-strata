@@ -181,8 +181,8 @@ fn all_pids() -> Result<Vec<i32>> {
     }
 }
 
-/// Every (path, hold, close-on-exec) of process `pid`; `None` when the process
-/// is gone or not ours to see.
+/// Each entry records the path, kind of hold and close-on-exec flag.
+/// A scan returns `None` when the process is gone or inaccessible.
 type Holds = Vec<(Vec<u8>, Hold, bool)>;
 
 fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
@@ -277,7 +277,11 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
         }
         let p = vip_path(&info.pvip);
         if !p.is_empty() && keep(p) {
-            out.push((p.to_vec(), Hold::Fd, info.pfi.fi_status & PROC_FP_CLEXEC != 0));
+            out.push((
+                p.to_vec(),
+                Hold::Fd,
+                info.pfi.fi_status & PROC_FP_CLEXEC != 0,
+            ));
         }
     }
 
@@ -310,7 +314,8 @@ fn process_info(pid: i32) -> std::result::Result<libc::proc_bsdinfo, i32> {
     let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&bi) as i32;
     // SAFETY: buffer is a proc_bsdinfo.
-    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), size) };
+    let n =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), size) };
     if n == size {
         Ok(bi)
     } else {
