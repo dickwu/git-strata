@@ -1586,3 +1586,12 @@ where no file is, `None` for a symlink or a file above `max`.
 in content or mode.
 
 Tests: `tests/merge.rs`.
+
+### Strict flow inputs
+
+`input_fingerprint(dir)` walks an isolated export with no workspace exclusions.
+The digest covers every path, file content or link target, mode, inode, change
+time and generation count. A write followed by a restore invalidates evidence
+for that export. A second checkout of the same Git tree has its own fingerprint.
+An unstable file, special file or link that can leave the export is refused.
+The walk never follows links. Callers put build outputs outside `dir`.

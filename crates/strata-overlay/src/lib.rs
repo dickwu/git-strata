@@ -44,7 +44,7 @@ pub use inbox::Inbox;
 #[cfg(feature = "test-seams")]
 pub use inbox::InboxView;
 pub use lww::{LwwRules, lww_matches};
-pub use manifest::build_manifest;
+pub use manifest::{build_manifest, input_fingerprint};
 pub use merge::{
     Merge, MergeConflict, MergeConflictKind, MergeInput, MergeOptions, MergeState, StateChange,
     merge_states, state_changes, state_content,
