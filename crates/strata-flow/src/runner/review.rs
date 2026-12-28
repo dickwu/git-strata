@@ -1,12 +1,13 @@
 //! `review_loop` steps (§4.8): rounds of `review`, a verdict, and `fix`.
 //!
-//! The only state a loop keeps is `cursor.review_round` and the files of
+//! An ordinary loop keeps `cursor.review_round` and the files of
 //! `reviews/r<round>-<scope>/`. A review starts by removing the round's old
 //! `verdict.json` and `findings.md`, so a verdict on disk always belongs to
 //! the round's latest review. Entering a round whose verdict asks for
 //! changes with rounds left (after a cutoff, a failed `fix` or an interrupt
 //! before or during it) runs `fix` again; any other verdict on disk means a
-//! human came back to the loop, and the round is reviewed afresh.
+//! human came back to the loop, and the round is reviewed afresh. Strict
+//! reviews also require the test evidence and the original request.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,7 +22,7 @@ use strata_handoff::{
 };
 use strata_types::{RunId, SessionId};
 
-use super::{Acquired, Attempted, Runner, StepFailure, dir_label, exit_code, record_mut};
+use super::{Acquired, Attempted, Runner, StepFailure, dir_label, exit_code, record_mut, strict};
 use crate::envelope::{HumanGate, Judged, StepError, judge, parse_envelope};
 use crate::exec::{self, RunLog};
 use crate::run::{
@@ -226,9 +227,19 @@ impl Runner<'_, '_> {
                     return Ok(Attempted::Settled);
                 }
             };
-            let pending_fix = read_review(&paths, self.run_id(), round, scope).filter(|(v, _)| {
-                v.status == ReviewVerdictStatus::ChangesRequested && round < review.max_rounds
-            });
+            let pending_fix =
+                read_review(&paths, self.run_id(), round, scope).filter(|(v, text)| {
+                    v.status == ReviewVerdictStatus::ChangesRequested
+                        && round < review.max_rounds
+                        && match &self.file().evidence {
+                            None => v.version.is_none(),
+                            Some(e) => {
+                                v.version.as_ref() == Some(&e.version)
+                                    && self.request_matches(e)
+                                    && self.file().verdict.as_ref() == Some(text)
+                            }
+                        }
+                });
             let verdict = match pending_fix {
                 Some((verdict, _)) => verdict,
                 None => {
@@ -266,14 +277,25 @@ impl Runner<'_, '_> {
             if self.stop_before_attempt(index, step)? {
                 return Ok(Attempted::Settled);
             }
+            // Review can outlast an edit in the source session. Do not
+            // hand a fixer findings for a version that no longer applies.
+            if strict::protected(self.flow, index)
+                && let Some(result) = self.before_fix(index, step, attempt)?
+            {
+                return Ok(result);
+            }
             let value = self.review_value(round, scope, &paths, Some(&verdict));
             let label = format!("{label} round {round} fix");
             if let Ran::Over(over) =
-                self.inner(index, step, &review.fix, attempt, log, &label, value)?
+                self.inner(index, step, &review.fix, attempt, log, &label, value, true)?
             {
                 return Ok(over);
             }
             round += 1;
+            if strict::protected(self.flow, index) {
+                self.rewind_tests(round)?;
+                return Ok(Attempted::Settled);
+            }
             self.update(|file| file.cursor.review_round = Some(round))?;
         }
     }
@@ -295,7 +317,7 @@ impl Runner<'_, '_> {
         verdict: Option<&ReviewVerdict>,
     ) -> String {
         let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
-        json!({
+        let mut value = json!({
             "round": round,
             "scope": scope,
             "dir": path(paths.dir()),
@@ -304,8 +326,15 @@ impl Runner<'_, '_> {
             "verdict_path": path(&paths.verdict()),
             "status": verdict.map_or("pending", |v| status_name(v.status)),
             "blocking": verdict.map_or(0, |v| v.blocking),
-        })
-        .to_string()
+        });
+        if let Some(e) = &self.file().evidence {
+            let inputs = self.candidate_root(&e.version).join("inputs");
+            value["evidence"] = json!(e.version.evidence(self.run_id(), round, scope));
+            value["version"] = json!(e.version);
+            value["diff"] = json!(inputs.join("diff.json"));
+            value["base"] = json!(inputs.join("base"));
+        }
+        value.to_string()
     }
 
     /// Steps 1–3 of a round: `request.json`, the `review` command, its
@@ -341,12 +370,22 @@ impl Runner<'_, '_> {
         }
         self.manifest_review(round, scope, ReviewStatus::Pending);
         let value = self.review_value(round, scope, paths, None);
-        if let Ran::Over(over) =
-            self.inner(index, step, &review.review, attempt, log, label, value)?
-        {
+        if let Ran::Over(over) = self.inner(
+            index,
+            step,
+            &review.review,
+            attempt,
+            log,
+            label,
+            value,
+            false,
+        )? {
             return Ok(Err(over));
         }
-        let Some((verdict, text)) = read_review(paths, self.run_id(), round, scope) else {
+        let version = self.file().evidence.as_ref().map(|e| &e.version);
+        let Some((verdict, text)) = read_review(paths, self.run_id(), round, scope)
+            .filter(|(v, _)| v.version.as_ref() == version)
+        else {
             log.separator(&format!(
                 "{label}: no valid {VERDICT} in reviews/{}",
                 paths_name(round, scope)
@@ -368,6 +407,9 @@ impl Runner<'_, '_> {
             ReviewVerdictStatus::Approved => Decided::Approved(text),
             ReviewVerdictStatus::Blocked => Decided::Blocked(text),
             ReviewVerdictStatus::ChangesRequested if round < review.max_rounds => {
+                if self.file().evidence.is_some() {
+                    self.update(|file| file.verdict = Some(text))?;
+                }
                 Decided::Fix(verdict)
             }
             ReviewVerdictStatus::ChangesRequested => Decided::Exhausted,
@@ -380,16 +422,33 @@ impl Runner<'_, '_> {
         round: u8,
         scope: &str,
     ) -> Result<ReviewRequest> {
-        let mut repos = BTreeMap::new();
-        for repo in self.flow.named_repos() {
-            let paths = self.engine.host.repo_paths(&repo)?;
-            repos.insert(
-                repo,
-                Workspace {
-                    workspace: paths.workspace,
+        let (schema_version, version, target) = if let Some(e) = &self.file().evidence {
+            (
+                strata_handoff::EVIDENCE_SCHEMA,
+                Some(e.version.clone()),
+                self.strict_target(&e.version)?,
+            )
+        } else {
+            let mut repos = BTreeMap::new();
+            for repo in self.flow.named_repos() {
+                let paths = self.engine.host.repo_paths(&repo)?;
+                repos.insert(
+                    repo,
+                    Workspace {
+                        workspace: paths.workspace,
+                    },
+                );
+            }
+            (
+                HANDOFF_SCHEMA,
+                None,
+                ReviewTarget {
+                    session: session.clone(),
+                    repos,
+                    diff_hint: format!("git-strata diff --session {session}"),
                 },
-            );
-        }
+            )
+        };
         let previous = match round.checked_sub(1).filter(|&r| r >= 1) {
             Some(prev) => {
                 let dir = review_dir_name(prev, scope)?;
@@ -401,17 +460,13 @@ impl Runner<'_, '_> {
             None => None,
         };
         Ok(ReviewRequest {
-            schema_version: HANDOFF_SCHEMA,
-            version: None,
+            schema_version,
+            version,
             run_id: self.run_id().clone(),
             round,
             scope: scope.to_owned(),
             created: timestamp(self.engine.clock.now()),
-            target: ReviewTarget {
-                session: session.clone(),
-                repos,
-                diff_hint: format!("git-strata diff --session {session}"),
-            },
+            target,
             criteria: None,
             previous,
             expects: ReviewExpects {
@@ -419,6 +474,37 @@ impl Runner<'_, '_> {
                 verdict: VERDICT.into(),
             },
         })
+    }
+
+    /// The runner has already invalidated this round in run.json. Withdraw
+    /// its request and verdict together under the writers' lock, so neither
+    /// a late verdict nor the handoff index advertises the discarded version.
+    /// As with manifest_review, only run.json decides whether the flow can run.
+    pub(super) fn withdraw_review(&self, e: &crate::run::Evidence) {
+        let layout = &self.context.layout;
+        let Ok(paths) = layout.review(e.round, &e.scope) else {
+            return;
+        };
+        let _ = layout.update_manifest(|m| {
+            if !fs::symlink_metadata(layout.reviews()).is_ok_and(|s| s.is_dir())
+                || !fs::symlink_metadata(paths.dir()).is_ok_and(|s| s.is_dir())
+                || !self.request_matches(e)
+            {
+                return Ok(());
+            }
+            remove(&paths.request()).map_err(strata_handoff::io_error)?;
+            remove(&paths.verdict()).map_err(strata_handoff::io_error)?;
+            if let Some(entry) = m
+                .reviews
+                .iter_mut()
+                .find(|r| r.round == e.round && r.scope == e.scope)
+            {
+                m.updated = timestamp(self.engine.clock.now());
+                entry.updated = m.updated;
+                entry.status = ReviewStatus::Pending;
+            }
+            Ok(())
+        });
     }
 
     /// The manifest's entry for the round. Best effort: the manifest is the
@@ -459,6 +545,7 @@ impl Runner<'_, '_> {
         log: &RunLog,
         label: &str,
         review: String,
+        fix: bool,
     ) -> Result<Ran> {
         let inner = inner_step(step, command);
         let prepared = self
@@ -466,7 +553,7 @@ impl Runner<'_, '_> {
             .layout
             .step(index, &step.name)
             .and_then(|paths| {
-                let mut vars = self.step_vars(index, &inner)?;
+                let mut vars = self.command_vars(index, &inner, fix)?;
                 vars.insert("review".into(), review);
                 self.prepare(index, &inner, &paths, vars)
             });
@@ -506,15 +593,23 @@ impl Runner<'_, '_> {
         if let Some(e) = pgid_error {
             return Err(e);
         }
+        let protected = strict::protected(self.flow, index);
         let exit = exit_code(&outcome);
         let envelope = parse_envelope(&outcome.stdout_tail);
-        let gate_rerun = self.gate_rerun.take();
-        match judge(
+        let judged = judge(
             &outcome,
             envelope.as_ref(),
             prepared.envelope_required,
-            self.after_human,
-        ) {
+            self.after_human && !protected,
+        );
+        if protected
+            && !fix
+            && let Some(result) = self.check_command_inputs(index, attempt, &outcome, &judged)?
+        {
+            return Ok(Ran::Over(result));
+        }
+        let gate_rerun = self.gate_rerun.take();
+        match judged {
             Judged::Interrupted => {
                 let unknown = outcome.pgid.is_some();
                 self.park(Reason::Interrupted, Some(index), |file| {

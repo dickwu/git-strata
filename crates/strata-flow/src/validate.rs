@@ -1,4 +1,4 @@
-//! Load-time checks F1–F16 (§4.5) over the assembled flow, after `--var` and
+//! Load-time checks F1–F17 (§4.5) over the assembled flow, after `--var` and
 //! `--skip`. The caller supplies the configured repo and hook names and
 //! whether the run has a session; nothing here reads files or runs commands.
 //!
@@ -18,8 +18,9 @@ use strata_handoff::layout::{valid_scope, valid_step_name};
 use strata_types::{Code, Config, RepoName, StrataError, WebhookName};
 
 use crate::{
-    AfterHuman, AssembledFlow, ErrorPolicy, Flow, GateScope, Result, ReviewCommand, SCHEMA_VERSION,
-    Step, StepCutoff, VariableRef, WebhookOverride, When, is_builtin, render_shell, scan_template,
+    AfterHuman, AssembledFlow, ErrorPolicy, Flow, Gate, GateScope, Result, ReviewCommand,
+    SCHEMA_VERSION, Step, StepCutoff, VariableRef, WebhookOverride, When, is_builtin, render_shell,
+    scan_template,
 };
 
 /// Facts from outside the flow document.
@@ -43,7 +44,7 @@ impl ValidationContext {
     }
 }
 
-/// Run F1–F16 and return the first violation as `InvalidInput`. The detail is
+/// Run F1–F17 and return the first violation as `InvalidInput`. The detail is
 /// `{reason, rule, step, field, message}`. `reason` is `flow_invalid`, except
 /// `skipped_capture` (F11) and `flow_needs_session` (F12). `step` is null
 /// for a flow-level field, and `field` is relative to the step otherwise.
@@ -57,6 +58,7 @@ pub fn validate(assembled: &AssembledFlow, context: &ValidationContext) -> Resul
         uses: BTreeMap::new(),
     };
     validator.structure()?;
+    strict_flow(&assembled.flow, &assembled.skip)?;
     validator.names()?;
     validator.flow_fields()?;
     for (index, step) in assembled.flow.steps.iter().enumerate() {
@@ -96,6 +98,7 @@ const VERDICT_FIELDS: &[&str] = &[
     "findings",
     "next",
     "created",
+    "version",
 ];
 /// §4.4: the `review` variable inside `review_loop`.
 const REVIEW_FIELDS: &[&str] = &[
@@ -107,6 +110,10 @@ const REVIEW_FIELDS: &[&str] = &[
     "verdict_path",
     "status",
     "blocking",
+    "evidence",
+    "version",
+    "diff",
+    "base",
 ];
 
 fn valid_var(name: &str) -> bool {
@@ -354,6 +361,15 @@ impl<'a> Validator<'a> {
             lock_name(at, lock)?;
         }
         if let Some(wait_until) = &flow.wait_until {
+            if flow.strict_publish.is_some()
+                && let Some(label) = shell_refusal(&wait_until.command, true)
+            {
+                return Err(at.fail(
+                    "F15",
+                    "wait_until.command",
+                    format!("cannot run git-strata {label} during a strict pre-wait"),
+                ));
+            }
             if wait_until.command.trim().is_empty() {
                 return Err(at.fail("F8", "wait_until.command", "must not be empty"));
             }
@@ -387,6 +403,11 @@ impl<'a> Validator<'a> {
         }
         if let Some(repo) = &flow.repo {
             self.known_repo(at, "repo", repo)?;
+        }
+        if let Some(strict) = &flow.strict_publish {
+            for repo in strict.paths.keys() {
+                self.step_repo(at, "strict_publish.paths", repo)?;
+            }
         }
         self.env(at, Phase::Flow, "env", &flow.env)?;
         self.webhooks()
@@ -537,7 +558,10 @@ impl<'a> Validator<'a> {
                 return Err(at.fail("F12", "repos", format!("`{repo}` is listed twice")));
             }
         }
-        if step.gate.is_some() && step.repos.is_none() && self.flow.named_repos().is_empty() {
+        if step.gate == Some(Gate::Deps)
+            && step.repos.is_none()
+            && self.flow.named_repos().is_empty()
+        {
             return Err(at.fail(
                 "F12",
                 "repos",
@@ -742,7 +766,11 @@ impl<'a> Validator<'a> {
                 _ => return Ok(()),
             };
             let first = path.split('.').next().unwrap_or_default();
-            if !fields.contains(&first) {
+            if !fields.contains(&first)
+                || (root == "review"
+                    && self.flow.strict_publish.is_none()
+                    && matches!(first, "evidence" | "version" | "diff" | "base"))
+            {
                 return Err(at.fail("F6", field, format!("`{root}` has no field `{first}`")));
             }
         }
@@ -751,6 +779,7 @@ impl<'a> Validator<'a> {
 
     /// F15 over every command a step can run.
     fn guards(&self, at: At, step: &Step) -> Result<()> {
+        let strict = self.flow.strict_publish.is_some();
         let refuse = |field: &str, label: &str| {
             at.fail(
                 "F15",
@@ -758,14 +787,16 @@ impl<'a> Validator<'a> {
                 format!("`git-strata {label}` is not allowed in a flow"),
             )
         };
-        if let Some(label) = argv_refusal(step.command.as_deref(), step.args.as_deref()) {
+        if let Some(label) = argv_refusal(step.command.as_deref(), step.args.as_deref(), strict) {
             return Err(refuse("args", label));
         }
         for (field, inner) in inner_commands(step) {
-            if let Some(label) = argv_refusal(inner.command.as_deref(), inner.args.as_deref()) {
+            if let Some(label) =
+                argv_refusal(inner.command.as_deref(), inner.args.as_deref(), strict)
+            {
                 return Err(refuse(&format!("{field}.args"), label));
             }
-            if let Some(label) = inner.run.as_deref().and_then(shell_refusal) {
+            if let Some(label) = inner.run.as_deref().and_then(|s| shell_refusal(s, strict)) {
                 return Err(refuse(&format!("{field}.run"), label));
             }
         }
@@ -780,7 +811,7 @@ impl<'a> Validator<'a> {
                     ("verify".to_owned(), step.verify.as_deref()),
                 ]);
         for (field, source) in shells {
-            if let Some(label) = source.and_then(shell_refusal) {
+            if let Some(label) = source.and_then(|s| shell_refusal(s, strict)) {
                 return Err(refuse(&field, label));
             }
         }
@@ -911,7 +942,7 @@ fn command_form(at: At, step: &Step) -> Result<()> {
     if step.args.is_some() && step.command.is_none() {
         return Err(at.fail("F4", "args", "args requires command"));
     }
-    if step.gate.is_none() {
+    if step.gate != Some(Gate::Deps) {
         for (field, present) in [
             ("scope", step.scope.is_some()),
             ("repos", step.repos.is_some()),
@@ -932,6 +963,92 @@ fn command_form(at: At, step: &Step) -> Result<()> {
     Ok(())
 }
 
+/// A protected step cannot disappear through a skipped capture, a condition,
+/// or an after-human shortcut. Check the frozen shape again on resume.
+pub(crate) fn strict_flow(flow: &Flow, skip: &BTreeSet<String>) -> Result<()> {
+    let bad = |why: &str| At::FLOW.fail("F17", "strict_publish", why);
+    let Some(strict) = &flow.strict_publish else {
+        if flow.steps.iter().any(|s| s.gate == Some(Gate::Publish)) {
+            return Err(bad("gate publish requires strict_publish"));
+        }
+        return Ok(());
+    };
+    let review = strict.review_index();
+    let selected = |repo: Option<&RepoName>| {
+        repo.or(flow.repo.as_ref())
+            .is_some_and(|r| strict.paths.contains_key(r))
+    };
+    if strict.paths.is_empty()
+        || strict.paths.values().any(|paths| {
+            paths.is_empty()
+                || paths.iter().collect::<BTreeSet<_>>().len() != paths.len()
+                || paths.iter().any(|p| p.as_str().contains('\0'))
+        })
+    {
+        return Err(bad(
+            "give each repo a nonempty list of distinct relative paths",
+        ));
+    }
+    if review == 0 || flow.steps.len() < review + 2 {
+        return Err(bad(
+            "expected required tests, one review loop and a publish gate",
+        ));
+    }
+    for (i, step) in flow.steps.iter().enumerate() {
+        if (i == review) != step.review_loop.is_some()
+            || (i == review + 1) != (step.gate == Some(Gate::Publish))
+        {
+            return Err(bad(
+                "place one review loop and gate publish directly after the required tests",
+            ));
+        }
+        if i > review + 1 {
+            continue;
+        }
+        command_form(
+            At {
+                step: Some((i, &step.name)),
+            },
+            step,
+        )?;
+        if skip.contains(&step.name)
+            || step.when.is_some()
+            || step.after_human != AfterHuman::Rerun
+            || step.capture.is_some()
+            || !step.capture_after.is_empty()
+            || step.verify.is_some()
+        {
+            return Err(bad(
+                "required tests, review and publish cannot be skipped, conditional, captured or assumed done",
+            ));
+        }
+        if i < review
+            && (step.name != strict.tests[i]
+                || step.gate.is_some()
+                || !selected(step.repo.as_ref()))
+        {
+            return Err(bad(
+                "start with the named test commands in order, each in a selected repo",
+            ));
+        }
+        if step.cwd.is_some()
+            || inner_commands(step).any(|(_, cmd)| {
+                cmd.cwd.is_some() || !selected(cmd.repo.as_ref().or(step.repo.as_ref()))
+            })
+        {
+            return Err(bad(
+                "use a selected repo for tests, review and fix, with no cwd override",
+            ));
+        }
+        if step.gate == Some(Gate::Publish) && (step.lock.is_some() || step.idempotent) {
+            return Err(bad(
+                "use a flow lock for publishing and leave the publish gate non-idempotent",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn clip(text: &str) -> String {
     match text.char_indices().nth(PATTERN_CHARS) {
         Some((end, _)) => format!("{}…", &text[..end]),
@@ -944,7 +1061,7 @@ fn clip(text: &str) -> String {
 
 /// The refused combinations in a git-strata argv after the program name.
 /// Global flags may precede the subcommand; only `--timeout` takes a value.
-fn refused(args: &[&str]) -> Option<&'static str> {
+fn refused(args: &[&str], strict: bool) -> Option<&'static str> {
     let mut positional = Vec::new();
     let mut discard = false;
     let mut words = args.iter();
@@ -958,6 +1075,9 @@ fn refused(args: &[&str]) -> Option<&'static str> {
         }
     }
     match positional.as_slice() {
+        ["publish", "status", ..] => None,
+        ["publish", ..] if strict => Some("publish"),
+        ["push", ..] if strict => Some("push"),
         ["rm", ..] if discard => Some("rm --discard"),
         ["daemon", "start", ..] => Some("daemon start"),
         ["daemon", "stop", ..] => Some("daemon stop"),
@@ -975,7 +1095,11 @@ fn is_strata(word: &str) -> bool {
 
 /// Argv mode. Each element is one word, so a prompt that merely mentions a
 /// command is not refused. A shell's `-c` script is scanned as shell text.
-fn argv_refusal(command: Option<&str>, args: Option<&[String]>) -> Option<&'static str> {
+fn argv_refusal(
+    command: Option<&str>,
+    args: Option<&[String]>,
+    strict: bool,
+) -> Option<&'static str> {
     let command = command?;
     let args = args.unwrap_or_default();
     let shell = matches!(
@@ -988,7 +1112,10 @@ fn argv_refusal(command: Option<&str>, args: Option<&[String]>) -> Option<&'stat
             .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('c'))
     {
         let scripts = args.iter().filter(|arg| !arg.starts_with('-'));
-        if let Some(label) = scripts.map(String::as_str).find_map(shell_refusal) {
+        if let Some(label) = scripts
+            .map(String::as_str)
+            .find_map(|s| shell_refusal(s, strict))
+        {
             return Some(label);
         }
     }
@@ -997,14 +1124,14 @@ fn argv_refusal(command: Option<&str>, args: Option<&[String]>) -> Option<&'stat
         .map(substitute_strata_bin)
         .collect();
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    invocation_refusal(&words)
+    invocation_refusal(&words, strict)
 }
 
 /// Scan shell text by words. Each simple command (split at `;`, `&`, `|`,
 /// newlines, parentheses and backquotes) is searched as in argv mode.
 /// Quotes are dropped rather than parsed, so a quoted nested command is
 /// scanned too; so is a comment or an `echo`, which errs on the safe side.
-fn shell_refusal(source: &str) -> Option<&'static str> {
+fn shell_refusal(source: &str, strict: bool) -> Option<&'static str> {
     let text = substitute_strata_bin(source);
     let separators = |c: char| matches!(c, ';' | '&' | '|' | '\n' | '(' | ')' | '`');
     text.split(separators).find_map(|segment| {
@@ -1014,13 +1141,13 @@ fn shell_refusal(source: &str) -> Option<&'static str> {
             .filter(|word| !word.is_empty())
             .collect();
         let words: Vec<&str> = words.iter().map(String::as_str).collect();
-        invocation_refusal(&words)
+        invocation_refusal(&words, strict)
     })
 }
 
 /// Find a git-strata invocation (`git-strata`, a path ending in it,
 /// `{{ strata_bin }}` or `git strata`) followed by a refused combination.
-fn invocation_refusal(words: &[&str]) -> Option<&'static str> {
+fn invocation_refusal(words: &[&str], strict: bool) -> Option<&'static str> {
     words.iter().enumerate().find_map(|(i, &word)| {
         let rest = if is_strata(word) {
             Some(&words[i + 1..])
@@ -1029,7 +1156,7 @@ fn invocation_refusal(words: &[&str]) -> Option<&'static str> {
         } else {
             None
         };
-        rest.and_then(refused)
+        rest.and_then(|args| refused(args, strict))
     })
 }
 

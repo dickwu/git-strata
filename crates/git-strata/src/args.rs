@@ -670,7 +670,7 @@ pub struct WebhookEmitArgs {
     /// Follow-up command (not executed)
     #[arg(long, value_name = "COMMAND")]
     pub resume: Option<String>,
-    /// Project verdict.json (v1, at most 2048 bytes); its run_id, if present, must match --run
+    /// Project verdict.json (at most 2048 bytes). Its run_id must agree with --run
     #[arg(long, value_name = "PATH")]
     pub verdict_file: Option<String>,
     #[arg(long, value_name = "TEXT", conflicts_with = "summary_file")]

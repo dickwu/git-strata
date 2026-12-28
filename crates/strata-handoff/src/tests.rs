@@ -94,6 +94,10 @@ fn strict_reviews_require_the_full_version_and_leave_v1_unbound() {
             .version
             .is_none()
     );
+    request["version"] = Value::Null;
+    verdict["version"] = Value::Null;
+    assert!(ReviewRequest::decode(request.to_string().as_bytes()).is_err());
+    assert!(ReviewVerdict::decode(verdict.to_string().as_bytes()).is_err());
     for doc in [&mut request, &mut verdict] {
         doc["schema_version"] = json!(2);
     }

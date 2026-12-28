@@ -20,17 +20,17 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::json;
 use strata_handoff::layout::{OUTPUT, StepPaths, VERDICT, step_dir_name};
 use strata_handoff::{
-    HandoffFile, Input, InputKind, Layout, SCHEMA_VERSION as HANDOFF_SCHEMA, StepExpects,
-    StepInput, StepStatus, StepVerdict, StepVerdictStatus, io_error,
+    CandidateVersion, HandoffFile, Input, InputKind, Layout, SCHEMA_VERSION as HANDOFF_SCHEMA,
+    StepExpects, StepInput, StepStatus, StepVerdict, StepVerdictStatus, io_error,
 };
-use strata_types::{Code, RepoName, RunId, SessionId, StrataError, serde_rfc3339};
+use strata_types::{BlobId, Code, PlanId, RepoName, RunId, SessionId, StrataError, serde_rfc3339};
 
 use crate::cutoff::{Clock, Cutoff, CutoffCheck, check_cutoff, step_cutoff};
 use crate::envelope::{HumanGate, Judged, StepError, judge, parse_envelope};
@@ -42,8 +42,8 @@ use crate::run::{
 };
 use crate::template::{render_env, shell_quote, single_quote};
 use crate::{
-    ErrorPolicy, FailureAction, Flow, Reason, Result, RunState, Step, When, render_raw,
-    render_shell, scan_template,
+    ErrorPolicy, FailureAction, Flow, Gate, Reason, Result, RunState, Step, StrictPublish, When,
+    render_raw, render_shell, scan_template,
 };
 
 mod cancel;
@@ -51,8 +51,10 @@ mod gate;
 mod prewait;
 mod queue;
 mod review;
+mod strict;
 
 pub use cancel::{cancel_offline, step_still_running};
+pub use strict::{Plan, PlanState};
 
 /// How often a busy named lock is asked for again (§4.9).
 pub const LOCK_RETRY: Duration = Duration::from_secs(5);
@@ -87,6 +89,22 @@ pub trait Host {
     /// One proposal in any state, to follow a replacement; `None` if there
     /// is no such proposal.
     fn proposal(&mut self, id: u64) -> Result<Option<Proposal>>;
+
+    /// Capture the source session once per strict round.
+    fn prepare_plan(&mut self, session: &SessionId, request: &StrictPublish) -> Result<Plan>;
+    /// Fetch the pinned trees and verify the selectors, source and plan status.
+    fn fetch_plan(
+        &mut self,
+        id: &PlanId,
+        session: &SessionId,
+        request: &StrictPublish,
+    ) -> Result<Plan>;
+    /// Export the exact git trees into a new private root and fingerprint them.
+    fn materialize(&mut self, plan: &Plan, root: &Path) -> Result<BlobId>;
+    /// Re-read the isolated inputs without trusting any state saved by a child.
+    fn verify_candidate(&mut self, root: &Path, version: &CandidateVersion) -> Result<()>;
+    /// Run the original plan through the normal confirmation and claim gates.
+    fn execute_plan(&mut self, id: &PlanId, after_human: bool) -> Result<()>;
 }
 
 /// A dependency proposal, as much of it as `gate: "deps"` needs (§4.11).
@@ -322,6 +340,7 @@ pub fn start(
     file.ticket = new.ticket;
     file.skip = new.skip;
     file.vars = flow.vars.clone();
+    strict::initialize(flow, &mut file)?;
     let store = RunStore::create(&context.layout, &lock, file)?;
     let mut runner = Runner::new(engine, context, flow, store, lock);
     if runner.take_flow_lock()? && runner.prewait()? {
@@ -357,6 +376,7 @@ pub fn prepare_detached(
     file.ticket = new.ticket;
     file.skip = new.skip;
     file.vars = flow.vars.clone();
+    strict::initialize(flow, &mut file)?;
     let store = RunStore::create(layout, &lock, file)?;
     Ok(store.file().clone())
 }
@@ -372,6 +392,7 @@ pub fn run_detached(engine: &mut Engine<'_>, context: &Context, flow: &Flow) -> 
     if store.file().state.is_terminal() {
         return Ok(store.file().clone());
     }
+    strict::check_progress(flow, store.file())?;
     let mut runner = Runner::new(engine, context, flow, store, lock);
     if is_cancel_requested(&context.layout) {
         runner.cancel(None, |_| {})?;
@@ -442,6 +463,16 @@ pub fn resume(
         )
         .with_detail(json!({"reason": "flow_resume_step", "step": file.cursor.name})));
     }
+    if !options.abort {
+        strict::check_progress(flow, file)?;
+        if options.skip.is_some() && strict::protected(flow, file.cursor.step) {
+            return Err(StrataError::new(
+                Code::InvalidInput,
+                "a required strict step cannot be skipped",
+            )
+            .with_detail(json!({"reason":"flow_resume_step", "step": file.cursor.name})));
+        }
+    }
     let mut runner = Runner::new(engine, context, flow, store, lock);
     runner.flush()?;
     runner.resume(&options)?;
@@ -478,7 +509,7 @@ struct StepFailure {
 }
 
 enum Attempted {
-    /// The run left `running`, or the step finished.
+    /// The run stopped, the step finished or a strict round restarted.
     Settled,
     /// Run the next attempt at once (`plan_changed`).
     Again,
@@ -513,8 +544,8 @@ struct Runner<'r, 'a> {
     resumed: Option<Reason>,
     /// On the rerun after a human gate (§4.11): the gate it stopped at.
     gate_rerun: Option<Reason>,
-    /// The step stopped at a human gate before this resume, so `NoCommit`
-    /// completes it.
+    /// The step stopped at a human gate before this resume. Only ordinary
+    /// commands may treat a subsequent `NoCommit` as completion.
     after_human: bool,
     /// The automatic rerun after `plan_changed` was used.
     plan_rerun: bool,
@@ -622,14 +653,19 @@ impl<'r, 'a> Runner<'r, 'a> {
             return self.complete();
         };
         let name = next.name.clone();
+        let protected = strict::protected(self.flow, index + 1);
         self.update(|file| {
             file.cursor = Cursor {
                 step: index + 1,
                 name,
-                attempt: 1,
+                attempt: if protected {
+                    strict::next_attempt(file, index + 1)
+                } else {
+                    1
+                },
                 phase: Phase::Pending,
                 pgid: None,
-                review_round: None,
+                review_round: file.cursor.review_round.filter(|_| protected),
             };
         })
     }
@@ -765,10 +801,15 @@ impl<'r, 'a> Runner<'r, 'a> {
     // ----- one attempt -----------------------------------------------------
 
     fn attempt(&mut self, index: u8, step: &Step, attempt: u32) -> Result<Attempted> {
+        if strict::protected(self.flow, index)
+            && let Some(result) = self.strict_before(index, step, attempt)?
+        {
+            return Ok(result);
+        }
         if let Some(review) = &step.review_loop {
             return self.review_attempt(index, step, review, attempt);
         }
-        if step.gate.is_some() {
+        if step.gate == Some(Gate::Deps) {
             return self.deps_gate(index, step, attempt);
         }
         let paths = match self.step_files(index, step, attempt) {
@@ -893,14 +934,21 @@ impl<'r, 'a> Runner<'r, 'a> {
             return Err(e);
         }
 
+        let protected = strict::protected(self.flow, index);
         let envelope = parse_envelope(&outcome.stdout_tail);
-        let gate_rerun = self.gate_rerun.take();
-        match judge(
+        let judged = judge(
             &outcome,
             envelope.as_ref(),
             prepared.envelope_required,
-            self.after_human,
-        ) {
+            self.after_human && !protected,
+        );
+        if protected
+            && let Some(result) = self.check_command_inputs(index, attempt, &outcome, &judged)?
+        {
+            return Ok(result);
+        }
+        let gate_rerun = self.gate_rerun.take();
+        match judged {
             Judged::Interrupted => {
                 let unknown = outcome.pgid.is_some();
                 let exit = exit_code(&outcome);
@@ -1239,6 +1287,15 @@ impl<'r, 'a> Runner<'r, 'a> {
         let label = dir_label(index, &step.name);
         let cwd = prepared.spec.cwd.to_string_lossy();
         let (command, resume, see, summary) = match gate.reason {
+            Reason::OutcomeUnknown if strict::protected(self.flow, index) => (
+                "git-strata status".to_owned(),
+                None,
+                Some(self.status_command()),
+                format!(
+                    "inspect the unknown outcome of step {label} before resuming with --rerun {}",
+                    step.name
+                ),
+            ),
             Reason::OutcomeUnknown => (
                 "git-strata status".to_owned(),
                 None,
@@ -1442,11 +1499,14 @@ impl<'r, 'a> Runner<'r, 'a> {
                     file.locks.retain(|l| l.scope == LockScope::Flow);
                 })?;
             } else if unknown {
-                let summary = format!(
-                    "the runner stopped while step {} was running; inspect it, then resume with --rerun {1} or --skip {1}",
+                let mut summary = format!(
+                    "the runner stopped while step {} was running. Inspect it, then resume with --rerun {}",
                     dir_label(index, &step.name),
                     step.name
                 );
+                if !strict::protected(flow, index) {
+                    summary.push_str(&format!(" or --skip {}", step.name));
+                }
                 let action = ActionRequired {
                     gate: Some("inspect".into()),
                     command: Some(self.status_command()),
@@ -1538,13 +1598,16 @@ impl<'r, 'a> Runner<'r, 'a> {
             let must_choose = stopped_for.is_some_and(Reason::needs_choice)
                 || (phase == Phase::Running && !step.idempotent);
             if must_choose && options.rerun.is_none() && options.skip.is_none() {
-                return Err(StrataError::new(
-                    Code::InvalidInput,
-                    "the step's outcome is unknown; resume with --rerun or --skip",
-                )
-                .with_detail(json!({
-                    "reason": "flow_resume_choice", "run_id": self.run_id(), "step": step.name,
-                })));
+                let message = if strict::protected(flow, index) {
+                    "the outcome is unknown. Inspect it before using --rerun on this required step"
+                } else {
+                    "the step's outcome is unknown; resume with --rerun or --skip"
+                };
+                return Err(
+                    StrataError::new(Code::InvalidInput, message).with_detail(json!({
+                        "reason": "flow_resume_choice", "run_id": self.run_id(), "step": step.name,
+                    })),
+                );
             }
             let skip = options.skip.is_some();
             let rerun = options.rerun.is_some() || phase == Phase::Running;
@@ -1856,6 +1919,7 @@ impl<'r, 'a> Runner<'r, 'a> {
         let ended = timestamp(self.engine.clock.now());
         let reason = reason.map(str::to_owned);
         let name = step.name.clone();
+        let protected = strict::protected(self.flow, index);
         let change = move |file: &mut RunFile| {
             file.vars.extend(captured);
             if verdict.is_some() {
@@ -1864,7 +1928,9 @@ impl<'r, 'a> Runner<'r, 'a> {
             file.cursor.phase = Phase::Done;
             file.cursor.pgid = None;
             file.locks.retain(|l| l.scope == LockScope::Flow);
+            let evidence = file.evidence.clone().filter(|_| protected);
             let record = record_mut(file, index, &name);
+            record.evidence = evidence;
             record.status = StepStatus::Ok;
             record.reason = reason;
             record.exit = exit;
@@ -1969,6 +2035,15 @@ impl<'r, 'a> Runner<'r, 'a> {
     /// The variables a step's templates see (§4.4): the run's variables and
     /// captures, then every built-in, resolved now.
     fn step_vars(&mut self, index: u8, step: &Step) -> Result<BTreeMap<String, String>> {
+        self.command_vars(index, step, false)
+    }
+
+    fn command_vars(
+        &mut self,
+        index: u8,
+        step: &Step,
+        source_session: bool,
+    ) -> Result<BTreeMap<String, String>> {
         let context = self.context;
         let layout = &context.layout;
         let file = self.store.file();
@@ -2014,7 +2089,24 @@ impl<'r, 'a> Runner<'r, 'a> {
             "verdict",
             file.verdict.clone().unwrap_or_else(|| "{}".into()),
         );
-        match &step.repo {
+        let protected = strict::protected(self.flow, index);
+        let repo = step
+            .repo
+            .as_ref()
+            .or_else(|| self.flow.repo.as_ref().filter(|_| protected));
+        match repo {
+            Some(repo) if protected && !source_session => {
+                let e = file
+                    .evidence
+                    .as_ref()
+                    .ok_or_else(|| crate::run::corrupt("missing candidate inputs"))?;
+                let root = self.candidate_root(&e.version);
+                let inputs = root.join("inputs");
+                set("repo", repo.to_string());
+                set("session_dir", path(&inputs.join("src")));
+                set("repo_dir", path(&inputs.join("src").join(repo.as_str())));
+                set("repo_main", path(&inputs.join("base").join(repo.as_str())));
+            }
             Some(repo) => {
                 let paths = self.engine.host.repo_paths(repo)?;
                 vars.insert("repo".into(), repo.to_string());
@@ -2041,10 +2133,9 @@ impl<'r, 'a> Runner<'r, 'a> {
         paths: &StepPaths,
         vars: BTreeMap<String, String>,
     ) -> Result<Prepared> {
-        let workspace = step
-            .repo
-            .as_ref()
-            .and_then(|_| vars.get("repo_dir"))
+        let workspace = vars
+            .get("repo_dir")
+            .filter(|p| !p.is_empty())
             .map(PathBuf::from);
         let default_cwd = workspace
             .clone()
@@ -2086,7 +2177,32 @@ impl<'r, 'a> Runner<'r, 'a> {
                 ));
             }
         };
-        let env = self.child_env(index, step, &vars)?;
+        let mut env = self.child_env(index, step, &vars)?;
+        if strict::protected(self.flow, index)
+            && let Some(e) = &self.file().evidence
+        {
+            let root = self.candidate_root(&e.version);
+            if let Some(repo) = vars.get("repo") {
+                env.insert("STRATA_REPO".into(), repo.clone());
+            }
+            if cwd.starts_with(root.join("inputs")) {
+                let out = root.join("out");
+                for key in [
+                    "STRATA_FLOW_OUTPUT_DIR",
+                    "TMPDIR",
+                    "TMP",
+                    "TEMP",
+                    "CARGO_TARGET_DIR",
+                ] {
+                    env.insert(key.into(), out.to_string_lossy().into_owned());
+                }
+                env.insert(
+                    "STRATA_FLOW_DIFF".into(),
+                    root.join("inputs/diff.json").to_string_lossy().into_owned(),
+                );
+                env.insert("STRATA_FLOW_PLAN_ID".into(), e.version.plan_id.to_string());
+            }
+        }
         let defaults = &self.flow.defaults;
         let spec = Spec {
             program,
@@ -2158,6 +2274,7 @@ fn record_mut<'f>(file: &'f mut RunFile, index: u8, name: &str) -> &'f mut StepR
             file.steps.insert(
                 at,
                 StepRecord {
+                    evidence: None,
                     index,
                     name: name.to_owned(),
                     status: StepStatus::Pending,

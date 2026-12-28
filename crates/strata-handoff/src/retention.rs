@@ -308,7 +308,11 @@ fn check_flow(run: &Layout, state: RunState, dry_run: bool) -> Check<Option<File
         return Err(InvalidFlow);
     }
     let header: FlowHeader = serde_json::from_slice(&bytes).map_err(|_| InvalidFlow)?;
-    if header.schema_version != SCHEMA_VERSION || header.run_id != *run.run_id() {
+    if !matches!(
+        header.schema_version,
+        SCHEMA_VERSION | crate::EVIDENCE_SCHEMA
+    ) || header.run_id != *run.run_id()
+    {
         return Err(InvalidFlow);
     }
     match header.state.as_str() {

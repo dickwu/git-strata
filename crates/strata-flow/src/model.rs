@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strata_handoff::Retention;
-use strata_types::{RepoName, WebhookName};
+use strata_types::{RepoName, RepoPath, WebhookName};
 
 pub const SCHEMA_VERSION: u64 = 1;
 
@@ -38,7 +38,29 @@ pub struct Flow {
     /// before step 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_until: Option<WaitUntil>,
+    /// Run the named tests and review on one strict publish plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_publish: Option<StrictPublish>,
     pub steps: Vec<Step>,
+}
+
+/// The selectors belong to the run's source session. Each round checkpoints
+/// exactly these paths. The tests, review loop and publish gate are consecutive.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StrictPublish {
+    pub paths: BTreeMap<RepoName, Vec<RepoPath>>,
+    pub tests: Vec<String>,
+}
+
+impl StrictPublish {
+    pub(crate) fn review_index(&self) -> usize {
+        self.tests.len()
+    }
+
+    pub(crate) fn protects(&self, index: u8) -> bool {
+        usize::from(index) <= self.review_index() + 2
+    }
 }
 
 /// Flow-level `wait_until`: poll a shell command until it exits 0 and stays
@@ -194,6 +216,9 @@ impl Flow {
     pub fn named_repos(&self) -> Vec<RepoName> {
         let mut repos = std::collections::BTreeSet::new();
         repos.extend(self.repo.iter().cloned());
+        if let Some(strict) = &self.strict_publish {
+            repos.extend(strict.paths.keys().cloned());
+        }
         for step in &self.steps {
             repos.extend(step.repo.iter().cloned());
             if let Some(review) = &step.review_loop {
@@ -236,6 +261,7 @@ pub struct ReviewCommand {
 #[serde(rename_all = "snake_case")]
 pub enum Gate {
     Deps,
+    Publish,
 }
 
 /// `gate: "deps"`'s `scope` (§4.11).

@@ -367,6 +367,14 @@ fn review_version(schema: u64, version: Option<&CandidateVersion>, reason: &str)
     }
 }
 
+// Omitted on v1. An explicit null must not turn a malformed v2 value into
+// an admissible legacy field.
+fn version_if_present<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<CandidateVersion>, D::Error> {
+    CandidateVersion::deserialize(d).map(Some)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRequest {
@@ -374,7 +382,11 @@ pub struct ReviewRequest {
     pub run_id: RunId,
     pub round: u8,
     pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "version_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub version: Option<CandidateVersion>,
     pub created: Timestamp,
     pub target: ReviewTarget,
@@ -455,7 +467,11 @@ pub struct ReviewVerdict {
     pub kind: VerdictKind,
     pub round: u8,
     pub scope: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "version_if_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub version: Option<CandidateVersion>,
     pub status: ReviewVerdictStatus,
     pub blocking: u64,

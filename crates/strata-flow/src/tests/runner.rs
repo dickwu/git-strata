@@ -829,6 +829,7 @@ fn stale(h: &Harness, pgid: Option<i32>) {
             f.cursor.phase = Phase::Running;
             f.cursor.pgid = pgid;
             f.steps.push(crate::run::StepRecord {
+                evidence: None,
                 index: 1,
                 name: "deploy".into(),
                 status: strata_handoff::StepStatus::Pending,

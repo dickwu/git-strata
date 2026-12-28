@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use strata_publish::strict::DROPPED;
-use strata_types::{Config, PlanId, RepoConfig, RepoName, StrataError};
+use strata_types::{Code, Config, PlanId, RepoConfig, RepoName, StrataError};
 
 use crate::args::PublishCmd;
 use crate::cmds::invalid;
@@ -16,7 +16,7 @@ use crate::rpc::Kind;
 use crate::tty::{Pins, require_tty_for, stderr_is_tty};
 use crate::{Result, confirm, show};
 
-const FEATURE: &str = "publish.strict_plan";
+pub(crate) const FEATURE: &str = "publish.strict_plan";
 
 /// `execution.steps`, in the order a run takes them.
 const STEPS: [&str; 5] = ["commit", "ref", "push", "rebase", "auto_close"];
@@ -45,14 +45,7 @@ pub(crate) fn prepare(
     } else {
         confirm::build_batch(&config, &confirm::parse_from(from)?)?
     };
-    strata_client::require_feature(&ctx.probe(None)?, FEATURE)?;
-    let group = confirm::checkpoint_batch(ctx, &batch)?;
-    let ask = json!({
-        "group": group,
-        "message": messages.message,
-        "message_for": messages.message_for,
-    });
-    let plan = ctx.call("publish_prepare", ask, Kind::Write)?;
+    let plan = capture(ctx, &batch, &messages)?;
     if stderr_is_tty() {
         say(&config, &plan);
         if let Some(id) = plan["plan_id"].as_str() {
@@ -68,18 +61,45 @@ pub(crate) fn prepare(
     }
 }
 
+pub(crate) fn capture(
+    ctx: &Ctx,
+    batch: &confirm::Batch,
+    messages: &strata_publish::message::Messages,
+) -> Result<Value> {
+    strata_client::require_feature(&ctx.probe(None)?, FEATURE)?;
+    let group = confirm::checkpoint_batch(ctx, batch)?;
+    let ask = json!({
+        "group": group,
+        "message": messages.message,
+        "message_for": messages.message_for,
+    });
+    ctx.call("publish_prepare", ask, Kind::Write)
+}
+
 /// `publish --plan ID`. A repo that still gets a push which a human confirms
 /// needs the terminal, exactly as for `publish --from`.
 pub(crate) fn execute(ctx: &Ctx, id: &str) -> Result<Envelope> {
-    let id = plan_id(id)?;
-    let plan = read(ctx, &id)?;
+    deliver(ctx, &plan_id(id)?, true)
+}
+
+/// A flow first pauses for a human, even when launched interactively.
+/// A terminal resume goes through the same TTY and daemon checks as --plan.
+pub(crate) fn deliver(ctx: &Ctx, id: &PlanId, interactive: bool) -> Result<Envelope> {
+    let plan = read(ctx, id)?;
     let config = ctx.config()?;
     let pins = ctx.pins();
     let front: Vec<&Value> = rows(&plan, "repos")
         .filter(|r| r["execution"]["state"] == "not_started" && asks(&config, &pins, r))
         .collect();
     if !front.is_empty() {
-        need_terminal(&plan, &id)?;
+        if !interactive {
+            return Err(StrataError::new(
+                Code::NotTty,
+                "resume the flow in a terminal to confirm this plan",
+            )
+            .with_detail(json!({"reason":"not_tty","plan":id})));
+        }
+        need_terminal(&plan, id)?;
     }
     for row in front {
         say_repo(&config, row);
@@ -122,7 +142,7 @@ fn need_terminal(plan: &Value, id: &PlanId) -> Result<()> {
     })
 }
 
-fn read(ctx: &Ctx, id: &PlanId) -> Result<Value> {
+pub(crate) fn read(ctx: &Ctx, id: &PlanId) -> Result<Value> {
     let mut call = ctx.begin_gated("publish_status", Kind::Read, None)?;
     strata_client::require_feature(&call.status, FEATURE)?;
     Ok(call.send(&json!({ "plan": id }))?)

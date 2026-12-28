@@ -24,7 +24,10 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use strata_handoff::layout::{DIR_MODE, step_dir_name, valid_step_name};
-use strata_handoff::{HandoffFile, Layout, Manifest, StepStatus, Timestamp, io_error};
+use strata_handoff::{
+    CandidateVersion, EVIDENCE_SCHEMA, HandoffFile, Layout, Manifest, StepStatus, Timestamp,
+    io_error,
+};
 use strata_types::{Code, RunId, SessionId, StrataError};
 
 use crate::cutoff::{Clock, LocalDate};
@@ -60,6 +63,9 @@ pub struct RunFile {
     /// The built-in `verdict`: the text of the latest `verdict.json` a step
     /// produced, or `None` before any.
     pub verdict: Option<String>,
+    /// Current strict round. Absent before preparation and during recapture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
     /// `--skip`.
     pub skip: BTreeSet<String>,
     pub locks: Vec<LockRecord>,
@@ -74,6 +80,16 @@ pub struct RunFile {
     /// resumed. Absent for every other run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<Queue>,
+}
+
+/// Copied onto a successful required step in the same write as its result.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evidence {
+    pub run_id: RunId,
+    pub round: u8,
+    pub scope: String,
+    pub version: CandidateVersion,
 }
 
 /// A run's place in the daemon's FIFO queue for the flow lock.
@@ -248,6 +264,8 @@ pub struct StepRecord {
     pub ended: Option<Timestamp>,
     /// `step.completed` for a milestone step.
     pub event: Option<StepEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,14 +463,24 @@ pub(crate) fn corrupt(message: &str) -> StrataError {
 }
 
 impl HandoffFile for RunFile {
+    const LATEST_VERSION: u64 = EVIDENCE_SCHEMA;
     /// The same limit as the manifest, so that handoff retention can read it.
     const MAX_BYTES: usize = Manifest::MAX_BYTES;
     const SCHEMA_REASON: &'static str = "flow_state";
     const SIZE_REASON: &'static str = "flow_state_size";
 
     fn validate(&self) -> Result<()> {
-        if self.schema_version != SCHEMA_VERSION {
+        if !matches!(self.schema_version, SCHEMA_VERSION | EVIDENCE_SCHEMA) {
             return Err(corrupt("flow state has an unexpected schema version"));
+        }
+        if let Some(e) = &self.evidence
+            && (self.schema_version != EVIDENCE_SCHEMA
+                || e.run_id != self.run_id
+                || e.version.repos.is_empty()
+                || !(1..=5).contains(&e.round)
+                || !strata_handoff::layout::valid_scope(&e.scope))
+        {
+            return Err(corrupt("invalid strict flow evidence"));
         }
         if !valid_step_name(&self.flow) || self.ticket.as_ref().is_some_and(|t| t.len() > 128) {
             return Err(corrupt("flow state has an invalid flow name or ticket"));
@@ -473,6 +501,8 @@ impl HandoffFile for RunFile {
             if record.index <= last
                 || record.index > 99
                 || !valid_step_name(&record.name)
+                || (record.evidence.is_some()
+                    && (record.evidence != self.evidence || record.status != StepStatus::Ok))
                 || !event_ok
             {
                 return Err(corrupt("flow state has an invalid step record"));
@@ -1045,6 +1075,7 @@ pub(crate) fn new_run_file_in_state(
         steps: Vec::new(),
         vars: BTreeMap::new(),
         verdict: None,
+        evidence: None,
         skip: BTreeSet::new(),
         locks: Vec::new(),
         wait: None,

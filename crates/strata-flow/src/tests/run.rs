@@ -233,6 +233,7 @@ fn milestone_events_share_the_sequence() {
     let seq = store
         .step_event(&clock, 1, |f| {
             f.steps.push(crate::run::StepRecord {
+                evidence: None,
                 index: 1,
                 name: "build".into(),
                 status: strata_handoff::StepStatus::Ok,

@@ -1045,9 +1045,10 @@ blocked. flow status needs no daemon.
 ";
 
 pub const FLOW_RUN_AFTER: &str = "ORDER
-  load, merge, --var/--skip, static checks (F1-F16); --dry-run stops here.
+  load, merge, --var/--skip, static checks (F1-F17); --dry-run stops here.
   Then feature checks (flow.lock for locks, flow.queue for --queue,
-  webhook.emit when hooks exist), <root>/handoff/RUN_ID/ with
+  webhook.emit for hooks, publish.strict_plan for strict_publish), then
+  <root>/handoff/RUN_ID/ with
   flow/resolved.json, the flow lock, the pre-wait, the steps.
   Progress goes to stderr; stdout is one envelope when the runner stops.
 
@@ -1101,10 +1102,12 @@ pub const FLOW_RESUME_AFTER: &str =
 Busy flow_running. A stale step whose process group is alive: Busy
 flow_step_still_running (pgid). A finished run: InvalidInput flow_finished.
 --rerun/--skip name the step the run stopped at; --abort ends it as failed.
+Strict tests, review and gate publish cannot be skipped. Resume a strict
+publish gate in a terminal to recheck and confirm the same plan.
 A run started with --queue waits its turn again, unless it still holds the
 lock. Outcomes are the same envelopes as flow run.
   git-strata flow resume r-k3q7xm2abc
-  git-strata flow resume r-k3q7xm2abc --skip publish
+  git-strata flow resume r-k3q7xm2abc --rerun test
 ";
 
 pub const FLOW_CANCEL_AFTER: &str =

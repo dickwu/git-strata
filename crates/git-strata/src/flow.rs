@@ -26,23 +26,24 @@ use strata_flow::run::{
     self as flow_run, LockState, NoNotifier, Notice, Notifier, Queue, RunFile, RunLock,
 };
 use strata_flow::runner::{
-    self, Context, Engine, Host, LockRequest, Locks, NewRun, NoLocks, Proposal, ProposalState,
-    QueueStatus, RepoPaths, Resume,
+    self, Context, Engine, Host, LockRequest, Locks, NewRun, NoLocks, Plan, Proposal,
+    ProposalState, QueueStatus, RepoPaths, Resume,
 };
 use strata_flow::{
-    AssembledFlow, Flow, Layers, RunState, Step, ValidationContext, WebhookOverride, render_raw,
-    render_shell, scan_template,
+    AssembledFlow, Flow, Layers, RunState, Step, StrictPublish, ValidationContext, WebhookOverride,
+    render_raw, render_shell, scan_template,
 };
 use strata_handoff::layout::{self, valid_step_name};
-use strata_handoff::{HandoffFile, Layout, io_error};
-use strata_types::{Code, Config, RepoName, RunId, SessionId, StrataError};
+use strata_handoff::{CandidateVersion, HandoffFile, Layout, io_error};
+use strata_types::{BlobId, Code, Config, PlanId, RepoName, RunId, SessionId, StrataError};
 
 use crate::args::{FlowCmd, FlowRunArgs};
 use crate::ctx::Ctx;
 use crate::envelope::Envelope;
 use crate::rpc::{self, CallError, Kind};
-use crate::{Result, handoff, interrupt, ro};
+use crate::{Result, handoff, interrupt, publish_plan, ro};
 
+mod candidate;
 mod detach;
 
 /// A layer file larger than this is refused rather than read.
@@ -345,6 +346,9 @@ fn read_layer(path: &Path) -> Result<Option<Value>> {
 /// config has any hook (§4.13). A lock cannot be done without, so it is
 /// refused up front rather than degraded.
 fn require_features(ctx: &Ctx, config: &Config, flow: &Flow, queue: bool) -> Result<()> {
+    if flow.strict_publish.is_some() {
+        crate::agent::require_feature(&ctx.paths.socket, publish_plan::FEATURE)?;
+    }
     if needs_locks(flow) {
         crate::agent::require_feature(&ctx.paths.socket, "flow.lock")?;
     }
@@ -465,13 +469,17 @@ fn finish(layout: &Layout, result: Result<RunFile>, before: u64) -> Result<Envel
 }
 
 fn data_of(layout: &Layout, file: &RunFile, before: u64) -> Value {
-    json!({
+    let mut data = json!({
         "run_id": file.run_id,
         "state": file.state.as_str(),
         "handoff_dir": layout.run_dir(),
         "step": file.cursor.name,
         "events": events(file, before),
-    })
+    });
+    if let Some(evidence) = &file.evidence {
+        data["plan_id"] = json!(evidence.version.plan_id);
+    }
+    data
 }
 
 /// The events this invocation recorded (seq after `before`), in order.
@@ -520,11 +528,21 @@ fn outcome(layout: &Layout, file: &RunFile, before: u64) -> Envelope {
         RunState::WaitingHuman => {
             let wait = file.wait.as_ref();
             let commands = wait.map(|w| w.commands.clone()).unwrap_or_default();
-            let error = StrataError::new(
-                Code::NotTty,
-                "the flow is waiting for a human; give them the command, then resume",
-            )
-            .with_detail(json!({
+            let strict = file.evidence.is_some() && file.cursor.review_round.is_some();
+            let inspect = strict && wait.is_some_and(|w| w.reason.needs_choice());
+            let resume = if inspect {
+                format!("{resume} --rerun {}", file.cursor.name)
+            } else {
+                resume
+            };
+            let message = if inspect {
+                "inspect the unknown outcome before rerunning the required step"
+            } else if strict && wait.and_then(|w| w.gate.as_deref()) == Some("publish") {
+                "resume the flow in a terminal to recheck and confirm the reviewed plan"
+            } else {
+                "the flow is waiting for a human; give them the command, then resume"
+            };
+            let error = StrataError::new(Code::NotTty, message).with_detail(json!({
                 "reason": "flow_waiting_human",
                 "run_id": run_id,
                 "gate": wait.and_then(|w| w.gate.clone()),
@@ -994,13 +1012,17 @@ fn run_entry(run: &Layout, file: &RunFile) -> Value {
         .steps
         .iter()
         .map(|r| {
-            json!({
+            let mut step = json!({
                 "index": r.index, "name": r.name, "status": r.status, "reason": r.reason,
                 "attempts": r.attempts, "exit": r.exit, "error": r.error,
-            })
+            });
+            if let Some(e) = &r.evidence {
+                step["plan_id"] = json!(e.version.plan_id);
+            }
+            step
         })
         .collect();
-    json!({
+    let mut entry = json!({
         "run_id": file.run_id,
         "flow": file.flow,
         "state": file.state.as_str(),
@@ -1030,7 +1052,12 @@ fn run_entry(run: &Layout, file: &RunFile) -> Value {
         "pending_events": file.transitions.iter().filter(|t| t.notify == Some(flow_run::Notify::Pending)).count(),
         "steps": steps,
         "locks": file.locks.iter().map(|l| json!({"name": l.name, "scope": l.scope, "state": l.state})).collect::<Vec<_>>(),
-    })
+    });
+    if file.schema_version == strata_handoff::EVIDENCE_SCHEMA {
+        entry["evidence"] = json!(file.evidence);
+        entry["step"]["review_round"] = json!(file.cursor.review_round);
+    }
+    entry
 }
 
 /// Whether a runner holds `flow/run.lock` (§4.12). Probes with a shared,
@@ -1103,9 +1130,21 @@ fn dry_run(ctx: &Ctx, config: &Config, loaded: &Loaded) -> Value {
             skipped.push(step.name.clone());
         }
         let mut vars = known.clone();
-        if let Some(repo) = &step.repo {
+        let protected = flow
+            .strict_publish
+            .as_ref()
+            .is_some_and(|s| i <= s.tests.len());
+        let repo = step
+            .repo
+            .as_ref()
+            .or_else(|| flow.repo.as_ref().filter(|_| protected));
+        if protected {
+            // No isolated checkout exists during a dry run.
+            vars.remove("session_dir");
+        }
+        if let Some(repo) = repo {
             vars.insert("repo".into(), repo.as_str().to_owned());
-            if let Some(rc) = config.repos.get(repo) {
+            if !protected && let Some(rc) = config.repos.get(repo) {
                 vars.insert("repo_main".into(), rc.path.to_string_lossy().into_owned());
             }
         }
@@ -1118,7 +1157,7 @@ fn dry_run(ctx: &Ctx, config: &Config, loaded: &Loaded) -> Value {
             "skip_reason": skip,
             "when": step.when,
             "lock": step.lock,
-            "repo": step.repo,
+            "repo": repo,
             "preview": preview(step, &vars),
             "cwd": step.cwd.as_deref().map(|c| preview_raw(c, &vars)),
         }));
@@ -1201,6 +1240,47 @@ struct CliHost<'a> {
 }
 
 impl Host for CliHost<'_> {
+    fn prepare_plan(&mut self, session: &SessionId, request: &StrictPublish) -> Result<Plan> {
+        let batch = request
+            .paths
+            .iter()
+            .map(|(repo, paths)| ((session.clone(), repo.clone()), paths.clone()))
+            .collect();
+        let data = publish_plan::capture(self.ctx, &batch, &Default::default())?;
+        candidate::plan(&data, session, request)
+    }
+
+    fn fetch_plan(
+        &mut self,
+        id: &PlanId,
+        session: &SessionId,
+        request: &StrictPublish,
+    ) -> Result<Plan> {
+        candidate::plan(&publish_plan::read(self.ctx, id)?, session, request)
+    }
+
+    fn materialize(&mut self, plan: &Plan, root: &Path) -> Result<BlobId> {
+        candidate::materialize(&self.config, plan, root)
+    }
+
+    fn verify_candidate(&mut self, root: &Path, version: &CandidateVersion) -> Result<()> {
+        candidate::verify(root, version)
+    }
+
+    fn execute_plan(&mut self, id: &PlanId, after_human: bool) -> Result<()> {
+        let reply = publish_plan::deliver(self.ctx, id, after_human)?;
+        if let Some(error) = reply.error {
+            return Err(error);
+        }
+        if !reply.ok || reply.data["plan_id"] != id.as_str() || reply.data["state"] != "done" {
+            return Err(StrataError::new(
+                Code::Unknown,
+                "strict publication did not report completion",
+            ));
+        }
+        Ok(())
+    }
+
     fn env_var(&self, name: &str) -> Option<String> {
         std::env::var(name).ok()
     }

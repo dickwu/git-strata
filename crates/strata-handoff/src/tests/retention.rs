@@ -87,8 +87,10 @@ fn only_absent_or_known_terminal_flow_allows_cleanup() {
     for state in ["waiting_human", "parked", "running", "queued"] {
         flow(1, state);
         check(SkipReason::FlowActive);
+        flow(2, state);
+        check(SkipReason::FlowActive);
     }
-    flow(2, "completed");
+    flow(3, "completed");
     check(SkipReason::InvalidFlow);
     flow(1, "unknown");
     check(SkipReason::InvalidFlow);
@@ -119,14 +121,17 @@ fn only_absent_or_known_terminal_flow_allows_cleanup() {
 
 #[test]
 fn every_final_flow_state_allows_cleanup() {
-    for state in ["completed", "failed", "canceled"] {
-        let (temp, run) = setup();
-        standalone(&run);
-        let now = close(&run) + DAY * 15;
-        let header = json!({"schema_version":1, "run_id":run.run_id(), "state":state, "seq":4});
-        fs::write(run.run_json(), header.to_string()).unwrap();
-        let report = sweep(temp.path(), now);
-        assert_eq!(report.pruned, [run.run_id().clone()], "{state}: {report:?}");
+    for version in [1, 2] {
+        for state in ["completed", "failed", "canceled"] {
+            let (temp, run) = setup();
+            standalone(&run);
+            let now = close(&run) + DAY * 15;
+            let header =
+                json!({"schema_version":version, "run_id":run.run_id(), "state":state, "seq":4});
+            fs::write(run.run_json(), header.to_string()).unwrap();
+            let report = sweep(temp.path(), now);
+            assert_eq!(report.pruned, [run.run_id().clone()], "{state}: {report:?}");
+        }
     }
 }
 

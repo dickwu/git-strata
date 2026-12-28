@@ -13,17 +13,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
-use strata_handoff::Layout;
-use strata_types::{Code, RepoName, RunId, StrataError};
+use strata_handoff::{CandidateVersion, Layout, RepoVersion};
+use strata_types::{BlobId, Code, PlanId, RepoName, RunId, SessionId, StrataError, TreeOid};
 
 use crate::cutoff::{Clock, LocalTime};
 use crate::exec::Limits;
 use crate::run::{Notice, Notifier, Queue, RunFile};
 use crate::runner::{
-    self, Context, Engine, Host, LockRequest, Locks, NewRun, Proposal, ProposalState, RepoPaths,
-    Resume,
+    self, Context, Engine, Host, LockRequest, Locks, NewRun, Plan, PlanState, Proposal,
+    ProposalState, RepoPaths, Resume,
 };
-use crate::{Flow, Result};
+use crate::{Flow, Result, StrictPublish};
 
 pub(super) const RUN_ID: &str = "r-abcdefgh23";
 
@@ -347,9 +347,107 @@ pub(super) struct FakeHost {
     pub(super) deps_down: bool,
     /// How many `repo_paths` calls fail before one succeeds.
     pub(super) repo_failures: usize,
+    pub(super) plans: Vec<Plan>,
+    pub(super) published: Vec<PlanId>,
+    pub(super) confirm: bool,
+    pub(super) unknown_after_commit: bool,
+}
+
+fn tree(value: &str) -> TreeOid {
+    TreeOid::try_from(value.repeat(40)).unwrap()
+}
+
+fn inputs(value: &str) -> BlobId {
+    BlobId::try_from(value.repeat(64)).unwrap()
+}
+
+impl FakeHost {
+    fn source(&self) -> String {
+        fs::read_to_string(self.workspace.join("file"))
+            .unwrap()
+            .trim()
+            .to_ascii_lowercase()
+    }
 }
 
 impl Host for FakeHost {
+    fn prepare_plan(&mut self, _: &SessionId, request: &StrictPublish) -> Result<Plan> {
+        let number = char::from(b'a' + self.plans.len() as u8);
+        let plan = Plan {
+            id: PlanId::try_from(format!("plan-aaaaaaa{number}")).unwrap(),
+            repos: request
+                .paths
+                .keys()
+                .map(|repo| {
+                    (
+                        repo.clone(),
+                        RepoVersion {
+                            base_tree: tree("0"),
+                            tree: tree(&self.source()),
+                        },
+                    )
+                })
+                .collect(),
+            state: PlanState::Ready,
+        };
+        self.plans.push(plan.clone());
+        Ok(plan)
+    }
+
+    fn fetch_plan(&mut self, id: &PlanId, _: &SessionId, _: &StrictPublish) -> Result<Plan> {
+        let plan = self
+            .plans
+            .iter()
+            .find(|p| p.id == *id)
+            .ok_or_else(|| StrataError::new(Code::Drift, "plan not found"))?;
+        if plan.repos.values().any(|r| r.tree != tree(&self.source())) {
+            return Err(StrataError::new(Code::Drift, "source changed")
+                .with_detail(json!({"reason":"plan_expired","why":"source_changed"})));
+        }
+        Ok(plan.clone())
+    }
+
+    fn materialize(&mut self, plan: &Plan, root: &Path) -> Result<BlobId> {
+        for repo in plan.repos.keys() {
+            let src = root.join("inputs/src").join(repo.as_str());
+            let base = root.join("inputs/base").join(repo.as_str());
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&base).unwrap();
+            fs::write(src.join("file"), self.source()).unwrap();
+            fs::write(base.join("file"), "0").unwrap();
+        }
+        fs::write(root.join("inputs/diff.json"), self.source()).unwrap();
+        fs::create_dir(root.join("out")).unwrap();
+        Ok(inputs(&self.source()))
+    }
+
+    fn verify_candidate(&mut self, root: &Path, version: &CandidateVersion) -> Result<()> {
+        for (repo, v) in &version.repos {
+            let file = root.join("inputs/src").join(repo.as_str()).join("file");
+            let value = fs::read_to_string(file).unwrap_or_default();
+            if value.len() != 1
+                || !matches!(value.as_str(), "a" | "b" | "c")
+                || tree(&value) != v.tree
+                || inputs(&value) != version.inputs
+            {
+                return Err(StrataError::new(Code::Drift, "candidate changed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn execute_plan(&mut self, id: &PlanId, after_human: bool) -> Result<()> {
+        if self.confirm && !after_human {
+            return Err(StrataError::new(Code::NotTty, "terminal required"));
+        }
+        self.published.push(id.clone());
+        self.plans.iter_mut().find(|p| p.id == *id).unwrap().state = PlanState::Done;
+        if self.unknown_after_commit {
+            return Err(StrataError::new(Code::Unknown, "lost reply"));
+        }
+        Ok(())
+    }
+
     fn env_var(&self, name: &str) -> Option<String> {
         self.env.get(name).cloned()
     }
@@ -460,6 +558,10 @@ impl Harness {
                 deps: Vec::new(),
                 deps_down: false,
                 repo_failures: 0,
+                plans: Vec::new(),
+                published: Vec::new(),
+                confirm: false,
+                unknown_after_commit: false,
             },
             interrupt: Arc::new(AtomicBool::new(false)),
             context,

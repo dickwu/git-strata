@@ -323,7 +323,8 @@ impl Runner<'_, '_> {
     /// environment. It gets the default step timeout, but no more than what
     /// is `left` of the wait.
     fn probe_spec(&mut self, wait: &crate::WaitUntil, left: Option<Duration>) -> Result<Spec> {
-        let mut vars = self.step_vars(1, &self.flow.steps[0])?;
+        // A strict flow has no plan until this wait succeeds.
+        let mut vars = self.command_vars(1, &self.flow.steps[0], true)?;
         let mut templates = std::iter::once(&wait.command).chain(self.flow.env.values());
         if !vars.contains_key("origin_head")
             && templates.any(|t| super::names_root(t, "origin_head"))

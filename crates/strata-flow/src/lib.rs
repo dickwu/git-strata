@@ -1,6 +1,6 @@
 //! Declarative flows. [`assemble`] merges partial JSON documents before decoding
 //! a [`Flow`]. [`scan_template`] and [`When::parse`] expose references without
-//! requiring their values. [`validate`] applies the load-time rules F1–F16.
+//! requiring their values. [`validate`] applies the load-time rules F1–F17.
 //! [`exec::run`] executes one attempt of an already rendered command.
 //! [`runner::start`] and [`runner::resume`] drive a run through the state
 //! machine ([`RunState`]), persisting it in `flow/run.json` ([`run`]).
