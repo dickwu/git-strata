@@ -391,6 +391,14 @@ def corpus(sock, session, other, checkpoint, client, features):
         assert plan["state"] == "not_started" and plan["validity"]["ok"] is True, plan
         assert [row["repo"] for row in plan["repos"]] == ["tool"], plan
         assert data(call("publish_status", plan=plan["plan_id"]))["repos"] == plan["repos"]
+        assert "group_validation" not in plan, plan
+        if "publish.validate_group" in features:
+            checked = data(rpc(sock, "publish_prepare", {"group": group, "validate_group": True}, client))
+            report = checked["group_validation"]
+            assert report["repos"][0]["tree"] == plan["repos"][0]["tree"], report
+            assert report["repos"][0]["status"] == "not_configured", report
+            shown = data(rpc(sock, "publish_status", {"plan": checked["plan_id"]}, client))
+            assert shown["group_validation"] == report, shown
         error(call("publish_execute"), "InvalidInput", "no_such_plan")
     else:
         for name in ("publish_prepare", "publish_execute", "publish_status"):

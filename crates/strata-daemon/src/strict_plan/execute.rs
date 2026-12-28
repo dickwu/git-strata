@@ -56,6 +56,13 @@ fn run(srv: &Server<'_, '_>, plan: &PublishPlan) -> Result<Value> {
         let checked = srv.with_verify_ctx(repo, |ctx| strict::verify(ctx, &run));
         checked.map_err(|e| failed(e, repo, Vec::new()))?;
     }
+    if let Some(first) = open.first()
+        && plan.repos.iter().any(|r| r.validation.is_some())
+    {
+        writing();
+        srv.with_verify_ctx(first, |ctx| strict::group::recheck(ctx, plan, &done))
+            .map_err(|e| failed(e, first, Vec::new()))?;
+    }
     let mut published = Vec::new();
     for repo in open {
         let run = Run {

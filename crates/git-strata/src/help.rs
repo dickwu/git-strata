@@ -472,7 +472,8 @@ Check data.switched.kind. For skipped with code OpenFiles, inspect detail.reason
     gate_brief!("deps approve always needs a TTY + Touch ID; propose does not.")
 );
 
-pub const PUBLISH: &str = "Checkpoint each --from batch and commit its current content to the repo's publish branch. Earlier commits survive a later repo's failure.";
+pub const PUBLISH: &str =
+    "Checkpoint and publish the selected paths. A later failure keeps earlier commits.";
 
 pub const PUBLISH_AFTER: &str = concat!(
     "EXAMPLES
@@ -1160,10 +1161,13 @@ const ERRORS_PUBLISH: &str = concat!(
 "
 );
 const PUBLISH_PLANS: &str = "PUBLISH PLANS (review first, then publish exactly that)
-  1. git-strata publish --prepare --from S:PATH [-m TEXT]
+  1. git-strata publish --prepare [--validate-group] --from S:PATH [-m TEXT]
      Pins what this publish would commit: data.plan_id, and per repo the files,
      the target (target.base), the candidate tree (tree), its diff, the message,
-     the settings and the checks. Nothing is committed, checked or pushed.
+     the settings and the checks. No commit or push. Checks run only with
+     --validate-group (requires publish.validate_group). Inspect group_validation
+     for candidate and sibling versions, sealed deps and check counts. Sequential
+     rollout compatibility is unverified. Select file_groups together with --from.
      To read the whole change in the main checkout:
        git diff <target.base> <tree>
      data.plan_id is null when all of it has a commit already. If the push of

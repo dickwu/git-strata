@@ -17,6 +17,7 @@ use crate::tty::{Pins, require_tty_for, stderr_is_tty};
 use crate::{Result, confirm, show};
 
 pub(crate) const FEATURE: &str = "publish.strict_plan";
+const GROUP_FEATURE: &str = "publish.validate_group";
 
 /// `execution.steps`, in the order a run takes them.
 const STEPS: [&str; 5] = ["commit", "ref", "push", "rebase", "auto_close"];
@@ -37,6 +38,7 @@ pub(crate) fn prepare(
     from: &[String],
     message: &[String],
     message_for: &[String],
+    validate_group: bool,
 ) -> Result<Envelope> {
     let messages = confirm::parse_messages(message, message_for)?;
     let config = ctx.config()?;
@@ -45,7 +47,7 @@ pub(crate) fn prepare(
     } else {
         confirm::build_batch(&config, &confirm::parse_from(from)?)?
     };
-    let plan = capture(ctx, &batch, &messages)?;
+    let plan = capture(ctx, &batch, &messages, validate_group)?;
     if stderr_is_tty() {
         say(&config, &plan);
         if let Some(id) = plan["plan_id"].as_str() {
@@ -65,14 +67,34 @@ pub(crate) fn capture(
     ctx: &Ctx,
     batch: &confirm::Batch,
     messages: &strata_publish::message::Messages,
+    validate_group: bool,
 ) -> Result<Value> {
-    strata_client::require_feature(&ctx.probe(None)?, FEATURE)?;
+    let status = ctx.probe(None)?;
+    strata_client::require_feature(&status, FEATURE)?;
+    if validate_group {
+        strata_client::require_feature(&status, GROUP_FEATURE)?;
+    }
     let group = confirm::checkpoint_batch(ctx, batch)?;
-    let ask = json!({
+    let mut ask = json!({
         "group": group,
         "message": messages.message,
         "message_for": messages.message_for,
     });
+    if validate_group {
+        // A restart between the checkpoint and prepare can change the daemon.
+        let mut call = ctx.begin_gated("publish_prepare", Kind::Write, None)?;
+        strata_client::require_feature(&call.status, FEATURE)?;
+        strata_client::require_feature(&call.status, GROUP_FEATURE)?;
+        ask["validate_group"] = json!(true);
+        let plan = call.send(&ask)?;
+        if !plan["group_validation"]["repos"].is_array() {
+            return Err(invalid(
+                "rpc_failed",
+                "the daemon omitted the group validation report",
+            ));
+        }
+        return Ok(plan);
+    }
     ctx.call("publish_prepare", ask, Kind::Write)
 }
 
@@ -100,6 +122,7 @@ pub(crate) fn deliver(ctx: &Ctx, id: &PlanId, interactive: bool) -> Result<Envel
             .with_detail(json!({"reason":"not_tty","plan":id})));
         }
         need_terminal(&plan, id)?;
+        say_group(&plan);
     }
     for row in front {
         say_repo(&config, row);
@@ -212,6 +235,7 @@ fn configured<'c>(config: &'c Config, row: &Value) -> Option<(&'c RepoName, &'c 
 
 fn say(config: &Config, plan: &Value) {
     eprintln!("{}", headline(plan));
+    say_group(plan);
     for row in rows(plan, "repos") {
         say_repo(config, row);
     }
@@ -220,6 +244,27 @@ fn say(config: &Config, plan: &Value) {
     }
     for p in rows(&plan["validity"], "problems") {
         eprintln!("cannot run: {}: {}", text(p, "repo"), text(p, "message"));
+    }
+}
+
+fn say_group(plan: &Value) {
+    let Some(group) = plan.get("group_validation") else {
+        return;
+    };
+    for row in rows(group, "repos") {
+        eprintln!(
+            "  {} ({}): {}, {} checks, {} group checks",
+            text(row, "repo"),
+            text(row, "source"),
+            text(row, "status"),
+            row["checks_ran"],
+            row["group_checks_ran"]
+        );
+    }
+    if group["rollout_order"] == "unverified" {
+        eprintln!(
+            "  Group checks cover only the final combination. Sequential rollout compatibility is unverified."
+        );
     }
 }
 

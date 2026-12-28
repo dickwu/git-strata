@@ -74,8 +74,14 @@ pub fn with_prepare_command(
     e: StrataError,
     group: &ReleaseGroup,
     messages: &crate::message::Messages,
+    validate_group: bool,
 ) -> StrataError {
-    with_command(e, crate::strict::PREPARE, group, messages)
+    let verb = if validate_group {
+        crate::strict::PREPARE_GROUP
+    } else {
+        crate::strict::PREPARE
+    };
+    with_command(e, verb, group, messages)
 }
 
 fn with_command(

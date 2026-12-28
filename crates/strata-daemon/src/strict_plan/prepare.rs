@@ -29,6 +29,7 @@ pub(crate) fn prepare(
     srv: &Server<'_, '_>,
     group: &ReleaseGroup,
     messages: &Messages,
+    validate_group: bool,
 ) -> Result<Value> {
     let core = srv.core();
     if group.batches.is_empty() {
@@ -53,7 +54,12 @@ pub(crate) fn prepare(
             scan: &scan,
         };
         writing();
-        match srv.with_verify_ctx(repo, |ctx| strict::prepare(ctx, &ask)) {
+        let prepare = if validate_group {
+            strict::prepare_for_group
+        } else {
+            strict::prepare
+        };
+        match srv.with_verify_ctx(repo, |ctx| prepare(ctx, &ask)) {
             Ok(pinned) => repos.push(pinned),
             Err(e) => {
                 let (proofs, all) = match e.code {
@@ -62,7 +68,7 @@ pub(crate) fn prepare(
                 };
                 landed.extend(proofs);
                 if !all {
-                    let e = gate::with_prepare_command(e, group, messages);
+                    let e = gate::with_prepare_command(e, group, messages, validate_group);
                     let unsent = unsent_in(core, &landed, repo);
                     return Err(srv.decorate_publish_error(e, repo, Vec::new(), unsent));
                 }
@@ -70,14 +76,23 @@ pub(crate) fn prepare(
         }
     }
     let created = SystemTime::now();
-    let plan = PublishPlan {
+    let mut plan = PublishPlan {
         id,
         created,
         expires: created + PLAN_KEEP,
         repos,
         landed,
     };
-    record(core, &plan)
+    if validate_group && let Some(first) = plan.repos.first() {
+        let repo = first.repo.clone();
+        srv.with_verify_ctx(&repo, |ctx| strict::group::validate(ctx, &mut plan))
+            .map_err(|e| srv.decorate_publish_error(e, &repo, Vec::new(), Vec::new()))?;
+    }
+    let mut result = record(core, &plan)?;
+    if validate_group && plan.repos.is_empty() {
+        result["group_validation"] = json!({"repos": [], "rollout_order":"not_applicable"});
+    }
+    Ok(result)
 }
 
 /// Store the finished `plan` and reply with it.

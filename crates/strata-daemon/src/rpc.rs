@@ -372,8 +372,7 @@ pub struct RepoOptParams {
 
 /// Review-2 N2: the read-only plan of a `publish` of this group: which
 /// repos it would still commit (`repos`) and which already landed
-/// (`already_published`). Nothing is written. `publish_prepare` takes the same
-/// and keeps what it finds as a strict plan.
+/// (`already_published`). Nothing is written.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PublishPlanParams {
@@ -382,6 +381,19 @@ pub struct PublishPlanParams {
     pub message: Option<String>,
     #[serde(default)]
     pub message_for: BTreeMap<RepoName, String>,
+}
+
+/// Only strict preparation may request checks of the combined candidates.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublishPrepareParams {
+    pub group: ReleaseGroup,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub message_for: BTreeMap<RepoName, String>,
+    #[serde(default)]
+    pub validate_group: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -642,7 +654,7 @@ pub enum Params {
     SnapshotShow(SnapshotParams),
     SnapshotList(SnapshotListParams),
     SnapshotDrop(SnapshotParams),
-    PublishPrepare(PublishPlanParams),
+    PublishPrepare(PublishPrepareParams),
     PublishExecute(PlanParams),
     PublishStatus(PlanParams),
     Fork(ForkParams),

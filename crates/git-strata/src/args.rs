@@ -170,12 +170,15 @@ pub enum Cmd {
         /// SESSION:PATH or SESSION:REPO:PATH to include (repeatable)
         #[arg(long = "from", value_name = "S:[REPO:]PATH")]
         from: Vec<String>,
-        /// Take the normal workspace checkpoint of each selected repo and return the plan without publishing
+        /// Checkpoint and preview without publishing
         #[arg(long, conflicts_with = "assign")]
         dry_run: bool,
-        /// Pin this publish as a plan to review; commits and pushes nothing
+        /// Pin a plan for review without publishing
         #[arg(long, conflicts_with_all = ["assign", "dry_run"])]
         prepare: bool,
+        /// Check all candidates together during --prepare
+        #[arg(long, requires = "prepare", conflicts_with_all = ["assign", "dry_run", "plan"])]
+        validate_group: bool,
         /// Publish exactly what this plan pinned, or nothing
         #[arg(
             long,

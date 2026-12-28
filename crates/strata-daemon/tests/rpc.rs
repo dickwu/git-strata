@@ -459,8 +459,18 @@ fn strict_plan_rpc_params_take_a_group_or_a_plan_id_and_nothing_else() {
     let ask = json!({"group": group, "message": "m", "message_for": {"tool": "t"}});
     let q = req(frame("publish_prepare", ask)).unwrap();
     assert!(
-        matches!(q.params, Params::PublishPrepare(p) if p.message.as_deref() == Some("m") && p.message_for.len() == 1)
+        matches!(q.params, Params::PublishPrepare(p) if p.message.as_deref() == Some("m") && p.message_for.len() == 1 && !p.validate_group)
     );
+    let combined = json!({"group": group, "validate_group": true});
+    let q = req(frame("publish_prepare", combined.clone())).unwrap();
+    assert!(matches!(q.params, Params::PublishPrepare(p) if p.validate_group));
+    for method in ["publish_plan", "publish"] {
+        assert_eq!(rpc_of(&rejected(frame(method, combined.clone()))), "Failed");
+    }
+    for bad in [json!(1), json!(null), json!("true")] {
+        let ask = json!({"group": group, "validate_group": bad});
+        assert_eq!(rpc_of(&rejected(frame("publish_prepare", ask))), "Failed");
+    }
     for method in ["publish_execute", "publish_status"] {
         let q = req(frame(method, json!({"plan": "plan-abcdefgh"}))).unwrap();
         let (Params::PublishExecute(p) | Params::PublishStatus(p)) = q.params else {
@@ -1205,7 +1215,8 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"gc.guarded"),
         "{features:?}"
     );
-    assert_eq!(features.len(), measured + 20, "{features:?}");
+    assert_eq!(features.get(measured + 20), Some(&"publish.validate_group"));
+    assert_eq!(features.len(), measured + 21, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

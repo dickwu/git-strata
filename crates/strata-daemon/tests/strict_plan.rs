@@ -446,3 +446,133 @@ fn a_plan_of_a_session_with_a_fork_moves_only_the_session() {
         assert_eq!((head(&parent), head(&fork)), (origin(&fx, "tool"), before));
     });
 }
+
+#[test]
+fn validate_group_refuses_a_late_failure_before_any_claim_or_confirmation() {
+    let mut fx = Dfx::with(&["shared", "web"]);
+    let flag = fx.sb.path("permit");
+    let flag_path = flag.display();
+    fx.config
+        .repos
+        .get_mut(&repo_name("shared"))
+        .unwrap()
+        .publish
+        .confirm = true;
+    let web = fx.config.repos.get_mut(&repo_name("web")).unwrap();
+    web.check_siblings = vec![repo_name("shared")];
+    web.checks = vec!["grep -q interface ../shared/src/index.ts".into()];
+    web.group_checks = vec![format!("test -f {flag_path}")];
+    fx.write_config();
+    let (confirmer, log, _) = fx.confirmer(vec![Verdict::pass()]);
+    let core = fx.prepare_with(confirmer).unwrap();
+    with_server(&core, |_, _, server| {
+        let s = new_only(server, &["shared", "web"]);
+        write(&core, &s, "shared", "new interface\n");
+        write(&core, &s, "web", "new client\n");
+        let repos = ["shared", "web"];
+        let ask = json!({"group":request(&core, &s, &repos), "validate_group":true});
+        let before = repos.map(|r| delivered(&fx, &core, &s, r));
+        let failure = call(server, "publish_prepare", ask.clone());
+        assert_eq!(refused(&failure).0, "CheckFailed", "{failure:#}");
+        let d = &failure["error"]["detail"];
+        assert_eq!(d["repo"], "web");
+        assert_eq!(d["check_kind"], "group_checks");
+        assert_eq!(d["group_validation"]["repos"][1]["status"], "failed");
+        assert!(core.store.live_plans(SystemTime::now()).unwrap().is_empty());
+        assert_eq!(before, repos.map(|r| delivered(&fx, &core, &s, r)));
+
+        std::fs::write(&flag, b"ok").unwrap();
+        let plan = ok(call(server, "publish_prepare", ask));
+        assert_eq!(status(server, &plan), plan);
+        let checked = &plan["group_validation"];
+        assert_eq!(checked["rollout_order"], "unverified");
+        assert_eq!(checked["repos"][1]["checks_ran"], 1);
+        assert_eq!(checked["repos"][1]["group_checks_ran"], 1);
+        std::fs::remove_file(&flag).unwrap();
+        let stopped = execute(server, &plan);
+        assert_eq!(refused(&stopped).0, "CheckFailed", "{stopped:#}");
+        assert_eq!(stopped["error"]["detail"]["plan_state"], "not_started");
+        assert!(log.shown().is_empty(), "preflight precedes confirmation");
+        assert!(core.store.publishes().unwrap().is_empty());
+        assert_eq!(before, repos.map(|r| delivered(&fx, &core, &s, r)));
+        assert_eq!(states(server, &plan), ["not_started", "not_started"]);
+
+        std::fs::write(&flag, b"ok").unwrap();
+        let published = ok(execute(server, &plan));
+        assert_eq!(published["state"], "done");
+        assert_eq!(published["published"][1]["checks_ran"], 1);
+        assert_eq!(log.shown().len(), 1);
+        std::fs::remove_file(&flag).unwrap();
+        assert_eq!(ok(execute(server, &plan))["published"], json!([]));
+        assert_eq!(log.shown().len(), 1, "no replay");
+    });
+}
+
+#[test]
+fn validate_group_rechecks_mandatory_checks_even_without_extra_commands() {
+    let mut fx = Dfx::with(&["a", "b"]);
+    let flag = fx.sb.path("permit");
+    fx.config.repos.get_mut(&repo_name("b")).unwrap().checks =
+        vec![format!("test -f {}", flag.display())];
+    fx.write_config();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let repos = ["a", "b"];
+        let s = new_only(server, &repos);
+        for name in repos {
+            write(&core, &s, name, "change\n");
+        }
+        let group = request(&core, &s, &repos);
+        let ordinary = ok(call(server, "publish_prepare", json!({"group":group})));
+        assert!(ordinary.get("group_validation").is_none());
+        std::fs::write(&flag, b"ok").unwrap();
+        let plan = ok(call(
+            server,
+            "publish_prepare",
+            json!({"group":group,"validate_group":true}),
+        ));
+        std::fs::remove_file(&flag).unwrap();
+        let stopped = execute(server, &plan);
+        assert_eq!(refused(&stopped).0, "CheckFailed");
+        assert_eq!(stopped["error"]["detail"]["check_kind"], "checks");
+        assert_eq!(stopped["error"]["detail"]["repo"], "b");
+        assert!(core.store.publishes().unwrap().is_empty());
+        assert_eq!(states(server, &plan), ["not_started", "not_started"]);
+    });
+}
+
+#[test]
+fn validate_group_resume_refuses_a_delivered_candidate_that_has_moved() {
+    let mut fx = Dfx::with(&["shared", "web"]);
+    let web = fx.config.repos.get_mut(&repo_name("web")).unwrap();
+    web.publish.confirm = true;
+    web.group_checks = vec!["grep -q interface ../shared/src/index.ts".into()];
+    web.check_siblings = vec![repo_name("shared")];
+    fx.write_config();
+    let (confirmer, log, _) = fx.confirmer(vec![Verdict::la(-2), Verdict::pass()]);
+    let core = fx.prepare_with(confirmer).unwrap();
+    with_server(&core, |_, _, server| {
+        let repos = ["shared", "web"];
+        let s = new_only(server, &repos);
+        write(&core, &s, "shared", "interface V1\n");
+        write(&core, &s, "web", "uses V1\n");
+        let ask = json!({"group":request(&core, &s, &repos), "validate_group":true});
+        let plan = ok(call(server, "publish_prepare", ask));
+        assert_eq!(refused(&execute(server, &plan)).0, "NotConfirmed");
+        assert_eq!(states(server, &plan), ["pushed", "not_started"]);
+        assert_eq!(status(server, &plan)["validity"]["ok"], true);
+        let before = delivered(&fx, &core, &s, "web");
+        let other = new_only(server, &["shared"]);
+        write(&core, &other, "shared", "different API\n");
+        ok(publish(server, &core, &other, "shared"));
+        let retry = execute(server, &plan);
+        assert_eq!(refused(&retry), ("Drift", "plan_expired"), "{retry:#}");
+        let detail = &retry["error"]["detail"];
+        assert_eq!(detail["why"], "group_candidate_moved");
+        assert_eq!(detail["repo"], "shared");
+        assert!(detail["fix"].as_str().unwrap().contains("--validate-group"));
+        assert_eq!(status(server, &plan)["validity"]["ok"], false);
+        assert_eq!(log.shown().len(), 1, "no second confirmation");
+        assert_eq!(delivered(&fx, &core, &s, "web"), before);
+    });
+}

@@ -68,6 +68,7 @@ fn a_plan_is_prepared_shown_and_published() {
     live.serve(|core| {
         let start = live.requests.lock().unwrap().len();
         let (_, _, plan) = planned(&live, "tool");
+        assert!(plan.get("group_validation").is_none());
         assert_eq!(
             asked(&live, start),
             ["new", "checkpoint", "publish_prepare"]
@@ -412,6 +413,147 @@ fn an_old_daemon_is_refused_before_the_first_checkpoint() {
 }
 
 #[test]
+fn group_validation_checks_the_combination_and_keeps_its_report() {
+    let live = Live::new(&["shared", "web"], &[("a.txt", b"one\n")]);
+    let path = live.home.config_dir().join("config.toml");
+    let config = fs::read_to_string(&path).unwrap().replace(
+        "[repo.web]\n",
+        "[repo.web]\ncheck_siblings = [\"shared\"]\nchecks = [\"grep -q new ../shared/a.txt\"]\ngroup_checks = [\"grep -q client a.txt\", \"test ! -e debug\"]\n",
+    );
+    fs::write(&path, config).unwrap();
+    live.serve(|core| {
+        let a = live.new_session("T-api", "shared");
+        let b = live.new_session("T-web", "web");
+        write(&live.ws(&a, "shared"), "a.txt", b"new interface\n");
+        write(&live.ws(&b, "web"), "a.txt", b"client\n");
+        write(&live.ws(&b, "web"), "debug", b"private\n");
+        let plan = quiet(&live.run(&[
+            "publish",
+            "--prepare",
+            "--validate-group",
+            "--from",
+            &format!("{a}:shared:a.txt"),
+            "--from",
+            &format!("{b}:web:a.txt"),
+        ]));
+        let group = &plan["group_validation"];
+        assert_eq!(group["rollout_order"], "unverified", "{plan}");
+        assert_eq!(group["repos"][0]["status"], "not_configured");
+        assert_eq!(group["repos"][1]["status"], "passed");
+        assert_eq!(group["repos"][1]["checks_ran"], 1);
+        assert_eq!(group["repos"][1]["group_checks_ran"], 2);
+        assert!(core.store.publishes().unwrap().is_empty());
+        let show = ["publish", "status", id(&plan)];
+        assert_eq!(quiet(&live.run(&show)), plan);
+        let text = told(&live, &show);
+        assert!(
+            text.contains("web (candidate)") && text.contains("unverified"),
+            "{text}"
+        );
+        let out = quiet(&live.run(&["publish", "--plan", id(&plan)]));
+        assert_eq!(out["state"], "done");
+        assert_eq!(out["checks_ran"], 1, "mandatory publish check still runs");
+    });
+}
+
+#[test]
+fn group_validation_needs_its_own_feature_before_checkpointing() {
+    let live = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    let from = live.serve(|_| {
+        let s = live.new_session("T-old", "tool");
+        format!("{s}:a.txt")
+    });
+    fs::remove_file(live.home.socket()).unwrap();
+    let old = FakeDaemon::start(&live.home.socket(), |q| {
+        let data = match q["method"].as_str().unwrap() {
+            "daemon_status" => {
+                json!({"version": env!("CARGO_PKG_VERSION"), "features": ["publish.strict_plan"]})
+            }
+            "checkpoint" => json!({"checkpoint":{"id":1}}),
+            "publish_prepare" => {
+                assert!(q["params"].get("validate_group").is_none(), "{q}");
+                json!({"plan_id":"plan-abcdefgh"})
+            }
+            _ => panic!("unexpected request {q}"),
+        };
+        json!({"id": q["id"], "ok": true, "data": data})
+    });
+    let run = live.run(&["publish", "--prepare", "--validate-group", "--from", &from]);
+    assert_eq!(run.err_code(), "Unsupported", "{run:?}");
+    assert_eq!(run.reason(), "daemon_too_old");
+    assert_eq!(
+        run.env()["error"]["detail"]["feature"],
+        "publish.validate_group"
+    );
+    assert_eq!(old.requests().len(), 1);
+    let plain = quiet(&live.run(&["publish", "--prepare", "--from", &from]));
+    assert_eq!(plain["plan_id"], "plan-abcdefgh");
+}
+
+#[test]
+fn group_validation_requires_the_report_even_if_the_peer_advertises_support() {
+    let live = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    let from = live.serve(|_| format!("{}:a.txt", live.new_session("T-report", "tool")));
+    fs::remove_file(live.home.socket()).unwrap();
+    let peer = FakeDaemon::start(&live.home.socket(), |q| {
+        let data = match q["method"].as_str().unwrap() {
+            "daemon_status" => json!({
+                "version":env!("CARGO_PKG_VERSION"),
+                "features":["publish.strict_plan","publish.validate_group"]
+            }),
+            "checkpoint" => json!({"checkpoint":{"id":1}}),
+            "publish_prepare" => {
+                assert_eq!(q["params"]["validate_group"], true);
+                json!({"plan_id":"plan-abcdefgh"})
+            }
+            _ => panic!("unexpected request {q}"),
+        };
+        json!({"id": q["id"], "ok": true, "data": data})
+    });
+    let run = live.run(&["publish", "--prepare", "--validate-group", "--from", &from]);
+    assert_eq!(run.reason(), "rpc_failed", "{run:?}");
+    let sent = peer
+        .requests()
+        .into_iter()
+        .filter(|q| q["method"] == "publish_prepare")
+        .count();
+    assert_eq!(sent, 1);
+}
+
+#[test]
+fn a_daemon_change_after_checkpoint_cannot_drop_group_validation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let live = Live::new(&["tool"], &[("a.txt", b"one\n")]);
+    let from = live.serve(|_| format!("{}:a.txt", live.new_session("T-swap", "tool")));
+    fs::remove_file(live.home.socket()).unwrap();
+    let checkpointed = AtomicBool::new(false);
+    let peer = FakeDaemon::start(&live.home.socket(), move |q| {
+        let data = match q["method"].as_str().unwrap() {
+            "daemon_status" => {
+                let mut features = vec!["publish.strict_plan"];
+                if !checkpointed.load(Ordering::SeqCst) {
+                    features.push("publish.validate_group");
+                }
+                json!({"version":env!("CARGO_PKG_VERSION"), "features":features})
+            }
+            "checkpoint" => {
+                assert!(!checkpointed.swap(true, Ordering::SeqCst));
+                json!({"checkpoint":{"id":1}})
+            }
+            _ => panic!("the older daemon must never receive a prepare: {q}"),
+        };
+        json!({"id": q["id"], "ok": true, "data": data})
+    });
+    let run = live.run(&["publish", "--prepare", "--validate-group", "--from", &from]);
+    assert_eq!(run.reason(), "daemon_too_old", "{run:?}");
+    assert_eq!(
+        run.env()["error"]["detail"]["feature"],
+        "publish.validate_group"
+    );
+    assert!(peer.requests().iter().any(|q| q["method"] == "checkpoint"));
+}
+
+#[test]
 fn what_the_flags_refuse_is_said_without_the_daemon() {
     let home = Home::new();
     let daemon = FakeDaemon::start(&home.socket(), |q| panic!("a bad call was sent: {q}"));
@@ -422,6 +564,16 @@ fn what_the_flags_refuse_is_said_without_the_daemon() {
         &["publish", "--plan", "plan-abcdefgh", "--dry-run"],
         &["publish", "--plan", "plan-abcdefgh", "--prepare"],
         &["publish", "--prepare", "--dry-run", "--from", from],
+        &["publish", "--validate-group", "--from", from],
+        &["publish", "--validate-group", "--dry-run", "--from", from],
+        &["publish", "--validate-group", "--plan", "plan-abcdefgh"],
+        &[
+            "publish",
+            "--validate-group",
+            "--assign",
+            "a.txt",
+            "s-abcdefgh",
+        ],
         &["publish", "--prepare", "--assign", "a.txt", "s-abcdefgh"],
         &["publish", "--from", from, "status", "plan-abcdefgh"],
         &["publish", "status"],

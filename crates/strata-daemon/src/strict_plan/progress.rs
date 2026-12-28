@@ -403,15 +403,24 @@ pub(super) fn open<'p>(plan: &'p PublishPlan, progress: &Progress) -> Vec<&'p Re
         .collect()
 }
 
-/// What must hold before any of `open` starts: those repos, and the ones where
-/// everything asked for had landed when the plan was made.
+/// A combined check also reads each delivered participant. Verify that
+/// version on resume without starting its checks or delivery again.
 pub(super) fn to_check<'p>(plan: &'p PublishPlan, open: &[&'p RepoName]) -> Vec<&'p RepoName> {
     if open.is_empty() {
         return Vec::new();
     }
     let landed = plan.landed.iter().map(|l| &l.repo);
     let landed: BTreeSet<&RepoName> = landed.filter(|r| plan.repo(r).is_none()).collect();
-    open.iter().copied().chain(landed).collect()
+    let delivered = plan
+        .repos
+        .iter()
+        .filter(|part| part.validation.is_some() && !open.contains(&&part.repo))
+        .map(|part| &part.repo);
+    open.iter()
+        .copied()
+        .chain(landed)
+        .chain(delivered)
+        .collect()
 }
 
 #[cfg(test)]

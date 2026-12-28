@@ -219,6 +219,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// the operations that do long work go through (`runs.rs`).
 /// `gc.guarded`: gc writes can require known outcomes and exclusive
 /// admission against publish, push and other gc writes.
+/// `publish.validate_group`: `publish_prepare` accepts `validate_group`.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -271,6 +272,7 @@ pub const FEATURES: &[&str] = &[
     "daemon_status.webhooks",
     "daemon_status.runs",
     "gc.guarded",
+    "publish.validate_group",
 ];
 
 /// The launchd label of the agent.

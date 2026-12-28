@@ -1757,7 +1757,7 @@ impl<'d, 'a> Server<'d, 'a> {
             }
             Params::PublishPrepare(p) => {
                 let messages = strata_publish::message::Messages { message: p.message.clone(), message_for: p.message_for.clone() };
-                crate::strict_plan::prepare(self, &p.group, &messages)
+                crate::strict_plan::prepare(self, &p.group, &messages, p.validate_group)
             }
             Params::PublishExecute(p) => crate::strict_plan::execute(self, &p.plan),
             Params::PublishStatus(p) => crate::strict_plan::status(self, &p.plan),

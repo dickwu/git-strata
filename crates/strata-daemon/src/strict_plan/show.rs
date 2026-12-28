@@ -61,7 +61,7 @@ pub(super) fn document(
         v["path"] = json!(l.path);
         v
     });
-    json!({
+    let mut data = json!({
         "plan_id": plan.id,
         "state": state(progress, running),
         "created": serde_rfc3339::format(&plan.created).ok(),
@@ -69,7 +69,11 @@ pub(super) fn document(
         "validity": validity,
         "repos": repos.collect::<Vec<_>>(),
         "landed": landed.collect::<Vec<_>>(),
-    })
+    });
+    if let Some(report) = strict::group::report(plan) {
+        data["group_validation"] = report;
+    }
+    data
 }
 
 /// How far the whole plan got. Whether the rest can still run is `validity`.
@@ -91,6 +95,7 @@ pub(super) fn state(progress: &Progress, running: bool) -> &'static str {
 
 fn repo(core: &Core, pinned: &PlanRepo, progress: &progress::RepoProgress) -> Value {
     let mut v = json_of(pinned);
+    v.as_object_mut().expect("plan repo").remove("validation");
     cut(&mut v, "diff");
     for batch in v["batches"].as_array_mut().into_iter().flatten() {
         cut(batch, "files");

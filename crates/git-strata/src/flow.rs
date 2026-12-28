@@ -1246,7 +1246,7 @@ impl Host for CliHost<'_> {
             .iter()
             .map(|(repo, paths)| ((session.clone(), repo.clone()), paths.clone()))
             .collect();
-        let data = publish_plan::capture(self.ctx, &batch, &Default::default())?;
+        let data = publish_plan::capture(self.ctx, &batch, &Default::default(), false)?;
         candidate::plan(&data, session, request)
     }
 

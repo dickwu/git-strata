@@ -250,11 +250,12 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Publish { plan: Some(id), .. } => publish_plan::execute(&ctx, &id),
         Cmd::Publish {
             prepare: true,
+            validate_group,
             from,
             message,
             message_for,
             ..
-        } => publish_plan::prepare(&ctx, &from, &message, &message_for),
+        } => publish_plan::prepare(&ctx, &from, &message, &message_for, validate_group),
         Cmd::Publish {
             from,
             dry_run,
