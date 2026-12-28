@@ -93,8 +93,8 @@ command: what they approve is then exactly what gets published.
 
 1. `git-strata publish --prepare --from "${S}:PATH" ... -m "subject"` returns
    `data.plan_id` and, per entry of `data.repos`, `target.base`, `tree`, `diff`,
-   `batches[].files`, `message`, `rules` and `checks`. Nothing is committed,
-   checked or pushed. Run the repo's checks yourself first: a plan does not.
+   `batches[].files`, `message`, `rules` and `checks`. Preparation makes no
+   commit or push. By default it runs no checks.
 2. Tell the human the plan ID, what is in it and how to read the whole change:
    `git -C <main checkout> diff <target.base> <tree>`. Leave the selected paths
    alone from now on: an edit ends the plan, and so does a new commit on the target
@@ -106,6 +106,22 @@ command: what they approve is then exactly what gets published.
 4. The reply is that of `publish` (`data.commits`, `data.pushes`,
    `data.already_published`, `data.auto_close`) with `data.plan_id` and
    `data.state`, also when a run stops after some repos got their commit.
+
+For a cross-repo change, add `--validate-group` to step 1. For example,
+I select just the changed interface and its consumer with
+`git-strata publish --prepare --validate-group --from "${S}:shared:api.ts" --from "${S}:web:src/client.ts"`.
+The daemon checks the merged candidates side by side with matching sealed
+dependencies. Check-only siblings come from session pins or a pinned main
+tip. Inspect `data.group_validation.repos` for the exact inputs, statuses
+and counts. A row marked `not_configured` ran no commands. Read-only inputs
+do not run checks. Group preflight repeats before execution and mandatory
+checks still run for each commit. Report `rollout_order: "unverified"`
+because intermediate deployments can pair old and new versions.
+
+Keep `--validate-group` on every new preparation. If a file group is
+incomplete, show the missing paths and obtain explicit selection. Do not
+edit source, run a generator, change the selection or bypass checks to
+make validation pass. See [errors.md](errors.md) for dependency refusals.
 
 - `HeadMoved` `plan_target_moved` and `Drift` `plan_expired` (`detail.why`): the
   plan no longer holds and that repo got no commit. Run `detail.fix` for a new

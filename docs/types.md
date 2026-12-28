@@ -865,6 +865,13 @@ pub struct PlanRepo {
     pub message: PlanMessage,
     pub rules: BTreeMap<String, Value>,   // the settings a run depends on, by config key
     pub siblings: Vec<PlanSibling>,   // its `check_siblings`, read at ../<name>
+    pub validation: Option<PlanValidation>,
+}
+pub struct PlanValidation {
+    pub deps: DepsSetId,
+    pub inputs_hash: String,
+    pub checks_ran: u32,
+    pub group_checks_ran: u32,
 }
 pub struct PlanBatch {
     pub session: SessionId,
@@ -915,6 +922,13 @@ pub struct PlanLanded {
   (<repo>)`, whose number exists only once the run has started.
 - `PlanRepo::group()` is the release group that stages the repo again: the
   plan's own checkpoints and `paths`, never a newer checkpoint.
+- `validation` is omitted on ordinary plans and defaults to `None` on read.
+  A [group plan](modules/publish.md#group-validation) records the exact
+  dependency key and the counts from preparation for each candidate.
+  `siblings` then holds only read-only pins. Other participants supply
+  their own `tree` and `validation.deps`. The wire document presents this
+  evidence together in `group_validation`. A zero count means no commands
+  of that kind ran.
 
 `PlanRepoResult` is how far a plan got in one repo. There is one for each repo
 that a run has claimed, written step by step while the repo is published. A later

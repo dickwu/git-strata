@@ -2890,7 +2890,7 @@ row and the final schema.
 | Table | One row per | Written | Deleted |
 | --- | --- | --- | --- |
 | `publish_plans` | plan: when it was made, when it expires, and what of the request had `landed` before (JSON, with the proofs) | `record_plan`; immutable | gc, `keep` after it expired |
-| `publish_plan_repos` | repo of a plan that gets a commit: `seq` (publish order), target `branch`, `base` and `base_tree`, the candidate `tree`, and `detail` (JSON: batches with every selected file, origin's tip, diff, message, rules, siblings) | with its plan, in the same transaction; immutable | gc, with its plan |
+| `publish_plan_repos` | Each candidate has `seq` (publish order), target `branch`, `base` and `base_tree`, the candidate `tree`, and JSON `detail` with batches, selected files, origin's tip, diff, message, rules, siblings and optional group `validation` evidence. Older rows omit that key. | Written once in the plan transaction | gc, with its plan |
 | `publish_plan_claims` | repo of a plan that a run has claimed: the `publish` of the last run, `attempts`, one state each for the commit, the chain's ref, the push, the rebase and the close, the commit, what the ref held before (`replaced`) and why the push is `rejected` | `claim_plan_repo`, in the transaction that records the publish; then one `replace_plan_result` per step | gc, with its plan, and never while a step is `running` or `unknown` |
 
 The first two tables are what a person reviewed, so nothing may touch their rows

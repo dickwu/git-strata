@@ -170,7 +170,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `snapshot_show` | `{ "snapshot": SnapshotId }` | 同 `snapshot_create` |
 | `snapshot_list` | `{ "session"?: SessionId\|null, "all"?: bool }` | `{snapshots: [行]}`，新的在前，见 Snapshots |
 | `snapshot_drop` | `{ "snapshot": SnapshotId }` | `{snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced}`，见 Snapshots |
-| `publish_prepare` | `{ "group": ReleaseGroup, "message"?: String, "message_for"?: {RepoName: String} }`（同 `publish_plan`） | 计划文档，见 Strict publish plans |
+| `publish_prepare` | `{ "group": ReleaseGroup, "message"?: String, "message_for"?: {RepoName: String}, "validate_group"?: bool }` | 计划文档，见 Strict publish plans |
 | `publish_execute` | `{ "plan": PlanId }` | 同 `publish`，另带 `plan_id` 与 `state` |
 | `publish_status` | `{ "plan": PlanId }` | 计划文档，见 Strict publish plans |
 | `fork` | `{ "snapshot": SnapshotId, "ticket"?: string\|null, "agent"?: string\|null, "no_seed_caches"?: bool }` | `{manifest, fork, warnings}`，见 Forks |
@@ -545,7 +545,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
@@ -2595,6 +2595,15 @@ can be run for 24 hours (`PLAN_KEEP`). When everything had landed there is nothi
 to run: the reply has `state: "done"` and the proofs, nothing is stored, and
 `plan_id`, `created` and `expires` are null.
 
+Feature `publish.validate_group` adds `validate_group` to `publish_prepare`
+only. It defaults to false. When true, the daemon finishes every candidate
+first, pins read-only siblings, matches sealed dependencies and runs
+[group validation](publish.md#group-validation) before recording the plan.
+If everything already landed the report has an empty list. A failed
+preflight returns the error with `detail.repo` and the available
+`detail.group_validation` rows. A command failure names `check_kind`
+(`checks` or `group_checks`), index and output tail.
+
 **`publish_status`** waits for no queue and no lock, fetches nothing and writes
 nothing. It also answers for a plan that is running, done or past its expiry,
 until gc deletes the plan (store.md "Schema v10").
@@ -2630,7 +2639,10 @@ until gc deletes the plan (store.md "Schema v10").
    what is there stays as it is.
 4. Every repo that is left is verified, and so is every repo where all that was
    asked for had landed. A problem in the last one refuses the run before anyone
-   is asked and before the first commit.
+   is asked and before the first commit. A group plan then repeats the
+   combined preflight before any new claim or confirmation. On a partial
+   run, it also verifies each delivered participant's tree without
+   publishing that repo again.
 5. Then repo by repo, in the plan's order: the confirmation of §5.5 if the push
    needs one, the checks of the plan again under the repo lock, the commit, the
    push. The id only names the plan. It approves nothing, and an approval given for
@@ -2654,7 +2666,8 @@ a problem that has none, and `stopped` and `landed_later` in `landed`.
 | `validity` | `{ok, problems}`: whether a run could start what is left, by what is known here. Each problem is the refusal a run would give (`code`, `message`, `detail`) with its `repo`. Origin may have moved since, so only a run gives the final answer. Null while the plan runs, while an outcome is not known, and when nothing is left |
 | `repos` | One entry per repo that gets a commit: its `PlanRepo` (types.md "Publish plans"), with the keys below |
 | `repos[].batches[].files`, `repos[].diff` | The first 200 entries each. `files_total` and `diff_total` are exact |
-| `repos[].checks` | `{commands, siblings}`: the commands that will run, and the pinned version of each repo of `check_siblings` |
+| `repos[].checks` | Mandatory `commands` and pinned `siblings`. In a group plan the sibling list contains read-only inputs and `rules.group_checks` lists the additional commands. |
+| `group_validation` | Only when requested. `repos[]` gives `repo`, `source` (`candidate`, `session_pin` or `main_tip`), `tree`, `deps`, `status`, `checks_ran`, `group_checks_ran` and the candidate's `inputs_hash` or sibling's `session`. `rollout_order` is `unverified` across repos and otherwise `not_applicable`. |
 | `repos[].confirm` | A run will ask a human before this repo's push |
 | `repos[].execution` | The repo's claim: `{state, publish, commit, push, attempts, steps, stopped, claimed, updated}`. `state` is `not_started` (a run may start it), `running`, `committed` (the repo does not push), `committed_not_pushed` (the run ended before its push), `pushed`, `rejected` (the commit is on the local chain and the remote refused it) or `unknown`. `attempts` counts the publishes begun for the repo (two for a run that has to install dependencies first), `stopped` is what ended the last one early, or `Dropped` when the commit of a `committed_not_pushed` or `rejected` repo was taken off the chain since. Without a claim `attempts` is 0 and the rest is null |
 | `repos[].execution.steps` | `{commit, ref, push, rebase, auto_close}`, each with a state of its own: `not_requested`, `not_started`, `running`, `done`, `rejected`, `waiting` or `unknown`. `rebase` and `auto_close` are looked at again for every answer, because the catch-up moves the sessions and a later push closes them after the run. For `rebase` a session that is only behind main has moved: main-follow makes no row while there is one of the session's own publish. A step that a dead run was at does not read `running`: it is `unknown`, or `not_started` for the `commit` of a repo where nothing was delivered and for an `auto_close` whose sessions are still open |

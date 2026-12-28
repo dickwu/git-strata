@@ -20,6 +20,23 @@ The 0.3.2 CLI already retries certified refusals for `new` and `add`.
 A shipped 0.3.x hook that meets upgrade overflow or hold expiry misses that
 checkpoint. A later tool call has a different ID and cannot recreate it.
 
+## Combined publish validation
+
+`publish_prepare` accepts an optional boolean `validate_group`, default
+`false`. The client sends it only for `publish --prepare --validate-group`.
+It requires both `publish.strict_plan` and `publish.validate_group` before
+checkpointing. A missing feature returns `Unsupported` / `daemon_too_old`
+with `detail.feature`. There is no retry without validation. Plain prepare
+and strict flows still send the earlier request. The read-only `publish_plan`
+and the execution request do not accept the field.
+
+Only group plans add `group_validation` to prepare and status replies.
+The v10 plan detail stores optional evidence. The pinned `validate_group`
+rule makes an older strict executor refuse a grouped plan on rule comparison.
+Older config parsers reject `group_checks` and `file_groups`. Upgrade the
+CLI and daemon before adding those keys and remove them before a downgrade.
+The CLI `publish_plan`, daemon `rpc` and `strict_plan` tests cover this boundary.
+
 ## Seal check
 
 Workers with `daemon.seal_check` add `seal_check` to `daemon_status` and

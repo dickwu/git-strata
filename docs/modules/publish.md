@@ -1063,8 +1063,8 @@ claims on execution. A source fix starts a new plan with new test evidence.
    checkpoints the plan names. A file that changed in between is `Busy`,
    `workspace_changing`, with `session`, `repo` and `paths`.
 
-It writes no publish row, no commit, no chain or anchor ref, and it pushes and
-checks nothing. What stays are git objects that nothing refers to and the private
+By default it writes no publish row or commit, pushes nothing and runs no
+checks. What stays are git objects that nothing refers to and the private
 tracking ref the fetch moved. Refusals are the ones an ordinary publish gives
 (`NoMatch`, `Conflict`, `NoCommit`, `base_not_on_main`, …).
 
@@ -1091,6 +1091,7 @@ the next. Origin may have moved since, so only a run gives the final answer.
 | | `session_removed` | the session or its workspace of the repo is gone |
 | | `landed_commit_gone` | in a repo that gets no commit: the commit that holds a landed selector is on neither the chain nor origin any more (`session`, `publish`, `commit`, `count`, `paths`) |
 | | `check_sibling_moved` | a repo of `check_siblings` is at another version (`sibling`, `planned`, `now`) |
+| | `group_candidate_moved` | a resume found that an already delivered participant's current publish tip no longer has the checked tree, or that the commit was dropped |
 | | `candidate_mismatch` | staging gave another tree than the reviewed one (`planned`, `now`); the layout is removed |
 
 Every one of them carries `plan`, `repo` and `fix`. The base gate applies to a run as
@@ -1133,6 +1134,66 @@ take a workspace off a commit that left main, with what only that commit holds.
 [实现时补的决定] A plan pins the deps set of a check sibling with its tree, because
 the checks read both. A plan therefore expires when a sibling only got new
 dependencies.
+
+### Group validation
+
+For `publish --prepare --validate-group` I use two passes. First,
+`strict::prepare_for_group` builds every final candidate with the usual
+merge, selection and source checks. It defers D21 until all participants
+are known. Then `strict::group::validate` runs outside the session queues
+and repo locks, before the daemon records the plan.
+
+1. Every participant supplies `PlanRepo.tree`, even if another participant
+   names it in `check_siblings`. For other names required by `checks` or
+   `group_checks`, look in the contributing sessions for a pinned base.
+   Different pins for the same name refuse with `Drift` /
+   `group_sibling_conflict`. With no pin, use D21's main-tip fill under
+   that sibling's own lock. Record the source, tree and dependency set.
+2. Export those exact trees side by side in a new private directory under
+   `store/tmp`. Each participant gets a private staging index checked
+   against its candidate tree. No workspace or unselected overlay is copied.
+   Read-only siblings supply inputs and run no commands of their own.
+3. Resolve each export's install inputs, platform, toolchain and installation
+   settings through `strata_deps::facts_of`. Clone only the matching sealed
+   set, even if the session uses a different one. For a read-only pin the
+   set must match its base. A missing seal, changed key, unknown toolchain
+   or pending matching proposal under `sync.deps = "confirm"` stops the
+   preflight with `Drift` / `group_deps_unavailable`. No candidate install,
+   switch or approval is implicit. D21 may still build a missing main base.
+4. Run each participant's mandatory `checks` followed by its `group_checks`,
+   in plan order with the §5.5 command rules and private temporary directory.
+   The checks can read `../<repo>`. The daemon verifies exported files and
+   install-input hashes after each command, including new members of
+   install-input directories. A failed command, changed input or dependency mismatch
+   stops before any publish claim. Rooted cleanup runs on success and
+   refusal, with `Unknown` / `cleanup` if removal fails.
+5. Store evidence only for a successful preflight. The settings include
+   `validate_group` and `group_checks` so a downgrade cannot silently
+   execute the plan without group validation. Execution checks the pins and
+   repeats the preflight for open repos before the first confirmation and
+   commit. A resumed run verifies the current publish tips of delivered
+   repos against their checked trees and skips their commands.
+   Normal mandatory checks still run at each
+   commit, with the same combined siblings and sealed dependencies.
+
+The report describes the final combination. `rollout_order: "unverified"`
+means that a sequential deployment can expose an untested intermediate
+combination. A later confirmation, concurrent change, check or push can
+still stop a run after an earlier repo committed. Existing claim recovery
+applies. A status read reports preparation evidence and reruns no checks.
+
+**File groups.** For every publish with configured `file_groups`, I compare
+each group of exact paths to the merged, filtered Git diff against B.
+Deletion, mode changes and both ends of a rename count. If only part of
+a group changes, `InvalidInput` / `file_group_incomplete` reports
+`groups[].{index,selected,missing}`. Review and select the counterparts
+explicitly. This adds no selectors or generator and leaves the ordinary
+`.strata/lww`, `type_pair` and `retained_generated` gates in place.
+Nonempty file groups are pinned as strict plan settings.
+
+Tests cover the layout and selection in `tests/siblings.rs`, the
+pre-commit barrier in the daemon's `tests/strict_plan.rs` and negotiation
+in the CLI's `tests/publish_plan.rs`.
 
 ### Claims
 

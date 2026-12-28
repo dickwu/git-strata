@@ -117,8 +117,13 @@ All three keys are always present; `data` is never null. Branch on
 | `Dirty` (`snapshot_incomplete`) | From `snapshot create --strict`: `detail.uncaptured` names per repo what the snapshot would leave out. Never edit or revert a sibling workspace to get past it. Tell the human, or create the snapshot without `--strict` and say what it does not cover. |
 | `InvalidInput` (`url-rewritten`, `url-is-remote-name`, `empty-url`, `no-such-remote`) | The push guard refused the destination before sending. The message and `detail.url` mask URL user information as `***`. Tell the human to check the main checkout's git config. Leave that config unchanged. |
 | `OpenFiles` | A process holds files in the directory (`detail` has pids). Stop it (only if you started it) and retry. |
-| `CheckFailed` | The repo's check failed in staging; fix the code, checkpoint, publish again. |
-| `CheckMutates` | Configured check writes files; config problem, tell the human. |
+| `InvalidInput` (`file_group_incomplete`) | Report `detail.repo` and `detail.groups[].selected` and `.missing`. Require explicit selection of the related changes. Do not generate files or expand the request. |
+| `Drift` (`group_sibling_conflict`) | Contributing sessions pinned different baselines. Inspect `detail.pins`, align the inputs and prepare again. |
+| `Drift` (`plan_expired`, `why: group_candidate_moved`) | A previously delivered repo changed or its commit was dropped. Review the new combination before resuming with a fresh plan. |
+| `Drift` (`group_deps_unavailable`) | Inspect `detail.why`, `needed`, `inputs_hash` and `hint`. Seal the exact inputs using the normal dependency procedure. For `confirmation_required`, hand the proposal to a human. Never reuse checks from the previous set. |
+| `Drift` (`group_tree_mismatch`, `candidate_changed`) | The export changed or contains an unsafe link. Inspect the paths and checkout filters before preparing again. |
+| `CheckFailed` | Inspect `detail.repo`, `command`, `output_tail` and, for combined preflight, `check_kind` and `group_validation.repos`. A source fix needs new checkpoints and a new plan. |
+| `CheckMutates` | Correct the configured command. `group_input_changed` names an exported input that changed. Discard the result. |
 | `HeadMoved` (other) | Another publish or main moved first. For sync, use the fresh report and re-resolve; already-resolved unchanged bytes need an explicit `--keep`. Bound retries as in [sync.md](sync.md). |
 | `PushRefused` | Remote refused (detail has its words). Report to the human. |
 | `Unknown` | Outcome uncertain (e.g. push timeout, `socket_closed`). Do not retry, gc, or rm; run `status` and tell the human. Exception: `detail.reason` `poisoned` means nothing was written; the daemon restarts itself to reopen the store, so retry once after `git-strata daemon status` answers again. |

@@ -1523,7 +1523,8 @@ git-strata publish status P                        # the plan, whether it can st
 
 - **`--prepare` delivers nothing.** It takes the checkpoints `publish` takes,
   fetches origin and builds the tree each repo would commit. It makes no commit,
-  moves no publish chain, pushes nothing and runs no checks. A directory stands for
+  moves no publish chain and pushes nothing. Checks are opt-in during preparation.
+  A directory stands for
   the files that are under it now. What had landed already is listed in
   `data.landed` with its commit.
 - **A run publishes the reviewed tree or nothing.** Under the repo lock, after a
@@ -1572,7 +1573,45 @@ git-strata publish status P                        # the plan, whether it can st
   after the publish and after the session is gone, until `gc --store` removes the
   plan 30 days after its expiry. A plan with an `unknown` outcome is kept.
 
-`publish --from` and `publish --dry-run` work as before and need no plan.
+`publish --from` and `publish --dry-run` need no plan.
+
+### Checking several repos together
+
+When I change an interface and its consumer together, I can test the final
+combination before committing either repo. For example, in the existing
+`[repo.web]` table I can add these settings.
+
+```toml
+check_siblings = ["shared"]
+group_checks = ["bun test contracts"]
+file_groups = [["api/schema.json", "src/client.ts"]]
+```
+
+```sh
+git-strata publish --prepare --validate-group \
+  --from "${S}:shared:src/api.ts" \
+  --from "${S}:web:api/schema.json" --from "${S}:web:src/client.ts"
+```
+
+Each candidate contains the selected changes merged onto its publish target.
+The checks in `web` see that exact `shared` tree at `../shared`. Unselected
+workspace edits stay out. Other required siblings use a session pin or a
+freshly pinned main tip. The daemon requires matching sealed dependencies,
+runs each participant's `checks` and extra `group_checks`, and records the
+plan only on success. Execution repeats the preflight before the first
+confirmation or commit and keeps the normal per-repo checks.
+
+I read `data.group_validation.repos` for each source, tree, dependency set,
+status and command counts. **Rollout order is unverified.** Repos deploy
+sequentially. An older consumer may still encounter a newer interface, or
+vice versa. I verify that transition separately before deploying.
+
+`file_groups` applies to ordinary publishes and strict plans. Changing one
+member requires actual changes to every member of that group. On
+`file_group_incomplete`, I review `error.detail.groups[].missing` and select
+the intended changes explicitly. Strata neither adds paths nor generates files.
+Upgrade both binaries before adding the new settings. See
+[group validation](docs/modules/publish.md#group-validation).
 
 ## Origin moved under the unpushed chain: push replays
 
@@ -2048,7 +2087,7 @@ Flags, defaults and `data` shapes:
 | `deps propose [--session S] [--repo R] [--switch] [--allow-cwd] [--allow-cwd-holders]` / `deps list [--repo R]` | no |
 | `deps approve ID [--sessions S,S] [--allow-cwd] [--allow-cwd-holders]` | yes |
 | `publish [--dry-run] --from S:PATH...` / `publish --assign FILE SESSION` | only when gated |
-| `publish --prepare --from S:PATH...` / `publish status PLAN_ID` | no |
+| `publish --prepare [--validate-group] --from S:PATH...` / `publish status PLAN_ID` | no |
 | `publish --plan PLAN_ID` | only when gated |
 | `push REPO` | only when gated |
 | `sync [--session S] [--repo R]... [--check [--hook]] [--no-fetch] [--resolved PATH \| --keep PATH]... [--target HEAD --generation N] [--accept-diverged] [--allow-cwd] [--allow-cwd-holders] [--timeout SECS] [--progress]` | no (`--accept-diverged` only on the human's say-so) |

@@ -352,6 +352,12 @@ When the human wants to review a change before it is published, make a plan:
 `publish --plan PLAN_ID` then publishes exactly that or refuses. A plan ID is no
 approval: hand a `NotTty` to the human ([publish.md](publish.md#reviewed-publishes-plans)).
 
+For a coordinated change, use `publish --prepare --validate-group` to check the
+selected candidates together. Read `group_validation.repos` and report the
+unverified rollout order. If a file group is incomplete, report the missing
+paths and wait for explicit selection. Never add counterparts or run a
+generator to satisfy the group automatically.
+
 The Stop hook can name files that main and the session both changed.
 Review those files early. If it reports overlapping edits, plan to merge
 both versions. The hook reports a blocked auto-sync on the first conflict deferral.
