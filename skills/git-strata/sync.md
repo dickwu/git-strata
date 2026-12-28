@@ -263,6 +263,13 @@ returns `resolved_unrelated`: use two calls, a legacy-only acknowledgement and
 then a report resolution with its binding. Unnamed legacy conflicts survive
 automatic and sync moves and can be acknowledged separately.
 
+## Dependency proposals after main moves
+
+If approval or a switch reports `HeadMoved` with `main_moved`, check
+`git-strata deps list --repo R` again after the next fetch. Main observation
+replaces stale pending proposals from either origin and leaves unpublished
+drafts alone. A new proposal ID needs its own approval in confirm mode.
+
 ## Failed dependency install
 
 When `upstream.deps.state` is `install_failed`, tell the human: inspect the kept

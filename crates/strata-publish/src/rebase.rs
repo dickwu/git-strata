@@ -834,6 +834,12 @@ fn promote_draft(
     if d.from == *n {
         return Ok(None);
     }
+    // A refused publish can still match every input on its old target.
+    // Do not promote it over the tip's proposal. The draft still protects
+    // the session's edits until they land on main.
+    if deps::main_tip(ctx.cfg, ctx.git)?.is_some_and(|tip| tip != *head) {
+        return Ok(None);
+    }
     let overlay = current_overlay(ctx.deps, s, ws, &base_struct(ctx.store, old)?)?;
     if !inputs_landed(ctx, &overlay, new) {
         return Ok(None);

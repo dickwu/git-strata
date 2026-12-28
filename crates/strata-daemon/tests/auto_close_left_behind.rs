@@ -190,7 +190,7 @@ fn a_stuck_sessions_retries_do_not_hold_a_clean_session() {
 #[test]
 fn a_proposal_that_an_older_daemon_left_behind_goes_with_the_next_look_at_main() {
     // Seen by the pass of T2, or first by the publish that wants to close.
-    for by_t2 in [true, false] {
+    for (by_t2, from_session) in [(true, false), (false, false), (true, true), (false, true)] {
         let fx = fixture(SyncDeps::Apply);
         let core = fx.prepare().unwrap();
         let d = Daemon::start(&core).unwrap();
@@ -200,10 +200,16 @@ fn a_proposal_that_an_older_daemon_left_behind_goes_with_the_next_look_at_main()
         let own = pending(&core);
         let repo = repo_name(REPO);
 
-        // What 0.3.17 did with the stuck session's row.
+        // An old retry or a late promotion of the stuck session's draft.
         let left = core.locks.with_repo(&repo, || {
             let args = ProposeArgs {
-                origin: ProposalOrigin::Main,
+                origin: if from_session {
+                    ProposalOrigin::Session {
+                        session: b.stuck.clone(),
+                    }
+                } else {
+                    ProposalOrigin::Main
+                },
                 from: b.old.from.clone(),
                 from_inputs: b.old.from_inputs.clone(),
                 from_head: b.old.from_head.clone(),
@@ -235,7 +241,10 @@ fn a_proposal_that_an_older_daemon_left_behind_goes_with_the_next_look_at_main()
             assert_eq!(proposals(&core), filed);
         }
         let out = land(&core, &server, &b.clean);
-        assert_eq!(out["closed"], true, "by T2 {by_t2}: {out}");
+        assert_eq!(
+            out["closed"], true,
+            "by T2 {by_t2}, session {from_session}: {out}"
+        );
         assert_eq!(lifecycle(&core, &b.clean), Lifecycle::Removed);
 
         // It is a real proposal: it stays open for the stuck session, and is

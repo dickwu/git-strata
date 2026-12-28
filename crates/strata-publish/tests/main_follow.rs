@@ -1240,6 +1240,48 @@ fn a_stopped_session_files_nothing_for_a_commit_that_main_left_under_confirm() {
     }
 }
 
+#[test]
+fn a_refused_publish_cannot_promote_a_draft_over_the_tips_proposal() {
+    use strata_deps::{ProposalOrigin, ProposalState, ProposeArgs};
+    let mut f = fx();
+    f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
+    f.cfg_mut("tool").rebase.deps_changed = DepsChanged::Wait;
+    let s = f.new_session(&["tool"]);
+    f.edit(&s, "tool", &[("bun.lock", b"lock v2\n")]);
+    let first = publish_unpushed(&f);
+    reconcile(&f);
+    let target = row(&f, &s).unwrap();
+    assert_eq!(target.head.as_deref(), Some(first.as_str()));
+    let old = the_pending(&f);
+    let (d, ss) = (f.deps_ctx("tool"), f.sessions());
+    let args = ProposeArgs {
+        origin: ProposalOrigin::Session { session: s.clone() },
+        from: old.from,
+        from_inputs: old.from_inputs,
+        from_head: old.from_head,
+        to: old.to,
+        to_inputs: old.to_inputs,
+        tree: None,
+        head: None,
+    };
+    f.lock_write(d.repo, || {
+        let draft = strata_deps::propose(&d, args.clone()).unwrap();
+        assert_eq!(draft.state, ProposalState::AwaitingPublish);
+    })
+    .unwrap();
+    let (tip, own) = main_goes_on(&f);
+    assert!(!d.git.is_ancestor(&first, &tip).unwrap());
+    let filed = proposals(&f);
+    for _ in 0..2 {
+        let out = pending::attempt(&f.ctx(&d, &ss), &target, strata_publish::MovePolicy::Auto);
+        let Ok(Some(RebaseReport::Waiting { proposal })) = out else {
+            panic!("{out:?}");
+        };
+        assert_eq!(proposal, own);
+        assert_eq!(proposals(&f), filed, "the refused change is still a draft");
+    }
+}
+
 /// Origin was taken back to the commit before the target. The chain still has
 /// the target, so the row keeps it, but it is ahead of main's tip now.
 #[test]

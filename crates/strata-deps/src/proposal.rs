@@ -557,11 +557,10 @@ fn observe_locked(
                 {
                     if c.to == *id {
                         *got = Some(propose(ctx, args(c.from, c.from_inputs, c.from_head))?);
-                    } else if c.origin.is_none() {
-                        // Main's own, for a commit that is not the tip and a set
-                        // that is not main's. Nobody can approve it, and as long
-                        // as main keeps its set nothing else replaces it. Go on
-                        // from it as if main's record had been there.
+                    } else {
+                        // Neither approval nor the originating session's switch
+                        // can use a Pending for a commit main has left. Continue
+                        // from its target even if deps_main is already current.
                         *got = Some(propose(ctx, args(c.to, c.to_inputs, c.head))?);
                     }
                 }

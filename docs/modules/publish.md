@@ -456,7 +456,7 @@ o = `publish_chain.origin`，c = 链顶，a = 锚点。前移只在 repo 写锁�
 deps.md §5.12 的顺序，不改：
 
 1. 锁外 `(N_inputs, N) = key_of(ctx.deps, 新基线目录)`。目录还没有就先 `ensure_base_for`（锁外，缓存填充）。
-2. repo 写锁里：s 有开着的草稿，且 overlay 里 `is_input` 为真的路径这次都发布了、发布之后也没再改 → `propose(Session { s }, 带目标 (tree, head))`。只发布了一部分 → 不调，草稿留着。`D.from == N` → 也不调。
+2. repo 写锁里：主干没有离开这次的 head，s 有开着的草稿，且 overlay 里 `is_input` 为真的路径这次都发布了、发布之后也没再改 → `propose(Session { s }, 带目标 (tree, head))`。只发布了一部分 → 不调，草稿留着。`D.from == N` → 也不调。
 3. `N == s.base.deps` → 占队列（若还没占）、拿锁、`move_workspace`。交换前 session 自己复查打开的文件。
 4. 否则会话留在旧基线上，锁里 `propose(Main, 带目标)`。返回 `Waiting`。这次的 head 不是主干的 tip 时不登记（deps.md §5.12 第 4 步）：`Waiting` 里是会话在等的那条 Pending，一条都没有时返回 `Deferred`（`state`，`detail.main_moved`）。commit 推到 origin 之后，内容与 mode 恰在其中的路径不再让 `rm` 得 `Dirty`（session.md §5.6 第 4.2 步，D57）。
 5. `main_tip` 等于新的 head 时，放开锁之后 `observe_main`。失败只报 `ObserveFailed`。
@@ -935,13 +935,14 @@ unsealed deps-only target records its proposal and defers with `installing` or
 An attempt can be for a commit that main has left. A session with an unresolved
 scene keeps its old target, the copy a replay made can lie below the chain's
 top, origin can refuse the publish that wrote the commit, and a force-push can
-take origin back to before it. The attempt goes through the same gates, but it
-files no Main proposal unless its commit is main's tip: nobody could approve one
-(`HeadMoved`, `main_moved`), and it would supersede the proposal that main's
-observation filed for the tip. It names the Pending proposal that the session
-waits for instead. A deps-only row defers with `state` and `main_moved`, unless
+take origin back to before it. The attempt goes through the same gates. When
+the known tip differs, it neither files a Main proposal nor promotes a session
+draft. Approval and the proposer's switch both require the tip
+(`HeadMoved`, `main_moved`). The attempt names the Pending proposal that the
+session waits for. A deps-only row defers with `state` and `main_moved`, unless
 that proposal is for the set it wants. The next observation of main replaces a
-proposal that an older daemon filed for such a commit (deps.md §5.9).
+stale Pending of either origin. A change of head alone preserves the proposer
+when the target set is unchanged (deps.md §5.9).
 
 One combination does not catch up by itself. With `sync.deps = "apply"` and
 `deps_changed = "wait"`, take a target that stays put (unfinished, unpushed or a

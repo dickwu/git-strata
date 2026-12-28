@@ -600,9 +600,9 @@ fn observe_main_replaces_a_main_proposal_for_a_commit_that_main_left() {
 }
 
 #[test]
-fn observe_main_leaves_other_proposals_for_another_set() {
+fn observe_main_leaves_tip_proposals_and_drafts_for_another_set() {
     let fx = setup();
-    let [_, t2, t3] = three_sets(&fx);
+    let [_, _, t3] = three_sets(&fx);
     let ctx = fx.ctx();
     let same = |p: &Proposal| {
         let n = all(&fx).len();
@@ -616,12 +616,70 @@ fn observe_main_leaves_other_proposals_for_another_set() {
     same(&own);
 
     // A session's own: its landed change, and the draft of another one.
-    let landed = propose(&ctx, args(session("ssssssss"), 'a', 'd', Some(&t2))).unwrap();
+    let landed = propose(&ctx, args(session("ssssssss"), 'a', 'd', Some(&t3))).unwrap();
     let draft = propose(&ctx, args(session("sssssss2"), 'a', 'e', None)).unwrap();
     assert_eq!(landed.state, ProposalState::Pending);
     assert_eq!(draft.state, ProposalState::AwaitingPublish);
     same(&landed);
     same(&draft);
+}
+
+#[test]
+fn observe_main_repairs_a_late_session_promotion_without_touching_other_drafts() {
+    let fx = setup();
+    let [_, t2, t3] = three_sets(&fx);
+    let ctx = fx.ctx();
+    let origin = session("ssssssss");
+    let draft = propose(&ctx, args(origin.clone(), 'a', 'd', None)).unwrap();
+    let other = propose(&ctx, args(session("sssssss2"), 'a', 'e', None)).unwrap();
+    let late = propose(&ctx, args(origin, 'a', 'd', Some(&t2))).unwrap();
+    assert_eq!(late.id, draft.id);
+    assert_eq!(late.state, ProposalState::Pending);
+    let e = strata_deps::plan_rollout(&ctx, late.id, &[], true).unwrap_err();
+    assert_eq!(reason(&e), Some("main_moved"));
+
+    let current = observe(&fx, &t3).unwrap().expect("a replacement");
+    assert_eq!(current.origin, ProposalOrigin::Main);
+    assert_eq!(current.from, late.to);
+    assert_eq!(current.from_inputs, late.to_inputs);
+    assert_eq!(current.from_head, late.head);
+    assert_eq!(current.to, key(&fx, &t3).1);
+    assert_eq!(target_of(&current), some_target(&t3));
+    assert_eq!(
+        state(&fx, late.id),
+        ProposalState::Superseded { by: current.id }
+    );
+    assert_eq!(pendings(&fx), vec![current.clone()]);
+    strata_deps::plan_rollout(&ctx, current.id, &[], true).unwrap();
+    assert_eq!(get_proposal(fx.store(), other.id).unwrap(), other);
+    let before = all(&fx);
+    assert_eq!(observe(&fx, &t3).unwrap(), None);
+    assert_eq!(all(&fx), before);
+}
+
+#[test]
+fn a_session_proposal_keeps_its_origin_when_only_the_head_changes() {
+    let fx = setup();
+    let [_, t2, t3] = three_sets(&fx);
+    let mut args = args(session("ssssssss"), 'a', 'b', Some(&t3));
+    (args.to_inputs, args.to) = key(&fx, &t3);
+    args.from_head = Some(t2.head);
+    // Promote a real draft so the same-to rule does not reuse main's origin.
+    let mut draft = args.clone();
+    draft.tree = None;
+    draft.head = None;
+    propose(&fx.ctx(), draft).unwrap();
+    let landed = propose(&fx.ctx(), args).unwrap();
+    let tip = advance(&fx, &[("README", b"new source\n")], "source only");
+    let current = observe(&fx, &tip).unwrap().unwrap();
+    assert_eq!(current.origin, session("ssssssss"));
+    assert_eq!(current.from_head, landed.from_head);
+    assert_eq!(current.to, landed.to);
+    assert_eq!(target_of(&current), some_target(&tip));
+    assert_eq!(
+        state(&fx, landed.id),
+        ProposalState::Superseded { by: current.id }
+    );
 }
 
 /// Track lock nesting: fail if two entries overlap.
