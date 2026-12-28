@@ -60,7 +60,7 @@ pub use model::{
 };
 pub use plan::{
     PlanBatch, PlanChange, PlanContent, PlanFile, PlanFileKind, PlanLanded, PlanMessage,
-    PlanObject, PlanRepo, PlanSibling, PlanTarget, PublishPlan,
+    PlanObject, PlanRepo, PlanSibling, PlanTarget, PlanValidation, PublishPlan,
 };
 pub use plan_result::{PlanRepoResult, PlanStep, PlanSteps};
 pub use snapshot::{

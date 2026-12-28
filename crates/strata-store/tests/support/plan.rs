@@ -62,6 +62,7 @@ pub fn app_repo(s: &Store, seen: &SessionRecord) -> PlanRepo {
             source: "flag".into(),
         },
         rules: BTreeMap::from([("publish.push".to_owned(), json!(true))]),
+        validation: None,
         siblings: vec![PlanSibling {
             repo: name("lib"),
             session: Some(seen.manifest.id.clone()),

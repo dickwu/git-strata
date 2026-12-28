@@ -31,15 +31,25 @@ pub struct Ask<'a> {
 /// the target and the check siblings; writes no publish row, no commit, no
 /// chain or anchor ref, and pushes nothing.
 pub fn prepare(ctx: &Ctx, ask: &Ask) -> Result<PlanRepo> {
+    prepare_one(ctx, ask, false)
+}
+
+/// A group resolves its read-only siblings only once every candidate is
+/// known. A participant is never filled from a session base or main.
+pub fn prepare_for_group(ctx: &Ctx, ask: &Ask) -> Result<PlanRepo> {
+    prepare_one(ctx, ask, true)
+}
+
+fn prepare_one(ctx: &Ctx, ask: &Ask, combined: bool) -> Result<PlanRepo> {
     let group = push::own_batches(ctx, ask.group)?;
     ctx.cfg.validate_commands()?;
     let sessions: BTreeSet<SessionId> = group.batches.iter().map(|b| b.session.clone()).collect();
     let queue: Vec<SessionId> = sessions.iter().cloned().collect();
-    let prep = supplied(ctx, &queue[0])?;
+    let prep = (!combined).then(|| supplied(ctx, &queue[0])).transpose()?;
     crate::reconcile::before_publish(ctx);
     locked(ctx, &queue, || {
         push::refuse_open(ctx, &sessions, None, false)?;
-        pin(ctx, ask, &group, &queue, &prep)
+        pin(ctx, ask, &group, &queue, prep.as_ref())
     })
 }
 
@@ -58,7 +68,7 @@ fn pin(
     ask: &Ask,
     group: &ReleaseGroup,
     queue: &[SessionId],
-    prep: &Prepared,
+    prep: Option<&Prepared>,
 ) -> Result<PlanRepo> {
     push::fetch_target(ctx)?;
     gate::check_fresh_if_needed(ctx, group, ask.messages)?;
@@ -88,8 +98,12 @@ fn pin(
         diff: diff(ctx, &changes.b_tree, &tree)?,
         tree,
         message: message::choose(ctx, group, ask.messages)?.into(),
-        rules: rules(ctx)?,
-        siblings: versions(ctx, &queue[0], prep)?,
+        rules: rules(ctx, prep.is_none())?,
+        siblings: match prep {
+            Some(prep) => versions(ctx, &queue[0], prep)?,
+            None => Vec::new(),
+        },
+        validation: None,
     })
 }
 
@@ -150,7 +164,7 @@ fn diff(ctx: &Ctx, base: &TreeOid, tree: &TreeOid) -> Result<Vec<PlanChange>> {
 
 /// The settings that decide what a run of `ctx.repo` does, by config key.
 /// `push_url` is origin's, without credentials: a new token is no new target.
-pub(super) fn rules(ctx: &Ctx) -> Result<BTreeMap<String, Value>> {
+pub(super) fn rules(ctx: &Ctx, combined: bool) -> Result<BTreeMap<String, Value>> {
     let c = ctx.cfg;
     let mut rules = vec![
         ("default_branch", json!(c.default_branch)),
@@ -165,6 +179,12 @@ pub(super) fn rules(ctx: &Ctx) -> Result<BTreeMap<String, Value>> {
     ];
     if !c.file_groups.is_empty() {
         rules.push(("file_groups", json!(c.file_groups)));
+    }
+    if combined {
+        // An older executor also compares rules. It must refuse a group
+        // plan even if it ignores the new optional evidence in the store.
+        rules.push(("validate_group", json!(true)));
+        rules.push(("group_checks", json!(c.group_checks)));
     }
     if c.publish.push {
         let url = ctx.git.push_url("origin")?;

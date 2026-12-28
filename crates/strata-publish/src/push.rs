@@ -771,7 +771,13 @@ fn after_stage(
 ) -> Result<Landed> {
     let branch = &ctx.cfg.publish.branch;
     let id = group.id;
-    let ran = check(ctx.cfg, &staged.worktree)?;
+    let ran = match claim.run {
+        Some(run) if run.combined(ctx.repo) && !ctx.cfg.checks.is_empty() => {
+            strict::group::check_staged(ctx, run.plan, &staged)
+                .map_err(|e| unstage(&staged.worktree, e))?
+        }
+        _ => check(ctx.cfg, &staged.worktree)?,
+    };
     // Step 6: the first visible write.
     let expected = chain.top.clone();
     let r = (|| {
@@ -1011,7 +1017,10 @@ pub(crate) fn publish_with(
     // prepared with no queue place and no lock but each sibling's own; a
     // sibling that cannot be supplied refuses before the row exists.
     let layout = queue.first().expect("non-empty");
-    let prep = crate::siblings::prepare(ctx, Some(layout))?;
+    let prep = match strict {
+        Some(run) => run.supplied(ctx, layout)?,
+        None => crate::siblings::prepare(ctx, Some(layout))?,
+    };
     if !prep.missing.is_empty() {
         return Err(crate::siblings::missing_error(
             ctx.repo,
@@ -1032,9 +1041,12 @@ pub(crate) fn publish_with(
     };
     let (id, landed) = loop {
         crate::reconcile::before_publish(ctx);
-        let select = Select::Publish {
-            allow_install: installed.is_none(),
-            installed: installed.as_ref(),
+        let select = match strict {
+            Some(run) if run.combined(ctx.repo) => Select::Group,
+            _ => Select::Publish {
+                allow_install: installed.is_none(),
+                installed: installed.as_ref(),
+            },
         };
         let mut row: Option<u64> = None;
         let mut slot: Option<Result<(u64, Landed)>> = None;

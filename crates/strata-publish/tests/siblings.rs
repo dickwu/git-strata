@@ -24,7 +24,14 @@ fn file_groups_require_real_counterparts_without_expanding_the_selection() {
     let paths = ["api/interface.ts", "src/client.ts"];
     fx.cfg_mut("web").file_groups = vec![rps(&paths)];
     let s = slim(&fx, &["web"]);
-    fx.edit(&s, "web", &[(paths[0], b"new interface\n"), (paths[1], b"hand written\n")]);
+    fx.edit(
+        &s,
+        "web",
+        &[
+            (paths[0], b"new interface\n"),
+            (paths[1], b"hand written\n"),
+        ],
+    );
     let cp = fx.checkpoint(&s, "web");
     let ask = |selected: &[&str]| group(vec![batch(&s, "web", cp.id, selected)]);
     let before = world::delivered(&fx, "web");
@@ -36,7 +43,10 @@ fn file_groups_require_real_counterparts_without_expanding_the_selection() {
     assert_eq!(detail["groups"][0]["selected"][0], paths[0]);
     assert_eq!(detail["groups"][0]["missing"][0], paths[1]);
     assert_eq!(world::delivered(&fx, "web"), before);
-    assert_eq!(fs::read(fx.ws(&s, "web").join(paths[1])).unwrap(), b"hand written\n");
+    assert_eq!(
+        fs::read(fx.ws(&s, "web").join(paths[1])).unwrap(),
+        b"hand written\n"
+    );
     let part = world::prepare(&fx, "web", &ask(&paths)).unwrap();
     assert_eq!(part.diff.len(), 2);
     let plan = world::plan(vec![part], vec![]);
@@ -427,4 +437,401 @@ fn the_sibling_anchor_is_advanced_so_a_later_rewind_reads_rewound() {
     fx.git_of("admin").fetch("origin", "main").unwrap();
     assert_eq!(fx.read_ref("admin", ORIGIN).as_deref(), Some(a.as_str()));
     assert_eq!(state(&fx), strata_deps::ChainState::Rewound);
+}
+
+// Group preparation mirrors the daemon's two passes. All target trees come
+// first, then the one combined preflight, before any publish claim.
+fn candidates(fx: &Fx, g: &ReleaseGroup) -> strata_publish::Result<strata_types::PublishPlan> {
+    let ss = fx.sessions();
+    let names: std::collections::BTreeSet<_> = g.batches.iter().map(|b| &b.repo).collect();
+    let mut parts = Vec::new();
+    for name in names {
+        let deps = fx.deps_ctx(name.as_str());
+        let ask = strata_publish::strict::Ask {
+            id: &world::plan_id(),
+            group: g,
+            landed: &[],
+            messages: &Default::default(),
+            scan: &|s, r| world::scan(fx, s, r),
+        };
+        parts.push(strata_publish::strict::prepare_for_group(
+            &fx.ctx(&deps, &ss),
+            &ask,
+        )?);
+    }
+    Ok(world::plan(parts, Vec::new()))
+}
+
+fn validate(fx: &Fx, plan: &mut strata_types::PublishPlan) -> strata_publish::Result<()> {
+    let deps = fx.deps_ctx(plan.repos[0].repo.as_str());
+    let ss = fx.sessions();
+    strata_publish::strict::group::validate(&fx.ctx(&deps, &ss), plan)
+}
+
+#[test]
+fn validate_group_sees_both_merged_candidates_and_no_unselected_debug_file() {
+    let mut fx = Fx::with(&["shared", "web"]);
+    let state = fx.sb.state.display().to_string();
+    fx.sb.write_program(
+        "combined",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+grep -q NewInterface ../shared/api.ts
+grep -q NewInterface src/index.ts
+grep -q upstream ../shared/upstream.txt
+test ! -e debug
+test ! -e ../shared/debug
+test -f node_modules/x/index.js
+test -f ../shared/node_modules/x/index.js
+test -f ../shared/.git
+test -f .git
+test -d "$TMPDIR"
+echo "$PWD" >> "{state}/sib.log"
+"#
+        ),
+    );
+    fx.cfg_mut("web").group_checks = vec![fx.sb.bin.join("combined").display().to_string()];
+    fx.cfg_mut("web").check_siblings = vec![fx.rn("shared")];
+    fx.cfg_mut("shared").checks = vec!["grep -q NewInterface ../web/src/index.ts".into()];
+    fx.cfg_mut("shared").check_siblings = vec![fx.rn("web")];
+    // Distinct slim sessions: neither has a base for the other repo.
+    let a = slim(&fx, &["shared"]);
+    let b = slim(&fx, &["web"]);
+    fx.edit(
+        &a,
+        "shared",
+        &[
+            ("api.ts", b"export interface NewInterface {}\n"),
+            ("debug", b"private"),
+        ],
+    );
+    fx.edit(
+        &b,
+        "web",
+        &[
+            (
+                "src/index.ts",
+                b"import { NewInterface } from '../shared/api'\n",
+            ),
+            ("debug", b"local"),
+        ],
+    );
+    fx.land_on_origin(
+        "shared",
+        "main",
+        &[("upstream.txt", b"upstream\n")],
+        "advance target",
+    );
+    let request = group(vec![
+        batch(&a, "shared", fx.checkpoint(&a, "shared").id, &["api.ts"]),
+        batch(&b, "web", fx.checkpoint(&b, "web").id, &["src/index.ts"]),
+    ]);
+    let mut plan = candidates(&fx, &request).unwrap();
+    assert!(sib_log(&fx).is_empty());
+    assert_eq!(plan.repos[0].diff[0].path, "api.ts");
+    assert_eq!(plan.repos[0].diff.len(), 1);
+    assert_eq!(plan.repos[1].diff.len(), 1);
+    let before = ["shared", "web"].map(|name| world::delivered(&fx, name));
+    validate(&fx, &mut plan).unwrap();
+    assert_eq!(
+        before,
+        ["shared", "web"].map(|name| world::delivered(&fx, name))
+    );
+    assert!(fx.store().publishes().unwrap().is_empty());
+    let log = sib_log(&fx);
+    assert_eq!(log.lines().count(), 1);
+    let dir = PathBuf::from(log.trim());
+    assert!(dir.ends_with("web") && !dir.exists(), "{log}");
+    let report = strata_publish::strict::group::report(&plan).unwrap();
+    assert_eq!(report["rollout_order"], "unverified");
+    let rows = &report["repos"];
+    assert_eq!(rows[0]["source"], "candidate");
+    assert_eq!(rows[0]["checks_ran"], 1);
+    assert_eq!(rows[1]["group_checks_ran"], 1);
+    assert_eq!(rows[1]["status"], "passed");
+    for (i, part) in plan.repos.iter().enumerate() {
+        assert_eq!(rows[i]["tree"], part.tree.as_str());
+        assert!(
+            part.siblings.is_empty(),
+            "a participant has no fallback pin"
+        );
+    }
+    // shared's real mandatory check must see the later web candidate too.
+    let p = world::publish(&fx, "shared", &plan, &[]).unwrap();
+    assert_eq!(p.checks_ran, 1);
+    assert_eq!(
+        world::commit_tree(&fx, "shared", p.commit.as_str()),
+        plan.repos[0].tree.as_str()
+    );
+    assert_eq!(fs::read(fx.ws(&b, "web").join("debug")).unwrap(), b"local");
+}
+
+#[test]
+fn validate_group_pins_read_only_siblings_and_detects_a_moved_fill() {
+    let mut fx = Fx::with(&["web", "pinned", "other"]);
+    fx.cfg_mut("web").check_siblings = vec![fx.rn("pinned"), fx.rn("other")];
+    fx.cfg_mut("web").group_checks = vec![
+        "test ! -f ../pinned/marker".into(),
+        "grep -q current ../other/marker".into(),
+    ];
+    let s = slim(&fx, &["web", "pinned"]);
+    fx.edit(&s, "pinned", &[("marker", b"unselected")]);
+    fx.land_on_origin("pinned", "main", &[("marker", b"not this either")], "newer");
+    fx.land_on_origin("other", "main", &[("marker", b"current")], "needed");
+    fx.edit(&s, "web", &[("src/index.ts", b"web\n")]);
+    let g = group(vec![batch(
+        &s,
+        "web",
+        fx.checkpoint(&s, "web").id,
+        &["src"],
+    )]);
+    let mut plan = candidates(&fx, &g).unwrap();
+    let before = fx.lock.holds_of("pinned");
+    validate(&fx, &mut plan).unwrap();
+    assert_eq!(fx.lock.holds_of("pinned"), before);
+    let report = strata_publish::strict::group::report(&plan).unwrap();
+    let rows = &report["repos"];
+    assert_eq!(rows[0]["source"], "main_tip");
+    assert_eq!(rows[0]["status"], "read_only");
+    assert_eq!(rows[1]["source"], "session_pin");
+    assert_eq!(rows[1]["session"], s.as_str());
+    assert_eq!(rows[1]["tree"], fx.base_of(&s, "pinned").tree.as_str());
+    world::verify(&fx, "web", &plan, &[]).unwrap();
+    fx.land_on_origin("other", "main", &[("marker", b"moved again")], "newer");
+    let e = world::verify(&fx, "web", &plan, &[]).unwrap_err();
+    assert_eq!(world::why(&e), "check_sibling_moved");
+    assert!(
+        e.detail.unwrap()["fix"]
+            .as_str()
+            .unwrap()
+            .contains("--validate-group")
+    );
+    assert!(fx.store().publishes().unwrap().is_empty());
+}
+
+#[test]
+fn validate_group_rejects_missing_or_drifted_sets_and_uses_a_matching_seal() {
+    let mut fx = Fx::with(&["web"]);
+    fx.sb
+        .set_install_script("mkdir -p node_modules && cp bun.lock node_modules/inputs\n");
+    let state = fx.sb.state.display().to_string();
+    fx.sb.write_program(
+        "same-lock",
+        &format!("#!/bin/sh\necho run >> '{state}/sib.log'\ncmp -s bun.lock node_modules/inputs\n"),
+    );
+    fx.cfg_mut("web").group_checks = vec![fx.sb.bin.join("same-lock").display().to_string()];
+    let (s, g) = world::edited(&fx, "web", "bun.lock", b"lock v2\n");
+    let old = fx.base_of(&s, "web").deps;
+    let mut plan = candidates(&fx, &g).unwrap();
+    let before = fx.sb.install_count();
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(
+        (e.code, reason(&e).as_str()),
+        (Code::Drift, "group_deps_unavailable")
+    );
+    assert_eq!(world::why(&e), "missing");
+    assert_ne!(e.detail.unwrap()["needed"], old.as_str());
+    assert!(sib_log(&fx).is_empty());
+    assert_eq!(
+        fx.sb.install_count(),
+        before,
+        "validation never installs a candidate"
+    );
+    let deps = fx.deps_ctx("web");
+    let set = strata_deps::build(&deps, &fx.ws(&s, "web"), None).unwrap();
+    validate(&fx, &mut plan).unwrap();
+    let checked = plan.repos[0].validation.as_ref().unwrap();
+    assert_eq!(checked.deps, set.id);
+    assert_ne!(checked.deps, old);
+    assert_eq!(sib_log(&fx), "run\n");
+    // Same files, another install tool. The previous result is unusable.
+    fx.sb.set_bun_version("77.123.456");
+    let ss = fx.sessions();
+    let e = strata_publish::strict::group::recheck(&fx.ctx(&deps, &ss), &plan, &Default::default())
+        .unwrap_err();
+    assert_eq!(world::why(&e), "drift");
+    assert_eq!(sib_log(&fx), "run\n");
+    assert!(fx.store().publishes().unwrap().is_empty());
+}
+
+#[test]
+fn validate_group_stops_at_a_failing_check_and_cleans_the_layout() {
+    let mut fx = Fx::with(&["shared", "web"]);
+    fx.cfg_mut("shared").checks = vec!["true".into()];
+    fx.cfg_mut("web").group_checks = vec!["false".into()];
+    let s = slim(&fx, &["shared", "web"]);
+    let mut batches = Vec::new();
+    for name in ["shared", "web"] {
+        fx.edit(&s, name, &[("src/index.ts", b"new\n")]);
+        batches.push(batch(&s, name, fx.checkpoint(&s, name).id, &["src"]));
+    }
+    let mut plan = candidates(&fx, &group(batches)).unwrap();
+    let before = ["shared", "web"].map(|name| world::delivered(&fx, name));
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(e.code, Code::CheckFailed, "{e:?}");
+    let d = e.detail.unwrap();
+    assert_eq!(d["repo"], "web");
+    assert_eq!(d["check_kind"], "group_checks");
+    assert_eq!(d["group_validation"]["repos"][0]["status"], "passed");
+    assert_eq!(d["group_validation"]["repos"][1]["status"], "failed");
+    assert!(plan.repos.iter().all(|p| p.validation.is_none()));
+    assert_eq!(
+        before,
+        ["shared", "web"].map(|name| world::delivered(&fx, name))
+    );
+    for name in ["shared", "web"] {
+        assert_eq!(world::ran(&fx, name, &["commit-tree"]), 0);
+    }
+}
+
+#[test]
+fn validate_group_reports_a_pending_human_confirmation_without_approving_it() {
+    let mut fx = Fx::with(&["web"]);
+    fx.cfg_mut("web").sync.deps = strata_types::SyncDeps::Confirm;
+    fx.cfg_mut("web").group_checks = vec!["false".into()];
+    let (s, g) = world::edited(&fx, "web", "src/index.ts", b"client\n");
+    let old = fx.base_of(&s, "web");
+    let deps = fx.deps_ctx("web");
+    let head = fx.land_on_origin("web", "main", &[("bun.lock", b"new inputs\n")], "new lock");
+    let head = CommitOid::try_from(head).unwrap();
+    let base = fx.sessions().ensure_base(deps.repo, &head).unwrap();
+    let q = strata_deps::observe_main(&deps, &base.tree, &head, &fx.store().base_dir(&base))
+        .unwrap()
+        .expect("main changed dependencies");
+    assert_eq!(q.state, strata_deps::ProposalState::Pending);
+    let mut plan = candidates(&fx, &g).unwrap();
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(world::why(&e), "confirmation_required", "{e:?}");
+    assert_eq!(e.detail.unwrap()["proposal"], serde_json::json!(q.id));
+    assert_eq!(strata_deps::get_proposal(fx.store(), q.id).unwrap(), q);
+    assert_eq!(fx.base_of(&s, "web"), old);
+    assert!(fx.store().publishes().unwrap().is_empty());
+}
+
+#[test]
+fn validate_group_refuses_a_check_that_writes_then_restores_an_input() {
+    let mut fx = Fx::with(&["web"]);
+    fx.sb.write_program("rewrite", "#!/bin/sh\nset -e\ncp src/index.ts \"$TMPDIR/before\"\necho new > src/index.ts\ncp \"$TMPDIR/before\" src/index.ts\n");
+    fx.cfg_mut("web").group_checks = vec![fx.sb.bin.join("rewrite").display().to_string()];
+    let (s, g) = world::edited(&fx, "web", "src/index.ts", b"hand written\n");
+    let mut plan = candidates(&fx, &g).unwrap();
+    let before = world::delivered(&fx, "web");
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(e.code, Code::CheckMutates);
+    assert_eq!(reason(&e), "group_input_changed");
+    assert_eq!(
+        fs::read(fx.ws(&s, "web").join("src/index.ts")).unwrap(),
+        b"hand written\n"
+    );
+    assert_eq!(world::delivered(&fx, "web"), before);
+}
+
+#[test]
+fn validate_group_refuses_conflicting_check_only_pins() {
+    let mut fx = Fx::with(&["shared", "web", "lib"]);
+    fx.cfg_mut("web").group_checks = vec!["false".into()];
+    fx.cfg_mut("web").check_siblings = vec![fx.rn("lib")];
+    let a = slim(&fx, &["shared", "lib"]);
+    fx.land_on_origin("lib", "main", &[("marker", b"changed")], "move lib");
+    let b = slim(&fx, &["web", "lib"]);
+    assert_ne!(fx.base_of(&a, "lib"), fx.base_of(&b, "lib"));
+    fx.edit(&a, "shared", &[("api.ts", b"new\n")]);
+    fx.edit(&b, "web", &[("src/index.ts", b"web\n")]);
+    let g = group(vec![
+        batch(&a, "shared", fx.checkpoint(&a, "shared").id, &["api.ts"]),
+        batch(&b, "web", fx.checkpoint(&b, "web").id, &["src"]),
+    ]);
+    let mut plan = candidates(&fx, &g).unwrap();
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(e.code, Code::Drift);
+    assert_eq!(reason(&e), "group_sibling_conflict");
+    assert_eq!(e.detail.unwrap()["pins"].as_array().unwrap().len(), 2);
+    assert!(fx.store().publishes().unwrap().is_empty());
+}
+
+#[test]
+fn validate_group_does_not_run_a_second_check_after_install_inputs_change() {
+    let mut fx = Fx::with(&["web"]);
+    fx.cfg_mut("web").group_checks = vec!["touch patches/new.patch".into(), "false".into()];
+    let (s, g) = world::edited(&fx, "web", "src/index.ts", b"client\n");
+    let mut plan = candidates(&fx, &g).unwrap();
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(e.code, Code::CheckMutates, "{e:?}");
+    assert_eq!(reason(&e), "group_input_changed");
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["command"], "touch patches/new.patch");
+    assert_eq!(
+        detail["group_validation"]["repos"][0]["group_checks_ran"],
+        1
+    );
+    assert!(!fx.ws(&s, "web").join("patches/new.patch").exists());
+    assert!(fx.store().publishes().unwrap().is_empty());
+}
+
+#[test]
+fn validate_group_guards_inputs_during_the_final_mandatory_check_too() {
+    let mut fx = Fx::with(&["web"]);
+    fx.sb.write_program(
+        "late-write",
+        r#"#!/bin/sh
+case "$PWD" in
+  */.strata-publish-*) echo late > bun.lock ;;
+esac
+exit 0
+"#,
+    );
+    fx.cfg_mut("web").checks = vec![fx.sb.bin.join("late-write").display().to_string()];
+    let (s, g) = world::edited(&fx, "web", "src/index.ts", b"web\n");
+    let mut plan = candidates(&fx, &g).unwrap();
+    validate(&fx, &mut plan).unwrap();
+    let before = world::delivered(&fx, "web");
+    let e = world::publish(&fx, "web", &plan, &[]).unwrap_err();
+    assert_eq!(e.code, Code::CheckMutates, "{e:?}");
+    assert_eq!(world::delivered(&fx, "web"), before);
+    assert_eq!(
+        fs::read(fx.ws(&s, "web").join("bun.lock")).unwrap(),
+        b"lock v1\n"
+    );
+}
+
+#[test]
+fn validate_group_holds_the_commands_and_rejects_missing_evidence() {
+    let mut fx = Fx::with(&["web"]);
+    fx.cfg_mut("web").group_checks = vec!["true".into()];
+    let (_, g) = world::edited(&fx, "web", "src/index.ts", b"web\n");
+    let mut plan = candidates(&fx, &g).unwrap();
+    validate(&fx, &mut plan).unwrap();
+    let mut lost = plan.clone();
+    lost.repos[0].validation = None;
+    assert_eq!(
+        world::why(&world::verify(&fx, "web", &lost, &[]).unwrap_err()),
+        "config_changed"
+    );
+    fx.cfg_mut("web").group_checks.clear();
+    let e = world::verify(&fx, "web", &plan, &[]).unwrap_err();
+    assert_eq!(world::why(&e), "config_changed");
+    assert_eq!(e.detail.unwrap()["fields"][0]["key"], "group_checks");
+    assert!(fx.store().publishes().unwrap().is_empty());
+}
+
+#[test]
+fn validate_group_attributes_an_unavailable_fill_to_its_consumer() {
+    let mut fx = Fx::with(&["shared", "web", "lib"]);
+    fx.cfg_mut("web").group_checks = vec!["false".into()];
+    fx.cfg_mut("web").check_siblings = vec![fx.rn("lib")];
+    fx.cfg_mut("lib").default_branch = "missing-branch".into();
+    let s = slim(&fx, &["shared", "web"]);
+    let mut batches = Vec::new();
+    for name in ["shared", "web"] {
+        fx.edit(&s, name, &[("src/index.ts", b"new\n")]);
+        batches.push(batch(&s, name, fx.checkpoint(&s, name).id, &["src"]));
+    }
+    let mut plan = candidates(&fx, &group(batches)).unwrap();
+    let e = validate(&fx, &mut plan).unwrap_err();
+    assert_eq!(reason(&e), "siblings_missing");
+    let d = e.detail.unwrap();
+    assert_eq!(d["repo"], "web");
+    assert_eq!(d["missing"][0]["repo"], "lib");
+    assert!(fx.store().publishes().unwrap().is_empty());
 }

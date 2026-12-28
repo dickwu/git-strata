@@ -11,7 +11,7 @@ use strata_types::{
     RepoName, SessionId, StrataError, serde_rfc3339,
 };
 
-use super::{PREPARE, Scan, landed, locked, prepare, source};
+use super::{PREPARE, PREPARE_GROUP, Scan, group, landed, locked, prepare, source};
 use crate::check::remove_staged_layout;
 use crate::message::{Chosen, Messages};
 use crate::push::{self, Published};
@@ -55,6 +55,14 @@ pub fn verify(ctx: &Ctx, run: &Run) -> Result<()> {
         });
     };
     run.rules(ctx, pinned)?;
+    if run.done.contains(ctx.repo) && pinned.validation.is_some() {
+        ctx.locks.with_repo(ctx.repo, &mut || {
+            push::fetch_target(ctx)?;
+            run.delivered_tree(ctx, pinned)
+        })??;
+        let prep = run.supplied(ctx, layout_session(pinned)?)?;
+        return run.siblings(ctx, pinned, &prep);
+    }
     crate::reconcile::before_publish(ctx);
     let own = own_sessions(pinned);
     locked(ctx, &sessions, || {
@@ -64,7 +72,7 @@ pub fn verify(ctx: &Ctx, run: &Run) -> Result<()> {
         run.target(ctx, pinned, &chain, &base)?;
         run.sources(ctx)
     })?;
-    let prep = prepare::supplied(ctx, layout_session(pinned)?)?;
+    let prep = run.supplied(ctx, layout_session(pinned)?)?;
     run.siblings(ctx, pinned, &prep)
 }
 
@@ -75,14 +83,18 @@ pub fn inspect(ctx: &Ctx, run: &Run) -> Vec<StrataError> {
     if let Err(e) = run.unexpired(ctx) {
         return vec![e];
     }
-    let mut found = vec![run.sources(ctx)];
+    let mut found = Vec::new();
     if let Some(pinned) = run.plan.repo(ctx.repo) {
-        let target = push::target(ctx);
-        let target = target.and_then(|(chain, base)| run.target(ctx, pinned, &chain, &base));
+        let target = if run.done.contains(ctx.repo) && pinned.validation.is_some() {
+            run.delivered_tree(ctx, pinned)
+        } else {
+            found.push(run.sources(ctx));
+            push::target(ctx).and_then(|(chain, base)| run.target(ctx, pinned, &chain, &base))
+        };
         let siblings = local_tips(ctx, pinned).and_then(|prep| run.siblings(ctx, pinned, &prep));
         found.extend([run.rules(ctx, pinned), target, siblings]);
     } else {
-        found.push(run.landed(ctx));
+        found.extend([run.sources(ctx), run.landed(ctx)]);
     }
     found.into_iter().filter_map(Result::err).collect()
 }
@@ -136,6 +148,10 @@ fn layout_session(pinned: &PlanRepo) -> Result<&SessionId> {
 }
 
 impl Run<'_> {
+    pub(crate) fn combined(&self, repo: &RepoName) -> bool {
+        self.plan.repo(repo).is_some_and(|r| r.validation.is_some())
+    }
+
     fn pinned(&self, ctx: &Ctx) -> Result<&PlanRepo> {
         self.plan.repo(ctx.repo).ok_or_else(|| {
             let message = format!(
@@ -202,7 +218,7 @@ impl Run<'_> {
     }
 
     fn rules(&self, ctx: &Ctx, pinned: &PlanRepo) -> Result<()> {
-        let now = prepare::rules(ctx)?;
+        let now = prepare::rules(ctx, pinned.validation.is_some())?;
         let planned = &pinned.rules;
         let keys: BTreeSet<&String> = planned.keys().chain(now.keys()).collect();
         let changed = keys.into_iter().filter(|k| planned.get(*k) != now.get(*k));
@@ -244,6 +260,28 @@ impl Run<'_> {
             "now_origin": chain.origin,
         });
         Err(self.refuse(ctx, Code::HeadMoved, TARGET_MOVED, message, extra))
+    }
+
+    /// Resuming an interrupted group must not test a consumer against the
+    /// old candidate if the repo already delivered has moved or been dropped.
+    fn delivered_tree(&self, ctx: &Ctx, pinned: &PlanRepo) -> Result<()> {
+        let (_, head) = push::target(ctx)?;
+        let now = ctx.git.tree_of(&head)?;
+        if now == pinned.tree && !self.dropped.contains(ctx.repo) {
+            return Ok(());
+        }
+        let message = format!(
+            "the delivered candidate of {} is no longer the publish tip",
+            ctx.repo
+        );
+        Err(self.expired(
+            ctx,
+            "group_candidate_moved",
+            message,
+            json!({
+                "planned": pinned.tree, "now": now, "head": head,
+            }),
+        ))
     }
 
     /// What had landed in a repo that gets no commit is still there.
@@ -320,8 +358,20 @@ impl Run<'_> {
         Err(self.expired(ctx, "source_changed", message, extra))
     }
 
+    pub(crate) fn supplied(&self, ctx: &Ctx, layout: &SessionId) -> Result<Prepared> {
+        let pinned = self.pinned(ctx)?;
+        if pinned.validation.is_some() {
+            return group::supplied(ctx, pinned, layout);
+        }
+        prepare::supplied(ctx, layout)
+    }
+
     fn siblings(&self, ctx: &Ctx, pinned: &PlanRepo, prep: &Prepared) -> Result<()> {
-        let now = prepare::versions(ctx, layout_session(pinned)?, prep)?;
+        let now = if pinned.validation.is_some() {
+            group::versions(ctx, pinned, prep)?
+        } else {
+            prepare::versions(ctx, layout_session(pinned)?, prep)?
+        };
         for planned in &pinned.siblings {
             let now = now.iter().find(|s| s.repo == planned.repo);
             if now.is_some_and(|n| n.base == planned.base || self.delivered(n)) {
@@ -365,10 +415,14 @@ impl Run<'_> {
         detail["plan"] = json!(self.plan.id);
         detail["repo"] = json!(ctx.repo);
         detail["fix"] = json!(self.fix());
-        let message = format!(
-            "{message}; {} was not published, prepare a new plan",
-            ctx.repo
-        );
+        let message = if self.done.contains(ctx.repo) {
+            format!("{message}. Prepare a new plan for the remaining changes")
+        } else {
+            format!(
+                "{message}. {} was not published. Prepare a new plan",
+                ctx.repo
+            )
+        };
         StrataError::new(code, message).with_detail(detail)
     }
 
@@ -398,5 +452,10 @@ pub fn prepare_again<'a>(
         message: None,
         message_for: given.collect(),
     };
-    gate::command(PREPARE, &selectors, &messages)
+    let verb = if repos.iter().any(|r| r.validation.is_some()) {
+        PREPARE_GROUP
+    } else {
+        PREPARE
+    };
+    gate::command(verb, &selectors, &messages)
 }

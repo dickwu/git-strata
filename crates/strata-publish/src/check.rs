@@ -131,9 +131,19 @@ pub fn check_tmp_dir(staged: &Path) -> std::io::Result<std::path::PathBuf> {
 /// `CheckFailed` is returned; a removal that cannot finish is `Unknown`.
 pub fn check(cfg: &RepoConfig, staged: &Path) -> Result<ChecksRan> {
     cfg.validate_commands()?;
+    run_commands(cfg, &cfg.checks, staged, || Ok(())).map_err(|e| unstage(staged, e))
+}
+
+/// The caller validates the configuration and owns the whole layout.
+pub(crate) fn run_commands(
+    cfg: &RepoConfig,
+    commands: &[String],
+    staged: &Path,
+    verify: impl Fn() -> Result<()>,
+) -> Result<ChecksRan> {
     let mut ran = 0u32;
     let mut tmp: Option<std::path::PathBuf> = None;
-    for (index, line) in cfg.checks.iter().enumerate() {
+    for (index, line) in commands.iter().enumerate() {
         let argv = argv_of(cfg, line)?;
         let result = match &tmp {
             Some(t) => run_one(&argv, staged, t),
@@ -160,8 +170,15 @@ pub fn check(cfg: &RepoConfig, staged: &Path) -> Result<ChecksRan> {
                 format!("check `{line}` failed; nothing was committed"),
             )
             .with_detail(detail);
-            return Err(unstage(staged, named));
+            return Err(named);
         }
+        verify().map_err(|mut e| {
+            let detail = e.detail.get_or_insert_with(|| json!({}));
+            detail["command"] = json!(line);
+            detail["index"] = json!(index);
+            detail["checks_ran"] = json!(ran);
+            e
+        })?;
     }
     Ok(ChecksRan { ran })
 }

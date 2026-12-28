@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    BaseGen, Batch, BlobId, CheckpointId, CommitOid, PlanId, ReleaseGroup, RepoName, RepoPath,
-    SessionId, TreeOid,
+    BaseGen, Batch, BlobId, CheckpointId, CommitOid, DepsSetId, PlanId, ReleaseGroup, RepoName,
+    RepoPath, SessionId, TreeOid,
 };
 
 /// One reviewed publish of one or more repos.
@@ -74,6 +74,18 @@ pub struct PlanRepo {
     /// The repos its checks read at `../<name>`, and the version of each.
     #[serde(default)]
     pub siblings: Vec<PlanSibling>,
+    /// Present only after all checks of the combined candidates succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation: Option<PlanValidation>,
+}
+
+/// The dependencies and commands checked against this exact candidate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanValidation {
+    pub deps: DepsSetId,
+    pub inputs_hash: String,
+    pub checks_ran: u32,
+    pub group_checks_ran: u32,
 }
 
 impl PlanRepo {

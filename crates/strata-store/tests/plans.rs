@@ -41,6 +41,24 @@ fn a_plan_reads_back_as_it_was_made_after_a_restart() {
 }
 
 #[test]
+fn a_group_plan_keeps_the_checked_dependencies_and_counts() {
+    let env = env();
+    let s = env.open();
+    let seen = session(&env, &s, "aaaaaaaa");
+    let mut app = app_repo(&s, &seen);
+    app.validation = Some(strata_types::PlanValidation {
+        deps: app.batches[0].base.deps.clone(),
+        inputs_hash: "f".repeat(64),
+        checks_ran: 1,
+        group_checks_ran: 2,
+    });
+    let made = plan("aaaaaaaa", vec![app]);
+    s.record_plan(&made).unwrap();
+    s.close().unwrap();
+    assert_eq!(env.open().publish_plan(&made.id).unwrap(), Some(made));
+}
+
+#[test]
 fn live_plans_end_at_their_expiry() {
     let env = env();
     let (s, made) = stored(&env);

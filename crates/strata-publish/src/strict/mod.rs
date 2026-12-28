@@ -7,6 +7,7 @@
 //! way on is a new plan and a new review.
 
 mod claim;
+pub mod group;
 mod hold;
 mod landed;
 mod prepare;
@@ -24,7 +25,7 @@ use crate::{Ctx, Result};
 
 pub use hold::{Run, inspect, prepare_again, publish, refusal, verify};
 pub use landed::landed;
-pub use prepare::{Ask, prepare};
+pub use prepare::{Ask, prepare, prepare_for_group};
 pub use recover::{DROPPED, INTERRUPTED, push_json, recover};
 pub use source::files;
 
@@ -33,6 +34,7 @@ pub(crate) use prepare::workspace;
 
 /// The command that makes a plan; every refusal of one names it as its `fix`.
 pub const PREPARE: &str = "git-strata publish --prepare";
+pub const PREPARE_GROUP: &str = "git-strata publish --prepare --validate-group";
 
 /// What a session's workspace of a repo holds against its base right now: a
 /// full scan. Called with the session's queue place held.

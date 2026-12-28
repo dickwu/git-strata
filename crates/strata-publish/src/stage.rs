@@ -790,7 +790,7 @@ pub(crate) fn left_behind(
 
 /// Refuse a layout root whose location or any parent (from the strata root
 /// down) is a symlink; nothing is followed or created.
-fn refuse_symlinks(root: &Path, rel: &RepoPath) -> Result<()> {
+pub(crate) fn refuse_symlinks(root: &Path, rel: &RepoPath) -> Result<()> {
     let mut at = root.to_path_buf();
     let check = |p: &Path| -> Result<()> {
         match std::fs::symlink_metadata(p) {
@@ -1051,18 +1051,33 @@ pub(crate) fn build(
 ) -> Result<Staged> {
     let root = ctx.deps.paths.root.clone();
     let (layout, rel) = layout_rel(ctx, &plan.layout_session, group.id)?;
-    let supplies = crate::siblings::place(
-        ctx.store,
-        ctx.git,
-        ctx.cfg,
-        ctx.repo,
-        Some(&plan.layout_session),
-        prep,
-    )?;
+    let supplies = match select {
+        Select::Group => Vec::new(),
+        _ => crate::siblings::place(
+            ctx.store,
+            ctx.git,
+            ctx.cfg,
+            ctx.repo,
+            Some(&plan.layout_session),
+            prep,
+        )?,
+    };
     refuse_symlinks(&root, &rel)?;
     strata_apfs::mkdir_rooted(&root, &rel, 0o755, false)?;
     let r = (|| -> Result<Staged> {
         let (worktree, gitdir) = export(ctx, base, plan, &layout)?;
+        if let Select::Group = select {
+            let (paths, tree) = write_tree(ctx, base, plan, &worktree)?;
+            // after_stage supplies group siblings and sealed dependencies
+            // once hold_candidate has verified this tree.
+            return Ok(Staged {
+                worktree,
+                gitdir,
+                tree,
+                paths,
+                deps_warning: None,
+            });
+        }
         let mut cloned = BTreeSet::new();
         let rec = ctx.store.session(&plan.layout_session)?;
         let mut own = None;

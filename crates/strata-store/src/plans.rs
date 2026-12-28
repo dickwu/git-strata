@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strata_types::{
     Code, CommitOid, PlanBatch, PlanChange, PlanId, PlanMessage, PlanRepo, PlanSibling, PlanTarget,
-    PublishPlan, StrataError,
+    PlanValidation, PublishPlan, StrataError,
 };
 
 use crate::claims::UNSETTLED;
@@ -49,6 +49,8 @@ struct Detail {
     rules: BTreeMap<String, Value>,
     #[serde(default)]
     siblings: Vec<PlanSibling>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    validation: Option<PlanValidation>,
 }
 
 struct RepoRow {
@@ -76,6 +78,7 @@ fn plan_repo(row: RepoRow) -> Result<PlanRepo> {
         message: detail.message,
         rules: detail.rules,
         siblings: detail.siblings,
+        validation: detail.validation,
     })
 }
 
@@ -166,6 +169,7 @@ fn insert_repo(c: &Connection, id: &PlanId, seq: usize, r: &PlanRepo) -> Result<
         message: r.message.clone(),
         rules: r.rules.clone(),
         siblings: r.siblings.clone(),
+        validation: r.validation.clone(),
     };
     c.execute(
         "INSERT INTO publish_plan_repos (plan, seq, repo, branch, base, base_tree, tree, detail) \

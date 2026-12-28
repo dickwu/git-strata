@@ -38,6 +38,8 @@ pub(crate) struct Installed {
 pub(crate) enum Select<'a> {
     /// standalone `stage::stage`: the pinned set, nothing else.
     PinnedOnly,
+    /// A strict group never cold-installs or falls back to an old pin.
+    Group,
     Publish { allow_install: bool, installed: Option<&'a Installed> },
 }
 

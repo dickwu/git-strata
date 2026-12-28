@@ -179,15 +179,17 @@ fn prepare_one(ctx: &Ctx, s: &RepoName, warnings: &mut Vec<PublishWarning>) -> s
 /// nested. `Busy` and `Unknown` come back as errors (`detail.sibling`
 /// added, nothing else changed); named failures are in `missing`.
 pub fn prepare(ctx: &Ctx, layout: Option<&SessionId>) -> Result<Prepared> {
-    let mut out = Prepared::default();
     if !needed(ctx.cfg) {
-        return Ok(out);
+        return Ok(Prepared::default());
     }
     let pinned = pinned(ctx.store, layout)?;
-    for s in &ctx.cfg.check_siblings {
-        if pinned.contains_key(s) {
-            continue;
-        }
+    fill(ctx, ctx.cfg.check_siblings.iter().filter(|s| !pinned.contains_key(*s)))
+}
+
+/// D21 for names that have neither a candidate nor a session pin.
+pub(crate) fn fill<'a>(ctx: &Ctx, names: impl IntoIterator<Item = &'a RepoName>) -> Result<Prepared> {
+    let mut out = Prepared::default();
+    for s in names {
         match prepare_one(ctx, s, &mut out.warnings) {
             Ok(g) => {
                 out.ready.insert(s.clone(), g);
