@@ -262,6 +262,60 @@ fn proposal_slots_supersede_in_one_transaction() {
 }
 
 #[test]
+fn only_the_same_repos_tip_proposal_can_supersede_a_landed_draft() {
+    let env = env();
+    let s = env.open();
+    let add = |new, replaces| s.record_proposal(&new, replaces, t(1)).unwrap().unwrap();
+    let draft = add(awaiting("app", "aaaaaaaa", 'a', 'b'), None);
+    let sibling = add(awaiting("app", "bbbbbbbb", 'a', 'b'), None);
+    add(pending("lib", 'a', 'c', '4'), None);
+    let old = add(pending("app", 'a', 'b', '2'), None);
+    let current = add(pending("app", 'b', 'c', '3'), Some(old));
+    let before = s.proposals(None, false).unwrap();
+    for other in [head('2'), head('4'), head('5')] {
+        assert!(!s.supersede_landed_draft(draft, &other, t(2)).unwrap());
+    }
+    assert!(!s.supersede_landed_draft(current, &head('3'), t(2)).unwrap());
+    assert_eq!(s.proposals(None, false).unwrap(), before);
+    assert!(s.supersede_landed_draft(draft, &head('3'), t(3)).unwrap());
+    assert!(!s.supersede_landed_draft(draft, &head('3'), t(4)).unwrap());
+    let mut expected = before;
+    let changed = expected.iter_mut().find(|r| r.id == draft).unwrap();
+    changed.status = ProposalStatus::Superseded;
+    changed.updated = t(3);
+    changed.superseded_by = Some(current);
+    assert_eq!(s.proposals(None, false).unwrap(), expected);
+
+    assert!(
+        s.decide_proposal(current, ProposalDecision::Applied, t(5))
+            .unwrap()
+    );
+    assert!(!s.supersede_landed_draft(sibling, &head('3'), t(6)).unwrap());
+    let mut main = DepsMain {
+        repo: repo("app"),
+        tree: tree('3'),
+        head: head('3'),
+        inputs_hash: inputs('d'),
+        set: set_id('d'),
+        observed: t(7),
+    };
+    assert!(s.set_deps_main(&main, None).unwrap().0);
+    // Same commit, different toolchain or inputs. The old decision no longer applies.
+    assert!(!s.supersede_landed_draft(sibling, &head('3'), t(8)).unwrap());
+    let old_main = main.clone();
+    main.set = set_id('c');
+    main.inputs_hash = inputs('c');
+    assert!(s.set_deps_main(&main, Some(&old_main)).unwrap().0);
+    // The Pending slot wins even when the Applied row has a later timestamp.
+    let pending_now = add(pending("app", 'd', 'c', '3'), None);
+    assert!(s.supersede_landed_draft(sibling, &head('3'), t(9)).unwrap());
+    assert_eq!(
+        s.proposal(sibling).unwrap().unwrap().superseded_by,
+        Some(pending_now)
+    );
+}
+
+#[test]
 fn promote_and_decide_are_compare_and_swap() {
     let env = env();
     let s = env.open();

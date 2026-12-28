@@ -470,6 +470,45 @@ impl Store {
         })
     }
 
+    /// Link only this landed draft to the current tip's proposal. A revert
+    /// can already be Applied if all workspaces kept the original set.
+    pub fn supersede_landed_draft(
+        &self,
+        draft: ProposalId,
+        tip: &CommitOid,
+        at: SystemTime,
+    ) -> Result<bool> {
+        const OP: &str = "supersede_landed_draft";
+        self.writable()?;
+        let draft = int(draft.get(), "draft")?;
+        let at = ns(at, "at")?;
+        self.write(OP, |c| {
+            // Prefer the live slot. An old decision is evidence only when
+            // both its commit and set still match the observation of main.
+            let by: Option<i64> = c
+                .query_row(
+                    "SELECT p.id FROM deps_proposals p \
+                     WHERE p.repo = (SELECT repo FROM deps_proposals WHERE id = ?1 AND state = 'awaiting_publish') \
+                     AND p.head = ?2 AND (p.state = 'pending' OR (p.state = 'applied' AND EXISTS (\
+                         SELECT 1 FROM deps_main m WHERE m.repo = p.repo AND m.head = p.head AND m.set_id = p.to_set))) \
+                     ORDER BY (p.state = 'pending') DESC, p.updated_ns DESC, p.id DESC LIMIT 1",
+                    params![draft, tip.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| sql(e, OP, NOT_WRITTEN))?;
+            let Some(by) = by else {
+                return Ok(Tx::Rollback(false));
+            };
+            c.execute(
+                "UPDATE deps_proposals SET state = 'superseded', superseded_by = ?2, updated_ns = ?3 WHERE id = ?1",
+                params![draft, by, at],
+            )
+            .map_err(|e| sql(e, OP, NOT_WRITTEN))?;
+            Ok(Tx::Commit(true))
+        })
+    }
+
     pub fn decide_proposal(&self, id: ProposalId, to: ProposalDecision, at: SystemTime) -> Result<bool> {
         const OP: &str = "decide_proposal";
         self.writable()?;

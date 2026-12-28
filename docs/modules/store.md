@@ -288,6 +288,9 @@ impl Store {
     /// 码：ReadOnly、InvalidInput（没有这条提议）、Busy、Unknown。
     pub fn promote_proposal(&self, id: ProposalId, tree: &TreeOid, head: &CommitOid, at: SystemTime) -> Result<bool>;
 
+    /// 迟到的草稿已落地。只用同仓库当前 tip 的提议取代这一份草稿。
+    pub fn supersede_landed_draft(&self, draft: ProposalId, tip: &CommitOid, at: SystemTime) -> Result<bool>;
+
     /// 决定：Pending → Applied，或 Pending → Superseded { by }（比较并交换：不是 Pending 时返回 false）。
     /// 码：ReadOnly、InvalidInput（没有这条提议；by 不存在或就是它自己）、Busy、Unknown。
     pub fn decide_proposal(&self, id: ProposalId, to: ProposalDecision, at: SystemTime) -> Result<bool>;
@@ -836,7 +839,7 @@ impl Store {
 | `manifest` | daemon（从 store 取清单组成 overlay 的 `Base`，overlay.md §2）、session | 读基线清单 |
 | `deps_dir`、`deps_staging_dir` | deps | 依赖集与暂存的路径 |
 | `begin_deps_attempt`、`set_deps_attempt_pid`、`end_deps_attempt`、`record_deps_set` | deps（认领、冷装、封存） | 尝试的意图行与封存登记 |
-| `record_proposal`、`promote_proposal`、`decide_proposal` | deps（`propose`、`observe_main`、`record_rollout`、approve 的替换提议） | 提议的写 |
+| `record_proposal`、`promote_proposal`、`supersede_landed_draft`、`decide_proposal` | publish（迟到的草稿）、deps（`propose`、`observe_main`、`record_rollout`、approve 的替换提议） | 提议的写 |
 | `set_deps_main` | deps（`observe_main`：先读，再登记提议，最后比较并交换） | 主干当前的依赖集，比较并交换 |
 | `deps_set`、`deps_attempts`、`proposal`、`proposals`、`deps_main` | deps；session 与 daemon 经 deps | 读 |
 | `create_session`、`set_session_phase`、`set_lifecycle`、`record_seeds` | session（`new`、`remove`、`recover`） | 会话行（`new` 的第一次对外可见的写）、阶段、生命周期、种子 |
@@ -1703,6 +1706,7 @@ session 用它拿走会话根、影子仓库、交换之后换下来的旧树、
 - `end_deps_attempt(attempt, to, error, at)`：`to` 只能是 Failed 或 Refused（否则 `InvalidInput`）。`UPDATE … SET state, ended_ns = at, error = <StrataError 的 JSON> WHERE id = ? AND state = 'running'`：改了一行 → true，否则 false（没有这个尝试 → `InvalidInput`）。
 - `record_deps_set(set, origin, attempt, at)`：origin 为 Empty 时 `attempt` 必须是 None、`set.dirs` 为空；Adopt、Build 时 `attempt` 必须是同一 (repo, set)、种类对应、仍为 Running 的尝试；否则 `InvalidInput`。(repo, id) 已登记 → `Exists`。插 `deps_sets` 一行（`sealed_ns = at`），把尝试改成 Sealed（`ended_ns = at`）。deps 在该 repo 的写锁里把暂存改名到 `deps_dir` 并 `chmod 0555` 之后立刻调用（T8 的 I1 裁定、增补 4"Locks"）。
 - `record_proposal(new, replaces, at)`：先校验（`InvalidInput`）：`from ≠ to`；`tree` 与 `head` 同有同无；没有目标时 `origin` 必须有。没有目标时，同一写事务里先读提出会话的生命周期：`removing` → `InvalidInput`（`reason = "lifecycle"`，带 `session` 与 `lifecycle`，形状同 `set_mark`）；`removed` → `NoSuchSession`；`active` / `creating` / `unknown` 或缺行照旧。有目标的 Pending 不读生命周期（`same_to`、`ensure_target` 在提出者已 Removed 之后仍可插入保留 origin 的 Pending）。`Err` 回滚，要取代的旧草稿原样留下。位置：有目标 → 该 repo 的 Pending；没有 → 该 repo 该提出会话的 AwaitingPublish。读出位置上现有的那条，与 `replaces` 不符 → `ROLLBACK`，返回 `Ok(None)`。取号 N（同 `begin_deps_attempt`，到顶 → `TooLarge`，`limit = "proposal_id"`）；位置上有旧行就把它改成 Superseded（`superseded_by = N`，`updated_ns = at`）；以显式的 N 插入新行（Pending 或 AwaitingPublish，`created_ns = updated_ns = at`）；`COMMIT` 时检查延迟外键。返回 `Some(N)`。要不要登记、相同的 `to` 已经在了就直接返回它（幂等），这些判断在 deps 读 `proposals` 的时候做（deps.md §5.9）。
+- `supersede_landed_draft(draft, tip, at)`：publish 在仓库锁里确认草稿的安装输入已经落地。写事务内确认 draft 仍为 AwaitingPublish，优先取同仓库且 head 为 tip 的 Pending。没有时，只认 head 和 to_set 都与 `deps_main` 当前记录相符的最近一条 Applied。找到才把 draft 记为 Superseded 并指向它，否则原样返回 false。保留 tip 的提议号和其他会话的草稿。
 - `promote_proposal(id, tree, head, at)`：没有这条 → `InvalidInput`；不是 AwaitingPublish → false。把该 repo 现有的 Pending，以及该 repo 里 `to` 相同的其它 AwaitingPublish，都改成 Superseded（`superseded_by = id`）；再把 `id` 改成 Pending，写入 `tree`、`head`、`updated_ns`。返回 true。这照搬 deps.md §5.9（ccef28f）的提升规则；deps 的修订轮若要别的取代范围，在它的 §2 列出。
 - `decide_proposal(id, to, at)`：没有这条 → `InvalidInput`；`Superseded { by }` 的 `by` 必须存在且不是 `id`（否则 `InvalidInput`）。`UPDATE … WHERE id = ? AND state = 'pending'`：改了一行 → true，否则 false。approve 发现封存出的 id 与 `P.to` 不同时（T8 的 I5 裁定）不走这里，而是 `record_proposal(替换提议, replaces = Some(P.id))`。
 - `set_deps_main(row, expected)`：`row` 与 `expected` 的 repo 必须相同，否则 `InvalidInput`。在这个写事务里读出该 repo 的现有行，与 `expected` 按写入时的列值逐列比较：六列都比，含 `observed_ns` [我的决定：任何一列不同都说明读与写之间有别的观察写过；只比 set，会把 set 相同而 tree 或 head 更新了的一行当成没变，再用过时的观察盖掉它]；一边有行、一边没有也算不等。不等 → 什么都不写，返回 `(false, 现有行)`；相等 → 预期没有行就 `INSERT`，有就 `UPDATE … WHERE repo = ?` 换成 `row`，返回 `(true, 现有行)`。读、比较与写在同一个写事务里，中间插不进别的写。`row.set` 可以还没有封存（`observe_main` 只记它算得出的，T8 裁定）。增补 7"Main deps record"：deps 的 `observe_main` 先读 `deps_main`、登记提议，最后以读到的那一行作 `expected` 写，所以中途被打断或先后颠倒的一次观察由下一次观察重做；没写成之后怎么办由 deps.md 定。

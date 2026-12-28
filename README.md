@@ -814,7 +814,9 @@ set (`rebase.deps_changed = "move_source"`, the default; `"wait"` defers that
 source-only move). `confirm` mode keeps replacement pending for human approval.
 When main moves, the next observation replaces an obsolete pending proposal
 from either main or a session. If the target set stays the same, the proposer
-keeps the right to switch. Check `git-strata deps list` for the current ID.
+keeps the right to switch. Unpublished drafts stay with their owners. A draft
+that already landed can be superseded by a later change on main, including a
+revert. Check `git-strata deps list` for the current ID.
 After a history rewrite, a session on the previous line or waiting for its
 replayed commit can still need that set. Sealing it alone does not complete
 the rollout.

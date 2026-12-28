@@ -823,38 +823,53 @@ fn promote_draft(
     new_base: &BaseGen,
     head: &CommitOid,
 ) -> Result<Option<Proposal>> {
-    let draft = deps::open_proposals(ctx.store, Some(ctx.repo))?
-        .into_iter()
-        .rev()
-        .find(|p| {
-            p.state == ProposalState::AwaitingPublish
-                && p.origin == (ProposalOrigin::Session { session: s.clone() })
-        });
-    let Some(d) = draft else { return Ok(None) };
-    if d.from == *n {
+    let open = deps::open_proposals(ctx.store, Some(ctx.repo))?;
+    let origin = ProposalOrigin::Session { session: s.clone() };
+    let Some(d) = open
+        .iter()
+        .find(|p| p.state == ProposalState::AwaitingPublish && p.origin == origin)
+    else {
         return Ok(None);
-    }
-    // A refused publish can still match every input on its old target.
-    // Do not promote it over the tip's proposal. The draft still protects
-    // the session's edits until they land on main.
-    if deps::main_tip(ctx.cfg, ctx.git)?.is_some_and(|tip| tip != *head) {
+    };
+    if d.from == *n {
         return Ok(None);
     }
     let overlay = current_overlay(ctx.deps, s, ws, &base_struct(ctx.store, old)?)?;
     if !inputs_landed(ctx, &overlay, new) {
         return Ok(None);
     }
+    let (tree, head) = if let Some(tip) = deps::main_tip(ctx.cfg, ctx.git)?
+        && tip != *head
+    {
+        // Matching an old, refused publish is not proof of landing. If it
+        // really landed, the move can drop the last overlay evidence. End
+        // the draft here without ever targeting the obsolete commit.
+        if !ctx.git.is_ancestor(head, &tip)? {
+            return Ok(None);
+        }
+        let Some(current) = open.iter().find(|p| {
+            p.state == ProposalState::Pending && p.head.as_ref() == Some(&tip) && p.to == *n
+        }) else {
+            ctx.store
+                .supersede_landed_draft(d.id, &tip, SystemTime::now())?;
+            return Ok(None);
+        };
+        // A source-only advance preserves the proposer's right to switch.
+        (current.tree.clone(), current.head.clone())
+    } else {
+        (Some(new_base.tree.clone()), Some(head.clone()))
+    };
     Ok(Some(deps::propose(
         ctx.deps,
         ProposeArgs {
-            origin: ProposalOrigin::Session { session: s.clone() },
+            origin,
             from: d.from.clone(),
             from_inputs: d.from_inputs.clone(),
             from_head: d.from_head.clone(),
             to: n.clone(),
             to_inputs: n_inputs.to_string(),
-            tree: Some(new_base.tree.clone()),
-            head: Some(head.clone()),
+            tree,
+            head,
         },
     )?))
 }

@@ -1336,20 +1336,12 @@ fn a_stopped_session_files_nothing_for_a_commit_that_main_left_under_confirm() {
     }
 }
 
-#[test]
-fn a_refused_publish_cannot_promote_a_draft_over_the_tips_proposal() {
+/// Record a session draft matching the dependency change at the first
+/// target, before the session gets a chance to move to that commit.
+fn late_draft(f: &Fx, s: &strata_types::SessionId) -> strata_deps::Proposal {
     use strata_deps::{ProposalOrigin, ProposalState, ProposeArgs};
-    let mut f = fx();
-    f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
-    f.cfg_mut("tool").rebase.deps_changed = DepsChanged::Wait;
-    let s = f.new_session(&["tool"]);
-    f.edit(&s, "tool", &[("bun.lock", b"lock v2\n")]);
-    let first = publish_unpushed(&f);
-    reconcile(&f);
-    let target = row(&f, &s).unwrap();
-    assert_eq!(target.head.as_deref(), Some(first.as_str()));
-    let old = the_pending(&f);
-    let (d, ss) = (f.deps_ctx("tool"), f.sessions());
+    let old = the_pending(f);
+    let d = f.deps_ctx("tool");
     let args = ProposeArgs {
         origin: ProposalOrigin::Session { session: s.clone() },
         from: old.from,
@@ -1360,11 +1352,29 @@ fn a_refused_publish_cannot_promote_a_draft_over_the_tips_proposal() {
         tree: None,
         head: None,
     };
+    let mut draft = None;
     f.lock_write(d.repo, || {
-        let draft = strata_deps::propose(&d, args.clone()).unwrap();
-        assert_eq!(draft.state, ProposalState::AwaitingPublish);
+        draft = Some(strata_deps::propose(&d, args.clone()).unwrap());
     })
     .unwrap();
+    let draft = draft.unwrap();
+    assert_eq!(draft.state, ProposalState::AwaitingPublish);
+    draft
+}
+
+#[test]
+fn a_refused_publish_cannot_promote_a_draft_over_the_tips_proposal() {
+    let mut f = fx();
+    f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
+    f.cfg_mut("tool").rebase.deps_changed = DepsChanged::Wait;
+    let s = f.new_session(&["tool"]);
+    f.edit(&s, "tool", &[("bun.lock", b"lock v2\n")]);
+    let first = publish_unpushed(&f);
+    reconcile(&f);
+    let target = row(&f, &s).unwrap();
+    assert_eq!(target.head.as_deref(), Some(first.as_str()));
+    late_draft(&f, &s);
+    let (d, ss) = (f.deps_ctx("tool"), f.sessions());
     let (tip, own) = main_goes_on(&f);
     assert!(!d.git.is_ancestor(&first, &tip).unwrap());
     let filed = proposals(&f);
@@ -1376,6 +1386,99 @@ fn a_refused_publish_cannot_promote_a_draft_over_the_tips_proposal() {
         assert_eq!(proposal, own);
         assert_eq!(proposals(&f), filed, "the refused change is still a draft");
     }
+}
+
+#[test]
+fn an_already_landed_draft_cannot_strand_its_owner_after_a_source_move() {
+    use strata_deps::ProposalState;
+    for same_set in [false, true] {
+        let mut f = fx();
+        f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
+        let s = f.new_session(&["tool"]);
+        f.edit(&s, "tool", &[("bun.lock", b"lock v2\n")]);
+        let first = advance(&f, true);
+        reconcile(&f);
+        let target = row(&f, &s).unwrap();
+        let draft = late_draft(&f, &s);
+        let tip = if same_set {
+            advance(&f, false)
+        } else {
+            advance_with(&f, ("bun.lock", b"lock v3\n"))
+        };
+        let (d, ss) = (f.deps_ctx("tool"), f.sessions());
+        let prepared = main_follow::prepare(&d).unwrap().unwrap();
+        let tmp = main_follow::TempTree::export(&d, &prepared.tree).unwrap();
+        let current = strata_deps::observe_main(&d, &prepared.tree, &tip, &tmp.path())
+            .unwrap()
+            .unwrap();
+        assert!(d.git.is_ancestor(&first, &tip).unwrap());
+        let out = pending::attempt(&f.ctx(&d, &ss), &target, strata_publish::MovePolicy::Auto);
+        let Ok(Some(RebaseReport::Moved {
+            deps_pending: Some(proposal),
+            ..
+        })) = out
+        else {
+            panic!("{out:?}");
+        };
+        assert_eq!(proposal.head, Some(tip));
+        assert_eq!(the_pending(&f), proposal);
+        let after = strata_deps::get_proposal(f.store(), draft.id).unwrap();
+        if same_set {
+            assert_eq!(after, proposal);
+            assert_eq!(after.origin, draft.origin);
+        } else {
+            assert_eq!(
+                proposal, current,
+                "keep the valid proposal and its approval ID"
+            );
+            assert_eq!(after.state, ProposalState::Superseded { by: current.id });
+        }
+    }
+}
+
+#[test]
+fn a_reverted_landed_draft_does_not_reopen_a_settled_proposal() {
+    use strata_deps::ProposalState;
+    let mut f = fx();
+    f.cfg_mut("tool").sync.deps = SyncDeps::Confirm;
+    let s = f.new_session(&["tool"]);
+    f.edit(&s, "tool", &[("bun.lock", b"lock v2\n")]);
+    advance(&f, true);
+    reconcile(&f);
+    let target = row(&f, &s).unwrap();
+    let draft = late_draft(&f, &s);
+    let tip = advance_with(&f, ("bun.lock", b"lock v1\n"));
+    let (d, ss) = (f.deps_ctx("tool"), f.sessions());
+    let tree = d.git.tree_of(&tip).unwrap();
+    let tmp = main_follow::TempTree::export(&d, &tree).unwrap();
+    let reverted = strata_deps::observe_main(&d, &tree, &tip, &tmp.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(reverted.to, f.base_of(&s, "tool").deps);
+    main_follow::settle_auto(&d).unwrap();
+    let state = |id| strata_deps::get_proposal(f.store(), id).unwrap().state;
+    assert_eq!(state(reverted.id), ProposalState::Applied);
+    let out = pending::attempt(&f.ctx(&d, &ss), &target, strata_publish::MovePolicy::Auto);
+    assert!(
+        matches!(
+            out,
+            Ok(Some(RebaseReport::Moved {
+                deps_pending: None,
+                ..
+            }))
+        ),
+        "{out:?}"
+    );
+    assert_eq!(
+        state(draft.id),
+        ProposalState::Superseded { by: reverted.id }
+    );
+    assert_eq!(state(reverted.id), ProposalState::Applied);
+    assert!(
+        strata_deps::open_proposals(f.store(), Some(d.repo))
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Origin was taken back to the commit before the target. The chain still has

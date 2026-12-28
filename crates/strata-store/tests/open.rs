@@ -552,6 +552,7 @@ fn read_only_open_refuses_every_write() {
         .unwrap(),
         r.record_proposal(&proposal, Some(pid), at).err().unwrap(),
         r.promote_proposal(pid, &tree, &head, at).err().unwrap(),
+        r.supersede_landed_draft(pid, &head, at).err().unwrap(),
         r.decide_proposal(pid, ProposalDecision::Applied, at)
             .err()
             .unwrap(),
