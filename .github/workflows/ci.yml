@@ -58,10 +58,9 @@ jobs:
         # Hosted-runner exceptions, documented against the untouched 0.3.2
         # baseline (branch ci/baseline-0.3.2, run 46052865196) or later
         # hosted runs of this same workflow:
-        # - skipped: remove_has_no_force_path (strata-session) and
-        #   old_daemon_delayed_rejection_does_not_restart_the_sync_budget
-        #   (git-strata timeouts) assert wall-clock waits the runner misses
-        #   (both failed on the baseline run).
+        # - skipped: old_daemon_delayed_rejection_does_not_restart_the_sync_budget
+        #   (git-strata timeouts) asserts a wall-clock wait the runner missed
+        #   on the baseline run.
         # - strata-daemon `locks` and `main_sync` run single-threaded:
         #   `locks` 300 ms lock-wait tests miss the budget under parallel
         #   load on 3 vCPUs (baseline: build_lock_wait / publish_hold;
@@ -84,7 +83,7 @@ jobs:
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null)
                      | [.executable, (.manifest_path | sub("/Cargo.toml$"; ""))] | @tsv' > "$RUNNER_TEMP/tests.tsv"
           test -s "$RUNNER_TEMP/tests.tsv"
-          skip=(--skip remove_has_no_force_path --skip old_daemon_delayed_rejection_does_not_restart_the_sync_budget)
+          skip=(--skip old_daemon_delayed_rejection_does_not_restart_the_sync_budget)
           failed=()
           while IFS=$'\t' read -r exe dir; do
             name=${exe##*/}

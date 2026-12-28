@@ -9,7 +9,6 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
@@ -641,12 +640,12 @@ fn remove_has_no_force_path() {
     // Open files win over discard.
     let rep = new_all(&fx, &s);
     let a = id(&rep);
-    let h = Worker::spawn("cwd:".into(), Some(&ws(&rep, "tool")));
-    std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        s.remove(&a, true, tok(&a)).unwrap_err().code,
-        Code::OpenFiles
-    );
+    let mut h = Worker::spawn("cwd:".into(), Some(&ws(&rep, "tool")));
+    let e = s.remove(&a, true, tok(&a)).unwrap_err();
+    assert_eq!(e.code, Code::OpenFiles);
+    assert!(open_pids(&e).contains(&h.pid()));
+    assert!(h.alive());
+    assert_eq!(lifecycle(&fx, &a), Lifecycle::Active);
     drop(h);
 
     // Step 5.1 takes the bounded lock: Busy, nothing changed.
@@ -662,7 +661,7 @@ fn remove_has_no_force_path() {
         fx.store().move_intents(&c).unwrap().last().unwrap().state,
         MoveState::Preparing
     );
-    fx.lock.set_wait(Duration::from_millis(200));
+    fx.lock.set_wait(Duration::ZERO);
     let before = untouched(&fx, &c);
     {
         let _g = fx.lock.hold("tool");
@@ -672,43 +671,33 @@ fn remove_has_no_force_path() {
     assert_eq!(untouched(&fx, &c), before, "Busy changes nothing");
     assert_eq!(lifecycle(&fx, &c), Lifecycle::Active);
 
-    // Step 7 waits for the lock however long it is held.
+    // A clean removal retires and unpins without taking the repo lock.
     let d = id(&new_all(&fx, &s));
-    let (tx, rx) = mpsc::channel();
-    std::thread::scope(|sc| {
-        let lock = &fx.lock;
-        sc.spawn(move || {
-            let g = lock.hold("tool");
-            tx.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(1000));
-            drop(g);
-        });
-        rx.recv().unwrap();
-        let t = Instant::now();
-        s.remove(&d, false, None).unwrap();
-        assert!(
-            t.elapsed() >= Duration::from_millis(700),
-            "waited past the bounded wait: {:?}",
-            t.elapsed()
-        );
-    });
-    assert_eq!(lifecycle(&fx, &d), Lifecycle::Removed);
+    let holds = fx.lock.holds_of("tool");
+    s.remove(&d, false, None).unwrap();
+    assert_eq!(fx.lock.holds_of("tool"), holds);
+    assert_removed(&fx, &d);
 
-    // `new` step 13 (git and pin) also waits past the bounded wait.
+    // The next lock after new.git belongs to observation. A refusal
+    // there is a warning after the shadow and pin have been created.
     s.arm(SessionSeam::PauseAt {
         phase: "new.git".into(),
     });
     let r = std::thread::scope(|sc| {
         let t = sc.spawn(|| s.new(None, &fx.all()));
         s.wait_paused();
-        let g = fx.lock.hold("tool");
+        fx.lock.set_busy(1);
         s.release();
-        std::thread::sleep(Duration::from_millis(600));
-        drop(g);
-        t.join().unwrap()
+        t.join().unwrap().unwrap()
     });
-    let r = r.unwrap();
     assert_eq!(lifecycle(&fx, &id(&r)), Lifecycle::Active);
+    assert!(shadow(&fx, &id(&r), "tool").is_dir());
+    assert!(fx.pins("tool").contains(id(&r).as_str()));
+    assert!(matches!(
+        r.warnings.as_slice(),
+        [strata_session::NewWarning::ObserveFailed { repo, detail }]
+            if repo.as_str() == "tool" && detail.code == Code::Busy
+    ));
 }
 
 #[test]
