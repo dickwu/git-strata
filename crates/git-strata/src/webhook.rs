@@ -7,6 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use strata_handoff::{EVIDENCE_SCHEMA, HandoffFile, ReviewVerdict};
 use strata_types::{Code, RunId, StrataError};
 
 use crate::Result;
@@ -158,10 +159,21 @@ struct Verdict {
 pub(crate) fn verdict(path: &str, run_id: Option<&str>) -> Result<Value> {
     let bytes = read_file(path, 2048, "webhook_verdict_file", "verdict_size")?;
     // Never echo serde errors: they may quote arbitrary file contents.
-    let schema = || invalid("verdict_schema", "expected a v1 step or review verdict");
+    let schema = || invalid("verdict_schema", "expected a step or review verdict");
     // Check the version before assuming even the presence of the v1 keys.
     let version: Version = serde_json::from_slice(&bytes).map_err(|_| schema())?;
-    if version.schema_version > 1 {
+    if version.schema_version == EVIDENCE_SCHEMA {
+        // Use the full codec here. Only the existing projection crosses the wire.
+        let v = ReviewVerdict::decode(&bytes)?;
+        if run_id.is_some_and(|id| id != v.run_id.as_str()) {
+            return Err(schema());
+        }
+        return Ok(json!({
+            "kind": v.kind, "status": v.status, "round": v.round, "scope": v.scope,
+            "blocking": v.blocking, "summary": v.summary, "path": path,
+        }));
+    }
+    if version.schema_version > EVIDENCE_SCHEMA {
         return Err(
             StrataError::new(Code::Unsupported, "unsupported verdict version")
                 .with_detail(json!({"reason": "handoff_schema"})),

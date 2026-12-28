@@ -4,7 +4,7 @@
 It runs locally, without a daemon or RPC. `crates/git-strata/src/handoff.rs`
 selects sessions and runs, creates directories and allocates step numbers.
 `strata-handoff` depends only on `strata-types` in the workspace. It owns the
-layout, v1 document types, validation, atomic writes, manifest lock and retention.
+layout, document types, validation, atomic writes, manifest lock and retention.
 
 ## Location and selection
 
@@ -62,8 +62,10 @@ explicitly selects the default envelope; combining it with `--plain` is
 
 ## Files and publication
 
-JSON documents start with `schema_version: 1`. Unknown fields are rejected;
-newer versions return `Unsupported` / `handoff_schema`. See the [v1 examples](../../crates/strata-handoff/src/fixtures/).
+Standalone documents and ordinary flows start with `schema_version: 1`.
+Strict reviews use v2 for the request and verdict. Unknown fields are rejected.
+Unsupported versions return `Unsupported` / `handoff_schema`. See the
+[v1 examples](../../crates/strata-handoff/src/fixtures/).
 
 - `manifest.json` (256 KiB) records the run root, creation and update times,
   creator PID and detected agent if any, session snapshot, flow, retention,
@@ -90,6 +92,23 @@ directory as needed, publishes the verdict first and then the updated manifest.
 Each file is individually atomic, not a two-file transaction: create an exclusive
 same-directory temporary file, write, sync, rename and sync the directory.
 Readers take no lock and see a complete old or new document.
+
+### Versioned reviews
+
+Both v2 documents require `version` with a `plan_id`, a nonempty `repos` map
+of `{base_tree, tree}` Git object IDs, and `inputs`, the fingerprint of the
+exported files. The request must name the same repos in `target.repos`.
+The run ID, round and scope still identify the slot. The verdict size limit
+remains 2048 bytes, including the version.
+
+For a strict review, copy the original `{{ review.evidence }}` into
+`handoff verdict --review ROUND:SCOPE --status STATUS --evidence TOKEN`.
+It contains `run_id:round:scope:plan_id:inputs`. The CLI checks the token
+against the current request under the manifest lock before copying its version.
+A `--from-file` draft must already carry the complete matching version.
+A late writer, an unbound verdict or a draft for a different version gets
+`InvalidInput` / `verdict_schema`. Reading a verdict still returns the document
+as published. The webhook projection omits the evidence.
 
 ## Webhook emit
 

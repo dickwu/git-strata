@@ -994,6 +994,8 @@ pub const HANDOFF_VERDICT_AFTER: &str =
 Writes create the directory as needed and update the manifest. Maximum 2048 bytes.
   step: ok, failed, blocked (summary up to 512 bytes, up to 8 artifacts)
   review: approved, changes_requested, blocked (nonnegative finding counts)
+  strict review: add --evidence {{ review.evidence }} to --status, or supply
+  a complete v2 draft matching the request. An old verdict cannot approve it.
   git-strata handoff verdict --step implement --status ok --summary 'Tests passed'
   git-strata handoff verdict --review 1:code --from-file draft.json";
 

@@ -451,6 +451,16 @@ fn webhook_dry_run_projects_explicit_files_without_inferring_a_run() {
         for field in ["flow", "session", "ticket", "handoff_manifest"] {
             assert_eq!(body.get(field), Some(&Value::Null));
         }
+        // The v2 proof stays local. Webhook subscribers see the same fields.
+        let mut bound = verdict.clone();
+        bound["schema_version"] = json!(2);
+        bound["findings"] = json!("findings.md");
+        bound["version"] = json!({
+            "plan_id": "plan-abcdefgh", "inputs": "d".repeat(64),
+            "repos": {"tool": {"tree": "a".repeat(40), "base_tree": "b".repeat(40)}}
+        });
+        fs::write(&file, bound.to_string()).unwrap();
+        assert_eq!(live.run(&args).ok()["body"]["verdict"], body["verdict"]);
         fs::write(
             &file,
             json!({"schema_version":1, "kind":"step", "status":"ok",
@@ -812,7 +822,7 @@ fn webhook_no_hooks_invalid_fields_and_file_errors() {
             ),
             (
                 "--verdict-file",
-                json!({"schema_version":2}).to_string().into_bytes(),
+                json!({"schema_version":3}).to_string().into_bytes(),
                 "Unsupported",
                 "handoff_schema",
             ),

@@ -402,6 +402,7 @@ impl Runner<'_, '_> {
         };
         Ok(ReviewRequest {
             schema_version: HANDOFF_SCHEMA,
+            version: None,
             run_id: self.run_id().clone(),
             round,
             scope: scope.to_owned(),

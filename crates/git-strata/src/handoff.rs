@@ -449,7 +449,7 @@ fn access(
         }
         let mut data = json!({"run_id":run.run_id(), "path":path});
         let verdict = flags
-            .map(|args| entry.verdict(run.run_id(), &path, args, now, create))
+            .map(|args| entry.verdict(run, &path, args, now, create))
             .transpose()?;
         if create {
             m.updated = now;
@@ -507,6 +507,7 @@ impl VerdictArgs {
         if self.status.is_some() && self.from_file.is_some()
             || self.status.is_none()
                 && (self.summary.is_some()
+                    || self.evidence.is_some()
                     || self.blocking.is_some()
                     || self.non_blocking.is_some()
                     || !self.artifacts.is_empty())
@@ -530,19 +531,23 @@ impl Entry<'_> {
     // selected run and slot. Never silently retarget a stale verdict.
     fn verdict(
         self,
-        id: &RunId,
+        run: &Layout,
         path: &Path,
         args: VerdictArgs,
         now: Timestamp,
         write: bool,
     ) -> Result<Verdict> {
+        let id = run.run_id();
         let source = args.from_file.as_deref().unwrap_or(path);
         let bad_status = || invalid("verdict_status", "invalid status for this verdict kind");
         match self {
             Self::Run => Err(schema_error()),
             Self::Step(s) => {
                 let v = if let Some(status) = args.status {
-                    if args.blocking.is_some() || args.non_blocking.is_some() {
+                    if args.blocking.is_some()
+                        || args.non_blocking.is_some()
+                        || args.evidence.is_some()
+                    {
                         return Err(schema_error());
                     }
                     StepVerdict {
@@ -596,8 +601,27 @@ impl Entry<'_> {
                     if !args.artifacts.is_empty() {
                         return Err(schema_error());
                     }
+                    let version = if let Some(token) = args.evidence {
+                        let paths = run.review(r.round, &r.scope)?;
+                        directory(&run.reviews(), "handoff_review", false)?;
+                        directory(paths.dir(), "handoff_review", false)?;
+                        let v = run
+                            .requested_version(r.round, &r.scope)?
+                            .ok_or_else(schema_error)?;
+                        if v.evidence(id, r.round, &r.scope) != token {
+                            return Err(schema_error());
+                        }
+                        Some(v)
+                    } else {
+                        None
+                    };
                     ReviewVerdict {
-                        schema_version: SCHEMA_VERSION,
+                        schema_version: if version.is_some() {
+                            strata_handoff::EVIDENCE_SCHEMA
+                        } else {
+                            SCHEMA_VERSION
+                        },
+                        version,
                         run_id: id.clone(),
                         kind: VerdictKind::Review,
                         round: r.round,

@@ -1,11 +1,11 @@
-//! Version 1 documents. Field order matters: `schema_version` is always first.
+//! Field order matters: `schema_version` is always first.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
-use strata_types::{AgentName, RepoName, RunId, SessionId, serde_rfc3339};
+use strata_types::{AgentName, BlobId, PlanId, RepoName, RunId, SessionId, TreeOid, serde_rfc3339};
 
 use crate::file::{check_limit, check_version, invalid};
 use crate::layout::{FINDINGS, OUTPUT, VERDICT, review_dir_name, step_dir_name, valid_step_name};
@@ -330,6 +330,43 @@ impl HandoffFile for StepVerdict {
     }
 }
 
+/// Only strict reviews and their flow state use this schema. Other documents
+/// (including the manifest and ordinary step verdicts) stay at v1.
+pub const EVIDENCE_SCHEMA: u64 = 2;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoVersion {
+    pub base_tree: TreeOid,
+    pub tree: TreeOid,
+}
+
+/// The logical git trees and the fingerprint of the actual exported inputs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateVersion {
+    pub plan_id: PlanId,
+    pub repos: BTreeMap<RepoName, RepoVersion>,
+    pub inputs: BlobId,
+}
+
+impl CandidateVersion {
+    /// An explicit acknowledgement of the request the reviewer saw. A late
+    /// writer cannot accidentally endorse a replacement in the same slot.
+    pub fn evidence(&self, run: &RunId, round: u8, scope: &str) -> String {
+        format!("{run}:{round}:{scope}:{}:{}", self.plan_id, self.inputs)
+    }
+}
+
+fn review_version(schema: u64, version: Option<&CandidateVersion>, reason: &str) -> Result<()> {
+    match (schema, version) {
+        (crate::SCHEMA_VERSION, None) => Ok(()),
+        (EVIDENCE_SCHEMA, Some(v)) if !v.repos.is_empty() => Ok(()),
+        (n, _) if n > EVIDENCE_SCHEMA => check_version(n),
+        _ => Err(invalid(reason, "review evidence does not match the schema")),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReviewRequest {
@@ -337,6 +374,8 @@ pub struct ReviewRequest {
     pub run_id: RunId,
     pub round: u8,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<CandidateVersion>,
     pub created: Timestamp,
     pub target: ReviewTarget,
     pub criteria: Option<PathBuf>,
@@ -369,14 +408,23 @@ pub struct ReviewExpects {
 
 impl HandoffFile for ReviewRequest {
     const MAX_BYTES: usize = REQUEST_BYTES;
+    const LATEST_VERSION: u64 = EVIDENCE_SCHEMA;
 
     fn validate(&self) -> Result<()> {
-        check_version(self.schema_version)?;
+        review_version(
+            self.schema_version,
+            self.version.as_ref(),
+            Self::SCHEMA_REASON,
+        )?;
         review_dir_name(self.round, &self.scope)?;
         if self.expects.findings != FINDINGS
             || self.expects.verdict != VERDICT
             || self.criteria.as_deref().is_some_and(|p| !valid_path(p))
             || !valid_workspaces(&self.target.repos)
+            || self
+                .version
+                .as_ref()
+                .is_some_and(|v| !v.repos.keys().eq(self.target.repos.keys()))
         {
             return Err(invalid(Self::SCHEMA_REASON, "invalid review paths"));
         }
@@ -407,6 +455,8 @@ pub struct ReviewVerdict {
     pub kind: VerdictKind,
     pub round: u8,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<CandidateVersion>,
     pub status: ReviewVerdictStatus,
     pub blocking: u64,
     pub non_blocking: u64,
@@ -425,11 +475,16 @@ pub enum ReviewVerdictStatus {
 
 impl HandoffFile for ReviewVerdict {
     const MAX_BYTES: usize = VERDICT_BYTES;
+    const LATEST_VERSION: u64 = EVIDENCE_SCHEMA;
     const SCHEMA_REASON: &'static str = "verdict_schema";
     const SIZE_REASON: &'static str = "verdict_size";
 
     fn validate(&self) -> Result<()> {
-        check_version(self.schema_version)?;
+        review_version(
+            self.schema_version,
+            self.version.as_ref(),
+            Self::SCHEMA_REASON,
+        )?;
         if self.kind != VerdictKind::Review
             || self.findings != FINDINGS
             || review_dir_name(self.round, &self.scope).is_err()

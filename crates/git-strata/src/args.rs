@@ -612,7 +612,10 @@ pub struct VerdictArgs {
     /// Step only (repeatable)
     #[arg(long = "artifact", value_name = "NAME=PATH")]
     pub artifacts: Vec<String>,
-    /// Publish a complete v1 verdict draft instead of using status flags
+    /// Strict review only. Copy review.evidence from the reviewing command
+    #[arg(long, value_name = "TOKEN")]
+    pub evidence: Option<String>,
+    /// Publish a complete verdict draft instead of using status flags
     #[arg(long, value_name = "PATH")]
     pub from_file: Option<std::path::PathBuf>,
 }

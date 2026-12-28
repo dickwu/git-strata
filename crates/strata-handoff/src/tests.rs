@@ -48,8 +48,9 @@ fn round_trip<T: HandoffFile + Debug + Eq>(example: &[u8], limit: usize) {
             .code,
         Code::InvalidInput
     );
+    let future = json!({"schema_version": T::LATEST_VERSION + 1, "new_layout": true});
     assert_error(
-        T::decode(br#"{"schema_version":2,"new_layout":true}"#).unwrap_err(),
+        T::decode(future.to_string().as_bytes()).unwrap_err(),
         Code::Unsupported,
         "handoff_schema",
     );
@@ -76,6 +77,62 @@ fn round_trip<T: HandoffFile + Debug + Eq>(example: &[u8], limit: usize) {
     future.resize(limit + 1, b' ');
     fs::write(&draft, future).unwrap();
     assert_error(T::read(&draft).unwrap_err(), Code::TooLarge, T::SIZE_REASON);
+}
+
+#[test]
+fn strict_reviews_require_the_full_version_and_leave_v1_unbound() {
+    let version = json!({
+        "plan_id":"plan-abcdefgh", "inputs":"a".repeat(64),
+        "repos":{"hub":{"tree":"b".repeat(40),"base_tree":"c".repeat(40)}}
+    });
+    let mut request: Value = serde_json::from_slice(REQUEST).unwrap();
+    let mut verdict: Value = serde_json::from_slice(REVIEW_VERDICT).unwrap();
+    assert!(ReviewRequest::decode(REQUEST).unwrap().version.is_none());
+    assert!(
+        ReviewVerdict::decode(REVIEW_VERDICT)
+            .unwrap()
+            .version
+            .is_none()
+    );
+    for doc in [&mut request, &mut verdict] {
+        doc["schema_version"] = json!(2);
+    }
+    let documents = |request: &Value, verdict: &Value| {
+        (
+            ReviewRequest::decode(request.to_string().as_bytes()),
+            ReviewVerdict::decode(verdict.to_string().as_bytes()),
+        )
+    };
+    for bad in [Value::Null, json!({}), json!({"plan_id":"plan-abcdefgh"})] {
+        request["version"] = bad.clone();
+        verdict["version"] = bad;
+        let (r, v) = documents(&request, &verdict);
+        assert!(r.is_err() && v.is_err());
+    }
+    request["version"] = version.clone();
+    verdict["version"] = version;
+    let (r, v) = documents(&request, &verdict);
+    let (r, v) = (r.unwrap(), v.unwrap());
+    assert_eq!(v.version, r.version);
+    assert_eq!(ReviewRequest::decode(&r.encode().unwrap()).unwrap(), r);
+    assert_eq!(ReviewVerdict::decode(&v.encode().unwrap()).unwrap(), v);
+    for (path, bad) in [
+        ("/schema_version", json!(1)),
+        ("/version/plan_id", json!("other")),
+        ("/version/inputs", json!("short")),
+        ("/version/repos/hub/tree", json!("invalid")),
+        ("/version/repos/hub/base_tree", Value::Null),
+        ("/version/repos", json!({})),
+    ] {
+        let mut changed = request.clone();
+        let mut draft = verdict.clone();
+        *changed.pointer_mut(path).unwrap() = bad.clone();
+        *draft.pointer_mut(path).unwrap() = bad;
+        let (r, v) = documents(&changed, &draft);
+        assert!(r.is_err() && v.is_err(), "{path}");
+    }
+    request["target"]["repos"] = json!({});
+    assert!(documents(&request, &verdict).0.is_err());
 }
 
 #[test]

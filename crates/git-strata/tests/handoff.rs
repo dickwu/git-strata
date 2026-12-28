@@ -333,6 +333,58 @@ fn last_step_is_99_and_a_missing_directory_reuses_its_index() {
 }
 
 #[test]
+fn strict_verdicts_acknowledge_the_request_the_reviewer_saw() {
+    let (home, run) = initialized();
+    let id = run.run_id().as_str();
+    let dir = run.review(1, "code").unwrap();
+    fs::create_dir(dir.dir()).unwrap();
+    let mut request = json!({
+        "schema_version": 2, "run_id": id, "round":1, "scope":"code",
+        "created":"2026-12-18T20:40:02Z", "previous":null, "criteria":null,
+        "version":{"plan_id":"plan-abcdefgh","inputs":"a".repeat(64),
+            "repos":{"tool":{"tree":"b".repeat(40), "base_tree":"c".repeat(40)}}},
+        "target":{"session":"s-zdlxo47f","repos":{"tool":{"workspace":home.path()}},"diff_hint":"diff.json"},
+        "expects":{"findings":"findings.md","verdict":"verdict.json"}
+    });
+    fs::write(dir.request(), request.to_string()).unwrap();
+    let verdict = |args: &[&str]| {
+        home.run(
+            &[
+                ["handoff", "verdict", "--run", id, "--review", "1:code"].as_slice(),
+                args,
+            ]
+            .concat(),
+        )
+    };
+    let token = format!("{id}:1:code:plan-abcdefgh:{}", "a".repeat(64));
+    let approve = || verdict(&["--status", "approved", "--evidence", &token]);
+    error(
+        verdict(&["--status", "approved"]),
+        "InvalidInput",
+        "verdict_schema",
+    );
+    assert!(!dir.verdict().exists());
+    let published = approve().ok();
+    let v = &published["verdict"];
+    assert_eq!(v["schema_version"], 2);
+    assert_eq!(v["version"], request["version"]);
+    assert_eq!(verdict(&[]).ok(), published);
+    let draft = || verdict(&["--from-file", "draft"]);
+    fs::write(home.path().join("draft"), v.to_string()).unwrap();
+    assert_eq!(draft().ok(), published);
+    request["version"]["plan_id"] = json!("plan-ijklmnop");
+    fs::write(dir.request(), request.to_string()).unwrap();
+    error(approve(), "InvalidInput", "verdict_schema");
+    error(draft(), "InvalidInput", "verdict_schema");
+    let mut old = v.clone();
+    old["schema_version"] = json!(1);
+    old.as_object_mut().unwrap().remove("version");
+    fs::write(home.path().join("draft"), old.to_string()).unwrap();
+    error(draft(), "InvalidInput", "verdict_schema");
+    assert_eq!(verdict(&[]).ok(), published);
+}
+
+#[test]
 fn verdicts_publish_then_read_without_rewriting() {
     let (home, run) = initialized();
     let verdict = |args: &[&str]| {

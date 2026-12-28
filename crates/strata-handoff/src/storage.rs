@@ -13,7 +13,8 @@ use strata_types::{Code, RunId, StrataError};
 
 use crate::file::invalid;
 use crate::{
-    HandoffFile, Layout, Manifest, Result, ReviewRequest, ReviewVerdict, StepInput, StepVerdict,
+    CandidateVersion, HandoffFile, Layout, Manifest, Result, ReviewRequest, ReviewVerdict,
+    StepInput, StepVerdict,
 };
 
 const LOCK_WAIT: Duration = Duration::from_secs(5);
@@ -117,7 +118,30 @@ impl Layout {
 
     pub fn write_review_verdict(&self, value: &ReviewVerdict) -> Result<()> {
         self.check_run(&value.run_id)?;
+        if self.requested_version(value.round, &value.scope)? != value.version {
+            return Err(invalid(
+                "verdict_schema",
+                "verdict does not match the requested candidate",
+            ));
+        }
         publish(&self.review(value.round, &value.scope)?.verdict(), value)
+    }
+
+    /// Standalone v1 verdicts do not need a request. An existing request
+    /// must be valid for this exact slot, even when the draft names it too.
+    pub fn requested_version(&self, round: u8, scope: &str) -> Result<Option<CandidateVersion>> {
+        let paths = self.review(round, scope)?;
+        let request = match ReviewRequest::read(&paths.request()) {
+            Err(e) if e.code == Code::NoSuchPath => return Ok(None),
+            other => other?,
+        };
+        if request.run_id != *self.run_id() || request.round != round || request.scope != scope {
+            return Err(invalid(
+                "verdict_schema",
+                "review request belongs to a different slot",
+            ));
+        }
+        Ok(request.version)
     }
 }
 

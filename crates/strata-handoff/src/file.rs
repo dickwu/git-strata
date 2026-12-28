@@ -1,5 +1,5 @@
 //! Common codec for the five handoff documents. In particular, never pass a
-//! draft directly to serde: its byte limit and version precede v1 validation.
+//! draft directly to serde: its byte limit and version precede validation.
 
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -24,13 +24,17 @@ struct Version {
 }
 
 pub(crate) fn check_version(version: u64) -> Result<()> {
-    if version > SCHEMA_VERSION {
+    check_through(version, SCHEMA_VERSION)
+}
+
+fn check_through(version: u64, latest: u64) -> Result<()> {
+    if version > latest {
         return Err(
             StrataError::new(Code::Unsupported, "unsupported handoff schema version")
                 .with_detail(json!({"reason": "handoff_schema", "schema_version": version})),
         );
     }
-    if version != SCHEMA_VERSION {
+    if version < SCHEMA_VERSION {
         return Err(invalid("handoff_schema", "invalid handoff schema version"));
     }
     Ok(())
@@ -52,6 +56,7 @@ pub(crate) fn check_limit(reason: &str, field: &str, size: usize, limit: usize) 
 
 pub trait HandoffFile: Serialize + DeserializeOwned {
     const MAX_BYTES: usize;
+    const LATEST_VERSION: u64 = SCHEMA_VERSION;
     const SCHEMA_REASON: &'static str = "handoff_schema";
     const SIZE_REASON: &'static str = "handoff_size";
 
@@ -71,7 +76,7 @@ pub trait HandoffFile: Serialize + DeserializeOwned {
         // Do not put serde diagnostics (which can quote draft contents) on the wire.
         let bad_json = || invalid(Self::SCHEMA_REASON, "invalid handoff JSON");
         let version: Version = serde_json::from_slice(bytes).map_err(|_| bad_json())?;
-        check_version(version.schema_version)?;
+        check_through(version.schema_version, Self::LATEST_VERSION)?;
         let value: Self = serde_json::from_slice(bytes).map_err(|_| bad_json())?;
         value.validate()?;
         Ok(value)
