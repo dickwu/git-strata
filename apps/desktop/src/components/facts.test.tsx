@@ -5,6 +5,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import {
   Copyable,
   CopyButton,
+  CopyIdentifier,
+  copyText,
   Entries,
   Facts,
   Figure,
@@ -69,6 +71,49 @@ describe('shared fact primitives', () => {
       </Copyable>
     );
     expect(html).toContain('<span class="mono">357</span></span><button type="button"');
+  });
+
+  test('an identifier label activates one native button with feedback and selectable text', () => {
+    const html = renderToStaticMarkup(
+      <CopyIdentifier value="123456789" label="Copy head">
+        <span className="mono">1234567</span>
+      </CopyIdentifier>
+    );
+    const id = html.match(/<label for="([^"]+)" class="selectable">/)?.[1];
+    expect(id).toBeTruthy();
+    expect(html).toContain(`<button type="button" id="${id}"`);
+    expect(html).toContain('aria-label="Copy head"');
+    expect(html).toContain('data-state="idle"');
+    expect(html).toContain('<output class="sr-only"></output>');
+    expect(html).toContain('>1234567</span></label>');
+    expect(html.match(/<button /g)).toHaveLength(1);
+    for (const value of [null, undefined, '', '   ']) {
+      expect(renderToStaticMarkup(<CopyIdentifier value={value} label="Copy head" />)).toBe(
+        '<span class="muted">—</span>'
+      );
+    }
+  });
+
+  test('the clipboard gets the exact value and a refused or missing writer reports failure', async () => {
+    const original = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const seen: string[] = [];
+    const clipboard = (writeText?: (value: string) => Promise<void>) =>
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+    try {
+      clipboard(async (value) => {
+        seen.push(value);
+      });
+      const values = ['abcdef0'.repeat(6), ' /sandbox/path with spaces/ '];
+      for (const value of values) expect(await copyText(value)).toBe('copied');
+      expect(seen).toEqual(values);
+      clipboard(() => Promise.reject(new Error('denied')));
+      expect(await copyText('denied')).toBe('failed');
+      clipboard();
+      expect(await copyText('missing')).toBe('failed');
+    } finally {
+      if (original) Object.defineProperty(navigator, 'clipboard', original);
+      else Reflect.deleteProperty(navigator, 'clipboard');
+    }
   });
 
   test('Row takes an element as its label', () => {

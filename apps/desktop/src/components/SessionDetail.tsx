@@ -16,7 +16,7 @@ import {
   waitsForUse,
   type RepoView,
 } from '@/lib/view';
-import { Copyable, Facts, PathMiddle, PathText, Row } from './Facts';
+import { CopyHash, CopyIdentifier, Facts, PathMiddle, PathText, Row } from './Facts';
 import { useNav } from '@/stores/nav';
 import { ErrorNote } from './ErrorNote';
 import { count, healthTag } from './SessionsScreen';
@@ -64,15 +64,21 @@ export function SessionDetailModal({
 export function DetailTitle({ id, interval }: { id: string; interval: number | false }) {
   const q = useSession(id, interval);
   const d = sessionDetail(q.data, id);
+  const ticket = d?.row.ticket?.trim() ? d.row.ticket : null;
   const now = useNow();
   return (
     <div className="session-modal-title">
-      <span className="screen-title">{d?.row.ticket ?? id}</span>
+      <CopyIdentifier
+        value={ticket || id}
+        label={ticket ? copy.detail.copyTicket : copy.detail.copyId}
+      >
+        <span className="screen-title">{ticket || id}</span>
+      </CopyIdentifier>
       {d && <AgentBadge agent={d.row.agent} />}
-      {d && (
-        <Copyable copy={d.row.id} label={copy.detail.copyId}>
-          <span className="mono muted">{d.row.id}</span>
-        </Copyable>
+      {ticket && (
+        <CopyIdentifier value={id} label={copy.detail.copyId}>
+          <span className="mono muted">{id}</span>
+        </CopyIdentifier>
       )}
       {d && (
         <span>
@@ -122,9 +128,9 @@ export function DetailBody({
         <>
           <Facts>
             <Row label={t.root}>
-              <Copyable copy={d.root} label={t.copyRoot}>
+              <CopyIdentifier value={d.root} label={t.copyRoot}>
                 <PathText path={d.root} />
-              </Copyable>
+              </CopyIdentifier>
             </Row>
           </Facts>
           {!runsAreGone(daemonError) && (
@@ -140,21 +146,25 @@ export function DetailBody({
               pagination={false}
               dataSource={d.repos}
               columns={[
-                { title: t.repo, dataIndex: 'repo', render: (v: string) => <strong>{v}</strong> },
+                {
+                  title: t.repo,
+                  dataIndex: 'repo',
+                  render: (repo: string) => <RepoName repo={repo} />,
+                },
                 {
                   title: t.head,
                   dataIndex: 'head',
-                  render: (v: string) => <Oid oid={v} />,
+                  render: (v: string, r) => <CopyHash value={v} label={t.copyHead(r.repo)} />,
                 },
                 {
                   title: t.baseTree,
                   dataIndex: 'baseTree',
-                  render: (v: string) => <Oid oid={v} />,
+                  render: (v: string, r) => <CopyHash value={v} label={t.copyTree(r.repo)} />,
                 },
                 {
                   title: t.depsSet,
                   dataIndex: 'depsSet',
-                  render: (v: string) => <Oid oid={v} />,
+                  render: (v: string, r) => <CopyHash value={v} label={t.copyDeps(r.repo)} />,
                 },
                 { title: t.health, dataIndex: 'health', render: healthTag },
                 {
@@ -177,7 +187,8 @@ export function DetailBody({
                   render: (_, r) =>
                     r.chain ? (
                       <span className="mono">
-                        {r.chain.branch} <span className="muted">({r.chain.state})</span>
+                        <CopyIdentifier value={r.chain.branch} label={t.copyBranch(r.repo)} />{' '}
+                        <span className="muted">({r.chain.state})</span>
                       </span>
                     ) : (
                       <span className="muted">—</span>
@@ -187,9 +198,9 @@ export function DetailBody({
                   title: t.path,
                   dataIndex: 'path',
                   render: (v: string, r) => (
-                    <Copyable copy={v} label={t.copyPath(r.repo)}>
+                    <CopyIdentifier value={v} label={t.copyPath(r.repo)}>
                       <PathMiddle path={v} className="muted" />
-                    </Copyable>
+                    </CopyIdentifier>
                   ),
                 },
               ]}
@@ -224,8 +235,22 @@ export function DetailBody({
                 pagination={false}
                 dataSource={d.checkpoints}
                 columns={[
-                  { title: t.checkpointId, dataIndex: 'id', align: 'right', className: 'num' },
-                  { title: t.repo, dataIndex: 'repo' },
+                  {
+                    title: t.checkpointId,
+                    dataIndex: 'id',
+                    align: 'right',
+                    className: 'num',
+                    render: (id: number) => (
+                      <CopyIdentifier value={String(id)} label={t.copyCheckpoint(id)} />
+                    ),
+                  },
+                  {
+                    title: t.repo,
+                    dataIndex: 'repo',
+                    render: (repo: string) => (
+                      <CopyIdentifier value={repo} label={t.copyRepo(repo)} />
+                    ),
+                  },
                   {
                     title: t.when,
                     dataIndex: 'at',
@@ -250,12 +275,21 @@ export function DetailBody({
   );
 }
 
-/** A short object id; the full one is its tooltip. */
-function Oid({ oid }: { oid: string }) {
+function RepoName({ repo }: { repo: string }) {
   return (
-    <span className="mono" title={oid}>
-      {short(oid)}
-    </span>
+    <CopyIdentifier value={repo} label={copy.detail.copyRepo(repo)}>
+      <strong>{repo}</strong>
+    </CopyIdentifier>
+  );
+}
+
+function CommitId({ oid }: { oid: string }) {
+  return (
+    <CopyIdentifier value={oid} label={copy.detail.copyCommit(short(oid))}>
+      <code className="mono" title={oid}>
+        {short(oid)}
+      </code>
+    </CopyIdentifier>
   );
 }
 
@@ -274,10 +308,11 @@ export function UpstreamDetails({
 }) {
   const conflicts = conflictItems(session, repo, agent, u);
   const warning = mainEditWarning(u);
+  const staging = u.deps?.error?.detail?.staging;
   return (
     <article className="upstream-repo">
       <div className="waiting-head">
-        <strong>{repo}</strong>
+        <RepoName repo={repo} />
         <span className="muted">
           {u.unchecked || u.behind == null
             ? copy.detail.behindUnchecked
@@ -298,13 +333,13 @@ export function UpstreamDetails({
         <ul>
           {u.commits!.slice(0, 20).map((c) => (
             <li key={c.oid}>
-              <code className="mono" title={c.oid}>
-                {short(c.oid)}
-              </code>{' '}
-              {c.subject}{' '}
-              <span className="muted">
-                {c.author}
-                {c.own ? ' · this session' : ''}
+              <CommitId oid={c.oid} />{' '}
+              <span className="selectable">
+                {c.subject}{' '}
+                <span className="muted">
+                  {c.author}
+                  {c.own ? ' · this session' : ''}
+                </span>
               </span>
             </li>
           ))}
@@ -316,9 +351,7 @@ export function UpstreamDetails({
           <ul>
             {u.base_only!.slice(0, 20).map((oid) => (
               <li key={oid}>
-                <code className="mono" title={oid}>
-                  {short(oid)}
-                </code>
+                <CommitId oid={oid} />
               </li>
             ))}
           </ul>
@@ -326,7 +359,11 @@ export function UpstreamDetails({
       )}
       {u.deps && (
         <p>
-          Deps #{u.deps.proposal}
+          Deps #
+          <CopyIdentifier
+            value={String(u.deps.proposal)}
+            label={copy.detail.copyProposal(u.deps.proposal)}
+          />
           {u.deps.summary ? ` · ${u.deps.summary}` : ''}{' '}
           <span className="muted">
             · {u.deps.state.replace(/_/g, ' ')} · {u.deps.mode}
@@ -336,11 +373,13 @@ export function UpstreamDetails({
       {u.deps?.state === 'install_failed' && (
         <p className="muted selectable">
           {u.deps.error?.message ?? 'The dependency install failed.'}{' '}
-          {typeof u.deps.error?.detail?.staging === 'string' ? (
+          {typeof staging === 'string' && staging ? (
             <>
               Inspect the kept staging{' '}
-              <code className="inline-code">{u.deps.error.detail.staging}</code>, remove it, then
-              run{' '}
+              <CopyIdentifier value={staging} label={copy.detail.copyStaging}>
+                <code className="inline-code">{staging}</code>
+              </CopyIdentifier>
+              , remove it, then run{' '}
             </>
           ) : (
             'Then run '
@@ -370,7 +409,7 @@ export function UpstreamDetails({
           <ul>
             {item.paths?.map((p) => (
               <li className="mono" key={p}>
-                {p}
+                <CopyIdentifier value={p} label={copy.detail.copyConflict(p)} />
                 {item.pathNotes?.has(p) && <div className="muted">{item.pathNotes.get(p)}</div>}
               </li>
             ))}

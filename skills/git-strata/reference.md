@@ -181,6 +181,8 @@ selected paths' current content (no flag selects an older checkpoint).
 Selectors: `--session` accepts a session id (`s-` + 8 base32 chars) or a
 ticket. Without it, the session comes from the cwd. `webhook emit` is the
 exception: `--session` is payload metadata only and takes an ID.
+In the desktop app, I can find a session with **⌘K**, open it and click the
+ticket or session ID to copy it. Clicking a shortened hash copies the full hash.
 
 Fixed `detail.reason` values produced by the CLI: `daemon_down`,
 `client_timeout` (`Busy` for reads/incomplete requests, `Unknown` for complete writes),

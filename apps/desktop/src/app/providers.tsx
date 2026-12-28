@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { App, ConfigProvider } from 'antd';
 import { initTheme, useTheme } from '@/stores/theme';
+import { bindSelectionGuards } from '@/lib/selection';
 import { antdThemeConfig } from './antdTheme';
 
 export function Providers({ children }: { children: ReactNode }) {
@@ -11,6 +12,7 @@ export function Providers({ children }: { children: ReactNode }) {
   const theme = useTheme((s) => s.theme);
 
   useEffect(() => initTheme(), []);
+  useEffect(() => bindSelectionGuards(document), []);
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);

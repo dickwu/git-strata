@@ -1,6 +1,6 @@
 /*
  * Shared fact primitives (Facts.tsx): titled groups on one fixed label/value grid, mono and
- * slash-wrapping paths, and Copy buttons. Moved unchanged from the Versions dialog.
+ * slash-wrapping paths, and Copy buttons.
  */
 .section {
   display: grid;
@@ -54,8 +54,37 @@
   min-width: 0;
 }
 
-/* In the Session detail title the row is one 22px line: centre the 20px icon on it. */
-:global(.session-modal-title) .copyable {
+/* A single Copy target for the value and icon, even when the value wraps. */
+.identifier {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  max-width: 100%;
+  vertical-align: baseline;
+}
+
+.identifier > label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.identifier > label * {
+  cursor: inherit;
+}
+
+.identifier:hover > label,
+.identifier:focus-within > label {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+/* Reserve the icon's space so dense tables stay still as the pointer moves. */
+:global(.detail-table) .identifier:not(:hover, :focus-within) .copy[data-state='idle'] {
+  opacity: 0;
+}
+
+:global(.session-modal-title) .identifier {
   align-items: center;
 }
 
@@ -136,13 +165,17 @@
   -webkit-user-select: none;
 }
 
-.copy:hover,
-.copy[data-state='copied'] {
+.copy:hover {
   color: var(--text);
+  background: color-mix(in srgb, var(--text) 8%, transparent);
 }
 
-.copy:hover {
-  background: color-mix(in srgb, var(--text) 8%, transparent);
+.copy[data-state='copied'] {
+  color: var(--accent-text);
+}
+
+.copy[data-state='failed'] {
+  color: var(--sev-red);
 }
 
 .copy:focus-visible {

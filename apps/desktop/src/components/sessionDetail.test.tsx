@@ -86,10 +86,26 @@ describe('session detail', () => {
     expect(html).not.toContain('<div class="mono muted">');
   });
 
-  test('the title has a Copy session ID button beside the id', () => {
+  test('the ticket and session ID each activate their own native Copy button', () => {
     const { title, id } = body();
-    expect(title).toContain(`<span class="mono muted">${id}</span></span><button`);
+    expect(title).toContain('<span class="screen-title">T-101</span>');
+    expect(title).toContain(`<span class="mono muted">${id}</span>`);
+    expect(title).toContain('aria-label="Copy ticket name"');
     expect(title).toContain('aria-label="Copy session ID"');
+    const labels = [...title.matchAll(/<label [^>]*for="([^"]+)"/g)].map((m) => m[1]);
+    expect(new Set(labels).size).toBe(2);
+    for (const label of labels) expect(title).toContain(`<button type="button" id="${label}"`);
+  });
+
+  test('a missing ticket leaves one copyable session ID as the title', () => {
+    const { title, id } = body((r) => {
+      r.sessions[0].status.manifest.ticket = null;
+    });
+    expect(title).toContain(`class="screen-title">${id}</span>`);
+    expect(title.split(`>${id}</span>`)).toHaveLength(2);
+    expect(title.match(/<button /g)).toHaveLength(1);
+    expect(title).toContain('aria-label="Copy session ID"');
+    expect(title).not.toContain('Copy ticket name');
   });
 
   test('every panel heading carries panel-title and none keeps inline style', () => {
@@ -116,8 +132,23 @@ describe('session detail', () => {
       `<code class="mono ${facts.middle} muted" style="--tail:${tail.length}ch" title="${first.path}">`
     );
     expect(html).toContain(`</span>${tail}</code>`);
-    for (const repo of Object.keys(reply.sessions[0].status.manifest.repos))
-      expect(html).toContain(`aria-label="Copy ${repo} path"`);
+    for (const repo of Object.keys(reply.sessions[0].status.manifest.repos)) {
+      for (const field of ['head', 'base tree', 'deps set', 'branch', 'path'])
+        expect(html).toContain(`aria-label="Copy ${repo} ${field}"`);
+      expect(html).toContain(`aria-label="Copy repo name ${repo}"`);
+    }
+    expect(html).toContain('aria-label="Copy checkpoint ID 1"');
+  });
+
+  test('empty identifiers are dashes without a copy action', () => {
+    const { html } = body((r) => {
+      r.sessions[0].status.manifest.repos.tool.base.deps = '';
+      r.sessions[0].status.manifest.repos.tool.path = '';
+    });
+    expect(html).not.toContain('Copy tool deps set');
+    expect(html).not.toContain('Copy tool path');
+    expect(html).toContain('Copy web deps set');
+    expect(html).toContain('<span class="muted">—</span>');
   });
 
   test('a repo without a chain shows a muted dash; zero counts are muted', () => {
@@ -140,6 +171,20 @@ describe('session detail', () => {
 });
 
 describe('upstream details', () => {
+  test('commits on both sides, proposal, staging and conflict paths have copy actions', () => {
+    const html = upHtml(upstream());
+    for (const field of [
+      'repo name web',
+      'commit aaaaaaa',
+      'commit bbbbbbb',
+      'proposal ID 7',
+      'staging path',
+      'conflict path src/a.rs',
+    ])
+      expect(html).toContain(`aria-label="Copy ${field}"`);
+    expect(html).toContain('<code class="inline-code">/tmp/stage dir</code>');
+  });
+
   test('shared paths do not imply a blocked move or confirmed overlap', () => {
     const u = { behind: 1, shared_paths: ['a.ts', 'b.ts'] };
     expect(upHtml({ behind: 1 })).not.toContain('you also changed');

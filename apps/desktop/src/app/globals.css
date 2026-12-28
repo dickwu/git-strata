@@ -79,9 +79,9 @@ body {
  * away is opted back in: form fields, code and identifiers (.mono, .inline-code, <code>, <pre>),
  * alerts, and anything marked .selectable. Inputs and textareas must opt in explicitly: in
  * WKWebView an inherited "none" on the prefixed property can stop them taking typing.
- * A clickable control is never selectable, even inside an opted-in block, and neither is code
- * inside one: a click is always a click, and the place it leads to shows the value with a Copy
- * button. The control rules come after the opt-in rule, so they win ties. Every unprefixed
+ * Buttons, ordinary labels and clickable rows keep their chrome unselectable. A selectable
+ * label lets a reader drag over a value or click it to activate the adjacent Copy button.
+ * The control rules come after the opt-in rule, so they win ties. Every unprefixed
  * rule here is written with its prefixed twin (selection.test.ts checks every sheet).
  */
 html,
@@ -92,7 +92,9 @@ body {
 }
 input,
 textarea,
+[contenteditable=''],
 [contenteditable='true'],
+[contenteditable='plaintext-only'],
 code,
 pre,
 kbd,
@@ -104,11 +106,19 @@ kbd,
   -webkit-user-select: text;
   cursor: auto;
 }
-:is(button, a, summary, label, [role='option'], [role='button']) {
+:is(button, a, summary, label:not(.selectable), [role='option'], [role='button']) {
   user-select: none;
   -webkit-user-select: none;
 }
-:is(button, a, summary, label, [role='option'], [role='button'], .sessions-table .ant-table-row)
+:is(
+    button,
+    a,
+    summary,
+    label:not(.selectable),
+    [role='option'],
+    [role='button'],
+    .sessions-table .ant-table-row
+  )
   :is(code, pre, kbd, .mono, .inline-code) {
   user-select: none;
   -webkit-user-select: none;
@@ -682,6 +692,35 @@ kbd,
   outline-offset: -2px;
 }
 
+.none-selected {
+  padding: 12px;
+  text-align: center;
+}
+.none-selected[aria-hidden='true'] {
+  visibility: hidden;
+}
+.none-selected output {
+  font-family: var(--font-title);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.none-selected p {
+  margin: 6px 0 0;
+  line-height: 24px;
+}
+.none-selected kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  color: var(--text);
+  font: 12px var(--font-ui);
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
 /* Session detail modal (t87u). */
 .session-modal-title {
   display: flex;
@@ -819,6 +858,13 @@ kbd,
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg-sunken);
+}
+.sessions-table .copy-command {
+  margin: 8px auto 0;
+  color: var(--text);
+}
+.sessions-table .ant-empty-description {
+  color: var(--text);
 }
 .copy-command code {
   flex: 1;

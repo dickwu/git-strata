@@ -17,13 +17,12 @@ import { refreshAfter } from '@/lib/refresh';
 import { compactTime, copy, fullTime } from '@/lib/copy';
 import { useDeps, useSession, useSessions } from '@/lib/queries';
 import { approveProposal, asGuiError, moveAnyway, reason } from '@/lib/tauri';
-import { short } from '@/lib/view';
 import type { ApproveReply, ApproveRow, Proposal } from '@/lib/types';
 import { useNav } from '@/stores/nav';
 import { targetKey, useReview, type ReviewTarget } from '@/stores/review';
 import { CopyCommand } from './CopyCommand';
 import { errorText } from './ErrorNote';
-import { Copyable, Facts, PathText, Row } from './Facts';
+import { CopyHash, CopyIdentifier, Facts, PathText, Row } from './Facts';
 import { MoveAnyway, RowHelp } from './MoveAnyway';
 import css from './ReviewModal.module.css';
 
@@ -66,7 +65,7 @@ function ReadError({ error }: { error: unknown }) {
 
 function Banner({ tone, title, notes }: { tone: string; title: string; notes?: string[] }) {
   return (
-    <div className={css.banner} data-tone={tone} role="status">
+    <div className={`${css.banner} selectable`} data-tone={tone} role="status">
       <div className={css.bannerTitle}>{title}</div>
       {notes?.map((n) => (
         <p key={n} className={css.bannerNote}>
@@ -105,21 +104,15 @@ export function ProposalFacts({ p }: { p: Proposal }) {
       <Facts>
         {p.head && (
           <Row label={t.mainAt}>
-            <span className="mono" title={p.head}>
-              {short(p.head)}
-            </span>
+            <CopyHash value={p.head} label={t.copyMain} />
           </Row>
         )}
         <Row label={t.deps}>
-          <span className="mono" title={p.from}>
-            {short(p.from, 8)}
-          </span>
+          <CopyHash value={p.from} label={t.copyFrom} length={8} />
           <span className={css.arrow} aria-hidden>
             {' → '}
           </span>
-          <span className="mono" title={p.to}>
-            {short(p.to, 8)}
-          </span>
+          <CopyHash value={p.to} label={t.copyTo} length={8} />
           {changed !== null && ' '}
           {changed !== null && (
             <span className={css.inputs}>{changed ? t.inputsChanged : t.inputsSame}</span>
@@ -136,10 +129,14 @@ export function ConflictFacts({ session, repo }: { session: string; repo: string
     <div className={css.facts}>
       <Facts>
         <Row label={t.conflictSession}>
-          <span className="mono">{session}</span>
+          <CopyIdentifier value={session} label={copy.detail.copyId}>
+            <span className="mono">{session}</span>
+          </CopyIdentifier>
         </Row>
         <Row label={t.conflictRepo}>
-          <span className="mono">{repo}</span>
+          <CopyIdentifier value={repo} label={copy.detail.copyRepo(repo)}>
+            <span className="mono">{repo}</span>
+          </CopyIdentifier>
         </Row>
       </Facts>
     </div>
@@ -152,11 +149,11 @@ export function ConflictPaths({ paths, full }: { paths: string[]; full: (rel: st
     <ul className={css.paths}>
       {paths.map((path) => (
         <li key={path}>
-          <Copyable copy={full(path)} label={`Copy ${full(path)}`}>
+          <CopyIdentifier value={full(path)} label={`Copy ${full(path)}`}>
             <span title={full(path)}>
               <PathText path={path} />
             </span>
-          </Copyable>
+          </CopyIdentifier>
         </li>
       ))}
     </ul>

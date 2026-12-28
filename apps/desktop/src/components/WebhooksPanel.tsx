@@ -81,7 +81,7 @@ export function WebhookTable({
         <Inline text={t.note} />
       </p>
       {unavailable && (
-        <p className={css.note}>
+        <p className={`${css.note} selectable`}>
           <Inline text={t.unavailable} />
         </p>
       )}
@@ -90,6 +90,7 @@ export function WebhookTable({
         size="small"
         scroll={{ x: 'max-content' }}
         rowKey="name"
+        onRow={() => ({ className: 'selectable' })}
         pagination={false}
         dataSource={hooks}
         columns={[

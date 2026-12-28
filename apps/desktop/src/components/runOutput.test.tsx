@@ -30,6 +30,13 @@ function created(more: Partial<Run> = {}): Run {
 const view = (runs: Run[]) =>
   renderToStaticMarkup(<RunOutput runs={runs} at={0} names={(id) => id} now={NOW} />);
 
+test('the selectable run panel contains all log lines and accepts keyboard focus', () => {
+  const html = view([created()]);
+  expect(html).toMatch(
+    /role="tabpanel"[^>]*tabindex="0"[^>]*class="[^"]*\bselectable\b[^"]*"[^>]*><div role="log"/i
+  );
+});
+
 const SLOW = { code: 'Busy', message: 'slow', detail: { reason: 'daemon_timeout' } };
 const OLD = 'The last read failed, so this may be out of date.';
 

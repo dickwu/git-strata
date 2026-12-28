@@ -5,7 +5,9 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import type { UseQueryResult } from '@tanstack/react-query';
 import { copy } from '../lib/copy';
 import type { DaemonStatus, StatusReply } from '../lib/types';
+import type { WaitingGroup } from '../lib/view';
 import { SessionsScreen } from './SessionsScreen';
+import { NoneSelected } from './NoneSelected';
 
 const fixture = <T,>(name: string): T =>
   JSON.parse(
@@ -55,12 +57,87 @@ function screen(edit?: (reply: StatusReply, daemon: DaemonStatus) => void) {
 }
 
 describe('Sessions screen details', () => {
-  test('the empty state renders its command as inline code, with no literal backticks', () => {
+  test('an empty list offers a selectable, copyable new-session command with a repo', () => {
     const html = screen((r) => {
       r.sessions = [];
     });
-    expect(html).toContain('<code class="inline-code">git-strata new</code>');
+    expect(html).toContain('No sessions yet.');
+    expect(html).toContain('class="copy-command"');
+    expect(html).toContain('aria-label="Copy git-strata new --repo REPO"');
+    expect(html).toContain('configured repo name');
+    expect(html).not.toContain('none-selected');
     expect(html).not.toContain('`');
+  });
+
+  test('a populated list explains the real row and palette shortcuts', () => {
+    const html = screen();
+    expect(html).toContain('class="none-selected"');
+    expect(html).toContain('2 sessions');
+    expect(html).toContain('Click a row');
+    for (const key of ['Enter', 'Space', '⌘K']) expect(html).toContain(`<kbd>${key}</kbd>`);
+    expect(html).not.toContain('waiting for you');
+    expect(html).not.toContain('Copy git-strata new');
+  });
+
+  test('the hint handles filtering, singular counts and a selected or empty result', () => {
+    const hint = (shown: number, total: number, selected: string | null = null) =>
+      renderToStaticMarkup(
+        <NoneSelected shown={shown} total={total} waiting={2} selected={selected} />
+      );
+    expect(hint(1, 1)).toContain('1 session<');
+    expect(hint(1, 3)).toContain('1 of 3 sessions');
+    expect(hint(1, 3)).toContain('2 waiting for you');
+    expect(hint(1, 3, 'S1')).toContain('aria-hidden="true"');
+    expect(globals).toMatch(/\.none-selected\[aria-hidden='true'\] \{\s*visibility: hidden;/);
+    expect(hint(0, 3)).toBe('');
+    expect(hint(0, 0)).toBe('');
+  });
+
+  test('the hint counts current human actions, excluding conflicts and shared edits', () => {
+    const sessions = { data: fixture<StatusReply>('status_all') } as UseQueryResult<StatusReply>;
+    const daemon = { data: fixture<DaemonStatus>('daemon_status') } as UseQueryResult<DaemonStatus>;
+    const group: WaitingGroup = {
+      repo: 'web',
+      applying: [],
+      items: (['deps', 'conflict', 'edits'] as const).map((kind) => ({
+        key: kind,
+        kind,
+        number: 1,
+        repo: 'web',
+        session: 'S1',
+        since: null,
+      })),
+    };
+    const hint = (stale: boolean) =>
+      renderToStaticMarkup(
+        <SessionsScreen
+          sessions={sessions}
+          daemon={daemon}
+          legacy={false}
+          waiting={[group]}
+          waitingStale={stale}
+        />
+      ).split('class="none-selected"')[1]!;
+    expect(hint(false)).toContain('1 waiting for you');
+    expect(hint(true)).not.toContain('waiting for you');
+  });
+
+  test('a pending or failed first read never offers a new-session command or a row hint', () => {
+    const daemon = { data: fixture<DaemonStatus>('daemon_status') } as UseQueryResult<DaemonStatus>;
+    for (const isError of [false, true]) {
+      const sessions = {
+        data: undefined,
+        isError,
+        isPending: !isError,
+        error: isError ? new Error('read failed') : null,
+      } as UseQueryResult<StatusReply>;
+      const html = renderToStaticMarkup(
+        <SessionsScreen sessions={sessions} daemon={daemon} legacy={false} />
+      );
+      expect(html).not.toContain('none-selected');
+      expect(html).not.toContain('No sessions yet.');
+      expect(html).not.toContain('Copy git-strata new');
+    }
   });
 
   test('a zero in a numeric column is muted, a count is plain, a conflict is a tag', () => {

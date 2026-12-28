@@ -48,6 +48,9 @@ describe('review modal facts', () => {
     expect(html).toContain(`<span class="mono" title="${HEAD}">${HEAD.slice(0, 7)}</span>`);
     expect(html).toContain(`<span class="mono" title="${FROM}">${FROM.slice(0, 8)}</span>`);
     expect(html).toContain(`<span class="mono" title="${TO}">${TO.slice(0, 8)}</span>`);
+    expect(html).toContain('aria-label="Copy main commit ID"');
+    expect(html).toContain('aria-label="Copy previous deps set"');
+    expect(html).toContain('aria-label="Copy proposed deps set"');
     expect(html).toContain('aria-hidden="true"');
     expect(html).toContain('install inputs changed');
   });
@@ -65,6 +68,8 @@ describe('review modal facts', () => {
     expect(html).toContain('>Session</dt>');
     expect(html).toContain('<span class="mono">S1</span>');
     expect(html).toContain('<span class="mono">web</span>');
+    expect(html).toContain('aria-label="Copy session ID"');
+    expect(html).toContain('aria-label="Copy repo name web"');
   });
 });
 

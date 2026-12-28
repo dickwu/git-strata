@@ -1,15 +1,26 @@
 'use client';
 
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import { CheckOutlined, CopyOutlined } from '@ant-design/icons';
+import { CheckOutlined, CloseOutlined, CopyOutlined } from '@ant-design/icons';
 import { Tooltip } from 'antd';
 import { count } from '@/lib/daemonPanel';
+import { short } from '@/lib/view';
 import css from './Facts.module.css';
 
 /** How long "Copied" shows before the button offers Copy again. */
 const COPIED_MS = 1600;
 
 type CopyState = 'idle' | 'copied' | 'failed';
+
+/** Both a refused write and an unavailable clipboard leave manual selection available. */
+export async function copyText(text: string): Promise<'copied' | 'failed'> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return 'copied';
+  } catch {
+    return 'failed';
+  }
+}
 
 /** A titled group, labelled by its heading (as DaemonStatusModal's Section). */
 export function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -76,10 +87,9 @@ export function PathMiddle({ path, className }: { path: string; className?: stri
 }
 
 /**
- * Copies `text` exactly. The value beside it stays selectable, so a refused clipboard write
- * only says so (tooltip and live region).
+ * Copies `text` exactly. The icon, tooltip and live region report the result.
  */
-export function CopyButton({ text, label }: { text: string; label: string }) {
+export function CopyButton({ text, label, id }: { text: string; label: string; id?: string }) {
   const [state, setState] = useState<CopyState>('idle');
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gone = useRef(false);
@@ -97,16 +107,6 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => setState('idle'), COPIED_MS);
   };
-  const run = () => {
-    try {
-      void navigator.clipboard.writeText(text).then(
-        () => settle('copied'),
-        () => settle('failed')
-      );
-    } catch {
-      settle('failed');
-    }
-  };
   const said = state === 'copied' ? 'Copied' : state === 'failed' ? "Couldn't copy" : '';
   return (
     <>
@@ -118,16 +118,67 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
       >
         <button
           type="button"
+          id={id}
           className={css.copy}
           data-state={state}
           aria-label={label}
-          onClick={run}
+          onClick={() => void copyText(text).then(settle)}
         >
-          {state === 'copied' ? <CheckOutlined /> : <CopyOutlined />}
+          {state === 'copied' ? (
+            <CheckOutlined />
+          ) : state === 'failed' ? (
+            <CloseOutlined />
+          ) : (
+            <CopyOutlined />
+          )}
         </button>
       </Tooltip>
       <output className="sr-only">{said}</output>
     </>
+  );
+}
+
+/**
+ * The label activates the same button as Enter or Space. Dragging over its text still
+ * selects it. A path or short hash can display differently from the value copied.
+ */
+export function CopyIdentifier({
+  value,
+  label,
+  children,
+}: {
+  value: string | null | undefined;
+  label: string;
+  children?: ReactNode;
+}) {
+  const id = useId();
+  if (!value?.trim()) return <span className="muted">—</span>;
+  return (
+    <span className={css.identifier}>
+      <label htmlFor={id} className="selectable">
+        {children ?? value}
+      </label>
+      <CopyButton key={value} id={id} text={value} label={label} />
+    </span>
+  );
+}
+
+/** The visible hash is short. The tooltip and the clipboard both get the full value. */
+export function CopyHash({
+  value,
+  label,
+  length,
+}: {
+  value: string;
+  label: string;
+  length?: number;
+}) {
+  return (
+    <CopyIdentifier value={value} label={label}>
+      <span className="mono" title={value}>
+        {short(value, length)}
+      </span>
+    </CopyIdentifier>
   );
 }
 

@@ -1673,19 +1673,30 @@ safe drain (§5.9); display activity is not an admission or quiescence proof.
 
 ### Copy feedback, selection and wording (UI polish)
 
-- **Copy buttons are one component** (`CopyButton` in `components/Facts.tsx`, also inside
-  `Copyable` and the `CopyCommand` boxes): a 20 px icon button right after the value. Its
+- **Sessions.** With rows visible and no session open, I see how many sessions match
+  the filters, how many items need my attention and the shortcuts below the table. I can click a
+  row, press Enter or Space on a focused row, or search with ⌘K. An empty list offers
+  `git-strata new --repo REPO` to copy and edit. An empty filter result offers Clear.
+- **Copy buttons.** `Copyable`, `CopyIdentifier` and `CopyCommand` share the 20 px icon
+  button (`CopyButton` in `components/Facts.tsx`). Its
   `aria-label` names what it copies (`Copy PID`, `Copy /opt/homebrew/bin/git-strata`). A click
-  writes the exact text to the clipboard. The icon turns into a check and the tooltip says
-  **Copied**; a refused write says **Couldn't copy**. Both answers also go to a visually hidden
-  live region and reset 1.6 s after the clipboard settles, not after the click. The value
+  writes the exact text to the clipboard. A check and **Copied** indicate success.
+  A red cross and **Couldn't copy** indicate failure. Both answers go to the tooltip and a
+  visually hidden live region and reset 1.6 s after the clipboard settles. The value
   beside the button stays selectable, so a refused write never blocks a manual copy.
+- **Identifiers.** I can click a ticket, session ID, repo, branch, hash, checkpoint ID
+  or path in session details. The value labels its native button, so I can also tab to it
+  and press Enter or Space. A short hash copies in full. A branch copies without its
+  state. In conflict review, the relative path copies as a full path when the root is known.
+  A session without a ticket shows its ID once.
 - **A labelled button that copies** (`Copy diagnostics` in the update progress dialog) keeps its
   text and answers with a toast (`Diagnostics copied`); it is the only place that does.
-- **Selection.** The app is not a page: chrome and prose are unselectable. Values opt back in
-  (`.mono`, `.inline-code`, `<code>`, `<pre>`, `.selectable`, alerts, form fields) and a clickable
-  control or code inside one never is. Put `.mono` on an inner span, never on an antd `Button`
-  itself. `src/components/selection.test.ts` reads every stylesheet.
+- **Selection.** Chrome, buttons and clickable session rows ignore drag selection.
+  I can select form fields, code, paths, alerts, logs, update output and webhook details.
+  `lib/selection.ts` follows computed CSS, including `.selectable` and the scoped fact
+  styles. ⌘A and Ctrl+A stay native in editors and select only the active text block
+  elsewhere. Keep `.mono` on a span inside an antd `Button` so the button keeps its cursor.
+  `src/components/selection.test.ts` checks the guards and every stylesheet.
 - **Wording.**
   - An action that goes on to open something further ends with an ellipsis; a button that
     acts at once does not (**Check for updates** has none, in Settings, the menu bar and ⌘K). A bare

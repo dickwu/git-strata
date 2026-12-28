@@ -56,6 +56,13 @@ describe('webhooks in the session detail', () => {
     expect(html).not.toMatch(/deliver(y|ies) waiting/);
   });
 
+  test('the whole delivery row is selectable and only the public endpoint is rendered', () => {
+    const html = renderToStaticMarkup(<WebhookTable webhooks={reply()} session="S1" now={NOW} />);
+    expect(html).toMatch(/<tr [^>]*class="[^"]*\bselectable\b[^"]*"[^>]*>[\s\S]*?flow\.failed/);
+    expect(html).toContain('https://hooks.example.com/…');
+    expect(html).not.toContain('redacted');
+  });
+
   test('the same delivery is another session’s in another detail', () => {
     expect(table(reply(), 'S2')).toContain('flow.failed · session S1');
   });

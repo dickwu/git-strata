@@ -8,6 +8,7 @@ import { readError } from '@/lib/startupProgress';
 import type { DaemonStatus, StatusReply } from '@/lib/types';
 import {
   filterRows,
+  humanWaitingCount,
   knownAgents,
   sessionRows,
   sessionMarks,
@@ -24,6 +25,8 @@ import { RepoTags } from './RepoTags';
 import { SessionTime } from './SessionTime';
 import { useNow } from '@/hooks/useNow';
 import { WaitingNote } from './WaitingNote';
+import { NoneSelected } from './NoneSelected';
+import { CopyCommand } from './CopyCommand';
 
 /** "Ok" is the normal case and stays quiet; anything else is a red tag. */
 export function healthTag(h: string) {
@@ -51,6 +54,7 @@ export function SessionsScreen({
   waitingStale?: boolean;
 }) {
   const {
+    session,
     openSession,
     repoFilter,
     agentFilter,
@@ -128,14 +132,18 @@ export function SessionsScreen({
             // overhangs its neighbour's padding; the last column (Time) is the one whose
             // overflow widens the page, so it must wrap inside its width (t159u).
             locale={{
-              emptyText:
-                filtered && all.length > 0 ? (
-                  <Empty description={copy.sessions.filter.none}>
-                    <Button onClick={clearFilters}>{copy.sessions.filter.clear}</Button>
-                  </Empty>
-                ) : (
-                  <Empty description={<Inline text={copy.sessions.empty} />} />
-                ),
+              emptyText: filtered ? (
+                <Empty description={copy.sessions.filter.none}>
+                  <Button onClick={clearFilters}>{copy.sessions.filter.clear}</Button>
+                </Empty>
+              ) : sessions.data && !error ? (
+                <Empty description={copy.sessions.empty}>
+                  <p className="muted">
+                    <Inline text={copy.sessions.emptyHint} />
+                  </p>
+                  <CopyCommand command={copy.sessions.emptyCommand} />
+                </Empty>
+              ) : null,
             }}
             // A row opens its detail modal: click, or Enter / Space when the row has focus.
             onRow={(r) => ({
@@ -229,6 +237,12 @@ export function SessionsScreen({
             ]}
           />
         ) : null}
+        <NoneSelected
+          shown={rows.length}
+          total={all.length}
+          waiting={waitingStale ? 0 : humanWaitingCount(waiting)}
+          selected={session}
+        />
       </div>
     </>
   );

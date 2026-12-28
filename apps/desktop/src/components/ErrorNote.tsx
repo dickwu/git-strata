@@ -37,6 +37,7 @@ export function ErrorNote({ error }: { error: unknown }) {
   const t = errorText(error);
   return (
     <Alert
+      className="selectable"
       type="warning"
       showIcon
       title={t.title}

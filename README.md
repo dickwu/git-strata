@@ -600,6 +600,11 @@ By default, each call prints exactly one compact JSON line on stdout:
 
 ## Session lifecycle
 
+In the desktop app, I open a session by clicking its row or pressing **Enter**
+or **Space** on a focused row. **⌘K** searches sessions and screens. In the
+detail window, I can click the ticket, session ID, path, branch or short hash
+to copy the full value. I can also tab to its Copy button or drag to select text.
+
 1. **`new`** creates a session. Two forms:
    - `--repo R` (repeatable or `R1,R2`): only these repos are fetched
      (`git fetch origin <default_branch>`, up to 8 at a time) and get a
