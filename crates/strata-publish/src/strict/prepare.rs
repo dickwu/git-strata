@@ -163,6 +163,9 @@ pub(super) fn rules(ctx: &Ctx) -> Result<BTreeMap<String, Value>> {
         ("install_inputs", json!(c.install_inputs)),
         ("deps_dirs", json!(c.deps_dirs)),
     ];
+    if !c.file_groups.is_empty() {
+        rules.push(("file_groups", json!(c.file_groups)));
+    }
     if c.publish.push {
         let url = ctx.git.push_url("origin")?;
         rules.push(("push_url", json!(display_url(&url))));

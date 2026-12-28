@@ -3,6 +3,8 @@
 //! pin, else the sibling's current main-tip base) or refuses up front.
 
 mod support;
+#[path = "support/strict.rs"]
+mod world;
 
 use std::fs;
 use std::path::PathBuf;
@@ -15,6 +17,33 @@ use strata_types::{Code, CommitOid, ReleaseGroup, SessionId, StrataError};
 use support::*;
 
 const ORIGIN: &str = "refs/strata/remotes/origin/main";
+
+#[test]
+fn file_groups_require_real_counterparts_without_expanding_the_selection() {
+    let mut fx = Fx::with(&["web"]);
+    let paths = ["api/interface.ts", "src/client.ts"];
+    fx.cfg_mut("web").file_groups = vec![rps(&paths)];
+    let s = slim(&fx, &["web"]);
+    fx.edit(&s, "web", &[(paths[0], b"new interface\n"), (paths[1], b"hand written\n")]);
+    let cp = fx.checkpoint(&s, "web");
+    let ask = |selected: &[&str]| group(vec![batch(&s, "web", cp.id, selected)]);
+    let before = world::delivered(&fx, "web");
+    let e = world::prepare(&fx, "web", &ask(&["api"])).unwrap_err();
+    assert_eq!(e.code, Code::InvalidInput, "{e:?}");
+    assert_eq!(reason(&e), "file_group_incomplete");
+    let detail = e.detail.unwrap();
+    assert_eq!(detail["repo"], "web");
+    assert_eq!(detail["groups"][0]["selected"][0], paths[0]);
+    assert_eq!(detail["groups"][0]["missing"][0], paths[1]);
+    assert_eq!(world::delivered(&fx, "web"), before);
+    assert_eq!(fs::read(fx.ws(&s, "web").join(paths[1])).unwrap(), b"hand written\n");
+    let part = world::prepare(&fx, "web", &ask(&paths)).unwrap();
+    assert_eq!(part.diff.len(), 2);
+    let plan = world::plan(vec![part], vec![]);
+    fx.cfg_mut("web").file_groups.clear();
+    let expired = world::verify(&fx, "web", &plan, &[]).unwrap_err();
+    assert_eq!(world::why(&expired), "config_changed");
+}
 
 /// tool and admin; tool's checks look at `../admin` and record what they saw.
 fn fx() -> Fx {

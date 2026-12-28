@@ -256,6 +256,8 @@ publish = { branch = "master", push = false, confirm = false }
         },
         deploy_on_push: true,
         pin_unpushed: true,
+        group_checks: Vec::new(),
+        file_groups: Vec::new(),
         check_siblings: Vec::new(),
         rm: Default::default(),
         rebase: Default::default(),
@@ -456,6 +458,8 @@ fn validate_commands_reports_repo_null_until_config_validate_fills_it() {
         },
         deploy_on_push: false,
         pin_unpushed: true,
+        group_checks: Vec::new(),
+        file_groups: Vec::new(),
         check_siblings: Vec::new(),
         rm: Default::default(),
         rebase: Default::default(),
@@ -664,6 +668,45 @@ publish = {{ branch = "main", push = true, confirm = false }}
 {extra}
 "#
     )
+}
+
+#[test]
+fn group_checks_and_file_groups_are_optional_and_validated() {
+    let cfg = parse(&sib_repo("web", "")).unwrap();
+    let web = cfg.repo(&repo("web")).unwrap();
+    assert!(web.group_checks.is_empty() && web.file_groups.is_empty());
+    let old = serde_json::to_value(web).unwrap();
+    assert!(old.get("group_checks").is_none() && old.get("file_groups").is_none());
+
+    let extra = r#"group_checks = ["bun test contracts"]
+file_groups = [["api/schema", "src/client.ts"], ["src/client.ts", "docs/api"]]"#;
+    let cfg = parse(&sib_repo("web", extra)).unwrap();
+    let web = cfg.repo(&repo("web")).unwrap();
+    assert_eq!(web.group_checks, ["bun test contracts"]);
+    assert_eq!(web.file_groups[0][1].as_str(), "src/client.ts");
+    for (line, code, expected) in [
+        (
+            r#"group_checks = ["lint --write"]"#,
+            Code::CheckMutates,
+            "V10",
+        ),
+        (r#"group_checks = ["x | y"]"#, Code::InvalidInput, "V9"),
+        (r#"file_groups = [["api"]]"#, Code::InvalidInput, "V19"),
+        (r#"file_groups = [["a", "a"]]"#, Code::InvalidInput, "V6"),
+        (
+            r#"file_groups = [["a", ".git/index"]]"#,
+            Code::InvalidInput,
+            "V6",
+        ),
+    ] {
+        let err = parse(&sib_repo("web", line)).unwrap_err();
+        assert_eq!((err.code, rule(&err).as_str()), (code, expected), "{line}");
+        assert_eq!(
+            err.detail.unwrap()["field"],
+            line.split(' ').next().unwrap()
+        );
+    }
+    assert!(parse(&sib_repo("web", r#"file_groups = [["a", "../lib/api"]]"#)).is_err());
 }
 
 #[test]

@@ -422,6 +422,12 @@ pub struct RepoConfig {
     pub install: Option<String>,
     #[serde(default)]
     pub checks: Vec<String>,
+    /// Extra commands for the combined candidates of `publish --prepare --validate-group`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_checks: Vec<String>,
+    /// Each list names exact paths that must change together in a publish.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_groups: Vec<Vec<RepoPath>>,
     pub publish: PublishTarget,
     #[serde(default)]
     pub deploy_on_push: bool,
@@ -666,19 +672,24 @@ impl RepoConfig {
         if let Some(install) = &self.install {
             check_argv(install, "install", None)?;
         }
-        for (index, check) in self.checks.iter().enumerate() {
-            check_argv(check, "checks", Some(index))?;
-        }
-        for (index, check) in self.checks.iter().enumerate() {
-            if command_mutates(check) {
-                return Err(violation(
-                    Code::CheckMutates,
-                    None,
-                    "checks",
-                    Some(index),
-                    "V10",
-                    "check command would modify files",
-                ));
+        for (field, commands) in [
+            ("checks", &self.checks),
+            ("group_checks", &self.group_checks),
+        ] {
+            for (index, check) in commands.iter().enumerate() {
+                check_argv(check, field, Some(index))?;
+            }
+            for (index, check) in commands.iter().enumerate() {
+                if command_mutates(check) {
+                    return Err(violation(
+                        Code::CheckMutates,
+                        None,
+                        field,
+                        Some(index),
+                        "V10",
+                        "check command would modify files",
+                    ));
+                }
             }
         }
         Ok(())
@@ -862,6 +873,19 @@ fn validate_repo(name: &RepoName, cfg: &RepoConfig, root: &Path) -> Result<(), S
     ];
     for (field, list) in lists {
         check_list(repo, field, list)?;
+    }
+    for (index, group) in cfg.file_groups.iter().enumerate() {
+        if group.len() < 2 {
+            return Err(violation(
+                Code::InvalidInput,
+                Some(repo),
+                "file_groups",
+                Some(index),
+                "V19",
+                "a file group needs at least two paths",
+            ));
+        }
+        check_list(repo, "file_groups", group)?;
     }
     check_across(
         repo,

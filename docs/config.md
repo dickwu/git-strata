@@ -51,6 +51,8 @@
 | `install_inputs` | string 数组（文件或目录） | `[]` | 依赖集的键 | design §3、§4 |
 | `install` | string（一条命令行） | 缺省 = 没有 | 在 staging 克隆里冷装依赖的命令 | design §6.1、§6.4 |
 | `checks` | string 数组（命令行，有序） | `[]` | 发布前在 staging 树里跑的检查，只读 | design §6.5 步骤 4 |
+| `group_checks` | string 数组（命令行，有序） | `[]` | 仅在 `publish --prepare --validate-group` 的组合检查中运行，遵循 `checks` 的只读规则 | [publish](modules/publish.md#group-validation) |
+| `file_groups` | 相对文件路径数组的数组 | `[]` | 同一组里的文件必须一起变更，缺项时拒绝发布，不扩大选择范围 | V6、V19 |
 | `publish` | 内联表 `PublishTarget` | 必填 | 发布目标 | design §6.7 |
 | `publish.auto_close` | bool（可省略） | 继承全局 `[publish].auto_close`，全局缺省 `true` | 发布/推送完全落地后自动把会话工作区移入垃圾区；见下文 | p1-autoclose §5 |
 | `deploy_on_push` | bool | `false` | 推送到 `origin/<publish.branch>` 本身就会触发生产部署 | design §3、不变量 3、7 |
@@ -135,7 +137,7 @@ restored store; preserve the displaced database and its sidecars.
 - **`publish`**：`PublishTarget { branch, push, confirm }`（types.md；design §6.7），三个字段都必须写。`branch` 是发布链 `refs/strata/publish/<branch>` 对应的分支，附录 A 里恒等于 `default_branch`（两者不同时 [我的决定]：发布链以 `origin/<publish.branch>` 为合并基并推到它；新会话仍钉 `origin/<default_branch>`，`pin_unpushed` 只在 `publish.branch == default_branch` 时有意义；细节交给 `publish.md` 与 `session.md`）；`push = true`：发布后立刻把链推到 `origin/<branch>`；`false`：留在本地，之后 `strata push <repo>`；`confirm`：该目标的推送是否需要人类确认。**实际是否需要确认 = `confirm || deploy_on_push`**（`RepoConfig::needs_human_confirm`）。默认 = 直接合主干并推（design §2 目标 7），即 `push = true, confirm = false`；一推上线的仓库 `confirm = true`；staff-api 例外：`push = false`，预期配置是人工 `strata push`（design §6.7，因为推任何分支都会重建生产）。`auto_close` closes a session only when its work is on `origin/<default_branch>`; a repo whose `publish.branch` differs is marked done instead and is removed by hand。
 - **`deploy_on_push`**：为 `true` 时，推送必须经 design §6.9 的人类确认，没有任何 flag、环境变量或运行期配置能让这次推送绕过（不变量 3、7）；规则 V5 保证 `confirm` 也是 `true`。[实现时补的决定]（2026-10-26，peilin："将api 也改为不用确认"）：上面这句作废。`deploy_on_push` 只是信息（推送算作 `Action::PushDeploy`、status 里显示），不再是门；要不要人类确认只看 `publish.confirm`（`needs_human_confirm() = publish.confirm`），V5 一并撤销。现有配置里 `deploy_on_push = true` 的仓库都显式写了 `confirm = true`，门不变；唯一改的是 staff-api（`confirm = false`，`push = false`、`deploy_on_push = true` 不变）。把 `confirm` 从 true 改成 false 仍是"调松"，要人跑 `git-strata config relax <REPO>`（TTY + Touch ID）才生效。把 `deploy_on_push` 本身改成 `false` 属于"调松"，daemon 只在人类确认之后接受（§1 的钉住规则，[交给 `daemon.md`]）。`true` 的有：staff-api、front 和全部 `@inter/*` 库（admin-time-off、admin-shared、hr-core、hr-tasks、hr-components、hr-time-management、quick-start）——design §3、§11 第 6 条。
 - **`pin_unpushed`**：新会话钉基线时，发布链领先 `origin/<branch>` 就钉链顶；`false` 则一律钉 `origin/<default_branch>`，新会话看不到已发布未推送的改动，下一次发布必撞（design §6.7）。只在 `publish.branch == default_branch` 时有意义：两者不同时新会话一律钉 `origin/<default_branch>`（见上条 `publish`）。
-- **`check_siblings`**：[实现时补的决定]（2026-10-28，publish.md D21）每项是另一个已配置的 repo（V12）。只在 `checks` 非空时起作用。发布（以及 D2a 的无头重放）staging 时：布局会话钉了它 → 用那个钉；没钉 → 发布在锁外 fetch 它的 `origin/<default_branch>`、前移它的锚点、取 main tip 的基线（可能冷装依赖），克隆进 `<布局根>/<名字>/`。补不上 → `InvalidInput`（`siblings_missing`），`detail.fix` 是 `git-strata add --session <id> --repo …`，检查不跑。缺省空列表 = 旧行为，不碰任何兄弟。旧二进制不认这个键（V11），所以上线顺序是：先把新的 `git-strata` 与 `git-stratad` 一起装好，再改线上配置，旧 daemon 由 owner 重启；支持 config.reload 的 daemon 改配置后运行 `git-strata config reload`（restart-only 字段仍需重启）。
+- **`check_siblings`**：[实现时补的决定]（2026-10-28，publish.md D21）每项是另一个已配置的 repo（V12）。普通发布只在 `checks` 非空时使用它；组合检查也为 `group_checks` 提供兄弟库。发布（以及 D2a 的无头重放）staging 时：布局会话钉了它 → 用那个钉；没钉 → 发布在锁外 fetch 它的 `origin/<default_branch>`、前移它的锚点、取 main tip 的基线（可能冷装依赖），克隆进 `<布局根>/<名字>/`。补不上 → `InvalidInput`（`siblings_missing`），`detail.fix` 是 `git-strata add --session <id> --repo …`，检查不跑。缺省空列表 = 旧行为，不碰任何兄弟。旧二进制不认这个键（V11），所以上线顺序是：先把新的 `git-strata` 与 `git-stratad` 一起装好，再改线上配置，旧 daemon 由 owner 重启；支持 config.reload 的 daemon 改配置后运行 `git-strata config reload`（restart-only 字段仍需重启）。
 
 - **`[repo.<name>.rm]` `regenerable`**：[实现时补的决定]（2026-10-29，rm-followups §1.8，B2）工具会重新生成的文件的 glob 列表（与 `.strata/lww` 同一方言与大小写规则：最后匹配者胜，`!` 取反，不含 `/` 的模式匹配任一级名字）。只对跟踪（tracked）且健康的工作区起作用：其中 Modified/Added/Untracked 的条目不再挡 `rm`（照样进 BeforeRemove checkpoint，`rm` 的结果在 `regenerable` 里列出，被拒时列在 `detail.regenerable`）；Deleted/Renamed 永不匹配；`install_inputs`（按卷的大小写折叠与 Unicode 规范化比较，如 `BUN.LOCK`）永不匹配。缺省空。它和 `publish.confirm` 一样被钉进 `pins.json`：收窄（删掉一些正向模式和/或在末尾追加取反；或改成没有任何正向模式的列表，它什么也不匹配）在下次启动或成功重载时生效；其它任何改动（加或改正向模式、删或改取反、重排）算调松，要人跑 `git-strata config relax REPO`（Touch ID）才生效，生效不需重启 daemon。没有钉住记录的 repo（无 pins.json、名字不在其中、改名）有效列表为空，配置里的列表显示为 ConfigRelaxPending。admin 的示例（只是文档，线上配置不自动加）：
   ```toml
@@ -345,6 +347,10 @@ pub struct RepoConfig {
     /// 有序；每条一条命令行（§2.4），只读（§4.2）。
     #[serde(default)]
     pub checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_groups: Vec<Vec<RepoPath>>,
     /// 内联表 `{ branch, push, confirm }`，三个字段都必须写。
     pub publish: PublishTarget,
     #[serde(default)]
@@ -423,8 +429,8 @@ impl Config {
 | V6 | 四个路径列表（`deps_dirs`、`seed_caches`、`seed_files`、`install_inputs`）的每一项都是合法 `RepoPath`（types.md），不是 `.git` 也不在 `.git` 之下；同一列表内无重复、互不嵌套 | `InvalidInput` | design §4 |
 | V7 | 四个列表之间没有相同或嵌套的路径；唯一例外：`seed_caches` 的条目可以位于某个 `deps_dirs` 条目之内（默认的 `node_modules/.cache`） | `InvalidInput` | design §4（依赖目录不进 overlay；种子缓存不封存、不 checkpoint）[我的决定] |
 | V8 | `deps_dirs` 非空 ⇔ `install` 存在且 `install_inputs` 非空（没有依赖目录就不能有安装命令和输入；有依赖目录就必须能装、能判漂移） | `InvalidInput` | design §4 Deps set、§6.4 [我的决定] |
-| V9 | `install` 与每条 `checks`：非空；能按 §2.4 切分（引号配对）；引号之外没有 `\|`、`&`、`;`、`<`、`>` | `InvalidInput` | §2.4 |
-| V10 | `checks` 的只读规则（§4.2） | `CheckMutates` | design §6.5 步骤 4、§11 第 15 条 |
+| V9 | `install` 与每条 `checks`、`group_checks`：非空；能按 §2.4 切分（引号配对）；引号之外没有 `\|`、`&`、`;`、`<`、`>` | `InvalidInput` | §2.4 |
+| V10 | `checks`、`group_checks` 的只读规则（§4.2） | `CheckMutates` | design §6.5 步骤 4、§11 第 15 条 |
 | V11 | 任何表里的未知键都拒绝；`publish` 内联表恰好三个字段 | `InvalidInput` | — |
 | V12 | `check_siblings` 的每项是另一个已配置的 repo：不是本 repo，不重复。`detail` 带 `repo`、`field = "check_siblings"`、`index`、`rule = "V12"`。未知键 V11 由 serde 在解析时报，先于其它规则 | `InvalidInput` | publish.md D21 [实现时补的决定] |
 | V14 | `[repo.<name>.rm] regenerable` 的每项：非空、单行、首尾无空白；不以 `#`、`%include`、`/` 开头（`!` 之后同样）；不含 `..` 段；没有哪一段是 `.git` 或能匹配 `.git` 的名字通配（`*`、`.g*`、`?git` 等，按大小写折叠；`**` 段允许）；不能全是通配（`*`、`**`、`?`）。`detail` 带 `field = "rm.regenerable"`、`index`、`rule = "V14"` | `InvalidInput` | rm-followups §1.8 [实现时补的决定] |
@@ -432,6 +438,7 @@ impl Config {
 | V16 | `sync.fetch_secs` is 0 or 60..=86400; split repos cannot explicitly enable `follow_main`; non-split repos cannot disable it with `deps = "apply"` | `InvalidInput` | main-sync §3.1 |
 | V17 | `rebase.quiet_skip` uses the safe relative-glob shape from V14. Invalid patterns name `field = "rebase.quiet_skip"`; tracked matches at runtime remain counted and warn once per repo. | `InvalidInput` | R2 quiet activity scope |
 | V18 | `[store.archive]`: `interval_secs`, `max_sessions_per_batch` and `max_open_shards` are at least 1; `compact_min_freelist_ratio` is between 0 and 1. `detail.field` is `store.archive.<key>`. | `InvalidInput` | §2.8 |
+| V19 | Each `file_groups` entry has at least two exact repo-relative paths. V6 applies within each group. | `InvalidInput` | §2.2 |
 | V13 | `[status] parallel` 在 1..=16 之间。`detail` 带 `repo = null`、`field = "parallel"`、`index = null`、`rule = "V13"`。在全部 repo 表之后检查（不改变已有规则的先后） | `InvalidInput` | status-perf D7 [实现时补的决定] |
 
 #### Webhook validation (§2.7)

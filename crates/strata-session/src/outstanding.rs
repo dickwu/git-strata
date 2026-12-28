@@ -494,6 +494,8 @@ mod tests {
             },
             deploy_on_push: false,
             pin_unpushed: true,
+            group_checks: Vec::new(),
+            file_groups: Vec::new(),
             check_siblings: Vec::new(),
             rm: Default::default(),
             rebase: Default::default(),

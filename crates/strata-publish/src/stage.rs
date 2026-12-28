@@ -979,7 +979,41 @@ fn write_tree(
     if tree == plan.b_tree {
         return Err(no_commit(base));
     }
+    if !ctx.cfg.file_groups.is_empty() {
+        check_file_groups(ctx, &plan.b_tree, &tree)?;
+    }
     Ok((paths, tree))
+}
+
+/// Use the actual diff, after selection, merge and clean filters. A rename
+/// contributes both ends. Nothing here edits a path or expands a selector.
+fn check_file_groups(ctx: &Ctx, base: &TreeOid, tree: &TreeOid) -> Result<()> {
+    let changed: BTreeSet<_> = ctx
+        .git
+        .tree_changes(base, tree)?
+        .into_iter()
+        .map(|c| c.path)
+        .collect();
+    let mut incomplete = Vec::new();
+    for (index, group) in ctx.cfg.file_groups.iter().enumerate() {
+        let (selected, missing): (Vec<_>, Vec<_>) =
+            group.iter().partition(|p| changed.contains(p.as_str()));
+        if !selected.is_empty() && !missing.is_empty() {
+            incomplete.push(json!({ "index": index, "selected": selected, "missing": missing }));
+        }
+    }
+    if incomplete.is_empty() {
+        return Ok(());
+    }
+    let message = format!(
+        "{} has incomplete file groups. Review the missing changes and select them explicitly with --from",
+        ctx.repo
+    );
+    Err(
+        StrataError::new(Code::InvalidInput, message).with_detail(json!({
+            "reason": "file_group_incomplete", "repo": ctx.repo, "groups": incomplete,
+        })),
+    )
 }
 
 /// The tree [`build`] makes of `plan`, and only that: no siblings, no
