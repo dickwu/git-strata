@@ -161,7 +161,7 @@ export const daemonCopy = {
     allocated: 'Allocated, counted once per file; overcounts clones',
     logical: 'Logical size of all files; counts every clone in full',
   },
-  /** Garbage collection from the app (gui.md §5.5): a daemon with feature `gc.purge`. */
+  /** Garbage collection from the app (gui.md §5.5). Writes also require `gc.guarded`. */
   gc: {
     eligible: (n: number, age: string) =>
       `${counted(n, 'trash entry', 'trash entries')} older than ${age} can be deleted.`,
@@ -186,6 +186,7 @@ export const daemonCopy = {
     /** The daemon's own words follow. */
     lastError: (message: string) => `Last error: ${message}`,
     run: 'Run garbage collection',
+    upgrade: 'Update the daemon to prevent garbage collection from overlapping a publish or push.',
     running: 'Garbage collection is running. You can close this window; the daemon carries on.',
     blocked: (why: GcBlocked) => {
       switch (why.kind) {
@@ -207,7 +208,7 @@ export const daemonCopy = {
         `Then empties trash entries older than ${age} that nothing points to. The daemon deletes them in the background.`,
       automatic:
         'The daemon already removes old base generations and dependency sets on its own at startup and every hour. Trash is only emptied when you run this.',
-      command: 'The same in a terminal:',
+      command: 'The terminal command skips the publish and push check.',
       cancel: 'Cancel',
     },
     result: {

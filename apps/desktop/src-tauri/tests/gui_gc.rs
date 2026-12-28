@@ -1,4 +1,4 @@
-//! gui.md §5.5 (D11): the plain gc against a fake daemon on a temporary
+//! gui.md §5.5 (D11): guarded gc against a fake daemon on a temporary
 //! socket (never the live one). The request sent and the status asked for
 //! right before it, no deadline, one gc at a time while reads go on, and the
 //! broken-connection error. Nothing is collected.
@@ -18,6 +18,10 @@ use strata_desktop_lib::daemon::{Daemon, Read, gc_params};
 #[derive(Clone, Copy)]
 enum Mode {
     Answer,
+    /// A publish began after the successful status check.
+    Publishing,
+    /// An older daemon took over the socket between the two requests.
+    Replaced,
     /// Answer once the test sends on `release`.
     Hold,
     /// Close the connection without answering.
@@ -56,7 +60,7 @@ impl Fake {
         let warnings = json!(["StorePoisoned", { "LongHold": { "repo": "web" } }]);
         let inflight = json!([{ "method": "sync", "phase": "running" }]);
         let status = json!({
-            "features": ["gc.purge"], "warnings": warnings, "inflight": inflight, "catch_up": {}
+            "features": ["gc.purge", "gc.guarded"], "warnings": warnings, "inflight": inflight, "catch_up": {}
         });
         Fake::with_status(mode, Status::Says(status))
     }
@@ -100,20 +104,29 @@ impl Fake {
                     let _ = conn.write_all(format!("{r}\n").as_bytes());
                     continue;
                 }
-                let mut answer = move |data: Value| {
-                    let r = json!({ "id": req["id"], "ok": true, "data": data });
+                let mut answer = move |result: Result<Value, Value>| {
+                    let r = match result {
+                        Ok(data) => json!({ "id": req["id"], "ok": true, "data": data }),
+                        Err(error) => json!({ "id": req["id"], "ok": false, "error": error }),
+                    };
                     let _ = conn.write_all(format!("{r}\n").as_bytes());
                 };
                 let dry = line.contains("\"dry_run\":true");
                 match mode {
-                    _ if dry => answer(json!({ "dry_run": true, "preview": {} })),
+                    _ if dry => answer(Ok(json!({ "dry_run": true, "preview": {} }))),
                     Mode::Close => {}
-                    Mode::Answer => answer(collected()),
+                    Mode::Answer => answer(Ok(collected())),
+                    Mode::Publishing => answer(Err(json!({
+                        "code": "Busy", "message": "a publish is running", "detail": { "reason": "publishing" }
+                    }))),
+                    Mode::Replaced => answer(Err(json!({
+                        "rpc": "Failed", "message": "gc: unknown field `guarded`"
+                    }))),
                     Mode::Hold => {
                         let wait = wait.clone();
                         std::thread::spawn(move || {
                             let _ = wait.lock().unwrap().recv();
-                            answer(collected());
+                            answer(Ok(collected()));
                         });
                     }
                 }
@@ -145,11 +158,9 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// What `git-strata gc` sends, and nothing more: no store-wide gc and no
-/// `purge_now`, which would take trash younger than an hour too. The status
-/// is asked for first.
+/// Global scope and the normal age floor, with the daemon guard required.
 #[test]
-fn gc_sends_the_plain_global_gc() {
+fn gc_sends_the_guarded_global_gc() {
     let fake = Fake::start(Mode::Answer);
     let d = Daemon::new(fake.socket.clone());
     let got = rt().block_on(d.gc()).unwrap();
@@ -159,13 +170,31 @@ fn gc_sends_the_plain_global_gc() {
     assert_eq!(reqs[0]["method"], "daemon_status");
     assert_eq!(reqs[0]["params"], Read::DaemonStatus.params());
     assert_eq!(reqs[1]["method"], "gc");
-    assert_eq!(reqs[1]["params"], json!({ "repo": null, "store": false }));
+    assert_eq!(
+        reqs[1]["params"],
+        json!({ "repo": null, "store": false, "guarded": true })
+    );
     assert_eq!(gc_params(), reqs[1]["params"]);
 }
 
-/// A gc could remove what still shows how an unknown publish or push ended,
-/// and the daemon would run it. What counts is the daemon's list at the
-/// click, whatever the window knew from its last poll.
+/// A guard refusal after a clean preflight is final. No plain gc follows.
+#[test]
+fn gc_racing_with_publish_or_restart_returns_the_refusal_without_retrying() {
+    for (mode, code, reason) in [
+        (Mode::Publishing, "Busy", "publishing"),
+        (Mode::Replaced, "InvalidInput", "rpc_failed"),
+    ] {
+        let fake = Fake::start(mode);
+        let d = Daemon::new(fake.socket.clone());
+        let e = rt().block_on(d.gc()).unwrap_err();
+        assert_eq!((e.code.as_str(), e.reason()), (code, Some(reason)));
+        assert!(e.detail.get("not_sent").is_none());
+        assert_eq!(fake.count("gc"), 1);
+        assert_eq!(fake.requests()[1]["params"]["guarded"], true);
+    }
+}
+
+/// Check the daemon's list at the click, whatever the window knew from its last poll.
 #[test]
 fn gc_is_not_sent_after_an_unknown_outcome() {
     let publish = json!({ "UnknownPublish": { "id": 12 } });
@@ -218,9 +247,13 @@ fn gc_rechecks_other_collectors_and_background_deletion_at_the_click() {
         "features": ["gc.purge"], "warnings": [], "inflight": [{ "method": "gc" }]
     });
     let old = json!({ "features": [], "warnings": [], "inflight": [] });
+    let purge_only = json!({ "features": ["gc.purge"], "warnings": [], "inflight": [] });
+    let guard_only = json!({ "features": ["gc.guarded"], "warnings": [], "inflight": [] });
     for (status, code, reason) in [
         (busy, "Busy", "gc_running"),
         (old, "Unsupported", "daemon_too_old"),
+        (purge_only, "Unsupported", "daemon_too_old"),
+        (guard_only, "Unsupported", "daemon_too_old"),
     ] {
         let fake = Fake::with_status(Mode::Answer, Status::Says(status));
         let d = Daemon::new(fake.socket.clone());

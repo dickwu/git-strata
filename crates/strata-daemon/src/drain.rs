@@ -49,6 +49,9 @@ pub(crate) struct Inflight {
     // Handover still counts these methods from dispatch to return.
     #[serde(skip)]
     blocks_lease: bool,
+    /// Excludes publish, push and other gc writes until this request ends.
+    #[serde(skip)]
+    guarded_gc: bool,
     /// [`user_work`]: background moves give way to this request.
     #[serde(skip)]
     user_work: bool,
@@ -363,6 +366,35 @@ impl State {
         let mut rows = self.inflight.values();
         rows.any(|row| row.publishes.contains(checkout))
     }
+
+    /// Check and register under the same mutex. A request waiting for a
+    /// confirmation still has an outstanding outcome. Dry runs never count.
+    fn check_gc(&self, method: &str, guarded: bool) -> Result<()> {
+        let publishes =
+            |m: &str| matches!(m, "publish" | "publish_execute" | "push" | "chain_resolve");
+        let collecting = || refusal(Code::Busy, "gc_running", "garbage collection is running");
+        if guarded {
+            if self
+                .inflight
+                .values()
+                .any(|r| r.method == "gc" && r.blocks_lease)
+            {
+                return Err(collecting());
+            }
+            if self.inflight.values().any(|r| publishes(r.method)) {
+                return Err(refusal(
+                    Code::Busy,
+                    "publishing",
+                    "a publish or push is running",
+                ));
+            }
+        } else if (method == "gc" || publishes(method))
+            && self.inflight.values().any(|r| r.guarded_gc)
+        {
+            return Err(collecting());
+        }
+        Ok(())
+    }
 }
 
 /// The requests a background move gives way to, whatever repo it moves: they
@@ -411,7 +443,14 @@ impl Drain {
         if let Some(parking) = state.parking.as_ref().filter(|p| p.holding()) {
             return Err(parking.refusal());
         }
-        self.admit_locked(&mut state, method, session, repo, true, Stop::default())
+        self.admit_locked(
+            &mut state,
+            method,
+            session,
+            repo,
+            true,
+            Admission::default(),
+        )
     }
 
     fn admit_locked(
@@ -421,7 +460,7 @@ impl Drain {
         session: Option<SessionId>,
         repo: Option<RepoName>,
         blocks_lease: bool,
-        stop: Stop,
+        options: Admission,
     ) -> Result<Write> {
         if blocks_lease && let Some(lease) = &state.lease {
             return Err(lease_refusal(lease));
@@ -429,9 +468,12 @@ impl Drain {
         if blocks_lease && state.closing {
             return Err(shutting_down());
         }
+        if blocks_lease {
+            state.check_gc(method, options.guarded_gc)?;
+        }
         let id = state.next;
         state.next += 1;
-        let cancel = stop.cancelable.then(strata_search::Cancel::new);
+        let cancel = options.cancelable.then(strata_search::Cancel::new);
         state.inflight.insert(
             id,
             Inflight {
@@ -441,9 +483,10 @@ impl Drain {
                 phase: Phase::Running,
                 started_at: SystemTime::now(),
                 blocks_lease,
+                guarded_gc: options.guarded_gc,
                 user_work: false,
                 publishes: Vec::new(),
-                conn: stop.conn,
+                conn: options.conn,
                 cancel: cancel.clone(),
                 orphaned: false,
                 stopping: false,
@@ -492,9 +535,10 @@ impl Drain {
             crate::handlers::session_of(&req.params),
             crate::handlers::repo_of(&req.params),
             blocks_lease,
-            Stop {
+            Admission {
                 conn,
                 cancelable: req.method.cancelable(),
+                guarded_gc: matches!(&req.params, Params::Gc(p) if p.guarded && !p.dry_run),
             },
         )?;
         if let Some(row) = state.inflight.get_mut(&write.id) {
@@ -763,11 +807,12 @@ impl Drain {
     }
 }
 
-/// How an admitted request can be stopped (`daemon.request_stop`).
+/// Properties fixed at dispatch, including for replayed parked requests.
 #[derive(Clone, Copy, Default)]
-struct Stop {
+struct Admission {
     conn: Option<u64>,
     cancelable: bool,
+    guarded_gc: bool,
 }
 
 pub(crate) struct Write {

@@ -1952,8 +1952,13 @@ them, except entries a session, workspace, deps staging, move intent,
 alternates file or worktree link still names (reported as refused on
 stderr). Before 2026-10-26 nothing emptied `store/trash`. In the desktop app,
 **Run garbage collection** (the Storage window, or Trash in the daemon status)
-runs the same gc and shows how far the daemon is with deleting. It is off while a
-publish or push runs, and while the outcome of one is unknown.
+uses the same age and reference checks. The daemon reserves the collection
+against other GC requests, publishes and pushes, then checks for unknown
+outcomes before moving anything. Conflicting requests get `Busy`. The
+reservation ends when collection returns, before background deletion finishes.
+The app needs `gc.purge` and `gc.guarded` to run a collection. With only
+`gc.purge`, the preview and deletion progress remain available. The terminal
+command does not request this guard. Never run it after an unknown outcome.
 
 Only `--refresh` measures trash, and what it could not measure is tried again
 after 10 minutes. What `rm` and `gc` put there keeps its size if that was still up

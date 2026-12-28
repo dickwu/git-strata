@@ -326,6 +326,69 @@ fn unknown_publish_warnings_follow_the_store() {
     core.close().unwrap();
 }
 
+/// A clean Desktop preflight can age before the gc request arrives. Even
+/// the first write (sweeping orphan directories) must wait for an outcome.
+#[test]
+fn guarded_gc_rechecks_outcomes_before_sweeping_orphans() {
+    let fx = fixture();
+    let core = fx.prepare().unwrap();
+    with_server(&core, |server| {
+        let s = close::new(server);
+        edit(&core, &s, "src/index.ts", "export const a = 1\n");
+        let cp = checkpoint(&core, &s, "tool");
+        let g = group(vec![batch(&s, "tool", cp.id, &["src/index.ts"])]);
+        let orphan = fx.config.paths.root.join("sessions/s-m4n5p6q7");
+        fs::create_dir(&orphan).unwrap();
+        let status = ok(call(server, "daemon_status", json!({})));
+        assert_eq!(status["inflight"], json!([]));
+        assert!(
+            status["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("gc.guarded"))
+        );
+        let collect = || call(server, "gc", json!({ "repo": null, "guarded": true }));
+        let refused = |why: &str| {
+            let r = collect();
+            assert_eq!(r["error"]["code"], "Busy", "{r}");
+            assert_eq!(r["error"]["detail"]["reason"], why, "{r}");
+            assert!(orphan.is_dir(), "even the first sweep must not run");
+            r["error"]["detail"].clone()
+        };
+
+        let id = core.store.record_publish(&g, SystemTime::now()).unwrap();
+        refused("publishing");
+        let phase = |from, to| {
+            assert!(
+                core.store
+                    .set_publish_phase(id, from, to, None, SystemTime::now())
+                    .unwrap()
+            );
+        };
+        phase(PublishPhase::Running, PublishPhase::Unknown);
+        let detail = refused("unknown_outcome");
+        assert_eq!(detail["publishes"], json!([id]));
+        assert_eq!(detail["pushes"], json!([]));
+        phase(PublishPhase::Unknown, PublishPhase::Done);
+        let push = strata_daemon::DaemonWarning::UnknownPush {
+            repo: repo_name("tool"),
+            commit: core.store.session(&s).unwrap().unwrap().manifest.repos[&repo_name("tool")]
+                .head
+                .clone(),
+            scene: fx.config.paths.root.join("push-scene"),
+        };
+        core.warnings.add(push.clone());
+        let detail = refused("unknown_outcome");
+        assert_eq!(detail["publishes"], json!([]));
+        assert_eq!(detail["pushes"], json!(["tool"]));
+        core.warnings.remove(|w| *w == push);
+        let done = ok(collect());
+        assert_eq!(done["orphans"][0]["path"], json!(orphan));
+        assert!(!orphan.exists());
+    });
+    core.close().unwrap();
+}
+
 /// The staging directory of publish `id` in `s`'s session root.
 fn staging(core: &Core, s: &SessionId, id: u64) -> PathBuf {
     let root = core.store.session(s).unwrap().unwrap().manifest.root;

@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import type { GcDialogProps } from '@/components/storage/GcDialog';
 import type { GcControl } from '@/components/storage/TrashBlock';
 import { storageView } from '@/lib/daemonPanel';
-import { canRunGc, gcDone, gcFailed, gcOff, type GcOutcome } from '@/lib/gc';
+import { canPreviewGc, gcDone, gcFailed, gcOff, type GcOutcome } from '@/lib/gc';
 import { refreshAfter } from '@/lib/refresh';
 import { asGuiError, call, reason } from '@/lib/tauri';
 import type { DaemonStatus, DuReply, GcPreviewReply, GcReply } from '@/lib/types';
@@ -41,7 +41,8 @@ export function useGc({
   open: boolean;
 }): Gc | undefined {
   const qc = useQueryClient();
-  const supported = canRunGc(last);
+  // Keep counts and purge progress on a daemon that can preview but cannot guard a write.
+  const supported = canPreviewGc(last);
   const trash = storageView(du)?.trash;
   const [asking, setAsking] = useState(false);
   /** One opening of the dialog starts one gc: while it closes, its button still takes keys. */

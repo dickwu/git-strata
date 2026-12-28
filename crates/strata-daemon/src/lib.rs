@@ -217,6 +217,8 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// the configured ones, without their secrets, with their last deliveries.
 /// `daemon_status.runs`: `daemon_status` takes `runs` and then reports what
 /// the operations that do long work go through (`runs.rs`).
+/// `gc.guarded`: gc writes can require known outcomes and exclusive
+/// admission against publish, push and other gc writes.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -268,6 +270,7 @@ pub const FEATURES: &[&str] = &[
     "daemon_status.catch_up",
     "daemon_status.webhooks",
     "daemon_status.runs",
+    "gc.guarded",
 ];
 
 /// The launchd label of the agent.

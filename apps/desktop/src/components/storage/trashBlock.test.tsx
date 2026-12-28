@@ -23,7 +23,7 @@ const status = (o: Partial<DaemonStatus> = {}): DaemonStatus => ({
   repo_waiting: {},
   verify: null,
   warnings: [],
-  features: ['gc.purge'],
+  features: ['gc.purge', 'gc.guarded'],
   inflight: [],
   purge: {
     pending_entries: 0,
@@ -61,6 +61,15 @@ describe('TrashBlock', () => {
     expect(html).toContain('git-strata gc');
     expect(html).toContain(daemonCopy.storage.trashHuman);
     expect(button(html)).toBe('');
+  });
+
+  test('a purge-only daemon keeps the preview but cannot start collection', () => {
+    const html = render(
+      control({ status: status({ features: ['gc.purge'] }), preview: preview() })
+    );
+    expect(html).toContain('1,788 trash entries older than 1 h can be deleted.');
+    expect(button(html)).toContain('disabled');
+    expect(html).toContain('Update the daemon');
   });
 
   test('what gc would take, its estimated size, what is too young, and the button', () => {

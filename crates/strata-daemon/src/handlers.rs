@@ -684,6 +684,39 @@ fn not_pending(
     .with_detail(d)
 }
 
+/// Admission excludes new publishers and pushers for the whole guarded gc.
+/// A request that finished since the client's status read can still have
+/// left an unknown outcome. Read the store directly so errors fail closed.
+fn check_gc_outcomes(core: &Core) -> Result<()> {
+    let open = core.store.open_publishes().map_err(|error| {
+        StrataError::new(Code::Busy, "could not read publish outcomes")
+            .with_detail(json!({ "reason": "unsure", "error": error }))
+    })?;
+    let publishes: Vec<_> = open
+        .iter()
+        .filter(|p| p.phase == PublishPhase::Unknown)
+        .map(|p| p.group.id)
+        .collect();
+    let pushes: BTreeSet<_> = core
+        .warnings
+        .snapshot()
+        .into_iter()
+        .filter_map(|w| match w {
+            DaemonWarning::UnknownPush { repo, .. } => Some(repo),
+            _ => None,
+        })
+        .collect();
+    if !publishes.is_empty() || !pushes.is_empty() {
+        return Err(StrataError::new(Code::Busy, "the outcome of a publish or push is unknown")
+            .with_detail(json!({ "reason": "unknown_outcome", "publishes": publishes, "pushes": pushes })));
+    }
+    if !open.is_empty() {
+        return Err(StrataError::new(Code::Busy, "a publish is running")
+            .with_detail(json!({ "reason": "publishing" })));
+    }
+    Ok(())
+}
+
 /// Paths git links name that the store has no row for: alternates and
 /// gitdir / commondir links of every shadow repo and every configured
 /// repo. `gc_trash` refuses a trash entry any of them points into.
@@ -1864,6 +1897,9 @@ impl<'d, 'a> Server<'d, 'a> {
                 };
                 for repo in &repos {
                     repo_cfg(core, repo)?;
+                }
+                if p.guarded {
+                    check_gc_outcomes(core)?;
                 }
                 // rm-followups R1 (ii): before gc_repo, outside every repo
                 // lock; per-item failures are warnings.

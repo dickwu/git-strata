@@ -15,8 +15,12 @@ const t = daemonCopy.gc;
  * The daemon stages trash for its background deletion and reports how that goes (`gc.purge`).
  * An older one deletes before it answers, which can take an hour, so it keeps the CLI's command.
  */
-export function canRunGc(status: DaemonStatus | undefined): boolean {
+export function canPreviewGc(status: DaemonStatus | undefined): boolean {
   return status?.features?.includes('gc.purge') === true;
+}
+
+export function canRunGc(status: DaemonStatus | undefined): boolean {
+  return canPreviewGc(status) && status?.features?.includes('gc.guarded') === true;
 }
 
 /** The requests that publish or push (daemon.rs has the same list). */
@@ -24,11 +28,8 @@ const PUBLISHING = ['publish', 'publish_execute', 'push', 'chain_resolve'];
 
 /**
  * Why the daemon's status says that no gc may start now, or null. After an unknown publish or push
- * outcome nothing may be removed that could show how it ended (skills/git-strata: no gc after
- * `Unknown`), and the daemon itself does not refuse one. While one runs, its outcome is still to
- * come, and a gc that waits for its repo would go on right after it broke off. `status` is from
- * the last poll, so the back end asks the daemon once more at the click (daemon.rs
- * `outcomes_known`), and `gcFailed` tells its refusal.
+ * outcome nothing may be removed that could show how it ended. The back end checks again at
+ * the click and the daemon guards the collection itself. `gcFailed` handles either refusal.
  */
 export function gcBlocked(status: DaemonStatus | undefined): GcBlocked | null {
   const { warnings, inflight, catch_up } = status ?? {};
@@ -52,7 +53,8 @@ export function gcBlocked(status: DaemonStatus | undefined): GcBlocked | null {
 export function gcOff(status: DaemonStatus | undefined, running: boolean): string | null {
   if (running) return t.running;
   const why = gcBlocked(status);
-  return why && t.blocked(why);
+  if (why) return t.blocked(why);
+  return canRunGc(status) ? null : t.upgrade;
 }
 
 export interface ReclaimView {
@@ -186,6 +188,14 @@ export function gcFailed(e: GuiError, at: number): GcOutcome {
       return ended(false, r.unknown(unknownWork(e.detail)));
     case 'publishing':
       return ended(false, r.publishing);
+    case 'unsure':
+      return ended(false, r.refused(e.message));
+    case 'rpc_failed':
+      // An older daemon can reject the field after a restart. A broken
+      // reply also carries rpc_failed, but gives no proof of refusal.
+      return (e.detail as { rpc?: string } | null)?.rpc === 'Failed'
+        ? ended(false, r.refused(e.message))
+        : ended(true, r.failed(e.message));
     case 'daemon_down':
       return ended(false, r.down);
     case 'socket_closed':

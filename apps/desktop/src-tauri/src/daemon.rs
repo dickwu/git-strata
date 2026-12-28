@@ -417,7 +417,7 @@ impl Daemon {
         self.write(APPROVE, params, |_| Ok(())).await
     }
 
-    /// The plain global gc (gui.md §5.5, D11), as `git-strata gc` sends it:
+    /// The global gc (gui.md §5.5, D11) with the daemon's admission guard:
     /// old base generations and deps sets go to the trash, then the trash
     /// that nothing names goes to the purge queue. The daemon deletes that
     /// queue in the background after it has answered.
@@ -439,13 +439,9 @@ impl Daemon {
 /// The requests that publish or push.
 const PUBLISHING: [&str; 4] = ["publish", "publish_execute", "push", "chain_resolve"];
 
-/// Refuses while the outcome of a publish or push is unknown: a gc could
-/// remove what still shows how it ended, and the daemon itself would run
-/// one. While one runs its outcome is still to come, and a gc that waits for
-/// its repo would go on right after it broke off. It asks for a new status,
-/// and one that cannot be read, or that does not say all this, refuses too.
-/// A publish that begins after this answer is not seen; only the daemon
-/// could close that gap.
+/// Refuse before sending if the latest status is unsafe or incomplete.
+/// The daemon checks again at admission and before the first write. Never
+/// retry a guarded call as a plain gc, even across a daemon restart.
 fn outcomes_known(socket: &Path, deadline: Duration) -> Result<(), GuiError> {
     let read = Read::DaemonStatus;
     let status =
@@ -491,13 +487,14 @@ fn outcomes_known(socket: &Path, deadline: Duration) -> Result<(), GuiError> {
     // A restart between the last poll and the click can change what the
     // daemon supports. Older versions delete before they answer.
     strata_client::require_feature(&status, "gc.purge")?;
+    strata_client::require_feature(&status, "gc.guarded")?;
     Ok(())
 }
 
 /// The params of [`Daemon::gc`], exactly as sent. Never `purge_now`: that
 /// also deletes trash younger than an hour, which only the CLI offers.
 pub fn gc_params() -> Value {
-    json!({ "repo": null, "store": false })
+    json!({ "repo": null, "store": false, "guarded": true })
 }
 
 impl Daemon {

@@ -655,6 +655,9 @@ feature `du.trash_on_request` they count as `pending`.
 not run `gc` unless asked. `gc` only renames eligible trash into
 `store/trash-purge`; the daemon deletes in the background (`daemon status`
 `purge`). `gc --purge-now` skips the 1 h floor, never the reference checks.
+The desktop app requires `gc.purge` and `gc.guarded` to start GC. With the latter
+it requests exclusion against other collections, publishes and pushes. The CLI
+does not request this guard. Never use it to bypass a refusal in the app.
 
 R2 additions: `new T --repo R --base LOCAL_REV` parks at a local commit at or
 ahead of main. For several repos, repeat `--base R=REV`; repos without it use

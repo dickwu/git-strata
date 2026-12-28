@@ -28,6 +28,8 @@ All three keys are always present; `data` is never null. Branch on
 | --- | --- |
 | `Busy` (`daemon_down`) | Keep working and report it to the human. Let an in-app update finish. Retry once `daemon status` shows `running`. Never start it yourself. See [Daemon down](#daemon-down). |
 | `Busy` (`too_many_open_files`) | The daemon answered but is out of file handles. Tell the human; do not treat this as an id mismatch or start another daemon. The desktop shows an Alert and keeps waiting items visible. |
+| `Busy` (`gc_running`) | A conflicting collection is running. Wait for it to finish before starting another write. Dry runs remain available. |
+| `Busy` (`publishing`, `unknown_outcome`, `unsure`) from guarded GC | Collection did not start. Check daemon status. Report unresolved publish IDs and push repos to the human. Never run GC while the outcome is unknown. |
 | `Busy` (`workspace_changed`) | A file changed while reading it; retry. |
 | `Busy` (`publish_unknown`) | An earlier publish of this repo is `Unknown`. Each publish checks origin first and goes on if that settles it: origin has the commit, or neither origin nor a local publish chain has it. So this error means the commit is still only on the chain, or origin could not be read. Do not loop: tell the human; they may run `git-strata push <REPO>`, or decide with `git-strata chain`. |
 | `Busy` / `Unknown` with `detail.sibling` | Preparing that sibling repo (fetch, anchor) was busy or unknown. `Busy`: retry later. `Unknown`: stop and tell the human. |

@@ -357,6 +357,10 @@ pub struct GcParams {
     /// guards in-flight blobs there) and not with a repo.
     #[serde(default)]
     pub purge_now: bool,
+    /// Feature `gc.guarded`: exclude concurrent publish, push and gc writes
+    /// and check for unresolved outcomes before collecting.
+    #[serde(default)]
+    pub guarded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

@@ -13,7 +13,7 @@ const fx = <T>(name: string): T =>
 
 const status = (o: Partial<DaemonStatus> = {}): DaemonStatus => ({
   ...fx<DaemonStatus>('daemon_status'),
-  features: ['daemon_status.activity', 'daemon.seal_check', 'gc.purge'],
+  features: ['daemon_status.activity', 'daemon.seal_check', 'gc.purge', 'gc.guarded'],
   ...o,
 });
 
@@ -36,8 +36,10 @@ const request = (method: string): Inflight => ({
 });
 
 describe('canRunGc', () => {
-  test('only for a daemon that deletes in the background and reports it', () => {
+  test('requires background deletion and the admission guard', () => {
     expect(canRunGc(status())).toBe(true);
+    expect(canRunGc(status({ features: ['gc.purge'] }))).toBe(false);
+    expect(canRunGc(status({ features: ['gc.guarded'] }))).toBe(false);
     expect(canRunGc(status({ features: ['daemon_status.activity'] }))).toBe(false);
     expect(canRunGc(undefined)).toBe(false);
   });
@@ -336,6 +338,9 @@ describe('gcDone and gcFailed', () => {
     expect(refused('publishing')).toBe(
       'Garbage collection did not run, because a publish or push was running.'
     );
+    expect(refused('unsure', {}, 'could not read publish outcomes')).toBe(
+      'Garbage collection did not run: could not read publish outcomes'
+    );
     expect(refused('daemon_down')).toBe(
       'Garbage collection did not run, because the daemon could not be reached.'
     );
@@ -354,6 +359,13 @@ describe('gcDone and gcFailed', () => {
   });
 
   test("anything else keeps the daemon's own words and does not say how far it came", () => {
+    const rejected = failed('InvalidInput', 'gc: unknown field `guarded`', {
+      reason: 'rpc_failed',
+      rpc: 'Failed',
+    });
+    expect(rejected.ran).toBe(false);
+    const malformed = failed('InvalidInput', 'invalid JSON', { reason: 'rpc_failed' });
+    expect(malformed.ran).toBe(true);
     const draining = failed('Busy', 'the daemon is draining', { reason: 'draining' });
     expect(draining).toMatchObject({
       ran: true,

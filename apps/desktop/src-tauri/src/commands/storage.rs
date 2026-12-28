@@ -25,7 +25,7 @@ pub async fn gc_preview(state: State<'_, AppState>) -> Result<Value, GuiError> {
     state.read(Read::GcPreview).await
 }
 
-/// gui.md §5.5 (D11): run the plain global gc. The renderer asks first in an
+/// gui.md §5.5 (D11): run the guarded global gc. The renderer asks first in an
 /// ordinary dialog; the daemon asks nobody. Main window only, like the other
 /// non-read commands.
 #[tauri::command]

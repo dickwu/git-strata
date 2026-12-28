@@ -113,6 +113,60 @@ fn serve<T>(
     })
 }
 
+/// Pause a request after socket admission, before its handler can touch
+/// the store. The other connection must see the reservation immediately.
+#[test]
+fn guarded_gc_and_a_push_between_status_and_collection_cannot_overlap() {
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let socket = &core.opts.socket;
+    let listener = startup::bind(socket).unwrap();
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+    let (entered, ready) = mpsc::channel();
+    let (release, resume) = mpsc::channel::<()>();
+    let resume = std::sync::Mutex::new(resume);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            server
+                .serve(&listener, &stop, &|req| {
+                    if pause.swap(false, Ordering::SeqCst) {
+                        entered.send(req.method.name()).unwrap();
+                        resume.lock().unwrap().recv_timeout(WAIT).unwrap();
+                    }
+                })
+                .unwrap();
+        });
+        let _stop = Stop(&stop);
+        let gc = || rpc(socket, "gc", json!({ "repo": null, "guarded": true }));
+        // This request goes through admission but can never push anything.
+        let push = || rpc(socket, "push", json!({ "repo": "absent" }));
+        let status = || data(rpc(socket, "daemon_status", json!({})));
+        assert_eq!(status()["inflight"], json!([]));
+        std::thread::scope(|workers| {
+            pause.store(true, Ordering::SeqCst);
+            let first = workers.spawn(push);
+            assert_eq!(ready.recv_timeout(WAIT).unwrap(), "push");
+            refused(gc(), "Busy", "publishing");
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap()["error"]["code"], "NoSuchRepo");
+
+            pause.store(true, Ordering::SeqCst);
+            let second = workers.spawn(gc);
+            assert_eq!(ready.recv_timeout(WAIT).unwrap(), "gc");
+            refused(push(), "Busy", "gc_running");
+            refused(gc(), "Busy", "gc_running");
+            assert_eq!(status()["inflight"][0]["method"], "gc");
+            release.send(()).unwrap();
+            data(second.join().unwrap());
+        });
+        assert_eq!(status()["inflight"], json!([]));
+    });
+}
+
 #[test]
 fn lease_expiry_renewal_and_read_only_calls() {
     let fx = Dfx::new();

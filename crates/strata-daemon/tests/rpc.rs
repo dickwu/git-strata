@@ -1200,12 +1200,38 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         Some(&"daemon_status.runs"),
         "{features:?}"
     );
-    assert_eq!(features.len(), measured + 19, "{features:?}");
+    assert_eq!(
+        features.get(measured + 19),
+        Some(&"gc.guarded"),
+        "{features:?}"
+    );
+    assert_eq!(features.len(), measured + 20, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),
         "no string twice: {features:?}"
     );
+}
+
+#[test]
+fn guarded_gc_is_opt_in_and_strictly_typed() {
+    for (params, expected) in [
+        (json!({"repo": null}), false),
+        (json!({"repo": "tool", "guarded": false}), false),
+        (json!({"repo": null, "store": false, "guarded": true}), true),
+    ] {
+        let Params::Gc(p) = Params::parse(Method::Gc, params).unwrap() else {
+            panic!("wrong method");
+        };
+        assert_eq!(p.guarded, expected);
+        assert!(!p.store && !p.dry_run && !p.purge_now);
+    }
+    for bad in [
+        json!({"repo": null, "guarded": 1}),
+        json!({"repo": null, "guard": true}),
+    ] {
+        assert!(Params::parse(Method::Gc, bad).is_err());
+    }
 }
 
 #[test]

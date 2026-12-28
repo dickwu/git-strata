@@ -1,5 +1,4 @@
-//! `Background::move_flag`: which requests stop a background move as they come
-//! in.
+//! Request admission, guarded collection and background move stop flags.
 
 use super::*;
 
@@ -58,6 +57,67 @@ fn publish_of(session: &str) -> [(&'static str, Value); 4] {
 
 fn up(flag: &AtomicBool) -> bool {
     flag.load(Ordering::SeqCst)
+}
+
+#[test]
+fn guarded_gc_excludes_conflicting_writes_in_both_orders() {
+    let drain = Drain::default();
+    let gc = json!({ "repo": null, "guarded": true });
+    let [_, _, _, publish] = publish_of(MINE);
+    let refused = |method, params, reason: &str| {
+        let err = drain
+            .admit_request(&request(method, params))
+            .err()
+            .expect("conflicting request admitted");
+        assert_eq!(err.code, Code::Busy);
+        assert_eq!(err.detail.unwrap()["reason"], reason, "{method}");
+    };
+    for (method, params) in [
+        publish,
+        ("publish_execute", json!({ "plan": PLAN })),
+        ("push", json!({ "repo": "tool" })),
+        (
+            "chain_resolve",
+            json!({ "repo": "tool", "choice": "Restore" }),
+        ),
+        ("gc", json!({ "repo": "tool" })),
+        ("gc", gc.clone()),
+    ] {
+        let first = admit(&drain, method, params.clone());
+        first.set_phase(Phase::Confirming);
+        let why = if method == "gc" {
+            "gc_running"
+        } else {
+            "publishing"
+        };
+        refused("gc", gc.clone(), why);
+        drop(first);
+
+        let collection = admit(&drain, "gc", gc.clone());
+        refused(method, params.clone(), "gc_running");
+        drop(collection);
+        drop(admit(&drain, method, params));
+    }
+}
+
+#[test]
+fn guarded_gc_leaves_dry_runs_reads_and_legacy_admission_alone() {
+    let drain = Drain::default();
+    let preview = json!({ "repo": null, "store": true, "dry_run": true });
+    let _preview = admit(&drain, "gc", preview.clone());
+    let _sync = sync(&drain);
+    let gc = admit(&drain, "gc", json!({ "repo": null, "guarded": true }));
+    drop(admit(&drain, "gc", preview));
+    assert!(
+        drain
+            .admit_request(&request("daemon_status", json!({})))
+            .unwrap()
+            .is_none()
+    );
+    assert!(!drain.status().1.to_string().contains("guarded"));
+    drop(gc);
+    let _publish = admit(&drain, "push", json!({ "repo": "tool" }));
+    let _plain = admit(&drain, "gc", json!({ "repo": null }));
 }
 
 #[test]
