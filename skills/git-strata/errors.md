@@ -139,7 +139,7 @@ a `fix` yourself (SKILL.md, hard rule 1).
 | `AmbiguousMatch` / `handoff_run` | Pass `--run` with the intended ID from `detail.candidates`. |
 | `NoSuchPath` / `handoff_step`, `handoff_review` | Check the target. To allocate it, use `path --create` or publish a verdict. |
 | `InvalidInput` / `handoff_run`, `handoff_step`, `handoff_review`, `handoff_file` | Check IDs, session, names, index range and target/file combinations. Never substitute a link. |
-| `InvalidInput` / `verdict_status`, `verdict_schema` | Check [statuses and flags](reference.md#handoffs). Use a complete verdict for the chosen run and target, or use flags instead. |
+| `InvalidInput` / `verdict_status`, `verdict_schema` | Check [statuses and flags](reference.md#handoffs). Strict reviews require the evidence from the request you reviewed. If the version changed, review the new candidate before issuing a verdict. |
 | `TooLarge` / `verdict_size`, `handoff_size` | Shorten the document. Keep long text in `output.md` or `findings.md`; the entire verdict must fit in 2048 bytes. |
 | `Unsupported` / `handoff_schema` | Use a CLI that supports this file version; do not rewrite it. |
 | `InvalidInput` / `handoff_schema`, `handoff_lock` | Check the flow name or draft; report malformed run files or locks to the owner. |
@@ -177,7 +177,7 @@ fixes to the owner. For `emit`, inspect `data.deliveries` even on success:
 | `InvalidInput` / `webhook_manifest_path` | The daemon rejected the path. Ask the owner to check that the CLI and daemon use the same data root. |
 | `NoSuchPath` or `InvalidInput` / `webhook_summary_file`, `webhook_verdict_file` | Supply a readable regular file, not a symlink. Use UTF-8 and finish writing before calling. |
 | `TooLarge` / `webhook_summary_size`, `verdict_size` | Shorten the file to at most 64 KiB for a summary or 2048 bytes for a verdict. No partial file was sent. |
-| `InvalidInput` / `verdict_schema`; `Unsupported` / `handoff_schema` | Check the v1 verdict and that its `run_id`, if present, agrees with `--run`. For a newer manifest or verdict schema, ask for a matching CLI; do not rewrite it. |
+| `InvalidInput` / `verdict_schema`; `Unsupported` / `handoff_schema` | Check that the v1 verdict or v2 review agrees with `--run`. Use a matching CLI for a newer schema and preserve the original files. |
 | `Busy` / `webhook_queue_full` | Wait for capacity, retry with the same event ID (`retry_safe:true`). For `draining` or `upgrading`, see the general rules above. |
 | `Unknown` / `webhook_outbox` | Persistence failed; some hooks may already be queued. Stop and tell the owner; don't replay or edit the journal. |
 | `InvalidInput` / `webhook_timestamp`; `Corrupt` / `webhook_payload` | Report an invalid clock or a payload construction failure. Do not retry in a loop. |
@@ -195,6 +195,14 @@ on stderr. `flow run --detach` prints its envelope once the background runner
 has taken over the run, and `data` has `run_id`, `state`, `pid` and `log`.
 Never fake a terminal for a step and never edit `run.json`.
 
+In a strict flow, the required tests, review and publish gate cannot be
+skipped. For `gate: "publish"` the human runs `detail.command` once in a
+terminal. It resumes the run. For `candidate_changed`, redirect builds to
+`$STRATA_FLOW_OUTPUT_DIR` and resume from the first test. For `plan_invalid`
+or an uncertain result, inspect `git-strata publish status PLAN_ID` before
+any retry. A changed plan needs fresh tests and review. A mismatch in saved
+run evidence is `Corrupt` / `flow_state`. Preserve the files and tell the owner.
+
 | `error.code` / `detail.reason` | What an agent should do |
 | --- | --- |
 | `NotTty` / `flow_waiting_human` | Give the human `detail.command` (it may need Touch ID or a TTY). After they ran it, run `detail.resume`. |
@@ -211,7 +219,7 @@ Never fake a terminal for a step and never edit `run.json`.
 | `Unknown` / `flow_detach_pending` | The background runner is slow and may still take over the run. Do not start another one. Look at `flow status RUN_ID` later: `stale: true` means that it has no runner. |
 | `Busy` / `flow_canceled` | Someone ended the run with `flow cancel`. It cannot be resumed; do not start a new one unless you are asked to. |
 | `Busy` / `flow_cancel_pending` | The runner has not finished the cancel within 20 s. Run the same `flow cancel` again later. |
-| `Unsupported` / `daemon_too_old` | The flow uses locks (`flow.lock`), the run waits in the lock queue (`flow.queue`), or the config has webhooks (`webhook.emit`). Ask the owner to upgrade the daemon. |
+| `Unsupported` / `daemon_too_old` | The flow needs locks (`flow.lock`), queueing (`flow.queue`), strict publication (`publish.strict_plan`) or webhooks (`webhook.emit`). Ask the owner to upgrade the daemon. |
 | `InvalidInput` / `flow_finished`, `flow_mismatch` | The run already ended, or the flow name does not match the run. Start a new run instead. |
 | `InvalidInput` / `flow_resume_choice`, `flow_resume_step` | The step's outcome is unknown, or the choice names another or a finished step: inspect, then pass `--rerun STEP` or `--skip STEP` for `detail.step`. |
 | `Busy` / `flow_running`, `flow_step_still_running` | Another runner, or process group `detail.pgid` of the step, is still alive. The run keeps its lock. Wait, then repeat `flow resume` or `flow cancel`; never kill it yourself. If it does not end, tell the human. |

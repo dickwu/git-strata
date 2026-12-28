@@ -1045,6 +1045,12 @@ stored shape is `PublishPlan` ([types.md](../types.md), "Publish plans"). `publi
 the same flow of §5.2 with a `strict::Run`, which adds checks and takes none away.
 The confirmation of §5.6 in particular is asked for as ever. A plan is no token.
 
+[Strict flows](flow.md#strict-publish-flows) use the same plans. A runner
+exports `PlanRepo.tree` for tests and review and compares it against
+`target.base_tree`. An approval is local to that run, round, scope and
+export. The daemon still verifies source, settings, target, staging and
+claims on execution. A source fix starts a new plan with new test evidence.
+
 **`strict::prepare(ctx, ask)`** pins one repo and returns a `PlanRepo`:
 
 1. With no lock held: `validate_commands`, the check siblings (D21, a missing one

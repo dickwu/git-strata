@@ -132,7 +132,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata deps list` | `[--repo R]`。不给 = 全部 repo 的未关闭提议 | — |
 | `git-strata handoff init` | `[--session S] [--flow NAME] [--ticket TEXT] [--keep-days N] [--json]`。保留天数缺省 14；记录会话的工作区，`--ticket` 优先于会话的 ticket | 缺 store → `NoSuchPath` / `store_missing` |
 | `git-strata handoff path` | `[--run RUN_ID] [--session S] [--step NAME \| --review ROUND:SCOPE] [--file FILE] [--create] [--plain \| --json]`。文件名与目录选择见 [handoff.md](handoff.md) | 两种输出旗标同给 → `InvalidInput` / `output_mode` |
-| `git-strata handoff verdict` | `[--run RUN_ID] (--step NAME \| --review ROUND:SCOPE) [--status STATUS [--summary TEXT] [--blocking N] [--non-blocking N] [--artifact NAME=PATH]... \| --from-file PATH] [--json]`。不给写入参数就是读 | `InvalidInput` / `verdict_status`、`verdict_schema` 或 `TooLarge` / `verdict_size` |
+| `git-strata handoff verdict` | `[--run RUN_ID] (--step NAME \| --review ROUND:SCOPE) [--status STATUS [--evidence TOKEN] [--summary TEXT] [--blocking N] [--non-blocking N] [--artifact NAME=PATH]... \| --from-file PATH] [--json]`。不给写入参数就是读。严格评审须提交原请求的版本标识或完整 v2 草稿 | `InvalidInput` / `verdict_status`、`verdict_schema` 或 `TooLarge` / `verdict_size` |
 | `git-strata handoff prune` | `[--run RUN_ID] [--older-than DAYS] [--keep N] [--dry-run] [--json]`。天数和数量只覆盖本次；`--run` 跳过这两个阈值，仍保护活跃 run 与现存会话。`--dry-run` 不写文件 | 缺 store → `NoSuchPath` / `store_missing`；[保留策略](handoff.md#retention) |
 | `git-strata webhook emit` | `--event EVENT [--hook NAME]... [--event-id ID] [--run RUN_ID] [--flow NAME] [--session ID] [--ticket TEXT] [--step NAME] [--status TEXT] [--reason TEXT] [--gate NAME] [--action COMMAND] [--resume COMMAND] [--verdict-file PATH] [--summary TEXT \| --summary-file PATH] [--sync] [--dry-run]` | 两种 summary 互斥；`--session` 只是载荷里的会话 ID，不按 ticket 或 cwd 选会话。见下文 Webhooks |
 | `git-strata webhook test` | `<NAME>`，已启用的 hook 名 | 未知或禁用 → `InvalidInput` / `webhook_hook` |
@@ -855,7 +855,7 @@ put credentials in payload fields or input files.
   64 KiB, refusing larger files (`TooLarge` / `webhook_summary_size`). The
   daemon cleans and clips accepted text; `bytes` is the final body length
   (≤4095), `clipped` lists affected fields.
-- `--verdict-file` reads one explicit v1 step or review verdict. `--run`
+- `--verdict-file` reads a v1 step or review verdict or a v2 review verdict. `--run`
   alone never selects a verdict. If both `--run` and a file `run_id` are
   present they must match (`InvalidInput` / `verdict_schema`).
   Only `{kind,status,round,scope,blocking,summary,path}` goes to the daemon;
@@ -1215,6 +1215,17 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
   reference whose value is already known rendered; captures and other
   per-run values stay as written. Nothing is created, and the daemon is not
   contacted.
+- **Strict publishing.** [Strict flows](flow.md#strict-publish-flows) require
+  `publish.strict_plan` before creating the run or taking a checkpoint.
+  `CliHost` shares the ordinary plan preparation, read and delivery code.
+  The local export uses both tree IDs and the full diff from the stored plan.
+  Reviewers must pass `--evidence {{ review.evidence }}` with `--status`
+  or give a complete [v2 draft](handoff.md#versioned-reviews).
+  The publish gate runs in the host. For a guarded push the human command
+  is `git-strata flow resume RUN_ID` in a terminal. It checks the same
+  evidence before the normal TTY and daemon confirmation. Neither initial
+  `--skip` (F17) nor resume `--skip` (`flow_resume_step`) is allowed on
+  the required tests, review or publication.
 - **Feature checks.** A flow that declares any lock needs `flow.lock`; a run
   that waits in the lock queue needs `flow.queue`, also when it is resumed; a
   config with any `[webhooks.*]` needs `webhook.emit`. Without them:
@@ -1266,7 +1277,9 @@ terminal: steps get stdin `/dev/null`, so a gated command (`publish`, `push`,
 - **Outcomes.** stdout is one envelope when the runner stops; progress
   (event and step names only) goes to stderr. `data` is always
   `{run_id, state, handoff_dir, step, events}`, `events` being the events
-  this invocation recorded. `completed` is ok. `waiting_human` is `NotTty` /
+  this invocation recorded. A strict run with a candidate adds `plan_id`.
+  `flow status` includes `evidence` and `step.review_round` on strict run
+  entries and `plan_id` on their verified steps. `completed` is ok. `waiting_human` is `NotTty` /
   `flow_waiting_human` with `{run_id, gate, command, commands, resume, cause,
   step}` (`cause` `deps_pending`: gate `deps_approve`, one `git-strata deps
   approve ID` per pending proposal in `commands`; `review_blocked`: no

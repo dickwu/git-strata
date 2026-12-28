@@ -142,7 +142,7 @@ A run must pass **all four** checks:
 1. It is `closed`, or it is `open` with `updated` strictly more than 30 days
    ago and the cleaner can immediately take an exclusive `flow/run.lock`.
    The cleaner holds that lock through deletion.
-2. `flow/run.json` is absent or its v1 header identifies this run and a
+2. `flow/run.json` is absent or its v1 or v2 header identifies this run and a
    terminal state (`completed`, `failed`, `canceled`). Keep `queued`,
    `running`, `parked` and `waiting_human`. Unreadable, malformed, unknown or
    oversized (over 256 KiB) flow state also protects the run. Cleanup never

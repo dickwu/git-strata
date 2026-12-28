@@ -317,6 +317,11 @@ and when it is `session_agent` only if the session it names is yours; print a
    `git-strata handoff verdict` for `verdict.json`. Never delete run directories
    yourself. `init` can prune expired handoffs; preview manual cleanup with
    `git-strata handoff prune --dry-run` (no trash). See [handoffs](reference.md#handoffs).
+   For a [strict flow](reference.md#flows), review the fixed diff in the
+   candidate directory. Pass the original `--evidence {{ review.evidence }}`
+   with the verdict. Only the fix step edits the source session. Leave the
+   new checkpoints, required tests and publication to the runner. A guarded
+   publish needs the human to resume in a terminal.
    For a requested [webhook](reference.md#outbound-webhooks),
    `webhook emit --run RUN_ID` includes the manifest path and defaults from
    the run. Use `--verdict-file` with the published verdict's `data.path`,

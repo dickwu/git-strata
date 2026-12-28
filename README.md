@@ -1425,6 +1425,20 @@ command for the human; `git-strata flow resume RUN_ID` continues it.
 `flow run NAME --dry-run` checks a flow without running it, and
 [examples/flows/release.json](examples/flows/release.json) is an example.
 
+To test and review the exact change that will land, use
+[release-strict.json](examples/flows/release-strict.json). Set
+`strict_publish.paths` to the session paths to include and list the required
+test steps in order. The runner prepares one publish plan, exports the
+candidate and its baseline, and runs tests and review against that export.
+Send build outputs to `$STRATA_FLOW_OUTPUT_DIR`. The reviewer passes
+`--evidence {{ review.evidence }}` to `handoff verdict`. A fix runs in the
+source session and starts a new plan with all tests due again.
+
+The final `gate: "publish"` rechecks the evidence and delivers the same plan.
+If confirmation is required, run `git-strata flow resume RUN_ID` in a
+terminal. The usual confirmation applies. A required test, review or publish
+gate cannot be skipped. The daemon needs `publish.strict_plan`.
+
 `flow run NAME --detach` runs the flow in the background. `git-strata flow
 status RUN_ID` shows how far it is, and `git-strata flow cancel RUN_ID` ends
 it for good. Runs that share a `lock` never overlap: a second run parks, or

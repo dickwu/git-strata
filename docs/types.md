@@ -825,6 +825,21 @@ pub enum DepsDrift { Inputs, Platform, Toolchain, ToolchainUnknown, Config }
 
 All fields are additive: a reader ignores the ones it does not know.
 
+## Strict flow evidence
+
+`strata-handoff` owns `CandidateVersion { plan_id: PlanId, repos:
+BTreeMap<RepoName, RepoVersion>, inputs: BlobId }`. Each `RepoVersion`
+contains `base_tree` and `tree` of type `TreeOid`. The two Git IDs identify
+the logical diff. `inputs` holds the BLAKE3 fingerprint of this isolated
+export, including its fixed diff. There is no corresponding blob-store row.
+
+The v2 review request and verdict carry this value as `version`.
+`strata-flow` adds `Evidence { run_id, round, scope, version }` to v2
+`run.json` and to each successful required step. A strict flow needs exact
+agreement with its cursor, source session, frozen review scope, daemon plan,
+request and verdict before delivery. Unbound v1 review documents are valid
+only for ordinary reviews. See [strict flows](modules/flow.md#strict-publish-flows).
+
 ## Publish plans
 
 `PublishPlan` is what `publish --prepare` pinned for a person to review and a

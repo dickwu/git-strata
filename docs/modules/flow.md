@@ -16,7 +16,7 @@ and the SIGINT/SIGTERM flag. The commands, outcomes and envelopes are in
   daemon, the store or `strata-deps`: everything outside the run directory
   comes through the `Host`, `Locks` and `Notifier` traits.
 - Owns `<root>/handoff/<run_id>/flow/` (`resolved.json`, `run.json`,
-  `run.lock`) and the step and review directories it creates; writes
+  `run.lock` and strict candidate exports) and the step and review directories it creates; writes
   `manifest.json` only through `strata-handoff`.
 - Never opens a terminal and has no bypass for a human gate: a child gets
   stdin `/dev/null`, and a gated command's `NotTty` stops the run at
@@ -54,8 +54,9 @@ Round `r` (from 1, stored as `cursor.review_round`):
    request, findings, verdict_path, status, blocking}` (`status` is `pending`
    here). The reviewer finishes with `git-strata handoff verdict --run RUN_ID
    --review <r>:<scope> --status …`.
-3. Read `verdict.json`. It must be a valid v1 review verdict for this run,
-   round and scope; anything else is `verdict_missing`.
+3. Read `verdict.json`. An ordinary loop needs a valid v1 review verdict for
+   this run, round and scope. A strict loop also requires the v2 proof below.
+   A missing or mismatched verdict is `verdict_missing`.
 
 | Verdict | What happens | Events |
 | --- | --- | --- |
@@ -84,6 +85,84 @@ round is reviewed afresh. So after `review_blocked` or
 `review_rounds_exhausted`, `flow resume` (with the default `after_human:
 "rerun"`) reviews the same round again; `assume_done` completes the step
 without a review.
+
+### Strict publish flows
+
+[release-strict.json](../../examples/flows/release-strict.json) opts in with
+`"strict_publish": {"paths": {"hub": ["src"]}, "tests": ["test"]}` in a
+schema v1 flow definition. Select a session. The keys of `paths` name the
+repos to publish, with distinct literal repo-relative selectors. Each repo
+must contribute a candidate. A request with nothing left to publish cannot
+earn test evidence.
+
+F17 requires the named test commands first, in order, followed by exactly one
+`review_loop` and one `gate: "publish"`. Ordinary steps such as a deps gate
+can follow. Each test, reviewer and fixer chooses a selected repo, falling
+back to the enclosing step and then the flow repo. These required steps
+disallow `--skip`, `when`, captures, `cwd` overrides and after-human shortcuts.
+The publish gate uses the flow lock if configured. F15 also catches direct
+publish or push commands in a strict flow. Use trusted commands. The runner
+isolates their working directories and checks inputs, but a shell still has
+the caller's permissions.
+
+1. The lock and any pre-wait finish before the first plan is prepared.
+   A `wait_until` probe can still refer to the source workspace.
+   `Host::prepare_plan` takes before-publish checkpoints, then calls
+   `publish_prepare`. `Host::fetch_plan` reads `publish_status`, checking
+   session, selectors (including landed paths), validity and execution state.
+   The CLI requires `publish.strict_plan` before run allocation. All checks
+   and claims from [strict publish plans](publish.md#strict-publish-plans)
+   still apply.
+2. Under `flow/<plan_id>/`, `inputs/src/<repo>` holds the candidate and
+   `inputs/base/<repo>` the baseline. Both are fresh Git exports with no
+   attached repository. `inputs/diff.json` has `plan_id`, `repos` with both
+   tree IDs and `changes` with each repo's complete pinned `PlanChange` list.
+   The CLI reads the full list from the read-only store because the status
+   reply lists at most 200 paths. `out/` is a separate writable directory.
+   Handoff retention covers the whole run, including earlier exports.
+3. Tests and review run in `inputs/src/<repo>`. Their `repo_dir` and
+   `session_dir` refer to the exported repo and its parent. `repo_main` points
+   to its baseline. `STRATA_FLOW_PLAN_ID` and `STRATA_FLOW_DIFF` identify
+   the plan and its fixed diff. The runner sets `STRATA_FLOW_OUTPUT_DIR`,
+   `CARGO_TARGET_DIR`, `TMPDIR`, `TMP` and `TEMP` to `out/`. Direct other
+   build tools there too. Each required test needs exit zero and a successful
+   step result. A skipped test or a post-wait `NoCommit` earns no proof.
+4. The runner [fingerprints the inputs](overlay.md#strict-flow-inputs)
+   before and after commands. A change, including a write restored before
+   exit, discards the result and invalidates previous passes. The run
+   prepares a clean export and parks at test one with step reason
+   `candidate_changed`. If rebuilding fails, resume tries preparation again.
+   A discarded review also withdraws its current request and verdict from
+   handoff under the manifest lock. The run record remains authoritative if
+   that best-effort update fails. Inspection of a partially delivered plan
+   never starts a replacement.
+5. The [v2 request](handoff.md#versioned-reviews) points to the export.
+   The reviewer can use `review.diff`, `review.base`, `review.version` and
+   `review.evidence`. Supply the token from that request to
+   `handoff verdict --review ROUND:SCOPE --status STATUS --evidence TOKEN`
+   or write a complete matching draft with `--from-file`.
+   On `changes_requested` the runner rechecks the plan and verdict before
+   launching the fix in the source session. The next round
+   clears the previous passes and approval, makes a new plan, reruns every
+   test and only then requests review. A partially applied fix still uses a
+   round. A manual edit during a blocked or exhausted review requires new
+   tests before another review in the same round.
+6. `gate: "publish"` checks the test records, the recorded approval and the
+   request and verdict on disk. It verifies the plan and export again on
+   resume, including `--rerun`. A guarded push stops at `waiting_human`.
+   The human runs `git-strata flow resume RUN_ID` in a terminal. This rechecks
+   evidence before the ordinary TTY and daemon confirmation for that plan.
+   No child is handed a terminal. A moved target or changed source at this
+   gate stops delivery. Inspect `git-strata publish status PLAN_ID`. Start a
+   fresh flow if a different plan is needed. An uncertain result requires
+   inspection before `--rerun`. A completed claim is reported without a
+   second delivery.
+
+Strict runs have a v2 `run.json`. Its `evidence` and each successful required
+step's `evidence` agree on `run_id`, `round`, `scope` and `version`.
+The version contains the plan ID, all baseline and candidate tree IDs, and
+the fingerprint of this export. Legacy definitions, runs, requests and
+verdicts remain v1. A v1 verdict cannot approve a strict review.
 
 ### `gate: "deps"` (§4.11)
 

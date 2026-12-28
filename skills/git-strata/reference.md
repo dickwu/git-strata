@@ -364,8 +364,10 @@ exit status before using a `--plain` result as a path.
 - `verdict` writes create missing directories. Step: `ok`, `failed`, `blocked`;
   up to 8 artifacts, summary up to 512 bytes. Review: `approved`,
   `changes_requested`, `blocked`; nonnegative counts default to zero.
-  A missing summary defaults to empty. `--from-file` takes a complete v1
-  document matching this run and target. The whole verdict must fit in 2048
+  A missing summary defaults to empty. `--from-file` takes a complete
+  document matching this run and target. For a strict v2 review, add
+  `--evidence {{ review.evidence }}` to `--status` or supply a v2 draft
+  with the exact `version` in the request. The whole verdict must fit in 2048
   bytes. For errors see [errors.md](errors.md#handoffs).
 - Keep large text in the paths for `output.md` or `findings.md`. Only those
   files and append-only `run.log` may be written directly (mode `0600`).
@@ -457,6 +459,24 @@ status [RUN_ID | --session S | --all]` reads it without the daemon.
 reply is one envelope when the runner stops; read
 [errors.md](errors.md#flows) for each outcome. An example:
 `examples/flows/release.json` in the git-strata repository.
+
+For `examples/flows/release-strict.json`, set `strict_publish.paths` to
+repo-relative paths by repo, and `strict_publish.tests` to the first steps'
+names in order. Follow them with one review loop and `gate: "publish"`.
+The daemon must support `publish.strict_plan`. Dry runs make no plan.
+
+- Run tests and review in the directory provided. Keep build outputs under
+  `$STRATA_FLOW_OUTPUT_DIR`. Changing an input discards the result and
+  parks the run for retesting. Use `{{ review.diff }}` and the baseline
+  repos under `{{ review.base }}` to compare the exact candidate. Pass the
+  original evidence token as described under [Handoffs](#handoffs).
+- Fix in the source session only when the loop calls `fix`. The runner
+  takes fresh checkpoints and repeats all required tests before review.
+  Never skip a required step or substitute another publish command.
+- For `detail.gate: "publish"`, the human runs `detail.command` in a
+  terminal. That command resumes the flow and checks the same plan before
+  confirmation. Read `flow status RUN_ID` for `runs[].evidence` and the
+  `plan_id` on each verified step.
 
 - Steps run with stdin `/dev/null` and no TTY. A gated command (`publish`,
   `push`, `deps approve`) stops the run at `waiting_human`: hand the human
