@@ -107,6 +107,8 @@ in the desktop app skips held sessions; the human can then pick **Move anyway**
 for each one there. Fd-only holders outside dependency directories may move with
 `held_old_tree`; overridden/racing cwd holders produce `cwd_stale`.
 Neither flag bypasses dependency-file or mapped-file protections.
+The scanner excludes transient close-on-exec copies in a newly forked daemon
+child. Treat reported child processes as holders, including their cwd and mappings.
 
 Status defaults to 30 seconds (120 with `--all`); sync defaults to 600 seconds,
 a client policy that may expire during a normal cold install. `--timeout SECS`

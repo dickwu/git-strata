@@ -227,12 +227,82 @@ fn own_event_only_descriptors_are_not_holders() {
     assert_eq!(got.len(), 1, "{got:?}");
     assert_eq!((got[0].pid, got[0].hold), (std::process::id() as i32, Hold::Fd));
     drop(plain);
-    // SAFETY: our fd.
-    unsafe { libc::close(evt) };
+    // After exec the child can open its own event-only descriptor on
+    // exactly the same path. The parent's descriptor is still open.
     let child = spawn(format!("evt:{}", sub.display()), None);
-    let got = open_files(&dir).unwrap();
-    assert!(got.iter().any(|o| o.pid == child.id() as i32 && o.hold == Hold::Fd), "another process's event-only fd still counts: {got:?}");
+    let pid = child.id() as i32;
+    let both = open_files(&dir);
+    // SAFETY: the event-only descriptor opened above.
+    unsafe { libc::close(evt) };
+    let alone = open_files(&dir);
     stop(child);
+    for result in [both, alone] {
+        let got = result.unwrap();
+        assert!(
+            got.iter().any(|o| o.pid == pid && o.hold == Hold::Fd),
+            "another process's event-only fd still counts: {got:?}"
+        );
+    }
+}
+
+/// Hold a real child between fork and exec. The scan's short-lived fd has
+/// already closed in the parent. The child's stdin and cwd survive exec.
+#[test]
+fn a_forked_child_does_not_report_the_scanners_close_on_exec_fd() {
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(tmp.path()).unwrap();
+    let copy = dir.join("scanned");
+    let input = dir.join("stdin");
+    fs::create_dir(&copy).unwrap();
+    fs::write(&input, b"held").unwrap();
+    let transient = fs::File::open(&copy).unwrap();
+    let (mut parent, child) = UnixStream::pair().unwrap();
+    let limit = Some(Duration::from_secs(20));
+    parent.set_read_timeout(limit).unwrap();
+    child.set_read_timeout(limit).unwrap();
+    let fd = child.as_raw_fd();
+    let mut cmd = Command::new("/bin/sleep");
+    cmd.arg("60")
+        .current_dir(&dir)
+        .stdin(fs::File::open(&input).unwrap());
+    // SAFETY: only async-signal-safe syscalls on the live socket in the child.
+    unsafe {
+        cmd.pre_exec(move || {
+            let pid = libc::getpid().to_ne_bytes();
+            let mut byte = 0u8;
+            if libc::write(fd, pid.as_ptr().cast(), pid.len()) != pid.len() as isize
+                || libc::read(fd, (&raw mut byte).cast(), 1) != 1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let spawning = std::thread::spawn(move || cmd.spawn());
+    let mut buf = [0; 4];
+    parent.read_exact(&mut buf).unwrap();
+    let pid = i32::from_ne_bytes(buf);
+    drop(transient);
+    let before = open_files(&dir);
+    parent.write_all(b"x").unwrap();
+    let mut running = spawning.join().unwrap().unwrap();
+    let after = open_files(&dir);
+    running.kill().unwrap();
+    running.wait().unwrap();
+    assert_eq!(running.id() as i32, pid);
+    for scan in [before, after] {
+        let got = scan.unwrap();
+        let held = |path: &Path, kind| {
+            got.iter().any(|o| o.pid == pid && o.path == path && o.hold == kind)
+        };
+        assert!(!held(&copy, Hold::Fd), "{got:?}");
+        assert!(held(&input, Hold::Fd), "{got:?}");
+        assert!(held(&dir, Hold::Cwd), "{got:?}");
+    }
 }
 
 /// A child being spawned briefly holds copies of all our fds, `O_CLOEXEC`

@@ -828,7 +828,10 @@ Moving sync now refuses the caller's workspace cwd even when already up to date;
 run it from outside with `--session`, then cd back. Other cwd holders need to
 leave or be explicitly accepted with `--allow-cwd-holders`; the caller's own
 PID chain can be accepted with `--allow-cwd`. Neither overrides dependency-file
-or mapped-file guards. Staging cwd produces `NoSuchSession stale_cwd`.
+or mapped-file guards. The open-file scan ignores the daemon's temporary
+close-on-exec descriptors copied into a child during launch. The child's
+working directory, mappings and files kept across launch still count.
+Staging cwd produces `NoSuchSession stale_cwd`.
 In the desktop app, the result of a dependency proposal names the programs that kept
 a session from moving. **Move anyway** there moves that one session past the programs
 that only have their cwd in its workspace, as `--allow-cwd-holders` does, after the

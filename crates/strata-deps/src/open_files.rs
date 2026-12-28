@@ -36,6 +36,8 @@ pub enum Hold {
 // ---- libproc pieces libc does not define (sys/proc_info.h) ----
 
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+const PROC_FP_CLEXEC: u32 = 2;
+const PROC_FLAG_EXEC: u32 = 0x4000;
 /// Like PROC_PIDREGIONPATHINFO (8) but only vnode-backed regions: the same
 /// answer for "mapped files" at a tenth of the syscalls (~0.3 s vs 2.4 s here).
 const PROC_PIDREGIONPATHINFO2: libc::c_int = 22;
@@ -179,11 +181,11 @@ fn all_pids() -> Result<Vec<i32>> {
     }
 }
 
-/// Every (path, hold, event-only) of process `pid`; `None` when the process
-/// is gone or not ours to see. The flag is set on `O_EVTONLY` descriptors.
+/// Every (path, hold, close-on-exec) of process `pid`; `None` when the process
+/// is gone or not ours to see.
 type Holds = Vec<(Vec<u8>, Hold, bool)>;
 
-fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Result<Option<Holds>> {
+fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
     let mut out = Vec::new();
     let skip = |e: i32| e == libc::ESRCH || e == libc::EPERM;
 
@@ -270,12 +272,12 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Resul
         // and belong to the daemon's own Trackers, which it drops itself
         // [实现时补的决定].
         let evt = info.pfi.fi_openflags & libc::O_EVTONLY as u32 != 0;
-        if pid == own_pid() && evt && !with_own_evt {
+        if pid == own_pid() && evt {
             continue;
         }
         let p = vip_path(&info.pvip);
         if !p.is_empty() && keep(p) {
-            out.push((p.to_vec(), Hold::Fd, evt));
+            out.push((p.to_vec(), Hold::Fd, info.pfi.fi_status & PROC_FP_CLEXEC != 0));
         }
     }
 
@@ -304,13 +306,46 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool, with_own_evt: bool) -> Resul
     Ok(Some(out))
 }
 
+fn process_info(pid: i32) -> std::result::Result<libc::proc_bsdinfo, i32> {
+    let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&bi) as i32;
+    // SAFETY: buffer is a proc_bsdinfo.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut bi).cast(), size) };
+    if n == size {
+        Ok(bi)
+    } else {
+        Err(if n <= 0 { errno() } else { libc::EIO })
+    }
+}
+
 /// `pid`'s parent, or `None` when it cannot be read.
 pub fn process_parent(pid: i32) -> Option<i32> {
-    let mut bi: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
-    // SAFETY: buffer is a proc_bsdinfo.
-    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, &mut bi as *mut _ as *mut libc::c_void, size) };
-    (n == size).then_some(bi.pbi_ppid as i32)
+    process_info(pid).ok().map(|bi| bi.pbi_ppid as i32)
+}
+
+/// A concurrent fork copies even short-lived descriptors (including the one
+/// in `canonical_dir`). The parent can have closed its copy by this point.
+/// A child's cwd, mappings and descriptors that survive exec still count.
+fn checked_holds(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
+    let Some(mut holds) = holds_of(pid, keep)? else {
+        return Ok(None);
+    };
+    if pid != own_pid() && holds.iter().any(|h| h.2) {
+        match process_info(pid) {
+            Err(libc::ESRCH) => return Ok(None),
+            Ok(info) if info.pbi_ppid as i32 == own_pid() => {
+                if info.pbi_flags & PROC_FLAG_EXEC != 0 {
+                    // Exec may have happened during the fd walk. Read the
+                    // child's own descriptors, including new CLOEXEC ones.
+                    return holds_of(pid, keep);
+                }
+                holds.retain(|h| !h.2);
+            }
+            // Uncertain parentage is no reason to discard an observed hold.
+            _ => {}
+        }
+    }
+    Ok(Some(holds))
 }
 
 fn own_pid() -> i32 {
@@ -383,26 +418,10 @@ pub(crate) fn scan(dirs: &[&Path]) -> Result<Vec<Result<Vec<OpenFile>>>> {
         return Ok(results);
     }
     let keep = |p: &[u8]| active.iter().any(|(_, c)| is_under(p, c));
-    // Our own event-only paths, read once when a child turns up holding an
-    // event-only fd (see below).
-    let mut own_evt: Option<Vec<Vec<u8>>> = None;
     for pid in all_pids()? {
-        let Some(mut holds) = holds_of(pid, &keep, false)? else { continue };
-        // A child we are spawning right now briefly holds copies of all our
-        // descriptors, `O_CLOEXEC` ones included, until its exec closes
-        // them: our own FSEvents `O_EVTONLY` fds then show up under the
-        // child's pid (measured: 11 of 150 scans while 4 threads spawn).
-        // A direct child's event-only fd on a path we hold event-only
-        // ourselves is that copy, and event-only fds never keep a file busy
-        // anyway [实现时补的决定].
-        if pid != own_pid() && holds.iter().any(|h| h.2) && process_parent(pid) == Some(own_pid()) {
-            if own_evt.is_none() {
-                let mine = holds_of(own_pid(), &keep, true)?.unwrap_or_default();
-                own_evt = Some(mine.into_iter().filter(|h| h.2).map(|h| h.0).collect());
-            }
-            let mine = own_evt.as_deref().unwrap_or_default();
-            holds.retain(|h| !(h.2 && mine.contains(&h.0)));
-        }
+        let Some(holds) = checked_holds(pid, &keep)? else {
+            continue;
+        };
         if holds.is_empty() {
             continue;
         }
@@ -492,7 +511,7 @@ mod tests {
         let pid = child.id() as i32;
         let after = [libc::EINVAL, libc::EPERM, libc::ESRCH].map(|e| {
             set_errno(e);
-            (e, holds_of(pid, &|p| is_under(p, c), false))
+            (e, holds_of(pid, &|p| is_under(p, c)))
         });
         let all = open_files(&dir);
         child.kill().unwrap();
