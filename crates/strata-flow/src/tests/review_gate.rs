@@ -450,3 +450,559 @@ fn gate_and_review_scripts_are_still_skippable() {
     assert_eq!(file.state, RunState::Completed);
     assert_eq!(file.steps[0].reason.as_deref(), Some("skip_on_resume"));
 }
+
+// ---- strict publish ------------------------------------------------------
+
+fn strict_flow(h: &Harness) -> crate::Flow {
+    fs::write(h.host.workspace.join("file"), "a").unwrap();
+    h.script(
+        "test",
+        r#"set -e
+dir=$(dirname "$0")
+value=$(cat file)
+echo "$1 $value" >> "$dir/calls"
+test "$PWD" = "$2"
+test "$value" = "$(cat "$STRATA_FLOW_DIFF")"
+test "$value" = "$(cat "$3/hub/file")"
+test "$(cat "$4/file")" = 0
+echo build > "$STRATA_FLOW_OUTPUT_DIR/result"
+if test -f "$dir/mutate"; then echo dirty > file; fi
+if test "$value" = b && test -f "$dir/fail-b"; then exit 17; fi
+"#,
+    );
+    h.script(
+        "strict-review",
+        r#"set -e
+dir=$(dirname "$0")
+value=$(cat file)
+echo "review $value $1" >> "$dir/calls"
+test "$value" = "$(cat "$5")"
+test -s "$STRATA_FLOW_OUTPUT_DIR/result"
+status=approved
+if test -f "$dir/blocked"; then status=blocked
+elif test "$value" = a && test -f "$dir/fix"; then status=changes_requested
+fi
+if test -f "$dir/mutate-review"; then echo dirty > file; fi
+if test -f "$dir/concurrent-edit"; then echo b > "$dir/workspace/file"; fi
+printf '{"schema_version":2,"run_id":"%s","kind":"review","round":%s,"scope":"code","version":%s,"status":"%s","blocking":0,"non_blocking":0,"summary":"review","findings":"findings.md","created":"2026-12-18T10:00:00Z"}' "$STRATA_FLOW_RUN_ID" "$1" "$2" "$status" > "$3"
+echo "fix it" > "$4"
+"#,
+    );
+    flow(
+        json!({"repo":"hub", "strict_publish":{"paths":{"hub":["file"]},"tests":["unit","suite"]},
+               "defaults":{"error_policy":"park"}}),
+        json!([
+            {"name":"unit", "run":"sh {{ home }}/test.sh unit {{ repo_dir }} {{ session_dir }} {{ repo_main }}"},
+            {"name":"suite", "run":"sh {{ home }}/test.sh suite {{ repo_dir }} {{ session_dir }} {{ repo_main }}"},
+            {"name":"review", "review_loop": {
+                "scope":"code", "max_rounds":2,
+                "review":{"run":"sh {{ home }}/strict-review.sh {{ review.round }} {{ review.version }} {{ review.verdict_path }} {{ review.findings }} {{ review.diff }}"},
+                "fix":{"run":"test -s {{ review.findings }} && echo fix >> {{ home }}/calls && echo b > file"}
+            }},
+            {"name":"publish","gate":"publish"}
+        ]),
+    )
+}
+
+fn skip(name: &str) -> Resume {
+    Resume {
+        skip: Some(name.into()),
+        ..Resume::default()
+    }
+}
+
+fn rerun(name: &str) -> Resume {
+    Resume {
+        rerun: Some(name.into()),
+        ..Resume::default()
+    }
+}
+
+fn touch(h: &Harness, name: &str) {
+    fs::write(h.home().join(name), "").unwrap();
+}
+
+fn read_json(path: &std::path::Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[test]
+fn strict_detached_prewait_sees_the_source_before_any_candidate_exists() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    f.wait_until = Some(crate::WaitUntil {
+        command: "test {{ repo_dir }} = {{ home }}/workspace && test -s {{ repo_dir }}/file".into(),
+        interval_secs: 1,
+        settle_secs: 0,
+        timeout_secs: Some(3),
+    });
+    let queued = h.prepare_detached(&f, with_session()).unwrap();
+    assert_eq!(queued.schema_version, 2);
+    assert!(queued.evidence.is_none() && h.host.plans.is_empty());
+    let done = h.run_detached(&f).unwrap();
+    assert_eq!(done.state, RunState::Completed, "{done:?}");
+    assert_eq!(done.prewait.unwrap().probes, 1);
+    assert_eq!(h.host.plans.len(), 1);
+    assert_eq!(h.host.published, [h.host.plans[0].id.clone()]);
+}
+
+#[test]
+fn strict_fix_retests_the_new_tree_before_review_and_publishes_only_that_plan() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    touch(&h, "fix");
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Completed, "{file:?}");
+    assert_eq!(
+        calls(&h),
+        [
+            "unit a",
+            "suite a",
+            "review a 1",
+            "fix",
+            "unit b",
+            "suite b",
+            "review b 2"
+        ]
+    );
+    assert_eq!(h.host.plans.len(), 2);
+    assert_eq!(h.host.published, [h.host.plans[1].id.clone()]);
+    let e = file.evidence.unwrap();
+    assert_eq!(e.round, 2);
+    assert_eq!(e.version.repos[&hub()].tree.as_str(), "b".repeat(40));
+    assert_eq!(file.schema_version, 2);
+    for step in &file.steps {
+        assert_eq!(step.evidence.as_ref(), Some(&e), "{step:?}");
+        assert_eq!(step.status, strata_handoff::StepStatus::Ok);
+    }
+    for (i, step) in file.steps.iter().take(2).enumerate() {
+        assert_eq!((step.attempts, step.exit), (2, Some(0)), "{i}");
+    }
+    let request = read_json(&review_dir(&h, "r2-code").join("request.json"));
+    assert_eq!(request["version"], json!(e.version));
+    assert_eq!(
+        request["previous"]["verdict"],
+        "reviews/r1-code/verdict.json"
+    );
+    assert_ne!(
+        request["target"]["repos"]["hub"]["workspace"],
+        json!(h.host.workspace)
+    );
+}
+
+#[test]
+fn strict_a_cannot_cover_failed_skipped_or_missing_tests_for_b() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    touch(&h, "fix");
+    touch(&h, "fail-b");
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Parked, "{file:?}");
+    assert_eq!(file.cursor.name, "unit");
+    assert_eq!(file.cursor.review_round, Some(2));
+    assert_eq!(file.steps[0].exit, Some(17));
+    assert!(file.steps.iter().all(|s| s.evidence.is_none()));
+    assert!(file.verdict.is_none());
+    assert_eq!(
+        calls(&h),
+        ["unit a", "suite a", "review a 1", "fix", "unit b"]
+    );
+    assert!(h.host.published.is_empty());
+    assert!(h.resume(&f, skip("unit")).is_err());
+    assert_eq!(
+        read_json(&h.context.layout.run_json())["steps"][0]["status"],
+        "failed"
+    );
+    fs::remove_file(h.home().join("fail-b")).unwrap();
+    h.host.confirm = true;
+    let waiting = h.resume(&f, rerun("unit")).unwrap();
+    assert_eq!(waiting.state, RunState::WaitingHuman, "{waiting:?}");
+    assert_eq!(&calls(&h)[5..], ["unit b", "suite b", "review b 2"]);
+    let path = h.context.layout.run_json();
+    let original = read_json(&path);
+    for field in ["evidence", "exit", "status"] {
+        let mut bad = original.clone();
+        bad["steps"][0][field] = if field == "status" {
+            json!("skipped")
+        } else {
+            Value::Null
+        };
+        fs::write(&path, bad.to_string()).unwrap();
+        assert!(h.resume(&f, Resume::default()).is_err(), "{field}");
+        assert!(h.host.published.is_empty());
+    }
+    fs::write(&path, original.to_string()).unwrap();
+    assert_eq!(
+        h.resume(&f, Resume::default()).unwrap().state,
+        RunState::Completed
+    );
+    assert_eq!(h.host.published, [h.host.plans[1].id.clone()]);
+}
+
+#[test]
+fn strict_old_verdict_cannot_auto_pass_even_when_the_slot_matches() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    reviewer(&h, "approved\n");
+    f.steps[2].review_loop.as_mut().unwrap().review.run =
+        Some("sh {{ home }}/review.sh {{ review.round }} {{ review.verdict_path }} {{ review.findings }}".into());
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Parked, "{file:?}");
+    assert_eq!(file.steps[2].reason.as_deref(), Some("verdict_missing"));
+    assert!(h.resume(&f, skip("review")).is_err());
+    assert!(h.host.published.is_empty());
+    let mut ordinary = Harness::new();
+    reviewer(&ordinary, "approved\n");
+    assert_eq!(
+        ordinary
+            .start_with(&review_flow(json!({})), with_session())
+            .unwrap()
+            .state,
+        RunState::Completed
+    );
+}
+
+#[test]
+fn strict_input_writes_discard_test_and_review_results_and_rebuild() {
+    for flag in ["mutate", "mutate-review"] {
+        let mut h = Harness::new();
+        let f = strict_flow(&h);
+        touch(&h, flag);
+        let file = h.start_with(&f, with_session()).unwrap();
+        assert_eq!(file.state, RunState::Parked, "{file:?}");
+        assert_eq!(h.host.plans.len(), 2);
+        assert_eq!(file.cursor.name, "unit");
+        assert!(file.steps.iter().all(|s| s.evidence.is_none()));
+        assert!(file.verdict.is_none());
+        assert_eq!(
+            file.steps.last().unwrap().reason.as_deref(),
+            Some("candidate_changed")
+        );
+        assert_eq!(
+            fs::read_to_string(h.host.workspace.join("file")).unwrap(),
+            "a"
+        );
+        assert!(h.host.published.is_empty());
+        fs::remove_file(h.home().join(flag)).unwrap();
+        let file = h.resume(&f, Resume::default()).unwrap();
+        assert_eq!(file.state, RunState::Completed, "{file:?}");
+        assert_eq!(h.host.published, [h.host.plans[1].id.clone()]);
+        assert!(calls(&h).ends_with(&["unit a".into(), "suite a".into(), "review a 1".into()]));
+    }
+}
+
+#[test]
+fn strict_resume_checks_the_original_request_verdict_and_all_saved_dimensions() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    touch(&h, "fix");
+    h.host.confirm = true;
+    let waiting = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(waiting.state, RunState::WaitingHuman);
+    assert!(h.resume(&f, skip("publish")).is_err());
+    let state = h.context.layout.run_json();
+    let saved = read_json(&state);
+    let dir = review_dir(&h, "r2-code");
+    let verdict = dir.join("verdict.json");
+    let a = read_json(&review_dir(&h, "r1-code").join("verdict.json"));
+    let b = read_json(&verdict);
+    let changed = [
+        ("/run_id", json!("r-bbcdefgh23")),
+        ("/scope", json!("other")),
+        ("/round", json!(1)),
+        ("/version/plan_id", a["version"]["plan_id"].clone()),
+        ("/version/repos/hub/tree", json!("a".repeat(40))),
+        ("/version/repos/hub/base_tree", json!("c".repeat(40))),
+        ("/version/inputs", json!("a".repeat(64))),
+        ("/version", a["version"].clone()),
+    ];
+    for (path, replacement) in changed {
+        for prefix in ["/evidence", "/steps/0/evidence", "/steps/2/evidence"] {
+            let mut bad = saved.clone();
+            *bad.pointer_mut(&format!("{prefix}{path}")).unwrap() = replacement.clone();
+            fs::write(&state, bad.to_string()).unwrap();
+            for option in [Resume::default(), rerun("publish"), skip("publish")] {
+                assert!(h.resume(&f, option).is_err(), "{prefix}{path}");
+            }
+        }
+        for document in [dir.join("request.json"), verdict.clone()] {
+            let original = read_json(&document);
+            let mut bad = original.clone();
+            *bad.pointer_mut(path).unwrap() = replacement.clone();
+            fs::write(&document, bad.to_string()).unwrap();
+            for option in [Resume::default(), rerun("publish")] {
+                fs::write(&state, saved.to_string()).unwrap();
+                let stopped = h.resume(&f, option).unwrap();
+                assert_eq!(stopped.state, RunState::Parked, "{path} {document:?}");
+                assert!(h.host.published.is_empty());
+            }
+            fs::write(document, original.to_string()).unwrap();
+        }
+    }
+    fs::write(&state, saved.to_string()).unwrap();
+    let mut old = b.clone();
+    old.as_object_mut().unwrap().remove("version");
+    old["schema_version"] = json!(1);
+    fs::write(&verdict, old.to_string()).unwrap();
+    assert_eq!(
+        h.resume(&f, Resume::default()).unwrap().state,
+        RunState::Parked
+    );
+    assert!(h.host.published.is_empty());
+    fs::write(&state, saved.to_string()).unwrap();
+    fs::write(&verdict, b.to_string()).unwrap();
+    assert_eq!(
+        h.resume(&f, rerun("publish")).unwrap().state,
+        RunState::Completed
+    );
+    assert_eq!(h.host.published, [h.host.plans[1].id.clone()]);
+}
+
+#[test]
+fn strict_blocked_review_on_a_human_edit_restarts_the_tests_in_the_same_round() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    touch(&h, "blocked");
+    let waiting = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(waiting.wait.unwrap().reason, Reason::ReviewBlocked);
+    fs::write(h.host.workspace.join("file"), "b").unwrap();
+    fs::remove_file(h.home().join("blocked")).unwrap();
+    let done = h.resume(&f, Resume::default()).unwrap();
+    assert_eq!(done.state, RunState::Completed, "{done:?}");
+    assert_eq!(
+        calls(&h),
+        [
+            "unit a",
+            "suite a",
+            "review a 1",
+            "unit b",
+            "suite b",
+            "review b 1"
+        ]
+    );
+    assert_eq!(h.host.published, [h.host.plans[1].id.clone()]);
+}
+
+#[test]
+fn strict_publication_rechecks_the_plan_and_export_after_the_human_wait() {
+    for what in ["source", "inputs", "plan"] {
+        let mut h = Harness::new();
+        let f = strict_flow(&h);
+        h.host.confirm = true;
+        let waiting = h.start_with(&f, with_session()).unwrap();
+        assert_eq!(waiting.wait.unwrap().reason, Reason::NotTty);
+        let version = waiting.evidence.unwrap().version;
+        match what {
+            "source" => fs::write(h.host.workspace.join("file"), "b").unwrap(),
+            "inputs" => fs::write(
+                h.context
+                    .layout
+                    .flow()
+                    .join(version.plan_id.as_str())
+                    .join("inputs/src/hub/file"),
+                "b",
+            )
+            .unwrap(),
+            _ => {
+                h.host.plans[0].repos.get_mut(&hub()).unwrap().tree =
+                    "b".repeat(40).try_into().unwrap()
+            }
+        }
+        let result = h.resume(&f, Resume::default()).unwrap();
+        assert_eq!(result.state, RunState::Parked, "{what} {result:?}");
+        assert!(h.host.published.is_empty());
+    }
+}
+
+#[test]
+fn strict_round_limits_hold_across_a_fix_and_a_manual_recovery() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    touch(&h, "fix");
+    f.steps[2].review_loop.as_mut().unwrap().fix.run = Some("echo fix >> {{ home }}/calls".into());
+    let exhausted = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(exhausted.state, RunState::Parked);
+    assert_eq!(exhausted.cursor.review_round, Some(2));
+    assert_eq!(
+        exhausted.transitions.last().unwrap().reason,
+        Some(Reason::ReviewRoundsExhausted)
+    );
+    assert_ne!(h.host.plans[0].id, h.host.plans[1].id);
+    assert!(h.host.published.is_empty());
+    fs::write(h.host.workspace.join("file"), "b").unwrap();
+    let done = h.resume(&f, Resume::default()).unwrap();
+    assert_eq!(done.state, RunState::Completed, "{done:?}");
+    assert_eq!(done.evidence.unwrap().round, 2);
+    assert_eq!(h.host.published, [h.host.plans[2].id.clone()]);
+    assert_eq!(calls(&h).iter().filter(|v| *v == "fix").count(), 1);
+}
+
+#[test]
+fn strict_interrupted_test_needs_a_rerun_and_cannot_be_skipped() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    f.steps[0].run = Some(
+        "if test ! -e {{ home }}/started; then touch {{ home }}/started; exec sleep 20; fi".into(),
+    );
+    let interrupt = h.interrupt.clone();
+    let marker = h.home().join("started");
+    let setter = std::thread::spawn(move || {
+        for _ in 0..500 {
+            if marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        interrupt.store(true, Ordering::SeqCst);
+    });
+    let file = h.start_with(&f, with_session()).unwrap();
+    setter.join().unwrap();
+    assert_eq!(file.state, RunState::Parked);
+    assert_eq!(file.cursor.phase, Phase::Running);
+    assert!(file.steps[0].evidence.is_none());
+    h.interrupt.store(false, Ordering::SeqCst);
+    assert!(h.resume(&f, Resume::default()).is_err());
+    assert!(h.resume(&f, skip("unit")).is_err());
+    let result = h.resume(&f, rerun("unit")).unwrap();
+    assert_eq!(result.state, RunState::Completed, "{result:?}");
+    assert_eq!(result.steps[0].attempts, 2);
+    assert_eq!(h.host.published, [h.host.plans[0].id.clone()]);
+}
+
+#[test]
+fn strict_lost_publish_reply_recovers_the_claim_without_another_delivery() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    h.host.unknown_after_commit = true;
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::WaitingHuman, "{file:?}");
+    assert_eq!(file.wait.unwrap().reason, Reason::OutcomeUnknown);
+    assert!(h.resume(&f, Resume::default()).is_err());
+    assert!(h.resume(&f, skip("publish")).is_err());
+    assert_eq!(
+        h.resume(&f, rerun("publish")).unwrap().state,
+        RunState::Completed
+    );
+    assert_eq!(h.host.published, [h.host.plans[0].id.clone()]);
+}
+
+#[test]
+fn strict_partial_fix_before_a_failed_exit_still_consumes_one_round() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    touch(&h, "fix");
+    f.steps[2].review_loop.as_mut().unwrap().fix.run =
+        Some("echo fix >> {{ home }}/calls && echo b > file && exit 1".into());
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Parked);
+    assert!(h.host.published.is_empty());
+    let done = h.resume(&f, rerun("review")).unwrap();
+    assert_eq!(done.state, RunState::Completed, "{done:?}");
+    assert_eq!(done.evidence.unwrap().round, 2);
+    assert_eq!(
+        calls(&h),
+        [
+            "unit a",
+            "suite a",
+            "review a 1",
+            "fix",
+            "unit b",
+            "suite b",
+            "review b 2"
+        ]
+    );
+}
+
+#[test]
+fn strict_source_change_during_review_cannot_launch_a_stale_fixer() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    touch(&h, "fix");
+    touch(&h, "concurrent-edit");
+    let stopped = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(stopped.state, RunState::Parked);
+    assert_eq!(stopped.steps[2].reason.as_deref(), Some("plan_invalid"));
+    assert_eq!(calls(&h), ["unit a", "suite a", "review a 1"]);
+    assert!(h.host.published.is_empty());
+    let done = h.resume(&f, Resume::default()).unwrap();
+    assert_eq!(done.state, RunState::Completed, "{done:?}");
+    assert_eq!(
+        calls(&h),
+        [
+            "unit a",
+            "suite a",
+            "review a 1",
+            "unit b",
+            "suite b",
+            "review b 2"
+        ]
+    );
+}
+
+#[test]
+fn strict_incomplete_delivery_never_prepares_a_replacement_after_input_loss() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    h.host.confirm = true;
+    let waiting = h.start_with(&f, with_session()).unwrap();
+    let e = waiting.evidence.unwrap();
+    h.host.plans[0].state = crate::runner::PlanState::Partial;
+    let input = h
+        .context
+        .layout
+        .flow()
+        .join(e.version.plan_id.as_str())
+        .join("inputs/src/hub/file");
+    fs::remove_file(input).unwrap();
+    let stopped = h.resume(&f, Resume::default()).unwrap();
+    assert_eq!(stopped.state, RunState::Parked);
+    assert_eq!(stopped.evidence.as_ref(), Some(&e));
+    assert_eq!(stopped.cursor.name, "publish");
+    assert_eq!(h.host.plans.len(), 1);
+    assert!(h.host.published.is_empty());
+}
+
+#[test]
+fn strict_unknown_command_preserves_the_inspection_gate_before_rebuilding() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    let unknown = crate::tests::fixture::envelope("Unknown", None, None);
+    f.steps[0].run = Some(format!("echo dirty > file; echo '{unknown}'; exit 1"));
+    let stopped = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(stopped.wait.unwrap().reason, Reason::OutcomeUnknown);
+    assert_eq!(h.host.plans.len(), 1);
+    assert!(stopped.steps[0].evidence.is_none());
+    assert!(h.resume(&f, skip("unit")).is_err());
+    let rebuilt = h.resume(&f, rerun("unit")).unwrap();
+    assert_eq!(rebuilt.state, RunState::Parked);
+    assert_eq!(
+        rebuilt.steps[0].reason.as_deref(),
+        Some("candidate_changed")
+    );
+    assert_eq!(h.host.plans.len(), 2);
+    assert!(h.host.published.is_empty());
+}
+
+#[test]
+fn strict_no_commit_is_not_a_passing_test_after_a_human_wait() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    let reply = |code: &str| {
+        format!(
+            "echo '{}'; exit 1",
+            crate::tests::fixture::envelope(code, None, None)
+        )
+    };
+    h.script("test", &reply("NotTty"));
+    let stopped = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(stopped.wait.unwrap().reason, Reason::NotTty);
+    h.script("test", &reply("NoCommit"));
+    let failed = h.resume(&f, Resume::default()).unwrap();
+    assert_eq!(failed.state, RunState::Parked);
+    assert_eq!(failed.cursor.name, "unit");
+    assert_eq!(failed.steps[0].exit, Some(1));
+    assert!(failed.steps[0].evidence.is_none());
+    assert!(h.host.published.is_empty());
+}

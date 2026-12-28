@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "name": "release-strict",
+  "description": "Test and review the exact trees of a strict publish plan",
+  "repo": "hub",
+  "lock": "hub-release",
+  "cutoff": "23:00",
+  "defaults": { "error_policy": "park" },
+  "strict_publish": { "paths": { "hub": ["src"] }, "tests": ["test"] },
+  "steps": [
+    { "name": "test", "command": "cargo", "args": ["test", "--workspace", "--locked"],
+      "timeout_secs": 3600 },
+    { "name": "review",
+      "review_loop": {
+        "scope": "code", "max_rounds": 2, "on_exhausted": "park",
+        "review": {
+          "command": "claude", "timeout_secs": 1800,
+          "args": ["-p", "Read {{ review.request }} and {{ review.diff }}. Compare the candidate in the current directory against {{ review.base }}/hub. Write findings to {{ review.findings }}. Leave both trees unchanged. Choose approved, changes_requested or blocked for STATUS and run {{ strata_bin }} handoff verdict --run {{ run_id }} --review {{ review.round }}:code --evidence {{ review.evidence }} --status STATUS --summary TEXT."]
+        },
+        "fix": {
+          "command": "claude", "timeout_secs": 3600,
+          "args": ["-p", "Fix the blocking findings from {{ review.findings }} under src in this source session. Leave checkpointing and publishing to the flow."]
+        }
+      }
+    },
+    { "name": "publish", "gate": "publish" },
+    { "name": "deps-gate", "gate": "deps" }
+  ]
+}

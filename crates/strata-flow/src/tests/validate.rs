@@ -1156,3 +1156,67 @@ fn violations_never_quote_values_commands_or_malformed_names() {
         assert!(!text.contains(secret), "{text}");
     }
 }
+
+#[test]
+fn strict_release_validates_only_with_mandatory_tests_review_and_publication() {
+    let doc: Value = serde_json::from_str(include_str!(
+        "../../../../examples/flows/release-strict.json"
+    ))
+    .unwrap();
+    check(doc.clone()).unwrap();
+    for name in ["test", "review", "publish"] {
+        invalid(
+            check_with(doc.clone(), &[], &[name]),
+            "F17",
+            None,
+            "strict_publish",
+        );
+    }
+    check_with(doc.clone(), &[], &["deps-gate"]).unwrap();
+    let mut early = doc.clone();
+    early["steps"][0]["command"] = json!("git-strata");
+    early["steps"][0]["args"] = json!(["publish", "--from", "s-abcdefgh:hub:src"]);
+    invalid(check(early), "F15", Some("test"), "args");
+    let mut again = doc.clone();
+    again["steps"][3] =
+        json!({"name":"again","run":"{{ strata_bin }} publish --plan plan-abcdefgh"});
+    invalid(check(again), "F15", Some("again"), "run");
+    for (pointer, value) in [
+        ("/strict_publish/tests", json!([])),
+        ("/strict_publish/tests", json!(["unknown"])),
+        ("/strict_publish/paths/hub", json!([])),
+        ("/strict_publish/paths/hub", json!(["src", "src"])),
+        ("/steps/0/repo", json!("web")),
+        ("/steps/0/cwd", json!("/tmp")),
+        ("/steps/0/when", json!("false")),
+        ("/steps/0/capture", json!("preset")),
+        ("/steps/1/after_human", json!("assume_done")),
+        (
+            "/steps/1/review_loop/review/cwd",
+            json!("{{ session_dir }}"),
+        ),
+        ("/steps/2/after_human", json!("assume_done")),
+        ("/steps/2/gate", json!("deps")),
+        ("/steps/3/gate", json!("publish")),
+    ] {
+        let mut bad = doc.clone();
+        let (parent, field) = pointer.rsplit_once('/').unwrap();
+        bad.pointer_mut(parent).unwrap()[field] = value;
+        invalid(check(bad), "F17", None, "strict_publish");
+    }
+    invalid(
+        check(step(json!({"gate":"publish"}))),
+        "F17",
+        None,
+        "strict_publish",
+    );
+    let mut no_session = context();
+    no_session.session = false;
+    rejected(
+        validate(&assembled(doc, &[], &[]), &no_session),
+        "flow_needs_session",
+        "F12",
+        None,
+        "strict_publish.paths",
+    );
+}

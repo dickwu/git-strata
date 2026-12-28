@@ -1897,3 +1897,277 @@ fn queued_runs_start_in_launch_order_across_a_daemon_restart() {
         ["1-start", "1-end", "2", "3"]
     );
 }
+
+// Strict publish plans, the same CLI child reviewers use and a private daemon.
+fn strict_release(home: &Home) {
+    script(
+        home,
+        "candidate-test",
+        r#"set -eu
+test ! -e .git
+test "$(cat "$1/a.txt")" = base
+test "$2" = "$PWD"
+test "$TMPDIR" = "$STRATA_FLOW_OUTPUT_DIR"
+echo "$PWD" > "$CARGO_TARGET_DIR/tested"
+echo "test $(cat a.txt) $STRATA_FLOW_PLAN_ID" >> "$HOME/calls"
+if test -f "$HOME/fail-b" && test "$(cat a.txt)" = b; then exit 17; fi
+if test -f "$HOME/mutate"; then echo edited > a.txt; fi
+"#,
+    );
+    script(
+        home,
+        "review-candidate",
+        r#"set -eu
+test "$(cat "$STRATA_FLOW_OUTPUT_DIR/tested")" = "$PWD"
+test "$5" = "$STRATA_FLOW_DIFF"
+test -s "$5"
+test -s "$6"
+echo "review $(cat a.txt) $STRATA_FLOW_PLAN_ID" >> "$HOME/calls"
+status=approved
+if test -f "$HOME/fix" && test "$3" = 1; then status=changes_requested; fi
+"$1" handoff verdict --run "$2" --review "$3:code" --evidence "$4" --status "$status"
+if test -f "$HOME/edit-diff"; then echo changed >> "$5"; fi
+"#,
+    );
+    write_flow(
+        home,
+        "strict",
+        flow(
+            "strict",
+            json!({"repo":"tool", "strict_publish":{"paths":{"tool":["a.txt"]},"tests":["test"]},
+               "defaults":{"error_policy":"park"}}),
+            json!([
+                {"name":"test", "run":"sh {{ home }}/candidate-test.sh {{ repo_main }} {{ repo_dir }}"},
+                {"name":"review","review_loop":{"scope":"code","max_rounds":2,
+                    "review":{"run":"sh {{ home }}/review-candidate.sh {{ strata_bin }} {{ run_id }} {{ review.round }} {{ review.evidence }} {{ review.diff }} {{ review.request }}"},
+                    "fix":{"run":"echo fix >> {{ home }}/calls && echo b > a.txt"}
+                }},
+                {"name":"publish","gate":"publish"}
+            ]),
+        ),
+    );
+}
+
+#[test]
+fn strict_flow_retests_b_and_commits_the_tree_of_the_second_request() {
+    use support::live::{Live, write};
+    let live = Live::new(
+        &["tool"],
+        &[("a.txt", b"base\n"), ("other", b"unchanged\n")],
+    );
+    let home = live.home.path();
+    strict_release(&live.home);
+    fs::write(home.join("fix"), "").unwrap();
+    fs::write(home.join("fail-b"), "").unwrap();
+    live.serve(|core| {
+        let session = live.new_session("B3", "tool");
+        let ws = live.ws(&session, "tool");
+        write(&ws, "a.txt", b"a\n");
+        write(&ws, "other", b"not selected\n");
+        let start = ["flow", "run", "strict", "--session", session.as_str()];
+        let dry = live.run(&[&start[..], &["--dry-run"]].concat()).ok();
+        assert_eq!(dry["resolved"]["strict_publish"]["tests"], json!(["test"]));
+        let skipped = live.run(&[&start[..], &["--skip","test"]].concat());
+        assert_eq!(skipped.reason(), "flow_invalid", "{skipped:?}");
+        assert!(!live.root.join("handoff").exists());
+        let stopped = live.run(&start);
+        let env = refused(&stopped, "Busy", "flow_parked");
+        let id = env["data"]["run_id"].as_str().unwrap();
+        let run = live_run_json(&live, id);
+        assert_eq!(run["steps"][0]["exit"], 17, "{stopped:?}\n{run:#}");
+        assert_eq!(run["cursor"]["review_round"], 2);
+        assert!(run["verdict"].is_null());
+        assert!(run["steps"][0]["evidence"].is_null());
+        assert!(core.store.publishes().unwrap().is_empty());
+        let run_dir = live.root.join("handoff").join(id);
+        let read = |p:&str| serde_json::from_slice::<Value>(&fs::read(run_dir.join(p)).unwrap()).unwrap();
+        let a = read("reviews/r1-code/request.json");
+        let first = a["version"]["plan_id"].as_str().unwrap();
+        let second = run["evidence"]["version"]["plan_id"].as_str().unwrap();
+        let observed = live.run(&["flow","status",id]).ok();
+        assert_eq!(observed["runs"][0]["evidence"], run["evidence"]);
+        assert_eq!(observed["runs"][0]["step"]["review_round"], 2);
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "b\n");
+        assert!(!run_dir.join("reviews/r2-code/verdict.json").exists());
+        let skip = live.run(&["flow","resume",id,"--skip","test"]);
+        assert_eq!(skip.reason(), "flow_resume_step");
+        assert!(core.store.publishes().unwrap().is_empty());
+        fs::remove_file(home.join("fail-b")).unwrap();
+        let finish = live.run(&["flow","resume",id,"--rerun","test"]);
+        assert_eq!(finish.ok()["state"], "completed", "{finish:?}");
+        assert_eq!(finish.ok()["plan_id"], second);
+        let b = read("reviews/r2-code/request.json");
+        assert_eq!(b["schema_version"], 2);
+        assert_eq!(b["version"], run["evidence"]["version"]);
+        assert_eq!(b["version"], read("reviews/r2-code/verdict.json")["version"]);
+        let dir = Path::new(b["target"]["repos"]["tool"]["workspace"].as_str().unwrap());
+        assert!(dir.starts_with(&run_dir));
+        assert_eq!(fs::read_to_string(dir.join("other")).unwrap(), "unchanged\n");
+        assert_eq!(fs::read_to_string(home.join("calls")).unwrap(),
+            format!("test a {first}\nreview a {first}\nfix\ntest b {second}\ntest b {second}\nreview b {second}\n"));
+        let status = live.run(&["publish","status",second]).ok();
+        assert_eq!(status["state"], "done");
+        let commit = status["repos"][0]["execution"]["commit"].as_str().unwrap();
+        let tree = support::git(&live.main("tool"), home, &["rev-parse", &format!("{commit}^{{tree}}")]);
+        assert_eq!(b["version"]["repos"]["tool"]["tree"], tree);
+        assert_eq!(core.store.publishes().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn strict_flow_rebuilds_mutated_inputs_away_from_the_source_session() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    let marker = live.home.path().join("mutate");
+    fs::write(&marker, "").unwrap();
+    live.serve(|core| {
+        let session = live.new_session("B3-mutate", "tool");
+        let ws = live.ws(&session, "tool");
+        support::live::write(&ws, "a.txt", b"a\n");
+        let r = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+        let env = refused(&r, "Busy", "flow_parked");
+        let id = env["data"]["run_id"].as_str().unwrap();
+        let run = live_run_json(&live, id);
+        assert_eq!(run["steps"][0]["reason"], "candidate_changed", "{run:#}");
+        assert!(run["steps"][0]["evidence"].is_null());
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "a\n");
+        assert!(core.store.publishes().unwrap().is_empty());
+        let new_id = run["evidence"]["version"]["plan_id"].as_str().unwrap();
+        let src = live
+            .root
+            .join("handoff")
+            .join(id)
+            .join("flow")
+            .join(new_id)
+            .join("inputs/src/tool/a.txt");
+        assert_eq!(fs::read_to_string(src).unwrap(), "a\n");
+        fs::remove_file(&marker).unwrap();
+        assert_eq!(live.run(&["flow", "resume", id]).ok()["state"], "completed");
+        assert_eq!(core.store.publishes().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn strict_flow_requires_the_plan_capability_before_allocating_or_checkpointing() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    let session = live.serve(|_| live.new_session("B3-old", "tool"));
+    fs::remove_file(live.home.socket()).unwrap();
+    let daemon = FakeDaemon::start(&live.home.socket(), |q| {
+        assert_eq!(q["method"], "daemon_status");
+        json!({"id":q["id"],"ok":true,"data":{"features":["flow.lock"]}})
+    });
+    let r = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+    let env = refused(&r, "Unsupported", "daemon_too_old");
+    assert_eq!(env["error"]["detail"]["feature"], "publish.strict_plan");
+    assert!(daemon.operations().is_empty());
+    assert!(!live.root.join("handoff").exists());
+}
+
+#[test]
+fn strict_flow_terminal_resume_revalidates_before_asking_for_confirmation() {
+    use strata_daemon::seams::Verdict;
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    live.write_config_guarded(&["tool"]);
+    strict_release(&live.home);
+    live.serve_scripted(vec![Verdict::pass()], |core, prompts| {
+        let session = live.new_session("B3-confirm", "tool");
+        let ws = live.ws(&session, "tool");
+        support::live::write(&ws, "a.txt", b"a\n");
+        let start = ["flow", "run", "strict", "--session", session.as_str()];
+        let stopped = live.run(&start);
+        let env = refused(&stopped, "NotTty", "flow_waiting_human");
+        let id = env["data"]["run_id"].as_str().unwrap();
+        assert_eq!(
+            env["error"]["detail"]["command"],
+            format!("git-strata flow resume {id}")
+        );
+        let resume = ["flow", "resume", id];
+        assert_eq!(live.run(&resume).reason(), "flow_waiting_human");
+        let verdict = live
+            .root
+            .join("handoff")
+            .join(id)
+            .join("reviews/r1-code/verdict.json");
+        let original = fs::read(&verdict).unwrap();
+        let mut bad: Value = serde_json::from_slice(&original).unwrap();
+        bad["scope"] = json!("other");
+        fs::write(&verdict, bad.to_string()).unwrap();
+        let tampered = live.run_tty_env(&live.sb, &resume, &[]);
+        assert_ne!(tampered.code, 0);
+        assert!(prompts.shown().is_empty());
+        assert!(core.store.publishes().unwrap().is_empty());
+        fs::write(&verdict, original).unwrap();
+        let again = live.run(&resume);
+        assert_eq!(again.reason(), "flow_waiting_human", "{again:?}");
+        let done = live.run_tty_env(&live.sb, &resume, &[]);
+        assert_eq!(done.ok()["state"], "completed", "{done:?}");
+        assert_eq!(prompts.shown().len(), 1);
+        assert_eq!(core.store.publishes().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn strict_flow_withdraws_an_approval_if_the_reviewer_changed_the_diff() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    fs::write(live.home.path().join("edit-diff"), "").unwrap();
+    live.serve(|core| {
+        let session = live.new_session("B3-diff", "tool");
+        support::live::write(&live.ws(&session, "tool"), "a.txt", b"a\n");
+        let run = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+        let env = refused(&run, "Busy", "flow_parked");
+        let dir = Path::new(env["data"]["handoff_dir"].as_str().unwrap());
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        let state = live_run_json(&live, env["data"]["run_id"].as_str().unwrap());
+        assert_eq!(state["steps"][1]["reason"], "candidate_changed");
+        assert_eq!(manifest["reviews"][0]["status"], "pending");
+        assert!(!dir.join("reviews/r1-code/verdict.json").exists());
+        assert!(!dir.join("reviews/r1-code/request.json").exists());
+        assert!(core.store.publishes().unwrap().is_empty());
+    });
+}
+
+#[test]
+fn strict_flow_exports_every_selected_repo_and_the_full_diff_beyond_the_status_limit() {
+    let live = support::live::Live::new(&["tool", "lib"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    let path = live.home.config_dir().join("flows/strict.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["strict_publish"]["paths"] = json!({"tool":["src"],"lib":["a.txt"]});
+    doc["steps"][0]["run"] = json!(
+        "test -s src/200.txt && test \"$(cat ../lib/a.txt)\" = dependency && sh {{ home }}/candidate-test.sh {{ repo_main }} {{ repo_dir }}"
+    );
+    fs::write(path, doc.to_string()).unwrap();
+    live.serve(|core| {
+        let session = live.new_session("B3-two", "tool,lib");
+        let ws = live.ws(&session, "tool");
+        for i in 0..201 {
+            support::live::write(&ws, &format!("src/{i:03}.txt"), b"new\n");
+        }
+        support::live::write(&live.ws(&session, "lib"), "a.txt", b"dependency\n");
+        let result = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+        let data = result.ok();
+        let id = data["plan_id"].as_str().unwrap();
+        let run_dir = Path::new(data["handoff_dir"].as_str().unwrap());
+        let read = |file: &Path| serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap();
+        let request = read(&run_dir.join("reviews/r1-code/request.json"));
+        let diff = read(Path::new(request["target"]["diff_hint"].as_str().unwrap()));
+        assert_eq!(diff["plan_id"], id);
+        assert_eq!(diff["repos"], request["version"]["repos"]);
+        assert_eq!(diff["changes"]["lib"].as_array().unwrap().len(), 1);
+        assert_eq!(diff["changes"]["tool"].as_array().unwrap().len(), 201);
+        let plan = live.run(&["publish", "status", id]).ok();
+        assert_eq!(plan["repos"].as_array().unwrap().len(), 2);
+        for row in plan["repos"].as_array().unwrap() {
+            let name = row["repo"].as_str().unwrap();
+            assert_eq!(diff["repos"][name]["tree"], row["tree"]);
+            if name == "tool" {
+                assert_eq!(row["diff"].as_array().unwrap().len(), 200);
+            }
+        }
+        assert_eq!(core.store.publishes().unwrap().len(), 2);
+    });
+}
