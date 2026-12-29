@@ -65,6 +65,7 @@ impl Home {
         }
         c.args(args)
             .env("HOME", self.path())
+            .env_remove("XDG_STATE_HOME")
             .env("XDG_CONFIG_HOME", self.path().join(".config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0")

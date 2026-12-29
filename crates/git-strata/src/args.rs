@@ -1,6 +1,6 @@
 //! The one command tree (cli.md §3, §3.1). `git-strata` and `git strata`
-//! parse the same tree (D1). No `--yes`, `--force` or `--human` anywhere
-//! (§1); there is no flag that skips a TTY check or a confirmation.
+//! parse the same tree (D1). No flag skips a TTY check or a confirmation.
+//! The local skill updater's --force only refreshes already-current files.
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
@@ -322,6 +322,9 @@ pub enum Cmd {
     /// A session's checkpoint history
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::HISTORY_AFTER)]
     History(HistoryCmd),
+    /// Manage the bundled agent skill
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SKILL_AFTER)]
+    Skill(SkillCmd),
     /// Read-only health check
     #[command(after_long_help = crate::help::DOCTOR_AFTER)]
     Doctor(DoctorArgs),
@@ -345,6 +348,45 @@ pub enum Cmd {
     /// Bring what a fork did into the session it was made from
     #[command(after_long_help = crate::help::MERGE_AFTER)]
     Merge(MergeArgs),
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Toggle {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SkillCmd {
+    /// Show the embedded version, auto-update setting and each global location
+    Status {
+        /// Print the JSON envelope (default)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refresh existing copies from this binary, backing up local edits first
+    Update {
+        /// Rewrite current copies too. Missing locations and symlinks stay untouched
+        #[arg(long)]
+        force: bool,
+    },
+    /// Install in the shared agents directory or at selected locations
+    #[command(after_long_help = crate::help::SKILL_INSTALL_AFTER)]
+    Install {
+        /// Location id from skill status. Repeat or separate with commas
+        #[arg(long, value_delimiter = ',', value_name = "AGENT")]
+        agent: Vec<String>,
+    },
+    /// Print an embedded Markdown file directly on stdout
+    Show {
+        #[arg(value_name = "FILE", default_value = "SKILL.md")]
+        file: String,
+    },
+    /// Enable or disable automatic refresh. Explicit updates still work
+    AutoUpdate {
+        #[arg(value_enum)]
+        setting: Toggle,
+    },
 }
 
 #[derive(Debug, Args)]

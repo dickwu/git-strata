@@ -85,6 +85,11 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `rm` | `--session <S>` (required), `--discard` | `--discard`: yes + confirm | no | `RemoveReport` (`data.regenerable`: paths kept under the pinned `rm.regenerable`); A full publish closes the session; run this when `data.auto_close` says it is yours. `Dirty`: mark done and report unpublished work; nothing removed, `detail.repos` / `untracked_repos` / `unresolved`; `Dirty` `changed_during_remove`: retry. `data.base_rev_unreferenced:[{kind,repo,oid}]`: no ref contains the local commit the session was based on any more; `data.base_rev_snapshot_only:[{kind,repo,oid,snapshots:[{snapshot,state,expires?}]}]`: only [snapshots](#snapshots) still keep it. Tell the human about either |
 | `gc` | `--store` (also the store-wide gc: sessions removed over 30 days ago, their checkpoints and blobs, decided proposals, records of snapshots released and publish plans expired over 30 days ago, store/tmp, blob scrub; of archived sessions only the blobs; what an unreleased snapshot pins stays, its session included), `--dry-run` (with `--store`: report only). Plain `gc` also empties `store/trash` entries older than 1 h that nothing names; refused/stuck on stderr. Agents run it only when the human asks, never after `Unknown` | no | no | `{}`; `--store`: `{store: report}`; `--store --dry-run`: `{dry_run:true,preview:{...}}` |
 | `du` | `--refresh` (re-size everything in the background; returns at once) | no | no | `{root,now,total,store{all,db,blobs,tmp,other,trash{...,entries,eligible{entries,reclaim_min,reclaim_max},young,floor_secs,gc}},bases{all,repos},deps{all,repos},sessions{all,list[{session,savings,...}]},savings{live,cumulative},scan{running,paused,started,active,done,queued,full,failed,unresolved,last_full},took_ms}`; `scan.unresolved`: one `{unit,error,at}` per unit whose last measurement failed (`failed` is the history); every figure `{logical,allocated,private,shared,files,exact,errors,units,stale,pending,unmeasured,complete,as_of}` |
+| `skill status` | `--json` (default) | no | yes | `{embedded_version,installed_version,auto_update,last_error,blocked_reason,locations:[{agent,path,status}]}` |
+| `skill update` | `--force` also rewrites current copies | no | yes | `{embedded_version,installed,updated:[agent],backups:[path],auto_update}` |
+| `skill install` | `--agent AGENT` (repeatable or comma-separated, default `agents`) | no | yes | Same fields as `skill update`, limited to the selected locations |
+| `skill show` | `[FILE]` (default `SKILL.md`) | no | yes | Raw embedded Markdown on success, JSON envelope on error |
+| `skill auto-update` | `on` or `off` | no | yes | `{auto_update}` |
 | `doctor` | `--session <S>`, `--repo <R>`, `--json` (every check, also the passed ones, and the whole timing record), `--timeout SECS` (default 30, 0 unlimited) | no | yes | `{healthy,summary:{pass,warn,fail,unchecked},scope:{session,repo},checks:[{object,check,status,reason,evidence,next,blocked_by?,timeout_ms?}],omitted,timing,elapsed_ms}`; read-only; see [`doctor` checks](#doctor-checks) |
 | `daemon start` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after bootstrapping an unloaded agent or kickstarting a loaded, stopped agent. `{already:true}` if running. `Unsupported` with `detail.reason = "agent_disabled"` means the human should open GIT STRATA to finish the update if one is in progress. |
 | `daemon stop` (human only, login HOME only, D38) | — | no | yes (uses launchd) | `{}` after launchd confirms the service is unloaded. `{already:true}` if already unloaded. A stop that went ahead of an app launch still in flight (bounded at 75 s) adds `ahead_of_launch`, `rebootouts` and maybe `launch_child_running`. |
@@ -218,6 +223,40 @@ NoSuchSession, NoSuchRepo, NoSuchCheckpoint, NoSuchProposal, NoSuchView,
 NotConfirmed, NotTty, OpenFiles, CrossVolume, Drift, CheckFailed,
 CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
+
+## Bundled agent skill
+
+I check `git-strata skill status` before relying on an installed copy. The CLI
+and daemon embed the release's Markdown files. `installed_version` is the last
+version recorded for one or more copies, or null. Each location reports
+`current`, `outdated` (matches the previous manifest), `modified`, `unmanaged`
+(unrecognized copy), `missing`,
+`deleted`, `symlink` or `blocked`. On drift I run `git-strata skill update`
+and reread the file. A blocked location needs inspection. A link is never a
+write target, even if its destination is missing.
+
+I check `last_error` for a recorded automatic failure and `blocked_reason` for
+a current obstacle (`skill_xdg`, `skill_writer` or `skill_bundle_probe`).
+`skill_writer` includes an unwritable state directory. Both fields are null
+when clear. I report a blocked location or a failed check to the human.
+
+The shared location is `agents` (`~/.agents/skills/git-strata`). Other IDs
+select physical directories, including `claude-code`, `cc-switch` and `gemini`
+(`~/.gemini/config/skills/git-strata`). Only `install` can create missing
+copies. An install touches only selected locations. An update checks all of
+them. Both return the number of real copies handled in `installed`, changed
+IDs in `updated` and saved originals in `backups`.
+The first refresh also retires just this skill from the global skills CLI
+lock, backing up the file first if the entry exists.
+
+The signed release in `/Applications/GIT STRATA.app` updates existing global
+copies by default on daemon startup, with a once-per-release CLI fallback
+after an app upgrade. Both signatures, the running image and the installed
+version must match. Local builds support explicit updates. I use
+`git-strata skill auto-update off` to opt out and `on` to resume. The setting
+lives in `~/.agents/.git-strata-skill.json`. These commands work without a
+daemon, network connection or project configuration. `skill show` takes an
+exact embedded filename and also works without `HOME`.
 
 ## Snapshots
 
@@ -641,6 +680,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 
 | Object | Check | Reasons that are no pass |
 | --- | --- | --- |
+| `skill` | `sync` | `skill_drift` for differing or blocked copies, `skill_sync_failed` for a recorded failure or blocked automatic update, `skill_state` for unreadable state. Read-only even when automatic updates are on. |
 | `config` | `readable` | `no_config`; `invalid_input` with `evidence.position`, or `rule`, `repo` and `field` |
 | `daemon` | `running` | `daemon_down`, `not_answering`, `timeout`, `lock_unreadable`; there but not ready, so not to be restarted: `starting`, `upgrading`, `store_unavailable` |
 | | `version`, `capabilities` | `daemon_older`, `cli_older`, `daemon_too_old`, `client_too_old`, `store_schema_older`, `features_missing` |

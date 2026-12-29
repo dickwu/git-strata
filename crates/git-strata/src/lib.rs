@@ -30,6 +30,7 @@ mod reload;
 pub mod ro;
 pub mod rpc;
 pub mod show;
+mod skill;
 mod snapshot;
 pub mod sync;
 pub mod tty;
@@ -51,7 +52,11 @@ pub type Result<T> = std::result::Result<T, StrataError>;
 
 /// Parse `std::env::args_os()`, run, print the envelope, return the exit code.
 pub fn run() -> i32 {
-    run_args(std::env::args_os().collect())
+    let argv: Vec<_> = std::env::args_os().collect();
+    if strata_daemon::skill::auto::cli_worker(&argv, env!("CARGO_PKG_VERSION")) {
+        return 0;
+    }
+    run_args(argv)
 }
 
 /// Skip global options before the command, including the value of --timeout.
@@ -109,6 +114,10 @@ pub fn run_args(argv: Vec<OsString>) -> i32 {
     {
         return sync::hook(args, started);
     }
+    if let Cmd::Skill(cmd) = cli.cmd {
+        return skill::run(cmd);
+    }
+    skill::fallback(&cli.cmd);
     // These output modes replace only a successful envelope.
     let table = matches!(cli.cmd, Cmd::Ls { table: true });
     let plain = matches!(cli.cmd, Cmd::Handoff(HandoffCmd::Path { plain: true, .. }));
@@ -230,7 +239,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
     }
     let ctx = Ctx::with_wait(wait)?;
     match cmd {
-        Cmd::Help { .. } => unreachable!("help is dispatched before environment setup"),
+        Cmd::Help { .. } | Cmd::Skill(_) => unreachable!("local command already dispatched"),
         Cmd::Sync(args) => sync::run(&ctx, &args),
         Cmd::Handoff(cmd) => handoff::run(&ctx, cmd),
         Cmd::Webhook(cmd) => webhook::run(&ctx, cmd),

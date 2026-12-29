@@ -7,6 +7,8 @@ compatibility: macOS 13+ on APFS. Upgrade the CLI and daemon together until host
 
 # git-strata
 
+Run `git-strata skill status`. On a mismatch, run `git-strata skill update` and reread this file.
+
 git-strata gives every coding session its own workspace: an APFS clone of a
 shared, sealed base snapshot of each repo (plus its dependency set). One
 session's edits never change another session's files, but they are readable
@@ -44,7 +46,7 @@ When this skill and the binary disagree, the binary wins:
   **Never start, stop or restart the daemon
   yourself**, never run `launchctl` or `brew services`, and never write its
   plist, not even with a temp `HOME`. Without the daemon only `status`,
-  `ls`, `doctor`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, `handoff`, a repeated
+  `ls`, `doctor`, `skill`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, `handoff`, a repeated
   `checkpoint --tool-call ID`, and `session ports`/`session exec` of a
   workspace that already holds its port lease work; the rest return `Busy` `daemon_down`, and
   edits made meanwhile are not checkpointed (tell the human which).
@@ -237,7 +239,7 @@ Leave the path pending if any input or check is missing. A current base can stil
 Exception: an `upstream` with `as_of_rm: "before"` describes a session that
 is already closed (read before teardown); ignore its `fix` and run nothing
 against that session. Exceptions to the envelope: successful `help`, `--help`/`--version`,
-`ls --table`, `handoff path --plain` (just the path plus a newline), a
+`skill show`, `ls --table`, `handoff path --plain` (just the path plus a newline), a
 `session exec` that started its command, and `sync --check --hook`.
 On failure `handoff path --plain` still prints the error envelope and exits 1.
 Unknown help topics return an `InvalidInput` / `help_topic` envelope.
@@ -291,7 +293,7 @@ and when it is `session_agent` only if the session it names is yours; print a
    to the trash and the checkpoints stay. To keep working, or to keep the
    workspace, run `git-strata mark --session S active`, and do so before an
    `add` if you marked it done yourself.
-   Never bypass a human gate. There is no `--yes`, `--force` or env var, and
+   Never bypass a human gate. No flag or environment variable skips one, and
    faking a TTY (`script`, `expect`, a pty) is bypassing. These are the
    human's; print the exact command and stop:
    - `git-strata rm --session S --discard [--no-trash]` (`--no-trash` deletes the

@@ -97,12 +97,12 @@ const OUTPUT: &str = "OUTPUT
   Known help topics/commands, --help and --version print text, exit 0, no JSON.
   Unknown help topics return InvalidInput with detail.reason help_topic.
   On success ls --table prints a table and handoff path --plain prints just
-  the path plus a newline. Errors stay JSON envelopes (exit 1).
+  the path plus a newline. skill show prints Markdown. Errors stay JSON (exit 1).
   session exec, once its command starts, prints no envelope: stdout, stderr
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
   detail.commands, and detail.group inside
-  deps/daemon/config/session/handoff/webhook/flow/archive/history/snapshot/publish) or \"args\".
+  deps/daemon/config/session/handoff/webhook/flow/archive/history/snapshot/publish/skill) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -188,7 +188,7 @@ const SYNC_ACK: &str = "SYNC ACKNOWLEDGEMENT
 ";
 
 pub const TOP: &str = "OUTPUT
-  JSON on stdout; notices on stderr. Exit 0/1.
+  stdout JSON, stderr notices. Exit 0/1.
 
 PATHS
   Config/pins/socket: ~/Library/Application Support/git-strata/ ($HOME only).
@@ -196,8 +196,8 @@ PATHS
   Workspaces: <root>/sessions/<session-id>/<repo>/
 
 DAEMON
-  Busy daemon_down: tell the human; retry after they start the daemon.
-  Agents never start/stop it. Without it: status, ls, doctor, grep, files, diff, history,
+  Busy daemon_down: only humans start/stop the daemon.
+  Offline: status, ls, doctor, skill, grep, files, diff, history,
   deps list, daemon status, handoff; repeated checkpoint --tool-call ID; leased session ports/exec.
 
 GATES
@@ -209,7 +209,7 @@ GATES
 HEADLESS FLOW
   new --repo R; edit; checkpoint -m TEXT; diff; publish --from S:PATH.
   A full publish closes the session; otherwise read data.auto_close, which says what is left.
-  Sync from outside: cd ~ && git-strata sync --session S; then cd back.
+  Sync outside: cd ~ && git-strata sync --session S; then cd back.
   Do not use git push.
 
 ERRORS
@@ -358,6 +358,28 @@ EXAMPLES
 A workspace with health Unknown carries choices [\"abandon\",\"accept\"]: a move
 stopped midway; that is the human's `git-strata resolve`. Works without the daemon.
 --session or --repo with --all is InvalidInput both_selectors.
+";
+
+pub const SKILL_AFTER: &str = "EXAMPLES
+  git-strata skill status --json
+  git-strata skill install
+  git-strata skill install --agent claude-code --agent cc-switch
+  git-strata skill update
+  git-strata skill auto-update off
+  git-strata skill show reference.md
+
+LOCAL ONLY
+  No daemon or network required. The installed app refreshes existing global
+  copies by default. Only install creates missing copies. Links stay links.
+  State: ~/.agents/.git-strata-skill.json. Use auto-update on to opt back in.
+  Update and install back up unknown or modified copies before replacing them.
+  Show prints the embedded file. Other successes and all errors use JSON.
+";
+
+pub const SKILL_INSTALL_AFTER: &str =
+    "The default is ~/.agents/skills/git-strata (agents). Use the location ids
+from skill status for independent copies, e.g. claude-code, gemini or cc-switch.
+Only the selected locations are touched. Git-strata never replaces a symlink.
 ";
 
 pub const DOCTOR_AFTER: &str =

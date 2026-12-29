@@ -13,7 +13,7 @@ use super::report::Redactor;
 /// Who may run a step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum By {
-    /// Any agent: it looks, or applies the config the human wrote.
+    /// Any agent can inspect, apply a config or refresh existing skill copies.
     Agent,
     /// Only the agent that works in the session the step names: it changes
     /// that session (skills/git-strata/SKILL.md, hard rule 2).
@@ -95,6 +95,8 @@ steps! {
     MountStore,
     /// The CLI is older than the daemon or the store.
     UpdateCli,
+    UpdateSkill,
+    InspectSkill,
     EditConfig,
     ReloadConfig,
     /// The store is damaged: nobody runs anything on it.
@@ -237,6 +239,16 @@ impl Step {
                 None,
                 "mount the volume with the data root, or let the daemon read it; a daemon that runs then opens the \
                  store by itself",
+            ),
+            Step::UpdateSkill => (
+                Agent,
+                Some("git-strata skill update".into()),
+                "refresh installed copies, then reread the skill",
+            ),
+            Step::InspectSkill => (
+                Agent,
+                Some("git-strata skill status".into()),
+                "report blocked locations or state errors to the human before retrying",
             ),
             Step::UpdateCli => (
                 Human,
@@ -626,6 +638,8 @@ mod tests {
         let anywhere = [
             "git-strata daemon status",
             "git-strata config reload",
+            "git-strata skill status",
+            "git-strata skill update",
             "git-strata status --session s-aaaaaaaa",
             "git-strata doctor --session s-aaaaaaaa --repo tool --timeout 120",
         ];

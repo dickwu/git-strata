@@ -11,7 +11,7 @@ Everything here describes the current code. When in doubt, the binary's
 `git-strata <command> --help` is the authority (`-h` is the one-line summary).
 Design documents (Chinese) are in [docs/](docs/README.md); the agent skill is
 [skills/git-strata/SKILL.md](skills/git-strata/SKILL.md) (install it for your
-agents with `npx skills add`, see [Agent skill](#agent-skill)).
+agents with `git-strata skill install`, see [Agent skill](#agent-skill)).
 
 `git-strata ...` and `git strata ...` are the same binary.
 
@@ -182,7 +182,7 @@ agents idle, then either choose **Replace Homebrew command links** in the
 brew uninstall dickwu/tap/git-strata   # keep the LaunchAgent plist; do not stop the daemon
 brew reinstall --cask dickwu/tap/git-strata-desktop   # or: Install command-line tool in the app
 git-strata --version                   # matches the app
-npx skills update git-strata -g
+git-strata skill status                # optional, checks the installed skill
 ```
 
 The order matters: `brew uninstall` deletes `git-strata` and `git-stratad` from
@@ -250,7 +250,7 @@ launchctl kickstart -k "gui/$(id -u)/com.gwd.git-stratad"
 
 Use the single agent `com.gwd.git-stratad`, not `brew services`: a second
 (`homebrew.mxcl.*`) agent would run a second daemon on the same socket and
-lock. Run `npx skills update git-strata -g` after each upgrade.
+lock. The bundled daemon refreshes existing [agent skills](#agent-skill) after startup by default.
 
 #### Formula-backed desktop releases through 0.2.x
 
@@ -277,7 +277,7 @@ Set `[paths] root` in `config.toml` to a directory on the same APFS volume as
 your repos (the default `~/.strata` only works when they live on the startup
 volume). After `brew upgrade git-strata`, restart the existing agent with
 `launchctl kickstart -k gui/$(id -u)/com.gwd.git-stratad`, check
-`git-strata daemon status`, then run `npx skills update git-strata -g`. macOS
+`git-strata daemon status`. macOS
 may ask again for the daemon's access to a removable volume after an upgrade
 (see [docs/release.md](docs/release.md)). To uninstall, run
 `git-strata daemon stop`; only after it succeeds, remove
@@ -488,25 +488,48 @@ daemon asks once for the removable-volume permission.
 
 ## Agent skill
 
-The skill in [skills/git-strata/](skills/git-strata/SKILL.md) teaches any coding
-agent the session loop, the JSON envelope and which commands are the human's.
-Install it with the [`skills`](https://github.com/vercel-labs/skills) CLI
-(Node 22.20+; nothing to configure in this repo):
+I ship the [agent skill](skills/git-strata/SKILL.md) inside the CLI and daemon.
+It describes the session loop, the JSON replies and the steps that need a human.
+I can install or inspect it offline, even before setting up a daemon.
 
 ```sh
-# every project, for Claude Code, Codex and Cursor
-npx skills add dickwu/git-strata --skill git-strata -g -a claude-code -a codex -a cursor -y
-# only the current project (writes .agents/skills/ and .claude/skills/)
-npx skills add dickwu/git-strata --skill git-strata -a claude-code -a codex -a cursor -y
-npx skills add dickwu/git-strata --list     # what the repo offers
-npx skills update git-strata -g             # later: pull the latest (global install)
-npx skills update git-strata -p             # ... or the project install
+git-strata skill install                    # shared copy for agents such as Codex and Cursor
+git-strata skill install --agent claude-code --agent cc-switch
+git-strata skill status --json              # versions, automatic updates and locations
+git-strata skill show                       # print the bundled SKILL.md
+git-strata skill show reference.md
+git-strata skill update                     # refresh existing copies now
+git-strata skill auto-update off            # use on to resume
 ```
 
-`-a` takes any agent the CLI knows (`npx skills add --help`). The CLI copies
-the skill files only; the optional Claude Code hooks (checkpoint after every
-tool call, upstream check before stopping) are a human step in the agent's
-settings, see [hooks.md](skills/git-strata/hooks.md).
+Automatic updates are on by default. After startup the installed daemon checks
+existing global copies. After a Homebrew upgrade the new CLI can do this once
+in the background before the daemon restarts. Automatic updates require the
+official signed CLI or daemon inside `/Applications/GIT STRATA.app`. Both the
+app and executable must match the release certificate. The running image and
+version must match the installed files. I can still run `skill update`
+explicitly from a local build.
+A failed refresh leaves the command's result alone. I use `git-strata doctor`
+or `git-strata skill status` to check for drift, recorded errors and anything
+blocking automatic updates. If an update succeeds for only some agents,
+I can find those agents and their backups in the error details.
+
+Only `install` adds missing copies. Its default is `~/.agents/skills/git-strata`.
+I can repeat `--agent` or give comma-separated location IDs from `skill status`.
+An install touches only the selected locations. Updates also cover
+independent copies, including `~/.cc-switch/skills/git-strata`
+and `~/.gemini/config/skills/git-strata`. A symlink to the shared directory follows
+its updates. The updater leaves links, linked parents and project skills alone.
+Deleting a copy keeps it deleted until I explicitly install it again.
+`update --force` also rewrites current copies. It never creates a missing copy.
+
+Before replacing a modified or unrecognized copy, git-strata saves the entire
+directory beside it as `.git-strata.backup-*`. During migration it backs up the
+skills CLI lock beside the original and removes only the `git-strata` entry.
+It uses `$XDG_STATE_HOME/skills/.skill-lock.json` when set, otherwise
+`~/.agents/.skill-lock.json`. The version, hashes and automatic update preference
+live in `~/.agents/.git-strata-skill.json`. Explicit updates still work after I
+opt out. [Agent hooks](skills/git-strata/hooks.md) remain a separate manual step.
 
 ## macOS Installation
 
@@ -582,8 +605,8 @@ By default, each call prints exactly one compact JSON line on stdout:
   `config reload` uses 2 for rejected config, 3 while pending, and 4 for an
   older daemon. Transport, argument and output failures still use 1.
 - On success `ls --table` prints a table and `handoff path --plain` prints
-  only the path plus a newline. Both still print an error envelope and exit 1
-  on failure.
+  only the path plus a newline. `skill show` prints the selected Markdown file.
+  All three print an error envelope and exit 1 on failure.
 - Exception: `git-strata session exec` prints no envelope once its command
   starts; its stdout, stderr and exit status are the command's. A failure
   before the start (bad arguments, `PortInUse`, ...) is an envelope.
@@ -830,7 +853,7 @@ tree is kept instead of retired (`status`/`ls` list it under `kept_trees`
 with the late-written paths); `rm` refuses until it is published or discarded, and the
 `rm --discard` prompt names it.
 
-**R2 client upgrade.** Update installed skills with `npx skills update git-strata -g`.
+**R2 client upgrade.** I can check the [bundled skill](#agent-skill) with `git-strata skill status`.
 Moving sync now refuses the caller's workspace cwd even when already up to date;
 run it from outside with `--session`, then cd back. Other cwd holders need to
 leave or be explicitly accepted with `--allow-cwd-holders`; the caller's own
@@ -1884,7 +1907,8 @@ PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 `git-strata doctor` looks at everything a session depends on and says what is
 wrong and what to do next. It only reads: it never starts the daemon, fetches,
 runs `gc`, repairs or publishes. It also works while the daemon is down or the
-store cannot be opened.
+store cannot be opened. Its read-only `skill/sync` check warns about a
+different installed skill, unreadable state or a recorded automatic update failure.
 
 ```sh
 git-strata doctor                      # what did not pass, the worst first
@@ -2066,8 +2090,8 @@ stay in the store, and the next pass tries them again.
 ## Commands
 
 Flags, defaults and `data` shapes:
-[skills/git-strata/reference.md](skills/git-strata/reference.md). There is no
-`--yes`, `--force` or `--human` anywhere.
+[skills/git-strata/reference.md](skills/git-strata/reference.md). No flag skips
+confirmation. Only the local skill updater accepts `--force`.
 
 | Command | Human needed |
 | --- | --- |
@@ -2101,6 +2125,11 @@ Flags, defaults and `data` shapes:
 | `rm --session S [--discard]` | `--discard` only |
 | `gc` | no |
 | `du [--refresh]` | no |
+| `skill status [--json]` | no |
+| `skill update [--force]` | no |
+| `skill install [--agent AGENT]...` | no |
+| `skill show [FILE]` | no |
+| `skill auto-update on\|off` | no |
 | `doctor [--session S] [--repo R] [--json] [--timeout SECS]` | no |
 | `daemon start \| stop \| status` | no |
 | `resolve --session S --repo R (--abandon \| --accept)` | yes |

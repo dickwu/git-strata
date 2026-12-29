@@ -1,8 +1,7 @@
 # Agent hooks (optional)
 
-Hooks are set up by the human in the agent's own settings; git-strata never
-writes them, and `npx skills add` does not install them. Without a hook, do
-the same work by hand:
+I leave hook setup to the human managing the agent's settings. Skill installation
+and updates leave those settings alone. Without a hook, do the same work by hand:
 
 - after each meaningful edit: `git-strata checkpoint -m "what changed"`
 - before you finish: `git-strata sync --check` (see [sync.md](sync.md))

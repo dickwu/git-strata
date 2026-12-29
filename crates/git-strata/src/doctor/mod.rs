@@ -11,6 +11,7 @@ mod probe;
 mod repo;
 mod report;
 mod session;
+mod skill;
 mod status;
 mod step;
 mod store;
@@ -55,6 +56,9 @@ pub(crate) fn run(ctx: &Ctx, args: &DoctorArgs) -> Result<Envelope> {
         checks: Vec::new(),
     };
     let scope = look.all(ctx, args)?;
+    for result in run_all(&look.clock, 1, vec![skill::probe(ctx.paths.home.clone())]) {
+        look.checks.extend(result.checks);
+    }
     let checks = in_order(of_daemon, look.checks, look.daemon.lost());
     let redactor = Redactor::new(&ctx.paths.home);
     let (shown, omitted) = shown(&checks, args.json);

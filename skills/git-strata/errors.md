@@ -6,7 +6,8 @@ stdout carries exactly one compact JSON line; exit code 0 iff `ok` is true,
 otherwise failures normally use 1. `config reload` uses 2 for rejected config,
 3 while pending, and 4 when the daemon lacks `config.reload`; argument, transport,
 output and invalid-report failures still use 1. Human prompts and notices go to
-stderr only. Exceptions: successful `help`, `--help`/`--version`;
+stderr only. Successful `help`, `--help` and `--version` print text. Successful
+`skill show` prints Markdown. On error it returns the usual envelope.
 `ls --table` prints a text table and `handoff path --plain` prints only the path
 plus a newline on success (both still print an error envelope and exit 1 on
 failure); `sync --check --hook` prints the hook's
@@ -24,8 +25,16 @@ envelope.
 All three keys are always present; `data` is never null. Branch on
 `error.code`, then `error.detail.reason` where present. Never parse `message`.
 
+If a skill refresh fails partway through, I check `error.detail.updated` for
+completed copies and `error.detail.backups` for saved originals before retrying.
+
 | `error.code` (`detail.reason`) | What an agent should do |
 | --- | --- |
+| `InvalidInput` (`skill_agent`, `skill_file`) | Use a location ID from `skill status` or an exact embedded filename from `detail.files`. |
+| `InvalidInput` (`no_home`, `skill_xdg`) | Set an absolute home or XDG state path. No login-home fallback is used. |
+| `Busy` (`skill_busy`, `skill_changed`, `entry_changed`) | Another writer holds the lock or the destination changed. Check status and recovery paths before retrying. |
+| `Corrupt` (`skill_state`, `skill_lock_json`), `NotFile` (`skill_state`, `skill_lock_file`), `NotDirectory` (`skill_blocked`) | Leave the original in place. Ask the human to inspect the state, lock or linked parent. |
+| `TooLarge` (`skill_file_too_large`) | Inspect the reported location and any backups before another update. |
 | `Busy` (`daemon_down`) | Keep working and report it to the human. Let an in-app update finish. Retry once `daemon status` shows `running`. Never start it yourself. See [Daemon down](#daemon-down). |
 | `Busy` (`too_many_open_files`) | The daemon answered but is out of file handles. Tell the human; do not treat this as an id mismatch or start another daemon. The desktop shows an Alert and keeps waiting items visible. |
 | `Busy` (`gc_running`) | A conflicting collection is running. Wait for it to finish before starting another write. Dry runs remain available. |
@@ -253,7 +262,8 @@ waiting for the old daemon to exit before registering the replacement.
 Report the error and any unrecorded checkpoints to the owner. Leave the
 process, socket and lock file alone.
 
-Without the daemon, `handoff` and `flow status` work locally. These also work straight from the store:
+Without the daemon, `skill`, `handoff` and `flow status` work locally.
+These also work straight from the store:
 `status`, `ls`, `doctor`, `grep`, `files`, `diff`, `history`, `deps list`, `daemon status`, a
 repeated `checkpoint --tool-call ID` whose checkpoint already exists, and
 `session ports`/`session exec` of a workspace that already holds its lease. Every

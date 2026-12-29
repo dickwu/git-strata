@@ -9,7 +9,7 @@
 cli 是人与钩子的入口。它不持有 repo 锁，不进会话队列，不弹 LocalAuthentication 框（那是 daemon 经 confirm 做的），不签发、不校验 `ConfirmToken`。它做的是：解析参数、检查 TTY、把人要看的计划打到 stderr、把参数收成一次 RPC、把回答打成一行 JSON。
 
 - **做**：§3 的子命令；`git strata` 与 `git-strata` 是同一个二进制（D1）；Claude Code 的 `PostToolUse` / `SessionStart` 命令行；daemon 没在跑时的只读路径。
-- **不做**：不调用 `strata-confirm`。不自己 `Command::new("git")`（要 git 的只读路径走 gitio 已经规定的函数）。不新增错误码。不提供 `--human`、`--yes`、`--force` 或任何“跳过确认”的 flag（design §11 第 5 条：v1 只有 JSON；不变量 7）。不自动批准被取代的提议，不自动处理 Rewound / Diverged 的发布链，不在没有人选的情况下处理失败的移动。
+- **不做**：不调用 `strata-confirm`。不自己 `Command::new("git")`（要 git 的只读路径走 gitio 已经规定的函数）。不新增错误码。不提供跳过确认的 flag（design §11 第 5 条，不变量 7）。`skill update --force` 也会重写内容已经一致的本地副本，不影响任何确认要求。不自动批准被取代的提议，不自动处理 Rewound / Diverged 的发布链，不在没有人选的情况下处理失败的移动。
 
 输出风格借用 `gwd`：机器只读这一行 JSON；成功退出 0，普通错误 1；`config reload` 另用 2（拒绝）、3（pending）、4（旧 daemon）；分支只看 `error.code`，不看 `message`。给人看的提示只写 stderr，不进 JSON（types.md §7）。
 
@@ -89,6 +89,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata compare` | `compare`（写） | 否 | 否 |
 | `git-strata merge` | `merge`（写） | 否 | 否 |
 | `git-strata du [--refresh]` | `du` | 否 | 否 |
+| `git-strata skill` | 本地读写全局技能副本，使用二进制内嵌文件，不发 RPC | 否 | 否 |
 | `git-strata doctor` | 只读：daemon 持有实例锁时 `daemon_status`，其余只读 store、本地 ref 与文件系统（见 Doctor） | 否 | 否 |
 | `git-strata daemon start` | — | 否 | 否 |
 | `git-strata daemon stop` | — | 否 | 否 |
@@ -146,6 +147,11 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata gc` | 无 | — |
 | `git-strata du` | `--refresh` | 缺省 false：只返回缓存，过期的单元在后台重算；true：后台把全部单元重算一遍，立即返回 |
 | `git-strata archive` | `stats`；`list [--limit N] [--offset N] [--repo R]`；`show SESSION_ID`；`run [--retention-secs S] [--max-sessions N] [--no-compact]`。都接受 `--json`（缺省就是信封）。`run` 省略的值取 `[store.archive]`；`--max-sessions 0` 只压缩 | 不是会话 id → RPC `Failed`；没有归档 → `NoSuchSession` |
+| `git-strata skill status` | `[--json]`，缺省为 JSON 信封。只读 | — |
+| `git-strata skill update` | `[--force]`，也重写已是当前内容的副本。只更新已有目录 | — |
+| `git-strata skill install` | `[--agent AGENT]...`，可重复或以逗号分隔。缺省为 `agents` | 未知位置 → `InvalidInput` / `skill_agent` |
+| `git-strata skill show` | `[FILE]`，缺省为 `SKILL.md`。只接受内嵌文件名 | 未知文件 → `InvalidInput` / `skill_file` |
+| `git-strata skill auto-update` | `on` 或 `off`，缺省开启 | — |
 | `git-strata doctor` | `[--session S] [--repo R] [--json] [--timeout SECS]`。`--session` / `--repo` 只看该会话 / repo；`--json` 列出全部检查与完整计时；`--timeout` 是全部检查的时间预算，缺省 30 s，0 = 不限 | 会话对不上透传 `NoSuchSession` / `AmbiguousMatch`；未知 repo 透传 `NoSuchRepo`；repo 不在该会话里 → `NoSuchRepo`，`detail.reason = "not_in_session"` |
 | `git-strata resolve` | `--session S --repo R`，以及 `--abandon` 与 `--accept` 恰好一个。没有缺省 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接 |
 | `git-strata chain` | `--repo R`，以及恰好一个：`--accept-origin replay`、`--accept-origin drop`、`--restore`。没有缺省。`--restore` 在 `!is_ancestor(o, c)` 时不连接、不推 | 缺选择、或两个都给 → `InvalidInput`，`detail.reason = "no_choice"` 或 `"both_choices"`。不连接。不能快进 → `InvalidInput`，`detail.reason = "not_ancestor"`，在任何 push 之前 |
@@ -160,9 +166,9 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`skill`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history`、`git-strata skill` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，`auto-update` / `install` / `show` / `status` / `update`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
 
-`-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有两个成功输出例外：`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。两者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
+`-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有三个成功输出例外。`skill show` 原样输出内嵌 Markdown，`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。三者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
 ### 3.2 每个子命令的 `data`
 
@@ -236,6 +242,9 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `checkpoint` | `{ "checkpoints": [Checkpoint, …] }`，该次工具调用或 `-m` 在每个被记的 repo 上的那一行。幂等命中时就是已有的那几行，不是新 id | — |
 | `restore` | `{ "checkpoint": CheckpointId, "session": SessionId }` | — |
 | `history list` / `show` / `diff` | daemon 的回复原样（daemon.md "Session history"）；daemon 没在听、直接读 store 时形状相同 | 内容已被回收：`show` 的条目 `stored: false`，`diff` 的文件 `content.type = "unavailable"`。被上限截掉的在 `truncation` 里 |
+| `skill status` | `{ embedded_version, installed_version, auto_update, last_error, blocked_reason, locations: [{ agent, path, status }] }` | 位置的状态包括 `missing`、`deleted`、`symlink`、`blocked`、`current`、`outdated`、`modified`、`unmanaged` |
+| `skill update` / `install` | `{ embedded_version, installed, updated, backups, auto_update }`。`installed` 是副本数，`updated` 列出改动的位置，`backups` 列出备份路径 | — |
+| `skill auto-update` | `{ auto_update }` | — |
 | `history export` | `{ "session", "checkpoint", "target", "files", "symlinks", "bytes" }`。`target` 是新目录的绝对路径 | —（要么全部导出，要么什么都不留下） |
 | `grep` | `{ "hits": [Hit, …] }`。零命中是 `"hits": []`，`ok` 为 true，不是 `NoMatch`。`hits` 这个键总在 | 前 8000 字节含 NUL 的文件跳过，不进 `hits`。被跳过的放 `skipped: [{ "session", "repo", "path", "code": "Binary" }]`。超过 64 MiB 的同样按条目，`code` 为 `TooLarge`，不读内容。非法 UTF-8 按宽松解码，每个坏序列一个 U+FFFD，不让整条输出失败（D9） |
 | `files` | `{ "paths": [ { "session", "repo", "path" }, … ] }`。没有匹配是空数组 | — |
@@ -970,6 +979,31 @@ Tests: `tests/publish_plan.rs`, and the plan's cases in `tests/confirm_gate.rs`.
 - `gc --purge-now`：只用于普通全局 `gc`（与 `--store`、`--dry-run` 互斥，clap 在解析时拒绝；daemon 对 `store`、repo、`dry_run` 同时给出时回 `InvalidInput`，`reason = purge_now_scope`）。守卫只去掉 1 小时年龄下限；`sessions.root`、`workspaces.path`、`deps_attempts.staging`、`move_intents.staging` 与 git 链接（alternates、worktree 的 gitdir 与 commondir）点名的条目照旧留下。参数只在给出时才发送：旧 daemon 的 `deny_unknown_fields` 会拒绝它，不会悄悄退回成不带 `--purge-now` 的 gc。`gc` 现在只把够老的条目改名进 `store/trash-purge/`，立刻返回 `trash = { removed: 0, staged, young, refused, stuck, purge }`；删除由 daemon 的清理线程在后台做（store.md §5.11c），进度看 `daemon status` 的 `purge`。
 - `rm --session S --discard --no-trash`：`--no-trash` 要求 `--discard`（clap `requires`），同样要 TTY（`require_tty_for("rm --discard --no-trash")`，非 TTY 回 `NotTty`，不连接 daemon）与 `--discard` 原有的确认。daemon 在 remove 成功之后，把这次 retire 的目录（`trash` 与 `orphans[].trash`）用 `trash_stage_entries` 改名进清理队列，不看年龄，引用检查照旧；某个条目仍被点名则留在 trash 并列在 `no_trash.refused`，gc 正在跑（`Busy`）则 `no_trash.error` 说明，条目留在 trash 由之后的 gc 处理，remove 本身已完成。
 
+## Bundled skill
+
+I use `git-strata skill status` to check global installations without a daemon.
+The local command group shares `strata_daemon::skill` with the production
+daemon. `show` works before environment setup. Other commands require an
+absolute `HOME`. `install` creates only the requested missing directories
+(default `~/.agents/skills/git-strata`) and only refreshes selected locations.
+`update` refreshes all existing copies. Both preserve local changes in a
+sibling backup before replacing the directory. `skill auto-update off`
+persists independently of `config.toml`. I can still update explicitly.
+If a later step fails, including the final state save, I can find completed
+updates and backup paths in `error.detail.updated` and `error.detail.backups`.
+
+After a bundle upgrade, a normal invocation can start a detached copy of
+the same release CLI with private stdio. The worker checks the caller's
+CDHash and verifies both signatures against the release certificate. It
+rechecks the installed version, opt-out and last completed refresh under
+the shared writer lock.
+For publish, push, chain and daemon control even the initial home-directory
+check runs in that child. The daemon can still be running the previous
+release. Help, version, `doctor`, `skill`
+and the documented hooks (`daemon status`, `checkpoint --tool-call` and
+`sync --check --hook`) never schedule this work. No daemon method, feature
+negotiation or wire format changed.
+
 ## Doctor
 
 `git-strata doctor` (`src/doctor/`) reads what a session depends on and
@@ -978,6 +1012,12 @@ in `skills/git-strata/reference.md`, "`doctor` checks".
 
 **It changes nothing.**
 
+- The independent `skill/sync` probe uses the same read-only inspection as
+  `skill status`, including without a usable config. It warns on `skill_drift`,
+  `skill_state` or `skill_sync_failed`. The last check covers a recorded
+  failure and a live `blocked_reason` from the XDG path, writer lock, state
+  directory permissions or bundle check. The permission check creates no files.
+  Missing or deliberately removed installations need no repair.
 - It asks the daemon for `daemon_status` and no other method: `status`,
   `publish_plan`, `grep` and `files` queue work or build an index.
 - It connects only while a process holds the daemon's instance lock
@@ -1142,8 +1182,9 @@ base they share. Where a step ends in such a move (`base_diverged`,
 its note names the sessions that it moves although forks can still be merged into
 them, and has the wanted ones merged first.
 
-**Steps** (`step.rs`). `next.by` has three values. `agent` steps look, or
-apply the config a human wrote; any agent may run them. `session_agent` steps
+**Steps** (`step.rs`). `next.by` has three values. Any agent may run
+`agent` steps to inspect state, apply a human's config or refresh existing
+skill copies. `session_agent` steps
 (`sync`, `sync --resolved`, `deps propose --switch`) change a session, so only
 the agent that works in it may (skill, hard rule 2). Everything that asks for
 a terminal, touches the daemon or needs the checkout's credentials is
