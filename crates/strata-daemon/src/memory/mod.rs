@@ -1,8 +1,10 @@
-//! Project memory for tracked repositories. Identity, scope and the OKF profile.
+//! Project memory for tracked repositories. Identity, scope and local editions.
 
+mod edition;
 pub mod format;
 pub mod retention;
 mod scope;
+pub mod vault;
 
 use std::fs::File;
 use std::os::fd::AsRawFd;

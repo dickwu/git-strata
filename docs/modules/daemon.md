@@ -2997,3 +2997,64 @@ until both limits hold. I retain only the greatest evicted order tuple in
 arrivals at or below that tuple, including after restart. A newer claim for
 the boundary ID also conflicts. An incoming oldest record can advance the
 boundary without changing any retained note.
+
+### Vault ownership and recovery
+
+I keep each [vault](../../crates/strata-daemon/src/memory/vault.rs) under
+`<root>/memory/v1/repos/<repo-key>/`. I use the applied catalog and a
+previously verified binding. I keep publication behind `test-seams` until
+the daemon can supply verified observations. I expose no write command,
+RPC or background producer here.
+
+| Relative path | What I keep |
+| --- | --- |
+| `.lock` | An empty, stable file outside the editions. I never recreate a missing lock in a visible vault. |
+| `CURRENT` | The 64 lowercase hex digits of the committed revision. I treat a missing or malformed pointer in a visible vault as damage. |
+| `editions/<revision>/` | I keep the private `manifest.json` and the read-only `bundle/` together. |
+| `.stage-<nonce>/` | I reserve one directory for building or retiring an edition. On first use I reserve a sibling of the repo directory for the whole unpublished vault. |
+| `.next` | I sync the proposed pointer here before a swap. Immediately after the swap it holds the old pointer until cleanup. |
+
+I open the canonical data root without following links. I reject checkout
+or Git common-directory overlap, a root writable by others, extended ACLs
+and mounts that ignore ownership. Below the root I require the effective
+user to own each component. I use `0700` directories and `0600` files,
+with `0500` directories and `0400` files in a published bundle. I check
+the stored spelling, physical device, type and identity through pinned
+descriptors. I reject links, special files, unexpected entries and excess
+bytes. I never take a filename from a manifest or follow a Markdown link.
+These checks cannot protect against a process with the same user identity.
+
+I read without taking a writer lock or creating anything. An absent repo
+is empty. I open just the [edition](../../crates/strata-daemon/src/memory/edition.rs)
+named by `CURRENT`, validate all the bytes, then recheck the binding,
+catalog, directories and pointer. If a rotation invalidates the snapshot
+I discard the result and report `memory_changed`. I never serve a stage or
+choose a revision by directory order.
+
+I take nonblocking exclusive locks on the repo directory and `.lock`.
+The directory lock covers first use and replacement of the lock file.
+I derive the stage name from the repo key, directory guard and parent
+inode so a restart can find the same slot without searching sibling vaults.
+I read the head under the lock and finish verified cleanup before another
+build. I check free space, write the manifest first, build without hard
+links, seal the bundle and sync files and directories from the bottom up.
+I install the edition with an exclusive rename and sync both parents.
+I recheck both editions, the binding, lock and pointers. I serialize only
+the final catalog check and rename with catalog publication. For first use
+I install the entire initialized repo with an exclusive rename. For an
+initial race I reopen and lock the winner before discarding an empty
+reservation. For an update I swap `.next` with `CURRENT`. I sync the
+parent before retirement.
+
+I treat a failed durability check after the switch as
+`memory_outcome_unknown` and preserve the evidence. On restart I trust
+only a validated head. I never promote an interrupted first build. I
+allow at most one other copy and move a verified retiree back to the
+reserved stage before unsealing its directories. I remove only files
+whose bytes match the bound manifest, recheck the directory chain before
+each unlink and remove the manifest last. An interrupted cleanup can
+therefore continue from a verified subset. I leave foreign, conflicting
+or unrecognized data in place and suppress further publication. A cleanup
+failure after a durable switch is `memory_cleanup`. I keep no backup of
+evicted entries. An open descriptor or a filesystem snapshot can still
+retain their blocks.
