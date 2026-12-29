@@ -2185,3 +2185,27 @@ was, and names it in `hidden` if the fork changed it.
 uses it for the siblings that the session does not have, because it builds nothing.
 
 Tests: `tests/compare.rs`.
+
+### Project memory scope
+
+I select an active session by its tracked workspace, including a directory
+below it. Outside the session tree I require an exact session ID or a ticket
+with one live match. I reject stale trees, ambiguous locations, untracked
+siblings and a conflicting explicit session. I recheck any supplied workspace
+location against the session ID in the daemon.
+
+I take the tracked entries of this session's `SessionManifest.repos` in
+`RepoName` order. A repo filter can narrow the set to any one of them.
+I reject every other name before looking up a repository. I use a fork's
+own manifest and pick up an `add` on the next read. Build siblings,
+`check_siblings` and other sessions on the ticket confer no access.
+
+I verify the current generation's gitfile, the existing session shadow and
+the [catalog binding](../config.md#project-memory-and-repository-identity)
+before reading each selected member. I keep an unverifiable member in the
+result as unavailable. I discard the result if the scope, generation,
+verified identity or applied catalog changes during the read. I create no
+directories and repair no shadow. This is an internal selector. The
+[read commands](../proposals/project-memory.md#cli-contract) are planned separately.
+
+I exercise these rules in `crates/strata-daemon/tests/memory_scope.rs`.

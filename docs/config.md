@@ -981,3 +981,22 @@ A partially landed multi-repo publish reports the landed and refused repos as a
 stop would. Pure reads and already-held locks finish on their admission snapshot.
 More than 1000 retained catalogs raises a warning; an owner restart frees them.
 Repo removal and `config add-repo` remain outside this phase.
+
+## Project memory and repository identity
+
+I use the [applied catalog](#hot-reload-configreload) for the data root and
+the Git handle of each [tracked session member](modules/session.md#project-memory-scope).
+I add no configuration key. A `[memory]` table still fails validation.
+
+Within that root I key a repository by the real path of its Git common
+directory (`RepoId`). I hash the raw path bytes with the
+[`memory.repo.v1` framing](proposals/project-memory.md#repository-identity).
+Changing a remote or moving a checkout that keeps the same common directory
+preserves the key. Moving the common directory changes it. I never use a
+reused name or a shared remote to find an earlier history.
+
+I capture the common directory's volume UUID, file ID and birth time when
+the handle joins the catalog. I retain that sample across reloads and pin
+changes. If the sample is missing, the checkout resolves elsewhere or the
+directory was replaced at the same path, I withhold that member's binding.
+This check leaves startup, reload and the existing restart rules intact.

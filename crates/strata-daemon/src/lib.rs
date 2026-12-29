@@ -29,6 +29,7 @@ pub mod handlers;
 pub mod history;
 pub mod launchd_socket;
 pub mod locks;
+pub mod memory;
 mod merge;
 mod notify;
 mod pass_log;
