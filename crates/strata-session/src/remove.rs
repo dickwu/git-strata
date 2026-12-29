@@ -565,24 +565,17 @@ impl Sessions<'_> {
         if open.is_empty() {
             return Ok(());
         }
-        let mut pids: Vec<i32> = open.iter().map(|o| o.pid).collect();
-        pids.sort_unstable();
-        pids.dedup();
-        let held = pids
-            .iter()
-            .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        let (held, open) = crate::holders::holder_report(&open, true);
         // A close has no command of the agent's to re-run.
         let tail = if strict {
-            format!("close them, then run `git-strata rm --session {id}` yourself.")
+            format!("Once the paths are free, run `git-strata rm --session {id}` yourself.")
         } else {
-            "close them and run the same command again.".to_string()
+            "Once the paths are free, run the same command again.".to_string()
         };
         Err(StrataError::new(
             Code::OpenFiles,
             format!(
-                "{} Processes {held} hold files in it; {tail}",
+                "{} Open files held by {held}. {tail}",
                 self.refused_prefix(rec, strict)
             ),
         )

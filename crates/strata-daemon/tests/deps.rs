@@ -364,6 +364,8 @@ fn approval_skips_cwd_holders_unless_explicitly_overridden() {
             assert_eq!(reply["results"][0]["detail"]["reason"], "cwd_holders");
             let message = reply["results"][0]["message"].as_str().unwrap();
             assert!(message.contains("cwd in this workspace"), "{reply:#}");
+            assert!(message.contains(&format!("pid {} (ppid {})", holder.1, holder.0.id())));
+            assert!(message.contains("sleep") && message.contains("cwd /"));
             let reply = ok(call(
                 &sock,
                 "deps_approve",

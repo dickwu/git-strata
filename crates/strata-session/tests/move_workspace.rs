@@ -542,6 +542,9 @@ fn move_workspace_rechecks_open_files_before_swap() {
     });
     assert_eq!(e.code, Code::OpenFiles, "{e:?}");
     assert!(serde_json::to_string(&e.detail).unwrap().contains(&holder_pid.to_string()));
+    assert!(e.message.contains(&format!("pid {holder_pid} ")));
+    assert!(e.message.contains("sleep") && e.message.contains("fd /"));
+    assert!(e.message.contains("node_modules/x/index.js"));
     assert_eq!(untouched(&fx, &id), before, "workspace untouched");
     assert!(stagings(&fx, &id).is_empty());
     let n = intents(&fx, &id)[0].n;
@@ -1586,6 +1589,10 @@ fn cwd_holders_refuse_unless_overridden_and_fd_holders_only_warn() {
     let e = mv(&fx, &s, &id, &to).unwrap_err();
     assert_eq!(e.code, Code::OpenFiles);
     assert_eq!(reason(&e), Some("cwd_holders"));
+    for pid in [first.pid(), second.pid()] {
+        assert!(e.message.contains(&format!("pid {pid} ")));
+    }
+    assert!(e.message.contains("cwd /") && e.message.contains("node_modules/x"));
     assert_eq!(ino(&w), inode);
     let own = strata_session::cwd::MoveCwd { allow_cwd: true, caller_pids: vec![first.pid()], ..Default::default() };
     let e = strata_session::cwd::with_move_cwd(own.clone(), || mv(&fx, &s, &id, &to)).unwrap_err();

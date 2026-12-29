@@ -608,6 +608,30 @@ fn remove_refuses_when_a_process_holds_fd_cwd_or_mmap() {
             let e = s.remove(&id, discard, t).unwrap_err();
             assert_eq!(e.code, Code::OpenFiles, "{how}/{discard}: {e:?}");
             assert!(open_pids(&e).contains(&h.pid()), "{how}: {e:?}");
+            let row = detail(&e)["open"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["pid"] == h.pid())
+                .unwrap();
+            let (kind, legacy) = match how {
+                "fd" | "pipe" => ("fd", "Fd"),
+                "mmap" => ("mmap", "Mapped"),
+                _ => ("cwd", "Cwd"),
+            };
+            assert_eq!(row["hold"], legacy);
+            assert_eq!(row["kind"], kind);
+            assert_eq!(row["ppid"], std::process::id());
+            assert!(!row["command"].as_str().unwrap().is_empty());
+            assert_eq!(row["argv"][2], "holder_worker");
+            assert!(e.message.contains("holder_worker"));
+            assert!(e.message.contains(&format!("pid {} ", h.pid())));
+            assert!(e.message.contains(&format!("ppid {}", std::process::id())));
+            assert!(
+                e.message
+                    .contains(&format!("{kind} {}", row["path"].as_str().unwrap()))
+            );
+            assert!(!e.message.contains("kill "));
             assert_eq!(untouched(&fx, &id), a, "{how}: nothing changed");
             assert!(h.alive(), "{how}: the holder is never killed");
         }
@@ -937,13 +961,22 @@ fn rm_open_files_refusal_says_nothing_removed() {
     let fx = Fx::with(&["tool"]);
     let s = fx.sessions();
     let id = id(&new_all(&fx, &s));
-    let holder = Worker::spawn(
-        "cwd:".into(),
-        Some(&session_root(&fx, &id).join("tool/src")),
-    );
+    // One process can span both scan roots. Keep both legacy rows but
+    // describe the process and record its arguments only once.
+    let file = session_root(&fx, &id).join("tool/src/index.ts");
+    let cwd = shadow(&fx, &id, "tool");
+    let holder = Worker::spawn(format!("fd:{}", file.display()), Some(&cwd));
+    let pid = holder.pid();
     let e = s.remove(&id, false, None).unwrap_err();
     drop(holder);
     assert_eq!(e.code, Code::OpenFiles, "{e:?}");
+    let rows = detail(&e)["open"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row["pid"] == pid));
+    assert!(rows[0]["argv"].is_array() && rows[1].get("argv").is_none());
+    assert_eq!(e.message.matches(&format!("pid {pid} ")).count(), 1);
+    assert!(e.message.contains(&format!("fd {}", file.display())));
+    assert!(e.message.contains(&format!("cwd {}", cwd.display())));
     assert!(
         e.message.starts_with(&format!(
             "rm refused: nothing was removed; session {id} is still Active"
@@ -1250,6 +1283,16 @@ fn sweep_skips_open_files() {
     assert_eq!(sw.warnings.len(), 1, "{sw:?}");
     assert_eq!(sw.warnings[0].code, Code::OpenFiles);
     assert_eq!(reason(&sw.warnings[0]), Some("orphan_open_files"));
+    assert!(sw.warnings[0].message.contains("holder_worker"));
+    assert!(
+        sw.warnings[0]
+            .message
+            .contains(&format!("fd {}", d.join("a/f").display()))
+    );
+    assert_eq!(
+        detail(&sw.warnings[0])["open"][0]["ppid"],
+        std::process::id()
+    );
     assert!(d.join("a/f").exists());
     drop(w);
     let sw = s.sweep_orphans(None);

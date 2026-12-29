@@ -31,6 +31,7 @@ mod file_times;
 mod fork;
 mod graft;
 mod hidden;
+mod holders;
 #[cfg(test)]
 mod lock_tests;
 mod merge;
@@ -63,6 +64,7 @@ pub use activity::{
 pub use compare::{ForkNow, RepoState, RepoWork, WorkState, WorkedFile};
 pub use failed_move::{MoveResolution, ResolutionReport};
 pub use fork::{ForkAsk, ForkReport, ParentNow};
+pub use holders::describe_open_files;
 pub use merge::{
     FileChange, MergeAsk, MergeReport, MergeSince, MergeTrackers, MergedFile, RepoMerge,
 };

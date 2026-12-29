@@ -4,7 +4,6 @@
 //! the leftovers of removed sessions (one `read_dir` each of `sessions/`
 //! and `sessions/.repos/`).
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -282,7 +281,7 @@ pub(crate) fn attempt_summary(a: &RmAttempt) -> (Option<String>, String) {
         .get("code")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let d = a.detail.get("detail").cloned().unwrap_or(Value::Null);
+    let d = a.detail.get("detail").unwrap_or(&Value::Null);
     let c = code.clone().unwrap_or_else(|| "error".into());
     let extra = match (c.as_str(), d.get("reason").and_then(Value::as_str)) {
         ("Dirty", Some("changed_during_remove")) => {
@@ -331,28 +330,13 @@ pub(crate) fn attempt_summary(a: &RmAttempt) -> (Option<String>, String) {
             }
             parts.join(", ")
         }
-        ("OpenFiles", _) => {
-            let pids: BTreeSet<i64> = d
-                .get("open")
-                .and_then(Value::as_array)
-                .map(|v| {
-                    v.iter()
-                        .filter_map(|o| o.get("pid").and_then(Value::as_i64))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if pids.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    "held by pid {}",
-                    pids.iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            }
-        }
+        ("OpenFiles", _) => d
+            .get("open")
+            .and_then(Value::as_array)
+            .map(|rows| crate::describe_open_files(rows))
+            .filter(|held| !held.is_empty())
+            .map(|held| format!("held by {held}"))
+            .unwrap_or_default(),
         _ => d
             .get("phase")
             .and_then(Value::as_str)
@@ -670,6 +654,28 @@ pub fn rebase_stuck(p: &RebasePending, now: SystemTime) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_open_files_attempt_uses_recorded_names_even_for_a_reused_pid() {
+        let pid = std::process::id();
+        let attempt = RmAttempt {
+            session: SessionId::try_from("s-abcdefgh".to_owned()).unwrap(),
+            at: SystemTime::UNIX_EPOCH,
+            outcome: RmOutcome::Refused,
+            detail: serde_json::json!({"code": "OpenFiles", "detail": {"open": [
+                {"pid": pid, "command": "former", "hold": "Mapped", "path": "/session/lib"},
+                {"pid": pid, "command": "former", "hold": "Cwd", "path": "/session"}
+            ]}}),
+        };
+        let (code, summary) = attempt_summary(&attempt);
+        assert_eq!(code.as_deref(), Some("OpenFiles"));
+        assert_eq!(
+            summary,
+            format!(
+                "OpenFiles (held by pid {pid} (ppid ?) former [cwd /session, mmap /session/lib])"
+            )
+        );
+    }
 
     #[test]
     fn first_committed_conflict_escalates_but_waiting_and_activity_do_not() {

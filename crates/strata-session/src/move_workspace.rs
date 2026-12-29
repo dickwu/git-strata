@@ -1587,14 +1587,10 @@ pub fn auto_deferral(e: &StrataError) -> Option<(String, Value)> {
 }
 
 pub(crate) fn open_files_error(ws: &Path, holders: Vec<OpenFile>) -> StrataError {
-    let pids: BTreeSet<i32> = holders.iter().map(|h| h.pid).collect();
+    let (held, _) = crate::holders::holder_report(&holders, false);
     StrataError::new(
         Code::OpenFiles,
-        format!(
-            "processes {} hold files in the dependency directories of {}",
-            pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", "),
-            ws.display()
-        ),
+        format!("dependency files under {} held by {held}.", crate::holders::path_text(&ws.to_string_lossy())),
     )
     .with_detail(json!({ "path": ws, "holders": crate::activity::holders_json(ws, &holders, 20), "count":holders.len() }))
 }

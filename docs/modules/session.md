@@ -828,7 +828,7 @@ ticket 不会与 id 混淆：`new` 以 `ReservedName` 拒绝会话 id 形式的 
 
 1. `store.session(id)`：没有或已 `Removed` → `NoSuchSession`。`Creating` 或 `Removing` → `InvalidInput`（`detail = {reason: "lifecycle", state}`）[我的决定 D23]：生命周期图里没有从这两个状态出去的 `remove` 边；它们只在另一个操作进行中（daemon 按会话排队，不会与本调用并发）或进程崩溃之后出现，后者由下一次启动的 `recover` 记成 `Unknown`，之后可以 `rm --discard`。
 2. `discard = true` 时，`confirm` 必须是 `Some`，且 `token.action == Action::RemoveDiscard { session: id }`，否则 `NotConfirmed`（`detail = {expected, reason: "missing" | "mismatch"}`）。凭据是否用过、是否过期，由 daemon 在交给 session 之前经 confirm 校验（types.md §4）。`discard = false` 时不看 `confirm`，凭据随函数返回被丢弃。`Unknown → Removing` 这条边只在 `discard` 通过这一步之后放行（§4.3）。
-3. 打开的文件：`deps::open_files_many(&[会话根, sessions/.repos/<id>])`（[rm-followups R4] 一次扫描进程表，两个目录一起查）。有进程打开其中的文件、cwd 在其中、或 mmap 了其中的文件 → `OpenFiles`（`detail.open` 列出 pid、命令、路径与持有方式）。session 不发信号、不等待；`discard` 绕不过这一条，`remove` 也没有 force 参数 [我的决定 D24]（3d `fp32` 三行）。
+3. 我用 `deps::open_files_many(&[会话根, sessions/.repos/<id>])` 一次扫描进程表，同时检查两个目录（[rm-followups R4]）。有进程打开其中的文件、cwd 或根目录在其中、或 mmap 了其中的文件 → `OpenFiles`。我在 `detail.open` 中保留每条 `pid, command, path, hold`，按 pid 排在一起，加上 `ppid` 和 `kind`（`cwd`、`root`、`fd`、`mmap`）。每组首条可带已遮盖常见凭据的 `argv` 和适用的 `tcp_ports`。拒绝消息、`last_rm` 和孤儿清扫警告共用持有者说明，最多列十个进程、每个进程四条路径，省略时给出余数。只持有 cwd 的交互式 shell 可先切换目录。父 pid 为 1 且只持有 cwd 时，我先用 `lsof` 核对进程与监听端口，由人决定是否停止进程。移动检查和孤儿清扫只覆盖部分路径，我不给出停止进程的建议。session 不发信号、不等待。`discard` 绕不过这一条，`remove` 也没有 force 参数 [我的决定 D24]（3d `fp32` 三行）。
 4. `discard = false` 时，下列任一成立 → `Dirty`，`detail` 分项列出：
    1. `unresolved`：会话是 `Unknown`；某个工作区是 `Unknown` 或 `Missing`；某个 restore 现场目录非空（增补 7，`detail` 写出它的路径）；某个工作区有一条 `Swapping` 的意图（`MoveAwaitingRecover`，§5.5 第 2.9 步；每一条都算，不论进程内有没有进行中记录）。越过任何未决状态都要 `--discard` 加人类确认，从未成为 `Active` 的会话（`new` 留下的 `Unknown`）也不例外（3d `:144`；review M15）。没走到交换的移动留下的暂存（`MoveLeftover`）不算未决状态：它从未对外可见，工作区还是原样，第 5 步把它收走 [我的决定 D33]。
    2. `repos`：存在且健康的工作区（tracked 与否都算，见第 3 条），`overlay::reconcile_full(ws, base)` 非空（读遍每个候选文件，以它为真相；只读，不写 checkpoint）。这一次不经 daemon 的 Tracker [我的决定 D44]：`rm` 只动一个会话，一次全量对账（design §8：tool 小于 3 s）换来不依赖任何缓存的答案；module-rulings 让 Tracker 承担的是 Before* checkpoint，那是每次 rollout 对每个会话都要做的。每个仓库最多列 `DIRTY_PATHS_CAP` 个路径，超出时 `truncated = true` [我的决定 D25]：`detail` 要能放进一条 JSON 回复，完整的列表在 `status` 与随后的 checkpoint 里。
@@ -1058,7 +1058,7 @@ daemon 启动时调用一次，先于 gc 与任何请求；这时没有进行中
 | 会话不存在或已删除 | `NoSuchSession` | 无 | — |
 | 会话在 `Creating` 或 `Removing` | `InvalidInput`（`reason = "lifecycle"`） | 无 | 等进行中的操作结束；崩溃留下的由 `recover` 记成 `Unknown`，之后 `rm --discard` |
 | `discard` 没有凭据，或凭据与本会话不符 | `NotConfirmed` | 无 | 经 cli 加 TTY 与 LocalAuthentication 重来 |
-| 有进程打开会话里（含影子仓库）的文件、cwd 在其中、或 mmap 了其中的文件 | `OpenFiles` | 无；目录一字不动，不发信号 | 停掉 `detail.open` 里的进程后重试；`--discard` 也绕不过 |
+| 有进程打开会话里（含影子仓库）的文件、cwd 或根目录在其中、或 mmap 了其中的文件 | `OpenFiles` | 目录一字不动，不发信号 | 我核对 `detail.open`，路径释放后重试。`--discard` 也绕不过 |
 | 未发布的改动（内容与 mode 已在本会话参与、origin 已有的某个已完成发布 commit 里的路径不算，D57）、有改动的 `tracked = false` 仓库、未决现场、有改动的旧树 | `Dirty` | 无 | 先发布或恢复；内容已推到 origin 的路径不用 `--discard`；或 `--discard` 加确认 |
 | 第 4 步与第 5.2 步的 checkpoint 之间工作区变了、有 `Unstable` 路径或 tracked 工作区不再健康（第 5.3 步，D57） | `Dirty`（`reason: "changed_during_remove"`，`after: "dirty_check"`） | 无（已记的 `BeforeRemove` checkpoint 留着） | 重试 `rm` |
 | 第 5.4 步持有者扫描之前已关完的写：工作区相对 `BeforeRemove` 又变了、保留的旧树变了，或 strict 下出现未决目标（第 5.5 步） | `Dirty`（`reason: "changed_during_remove"`，`after: "checkpoint"`；可带 `old_trees` / `outstanding`） | 无（已记的 `BeforeRemove` checkpoint 留着） | 重试 `rm` |

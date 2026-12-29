@@ -92,15 +92,12 @@ impl Sessions<'_> {
         let Some(ident) = dir_identity(path)? else { return Ok(None) };
         let open = strata_deps::open_files(path)?;
         if !open.is_empty() {
-            let mut pids: Vec<i32> = open.iter().map(|o| o.pid).collect();
-            pids.sort_unstable();
-            pids.dedup();
+            let (held, open) = crate::holders::holder_report(&open, false);
             return Err(StrataError::new(
                 Code::OpenFiles,
                 format!(
-                    "orphan {} of session {id} kept: processes {} hold files in it",
-                    path.display(),
-                    pids.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(", ")
+                    "orphan {} of session {id} kept. Open files held by {held}.",
+                    crate::holders::path_text(&path.to_string_lossy())
                 ),
             )
             .with_detail(json!({ "reason": "orphan_open_files", "session": id.as_str(), "path": path, "open": open })));

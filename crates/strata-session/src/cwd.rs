@@ -43,9 +43,10 @@ pub fn check_holders(ws: &Path) -> Result<()> {
     if holders.is_empty() || policy.allow_cwd_holders {
         return Ok(());
     }
+    let (held, _) = crate::holders::holder_report(&holders, false);
     Err(StrataError::new(
         Code::OpenFiles,
-        "other processes have their cwd in this workspace; nothing moved",
+        format!("nothing moved. Processes with a root directory or cwd in this workspace include {held}."),
     )
     .with_detail(
         json!({"reason":"cwd_holders", "workspace":ws, "holders":holders,
