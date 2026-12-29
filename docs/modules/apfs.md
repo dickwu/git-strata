@@ -234,6 +234,10 @@ pub fn clone_open_file(src: &File, shown: &Path, dst: &Path) -> Result<()>;
 pub fn clone_file_rooted(src: &Path, root: &Path, dst: &RepoPath, mode: Option<u32>) -> Result<()>;
 /// 把目录树 src 克隆到 root 之下的 dst（clonefileat）。同卷检查在先，原子。
 pub fn clone_tree_rooted(src: &Path, root: &Path, dst: &RepoPath) -> Result<()>;
+/// 技能备份使用同一父目录下的两个相对路径。我先固定父目录和源目录的句柄，
+/// 再用 fclonefileat 创建备份，返回同一父目录句柄下读到的备份 inode。
+/// 两者父路径不同返回 InvalidInput（not_siblings）。
+pub fn clone_sibling_rooted(root: &Path, src: &RepoPath, dst: &RepoPath) -> Result<u64>;
 /// 同 `clone_tree_rooted`，但在 `with_walk_stop` 之下分步克隆，每一步之前看一次停止标志；没有标志时就是 `clone_tree_rooted` 那一次调用。
 /// 标志升起 → `Busy`（`reason = stopped`，同被停下的遍历），已经克隆出来的部分留在 dst，由调用方收走：dst 必须是私有的暂存。
 /// 这里自己建的目录只带来源的 mode（`0o777` 以内），不带旗标、时间、特殊位、扩展属性与 ACL。
@@ -265,6 +269,10 @@ pub enum RenameMode {
 /// 所以封存是先改名、后把 mode 设成 0555（对目录的句柄 `set_file_meta`）；要把已经封存的目录挪走（gc、retire），调用方先 `make_removable(&open_rooted(..)?)`（先清标志、再补 u+w，增补 4、6）。`rename_rooted` 自己从不放宽（A10）。
 /// 不 fsync：要扛住断电的调用方，改名之后对 from 与 to 的父目录各调一次 `full_fsync`（增补 3 "Durability"）；崩溃之后 from 与 to 两个位置都合法的调用方（store 的 trash）只需同步 to 的父目录（§5.4）。
 pub fn rename_rooted(root: &Path, from: &RepoPath, to: &RepoPath, mode: RenameMode) -> Result<()>;
+/// 固定两端父目录后、改名前执行一次 check。检查失败时原样返回错误，不改名。
+/// 检查与改名是两个操作，所以我在交换后仍核对对象身份和内容。
+pub fn rename_rooted_guarded(root: &Path, from: &RepoPath, to: &RepoPath, mode: RenameMode,
+    check: impl FnOnce() -> Result<()>) -> Result<()>;
 
 /// remove_rooted 要删哪一类东西。选错类型是错误，不会"顺便"删另一类（增补 8）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,6 +289,10 @@ pub enum RemoveKind {
 /// `EmptyDir` 在调内核之前对目标 `fstatat`：是目录而 `st_dev` 与父目录的不同（挂载点）→ CrossVolume（reason = mount_point，`detail.src_dev` 是父目录的设备号，`dst_dev` 是目标的），什么都没动；
 /// `rmdir` 晚到的 `EBUSY` 同样映射，从不是 Unknown（裁定 "remove_rooted(EmptyDir) on a mount point"）。
 pub fn remove_rooted(root: &Path, path: &RepoPath, kind: RemoveKind) -> Result<()>;
+/// 清理技能的暂存文件时，我在固定的父目录句柄下、紧邻 unlinkat 前核对条目。
+/// 非目录的属性必须全部相同。清理子项会改变目录的时间，所以目录只核对类型和
+/// inode，并且只删除空目录。条目不符返回 Busy（entry_changed）。核对和删除是两次系统调用。
+pub fn remove_rooted_checked(root: &Path, path: &RepoPath, expected: &Attrs) -> Result<()>;
 
 // ───────────── 经句柄改元数据（裁定 "Flags are cleared only on an unshared inode"、"Metadata changes through a handle"） ─────────────
 // fchflags、fchmod、futimens 改的是 inode，不是名字：非目录而 `st_nlink > 1` 时，改它也改了别的名字，别的名字可能在树之外（实测，§4.2 H；

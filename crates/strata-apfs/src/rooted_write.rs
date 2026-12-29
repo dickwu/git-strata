@@ -137,6 +137,52 @@ pub fn clone_tree_rooted(src: &Path, root: &Path, dst: &RepoPath) -> Result<()> 
     land_clone(src, &mut r)
 }
 
+/// Clone a directory to a new sibling with both ends pinned. Return the
+/// clone's inode from that same parent for later ownership checks.
+pub fn clone_sibling_rooted(root: &Path, src: &RepoPath, dst: &RepoPath) -> Result<u64> {
+    let target = Path::new(dst.as_str());
+    let shown = root.join(target);
+    if target.parent() != Path::new(src.as_str()).parent() {
+        return Err(refusal(
+            Code::InvalidInput,
+            &shown,
+            "not_siblings",
+            "expected a sibling directory",
+        ));
+    }
+    let mut parent = resolve(root, src, IoSide::Read, 0)?;
+    landing_seam(&mut parent);
+    let source = openat(parent.dir.0, &parent.name, DIR_FLAGS, 0).map_err(|e| {
+        dir_open_error(
+            e,
+            Some(parent.dir.0),
+            &parent.name,
+            IoSide::Read,
+            &parent.shown,
+        )
+    })?;
+    let leaf = target.file_name().expect("nonempty RepoPath");
+    let name = sys::cos(leaf).map_err(|e| classify_errno(e, IoSide::Write, &shown))?;
+    hooks::before_open(parent.step, leaf);
+    let _stage = stage::start(Stage::Clone);
+    // SAFETY: both descriptors and the single-component name live through the call.
+    sys::retry(|| unsafe {
+        libc::fclonefileat(source.0, parent.dir.0, name.as_ptr(), CLONE_FLAGS)
+    })
+    .map_err(|e| dest_error(e, &shown))?;
+    let created = sys::fstatat_nofollow(parent.dir.0, leaf)
+        .map_err(|e| classify_errno(e, IoSide::AfterWrite, &shown))?;
+    if !sys::is_dir(&created) {
+        return Err(refusal(
+            Code::Busy,
+            &shown,
+            "entry_changed",
+            "the cloned directory changed",
+        ));
+    }
+    Ok(created.st_ino)
+}
+
 /// The checks before a tree clone, and where it lands.
 pub(crate) fn check_tree_clone(src: &Path, root: &Path, dst: &RepoPath) -> Result<Resolved> {
     crate::rooted::check_root(root)?;

@@ -43,10 +43,11 @@ pub use remove_tree::{
     RemoveLimit, RemoveReport, Stuck, StuckReason, remove_tree_rooted, remove_tree_rooted_limited,
 };
 pub use rooted::{open_root, open_rooted, open_rooted_file};
-pub use rooted_remove::{RemoveKind, remove_rooted};
-pub use rooted_rename::{RenameMode, rename_rooted};
+pub use rooted_remove::{RemoveKind, remove_rooted, remove_rooted_checked};
+pub use rooted_rename::{RenameMode, rename_rooted, rename_rooted_guarded};
 pub use rooted_write::{
-    clone_file_rooted, clone_tree_rooted, create_file_rooted, mkdir_rooted, symlink_rooted,
+    clone_file_rooted, clone_sibling_rooted, clone_tree_rooted, create_file_rooted, mkdir_rooted,
+    symlink_rooted,
 };
 pub use sync::full_fsync;
 

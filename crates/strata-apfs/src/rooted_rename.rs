@@ -24,13 +24,36 @@ pub enum RenameMode {
 
 /// Rename `root/from` to `root/to` with one `renameatx_np`.
 pub fn rename_rooted(root: &Path, from: &RepoPath, to: &RepoPath, mode: RenameMode) -> Result<()> {
+    rename_rooted_guarded(root, from, to, mode, || Ok(()))
+}
+
+/// Like `rename_rooted`, with a final fallible check after resolving both
+/// parents. The check can stop publication, but is not a kernel compare-and-swap.
+/// A caller that depends on identity must still verify the result.
+pub fn rename_rooted_guarded(
+    root: &Path,
+    from: &RepoPath,
+    to: &RepoPath,
+    mode: RenameMode,
+    check: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     check_root(root)?;
     let from_shown = root.join(from.as_str());
     if from.as_str() == to.as_str() {
-        return Err(refusal(Code::InvalidInput, &from_shown, "same_path", "from and to are the same path"));
+        return Err(refusal(
+            Code::InvalidInput,
+            &from_shown,
+            "same_path",
+            "from and to are the same path",
+        ));
     }
     if to.as_str().starts_with(&format!("{}/", from.as_str())) {
-        return Err(refusal(Code::InvalidInput, &from_shown, "into_itself", "cannot move a directory into itself"));
+        return Err(refusal(
+            Code::InvalidInput,
+            &from_shown,
+            "into_itself",
+            "cannot move a directory into itself",
+        ));
     }
     let pf = resolve(root, from, IoSide::Write, 0)?;
     let pt = resolve(root, to, IoSide::Write, pf.step)?;
@@ -41,7 +64,10 @@ pub fn rename_rooted(root: &Path, from: &RepoPath, to: &RepoPath, mode: RenameMo
         RenameMode::Swap => libc::RENAME_SWAP,
     };
     hooks::before_open(pt.step, &pt.name);
-    match sys::retry(|| unsafe { libc::renameatx_np(pf.dir.0, cf.as_ptr(), pt.dir.0, ct.as_ptr(), flags) }) {
+    check()?;
+    match sys::retry(|| unsafe {
+        libc::renameatx_np(pf.dir.0, cf.as_ptr(), pt.dir.0, ct.as_ptr(), flags)
+    }) {
         Ok(_) => Ok(()),
         Err(e) => Err(rename_error(e, &pf, &pt, mode)),
     }
@@ -90,7 +116,11 @@ fn rename_error(e: i32, pf: &Resolved, pt: &Resolved, mode: RenameMode) -> Strat
             let reparent = !same_dir(pf, pt);
             let mut flags = 0u32;
             let mut reason = "no_permission";
-            if reparent && stats.iter().any(|s| sys::is_dir(s) && s.st_mode & 0o200 == 0) {
+            if reparent
+                && stats
+                    .iter()
+                    .any(|s| sys::is_dir(s) && s.st_mode & 0o200 == 0)
+            {
                 reason = "reparent_needs_write";
             } else if let Some(s) = stats.iter().find(|s| s.st_flags & BLOCKING != 0) {
                 reason = "immutable";

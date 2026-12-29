@@ -8,7 +8,7 @@ use strata_types::{Code, RepoPath};
 use crate::bulk;
 use crate::error::{IoSide, classify_errno, errno_error};
 use crate::hooks as seams;
-use crate::rooted::{check_root, resolve};
+use crate::rooted::{Resolved, check_root, resolve};
 use crate::{GEN_COUNT_UNAVAILABLE, Result};
 
 /// Object type. A symlink carries its target's raw bytes.
@@ -77,19 +77,30 @@ fn point_error(errno: i32, shown: &Path) -> crate::StrataErrorAlias {
 /// time, the last component with lstat semantics (§5.5).
 pub fn attrs_of(root: &Path, path: &RepoPath) -> Result<Attrs> {
     check_root(root)?;
-    let mut r = resolve(root, path, IoSide::Read, 0)?;
+    attrs_at(&resolve(root, path, IoSide::Read, 0)?)
+}
+
+/// Inspect a leaf without reopening the parent pinned for a mutation.
+pub(crate) fn attrs_at(r: &Resolved) -> Result<Attrs> {
     let mut tries = 0;
     loop {
+        seams::before_open(r.step + tries, &r.name);
         tries += 1;
-        seams::before_open(r.step, &r.name);
-        r.step += 1;
         let buf = bulk::getattrlistat(r.dir.0, &r.name).map_err(|e| point_error(e, &r.shown))?;
-        let raw = bulk::parse_records(&buf, 1).pop().expect("one record").map_err(|mut e| {
-            crate::error::set_detail(&mut e, "path", r.shown.to_string_lossy().into());
-            e
-        })?;
+        let raw = bulk::parse_records(&buf, 1)
+            .pop()
+            .expect("one record")
+            .map_err(|mut e| {
+                crate::error::set_detail(&mut e, "path", r.shown.to_string_lossy().into());
+                e
+            })?;
         let Some(mut attrs) = bulk::into_attrs(&raw) else {
-            return Err(errno_error(Code::Unknown, libc::EIO, &r.shown, Some("incomplete_attributes")));
+            return Err(errno_error(
+                Code::Unknown,
+                libc::EIO,
+                &r.shown,
+                Some("incomplete_attributes"),
+            ));
         };
         if let FileKind::Symlink { target } = &mut attrs.kind {
             match bulk::readlink_at(r.dir.0, &r.name) {
