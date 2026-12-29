@@ -211,6 +211,22 @@ for a new repo's pending-rebase reconstruction failure before publication),
 `config_not_applied`, `action_changed`; from the push guard:
 `url-rewritten`, `url-is-remote-name`, `empty-url`, `no-such-remote`.
 
+For an `OpenFiles` refusal from `rm` I read `error.detail.open`. For auto-close
+I read `data.auto_close.sessions[S].detail.open` and the sorted, distinct
+`detail.pids`. Each row keeps `pid`, `command` (process name), `path` (absolute)
+and `hold` (`Cwd`, `Fd` or `Mapped`). Rows for one PID are adjacent. Each
+adds `ppid` (null if unavailable) and `kind` (`cwd`, `root`, `fd` or `mmap`).
+A root directory keeps `hold: "Cwd"` and adds `root: true`.
+I use the first row's `argv` array when available and fall back to `command`.
+Arguments containing URLs and common credential values are masked. I treat
+command lines as sensitive when sharing a report. I can get just the name
+if the argument list is unreadable, incomplete, over 256 arguments or over
+16 KiB, or if it would exceed 128 KiB of serialized argument arrays across
+the report. Every hold stays in `open`. For a cwd-only holder with parent
+PID 1 I may also see `tcp_ports` with up to three observed local listening
+ports. Older daemons can omit all these additions.
+See [recovery](errors.md#open-files-at-removal).
+
 The client also preserves the daemon's `Busy too_many_open_files` reason when it sheds a
 connection because it is out of file handles, including the null-id shed reply. Tell the
 human; do not treat it as `rpc_id` or retry in a loop (see [errors.md](errors.md)).

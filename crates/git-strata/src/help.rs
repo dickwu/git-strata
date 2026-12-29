@@ -141,7 +141,7 @@ const ERRORS: &str = "ERRORS (code -> what an agent does)
   CheckFailed        fix the code, checkpoint, publish again
   OpenFiles caller_cwd  run detail.fix outside the workspace; it preserves request flags
   OpenFiles cwd_holders  cd holders out, or explicitly use --allow-cwd-holders
-  OpenFiles (other)   stop the process you started (detail has pids), retry
+  OpenFiles (other)   I check the holders and retry once the paths are free
   NoSuchSession stale_cwd  cd back to the live workspace path in detail.fix
   Busy client_timeout  request not dispatched or read-only; back off before retrying
   Unknown client_timeout  request sent; inspect status, never replay, gc or rm
@@ -673,7 +673,9 @@ stayed open:
   yourself (it refuses `Dirty`, so it is safe). If it is `no_landed_publish`
   with `published: true`, they landed as a replayed copy: run
   `git-strata sync --session S`, then `git-strata rm --session S`.
-- `open_files`: close the holders, then `git-strata rm --session S` yourself.
+- For `open_files` I check the PIDs, commands and paths in `detail.open`.
+  I leave any decision to stop a process to a human and run
+  `git-strata rm --session S` once the paths are free.
 - `changed_during_remove`: wait until your tools are idle, then
   `git-strata rm --session S`.
 - `not_pushed`, `push_refused`: `detail.repo` may be another repo than the
@@ -720,6 +722,10 @@ If `mark.written` is `false` and `mark.skipped` is not `unchanged`, these
 reasons are in this reply only: act on them now. Never `rm --discard`.
 Resume work with mark active. A Dirty refusal means mark done and report what
 remains; never run rm --discard or seek a bypass.
+
+For an OpenFiles refusal I check `error.detail.open` by PID. If an
+interactive shell holds only its cwd, I leave that directory in the shell.
+`--discard` cannot bypass this guard.
 
 Dirty: rm refused and nothing was removed; the session is still Active and
 listed by `git-strata ls` (detail.removed = false, detail.lifecycle). The

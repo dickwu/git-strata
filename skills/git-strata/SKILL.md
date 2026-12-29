@@ -127,7 +127,8 @@ git-strata push api
     yourself (it refuses `Dirty`, so it is safe). If it is `no_landed_publish`
     with `published: true`, they landed as a replayed copy: run
     `git-strata sync --session S`, then `git-strata rm --session S`.
-  - `open_files`: close the holders, then `git-strata rm --session S` yourself.
+  - For `open_files`, I [check the holders](errors.md#open-files-at-removal) and
+    run `git-strata rm --session S` after they release the session.
   - `changed_during_remove`: wait until your tools are idle, then
     `git-strata rm --session S`.
   - `not_pushed`, `push_refused`: `detail.repo` may be another repo than the

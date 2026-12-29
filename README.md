@@ -698,7 +698,8 @@ to copy the full value. I can also tab to its Copy button or drag to select text
      yourself (it refuses `Dirty`, so it is safe). If it is `no_landed_publish`
      with `published: true`, they landed as a replayed copy: run
      `git-strata sync --session S`, then `git-strata rm --session S`.
-   - `open_files`: close the holders, then `git-strata rm --session S` yourself.
+   - For `open_files`, I check [which processes hold the session](#open-files-at-removal)
+     and run `git-strata rm --session S` once they release it.
    - `changed_during_remove`: wait until your tools are idle, then
      `git-strata rm --session S`.
    - `not_pushed`, `push_refused`: `detail.repo` may be another repo than the
@@ -747,6 +748,24 @@ to copy the full value. I can also tab to its Copy button or drag to select text
    lacks the `publish.auto_close` feature: mark the session done and leave
    removal to the human, as before. Resume kept work with
    `mark --session S active`.
+
+### Open files at removal
+
+When open files block `rm` or auto-close, I check the command, PID,
+parent PID and paths listed for each process. A shell may only have its
+current directory (`cwd`) inside the session. In that case I leave the
+directory with `cd` in that shell. A root directory, open descriptor (`fd`)
+or memory mapping (`mmap`) also keeps the session open, even with `--discard`.
+
+For a process with parent PID 1 holding only its `cwd`, I check
+`lsof -nP -p <pid>` and any listening ports. For an SSH tunnel with
+`-L 127.0.0.1:13306:127.0.0.1:3306` I check `lsof -nP -iTCP:13306`.
+I check `-D` locally and `-R` on the remote host. I leave any decision
+to run `kill <pid>` to a human. Git Strata sends no signal.
+I recheck the PID before acting on an older note, since a PID can be reused.
+The message lists up to ten processes and four paths per process. I find every hold in
+`error.detail.open` or `data.auto_close.sessions[S].detail.open`.
+I treat command lines as sensitive even with common credentials masked.
 
 ### Completion marks
 
@@ -1878,7 +1897,7 @@ staging directory left behind as `PublishStagingLeft` until it is gone
 | `Dirty` (`snapshot_incomplete`) | `snapshot create --strict` would leave out what `detail.uncaptured` names. Never edit or revert a sibling to get past it: tell the human, or drop `--strict` and say what the snapshot does not cover |
 | `OpenFiles` (`caller_cwd`) | run `detail.fix` from outside, preserving its repo/resolution flags; then cd back |
 | `OpenFiles` (`cwd_holders`) | use `--allow-cwd` for your own PID chain; other holders must cd out or be explicitly accepted with `--allow-cwd-holders`; re-enter the workspace after moving |
-| `OpenFiles` (other) | a process holds files (`detail` has pids); stop it only if you started it, retry |
+| `OpenFiles` (other) | I [identify the holder](#open-files-at-removal) and retry after it releases the path. |
 | `CheckFailed` | the repo's check failed in staging; fix, checkpoint, publish again |
 | `CheckMutates` | config problem; tell the human |
 | `HeadMoved` (`plan_target_moved`) / `Drift` (`plan_expired`) | the [publish plan](#strict-publish-plans) no longer holds (`detail.why`); nothing was committed in `detail.repo`. Run `detail.fix` for a new plan and have it reviewed again |

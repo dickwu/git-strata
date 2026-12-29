@@ -263,7 +263,7 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `publish --plan` | 同 `publish`，另带 `plan_id` 与 `state` | 之前已经提交的仓库在 `already_published` |
 | `push` | `PushOutcome`（`kind` + `message`）。`Refused` 不在成功里出现，publish 已把它转成 `PushRefused`。另带 `closed` 与 `auto_close`（形状同 `publish`），仅当该仓库有 done 标记的会话被判定、`disabled` 或 `extended` 时出现（push 也能关闭会话） | — |
 | `assign` | `{}` | — |
-| `rm` | `RemoveReport` | — |
+| `rm` | `RemoveReport` | `OpenFiles` 时我按 pid 读取 `error.detail.open` 中的绝对路径、`kind` 和 `ppid`。每组首条没有 `argv` 时，我看 `command`。旧 daemon 可能只返回 `pid, command, path, hold`。 |
 | `snapshot create` / `show` | `{ snapshot, warnings }`（daemon.md「Snapshots」） | 每条 `warnings` 在 stderr 写一行 |
 | `snapshot list` | `{ snapshots: [...] }`，新的在前 | — |
 | `snapshot drop` | `{ snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced }` | 删不掉的 ref 在 `pending`，`state` 停在 `releasing`；三个数组的每一条都在 stderr 写一行 |

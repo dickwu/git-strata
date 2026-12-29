@@ -190,7 +190,7 @@ fn mark_help_says_a_done_session_can_close() {
     }
     assert!(!mark.contains("leave removal to the human"), "{mark}");
 
-    let rm = one_line(&home, &["rm", "--help"]);
+    let rm = one_line(&home, &["help", "rm"]);
     for said in [
         "# the daemon's fallback after a publish",
         "Agents finish with publish: a fully landed session closes itself.",
@@ -201,7 +201,10 @@ fn mark_help_says_a_done_session_can_close() {
         "`detail.landing.<repo>.historical`",
         "`no_built_base`, the paths are published but the judge cannot prove it",
         "`no_landed_publish` with `published: true`",
-        "`open_files`: close the holders",
+        "For `open_files` I check the PIDs, commands and paths in `detail.open`",
+        "For an OpenFiles refusal I check `error.detail.open` by PID",
+        "I leave any decision to stop a process to a human",
+        "`--discard` cannot bypass this guard",
         "`changed_during_remove`: wait until your tools are idle",
         "`not_pushed`, `push_refused`",
         "`detail.outstanding`",
