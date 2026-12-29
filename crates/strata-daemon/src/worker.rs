@@ -23,6 +23,17 @@ pub fn serve(
     confirmer: impl Fn() -> Confirmer,
     open_git: impl Fn(&Path) -> Result<Git> + Clone + Send + Sync + 'static,
 ) -> Result<()> {
+    serve_with_startup(opts, confirmer, open_git, || {})
+}
+
+/// Only the production entry supplies a post-start hook. The test worker
+/// and in-process fixtures have no automatic skill lifecycle.
+pub fn serve_with_startup(
+    opts: Options,
+    confirmer: impl Fn() -> Confirmer,
+    open_git: impl Fn(&Path) -> Result<Git> + Clone + Send + Sync + 'static,
+    started: impl FnOnce(),
+) -> Result<()> {
     // SAFETY: the handler only stores to an atomic. Installed before the
     // store wait so `daemon stop` (SIGTERM) ends a wait at once.
     unsafe {
@@ -119,6 +130,7 @@ pub fn serve(
             Some(l) => l,
             None => startup::bind(&core.opts.socket)?,
         };
+        started();
         crate::handlers::serve(&daemon, &listener, &TERM)
     });
     drop(waiting);

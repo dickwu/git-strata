@@ -54,7 +54,7 @@ fn security_cdhash() -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn kernel_cdhash() -> Option<String> {
+pub(crate) fn kernel_cdhash() -> Option<String> {
     None
 }
 
@@ -149,7 +149,7 @@ fn security_cdhash() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn kernel_cdhash() -> Option<String> {
+pub(crate) fn kernel_cdhash() -> Option<String> {
     use ffi::*;
     let mut buf = [0_u8; CDHASH_LEN];
     // SAFETY: csops writes at most `usersize` bytes into our buffer.

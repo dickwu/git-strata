@@ -5,6 +5,11 @@
 
 strata_types::mark_release_binary!();
 
+// A local build has no automatic writer. Keep its embedded instructions even
+// when the optimizer eliminates that entry point.
+#[used]
+static BUNDLED_SKILL: &[(&str, &str)] = strata_daemon::skill::FILES;
+
 use std::process::ExitCode;
 
 use strata_daemon::plist::{self, Invocation};
@@ -29,9 +34,12 @@ fn run() -> Result<(), StrataError> {
     let home = std::env::var_os("HOME")
         .ok_or_else(|| StrataError::new(strata_types::Code::InvalidInput, "HOME is not set"))?;
     let opts = Options::for_home(std::path::Path::new(&home));
-    strata_daemon::worker::serve(opts, strata_confirm::Confirmer::new, |p| {
-        strata_gitio::Git::open(p)
-    })
+    strata_daemon::worker::serve_with_startup(
+        opts,
+        strata_confirm::Confirmer::new,
+        strata_gitio::Git::open,
+        move || strata_daemon::skill::auto::daemon(home.into()),
+    )
 }
 
 /// Print and exit before the seams check, the lock or server startup.

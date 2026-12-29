@@ -2247,6 +2247,58 @@ Tests: `tests/new_lock.rs` (head step, snapshot, `--base`, fences, unpin,
 holds no lock and shows as activity, the phase-0 yield, the bounded and the
 busy phase 2, guards with and without a deadline, `rm` past the lock wait).
 
+## Bundled agent skill
+
+I ship the files under `skills/git-strata/` in both binaries through
+`strata_daemon::skill`. The production entry point schedules a background
+check after startup and listener setup succeed. The test worker skips it.
+The CLI has a once-per-release fallback for a Homebrew upgrade before the
+daemon restarts.
+
+Each automatic writer requires a release build without test seams at the exact
+`/Applications/GIT STRATA.app/Contents/MacOS/` path for `git-strata` or
+`git-stratad`. Only the official tag build embeds the public signing
+certificate fingerprint. I use `codesign --verify --strict -R` to check the
+app and the executable against that certificate and their respective
+identifiers. The executable must match the running CDHash. The CLI worker
+also checks the caller's image hash. `CFBundleShortVersionString` in the
+installed `Info.plist` must match the compiled version.
+
+I recheck the app executable, running binary's file, plist, writer lock
+and saved preferences around each automatic exchange. A late opt-out
+stops publication. Failures are logged and, when state can be written,
+recorded for `doctor`. They leave daemon startup and publish results alone.
+
+The separate `~/.agents/.git-strata-skill.lock` serializes both writers.
+`~/.agents/.git-strata-skill.json` records the version, BLAKE3 hashes by
+location and filename, the last complete scan, migrated lock paths (hashed), last failure
+code and default-on `auto_update` preference. I use
+`git-strata skill auto-update off` to disable automatic writes. These files
+require no config or database migration.
+
+Only the fixed home-relative directories in `skill/locations.rs` are
+candidates. Independent copies include CC Switch and Gemini. Automatic checks
+never create an absent skill or follow a linked directory. A link to the
+canonical copy follows a refresh of that copy naturally. Writes stage a
+sibling tree and use `rename_rooted_guarded` with `Swap` or, for a first
+install, `Excl`. For modified or unknown copies, `clone_sibling_rooted` pins
+both ends of a safety clone before the exchange. The exchange moves the
+actual original to its permanent backup name, including late edits.
+I check both identities and the incoming contents before rollback. I
+inventory the clone and remove only verified entries, children first, with
+`remove_rooted_checked`. A failed exchange can leave the clone for recovery.
+Unexpected local files count as edits.
+Failure at one agent leaves other locations eligible for updates. A partial
+refresh records the successful copies and stays eligible for a retry.
+
+The global skills CLI lock
+uses `$XDG_STATE_HOME/skills/.skill-lock.json` when set and otherwise
+`~/.agents/.skill-lock.json`. Migration takes the external CLI's exclusive
+mutex, saves the original, removes only `skills["git-strata"]` and swaps in
+the edited JSON. I verify the mutex, backup and JSON bytes before accepting
+the exchange. If the lock or entry is missing, I check for a pending external
+write before recording completion. I never create a missing lock.
+
 ## Worker fixtures
 
 The `test-seams` feature enables `git-stratad-test`. Cargo integration tests

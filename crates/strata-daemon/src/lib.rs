@@ -38,6 +38,7 @@ pub mod reload;
 mod request_ids;
 pub mod resolve;
 pub mod rpc;
+pub mod skill;
 pub mod snapshot;
 pub mod startup;
 mod store_writer;
