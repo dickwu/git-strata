@@ -2917,3 +2917,83 @@ the answer is `Conflict` `merge_conflicts`: its detail is the reply, with `fix` 
 `next`, and nothing was merged. The other refusals are those of session.md.
 
 Tests: `tests/merge.rs`, and the parameter cases in `tests/rpc.rs`.
+
+## Project memory records and retention
+
+I use [memory/format.rs](../../crates/strata-daemon/src/memory/format.rs)
+and [memory/retention.rs](../../crates/strata-daemon/src/memory/retention.rs)
+to compute and check one repository's edition in memory. I take a verified
+strict round, its terminal UTC instant, the complete pinned `PlanRepo` and
+the settled outcome for that repo. These helpers do no I/O and grant no
+delivery or publication authority.
+
+### OKF v0.3 bundle
+
+I generate exactly three indexes and one note per retained entry. I use
+UTF-8, LF line endings and a final newline for Markdown. I link every note
+directly from each index, newest first, using the paths below.
+
+| Index | Relative link to each note |
+| --- | --- |
+| `index.md` | `wiki/sources/<id>.md` |
+| `wiki/index.md` | `sources/<id>.md` |
+| `wiki/sources/index.md` | `<id>.md` |
+
+I put `okf_version: "0.3"`, a title and a description in root frontmatter.
+I omit frontmatter in both nested indexes. Each `Publish record` uses a
+fixed title, description, status, tags and first-person body. I put the
+completion time in `generated.at` as RFC 3339 UTC, the opaque entry ID in
+`urn:git-strata:memory:<id>`, `1` in `x-strata-schema` and the full
+`PlanRepo.diff` length in `x-strata-changed-paths`. I record that required
+tests passed and review was approved. I use `committed` for a local commit
+and `pushed` for a change confirmed at origin. I make no claim about who
+pushed or whether deployment occurred.
+
+I omit repository names, siblings, other repos' totals, changed filenames,
+branches, source IDs, messages, commands, personal data and arbitrary text. The
+[synthetic bundle](../../crates/strata-daemon/tests/fixtures/memory/bundle/index.md)
+shows the exact profile for one push.
+
+### Private manifest and revision
+
+I use `content_hash` as 64 lowercase hex digits. For each digest below I
+prefix every field, including the domain, with its byte length as a big-endian
+`u64`. I use the ASCII spellings of typed IDs and the UTF-8 bytes of text.
+
+| Digest | Ordered fields |
+| --- | --- |
+| Entry ID | `memory.entry.v1`, the [repo key](../config.md#project-memory-and-repository-identity), plan ID |
+| Directory guard | `memory.guard.v1`, 16 volume UUID bytes, file ID and birth seconds since the Unix epoch as big-endian `u64` values, birth nanoseconds within the second as a big-endian `u32` |
+| Entry facts | `memory.facts.v1`, run ID, plan ID, one round byte, scope, input fingerprint, this repo's base tree, candidate tree, commit, outcome label, complete note bytes |
+
+I serialize [manifest.json](../../crates/strata-daemon/tests/fixtures/memory/manifest.json)
+as compact JSON with fields in this order. I store `schema` (1), `repo_key`,
+`guard`, `evicted_through` (initially null), `entries` and `files`. Each entry
+stores `order`, `outcome`, `changed_paths` and the private `facts` digest. An
+order tuple holds `completed_at` with `secs_since_epoch` and `nanos_since_epoch`,
+then `id`. I sort the file map by bundle-relative path and record each file's
+`bytes` and `hash`. I hash the exact manifest bytes to obtain the revision.
+I use just those 64 hex digits for `CURRENT`. Neither file ends in a newline.
+
+I check the pointer, schema, binding, limits, order, unique IDs and eviction
+boundary. I regenerate the complete bundle and manifest and require byte
+equality, including the file set. I never follow a supplied link or use a
+manifest path to locate a note. I can verify the format after the original
+evidence expires. This check cannot establish authorship.
+
+### Per-repo limits
+
+I order by descending completion instant, then descending entry ID bytes.
+An identical retained record changes nothing. If the same ID has different
+facts, I report `memory_duplicate` and keep the original bytes and age.
+I reject a projection that cannot fit alone before evicting anything.
+
+I keep at most 256 entries and 268,435,456 logical bytes per repo. I count
+each note, all three indexes, the manifest and `CURRENT` with checked
+addition outside the manifest. Equality fits. I cap each note at 4 KiB and
+the indexes plus manifest at 1 MiB. I remove the oldest entry and regenerate
+until both limits hold. I retain only the greatest evicted order tuple in
+`evicted_through` and include its bytes in every recalculation. I ignore late
+arrivals at or below that tuple, including after restart. A newer claim for
+the boundary ID also conflicts. An incoming oldest record can advance the
+boundary without changing any retained note.

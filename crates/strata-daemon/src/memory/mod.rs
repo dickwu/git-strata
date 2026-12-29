@@ -1,5 +1,7 @@
-//! Repository identity and read-only session scope for project memory.
+//! Project memory for tracked repositories. Identity, scope and the OKF profile.
 
+pub mod format;
+pub mod retention;
 mod scope;
 
 use std::fs::File;
@@ -53,11 +55,12 @@ impl Binding {
 }
 
 fn repo_key(id: &RepoId) -> String {
+    framed_hash(&[b"memory.repo.v1", id.get().as_os_str().as_bytes()])
+}
+
+fn framed_hash(fields: &[&[u8]]) -> String {
     let mut input = Vec::new();
-    for field in [
-        b"memory.repo.v1".as_slice(),
-        id.get().as_os_str().as_bytes(),
-    ] {
+    for field in fields {
         input.extend_from_slice(&(field.len() as u64).to_be_bytes());
         input.extend_from_slice(field);
     }
