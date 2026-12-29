@@ -585,25 +585,28 @@ describe('update progress', () => {
       <UpdateProgressContent {...progress} state={done} updateSkill={async () => '<output>'} />
     );
     expect(html).toContain('>Update git-strata skill<');
-    expect(html).toContain('npx skills update git-strata -g');
+    expect(html).toContain('git-strata skill update');
+    expect(html).toContain('update automatically by default');
+    expect(html).not.toContain('npx');
     const fallback = renderToStaticMarkup(<UpdateProgressContent {...progress} state={done} />);
     expect(fallback).toContain('Update the git-strata skill from Terminal');
+    expect(fallback).toContain('git-strata skill update');
     expect(fallback).not.toContain('>Update git-strata skill<');
   });
 
-  test('the skill output reads as Terminal shows it in the end, also after a failure', () => {
-    const frame = (text: string) => `\u001b[1G\u001b[J${text}`;
-    const spinner = `\u001b[?25l◒  Cloning${frame('◐  Cloning')}${frame('◇  Found 1 skill\n')}`;
+  test('the skill result and errors are plain text', () => {
     const shown = (output: string, error?: boolean) =>
       renderToStaticMarkup(<SkillOutput output={output} error={error} />);
     const box = (role: string, text: string) =>
       `<pre class="${css.notes}" role="${role}">${text}</pre>`;
 
-    expect(shown(`${spinner}\u001b[?25h✓ Updated git-strata\n`)).toBe(
-      box('status', '◇  Found 1 skill\n✓ Updated git-strata')
+    expect(
+      shown('Updated the git-strata skill to 1.2.3 for agents.\nBackup saved at ~/backup')
+    ).toBe(
+      box('status', 'Updated the git-strata skill to 1.2.3 for agents.\nBackup saved at ~/backup')
     );
-    expect(shown(`${spinner}✗ Failed to update <b>\n\nError: offline\n`, true)).toBe(
-      box('alert', '◇  Found 1 skill\n✗ Failed to update &lt;b&gt;\n\nError: offline')
+    expect(shown('Could not write <backup>', true)).toBe(
+      box('alert', 'Could not write &lt;backup&gt;')
     );
     // A command that printed nothing a terminal shows still has an answer.
     expect(shown('\u001b[?25l\u001b[?25h')).toBe(box('status', 'git-strata skill updated'));

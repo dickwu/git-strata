@@ -7,7 +7,7 @@ const BEL = '\u0007';
 const again = `${ESC}[1G${ESC}[J`;
 
 describe('the final state of terminal output', () => {
-  test('the spinner of "npx skills update" leaves its last line, not every frame', () => {
+  test('a terminal spinner leaves its last line', () => {
     // As captured from a pipe: a hidden cursor, a wrapped message, and the frames in one line.
     const long =
       'Parsing a source with a message that is much longer than eighty columns, so \nthat the spinner has to wrap it over two lines';
@@ -94,7 +94,7 @@ describe('the final state of terminal output', () => {
   });
 
   test('plain text stays as it is, without blank lines around it', () => {
-    const plain = 'Checking for updates\n\n  npx skills add a@b\n    → https://example.test';
+    const plain = 'Checking for updates\n\n  git-strata skill status\n    → https://example.test';
     expect(terminalText(plain)).toBe(plain);
     expect(terminalText(`\n\n${plain}  \n\n`)).toBe(plain);
     expect(terminalText('')).toBe('');

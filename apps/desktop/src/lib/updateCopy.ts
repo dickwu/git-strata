@@ -4,7 +4,7 @@ import type { UpdateState } from './types';
 import { SCHEMA_ACKNOWLEDGEMENT_REQUIRED, type PendingPhase, type UpdateOperation } from './update';
 
 export const DAEMON_LOG = '~/Library/Application Support/git-strata/daemon.err.log';
-export const SKILL_COMMAND = 'npx skills update git-strata -g';
+export const SKILL_COMMAND = 'git-strata skill update';
 
 export function updateCopy(
   state: UpdateState,

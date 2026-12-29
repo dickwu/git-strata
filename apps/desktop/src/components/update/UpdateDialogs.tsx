@@ -470,7 +470,7 @@ function DrainWork({ state }: { state: Extract<UpdateState, { phase: 'draining' 
   );
 }
 
-/** What the skill command printed, as Terminal shows it in the end. */
+/** The bundled CLI result, rendered as plain text. */
 export function SkillOutput({ output, error }: { output: string; error?: boolean }) {
   const fallback = error ? "Couldn't update the git-strata skill" : 'git-strata skill updated';
   return (
@@ -666,6 +666,7 @@ export function UpdateProgressContent({
       )}
       {state.phase === 'done' && operation?.kind !== 'restart' && (
         <div className={css.group}>
+          <p>Installed copies of the git-strata skill update automatically by default.</p>
           {updateSkill ? (
             <Button
               loading={skillRunning}

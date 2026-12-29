@@ -17,6 +17,7 @@ use super::setup::SetupExecutor;
 use crate::error::GuiError;
 use crate::service::bounded::{self, AtDeadline, Refusal, Slot};
 
+const BUNDLED_CLI: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-strata";
 const BUNDLED_DAEMON: &str = "/Applications/GIT STRATA.app/Contents/MacOS/git-stratad";
 const PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin";
 /// A label mutation the app runs, as `pgrep -f` sees it, for this login's
@@ -26,10 +27,7 @@ pub(crate) use strata_client::launch_gate::agent_mutation_pattern;
 
 /// Source and destination pairs for the administrator-approved CLI links.
 pub const ADMIN_CLI_LINKS: [(&str, &str); 2] = [
-    (
-        "/Applications/GIT STRATA.app/Contents/MacOS/git-strata",
-        "/usr/local/bin/git-strata",
-    ),
+    (BUNDLED_CLI, "/usr/local/bin/git-strata"),
     (BUNDLED_DAEMON, "/usr/local/bin/git-stratad"),
 ];
 
@@ -120,23 +118,7 @@ impl<'a> Operation<'a> {
                 BUNDLED_DAEMON,
                 vec![flag("--check-config"), config.as_os_str()],
             ),
-            // It draws a spinner even into a pipe, and prints plain lines with
-            // `ACCESSIBLE`. No `CI`: that promises a build machine (frozen
-            // lock files, its own telemetry) and leaves every line of the
-            // spinner behind.
-            Self::UpdateSkills => (
-                "/usr/bin/env",
-                vec![
-                    flag("NO_COLOR=1"),
-                    flag("TERM=dumb"),
-                    flag("ACCESSIBLE=1"),
-                    flag("/opt/homebrew/bin/npx"),
-                    flag("skills"),
-                    flag("update"),
-                    flag("git-strata"),
-                    flag("-g"),
-                ],
-            ),
+            Self::UpdateSkills => (BUNDLED_CLI, vec![flag("skill"), flag("update")]),
             // Only the deprecated tap formula, by its full name. The cask has a
             // different name and is never touched here.
             Self::BrewUninstallFormula => (
@@ -382,25 +364,71 @@ pub(super) fn checked(home: &Path, operation: Operation<'_>) -> Result<Vec<u8>, 
     ))
 }
 
-/// `npx skills update` and what it printed, as it came: the dialog renders it
-/// (`src/lib/terminalText.ts`).
+/// Run the release's own CLI, even if a different command is first on PATH.
 pub(super) fn update_skill(home: &Path) -> Result<String, GuiError> {
     skill_output(&run(home, Operation::UpdateSkills)?)
 }
 
-/// A failed run names the skill it could not update on stdout and other errors on stderr, so its
-/// message has both, uncut: the first characters may be nothing but a spinner.
 fn skill_output(output: &Output) -> Result<String, GuiError> {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if output.status.success() {
-        return Ok(stdout.into_owned());
+    #[derive(serde::Deserialize)]
+    struct Changes {
+        embedded_version: String,
+        installed: usize,
+        updated: Vec<String>,
+        backups: Vec<String>,
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    Err(GuiError::new(
-        Code::Unknown,
-        format!("{stdout}\n{stderr}"),
-        json!({"reason": "update_exec_failed", "status": output.status.code()}),
-    ))
+
+    let reply = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap_or_default();
+    if !output.status.success() || reply["ok"] != true {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut message = reply["error"]["message"]
+            .as_str()
+            .or_else(|| (!stderr.trim().is_empty()).then(|| stderr.trim()))
+            .unwrap_or("Could not confirm the git-strata skill update.")
+            .chars()
+            .take(2048)
+            .collect::<String>();
+        let detail = &reply["error"]["detail"];
+        if let Some(updated) = detail["updated"].as_array() {
+            let ids = updated
+                .iter()
+                .filter_map(|id| id.as_str())
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                message.push_str(&format!("\nUpdated {} before the error.", ids.join(", ")));
+            }
+        }
+        if let Some(paths) = detail["backups"].as_array() {
+            for backup in paths.iter().filter_map(|path| path.as_str()) {
+                message.push_str(&format!("\nBackup saved at {backup}"));
+            }
+        }
+        return Err(GuiError::new(
+            Code::Unknown,
+            message,
+            json!({"reason": "update_exec_failed", "status": output.status.code()}),
+        ));
+    }
+    let changes: Changes = serde_json::from_value(reply["data"].clone())
+        .map_err(|_| GuiError::internal("Could not read the git-strata skill update result."))?;
+    let mut message = if changes.installed == 0 {
+        "No skill installed. Run git-strata skill install to add it.".to_owned()
+    } else if changes.updated.is_empty() {
+        format!(
+            "The git-strata skill is current ({})",
+            changes.embedded_version
+        )
+    } else {
+        format!(
+            "Updated the git-strata skill to {} for {}.",
+            changes.embedded_version,
+            changes.updated.join(", ")
+        )
+    };
+    for backup in changes.backups {
+        message.push_str(&format!("\nBackup saved at {backup}"));
+    }
+    Ok(message)
 }
 
 pub(super) struct FixedRunner;
@@ -594,17 +622,8 @@ mod tests {
                     (daemon, &["--check-config", "/tmp/config.toml"])
                 }
                 Operation::UpdateSkills => (
-                    "/usr/bin/env",
-                    &[
-                        "NO_COLOR=1",
-                        "TERM=dumb",
-                        "ACCESSIBLE=1",
-                        "/opt/homebrew/bin/npx",
-                        "skills",
-                        "update",
-                        "git-strata",
-                        "-g",
-                    ],
+                    "/Applications/GIT STRATA.app/Contents/MacOS/git-strata",
+                    &["skill", "update"],
                 ),
                 Operation::BrewUninstallFormula => (
                     "/opt/homebrew/bin/brew",
@@ -651,25 +670,42 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_skill_update_says_why_from_both_streams_uncut() {
-        let run = |script: &str| {
-            let output = Command::new("/bin/sh").args(["-c", script]).output();
-            skill_output(&output.unwrap())
+    fn skill_results_distinguish_updated_current_missing_and_failed() {
+        use std::os::unix::process::ExitStatusExt;
+        let run = |code, reply: serde_json::Value| {
+            skill_output(&Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: reply.to_string().into_bytes(),
+                stderr: b"secondary diagnostic".to_vec(),
+            })
         };
-        let spinner = "printf '\\033[1G\\033[J* Cloning%.0s' $(seq 1 300)";
-        let error = run(&format!(
-            "{spinner}; echo 'Failed to update git-strata'; echo 'Error: offline' >&2; exit 1"
-        ))
-        .unwrap_err();
-        assert_eq!(error.reason(), Some("update_exec_failed"));
-        assert_eq!(error.detail["status"], 1);
-        assert!(error.message.len() > 2048, "{}", error.message.len());
-        let end = "Failed to update git-strata\n\nError: offline\n";
-        assert!(error.message.ends_with(end), "{:?}", error.message);
-
-        // What a run that worked says on stderr is npm's.
-        let done = run("echo 'Updated git-strata'; echo 'npm notice' >&2");
-        assert_eq!(done.unwrap(), "Updated git-strata\n");
+        let mut reply = json!({"ok":true, "data":{"embedded_version":"1.2.3", "installed":1,
+            "updated":["cc-switch"], "backups":["~/backup"]}, "error":null});
+        let result = run(0, reply.clone()).unwrap();
+        assert!(result.contains("1.2.3 for cc-switch"));
+        assert!(result.contains("Backup saved at ~/backup"));
+        reply["data"]["updated"] = json!([]);
+        reply["data"]["backups"] = json!([]);
+        assert!(run(0, reply.clone()).unwrap().contains("current"));
+        reply["data"]["installed"] = json!(0);
+        assert!(run(0, reply).unwrap().contains("git-strata skill install"));
+        let failed =
+            json!({"ok":false, "data":{}, "error":{"message":"Could not write the backup."}});
+        for code in [0, 1] {
+            let e = run(code, failed.clone()).unwrap_err();
+            assert_eq!(e.reason(), Some("update_exec_failed"));
+            assert_eq!(e.message, "Could not write the backup.");
+        }
+        assert!(run(0, json!({"ok":true, "data":{}})).is_err());
+        let partial = json!({"ok":false, "data":{}, "error":{
+            "message":"Could not save state.",
+            "detail":{"updated":["cc-switch"], "backups":["~/backup"]}
+        }});
+        let error = run(1, partial).unwrap_err();
+        assert_eq!(
+            error.message,
+            "Could not save state.\nUpdated cc-switch before the error.\nBackup saved at ~/backup"
+        );
     }
 
     #[test]
