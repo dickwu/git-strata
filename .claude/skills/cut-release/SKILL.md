@@ -47,6 +47,14 @@ Before step 1, check all four and stop with a question if any fails: `$ARGUMENTS
    - For a schema-raising in-app update, use the opening paragraph of that section to explain the schema change, the verified backup, and that returning to the old version after migration requires restoring the backup by hand. The updater shows this paragraph in its release notes.
    - One `##` section per user-visible change from step 1, written for the person or agent running the CLI: commands, flags, config keys, reply fields.
 
+   The CLI and daemon embed `skills/git-strata/` at build time. Check that
+   the shipped instructions describe this release and that the embedding
+   completeness test passes. I check the release workflow's certificate
+   binding for both binaries. Only the signed release refreshes existing
+   global copies automatically. For a first install, document `git-strata skill install`. For
+   troubleshooting, use `git-strata skill status` and `git-strata skill update`.
+   Keep installed user copies untouched during release preparation.
+
    Done when every user-visible item from step 1 appears in the notes.
 
 5. **Update the docs that name versions**, when step 1 found a store migration: the `compatibility:` line in the frontmatter of `skills/git-strata/SKILL.md`, and the "Downgrade warning" paragraph in `README.md`. Done when neither still names the old schema version as current.

@@ -60,7 +60,9 @@ cask "git-strata-desktop" do
     window, see the README (CLI-only or headless).
       https://github.com/dickwu/git-strata#readme
 
-    Then check `git-strata --version` and run `npx skills update git-strata -g`.
+    Then check `git-strata --version`. Existing global copies of the git-strata
+    skill update automatically by default. I can check them with
+    `git-strata skill status` or add the shared copy with `git-strata skill install`.
 
     Use the in-app updater for later releases. Homebrew can still replace the
     app, for example with a greedy upgrade. If it does, follow the app's

@@ -58,6 +58,15 @@ uses the first identity it finds, adds the throwaway keychain to the user search
 list so `codesign` can see it, and `import-identity.sh --restore` puts the original
 list back after signing (including when a later step fails).
 
+For an official tag push I rebuild the CLI and daemon with `cargo build
+--frozen` after the identity import. I supply the selected certificate's
+public fingerprint as `STRATA_SKILL_RELEASE_CERT` to that build and check
+that both binaries contain it. I keep the private key and password out of
+the build environment. The [skill updater](modules/daemon.md#bundled-agent-skill)
+checks both the app and executable against the embedded certificate before
+writing automatically. Local builds, forks and manual dry runs still embed
+the skill and support explicit updates.
+
 Notarization uses `xcrun notarytool submit --key ... --key-id "$APPLE_API_KEY"
 --issuer "$APPLE_API_ISSUER"`. The workflow writes `APPLE_API_KEY_P8` to
 `$RUNNER_TEMP/AuthKey_<key id>.p8` (mode 0600) for that step only, deletes it at

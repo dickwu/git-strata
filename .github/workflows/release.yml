@@ -271,6 +271,25 @@ jobs:
           STRATA_CODESIGN_P12_PASSWORD: ${{ secrets.STRATA_CODESIGN_P12_PASSWORD }}
           STRATA_CODESIGN_CERT_SHA1: ${{ vars.STRATA_CODESIGN_CERT_SHA1 }}
 
+      # Pin the public certificate selected by import-identity.sh. The first
+      # build above warms Cargo before signing and checks for test workers.
+      # Dry runs, forks and local builds keep automatic skill writes disabled.
+      - name: Bind automatic skill updates to the release signer
+        if: github.repository == 'dickwu/git-strata' && github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          [[ "${STRATA_SIGN_ID:-}" =~ ^[[:xdigit:]]{40}$ ]] || {
+            echo "::error::Missing or invalid release certificate fingerprint"
+            exit 1
+          }
+          STRATA_SKILL_RELEASE_CERT="$STRATA_SIGN_ID" \
+            cargo build --frozen --release --target "$TARGET" -p strata-daemon -p git-strata
+          for bin in git-strata git-stratad; do
+            LC_ALL=C grep -aFq "$STRATA_SIGN_ID" "target/$TARGET/release/$bin" || {
+              echo "::error::$bin is missing the release certificate fingerprint"
+              exit 1
+            }
+          done
+
       - name: Assemble, sign, check DRs, make the DMG
         run: |
           mkdir -p dist
