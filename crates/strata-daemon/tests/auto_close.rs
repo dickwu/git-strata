@@ -663,11 +663,29 @@ fn publish_marks_done_open_files() {
         .stdin(Stdio::null())
         .spawn()
         .unwrap();
+    // Keep a second process in the same directory until its stdin closes.
+    // Its synthetic arguments must be masked in every copy of the refusal.
+    let mut shell = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "read -r line",
+            "fixture",
+            "--token",
+            "fixture-private",
+            "https://example.test/fixture-private",
+        ])
+        .env("HOLDER_PROBE", "fixture-environment")
+        .current_dir(&root)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let out = close::ok(close::publish(&server, &core, &s, "tool", &["new.txt"]));
     let pid = holder.id() as i64;
     let _ = holder.kill();
     let _ = holder.wait();
+    drop(shell.stdin.take());
+    shell.wait().unwrap();
 
     assert_eq!(out["closed"], false, "{out}");
     let entry = session_entry(&out, &s);
@@ -677,7 +695,22 @@ fn publish_marks_done_open_files() {
         pids.iter().any(|p| p.as_i64() == Some(pid)),
         "pids should name the holder {pid}: {entry}"
     );
-    assert!(mark_of(&core, &s).is_some());
+    let rows = entry["detail"]["open"].as_array().unwrap();
+    let row = rows.iter().find(|r| r["pid"] == pid).unwrap();
+    assert_eq!(row["ppid"], std::process::id());
+    assert_eq!(row["kind"], "cwd");
+    assert_eq!(row["hold"], "Cwd");
+    assert_eq!(row["command"], "sleep");
+    let shell_row = rows.iter().find(|r| r["pid"] == shell.id()).unwrap();
+    assert_eq!(shell_row["argv"][4], "--token");
+    assert_eq!(shell_row["argv"][5], "[redacted]");
+    assert_eq!(shell_row["argv"][6], "[redacted]");
+    let note = mark_of(&core, &s).unwrap().note.unwrap();
+    let rec = core.store.session(&s).unwrap().unwrap();
+    let last = strata_session::rm_notes(&core.store, &core.config.paths.root, &rec)
+        .unwrap()
+        .last_rm
+        .unwrap();
     assert_eq!(lifecycle(&core, &s), Lifecycle::Active);
     assert!(!pin_gone(&core, &s, "tool"));
     let attempts = core.store.rm_attempts(Some(&s)).unwrap();
@@ -686,6 +719,29 @@ fn publish_marks_done_open_files() {
     assert_eq!(detail["by"], "auto_close", "{detail}");
     // §10 row 22 nit 4: strict OpenFiles text in rm_attempts[0].detail.message.
     let msg = detail["message"].as_str().unwrap_or("");
+    assert_eq!(entry["detail"]["open"], detail["detail"]["open"]);
+    let audit = audit_lines(&fx);
+    assert!(audit.iter().any(|line| {
+        line["event"] == "auto_close" && line["detail"]["open"] == entry["detail"]["open"]
+    }));
+    for copy in [
+        out.to_string(),
+        detail.to_string(),
+        json!(audit).to_string(),
+        note.clone(),
+        last.summary.clone(),
+    ] {
+        assert!(!copy.contains("fixture-private") && !copy.contains("fixture-environment"));
+    }
+    for text in [msg, &note, &last.summary] {
+        assert!(text.contains(&format!("pid {pid} ")), "{text}");
+        assert!(
+            text.contains(&format!("ppid {}", std::process::id())),
+            "{text}"
+        );
+        assert!(text.contains("sleep"), "{text}");
+        assert!(text.contains(&format!("cwd {}", root.display())), "{text}");
+    }
     assert!(
         msg.starts_with("auto-close refused"),
         "strict OpenFiles message: {msg:?} detail={detail}"

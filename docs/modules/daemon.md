@@ -1162,6 +1162,7 @@ git commit -m "feat(daemon): resolve_move and chain_resolve"
 - **追赶循环** `catch_up_loop`：启动时与每 `CATCH_UP_EVERY` = 60 s 一次，对每个仓库不等锁地重建 `rebase_pending`，再对到期的行以 `Auto` 重试（退避 quiet·2^(k−1)，封顶 30 min）；不带 RequestScope；会话锁不等待，拿到后重查；用户的请求到来时让路（下文 “Catch-up gives way to user work”）；没有人在用的会话不跟随 main（下文 “Sessions that nobody uses”）。
 - **启动第 10 步**在仓库锁里重建 `rebase_pending`；旧树队列在启动时收入崩溃后留下的 Auto 旧树，按持久化的 `move_activity` 基线判断（缺基线 → 保留）。
 - `status`/`ls`/`--brief` 经共享的 `rm_notes` 带上 `last_rm`、`rebase_pending` 行、保留的旧树与 `leftovers`；daemon 把 `rm` 的拒绝/失败写进 `rm_attempts`。
+- 自动关闭因 `open_files` 被拒绝时，我在 `auto_close.sessions[S].detail` 中保留去重排序的 `pids` 和与 `rm` 一致的 `open` 明细。写入审计记录和 `rm_attempts` 前，我已遮盖参数中的常见凭据。daemon 写的完成标记和 `last_rm` 均按拒绝当时的记录显示进程、父 pid、命令、持有方式和路径，不按旧 pid 重查进程。我保留其他来源的完成标记。标记仍限 2000 个 UTF-8 字节。
 
 ### Catch-up gives way to user work
 

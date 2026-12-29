@@ -649,25 +649,24 @@ fn changed_during(s: &SessionId, d: Map<String, Value>) -> Refusals {
 pub(super) fn of_refusal(s: &SessionId, e: &StrataError) -> Refusals {
     let mut d = e
         .detail
-        .clone()
-        .and_then(|v| v.as_object().cloned())
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
         .unwrap_or_default();
     d.retain(|k, _| k != "upstream");
     if e.code == Code::OpenFiles {
-        let mut pids: Vec<i64> = d
+        let open = d
             .get("open")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let mut pids: Vec<i64> = open
+            .iter()
             .filter_map(|o| o.get("pid").and_then(Value::as_i64))
             .collect();
         pids.sort_unstable();
         pids.dedup();
-        let held = pids
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
+        let held = strata_session::describe_open_files(open);
         d.insert("pids".into(), json!(pids));
         let mut r = Refusals {
             detail: d,
@@ -676,7 +675,7 @@ pub(super) fn of_refusal(s: &SessionId, e: &StrataError) -> Refusals {
         r.add(
             "open_files",
             json!({}),
-            vec![format!("pids {held} hold files")],
+            vec![format!("Open files held by {held}. Once the paths are free, run `git-strata rm --session {s}` yourself.")],
         );
         return r;
     }
@@ -917,7 +916,33 @@ mod tests {
         let r = of_refusal(&sid(), &e);
         assert_eq!(r.reasons, ["open_files"]);
         assert_eq!(r.detail["pids"], json!([4121, 4188]));
-        assert!(r.note().unwrap().contains("pids 4121, 4188 hold files"));
+        let note = r.note().unwrap();
+        assert!(note.contains("held by pid 4121, pid 4188"));
+        assert_eq!(note.matches("4188").count(), 1);
+    }
+
+    #[test]
+    fn a_long_open_files_mark_keeps_the_count_and_rm_instruction() {
+        let rows: Vec<_> = (30..45)
+            .map(|pid| {
+                json!({
+                    "pid":pid, "ppid":1, "command":"app", "argv":["app", "長".repeat(1000)],
+                    "path":"/session/tool", "kind":"cwd", "hold":"Cwd"
+                })
+            })
+            .collect();
+        let e = StrataError::new(Code::OpenFiles, "auto-close refused")
+            .with_detail(json!({"open":rows}));
+        let r = of_refusal(&sid(), &e);
+        assert_eq!(r.detail["open"], json!(rows));
+        assert_eq!(r.detail["pids"].as_array().unwrap().len(), 15);
+        let note = r.note().unwrap();
+        assert!(note.len() <= NOTE_MAX);
+        assert!(note.contains("pid 30 (ppid 1)") && note.contains(" more."));
+        assert!(note.ends_with(&format!(
+            "run `git-strata rm --session {}` yourself.",
+            sid()
+        )));
     }
 
     #[test]
