@@ -18,9 +18,9 @@
   "dependencies": {
     "@ant-design/icons": "^6.3.4",
     "@tailwindcss/postcss": "^4.3.5",
-    "@tanstack/react-query": "^5.108.9",
+    "@tanstack/react-query": "^5.109.0",
     "@tauri-apps/api": "^2.13.0",
-    "antd": "^6.7.4",
+    "antd": "^6.7.5",
     "next": "^16.5.3",
     "postcss": "^8.5.35",
     "react": "^19.3.1",
@@ -35,7 +35,7 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
-    "oxlint": "^1.99.0",
+    "oxlint": "^1.100.0",
     "prettier": "^3.10.3",
     "typescript": "~7.0.2"
   }
