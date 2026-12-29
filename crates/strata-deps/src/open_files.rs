@@ -1,13 +1,14 @@
 //! Open files under a directory (§5.11): fds, mapped regions and cwd/root of
 //! every same-uid process, through libproc.
 
+use std::collections::BTreeMap;
 use std::ffi::CStr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use strata_types::{Code, StrataError};
 
 use crate::Result;
@@ -21,6 +22,9 @@ pub struct OpenFile {
     /// Absolute path of the held file or directory, as the kernel reports it.
     pub path: PathBuf,
     pub hold: Hold,
+    /// The wire value and the move policy keep treating both directories as `Cwd`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,39 +185,20 @@ fn all_pids() -> Result<Vec<i32>> {
     }
 }
 
-/// Each entry records the path, kind of hold and close-on-exec flag.
+/// Keep the kernel's directory slots distinct even when both paths coincide.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Observed {
+    Cwd,
+    Root,
+    Fd { cloexec: bool },
+    Mapped,
+}
+
+type Holds = Vec<(Vec<u8>, Observed)>;
+
 /// A scan returns `None` when the process is gone or inaccessible.
-type Holds = Vec<(Vec<u8>, Hold, bool)>;
-
-fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
-    let mut out = Vec::new();
+fn descriptors(pid: i32) -> Result<Option<Vec<libc::proc_fdinfo>>> {
     let skip = |e: i32| e == libc::ESRCH || e == libc::EPERM;
-
-    // cwd and root directory.
-    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
-    // SAFETY: buffer is a proc_vnodepathinfo.
-    let n = unsafe {
-        libc::proc_pidinfo(pid, libc::PROC_PIDVNODEPATHINFO, 0, &mut vpi as *mut _ as *mut libc::c_void, size)
-    };
-    if n <= 0 {
-        match errno() {
-            libc::ESRCH => return Ok(None),
-            // No cwd to report (`vpi` is still zero), but the process may hold other files.
-            // ENOENT: the cwd went away with its volume (ejected by force) and stays gone.
-            // EPERM: it is protected from us, or this is another user's process, which the
-            // list of descriptors below refuses as well.
-            libc::ENOENT | libc::EPERM => {}
-            e => return Err(scan_error("PROC_PIDVNODEPATHINFO", pid, e)),
-        }
-    }
-    for p in [vip_path(&vpi.pvi_cdir), vip_path(&vpi.pvi_rdir)] {
-        if !p.is_empty() && keep(p) {
-            out.push((p.to_vec(), Hold::Cwd, false));
-        }
-    }
-
-    // File descriptors.
     // SAFETY: a null buffer asks for the needed size.
     let need = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
     // The size always includes some spare room, so 0 is a failure.
@@ -242,6 +227,49 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
         return Err(scan_error("PROC_PIDLISTFDS", pid, e));
     }
     fds.truncate(got as usize / entry);
+    Ok(Some(fds))
+}
+
+fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
+    let mut out = Vec::new();
+
+    // cwd and root directory.
+    let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+    // SAFETY: buffer is a proc_vnodepathinfo.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut vpi as *mut _ as *mut libc::c_void,
+            size,
+        )
+    };
+    if n <= 0 {
+        match errno() {
+            libc::ESRCH => return Ok(None),
+            // No cwd to report (`vpi` is still zero), but the process may hold other files.
+            // ENOENT: the cwd went away with its volume (ejected by force) and stays gone.
+            // EPERM: it is protected from us, or this is another user's process, which the
+            // list of descriptors below refuses as well.
+            libc::ENOENT | libc::EPERM => {}
+            e => return Err(scan_error("PROC_PIDVNODEPATHINFO", pid, e)),
+        }
+    }
+    for (p, kind) in [
+        (vip_path(&vpi.pvi_cdir), Observed::Cwd),
+        (vip_path(&vpi.pvi_rdir), Observed::Root),
+    ] {
+        if !p.is_empty() && keep(p) {
+            out.push((p.to_vec(), kind));
+        }
+    }
+
+    // File descriptors.
+    let Some(fds) = descriptors(pid)? else {
+        return Ok(None);
+    };
     for fd in fds.iter().filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32) {
         let mut info: VnodeFdInfoWithPath = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<VnodeFdInfoWithPath>() as i32;
@@ -277,11 +305,8 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
         }
         let p = vip_path(&info.pvip);
         if !p.is_empty() && keep(p) {
-            out.push((
-                p.to_vec(),
-                Hold::Fd,
-                info.pfi.fi_status & PROC_FP_CLEXEC != 0,
-            ));
+            let cloexec = info.pfi.fi_status & PROC_FP_CLEXEC != 0;
+            out.push((p.to_vec(), Observed::Fd { cloexec }));
         }
     }
 
@@ -299,7 +324,7 @@ fn holds_of(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>> {
         }
         let p = vip_path(&r.prp_vip);
         if !p.is_empty() && keep(p) {
-            out.push((p.to_vec(), Hold::Mapped, false));
+            out.push((p.to_vec(), Observed::Mapped));
         }
         let next = r.prp_prinfo.pri_address.saturating_add(r.prp_prinfo.pri_size);
         if next <= addr {
@@ -335,7 +360,8 @@ fn checked_holds(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>
     let Some(mut holds) = holds_of(pid, keep)? else {
         return Ok(None);
     };
-    if pid != own_pid() && holds.iter().any(|h| h.2) {
+    let cloexec = |h: &(Vec<u8>, Observed)| h.1 == Observed::Fd { cloexec: true };
+    if pid != own_pid() && holds.iter().any(cloexec) {
         match process_info(pid) {
             Err(libc::ESRCH) => return Ok(None),
             Ok(info) if info.pbi_ppid as i32 == own_pid() => {
@@ -344,7 +370,7 @@ fn checked_holds(pid: i32, keep: &dyn Fn(&[u8]) -> bool) -> Result<Option<Holds>
                     // child's own descriptors, including new CLOEXEC ones.
                     return holds_of(pid, keep);
                 }
-                holds.retain(|h| !h.2);
+                holds.retain(|h| !cloexec(h));
             }
             // Uncertain parentage is no reason to discard an observed hold.
             _ => {}
@@ -377,6 +403,284 @@ fn command_of(pid: i32) -> String {
         }
     }
     format!("pid {pid}")
+}
+
+// Keep complete arguments or fall back to the process name. These limits
+// apply to the optional metadata, never to the holds that block removal.
+const MAX_ARGV_BYTES: usize = 16 * 1024;
+const MAX_ARGS: usize = 256;
+const ARGV_BUDGET: usize = 128 * 1024;
+
+/// XNU's exec_extract_strings pads the saved path to the next pointer
+/// boundary. Skipping *all* NULs would skip an empty argv[0] too, reading
+/// into the environment even if the loop stops after exactly argc strings.
+fn parse_argv(buf: &[u8]) -> Option<Vec<String>> {
+    let (argc, bytes) = buf.split_first_chunk::<4>()?;
+    let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
+    if !(1..=MAX_ARGS).contains(&argc) {
+        return None;
+    }
+    let end = CStr::from_bytes_until_nul(bytes)
+        .ok()?
+        .to_bytes_with_nul()
+        .len();
+    let start = end.next_multiple_of(size_of::<usize>());
+    if end == 1 || bytes.get(end..start)?.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut rest = &bytes[start..bytes.len().min(start + MAX_ARGV_BYTES)];
+    let mut argv = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        let arg = CStr::from_bytes_until_nul(rest).ok()?;
+        rest = &rest[arg.to_bytes_with_nul().len()..];
+        argv.push(arg.to_string_lossy().into_owned());
+    }
+    if argv[0].is_empty() || argv[0].contains('=') || private_value(&argv[0]) {
+        return None;
+    }
+    redact_argv(&mut argv);
+    Some(argv)
+}
+
+// Userinfo, paths, queries and fragments can all contain credentials. Hide
+// the whole argument even for multiple URLs or a URL embedded in an option.
+fn private_value(arg: &str) -> bool {
+    const TOKEN_PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+        "sk-",
+        "sk_live_",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "eyJ",
+    ];
+    arg.contains("://")
+        || arg
+            .split_once('@')
+            .is_some_and(|(user, _)| user.contains(':'))
+        || arg.contains("-----BEGIN ")
+        || arg
+            .split(|c: char| c.is_whitespace() || "=:\"',".contains(c))
+            .any(|word| TOKEN_PREFIXES.iter().any(|prefix| word.starts_with(prefix)))
+}
+
+/// Mask before serialization, including the session audit and stored notes.
+fn redact_argv(argv: &mut [String]) {
+    const CREDENTIALS: &[&str] = &[
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "secret",
+        "api-key",
+        "api_key",
+        "apikey",
+        "access-key",
+        "access_key",
+        "private-key",
+        "private_key",
+        "authorization",
+        "bearer",
+        "cookie",
+        "credential",
+        "proxy-user",
+    ];
+    let Some((program, args)) = argv.split_first_mut() else {
+        return;
+    };
+    let short = match program
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('-')
+    {
+        "curl" => "uUbHdFx",
+        "sshpass" | "mysql" | "mysqldump" | "mariadb" => "p",
+        "docker" | "podman" => "pe",
+        "redis-cli" => "a",
+        "sh" | "bash" | "zsh" | "ksh" | "dash" | "fish" | "csh" | "tcsh" => "c",
+        _ => "",
+    };
+    let mut hide_next = false;
+    for arg in args {
+        let lower = arg.to_ascii_lowercase();
+        let option = lower
+            .trim_start_matches('-')
+            .split(['=', ':'])
+            .next()
+            .unwrap_or_default();
+        let sensitive = CREDENTIALS.iter().any(|key| lower.contains(key))
+            || (arg.starts_with('-')
+                && matches!(
+                    option,
+                    "auth"
+                        | "pass"
+                        | "pwd"
+                        | "user"
+                        | "key"
+                        | "header"
+                        | "jwt"
+                        | "env"
+                        | "setenv"
+                        | "osetenv"
+                        | "oproxycommand"
+                ));
+        // Short options may be bundled (-su) or have an attached value (-pVALUE).
+        let short_value = arg
+            .strip_prefix('-')
+            .filter(|s| !s.starts_with('-'))
+            .and_then(|s| s.split_once(|c: char| short.contains(c)))
+            .map(|(_, value)| value);
+        let inline = arg.contains(['=', ':']) || arg.contains(char::is_whitespace);
+        let hide = hide_next
+            || private_value(arg)
+            || (!arg.starts_with('-') && arg.contains('='))
+            || (sensitive && inline)
+            || short_value.is_some_and(|value| !value.is_empty());
+        // Even a hidden word may introduce another value, e.g. --auth Bearer VALUE.
+        hide_next = short_value == Some("")
+            || matches!(lower.as_str(), "basic" | "bearer")
+            || (sensitive && ((!inline && arg.starts_with('-')) || arg.ends_with(':')));
+        if hide {
+            *arg = "[redacted]".into();
+        }
+    }
+}
+
+fn argv_of(pid: i32, budget: &mut usize) -> Option<Value> {
+    if *budget == 0 {
+        return None;
+    }
+    // SAFETY: sysconf takes a selector only.
+    let cap = usize::try_from(unsafe { libc::sysconf(libc::_SC_ARG_MAX) }).ok()?;
+    let mut buf = vec![0u8; cap];
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: mib and buf live through this read, with their actual lengths.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // With a short buffer XNU can return a suffix of the strings area.
+    if rc != 0 || len >= cap {
+        return None;
+    }
+    let argv = parse_argv(&buf[..len])?;
+    // Charge the actual JSON size, including escaping and replacement characters.
+    *budget = budget.checked_sub(serde_json::to_vec(&argv).ok()?.len())?;
+    Some(Value::from(argv))
+}
+
+/// The relevant fields of Darwin's socket_fdinfo (sys/proc_info.h). The
+/// protocol union's TCP arm starts with in_sockinfo, then tcpsi_state.
+#[repr(C)]
+struct SocketFdInfo {
+    _file: ProcFileInfo,
+    _stat: libc::vinfo_stat,
+    _socket_fields: [u8; 96],
+    soi_kind: i32,
+    _reserved: u32,
+    _insi_fport: i32,
+    insi_lport: i32,
+    _rest_of_in_sockinfo: [u8; 72],
+    tcpsi_state: i32,
+    _rest_of_union: [u8; 444],
+}
+
+const _: () = assert!(std::mem::size_of::<SocketFdInfo>() == 792);
+
+/// Best effort, only for a daemonized cwd holder. A disappeared descriptor
+/// cannot undo a hold already seen by the removal guard.
+fn tcp_listeners(pid: i32) -> Vec<u16> {
+    const PROC_PIDFDSOCKETINFO: i32 = 3;
+    const SOCKINFO_TCP: i32 = 2;
+    const TSI_S_LISTEN: i32 = 1;
+    let Ok(Some(fds)) = descriptors(pid) else {
+        return Vec::new();
+    };
+    let mut ports = Vec::new();
+    for fd in fds
+        .iter()
+        .filter(|f| f.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32)
+    {
+        // SAFETY: the structure contains only integers and byte arrays.
+        let mut info: SocketFdInfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as i32;
+        // SAFETY: info is a full socket_fdinfo buffer.
+        let n = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                fd.proc_fd,
+                PROC_PIDFDSOCKETINFO,
+                (&raw mut info).cast(),
+                size,
+            )
+        };
+        if n == size && info.soi_kind == SOCKINFO_TCP && info.tcpsi_state == TSI_S_LISTEN {
+            let port = u16::from_be(info.insi_lport as u16);
+            if port != 0 && !ports.contains(&port) {
+                ports.push(port);
+                if ports.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports
+}
+
+/// The refusal's `detail.open`. Keep every old row, grouped by PID across
+/// roots. Read process metadata once per holder and put potentially long argv
+/// only on its first row. Ordinary scans, including idle checks, pay no cost.
+pub fn open_file_details(files: &[OpenFile], whole_session: bool) -> Vec<Value> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for file in files {
+        groups.entry(file.pid).or_default().push(file);
+    }
+    let mut open = Vec::with_capacity(files.len());
+    let mut budget = ARGV_BUDGET;
+    for (pid, group) in groups {
+        let ppid = process_parent(pid);
+        let cwd_only = group.iter().all(|h| h.hold == Hold::Cwd && !h.root);
+        for (i, h) in group.iter().enumerate() {
+            let kind = match h.hold {
+                Hold::Cwd if h.root => "root",
+                Hold::Cwd => "cwd",
+                Hold::Fd => "fd",
+                Hold::Mapped => "mmap",
+            };
+            let mut row = json!({ "pid": pid, "ppid": ppid, "command": h.command,
+                "hold": h.hold, "kind": kind, "path": h.path.to_string_lossy() });
+            if h.root {
+                row["root"] = json!(true);
+            }
+            if i == 0 {
+                if let Some(argv) = argv_of(pid, &mut budget) {
+                    row["argv"] = argv;
+                }
+                if whole_session && cwd_only && ppid == Some(1) {
+                    row["tcp_ports"] = json!(tcp_listeners(pid));
+                }
+            }
+            open.push(row);
+        }
+    }
+    open
 }
 
 /// Every open file under `dir` (§5.11).
@@ -431,7 +735,7 @@ pub(crate) fn scan(dirs: &[&Path]) -> Result<Vec<Result<Vec<OpenFile>>>> {
             continue;
         }
         let command = command_of(pid);
-        for (path, hold, _) in holds {
+        for (path, observed) in holds {
             for (i, c) in &active {
                 if is_under(&path, c)
                     && let Ok(v) = &mut results[*i]
@@ -440,15 +744,27 @@ pub(crate) fn scan(dirs: &[&Path]) -> Result<Vec<Result<Vec<OpenFile>>>> {
                         pid,
                         command: command.clone(),
                         path: PathBuf::from(std::ffi::OsStr::from_bytes(&path)),
-                        hold,
+                        hold: match observed {
+                            Observed::Fd { .. } => Hold::Fd,
+                            Observed::Mapped => Hold::Mapped,
+                            Observed::Cwd | Observed::Root => Hold::Cwd,
+                        },
+                        root: observed == Observed::Root,
                     });
                 }
             }
         }
     }
     for v in results.iter_mut().flatten() {
-        v.sort_by(|a, b| (a.pid, &a.path, hold_rank(a.hold)).cmp(&(b.pid, &b.path, hold_rank(b.hold))));
-        v.dedup_by(|a, b| a.pid == b.pid && a.path == b.path && a.hold == b.hold);
+        v.sort_by(|a, b| {
+            (a.pid, &a.path, hold_rank(a.hold), a.root).cmp(&(
+                b.pid,
+                &b.path,
+                hold_rank(b.hold),
+                b.root,
+            ))
+        });
+        v.dedup();
     }
     Ok(results)
 }
@@ -468,6 +784,162 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    fn procargs(args: &[&str]) -> Vec<u8> {
+        let mut buf = (args.len() as i32).to_ne_bytes().to_vec();
+        // The saved path, including its NUL, is padded to a pointer boundary.
+        buf.extend_from_slice(b"/bin/app\0\0\0\0\0\0\0\0");
+        for arg in args {
+            buf.extend_from_slice(arg.as_bytes());
+            buf.push(0);
+        }
+        buf.extend_from_slice(b"UNRELATED=value\0");
+        buf
+    }
+
+    #[test]
+    fn argv_stops_before_the_environment_and_preserves_argument_boundaries() {
+        let mut buf = procargs(&["app", "two words", "", "last"]);
+        assert_eq!(parse_argv(&buf).unwrap(), ["app", "two words", "", "last"]);
+        let truncated = buf.len() - b"\0UNRELATED=value\0".len();
+        assert_eq!(parse_argv(&buf[..truncated]), None);
+        assert_eq!(parse_argv(&buf[..3]), None);
+        buf[..4].copy_from_slice(&(-1_i32).to_ne_bytes());
+        assert_eq!(parse_argv(&buf), None);
+    }
+
+    #[test]
+    fn empty_argv_zero_cannot_shift_the_environment_into_the_reply() {
+        for args in [&["", "ordinary"][..], &["", "", "ordinary"], &[], &[""]] {
+            assert!(parse_argv(&procargs(args)).is_none());
+        }
+    }
+
+    #[test]
+    fn oversized_argv_falls_back_to_the_process_name() {
+        assert!(parse_argv(&procargs(&["app", &"x".repeat(65536)])).is_none());
+        assert!(parse_argv(&procargs(&["app"; 1024])).is_none());
+        let mut budget = ARGV_BUDGET;
+        let argv = argv_of(own_pid(), &mut budget).unwrap();
+        assert_eq!(ARGV_BUDGET - budget, argv.to_string().len());
+        let mut left = 1;
+        assert!(argv_of(own_pid(), &mut left).is_none());
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn sensitive_arguments_are_masked_before_json_or_display() {
+        for args in [
+            &["app", "--auth", "fixture-private"][..],
+            &["app", "--access_key", "fixture-private"],
+            &["app", "--pwd=fixture-private"],
+            &["app", "--jwt", "fixture-private"],
+            &["app", "--password", "--token", "fixture-private"],
+            &["app", "--apiKey=fixture-private"],
+            &["app", "Authorization:", "Bearer", "fixture-private"],
+            &["env", "OTHER=fixture-private", "app"],
+            &["app", "--env=NAME=fixture-private"],
+            &["ssh", "-oSetEnv=NAME=fixture-private", "server"],
+            &["docker", "run", "-eNAME=fixture-private", "image"],
+            &["curl", "name:fixture-private@host/path"],
+            &["curl", "-su", "name:fixture-private"],
+            &["curl", "--proxy-user", "name:fixture-private"],
+            &["curl", "-H", "X-Custom: fixture-private"],
+            &["curl", "-bfixture-private"],
+            &["sh", "-lc", "curl -u name:fixture-private host"],
+            &[
+                "app",
+                "https://host/hook/fixture-private?sig=fixture-private",
+            ],
+            &["app", "ghp_fixture-private"],
+            &["app", "--config=sk-fixture-private"],
+            &["app", "https://a@host/ https://fixture-private@other/"],
+            &["app", "postgres://name:fixture-private@host/db"],
+        ] {
+            let argv = parse_argv(&procargs(args)).unwrap();
+            assert!(!json!(argv).to_string().contains("fixture-private"));
+        }
+        assert!(parse_argv(&procargs(&["https://user@host/", "a"])).is_none());
+    }
+
+    #[test]
+    fn ordinary_ssh_arguments_are_preserved_for_forwarding_hints() {
+        let ssh = [
+            "/usr/bin/ssh",
+            "-l",
+            "user",
+            "-p",
+            "2222",
+            "-fNL",
+            "13306:task-db:3306",
+            "host",
+        ];
+        assert_eq!(parse_argv(&procargs(&ssh)).unwrap(), ssh);
+    }
+
+    #[test]
+    fn argv_redacts_credentials_before_the_refusal_is_serialized() {
+        let buf = procargs(&[
+            "app",
+            "--password",
+            "dummy",
+            "--token=dummy",
+            "https://dummy@host/",
+        ]);
+        assert_eq!(
+            parse_argv(&buf).unwrap(),
+            [
+                "app",
+                "--password",
+                "[redacted]",
+                "[redacted]",
+                "[redacted]"
+            ]
+        );
+        let buf = procargs(&["ssh", "-p", "2222"]);
+        assert_eq!(parse_argv(&buf).unwrap(), ["ssh", "-p", "2222"]);
+        let buf = procargs(&["sshpass", "-p", "dummy"]);
+        assert_eq!(parse_argv(&buf).unwrap(), ["sshpass", "-p", "[redacted]"]);
+        let mut argv = ["app".into(), "https://a@host/ https://b@other/".into()];
+        redact_argv(&mut argv);
+        assert_eq!(argv[1], "[redacted]");
+    }
+
+    #[test]
+    fn only_tcp_listeners_contribute_their_local_ports() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let ports = tcp_listeners(own_pid());
+        assert!(ports.contains(&addr.port()));
+        assert!(!ports.contains(&client.local_addr().unwrap().port()));
+    }
+
+    #[test]
+    fn refusal_keeps_legacy_rows_and_distinguishes_root_from_cwd() {
+        let file: OpenFile = serde_json::from_value(json!({
+            "pid": own_pid(), "command": "test", "path": "/session", "hold": "Cwd"
+        }))
+        .unwrap();
+        let root = OpenFile {
+            root: true,
+            ..file.clone()
+        };
+        let rows = open_file_details(&[file, root], true);
+        assert_eq!(rows[0]["kind"], "cwd");
+        assert_eq!(rows[1]["kind"], "root");
+        assert!(
+            serde_json::from_value::<OpenFile>(rows[1].clone())
+                .unwrap()
+                .root
+        );
+        for row in &rows {
+            assert_eq!(row["hold"], "Cwd");
+            assert_eq!(row["ppid"], process_parent(own_pid()).unwrap());
+        }
+        assert!(rows[0]["argv"].is_array());
+        assert!(rows[1].get("argv").is_none());
+    }
 
     fn has_descriptors(pid: i32) -> bool {
         let mut fd: libc::proc_fdinfo = unsafe { std::mem::zeroed() };
@@ -522,7 +994,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
 
-        let want = Ok(Some(vec![(c.to_vec(), Hold::Cwd, false)]));
+        let want = Ok(Some(vec![(c.to_vec(), Observed::Cwd)]));
         for (e, holds) in after {
             assert_eq!(holds, want, "after errno {e}");
         }

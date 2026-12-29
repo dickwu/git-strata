@@ -39,7 +39,9 @@ pub use inputs::{
     InputRecord, hash_records, input_records, inputs_hash, is_input, is_input_folded,
     nested_seed_caches, platform, set_id, toolchain,
 };
-pub use open_files::{Hold, OpenFile, open_files, open_files_many, process_parent};
+pub use open_files::{
+    Hold, OpenFile, open_file_details, open_files, open_files_many, process_parent,
+};
 pub use proposal::{
     ChainState, Proposal, ProposalOrigin, ProposalState, ProposeArgs, PublishChain, get_proposal,
     main_tip, main_tip_of, observe_main, observe_main_locked, open_proposals, propose,

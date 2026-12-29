@@ -453,6 +453,9 @@ pub struct OpenFile {
     /// 被持有的文件或目录的绝对路径，按内核报告的写法。
     pub path: PathBuf,
     pub hold: Hold,
+    /// 根目录仍归入 Cwd。只有根目录才序列化这个字段。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub root: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -466,6 +469,7 @@ pub enum Hold {
 }
 
 pub fn open_files(dir: &Path) -> Result<Vec<OpenFile>>;
+pub fn open_file_details(files: &[OpenFile], whole_session: bool) -> Vec<serde_json::Value>;
 
 // ---- 测试注入口 ----
 /// 只在测试里打开（module-rulings Addendum 4"Test seams"），从不编进发行版。
@@ -935,7 +939,9 @@ the self-locking convenience API.
      [实现时补的决定]（2026-12-23）一个描述符都没有的进程，`PROC_PIDLISTFDS` 也返回 0，和失败时一样；只有失败才设 errno，成功时 errno 保持前一次调用留下的值。所以调用之前先把 errno 清零：返回 0 而 errno 仍是 0，就是空列表，照常看它的 cwd 与映射段。修之前读到的是旧值：22（扫前一个进程的映射段，到头时总是留下它）使整个扫描返回 `Unknown`；1 或 3（前面跳过了一个进程）使这个进程连同它的 cwd 与映射段被悄悄跳过。测试：`a_process_without_descriptors_is_no_failure_and_its_cwd_counts`。
    - 从地址 0 开始，逐段调用 `proc_pidinfo(PROC_PIDREGIONPATHINFO, 地址)`，带 vnode 路径、且路径在 C 下的段记 `Mapped`。dlopen 加载的 `.node` 原生模块不占 fd，只能这样看到。
 4. "在 C 下"的定义：路径等于 C，或者以 `C + "/"` 开头，按字节比较。两边都来自内核，大小写一致。`node_modules2/x` 不算在 `node_modules` 下。
-5. 按 (pid, path, hold) 去重，按 (pid, path) 排序，用 `proc_name` 填 command。
+5. 我按 (pid, path, hold, root) 去重并排序，用 `proc_name` 填 `command`。即使 cwd 和根目录重合，也分别保留。两者的 `hold` 仍为 `Cwd`，只有根目录带 `root: true`。
+6. 发生拒绝时，我用 `open_file_details` 按 pid 汇总命中项，每个进程只补查一次父 pid 和参数。我按指针宽度计算 `KERN_PROCARGS2` 中路径后的填充，只取 argc 个参数。首参数为空、数据不完整、超过 256 个参数或 16 KiB 时，我退回进程名。写入前我遮盖含 URL 的参数、常见凭据和环境赋值。每份明细的 `argv` 数组序列化后合计最多 128 KiB，超出时保留该进程名和全部持有记录。父 pid 不可读时填 null。
+7. 仅在检查整个会话、父 pid 为 1 且只持有 cwd 时，我用 `PROC_PIDFDSOCKETINFO` 查最多三个不同的本地 TCP 监听端口。普通扫描不查参数和端口。补充信息读不到也不影响拒绝。
 
 [我的决定] 用 libproc 扫 fd、映射段与 cwd；枚举失败返回错误，不返回空列表。局限：别的 uid 的进程，以及受系统保护的单个文件，看不到；dev server 都以用户身份运行，满足需要。`plan_rollout` 用的批量形式扫描一次进程，同时对多个目录前缀做匹配。
 
