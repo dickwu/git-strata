@@ -1,17 +1,20 @@
 //! All five documents use the same publication path. A manifest is never
 //! overwritten from a caller's snapshot: take the lock, then read it afresh.
 
-use std::fs::{self, File, OpenOptions, Permissions, TryLockError};
+use std::ffi::CString;
+use std::fs::{self, File, Metadata, OpenOptions, Permissions, TryLockError};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
 use strata_types::{Code, RunId, StrataError};
 
-use crate::file::invalid;
+use crate::file::{check_limit, invalid};
 use crate::{
     CandidateVersion, HandoffFile, Layout, Manifest, Result, ReviewRequest, ReviewVerdict,
     StepInput, StepVerdict,
@@ -20,6 +23,176 @@ use crate::{
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const FILE_MODE: u32 = 0o600;
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A consistent copy of the five documents used to inspect a strict run.
+/// The flow crate owns the two flow schemas. Neither the descriptors nor
+/// the locks escape the read, and the private contents have no Debug impl.
+pub struct FlowSnapshot<R> {
+    pub run: R,
+    pub manifest: Manifest,
+    pub resolved: Vec<u8>,
+    pub request: ReviewRequest,
+    pub verdict: ReviewVerdict,
+}
+
+fn changed() -> StrataError {
+    StrataError::new(Code::Drift, "handoff snapshot changed")
+        .with_detail(json!({"reason": "handoff_changed"}))
+}
+
+/// Hold each inode until the last recheck, including both locks. A writer
+/// can atomically replace a name without changing the old open file.
+struct Source {
+    path: PathBuf,
+    file: File,
+    meta: Metadata,
+}
+
+impl Source {
+    fn root(path: &Path) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(invalid("handoff_run", "expected an absolute data root"));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_CLOEXEC)
+            .open(path)
+            .map_err(io_error)?;
+        Self::pin(path, file)
+    }
+
+    fn pin(path: &Path, file: File) -> Result<Self> {
+        let meta = file.metadata().map_err(io_error)?;
+        // SAFETY: geteuid takes no arguments.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 {
+            return Err(invalid("handoff_run", "unsafe handoff source"));
+        }
+        let source = Self {
+            path: path.to_owned(),
+            file,
+            meta,
+        };
+        source.check()?;
+        Ok(source)
+    }
+
+    fn entry(&self, path: &Path) -> Result<(CString, libc::stat)> {
+        let name = path.file_name().ok_or_else(changed)?;
+        let name = CString::new(name.as_bytes()).map_err(|_| changed())?;
+        let mut entry = std::mem::MaybeUninit::uninit();
+        // SAFETY: the name is a single terminated component. fstatat
+        // initializes the output on success. Reject devices before opening.
+        if unsafe {
+            libc::fstatat(
+                self.file.as_raw_fd(),
+                name.as_ptr(),
+                entry.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            return Err(io_error(io::Error::last_os_error()));
+        }
+        Ok((name, unsafe { entry.assume_init() }))
+    }
+
+    fn dir(&self, path: &Path) -> Result<Self> {
+        self.child(path, true)
+    }
+
+    fn file(&self, path: &Path) -> Result<Self> {
+        self.child(path, false)
+    }
+
+    fn child(&self, path: &Path, directory: bool) -> Result<Self> {
+        let (name, entry) = self.entry(path)?;
+        let kind = if directory {
+            libc::S_IFDIR
+        } else {
+            libc::S_IFREG
+        };
+        if entry.st_mode & libc::S_IFMT != kind
+            || entry.st_dev as u64 != self.meta.dev()
+            || (!directory && entry.st_nlink != 1)
+        {
+            return Err(invalid("handoff_run", "invalid handoff snapshot source"));
+        }
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK
+            | libc::O_NOFOLLOW
+            | if directory { libc::O_DIRECTORY } else { 0 };
+        // SAFETY: openat borrows the pinned parent and the component above.
+        let fd = unsafe { libc::openat(self.file.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io_error(io::Error::last_os_error()));
+        }
+        // SAFETY: openat returned a new descriptor owned by this function.
+        let source = Self::pin(path, unsafe { File::from_raw_fd(fd) })?;
+        source.check_entry(&entry)?;
+        Ok(source)
+    }
+
+    fn check_entry(&self, entry: &libc::stat) -> Result<()> {
+        if self.meta.ino() != entry.st_ino || self.meta.dev() != entry.st_dev as u64 {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn check(&self) -> Result<()> {
+        // Check the actual spelling and attachment, even on case-insensitive
+        // APFS. Directory timestamps can change for unrelated runs.
+        let mut actual = [0u8; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH writes at most PATH_MAX bytes into this buffer.
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GETPATH, actual.as_mut_ptr()) } != 0
+            || actual.split(|b| *b == 0).next() != Some(self.path.as_os_str().as_bytes())
+        {
+            return Err(changed());
+        }
+        let now = self.file.metadata().map_err(io_error)?;
+        if now.nlink() == 0
+            || now.mode() != self.meta.mode()
+            || now.uid() != self.meta.uid()
+            || (now.is_file()
+                && (now.nlink() != 1
+                    || now.len() != self.meta.len()
+                    || now.ctime() != self.meta.ctime()
+                    || now.ctime_nsec() != self.meta.ctime_nsec()
+                    || now.mtime() != self.meta.mtime()
+                    || now.mtime_nsec() != self.meta.mtime_nsec()))
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+
+    fn lock(&self, path: &Path) -> Result<Self> {
+        let source = self.file(path)?;
+        source.file.try_lock_shared().map_err(|e| match e {
+            TryLockError::WouldBlock => StrataError::new(Code::Busy, "handoff snapshot is locked")
+                .with_detail(json!({"reason": "handoff_locked"})),
+            TryLockError::Error(e) => io_error(e),
+        })?;
+        Ok(source)
+    }
+
+    fn bytes(&self, limit: usize) -> Result<Vec<u8>> {
+        let len = self.meta.len() as usize;
+        check_limit("handoff_size", "file", len, limit)?;
+        let mut bytes = vec![0; len];
+        self.file.read_exact_at(&mut bytes, 0).map_err(io_error)?;
+        self.check()?;
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return Err(invalid("handoff_schema", "expected a handoff object"));
+        }
+        Ok(bytes)
+    }
+
+    fn document<T: HandoffFile>(&self) -> Result<T> {
+        T::decode(&self.bytes(T::MAX_BYTES)?)
+    }
+}
 
 /// Use the same error mapping for caller-managed handoff directories and files.
 pub fn io_error(e: io::Error) -> StrataError {
@@ -36,6 +209,73 @@ pub fn io_error(e: io::Error) -> StrataError {
 }
 
 impl Layout {
+    /// Probe only run.json before taking any lock. The caller selects the
+    /// final review slot from a terminal candidate, or declines the read.
+    /// Take existing locks in prune order, without waiting or writing a PID.
+    /// Keep `inspect` local to the supplied documents. I discard its result
+    /// if a source changed and drop both locks before returning to the caller.
+    pub fn with_flow_snapshot<R: HandoffFile, T>(
+        &self,
+        select: impl FnOnce(&R) -> Result<Option<(u8, String)>>,
+        inspect: impl FnOnce(FlowSnapshot<R>) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let parent = self.run_dir().parent().ok_or_else(changed)?;
+        let root = Source::root(parent.parent().ok_or_else(changed)?)?;
+        let handoff = root.dir(parent)?;
+        let dir = handoff.dir(self.run_dir())?;
+        let flow = dir.dir(&self.flow())?;
+        let state = flow.file(&self.run_json())?;
+        let limit = R::MAX_BYTES.min(Manifest::MAX_BYTES);
+        let before = state.bytes(limit)?;
+        let run = R::decode(&before)?;
+        let Some((round, scope)) = select(&run)? else {
+            return Ok(None);
+        };
+        let slot = self.review(round, &scope)?;
+        let runner = flow.lock(&self.run_lock())?;
+        let writer = dir.lock(&self.lock())?;
+        if state.bytes(limit)? != before {
+            return Err(changed());
+        }
+
+        let index = dir.file(&self.manifest())?;
+        let manifest = index.document()?;
+        self.check_manifest(&manifest)?;
+        let definition = flow.file(&self.flow().join("resolved.json"))?;
+        let resolved = definition.bytes(Manifest::MAX_BYTES)?;
+        let reviews = dir.dir(&self.reviews())?;
+        let review = reviews.dir(slot.dir())?;
+        let request = review.file(&slot.request())?;
+        let verdict = review.file(&slot.verdict())?;
+        let result = inspect(FlowSnapshot {
+            run,
+            manifest,
+            resolved,
+            request: request.document()?,
+            verdict: verdict.document()?,
+        })?;
+        for (source, parent) in [
+            (&verdict, &review),
+            (&request, &review),
+            (&review, &reviews),
+            (&reviews, &dir),
+            (&definition, &flow),
+            (&index, &dir),
+            (&state, &flow),
+            (&writer, &dir),
+            (&runner, &flow),
+            (&flow, &dir),
+            (&dir, &handoff),
+            (&handoff, &root),
+        ] {
+            let (_, entry) = parent.entry(&source.path)?;
+            source.check_entry(&entry)?;
+            source.check()?;
+        }
+        root.check()?;
+        Ok(Some(result))
+    }
+
     /// Initialize an already-created run once. Refuse to replace even an
     /// unreadable or malformed manifest.
     pub fn create_manifest(&self, manifest: &Manifest) -> Result<()> {

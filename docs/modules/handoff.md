@@ -91,7 +91,7 @@ validation and publication use this same lock. A verdict write creates its
 directory as needed, publishes the verdict first and then the updated manifest.
 Each file is individually atomic, not a two-file transaction: create an exclusive
 same-directory temporary file, write, sync, rename and sync the directory.
-Readers take no lock and see a complete old or new document.
+When I read one document, I see a complete old or new copy without taking a lock.
 
 ### Versioned reviews
 
@@ -109,6 +109,27 @@ A `--from-file` draft must already carry the complete matching version.
 A late writer, an unbound verdict or a draft for a different version gets
 `InvalidInput` / `verdict_schema`. Reading a verdict still returns the document
 as published. The webhook projection omits the evidence.
+
+### Strict flow snapshots
+
+For [completed-flow inspection](flow.md#inspecting-a-completed-strict-flow)
+I use [`Layout::with_flow_snapshot`](../../crates/strata-handoff/src/storage.rs).
+I first read only `flow/run.json`. Once the flow reader selects a terminal
+candidate and its final review slot, I try shared locks on the existing
+`flow/run.lock` and then `.lock` in [prune order](#retention). I never
+wait, create a missing lock, change its permissions or rewrite the PID.
+
+I compare the run bytes again under both locks. I read `manifest.json`,
+`flow/resolved.json` and the selected slot's `request.json` and
+`verdict.json`. I limit the run, definition and manifest to 256 KiB each,
+the request to 64 KiB and the verdict to 2048 bytes. I open each component
+relative to its parent and recheck the pinned directories, locks and files
+before accepting the result. I reject links, replacements and torn reads.
+I never follow paths in the documents or open findings, logs or exports.
+I release both locks before the caller checks delivery or accesses memory.
+
+I accept an open manifest. Closing the manifest alone cannot establish
+completion. Inspection leaves retention and the on-disk formats unchanged.
 
 ## Webhook emit
 

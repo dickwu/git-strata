@@ -30,7 +30,9 @@ use strata_handoff::{
     CandidateVersion, HandoffFile, Input, InputKind, Layout, SCHEMA_VERSION as HANDOFF_SCHEMA,
     StepExpects, StepInput, StepStatus, StepVerdict, StepVerdictStatus, io_error,
 };
-use strata_types::{BlobId, Code, PlanId, RepoName, RunId, SessionId, StrataError, serde_rfc3339};
+use strata_types::{
+    BlobId, Code, PlanId, RepoName, RepoPath, RunId, SessionId, StrataError, serde_rfc3339,
+};
 
 use crate::cutoff::{Clock, Cutoff, CutoffCheck, check_cutoff, step_cutoff};
 use crate::envelope::{HumanGate, Judged, StepError, judge, parse_envelope};
@@ -55,6 +57,33 @@ mod strict;
 
 pub use cancel::{cancel_offline, step_still_running};
 pub use strict::{Plan, PlanState};
+
+/// Private inputs to a separate delivery check. I return no commands,
+/// variables, verdict text, workspace paths or handles into the handoff.
+pub struct CompletedStrict {
+    pub session: SessionId,
+    pub evidence: crate::run::Evidence,
+    pub paths: BTreeMap<RepoName, Vec<RepoPath>>,
+    pub completed_at: SystemTime,
+}
+
+/// Inspect one strict run without driving the runner or consulting a host.
+/// A live or locked run returns Busy. A failed, canceled or superseded
+/// candidate returns None. Missing or inconsistent proof is an error.
+/// Success establishes the final round only. The caller still has to verify
+/// these selectors and trees against the stored plan and its delivery.
+pub fn completed_strict(
+    root: &Path,
+    run: &RunId,
+    session: &SessionId,
+    plan: &PlanId,
+) -> Result<Option<CompletedStrict>> {
+    let layout = Layout::new(root, run.clone());
+    layout.with_flow_snapshot(
+        |file: &RunFile| file.completed_slot(run, session, plan),
+        |snapshot| strict::completed(&layout, snapshot),
+    )
+}
 
 /// How often a busy named lock is asked for again (§4.9).
 pub const LOCK_RETRY: Duration = Duration::from_secs(5);

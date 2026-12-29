@@ -406,3 +406,114 @@ fn the_resolved_flow_is_frozen_once_and_read_back() {
         Code::NoSuchPath
     );
 }
+
+#[test]
+fn strict_inspection_waits_for_completion_without_taking_a_live_lock() {
+    let dir = TempDir::new("probe");
+    let layout = layout(&dir.0);
+    let clock = TestClock::at(2026, 12, 18, 10, 0);
+    let session = strata_types::SessionId::try_from("s-zdlxo47f".to_owned()).unwrap();
+    let plan = "plan-abcdefgh".to_owned().try_into().unwrap();
+    let inspect = || crate::runner::completed_strict(&dir.0, layout.run_id(), &session, &plan);
+    assert_eq!(inspect().err().unwrap().code, Code::NoSuchPath);
+    assert!(!layout.flow().exists());
+
+    let lock = RunLock::acquire(&layout).unwrap();
+    let mut file = new_file(&clock);
+    file.session = Some(session.clone());
+    let mut store = RunStore::create(&layout, &lock, file).unwrap();
+    assert_eq!(inspect().err().unwrap().code, Code::Corrupt, "v1");
+    store.update(&clock, |f| f.schema_version = 2).unwrap();
+    let pending = || {
+        let err = inspect().err().unwrap();
+        assert_eq!(err.code, Code::Busy);
+        assert_eq!(err.detail.unwrap()["reason"], "flow_running");
+        assert!(!layout.lock().exists());
+    };
+    pending();
+    for (state, reason) in [
+        (RunState::WaitingHuman, Some(Reason::NotTty)),
+        (RunState::Queued, None),
+        (RunState::Parked, Some(Reason::Interrupted)),
+    ] {
+        store
+            .transition(
+                &clock,
+                state,
+                reason,
+                TransitionInfo::default(),
+                false,
+                |_| {},
+            )
+            .unwrap();
+        pending();
+    }
+    store
+        .transition(
+            &clock,
+            RunState::Canceled,
+            Some(Reason::Canceled),
+            TransitionInfo::default(),
+            false,
+            |_| {},
+        )
+        .unwrap();
+    assert!(inspect().unwrap().is_none());
+    assert!(!layout.lock().exists());
+}
+
+#[test]
+fn strict_completion_uses_the_transition_time_even_with_a_late_notification() {
+    let dir = TempDir::new("completion");
+    let layout = layout(&dir.0);
+    let clock = TestClock::at(2026, 12, 18, 10, 0);
+    let lock = RunLock::acquire(&layout).unwrap();
+    let mut store = RunStore::create(&layout, &lock, new_file(&clock)).unwrap();
+    let at = clock.now();
+    let seq = store
+        .transition(
+            &clock,
+            RunState::Completed,
+            None,
+            TransitionInfo::default(),
+            false,
+            |f| {
+                f.cursor.phase = Phase::Done;
+            },
+        )
+        .unwrap();
+    assert_eq!(store.file().completed_at().unwrap(), at);
+    clock.set(2026, 12, 18, 11, 0);
+    assert!(
+        store
+            .deliver(&clock, seq, &mut Recorder::default())
+            .unwrap()
+    );
+    assert_ne!(store.file().updated.0, at);
+    assert_eq!(store.file().completed_at().unwrap(), at);
+
+    let changes: [fn(&mut RunFile); 9] = [
+        |f| f.cursor.phase = Phase::Running,
+        |f| f.cursor.pgid = Some(123),
+        |f| {
+            f.wait = Some(crate::run::Wait {
+                reason: Reason::NotTty,
+                gate: None,
+                commands: vec![],
+                proposals: vec![],
+                since: f.created,
+            })
+        },
+        |f| f.transitions[1].from = Some(RunState::Parked),
+        |f| f.transitions[1].reason = Some(Reason::StepFailed),
+        |f| f.transitions[0].to = RunState::Queued,
+        |f| f.transitions[0].seq = 2,
+        |f| f.seq += 1,
+        |f| f.transitions.clear(),
+    ];
+    for (n, change) in changes.into_iter().enumerate() {
+        let mut file = store.file().clone();
+        change(&mut file);
+        assert!(file.completed_at().is_err(), "case {n}");
+    }
+}

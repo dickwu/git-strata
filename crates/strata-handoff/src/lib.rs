@@ -13,7 +13,7 @@ pub use file::{HandoffFile, SCHEMA_VERSION};
 pub use layout::Layout;
 pub use retention::*;
 pub use schema::*;
-pub use storage::io_error;
+pub use storage::{FlowSnapshot, io_error};
 
 pub type Result<T> = std::result::Result<T, strata_types::StrataError>;
 

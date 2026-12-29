@@ -28,7 +28,7 @@ use strata_handoff::{
     CandidateVersion, EVIDENCE_SCHEMA, HandoffFile, Layout, Manifest, StepStatus, Timestamp,
     io_error,
 };
-use strata_types::{Code, RunId, SessionId, StrataError};
+use strata_types::{Code, PlanId, RunId, SessionId, StrataError};
 
 use crate::cutoff::{Clock, LocalDate};
 use crate::envelope::StepError;
@@ -185,6 +185,69 @@ pub struct Prewait {
 }
 
 impl RunFile {
+    /// Select a review only after seeing this locator's terminal strict run.
+    /// In particular, an offer can arrive before the runner saves its plan.
+    pub(crate) fn completed_slot(
+        &self,
+        run: &RunId,
+        session: &SessionId,
+        plan: &PlanId,
+    ) -> Result<Option<(u8, String)>> {
+        if self.schema_version != EVIDENCE_SCHEMA
+            || &self.run_id != run
+            || self.session.as_ref() != Some(session)
+        {
+            return Err(corrupt("expected the selected strict flow run"));
+        }
+        match self.state {
+            RunState::Failed | RunState::Canceled => return Ok(None),
+            RunState::Completed => (),
+            _ => {
+                return Err(StrataError::new(Code::Busy, "the flow has not finished")
+                    .with_detail(json!({"reason": "flow_running"})));
+            }
+        }
+        let e = self
+            .evidence
+            .as_ref()
+            .ok_or_else(|| corrupt("missing final candidate"))?;
+        Ok((&e.version.plan_id == plan).then(|| (e.round, e.scope.clone())))
+    }
+
+    /// The completion time belongs to the durable transition. A later
+    /// notification attempt can change `updated` without changing it.
+    pub(crate) fn completed_at(&self) -> Result<SystemTime> {
+        let invalid = || corrupt("invalid strict flow completion");
+        if self.state != RunState::Completed
+            || self.cursor.phase != Phase::Done
+            || self.cursor.pgid.is_some()
+            || self.wait.is_some()
+            || self
+                .prewait
+                .as_ref()
+                .is_some_and(|p| p.phase != PrewaitPhase::Done)
+            || !self.locks.is_empty()
+            || self.transitions.first().is_none_or(|t| t.seq != 1)
+        {
+            return Err(invalid());
+        }
+        let mut previous = None;
+        for t in &self.transitions {
+            let event = check_transition(t.from, t.to, t.reason).map_err(|_| invalid())?;
+            // Quiet stops omit events. A recorded event must still agree
+            // with the transition, regardless of notification delivery.
+            if t.from != previous || (t.event.is_some() && t.event.as_deref() != event) {
+                return Err(invalid());
+            }
+            previous = Some(t.to);
+        }
+        let last = self.transitions.last().ok_or_else(invalid)?;
+        if last.to != RunState::Completed || last.seq != self.seq {
+            return Err(invalid());
+        }
+        Ok(last.at.0)
+    }
+
     /// The process group of the step recorded as running, if it still has
     /// members. Only the runner that started the group may signal it: the
     /// number can have been reused since.
@@ -576,7 +639,11 @@ pub fn frozen(layout: &Layout) -> Result<Flow> {
     if bytes.len() > Manifest::MAX_BYTES {
         return Err(corrupt("the resolved flow is too large"));
     }
-    serde_json::from_slice(&bytes).map_err(|_| corrupt("the resolved flow is not valid"))
+    decode_frozen(&bytes)
+}
+
+pub(crate) fn decode_frozen(bytes: &[u8]) -> Result<Flow> {
+    serde_json::from_slice(bytes).map_err(|_| corrupt("the resolved flow is not valid"))
 }
 
 /// What `flow/run.lock` says about the process that took the lock last:

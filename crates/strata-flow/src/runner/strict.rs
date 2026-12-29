@@ -2,19 +2,20 @@
 //! Only this prefix may earn evidence. A fix moves the cursor back to test 1
 //! in the same durable write that invalidates the previous round.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::DirBuilder;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
 use serde_json::json;
 use strata_handoff::{
-    CandidateVersion, EVIDENCE_SCHEMA, HandoffFile, RepoVersion, ReviewRequest, ReviewTarget,
-    ReviewVerdict, ReviewVerdictStatus, StepStatus, Workspace, io_error,
+    CandidateVersion, EVIDENCE_SCHEMA, FlowSnapshot, HandoffFile, Layout, RepoVersion,
+    ReviewRequest, ReviewTarget, ReviewVerdict, ReviewVerdictStatus, StepStatus, Workspace,
+    io_error,
 };
-use strata_types::{Code, PlanId, RepoName, StrataError};
+use strata_types::{Code, PlanId, RepoName, SessionId, StrataError};
 
-use super::{Attempted, Runner, StepFailure, record_mut};
+use super::{Attempted, CompletedStrict, Runner, StepFailure, record_mut};
 use crate::envelope::{HumanGate, Judged, StepError};
 use crate::exec::Outcome;
 use crate::run::{
@@ -124,6 +125,131 @@ pub(super) fn next_attempt(file: &RunFile, index: u8) -> u32 {
         .map_or(1, |s| s.attempts.saturating_add(1))
 }
 
+fn candidate_root(layout: &Layout, version: &CandidateVersion) -> PathBuf {
+    layout.flow().join(version.plan_id.as_str())
+}
+
+fn review_target(layout: &Layout, session: &SessionId, version: &CandidateVersion) -> ReviewTarget {
+    let inputs = candidate_root(layout, version).join("inputs");
+    let repos = version
+        .repos
+        .keys()
+        .map(|repo| {
+            (
+                repo.clone(),
+                Workspace {
+                    workspace: inputs.join("src").join(repo.as_str()),
+                },
+            )
+        })
+        .collect();
+    ReviewTarget {
+        session: session.clone(),
+        repos,
+        diff_hint: inputs.join("diff.json").to_string_lossy().into_owned(),
+    }
+}
+
+fn matches_request(layout: &Layout, session: &SessionId, e: &Evidence, r: &ReviewRequest) -> bool {
+    r.run_id == e.run_id
+        && r.round == e.round
+        && r.scope == e.scope
+        && r.version.as_ref() == Some(&e.version)
+        && review_target(layout, session, &e.version) == r.target
+}
+
+fn matches_verdict(
+    saved: Option<&str>,
+    e: &Evidence,
+    v: &ReviewVerdict,
+    status: ReviewVerdictStatus,
+) -> bool {
+    v.status == status
+        && v.run_id == e.run_id
+        && v.round == e.round
+        && v.scope == e.scope
+        && v.version.as_ref() == Some(&e.version)
+        && saved.is_some_and(|text| serde_json::to_string(v).is_ok_and(|s| s == text))
+}
+
+/// Reuse the gate's candidate comparisons. The additional requirements
+/// below apply only to historical evidence, never to a running flow.
+pub(super) fn completed(
+    layout: &Layout,
+    snapshot: FlowSnapshot<RunFile>,
+) -> Result<CompletedStrict> {
+    let invalid = || corrupt("incomplete strict flow evidence");
+    let file = snapshot.run;
+    let completed_at = file.completed_at()?;
+    let flow = crate::run::decode_frozen(&snapshot.resolved)?;
+    if snapshot.manifest.session != file.session
+        || snapshot.manifest.flow.as_ref() != Some(&file.flow)
+        || flow.schema_version != crate::SCHEMA_VERSION
+        || usize::from(file.cursor.step) != flow.steps.len()
+        || file.steps.len() != flow.steps.len()
+        || file.cursor.attempt == 0
+    {
+        return Err(invalid());
+    }
+    check_progress(&flow, &file).map_err(|_| invalid())?;
+    let strict = flow.strict_publish.ok_or_else(invalid)?;
+    let session = file.session.ok_or_else(invalid)?;
+    let evidence = file.evidence.ok_or_else(invalid)?;
+    let review = strict.review_index();
+    let mut names = BTreeSet::new();
+    for (i, (step, record)) in flow.steps.iter().zip(&file.steps).enumerate() {
+        if !names.insert(&step.name)
+            || usize::from(record.index) != i + 1
+            || record.name != step.name
+            || (record.index == file.cursor.step
+                && record.status == StepStatus::Ok
+                && record.attempts != file.cursor.attempt)
+        {
+            return Err(invalid());
+        }
+        if i > review + 1 {
+            // Ordinary tail steps can be skipped. They never earn evidence.
+            if !matches!(record.status, StepStatus::Ok | StepStatus::Skipped)
+                || record.evidence.is_some()
+            {
+                return Err(invalid());
+            }
+            continue;
+        }
+        let reason = record.reason.as_deref();
+        if record.started.is_none()
+            || record.ended.is_none()
+            || (i <= review && !matches!(reason, None | Some("rerun_after_human")))
+            || (i >= review && record.exit.is_some())
+            || (i == review + 1 && reason != Some("plan_done"))
+        {
+            return Err(invalid());
+        }
+    }
+    if (!strict.protects(file.cursor.step) && file.cursor.review_round.is_some())
+        || flow.steps[review]
+            .review_loop
+            .as_ref()
+            .is_none_or(|r| r.max_rounds > 5)
+        || !matches_request(layout, &session, &evidence, &snapshot.request)
+        || !matches_verdict(
+            file.verdict.as_deref(),
+            &evidence,
+            &snapshot.verdict,
+            ReviewVerdictStatus::Approved,
+        )
+        || snapshot.verdict.blocking != 0
+    {
+        return Err(invalid());
+    }
+    Ok(CompletedStrict {
+        session,
+        evidence,
+        paths: strict.paths,
+        completed_at,
+    })
+}
+
 fn drift() -> StrataError {
     StrataError::new(Code::Drift, "the candidate no longer matches its evidence")
         .with_detail(json!({"reason":"candidate_changed"}))
@@ -131,7 +257,7 @@ fn drift() -> StrataError {
 
 impl Runner<'_, '_> {
     pub(super) fn candidate_root(&self, version: &CandidateVersion) -> PathBuf {
-        self.context.layout.flow().join(version.plan_id.as_str())
+        candidate_root(&self.context.layout, version)
     }
 
     fn capture_plan(&mut self) -> Result<Evidence> {
@@ -198,41 +324,23 @@ impl Runner<'_, '_> {
     }
 
     pub(super) fn strict_target(&self, version: &CandidateVersion) -> Result<ReviewTarget> {
-        let inputs = self.candidate_root(version).join("inputs");
-        let repos = version
-            .repos
-            .keys()
-            .map(|repo| {
-                (
-                    repo.clone(),
-                    Workspace {
-                        workspace: inputs.join("src").join(repo.as_str()),
-                    },
-                )
-            })
-            .collect();
-        Ok(ReviewTarget {
-            session: self
-                .file()
-                .session
-                .clone()
-                .ok_or_else(|| corrupt("missing session"))?,
-            repos,
-            diff_hint: inputs.join("diff.json").to_string_lossy().into_owned(),
-        })
+        let session = self
+            .file()
+            .session
+            .as_ref()
+            .ok_or_else(|| corrupt("missing session"))?;
+        Ok(review_target(&self.context.layout, session, version))
     }
 
     pub(super) fn request_matches(&self, e: &Evidence) -> bool {
         let Ok(paths) = self.context.layout.review(e.round, &e.scope) else {
             return false;
         };
-        ReviewRequest::read(&paths.request()).is_ok_and(|r| {
-            r.run_id == e.run_id
-                && r.round == e.round
-                && r.scope == e.scope
-                && r.version.as_ref() == Some(&e.version)
-                && self.strict_target(&e.version).is_ok_and(|t| t == r.target)
-        })
+        let Some(session) = &self.file().session else {
+            return false;
+        };
+        ReviewRequest::read(&paths.request())
+            .is_ok_and(|r| matches_request(&self.context.layout, session, e, &r))
     }
 
     fn recorded_review(&self, e: &Evidence, status: ReviewVerdictStatus) -> bool {
@@ -242,17 +350,7 @@ impl Runner<'_, '_> {
         let Ok(v) = ReviewVerdict::read(&paths.verdict()) else {
             return false;
         };
-        v.status == status
-            && v.run_id == e.run_id
-            && v.round == e.round
-            && v.scope == e.scope
-            && v.version.as_ref() == Some(&e.version)
-            && self
-                .file()
-                .verdict
-                .as_ref()
-                .is_some_and(|saved| serde_json::to_string(&v).as_ref().ok() == Some(saved))
-            && self.request_matches(e)
+        matches_verdict(self.file().verdict.as_deref(), e, &v, status) && self.request_matches(e)
     }
 
     pub(super) fn rewind_tests(&mut self, round: u8) -> Result<()> {

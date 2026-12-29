@@ -164,6 +164,36 @@ The version contains the plan ID, all baseline and candidate tree IDs, and
 the fingerprint of this export. Legacy definitions, runs, requests and
 verdicts remain v1. A v1 verdict cannot approve a strict review.
 
+### Inspecting a completed strict flow
+
+For [project memory](../proposals/project-memory.md#verify-one-result-before-projecting-any-repo)
+I use [`runner::completed_strict`](../../crates/strata-flow/src/runner.rs)
+with the applied data root, run ID, source session and plan ID. I read a
+[handoff snapshot](handoff.md#strict-flow-snapshots) without starting a
+runner, expanding templates, inspecting current workspaces or contacting
+the daemon. I get `Busy` for an unfinished run or a contended lock, and
+`None` for a failed or canceled run or a superseded plan. I treat missing,
+changed or invalid evidence as an error.
+
+I match the manifest, frozen definition and v2 run. I require the last
+step in phase `done`, a legal transition from `running` to `completed`
+and no pending wait or process group. I take the time from that transition
+even if a notification is still pending. A publish followed by a failed
+step earns no record. A completed tail can clear the cursor's review round,
+so I take the final round from the protected evidence.
+
+I reuse the runner's F17 and progress checks. I require real exit-zero
+test attempts, a successful review and a `plan_done` gate for one candidate.
+I compare the request's session, export paths and diff, both v2 versions
+and the saved approval with the same comparisons as the gate. I also
+require zero blockers for memory. If a later step replaced the saved
+verdict, I cannot verify the original approval. I leave the live gate
+unchanged.
+
+I return only the session, frozen path selectors, final evidence and
+completion time. I still need a separate check of the stored plan, claims
+and publish rows to establish delivery.
+
 ### `gate: "deps"` (§4.11)
 
 ```json

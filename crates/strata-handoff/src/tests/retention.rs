@@ -9,7 +9,10 @@ use strata_types::{Code, RunId, StrataError};
 
 use super::{mkdir, setup};
 use crate::storage::lock_manifest;
-use crate::{Layout, Manifest, PruneOptions, PruneReport, RunState, SkipReason, Timestamp, prune};
+use crate::{
+    FlowSnapshot, HandoffFile, Layout, Manifest, PruneOptions, PruneReport, ReviewRequest,
+    ReviewVerdict, RunState, SkipReason, Timestamp, prune,
+};
 
 const DAY: Duration = Duration::from_secs(86_400);
 const SECOND: Duration = Duration::from_secs(1);
@@ -250,4 +253,198 @@ fn stale_scan_cannot_delete_a_changed_or_locked_manifest() {
     .unwrap();
     kept(report, &run, SkipReason::ManifestChanged);
     kept(sweep(temp.path(), now), &run, SkipReason::Retained);
+}
+
+// The flow codec lives one layer up. Use the request fixture as a bounded
+// stand-in for the run here so the selector can interleave a replacement.
+fn snapshot_source() -> (tempfile::TempDir, Layout) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut manifest = Manifest::decode(super::MANIFEST).unwrap();
+    let run = Layout::new(
+        &temp.path().canonicalize().unwrap(),
+        manifest.run_id.clone(),
+    );
+    manifest.root = run.run_dir().to_owned();
+    let slot = run.review(2, "code").unwrap();
+    for dir in [
+        run.run_dir().parent().unwrap(),
+        run.run_dir(),
+        &run.flow(),
+        &run.reviews(),
+        slot.dir(),
+    ] {
+        mkdir(dir);
+    }
+    run.create_manifest(&manifest).unwrap();
+    fs::write(run.run_lock(), b"123\nold runner\n").unwrap();
+    fs::write(run.run_json(), super::REQUEST).unwrap();
+    fs::write(run.flow().join("resolved.json"), b"{}").unwrap();
+    run.write_review_request(&ReviewRequest::decode(super::REQUEST).unwrap())
+        .unwrap();
+    run.write_review_verdict(&ReviewVerdict::decode(super::REVIEW_VERDICT).unwrap())
+        .unwrap();
+    (temp, run)
+}
+
+fn snapshot(run: &Layout) -> crate::Result<FlowSnapshot<ReviewRequest>> {
+    run.with_flow_snapshot(|r: &ReviewRequest| Ok(Some((r.round, r.scope.clone()))), Ok)
+        .map(Option::unwrap)
+}
+
+#[test]
+fn snapshot_probes_first_and_only_takes_existing_locks_in_prune_order() {
+    let (_temp, run) = snapshot_source();
+    let paths = [run.run_lock(), run.lock(), run.run_json(), run.manifest()];
+    let contents = || {
+        paths.each_ref().map(|p| {
+            let m = fs::metadata(p).unwrap();
+            (
+                m.ino(),
+                m.mode(),
+                m.modified().unwrap(),
+                fs::read(p).unwrap(),
+            )
+        })
+    };
+    let before = contents();
+    let snap = snapshot(&run).unwrap();
+    assert_eq!(snap.manifest, run.read_manifest().unwrap());
+    assert_eq!(snap.request, snap.run);
+    assert_eq!(snap.verdict.round, snap.run.round);
+    assert_eq!(snap.resolved, b"{}");
+    for path in [run.run_lock(), run.lock()] {
+        let held = crate::storage::open_lock(&path, false).unwrap();
+        held.try_lock().unwrap();
+        assert!(
+            run.with_flow_snapshot::<ReviewRequest, _>(|_| Ok(None), Ok)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(snapshot(&run).err().unwrap().code, Code::Busy);
+    }
+    assert!(contents() == before);
+    fs::remove_file(run.lock()).unwrap();
+    let held = lock_manifest(&run.run_lock(), Duration::ZERO).unwrap();
+    assert_eq!(snapshot(&run).err().unwrap().code, Code::Busy);
+    drop(held);
+    assert_eq!(snapshot(&run).err().unwrap().code, Code::NoSuchPath);
+    assert!(!run.lock().exists());
+    fs::remove_file(run.run_lock()).unwrap();
+    assert!(snapshot(&run).is_err());
+    assert!(!run.run_lock().exists());
+}
+
+#[test]
+fn snapshot_discards_in_place_edits_and_same_byte_replacements_during_selection() {
+    for change in ["edit", "replace", "move"] {
+        let (_temp, run) = snapshot_source();
+        let result = run.with_flow_snapshot(
+            |r: &ReviewRequest| {
+                match change {
+                    "edit" => fs::write(run.run_json(), b"{").unwrap(),
+                    "replace" => {
+                        let tmp = run.flow().join("replacement");
+                        fs::copy(run.run_json(), &tmp).unwrap();
+                        fs::rename(tmp, run.run_json()).unwrap();
+                    }
+                    _ => {
+                        let old = run.run_dir().join("old-flow");
+                        fs::rename(run.flow(), &old).unwrap();
+                        mkdir(&run.flow());
+                        for name in ["run.lock", "run.json", "resolved.json"] {
+                            fs::rename(old.join(name), run.flow().join(name)).unwrap();
+                        }
+                    }
+                }
+                Ok(Some((r.round, r.scope.clone())))
+            },
+            Ok,
+        );
+        assert!(result.is_err(), "{change}");
+    }
+}
+
+#[test]
+fn snapshot_rechecks_names_and_holds_both_locks_through_inspection() {
+    let (_temp, run) = snapshot_source();
+    let slot = run.review(2, "code").unwrap();
+    for path in [
+        run.run_lock(),
+        run.lock(),
+        run.run_json(),
+        run.manifest(),
+        run.flow().join("resolved.json"),
+        slot.request(),
+        slot.verdict(),
+    ] {
+        let result = run.with_flow_snapshot(
+            |r: &ReviewRequest| Ok(Some((r.round, r.scope.clone()))),
+            |_| {
+                for lock in [run.run_lock(), run.lock()] {
+                    let probe = fs::File::open(lock).unwrap();
+                    assert!(matches!(
+                        probe.try_lock(),
+                        Err(fs::TryLockError::WouldBlock)
+                    ));
+                }
+                // Atomic replacement with identical bytes must invalidate
+                // both a locked source and an ordinary document.
+                let tmp = path.with_extension("tmp");
+                fs::copy(&path, &tmp).unwrap();
+                fs::rename(tmp, &path).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().code, Code::Drift);
+        snapshot(&run).unwrap();
+    }
+}
+
+#[test]
+fn snapshot_never_follows_aliases_or_reads_an_oversized_document() {
+    let (temp, run) = snapshot_source();
+    let slot = run.review(2, "code").unwrap();
+    for path in [
+        run.run_lock(),
+        run.lock(),
+        run.run_json(),
+        run.manifest(),
+        run.flow().join("resolved.json"),
+        slot.request(),
+        slot.verdict(),
+        slot.dir().to_owned(),
+        run.reviews(),
+        run.flow(),
+        run.run_dir().to_owned(),
+        run.run_dir().parent().unwrap().to_owned(),
+    ] {
+        let other = temp.path().join("aside");
+        fs::rename(&path, &other).unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(snapshot(&run).is_err(), "{path:?}");
+        fs::remove_file(&path).unwrap();
+        fs::rename(&other, &path).unwrap();
+        if path.is_file() {
+            fs::hard_link(&path, &other).unwrap();
+            assert!(snapshot(&run).is_err(), "{path:?}");
+            fs::remove_file(&other).unwrap();
+        }
+    }
+    for (path, limit) in [
+        (run.run_json(), ReviewRequest::MAX_BYTES),
+        (run.manifest(), Manifest::MAX_BYTES),
+        (run.flow().join("resolved.json"), Manifest::MAX_BYTES),
+        (slot.request(), ReviewRequest::MAX_BYTES),
+        (slot.verdict(), ReviewVerdict::MAX_BYTES),
+    ] {
+        let original = fs::read(&path).unwrap();
+        let mut padded = original.clone();
+        padded.resize(limit, b' ');
+        fs::write(&path, &padded).unwrap();
+        snapshot(&run).unwrap();
+        padded.push(b' ');
+        fs::write(&path, &padded).unwrap();
+        assert_eq!(snapshot(&run).err().unwrap().code, Code::TooLarge);
+        fs::write(path, original).unwrap();
+    }
 }

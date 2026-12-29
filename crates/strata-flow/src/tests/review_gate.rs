@@ -1006,3 +1006,411 @@ fn strict_no_commit_is_not_a_passing_test_after_a_human_wait() {
     assert!(failed.steps[0].evidence.is_none());
     assert!(h.host.published.is_empty());
 }
+
+// ---- read-only inspection after a strict flow -----------------------------
+
+/// Supply the files that the CLI writes before starting the runner.
+fn freeze_for_inspection(h: &Harness, f: &crate::Flow) {
+    use crate::cutoff::Clock;
+    use strata_handoff::{CreatedBy, Manifest, Retention, Timestamp, Workspace};
+
+    let layout = &h.context.layout;
+    let now = Timestamp(h.clock.now());
+    let manifest = Manifest {
+        schema_version: strata_handoff::SCHEMA_VERSION,
+        run_id: layout.run_id().clone(),
+        created: now,
+        updated: now,
+        created_by: CreatedBy {
+            agent: None,
+            pid: std::process::id(),
+        },
+        flow: Some(f.name.clone()),
+        session: Some(session()),
+        ticket: None,
+        repos: f
+            .strict_publish
+            .as_ref()
+            .unwrap()
+            .paths
+            .keys()
+            .map(|name| {
+                (
+                    name.clone(),
+                    Workspace {
+                        workspace: h.host.workspace.clone(),
+                    },
+                )
+            })
+            .collect(),
+        root: layout.run_dir().to_owned(),
+        state: strata_handoff::RunState::Open,
+        closed_at: None,
+        session_gone_at: None,
+        retention: Retention { keep_days: 14 },
+        steps: vec![],
+        reviews: vec![],
+    };
+    layout.create_manifest(&manifest).unwrap();
+    crate::run::freeze(layout, f).unwrap();
+}
+
+fn inspect(h: &Harness) -> crate::Result<Option<crate::runner::CompletedStrict>> {
+    crate::runner::completed_strict(
+        h.home(),
+        h.context.layout.run_id(),
+        &session(),
+        &h.host.plans.last().unwrap().id,
+    )
+}
+
+#[test]
+fn completed_strict_reads_only_the_final_round_after_a_tail_without_mutating_the_run() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    let strict = f.strict_publish.as_mut().unwrap();
+    strict.paths.insert(
+        "api".to_owned().try_into().unwrap(),
+        strict.paths[&hub()].clone(),
+    );
+    f.steps
+        .push(serde_json::from_value(json!({"name":"tail", "run":"true"})).unwrap());
+    touch(&h, "fix");
+    h.notifier.fail = true;
+    freeze_for_inspection(&h, &f);
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Completed);
+    assert_eq!(file.cursor.review_round, None);
+    assert_eq!(file.cursor.name, "tail");
+    let e = file.evidence.unwrap();
+    assert_eq!(e.round, 2);
+    let layout = &h.context.layout;
+    let review = layout.review(e.round, &e.scope).unwrap();
+    let stale =
+        crate::runner::completed_strict(h.home(), layout.run_id(), &session(), &h.host.plans[0].id)
+            .unwrap();
+    assert!(stale.is_none());
+    // The records must suffice after the exports and the session disappear.
+    fs::remove_dir_all(layout.flow().join(e.version.plan_id.as_str())).unwrap();
+    fs::remove_dir_all(&h.host.workspace).unwrap();
+    fs::remove_file(review.findings()).unwrap();
+    let paths = [
+        layout.run_lock(),
+        layout.lock(),
+        layout.run_json(),
+        layout.manifest(),
+        crate::run::resolved_path(layout),
+        review.request(),
+        review.verdict(),
+    ];
+    let snapshot = || {
+        paths.each_ref().map(|p| {
+            let m = fs::metadata(p).unwrap();
+            (
+                m.ino(),
+                m.mode(),
+                m.modified().unwrap(),
+                fs::read(p).unwrap(),
+            )
+        })
+    };
+    let before = snapshot();
+    let proof = inspect(&h).unwrap().unwrap();
+    assert_eq!(proof.session, session());
+    assert_eq!(proof.evidence, e);
+    assert_eq!(proof.paths, f.strict_publish.unwrap().paths);
+    assert_eq!(proof.completed_at, file.transitions.last().unwrap().at.0);
+    for path in [layout.run_lock(), layout.lock()] {
+        let held = fs::File::open(path).unwrap();
+        held.try_lock().unwrap();
+        assert_eq!(inspect(&h).err().unwrap().code, strata_types::Code::Busy);
+    }
+    assert!(snapshot() == before);
+    assert_eq!(h.host.published, [h.host.plans[1].id.clone()]);
+}
+
+#[test]
+fn completed_strict_rejects_a_failed_tail_even_with_a_closed_manifest() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    f.steps.push(
+        serde_json::from_value(json!({
+            "name":"tail","run":"exit 9","error_policy":"abort"
+        }))
+        .unwrap(),
+    );
+    freeze_for_inspection(&h, &f);
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.steps[3].reason.as_deref(), Some("plan_done"));
+    assert_eq!(file.state, RunState::Failed);
+    assert_eq!(h.host.published.len(), 1);
+    h.context
+        .layout
+        .update_manifest(|m| {
+            m.state = strata_handoff::RunState::Closed;
+            m.closed_at = Some(m.updated);
+            Ok(())
+        })
+        .unwrap();
+    assert!(inspect(&h).unwrap().is_none());
+}
+
+#[test]
+fn completed_strict_cannot_recover_an_approval_overwritten_by_a_tail_verdict() {
+    let mut h = Harness::new();
+    let mut f = strict_flow(&h);
+    let step = json!({
+        "schema_version":1, "run_id":RUN_ID, "kind":"step",
+        "step":{"index":5,"name":"tail"}, "status":"ok", "summary":"finished",
+        "output":"output.md", "artifacts":[], "next":null, "created":"2026-12-18T10:00:00Z"
+    });
+    h.script(
+        "tail",
+        &format!(r#"printf '%s' '{step}' > "$STRATA_STEP_DIR/verdict.json""#),
+    );
+    f.steps
+        .push(serde_json::from_value(scripted("tail", json!({}))).unwrap());
+    freeze_for_inspection(&h, &f);
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Completed);
+    assert_eq!(
+        serde_json::from_str::<Value>(&file.verdict.unwrap()).unwrap(),
+        step
+    );
+    let review = h.context.layout.review(1, "code").unwrap();
+    assert_eq!(read_json(&review.verdict())["status"], "approved");
+    assert_eq!(inspect(&h).err().unwrap().code, strata_types::Code::Corrupt);
+}
+
+#[test]
+fn completed_strict_requires_zero_blockers_without_changing_the_live_gate() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    let script = h.home().join("strict-review.sh");
+    let body = fs::read_to_string(&script).unwrap();
+    fs::write(script, body.replace(r#""blocking":0"#, r#""blocking":1"#)).unwrap();
+    freeze_for_inspection(&h, &f);
+    let file = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(file.state, RunState::Completed);
+    assert_eq!(h.host.published.len(), 1);
+    assert_eq!(inspect(&h).err().unwrap().code, strata_types::Code::Corrupt);
+}
+
+#[test]
+fn completed_strict_waits_for_lost_reply_recovery_and_never_redelivers() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    freeze_for_inspection(&h, &f);
+    h.host.unknown_after_commit = true;
+    let waiting = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(waiting.wait.unwrap().reason, Reason::OutcomeUnknown);
+    assert_eq!(inspect(&h).err().unwrap().code, strata_types::Code::Busy);
+    let done = h.resume(&f, rerun("publish")).unwrap();
+    assert_eq!(done.state, RunState::Completed);
+    assert_eq!(
+        inspect(&h).unwrap().unwrap().evidence,
+        done.evidence.unwrap()
+    );
+    assert_eq!(h.host.published, [h.host.plans[0].id.clone()]);
+}
+
+/// Start from a run the real gate accepted. Change one field at a time,
+/// then restore the source and require a successful read.
+fn reject_edits(h: &Harness, path: &std::path::Path, edits: &[(&str, Value)]) {
+    let original = fs::read(path).unwrap();
+    for (pointer, value) in edits {
+        let mut bad: Value = serde_json::from_slice(&original).unwrap();
+        let (parent, key) = pointer.rsplit_once('/').unwrap();
+        let field = &mut bad.pointer_mut(parent).unwrap()[key];
+        assert_ne!(field, value, "{pointer}");
+        *field = value.clone();
+        fs::write(path, bad.to_string()).unwrap();
+        assert!(inspect(h).is_err(), "{pointer}");
+    }
+    fs::write(path, original).unwrap();
+    assert!(inspect(h).unwrap().is_some());
+}
+
+#[test]
+fn completed_strict_checks_identity_definition_and_each_protected_result() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    freeze_for_inspection(&h, &f);
+    let done = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(done.state, RunState::Completed);
+    let layout = &h.context.layout;
+    let other = "s-aaaaaaaa".to_owned().try_into().unwrap();
+    let plan = &h.host.plans[0].id;
+    assert!(crate::runner::completed_strict(h.home(), layout.run_id(), &other, plan).is_err());
+    reject_edits(
+        &h,
+        &layout.manifest(),
+        &[
+            ("/flow", json!("other")),
+            ("/session", json!(other)),
+            ("/run_id", json!("r-bbcdefgh23")),
+            ("/root", json!(h.home().join("other/handoff").join(RUN_ID))),
+        ],
+    );
+    reject_edits(
+        &h,
+        &crate::run::resolved_path(layout),
+        &[
+            ("/name", json!("other")),
+            ("/schema_version", json!(2)),
+            ("/strict_publish", Value::Null),
+            ("/strict_publish/tests", json!(["suite", "unit"])),
+            ("/strict_publish/paths/hub", json!(["file", "file"])),
+            ("/strict_publish/paths/other", json!(["file"])),
+            ("/steps/0/after_human", json!("assume_done")),
+            ("/steps/1/when", json!("false")),
+            ("/steps/2/review_loop/scope", json!("other")),
+            ("/steps/2/review_loop/max_rounds", json!(6)),
+            ("/steps/3/gate", json!("deps")),
+        ],
+    );
+    reject_edits(
+        &h,
+        &layout.run_json(),
+        &[
+            ("/schema_version", json!(1)),
+            ("/run_id", json!("r-bbcdefgh23")),
+            ("/session", json!(other)),
+            ("/flow", json!("other")),
+            ("/cursor/step", json!(3)),
+            ("/cursor/name", json!("review")),
+            ("/cursor/attempt", json!(9)),
+            ("/cursor/phase", json!("pending")),
+            ("/cursor/review_round", json!(2)),
+            ("/cursor/pgid", json!(123)),
+            ("/transitions/1/from", json!("parked")),
+            ("/transitions/1/event", json!("flow.failed")),
+            ("/skip", json!(["suite"])),
+            ("/steps/0/exit", json!(1)),
+            ("/steps/1/exit", Value::Null),
+            ("/steps/0/started", Value::Null),
+            ("/steps/1/attempts", json!(0)),
+            ("/steps/1/reason", json!("assumed_done")),
+            ("/steps/1/status", json!("skipped")),
+            ("/steps/2/reason", json!("verified")),
+            ("/steps/2/status", json!("blocked")),
+            ("/steps/3/reason", Value::Null),
+            ("/steps/3/status", json!("failed")),
+        ],
+    );
+    for index in 0..4 {
+        let evidence = format!("/steps/{index}/evidence");
+        reject_edits(
+            &h,
+            &layout.run_json(),
+            &[
+                (&evidence, Value::Null),
+                (&format!("{evidence}/round"), json!(2)),
+                (&format!("{evidence}/version/inputs"), json!("c".repeat(64))),
+            ],
+        );
+    }
+}
+
+#[test]
+fn completed_strict_matches_the_exact_request_and_saved_versioned_approval() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    touch(&h, "fix");
+    freeze_for_inspection(&h, &f);
+    assert_eq!(
+        h.start_with(&f, with_session()).unwrap().state,
+        RunState::Completed
+    );
+    let layout = &h.context.layout;
+    let slot = layout.review(2, "code").unwrap();
+    for path in [slot.request(), slot.verdict()] {
+        reject_edits(
+            &h,
+            &path,
+            &[
+                ("/round", json!(1)),
+                ("/scope", json!("other")),
+                ("/run_id", json!("r-bbcdefgh23")),
+                ("/version/plan_id", json!(h.host.plans[0].id)),
+                ("/version/inputs", json!("c".repeat(64))),
+                ("/version/repos/hub/tree", json!("a".repeat(40))),
+                ("/version/repos/hub/base_tree", json!("c".repeat(40))),
+                (
+                    "/version/repos/other",
+                    read_json(&path)["version"]["repos"]["hub"].clone(),
+                ),
+            ],
+        );
+        let original = fs::read(&path).unwrap();
+        let mut standalone = read_json(&path);
+        standalone["schema_version"] = json!(1);
+        standalone.as_object_mut().unwrap().remove("version");
+        fs::write(&path, standalone.to_string()).unwrap();
+        assert!(inspect(&h).is_err());
+        fs::write(&path, original).unwrap();
+    }
+    reject_edits(
+        &h,
+        &slot.request(),
+        &[
+            ("/target/session", json!("s-aaaaaaaa")),
+            ("/target/repos/hub/workspace", json!(h.host.workspace)),
+            ("/target/diff_hint", json!("other")),
+        ],
+    );
+    reject_edits(
+        &h,
+        &slot.verdict(),
+        &[
+            ("/summary", json!("another approval")),
+            ("/status", json!("changes_requested")),
+            ("/blocking", json!(1)),
+        ],
+    );
+    reject_edits(
+        &h,
+        &layout.run_json(),
+        &[("/verdict", Value::Null), ("/verdict", json!("{}"))],
+    );
+    fs::remove_file(slot.request()).unwrap();
+    assert!(inspect(&h).is_err(), "standalone approval");
+}
+
+#[test]
+fn completed_strict_discards_torn_files_without_exposing_their_contents() {
+    let mut h = Harness::new();
+    let f = strict_flow(&h);
+    freeze_for_inspection(&h, &f);
+    let done = h.start_with(&f, with_session()).unwrap();
+    assert_eq!(done.state, RunState::Completed);
+    let layout = &h.context.layout;
+    let slot = layout.review(1, "code").unwrap();
+    for path in [
+        layout.run_json(),
+        layout.manifest(),
+        crate::run::resolved_path(layout),
+        slot.request(),
+        slot.verdict(),
+    ] {
+        let original = fs::read(&path).unwrap();
+        fs::write(
+            &path,
+            br#"{"schema_version":2,"private-marker":"unfinished"#,
+        )
+        .unwrap();
+        let err = inspect(&h).err().unwrap();
+        assert!(!format!("{err:?}").contains("private-marker"));
+        assert!(!format!("{err:?}").contains(h.home().to_str().unwrap()));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            inspect(&h).err().unwrap().code,
+            strata_types::Code::NoSuchPath
+        );
+        assert!(!path.exists());
+        fs::write(path, original).unwrap();
+        assert!(inspect(&h).unwrap().is_some());
+    }
+}
