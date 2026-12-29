@@ -711,11 +711,11 @@ Paths matching the repo's pinned rm.regenerable (Modified/Added/Untracked, not
 install inputs, tracked healthy repos only) do not block: they are
 checkpointed and listed in data.regenerable (detail.regenerable on Dirty).
 Publish the work, or hand `rm --discard` to the human. Never rm after an
-Unknown outcome. `git-strata status <sid>` shows the last rm outcome.
+Unknown outcome. `git-strata status --session <sid>` shows the last rm outcome.
 
 Ctrl-C before the request is sent: nothing happened. After it is sent: the
 daemon finishes the rm on its own (it may still be refused); check
-`git-strata status <sid>`.
+`git-strata status --session <sid>`.
 
 ",
     gate_brief!("rm --discard always needs a TTY + Touch ID."),

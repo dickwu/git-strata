@@ -915,7 +915,7 @@ fn rm_dirty_refusal_says_nothing_removed_and_active() {
         "{m}"
     );
     assert!(m.ends_with(&format!(
-        "Publish them, or run `git-strata rm --discard {id}` (Touch ID) to throw them away; the BeforeRemove \
+        "Publish them, or run `git-strata rm --session {id} --discard` (Touch ID) to throw them away; the BeforeRemove \
          checkpoint then keeps them until gc."
     )));
     assert_eq!(detail(&e)["removed"], false);
@@ -973,7 +973,7 @@ fn rm_interrupted_hint_names_phase_and_remaining_dirs() {
     );
     assert!(!i.root_absent);
     let want = format!(
-        "rm interrupted at phase retire; remaining: sessions/{id}, sessions/.repos/{id}; needs `git-strata rm --discard {id}`"
+        "rm interrupted at phase retire; remaining: sessions/{id}, sessions/.repos/{id}; needs `git-strata rm --session {id} --discard`"
     );
     assert!(st.rm.notes.contains(&want), "{:?}", st.rm.notes);
 
@@ -981,7 +981,7 @@ fn rm_interrupted_hint_names_phase_and_remaining_dirs() {
     fs::rename(session_root(&fx, &id), fx.sb.path("moved-away")).unwrap();
     let st = s.status(&id).unwrap();
     let want = format!(
-        "rm interrupted at phase retire; remaining: sessions/.repos/{id} (root absent); needs `git-strata rm --discard {id}`"
+        "rm interrupted at phase retire; remaining: sessions/.repos/{id} (root absent); needs `git-strata rm --session {id} --discard`"
     );
     assert!(st.rm.notes.contains(&want), "{:?}", st.rm.notes);
 
@@ -995,7 +995,7 @@ fn rm_interrupted_hint_names_phase_and_remaining_dirs() {
     );
     assert!(
         e.message.ends_with(&format!(
-            "Run `git-strata rm --discard {id}` (Touch ID) to finish removing it."
+            "Run `git-strata rm --session {id} --discard` (Touch ID) to finish removing it."
         )),
         "{e:?}"
     );

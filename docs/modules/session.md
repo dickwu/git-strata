@@ -1101,7 +1101,7 @@ daemon 启动时调用一次，先于 gc 与任何请求；这时没有进行中
 }
 ```
 
-对应的 `message` 是：`new s-k3q7xm2a: workspace failed after writing began; kept /Volumes/GWD/inter/.strata/sessions/s-k3q7xm2a; nothing was rolled back, cleaned up or retried; see git-strata status s-k3q7xm2a`。
+对应的 `message` 是：`new s-k3q7xm2a: workspace failed after writing began; kept /Volumes/GWD/inter/.strata/sessions/s-k3q7xm2a; nothing was rolled back, cleaned up or retried; see git-strata status --session s-k3q7xm2a`。
 
 - `detail` 的字段固定：`op`、`phase`、`cause`、`kept`，除 `base` 之外都带 `session`。`new` 另带出错的 `repo` 与 `path`；`base` 带 `repo`、`tree`、`path`（暂存 `B`）、`retired`（已经退役的暂存）；`move` 带 `repo`、`n`、`from`、`to`、`staging`；`remove` 带 `retired`（已经改名进 trash 的路径）；`resolve` 带 `repo`、`n`。
 - `op` 取 `"new"`、`"base"`、`"move"`、`"remove"`、`"resolve"`。`phase` 的取值固定，也就是测试接缝的阶段名（去掉操作前缀，§3）：
@@ -1111,7 +1111,7 @@ daemon 启动时调用一次，先于 gc 与任何请求；这时没有进行中
   - `remove`：`retire`、`unpin`、`record`（rm-followups R4 之后的顺序）；
   - `resolve`：`pin`、`record`、`retire`（session 自己的 `Unknown` 只在 Accept 移过 pin 之后，这时 phase 是 `record`，§5.9 第 8 步；第 7 步开头同步会话根失败时透传的是 apfs 的 `Unknown`，`detail` 是 apfs 的，没有 `op`；`retire` 的失败不返回错误）。
 - `cause`：下层给出的是 `StrataError` 时就是那个错误（`code`、`message`、`detail`）；是 I/O 错误时是 `errno` 加原文。
-- `message` 的模板：`<op> <session>[/<repo>]: <phase> failed after writing began; kept <kept 里的路径，逗号分隔>; nothing was rolled back, cleaned up or retried; see git-strata status <session>`。在第一次对外可见的写之前的两种改用：`move` 的 `prepare` 是 `move <session>/<repo>: prepare failed before anything visible changed; kept <路径>; the next move, rm or daemon restart collects it`；`base` 是 `base <repo> <tree>: <phase> failed before anything visible changed; the staging was retired; retry when the cause is fixed`，退役也失败时把后半句换成 `kept <B>; the next daemon restart collects it`。
+- `message` 的模板：`<op> <session>[/<repo>]: <phase> failed after writing began; kept <kept 里的路径，逗号分隔>; nothing was rolled back, cleaned up or retried; see git-strata status --session <session>`。在第一次对外可见的写之前的两种改用：`move` 的 `prepare` 是 `move <session>/<repo>: prepare failed before anything visible changed; kept <路径>; the next move, rm or daemon restart collects it`；`base` 是 `base <repo> <tree>: <phase> failed before anything visible changed; the staging was retired; retry when the cause is fixed`，退役也失败时把后半句换成 `kept <B>; the next daemon restart collects it`。
 - 同一个 `StrataError` 存进 `Scene.error`（`new`、`move` 交换之后、`remove`；`resolve` 不新记现场，工作区原来的现场不变），所以 `status`，以及 daemon 重启之后的 `status`，报出的是与当初完全相同的错误。`Scene.op` 序列化为小写，与 `detail.op` 相同（review M19）。
 
 ### 6.4 重启

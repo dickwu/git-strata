@@ -57,7 +57,7 @@ fn rm_cli_sigint_prints_hint_daemon_finishes() {
         assert_eq!(e["error"]["detail"]["sent"], true);
         assert!(
             r.stderr.contains(&format!("rm of {s} continues in the daemon"))
-                && r.stderr.contains(&format!("`git-strata status {s}`")),
+                && r.stderr.contains(&format!("`git-strata status --session {s}`")),
             "{r:?}"
         );
         // The daemon goes on without the CLI and removes the session.
@@ -100,7 +100,7 @@ fn rm_cli_signal_after_reply_still_exits_by_signal() {
         let r = run_env(&lv, &["rm", "--session", s.as_str()], "GIT_STRATA_TEST_INTERRUPT", "after_reply");
         assert_eq!(r.code, 130, "{r:?}");
         assert_eq!(r.env()["error"]["detail"]["reason"], "interrupted_after_send", "{r:?}");
-        assert!(r.stderr.contains(&format!("`git-strata status {s}`")), "{r:?}");
+        assert!(r.stderr.contains(&format!("`git-strata status --session {s}`")), "{r:?}");
         assert_eq!(rows(&lv.root, s.as_str()), Some(strata_store::Lifecycle::Removed));
     });
 }
@@ -151,6 +151,22 @@ fn rm_attempt_recorded_and_shown_in_status() {
         assert_eq!(r.err_code(), "Dirty", "{r:?}");
         let msg = r.env()["error"]["message"].as_str().unwrap().to_string();
         assert!(msg.contains("nothing was removed"), "{msg}");
+        let hint = msg
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .find(|part| part.contains("--discard"))
+            .unwrap_or_else(|| panic!("no discard hint: {msg}"));
+        let cli = <git_strata::args::Cli as clap::Parser>::try_parse_from(hint.split_whitespace())
+            .unwrap_or_else(|e| panic!("{hint}: {e}"));
+        match cli.cmd {
+            git_strata::args::Cmd::Rm {
+                session,
+                discard: true,
+                no_trash: false,
+            } => assert_eq!(session, s.as_str()),
+            other => panic!("{hint}: {other:?}"),
+        }
         // status: the last rm, as data and as a note.
         let st = lv.run(&["status", "--session", s.as_str()]);
         let d = st.ok();

@@ -204,7 +204,7 @@ fn new_unknown_detail_names_the_kept_scene() {
     assert_eq!(
         e.message,
         format!(
-            "new {id}: workspace failed after writing began; kept {}; nothing was rolled back, cleaned up or retried; see git-strata status {id}",
+            "new {id}: workspace failed after writing began; kept {}; nothing was rolled back, cleaned up or retried; see git-strata status --session {id}",
             root.display()
         )
     );

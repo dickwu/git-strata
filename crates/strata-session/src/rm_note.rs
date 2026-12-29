@@ -226,7 +226,7 @@ pub(crate) fn interrupted(root: &Path, rec: &SessionRecord) -> Option<RmInterrup
     })
 }
 
-/// "rm interrupted at phase X; remaining: …; needs `git-strata rm --discard <sid>`".
+/// "rm interrupted at phase X; remaining: …; needs `git-strata rm --session <sid> --discard`".
 pub(crate) fn interrupted_line(id: &SessionId, i: &RmInterrupted) -> String {
     let rel = |p: &PathBuf| -> String {
         let s = p.to_string_lossy();
@@ -241,7 +241,7 @@ pub(crate) fn interrupted_line(id: &SessionId, i: &RmInterrupted) -> String {
     }
     let absent = if i.root_absent { " (root absent)" } else { "" };
     format!(
-        "rm interrupted at phase {}; remaining: {}{absent}; needs `git-strata rm --discard {id}`",
+        "rm interrupted at phase {}; remaining: {}{absent}; needs `git-strata rm --session {id} --discard`",
         i.phase,
         remaining.join(", ")
     )

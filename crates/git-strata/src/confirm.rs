@@ -217,7 +217,7 @@ pub fn rm(ctx: &Ctx, session: &str, discard: bool, no_trash: bool) -> Result<Env
                     "interrupted_after_send",
                     format!(
                         "rm of {id} continues in the daemon and may still finish or be refused; check \
-                         `git-strata status {id}` (last rm outcome)"
+                         `git-strata status --session {id}` (last rm outcome)"
                     ),
                 ),
             };

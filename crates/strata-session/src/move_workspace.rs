@@ -376,7 +376,7 @@ impl Sessions<'_> {
             Lifecycle::Unknown => {
                 return Err(StrataError::new(
                     Code::Unknown,
-                    format!("session {session} is Unknown; see git-strata status {session}"),
+                    format!("session {session} is Unknown; see git-strata status --session {session}"),
                 )
                 .with_detail(json!({
                     "reason": "session_unknown",
@@ -414,7 +414,7 @@ impl Sessions<'_> {
         if row.health == Health::Unknown {
             return Err(StrataError::new(
                 Code::Unknown,
-                format!("workspace {session}/{name} is Unknown; see git-strata status {session}"),
+                format!("workspace {session}/{name} is Unknown; see git-strata status --session {session}"),
             )
             .with_detail(json!({
                 "reason": "workspace_unknown",
@@ -467,7 +467,7 @@ impl Sessions<'_> {
             return Err(StrataError::new(
                 Code::Unknown,
                 format!(
-                    "an interrupted restore left {}; see git-strata status {session}",
+                    "an interrupted restore left {}; see git-strata status --session {session}",
                     restore.display()
                 ),
             )

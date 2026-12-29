@@ -202,7 +202,7 @@ Claude Code 会话 B ──┤  strata CLI (JSON)   │
 6. 记录发布：哪些会话的哪些 checkpoint 的哪些路径进了哪个 commit。
 7. **发布后 rebase**：对每个参与的会话，新基线 = 推送后的 tree OID；重算 overlay（已发布的路径从 overlay 消失；未发布的路径对新基线做三方投影；冲突标出但不改动工作区文件，等会话自己处理）；把工作区目录里已发布的文件替换为新基线版本只在它们与会话当前内容一致时进行（否则保留会话版本并标出）。
 
-### 6.6 删除会话 `strata rm <ticket>`
+### 6.6 删除会话 `strata rm --session <ticket>`
 
 拒绝条件：有未发布改动且没有 `--discard`；有正在跑的进程打开其目录。删除前最后一次 checkpoint 保留 N 天 [交给构建者]。
 

@@ -1451,7 +1451,7 @@ fn dirty_message(
     }
     if lifecycle == Lifecycle::Unknown {
         s.push_str(&format!(
-            " Run `git-strata rm --discard {id}` (Touch ID) to finish removing it."
+            " Run `git-strata rm --session {id} --discard` (Touch ID) to finish removing it."
         ));
     } else if !repos.is_empty() {
         let is_untracked = |r: &String| untracked.iter().any(|v| v.as_str() == Some(r.as_str()));
@@ -1462,7 +1462,7 @@ fn dirty_message(
             .collect();
         let kept = repos.keys().any(|r| !is_untracked(r));
         s.push_str(&format!(
-            " Publish them, or run `git-strata rm --discard {id}` (Touch ID) to throw them away"
+            " Publish them, or run `git-strata rm --session {id} --discard` (Touch ID) to throw them away"
         ));
         match (kept, lost.is_empty()) {
             (true, true) => s.push_str("; the BeforeRemove checkpoint then keeps them until gc."),
@@ -1478,7 +1478,7 @@ fn dirty_message(
         }
     } else {
         s.push_str(&format!(
-            " Resolve them, or run `git-strata rm --discard {id}` (Touch ID) to remove it anyway."
+            " Resolve them, or run `git-strata rm --session {id} --discard` (Touch ID) to remove it anyway."
         ));
     }
     if !late.is_empty() {
@@ -1826,7 +1826,7 @@ mod landed_tests {
             m,
             "PFX admin: 36 paths not published: p0, p1, p2, p3, p4 (+31 more); 2 already published (publish 16, 17, \
              which left the session waiting on deps proposal #21). Publish them, or run \
-             `git-strata rm --discard s-abcdefgh` (Touch ID) to throw them away; the BeforeRemove checkpoint then \
+             `git-strata rm --session s-abcdefgh --discard` (Touch ID) to throw them away; the BeforeRemove checkpoint then \
              keeps them until gc."
         );
         let one = json!({ "paths": ["a"], "count": 1, "truncated": false });
@@ -1846,7 +1846,7 @@ mod landed_tests {
         );
         assert_eq!(
             m,
-            "PFX Run `git-strata rm --discard s-abcdefgh` (Touch ID) to finish removing it."
+            "PFX Run `git-strata rm --session s-abcdefgh --discard` (Touch ID) to finish removing it."
         );
         // Untracked edits get no checkpoint: never promised one.
         let mut only = Map::new();
@@ -1884,6 +1884,61 @@ mod landed_tests {
             m.ends_with("keeps the tracked repos' edits until gc, but the edits in untracked web are lost (no checkpoint)."),
             "{m}"
         );
+    }
+
+    #[test]
+    fn rm_discard_hints_name_the_session_flag() {
+        let id = SessionId::try_from("s-abcdefgh".to_string()).unwrap();
+        let repos = Map::from_iter([(
+            "admin".to_string(),
+            json!({ "paths": ["a"], "count": 1, "truncated": false }),
+        )]);
+        let unresolved = [json!({ "kind": "move" })];
+        let empty = Map::new();
+        let messages = [
+            dirty_message("PFX", &id, Lifecycle::Active, &repos, &empty, &[], &[], &[]),
+            dirty_message(
+                "PFX",
+                &id,
+                Lifecycle::Active,
+                &empty,
+                &empty,
+                &[],
+                &unresolved,
+                &[],
+            ),
+            dirty_message(
+                "PFX",
+                &id,
+                Lifecycle::Unknown,
+                &empty,
+                &empty,
+                &[],
+                &[],
+                &[],
+            ),
+            interrupted_line(
+                &id,
+                &crate::rm_note::RmInterrupted {
+                    phase: "retire".into(),
+                    remaining: Vec::new(),
+                    root_absent: false,
+                },
+            ),
+        ];
+        for m in messages {
+            let commands: Vec<&str> = m
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter(|s| s.starts_with("git-strata rm "))
+                .collect();
+            assert_eq!(
+                commands,
+                ["git-strata rm --session s-abcdefgh --discard"],
+                "{m}"
+            );
+        }
     }
 
     #[test]

@@ -390,7 +390,7 @@ fn source<'a, 't>(
     match sessions.unhealthy(seen, repo, ws)? {
         None => {}
         Some("unknown") => {
-            let message = format!("workspace {id}/{repo} is Unknown; see git-strata status {id}");
+            let message = format!("workspace {id}/{repo} is Unknown; see git-strata status --session {id}");
             return Err(StrataError::new(Code::Unknown, message).with_detail(json!({
                 "reason": "workspace_unknown",
                 "session": id,
@@ -416,7 +416,7 @@ fn source<'a, 't>(
         .join(format!("{RESTORE_TEMP_PREFIX}{repo}"));
     if non_empty_dir(&restore)? {
         let message = format!(
-            "an interrupted restore left {}; see git-strata status {id}",
+            "an interrupted restore left {}; see git-strata status --session {id}",
             restore.display()
         );
         return Err(StrataError::new(Code::Unknown, message)

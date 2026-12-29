@@ -114,7 +114,7 @@ pub(crate) fn unknown_error_named(
         None => session.to_string(),
     };
     let message = format!(
-        "{} {who}: {phase} failed after writing began; kept {}; nothing was rolled back, cleaned up or retried; see git-strata status {session}",
+        "{} {who}: {phase} failed after writing began; kept {}; nothing was rolled back, cleaned up or retried; see git-strata status --session {session}",
         op,
         joined(kept),
     );

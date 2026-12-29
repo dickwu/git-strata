@@ -209,7 +209,7 @@ impl Sessions<'_> {
             Lifecycle::Active => Ok(rec),
             Lifecycle::Unknown => Err(StrataError::new(
                 Code::Unknown,
-                format!("session {id} is Unknown; see git-strata status {id}"),
+                format!("session {id} is Unknown; see git-strata status --session {id}"),
             )
             .with_detail(json!({
                 "reason": "session_unknown",

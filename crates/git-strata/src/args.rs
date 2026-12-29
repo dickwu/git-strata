@@ -1057,3 +1057,121 @@ pub struct ForkArgs {
     #[arg(long)]
     pub no_seed_caches: bool,
 }
+
+#[cfg(test)]
+mod removal_hint_tests {
+    use super::*;
+
+    const TICK: char = '`';
+
+    /// Backticked rm/status commands, and the unquoted "see git-strata status ..."
+    /// hints, must parse with clap.
+    #[test]
+    fn removal_hint_commands_parse() {
+        let sources = [
+            (
+                "strata-session/src/remove.rs",
+                include_str!("../../strata-session/src/remove.rs"),
+            ),
+            (
+                "strata-session/src/rm_note.rs",
+                include_str!("../../strata-session/src/rm_note.rs"),
+            ),
+            (
+                "strata-session/src/move_workspace.rs",
+                include_str!("../../strata-session/src/move_workspace.rs"),
+            ),
+            (
+                "strata-session/src/scene.rs",
+                include_str!("../../strata-session/src/scene.rs"),
+            ),
+            (
+                "strata-session/src/snapshot/capture.rs",
+                include_str!("../../strata-session/src/snapshot/capture.rs"),
+            ),
+            (
+                "strata-session/src/snapshot/mod.rs",
+                include_str!("../../strata-session/src/snapshot/mod.rs"),
+            ),
+            ("git-strata/src/confirm.rs", include_str!("confirm.rs")),
+            ("git-strata/src/help.rs", include_str!("help.rs")),
+        ];
+        let id = "s-abcdefgh";
+        let mut discards = 0;
+        let mut statuses = 0;
+        for (file, source) in sources {
+            // The tests of remove.rs spell out expected messages of their own.
+            let source = if file == "strata-session/src/remove.rs" {
+                source
+                    .split("#[cfg(test)]\nmod landed_tests")
+                    .next()
+                    .unwrap()
+            } else {
+                source
+            };
+            for (n, line) in source.lines().enumerate() {
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for (start, _) in line.match_indices("git-strata ") {
+                    let rest = &line[start..];
+                    let command = if line[..start].ends_with(TICK) {
+                        rest.split(TICK).next().unwrap()
+                    } else if rest.starts_with("git-strata status ")
+                        && line[..start].ends_with("see ")
+                    {
+                        rest.split('"').next().unwrap()
+                    } else {
+                        continue;
+                    };
+                    let discard =
+                        command.starts_with("git-strata rm ") && command.contains("--discard");
+                    let status = command.starts_with("git-strata status ")
+                        && (command.contains("{")
+                            || command.contains("<")
+                            || command.contains("--session"));
+                    if !discard && !status {
+                        continue;
+                    }
+                    // Generic mentions in docs of help are not full commands.
+                    if command == "git-strata rm --discard"
+                        || command == "git-strata rm --discard --no-trash"
+                    {
+                        continue;
+                    }
+                    let filled = command
+                        .replace("{id}", id)
+                        .replace("{session}", id)
+                        .replace("<sid>", id);
+                    let filled = filled
+                        .split_whitespace()
+                        .map(|w| if w == "S" { id } else { w })
+                        .collect::<Vec<_>>();
+                    let cli = Cli::try_parse_from(&filled)
+                        .unwrap_or_else(|e| panic!("{file}:{}: {command}: {e}", n + 1));
+                    if discard {
+                        discards += 1;
+                        match cli.cmd {
+                            Cmd::Rm {
+                                session,
+                                discard: true,
+                                no_trash: false,
+                            } => assert_eq!(session, id, "{file}:{}: {command}", n + 1),
+                            other => panic!("{file}:{}: {command}: {other:?}", n + 1),
+                        }
+                    } else if !file.ends_with("help.rs") {
+                        statuses += 1;
+                        match cli.cmd {
+                            Cmd::Status { sel, .. } => {
+                                assert_eq!(sel.session.as_deref(), Some(id), "{command}")
+                            }
+                            other => panic!("{file}:{}: {command}: {other:?}", n + 1),
+                        }
+                    }
+                }
+            }
+        }
+        assert!(discards >= 4, "only {discards} discard hints");
+        assert!(statuses >= 8, "only {statuses} status hints");
+    }
+}
