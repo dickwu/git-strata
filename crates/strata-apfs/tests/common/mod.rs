@@ -209,6 +209,12 @@ pub fn remove_protected_tree(p: &Path) {
     }
     let _ = Command::new("chflags").args(["-R", "nouchg,nouappnd"]).arg(p).output();
     let _ = Command::new("chmod").args(["-R", "u+rwx"]).arg(p).output();
+    // `chmod -N` opens each operand on macOS 27, so it blocks on a FIFO with
+    // no writer. Remove FIFOs and sockets before clearing ACLs.
+    let _ = Command::new("find")
+        .arg(p)
+        .args(["(", "-type", "p", "-o", "-type", "s", ")", "-delete"])
+        .output();
     let _ = Command::new("chmod").args(["-R", "-N"]).arg(p).output();
     let _ = fs::remove_dir_all(p);
 }
