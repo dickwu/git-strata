@@ -36,14 +36,39 @@ can keep using its existing methods with the new daemon. It reports
 store schema unchanged. The release corpus checks both the ordered empty
 rows and the raw refusal from a daemon without the method.
 
+## Strict flow observation
+
+I require `publish.strict_plan` for strict flows, including on the
+negotiated `publish_prepare` call after checkpointing. I use its existing
+probe to check `memory.strict.v1`. Only a strict flow with that capability
+adds `memory_run` (a typed run ID) to the write. I reserve space for the
+envelope and omit the hint if it could exceed 16 MiB. I keep the legacy
+request for older daemons. Older CLIs omit the field, which defaults to
+absent. Neither pairing backfills history. The plan and execution replies,
+wire floors, store schema and config remain unchanged.
+
+If the peer changes after the probe, I remove the hint and resend once
+only for the exact unknown-`memory_run` parser refusal. I check the raw
+`ok:false`, `rpc:"Failed"` error before it becomes `InvalidInput`. A
+handler error with the same text or detail does not qualify. I reuse the
+checkpointed group and retry budget and give the changed request a fresh
+ID when supported. I never downgrade a required feature. A timeout,
+disconnect or in-flight write cannot justify changing the parameters,
+even if a later peer refuses them. Existing same-ID transport retries
+keep their original parameters.
+
+I exercise both the legacy and hinted prepare in the release corpus.
+On rollback I leave private memory files alone. A capable daemon can
+resume validated pending observations after a subsequent upgrade.
+
 ## Combined publish validation
 
 `publish_prepare` accepts an optional boolean `validate_group`, default
 `false`. The client sends it only for `publish --prepare --validate-group`.
 It requires both `publish.strict_plan` and `publish.validate_group` before
 checkpointing. A missing feature returns `Unsupported` / `daemon_too_old`
-with `detail.feature`. There is no retry without validation. Plain prepare
-and strict flows still send the earlier request. The read-only `publish_plan`
+with `detail.feature`. There is no retry without validation. I omit
+`validate_group` for plain prepare and strict flows. The read-only `publish_plan`
 and the execution request do not accept the field.
 
 Only group plans add `group_validation` to prepare and status replies.

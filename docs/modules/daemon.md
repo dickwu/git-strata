@@ -171,7 +171,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `snapshot_show` | `{ "snapshot": SnapshotId }` | 同 `snapshot_create` |
 | `snapshot_list` | `{ "session"?: SessionId\|null, "all"?: bool }` | `{snapshots: [行]}`，新的在前，见 Snapshots |
 | `snapshot_drop` | `{ "snapshot": SnapshotId }` | `{snapshot, session, state, reason, already, pending, moved, base_rev_unreferenced}`，见 Snapshots |
-| `publish_prepare` | `{ "group": ReleaseGroup, "message"?: String, "message_for"?: {RepoName: String}, "validate_group"?: bool }` | 计划文档，见 Strict publish plans |
+| `publish_prepare` | `{ "group": ReleaseGroup, "message"?: String, "message_for"?: {RepoName: String}, "validate_group"?: bool, "memory_run"?: RunId\|null }` | 计划文档，见 Strict publish plans |
 | `publish_execute` | `{ "plan": PlanId }` | 同 `publish`，另带 `plan_id` 与 `state` |
 | `publish_status` | `{ "plan": PlanId }` | 计划文档，见 Strict publish plans |
 | `fork` | `{ "snapshot": SnapshotId, "ticket"?: string\|null, "agent"?: string\|null, "no_seed_caches"?: bool }` | `{manifest, fork, warnings}`，见 Forks |
@@ -547,7 +547,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group", "memory.read.v1"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group", "memory.read.v1", "memory.strict.v1"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
@@ -2650,6 +2650,11 @@ can be run for 24 hours (`PLAN_KEEP`). When everything had landed there is nothi
 to run: the reply has `state: "done"` and the proofs, nothing is stored, and
 `plan_id`, `created` and `expires` are null.
 
+With `memory.strict.v1` I accept an optional `memory_run` on this write
+only. I use a typed run ID to [locate a possible strict flow](#background-observation-and-restart).
+I return the same plan document and keep the existing admission,
+deduplication and confirmation rules. Omission or null skips observation.
+
 Feature `publish.validate_group` adds `validate_group` to `publish_prepare`
 only. It defaults to false. When true, the daemon finishes every candidate
 first, pins read-only siblings, matches sealed dependencies and runs
@@ -3004,9 +3009,8 @@ boundary without changing any retained note.
 
 I keep each [vault](../../crates/strata-daemon/src/memory/vault.rs) under
 `<root>/memory/v1/repos/<repo-key>/`. I use the applied catalog and a
-previously verified binding. I keep publication behind `test-seams` until
-the daemon can supply verified observations. I expose no write command,
-RPC or background producer here.
+previously verified binding. I let only the daemon's background worker
+publish a verified projection. I expose no memory write command or RPC.
 
 | Relative path | What I keep |
 | --- | --- |
@@ -3088,22 +3092,31 @@ auto-close or plan expiry. If GC removed the plan or its proof I leave a gap.
 
 I return no projection for a canceled, failed or superseded run. I report
 an unfinished or locked run or an executing plan as busy. I keep source
-errors private and return fixed reasons. This read adds no RPC, background
-producer or vault write.
+errors private and return fixed reasons. I finish verification before
+opening any vault for writing.
 
 ### Background observation and restart
 
-I exercise the [observer](../../crates/strata-daemon/src/memory/worker.rs)
-and the vault writer together under `test-seams`. Only a fixture can offer a
-locator. I start one optional worker alongside the other serving loops after
-startup. An idle first scan creates nothing. I leave production prepare,
-delivery and the advertised features unchanged.
+I start one optional [observer](../../crates/strata-daemon/src/memory/worker.rs)
+alongside the other serving loops after startup. An idle first scan creates
+nothing. After [prepare](../../crates/strata-daemon/src/strict_plan/prepare.rs)
+stores a nonempty plan with a run hint, I make a single nonblocking offer.
+I take the ID, candidate repos and creation time from the stored plan.
+I require a single source session across all batches and already-landed
+paths. The hint supplies no destination, approval or delivery facts.
+I never enqueue from execution, status or a webhook.
 
 I capture the data root's identity from its open directory. Each offer takes
 the candidate bindings from the pinned catalog, tries the queue once and
 does no filesystem or Git work. I coalesce by run and plan, keeping the
 original age. The queue holds at most 256 locators. An absent worker, a
 contended queue or a full queue can leave a gap.
+
+I never turn a missed offer or worker failure into a publish error.
+The worker alone checks the terminal run and [settled delivery](#verifying-strict-delivery-for-project-memory).
+I never prompt, run tests, retry delivery or change auto-close for memory.
+I keep manual offers, deterministic passes and fault injection behind
+`test-seams`.
 
 I persist a [private locator](../../crates/strata-daemon/src/memory/pending.rs)
 under `<root>/memory/v1/pending/<digest>.json` before checking the run.

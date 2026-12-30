@@ -6,13 +6,13 @@
 
 use serde_json::{Value, json};
 use strata_publish::strict::DROPPED;
-use strata_types::{Code, Config, PlanId, RepoConfig, RepoName, StrataError};
+use strata_types::{Code, Config, PlanId, RepoConfig, RepoName, RunId, StrataError};
 
 use crate::args::PublishCmd;
 use crate::cmds::invalid;
 use crate::ctx::Ctx;
 use crate::envelope::Envelope;
-use crate::rpc::Kind;
+use crate::rpc::{CallError, Kind, Request};
 use crate::tty::{Pins, require_tty_for, stderr_is_tty};
 use crate::{Result, confirm, show};
 
@@ -47,7 +47,7 @@ pub(crate) fn prepare(
     } else {
         confirm::build_batch(&config, &confirm::parse_from(from)?)?
     };
-    let plan = capture(ctx, &batch, &messages, validate_group)?;
+    let plan = capture(ctx, &batch, &messages, validate_group, None)?;
     if stderr_is_tty() {
         say(&config, &plan);
         if let Some(id) = plan["plan_id"].as_str() {
@@ -68,6 +68,7 @@ pub(crate) fn capture(
     batch: &confirm::Batch,
     messages: &strata_publish::message::Messages,
     validate_group: bool,
+    memory_run: Option<&RunId>,
 ) -> Result<Value> {
     let status = ctx.probe(None)?;
     strata_client::require_feature(&status, FEATURE)?;
@@ -80,22 +81,52 @@ pub(crate) fn capture(
         "message": messages.message,
         "message_for": messages.message_for,
     });
+    if !validate_group && memory_run.is_none() {
+        return ctx.call("publish_prepare", ask, Kind::Write);
+    }
+    // A restart between the checkpoint and prepare can change the daemon.
+    let mut call = ctx.begin_gated("publish_prepare", Kind::Write, None)?;
+    strata_client::require_feature(&call.status, FEATURE)?;
     if validate_group {
-        // A restart between the checkpoint and prepare can change the daemon.
-        let mut call = ctx.begin_gated("publish_prepare", Kind::Write, None)?;
-        strata_client::require_feature(&call.status, FEATURE)?;
         strata_client::require_feature(&call.status, GROUP_FEATURE)?;
         ask["validate_group"] = json!(true);
-        let plan = call.send(&ask)?;
-        if !plan["group_validation"]["repos"].is_array() {
-            return Err(invalid(
-                "rpc_failed",
-                "the daemon omitted the group validation report",
-            ));
-        }
-        return Ok(plan);
     }
-    ctx.call("publish_prepare", ask, Kind::Write)
+    if let Some(run) = memory_run
+        && strata_client::has_feature(&call.status, "memory.strict.v1")
+    {
+        add_hint(&mut ask, run);
+    }
+    let plan = match call.send(&ask) {
+        Err(CallError::UnknownMemoryRun(_)) if ask.get("memory_run").is_some() => {
+            // Change only the optional field. A new send on this same call
+            // keeps the budget and gives the changed params a fresh ID.
+            ask.as_object_mut().unwrap().remove("memory_run");
+            call.send(&ask)?
+        }
+        other => other?,
+    };
+    if validate_group && !plan["group_validation"]["repos"].is_array() {
+        return Err(invalid(
+            "rpc_failed",
+            "the daemon omitted the group validation report",
+        ));
+    }
+    Ok(plan)
+}
+
+/// Reserve the largest decimal transport ID and both negotiated envelope
+/// fields. A hint must never push an otherwise valid frame over the limit.
+fn add_hint(ask: &mut Value, run: &RunId) {
+    ask["memory_run"] = json!(run);
+    let request = Request {
+        method: "publish_prepare",
+        params: ask,
+        client: Some(env!("CARGO_PKG_VERSION")),
+        request_id: Some("00000000000000000000000000000000"),
+    };
+    if request.body(&u64::MAX.to_string()).len() > strata_daemon::MAX_FRAME {
+        ask.as_object_mut().unwrap().remove("memory_run");
+    }
 }
 
 /// `publish --plan ID`. A repo that still gets a push which a human confirms
@@ -339,6 +370,28 @@ fn say_repo(config: &Config, row: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_hint_fits_at_the_frame_limit_and_is_omitted_one_byte_over() {
+        let run = RunId::try_from("r-abcdefghij".to_owned()).unwrap();
+        let params = |padding| json!({"group":{"id":0,"batches":[]},"message":"x".repeat(padding)});
+        let size = |ask: &Value| {
+            let mut request = Request::new("publish_prepare", ask);
+            request.client = Some(env!("CARGO_PKG_VERSION"));
+            request.request_id = Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+            request.body(&u64::MAX.to_string()).len()
+        };
+        let mut base = params(0);
+        base["memory_run"] = json!(run);
+        let space = strata_daemon::MAX_FRAME - size(&base);
+        let mut exact = params(space);
+        add_hint(&mut exact, &run);
+        assert_eq!(exact["memory_run"], json!(run));
+        assert_eq!(size(&exact), strata_daemon::MAX_FRAME);
+        let mut over = params(space + 1);
+        add_hint(&mut over, &run);
+        assert_eq!(over, params(space + 1));
+    }
 
     #[test]
     fn what_landed_says_what_origin_lacks() {

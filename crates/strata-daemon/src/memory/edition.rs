@@ -375,9 +375,7 @@ impl Image {
     }
 }
 
-// Slice 3 has no production writer. Keep mutations and fault injection out
-// of the normal build until the daemon has a verified source of projections.
-#[cfg(feature = "test-seams")]
+// The observer alone may install verified projections.
 pub(super) mod write {
     use std::fs::Permissions;
     use std::io::Write;

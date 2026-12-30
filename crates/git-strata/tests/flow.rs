@@ -11,9 +11,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Value, json};
+use strata_daemon::memory::worker::{Event, Worker};
 use support::{FakeDaemon, Home, RepoSpec, Run};
 
 fn configured() -> Home {
@@ -1949,6 +1950,159 @@ if test -f "$HOME/edit-diff"; then echo changed >> "$5"; fi
 }
 
 #[test]
+fn detached_strict_flow_reaches_the_background_worker_but_ordinary_runs_do_not() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    write_flow(
+        &live.home,
+        "ordinary",
+        flow("ordinary", json!({}), json!([{"name":"test","run":"true"}])),
+    );
+    live.serve_with_background(|core| {
+        eventually(10, "observer started", || core.memory_running_for_test());
+        let session = live.new_session("private-detached", "tool");
+        support::live::write(&live.ws(&session, "tool"), "a.txt", b"private-source\n");
+        let run = |name: &str, flags: &[&str]| {
+            let mut args = vec!["flow", "run", name, "--session", session.as_str()];
+            args.extend_from_slice(flags);
+            live.run(&args).ok()
+        };
+        assert_eq!(run("ordinary", &[])["state"], "completed");
+        assert_eq!(run("strict", &["--dry-run"])["dry_run"], true);
+        assert!(!live.root.join("memory").exists());
+        assert_eq!(core.memory_queue_for_test(), 0);
+
+        let launched = run("strict", &["--detach"]);
+        assert_eq!(launched["detached"], true);
+        let id = launched["run_id"].as_str().unwrap();
+        wait_for_state(&live, id, &["completed"], Duration::from_secs(30));
+        let memory = live.root.join("memory/v1");
+        eventually(
+            30,
+            "one committed edition and no outstanding locator",
+            || {
+                fs::read_dir(memory.join("repos")).is_ok_and(|mut repos| {
+                    repos.any(|entry| entry.unwrap().path().join("CURRENT").is_file())
+                }) && fs::read_dir(memory.join("pending"))
+                    .is_ok_and(|mut entries| entries.next().is_none())
+            },
+        );
+        let result = live.run(&[
+            "memory",
+            "query",
+            "--session",
+            session.as_str(),
+            "--",
+            "committed",
+        ]);
+        let hits = &result.ok()["repos"][0]["hits"];
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["outcome"], "committed");
+        assert!(!result.stdout.contains("private-") && !result.stdout.contains(id));
+        let log = fs::read_to_string(launched["log"].as_str().unwrap()).unwrap();
+        assert!(!log.contains("memory_run") && !log.contains("memory/v1"));
+        assert_eq!(core.store.publishes().unwrap().len(), 1);
+    });
+}
+
+#[test]
+fn strict_flow_completes_against_an_old_prepare_parser_even_after_a_peer_change() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    for replaced in [false, true] {
+        let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+        live.serve_scripted(vec![], |core, prompts| {
+            let _worker = Worker::attach(core).unwrap();
+            let session = live.new_session("legacy-flow", "tool");
+            support::live::write(&live.ws(&session, "tool"), "a.txt", b"change\n");
+            let client = Home::new();
+            for file in ["config.toml", "pins.json"] {
+                fs::copy(
+                    live.home.config_dir().join(file),
+                    client.config_dir().join(file),
+                )
+                .unwrap();
+            }
+            strict_release(&client);
+            // The proxy changes only capability discovery and the legacy
+            // parser. The daemon still prepares, verifies and delivers.
+            let socket = live.home.socket();
+            let peer = FakeDaemon::start(&client.socket(), move |q| {
+                if q["method"] == "publish_prepare" && q["params"].get("memory_run").is_some() {
+                    return json!({"id":q["id"], "ok":false, "error":{
+                        "rpc":"Failed","message":"publish_prepare: unknown field `memory_run`"
+                    }});
+                }
+                let mut stream = UnixStream::connect(&socket).unwrap();
+                writeln!(stream, "{q}").unwrap();
+                let mut line = String::new();
+                BufReader::new(stream).read_line(&mut line).unwrap();
+                let mut reply: Value = serde_json::from_str(&line).unwrap();
+                if !replaced && q["method"] == "daemon_status" {
+                    reply["data"]["features"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|f| f != "memory.strict.v1");
+                }
+                reply
+            });
+            let result = client.run(&["flow", "run", "strict", "--session", session.as_str()]);
+            assert_eq!(result.ok()["state"], "completed");
+            assert!(!result.stderr.contains("memory_run"));
+            let requests = peer.operations();
+            let prepares = requests
+                .iter()
+                .filter(|q| q["method"] == "publish_prepare")
+                .count();
+            assert_eq!(prepares, 1 + usize::from(replaced));
+            let dispatched = live.requests.lock().unwrap();
+            for method in ["checkpoint", "publish_prepare", "publish_execute"] {
+                assert_eq!(dispatched.iter().filter(|m| *m == method).count(), 1);
+            }
+            assert_eq!(core.store.publishes().unwrap().len(), 1);
+            assert!(prompts.shown().is_empty());
+            assert_eq!(core.memory_queue_for_test(), 0);
+            assert!(!live.root.join("memory").exists());
+        });
+    }
+}
+
+#[test]
+fn a_strict_flow_that_fails_after_publish_does_not_record_delivery() {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    strict_release(&live.home);
+    let path = live.home.config_dir().join("flows/strict.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["steps"].as_array_mut().unwrap().push(json!({
+        "name":"tail", "run":"exit 9", "error_policy":"abort"
+    }));
+    fs::write(path, doc.to_string()).unwrap();
+    live.serve_scripted(vec![], |core, prompts| {
+        let mut worker = Worker::attach(core).unwrap();
+        let session = live.new_session("private-tail", "tool");
+        support::live::write(&live.ws(&session, "tool"), "a.txt", b"private-change\n");
+        let result = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+        let data = &result.env()["data"];
+        assert_eq!(data["state"], "failed");
+        assert_eq!(data["step"], "tail");
+        let plan = data["plan_id"].as_str().unwrap();
+        assert_eq!(live.run(&["publish", "status", plan]).ok()["state"], "done");
+        assert_eq!(core.memory_queue_for_test(), 1);
+        worker.pass(SystemTime::now(), Instant::now(), &|| false, |_| Ok(()));
+        assert!(!live.root.join("memory/v1/repos").exists());
+        assert_eq!(
+            fs::read_dir(live.root.join("memory/v1/pending"))
+                .unwrap()
+                .count(),
+            0
+        );
+        assert_eq!(core.store.publishes().unwrap().len(), 1);
+        assert!(prompts.shown().is_empty());
+    });
+}
+
+#[test]
 fn strict_flow_retests_b_and_commits_the_tree_of_the_second_request() {
     use support::live::{Live, write};
     let live = Live::new(
@@ -1960,6 +2114,7 @@ fn strict_flow_retests_b_and_commits_the_tree_of_the_second_request() {
     fs::write(home.join("fix"), "").unwrap();
     fs::write(home.join("fail-b"), "").unwrap();
     live.serve(|core| {
+        let mut worker = Worker::attach(core).unwrap();
         let session = live.new_session("B3", "tool");
         let ws = live.ws(&session, "tool");
         write(&ws, "a.txt", b"a\n");
@@ -1988,6 +2143,10 @@ fn strict_flow_retests_b_and_commits_the_tree_of_the_second_request() {
         assert_eq!(observed["runs"][0]["evidence"], run["evidence"]);
         assert_eq!(observed["runs"][0]["step"]["review_round"], 2);
         assert_ne!(first, second);
+        assert_eq!(core.memory_queue_for_test(), 2);
+        let now = Instant::now();
+        worker.pass(SystemTime::now(), now, &|| false, |_| Ok(()));
+        assert!(!live.root.join("memory/v1/repos").exists());
         assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "b\n");
         assert!(!run_dir.join("reviews/r2-code/verdict.json").exists());
         let skip = live.run(&["flow","resume",id,"--skip","test"]);
@@ -2011,6 +2170,10 @@ fn strict_flow_retests_b_and_commits_the_tree_of_the_second_request() {
         let commit = status["repos"][0]["execution"]["commit"].as_str().unwrap();
         let tree = support::git(&live.main("tool"), home, &["rev-parse", &format!("{commit}^{{tree}}")]);
         assert_eq!(b["version"]["repos"]["tool"]["tree"], tree);
+        worker.pass(SystemTime::now(), now + Duration::from_secs(2), &|| false, |_| Ok(()));
+        let rows = live.run(&["memory","status","--session",session.as_str()]).ok();
+        assert_eq!(rows["repos"][0]["entries"], 1);
+        assert_eq!(fs::read_dir(live.root.join("memory/v1/pending")).unwrap().count(), 0);
         assert_eq!(core.store.publishes().unwrap().len(), 1);
     });
 }
@@ -2063,6 +2226,158 @@ fn strict_flow_requires_the_plan_capability_before_allocating_or_checkpointing()
     assert_eq!(env["error"]["detail"]["feature"], "publish.strict_plan");
     assert!(daemon.operations().is_empty());
     assert!(!live.root.join("handoff").exists());
+}
+
+#[test]
+fn guarded_strict_flow_has_the_same_prompt_and_delivery_even_if_observation_stalls_or_fails() {
+    use strata_daemon::memory::vault::Step;
+    use strata_daemon::seams::Verdict;
+
+    let mut baseline = None;
+    for mode in ["absent", "healthy", "stalled", "failed"] {
+        let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+        live.write_config_guarded(&["tool"]);
+        strict_release(&live.home);
+        live.serve_scripted(vec![Verdict::pass()], |core, prompts| {
+            let mut observer = (mode != "absent").then(|| Worker::attach(core).unwrap());
+            let session = live.new_session("private-gate", "tool");
+            support::live::write(&live.ws(&session, "tool"), "a.txt", b"private-edit\n");
+            let start = live.run(&["flow", "run", "strict", "--session", session.as_str()]);
+            let waiting = refused(&start, "NotTty", "flow_waiting_human");
+            let run = waiting["data"]["run_id"].as_str().unwrap();
+            let plan = waiting["data"]["plan_id"].as_str().unwrap();
+            assert!(prompts.shown().is_empty());
+            assert!(core.store.publishes().unwrap().is_empty());
+            assert_eq!(
+                core.memory_queue_for_test(),
+                usize::from(observer.is_some())
+            );
+            assert!(!live.root.join("memory").exists());
+            let resume =
+                || live.run_tty_env(&live.sb, &["flow", "run", "strict", "--resume", run], &[]);
+            let mut resumed = None;
+            let now = Instant::now();
+            if let Some(worker) = &mut observer {
+                worker.pass(SystemTime::now(), now, &|| false, |event| {
+                    if mode == "stalled" && matches!(event, Event::Staged) {
+                        // Hold the worker mid-write until the terminal resume
+                        // returns. No worker progress is possible in between.
+                        resumed = Some(resume());
+                    }
+                    Ok(())
+                });
+                if mode != "stalled" {
+                    assert!(prompts.shown().is_empty());
+                    assert!(!live.root.join("memory/v1/repos").exists());
+                } else {
+                    assert!(resumed.is_some());
+                }
+            }
+            let done = resumed.unwrap_or_else(resume);
+            assert_eq!(done.ok()["state"], "completed", "{mode}");
+            assert_eq!(done.ok()["plan_id"], plan);
+            assert!(
+                done.stderr
+                    .contains("publish --plan will ask to confirm: push tool to origin/main")
+            );
+            assert!(!start.stderr.contains("memory") && !done.stderr.contains("memory"));
+            let shown = prompts.shown();
+            let probes = prompts.probes();
+            assert_eq!(shown.len(), 1);
+            assert!(shown[0].starts_with("push tool to origin/main at "));
+            let calls = live.requests.lock().unwrap().clone();
+            for method in ["checkpoint", "publish_prepare", "publish_execute"] {
+                assert_eq!(calls.iter().filter(|m| *m == method).count(), 1);
+            }
+            // Compare the envelopes across cases, excluding only per-run IDs
+            // and paths. No prompt, status field or extra RPC belongs to memory.
+            let mut envelopes = json!([waiting, done.env()]);
+            for envelope in envelopes.as_array_mut().unwrap() {
+                for event in envelope["data"]["events"].as_array_mut().unwrap() {
+                    assert!(event["event_id"].take().is_string());
+                }
+                assert!(envelope["data"]["handoff_dir"].take().is_string());
+            }
+            let normalized = envelopes
+                .to_string()
+                .replace(run, "RUN")
+                .replace(plan, "PLAN");
+            let result = (
+                normalized,
+                calls,
+                probes,
+                shown[0].replace(live.sb.to_str().unwrap(), "FIXTURE"),
+            );
+            assert_eq!(
+                &result,
+                baseline.get_or_insert_with(|| result.clone()),
+                "{mode}"
+            );
+            let status = || live.run(&["publish", "status", plan]).ok();
+            let before = status();
+            let execution = &before["repos"][0]["execution"];
+            assert_eq!(execution["attempts"], 1);
+            assert_eq!(execution["state"], "pushed");
+            let origin = || {
+                support::git(
+                    &live.sb.join("tool-origin.git"),
+                    live.home.path(),
+                    &["rev-parse", "main"],
+                )
+            };
+            assert_eq!(execution["commit"], origin());
+            if let Some(worker) = &mut observer {
+                let mut failed = false;
+                worker.pass(
+                    SystemTime::now(),
+                    now + Duration::from_secs(2),
+                    &|| false,
+                    |event| {
+                        if mode == "failed" && matches!(event, Event::Write(_, Step::InstallRepo)) {
+                            failed = true;
+                            return Err(std::io::ErrorKind::StorageFull.into());
+                        }
+                        Ok(())
+                    },
+                );
+                assert_eq!(failed, mode == "failed");
+                if failed {
+                    assert_eq!(
+                        live.run(&["memory", "status", "--session", session.as_str()])
+                            .ok()["repos"][0]["entries"],
+                        0
+                    );
+                }
+                worker.pass(
+                    SystemTime::now(),
+                    now + Duration::from_secs(10),
+                    &|| false,
+                    |_| Ok(()),
+                );
+                let query = live
+                    .run(&[
+                        "memory",
+                        "query",
+                        "--session",
+                        session.as_str(),
+                        "--",
+                        "pushed",
+                    ])
+                    .ok();
+                let hits = query["repos"][0]["hits"].as_array().unwrap();
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0]["outcome"], "pushed");
+                assert!(!query.to_string().contains("private-"));
+            } else {
+                assert!(!live.root.join("memory").exists());
+            }
+            assert_eq!(prompts.shown(), shown);
+            assert_eq!(prompts.probes(), probes);
+            assert_eq!(status(), before);
+            assert_eq!(execution["commit"], origin());
+            assert_eq!(core.store.publishes().unwrap().len(), 1);
+        });
+    }
 }
 
 #[test]
@@ -2142,6 +2457,7 @@ fn strict_flow_exports_every_selected_repo_and_the_full_diff_beyond_the_status_l
     );
     fs::write(path, doc.to_string()).unwrap();
     live.serve(|core| {
+        let mut worker = Worker::attach(core).unwrap();
         let session = live.new_session("B3-two", "tool,lib");
         let ws = live.ws(&session, "tool");
         for i in 0..201 {
@@ -2169,5 +2485,49 @@ fn strict_flow_exports_every_selected_repo_and_the_full_diff_beyond_the_status_l
             }
         }
         assert_eq!(core.store.publishes().unwrap().len(), 2);
+        assert_eq!(core.memory_queue_for_test(), 1);
+        let sessions = live.root.join("sessions");
+        let workspaces = support::tree::Tree::of(&sessions);
+        let handoff = support::tree::Tree::of(run_dir);
+        let syncs = core.store.sync_counts();
+        worker.pass(SystemTime::now(), Instant::now(), &|| false, |_| Ok(()));
+        workspaces.assert_same(&sessions);
+        handoff.assert_same(run_dir);
+        assert_eq!(core.store.sync_counts(), syncs);
+        let paths = live
+            .run(&["memory", "path", "--session", session.as_str()])
+            .ok();
+        let query = live
+            .run(&[
+                "memory",
+                "query",
+                "--session",
+                session.as_str(),
+                "--",
+                "committed",
+            ])
+            .ok();
+        let rows = query["repos"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (index, (name, count)) in [("lib", 1), ("tool", 201)].into_iter().enumerate() {
+            assert_eq!(rows[index]["repo"], name);
+            let hits = rows[index]["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), 1);
+            let bundle = Path::new(paths["repos"][index]["path"].as_str().unwrap());
+            let note = fs::read_to_string(bundle.join(hits[0]["path"].as_str().unwrap())).unwrap();
+            assert!(note.contains(&format!("x-strata-changed-paths: {count}\n")));
+            for private in [
+                id,
+                data["run_id"].as_str().unwrap(),
+                session.as_str(),
+                "a.txt",
+                "200.txt",
+                "dependency",
+                "B3-two",
+            ] {
+                assert!(!note.contains(private));
+            }
+        }
+        assert_ne!(rows[0]["hits"][0]["id"], rows[1]["hits"][0]["id"]);
     });
 }

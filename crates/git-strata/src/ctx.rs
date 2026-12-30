@@ -235,6 +235,7 @@ impl NegotiatedCall<'_> {
         request_id: Option<&str>,
         mut send: impl FnMut(Option<&'static str>) -> Reply<T>,
     ) -> Reply<T> {
+        let mut uncertain = None;
         self.retry
             .run(self.method, &self.ctx.wait, self.deadline, || {
                 let reply = match send(self.client) {
@@ -244,11 +245,25 @@ impl NegotiatedCall<'_> {
                     }
                     other => other,
                 };
+                // A later parser refusal by a replacement daemon says
+                // nothing about a previous attempt with this same ID.
+                if self.method == "publish_prepare"
+                    && let Err(CallError::Failed(e)) = &reply
+                    && e.detail.as_ref().is_some_and(|d| {
+                        matches!(
+                            d["reason"].as_str(),
+                            Some("socket_closed" | "request_in_flight")
+                        )
+                    })
+                {
+                    uncertain = Some(e.clone());
+                }
                 reply.map_err(|e| ambiguous_is_retry_safe(e, request_id))
             })
-            .map_err(|error| match error {
-                CallError::UnknownClientField(e) => CallError::Failed(e),
-                other => other,
+            .map_err(|error| match (error, uncertain) {
+                (CallError::UnknownMemoryRun(_), Some(prior)) => CallError::Failed(prior),
+                (CallError::UnknownClientField(e), _) => CallError::Failed(e),
+                (other, _) => other,
             })
     }
 }

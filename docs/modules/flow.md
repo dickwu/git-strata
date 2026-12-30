@@ -108,7 +108,11 @@ the caller's permissions.
 1. The lock and any pre-wait finish before the first plan is prepared.
    A `wait_until` probe can still refer to the source workspace.
    `Host::prepare_plan` takes before-publish checkpoints, then calls
-   `publish_prepare`. `Host::fetch_plan` reads `publish_status`, checking
+   `publish_prepare`. I pass the run ID as an [optional locator](../upgrade-wire.md#strict-flow-observation)
+   only when preparing a strict candidate. I use the same run ID in the
+   foreground, in the detached child and on either form of resume. A fix
+   can give that run another plan. I send no locator when fetching or
+   executing a plan. `Host::fetch_plan` reads `publish_status`, checking
    session, selectors (including landed paths), validity and execution state.
    The CLI requires `publish.strict_plan` before run allocation. All checks
    and claims from [strict publish plans](publish.md#strict-publish-plans)
@@ -165,6 +169,13 @@ the fingerprint of this export. Legacy definitions, runs, requests and
 verdicts remain v1. A v1 verdict cannot approve a strict review.
 
 ### Inspecting a completed strict flow
+
+I leave [observation](daemon.md#background-observation-and-restart) to the
+daemon. I never wait for an archive or request confirmation for one.
+Only the final plan of the completed run can qualify. A waiting human,
+a parked runner or a successful publish with work still to do earns no
+entry yet. I keep runner results, notifications and human gates unchanged
+even if the daemon cannot record anything.
 
 For [project memory](../proposals/project-memory.md#verify-one-result-before-projecting-any-repo)
 I use [`runner::completed_strict`](../../crates/strata-flow/src/runner.rs)

@@ -573,7 +573,7 @@ fn strict_plan_rpc_params_take_a_group_or_a_plan_id_and_nothing_else() {
     let ask = json!({"group": group, "message": "m", "message_for": {"tool": "t"}});
     let q = req(frame("publish_prepare", ask)).unwrap();
     assert!(
-        matches!(q.params, Params::PublishPrepare(p) if p.message.as_deref() == Some("m") && p.message_for.len() == 1 && !p.validate_group)
+        matches!(q.params, Params::PublishPrepare(p) if p.message.as_deref() == Some("m") && p.message_for.len() == 1 && !p.validate_group && p.memory_run.is_none())
     );
     let combined = json!({"group": group, "validate_group": true});
     let q = req(frame("publish_prepare", combined.clone())).unwrap();
@@ -604,6 +604,145 @@ fn strict_plan_rpc_params_take_a_group_or_a_plan_id_and_nothing_else() {
     for bad in [json!({}), json!({"group": group, "shown": {}})] {
         assert_eq!(rpc_of(&rejected(frame("publish_prepare", bad))), "Failed");
     }
+}
+
+#[test]
+fn only_prepare_accepts_a_typed_memory_hint_and_no_archive_inputs() {
+    let group = json!({"id":0,"batches":[]});
+    let frame = |method: &str, params: Value| json!({"id":7,"method":method,"params":params});
+    let prepare = |run: Value| frame("publish_prepare", json!({"group":group,"memory_run":run}));
+    let q = req(prepare(json!("r-abcdefghij"))).unwrap();
+    assert!(!q.method.is_read_only());
+    assert!(matches!(q.params, Params::PublishPrepare(p)
+        if p.memory_run.as_ref().unwrap().as_str() == "r-abcdefghij" && !p.validate_group));
+    let q = req(prepare(Value::Null)).unwrap();
+    assert!(matches!(q.params, Params::PublishPrepare(p) if p.memory_run.is_none()));
+    for bad in [
+        json!(123),
+        json!("../private-run"),
+        json!({"path":"private-path"}),
+        json!(true),
+    ] {
+        let reply = rejected(prepare(bad));
+        assert_eq!(rpc_of(&reply), "Failed");
+        assert!(!reply.to_string().contains("private-"));
+    }
+    for key in ["path", "entry", "verdict", "plan", "command", "destination"] {
+        let mut ask = prepare(json!("r-abcdefghij"));
+        ask["params"][key] = json!("private-content");
+        let reply = rejected(ask);
+        assert_eq!(rpc_of(&reply), "Failed");
+        assert!(!reply.to_string().contains("private-"));
+    }
+    for method in [
+        "publish",
+        "publish_plan",
+        "publish_status",
+        "publish_execute",
+    ] {
+        let mut params = if matches!(method, "publish" | "publish_plan") {
+            json!({"group":group})
+        } else {
+            json!({"plan":"plan-abcdefgh"})
+        };
+        params["memory_run"] = json!("r-abcdefghij");
+        assert_eq!(rpc_of(&rejected(frame(method, params))), "Failed");
+    }
+}
+
+#[test]
+fn prepare_offers_only_recorded_single_session_candidates_and_a_hint_proves_nothing() {
+    use std::time::{Instant, SystemTime};
+    use strata_daemon::memory::worker::{Event, Worker};
+    use support::close::new_only;
+    use support::snap::{call, ok, with_server, write};
+    use support::{Dfx, batch, checkpoint, group};
+
+    let fx = Dfx::with(&["tool", "web"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let mut worker = Worker::attach(&core).unwrap();
+        let make = |repo: &str| {
+            let session = new_only(server, &[repo]);
+            write(&core, &session, repo, "private-source\n");
+            let cp = checkpoint(&core, &session, repo);
+            batch(&session, repo, cp.id, &["src/index.ts"])
+        };
+        let tool = make("tool");
+        let web = make("web");
+        let prepare = |batches| {
+            ok(call(
+                server,
+                "publish_prepare",
+                json!({"group":group(batches),"message":"private-subject","memory_run":"r-abcdefghij"}),
+            ))
+        };
+        let mixed = prepare(vec![tool.clone(), web.clone()]);
+        assert_eq!(mixed["repos"].as_array().unwrap().len(), 2);
+        assert_eq!(core.memory_queue_for_test(), 0);
+        let plan = prepare(vec![tool.clone()]);
+        assert!(plan["plan_id"].is_string());
+        assert!(!plan.to_string().contains("r-abcdefghij"));
+        assert_eq!(
+            plan,
+            ok(call(
+                server,
+                "publish_status",
+                json!({"plan":plan["plan_id"]})
+            ))
+        );
+        assert_eq!(core.memory_queue_for_test(), 1);
+        assert!(!core.store.root().join("memory").exists());
+        let outcome = ok(call(
+            server,
+            "publish_execute",
+            json!({"plan":plan["plan_id"]}),
+        ));
+        assert_eq!(outcome["state"], "done");
+        let cp = checkpoint(&core, &tool.session, "tool");
+        let tool = batch(&tool.session, "tool", cp.id, &["src/index.ts"]);
+        let again = prepare(vec![tool.clone()]);
+        assert!(again["plan_id"].is_null());
+        // The second session still disqualifies the group even when all
+        // of its paths moved to the already-landed part of the plan.
+        let mixed = prepare(vec![tool, web]);
+        assert_eq!(mixed["repos"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed["landed"].as_array().unwrap().len(), 1);
+        assert_eq!(core.memory_queue_for_test(), 1);
+        let pending = core.store.root().join("memory/v1/pending");
+        let mut staged = None;
+        let mut polled = Vec::new();
+        let mut wrote = false;
+        worker.pass(SystemTime::now(), Instant::now(), &|| false, |event| {
+            match event {
+                Event::Staged => {
+                    let file = std::fs::read_dir(&pending)?.next().unwrap()?;
+                    staged = Some(std::fs::read_to_string(file.path())?);
+                }
+                Event::Poll(id) => polled.push(id.to_string()),
+                Event::Write(..) => wrote = true,
+                _ => (),
+            }
+            Ok(())
+        });
+        // The worker isolates panics in its pass. Assert outside the hook.
+        let staged = staged.unwrap();
+        assert!(!staged.contains("private-") && !staged.contains("src/index.ts"));
+        let locator: Value = serde_json::from_str(&staged).unwrap();
+        assert_eq!(locator["run"], "r-abcdefghij");
+        assert_eq!(locator["plan"], plan["plan_id"]);
+        assert_eq!(
+            locator["session"],
+            plan["repos"][0]["batches"][0]["session"]
+        );
+        assert_eq!(locator["repos"].as_object().unwrap().len(), 1);
+        assert!(locator["repos"]["tool"].is_string());
+        assert_eq!(json!(polled), json!([plan["plan_id"]]));
+        assert!(!wrote, "a fabricated locator cannot publish");
+        assert_eq!(std::fs::read_dir(pending).unwrap().count(), 0);
+        assert!(!core.store.root().join("memory/v1/repos").exists());
+        assert_eq!(core.store.publishes().unwrap().len(), 1);
+    });
 }
 
 #[test]
@@ -1331,7 +1470,8 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
     );
     assert_eq!(features.get(measured + 20), Some(&"publish.validate_group"));
     assert_eq!(features.get(measured + 21), Some(&"memory.read.v1"));
-    assert_eq!(features.len(), measured + 22, "{features:?}");
+    assert_eq!(features.get(measured + 22), Some(&"memory.strict.v1"));
+    assert_eq!(features.len(), measured + 23, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

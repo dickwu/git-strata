@@ -251,6 +251,14 @@ CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
 ## Project memory
 
+I get automatic local records from completed strict publish flows when
+the CLI sends a run hint to a daemon with `memory.strict.v1`. The daemon
+checks the final tests, review and delivery before recording one result
+per candidate repo. I get no extra command, flag or confirmation. Older
+peers can leave a gap. I check [publish status](publish.md#reviewed-publishes-plans)
+for delivery and treat a `pushed` record as evidence of reaching origin
+only. I verify deployment separately.
+
 I need a running daemon with `memory.read.v1`. Outside a workspace I pass
 `--session` with an active ID or an unambiguous live ticket. Inside one I
 can name only that session. I get all tracked repos in name order unless

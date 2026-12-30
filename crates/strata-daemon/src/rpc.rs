@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 use strata_store::ReasonKind;
 use strata_types::{
     CheckpointId, CheckpointReason, Code, CommitOid, MarkState, PlanId, ProposalId, ReleaseGroup,
-    RepoName, RepoPath, SessionId, SnapshotId, StrataError,
+    RepoName, RepoPath, RunId, SessionId, SnapshotId, StrataError,
 };
 
 use crate::{ChainChoice, MAX_FRAME, RpcReject};
@@ -395,6 +395,9 @@ pub struct PublishPrepareParams {
     pub message_for: BTreeMap<RepoName, String>,
     #[serde(default)]
     pub validate_group: bool,
+    /// An optional locator. Only the worker can verify a completed strict run.
+    #[serde(default)]
+    pub memory_run: Option<RunId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]

@@ -12,7 +12,7 @@ use strata_publish::strict::{self, Ask};
 use strata_store::PublishRecord;
 use strata_types::{
     Batch, Code, CommitOid, PlanFile, PlanLanded, PublishPlan, ReleaseGroup, RepoName, RepoPath,
-    SessionId, StrataError,
+    RunId, SessionId, StrataError,
 };
 
 use super::{progress, show};
@@ -30,6 +30,7 @@ pub(crate) fn prepare(
     group: &ReleaseGroup,
     messages: &Messages,
     validate_group: bool,
+    memory_run: Option<&RunId>,
 ) -> Result<Value> {
     let core = srv.core();
     if group.batches.is_empty() {
@@ -44,6 +45,7 @@ pub(crate) fn prepare(
     let mut kept = messages.clone();
     kept.message_for.retain(|repo, _| names.contains(repo));
     let scan = |s: &SessionId, r: &RepoName| srv.trackers().scan(s, r);
+    let catalog = core.snapshot()?;
     let mut repos = Vec::new();
     for repo in &names {
         let ask = Ask {
@@ -59,7 +61,7 @@ pub(crate) fn prepare(
         } else {
             strict::prepare
         };
-        match srv.with_verify_ctx(repo, |ctx| prepare(ctx, &ask)) {
+        match srv.with_plan_ctx(catalog, repo, |ctx| prepare(ctx, &ask)) {
             Ok(pinned) => repos.push(pinned),
             Err(e) => {
                 let (proofs, all) = match e.code {
@@ -85,10 +87,17 @@ pub(crate) fn prepare(
     };
     if validate_group && let Some(first) = plan.repos.first() {
         let repo = first.repo.clone();
-        srv.with_verify_ctx(&repo, |ctx| strict::group::validate(ctx, &mut plan))
-            .map_err(|e| srv.decorate_publish_error(e, &repo, Vec::new(), Vec::new()))?;
+        srv.with_plan_ctx(catalog, &repo, |ctx| {
+            strict::group::validate(ctx, &mut plan)
+        })
+        .map_err(|e| srv.decorate_publish_error(e, &repo, Vec::new(), Vec::new()))?;
     }
     let mut result = record(core, &plan)?;
+    if !plan.repos.is_empty()
+        && let Some(run) = memory_run
+    {
+        core.memory.observe(catalog, run, &plan);
+    }
     if validate_group && plan.repos.is_empty() {
         result["group_validation"] = json!({"repos": [], "rollout_order":"not_applicable"});
     }

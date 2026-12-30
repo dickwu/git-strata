@@ -121,16 +121,15 @@ pub(super) struct Locator {
 }
 
 impl Locator {
-    pub(super) fn capture(
-        core: &Core,
+    pub(super) fn capture<'a>(
+        catalog: &crate::catalog::Catalog,
         root: &Root,
         run: RunId,
         plan: PlanId,
         session: SessionId,
-        names: &[RepoName],
+        names: impl IntoIterator<Item = &'a RepoName>,
         created: SystemTime,
     ) -> Result<Self> {
-        let catalog = core.snapshot()?;
         let mut repos = BTreeMap::new();
         // Bound work before cloning even a very large catalog key.
         let mut left = MAX_BYTES;

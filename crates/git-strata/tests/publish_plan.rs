@@ -66,6 +66,7 @@ fn told(live: &Live, args: &[&str]) -> String {
 fn a_plan_is_prepared_shown_and_published() {
     let live = Live::new(&["tool"], &[("a.txt", b"one\n")]);
     live.serve(|core| {
+        let _observer = strata_daemon::memory::worker::Worker::attach(core).unwrap();
         let start = live.requests.lock().unwrap().len();
         let (_, _, plan) = planned(&live, "tool");
         assert!(plan.get("group_validation").is_none());
@@ -121,6 +122,8 @@ fn a_plan_is_prepared_shown_and_published() {
             "rebase": "done", "auto_close": "not_requested",
         });
         assert_eq!(execution["steps"], steps);
+        assert_eq!(core.memory_queue_for_test(), 0);
+        assert!(!live.root.join("memory").exists());
     });
 }
 
@@ -499,11 +502,12 @@ fn group_validation_requires_the_report_even_if_the_peer_advertises_support() {
         let data = match q["method"].as_str().unwrap() {
             "daemon_status" => json!({
                 "version":env!("CARGO_PKG_VERSION"),
-                "features":["publish.strict_plan","publish.validate_group"]
+                "features":["publish.strict_plan","publish.validate_group","memory.strict.v1"]
             }),
             "checkpoint" => json!({"checkpoint":{"id":1}}),
             "publish_prepare" => {
                 assert_eq!(q["params"]["validate_group"], true);
+                assert!(q["params"].get("memory_run").is_none());
                 json!({"plan_id":"plan-abcdefgh"})
             }
             _ => panic!("unexpected request {q}"),

@@ -403,15 +403,19 @@ pub fn inspect_local(
 
 #[cfg(feature = "test-seams")]
 pub use super::edition::write::Step;
+pub(super) use writer::publish;
 #[cfg(feature = "test-seams")]
-pub use writer::publish_for_test;
+pub use writer::publish as publish_for_test;
 
-#[cfg(feature = "test-seams")]
 mod writer {
     use std::fs::TryLockError;
 
     use super::*;
-    use crate::memory::{edition::write::Writes, format::Projection, retention};
+    use crate::memory::{
+        edition::write::{Step, Writes},
+        format::Projection,
+        retention,
+    };
 
     fn busy() -> StrataError {
         error(Code::Busy, "memory_locked")
@@ -701,9 +705,9 @@ mod writer {
         }
     }
 
-    /// An isolated fixture supplies a frozen projection and a per-call
-    /// observer. No process-global switch or writer exists in production.
-    pub fn publish_for_test(
+    /// Install one frozen projection, rechecking the worker's source before
+    /// the pointer switch. Only fixtures can supply an external observer.
+    pub fn publish(
         core: &Core,
         name: &RepoName,
         next: Projection,

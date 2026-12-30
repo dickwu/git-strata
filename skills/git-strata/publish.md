@@ -87,6 +87,12 @@ retry.
 
 ## Reviewed publishes: plans
 
+I keep the normal terminal confirmation for a guarded push. A standalone
+plan or push adds nothing to [project memory](reference.md#project-memory).
+When I use a strict flow, a compatible daemon can record the final reviewed
+plan automatically after the entire run completes. I never prompt for an
+archive, wait for it to finish or use a record as approval.
+
 When the human wants to see a change before it is published, or has to run the
 publish of a guarded repo, give them a plan instead of a `publish --from`
 command: what they approve is then exactly what gets published.

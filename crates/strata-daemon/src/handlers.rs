@@ -93,7 +93,11 @@ pub(crate) fn repo_cfg<'c>(core: &'c Core, repo: &RepoName) -> Result<&'c RepoCo
 }
 
 pub(crate) fn git_of<'c>(core: &'c Core, repo: &RepoName) -> Result<&'c Git> {
-    core.snapshot()?.gits.get(repo).ok_or_else(|| {
+    catalog_git(core.snapshot()?, repo)
+}
+
+fn catalog_git<'c>(catalog: &'c crate::catalog::Catalog, repo: &RepoName) -> Result<&'c Git> {
+    catalog.gits.get(repo).ok_or_else(|| {
         StrataError::new(Code::NoSuchRepo, format!("no repo named {repo}"))
             .with_detail(json!({ "repo": repo.as_str() }))
     })
@@ -841,7 +845,6 @@ pub fn serve(
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
         });
-        #[cfg(feature = "test-seams")]
         crate::memory::worker::start(s, d.core, || {
             done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
         });
@@ -1865,7 +1868,7 @@ impl<'d, 'a> Server<'d, 'a> {
             }
             Params::PublishPrepare(p) => {
                 let messages = strata_publish::message::Messages { message: p.message.clone(), message_for: p.message_for.clone() };
-                crate::strict_plan::prepare(self, &p.group, &messages, p.validate_group)
+                crate::strict_plan::prepare(self, &p.group, &messages, p.validate_group, p.memory_run.as_ref())
             }
             Params::PublishExecute(p) => crate::strict_plan::execute(self, &p.plan),
             Params::PublishStatus(p) => crate::strict_plan::status(self, &p.plan),
@@ -2892,7 +2895,7 @@ impl<'d, 'a> Server<'d, 'a> {
         repo: &RepoName,
         f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
     ) -> Result<T> {
-        self.with_ctx(repo, None, f)
+        self.with_ctx(self.core().snapshot()?, repo, None, f)
     }
 
     /// [`Self::with_publish_ctx`] to pin or check a strict plan: `f` publishes
@@ -2902,18 +2905,30 @@ impl<'d, 'a> Server<'d, 'a> {
         repo: &RepoName,
         f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
     ) -> Result<T> {
-        self.with_ctx(repo, Some(crate::activity::VERIFY), f)
+        self.with_plan_ctx(self.core().snapshot()?, repo, f)
+    }
+
+    /// Reuse the exact catalog that supplies a candidate's Git handle when
+    /// offering an observation. No further catalog lookup after recording.
+    pub(crate) fn with_plan_ctx<T>(
+        &self,
+        catalog: &crate::catalog::Catalog,
+        repo: &RepoName,
+        f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
+    ) -> Result<T> {
+        self.with_ctx(catalog, repo, Some(crate::activity::VERIFY), f)
     }
 
     fn with_ctx<T>(
         &self,
+        catalog: &crate::catalog::Catalog,
         repo: &RepoName,
         step: Option<&'static str>,
         f: impl FnOnce(&strata_publish::Ctx) -> Result<T>,
     ) -> Result<T> {
         let core = self.core();
         let rc = effective_cfg(core, repo)?;
-        let git = git_of(core, repo)?;
+        let git = catalog_git(catalog, repo)?;
         let deps = strata_deps::Ctx {
             store: &core.store,
             paths: &core.config.paths,

@@ -1899,7 +1899,7 @@ fn shutdown_leaves_a_durable_observation_and_the_serving_loop_resumes_it_once() 
         assert!(Worker::attach(&core).is_none());
         let status = data(rpc(socket, "daemon_status", json!({})));
         assert!(
-            !status["features"]
+            status["features"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("memory.strict.v1"))

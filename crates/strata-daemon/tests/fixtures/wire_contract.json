@@ -201,6 +201,7 @@
     "snapshot": "snap-abcdefgh"
   },
   "publish_prepare": {
+    "memory_run": "r-abcdefghij",
     "group": {
       "id": 0,
       "batches": []

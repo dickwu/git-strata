@@ -404,12 +404,19 @@ def corpus(sock, session, other, checkpoint, client, features):
 
     # Strict publish plans: one of the change above, read back and left alone. An
     # id that names no plan starts nothing.
+    hint = cases["publish_prepare"].pop("memory_run")
     if "publish.strict_plan" in features:
         plan = data(call("publish_prepare", group=group))
         assert plan["state"] == "not_started" and plan["validity"]["ok"] is True, plan
         assert [row["repo"] for row in plan["repos"]] == ["tool"], plan
         assert data(call("publish_status", plan=plan["plan_id"]))["repos"] == plan["repos"]
         assert "group_validation" not in plan, plan
+        if "memory.strict.v1" in features:
+            hinted = data(rpc(sock, "publish_prepare", {"group": group, "memory_run": hint}, client))
+            assert hinted.keys() == plan.keys() and hinted["plan_id"] != plan["plan_id"]
+            assert hinted["repos"] == plan["repos"] and hinted["state"] == "not_started"
+            assert hint not in json.dumps(hinted)
+            assert data(rpc(sock, "publish_status", {"plan": hinted["plan_id"]}, client)) == hinted
         if "publish.validate_group" in features:
             checked = data(rpc(sock, "publish_prepare", {"group": group, "validate_group": True}, client))
             report = checked["group_validation"]

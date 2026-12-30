@@ -2,11 +2,12 @@
 
 mod edition;
 pub mod format;
-#[cfg(feature = "test-seams")]
 mod pending;
 pub mod retention;
 mod scope;
 pub mod vault;
+#[cfg(not(feature = "test-seams"))]
+pub(crate) mod worker;
 #[cfg(feature = "test-seams")]
 pub mod worker;
 

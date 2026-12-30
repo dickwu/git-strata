@@ -159,6 +159,13 @@ refusal, run `git-strata rm --session S`.
 
 ## Project memory
 
+If a strict flow finishes before its record appears, I check
+`git-strata flow status RUN_ID` and `git-strata publish status PLAN_ID`
+for the outcome. Observation runs in the background and can miss a run
+if either peer lacks support, the queue fills or evidence expires.
+I never retry a publish or push for a missing record. I expect no
+archive prompt or separate archive error in the flow reply.
+
 I check each `data.repos[]` row even when discovery succeeds. `empty`
 means no history yet. For `unavailable` I use the row's `reason`. Other
 repos may still be readable. I never substitute a different repo or

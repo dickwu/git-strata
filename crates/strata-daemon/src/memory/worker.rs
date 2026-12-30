@@ -1,6 +1,6 @@
 //! One optional observer. The offer side never touches disk or waits for
 //! the worker. The consumer owns the rotation and takes background admission
-//! only while it has work. This slice has synthetic offers only.
+//! only while it has work.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -10,11 +10,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use strata_types::{BlobId, Code, PlanId, RepoName, RunId, SessionId, StrataError};
+#[cfg(feature = "test-seams")]
+use strata_types::PlanId;
+use strata_types::{BlobId, Code, PublishPlan, RepoName, RunId, StrataError};
 
+use super::edition::write::Step;
 use super::format::Projection;
-use super::pending::{CAPACITY, LIFETIME, Locator, Pending, Record, Root, binding_id};
-use super::vault::{self, Step, io_error};
+use super::pending::{CAPACITY, LIFETIME, Locator, Pending, Record, Root};
+use super::vault;
 use crate::{Result, startup::Core};
 
 const BATCH: usize = 16;
@@ -81,6 +84,40 @@ impl Observer {
         self.inbox.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// The caller has stored this plan. Take only the run hint from the
+    /// client, and include landed selectors in the single-session check.
+    pub(crate) fn observe(
+        &self,
+        catalog: &crate::catalog::Catalog,
+        run: &RunId,
+        plan: &PublishPlan,
+    ) {
+        let Some(root) = &self.root else { return };
+        let mut sources = plan
+            .repos
+            .iter()
+            .flat_map(|repo| &repo.batches)
+            .map(|batch| &batch.session)
+            .chain(plan.landed.iter().map(|path| &path.session));
+        let Some(session) = sources.next() else {
+            return;
+        };
+        if sources.any(|other| other != session) {
+            return;
+        }
+        if let Ok(item) = Locator::capture(
+            catalog,
+            root,
+            run.clone(),
+            plan.id.clone(),
+            session.clone(),
+            plan.repos.iter().map(|repo| &repo.repo),
+            plan.created,
+        ) {
+            self.offer(item);
+        }
+    }
+
     fn offer(&self, item: Locator) -> bool {
         let name = item.name();
         let Ok(mut inbox) = self.inbox.try_lock() else {
@@ -107,21 +144,22 @@ impl Observer {
     }
 }
 
+#[cfg(feature = "test-seams")]
 impl Core {
     /// Supply only locator inputs, never candidate facts or a destination.
     pub fn offer_memory_for_test(
         &self,
         run: RunId,
         plan: PlanId,
-        session: SessionId,
+        session: strata_types::SessionId,
         repos: &[RepoName],
         created: SystemTime,
     ) -> bool {
         let _pin = self.admit();
-        let Some(root) = &self.memory.root else {
+        let (Some(root), Ok(catalog)) = (&self.memory.root, self.snapshot()) else {
             return false;
         };
-        Locator::capture(self, root, run, plan, session, repos, created)
+        Locator::capture(catalog, root, run, plan, session, repos, created)
             .is_ok_and(|item| self.memory.offer(item))
     }
 
@@ -130,7 +168,7 @@ impl Core {
     }
 
     pub fn memory_failure_for_test(&self, repo: &RepoName) -> Option<&'static str> {
-        let id = binding_id(self.catalog.current().gits.binding(repo)?).ok()?;
+        let id = super::pending::binding_id(self.catalog.current().gits.binding(repo)?).ok()?;
         self.memory
             .inbox()
             .failures
@@ -145,6 +183,7 @@ impl Core {
 }
 
 /// Per-pass fixture seams. No process-wide fault switch.
+#[cfg(feature = "test-seams")]
 pub enum Event<'a> {
     Admitted,
     Staged,
@@ -153,7 +192,10 @@ pub enum Event<'a> {
     Retire(&'a PlanId),
 }
 
+#[cfg(feature = "test-seams")]
 type Hook<'a> = dyn FnMut(Event<'_>) -> io::Result<()> + 'a;
+#[cfg(not(feature = "test-seams"))]
+type Hook<'a> = ();
 
 struct Slot {
     name: String,
@@ -240,11 +282,13 @@ impl<'a> Worker<'a> {
         wall: SystemTime,
         now: Instant,
         stop: &dyn Fn() -> bool,
-        mut hook: impl FnMut(Event<'_>) -> io::Result<()>,
+        #[cfg(feature = "test-seams")] mut hook: impl FnMut(Event<'_>) -> io::Result<()>,
     ) {
         if stop() || !self.due(now) {
             return;
         }
+        #[cfg(not(feature = "test-seams"))]
+        let mut hook = ();
         let result = catch_unwind(AssertUnwindSafe(|| self.work(wall, now, stop, &mut hook)))
             .map_err(|_| "memory_io")
             .and_then(|result| result.map_err(|e| reason(&e)));
@@ -268,7 +312,8 @@ impl<'a> Worker<'a> {
             return Ok(());
         };
         let halt = || stop() || pass.should_yield();
-        hook(Event::Admitted).map_err(io_error)?;
+        #[cfg(feature = "test-seams")]
+        hook(Event::Admitted).map_err(vault::io_error)?;
         if halt() {
             return Ok(());
         }
@@ -323,7 +368,7 @@ impl<'a> Worker<'a> {
         wall: SystemTime,
         now: Instant,
         halt: &dyn Fn() -> bool,
-        hook: &mut Hook<'_>,
+        _hook: &mut Hook<'_>,
     ) {
         // An offer may have arrived before the restart scan, even when the
         // directory is full. The original durable age wins in every case.
@@ -353,7 +398,11 @@ impl<'a> Worker<'a> {
             let Some((index, item)) = next else { break };
             // Release the inbox before I/O. Producers can only append, so
             // this index remains valid until the single consumer removes it.
-            let saved = disk.save(&item, || hook(Event::Staged).map_err(io_error));
+            let saved = disk.save(&item, || {
+                #[cfg(feature = "test-seams")]
+                _hook(Event::Staged).map_err(vault::io_error)?;
+                Ok(())
+            });
             let mut inbox = self.core.memory.inbox();
             let Some(mut offer) = inbox.queue.remove(index) else {
                 break;
@@ -404,7 +453,8 @@ impl<'a> Worker<'a> {
         // Never let a long retry interval extend the observation window.
         slot.retry.due = Some(now + slot.retry.delay.min(LIFETIME - age));
         disk.confirm(&record)?;
-        hook(Event::Poll(&item.plan)).map_err(io_error)?;
+        #[cfg(feature = "test-seams")]
+        hook(Event::Poll(&item.plan)).map_err(vault::io_error)?;
         if halt() {
             return Ok(false);
         }
@@ -440,7 +490,7 @@ impl<'a> Worker<'a> {
         projections: BTreeMap<RepoName, Projection>,
         now: Instant,
         halt: &dyn Fn() -> bool,
-        hook: &mut Hook<'_>,
+        _hook: &mut Hook<'_>,
     ) -> Result<bool> {
         let mut settled = true;
         for (repo, projection) in projections {
@@ -454,8 +504,9 @@ impl<'a> Worker<'a> {
                 }
                 // The writer also checks the eviction boundary under its
                 // lock and recovers interrupted stages and pointer swaps.
-                vault::publish_for_test(self.core, &repo, projection, |step| {
-                    hook(Event::Write(&repo, step))?;
+                vault::publish(self.core, &repo, projection, |step| {
+                    #[cfg(feature = "test-seams")]
+                    _hook(Event::Write(&repo, step))?;
                     if matches!(step, Step::InstallRepo | Step::Switch) {
                         disk.confirm(record)
                             .map_err(|_| io::ErrorKind::Interrupted)?;
@@ -482,9 +533,10 @@ impl<'a> Worker<'a> {
         disk: &mut Pending<'_>,
         record: &Record,
         halt: &dyn Fn() -> bool,
-        hook: &mut Hook<'_>,
+        _hook: &mut Hook<'_>,
     ) -> Result<bool> {
-        hook(Event::Retire(&record.locator.plan)).map_err(io_error)?;
+        #[cfg(feature = "test-seams")]
+        _hook(Event::Retire(&record.locator.plan)).map_err(vault::io_error)?;
         if halt() {
             return Ok(false);
         }
@@ -526,7 +578,13 @@ pub(crate) fn start<'scope, 'env: 'scope>(
         .spawn_scoped(scope, move || {
             let _ = catch_unwind(AssertUnwindSafe(|| {
                 while !stop() {
-                    worker.pass(SystemTime::now(), Instant::now(), &stop, |_| Ok(()));
+                    worker.pass(
+                        SystemTime::now(),
+                        Instant::now(),
+                        &stop,
+                        #[cfg(feature = "test-seams")]
+                        |_| Ok(()),
+                    );
                     thread::sleep(Duration::from_millis(50));
                 }
             }));

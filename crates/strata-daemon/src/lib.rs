@@ -225,6 +225,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// admission against publish, push and other gc writes.
 /// `publish.validate_group`: `publish_prepare` accepts `validate_group`.
 /// `memory.read.v1`: `memory_resolve` verifies the active session's editions.
+/// `memory.strict.v1`: `publish_prepare` accepts an optional `memory_run`.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -279,6 +280,7 @@ pub const FEATURES: &[&str] = &[
     "gc.guarded",
     "publish.validate_group",
     "memory.read.v1",
+    "memory.strict.v1",
 ];
 
 /// The launchd label of the agent.

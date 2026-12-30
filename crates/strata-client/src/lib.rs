@@ -41,6 +41,8 @@ pub enum CallError {
     Failed(StrataError),
     /// Exact legacy parser refusal, distinguished before normalizing wire errors.
     UnknownClientField(StrataError),
+    /// A legacy prepare parser rejected the optional run locator before dispatch.
+    UnknownMemoryRun(StrataError),
     Timeout {
         method: String,
         waited: Duration,
@@ -53,7 +55,10 @@ pub enum CallError {
 impl CallError {
     pub fn into_error(self) -> StrataError {
         match self {
-            CallError::Down(e) | CallError::Failed(e) | CallError::UnknownClientField(e) => e,
+            CallError::Down(e)
+            | CallError::Failed(e)
+            | CallError::UnknownClientField(e)
+            | CallError::UnknownMemoryRun(e) => e,
             CallError::Timeout {
                 method,
                 waited,
@@ -614,6 +619,25 @@ pub fn parse_reply(method: &str, id: &str, reply: &str) -> Result<Value, CallErr
         && error.message == r#"unknown envelope field "client""#
     {
         return Err(CallError::UnknownClientField(error));
+    }
+    // A handler's InvalidInput can carry the same message and detail as
+    // a normalized RPC error. Only the raw parser envelope proves refusal.
+    if method == "publish_prepare"
+        && v["ok"] == false
+        && v["error"]["rpc"] == "Failed"
+        && v["error"].as_object().is_some_and(|e| e.len() == 2)
+        && v.get("data").is_none()
+        && matches!(
+            error
+                .message
+                .strip_prefix("publish_prepare: ")
+                .unwrap_or(&error.message),
+            "unknown field `memory_run`"
+                | "unknown field `memory_run`, expected one of `group`, `message`, `message_for`"
+                | "unknown field `memory_run`, expected one of `group`, `message`, `message_for`, `validate_group`"
+        )
+    {
+        return Err(CallError::UnknownMemoryRun(error));
     }
     Err(CallError::Failed(error))
 }

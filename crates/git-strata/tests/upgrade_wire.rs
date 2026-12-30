@@ -338,10 +338,18 @@ fn c1_every_rpc_crosses_a_legacy_envelope_parser() {
     use strata_daemon::rpc::{Method, parse_request};
     let h = Home::new();
     let ctx = context(&h);
-    let cases: Value = serde_json::from_str(include_str!(
+    let mut cases: Value = serde_json::from_str(include_str!(
         "../../strata-daemon/tests/fixtures/wire_contract.json"
     ))
     .unwrap();
+    // The legacy prepare shape never includes a strict-flow locator.
+    assert!(
+        cases["publish_prepare"]
+            .as_object_mut()
+            .unwrap()
+            .remove("memory_run")
+            .is_some()
+    );
     let server = FakeDaemon::start(&h.socket(), |q| {
         if q.get("client").is_some() {
             return old_envelope(q);
@@ -748,4 +756,140 @@ fn c1_memory_never_sends_to_a_stopped_peer_after_the_probe() {
     assert_eq!(result.reason(), "daemon_down");
     assert_eq!(peer.connections(), 1);
     assert!(peer.operations().is_empty());
+}
+
+/// Stop at prepare. A change of daemon after the checkpoint may change
+/// the optional feature, but never the group or the strict-plan requirement.
+fn strict_prepare_frames(features: &[&str], replies: Vec<Value>) -> (Value, Vec<Value>) {
+    let live = support::live::Live::new(&["tool"], &[("a.txt", b"base\n")]);
+    let session = live.serve(|_| live.new_session("strict-wire", "tool"));
+    std::fs::remove_file(live.home.socket()).unwrap();
+    let dir = live.home.config_dir().join("flows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let flow = json!({
+        "schema_version":1,"name":"wire","repo":"tool",
+        "strict_publish":{"paths":{"tool":["a.txt"]},"tests":["test"]},
+        "steps":[
+            {"name":"test","run":"true"},
+            {"name":"review","review_loop":{"scope":"code","max_rounds":2,
+                "review":{"run":"false"},"fix":{"run":"false"}}},
+            {"name":"publish","gate":"publish"}
+        ]
+    });
+    std::fs::write(dir.join("wire.json"), flow.to_string()).unwrap();
+    let current = json!({"features":features});
+    let checkpoints = AtomicUsize::new(0);
+    let sends = AtomicUsize::new(0);
+    let peer = FakeDaemon::start(&live.home.socket(), move |q| {
+        match q["method"].as_str().unwrap() {
+            "daemon_status" if checkpoints.load(Ordering::SeqCst) == 0 => ok(
+                q,
+                json!({"features":["publish.strict_plan","memory.strict.v1"]}),
+            ),
+            "daemon_status" => ok(q, current.clone()),
+            "checkpoint" => {
+                checkpoints.fetch_add(1, Ordering::SeqCst);
+                ok(q, json!({"checkpoint":{"id":7}}))
+            }
+            "publish_prepare" => {
+                match replies.get(sends.fetch_add(1, Ordering::SeqCst)) {
+                    Some(Value::Null) => Value::Null, // Lost reply after sending.
+                    Some(error) => json!({"id":q["id"],"ok":false,"error":error}),
+                    None => refused(q, "InvalidInput", "end_of_fixture", json!(false)),
+                }
+            }
+            _ => panic!("unexpected RPC"),
+        }
+    });
+    let result = live.run(&["flow", "run", "wire", "--session", session.as_str()]);
+    let envelope = result.env();
+    assert!(envelope["data"]["run_id"].is_string(), "{result:?}");
+    assert!(!result.stderr.contains("memory_run"));
+    let frames = peer.requests();
+    let after = frames
+        .iter()
+        .position(|q| q["method"] == "checkpoint")
+        .unwrap();
+    assert_eq!(frames[after + 1]["method"], "daemon_status");
+    assert!(
+        frames[after + 2..]
+            .iter()
+            .all(|q| q["method"] == "publish_prepare")
+    );
+    (
+        envelope["data"]["run_id"].clone(),
+        frames[after + 2..].to_vec(),
+    )
+}
+
+#[test]
+fn c1_strict_prepare_uses_only_the_negotiated_peer_and_one_exact_field_fallback() {
+    let unknown = json!({"rpc":"Failed","message":"publish_prepare: unknown field `memory_run`, expected one of `group`, `message`, `message_for`, `validate_group`"});
+    let (_, no_strict) = strict_prepare_frames(&["memory.strict.v1"], vec![]);
+    assert!(no_strict.is_empty());
+    let (_, old) = strict_prepare_frames(&["publish.strict_plan"], vec![unknown.clone()]);
+    assert_eq!(old.len(), 1);
+    assert!(old[0]["params"].get("memory_run").is_none());
+    let features = [
+        "publish.strict_plan",
+        "memory.strict.v1",
+        "envelope.client",
+        "envelope.request_id",
+    ];
+    let (run, frames) = strict_prepare_frames(&features, vec![unknown.clone(), unknown]);
+    assert_eq!(frames.len(), 2);
+    let mut first = frames[0]["params"].clone();
+    assert_eq!(
+        first.as_object_mut().unwrap().remove("memory_run"),
+        Some(run)
+    );
+    assert_eq!(first, frames[1]["params"]);
+    assert_eq!(first["group"]["batches"][0]["checkpoint"], 7);
+    assert_ne!(frames[0]["request_id"], frames[1]["request_id"]);
+    for frame in &frames {
+        assert!(frame["request_id"].is_string());
+        assert_eq!(frame["client"], env!("CARGO_PKG_VERSION"));
+    }
+}
+
+#[test]
+fn c1_strict_prepare_never_changes_params_after_an_uncertain_send_or_handler_error() {
+    let message = "publish_prepare: unknown field `memory_run`";
+    let refusal = json!({"rpc":"Failed","message":message});
+    for error in [
+        Value::Null,
+        json!({"rpc":"UnknownMethod","message":message}),
+        json!({"code":"Unknown","message":message,"detail":{"reason":"client_timeout","request_sent":true}}),
+        json!({"rpc":"Failed","message":"publish_prepare: unknown field `memory_runs`"}),
+        json!({"rpc":"Failed","message":"publish_prepare: unknown field `memory_run` in handler"}),
+        json!({"code":"InvalidInput","message":message,
+            "detail":{"reason":"rpc_failed","method":"publish_prepare","rpc":"Failed"}}),
+    ] {
+        let (run, frames) = strict_prepare_frames(
+            &["publish.strict_plan", "memory.strict.v1"],
+            vec![error.clone()],
+        );
+        assert_eq!(frames.len(), 1, "{error}");
+        assert_eq!(frames[0]["params"]["memory_run"], run);
+    }
+    // Existing transport retries retain the ID. A refusal by a replacement
+    // cannot prove the first peer did not already record the plan.
+    for first in [
+        Value::Null,
+        json!({"code":"Busy","message":"running","detail":{"reason":"request_in_flight","retry_safe":true}}),
+    ] {
+        let (run, frames) = strict_prepare_frames(
+            &[
+                "publish.strict_plan",
+                "memory.strict.v1",
+                "envelope.request_id",
+            ],
+            vec![first, refusal.clone()],
+        );
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["params"]["memory_run"], run);
+        assert_eq!(frames[0]["params"], frames[1]["params"]);
+        assert!(frames[0]["request_id"].is_string());
+        assert_eq!(frames[0]["request_id"], frames[1]["request_id"]);
+    }
 }

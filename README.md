@@ -988,9 +988,25 @@ and use the remaining results only as partial evidence. If the session or
 edition changes during the read, I discard the result and try again.
 
 I need a running daemon with `memory.read.v1`. A memory read starts no daemon,
-refreshes no global skill and creates no history. This build reads existing
-editions only. I treat records as historical evidence. A push alone says
-nothing about deployment.
+refreshes no global skill and creates no history.
+
+### How a record gets there
+
+When I run a [strict publish flow](#flows) with a current CLI and a daemon
+that advertises `memory.strict.v1`, the daemon automatically checks the
+completed run in the background. I get one local record per repo whose
+candidate passed the required tests, received approval and reached a
+verified commit or push. If a later step fails, I get no record even if
+publication succeeded. An ordinary run, a standalone plan or a separate
+push adds no record. I still confirm a guarded push in a terminal.
+Memory never prompts.
+
+I can see the UTC completion time, the outcome and how many paths changed
+in that repo. I treat `pushed` as evidence of delivery to origin. Deployment
+is unknown. Each repo retains at most 256 entries and 256 MiB, evicting the
+oldest first. Local history can lag or have gaps, including with older
+peers, a busy worker or missing evidence. I check the flow and publish
+status for delivery and never repeat a publish to fill a gap.
 
 ## Session history
 

@@ -425,6 +425,7 @@ fn drive(
     };
     let mut host = CliHost {
         ctx,
+        run_id,
         config: config.clone(),
         session,
         main_repo: flow.repo.clone(),
@@ -1234,6 +1235,7 @@ fn preview_raw(source: &str, vars: &BTreeMap<String, String>) -> String {
 
 struct CliHost<'a> {
     ctx: &'a Ctx,
+    run_id: &'a RunId,
     config: Config,
     session: Option<SessionId>,
     main_repo: Option<RepoName>,
@@ -1246,7 +1248,13 @@ impl Host for CliHost<'_> {
             .iter()
             .map(|(repo, paths)| ((session.clone(), repo.clone()), paths.clone()))
             .collect();
-        let data = publish_plan::capture(self.ctx, &batch, &Default::default(), false)?;
+        let data = publish_plan::capture(
+            self.ctx,
+            &batch,
+            &Default::default(),
+            false,
+            Some(self.run_id),
+        )?;
         candidate::plan(&data, session, request)
     }
 
