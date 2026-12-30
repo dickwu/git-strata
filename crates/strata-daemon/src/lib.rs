@@ -140,6 +140,8 @@ pub type Result<T> = std::result::Result<T, StrataError>;
 pub const LOCK_WAIT: Duration = Duration::from_secs(30);
 /// D7: the longest request line (bytes, excluding the newline).
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
+/// Upper bound for a project memory read, across all selected repositories.
+pub const MEMORY_READ_BUDGET: Duration = Duration::from_secs(10);
 /// D11: how often the reconcile loop runs.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(3600);
 /// rm-followups §1.6 T2: how often the catch-up pass runs.
@@ -222,6 +224,7 @@ pub fn install_path_for_home(home: &Path) -> String {
 /// `gc.guarded`: gc writes can require known outcomes and exclusive
 /// admission against publish, push and other gc writes.
 /// `publish.validate_group`: `publish_prepare` accepts `validate_group`.
+/// `memory.read.v1`: `memory_resolve` verifies the active session's editions.
 pub const FEATURES: &[&str] = &[
     "new.agent",
     "session.mark",
@@ -275,6 +278,7 @@ pub const FEATURES: &[&str] = &[
     "daemon_status.runs",
     "gc.guarded",
     "publish.validate_group",
+    "memory.read.v1",
 ];
 
 /// The launchd label of the agent.

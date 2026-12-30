@@ -24,6 +24,7 @@ agents with `git-strata skill install`, see [Agent skill](#agent-skill)).
 - [Output: the JSON envelope](#output-the-json-envelope)
 - [Session lifecycle](#session-lifecycle)
 - [Session history](#session-history)
+- [Project memory](#project-memory)
 - [Snapshots](#snapshots)
 - [Forks](#forks)
 - [Seed files (.env)](#seed-files-env)
@@ -615,6 +616,7 @@ By default, each call prints exactly one compact JSON line on stdout:
   and (only when stderr is a terminal) `pending proposal <id> for <repo>`.
 - Proposals still pending for the resolved session ride in
   `data.pending_proposals: [{id, repo}]` (key absent when there are none).
+  I get no proposal hints from `memory path` or `memory status`.
 - Successful `help`, `--help` and `--version` print plain text on stdout and exit 0,
   with no envelope. Unknown help topics return `InvalidInput` / `help_topic`.
 - Bad arguments give `InvalidInput` with `detail.reason` `unknown_command`
@@ -950,6 +952,30 @@ example the publish merged it with origin's changes in the same file). The
 second rule needs that publish's base already built (rm never builds one) and
 counts in `detail.landed.<repo>.rebased` / `rebased_onto`. Everything else
 makes `rm` refuse with `Dirty` and nothing is removed.
+
+## Project memory
+
+I can inspect local project memory for the repositories tracked by an active
+session. From any tracked workspace I get all its tracked repos in name order.
+Outside the workspace I supply an exact session ID or an unambiguous live
+ticket. I can narrow either read to one tracked repo with `--repo`.
+
+```sh
+git-strata memory path
+git-strata memory status --session s-abcdefgh --repo api
+```
+
+I check each row in `data.repos`. A `ready` row from `path` gives me an
+absolute, read-only bundle path. I start with its `index.md` and resolve
+again if the edition expires. With `status` I get counts, bytes, UTC time
+bounds and limits without paths or text. An `empty` repo has no edition
+and zero counts. An `unavailable` repo has a reason and null counts. Both
+have null revisions and paths. Other repos can still be ready.
+
+I need a running daemon with `memory.read.v1`. Discovery starts no daemon,
+refreshes no global skill and creates no history. This build reads existing
+editions only. I treat records as historical evidence. A push alone says
+nothing about deployment. See [discovery errors](skills/git-strata/errors.md#project-memory).
 
 ## Session history
 
@@ -2124,6 +2150,8 @@ confirmation. Only the local skill updater accepts `--force`.
 | `history show CHECKPOINT [--session S] [--limit N] [--cursor C]` | no |
 | `history diff (FROM TO \| CHECKPOINT --base) [--session S] [--path P]... [--max-files N] [--max-file-bytes B] [--max-text-bytes B] [--cursor C]` | no |
 | `history export CHECKPOINT --to DIR --path P... [--session S]` | no |
+| `memory path [--session S] [--repo R]` | no |
+| `memory status [--session S] [--repo R]` | no |
 | `grep PATTERN [--session S \| --all]` | no |
 | `files [GLOB] [--session S \| --all]` | no |
 | `diff [--base \| --session S \| --between A B] [--repo R]` | no |

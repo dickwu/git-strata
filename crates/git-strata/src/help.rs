@@ -102,7 +102,7 @@ const OUTPUT: &str = "OUTPUT
   and the exit status are the command's (failures before that: an envelope).
   Bad arguments: InvalidInput, detail.reason \"unknown_command\" (with
   detail.commands, and detail.group inside
-  deps/daemon/config/session/handoff/webhook/flow/archive/history/snapshot/publish/skill) or \"args\".
+  deps/daemon/config/session/handoff/webhook/flow/archive/history/memory/snapshot/publish/skill) or \"args\".
 ";
 const ERRORS: &str = "ERRORS (code -> what an agent does)
   Busy daemon_down   tell the human, retry later   Busy other       wait, retry later
@@ -1331,6 +1331,27 @@ next pass tries them again. Busy gc_running: a gc is running; try again later.
 
 No TTY or confirmation. Requires the daemon feature store.archive; an older
 daemon returns Unsupported with reason daemon_too_old.
+";
+
+pub const MEMORY_AFTER: &str = "EXAMPLES
+  git-strata memory path
+  git-strata memory status --session s-abcdefgh --repo api
+
+I select only tracked repos in the active session. I need a running daemon
+with memory.read.v1. These reads create no history and start no daemon.
+";
+
+pub const MEMORY_PATH_AFTER: &str = "DATA {repos:[{repo,state,revision,path,reason?}]}
+  I read index.md first in each ready bundle. The absolute path can expire
+  after eviction. I resolve it again if it disappears. Empty and unavailable
+  rows have null paths and revisions. Only unavailable rows carry a reason.
+  I need a running daemon with memory.read.v1.
+";
+
+pub const MEMORY_STATUS_AFTER: &str = "DATA {repos:[{repo,state,revision,entries,bytes,oldest_at,newest_at,max_entries,max_bytes,reason}]}
+  I get one row per selected repo in name order. Empty counts are zero.
+  An unavailable row has null counts and a reason. Times are UTC or null.
+  I need a running daemon with memory.read.v1.
 ";
 
 pub const HISTORY_AFTER: &str = "EXAMPLES

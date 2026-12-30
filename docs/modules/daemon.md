@@ -65,7 +65,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 
 未知方法 → RPC `UnknownMethod`。参数对不上 → RPC `Failed`。
 
-方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 49 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的，三个 `history_*` 是 Session history 加的，四个 `snapshot_*` 是快照加的，三个 `publish_*` 是严格发布计划加的，`fork` / `compare` / `merge` 是分叉加的）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
+方法沿用对应 CLI 子命令的名字，`drain` 由桌面应用调用。T14 按这张表绑定。名字不改。除表里这 50 个以外不加方法（`sync` 是 main-sync 加的；`add` 是 session.md D52 加的，`ports_ensure` / `ports_reassign` 是 D39 加的，`webhook_emit` / `webhook_test` 与 `flow_lock` / `flow_locks` 是 webhook-handoff-flow 加的，四个 `archive_*` 是 store v8 加的，三个 `history_*` 是 Session history 加的，四个 `snapshot_*` 是快照加的，三个 `publish_*` 是严格发布计划加的，`fork` / `compare` / `merge` 是分叉加的，`memory_resolve` 用于读取项目记忆）（`tests/rpc.rs` 的 `daemon_md_method_table_matches_rpc` 核对这个数、名字与只读列，review-3 T4）。
 
 | method | 作用 | 是否只读 |
 | --- | --- | --- |
@@ -118,6 +118,7 @@ RPC 是 JSON 行，一行一个请求，一行一个回答。形状只借 tgrep 
 | `fork` | `session::fork`：从一个快照建一个新会话；不排会话队列，同时最多建 4 个（见 Forks） | 否 |
 | `compare` | 每个分叉自创建以来改了什么、它的检查结果如何；逐个排分叉的队列拍一次，之后不占队列（见 Comparing forks） | 否 |
 | `merge` | `session::merge_fork`：把一个分叉的改动三方合并回父会话；同时占两个会话的队列（见 Merging a fork） | 否 |
+| `memory_resolve` | 我只核验活动会话中已跟踪仓库的记忆，不排队、不取写锁（见 Project memory discovery） | 是 |
 
 `params` 的字段（serde，未知字段 → RPC `Failed`）[我的决定 D4]：
 
@@ -176,6 +177,7 @@ Main-sync 的 `sync` 参数是 `{session?: string|null, cwd?: string|null, repos
 | `fork` | `{ "snapshot": SnapshotId, "ticket"?: string\|null, "agent"?: string\|null, "no_seed_caches"?: bool }` | `{manifest, fork, warnings}`，见 Forks |
 | `compare` | `{ "parent": SessionId, "no_checks"?: bool }` | `{parent, groups, not_compared, next}`，见 Comparing forks |
 | `merge` | `{ "from": SessionId, "into": SessionId, "dry_run"?: bool, "cwd"?: string\|null, "caller_pids"?: [int], "allow_cwd"?: bool, "allow_cwd_holders"?: bool }` | `{from, into, dry_run, clean, merge?, snapshot?, repos, left_out, warnings, next}`，见 Merging a fork |
+| `memory_resolve` | `{ "session": SessionId, "cwd"?: string\|null, "repo"?: RepoName\|null }` | `{generation, source_hash, repos}`，见 Project memory discovery |
 
 `webhook.emit` 同时声明这两个写方法与 `[webhooks]` 配置。两者都不排会话队列、不取仓库锁；drain 租约存在时返回 `Busy`（`draining` 或 `upgrading`）。
 
@@ -545,7 +547,7 @@ value; workers should use the accessor for subsequent passes.
 
 `ObserveFailed` 不在 `DaemonWarning` 里重定义。它是 `NewWarning` 或这次 RPC 的 `data.warnings`。
 
-`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
+`daemon_status` 同样不等锁。总是列出当前持锁者与队列里在等的人。回复总带 `features`（`strata_daemon::FEATURES`）：这个 daemon 接受的、旧 daemon 没有的请求扩展，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group", "memory.read.v1"]`（D38、D39；`daemon.drain` 见 §5.9，`status.upstream` 与 `sync` 见 main-sync，`config.reload` 见 Config catalog and reload，`new.fetch_skip` 见 new-lock 节）；没有这个键的 daemon 一个也不支持。`daemon_status.activity` 与 `daemon_status.volume_name` 表示回复能力：前者表示这个 daemon 的 `daemon_status` 带状态栏字段，后者表示其中的 `volume` 还带 `path`、`mount`、`name`，见 Status bar fields。`verify: true` 时调 `Store::quick_check`，这就是裁定要本文点名的那次校验命令：冻结表里没有 `verify` 方法，所以它是这个已有方法的参数 [我的决定 D10]。
 
 stderr 只为给人看的告警打一行：隔离、attach 越界、第一次看见某个影子仓库的 `PrePushGuardDisabled`。同一条不重复打。这些警告 JSON 里都有，不靠人去翻日志；R2 activity-scope 的 once-per-repo 日志提示是下文注明的例外。另有一类带时刻的行只记后台工作，不是告警：每次 gc 与归档的结果，以及占着 store 写连接过久的写，见 Store writer and pass log。
 
@@ -3088,3 +3090,32 @@ I return no projection for a canceled, failed or superseded run. I report
 an unfinished or locked run or an executing plan as busy. I keep source
 errors private and return fixed reasons. This read adds no RPC, background
 producer or vault write.
+
+## Project memory discovery
+
+I advertise `memory.read.v1` for the read-only `memory_resolve` RPC. I take
+an exact active session ID, check an optional absolute workspace `cwd` and
+apply an optional single `repo` filter before looking up any edition. I use
+[the tracked session scope](../../crates/strata-daemon/src/memory/scope.rs)
+and [the vault reader](../../crates/strata-daemon/src/memory/vault.rs).
+I enter no write admission or session queue, take no writer lock and create
+no directory. A rejected or changed scope returns no rows.
+
+I return the applied catalog's `generation` and `source_hash` (the
+`daemon_status.config.hash` of the source bytes) and a `repos` array sorted
+by name. Each row has `repo`, `state`, `revision`, `path`, `entries`, `bytes`,
+`oldest_at`, `newest_at`, `max_entries`, `max_bytes` and `reason`.
+
+- For `ready` I return the verified revision, its absolute bundle path,
+  retained count, logical bytes and earliest and latest UTC completion times.
+- For `empty` I return zero counts. For `unavailable` I return null counts
+  and a fixed reason. In both cases the revision, path and times are null.
+- I always include the two [retention limits](#project-memory-records-and-retention).
+  Only an unavailable row has a non-null reason. I never return source text,
+  private metadata or a raw diagnostic.
+
+I limit discovery to ten seconds and reject an encoded reply over
+16 MiB, including its envelope and ID, with `TooLarge` / `memory_read_limit`.
+I echo the request ID unless even the refusal with that ID would exceed
+the frame limit. In that case I use a null ID as for an oversized request.
+I never truncate the set to fit.

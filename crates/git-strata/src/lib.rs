@@ -24,6 +24,7 @@ mod history;
 pub mod interrupt;
 pub mod launch;
 pub mod local;
+mod memory;
 mod merge;
 mod publish_plan;
 mod reload;
@@ -178,13 +179,17 @@ fn parse_error(argv: &[OsString], e: &clap::Error) -> StrataError {
         .first()
         .and_then(|g| g.to_str())
         .and_then(|name| args::group_commands(name).map(|commands| (name, commands)));
-    let msg = e
-        .to_string()
-        .lines()
-        .next()
-        .unwrap_or("invalid arguments")
-        .trim_start_matches("error: ")
-        .to_string();
+    let msg = if matches!(group, Some(("memory", _))) {
+        // clap can quote a rejected selector or a supplied path.
+        "invalid project memory arguments".to_owned()
+    } else {
+        e.to_string()
+            .lines()
+            .next()
+            .unwrap_or("invalid arguments")
+            .trim_start_matches("error: ")
+            .to_string()
+    };
     match e.kind() {
         ErrorKind::InvalidSubcommand
         | ErrorKind::MissingSubcommand
@@ -246,6 +251,7 @@ fn run_cmd(cmd: Cmd, wait: args::WaitArgs, reload_code: &mut Option<i32>) -> Res
         Cmd::Flow(cmd) => flow::run(&ctx, cmd),
         Cmd::Archive(cmd) => archive::run(&ctx, cmd),
         Cmd::History(cmd) => history::run(&ctx, cmd),
+        Cmd::Memory(cmd) => memory::run(&ctx, cmd),
         Cmd::Doctor(args) => doctor::run(&ctx, &args),
         Cmd::Snapshot(cmd) => snapshot::run(&ctx, cmd),
         Cmd::Fork(args) => fork::run(&ctx, &args),

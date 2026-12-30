@@ -68,6 +68,8 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `history show <CHECKPOINT>` | `--session <S>`, `--limit <N>` (1–2000, default 200), `--cursor <C>` | no | yes | `{session,checkpoint,base_stored,changes:[{path,kind,from?,mode,blob?,size?,stored?}],next_cursor}` |
 | `history diff <FROM> <TO>` or `history diff <CHECKPOINT> --base` | `--session <S>`, `--path <P>` (repeatable), `--max-files <N>` (1–2000, default 200), `--max-file-bytes <B>` (0–16777216, default 1048576), `--max-text-bytes <B>` (0–4194304, default 262144; 0: no text), `--cursor <C>` | no | yes | `{session,repo,from,to,same_base,totals,files:[{path,kind,from?,old,new,content}],truncated,truncation:[{reason,count,limit}],limits,next_cursor}` |
 | `history export <CHECKPOINT>` | `--to <DIR>` (a new directory; its parent exists), `--path <P>` (at least one, repeatable), `--session <S>` | no | yes | `{session,checkpoint,target,files,symlinks,bytes}` |
+| `memory path` | `--session <S>` (default is the tracked workspace's session), `--repo <R>` (one tracked repo) | no | no | `{repos:[{repo,state,revision,path,reason?}]}` |
+| `memory status` | Same selectors as `memory path` | no | no | `{repos:[{repo,state,revision,entries,bytes,oldest_at,newest_at,max_entries,max_bytes,reason}]}` |
 | `grep <PATTERN>` | regex; `--session <S>` or `--all` | no | yes | `{hits:[...],skipped?:[{session,repo,path,code}]}` |
 | `files [GLOB]` | `--session <S>` or `--all` | no | yes | `{paths:[{session,repo,path}]}` |
 | `diff` | mode `--base` (default, this or `--session <S>`'s session vs its base) or `--between <A> <B>` (exclusive with `--base`/`--session`); `--repo <REPO>` (required with `--between`) | no | yes | `{repo,only_a:[{path,kind}],only_b:[],both:[]}` (`repo` null when nothing matched); `--between`: `both:[{path,kind,preview?,code?}]` |
@@ -211,6 +213,10 @@ for a new repo's pending-rebase reconstruction failure before publication),
 `config_not_applied`, `action_changed`; from the push guard:
 `url-rewritten`, `url-is-remote-name`, `empty-url`, `no-such-remote`.
 
+For [project memory](errors.md#project-memory) I check `memory_session`,
+`stale_cwd`, `memory_scope`, `memory_changed`, `memory_identity`, `memory_root`,
+`memory_io` and `memory_read_limit`. I check the row reason separately.
+
 For an `OpenFiles` refusal from `rm` I read `error.detail.open`. For auto-close
 I read `data.auto_close.sessions[S].detail.open` and the sorted, distinct
 `detail.pids`. Each row keeps `pid`, `command` (process name), `path` (absolute)
@@ -239,6 +245,24 @@ NoSuchSession, NoSuchRepo, NoSuchCheckpoint, NoSuchProposal, NoSuchView,
 NotConfirmed, NotTty, OpenFiles, CrossVolume, Drift, CheckFailed,
 CheckMutates, PushRefused, Unknown, Unsupported, Corrupt, PortInUse.
 
+
+## Project memory
+
+I need a running daemon with `memory.read.v1`. Outside a workspace I pass
+`--session` with an active ID or an unambiguous live ticket. Inside one I
+can name only that session. I get all tracked repos in name order unless
+I select one. An untracked build sibling never participates.
+
+I read `index.md` first at a `ready` bundle's absolute path. I treat that
+path as local and temporary. I resolve it again after an eviction or scope
+change. I use `status` when I need only the revision, counts, logical bytes,
+UTC completion times and limits (256 entries and 268435456 bytes per repo).
+I receive no note text from either command.
+
+An `empty` repo has zero counts. An `unavailable` repo has null counts and
+a [fixed reason](errors.md#project-memory). Both have null times, revision
+and path. I check every row even on exit 0. These reads never create an
+edition, start a daemon or schedule a skill refresh.
 
 ## Bundled agent skill
 

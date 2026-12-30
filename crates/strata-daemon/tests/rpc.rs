@@ -2,6 +2,8 @@
 //! envelope is not (no handshake, token, scope, binary framing or
 //! encryption); each asserts the observable shape of requests and replies.
 
+mod support;
+
 use std::io::{BufRead, BufReader, Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -148,6 +150,7 @@ fn method_table_has_the_documented_names() {
             "fork",
             "compare",
             "merge",
+            "memory_resolve",
         ]
     );
     let ro: Vec<&str> = Method::ALL
@@ -176,11 +179,122 @@ fn method_table_has_the_documented_names() {
             "snapshot_show",
             "snapshot_list",
             "publish_status",
+            "memory_resolve",
         ]
     );
     for m in Method::ALL {
         assert_eq!(Method::from_name(m.name()), Some(*m));
     }
+}
+
+#[test]
+fn memory_resolve_requires_an_id_and_accepts_only_optional_cwd_and_repo() {
+    let frame = |params: Value| json!({"id":1,"method":"memory_resolve","params":params});
+    let q = req(frame(json!({"session":"s-abcdefgh"}))).unwrap();
+    assert!(q.method.is_read_only());
+    assert!(matches!(q.params, Params::MemoryResolve(p)
+        if p.session.as_str() == "s-abcdefgh" && p.cwd.is_none() && p.repo.is_none()));
+    let q = req(frame(
+        json!({"session":"s-abcdefgh","cwd":"/fixture","repo":"api"}),
+    ))
+    .unwrap();
+    assert!(matches!(q.params, Params::MemoryResolve(p)
+        if p.cwd.as_deref() == Some(Path::new("/fixture")) && p.repo.as_ref().unwrap().as_str() == "api"));
+    for params in [
+        json!({}),
+        json!({"session":null}),
+        json!({"session":"private-ticket"}),
+        json!({"session":"s-abcdefgh","cwd":true}),
+        json!({"session":"s-abcdefgh","repo":"../private-repo"}),
+        json!({"session":"s-abcdefgh","repo":["api"]}),
+        json!({"session":"s-abcdefgh","private-field":"private-value"}),
+        json!({"session":"s-abcdefgh","path":"/private-root"}),
+    ] {
+        let reply = rejected(frame(params));
+        assert_eq!(rpc_of(&reply), "Failed");
+        assert!(!reply.to_string().contains("private-"));
+    }
+}
+
+#[test]
+fn memory_discovery_is_read_only_during_drain_and_rechecks_the_caller() {
+    use support::snap::{call, ok, refused, session, with_server};
+    let fx = support::Dfx::with(&["tool", "sibling"]);
+    let core = fx.prepare().unwrap();
+    with_server(&core, |_, _, server| {
+        let id = session(server);
+        let ws = support::ws(&core, &id, "tool");
+        let stale = ws.with_file_name(".strata-tmp-move-tool-2");
+        std::fs::create_dir(&stale).unwrap();
+        let lock = ok(call(server, "drain", json!({"on":true})))["lease_id"].clone();
+        let before = core.store.sync_counts();
+        let read = |params| call(server, "memory_resolve", params);
+        let probe = ok(call(server, "daemon_status", json!({})));
+        let empty = ok(read(json!({"session":id})));
+        assert_eq!(
+            empty,
+            json!({
+                "generation":probe["config"]["generation"], "source_hash":probe["config"]["hash"],
+                "repos":[{"repo":"tool","state":"empty","revision":null,"path":null,
+                    "entries":0,"bytes":0,"oldest_at":null,"newest_at":null,
+                    "max_entries":256,"max_bytes":268435456,"reason":null}]
+            })
+        );
+        assert_eq!(
+            ok(read(json!({"session":id,"cwd":ws,"repo":"tool"}))),
+            empty
+        );
+        let denial = read(json!({"session":id,"repo":"sibling"}));
+        assert_eq!(refused(&denial), ("InvalidInput", "memory_scope"));
+        assert_eq!(read(json!({"session":id,"repo":"unconfigured"})), denial);
+        assert_eq!(read(json!({"session":id,"cwd":"/"})), denial);
+        assert_eq!(read(json!({"session":id,"cwd":"relative"})), denial);
+        assert_eq!(
+            refused(&read(json!({"session":id,"cwd":stale}))),
+            ("NoSuchSession", "stale_cwd")
+        );
+        assert_eq!(core.store.sync_counts(), before);
+        assert!(!core.store.root().join("memory").exists());
+        ok(call(server, "drain", json!({"on":false,"lease_id":lock})));
+    });
+}
+
+#[test]
+fn memory_reply_limit_counts_the_encoded_id_and_never_truncates_rows() {
+    let fx = support::Dfx::new();
+    let core = fx.prepare().unwrap();
+    support::snap::with_server(&core, |_, _, server| {
+        let session = support::snap::session(server);
+        let request =
+            req(json!({"id":"","method":"memory_resolve","params":{"session":session}})).unwrap();
+        let remaining = MAX_FRAME + 1 - server.handle(request.clone()).to_line().len();
+        let resolve = |len| {
+            let mut q = request.clone();
+            q.id = Value::String("x".repeat(len));
+            server.handle(q)
+        };
+        let exact = resolve(remaining);
+        assert!(exact.0["ok"] == true);
+        assert_eq!(exact.to_line().len(), MAX_FRAME + 1);
+        let over = resolve(remaining + 1);
+        assert_eq!(
+            support::snap::refused(&over.0),
+            ("TooLarge", "memory_read_limit")
+        );
+        assert!(over.0.get("data").is_none());
+        assert_eq!(over.0["id"].as_str().unwrap().len(), remaining + 1);
+        assert!(over.to_line().len() <= MAX_FRAME + 1);
+        // The largest legal request id can leave less room than even the
+        // error envelope requires.
+        let frame = json!({"id":"","method":"memory_resolve","params":{"session":session}});
+        let huge = resolve(MAX_FRAME - frame.to_string().len());
+        assert_eq!(
+            support::snap::refused(&huge.0),
+            ("TooLarge", "memory_read_limit")
+        );
+        assert!(huge.0["id"].is_null());
+        assert!(huge.to_line().len() <= MAX_FRAME + 1);
+    });
 }
 
 #[test]
@@ -1216,7 +1330,8 @@ fn features_keep_their_order_and_append_the_reply_capabilities() {
         "{features:?}"
     );
     assert_eq!(features.get(measured + 20), Some(&"publish.validate_group"));
-    assert_eq!(features.len(), measured + 21, "{features:?}");
+    assert_eq!(features.get(measured + 21), Some(&"memory.read.v1"));
+    assert_eq!(features.len(), measured + 22, "{features:?}");
     let mut seen = std::collections::BTreeSet::new();
     assert!(
         features.iter().all(|f| seen.insert(*f)),

@@ -1203,6 +1203,7 @@ fn one_method_table() {
         "fork",
         "compare",
         "merge",
+        "memory_resolve",
     ] {
         assert!(seen.contains(m), "{m} not found in {seen:?}");
     }

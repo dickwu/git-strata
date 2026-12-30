@@ -55,8 +55,15 @@ fn all_help_is_bounded_and_gate_has_one_full_output() {
         // RM_AFTER carries the complete per-reason auto-close recovery map (§8).
         // Keep every other command's original bound.
         let limit = if path == ["rm"] { 8192 } else { 4096 };
-        assert!(run.stdout.len() <= limit, "{words:?}: {} bytes", run.stdout.len());
-        gate_count += run.stdout.matches("CONFIRMATION GATE (Touch ID / TTY)").count();
+        assert!(
+            run.stdout.len() <= limit,
+            "{words:?}: {} bytes",
+            run.stdout.len()
+        );
+        gate_count += run
+            .stdout
+            .matches("CONFIRMATION GATE (Touch ID / TTY)")
+            .count();
         if !path.is_empty() {
             let mut help = vec!["help"];
             help.extend(path.iter().map(String::as_str));
@@ -137,6 +144,40 @@ fn one_line(home: &Home, args: &[&str]) -> String {
     let run = home.run(args);
     assert_eq!(run.code, 0, "{args:?}: {run:?}");
     run.stdout.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn memory_help_describes_scoped_discovery_and_expiring_paths() {
+    let home = Home::new();
+    for command in ["path", "status"] {
+        let help = one_line(&home, &["memory", command, "--help"]);
+        for text in [
+            "--session",
+            "--repo",
+            "tracked",
+            "memory.read.v1",
+            "unavailable",
+        ] {
+            assert!(help.contains(text), "{command}: {help}");
+        }
+        if command == "path" {
+            assert!(
+                help.contains("index.md") && help.contains("expire"),
+                "{help}"
+            );
+        } else {
+            assert!(
+                help.contains("max_bytes") && help.contains("oldest_at"),
+                "{help}"
+            );
+        }
+    }
+    let args = home.run(&["memory", "archive"]);
+    assert_eq!(args.reason(), "unknown_command");
+    assert_eq!(
+        args.env()["error"]["detail"]["commands"],
+        serde_json::json!(["path", "status"])
+    );
 }
 
 #[test]

@@ -290,6 +290,24 @@ def corpus(sock, session, other, checkpoint, client, features):
         params.update(overrides)
         return rpc(sock, name, params, client)
 
+    # Check the raw method in both directions. A legacy daemon never sees
+    # this request from a feature-gated CLI.
+    memory = call("memory_resolve")
+    if "memory.read.v1" in features:
+        result = data(memory)
+        catalog = data(rpc(sock, "daemon_status", {"verify": False}, client))["config"]
+        assert result["generation"] == catalog["generation"]
+        assert result["source_hash"] == catalog["hash"]
+        expected = [{"repo": name, "state": "empty", "revision": None, "path": None,
+                     "entries": 0, "bytes": 0, "oldest_at": None, "newest_at": None,
+                     "max_entries": 256, "max_bytes": 268435456, "reason": None}
+                    for name in ("front", "tool")]
+        assert result["repos"] == expected
+        filtered = data(rpc(sock, "memory_resolve", {"session": session, "repo": "tool"}, client))
+        assert filtered["repos"] == expected[1:]
+    else:
+        assert memory["ok"] is False and memory["error"]["rpc"] == "UnknownMethod"
+
     # This fixture has no destinations. Exercise the raw write methods
     # without sending a POST, including the pre-webhook daemon's refusal.
     if "webhook.emit" in features:

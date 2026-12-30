@@ -601,7 +601,10 @@ fn s10c_lost_write_reply_is_resent_with_the_same_request_id() {
         let counter = AtomicUsize::new(0);
         let d = FakeDaemon::start(&h.socket(), move |q| {
             if q["method"] == "daemon_status" {
-                return ok(q, json!({"features":["envelope.client","envelope.request_id"]}));
+                return ok(
+                    q,
+                    json!({"features":["envelope.client","envelope.request_id"]}),
+                );
             }
             if counter.fetch_add(1, Ordering::SeqCst) == 0 {
                 return match first {
@@ -641,10 +644,108 @@ fn s10c_no_request_id_without_the_feature_and_never_on_reads() {
 
     let h = Home::new();
     let d = FakeDaemon::start(&h.socket(), |q| match q["method"].as_str().unwrap() {
-        "daemon_status" => ok(q, json!({"features":["envelope.client","envelope.request_id"]})),
+        "daemon_status" => ok(
+            q,
+            json!({"features":["envelope.client","envelope.request_id"]}),
+        ),
         "du" => ok(q, json!({"bytes":13})),
         _ => panic!("unexpected request {q}"),
     });
     assert_eq!(h.run(&["du"]).ok()["bytes"], 13);
     assert!(d.requests().iter().all(|q| q.get("request_id").is_none()));
+}
+
+#[test]
+fn c1_memory_requires_the_capability_before_reading_local_state() {
+    let home = Home::new(); // No config, store or session.
+    let _held = support::doctor::hold_lock(&home);
+    let peer = FakeDaemon::start(&home.socket(), |q| {
+        ok(q, json!({"features":["envelope.client"]}))
+    });
+    for command in ["path", "status"] {
+        let result = home.run(&["memory", command, "--session", "private-ticket"]);
+        assert_eq!(result.err_code(), "Unsupported");
+        assert_eq!(
+            result.env()["error"]["detail"],
+            json!({"reason":"daemon_too_old","feature":"memory.read.v1"})
+        );
+        assert!(!result.stdout.contains("private-"));
+    }
+    assert_eq!(peer.requests().len(), 2);
+    assert!(peer.operations().is_empty());
+}
+
+#[test]
+fn c1_memory_resolves_the_ticket_once_and_redacts_a_replacement_peers_refusal() {
+    let lv = support::live::Live::new(&["tool"], &[("src/a", b"one")]);
+    let id = lv.serve(|_| lv.new_session("private-ticket", "tool"));
+    let cwd = lv.ws(&id, "tool").join("src");
+    let _held = support::doctor::hold_lock(&lv.home);
+    let _ = std::fs::remove_file(lv.home.socket());
+    let hash = strata_daemon::reload::source_hash(
+        &std::fs::read(lv.home.config_dir().join("config.toml")).unwrap(),
+    )
+    .unwrap();
+    let peer = FakeDaemon::start(&lv.home.socket(), move |q| {
+        if q["method"] == "daemon_status" {
+            return ok(
+                q,
+                json!({"features":["memory.read.v1","envelope.client","envelope.request_id"],
+                "config":{"generation":7,"hash":hash}}),
+            );
+        }
+        json!({"id":q["id"],"ok":false,"error":{"rpc":"UnknownMethod","message":"private-diagnostic"}})
+    });
+    for result in [
+        lv.run_in(&cwd, &["memory", "path", "--repo", "tool"]),
+        lv.run(&["memory", "status", "--session", "private-ticket"]),
+    ] {
+        assert_eq!(result.err_code(), "Unsupported", "{result:?}");
+        assert_eq!(
+            result.env()["error"]["detail"],
+            json!({"reason":"daemon_too_old","feature":"memory.read.v1"})
+        );
+        assert!(!result.stdout.contains("private-"));
+        assert!(result.stderr.is_empty());
+    }
+    let frames = peer.requests();
+    assert_eq!(frames.len(), 4);
+    assert_eq!(
+        frames[1]["params"],
+        json!({"session":id,"cwd":cwd,"repo":"tool"})
+    );
+    assert_eq!(
+        frames[3]["params"],
+        json!({"session":id,"cwd":null,"repo":null})
+    );
+    for [probe, request] in frames.as_chunks::<2>().0 {
+        assert_eq!(probe["method"], "daemon_status");
+        assert_eq!(request["method"], "memory_resolve");
+        assert_eq!(request["client"], env!("CARGO_PKG_VERSION"));
+        assert!(request.get("request_id").is_none());
+    }
+}
+
+#[test]
+fn c1_memory_never_sends_to_a_stopped_peer_after_the_probe() {
+    let lv = support::live::Live::new(&["tool"], &[("a", b"one")]);
+    let id = lv.serve(|_| lv.new_session("private-ticket", "tool"));
+    let held = std::sync::Mutex::new(Some(support::doctor::hold_lock(&lv.home)));
+    let _ = std::fs::remove_file(lv.home.socket());
+    let hash = strata_daemon::reload::source_hash(
+        &std::fs::read(lv.home.config_dir().join("config.toml")).unwrap(),
+    )
+    .unwrap();
+    let peer = FakeDaemon::start(&lv.home.socket(), move |q| {
+        drop(held.lock().unwrap().take());
+        ok(
+            q,
+            json!({"features":["memory.read.v1"],"config":{"generation":1,"hash":hash}}),
+        )
+    });
+    let result = lv.run(&["memory", "path", "--session", id.as_str()]);
+    assert_eq!(result.err_code(), "Busy", "{result:?}");
+    assert_eq!(result.reason(), "daemon_down");
+    assert_eq!(peer.connections(), 1);
+    assert!(peer.operations().is_empty());
 }

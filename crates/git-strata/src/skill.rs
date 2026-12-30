@@ -17,6 +17,7 @@ fn can_trigger(cmd: &Cmd) -> bool {
     !matches!(
         cmd,
         Cmd::Doctor(_)
+            | Cmd::Memory(_)
             | Cmd::Skill(_)
             | Cmd::Help { .. }
             | Cmd::Daemon(DaemonCmd::Status)
@@ -91,6 +92,8 @@ mod tests {
         for words in [
             "help",
             "doctor --json",
+            "memory path",
+            "memory status --session s-abcdefgh --repo tool",
             "skill status",
             "skill show",
             "skill update",

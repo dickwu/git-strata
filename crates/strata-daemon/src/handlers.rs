@@ -1325,6 +1325,7 @@ pub(crate) fn session_of(p: &Params) -> Option<SessionId> {
         Params::SnapshotList(p) => p.session.clone(),
         Params::Compare(p) => Some(p.parent.clone()),
         Params::Merge(p) => Some(p.into.clone()),
+        Params::MemoryResolve(p) => Some(p.session.clone()),
         _ => None,
     }
 }
@@ -1361,6 +1362,95 @@ pub(crate) fn repo_of(p: &Params) -> Option<RepoName> {
         _ => None,
     };
     repo.cloned()
+}
+
+fn memory_limit() -> StrataError {
+    StrataError::new(Code::TooLarge, "project memory read limit exceeded")
+        .with_detail(json!({"reason":"memory_read_limit"}))
+}
+
+/// Reduce each verified edition before looking at the next one. No note,
+/// private evidence or diagnostic text crosses the socket.
+fn memory_edition(core: &Core, name: &RepoName, binding: &crate::memory::Binding) -> Result<Value> {
+    let Some(edition) = crate::memory::vault::read(core, name, binding)? else {
+        return Ok(json!({"state":"empty", "entries":0, "bytes":0}));
+    };
+    // Edition exposes its canonical bytes, keeping its private entries opaque.
+    #[derive(serde::Deserialize)]
+    struct Times {
+        entries: Vec<Record>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Record {
+        order: Order,
+    }
+    #[derive(serde::Deserialize)]
+    struct Order {
+        completed_at: SystemTime,
+    }
+    let corrupt = || {
+        StrataError::new(Code::Corrupt, "invalid project memory edition")
+            .with_detail(json!({"reason":"memory_manifest"}))
+    };
+    let Times { entries } = serde_json::from_slice(edition.manifest()).map_err(|_| corrupt())?;
+    let at = |record: Option<&Record>| {
+        strata_types::serde_rfc3339::format(&record.ok_or_else(corrupt)?.order.completed_at)
+            .map_err(|_| corrupt())
+    };
+    let path = core
+        .store
+        .root()
+        .join("memory/v1/repos")
+        .join(binding.key())
+        .join("editions")
+        .join(edition.revision())
+        .join("bundle");
+    Ok(json!({
+        "state":"ready", "revision":edition.revision(), "path":path,
+        "entries":entries.len(), "bytes":edition.bytes(),
+        "oldest_at":at(entries.last())?, "newest_at":at(entries.first())?,
+    }))
+}
+
+fn memory_resolve(core: &Core, p: &crate::rpc::MemoryResolveParams) -> Result<Value> {
+    use crate::memory::retention::{MAX_BYTES, MAX_ENTRIES};
+
+    let started = std::time::Instant::now();
+    let catalog = core.snapshot()?;
+    let rows = crate::memory::read(
+        core,
+        &p.session,
+        p.cwd.as_deref(),
+        p.repo.as_ref(),
+        |name, binding| {
+            if started.elapsed() >= crate::MEMORY_READ_BUDGET {
+                return Err(memory_limit());
+            }
+            memory_edition(core, name, binding)
+        },
+    )?;
+    if started.elapsed() >= crate::MEMORY_READ_BUDGET {
+        return Err(memory_limit());
+    }
+    let mut repos = Vec::with_capacity(rows.len());
+    for (repo, result) in rows {
+        let row = result.flatten().unwrap_or_else(|error| {
+            let reason = error
+                .detail
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .filter(|r| crate::rpc::MEMORY_ROW_REASONS.contains(r))
+                .unwrap_or("memory_io");
+            json!({"state":"unavailable", "reason":reason})
+        });
+        repos.push(json!({
+            "repo":repo, "state":row["state"], "revision":row["revision"], "path":row["path"],
+            "entries":row["entries"], "bytes":row["bytes"], "oldest_at":row["oldest_at"],
+            "newest_at":row["newest_at"], "max_entries":MAX_ENTRIES, "max_bytes":MAX_BYTES,
+            "reason":row["reason"],
+        }));
+    }
+    Ok(json!({"generation":catalog.generation, "source_hash":catalog.hash, "repos":repos}))
 }
 
 impl<'d, 'a> Server<'d, 'a> {
@@ -1557,7 +1647,7 @@ impl<'d, 'a> Server<'d, 'a> {
         if let Ok(Err(e)) = &r {
             core.busy.record(name, session.as_ref(), e);
         }
-        match r {
+        let reply = match r {
             Ok(Ok(v)) => Reply::ok(&req.id, v),
             Ok(Err(e)) => {
                 let mut reply = Reply::error(&req.id, &e);
@@ -1576,7 +1666,20 @@ impl<'d, 'a> Server<'d, 'a> {
                 RpcReject::Failed,
                 format!("{name} panicked before writing anything"),
             ),
+        };
+        // Count the encoded envelope (excluding the newline), never a
+        // prefix of the tracked set. Like an oversized request, an id too
+        // large even for the refusal cannot be echoed.
+        if matches!(req.params, Params::MemoryResolve(_))
+            && reply.to_line().len() > crate::MAX_FRAME + 1
+        {
+            let mut refusal = Reply::error(&req.id, &memory_limit());
+            if refusal.to_line().len() > crate::MAX_FRAME + 1 {
+                refusal.0["id"] = Value::Null;
+            }
+            return refusal;
         }
+        reply
     }
 
     fn dispatch(&self, p: &Params) -> Result<Value> {
@@ -1587,6 +1690,7 @@ impl<'d, 'a> Server<'d, 'a> {
             Params::Fork(p) => crate::fork::create(self.d, p),
             Params::Compare(p) => crate::compare::compare(self, p),
             Params::Merge(p) => crate::merge::merge(self.d, self.trackers, p),
+            Params::MemoryResolve(p) => memory_resolve(core, p),
             Params::Add(p) => {
                 core.store.refuse_fork(&p.session, "it has the repos of its snapshot and takes no others")?;
                 self.add_repos(&p.session, &p.repos)

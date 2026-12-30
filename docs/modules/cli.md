@@ -58,6 +58,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata restore` | `restore` | 否 | 否 |
 | `git-strata history list` / `show` / `diff` | `history_list` / `history_show` / `history_diff`（读）；daemon 没在听时只读 store | 否 | 否 |
 | `git-strata history export` | 不连 daemon：只读 store，在本进程里建一个新目录 | 否 | 否 |
+| `git-strata memory path` / `status` | `memory_resolve`（只读），我只连接已运行的 daemon | 否 | 否 |
 | `git-strata grep` | `grep` | 否 | 否 |
 | `git-strata files` | `files` | 否 | 否 |
 | `git-strata diff` | `diff` | 否 | 否 |
@@ -125,6 +126,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata history show` | `<checkpoint> [--session S] [--limit N] [--cursor C]`。`--limit` 1–2000，缺省 200 | 非数字 id → `InvalidInput` |
 | `git-strata history diff` | `<from> <to>`，或 `<checkpoint> --base`（与它自己的基线比）。`[--session S] [--path P]... [--max-files N] [--max-file-bytes B] [--max-text-bytes B] [--cursor C]` | `<to>` 与 `--base` 都给或都不给 → `args`；两个 checkpoint 属于不同的 repo → `repo_mismatch`；都是 `InvalidInput` |
 | `git-strata history export` | `<checkpoint> --to DIR --path P... [--session S]`。DIR 是要新建的目录，上级必须存在；相对路径按当前目录 | DIR 已存在 → `Exists` / `target_exists`；上级不存在 → `NoSuchPath` / `target_parent_missing`；DIR 就是 strata 的数据目录、配置目录或某个主 checkout，或者在它们里面 → `InvalidInput` / `target_protected`；拷贝途中 DIR 的上级目录被改名，或没拷完的副本被别的进程动过 → `NoSuchPath` / `export_moved` |
+| `git-strata memory path` / `status` | `[--session S] [--repo R]`。工作区外我用活动会话 ID 或唯一的 ticket。默认取会话跟踪的全部仓库，也可指定其中一个 | 缺少会话 → `memory_session`，范围不符 → `memory_scope`，旧工作区 → `stale_cwd` |
 | `git-strata grep` | `<pattern>`。`[--session S]` 或 `[--all]`。都不给 = cwd 的会话（design §6.3；压过初稿“不给就是全部”，见 §9）。没有 `--repo`，没有 type / encoding / glob 之类的 tgrep 选项（T11） | 空 pattern → `InvalidInput` |
 | `git-strata files` | 可选的一个位置参数 glob，交给 search 的 `files`；不给 = 该视图全部文件（D11）。选择器同 grep。没有别的 flag | — |
 | `git-strata diff` | 三选一：`--base`（缺省，cwd 或 `--session` 相对它钉住的基线）、`--session S`（该会话相对它的基线）、`--between A B`（两个选择器）。`--repo R` 在 `--between` 时必填；否则用 cwd 的 repo。`--session S` 既没有 `--repo` 也不在某个 repo 的工作区里时，cli 扫该会话的全部 repo（8 个线程），取有内容改动或有 checkpoint 的那一个；没有一个合格 → `repo: null`、三个空数组；多于一个 → `InvalidInput`，`detail.reason = "repo"`，`detail.candidates` 列出候选 [实现时补的决定，2026-10-27] | 两种模式同时给 → `InvalidInput`，`detail.reason = "diff_mode"` |
@@ -166,7 +168,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`skill`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history`、`git-strata skill` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，`auto-update` / `install` / `show` / `status` / `update`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`memory`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`skill`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history`、`git-strata memory`、`git-strata skill` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，`path` / `status`，`auto-update` / `install` / `show` / `status` / `update`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有三个成功输出例外。`skill show` 原样输出内嵌 Markdown，`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。三者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -246,6 +248,8 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `skill update` / `install` | `{ embedded_version, installed, updated, backups, auto_update }`。`installed` 是副本数，`updated` 列出改动的位置，`backups` 列出备份路径 | — |
 | `skill auto-update` | `{ auto_update }` | — |
 | `history export` | `{ "session", "checkpoint", "target", "files", "symlinks", "bytes" }`。`target` 是新目录的绝对路径 | —（要么全部导出，要么什么都不留下） |
+| `memory path` | `{repos:[{repo,state,revision,path,reason?}]}`，我只返回已核验的绝对路径 | `empty` 与 `unavailable` 的 `path`、`revision` 为 null，后者带 `reason` |
+| `memory status` | `{repos:[{repo,state,revision,entries,bytes,oldest_at,newest_at,max_entries,max_bytes,reason}]}` | 我用 0 表示空仓库的计数，无法核验时用 null 并给出原因 |
 | `grep` | `{ "hits": [Hit, …] }`。零命中是 `"hits": []`，`ok` 为 true，不是 `NoMatch`。`hits` 这个键总在 | 前 8000 字节含 NUL 的文件跳过，不进 `hits`。被跳过的放 `skipped: [{ "session", "repo", "path", "code": "Binary" }]`。超过 64 MiB 的同样按条目，`code` 为 `TooLarge`，不读内容。非法 UTF-8 按宽松解码，每个坏序列一个 U+FFFD，不让整条输出失败（D9） |
 | `files` | `{ "paths": [ { "session", "repo", "path" }, … ] }`。没有匹配是空数组 | — |
 | `diff` | `{ "repo": RepoName \| null, "only_a": [FileChange], "only_b": [FileChange], "both": [BothChange] }`。`repo` 是这次比的那个 repo（缺省规则见 §2），`null` 只在 `--session` 缺省扫描没有命中时出现。相对基线时只有 `only_a` 有条目（会话相对基线），`only_b` 与 `both` 为空数组。字节相同的文件不列出 | 二进制或超阈值的条目不带 `preview`，改为 `code`：`Binary` 或 `TooLarge`。调用仍然 `ok` |
@@ -326,7 +330,7 @@ pub enum DiffPreview {
 - `running`：daemon 是否在听 socket。没在跑时 cli 本地造这份对象，`running` 为 false，`holders` 与 `unknown_publishes` 为空数组，不假装知道锁。
 - `session`：cwd 能解析出会话才有，否则省略。daemon 回答了时，这个查找（读 config、开 store）放在另一个线程里，最多等 2 秒（`STATUS_LOOKUP_WAIT`）；超时就省略 `session`，加 `"session_lookup": "timed_out"`，信封照常 `ok`。SessionStart 钩子不会因为 store 一时读不动而卡住。daemon 没在跑时直接查。
 - `holders`：谁持着哪把 repo 写锁、从什么时候起。daemon 在跑时由 `daemon_status` 填。
-- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
+- `features`：daemon 支持的扩展（daemon.md D38，现在是 `["new.agent", "session.mark", "publish.auto_close", "session.ports", "status.upstream", "sync", "client.timeout", "old_tree.yield", "sync.cwd_guard", "deps.cwd_guard", "publish.message", "new.base", "rebase.quiet_scope", "config.reload", "daemon_status.activity", "daemon_status.volume_name", "daemon.drain", "new.fetch_skip", "envelope.client", "daemon.handover", "daemon.seal_check", "du.checkouts", "daemon.socket_activation", "daemon.hold_exit", "daemon.drain_prepare", "envelope.request_id", "gc.purge", "daemon.cdhash", "daemon_status.progress", "du.cancel", "daemon.cdhash_running", "du.measured_private", "daemon.request_stop", "webhook.emit", "flow.lock", "new.no_seed_caches", "flow.queue", "store.archive", "daemon_status.store_writer", "du.trash_on_request", "session.history", "daemon_status.stages", "snapshot", "publish.strict_plan", "session.fork", "session.compare", "session.merge", "daemon_status.catch_up", "daemon_status.webhooks", "daemon_status.runs", "gc.guarded", "publish.validate_group", "memory.read.v1"]`，与 `strata_daemon::FEATURES` 同序），daemon 在跑时原样透传。旧 daemon 可能没有这个键。`publish.auto_close` 表示 publish / push 的回复带 auto-close 的结果。`daemon_status.activity` 表示 daemon 的回复带下一条的状态栏字段，`daemon_status.volume_name` 表示其中的 `volume` 还带 `path`、`mount`、`name`。`daemon.drain` 表示 daemon 支持桌面应用的停机租约。
 - `activity`、`busy`、`volume`、`scan`、`version`、`pid`、`started`：状态栏字段（feature `daemon_status.activity`，见 daemon.md Status bar fields），daemon 回了哪个就原样透传哪个；旧 daemon 或 daemon 没在跑时省略。`activity` 是在跑的长任务；`busy` 是请求收到的 `Busy`（`{total, recent, truncated}`，`recent` 只留最近 10 分钟）；`volume` 是数据根所在卷的 `{free, size, as_of}`（字节，还没取样成功或取样失败为 null；feature `daemon_status.volume_name` 时另带 `path`（数据根）、`mount`（挂载点）、`name`（卷名））；`scan` 是 du 扫描的计数；`version`、`pid`、`started` 是 daemon 的版本、进程号与启动时刻。
 - `draining`、`inflight`、`store_schema`：支持 `daemon.drain` 的 daemon 返回这些字段时原样透传。支持 `daemon.seal_check` 时同样透传 `seal_check`（`{idle, blockers, more}`，与封口用的是同一个判断）。支持 `daemon.drain_prepare` 时同样透传 `drain_prepare`（升级软阶段：null 或 `{expires_at}`）。租约期间被拒的写请求返回 `Busy upgrading` 且 `retry_safe: true`，CLI 按升级重试处理（与 handover 停靠相同）。Move 的 `hold` 封口生效时，stderr 提示打开 GIT STRATA 完成或取消迁移。
 - 支持 `daemon_status.store_writer` 时，CLI 原样透传 `store_writer`（`{op, since, elapsed_ms, waiting}`）：现在占着 store 写连接的操作、从什么时候起、占了多久，以及还有几个写在等。没有写在进行时前三个为 null。
@@ -446,7 +450,7 @@ The CLI takes no repo lock or session queue. Status/sync use one deadline across
 
 ### 5.3 stderr
 
-JSON 成功之后：若这次解析出了会话，再读一次 `deps::open_proposals`（store 的读者，不发写 RPC，不调用 `Sessions::open`）。这次读在写信封之前。对该会话仍是 Pending 的提议非空、且 `data` 是对象时，加一个键 `data.pending_proposals: [{ "id": ProposalId, "repo": RepoName }]`；没有就不加这个键。stderr 是终端时每条再打一行 `pending proposal <id> for <repo>`，不是终端（代理、管道）时不打，代理只看信封。这次附加读失败当作没有，不影响信封的 `ok` 和退出码（D20）。`status` 的 `data` 里照常有 `pending`。
+我在 `memory path` 和 `memory status` 中跳过待确认提议提示。其他命令的 JSON 成功之后，若这次解析出了会话，再读一次 `deps::open_proposals`（store 的读者，不发写 RPC，不调用 `Sessions::open`）。这次读在写信封之前。对该会话仍是 Pending 的提议非空、且 `data` 是对象时，加一个键 `data.pending_proposals: [{ "id": ProposalId, "repo": RepoName }]`；没有就不加这个键。stderr 是终端时每条再打一行 `pending proposal <id> for <repo>`，不是终端（代理、管道）时不打，代理只看信封。这次附加读失败当作没有，不影响信封的 `ok` 和退出码（D20）。`status` 的 `data` 里照常有 `pending`。
 
 回答里的 `alerts`，以及 `status` 里要人看的 warnings（隔离区、attach 的 `index-read-back-refused` / `staging-changed`），各在 stderr 打一行。不改 `ok`。
 
@@ -999,7 +1003,7 @@ rechecks the installed version, opt-out and last completed refresh under
 the shared writer lock.
 For publish, push, chain and daemon control even the initial home-directory
 check runs in that child. The daemon can still be running the previous
-release. Help, version, `doctor`, `skill`
+release. Help, version, `doctor`, `skill`, `memory`
 and the documented hooks (`daemon status`, `checkpoint --tool-call` and
 `sync --check --hook`) never schedule this work. No daemon method, feature
 negotiation or wire format changed.
@@ -1488,3 +1492,29 @@ it was before is kept as a snapshot. It does not work without a daemon.
   `merge_conflicts`.
 
 Tests: `tests/merge.rs`.
+
+## Project memory discovery
+
+I use [memory.rs](../../crates/git-strata/src/memory.rs) for `memory path`
+and `memory status`. I check the daemon's instance lock before the probe
+and before sending [`memory_resolve`](daemon.md#project-memory-discovery).
+I require `memory.read.v1` on that probe and use the same negotiated read
+call. I give discovery a ten-second deadline. A shorter positive `--timeout`
+or `GIT_STRATA_TIMEOUT` shortens it. Zero keeps the ten-second cap.
+
+I compare the config bytes with the daemon's applied hash before I parse
+them or open the read-only store. I resolve the actual cwd and an optional
+session selector together with [the shared selector](../../crates/strata-daemon/src/memory/scope.rs).
+I send an exact session ID, an absolute cwd guard only for a workspace and
+an optional single repo name. I reject a stale workspace, conflicting
+session or untracked sibling. I never look for a different session.
+
+I check the returned generation and source hash against the probe, recheck
+the file and match the ordered rows to the active session's tracked repos.
+I accept a ready path only under the expected root with the exact v1 layout,
+a lowercase 64-hex repo key and the returned revision. I omit paths from
+`status` and expose no note text, proposal IDs or private diagnostics.
+I keep `empty` and `unavailable` rows alongside ready repos. A scope or
+catalog change discards the whole answer. I report a missing capability or
+a post-probe `UnknownMethod` as `Unsupported` / `daemon_too_old` with
+`detail.feature` set to `memory.read.v1`.

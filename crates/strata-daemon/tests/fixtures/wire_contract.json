@@ -232,5 +232,10 @@
     ],
     "allow_cwd": true,
     "allow_cwd_holders": true
+  },
+  "memory_resolve": {
+    "session": "s-abcdefgh",
+    "cwd": null,
+    "repo": null
   }
 }

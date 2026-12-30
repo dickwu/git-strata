@@ -99,6 +99,7 @@ methods! {
     Fork = "fork", ro = false;
     Compare = "compare", ro = false;
     Merge = "merge", ro = false;
+    MemoryResolve = "memory_resolve", ro = true;
 }
 
 // Methods classified as reads on the wire that can enter write admission.
@@ -660,6 +661,7 @@ pub enum Params {
     Fork(ForkParams),
     Compare(CompareParams),
     Merge(MergeParams),
+    MemoryResolve(MemoryResolveParams),
 }
 
 /// `publish_execute` and `publish_status` (feature `publish.strict_plan`): the
@@ -839,6 +841,29 @@ pub struct MergeParams {
     pub allow_cwd_holders: bool,
 }
 
+/// Discovery is scoped to a live session. A cwd can only narrow admission.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryResolveParams {
+    pub session: SessionId,
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub repo: Option<RepoName>,
+}
+
+/// Only these diagnostics can accompany an unavailable repository.
+pub const MEMORY_ROW_REASONS: &[&str] = &[
+    "memory_identity",
+    "memory_changed",
+    "memory_root",
+    "memory_manifest",
+    "memory_schema",
+    "memory_locked",
+    "memory_io",
+    "memory_read_limit",
+];
+
 fn typed<T: DeserializeOwned>(v: Value, wrap: fn(T) -> Params) -> Result<Params, String> {
     serde_json::from_value::<T>(v)
         .map(wrap)
@@ -907,6 +932,9 @@ impl Params {
             Method::Fork => typed(v, Params::Fork),
             Method::Compare => typed(v, Params::Compare),
             Method::Merge => typed(v, Params::Merge),
+            // A serde diagnostic can quote a supplied value or field name.
+            Method::MemoryResolve => typed(v, Params::MemoryResolve)
+                .map_err(|_| "invalid project memory parameters".to_owned()),
             Method::Drain => {
                 let p = serde_json::from_value(v).map_err(|e| e.to_string())?;
                 if matches!(p, DrainParams::Seal { seal: false, .. }) {

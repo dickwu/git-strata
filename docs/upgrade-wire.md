@@ -20,6 +20,22 @@ The 0.3.2 CLI already retries certified refusals for `new` and `add`.
 A shipped 0.3.x hook that meets upgrade overflow or hold expiry misses that
 checkpoint. A later tool call has a different ID and cannot recreate it.
 
+## Project memory discovery
+
+I gate `memory path` and `memory status` on `memory.read.v1` from the same
+`daemon_status` probe I use for the [read-only RPC](modules/daemon.md#project-memory-discovery).
+I send `memory_resolve` with an exact active session ID and optional `cwd`
+and `repo` guards. I send no write request ID. I check the applied config
+hash and generation and use one deadline for the probe and resolution.
+
+I return `Unsupported` / `daemon_too_old` with `detail.feature` set to
+`memory.read.v1` when the feature is absent or a replacement daemon answers
+`UnknownMethod`. I never fall back to scanning the data root. An older CLI
+can keep using its existing methods with the new daemon. It reports
+`unknown_command` for `memory`. I keep the wire floors, configuration and
+store schema unchanged. The release corpus checks both the ordered empty
+rows and the raw refusal from a daemon without the method.
+
 ## Combined publish validation
 
 `publish_prepare` accepts an optional boolean `validate_group`, default

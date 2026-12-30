@@ -322,6 +322,9 @@ pub enum Cmd {
     /// A session's checkpoint history
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::HISTORY_AFTER)]
     History(HistoryCmd),
+    /// Read project memory
+    #[command(subcommand, subcommand_required = true, after_long_help = crate::help::MEMORY_AFTER)]
+    Memory(MemoryCmd),
     /// Manage the bundled agent skill
     #[command(subcommand, subcommand_required = true, after_long_help = crate::help::SKILL_AFTER)]
     Skill(SkillCmd),
@@ -348,6 +351,26 @@ pub enum Cmd {
     /// Bring what a fork did into the session it was made from
     #[command(after_long_help = crate::help::MERGE_AFTER)]
     Merge(MergeArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MemoryCmd {
+    /// Locate verified read-only bundles
+    #[command(after_long_help = crate::help::MEMORY_PATH_AFTER)]
+    Path(MemoryArgs),
+    /// Inspect retained counts and limits without paths or text
+    #[command(after_long_help = crate::help::MEMORY_STATUS_AFTER)]
+    Status(MemoryArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MemoryArgs {
+    /// Active session ID or unambiguous ticket (required outside a workspace)
+    #[arg(long, value_name = "S")]
+    pub session: Option<String>,
+    /// Narrow the result to one tracked repo in this session
+    #[arg(long, value_name = "R")]
+    pub repo: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
