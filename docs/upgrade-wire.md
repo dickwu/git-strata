@@ -22,19 +22,32 @@ checkpoint. A later tool call has a different ID and cannot recreate it.
 
 ## Project memory discovery
 
-I gate `memory path` and `memory status` on `memory.read.v1` from the same
-`daemon_status` probe I use for the [read-only RPC](modules/daemon.md#project-memory-discovery).
+I gate `memory path`, `memory status`, `memory query` and `memory lint`
+on `memory.read.v1` from the `daemon_status` probe for the
+[read-only RPC](modules/daemon.md#project-memory-discovery).
 I send `memory_resolve` with an exact active session ID and optional `cwd`
 and `repo` guards. I send no write request ID. I check the applied config
-hash and generation and use one deadline for the probe and resolution.
+hash and generation. For `query` and `lint` I read locally and resolve
+again before returning results. Both resolutions and the local read share
+one deadline. I send no search text to the daemon.
 
 I return `Unsupported` / `daemon_too_old` with `detail.feature` set to
 `memory.read.v1` when the feature is absent or a replacement daemon answers
-`UnknownMethod`. I never fall back to scanning the data root. An older CLI
-can keep using its existing methods with the new daemon. It reports
-`unknown_command` for `memory`. I keep the wire floors, configuration and
-store schema unchanged. The release corpus checks both the ordered empty
-rows and the raw refusal from a daemon without the method.
+`UnknownMethod`. If the daemon is stopped, I return `Busy` / `daemon_down`
+without activating the socket. The release corpus checks the ordered empty rows
+and the raw refusal from a daemon without the method.
+
+The [bundled skill](../README.md#agent-skill) can update before the daemon
+restarts or remain installed after a rollback. The 0.3.20 CLI reports
+`InvalidInput` / `unknown_command` for both `skill status` and `memory path`.
+It can still use its existing methods with the new daemon. On any of
+these discovery failures I continue the session without memory. I never
+scan the data root, start a daemon or repeat delivery to find a record.
+
+Memory reads never trigger a skill refresh. I can opt out of automatic
+updates or remove the skill. In either case, and even if a refresh fails,
+the daemon can still record verified strict flows. The signed app's
+startup refresh and its CLI fallback ship no notes or local memory paths.
 
 ## Strict flow observation
 
@@ -58,8 +71,11 @@ even if a later peer refuses them. Existing same-ID transport retries
 keep their original parameters.
 
 I exercise both the legacy and hinted prepare in the release corpus.
-On rollback I leave private memory files alone. A capable daemon can
-resume validated pending observations after a subsequent upgrade.
+On rollback I leave private memory files in place. An otherwise compatible
+older binary ignores them. I need no memory-specific config change, store
+migration or purge. The store stays at v10 and the downgrade floor stays
+at 0.3.18. After I upgrade again, a capable daemon can resume validated
+pending observations. It cannot recreate runs that were never observed.
 
 ## Combined publish validation
 
@@ -89,6 +105,13 @@ authority.
 
 ## Contract checks
 
+I compare the seven embedded skill files with the checked-in Markdown
+in the [daemon tests](../crates/strata-daemon/src/skill/tests.rs) and
+[CLI tests](../crates/git-strata/tests/skill.rs). In temporary homes I
+check discovery with an older daemon, opt-out, missing copies and a
+failed update. I check the refreshed files against a ready edition to
+catch a bundled note, identifier or path.
+
 The local `upgrade_wire` Cargo integration tests exercise the candidate CLI and
 its RPC transport on fixture sockets. Every RPC crosses a simulated older
 parser. The tests cover a worker change after
@@ -100,10 +123,13 @@ current Cargo artifacts, build `git-stratad-test` with `test-seams`, then run
 the ignored `c1_fixture_worker_contract` test. It mounts an APFS sparse image
 and simulates a pre-`envelope.client` peer in front of that worker.
 
-C1 tests both directions for the compatibility floor (`MIN_CLIENT`) and the
-previous published release. Both currently correspond to 0.3.3, the last
-release with a CLI tarball. CI verifies the tarball checksums before using the
-binaries.
+I keep [hosted C1](../.github/workflows/wire-contract.yml) as a release
+gate. It selects the compatibility floor (`MIN_CLIENT`) and the latest
+published stable release reachable from the candidate's parent. It
+expects a standalone CLI tarball and checksum for each selected version.
+The [last standalone release](release.md#frozen-formula) was 0.3.3.
+If C1 selects an app-only release, the missing tarball blocks the check
+before either pairing runs. A local fixture pass cannot certify that pair.
 
 Each pairing runs the shared RPC corpus and real new, checkpoint, status
 and publish preview commands. The candidate must successfully return the
@@ -114,6 +140,8 @@ older daemon's parser exercise the envelope downgrade.
 To run the local cases with Cargo:
 
 ```sh
+cargo test -p strata-daemon --lib skill::
+cargo test -p git-strata --test skill
 cargo test -p git-strata --lib --test upgrade_wire
 cargo test -p strata-daemon --test rpc
 cargo build -p strata-daemon --features test-seams --bin git-stratad-test

@@ -492,6 +492,9 @@ daemon asks once for the removable-volume permission.
 I ship the [agent skill](skills/git-strata/SKILL.md) inside the CLI and daemon.
 It describes the session loop, the JSON replies and the steps that need a human.
 I can install or inspect it offline, even before setting up a daemon.
+The [session loop](skills/git-strata/SKILL.md#the-loop) now checks
+[project memory](#project-memory) on entry and resume. The skill contains
+only instructions. My notes and their local paths stay out of every update.
 
 ```sh
 git-strata skill install                    # shared copy for agents such as Codex and Cursor
@@ -530,7 +533,9 @@ skills CLI lock beside the original and removes only the `git-strata` entry.
 It uses `$XDG_STATE_HOME/skills/.skill-lock.json` when set, otherwise
 `~/.agents/.skill-lock.json`. The version, hashes and automatic update preference
 live in `~/.agents/.git-strata-skill.json`. Explicit updates still work after I
-opt out. [Agent hooks](skills/git-strata/hooks.md) remain a separate manual step.
+opt out. Turning off skill updates affects only the updater. The daemon can
+still record verified strict flows even if I never install the skill.
+[Agent hooks](skills/git-strata/hooks.md) remain a separate manual step.
 
 ## macOS Installation
 
@@ -967,12 +972,19 @@ git-strata memory query --limit 3 -- "pushed origin"
 git-strata memory lint --repo web
 ```
 
-I check each row in `data.repos`. A `ready` row from `path` gives me an
-absolute, read-only bundle path. I start with its `index.md` and resolve
-again if the edition expires. With `status` I get counts, bytes, UTC time
-bounds and limits without paths or text. An `empty` repo has no edition
-and zero counts. An `unavailable` repo has a reason and null counts. Both
-have null revisions and paths. Other repos can still be ready.
+When I enter or resume a session I run `git-strata memory path` once.
+I check each row in `data.repos`. A `ready` row gives me an absolute,
+read-only bundle path. I read its `index.md` and only the notes relevant
+to my task. I cite the repo, relative note path and UTC date. The absolute
+path can reveal my account or volume name. I discard cached paths and
+repeat discovery after `add`, a fork, a workspace move, a session switch
+or a missing edition.
+
+With `memory status` I get counts, bytes, UTC time bounds and limits
+without paths or text. An `empty` repo has no edition and zero counts.
+An `unavailable` repo has a reason and null counts. Both have null
+revisions and return null paths from `memory path`. Other repos can
+still be ready.
 
 With `query` I search titles and bodies locally. I use 1–512 UTF-8 bytes of
 nonblank text. Every word must match literally, ignoring case. I use `--`
@@ -988,7 +1000,9 @@ and use the remaining results only as partial evidence. If the session or
 edition changes during the read, I discard the result and try again.
 
 I need a running daemon with `memory.read.v1`. A memory read starts no daemon,
-refreshes no global skill and creates no history.
+refreshes no global skill and creates no history. I can keep working without
+discovery if the CLI or daemon [predates memory](docs/upgrade-wire.md#project-memory-discovery)
+or the daemon is down.
 
 ### How a record gets there
 
@@ -1002,11 +1016,27 @@ push adds no record. I still confirm a guarded push in a terminal.
 Memory never prompts.
 
 I can see the UTC completion time, the outcome and how many paths changed
-in that repo. I treat `pushed` as evidence of delivery to origin. Deployment
-is unknown. Each repo retains at most 256 entries and 256 MiB, evicting the
-oldest first. Local history can lag or have gaps, including with older
-peers, a busy worker or missing evidence. I check the flow and publish
-status for delivery and never repeat a publish to fill a gap.
+in that repo. A note omits filenames, code, messages, review text, tickets,
+agent names and other repos. I treat it as historical evidence only.
+`committed` records a local commit. `pushed` records delivery to origin.
+I verify deployment and permissions separately. History can lag or have
+gaps, including with older peers, a busy worker or missing evidence.
+I check flow and publish status and never repeat delivery to fill a gap.
+
+### Retention and removal
+
+The daemon writes private pending records and read-only OKF v0.3 bundles
+under `memory/v1` in the configured data root. Each Git common directory
+has its own history, even if two clones share a remote. Agents working
+in the same repo see the same history. I treat the files as private to
+my macOS account. Other processes running under that account can read them.
+
+Each repo retains at most 256 entries and 256 MiB of logical data. The
+daemon evicts the oldest entries first. I use `memory status` to check
+the totals. Removing a session, pruning handoffs, running store GC or
+deleting a skill copy leaves the history in place. I have no command to
+add, edit or delete a note. Eviction cannot erase filesystem snapshots
+or copies I made elsewhere.
 
 ## Session history
 

@@ -1,30 +1,54 @@
 # git-strata — next release
 
-## Local handoffs
+I can now look up verified strict flow results for each repo in a session.
+The daemon records them locally in the background. The signed app also
+refreshes existing global copies of the bundled agent skill by default.
 
-Use `git-strata handoff init`, `path` and `verdict` to pass reports between
-agents by path and record small, validated step and review decisions. No daemon
-is needed. `handoff path --plain` prints only the absolute path and a newline
-on success. Check its exit status: errors still return a JSON envelope.
+## Project memory
 
-`handoff init` now tries cleanup before creating its directory and lists removed
-run IDs in `data.pruned`. Preview with `git-strata handoff prune --dry-run`.
-Cleanup protects live sessions and active flows. The default limits are 14 days
-and 50 closed runs; exceeding either can trigger direct deletion without trash.
-See [Handoff directories](../modules/handoff.md#retention).
+When I enter or resume a session, I run `git-strata memory path` once.
+I read each ready repo's `index.md` and only the notes I need. I cite
+the repo, relative note path and date. I use `git-strata memory query`
+to search locally, `memory status` to check retention and `memory lint`
+to check the files without changing them.
 
-The store schema remains 7. Older binaries can open existing stores, but may
-reject a new store in a root that contains only `handoff/` as `NotEmpty`.
-`git-strata du` does not include handoff files.
+After a strict flow completes, the daemon verifies the required tests,
+review and delivery before recording a result for each participating repo.
+`committed` means a local commit. `pushed` means the change reached
+origin. I still verify deployment separately. Ordinary publishes and
+standalone pushes add no notes. I get no extra prompt, and a missing
+record never changes the result of a flow or authorizes a retry.
 
-## Handoffs in webhooks
+I share history across sessions using the same local repo. Notes omit
+filenames, code, messages and other repos. Each repo keeps at most
+256 entries and 256 MiB, evicting the oldest first. Removing a session
+or pruning handoffs leaves notes in place. I have no manual archive or
+delete command. Eviction cannot remove external copies or filesystem
+snapshots. See [project memory](../../README.md#project-memory).
 
-`git-strata webhook emit --run RUN_ID` now requires a valid local handoff
-instead of accepting an ID alone. It sends the absolute `handoff_manifest`
-path and fills missing `--flow`, `--session` and `--ticket` from that manifest.
-Omit `--run` for events without a handoff. Add `--verdict-file PATH` for the
-step or review projection; a conflicting `run_id` is rejected. Preview the
-payload with `--dry-run`. See [Webhooks](../modules/cli.md#webhooks).
+## Bundled agent skill
 
-Before downgrading to a version without webhook support, remove the
-`[webhooks]` tables from `config.toml`. Older binaries reject those tables.
+The signed daemon checks existing global copies after startup. The signed
+CLI can also refresh them once per release before the daemon restarts.
+The updater backs up modified or unrecognized copies, skips symlinks and
+leaves project skills and agent settings alone. Only `git-strata skill install`
+adds a missing copy. The bundle contains no notes or local memory paths.
+
+I check `git-strata skill status` or `git-strata doctor` if a refresh fails.
+I can run `git-strata skill update` explicitly or turn automatic updates
+off with `git-strata skill auto-update off`. This preference affects only
+[skill updates](../../README.md#agent-skill). The daemon can record a
+strict flow without an installed skill.
+
+## Upgrade and rollback
+
+I upgrade the CLI and daemon together. An older CLI can report
+`unknown_command`, and a daemon without `memory.read.v1` cannot serve
+discovery. I can keep working without it. A strict flow needs a CLI that
+sends the run hint and a daemon with `memory.strict.v1` to produce a
+record. I get no backfill for missed runs.
+
+The store stays at v10, the downgrade floor at 0.3.18 and the wire floors
+at 0.3.3. I need no memory-specific config edit, migration or cleanup
+when I roll back. A compatible older version ignores the local history.
+See [wire compatibility](../upgrade-wire.md#project-memory-discovery).

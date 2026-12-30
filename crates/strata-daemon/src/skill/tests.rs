@@ -53,7 +53,32 @@ fn every_shipped_file_is_embedded_exactly_once() {
     let mut embedded = FILES.iter().map(|&(name, _)| name).collect::<Vec<_>>();
     embedded.sort();
     assert_eq!(disk, embedded);
+    // Adding an edition or note to both the source tree and FILES must fail too.
+    assert_eq!(
+        embedded,
+        [
+            "SKILL.md",
+            "dev-ports.md",
+            "errors.md",
+            "hooks.md",
+            "publish.md",
+            "reference.md",
+            "sync.md",
+        ]
+    );
     assert_embedded(&dir);
+    for &(name, text) in FILES {
+        for marker in [
+            "memory/v1",
+            "/editions/",
+            "wiki/sources/",
+            "okf_version:",
+            "urn:git-strata:memory:",
+            "x-strata-changed-paths:",
+        ] {
+            assert!(!text.contains(marker), "memory data in {name}: {marker}");
+        }
+    }
     assert_eq!(
         ROOTS.iter().map(|r| r.0).collect::<BTreeSet<_>>().len(),
         ROOTS.len()
@@ -62,6 +87,40 @@ fn every_shipped_file_is_embedded_exactly_once() {
         ROOTS.iter().map(|r| r.1).collect::<BTreeSet<_>>().len(),
         ROOTS.len()
     );
+}
+
+#[test]
+fn the_shipped_loop_discovers_project_memory_once_and_only_reads_it() {
+    let guide = FILES
+        .iter()
+        .find(|(name, _)| *name == "SKILL.md")
+        .unwrap()
+        .1;
+    let (_, start) = guide.split_once("## The loop\n").unwrap();
+    let (instructions, _) = start.split_once("\n## ").unwrap();
+    let instructions = instructions
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(instructions.matches("`git-strata memory path`").count(), 1);
+    for required in [
+        "enter or resume",
+        "`data.repos`",
+        "`ready`",
+        "`index.md`",
+        "relative note path",
+        "UTC date",
+        "past evidence",
+        "workspace move",
+        "session switch",
+        "missing edition",
+        "keep working",
+        "never search for another vault",
+        "reference.md#project-memory",
+        "errors.md#project-memory",
+    ] {
+        assert!(instructions.contains(required), "missing {required}");
+    }
 }
 
 #[test]
