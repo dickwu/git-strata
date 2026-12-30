@@ -841,6 +841,10 @@ pub fn serve(
                 done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
             })
         });
+        #[cfg(feature = "test-seams")]
+        crate::memory::worker::start(s, d.core, || {
+            done.load(Ordering::SeqCst) || d.stopping() || external.load(Ordering::SeqCst)
+        });
         let r = server.serve(listener, external, &|_| {});
         done.store(true, Ordering::SeqCst);
         r

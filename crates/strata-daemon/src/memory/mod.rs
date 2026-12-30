@@ -2,9 +2,13 @@
 
 mod edition;
 pub mod format;
+#[cfg(feature = "test-seams")]
+mod pending;
 pub mod retention;
 mod scope;
 pub mod vault;
+#[cfg(feature = "test-seams")]
+pub mod worker;
 
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -79,6 +83,10 @@ struct DirectoryGuard {
 impl DirectoryGuard {
     fn read(path: &Path) -> Option<Self> {
         let dir = strata_apfs::open_root(path).ok()?;
+        Self::from_dir(&dir)
+    }
+
+    fn from_dir(dir: &File) -> Option<Self> {
         let metadata = dir.metadata().ok()?;
         let file_id = metadata.ino();
         let birth = metadata.created().ok()?;
@@ -86,7 +94,7 @@ impl DirectoryGuard {
             return None;
         }
         Some(Self {
-            volume: volume_uuid(&dir)?,
+            volume: volume_uuid(dir)?,
             file_id,
             birth,
         })

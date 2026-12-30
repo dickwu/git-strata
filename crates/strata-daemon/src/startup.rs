@@ -381,6 +381,9 @@ pub struct Core {
     /// `flow-locks.json`: the named locks of flow runs (`flow_lock`).
     pub(crate) flow_locks: crate::flow_locks::FlowLocks,
     pub(crate) running_plans: crate::strict_plan::RunningPlans,
+    /// Synthetic offers only, until strict prepare supplies the locator.
+    #[cfg(feature = "test-seams")]
+    pub(crate) memory: crate::memory::worker::Observer,
     /// `daemon_status.volume`: the data root's volume, sampled on a thread.
     pub volume: crate::volume::VolumeHandle,
     /// Status-bar §3.1: long work in flight (`daemon_status.activity`).
@@ -599,6 +602,8 @@ pub fn prepare_locked_with_progress(
         notify: crate::notify::Notifier::open(&opts),
         flow_locks: crate::flow_locks::FlowLocks::open(&opts),
         running_plans: Default::default(),
+        #[cfg(feature = "test-seams")]
+        memory: crate::memory::worker::Observer::new(&config.paths.root),
         volume,
         catalog,
         commit: Mutex::new(()),

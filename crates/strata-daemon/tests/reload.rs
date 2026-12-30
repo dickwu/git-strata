@@ -1361,3 +1361,162 @@ fn auto_close_follows_a_config_reload() {
         );
     });
 }
+
+fn offer_observation(core: &startup::Core, wall: SystemTime) {
+    assert!(core.offer_memory_for_test(
+        "r-abcdefgh23".to_owned().try_into().unwrap(),
+        "plan-abcdefgh".to_owned().try_into().unwrap(),
+        "s-abcdefgh".to_owned().try_into().unwrap(),
+        &[repo_name("tool")],
+        wall,
+    ));
+}
+
+#[test]
+fn memory_waits_for_the_applied_source_and_discards_a_stale_pass() {
+    use strata_daemon::memory::worker::{Event, Worker};
+
+    let mut fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let mut worker = Worker::attach(&core).unwrap();
+    let wall = SystemTime::now();
+    let start = Instant::now();
+    offer_observation(&core, wall);
+    let alternate = fx.sb.path("unapplied-root");
+    fx.config.paths.root = alternate.clone();
+    fx.write_config();
+    worker.pass(wall, start, &|| false, |_| Ok(()));
+    assert_eq!(core.reload_for_test().outcome, "rejected");
+    worker.pass(wall, start + Duration::from_secs(1), &|| false, |_| Ok(()));
+    assert_eq!(core.memory_queue_for_test(), 1);
+    assert!(!core.store.root().join("memory").exists());
+    assert!(!alternate.exists());
+
+    fx.config.paths.root = core.store.root().to_owned();
+    fx.write_config();
+    assert_eq!(core.reload_for_test().outcome, "unchanged");
+    // Two failed reads back off for one and then two seconds.
+    worker.pass(wall, start + Duration::from_secs(2), &|| false, |_| Ok(()));
+    assert!(!core.store.root().join("memory").exists());
+    let mut applied = None;
+    worker.pass(wall, start + Duration::from_secs(3), &|| false, |event| {
+        if let Event::Poll(_) = event {
+            fx.config
+                .repos
+                .get_mut(&repo_name("tool"))
+                .unwrap()
+                .publish
+                .push = false;
+            fx.write_config();
+            applied = Some(core.reload_for_test().outcome);
+        }
+        Ok(())
+    });
+    assert_eq!(applied.as_deref(), Some("applied"));
+    let pending = core.store.root().join("memory/v1/pending");
+    assert_eq!(fs::read_dir(&pending).unwrap().count(), 1);
+    assert_eq!(
+        core.memory_failure_for_test(&repo_name("tool")),
+        Some("memory_changed")
+    );
+    worker.pass(wall, start + Duration::from_secs(4), &|| false, |_| Ok(()));
+    assert_eq!(fs::read_dir(pending).unwrap().count(), 0);
+    assert_eq!(
+        core.memory_failure_for_test(&repo_name("tool")),
+        Some("memory_evidence_missing")
+    );
+    assert!(!alternate.exists());
+}
+
+#[test]
+fn memory_never_retargets_a_pending_name_to_a_replacement_clone() {
+    use strata_daemon::memory::worker::{Event, Worker};
+
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let mut worker = Worker::attach(&core).unwrap();
+    let wall = SystemTime::now();
+    offer_observation(&core, wall);
+    let stop = AtomicBool::new(false);
+    worker.pass(
+        wall,
+        Instant::now(),
+        &|| stop.load(Ordering::SeqCst),
+        |event| {
+            if matches!(event, Event::Staged) {
+                stop.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        },
+    );
+    let pending = core.store.root().join("memory/v1/pending");
+    let file = fs::read_dir(&pending)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let before = fs::read(&file).unwrap();
+    let original = fx.sb.path("original-tool");
+    fs::rename(fx.main("tool"), &original).unwrap();
+    fx.sb
+        .git(&fx.sb.root, &["clone", "-q", "tool-origin.git", "tool"]);
+    // The running catalog still holds the old Git handle at this point.
+    let mut polls = 0;
+    worker.pass(wall, Instant::now(), &|| false, |event| {
+        polls += usize::from(matches!(event, Event::Poll(_)));
+        Ok(())
+    });
+    assert_eq!(polls, 0);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    drop(worker);
+    core.close().unwrap();
+
+    let core = fx.prepare().unwrap();
+    let mut worker = Worker::attach(&core).unwrap();
+    worker.pass(wall, Instant::now(), &|| false, |event| {
+        polls += usize::from(matches!(event, Event::Poll(_)));
+        Ok(())
+    });
+    assert_eq!(polls, 0);
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(!core.store.root().join("memory/v1/repos").exists());
+    drop(worker);
+    core.close().unwrap();
+
+    fs::rename(fx.main("tool"), fx.sb.path("replacement")).unwrap();
+    fs::rename(&original, fx.main("tool")).unwrap();
+    let core = fx.prepare().unwrap();
+    let mut worker = Worker::attach(&core).unwrap();
+    worker.pass(wall, Instant::now(), &|| false, |event| {
+        polls += usize::from(matches!(event, Event::Poll(_)));
+        Ok(())
+    });
+    assert_eq!(polls, 1);
+    assert!(!file.exists());
+}
+
+#[test]
+fn memory_checks_the_applied_config_even_when_larger_than_an_rpc_frame() {
+    use strata_daemon::memory::worker::{Event, Worker};
+
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let mut worker = Worker::attach(&core).unwrap();
+    let wall = SystemTime::now();
+    offer_observation(&core, wall);
+    let mut config = fs::File::options()
+        .append(true)
+        .open(&core.opts.config_file)
+        .unwrap();
+    writeln!(config, "\n#{}", "x".repeat(strata_daemon::MAX_FRAME)).unwrap();
+    drop(config);
+    assert_eq!(core.reload_for_test().outcome, "applied");
+    let mut polls = 0;
+    worker.pass(wall, Instant::now(), &|| false, |event| {
+        polls += usize::from(matches!(event, Event::Poll(_)));
+        Ok(())
+    });
+    assert_eq!(polls, 1);
+    assert_eq!(core.memory_queue_for_test(), 0);
+}

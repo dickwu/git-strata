@@ -1797,3 +1797,121 @@ fn a_files_request_whose_client_only_half_closed_is_never_stopped() {
         data(call(&server, "drain", json!({ "prepare": false })));
     });
 }
+
+fn offer_memory(core: &Core) -> bool {
+    core.offer_memory_for_test(
+        "r-abcdefgh23".to_owned().try_into().unwrap(),
+        "plan-abcdefgh".to_owned().try_into().unwrap(),
+        "s-abcdefgh".to_owned().try_into().unwrap(),
+        &[repo_name("tool")],
+        SystemTime::now(),
+    )
+}
+
+#[test]
+fn memory_admission_blocks_sealing_but_never_enters_the_write_or_session_queues() {
+    use strata_daemon::memory::worker::{Event, Worker};
+
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    let trackers = Trackers::new(&core);
+    let server = Server::new(&daemon, &trackers);
+    let mut worker = Worker::attach(&core).unwrap();
+    assert!(offer_memory(&core));
+    let mut observed = None;
+    worker.pass(SystemTime::now(), Instant::now(), &|| false, |event| {
+        if let Event::Admitted = event {
+            let id = lease(&server, json!({"on":true}));
+            let busy = call(
+                &server,
+                "drain",
+                json!({"seal":true,"lease_id":id,"then":"hold"}),
+            );
+            observed = Some((id, busy, status(&server)));
+        }
+        Ok(())
+    });
+    let (id, busy, visible) = observed.unwrap();
+    refused(busy, "Busy", "not_idle");
+    for key in ["queues", "holds", "inflight"] {
+        assert_eq!(visible[key], json!([]));
+    }
+    let blockers = visible["seal_check"]["blockers"].as_array().unwrap();
+    assert_eq!(blockers.len(), 1);
+    assert_eq!(blockers[0]["kind"], "background_pass");
+    assert_eq!(blockers[0]["name"], "memory_observe");
+    assert_eq!(status(&server)["seal_check"]["idle"], true);
+    let mut admitted = false;
+    worker.pass(SystemTime::now(), Instant::now(), &|| false, |_| {
+        admitted = true;
+        Ok(())
+    });
+    assert!(!admitted);
+    assert_eq!(core.memory_queue_for_test(), 1);
+    assert!(!core.store.root().join("memory").exists());
+    data(call(&server, "drain", json!({"on":false,"lease_id":id})));
+    worker.pass(SystemTime::now(), Instant::now(), &|| false, |_| Ok(()));
+    assert_eq!(core.memory_queue_for_test(), 0);
+    assert_eq!(
+        core.memory_failure_for_test(&repo_name("tool")),
+        Some("memory_evidence_missing")
+    );
+}
+
+#[test]
+fn shutdown_leaves_a_durable_observation_and_the_serving_loop_resumes_it_once() {
+    use strata_daemon::memory::worker::{Event, Worker};
+
+    let fx = Dfx::new();
+    let core = fx.prepare().unwrap();
+    let mut worker = Worker::attach(&core).unwrap();
+    assert!(offer_memory(&core));
+    let stop = AtomicBool::new(false);
+    let mut polled = false;
+    worker.pass(
+        SystemTime::now(),
+        Instant::now(),
+        &|| stop.load(Ordering::SeqCst),
+        |event| {
+            match event {
+                Event::Staged => stop.store(true, Ordering::SeqCst),
+                Event::Poll(_) => polled = true,
+                _ => (),
+            }
+            Ok(())
+        },
+    );
+    let pending = core.store.root().join("memory/v1/pending");
+    assert!(!polled);
+    assert_eq!(fs::read_dir(&pending).unwrap().count(), 1);
+    drop(worker);
+    assert!(!offer_memory(&core));
+    core.close().unwrap();
+
+    let core = fx.prepare().unwrap();
+    let daemon = Daemon::start(&core).unwrap();
+    serve(&daemon, |socket, stop, ended| {
+        until(|| {
+            (core.memory_running_for_test() && fs::read_dir(&pending).unwrap().count() == 0)
+                .then_some(())
+        });
+        assert!(Worker::attach(&core).is_none());
+        let status = data(rpc(socket, "daemon_status", json!({})));
+        assert!(
+            !status["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("memory.strict.v1"))
+        );
+        assert_eq!(
+            core.memory_failure_for_test(&repo_name("tool")),
+            Some("memory_evidence_missing")
+        );
+        stop.store(true, Ordering::SeqCst);
+        ended.recv_timeout(WAIT).unwrap().unwrap();
+    });
+    assert!(!core.memory_running_for_test());
+    assert!(!offer_memory(&core));
+    assert!(!core.store.root().join("memory/v1/repos").exists());
+}

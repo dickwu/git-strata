@@ -3091,6 +3091,53 @@ an unfinished or locked run or an executing plan as busy. I keep source
 errors private and return fixed reasons. This read adds no RPC, background
 producer or vault write.
 
+### Background observation and restart
+
+I exercise the [observer](../../crates/strata-daemon/src/memory/worker.rs)
+and the vault writer together under `test-seams`. Only a fixture can offer a
+locator. I start one optional worker alongside the other serving loops after
+startup. An idle first scan creates nothing. I leave production prepare,
+delivery and the advertised features unchanged.
+
+I capture the data root's identity from its open directory. Each offer takes
+the candidate bindings from the pinned catalog, tries the queue once and
+does no filesystem or Git work. I coalesce by run and plan, keeping the
+original age. The queue holds at most 256 locators. An absent worker, a
+contended queue or a full queue can leave a gap.
+
+I persist a [private locator](../../crates/strata-daemon/src/memory/pending.rs)
+under `<root>/memory/v1/pending/<digest>.json` before checking the run.
+I derive the filename from the typed run and plan IDs. I store only the
+version, offer time, run, plan, source session, root digest and repo names
+with their binding digests. I cap each file at 64 KiB and the directory
+at 256 entries, including temporary and unrecognized files. I use private
+directories and files (`0700` and `0600`), sync the temporary file, install
+it with an exclusive rename and sync the directory. I check the descriptor
+chain, filename, canonical bytes, root and bindings again on recovery.
+I reopen each checkout through the daemon's Git opener before polling or
+retiring work, even at expiry. I discard a verified unpublished temporary
+file without polling it. I leave unknown formats, binding mismatches and
+unsafe files for inspection. I never scan old handoffs for work or
+retarget an observation to another checkout.
+
+I take `memory_observe` background admission for each pass, with no
+publish or session queue place. I rotate through at most 16 due locators
+per pass. I double the retry delay from one second to at most 60 seconds
+for a live run, contention or transient failure. I defer work while the
+configuration on disk differs from the applied catalog. I yield between
+locators and repositories for drain or shutdown. I retire failed, canceled,
+superseded and pruned work without a note. I expire a locator 14 days
+after the original offer, independently of the plan's execution deadline.
+
+I verify the complete source before each attempt. A busy repo leaves the
+other verified participants free to finish. After an interruption I check
+each current edition for the same entry, finish any necessary locked
+cleanup and write only missing entries. I remove the locator once I can
+account for all participants or retire the observation. A missing source
+never undoes an entry already committed. I keep bounded failure reasons
+by binding in memory and log at most one fixed warning per minute, without
+identifiers, paths or source text.
+
 ## Project memory discovery
 
 I advertise `memory.read.v1` for the read-only `memory_resolve` RPC. I take
