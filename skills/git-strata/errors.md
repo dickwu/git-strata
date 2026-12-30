@@ -168,11 +168,18 @@ try to repair a bundle.
 | --- | --- |
 | `NoSuchSession` / `memory_session` or `AmbiguousMatch` / `memory_session` | I use an exact active session ID outside a workspace. |
 | `NoSuchSession` / `stale_cwd` or `InvalidInput` / `memory_scope` | I return to a live tracked workspace, check the session and select at most one tracked repo. |
+| `InvalidInput` / `memory_query` | I use 1–512 UTF-8 bytes of nonblank text and a limit of 1–20. I put `--` before text that starts with a dash. |
+| `CheckFailed` / `memory_query_incomplete` | I check each row's reason. I treat the hits as partial and draw no conclusion from an empty list. |
+| `CheckFailed` / `memory_lint` | I read `passed`, `counts` and the first failure reason per repo. I leave damaged files in place for owner inspection. |
 | `Busy` / `daemon_down`, `Unsupported` / `daemon_too_old` or `InvalidInput` / `unknown_command` | I skip discovery and continue working. I need a CLI with `memory` and a running daemon with `memory.read.v1`. |
 | `Drift` / `memory_changed` or row `memory_changed` | I discard the result and resolve again once the applied config, session and edition are stable. |
 | `Drift` / `memory_identity`, `InvalidInput` / `memory_root` or rows `memory_identity`, `memory_root`, `memory_manifest`, `memory_schema` | I leave the files alone and report the binding, unsafe path, damage or unsupported format for owner inspection. |
 | `Unknown` / `memory_io` or rows `memory_io`, `memory_locked` | I retry later if the volume or repo was busy. |
 | `TooLarge` / `memory_read_limit` or row `memory_read_limit` | I try a single tracked repo with `--repo`. I report a persistent limit failure. |
+
+I use `git-strata doctor --repo R --json` for local checks even when the
+daemon is stopped. I report persistent `memory_backlog` or `memory_cleanup`
+to the owner. I never delete staging files or try to replay delivery.
 
 ## Handoffs
 

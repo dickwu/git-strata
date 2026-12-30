@@ -97,6 +97,7 @@ steps! {
     UpdateCli,
     UpdateSkill,
     InspectSkill,
+    InspectMemory,
     EditConfig,
     ReloadConfig,
     /// The store is damaged: nobody runs anything on it.
@@ -249,6 +250,11 @@ impl Step {
                 Agent,
                 Some("git-strata skill status".into()),
                 "report blocked locations or state errors to the human before retrying",
+            ),
+            Step::InspectMemory => (
+                Human,
+                None,
+                "I leave the files for owner inspection. I can run git-strata memory lint from a tracked workspace.",
             ),
             Step::UpdateCli => (
                 Human,

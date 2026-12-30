@@ -347,3 +347,44 @@ fn the_shell_xdg_lock_wins_and_an_absolute_external_state_root_is_supported() {
         "lock plus backup, no staging or mutex"
     );
 }
+
+#[test]
+fn skill_sync_and_memory_health_are_independent_and_never_refresh_each_other() {
+    use std::os::unix::fs::PermissionsExt;
+    use support::live::Live;
+    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    lv.serve(|_| {
+        let id = lv.new_session("private-ticket", "api");
+        let ws = lv.ws(&id, "api");
+        let home = &lv.home;
+        cli(home, &["skill", "install"]).ok();
+        let memory = lv.root.join("memory");
+        fs::create_dir(&memory).unwrap();
+        fs::set_permissions(&memory, fs::Permissions::from_mode(0o755)).unwrap();
+        let agents = home.path().join(".agents");
+        let current = Tree::of(&agents);
+        let unhealthy = cli(home, &["doctor", "--json"]).ok();
+        assert_check(&unhealthy, "memory/root", "warn", "memory_root");
+        assert_check(&unhealthy, "skill/sync", "pass", "ok");
+        current.assert_same(&agents);
+
+        fs::set_permissions(&memory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(home.path().join(DIR).join("SKILL.md"), "private-local-edit").unwrap();
+        let before = Tree::of(&agents);
+        let vault = Tree::of(&memory);
+        for args in [
+            &["memory", "query", "private-search"][..],
+            &["memory", "lint"],
+        ] {
+            let run = lv.run_in(&ws, args);
+            assert_eq!(run.ok()["repos"][0]["state"], "empty");
+            assert!(run.stderr.is_empty() && !run.stdout.contains("private-"));
+        }
+        let drift = cli(home, &["doctor", "--session", id.as_str(), "--json"]).ok();
+        assert_check(&drift, "memory/root", "pass", "ok");
+        assert_check(&drift, "repo:api/memory", "pass", "empty");
+        assert_check(&drift, "skill/sync", "warn", "skill_drift");
+        before.assert_same(&agents);
+        vault.assert_same(&memory);
+    });
+}

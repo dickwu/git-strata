@@ -70,6 +70,8 @@ not your shell. Never embed credentials in config, arguments or event text.
 | `history export <CHECKPOINT>` | `--to <DIR>` (a new directory; its parent exists), `--path <P>` (at least one, repeatable), `--session <S>` | no | yes | `{session,checkpoint,target,files,symlinks,bytes}` |
 | `memory path` | `--session <S>` (default is the tracked workspace's session), `--repo <R>` (one tracked repo) | no | no | `{repos:[{repo,state,revision,path,reason?}]}` |
 | `memory status` | Same selectors as `memory path` | no | no | `{repos:[{repo,state,revision,entries,bytes,oldest_at,newest_at,max_entries,max_bytes,reason}]}` |
+| `memory query` | `TEXT [--limit N]` (1–20, default 5) and the selectors of `memory path` | no | no | `{repos:[{repo,state,revision,hits:[{id,path,completed_at,outcome,excerpt}],reason?}]}` |
+| `memory lint` | Same selectors as `memory path` | no | no | `{repos:[{repo,state,revision,passed,counts,reason?}]}` |
 | `grep <PATTERN>` | regex; `--session <S>` or `--all` | no | yes | `{hits:[...],skipped?:[{session,repo,path,code}]}` |
 | `files [GLOB]` | `--session <S>` or `--all` | no | yes | `{paths:[{session,repo,path}]}` |
 | `diff` | mode `--base` (default, this or `--session <S>`'s session vs its base) or `--between <A> <B>` (exclusive with `--base`/`--session`); `--repo <REPO>` (required with `--between`) | no | yes | `{repo,only_a:[{path,kind}],only_b:[],both:[]}` (`repo` null when nothing matched); `--between`: `both:[{path,kind,preview?,code?}]` |
@@ -215,7 +217,8 @@ for a new repo's pending-rebase reconstruction failure before publication),
 
 For [project memory](errors.md#project-memory) I check `memory_session`,
 `stale_cwd`, `memory_scope`, `memory_changed`, `memory_identity`, `memory_root`,
-`memory_io` and `memory_read_limit`. I check the row reason separately.
+`memory_io`, `memory_read_limit`, `memory_query`, `memory_query_incomplete`
+and `memory_lint`. I check the row reason separately.
 
 For an `OpenFiles` refusal from `rm` I read `error.detail.open`. For auto-close
 I read `data.auto_close.sessions[S].detail.open` and the sorted, distinct
@@ -259,10 +262,33 @@ change. I use `status` when I need only the revision, counts, logical bytes,
 UTC completion times and limits (256 entries and 268435456 bytes per repo).
 I receive no note text from either command.
 
-An `empty` repo has zero counts. An `unavailable` repo has null counts and
+In `status` an `empty` repo has zero counts. An `unavailable` repo has null counts and
 a [fixed reason](errors.md#project-memory). Both have null times, revision
 and path. I check every row even on exit 0. These reads never create an
 edition, start a daemon or schedule a skill refresh.
+
+I use `git-strata memory query --limit 3 -- "pushed origin"` to find
+verified records. I put options before `--` to search for literal leading
+dashes. I use non-sensitive terms because process arguments can be visible.
+The 1–512 UTF-8 bytes must contain a nonblank term. I split on whitespace
+and match every term as a case-insensitive substring of the title or body.
+I send no terms to the daemon. I take the newest hits across all selected
+repos, breaking ties by ascending repo name then entry ID. I get them grouped
+by repo, including empty hit lists. Each `path` is relative to that revision's
+bundle. I get a UTC completion time, `committed` or `pushed`, and an excerpt
+of at most 512 UTF-8 bytes. A complete search with no hits succeeds.
+
+I use `git-strata memory lint --repo api` to verify a repo's binding,
+manifest, files, hashes, direct index links, order, uniqueness and limits.
+I get `passed:true` and `counts:{}` for a valid or empty repo. I count
+findings by reason and stop at the first failure in each repo, for example
+`counts:{"memory_manifest":1}`. I never repair the files.
+
+I use one ten-second budget for both resolutions and the local read. A
+shorter positive `--timeout` or `GIT_STRATA_TIMEOUT` wins. I get no rows
+on scope or revision drift. An unavailable repo makes an explicit query
+or audit incomplete. I check the [partial rows](errors.md#project-memory)
+on exit 1.
 
 ## Bundled agent skill
 
@@ -721,6 +747,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 | Object | Check | Reasons that are no pass |
 | --- | --- | --- |
 | `skill` | `sync` | `skill_drift` for differing or blocked copies, `skill_sync_failed` for a recorded failure or blocked automatic update, `skill_state` for unreadable state. Read-only even when automatic updates are on. |
+| `memory` | `root` | I check for unsafe permissions (`memory_root`), unsupported formats (`memory_schema`) and a full or persistent backlog (`memory_backlog`). I check support for `memory.read.v1` under `daemon/capabilities`. |
 | `config` | `readable` | `no_config`; `invalid_input` with `evidence.position`, or `rule`, `repo` and `field` |
 | `daemon` | `running` | `daemon_down`, `not_answering`, `timeout`, `lock_unreadable`; there but not ready, so not to be restarted: `starting`, `upgrading`, `store_unavailable` |
 | | `version`, `capabilities` | `daemon_older`, `cli_older`, `daemon_too_old`, `client_too_old`, `store_schema_older`, `features_missing` |
@@ -732,6 +759,7 @@ is listed, the worst first, at most 20 (`omitted` counts the rest).
 | `publish:N` | `finished` | `publish_interrupted`, `publish_unknown`: do not publish again, tell the human. What ends it depends on where its commit is: a push, `chain`, a restart of the daemon, or something no command does. `next` says which |
 | `proposal:N` | `decided` | `awaiting_approval` (repos with `deps = "confirm"`), `install_failed`, `install_stalled` (the daemon does not get to install it) |
 | `repo:R` | `checkout` | `not_configured`, or git's reason |
+| | `memory` | I check only the requested repo or tracked repos of a named active session. I leave `memory_cleanup`, `memory_identity`, `memory_manifest` and `memory_read_limit` for owner inspection. A missing edition on first use passes as `empty`. |
 | | `fetch` | `fetch_failed`, `no_tracking_ref` |
 | | `chain` | `unpushed`, `chain_diverged`, `chain_rewound`, `no_tracking_ref` |
 | `session:S` | `state` | `create_interrupted`, `rm_interrupted`, `state_unknown` |

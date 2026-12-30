@@ -5,9 +5,11 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
+use std::time::Duration;
 
 use serde_json::json;
-use strata_types::{BlobId, Code, RepoName, StrataError};
+use strata_gitio::Git;
+use strata_types::{BlobId, Code, Config, RepoName, StrataError};
 
 use super::edition::{Dir, Image, digest, same};
 use super::format::{Edition, corrupt, identity};
@@ -143,11 +145,7 @@ impl<'a> Target<'a> {
 
     fn confirm(&self, parents: &Parents, repo: &Repo, name: &str) -> Result<()> {
         self.confirm_root()?;
-        parents.confirm(&self.root)?;
-        let dir = parents.repos.dir(name)?;
-        same(&repo.dir.fd, &dir.fd)?;
-        same(&repo.lock, &Repo::lock_file(&dir)?)?;
-        same(&repo.editions.fd, &dir.dir("editions")?.fd)?;
+        repo.confirm(&self.root, parents, name)?;
         self.current()
     }
 }
@@ -217,6 +215,14 @@ impl Repo {
         Ok(names)
     }
 
+    fn confirm(&self, root: &Dir, parents: &Parents, name: &str) -> Result<()> {
+        parents.confirm(root)?;
+        let dir = parents.repos.dir(name)?;
+        same(&self.dir.fd, &dir.fd)?;
+        same(&self.lock, &Self::lock_file(&dir)?)?;
+        same(&self.editions.fd, &dir.dir("editions")?.fd)
+    }
+
     fn load(&self, binding: &Binding, pointer: &Pointer) -> Result<Edition> {
         let revision = pointer.revision.as_str();
         let dir = self.editions.dir(revision)?;
@@ -227,7 +233,14 @@ impl Repo {
     }
 
     fn snapshot(&self, binding: &Binding) -> Result<(Pointer, Edition)> {
+        self.snapshot_at(binding, None)
+    }
+
+    fn snapshot_at(&self, binding: &Binding, expected: Option<&str>) -> Result<(Pointer, Edition)> {
         let pointer = Pointer::read(&self.dir, "CURRENT")?;
+        if expected.is_some_and(|revision| revision != pointer.revision.as_str()) {
+            return Err(changed());
+        }
         let result = (|| {
             self.contents()?;
             for name in self.editions.names(2)? {
@@ -264,6 +277,128 @@ pub fn read(core: &Core, name: &RepoName, binding: &Binding) -> Result<Option<Ed
     target.confirm(&parents, &repo, binding.key())?;
     pointer.confirm(&repo.dir, "CURRENT")?;
     Ok(Some(edition))
+}
+
+/// A local inspection has no Core, instance lock or writer. The CLI supplies
+/// the already scoped name. Only the configured checkout determines the key.
+pub struct Inspection {
+    pub edition: Option<Edition>,
+    pub cleanup: bool,
+}
+
+fn local_root(config: &Config) -> Result<Dir> {
+    let memory = config.paths.root.join("memory");
+    if config
+        .repos
+        .values()
+        .any(|r| r.path.starts_with(&memory) || memory.starts_with(&r.path))
+    {
+        return Err(unsafe_root());
+    }
+    Dir::root(&config.paths.root)
+}
+
+/// Check the private root without enumerating repositories or reading pending
+/// contents. A full queue or one unchanged through the expiry window merits
+/// inspection. An absent memory tree is normal.
+pub fn inspect_root(config: &Config) -> Result<()> {
+    let root = local_root(config)?;
+    let Some(memory) = root.child("memory")? else {
+        return Ok(());
+    };
+    if memory.names(2)?.iter().any(|name| name != "v1") {
+        return Err(error(Code::Unsupported, "memory_schema"));
+    }
+    if let Some(version) = memory.child("v1")? {
+        if version
+            .names(2)?
+            .iter()
+            .any(|name| !matches!(name.as_str(), "repos" | "pending"))
+        {
+            return Err(corrupt());
+        }
+        version.child("repos")?;
+        if let Some(pending) = version.child("pending")? {
+            let count = pending.names(256)?.len();
+            let modified = pending
+                .fd
+                .metadata()
+                .and_then(|m| m.modified())
+                .map_err(io_error)?;
+            if count == 256
+                || (count > 0
+                    && modified
+                        .elapsed()
+                        .is_ok_and(|age| age >= Duration::from_secs(14 * 86400)))
+            {
+                return Err(error(Code::Busy, "memory_backlog"));
+            }
+        }
+        same(&version.fd, &memory.dir("v1")?.fd)?;
+    }
+    same(&memory.fd, &root.dir("memory")?.fd)?;
+    same(&root.fd, &Dir::root(&config.paths.root)?.fd)
+}
+
+/// Reuse the daemon's complete, descriptor-relative verifier. The optional
+/// (key, revision) from discovery are assertions, never names to open.
+pub fn inspect_local(
+    config: &Config,
+    name: &RepoName,
+    expected: Option<(&str, &str)>,
+) -> Result<Inspection> {
+    let path = &config.repos.get(name).ok_or_else(identity)?.path;
+    let root = local_root(config)?;
+    let capture = || {
+        crate::startup::check_realpath(name, path).map_err(|_| identity())?;
+        let git = Git::open(path).map_err(|_| identity())?;
+        let memory = config.paths.root.join("memory");
+        if git.common_dir().starts_with(&memory) || memory.starts_with(git.common_dir()) {
+            return Err(unsafe_root());
+        }
+        Binding::capture(&git).ok_or_else(identity)
+    };
+    let binding = capture()?;
+    if expected.is_some_and(|(key, _)| key != binding.key()) {
+        return Err(identity());
+    }
+    let recheck = || {
+        if capture()? != binding {
+            return Err(identity());
+        }
+        same(&root.fd, &Dir::root(&config.paths.root)?.fd)
+    };
+    let mut result = Inspection {
+        edition: None,
+        cleanup: false,
+    };
+    let Some(parents) = Parents::open(&root)? else {
+        recheck()?;
+        return Ok(result);
+    };
+    if expected.is_none() {
+        let reservation = stage_name(&parents.repos, &binding)?;
+        result.cleanup = parents.repos.child(&reservation)?.is_some();
+    }
+    let Some(dir) = parents.repos.child(binding.key())? else {
+        recheck()?;
+        parents.confirm(&root)?;
+        return Ok(result);
+    };
+    let lock = Repo::lock_file(&dir)?;
+    let repo = Repo::open(dir, &binding, lock)?;
+    let (pointer, edition) = repo.snapshot_at(&binding, expected.map(|(_, revision)| revision))?;
+    if expected.is_none() {
+        let names = repo.contents()?;
+        result.cleanup |= names.contains(".next")
+            || names.contains(&repo.stage)
+            || repo.editions.names(2)?.len() > 1;
+    }
+    recheck()?;
+    repo.confirm(&root, &parents, binding.key())?;
+    pointer.confirm(&repo.dir, "CURRENT")?;
+    result.edition = Some(edition);
+    Ok(result)
 }
 
 #[cfg(feature = "test-seams")]

@@ -149,8 +149,21 @@ fn one_line(home: &Home, args: &[&str]) -> String {
 #[test]
 fn memory_help_describes_scoped_discovery_and_expiring_paths() {
     let home = Home::new();
-    for command in ["path", "status"] {
+    for group in ["memory", "doctor"] {
+        let page = home.run(&[group, "--help"]);
+        assert_eq!(page.code, 0);
+        assert!(page.stdout.len() <= 4096 && page.stderr.is_empty());
+        assert_eq!(page.stdout, home.run(&["help", group]).stdout);
+    }
+    for command in ["path", "status", "query", "lint"] {
         let help = one_line(&home, &["memory", command, "--help"]);
+        let page = home.run(&["help", "memory", command]);
+        assert_eq!(page.code, 0);
+        assert!(page.stdout.len() <= 4096 && page.stderr.is_empty());
+        assert_eq!(
+            page.stdout.split_whitespace().collect::<Vec<_>>().join(" "),
+            help
+        );
         for text in [
             "--session",
             "--repo",
@@ -160,23 +173,19 @@ fn memory_help_describes_scoped_discovery_and_expiring_paths() {
         ] {
             assert!(help.contains(text), "{command}: {help}");
         }
-        if command == "path" {
-            assert!(
-                help.contains("index.md") && help.contains("expire"),
-                "{help}"
-            );
-        } else {
-            assert!(
-                help.contains("max_bytes") && help.contains("oldest_at"),
-                "{help}"
-            );
-        }
+        let expected = match command {
+            "path" => ["index.md", "expire"],
+            "status" => ["max_bytes", "oldest_at"],
+            "query" => ["--limit", "memory_query_incomplete"],
+            _ => ["passed", "memory_lint"],
+        };
+        assert!(expected.iter().all(|word| help.contains(word)), "{help}");
     }
     let args = home.run(&["memory", "archive"]);
     assert_eq!(args.reason(), "unknown_command");
     assert_eq!(
         args.env()["error"]["detail"]["commands"],
-        serde_json::json!(["path", "status"])
+        serde_json::json!(["lint", "path", "query", "status"])
     );
 }
 

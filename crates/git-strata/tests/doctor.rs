@@ -26,6 +26,7 @@ fn with_nothing_installed_it_reports_and_creates_nothing() {
 
     assert_eq!(d["healthy"], false);
     assert_check(&d, "config/readable", "fail", "no_config");
+    assert_blocked(&d, "memory/root", "config/readable");
     assert_check(&d, "daemon/running", "fail", "daemon_down");
     assert_eq!(check(&d, "daemon/running")["next"]["by"], "human");
     for c in ["version", "capabilities", "accepting", "config", "warnings"] {
@@ -43,7 +44,7 @@ fn with_nothing_installed_it_reports_and_creates_nothing() {
     }
     let timing = json!({ "available": false, "blocked_by": "daemon/running" });
     assert_eq!(d["timing"], timing);
-    let summary = json!({ "pass": 0, "warn": 0, "fail": 2, "unchecked": 11 });
+    let summary = json!({ "pass": 0, "warn": 0, "fail": 2, "unchecked": 12 });
     assert_eq!(d["summary"], summary);
 
     // What was asked for is still named when it cannot be looked at.
@@ -434,6 +435,8 @@ fn a_probe_out_of_time_stops_only_what_builds_on_it() {
         let longer = "git-strata doctor --session T-1 --repo tool --timeout 48";
         assert_step(&d, fetch, "agent", longer);
         assert_blocked(&d, "repo:tool/chain", fetch);
+        assert_blocked(&d, "repo:tool/memory", fetch);
+        assert_check(&d, "repo:web/memory", "pass", "empty");
         for c in ["files", "deps", "sync"] {
             assert_blocked(&d, &format!("workspace:{s}/tool/{c}"), fetch);
             assert_status(&d, &format!("workspace:{s}/web/{c}"), "pass");
@@ -536,6 +539,7 @@ fn an_edited_config_is_applied_by_the_step_given() {
             fs::write(&file, text).unwrap();
             let d = look();
             assert_check(&d, config, "warn", "not_applied");
+            assert_blocked(&d, "memory/root", config);
             assert_step(&d, config, "agent", "git-strata config reload");
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
@@ -557,4 +561,176 @@ fn an_edited_config_is_applied_by_the_step_given() {
         assert_eq!(c["evidence"]["fields"], json!(["status.parallel"]));
         assert_eq!(c["next"]["by"], "human");
     });
+}
+
+#[test]
+fn memory_is_local_and_only_explicit_tracked_repositories_get_an_audit() {
+    let lv = Live::new(&["api", "sibling"], &[("a", b"fixture")]);
+    let id = lv.serve(|_| {
+        let id = lv.new_session("T-1", "api");
+        lv.requests.lock().unwrap().clear();
+        let check_scope = |args: &[&str], expected: &[&str]| {
+            let d = lv.run(&[&["doctor", "--json"][..], args].concat()).ok();
+            assert_check(&d, "memory/root", "pass", "ok");
+            let actual: Vec<_> = d["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|c| c["check"] == "memory")
+                .map(|c| c["object"].as_str().unwrap())
+                .collect();
+            assert_eq!(actual, expected);
+            for name in expected {
+                assert_check(&d, &format!("{name}/memory"), "pass", "empty");
+            }
+        };
+        check_scope(&[], &[]);
+        check_scope(&["--session", "T-1"], &["repo:api"]);
+        check_scope(&["--session", id.as_str(), "--repo", "sibling"], &[]);
+        check_scope(&["--repo", "sibling"], &["repo:sibling"]);
+        assert!(!lv.root.join("memory").exists());
+        let requests = lv.requests.lock().unwrap();
+        assert_eq!(requests.len(), 8);
+        assert!(requests.iter().all(|m| m == "daemon_status"));
+        id
+    });
+    await_unlocked(&lv.home);
+    let activation = fake(&lv.home, json!({}));
+    let d = lv.run(&["doctor", "--json", "--session", id.as_str()]).ok();
+    assert_check(&d, "daemon/running", "fail", "daemon_down");
+    assert_check(&d, "memory/root", "pass", "ok");
+    assert_check(&d, "repo:api/memory", "pass", "empty");
+    assert_eq!(activation.connections(), 0);
+    assert!(!lv.root.join("memory").exists());
+}
+
+#[test]
+fn root_findings_are_bounded_redacted_and_never_repaired() {
+    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    lv.serve(|_| lv.new_session("T-1", "api"));
+    let tree = lv.root.join("memory");
+    let private_dir = |path: &std::path::Path| {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let inspect = |reason, blocked| {
+        let before = Tree::of(&tree);
+        let run = lv.run(&["doctor", "--repo", "api", "--json"]);
+        let d = run.ok();
+        assert_check(&d, "memory/root", "warn", reason);
+        assert_no_command(&d, "memory/root");
+        assert_eq!(check(&d, "memory/root")["evidence"], json!({}));
+        if blocked {
+            assert_blocked(&d, "repo:api/memory", "memory/root");
+        } else {
+            assert_check(&d, "repo:api/memory", "pass", "empty");
+        }
+        assert!(!run.stdout.contains("private-marker") && run.stderr.is_empty());
+        before.assert_same(&tree);
+    };
+    private_dir(&tree);
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o755)).unwrap();
+    inspect("memory_root", true);
+    fs::set_permissions(&tree, fs::Permissions::from_mode(0o700)).unwrap();
+    private_dir(&tree.join("v2"));
+    inspect("memory_schema", true);
+    fs::rename(tree.join("v2"), tree.join("v1")).unwrap();
+    let pending = tree.join("v1/pending");
+    private_dir(&pending);
+    fs::write(pending.join("private-marker.json"), "private-marker").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(15 * 86400);
+    fs::File::open(&pending).unwrap().set_modified(old).unwrap();
+    inspect("memory_backlog", false);
+}
+
+#[test]
+fn a_missing_memory_capability_is_reported_by_status_alone() {
+    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    lv.serve(|_| lv.new_session("T-1", "api"));
+    let features: Vec<_> = strata_daemon::FEATURES
+        .iter()
+        .filter(|f| **f != "memory.read.v1")
+        .collect();
+    let _held = hold_lock(&lv.home);
+    let peer = fake(&lv.home, json!({"features":features}));
+    let d = lv.run(&["doctor", "--json", "--repo", "api"]).ok();
+    assert_check(&d, "daemon/capabilities", "warn", "features_missing");
+    assert_eq!(
+        check(&d, "daemon/capabilities")["evidence"]["missing"],
+        json!(["memory.read.v1"])
+    );
+    assert_check(&d, "repo:api/memory", "pass", "empty");
+    assert_eq!(peer.requests().len(), 2);
+    assert!(peer.operations().is_empty());
+}
+
+#[test]
+fn a_config_change_during_the_timing_call_cannot_redirect_memory_probes() {
+    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    lv.serve(|_| {
+        let file = lv.home.config_dir().join("config.toml");
+        let redirect = lv.sb.join("different-root");
+        fs::create_dir(&redirect).unwrap();
+        fs::create_dir(redirect.join("memory")).unwrap();
+        fs::set_permissions(redirect.join("memory"), fs::Permissions::from_mode(0o755)).unwrap();
+        let original = fs::read_to_string(&file).unwrap();
+        let edit = original.replace(lv.root.to_str().unwrap(), redirect.to_str().unwrap());
+        let mut hooks = lv.on_request.lock().unwrap();
+        hooks.push(("daemon_status".into(), Box::new(|_| {})));
+        hooks.push((
+            "daemon_status".into(),
+            Box::new(move |_| {
+                fs::write(file, edit).unwrap();
+            }),
+        ));
+        drop(hooks);
+        let d = lv.run(&["doctor", "--repo", "api", "--json"]).ok();
+        assert!(lv.on_request.lock().unwrap().is_empty());
+        assert_check(&d, "memory/root", "warn", "memory_changed");
+        assert_blocked(&d, "repo:api/memory", "memory/root");
+    });
+}
+
+#[test]
+fn exhausted_doctor_budget_leaves_explicit_memory_probes_unchecked() {
+    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    lv.serve(|_| ());
+    let d = lv
+        .run(&[
+            "doctor",
+            "--json",
+            "--repo",
+            "api",
+            "--timeout",
+            "0.000000001",
+        ])
+        .ok();
+    for id in ["memory/root", "repo:api/memory"] {
+        assert_check(&d, id, "unchecked", "timeout");
+        assert_eq!(check(&d, id)["timeout_ms"], 0);
+    }
+    assert_eq!(d["healthy"], false);
+    assert!(!lv.root.join("memory").exists());
+}
+
+#[test]
+fn doctor_does_not_activate_a_peer_that_stops_before_timing() {
+    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    lv.serve(|_| ());
+    let held = std::sync::Mutex::new(Some(hold_lock(&lv.home)));
+    let peer = fake_in_turn(&lv.home, move |_| {
+        drop(held.lock().unwrap().take());
+        Some(json!({}))
+    });
+    let d = lv.run(&["doctor", "--repo", "api", "--json"]).ok();
+    assert_eq!(
+        peer.connections(),
+        1,
+        "a second connect would activate the daemon"
+    );
+    assert_eq!(peer.requests()[0]["method"], "daemon_status");
+    assert_check(&d, "daemon/running", "fail", "daemon_down");
+    assert_eq!(d["timing"]["blocked_by"], "daemon/running");
+    assert_check(&d, "memory/root", "pass", "ok");
+    assert_check(&d, "repo:api/memory", "pass", "empty");
 }

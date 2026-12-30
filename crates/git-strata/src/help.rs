@@ -404,9 +404,11 @@ DATA {healthy, summary, scope, checks, omitted, timing, elapsed_ms}
   Without --json at most 20 checks are listed; omitted counts the rest.
   Evidence hides the home directory, and of a URL everything but the host.
 
-OBJECTS config, daemon, store, publish:N, proposal:N, repo:R, session:S,
+OBJECTS config, daemon, store, memory, skill, publish:N, proposal:N, repo:R, session:S,
   workspace:S/R. With --session or --repo the two reads of the whole store
   (store/integrity, store/leftovers) are left out.
+  I check the memory root locally. I check individual editions only for
+  a named repo or the tracked repos of a named active session.
 
 TIMING  where the daemon's recent work (10 min) spent its time: lock_wait,
   scan, clone, hash, store_tx, check, git_op. Stages nest: they do not add up.
@@ -1336,6 +1338,8 @@ daemon returns Unsupported with reason daemon_too_old.
 pub const MEMORY_AFTER: &str = "EXAMPLES
   git-strata memory path
   git-strata memory status --session s-abcdefgh --repo api
+  git-strata memory query --limit 3 -- pushed
+  git-strata memory lint --repo web
 
 I select only tracked repos in the active session. I need a running daemon
 with memory.read.v1. These reads create no history and start no daemon.
@@ -1352,6 +1356,24 @@ pub const MEMORY_STATUS_AFTER: &str = "DATA {repos:[{repo,state,revision,entries
   I get one row per selected repo in name order. Empty counts are zero.
   An unavailable row has null counts and a reason. Times are UTC or null.
   I need a running daemon with memory.read.v1.
+";
+
+pub const MEMORY_QUERY_AFTER: &str =
+    "DATA {repos:[{repo,state,revision,hits:[{id,path,completed_at,outcome,excerpt}],reason?}]}
+  I match every whitespace-separated term literally, ignoring case, in the
+  generated title or body. I use non-sensitive terms because arguments can
+  be visible. I send no search text to the daemon.
+  I take the newest hits across repos, breaking ties by repo then ID, and
+  group them by repo. Paths are relative to the verified bundle.
+  No matches succeeds. An unavailable repo gives CheckFailed with reason
+  memory_query_incomplete and safe partial rows. I need memory.read.v1.
+";
+
+pub const MEMORY_LINT_AFTER: &str = "DATA {repos:[{repo,state,revision,passed,counts,reason?}]}
+  I verify each binding, manifest, index, note, file set and retention limit.
+  I count findings by reason. An empty repo passes with no findings.
+  An unavailable repo gives CheckFailed with reason memory_lint and safe
+  partial rows. I need a running daemon with memory.read.v1.
 ";
 
 pub const HISTORY_AFTER: &str = "EXAMPLES

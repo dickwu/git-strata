@@ -361,6 +361,26 @@ pub enum MemoryCmd {
     /// Inspect retained counts and limits without paths or text
     #[command(after_long_help = crate::help::MEMORY_STATUS_AFTER)]
     Status(MemoryArgs),
+    /// Search verified titles and bodies locally
+    #[command(after_long_help = crate::help::MEMORY_QUERY_AFTER)]
+    Query {
+        #[command(flatten)]
+        args: MemoryArgs,
+        /// Literal terms, 1–512 UTF-8 bytes (use -- before leading dashes)
+        #[arg(value_name = "TEXT")]
+        text: std::ffi::OsString,
+        /// Maximum hits across all selected repos (1–20)
+        #[arg(
+            long,
+            value_name = "N",
+            allow_negative_numbers = true,
+            default_value = "5"
+        )]
+        limit: String,
+    },
+    /// Audit the current editions without repairing them
+    #[command(after_long_help = crate::help::MEMORY_LINT_AFTER)]
+    Lint(MemoryArgs),
 }
 
 #[derive(Debug, Args)]

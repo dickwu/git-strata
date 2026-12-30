@@ -616,7 +616,7 @@ By default, each call prints exactly one compact JSON line on stdout:
   and (only when stderr is a terminal) `pending proposal <id> for <repo>`.
 - Proposals still pending for the resolved session ride in
   `data.pending_proposals: [{id, repo}]` (key absent when there are none).
-  I get no proposal hints from `memory path` or `memory status`.
+  I get no proposal hints from any `memory` command.
 - Successful `help`, `--help` and `--version` print plain text on stdout and exit 0,
   with no envelope. Unknown help topics return `InvalidInput` / `help_topic`.
 - Bad arguments give `InvalidInput` with `detail.reason` `unknown_command`
@@ -958,11 +958,13 @@ makes `rm` refuse with `Dirty` and nothing is removed.
 I can inspect local project memory for the repositories tracked by an active
 session. From any tracked workspace I get all its tracked repos in name order.
 Outside the workspace I supply an exact session ID or an unambiguous live
-ticket. I can narrow either read to one tracked repo with `--repo`.
+ticket. I can narrow any read to one tracked repo with `--repo`.
 
 ```sh
 git-strata memory path
 git-strata memory status --session s-abcdefgh --repo api
+git-strata memory query --limit 3 -- "pushed origin"
+git-strata memory lint --repo web
 ```
 
 I check each row in `data.repos`. A `ready` row from `path` gives me an
@@ -972,10 +974,23 @@ bounds and limits without paths or text. An `empty` repo has no edition
 and zero counts. An `unavailable` repo has a reason and null counts. Both
 have null revisions and paths. Other repos can still be ready.
 
-I need a running daemon with `memory.read.v1`. Discovery starts no daemon,
+With `query` I search titles and bodies locally. I use 1–512 UTF-8 bytes of
+nonblank text. Every word must match literally, ignoring case. I use `--`
+before a term that starts with a dash. I keep sensitive text out of command
+arguments because other processes may see them. I get the newest five hits
+across all selected repos by default, or 1–20 with `--limit`. I still get
+a row for each repo when nothing matches.
+
+With `lint` I check each current edition, including its indexes, binding and
+limits. An empty repo passes. If a repo is unavailable, `query` and `lint`
+exit 1 with `CheckFailed`. I check the [row reasons](skills/git-strata/errors.md#project-memory)
+and use the remaining results only as partial evidence. If the session or
+edition changes during the read, I discard the result and try again.
+
+I need a running daemon with `memory.read.v1`. A memory read starts no daemon,
 refreshes no global skill and creates no history. This build reads existing
 editions only. I treat records as historical evidence. A push alone says
-nothing about deployment. See [discovery errors](skills/git-strata/errors.md#project-memory).
+nothing about deployment.
 
 ## Session history
 
@@ -1995,10 +2010,12 @@ git-strata doctor --repo tool --json   # every check and the whole timing record
 | --- | --- | --- |
 | `config` | `readable` | `config.toml` is missing or invalid, or you may not read it |
 | `daemon` | `running`, `version`, `capabilities`, `accepting`, `config`, `warnings` | the daemon is down, older or newer than the CLI, draining, works from another `config.toml`, or warns about something |
+| `memory` | `root` | I check local permissions, format and backlog even offline. I check `memory.read.v1` under `daemon/capabilities` when the daemon answers. |
 | `store` | `open`, `sessions`, `publishes`, `proposals`, and without `--session` / `--repo` also `integrity` and `leftovers` | the store is missing, it or a list in it cannot be read, or a removed session left its directory |
 | `publish:N` | `finished` | a publish was interrupted or its outcome is unknown |
 | `proposal:N` | `decided` | a dependency proposal waits for approval, or its install failed or does not begin |
 | `repo:R` | `checkout`, `fetch`, `chain` | the main checkout cannot be read, the last fetch failed, or published commits are not on origin |
+| `repo:R` | `memory` | I check the current edition and leftover staging only with `--repo` or for tracked repos of an active `--session`. I leave any damage for owner inspection. |
 | `session:S` | `state`, `leftovers` | a session was left half created or half removed, or a failed `add` left files in it |
 | `workspace:S/R` | `files`, `deps`, `sync`, `trees` | the workspace is incomplete, its dependencies drifted, it is behind main, waits for a push or has conflicts, or an earlier move or restore left a tree |
 
@@ -2152,6 +2169,8 @@ confirmation. Only the local skill updater accepts `--force`.
 | `history export CHECKPOINT --to DIR --path P... [--session S]` | no |
 | `memory path [--session S] [--repo R]` | no |
 | `memory status [--session S] [--repo R]` | no |
+| `memory query TEXT [--limit N] [--session S] [--repo R]` | no |
+| `memory lint [--session S] [--repo R]` | no |
 | `grep PATTERN [--session S \| --all]` | no |
 | `files [GLOB] [--session S \| --all]` | no |
 | `diff [--base \| --session S \| --between A B] [--repo R]` | no |

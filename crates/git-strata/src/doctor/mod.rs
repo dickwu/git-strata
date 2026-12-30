@@ -7,6 +7,7 @@
 
 mod daemon;
 mod files;
+mod memory;
 mod probe;
 mod repo;
 mod report;
@@ -24,7 +25,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use strata_store::{Lifecycle, SESSION_IDLE, SessionRecord};
-use strata_types::RepoName;
+use strata_types::{Config, RepoName};
 
 use crate::Result;
 use crate::args::DoctorArgs;
@@ -45,6 +46,9 @@ const SHOWN: usize = 20;
 
 pub(crate) fn run(ctx: &Ctx, args: &DoctorArgs) -> Result<Envelope> {
     let clock = Clock::new(crate::wait::budget(&ctx.wait, BUDGET_SECS)?);
+    // Pin the local selection before daemon/config checks the applied source.
+    // Timing can make a second status call before the local probes begin.
+    let config = store::config(ctx);
     let Inspected {
         checks: of_daemon,
         daemon,
@@ -55,7 +59,7 @@ pub(crate) fn run(ctx: &Ctx, args: &DoctorArgs) -> Result<Envelope> {
         daemon: Arc::new(daemon),
         checks: Vec::new(),
     };
-    let scope = look.all(ctx, args)?;
+    let scope = look.all(ctx, args, config, &of_daemon)?;
     for result in run_all(&look.clock, 1, vec![skill::probe(ctx.paths.home.clone())]) {
         look.checks.extend(result.checks);
     }
@@ -154,7 +158,13 @@ struct Look {
 }
 
 impl Look {
-    fn all(&mut self, ctx: &Ctx, args: &DoctorArgs) -> Result<Scope> {
+    fn all(
+        &mut self,
+        ctx: &Ctx,
+        args: &DoctorArgs,
+        (check, config): (Check, Option<Config>),
+        daemon_checks: &[Check],
+    ) -> Result<Scope> {
         let repo = args.repo.as_deref().map(ro::repo_name).transpose()?;
         // What was asked for, until the store says whose session it is.
         let asked = Scope {
@@ -166,12 +176,12 @@ impl Look {
             repo: repo.clone(),
             ..Target::default()
         };
-        let (check, config) = store::config(ctx);
         let unreadable = check.id();
         self.checks.push(check);
         let Some(config) = config else {
             let open = Check::blocked(store::OBJECT, store::OPEN, &unreadable);
             self.checks.push(open);
+            self.checks.push(memory::blocked(&unreadable));
             self.no_store(args, &unreadable);
             if let Some(r) = &repo {
                 self.checks.extend(repo::blocked(r, &unreadable));
@@ -187,13 +197,23 @@ impl Look {
             daemon: self.daemon.clone(),
         });
         let opened = self.run(&base, vec![store::open(&base, &at)]);
-        if let Some(shared) = opened.into_iter().flatten().flatten().next() {
-            return self.with_store(&shared, args, asked, &at);
+        let shared = opened.into_iter().flatten().flatten().next();
+        let root = memory::root(ctx, &base, daemon_checks, &at, shared.is_some());
+        let root_ok = self
+            .run(&base, vec![root])
+            .into_iter()
+            .next()
+            .flatten()
+            .unwrap_or(false);
+        if let Some(shared) = shared {
+            return self.with_store(&shared, args, asked, &at, root_ok);
         }
         self.no_store(args, &store::open_id());
         let scope = asked.of(&[]);
         let repos = self.repos(&base, None, &scope.repos_or_all(&base.config), None, &at);
-        self.run(&base, chains(&base, &repos, &at));
+        let mut probes = chains(&base, &repos, &at);
+        probes.extend(memory::probes(&base, &repos, &at, root_ok, None));
+        self.run(&base, probes);
         Ok(scope)
     }
 
@@ -223,6 +243,7 @@ impl Look {
         args: &DoctorArgs,
         asked: Scope,
         at: &Target,
+        root_ok: bool,
     ) -> Result<Scope> {
         let base = &shared.base;
         let mut probes = store::lists(shared, at);
@@ -250,6 +271,10 @@ impl Look {
         let repos = self.repos(base, Some(shared), &repos, used, at);
 
         let mut probes = chains(base, &repos, at);
+        let selected = named
+            .and_then(|_| sessions.first())
+            .map(|rec| (shared, rec));
+        probes.extend(memory::probes(base, &repos, at, root_ok, selected));
         probes.extend(store::publishes(shared, &lists, &scope, &repos, at));
         probes.extend(store::open_proposals(shared, &lists, &scope, at));
         if whole(args) {

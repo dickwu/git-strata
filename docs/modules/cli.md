@@ -59,6 +59,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata history list` / `show` / `diff` | `history_list` / `history_show` / `history_diff`（读）；daemon 没在听时只读 store | 否 | 否 |
 | `git-strata history export` | 不连 daemon：只读 store，在本进程里建一个新目录 | 否 | 否 |
 | `git-strata memory path` / `status` | `memory_resolve`（只读），我只连接已运行的 daemon | 否 | 否 |
+| `git-strata memory query` / `lint` | 我在本地读取前后各调用一次只读的 `memory_resolve`，不发送查询文本 | 否 | 否 |
 | `git-strata grep` | `grep` | 否 | 否 |
 | `git-strata files` | `files` | 否 | 否 |
 | `git-strata diff` | `diff` | 否 | 否 |
@@ -126,7 +127,8 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata history show` | `<checkpoint> [--session S] [--limit N] [--cursor C]`。`--limit` 1–2000，缺省 200 | 非数字 id → `InvalidInput` |
 | `git-strata history diff` | `<from> <to>`，或 `<checkpoint> --base`（与它自己的基线比）。`[--session S] [--path P]... [--max-files N] [--max-file-bytes B] [--max-text-bytes B] [--cursor C]` | `<to>` 与 `--base` 都给或都不给 → `args`；两个 checkpoint 属于不同的 repo → `repo_mismatch`；都是 `InvalidInput` |
 | `git-strata history export` | `<checkpoint> --to DIR --path P... [--session S]`。DIR 是要新建的目录，上级必须存在；相对路径按当前目录 | DIR 已存在 → `Exists` / `target_exists`；上级不存在 → `NoSuchPath` / `target_parent_missing`；DIR 就是 strata 的数据目录、配置目录或某个主 checkout，或者在它们里面 → `InvalidInput` / `target_protected`；拷贝途中 DIR 的上级目录被改名，或没拷完的副本被别的进程动过 → `NoSuchPath` / `export_moved` |
-| `git-strata memory path` / `status` | `[--session S] [--repo R]`。工作区外我用活动会话 ID 或唯一的 ticket。默认取会话跟踪的全部仓库，也可指定其中一个 | 缺少会话 → `memory_session`，范围不符 → `memory_scope`，旧工作区 → `stale_cwd` |
+| `git-strata memory path` / `status` / `lint` | `[--session S] [--repo R]`。工作区外我用活动会话 ID 或唯一的 ticket。默认取会话跟踪的全部仓库，也可指定其中一个 | 缺少会话 → `memory_session`，范围不符 → `memory_scope`，旧工作区 → `stale_cwd` |
+| `git-strata memory query` | `TEXT [--limit N] [--session S] [--repo R]`。我用 `--` 分隔以短横线开头的文本。文本必须含非空白字符，长度为 1–512 个 UTF-8 字节。所有仓库合计最多返回 N 条，范围 1–20，默认 5 | 文本或数量越界 → `InvalidInput` / `memory_query` |
 | `git-strata grep` | `<pattern>`。`[--session S]` 或 `[--all]`。都不给 = cwd 的会话（design §6.3；压过初稿“不给就是全部”，见 §9）。没有 `--repo`，没有 type / encoding / glob 之类的 tgrep 选项（T11） | 空 pattern → `InvalidInput` |
 | `git-strata files` | 可选的一个位置参数 glob，交给 search 的 `files`；不给 = 该视图全部文件（D11）。选择器同 grep。没有别的 flag | — |
 | `git-strata diff` | 三选一：`--base`（缺省，cwd 或 `--session` 相对它钉住的基线）、`--session S`（该会话相对它的基线）、`--between A B`（两个选择器）。`--repo R` 在 `--between` 时必填；否则用 cwd 的 repo。`--session S` 既没有 `--repo` 也不在某个 repo 的工作区里时，cli 扫该会话的全部 repo（8 个线程），取有内容改动或有 checkpoint 的那一个；没有一个合格 → `repo: null`、三个空数组；多于一个 → `InvalidInput`，`detail.reason = "repo"`，`detail.candidates` 列出候选 [实现时补的决定，2026-10-27] | 两种模式同时给 → `InvalidInput`，`detail.reason = "diff_mode"` |
@@ -168,7 +170,7 @@ pub fn require_tty() -> Result<(), StrataError>;
 | `git-strata session ports` | `[--session S] [--repo R]`，或 `--all`（只读，列出全部活会话的工作区，没有租约的 `ports: null`、`reason: "unleased"`，不分配）。`--check`：每个端口的监听者与状态。`--reassign`：把恰好一个工作区的租约挪到别的块，把查过的 base 作为 `checked` 发给 daemon，租约在此期间被别人挪过 → `Busy lease_changed`（D37）。没有空闲块的工作区是一条 `ports: null`、`reason: "ports_exhausted"` 的记录，其他工作区照常列出（`exec` 仍报错） | `--all` 与 `--session` 或 `--repo` 同给 → `both_selectors`；`--reassign --all` → `reassign_one`；`--reassign` 选中多个工作区 → `ambiguous_repo`（`detail.repos`）；都是 `InvalidInput` |
 | `git-strata session exec` | `[--session S] [--repo R] [--tauri] [--no-check] -- <cmd…>`：在恰好一个工作区里、带着它的端口环境变量（§3.2）用 `execvp` 替换本进程跑命令（D37） | 选中多个 → `ambiguous_repo`；cwd 在另一个会话工作区里 → `cwd_mismatch`；`--tauri` 认不出启动方式 → `tauri_launcher`（`detail.fix`）；都是 `InvalidInput`。`--` 之后没有命令 → `args` |
 
-未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`memory`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`skill`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history`、`git-strata memory`、`git-strata skill` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，`path` / `status`，`auto-update` / `install` / `show` / `status` / `update`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
+未知子命令 → `InvalidInput`，`error.detail.commands` 是已知的第一级名字，按字母序：`add`、`archive`、`assign`、`chain`、`checkpoint`、`compare`、`config`、`daemon`、`deps`、`diff`、`doctor`、`du`、`files`、`flow`、`fork`、`gc`、`grep`、`handoff`、`help`、`history`、`ls`、`mark`、`memory`、`merge`、`new`、`publish`、`push`、`resolve`、`restore`、`rm`、`session`、`skill`、`snapshot`、`status`、`sync`、`webhook`。`git-strata deps`、`git-strata daemon`、`git-strata config`、`git-strata session`、`git-strata handoff`、`git-strata webhook`、`git-strata archive`、`git-strata history`、`git-strata memory`、`git-strata skill` 或 `git-strata snapshot` 后面没有第二级 → 同样 `InvalidInput`，`detail.commands` 只列那一组：`approve` / `list` / `propose`，`start` / `status` / `stop`，`relax` / `reload`，`exec` / `ports`，`init` / `path` / `prune` / `verdict`，`emit` / `test`，`list` / `run` / `show` / `stats`，`diff` / `export` / `list` / `show`，`lint` / `path` / `query` / `status`，`auto-update` / `install` / `show` / `status` / `update`，或 `create` / `drop` / `list` / `show`。`git-strata publish` 的第二级可以没有，只有 `status` 一个；写错时 `detail.commands` 是 `["status"]`。
 
 `-h` / `--help` 与 `--version` 走 clap 的文本，打在 stdout，退出码 0。它们不套信封（D19）；`git-strata help [TOPIC|COMMAND…]` 成功时也输出纯文本，且不读取环境或配置；未知主题返回 `InvalidInput` / `help_topic` 错误信封。另有三个成功输出例外。`skill show` 原样输出内嵌 Markdown，`ls --table` 只打表格（D36），`handoff path --plain` 只打路径加一个换行。三者出错时照常是完整错误信封、退出码 1。`handoff` 组的 `--json` 是缺省信封的显式写法。
 
@@ -250,6 +252,8 @@ A clean workspace waiting for background movement is not blocked. The block is a
 | `history export` | `{ "session", "checkpoint", "target", "files", "symlinks", "bytes" }`。`target` 是新目录的绝对路径 | —（要么全部导出，要么什么都不留下） |
 | `memory path` | `{repos:[{repo,state,revision,path,reason?}]}`，我只返回已核验的绝对路径 | `empty` 与 `unavailable` 的 `path`、`revision` 为 null，后者带 `reason` |
 | `memory status` | `{repos:[{repo,state,revision,entries,bytes,oldest_at,newest_at,max_entries,max_bytes,reason}]}` | 我用 0 表示空仓库的计数，无法核验时用 null 并给出原因 |
+| `memory query` | `{repos:[{repo,state,revision,hits:[{id,path,completed_at,outcome,excerpt}],reason?}]}` | 我对无匹配的仓库保留空数组。查询不完整时返回 `CheckFailed` / `memory_query_incomplete` 和可用的部分结果 |
+| `memory lint` | `{repos:[{repo,state,revision,passed,counts,reason?}]}` | 我按原因统计每个仓库遇到的首个问题。核验失败时返回 `CheckFailed` / `memory_lint` 和各仓库的结果 |
 | `grep` | `{ "hits": [Hit, …] }`。零命中是 `"hits": []`，`ok` 为 true，不是 `NoMatch`。`hits` 这个键总在 | 前 8000 字节含 NUL 的文件跳过，不进 `hits`。被跳过的放 `skipped: [{ "session", "repo", "path", "code": "Binary" }]`。超过 64 MiB 的同样按条目，`code` 为 `TooLarge`，不读内容。非法 UTF-8 按宽松解码，每个坏序列一个 U+FFFD，不让整条输出失败（D9） |
 | `files` | `{ "paths": [ { "session", "repo", "path" }, … ] }`。没有匹配是空数组 | — |
 | `diff` | `{ "repo": RepoName \| null, "only_a": [FileChange], "only_b": [FileChange], "both": [BothChange] }`。`repo` 是这次比的那个 repo（缺省规则见 §2），`null` 只在 `--session` 缺省扫描没有命中时出现。相对基线时只有 `only_a` 有条目（会话相对基线），`only_b` 与 `both` 为空数组。字节相同的文件不列出 | 二进制或超阈值的条目不带 `preview`，改为 `code`：`Binary` 或 `TooLarge`。调用仍然 `ok` |
@@ -450,7 +454,7 @@ The CLI takes no repo lock or session queue. Status/sync use one deadline across
 
 ### 5.3 stderr
 
-我在 `memory path` 和 `memory status` 中跳过待确认提议提示。其他命令的 JSON 成功之后，若这次解析出了会话，再读一次 `deps::open_proposals`（store 的读者，不发写 RPC，不调用 `Sessions::open`）。这次读在写信封之前。对该会话仍是 Pending 的提议非空、且 `data` 是对象时，加一个键 `data.pending_proposals: [{ "id": ProposalId, "repo": RepoName }]`；没有就不加这个键。stderr 是终端时每条再打一行 `pending proposal <id> for <repo>`，不是终端（代理、管道）时不打，代理只看信封。这次附加读失败当作没有，不影响信封的 `ok` 和退出码（D20）。`status` 的 `data` 里照常有 `pending`。
+我在全部 `memory` 命令中跳过待确认提议提示。其他命令的 JSON 成功之后，若这次解析出了会话，再读一次 `deps::open_proposals`（store 的读者，不发写 RPC，不调用 `Sessions::open`）。这次读在写信封之前。对该会话仍是 Pending 的提议非空、且 `data` 是对象时，加一个键 `data.pending_proposals: [{ "id": ProposalId, "repo": RepoName }]`；没有就不加这个键。stderr 是终端时每条再打一行 `pending proposal <id> for <repo>`，不是终端（代理、管道）时不打，代理只看信封。这次附加读失败当作没有，不影响信封的 `ok` 和退出码（D20）。`status` 的 `data` 里照常有 `pending`。
 
 回答里的 `alerts`，以及 `status` 里要人看的 warnings（隔离区、attach 的 `index-read-back-refused` / `staging-changed`），各在 stderr 打一行。不改 `ok`。
 
@@ -1016,6 +1020,21 @@ in `skills/git-strata/reference.md`, "`doctor` checks".
 
 **It changes nothing.**
 
+- I use [local memory probes](../../crates/git-strata/src/doctor/memory.rs)
+  under the same clock. I check `memory/root` without listing vaults.
+  I treat a missing memory tree as normal. I warn on unsafe permissions,
+  unknown formats or a pending directory that is full or has remained
+  nonempty and unchanged for 14 days. I use `daemon/capabilities` to check
+  `memory.read.v1`. I pin the config before the status probe and check it
+  again before reading memory. I skip a root blocked by a pending edit.
+  I recheck the instance lock before requesting timing. If the daemon
+  stopped after the first status reply, I continue the local checks offline.
+- I check `repo:R/memory` only for the configured `--repo` or the tracked
+  set of an active `--session`, narrowed by `--repo` if supplied. I verify
+  the current edition locally even offline. I fail corrupt, over-limit or
+  mismatched editions and warn about staging or retirement residue.
+  I show no memory paths, private IDs, note text or counts. I never take
+  the writer lock, prune or repair.
 - The independent `skill/sync` probe uses the same read-only inspection as
   `skill status`, including without a usable config. It warns on `skill_drift`,
   `skill_state` or `skill_sync_failed`. The last check covers a recorded
@@ -1495,11 +1514,11 @@ Tests: `tests/merge.rs`.
 
 ## Project memory discovery
 
-I use [memory.rs](../../crates/git-strata/src/memory.rs) for `memory path`
-and `memory status`. I check the daemon's instance lock before the probe
+I use [memory.rs](../../crates/git-strata/src/memory.rs) for `memory path`,
+`status`, `query` and `lint`. I check the daemon's instance lock before the probe
 and before sending [`memory_resolve`](daemon.md#project-memory-discovery).
 I require `memory.read.v1` on that probe and use the same negotiated read
-call. I give discovery a ten-second deadline. A shorter positive `--timeout`
+call. I give the complete read a ten-second deadline. A shorter positive `--timeout`
 or `GIT_STRATA_TIMEOUT` shortens it. Zero keeps the ten-second cap.
 
 I compare the config bytes with the daemon's applied hash before I parse
@@ -1518,3 +1537,26 @@ I keep `empty` and `unavailable` rows alongside ready repos. A scope or
 catalog change discards the whole answer. I report a missing capability or
 a post-probe `UnknownMethod` as `Unsupported` / `daemon_too_old` with
 `detail.feature` set to `memory.read.v1`.
+
+For `query` and `lint` I verify each ready edition again with the
+[daemon library's local reader](../../crates/strata-daemon/src/memory/vault.rs).
+I derive the key from the configured checkout and use the reported path
+only for comparison. I use the same descriptor checks, byte limits,
+canonical renderer, index and retention validation as the daemon. I check
+the resolution a second time under the original deadline before returning
+any rows. I discard results after a change in tracked membership, workspace
+generation, binding, applied config or edition. I reject an encoded envelope
+over 16 MiB with `TooLarge` / `memory_read_limit`.
+
+I search only the generated title and body. I split the query on Unicode
+whitespace and match all terms as literal substrings ignoring case. I
+rank by descending completion instant, ascending repo name and ascending
+entry ID before I group the limited hits by repo. I return relative note
+paths and fixed excerpts up to 512 UTF-8 bytes. I send no search text to
+the daemon. I use non-sensitive terms because process arguments can be visible.
+
+I report lint findings by reason in `counts`. I stop at the first failure
+in each repo. An empty or valid repo has `passed:true` and `counts:{}`.
+I keep empty hit lists on successful searches. On an unavailable repo I
+return `CheckFailed` with `memory_query_incomplete` or `memory_lint`, safe
+partial rows and the fixed reason on that repo.

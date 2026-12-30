@@ -64,15 +64,21 @@ pub(super) struct Inspected {
 }
 
 pub(super) fn inspect(ctx: &Ctx, clock: &Clock) -> Inspected {
-    let answer = ask(ctx, clock);
-    let (checks, timing) = match &answer {
-        Answer::Status(status) => {
-            let running = Check::pass(OBJECT, RUNNING).with(json!({
-                "pid": status["pid"], "started": status["started"], "fds": status["fds"],
-            }));
-            let checks = [running].into_iter().chain(status::checks(ctx, status));
-            (checks.collect(), Timing::ask(ctx, clock, status))
+    let mut answer = ask(ctx, clock);
+    let mut checks = Vec::new();
+    if let Answer::Status(status) = &answer {
+        checks.push(Check::pass(OBJECT, RUNNING).with(json!({
+            "pid": status["pid"], "started": status["started"], "fds": status["fds"],
+        })));
+        checks.extend(status::checks(ctx, status));
+        // Reading the local config can take time. The timing request needs
+        // its own proof that connecting will not wake a stopped daemon.
+        if let Some(now) = unavailable(ctx) {
+            answer = now;
         }
+    }
+    let (checks, timing) = match &answer {
+        Answer::Status(status) => (checks, Timing::ask(ctx, clock, status)),
         Answer::Down => stopped(down()),
         Answer::Silent(check) => stopped(check.as_ref().clone()),
     };
@@ -101,19 +107,27 @@ fn stopped(check: Check) -> (Vec<Check>, Timing) {
     (checks, Timing::blocked(&by))
 }
 
-/// Ask for the status, but only while a daemon holds its lock. Connecting can
+/// Ask for status only while a daemon holds its lock. Connecting can
 /// start one: with the launchd `Sockets` entry launchd owns the socket and
 /// runs git-stratad for the first client.
-fn ask(ctx: &Ctx, clock: &Clock) -> Answer {
+fn unavailable(ctx: &Ctx) -> Option<Answer> {
     let lock = strata_daemon::lock_path(&ctx.paths.config_dir);
     match strata_daemon::startup::instance_running(&lock) {
-        Ok(true) => {}
-        Ok(false) => return Answer::Down,
+        Ok(true) => None,
+        Ok(false) => Some(Answer::Down),
         Err(e) => {
             let next = Step::DaemonStatus.next(&Target::default());
             let check = Check::fail(OBJECT, RUNNING, "lock_unreadable", next);
-            return Answer::Silent(Box::new(check.with(json!({ "error": e.to_string() }))));
+            Some(Answer::Silent(Box::new(
+                check.with(json!({ "error": e.to_string() })),
+            )))
         }
+    }
+}
+
+fn ask(ctx: &Ctx, clock: &Clock) -> Answer {
+    if let Some(answer) = unavailable(ctx) {
+        return answer;
     }
     match call_status(ctx, clock, json!({ "verify": false })) {
         Ok(status) => Answer::Status(Box::new(status)),
