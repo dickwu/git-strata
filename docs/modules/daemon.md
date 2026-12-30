@@ -3058,3 +3058,33 @@ or unrecognized data in place and suppress further publication. A cleanup
 failure after a durable switch is `memory_cleanup`. I keep no backup of
 evicted entries. An open descriptor or a filesystem snapshot can still
 retain their blocks.
+
+### Verifying strict delivery for project memory
+
+I call [`Core::verified_memory`](../../crates/strata-daemon/src/strict_plan/memory.rs)
+with a pinned data directory, a run, a source session, a plan and the
+repository bindings from prepare. I derive the handoff location from the
+applied root. I use the [completed strict flow](flow.md#inspecting-a-completed-strict-flow)
+verifier in `strata-flow`. It releases both handoff locks before I read
+the store. I never start a runner or read a workspace to reconstruct proof.
+
+I compare the frozen selectors with the union of the stored batch paths and
+already-landed paths for that session. I require the same nonempty set of
+repositories in the bindings, the final reviewed version, the selectors
+and the plan's candidates. I compare both tree IDs for every candidate.
+I count paths from its full stored diff, including entries beyond the
+200 shown in a status reply. I give no entry to a check sibling, another
+session member or a landed selector.
+
+I check the [claims and publish rows](publish.md#delivery-evidence-for-project-memory)
+while the plan is idle. I reread the evidence and recheck the applied
+catalog, data directory, checkout resolution and common-directory guards.
+I discard the whole result if a participant fails or a binding changes.
+Only then do I render one projection per candidate, with the terminal
+transition time and the verified outcome. I can use retained rows after
+auto-close or plan expiry. If GC removed the plan or its proof I leave a gap.
+
+I return no projection for a canceled, failed or superseded run. I report
+an unfinished or locked run or an executing plan as busy. I keep source
+errors private and return fixed reasons. This read adds no RPC, background
+producer or vault write.

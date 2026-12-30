@@ -576,3 +576,507 @@ fn validate_group_resume_refuses_a_delivered_candidate_that_has_moved() {
         assert_eq!(delivered(&fx, &core, &s, "web"), before);
     });
 }
+
+mod memory {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fs::{self, File};
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use strata_confirm::Confirmer;
+    use strata_daemon::memory::{Binding, format::Projection, read, retention};
+    use strata_daemon::startup::{self, Core};
+    use strata_gitio::Git;
+    use strata_types::{Code, PlanId, RepoName, RunId, SessionId};
+
+    const AT: &str = "2026-12-29T12:00:00Z";
+
+    fn observe_opens(
+        fx: &Dfx,
+        confirmer: Confirmer,
+        observe: impl Fn(&Git) + Clone + Send + Sync + 'static,
+    ) -> Core {
+        fx.seed_pins();
+        let opts = fx.options();
+        let fixture = opts.fixture.clone().unwrap();
+        startup::prepare(opts, confirmer, &move |path| {
+            let git = fixture.open_git(path)?;
+            observe(&git);
+            Ok(git)
+        })
+        .unwrap()
+    }
+
+    fn assert_read_only(git: &Git) {
+        assert!(git.take_sync_events().is_empty());
+        for call in git.take_git_calls() {
+            assert!(
+                call.args.iter().any(|arg| match arg.to_str() {
+                    Some("config") => call.args.iter().any(|a| a == "--get-regexp"),
+                    Some(
+                        "for-each-ref" | "rev-parse" | "merge-base" | "log" | "cat-file"
+                        | "show-ref",
+                    ) => true,
+                    _ => false,
+                }),
+                "{:?}",
+                call.args
+            );
+        }
+    }
+
+    struct Observation {
+        root: File,
+        run: RunId,
+        session: SessionId,
+        plan: PlanId,
+        bindings: BTreeMap<RepoName, Binding>,
+        dir: PathBuf,
+    }
+
+    impl Observation {
+        // Write a synthetic completed round in the runner's wire formats.
+        // The real flow verifier must accept it before the daemon sees any
+        // candidate facts. No workspace or exported input needs to survive.
+        fn new(core: &Core, session: &SessionId, doc: &Value, paths: Value) -> Self {
+            let run: RunId = "r-abcdefgh23".to_owned().try_into().unwrap();
+            let plan: PlanId = serde_json::from_value(doc["plan_id"].clone()).unwrap();
+            let dir = core.store.root().join("handoff").join(run.as_str());
+            for child in ["flow", "reviews/r1-code"] {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir.join(child))
+                    .unwrap();
+            }
+            let put = |name: &str, bytes: &[u8]| {
+                let mut file = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(dir.join(name))
+                    .unwrap();
+                file.write_all(bytes).unwrap();
+            };
+            let document = |name, data: Value| put(name, &serde_json::to_vec(&data).unwrap());
+            let inputs = dir.join("flow").join(plan.as_str()).join("inputs");
+            let mut targets = json!({});
+            let mut trees = json!({});
+            for repo in doc["repos"].as_array().unwrap() {
+                let name = repo["repo"].as_str().unwrap();
+                trees[name] = json!({"base_tree":repo["target"]["base_tree"],"tree":repo["tree"]});
+                targets[name] = json!({"workspace":inputs.join("src").join(name)});
+            }
+            let evidence: strata_flow::run::Evidence = serde_json::from_value(json!({
+                "run_id":run,"round":1,"scope":"code",
+                "version":{"plan_id":plan,"repos":trees,"inputs":"b".repeat(64)}
+            }))
+            .unwrap();
+            // The runner saves its own compact field order in run.json.
+            let version = serde_json::to_string(&evidence.version).unwrap();
+            let verdict = format!(
+                r#"{{"schema_version":2,"run_id":"{run}","kind":"review","round":1,"scope":"code","version":{version},"status":"approved","blocking":0,"non_blocking":0,"summary":"private-review","findings":"findings.md","created":"{AT}"}}"#
+            );
+            put(".lock", b"");
+            put("flow/run.lock", b"123\n");
+            put("reviews/r1-code/verdict.json", verdict.as_bytes());
+            document(
+                "manifest.json",
+                json!({
+                    "schema_version":1,"run_id":run,"created":AT,"updated":AT,"created_by":{"pid":123},
+                    "flow":"ship","session":session,"ticket":null,"repos":{},"root":dir,"state":"open",
+                    "closed_at":null,"session_gone_at":null,"retention":{"keep_days":14},"steps":[],"reviews":[]
+                }),
+            );
+            document(
+                "reviews/r1-code/request.json",
+                json!({
+                    "schema_version":2,"run_id":run,"round":1,"scope":"code","version":evidence.version,
+                    "created":AT,"target":{"session":session,"repos":targets,"diff_hint":inputs.join("diff.json")},
+                    "previous":null,"expects":{"findings":"findings.md","verdict":"verdict.json"}
+                }),
+            );
+            document(
+                "flow/resolved.json",
+                json!({
+                    "schema_version":1,"name":"ship","repo":doc["repos"][0]["repo"],
+                    "strict_publish":{"paths":paths,"tests":["unit"]},"steps":[
+                        {"name":"unit","run":"exit 1"},
+                        {"name":"review","review_loop":{"scope":"code","review":{"run":"exit 1"},"fix":{"run":"exit 1"}}},
+                        {"name":"publish","gate":"publish"}
+                    ]
+                }),
+            );
+            let step = |index, name, exit: Option<i32>, reason: Option<&str>| {
+                json!({
+                    "index":index,"name":name,"status":"ok","attempts":1,"exit":exit,"reason":reason,
+                    "started":AT,"ended":AT,"evidence":evidence
+                })
+            };
+            document(
+                "flow/run.json",
+                json!({
+                    "schema_version":2,"run_id":run,"state":"completed","flow":"ship","session":session,
+                    "seq":2,"created":AT,"updated":AT,"day_anchor":"2026-12-29",
+                    "cursor":{"step":3,"name":"publish","attempt":1,"phase":"done","review_round":1},
+                    "steps":[step(1,"unit",Some(0),None),step(2,"review",None,None),step(3,"publish",None,Some("plan_done"))],
+                    "vars":{"private":"private-input"},"verdict":verdict,"evidence":evidence,"skip":[],"locks":[],
+                    "transitions":[{"seq":1,"to":"running","at":AT},{"seq":2,"from":"running","to":"completed","at":AT}]
+                }),
+            );
+
+            let bindings = read(core, session, None, None, |_, b| b.clone())
+                .unwrap()
+                .into_iter()
+                .filter(|(name, _)| evidence.version.repos.contains_key(name))
+                .map(|(name, b)| (name, b.unwrap()))
+                .collect();
+            Self {
+                root: File::open(core.store.root()).unwrap(),
+                run,
+                session: session.clone(),
+                plan,
+                bindings,
+                dir,
+            }
+        }
+
+        fn verify(
+            &self,
+            core: &Core,
+        ) -> strata_daemon::Result<Option<BTreeMap<RepoName, Projection>>> {
+            core.verified_memory(
+                &self.root,
+                &self.run,
+                &self.session,
+                &self.plan,
+                &self.bindings,
+            )
+        }
+    }
+
+    fn note(projection: Projection) -> String {
+        let edition = retention::insert(None, projection).unwrap().unwrap();
+        let mut notes = edition
+            .bundle()
+            .iter()
+            .filter(|(name, _)| !name.ends_with("index.md"));
+        let bytes = notes.next().unwrap().1;
+        assert!(notes.next().is_none());
+        String::from_utf8(bytes.clone()).unwrap()
+    }
+
+    #[test]
+    fn mixed_delivery_uses_the_full_diff_and_has_no_side_effects() {
+        let mut fx = Dfx::with(&["api", "web", "helper"]);
+        fx.config
+            .repos
+            .get_mut(&repo_name("api"))
+            .unwrap()
+            .publish
+            .push = false;
+        let web = fx.config.repos.get_mut(&repo_name("web")).unwrap();
+        web.publish.confirm = true;
+        web.check_siblings = vec![repo_name("helper")];
+        fx.write_config();
+        let (confirmer, log, _) = fx.confirmer(vec![Verdict::pass()]);
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let record = opened.clone();
+        let core = observe_opens(&fx, confirmer, move |git| {
+            record.lock().unwrap().push(git.clone())
+        });
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["api", "web", "helper"]);
+            write(&core, &s, "api", "api change\n");
+            let web = ws(&core, &s, "web");
+            for i in 0..201 {
+                fs::write(web.join(format!("src/private-{i}")), "change\n").unwrap();
+            }
+            let group = group(vec![
+                batch(&s, "api", checkpoint(&core, &s, "api").id, &[FILE]),
+                batch(&s, "web", checkpoint(&core, &s, "web").id, &["src"]),
+            ]);
+            let plan = ok(call(server, "publish_prepare", json!({"group":group})));
+            assert_eq!(plan["repos"][1]["diff"].as_array().unwrap().len(), 200);
+            assert_eq!(plan["repos"][1]["diff_total"], 201);
+            let observation =
+                Observation::new(&core, &s, &plan, json!({"api":[FILE],"web":["src"]}));
+            assert!(observation.verify(&core).is_err());
+            assert_eq!(ok(execute(server, &plan))["state"], "done");
+            assert_eq!(log.shown().len(), 1);
+
+            let before = || {
+                (
+                    core.store.publish_plan(&observation.plan).unwrap(),
+                    core.store.plan_results(&observation.plan).unwrap(),
+                    core.store.publishes().unwrap(),
+                    core.store.sync_counts(),
+                    ["api", "web", "helper"]
+                        .map(|r| (delivered(&fx, &core, &s, r), origin(&fx, r))),
+                )
+            };
+            let previous = before();
+            opened.lock().unwrap().clear();
+            for git in core.gits.values() {
+                git.take_git_calls();
+                git.take_sync_events();
+            }
+            let mut verified = observation.verify(&core).unwrap().unwrap();
+            assert_eq!(verified.len(), 2);
+            let local = note(verified.remove(&repo_name("api")).unwrap());
+            let sent = note(verified.remove(&repo_name("web")).unwrap());
+            assert!(
+                local.contains("result committed") && local.contains("x-strata-changed-paths: 1\n")
+            );
+            assert!(
+                sent.contains("result pushed") && sent.contains("x-strata-changed-paths: 201\n")
+            );
+            for text in [&local, &sent] {
+                assert!(text.contains(AT));
+                for marker in [
+                    "private-",
+                    "helper",
+                    s.as_str(),
+                    observation.plan.as_str(),
+                    observation.run.as_str(),
+                ] {
+                    assert!(!text.contains(marker));
+                }
+            }
+            assert_eq!(log.shown().len(), 1);
+            assert_eq!(before(), previous);
+            assert!(!core.store.root().join("memory").exists());
+            for git in core.gits.values().chain(opened.lock().unwrap().iter()) {
+                assert_read_only(git);
+            }
+
+            // Sending a local-only commit later never upgrades its note.
+            ok(call(server, "push", json!({"repo":"api"})));
+            assert_eq!(
+                origin(&fx, "api"),
+                previous.1[0].commit.as_ref().unwrap().as_str()
+            );
+            let mut after = observation.verify(&core).unwrap().unwrap();
+            assert_eq!(note(after.remove(&repo_name("api")).unwrap()), local);
+        });
+    }
+
+    #[test]
+    fn a_running_plan_waits_but_an_auto_closed_session_is_not_needed() {
+        let fx = support::close::opted_in(&["tool"]);
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "planned\n");
+            let plan = prepare(server, &core, &s, &["tool"]);
+            let observation = Observation::new(&core, &s, &plan, json!({"tool":[FILE]}));
+            let git = &core.gits[&repo_name("tool")];
+            let gap = strata_publish::seams::pause(git, PublishFault::PauseBeforeCommit);
+            let out = std::thread::scope(|scope| {
+                let running = scope.spawn(|| execute(server, &plan));
+                gap.wait_until_paused();
+                let busy = observation.verify(&core);
+                gap.release();
+                assert_eq!(busy.unwrap_err().code, Code::Busy);
+                ok(running.join().unwrap())
+            });
+            assert_eq!(out["auto_close"]["sessions"][s.as_str()]["closed"], true);
+            assert!(!ws(&core, &s, "tool").exists());
+            let proof = observation.verify(&core).unwrap().unwrap();
+            assert_eq!(proof.len(), 1);
+            assert!(!ws(&core, &s, "tool").exists());
+            let superseded = "plan-bbbbbbbb".to_owned().try_into().unwrap();
+            assert!(
+                core.verified_memory(
+                    &observation.root,
+                    &observation.run,
+                    &s,
+                    &superseded,
+                    &observation.bindings
+                )
+                .unwrap()
+                .is_none()
+            );
+
+            let lock = File::open(observation.dir.join("flow/run.lock")).unwrap();
+            lock.try_lock().unwrap();
+            assert_eq!(observation.verify(&core).unwrap_err().code, Code::Busy);
+            drop(lock);
+            let verdict = observation.dir.join("reviews/r1-code/verdict.json");
+            fs::remove_file(&verdict).unwrap();
+            assert!(observation.verify(&core).is_err());
+            assert!(!verdict.exists());
+        });
+    }
+
+    #[test]
+    fn a_landed_selector_needs_its_original_publish_but_earns_no_extra_note() {
+        let fx = Dfx::new();
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "already delivered\n");
+            let previous = ok(publish(server, &core, &s, "tool"));
+            let id = previous["published"][0]["id"].as_u64().unwrap();
+            let next = "src/next.ts";
+            fs::write(ws(&core, &s, "tool").join(next), "new\n").unwrap();
+            let group = group(vec![batch(
+                &s,
+                "tool",
+                checkpoint(&core, &s, "tool").id,
+                &[FILE, next],
+            )]);
+            let plan = ok(call(server, "publish_prepare", json!({"group":group})));
+            assert_eq!(plan["landed"][0]["publish"], id);
+            assert_eq!(plan["repos"][0]["batches"][0]["paths"], json!([next]));
+            let observation = Observation::new(&core, &s, &plan, json!({"tool":[next,FILE]}));
+            assert_eq!(ok(execute(server, &plan))["state"], "done");
+            let mut proved = observation.verify(&core).unwrap().unwrap();
+            assert_eq!(proved.len(), 1);
+            assert!(
+                note(proved.remove(&repo_name("tool")).unwrap())
+                    .contains("x-strata-changed-paths: 1\n")
+            );
+
+            let row = core.store.publish_record(id).unwrap().unwrap();
+            let original = row.outcome.unwrap();
+            for (key, value) in [
+                ("repo", json!("elsewhere")),
+                ("commit", json!("f".repeat(40))),
+                ("paths", json!(["src/unrelated.ts"])),
+                ("stopped", json!("Dropped")),
+                ("push", json!({"kind":"Unknown"})),
+                ("push", Value::Null),
+            ] {
+                let mut bad = original.clone();
+                bad[key] = value;
+                assert!(core.store.set_publish_outcome(id, row.phase, &bad).unwrap());
+                assert!(observation.verify(&core).is_err(), "{key}");
+            }
+            assert!(
+                core.store
+                    .set_publish_outcome(id, row.phase, &original)
+                    .unwrap()
+            );
+            let resolved = observation.dir.join("flow/resolved.json");
+            let mut frozen: Value = serde_json::from_slice(&fs::read(&resolved).unwrap()).unwrap();
+            frozen["strict_publish"]["paths"]["tool"] = json!([next]);
+            fs::write(resolved, serde_json::to_vec(&frozen).unwrap()).unwrap();
+            assert!(observation.verify(&core).is_err());
+            assert!(!core.store.root().join("memory").exists());
+        });
+    }
+
+    #[test]
+    fn a_changed_binding_root_or_checkout_discards_the_entire_observation() {
+        let fx = Dfx::with(&["front", "tool"]);
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let repos = ["front", "tool"];
+            let s = new_only(server, &repos);
+            for name in repos {
+                write(&core, &s, name, "new\n");
+            }
+            let plan = prepare(server, &core, &s, &repos);
+            let mut observation =
+                Observation::new(&core, &s, &plan, json!({"front":[FILE],"tool":[FILE]}));
+            assert_eq!(ok(execute(server, &plan))["state"], "done");
+            assert_eq!(observation.verify(&core).unwrap().unwrap().len(), 2);
+            let name = repo_name("tool");
+            let binding = observation.bindings.remove(&name).unwrap();
+            assert!(observation.verify(&core).is_err());
+            observation.bindings.insert(
+                name.clone(),
+                observation.bindings[&repo_name("front")].clone(),
+            );
+            let err = observation.verify(&core).unwrap_err();
+            assert_eq!(err.detail, Some(json!({"reason":"memory_identity"})));
+            observation.bindings.insert(name, binding);
+            let real = std::mem::replace(&mut observation.root, File::open(&fx.sb.root).unwrap());
+            assert_eq!(observation.verify(&core).unwrap_err().code, Code::Drift);
+            observation.root = real;
+            let git_dir = fx.main("tool").join(".git");
+            fs::rename(&git_dir, fx.sb.path("saved-git")).unwrap();
+            fx.sb.git(&fx.main("tool"), &["init", "-q"]);
+            assert_eq!(observation.verify(&core).unwrap_err().code, Code::Drift);
+            assert!(!core.store.root().join("memory").exists());
+        });
+    }
+
+    #[test]
+    fn the_first_store_read_holds_no_handoff_locks_and_reload_discards_its_result() {
+        let mut fx = Dfx::new();
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "new\n");
+            let plan = prepare(server, &core, &s, &["tool"]);
+            let observation = Observation::new(&core, &s, &plan, json!({"tool":[FILE]}));
+            assert_eq!(ok(execute(server, &plan))["state"], "done");
+            let front = fx.sb.init_project("front");
+            fx.sb.bare_origin(&front);
+            fx.config
+                .repos
+                .insert(repo_name("front"), fx.sb.config(&front));
+            fx.write_config();
+            let locks = ["flow/run.lock", ".lock"]
+                .map(|name| File::open(observation.dir.join(name)).unwrap());
+            core.store.arm(strata_store::Seam::PauseInRead);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| observation.verify(&core));
+                core.store.wait_paused();
+                let free = locks.iter().all(|lock| lock.try_lock().is_ok());
+                let report = core.reload_for_test();
+                core.store.release();
+                assert!(free);
+                assert_eq!(report.outcome, "applied");
+                let err = reader.join().unwrap().unwrap_err();
+                assert_eq!(err.detail, Some(json!({"reason":"memory_changed"})));
+            });
+            drop(locks);
+            assert_eq!(observation.verify(&core).unwrap().unwrap().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_publish_row_changed_after_the_first_read_invalidates_the_result() {
+        let fx = Dfx::new();
+        let edit = Arc::new(Mutex::new(None::<Box<dyn FnOnce() + Send>>));
+        let hook = edit.clone();
+        let core = Arc::new(observe_opens(&fx, fx.confirmer(vec![]).0, move |_| {
+            if let Some(edit) = hook.lock().unwrap().take() {
+                edit();
+            }
+        }));
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "new\n");
+            let plan = prepare(server, &core, &s, &["tool"]);
+            let observation = Observation::new(&core, &s, &plan, json!({"tool":[FILE]}));
+            let out = ok(execute(server, &plan));
+            let id = out["published"][0]["id"].as_u64().unwrap();
+            let row = core.store.publish_record(id).unwrap().unwrap();
+            let mut changed = row.outcome.unwrap();
+            changed["push"] = Value::Null;
+            // Reopening the checkout falls between gathering the rows and
+            // deciding what the saved progress means.
+            let writer = Arc::downgrade(&core);
+            *edit.lock().unwrap() = Some(Box::new(move || {
+                assert!(
+                    writer
+                        .upgrade()
+                        .unwrap()
+                        .store
+                        .set_publish_outcome(id, row.phase, &changed)
+                        .unwrap()
+                );
+            }));
+            let err = observation.verify(&core).unwrap_err();
+            assert_eq!(err.detail, Some(json!({"reason":"memory_changed"})));
+            assert!(!core.store.root().join("memory").exists());
+        });
+    }
+}

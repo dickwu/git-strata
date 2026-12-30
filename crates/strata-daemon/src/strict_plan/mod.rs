@@ -8,6 +8,7 @@
 
 mod execute;
 mod hold;
+mod memory;
 mod prepare;
 mod progress;
 mod show;

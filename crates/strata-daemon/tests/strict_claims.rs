@@ -911,3 +911,350 @@ fn a_plan_that_another_publish_overtook_holds_nothing() {
         assert_eq!(closed["closed"], true, "{closed:#}");
     });
 }
+
+mod memory {
+    use super::*;
+    use std::collections::BTreeMap;
+    use strata_daemon::memory::{Binding, read, retention};
+    use strata_flow::runner::CompletedStrict;
+    use strata_store::PublishPhase;
+    use strata_types::{PublishPlan, RepoName};
+
+    // Supply the typed result of the flow verifier. The strict_plan suite
+    // also exercises that verifier with the five documents on disk.
+    struct Proof {
+        flow: CompletedStrict,
+        bindings: BTreeMap<RepoName, Binding>,
+    }
+
+    impl Proof {
+        fn new(core: &Core, plan: &PublishPlan) -> Self {
+            let session = plan.repos[0].batches[0].session.clone();
+            let mut repos = json!({});
+            let mut paths = BTreeMap::new();
+            for r in &plan.repos {
+                repos[r.repo.as_str()] = json!({"base_tree":r.target.base_tree,"tree":r.tree});
+            }
+            for b in plan.request().batches {
+                paths.entry(b.repo).or_insert_with(Vec::new).extend(b.paths);
+            }
+            let bindings = read(core, &session, None, None, |_, b| b.clone())
+                .unwrap()
+                .into_iter()
+                .filter(|(name, _)| paths.contains_key(name))
+                .map(|(name, b)| (name, b.unwrap()))
+                .collect();
+            let flow = CompletedStrict {
+                session,
+                paths,
+                completed_at: SystemTime::now(),
+                evidence: serde_json::from_value(json!({
+                    "run_id":"r-abcdefgh23","round":1,"scope":"code",
+                    "version":{"plan_id":plan.id,"repos":repos,"inputs":"a".repeat(64)}
+                }))
+                .unwrap(),
+            };
+            Self { flow, bindings }
+        }
+
+        fn of(core: &Core, doc: &Value) -> Self {
+            let id = serde_json::from_value(doc["plan_id"].clone()).unwrap();
+            Self::new(core, &core.store.publish_plan(&id).unwrap().unwrap())
+        }
+
+        fn rejected(&self, core: &Core) {
+            let e = core
+                .memory_delivery_for_test(&self.flow, &self.bindings)
+                .unwrap_err();
+            assert_eq!(e.detail, Some(json!({"reason":"memory_evidence_missing"})));
+            assert!(!core.store.root().join("memory").exists());
+        }
+
+        fn pushed(&self, core: &Core) {
+            let all = core
+                .memory_delivery_for_test(&self.flow, &self.bindings)
+                .unwrap();
+            assert!(all.keys().eq(self.flow.paths.keys()));
+            for projection in all.into_values() {
+                let edition = retention::insert(None, projection).unwrap().unwrap();
+                let index = &edition.bundle()["index.md"];
+                assert!(
+                    std::str::from_utf8(index)
+                        .unwrap()
+                        .contains("result pushed")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_needs_proof_of_later_delivery_even_when_the_claim_advanced() {
+        let fx = Dfx::with(&["front", "tool"]);
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let names = ["front", "tool"];
+            let s = new_only(server, &names);
+            for name in names {
+                write(&core, &s, name, "planned\n");
+            }
+            let plan = prepare(server, &core, &s, &names);
+            let proof = Proof::of(&core, &plan);
+            let tip = origin(&fx, "tool");
+            refuse_pushes(&fx, "tool", true);
+            assert_eq!(execute(server, &plan)["ok"], false);
+            assert_eq!(states(server, &plan), ["pushed", "rejected"]);
+            proof.rejected(&core);
+            refuse_pushes(&fx, "tool", false);
+            ok(call(server, "push", json!({"repo":"tool"})));
+            assert_eq!(claims(&core, &plan)[1].steps.push, PlanStep::Done);
+            let id = claims(&core, &plan)[1].publish;
+            let row = core.store.publish_record(id).unwrap().unwrap();
+            assert_eq!(row.outcome.as_ref().unwrap()["stopped"], "PushRefused");
+            let before = core.store.sync_counts();
+            sent(&core, "tool");
+            proof.pushed(&core);
+            assert_eq!(sent(&core, "tool"), 0);
+            assert_eq!(core.store.sync_counts(), before);
+            assert_eq!(core.store.publish_record(id).unwrap().unwrap(), row);
+
+            // The aggregate still reads done, but the local proof is gone.
+            let tracking = strata_gitio::remote_ref("origin", "main");
+            fx.sb
+                .git(&fx.main("tool"), &["update-ref", &tracking, &tip]);
+            assert_eq!(status(server, &plan)["state"], "done");
+            proof.rejected(&core);
+        });
+    }
+
+    #[test]
+    fn a_dropped_commit_counts_only_after_a_recorded_replay_reaches_origin() {
+        let fx = Dfx::new();
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "planned\n");
+            let plan = prepare(server, &core, &s, &["tool"]);
+            let proof = Proof::of(&core, &plan);
+            refuse_pushes(&fx, "tool", true);
+            assert_eq!(execute(server, &plan)["ok"], false);
+            refuse_pushes(&fx, "tool", false);
+            let commit = claims(&core, &plan)[0].commit.clone().unwrap();
+            land(&fx, &core, "tool", "other", "their change\n");
+            ok(call(
+                server,
+                "chain_resolve",
+                json!({"repo":"tool","choice":"AcceptOriginDrop"}),
+            ));
+            assert_eq!(execution(server, &plan)["stopped"], "Dropped");
+            proof.rejected(&core);
+
+            pick(&fx, &core, "tool", commit.as_str());
+            assert_ne!(origin(&fx, "tool"), commit.as_str());
+            assert_eq!(execution(server, &plan)["state"], "pushed");
+            proof.pushed(&core);
+        });
+    }
+
+    #[test]
+    fn an_unsent_push_is_not_a_local_only_commit() {
+        let fx = Dfx::new();
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let plan = die(&core, server, FailPoint::BeforePush);
+            let proof = Proof::of(&core, &plan);
+            proof.rejected(&core);
+            ok(execute(server, &plan));
+            assert_eq!(execution(server, &plan)["stopped"], "Interrupted");
+            proof.rejected(&core);
+            ok(call(server, "push", json!({"repo":"tool"})));
+            proof.pushed(&core);
+        });
+    }
+
+    #[test]
+    fn an_unknown_or_partial_delivery_withholds_every_repo() {
+        let fx = Dfx::with(&["front", "tool"]);
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let names = ["front", "tool"];
+            let s = new_only(server, &names);
+            for repo in names {
+                write(&core, &s, repo, "planned\n");
+            }
+            let plan = prepare(server, &core, &s, &names);
+            let proof = Proof::of(&core, &plan);
+            let lost = lose_the_answer(&fx, &core, || execute(server, &plan));
+            assert_eq!(refused(&lost), ("Unknown", "push_unknown"));
+            assert_eq!(states(server, &plan), ["unknown", "not_started"]);
+            proof.rejected(&core);
+            ok(call(server, "push", json!({"repo":"front"})));
+            assert_eq!(states(server, &plan), ["pushed", "not_started"]);
+            proof.rejected(&core);
+            assert_eq!(ok(execute(server, &plan))["state"], "done");
+            proof.pushed(&core);
+        });
+    }
+
+    #[test]
+    fn every_tree_session_selector_and_publish_row_must_agree() {
+        let fx = Dfx::with(&["front", "tool"]);
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let names = ["front", "tool"];
+            let s = new_only(server, &names);
+            for repo in names {
+                write(&core, &s, repo, "planned\n");
+            }
+            let plan = prepare(server, &core, &s, &names);
+            let mut proof = Proof::of(&core, &plan);
+            assert_eq!(ok(execute(server, &plan))["state"], "done");
+            proof.pushed(&core);
+            let tool = repo_name("tool");
+            let saved = proof.flow.evidence.clone();
+            for candidate in [false, true] {
+                let version = proof.flow.evidence.version.repos.get_mut(&tool).unwrap();
+                if candidate {
+                    version.tree = version.base_tree.clone();
+                } else {
+                    version.base_tree = version.tree.clone();
+                }
+                proof.rejected(&core);
+                proof.flow.evidence = saved.clone();
+            }
+            proof.flow.evidence.version.repos.remove(&tool);
+            proof.rejected(&core);
+            proof.flow.evidence = saved;
+            let old = proof.flow.paths.insert(tool, rps(&[OTHER])).unwrap();
+            proof.rejected(&core);
+            proof.flow.paths.insert(repo_name("tool"), old);
+            proof.flow.session = new_only(server, &names);
+            proof.rejected(&core);
+            proof.flow.session = s;
+
+            let id = claims(&core, &plan)[1].publish;
+            let row = core.store.publish_record(id).unwrap().unwrap();
+            let original = row.outcome.unwrap();
+            for (key, value) in [
+                ("plan", json!("plan-cccccccc")),
+                ("repo", json!("front")),
+                ("commit", json!("e".repeat(40))),
+                ("commit", Value::Null),
+                ("push", Value::Null),
+                ("push", json!({"kind":"Unknown"})),
+                (
+                    "push",
+                    json!({"kind":"Refused","message":"private-refusal"}),
+                ),
+                ("stopped", json!("Dropped")),
+                ("stopped", json!("Interrupted")),
+                (
+                    "recovered",
+                    json!({"commit":"done","ref":"done","push":"unknown",
+                    "rebase":"done","auto_close":"not_requested"}),
+                ),
+            ] {
+                let mut bad = original.clone();
+                bad[key] = value;
+                assert!(core.store.set_publish_outcome(id, row.phase, &bad).unwrap());
+                assert_eq!(status(server, &plan)["state"], "done");
+                proof.rejected(&core);
+            }
+            assert!(
+                core.store
+                    .set_publish_outcome(id, row.phase, &original)
+                    .unwrap()
+            );
+            proof.pushed(&core);
+        });
+    }
+
+    #[test]
+    fn expiry_is_not_gc_and_an_unknown_row_is_not_settled_by_a_done_claim() {
+        let fx = Dfx::new();
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "delivered\n");
+            let doc = prepare(server, &core, &s, &["tool"]);
+            let publish = ok(execute(server, &doc))["published"][0].clone();
+            let source = claims(&core, &doc).remove(0);
+            let store = &core.store;
+            // A retained, backdated copy uses the actual pinned trees and
+            // commit. Leave the original immutable plan and its claim alone.
+            let mut plan = store.publish_plan(&source.plan).unwrap().unwrap();
+            plan.id = "plan-abcdefgh".to_owned().try_into().unwrap();
+            plan.created -= Duration::from_secs(3600);
+            plan.expires = plan.created + Duration::from_secs(120);
+            store.record_plan(&plan).unwrap();
+            let proof = Proof::new(&core, &plan);
+            let group = plan.repos[0].group();
+            let id = store
+                .claim_plan_repo(&plan.id, &group, None, true, plan.created)
+                .unwrap();
+            let was = store.plan_results(&plan.id).unwrap().remove(0);
+            let finished = PlanRepoResult {
+                commit: source.commit,
+                steps: source.steps,
+                ..was.clone()
+            };
+            assert!(store.replace_plan_result(&was, &finished).unwrap());
+            let outcome = json!({"repo":"tool","plan":plan.id,"commit":publish["commit"],"push":{"kind":"Pushed"}});
+            let end = plan.created + Duration::from_secs(30);
+            assert!(
+                store
+                    .set_publish_phase(
+                        id,
+                        PublishPhase::Running,
+                        PublishPhase::Unknown,
+                        Some(&outcome),
+                        end
+                    )
+                    .unwrap()
+            );
+            assert_eq!(status(server, &json!({"plan_id":plan.id}))["state"], "done");
+            proof.rejected(&core);
+            assert_eq!(
+                store.publish_record(id).unwrap().unwrap().phase,
+                PublishPhase::Unknown
+            );
+            assert!(
+                store
+                    .set_publish_phase(id, PublishPhase::Unknown, PublishPhase::Done, None, end)
+                    .unwrap()
+            );
+            assert!(!store.live_plans(SystemTime::now()).unwrap().contains(&plan));
+            proof.pushed(&core);
+            assert_eq!(store.gc(Duration::ZERO).unwrap().plans, 1);
+            assert!(store.publish_plan(&plan.id).unwrap().is_none());
+            assert!(store.plan_results(&plan.id).unwrap().is_empty());
+            assert!(store.publish_record(id).unwrap().is_some());
+            proof.rejected(&core);
+        });
+    }
+
+    #[test]
+    fn a_local_only_commit_removed_from_the_chain_is_not_still_delivered() {
+        let mut fx = Dfx::new();
+        fx.config
+            .repos
+            .get_mut(&repo_name("tool"))
+            .unwrap()
+            .publish
+            .push = false;
+        fx.write_config();
+        let core = fx.prepare().unwrap();
+        with_server(&core, |_, _, server| {
+            let s = new_only(server, &["tool"]);
+            write(&core, &s, "tool", "local\n");
+            let doc = prepare(server, &core, &s, &["tool"]);
+            let proof = Proof::of(&core, &doc);
+            assert_eq!(ok(execute(server, &doc))["state"], "done");
+            let commit = claims(&core, &doc)[0].commit.clone().unwrap();
+            let git = &core.gits[&repo_name("tool")];
+            git.delete_ref(&strata_publish::chain_ref("main"), &commit)
+                .unwrap();
+            assert_eq!(states(server, &doc), ["committed"]);
+            proof.rejected(&core);
+        });
+    }
+}

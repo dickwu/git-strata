@@ -1275,6 +1275,37 @@ prepares a new plan.
 Tests: `tests/strict_claims.rs` with crashes at `seams::FailPoint`, and the rules of
 the table in `src/strict/recover.rs`.
 
+### Delivery evidence for project memory
+
+I use the [daemon's read-only check](daemon.md#verifying-strict-delivery-for-project-memory)
+after a completed strict round. I require aggregate `done` and check each
+claim against its pinned batches, publish ID and closed `Done` row. I match
+the plan, repository and commit and require finished commit and ref steps.
+If the row includes recovered steps, I check their delivery fields against
+the recorded outcome. I treat rebase and auto-close separately.
+
+| What I record | Proof I require |
+| --- | --- |
+| `committed` | The plan pinned `publish.push = false`, the push step is `not_requested`, the row records no push, and the commit or its replay survives on a local chain or at origin. A later push leaves this observation local. |
+| `pushed` | The plan requested a push, progress is `pushed`, and the claim and row confirm `Pushed`, or I can verify a later landing as described below. |
+
+After a refusal or an interrupted run that never sent its push, the claim
+can advance while the original row stays unchanged. Even with a `done`
+claim I require `handlers::refresh_refused` to find the commit or a
+recorded replay on the local origin tracking ref. I make no claim about
+the original attempt, who sent the change or deployment.
+
+For each already-landed selector I also match the previous publish's
+session, repository, commit and push evidence. I require a changed file in
+that row under both the landed selector and a selector of the original
+batch. The two checkpoints can differ. I check Git once per earlier
+publish even if it covers several paths.
+
+I withhold the entire observation for an unresolved refusal, an unsent
+or dropped commit, or any partial, running, unknown or contradictory
+delivery. I never fetch, reconcile, ask for confirmation, retry delivery
+or update a store row.
+
 ### Forks
 
 A fork (session.md "Forks") holds work that its parent has not published, and it

@@ -2394,6 +2394,7 @@ dependencies = [
  "strata-confirm",
  "strata-daemon",
  "strata-deps",
+ "strata-flow",
  "strata-gitio",
  "strata-notify",
  "strata-overlay",
