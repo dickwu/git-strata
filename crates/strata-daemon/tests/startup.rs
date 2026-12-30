@@ -250,13 +250,25 @@ fn second_instance_refused_then_reacquired() {
     core.close().unwrap();
     assert!(!fx.socket().exists(), "socket unlinked on shutdown");
 
-    // Within a second a new instance takes the lock and binds.
-    let core = fx.prepare().unwrap();
-    let l = startup::bind(&core.opts.socket).unwrap();
+    // As in worker::serve, take the lock and bind before opening the
+    // store and Git repos. Only the lock and bind have a one-second budget.
+    let opts = fx.options();
+    wait_for_flock_release(&strata_daemon::lock_path(&opts.config_dir));
+    let mut instance = Some(startup::take_instance(&opts).unwrap());
+    let waiting = waiting::answer_early(&opts.socket, &WaitState::default()).unwrap();
     assert!(stopped.elapsed() < Duration::from_secs(1));
     let mode = fs::metadata(fx.socket()).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
-    drop(l);
+
+    let fixture = opts.fixture.clone().unwrap();
+    let core = startup::prepare_locked(
+        opts,
+        fx.confirmer(vec![]).0,
+        &move |repo| fixture.open_git(repo),
+        &mut instance,
+    )
+    .unwrap();
+    drop(waiting);
     core.close().unwrap();
 }
 

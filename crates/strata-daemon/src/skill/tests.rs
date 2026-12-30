@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::wait_for_flock_release;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use tempfile::tempdir;
@@ -7,7 +8,13 @@ const DIR: &str = ".agents/skills/git-strata";
 const LOCK: &str = ".agents/.skill-lock.json";
 
 fn run(home: &Path, request: Request<'_>) -> Changes {
-    sync(home, None, request, &|| Ok(())).unwrap()
+    // Tests also call set_auto_update or inject faults directly into sync
+    // on either side of a successful setup step.
+    let writer = home.join(files::WRITER);
+    wait_for_flock_release(&writer);
+    let changes = sync(home, None, request, &|| Ok(())).unwrap();
+    wait_for_flock_release(&writer);
+    changes
 }
 
 fn copy(home: &Path, agent: &str) -> CopyStatus {
@@ -542,6 +549,10 @@ fn a_substituted_nonempty_stage_is_never_recursively_deleted() {
     let result = sync(home, None, Request::Update { force: true }, &|| Ok(()));
     strata_apfs::seams::set_before_open(None);
     assert!(result.is_err());
+    assert!(
+        parent.join("moved").is_dir(),
+        "stage substitution did not run: {result:?}"
+    );
     assert_embedded(&home.join(DIR));
     assert!(parent.read_dir().unwrap().flatten().any(|e| {
         e.file_name()

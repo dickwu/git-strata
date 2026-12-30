@@ -80,7 +80,7 @@ impl Observer {
         }
     }
 
-    fn inbox(&self) -> MutexGuard<'_, Inbox> {
+    fn lock_state(&self) -> MutexGuard<'_, Inbox> {
         self.inbox.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -164,13 +164,13 @@ impl Core {
     }
 
     pub fn memory_running_for_test(&self) -> bool {
-        self.memory.inbox().running
+        self.memory.lock_state().running
     }
 
     pub fn memory_failure_for_test(&self, repo: &RepoName) -> Option<&'static str> {
         let id = super::pending::binding_id(self.catalog.current().gits.binding(repo)?).ok()?;
         self.memory
-            .inbox()
+            .lock_state()
             .failures
             .iter()
             .find(|(k, _)| *k == id)
@@ -178,7 +178,7 @@ impl Core {
     }
 
     pub fn memory_queue_for_test(&self) -> usize {
-        self.memory.inbox().queue.len()
+        self.memory.lock_state().queue.len()
     }
 }
 
@@ -213,7 +213,7 @@ pub struct Worker<'a> {
 
 impl Drop for Worker<'_> {
     fn drop(&mut self) {
-        let mut inbox = self.core.memory.inbox();
+        let mut inbox = self.core.memory.lock_state();
         inbox.running = false;
         inbox.queue.clear();
         inbox.pending.clear();
@@ -225,7 +225,7 @@ impl<'a> Worker<'a> {
     /// it manually. An unavailable root disables memory alone.
     pub fn attach(core: &'a Core) -> Option<Self> {
         let root = core.memory.root.as_ref()?;
-        let mut inbox = core.memory.inbox();
+        let mut inbox = core.memory.lock_state();
         if inbox.running {
             return None;
         }
@@ -251,7 +251,7 @@ impl<'a> Worker<'a> {
     }
 
     fn failed(&mut self, item: &Locator, reason: &'static str, now: Instant) {
-        let mut inbox = self.core.memory.inbox();
+        let mut inbox = self.core.memory.lock_state();
         for id in item.repos.values() {
             inbox.remember(id, Some(reason));
         }
@@ -269,7 +269,7 @@ impl<'a> Worker<'a> {
                 && self
                     .core
                     .memory
-                    .inbox()
+                    .lock_state()
                     .queue
                     .iter()
                     .any(|q| q.retry.ready(now)))
@@ -318,11 +318,11 @@ impl<'a> Worker<'a> {
             return Ok(());
         }
         let _pin = self.core.admit();
-        let create = !self.core.memory.inbox().queue.is_empty();
+        let create = !self.core.memory.lock_state().queue.is_empty();
         let Some(mut disk) = Pending::open(self.core, self.root, create)? else {
             self.scanned = true;
             self.slots.clear();
-            self.core.memory.inbox().pending.clear();
+            self.core.memory.lock_state().pending.clear();
             return Ok(());
         };
         self.persist(&mut disk, wall, now, &halt, hook);
@@ -335,7 +335,11 @@ impl<'a> Worker<'a> {
                 retry: Retry::default(),
             });
         }
-        self.core.memory.inbox().pending.clone_from(&disk.names);
+        self.core
+            .memory
+            .lock_state()
+            .pending
+            .clone_from(&disk.names);
 
         let mut budget = BATCH;
         for _ in 0..self.slots.len() {
@@ -350,7 +354,7 @@ impl<'a> Worker<'a> {
                 slot.retry.defer(now);
                 match self.process(&mut disk, &mut slot, wall, now, &halt, hook) {
                     Ok(true) => {
-                        self.core.memory.inbox().pending.remove(&slot.name);
+                        self.core.memory.lock_state().pending.remove(&slot.name);
                         continue;
                     }
                     Ok(false) => (),
@@ -373,7 +377,7 @@ impl<'a> Worker<'a> {
         // An offer may have arrived before the restart scan, even when the
         // directory is full. The original durable age wins in every case.
         {
-            let mut inbox = self.core.memory.inbox();
+            let mut inbox = self.core.memory.lock_state();
             inbox.pending.clone_from(&disk.names);
             inbox.queue.retain(|q| {
                 !disk.names.contains(&q.name)
@@ -389,7 +393,7 @@ impl<'a> Worker<'a> {
             let next = self
                 .core
                 .memory
-                .inbox()
+                .lock_state()
                 .queue
                 .iter()
                 .enumerate()
@@ -403,7 +407,7 @@ impl<'a> Worker<'a> {
                 _hook(Event::Staged).map_err(vault::io_error)?;
                 Ok(())
             });
-            let mut inbox = self.core.memory.inbox();
+            let mut inbox = self.core.memory.lock_state();
             let Some(mut offer) = inbox.queue.remove(index) else {
                 break;
             };
@@ -518,7 +522,7 @@ impl<'a> Worker<'a> {
             let failure = result.as_ref().err().map(reason);
             self.core
                 .memory
-                .inbox()
+                .lock_state()
                 .remember(&record.locator.repos[&repo], failure);
             if let Some(why) = failure {
                 self.warn(why, now);

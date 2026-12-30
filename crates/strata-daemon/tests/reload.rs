@@ -1419,6 +1419,9 @@ fn memory_waits_for_the_applied_source_and_discards_a_stale_pass() {
         core.memory_failure_for_test(&repo_name("tool")),
         Some("memory_changed")
     );
+    // Let inherited copies of the previous pass's directory lock close
+    // before advancing the simulated clock to exercise the new catalog.
+    wait_for_flock_release(&pending);
     worker.pass(wall, start + Duration::from_secs(4), &|| false, |_| Ok(()));
     assert_eq!(fs::read_dir(pending).unwrap().count(), 0);
     assert_eq!(

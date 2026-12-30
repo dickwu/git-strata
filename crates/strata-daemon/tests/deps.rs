@@ -44,9 +44,12 @@ fn ok(v: Value) -> Value {
     v["data"].clone()
 }
 
-fn new_session(socket: &Path) -> SessionId {
+fn new_session(fx: &Dfx) -> SessionId {
+    // The initial gc runs alongside serve and can hold the repo lock
+    // longer than this fixture's lock wait. Finish it before setup writes.
+    fx.wait_first_gc("tool");
     let d = ok(call(
-        socket,
+        &fx.socket(),
         "new",
         json!({ "ticket": null, "repos": ["tool"] }),
     ));
@@ -79,7 +82,7 @@ fn propose_without_drift_records_nothing() {
     let d = Daemon::start(&core).unwrap();
     let sock = fx.socket();
     serving(&d, || {
-        let id = new_session(&sock);
+        let id = new_session(&fx);
         let p = ok(call(
             &sock,
             "deps_propose",
@@ -99,7 +102,7 @@ fn propose_on_drift_awaits_publish_and_approve_refuses_it() {
     let d = Daemon::start(&core).unwrap();
     let sock = fx.socket();
     serving(&d, || {
-        let id = new_session(&sock);
+        let id = new_session(&fx);
         let root = ws(&core, &id, "tool");
         let from_head = core.store.session(&id).unwrap().unwrap().manifest.repos
             [&repo_name("tool")]
@@ -144,7 +147,7 @@ fn propose_switch_moves_the_proposer_without_prompt() {
     let d = Daemon::start(&core).unwrap();
     let sock = fx.socket();
     serving(&d, || {
-        let id = new_session(&sock);
+        let id = new_session(&fx);
         let root = ws(&core, &id, "tool");
         let before = core.store.session(&id).unwrap().unwrap().manifest.repos[&repo_name("tool")]
             .base
@@ -179,7 +182,7 @@ fn deps_list_changes_legacy_base_and_best_effort_error() {
     let d = Daemon::start(&core).unwrap();
     let sock = fx.socket();
     serving(&d, || {
-        let id = new_session(&sock);
+        let id = new_session(&fx);
         let repo = repo_name("tool");
         let session = core.store.session(&id).unwrap().unwrap();
         let from = session.manifest.repos[&repo].base.deps.clone();
@@ -282,7 +285,7 @@ fn propose_switch_refuses_other_cwd_and_override_reports_the_old_tree() {
         let d = Daemon::start(&core).unwrap();
         let sock = fx.socket();
         serving(&d, || {
-            let id = new_session(&sock);
+            let id = new_session(&fx);
             let root = ws(&core, &id, "tool");
             let holder = CwdHolder::new(&root.join("node_modules"));
             let before = core.store.session(&id).unwrap().unwrap().manifest.repos
@@ -325,7 +328,7 @@ fn approval_skips_cwd_holders_unless_explicitly_overridden() {
         let d = Daemon::start(&core).unwrap();
         let sock = fx.socket();
         serving(&d, || {
-            let id = new_session(&sock);
+            let id = new_session(&fx);
             let root = ws(&core, &id, "tool");
             let holder = CwdHolder::new(&root.join("node_modules"));
             let main = fx.main("tool");

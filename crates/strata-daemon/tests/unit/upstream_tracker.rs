@@ -56,17 +56,21 @@ fn checkpoint(core: &Core, id: &SessionId, name: &str) {
     .unwrap();
 }
 
+fn model_watcher(trackers: &Trackers<'_>, id: &SessionId, repo: &RepoName) {
+    trackers.watch_tracked();
+    let mut map = guard(&trackers.map);
+    let tracked = map.get_mut(&(id.clone(), repo.clone())).unwrap();
+    // Drop any real watcher before modeling an active one. Otherwise a late
+    // FSEvent can refill the inbox after the scan has taken its snapshot.
+    tracked.tracker.reset();
+    tracked.watching = true;
+}
+
 fn setup(d: &Daemon<'_>, trackers: &Trackers<'_>) -> SessionId {
     let report = d.sessions.new(None, &[repo_name("tool")]).unwrap();
     let id = report.manifest.id.clone();
     checkpoint(d.core, &id, "tool");
-    trackers.watch_tracked();
-    // FSEvents is unavailable in some execution sandboxes. Model an active
-    // watcher explicitly; events are delivered by Inbox/event_on_flush.
-    guard(&trackers.map)
-        .get_mut(&(id.clone(), repo_name("tool")))
-        .unwrap()
-        .watching = true;
+    model_watcher(trackers, &id, &repo_name("tool"));
     trackers.reconcile_once();
     id
 }
@@ -169,7 +173,8 @@ fn unpublished_false_after_checkpointed_edits_are_reverted() {
     let repo = repo_name("tool");
     let row = core.store.session(&id).unwrap().unwrap();
     let ws = &row.manifest.repos[&repo];
-    fs::write(ws.path.join("reverted.txt"), "checkpointed change").unwrap();
+    let path = ws.path.join("reverted.txt");
+    fs::write(&path, "checkpointed change").unwrap();
     checkpoint(&core, &id, "tool");
     assert!(
         !core
@@ -180,7 +185,12 @@ fn unpublished_false_after_checkpointed_edits_are_reverted() {
             .entries
             .is_empty()
     );
-    fs::remove_file(ws.path.join("reverted.txt")).unwrap();
+    fs::remove_file(&path).unwrap();
+    guard(&trackers.map)[&(id.clone(), repo.clone())]
+        .tracker
+        .inbox()
+        .note(&strata_apfs::WatchEvent::Changed(vec![path]));
+    assert!(trackers.unpublished(&id, &repo, ws, row.workspaces[&repo].generation, false));
     trackers.reconcile_once();
     assert!(!trackers.unpublished(&id, &repo, ws, row.workspaces[&repo].generation, false));
     // Historical content is still restorable, although it is no longer live work.
@@ -237,11 +247,7 @@ fn unpublished_false_with_empty_overlay_and_checkpoint_on_old_base() {
         latest.base, ws.base,
         "the move leaves its checkpoint on the old base"
     );
-    trackers.watch_tracked();
-    guard(&trackers.map)
-        .get_mut(&(id.clone(), repo.clone()))
-        .unwrap()
-        .watching = true;
+    model_watcher(&trackers, &id, &repo);
     trackers.reconcile_once();
     assert!(!trackers.unpublished(&id, &repo, ws, row.workspaces[&repo].generation, false));
     let method = crate::rpc::Method::Sync;

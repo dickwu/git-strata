@@ -608,6 +608,7 @@ fn memory_is_local_and_only_explicit_tracked_repositories_get_an_audit() {
 fn root_findings_are_bounded_redacted_and_never_repaired() {
     let lv = Live::new(&["api"], &[("a", b"fixture")]);
     lv.serve(|_| lv.new_session("T-1", "api"));
+    await_unlocked(&lv.home);
     let tree = lv.root.join("memory");
     let private_dir = |path: &std::path::Path| {
         fs::create_dir(path).unwrap();
@@ -715,11 +716,14 @@ fn exhausted_doctor_budget_leaves_explicit_memory_probes_unchecked() {
 
 #[test]
 fn doctor_does_not_activate_a_peer_that_stops_before_timing() {
-    let lv = Live::new(&["api"], &[("a", b"fixture")]);
+    let lv = std::sync::Arc::new(Live::new(&["api"], &[("a", b"fixture")]));
     lv.serve(|_| ());
     let held = std::sync::Mutex::new(Some(hold_lock(&lv.home)));
+    let stopped = lv.clone();
     let peer = fake_in_turn(&lv.home, move |_| {
         drop(held.lock().unwrap().take());
+        // Finish the simulated shutdown before the CLI can ask for timing.
+        await_unlocked(&stopped.home);
         Some(json!({}))
     });
     let d = lv.run(&["doctor", "--repo", "api", "--json"]).ok();

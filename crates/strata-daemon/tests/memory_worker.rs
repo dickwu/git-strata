@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use strata_daemon::memory::worker::{Event, Worker};
 use strata_daemon::startup::Core;
 use strata_types::{PlanId, RunId, SessionId};
-use support::{Dfx, repo_name};
+use support::{Dfx, repo_name, wait_for_flock_release};
 
 const AT: &str = "2026-12-29T12:00:00Z";
 const DAYS_14: u64 = 14 * 86400;
@@ -24,13 +24,15 @@ const DAYS_14: u64 = 14 * 86400;
 struct Clock {
     wall: SystemTime,
     start: Instant,
+    pending: PathBuf,
 }
 
 impl Clock {
-    fn new() -> Self {
+    fn new(core: &Core) -> Self {
         Self {
             wall: SystemTime::now(),
             start: Instant::now(),
+            pending: pending(core),
         }
     }
 
@@ -40,6 +42,11 @@ impl Clock {
         seconds: u64,
         hook: impl FnMut(Event<'_>) -> io::Result<()>,
     ) {
+        // Simulated time can advance before a sibling's exec releases the
+        // last copy of the previous pass's lock. Never follow a replaced link.
+        if fs::symlink_metadata(&self.pending).is_ok_and(|m| m.is_dir()) {
+            wait_for_flock_release(&self.pending);
+        }
         let delta = Duration::from_secs(seconds);
         worker.pass(self.wall + delta, self.start + delta, &|| false, hook);
     }
@@ -133,7 +140,7 @@ fn source(core: &Core, state: &str) -> PathBuf {
 fn pressure_coalesces_without_io_and_rotates_sixteen_due_records_at_a_time() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let path = source(&core, "running");
     let before = fs::read(&path).unwrap();
     assert!(!offer(&core, 0, clock.wall));
@@ -188,7 +195,7 @@ fn pressure_coalesces_without_io_and_rotates_sixteen_due_records_at_a_time() {
 fn live_work_backs_off_to_sixty_seconds_and_expires_from_the_original_offer() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "queued");
     assert!(offer(&core, 0, clock.wall));
@@ -218,7 +225,7 @@ fn live_work_backs_off_to_sixty_seconds_and_expires_from_the_original_offer() {
 fn pruning_failure_and_cancellation_retire_without_creating_a_vault_or_a_source() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     for state in ["failed", "canceled", "pruned"] {
         let file = source(&core, "running");
@@ -244,7 +251,7 @@ fn pruning_failure_and_cancellation_retire_without_creating_a_vault_or_a_source(
 fn pending_is_durable_before_poll_and_a_replaced_locator_is_never_unlinked() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "failed");
     assert!(offer(&core, 0, clock.wall));
@@ -299,7 +306,7 @@ fn pending_is_durable_before_poll_and_a_replaced_locator_is_never_unlinked() {
 fn bad_locators_are_isolated_and_left_for_inspection_across_restart() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "running");
     for n in 0..10 {
@@ -371,7 +378,7 @@ fn bad_locators_are_isolated_and_left_for_inspection_across_restart() {
 fn a_failed_stage_never_polls_and_does_not_poison_the_queue() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "running");
     assert!(offer(&core, 0, clock.wall));
@@ -600,6 +607,9 @@ mod delivery {
             )
             .unwrap();
             assert!(vault::publish_for_test(core, &name, old, |_| Ok(())).unwrap());
+            let dir = self.repo(core, repo);
+            wait_for_flock_release(&dir);
+            wait_for_flock_release(&dir.join(".lock"));
         }
     }
 
@@ -608,7 +618,7 @@ mod delivery {
         let fx = Dfx::new();
         let (confirmer, prompts, _) = fx.confirmer(vec![]);
         let core = fx.prepare_with(confirmer).unwrap();
-        let clock = Clock::new();
+        let clock = Clock::new(&core);
         let mut worker = Worker::attach(&core).unwrap();
         let delivery = Delivery::new(&core, &["tool"]);
         let before = || {
@@ -632,7 +642,7 @@ mod delivery {
         assert_eq!(delivery.notes(&core, "tool"), 0);
         let locator = fs::read_to_string(one(&core)).unwrap();
         assert!(!locator.contains("synthetic-private"));
-        drop(held);
+        held.unlock().unwrap();
         assert_eq!(clock.polls(&mut worker, 3), [delivery.plan.clone()]);
         assert_eq!(delivery.notes(&core, "tool"), 1);
         assert!(files(&pending(&core)).is_empty());
@@ -643,7 +653,7 @@ mod delivery {
     fn restart_at_switch(after: bool) {
         let fx = Dfx::new();
         let core = fx.prepare().unwrap();
-        let clock = Clock::new();
+        let clock = Clock::new(&core);
         let delivery = Delivery::new(&core, &["tool"]);
         delivery.seed(&core, "tool");
         let repo = delivery.repo(&core, "tool");
@@ -710,7 +720,7 @@ mod delivery {
     fn a_busy_first_repo_cannot_starve_another_or_rewrite_it_after_restart() {
         let fx = Dfx::with(&["api", "web"]);
         let core = fx.prepare().unwrap();
-        let clock = Clock::new();
+        let clock = Clock::new(&core);
         let delivery = Delivery::new(&core, &["api", "web"]);
         delivery.seed(&core, "api");
         let api = File::open(delivery.repo(&core, "api").join(".lock")).unwrap();
@@ -729,7 +739,7 @@ mod delivery {
         let pointer = fs::metadata(web.join("CURRENT")).unwrap().ino();
         assert_eq!(files(&pending(&core)).len(), 1);
         drop(worker);
-        drop(api);
+        api.unlock().unwrap();
         core.close().unwrap();
 
         let core = fx.prepare().unwrap();
@@ -757,7 +767,7 @@ mod delivery {
     fn a_pruned_source_after_partial_fan_out_leaves_only_the_settled_entry() {
         let fx = Dfx::with(&["api", "web"]);
         let core = fx.prepare().unwrap();
-        let clock = Clock::new();
+        let clock = Clock::new(&core);
         let delivery = Delivery::new(&core, &["api", "web"]);
         let mut worker = Worker::attach(&core).unwrap();
         delivery.offer(&core, &delivery.plan, &clock);
@@ -783,7 +793,7 @@ mod delivery {
 fn unpublished_staging_is_discarded_after_a_crash_and_never_used_as_evidence() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     source(&core, "running");
     let mut worker = Worker::attach(&core).unwrap();
     assert!(offer(&core, 0, clock.wall));
@@ -807,7 +817,7 @@ fn unpublished_staging_is_discarded_after_a_crash_and_never_used_as_evidence() {
 fn a_panicking_poll_releases_admission_and_resumes_the_persisted_record() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "running");
     assert!(offer(&core, 0, clock.wall));
@@ -837,7 +847,7 @@ fn stalled_storage_does_not_hold_the_offer_lock() {
 
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "running");
     assert!(offer(&core, 0, clock.wall));
@@ -876,7 +886,7 @@ fn stalled_storage_does_not_hold_the_offer_lock() {
 fn parent_replacement_during_staging_cannot_redirect_a_pending_write_or_cleanup() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "running");
     assert!(offer(&core, 0, clock.wall));
@@ -907,7 +917,7 @@ fn parent_replacement_during_staging_cannot_redirect_a_pending_write_or_cleanup(
 fn an_unchanged_root_path_with_a_new_directory_never_adopts_old_pending_files() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     source(&core, "running");
     assert!(offer(&core, 0, clock.wall));
@@ -937,7 +947,7 @@ fn an_unchanged_root_path_with_a_new_directory_never_adopts_old_pending_files() 
 fn unbound_and_oversized_offers_are_refused_before_creating_memory() {
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let _worker = Worker::attach(&core).unwrap();
     for repos in [
         vec![],
@@ -982,7 +992,7 @@ fn worker_warnings_are_rate_limited_fixed_labels_without_source_data() {
 
     let fx = Dfx::new();
     let core = fx.prepare().unwrap();
-    let clock = Clock::new();
+    let clock = Clock::new(&core);
     let mut worker = Worker::attach(&core).unwrap();
     let file = source(&core, "running");
     put(&file, b"{\"private\":\"synthetic-private-malformed\"");

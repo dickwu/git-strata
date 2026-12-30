@@ -141,7 +141,9 @@ pub fn unlink(socket: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{ErrorKind, Read};
     use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
 
     fn tmp() -> tempfile::TempDir {
         tempfile::Builder::new().prefix("strata-ls").tempdir().unwrap()
@@ -151,12 +153,19 @@ mod tests {
     fn adopt_takes_the_first_descriptor_and_closes_the_rest() {
         let dir = tmp();
         let a = UnixListener::bind(dir.path().join("a.sock")).unwrap();
-        let b = UnixListener::bind(dir.path().join("b.sock")).unwrap();
-        let (fa, fb) = (a.into_raw_fd(), b.into_raw_fd());
-        let got = adopt(vec![fa, fb]).expect("one listener");
+        let (b, mut peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let got = adopt(vec![a.into_raw_fd(), b.into_raw_fd()]).expect("one listener");
         assert!(is_at(&got, &dir.path().join("a.sock")));
-        // The second descriptor was closed by `adopt`.
-        assert_eq!(unsafe { libc::fcntl(fb, libc::F_GETFD) }, -1);
+        // EOF observes this socket even if a sibling reuses its descriptor
+        // number or briefly inherits a copy between fork and exec.
+        crate::test_support::snap::until("adopt did not close the extra socket", || {
+            match peer.read(&mut [0]) {
+                Ok(0) => true,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+                other => panic!("expected EOF on the extra socket, got {other:?}"),
+            }
+        });
         assert!(adopt(Vec::new()).is_none());
     }
 

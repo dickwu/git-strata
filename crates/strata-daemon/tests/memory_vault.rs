@@ -107,6 +107,18 @@ impl Member {
         vault::publish_for_test(core, &self.name, self.entry(n), |_| Ok(()))
     }
 
+    fn seed(&self, core: &Core) {
+        assert!(self.put(core, 1).unwrap());
+        self.wait_for_writer();
+    }
+
+    // Only after a writer has returned. Keep put() itself nonblocking
+    // for the tests that deliberately race writers.
+    fn wait_for_writer(&self) {
+        wait_for_flock_release(&self.path);
+        wait_for_flock_release(&self.path.join(".lock"));
+    }
+
     fn expected(&self, numbers: &[u16]) -> Edition {
         let mut current = None;
         for n in numbers {
@@ -208,7 +220,7 @@ fn fault_matrix(first: bool) {
     };
     let prepare = |core: &Core| {
         if !first {
-            repo.put(core, 1).unwrap();
+            repo.seed(core);
         }
     };
     let reset = |index: usize| {
@@ -263,7 +275,7 @@ fn fault_matrix(first: bool) {
         assert_eq!(
             calls,
             index + 1 + usize::from(*fail == Step::Write),
-            "{index} {fail:?}"
+            "{index} {fail:?} returned {err:?}"
         );
         let why = if index == visible + 1 {
             "memory_outcome_unknown"
@@ -345,22 +357,28 @@ fn every_update_and_retirement_fault_is_restartable_without_mixed_editions() {
 fn simultaneous_creators_and_equal_or_distinct_writers_converge() {
     let (_fx, core, repo) = fixture();
     let race = |a, b| {
+        repo.wait_for_writer();
         let ready = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
+        let (left, right) = std::thread::scope(|scope| {
             let run = |n| {
                 ready.wait();
-                for _ in 0..30 {
-                    match repo.put(&core, n) {
-                        Err(e) if reason(&e) == Some("memory_locked") => std::thread::yield_now(),
-                        result => return result.unwrap(),
-                    }
-                }
-                panic!("writer never acquired the repo lock");
+                repo.put(&core, n)
             };
             let left = scope.spawn(move || run(a));
             let right = run(b);
             (left.join().unwrap(), right)
-        })
+        });
+        // One writer must have made progress. Give a refused peer exactly
+        // one retry after the winner finishes, regardless of scheduler speed.
+        assert!(left.is_ok() || right.is_ok(), "{left:?} {right:?}");
+        let finish = |n, result: Result<bool>| match result {
+            Err(e) if e.code == Code::Busy && reason(&e) == Some("memory_locked") => {
+                repo.wait_for_writer();
+                repo.put(&core, n).unwrap()
+            }
+            result => result.unwrap(),
+        };
+        (finish(a, left), finish(b, right))
     };
     assert_eq!(race(1, 2), (true, true));
     repo.assert_clean(&core, &repo.expected(&[1, 2]));
@@ -377,7 +395,7 @@ fn readers_see_whole_editions_while_another_repo_can_finish() {
     let core = fx.prepare().unwrap();
     let repos = members(&core, &["api", "web"]);
     let (api, web) = (&repos[0], &repos[1]);
-    api.put(&core, 1).unwrap();
+    api.seed(&core);
     let before = api.expected(&[1]);
     let after = api.expected(&[1, 2]);
     let (observe, observed) = mpsc::channel();
@@ -424,13 +442,13 @@ fn private_file(path: &Path, bytes: &[u8]) {
 #[test]
 fn stable_lock_is_nonblocking_and_replacement_vetoes_the_switch() {
     let (fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let lock = repo.path.join(".lock");
     let held = fs::File::open(&lock).unwrap();
     held.try_lock().unwrap();
     refused(repo.put(&core, 2).unwrap_err(), Code::Busy, "memory_locked");
     repo.assert_clean(&core, &repo.expected(&[1]));
-    drop(held);
+    held.unlock().unwrap();
     let saved = fx.sb.path("old-lock");
     let result = vault::publish_for_test(&core, &repo.name, repo.entry(2), |step| {
         if step == Step::Switch {
@@ -504,7 +522,7 @@ fn memory_ancestors_require_exact_spelling_private_modes_and_no_links() {
     reject_unsafe(&core, &repo);
     assert!(names(&other).is_empty());
     fs::remove_file(&v1).unwrap();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let real = fx.sb.path("real");
     for dir in [
         repo.path.clone(),
@@ -539,7 +557,7 @@ fn every_private_leaf_and_sealed_note_rejects_links_acl_grants_aliases_and_speci
     use std::os::unix::fs::symlink;
     use std::process::Command;
     let (fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let dir = repo.path.join("editions").join(first.revision());
     let note = first
@@ -614,7 +632,7 @@ fn every_private_leaf_and_sealed_note_rejects_links_acl_grants_aliases_and_speci
 #[test]
 fn a_damaged_head_is_never_reinitialized_or_repaired_from_another_directory() {
     let (_fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let current = repo.path.join("CURRENT");
     fs::remove_file(&current).unwrap();
@@ -682,7 +700,7 @@ fn a_damaged_head_is_never_reinitialized_or_repaired_from_another_directory() {
 #[test]
 fn foreign_content_and_unrecognized_editions_survive_without_another_build() {
     let (_fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let editions = repo.path.join("editions");
     let dir = editions.join(first.revision());
@@ -718,7 +736,7 @@ fn foreign_content_and_unrecognized_editions_survive_without_another_build() {
 #[test]
 fn a_staged_tree_with_unrecognized_bytes_is_quarantined_in_place() {
     let (_fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let _ = vault::publish_for_test(&core, &repo.name, repo.entry(2), |step| {
         if step == Step::InstallEdition {
@@ -808,7 +826,7 @@ fn eviction_reclaims_the_old_tree_and_replay_after_restart_cannot_resurrect_it()
 #[test]
 fn catalog_publication_and_replacement_of_a_prior_pointer_abort_the_switch() {
     let (mut fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let current = repo.path.join("CURRENT");
     let saved = fx.sb.path("saved");
@@ -838,7 +856,7 @@ fn catalog_publication_and_replacement_of_a_prior_pointer_abort_the_switch() {
 #[test]
 fn a_replaced_root_or_common_directory_cannot_redirect_a_commit() {
     let (fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let saved = fx.sb.path("saved");
     let root = core.store.root();
@@ -879,7 +897,7 @@ fn a_replaced_root_or_common_directory_cannot_redirect_a_commit() {
 #[test]
 fn future_formats_and_oversized_files_are_preserved_without_exporting_their_contents() {
     let (_fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let editions = repo.path.join("editions");
     let old = editions.join(first.revision());
@@ -916,7 +934,7 @@ fn future_formats_and_oversized_files_are_preserved_without_exporting_their_cont
 #[test]
 fn replacement_of_a_child_directory_during_retirement_preserves_the_detached_tree() {
     let (fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let saved = fx.sb.path("saved-sources");
     let mut original = None;
     let result = vault::publish_for_test(&core, &repo.name, repo.entry(2), |step| {
@@ -945,7 +963,7 @@ fn replacement_of_a_child_directory_during_retirement_preserves_the_detached_tre
 #[test]
 fn a_damaged_prior_edition_cannot_be_switched_out_during_the_build() {
     let (_fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let manifest = repo
         .path
@@ -991,7 +1009,7 @@ fn a_rotation_while_rechecking_the_binding_discards_the_whole_read() {
     })
     .unwrap();
     let repo = members(&core, &["tool"]).pop().unwrap();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     std::thread::scope(|scope| {
         // Pause at the second binding check, after validating all the files.
         countdown.store(0, Ordering::SeqCst);
@@ -1041,7 +1059,7 @@ fn a_losing_creator_reopens_the_winner_and_reclaims_an_interrupted_reservation()
 #[test]
 fn a_replaced_repos_directory_cannot_inherit_a_switch_even_with_the_original_vault() {
     let (fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let repos = repo.path.parent().unwrap();
     let saved = fx.sb.path("original-repos");
     let result = vault::publish_for_test(&core, &repo.name, repo.entry(2), |step| {
@@ -1063,7 +1081,7 @@ fn a_replaced_repos_directory_cannot_inherit_a_switch_even_with_the_original_vau
 #[test]
 fn an_unverified_switch_keeps_both_editions_and_refuses_repair() {
     let (_fx, core, repo) = fixture();
-    repo.put(&core, 1).unwrap();
+    repo.seed(&core);
     let first = repo.expected(&[1]);
     let second = repo.expected(&[1, 2]);
     let current = repo.path.join("CURRENT");

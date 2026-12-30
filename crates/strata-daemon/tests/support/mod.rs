@@ -701,6 +701,20 @@ fn is_daemon_running(e: &strata_types::StrataError) -> bool {
         == Some("daemon_running")
 }
 
+/// A sibling test's child can retain a just-closed flock until exec, even
+/// with O_CLOEXEC. Probe without taking a new lock or replaying the operation.
+pub fn wait_for_flock_release(path: &Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while startup::instance_running(path).unwrap() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture lock still held at {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// pins.json for `config` exactly as configured.
 pub fn pins_json(config: &Config) -> String {
     // The three flags as before; `rm.regenerable` only when a fixture sets it

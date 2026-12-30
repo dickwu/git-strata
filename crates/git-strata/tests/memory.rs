@@ -776,6 +776,7 @@ fn offline_doctor_checks_only_requested_vaults_and_preserves_cleanup_evidence() 
         let (web, _, _) = seed(core, &id, "web");
         (id, api, rev, web)
     });
+    support::doctor::await_unlocked(&lv.home);
     let activation = fake(&lv.home, json!({}));
     let doctor = |args: &[&str]| {
         let before = Tree::of(&lv.root.join("memory"));
@@ -849,11 +850,16 @@ fn query_and_lint_share_one_deadline_across_both_resolutions() {
     for args in [&["query", "private-term"][..], &["lint"]] {
         let reply = data.clone();
         let status = json!({"config":{"generation":data["generation"],"hash":data["source_hash"]}});
+        let first_probe = std::sync::OnceLock::new();
         let peer = fake_in_turn(&lv.home, move |n| {
+            let start = first_probe.get_or_init(std::time::Instant::now);
             if n % 2 == 0 {
                 Some(status.clone())
             } else {
-                std::thread::sleep(Duration::from_millis(700));
+                // Include the CLI's store open in the first interval. Each
+                // reply fits its own 1.1 s budget, but together they take 1.4 s.
+                let at = Duration::from_millis(if n == 1 { 700 } else { 1400 });
+                std::thread::sleep(at.saturating_sub(start.elapsed()));
                 Some(reply.clone())
             }
         });

@@ -585,6 +585,7 @@ mod memory {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use strata_confirm::Confirmer;
     use strata_daemon::memory::{Binding, format::Projection, read, retention};
@@ -1028,15 +1029,32 @@ mod memory {
             std::thread::scope(|scope| {
                 let reader = scope.spawn(|| observation.verify(&core));
                 core.store.wait_paused();
-                let free = locks.iter().all(|lock| lock.try_lock().is_ok());
+                // A sibling's child can briefly inherit the snapshot's shared
+                // locks. Keep the reader paused throughout both exclusive takes
+                // so a lock held by the reader itself still fails this check.
+                let deadline = Instant::now() + Duration::from_secs(3);
+                let free = locks.iter().try_for_each(|lock| {
+                    loop {
+                        match lock.try_lock() {
+                            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            result => break result,
+                        }
+                    }
+                });
                 let report = core.reload_for_test();
                 core.store.release();
-                assert!(free);
+                free.expect("handoff locks must be free during the first store read");
                 assert_eq!(report.outcome, "applied");
                 let err = reader.join().unwrap().unwrap_err();
                 assert_eq!(err.detail, Some(json!({"reason":"memory_changed"})));
             });
-            drop(locks);
+            // Release our test locks even if a sibling is mid-spawn and
+            // still has copies of the descriptors.
+            for lock in locks {
+                lock.unlock().unwrap();
+            }
             assert_eq!(observation.verify(&core).unwrap().unwrap().len(), 1);
         });
     }
